@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,16 +54,18 @@ func runStdio(msg string, fn func(r io.Reader, w io.Writer) error) (string, erro
 	return out.String(), err
 }
 
-// stubResolveSSHIdentity stubs resolveSSHIdentity for t and returns a call counter.
-func stubResolveSSHIdentity(t *testing.T, key string) *atomic.Int32 {
+// stubSSHG registers a counting ssh -G runner via ssh443.RegisterSSHG for t.
+func stubSSHG(t *testing.T, key string) *atomic.Int32 {
 	t.Helper()
 	var lookups atomic.Int32
-	orig := resolveSSHIdentity
-	resolveSSHIdentity = func([]string, string, string) string {
+	restore := ssh443.RegisterSSHG(func(context.Context, []string, string) ([]byte, error) {
 		lookups.Add(1)
-		return key
-	}
-	t.Cleanup(func() { resolveSSHIdentity = orig })
+		if key == "" {
+			return nil, nil
+		}
+		return []byte("identityfile " + key + "\n"), nil
+	})
+	t.Cleanup(restore)
 	return &lookups
 }
 
@@ -87,7 +88,7 @@ func waitChan(t *testing.T, ch <-chan struct{}, timeout time.Duration, msg strin
 
 // TestSSH443ProxyPolicy pins off/auto/always fallback selection and lazy identity resolution.
 func TestSSH443ProxyPolicy(t *testing.T) {
-	idLookups := stubResolveSSHIdentity(t, "/keys/resolved")
+	idLookups := stubSSHG(t, "/keys/resolved")
 	dead := deadPort(t)
 	const explicitURL = "ws://127.0.0.1:59999"
 	callerSSH := []string{"ssh", "-i", "/keys/caller"}
@@ -124,7 +125,7 @@ func TestSSH443ProxyPolicy(t *testing.T) {
 			}
 		}
 		if got := idLookups.Load(); got != tc.wantLookups {
-			t.Fatalf("%s: resolveSSHIdentity calls = %d, want %d", tc.name, got, tc.wantLookups)
+			t.Fatalf("%s: ssh -G calls = %d, want %d", tc.name, got, tc.wantLookups)
 		}
 	}
 }
@@ -387,7 +388,7 @@ func TestIsRelayTargetWithHostNameOverride(t *testing.T) {
 func TestNewSSHCLILazyResolution(t *testing.T) {
 	t.Setenv(dialSSH443Env, "always")
 	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
-	lookups := stubResolveSSHIdentity(t, "/keys/resolved")
+	lookups := stubSSHG(t, "/keys/resolved")
 
 	cli := NewTransport(TransportConfig{
 		Relay: "tunn.sh", Target: "gpu.tunn", Port: "22", SSH: []string{"ssh", "-i", "/keys/caller"},
@@ -410,7 +411,7 @@ func TestNewSSHCLILazyResolution(t *testing.T) {
 		t.Fatalf("lazy resolveProxyCmd = %q, must not inject resolved default IdentityFile as strict -i", pc)
 	}
 	if lookups.Load() != 0 {
-		t.Fatalf("always resolveProxyCmd invoked resolveSSHIdentity %d times, want 0", lookups.Load())
+		t.Fatalf("always resolveProxyCmd invoked ssh -G %d times, want 0", lookups.Load())
 	}
 
 	// Result stays cached even if policy env changes, until RetireStalePool invalidates it.
@@ -427,98 +428,6 @@ func TestNewSSHCLILazyResolution(t *testing.T) {
 	}
 	if pc3 := cli.resolveProxyCmd(context.Background()); pc3 != "" {
 		t.Fatalf("post-retire resolveProxyCmd(off) = %q, want empty", pc3)
-	}
-}
-
-// TestProxySSH443AutoHappyEyeballs verifies true Happy Eyeballs in `tunn _ssh443 --tcp-host`:
-// fast :22 (single dial, zero WS/identity), slow :22 (>250ms wins & cancels :443),
-// blackholed :22 (falls back at ~250ms, lazy identity, cancels :22), and fast-fail :22.
-func TestProxySSH443AutoHappyEyeballs(t *testing.T) {
-	directAddr := startSSHEchoTCP(t, "direct:")
-	directHost, directPort, _ := net.SplitHostPort(directAddr)
-	wsURL, keyPath := startTestSSH443Server(t, startEchoTCP(t, "ws443:"))
-	idLookups := stubResolveSSHIdentity(t, keyPath)
-
-	runAuto := func(msg string, cfg SSH443AutoConfig) (string, time.Duration, error) {
-		start := time.Now()
-		out, err := runStdio(msg, func(r io.Reader, w io.Writer) error {
-			cfg.Stdin, cfg.Stdout = r, w
-			return ProxySSH443Auto(context.Background(), cfg)
-		})
-		return out, time.Since(start), err
-	}
-
-	// 1. Fast :22: single TCP dial, zero WS dials, zero resolveSSHIdentity calls.
-	var tcpDials, wsDials atomic.Int32
-	out, _, err := runAuto("fast22\n", SSH443AutoConfig{
-		Relay: directAddr, Target: directHost, Port: directPort, WSURL: wsURL,
-		dialTCP: func(ctx context.Context, addr string) (net.Conn, error) {
-			tcpDials.Add(1)
-			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-		},
-		dialWS: func(ctx context.Context, url string, ids []string) (net.Conn, error) {
-			wsDials.Add(1)
-			return ssh443.DialWithOptions(ctx, url, ssh443.DialOptions{Identities: ids})
-		},
-	})
-	if err != nil || out != "SSH-2.0-test\r\ndirect:fast22\n" || tcpDials.Load() != 1 || wsDials.Load() != 0 || idLookups.Load() != 0 {
-		t.Fatalf("fast :22 = (%q, %v) counts=%d/%d/%d, want SSH-2.0-test\\r\\ndirect:fast22\\n 1/0/0", out, err, tcpDials.Load(), wsDials.Load(), idLookups.Load())
-	}
-
-	// 2. Slow :22 (320ms > 250ms head start) vs blocked :443: :22 wins and cancels :443.
-	tcpDials.Store(0)
-	wsStarted, wsCanceled := make(chan struct{}, 1), make(chan struct{}, 1)
-	out, _, err = runAuto("slow22\n", SSH443AutoConfig{
-		Relay: directAddr, Target: directHost, Port: directPort, WSURL: wsURL,
-		dialTCP: func(ctx context.Context, addr string) (net.Conn, error) {
-			tcpDials.Add(1)
-			select {
-			case <-time.After(ssh443.SSH443AutoHeadStart + 80*time.Millisecond):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-		},
-		dialWS: func(ctx context.Context, _ string, _ []string) (net.Conn, error) {
-			wsStarted <- struct{}{}
-			<-ctx.Done()
-			wsCanceled <- struct{}{}
-			return nil, ctx.Err()
-		},
-	})
-	if err != nil || out != "SSH-2.0-test\r\ndirect:slow22\n" || tcpDials.Load() != 1 {
-		t.Fatalf("slow :22 = (%q, %v) tcpDials=%d, want SSH-2.0-test\\r\\ndirect:slow22\\n 1", out, err, tcpDials.Load())
-	}
-	waitChan(t, wsStarted, 0, "expected :443 to have started concurrently after 250ms head start")
-	waitChan(t, wsCanceled, time.Second, ":443 dial was not canceled after slow :22 won")
-
-	// 3. Blackholed :22: :443 starts at ~250ms, resolves identity lazily, wins, cancels :22.
-	idLookups.Store(0)
-	tcpCanceled := make(chan struct{}, 1)
-	out, elapsed, err := runAuto("bh22\n", SSH443AutoConfig{
-		Relay: "tunn.sh", Target: "tunn.sh", Port: "22", WSURL: wsURL,
-		dialTCP: func(ctx context.Context, _ string) (net.Conn, error) {
-			<-ctx.Done()
-			tcpCanceled <- struct{}{}
-			return nil, ctx.Err()
-		},
-	})
-	if err != nil || out != "ws443:bh22\n" || idLookups.Load() != 1 {
-		t.Fatalf("blackholed :22 = (%q, %v) idLookups=%d, want ws443:bh22\\n 1", out, err, idLookups.Load())
-	}
-	if elapsed < ssh443.SSH443AutoHeadStart*3/4 || elapsed > 1200*time.Millisecond {
-		t.Fatalf("blackholed :22 elapsed = %v, want ~%v", elapsed, ssh443.SSH443AutoHeadStart)
-	}
-	waitChan(t, tcpCanceled, time.Second, "blackholed :22 was not canceled after :443 won")
-
-	// 4. Fast-failing :22: :443 starts immediately without waiting 250ms.
-	deadAddr := deadPort(t)
-	dh, dp, _ := net.SplitHostPort(deadAddr)
-	out, elapsed, err = runAuto("rst22\n", SSH443AutoConfig{
-		Relay: deadAddr, Target: dh, Port: dp, WSURL: wsURL, Identities: []string{keyPath},
-	})
-	if err != nil || out != "ws443:rst22\n" || elapsed >= ssh443.SSH443AutoHeadStart {
-		t.Fatalf("fast-fail :22 = (%q, %v, %v), want ws443:rst22\\n < %v", out, err, elapsed, ssh443.SSH443AutoHeadStart)
 	}
 }
 
@@ -625,12 +534,6 @@ func TestSSH443AlwaysModeUsesIdentityAgentWithoutStrictIdentityFile(t *testing.T
 		}
 	}()
 
-	origResolve := resolveSSHIdentity
-	resolveSSHIdentity = func([]string, string, string) string {
-		return filepath.Join(t.TempDir(), "id_rsa") // non-existent default IdentityFile from ssh -G
-	}
-	t.Cleanup(func() { resolveSSHIdentity = origResolve })
-
 	t.Setenv(dialSSH443Env, "always")
 	t.Setenv(dialSSH443URLEnv, wsURL)
 	pc, ok := ssh443Proxy(context.Background(), "tunn.sh", []string{"ssh"})
@@ -670,147 +573,6 @@ func TestSSH443AlwaysModeUsesIdentityAgentWithoutStrictIdentityFile(t *testing.T
 	}
 }
 
-// blackholeCloseWriteConn simulates a *net.TCPConn on a silently blackholed
-// path: CloseWrite() returns nil (TCP FIN-WAIT-1) without unblocking Read,
-// whereas Close() immediately unblocks Read with net.ErrClosed.
-type blackholeCloseWriteConn struct {
-	mu          sync.Mutex
-	written     bytes.Buffer
-	closeWrites atomic.Int32
-	closed      atomic.Bool
-	closedCh    chan struct{}
-	readEntered chan struct{}
-	enterOnce   sync.Once
-}
-
-func newBlackholeCloseWriteConn() *blackholeCloseWriteConn {
-	return &blackholeCloseWriteConn{
-		closedCh:    make(chan struct{}),
-		readEntered: make(chan struct{}),
-	}
-}
-
-func (c *blackholeCloseWriteConn) Read([]byte) (int, error) {
-	c.enterOnce.Do(func() { close(c.readEntered) })
-	<-c.closedCh
-	return 0, net.ErrClosed
-}
-
-func (c *blackholeCloseWriteConn) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed.Load() {
-		return 0, net.ErrClosed
-	}
-	return c.written.Write(p)
-}
-
-func (c *blackholeCloseWriteConn) CloseWrite() error {
-	c.closeWrites.Add(1)
-	return nil
-}
-
-func (c *blackholeCloseWriteConn) Close() error {
-	if c.closed.CompareAndSwap(false, true) {
-		close(c.closedCh)
-	}
-	return nil
-}
-
-func (c *blackholeCloseWriteConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
-func (c *blackholeCloseWriteConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
-func (c *blackholeCloseWriteConn) SetDeadline(time.Time) error      { return nil }
-func (c *blackholeCloseWriteConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *blackholeCloseWriteConn) SetWriteDeadline(time.Time) error { return nil }
-
-// TestSpliceRelayConnBlackholeExitsOnStdinEOF verifies that spliceRelayConn
-// closes the underlying transport immediately on stdin EOF instead of calling
-// CloseWrite(), preventing `_ssh443` from hanging in FIN-WAIT-1 on a blackholed
-// TCP socket after OpenSSH exits.
-func TestSpliceRelayConnBlackholeExitsOnStdinEOF(t *testing.T) {
-	t.Parallel()
-
-	t.Run("fake_blackhole_with_CloseWrite", func(t *testing.T) {
-		t.Parallel()
-		conn := newBlackholeCloseWriteConn()
-		var stdout bytes.Buffer
-
-		done := make(chan error, 1)
-		go func() {
-			done <- spliceRelayConn(context.Background(), conn, strings.NewReader("ssh-disconnect"), &stdout)
-		}()
-
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("spliceRelayConn returned %v, want nil", err)
-			}
-		case <-time.After(2 * time.Second):
-			_ = conn.Close()
-			t.Fatal("spliceRelayConn hung after stdin EOF on blackholed conn")
-		}
-		if !conn.closed.Load() {
-			t.Fatal("expected conn.Close() to be called on stdin EOF")
-		}
-		if got := conn.closeWrites.Load(); got != 0 {
-			t.Fatalf("CloseWrite() called %d times, want 0", got)
-		}
-		conn.mu.Lock()
-		written := conn.written.String()
-		conn.mu.Unlock()
-		if written != "ssh-disconnect" {
-			t.Fatalf("written = %q, want %q", written, "ssh-disconnect")
-		}
-	})
-
-	t.Run("real_tcp_silent_peer", func(t *testing.T) {
-		t.Parallel()
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = ln.Close() })
-
-		// Accept and hold the peer socket open silently (never writing or
-		// closing) so CloseWrite() alone would leave io.Copy(stdout, conn)
-		// blocked indefinitely.
-		peerAccepted := make(chan net.Conn, 1)
-		go func() {
-			if c, err := ln.Accept(); err == nil {
-				peerAccepted <- c
-			}
-		}()
-
-		client, err := net.Dial("tcp", ln.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = client.Close() })
-		peer := <-peerAccepted
-		t.Cleanup(func() { _ = peer.Close() })
-
-		stdinR, stdinW := io.Pipe()
-		var stdout bytes.Buffer
-		done := make(chan error, 1)
-		go func() {
-			done <- spliceRelayConn(context.Background(), client, stdinR, &stdout)
-		}()
-
-		// Simulate OpenSSH closing ProxyCommand stdin after keepalive timeout.
-		_ = stdinW.Close()
-
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("spliceRelayConn on silent TCP peer returned %v, want nil", err)
-			}
-		case <-time.After(2 * time.Second):
-			_ = client.Close()
-			t.Fatal("spliceRelayConn hung after stdin EOF on silent *net.TCPConn")
-		}
-	})
-}
-
 func TestTransportProxyCmdAndSSH443UseTargetConfigHost(t *testing.T) {
 	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
 
@@ -833,53 +595,13 @@ func TestTransportProxyCmdAndSSH443UseTargetConfigHost(t *testing.T) {
 	}
 }
 
-func TestProxySSH443AutoResolvesConfigHostNotRelay(t *testing.T) {
-	var resolvedHosts []string
-	origResolve := resolveSSHIdentity
-	resolveSSHIdentity = func(_ []string, host, port string) string {
-		resolvedHosts = append(resolvedHosts, host+"|"+port)
-		return "/data/host_ed25519"
-	}
-	t.Cleanup(func() { resolveSSHIdentity = origResolve })
-
-	var gotWSIDs []string
-	err := ProxySSH443Auto(context.Background(), SSH443AutoConfig{
-		Relay:      "tunn.sh",
-		ConfigHost: "gpu.tunn",
-		Target:     "tunn.sh",
-		Port:       "22",
-		WSURL:      "wss://tunn.sh:443",
-		Stdin:      bytes.NewReader(nil),
-		Stdout:     io.Discard,
-		dialTCP: func(_ context.Context, _ string) (net.Conn, error) {
-			return nil, errors.New("tcp blocked")
-		},
-		dialWS: func(_ context.Context, _ string, ids []string) (net.Conn, error) {
-			gotWSIDs = append([]string(nil), ids...)
-			c1, c2 := net.Pipe()
-			_ = c2.Close()
-			return c1, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("ProxySSH443Auto: %v", err)
-	}
-	if len(resolvedHosts) != 1 || resolvedHosts[0] != "gpu.tunn|" {
-		t.Fatalf("resolvedHosts = %v, want [gpu.tunn|]", resolvedHosts)
-	}
-	if len(gotWSIDs) != 1 || gotWSIDs[0] != "/data/host_ed25519" {
-		t.Fatalf("gotWSIDs = %v, want [/data/host_ed25519]", gotWSIDs)
-	}
-}
-
 func TestDialRelayHostStillResolvesRelayHost(t *testing.T) {
 	var resolvedHosts []string
-	origResolve := resolveSSHIdentity
-	resolveSSHIdentity = func(_ []string, host, port string) string {
-		resolvedHosts = append(resolvedHosts, host+"|"+port)
-		return ""
-	}
-	t.Cleanup(func() { resolveSSHIdentity = origResolve })
+	restore := ssh443.RegisterSSHG(func(_ context.Context, _ []string, relay string) ([]byte, error) {
+		resolvedHosts = append(resolvedHosts, relay)
+		return nil, errors.New("stubbed")
+	})
+	t.Cleanup(restore)
 
 	t.Setenv(dialSSH443Env, "always")
 	t.Setenv(dialSSH443URLEnv, "ws://127.0.0.1:1")
@@ -893,8 +615,8 @@ func TestDialRelayHostStillResolvesRelayHost(t *testing.T) {
 		Stdin:  bytes.NewReader(nil),
 		Stdout: io.Discard,
 	})
-	if len(resolvedHosts) != 1 || resolvedHosts[0] != "tunn.sh|22" {
-		t.Fatalf("DialRelayHost resolvedHosts = %v, want [tunn.sh|22]", resolvedHosts)
+	if len(resolvedHosts) != 1 || resolvedHosts[0] != "tunn.sh" {
+		t.Fatalf("DialRelayHost resolvedHosts = %v, want [tunn.sh]", resolvedHosts)
 	}
 }
 

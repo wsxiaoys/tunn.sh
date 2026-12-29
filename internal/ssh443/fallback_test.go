@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,10 +91,11 @@ func TestDialAutoWithOptionsBlackhole22Reaches443Promptly(t *testing.T) {
 		t.Fatal(err)
 	}
 	keyPath := writeTestKey(t, priv, nil)
-	sg, err := SignersFromEnv(keyPath)
+	sg, cleanup, err := ResolveCallerSigners(context.Background(), CallerSignerOptions{Identities: []string{keyPath}})
 	if err != nil || len(sg) == 0 {
-		t.Fatalf("SignersFromEnv: %v", err)
+		t.Fatalf("ResolveCallerSigners: %v", err)
 	}
+	defer cleanup()
 
 	st, err := store.Open("")
 	if err != nil {
@@ -204,10 +207,11 @@ func TestProxyAutoWithOptionsReportsTransportAndSplices(t *testing.T) {
 		t.Fatal(err)
 	}
 	keyPath := writeTestKey(t, priv, nil)
-	sg, err := SignersFromEnv(keyPath)
+	sg, cleanup, err := ResolveCallerSigners(context.Background(), CallerSignerOptions{Identities: []string{keyPath}})
 	if err != nil || len(sg) == 0 {
-		t.Fatalf("SignersFromEnv: %v", err)
+		t.Fatalf("ResolveCallerSigners: %v", err)
 	}
+	defer cleanup()
 
 	st, err := store.Open("")
 	if err != nil {
@@ -277,10 +281,11 @@ func startTest443BannerRelay(t *testing.T, banner string) (wsURL, keyPath string
 		t.Fatal(err)
 	}
 	keyPath = writeTestKey(t, priv, nil)
-	sg, err := SignersFromEnv(keyPath)
+	sg, cleanup, err := ResolveCallerSigners(context.Background(), CallerSignerOptions{Identities: []string{keyPath}})
 	if err != nil || len(sg) == 0 {
-		t.Fatalf("SignersFromEnv: %v", err)
+		t.Fatalf("ResolveCallerSigners: %v", err)
 	}
+	defer cleanup()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -508,4 +513,222 @@ func TestPrependConnReplayAndKeepAlive(t *testing.T) {
 	if out.String() != want {
 		t.Fatalf("replayed stream = %q, want %q", out.String(), want)
 	}
+}
+
+// blackholeCloseWriteConn simulates a *net.TCPConn on a silently blackholed
+// path: CloseWrite() returns nil (TCP FIN-WAIT-1) without unblocking Read,
+// whereas Close() immediately unblocks Read with net.ErrClosed.
+type blackholeCloseWriteConn struct {
+	mu          sync.Mutex
+	written     bytes.Buffer
+	closeWrites atomic.Int32
+	closed      atomic.Bool
+	closedCh    chan struct{}
+}
+
+func newBlackholeCloseWriteConn() *blackholeCloseWriteConn {
+	return &blackholeCloseWriteConn{closedCh: make(chan struct{})}
+}
+
+func (c *blackholeCloseWriteConn) Read([]byte) (int, error) {
+	<-c.closedCh
+	return 0, net.ErrClosed
+}
+
+func (c *blackholeCloseWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.written.Write(p)
+}
+
+func (c *blackholeCloseWriteConn) CloseWrite() error {
+	c.closeWrites.Add(1)
+	return nil
+}
+
+func (c *blackholeCloseWriteConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		close(c.closedCh)
+	}
+	return nil
+}
+
+func (c *blackholeCloseWriteConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *blackholeCloseWriteConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *blackholeCloseWriteConn) SetDeadline(time.Time) error      { return nil }
+func (c *blackholeCloseWriteConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *blackholeCloseWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+// TestSpliceBlackholeExitsOnStdinEOF verifies that Splice closes the
+// underlying transport immediately on stdin EOF instead of calling
+// CloseWrite(), preventing `_ssh443` from hanging in FIN-WAIT-1 on a blackholed
+// TCP socket after OpenSSH exits.
+func TestSpliceBlackholeExitsOnStdinEOF(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fake_blackhole_with_CloseWrite", func(t *testing.T) {
+		t.Parallel()
+		conn := newBlackholeCloseWriteConn()
+		var stdout bytes.Buffer
+
+		done := make(chan error, 1)
+		go func() {
+			done <- Splice(context.Background(), conn, strings.NewReader("ssh-disconnect"), &stdout)
+		}()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Splice returned %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			_ = conn.Close()
+			t.Fatal("Splice hung after stdin EOF on blackholed conn")
+		}
+		if !conn.closed.Load() {
+			t.Fatal("expected conn.Close() to be called on stdin EOF")
+		}
+		if got := conn.closeWrites.Load(); got != 0 {
+			t.Fatalf("CloseWrite() called %d times, want 0", got)
+		}
+		conn.mu.Lock()
+		written := conn.written.String()
+		conn.mu.Unlock()
+		if written != "ssh-disconnect" {
+			t.Fatalf("written = %q, want %q", written, "ssh-disconnect")
+		}
+	})
+
+	t.Run("real_tcp_silent_peer", func(t *testing.T) {
+		t.Parallel()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		peerAccepted := make(chan net.Conn, 1)
+		go func() {
+			if c, err := ln.Accept(); err == nil {
+				peerAccepted <- c
+			}
+		}()
+
+		client, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		peer := <-peerAccepted
+		t.Cleanup(func() { _ = peer.Close() })
+
+		stdinR, stdinW := io.Pipe()
+		var stdout bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- Splice(context.Background(), client, stdinR, &stdout)
+		}()
+
+		_ = stdinW.Close()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Splice on silent TCP peer returned %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			_ = client.Close()
+			t.Fatal("Splice hung after stdin EOF on silent *net.TCPConn")
+		}
+	})
+}
+
+// TestProxyAutoWithOptionsConfigHostAndLazySSHG verifies that
+// ProxyAutoWithOptions runs zero ssh -G calls on fast :22 and resolves
+// ConfigHost (not Relay) lazily when :22 fails and :443 runs.
+func TestProxyAutoWithOptionsConfigHostAndLazySSHG(t *testing.T) {
+	wsURL, keyPath := startTest443BannerRelay(t, "SSH-2.0-via443-confighost\r\n")
+
+	t.Run("fast_22_skips_sshg_and_ws", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_, _ = io.WriteString(c, "SSH-2.0-direct22\r\n")
+		}()
+
+		var sshgCalls atomic.Int32
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		var stdout bytes.Buffer
+		err = ProxyAutoWithOptions(context.Background(), ln.Addr().String(), wsURL, DialOptions{
+			Relay:      "tunn.sh",
+			ConfigHost: "gpu.tunn",
+			SignerOptions: &CallerSignerOptions{
+				RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+					sshgCalls.Add(1)
+					return nil, errors.New("should not run")
+				},
+			},
+		}, pr, &stdout)
+		if err != nil {
+			t.Fatalf("ProxyAutoWithOptions: %v", err)
+		}
+		if got := stdout.String(); got != "SSH-2.0-direct22\r\n" {
+			t.Fatalf("stdout = %q, want SSH-2.0-direct22", got)
+		}
+		if got := sshgCalls.Load(); got != 0 {
+			t.Fatalf("RunSSHG calls = %d, want 0 on fast :22", got)
+		}
+	})
+
+	t.Run("failed_22_resolves_config_host_not_relay", func(t *testing.T) {
+		origDialTCP := dialTCPAuto
+		dialTCPAuto = func(_ context.Context, _ string) (net.Conn, error) {
+			return nil, errors.New("tcp blocked")
+		}
+		t.Cleanup(func() { dialTCPAuto = origDialTCP })
+
+		var gotHosts []string
+		var gotSSHCmds [][]string
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		var stdout bytes.Buffer
+		err := ProxyAutoWithOptions(context.Background(), "203.0.113.1:22", wsURL, DialOptions{
+			Relay:      "tunn.sh",
+			ConfigHost: "gpu.tunn",
+			SSH:        []string{"ssh", "-F", "/tmp/custom_cfg"},
+			SignerOptions: &CallerSignerOptions{
+				Getenv:   func(string) string { return "" },
+				UserHome: func() (string, error) { return t.TempDir(), nil },
+				RunSSHG: func(_ context.Context, sshCmd []string, host string) ([]byte, error) {
+					gotHosts = append(gotHosts, host)
+					gotSSHCmds = append(gotSSHCmds, append([]string(nil), sshCmd...))
+					return []byte("identityfile " + keyPath + "\nidentitiesonly yes\nidentityagent none\n"), nil
+				},
+			},
+		}, pr, &stdout)
+		if err != nil {
+			t.Fatalf("ProxyAutoWithOptions(:443 fallback): %v", err)
+		}
+		if got := stdout.String(); got != "SSH-2.0-via443-confighost\r\n" {
+			t.Fatalf("stdout = %q, want SSH-2.0-via443-confighost", got)
+		}
+		if len(gotHosts) != 1 || gotHosts[0] != "gpu.tunn" {
+			t.Fatalf("RunSSHG hosts = %v, want [gpu.tunn]", gotHosts)
+		}
+		if len(gotSSHCmds) != 1 || strings.Join(gotSSHCmds[0], " ") != "ssh -F /tmp/custom_cfg" {
+			t.Fatalf("RunSSHG sshCmd = %v, want [ssh -F /tmp/custom_cfg]", gotSSHCmds)
+		}
+	})
 }

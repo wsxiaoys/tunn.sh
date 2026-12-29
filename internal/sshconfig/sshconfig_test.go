@@ -1688,3 +1688,130 @@ func TestStripIncludeLinesWindowsVariants(t *testing.T) {
 		t.Errorf("ensureIncludeForPath(multi) = (%q, %v), want (%q, true)", gotEnsure, changed, wantEnsure)
 	}
 }
+func TestInstallAndEnsureSplitWithBackupUTF16AndBOM(t *testing.T) {
+	t.Parallel()
+	encoders := []struct {
+		name   string
+		encode func(string) []byte
+	}{
+		{"utf8_bom", func(s string) []byte { return append([]byte{0xEF, 0xBB, 0xBF}, []byte(s)...) }},
+		{"utf16le_bom", func(s string) []byte { return encodeUTF16(s, true) }},
+		{"utf16be_bom", func(s string) []byte { return encodeUTF16(s, false) }},
+	}
+
+	relayID := IsolatedIdentity("/data/host_ed25519")
+	targetID := IsolatedIdentity("/data/host_ed25519")
+
+	for _, enc := range encoders {
+		enc := enc
+		t.Run(enc.name+"_ensure_preserves_utf16_tunn_conf_and_backs_up_config", func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			cfg := filepath.Join(dir, ".ssh", "config")
+			inc := IncludePath(cfg)
+			if err := os.MkdirAll(filepath.Dir(inc), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			origCfgText := "# user config\r\nHost custom\r\n  User alice\r\n"
+			origCfgBytes := enc.encode(origCfgText)
+			if err := os.WriteFile(cfg, origCfgBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Seed a valid managed tunn.conf encoded in UTF-16/BOM with both Host stanzas pinned.
+			origIncBlock := DialBlockSplitFor("unix", "tunn.sh", "22", relayID, targetID, "")
+			if err := os.WriteFile(inc, enc.encode(strings.ReplaceAll(origIncBlock, "\n", "\r\n")), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// EnsureSplitWithBackup must preserve the existing relayID+targetID in tunn.conf
+			// (NOT overwrite with fallback empty relayID), transcode both files to BOM-less UTF-8,
+			// and back up original cfg bytes once to .tunn.bak.
+			changed, err := ensureSplitWithBackupFor("unix", cfg, "tunn.sh", "22", HostIdentity{}, targetID, true, "", true)
+			if err != nil || !changed {
+				t.Fatalf("ensureSplitWithBackupFor(%s): changed=%v err=%v", enc.name, changed, err)
+			}
+
+			bakBytes, err := os.ReadFile(cfg + ".tunn.bak")
+			if err != nil {
+				t.Fatalf("missing .tunn.bak: %v", err)
+			}
+			if !bytes.Equal(bakBytes, origCfgBytes) {
+				t.Fatalf(".tunn.bak did not preserve original %s bytes", enc.name)
+			}
+
+			gotCfg, err := os.ReadFile(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hasBOM(gotCfg) || !strings.Contains(string(gotCfg), "Include ") || !strings.Contains(string(gotCfg), "Host custom") {
+				t.Fatalf("transcoded config unexpected: %q", string(gotCfg))
+			}
+
+			gotInc, err := os.ReadFile(inc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hasBOM(gotInc) {
+				t.Fatalf("transcoded tunn.conf still has BOM")
+			}
+			// Both Host tunn.sh and Host *.tunn must keep isolated host_ed25519!
+			if got := strings.Count(string(gotInc), "IdentityAgent none"); got != 2 {
+				t.Fatalf("EnsureSplitWithBackup(%s) clobbered existing tunn.conf identities (IdentityAgent none count=%d, want 2):\n%s", enc.name, got, string(gotInc))
+			}
+
+			// Second call must be a clean no-op.
+			changed2, err := ensureSplitWithBackupFor("unix", cfg, "tunn.sh", "22", HostIdentity{}, targetID, true, "", true)
+			if err != nil || changed2 {
+				t.Fatalf("second ensureSplitWithBackupFor(%s): changed=%v err=%v, want false nil", enc.name, changed2, err)
+			}
+		})
+	}
+
+	t.Run("fail_closed_does_not_create_backup_or_mutate", func(t *testing.T) {
+		t.Parallel()
+		bad := []byte{0xFF, 0xFE, 'H'} // truncated UTF-16LE
+
+		// Corrupt ~/.ssh/config
+		dir1 := t.TempDir()
+		cfg1 := filepath.Join(dir1, ".ssh", "config")
+		if err := os.MkdirAll(filepath.Dir(cfg1), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg1, bad, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := InstallSplitWithBackup(cfg1, "tunn.sh", "22", HostIdentity{}, targetID, true, ""); err == nil {
+			t.Fatal("InstallSplitWithBackup succeeded on truncated UTF-16 config")
+		}
+		if _, err := os.Stat(cfg1 + ".tunn.bak"); !os.IsNotExist(err) {
+			t.Fatal("InstallSplitWithBackup created .tunn.bak on corrupt config")
+		}
+		if _, err := os.Stat(IncludePath(cfg1)); !os.IsNotExist(err) {
+			t.Fatal("InstallSplitWithBackup created tunn.conf on corrupt config")
+		}
+
+		// Corrupt tunn.conf
+		dir2 := t.TempDir()
+		cfg2 := filepath.Join(dir2, ".ssh", "config")
+		inc2 := IncludePath(cfg2)
+		if err := os.MkdirAll(filepath.Dir(inc2), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg2, []byte("Host foo\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(inc2, bad, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := EnsureSplitWithBackup(cfg2, "tunn.sh", "22", HostIdentity{}, targetID, true, ""); err == nil {
+			t.Fatal("EnsureSplitWithBackup succeeded on truncated UTF-16 tunn.conf")
+		}
+		if _, err := os.Stat(cfg2 + ".tunn.bak"); !os.IsNotExist(err) {
+			t.Fatal("EnsureSplitWithBackup created .tunn.bak on corrupt tunn.conf")
+		}
+		if got, _ := os.ReadFile(inc2); !bytes.Equal(got, bad) {
+			t.Fatal("EnsureSplitWithBackup overwrote corrupt tunn.conf")
+		}
+	})
+}

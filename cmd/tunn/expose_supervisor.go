@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -928,27 +927,16 @@ func exposeSSH443ProxyCommand(
 	ssh443URLFn func(string) (string, bool),
 	exeFn func() (string, error),
 ) string {
-	exe := ""
-	if exeFn != nil {
-		exe, _ = exeFn()
-	}
-	if exe == "" {
-		if runtime.GOOS == "windows" {
-			exe = "tunn.exe"
-		} else {
-			exe = "tunn"
-		}
-	}
-	u := ""
-	if ssh443URLFn != nil {
-		u, _ = ssh443URLFn(relay)
-	}
-	if u == "" {
-		host, _ := ssh443.SplitRelay(relay)
-		u = "wss://" + host + ":443"
-	}
-	ids := ssh443.IdentityFlags(sshCmd)
-	return ssh443.ProxyCommandWithRelayForHost(exe, relay, sshresolve.DefaultTargetProbeHost, u, ids)
+	pc, _ := ssh443.ResolveProxyCommand(ssh443.ProxyCommandOptions{
+		Mode:       "always",
+		Relay:      relay,
+		ConfigHost: sshresolve.DefaultTargetProbeHost,
+		SSH:        sshCmd,
+		ForceURL:   true,
+		URLFn:      ssh443URLFn,
+		ExeFn:      exeFn,
+	})
+	return pc
 }
 
 // quoteRemoteArg POSIX-quotes s when it contains whitespace or shell quote

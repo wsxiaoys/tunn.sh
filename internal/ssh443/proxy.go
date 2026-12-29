@@ -141,26 +141,17 @@ func DialAutoWithOptions(ctx context.Context, tcpAddr, wsURL string, opts DialOp
 	)
 }
 
-// Proxy dials the ws:// or wss:// URL and splices the SSH byte stream between
-// the WebSocket and stdin/stdout, so it can serve as an SSH ProxyCommand. It
-// authenticates with identities (each a `-i` private-key path); when none is
-// given it uses the unified caller signer resolver. The first identity the
-// relay accepts wins, so a machine with several keys can upgrade with the one
-// that belongs to a room.
-//
+// ProxyWithOptions dials the ws:// or wss:// URL with explicit DialOptions
+// (such as Relay, ConfigHost, SSH, and Identities) and splices the SSH byte
+// stream between the WebSocket and stdin/stdout for use as an SSH ProxyCommand.
 // Nothing is written to stdout except the SSH byte stream: diagnostics belong
 // on stderr, or they would corrupt the proxy's output.
-func Proxy(ctx context.Context, raw string, identities []string, stdin io.Reader, stdout io.Writer) error {
-	return ProxyWithOptions(ctx, raw, DialOptions{Identities: identities}, stdin, stdout)
-}
-
-// ProxyWithOptions is Proxy with explicit DialOptions (such as Relay and SSH).
 func ProxyWithOptions(ctx context.Context, raw string, opts DialOptions, stdin io.Reader, stdout io.Writer) error {
 	conn, err := DialWithOptions(ctx, raw, opts)
 	if err != nil {
 		return err
 	}
-	return splice(ctx, conn, stdin, stdout)
+	return Splice(ctx, conn, stdin, stdout)
 }
 
 // ProxyAutoWithOptions runs a Happy Eyeballs race between direct TCP (tcpAddr)
@@ -178,11 +169,13 @@ func ProxyAutoWithOptions(ctx context.Context, tcpAddr, wsURL string, opts DialO
 		}
 		_ = os.WriteFile(path, []byte(label), 0o600)
 	}
-	return splice(ctx, conn, stdin, stdout)
+	return Splice(ctx, conn, stdin, stdout)
 }
 
-// splice bidirectional-copies until either side ends, then closes the transport.
-func splice(ctx context.Context, conn net.Conn, stdin io.Reader, stdout io.Writer) error {
+// Splice bidirectional-copies between conn and stdin/stdout until either side
+// ends or ctx is cancelled, then closes conn. Closing conn directly on stdin
+// EOF avoids stalling in FIN-WAIT-1 via CloseWrite on a blackholed TCP socket.
+func Splice(ctx context.Context, conn net.Conn, stdin io.Reader, stdout io.Writer) error {
 	var localClose atomic.Bool
 	if ctx != nil {
 		stop := context.AfterFunc(ctx, func() {

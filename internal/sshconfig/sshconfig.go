@@ -20,6 +20,7 @@ package sshconfig
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -654,12 +655,103 @@ func InstallSplit(path, relay, port string, relayID, targetID HostIdentity, dial
 	return installSplitFor(runtime.GOOS, path, relay, port, relayID, targetID, dialMode, binPath)
 }
 
+// InstallSplitWithBackup is like InstallSplit, additionally saving a one-time
+// backup of path to path+".tunn.bak" before the first mutation of an existing
+// non-empty config file. Invalid/truncated UTF-16 or NUL-byte configs fail
+// closed before creating any backup or modifying either file.
+func InstallSplitWithBackup(path, relay, port string, relayID, targetID HostIdentity, dialMode bool, binPath string) (changed bool, err error) {
+	if dialMode && runtime.GOOS == "windows" && binPath == "" {
+		binPath = filepath.Join(env.CacheDir(), "tunn.exe")
+	}
+	return installSplitWithBackupFor(runtime.GOOS, path, relay, port, relayID, targetID, dialMode, binPath, true)
+}
+
+// EnsureSplitWithBackup ensures a managed tunn.conf block and its Include
+// directive in path exist without overwriting an existing managed block.
+//
+//   - If IncludePath(path) already contains a managed block (decoded via
+//     decodeConfigBytes, supporting UTF-8, UTF-16LE/BE, and BOMs):
+//   - When both IncludePath(path) and path are already clean BOM-less UTF-8
+//     and path already includes IncludePath(path), neither file is touched.
+//   - Otherwise refreshes IncludePath(path) and path (saving a one-time
+//     path+".tunn.bak" before mutating an existing non-empty path),
+//     preserving the identities and port recorded in tunn.conf.
+//   - If IncludePath(path) does not exist or has no managed block:
+//   - Installs the managed block with fallbackRelayID and fallbackTargetID
+//     via InstallSplitWithBackup.
+//
+// Truncated UTF-16 or NUL-byte corruption in either file fails closed before
+// any backup or write.
+func EnsureSplitWithBackup(path, relay, port string, fallbackRelayID, fallbackTargetID HostIdentity, dialMode bool, binPath string) (changed bool, err error) {
+	if dialMode && runtime.GOOS == "windows" && binPath == "" {
+		binPath = filepath.Join(env.CacheDir(), "tunn.exe")
+	}
+	return ensureSplitWithBackupFor(runtime.GOOS, path, relay, port, fallbackRelayID, fallbackTargetID, dialMode, binPath, true)
+}
+
+func ensureSplitWithBackupFor(goos, path, relay, port string, fallbackRelayID, fallbackTargetID HostIdentity, dialMode bool, binPath string, backup bool) (changed bool, err error) {
+	path = absConfigPath(path)
+	incPath := IncludePath(path)
+
+	incBytes, incErr := os.ReadFile(incPath)
+	if incErr != nil && !os.IsNotExist(incErr) {
+		return false, incErr
+	}
+	if incErr == nil {
+		incDecoded, _, err := decodeConfigBytes(incBytes)
+		if err != nil {
+			return false, err
+		}
+		incText := normalizeConfigText(incDecoded)
+		if _, hasBlock := extractBlock(incText); hasBlock {
+			cfgBytes, cfgErr := os.ReadFile(path)
+			if cfgErr != nil && !os.IsNotExist(cfgErr) {
+				return false, cfgErr
+			}
+			if cfgErr == nil {
+				cfgDecoded, _, err := decodeConfigBytes(cfgBytes)
+				if err != nil {
+					return false, err
+				}
+				if !hasBOM(incBytes) && !hasBOM(cfgBytes) {
+					incLine := includeDirectiveFor(goos, path, defaultSSHDir(goos))
+					if _, cfgChanged := ensureIncludeForPath(goos, cfgDecoded, incLine, incPath); !cfgChanged {
+						return false, nil
+					}
+				}
+			}
+			return refreshWithBackupFor(goos, path, relay, binPath, backup)
+		}
+	}
+	return installSplitWithBackupFor(goos, path, relay, port, fallbackRelayID, fallbackTargetID, dialMode, binPath, backup)
+}
+
+func backupConfigOnce(path string, orig []byte) error {
+	if len(orig) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	bak := path + ".tunn.bak"
+	if _, err := os.Stat(bak); errors.Is(err, os.ErrNotExist) {
+		if err := os.WriteFile(bak, orig, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func installFor(goos, path, relay, port, identity string, dialMode bool, binPath string) (changed bool, err error) {
 	id := HostIdentity{File: identity}
 	return installSplitFor(goos, path, relay, port, id, id, dialMode, binPath)
 }
 
 func installSplitFor(goos, path, relay, port string, relayID, targetID HostIdentity, dialMode bool, binPath string) (changed bool, err error) {
+	return installSplitWithBackupFor(goos, path, relay, port, relayID, targetID, dialMode, binPath, false)
+}
+
+func installSplitWithBackupFor(goos, path, relay, port string, relayID, targetID HostIdentity, dialMode bool, binPath string, backup bool) (changed bool, err error) {
 	path = absConfigPath(path)
 	var blk string
 	if dialMode {
@@ -676,7 +768,8 @@ func installSplitFor(goos, path, relay, port string, relayID, targetID HostIdent
 	}
 
 	// Read and decode configPath BEFORE mutating disk so truncated UTF-16 or
-	// binary/NUL configs fail closed without modifying either file.
+	// binary/NUL configs fail closed without modifying either file or writing
+	// a backup.
 	b, cfgErr := os.ReadFile(path)
 	if cfgErr != nil && !os.IsNotExist(cfgErr) {
 		return false, cfgErr
@@ -703,6 +796,12 @@ func installSplitFor(goos, path, relay, port string, relayID, targetID HostIdent
 		cfgChanged = true
 	} else {
 		nextCfg, cfgChanged = ensureIncludeForPath(goos, decoded, incLine, incPath)
+	}
+
+	if cfgChanged && backup && cfgErr == nil && len(b) > 0 {
+		if err := backupConfigOnce(path, b); err != nil {
+			return false, err
+		}
 	}
 
 	incChanged := incErr != nil || string(incBytes) != blk
@@ -900,6 +999,10 @@ func Refresh(path, relay string) (changed bool, err error) {
 }
 
 func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
+	return refreshWithBackupFor(goos, path, relay, binPath, false)
+}
+
+func refreshWithBackupFor(goos, path, relay, binPath string, backup bool) (changed bool, err error) {
 	path = absConfigPath(path)
 	incPath := IncludePath(path)
 	incBytes, incErr := os.ReadFile(incPath)
@@ -908,8 +1011,10 @@ func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 	}
 	hasIncFile := incErr == nil
 	var incText string
+	var incTranscoded bool
 	if hasIncFile {
-		incDecoded, _, err := decodeConfigBytes(incBytes)
+		var incDecoded string
+		incDecoded, incTranscoded, err = decodeConfigBytes(incBytes)
 		if err != nil {
 			return false, err
 		}
@@ -960,8 +1065,17 @@ func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 		nextCfg, cfgChanged = ensureIncludeForPath(goos, decodedCfg, incLine, incPath)
 	}
 
+	if cfgChanged && backup && cfgErr == nil && len(cfgBytes) > 0 {
+		if err := backupConfigOnce(path, cfgBytes); err != nil {
+			return false, err
+		}
+	}
+
 	incChanged := !hasIncFile || string(incBytes) != blk
 	if incChanged {
+		if incTranscoded {
+			fmt.Fprintf(os.Stderr, "tunn.sh: transcoded UTF-16 SSH config %s to UTF-8\n", incPath)
+		}
 		if err := writeAtomic(incPath, []byte(blk)); err != nil {
 			return false, err
 		}
