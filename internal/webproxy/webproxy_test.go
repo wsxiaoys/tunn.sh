@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ type fakeOpts struct {
 	stderr     string        // stderr reported by an immediately-exiting child
 	dieEarly   bool          // exit without ever opening the SOCKS listener
 	closeFirst bool          // accept and immediately close connections on the first child
+	hangFirst  bool          // accept TCP and stall SOCKS5 handshake on the first child
 	spawnError error         // return this error from the spawner
 }
 
@@ -68,6 +70,11 @@ func (f *fakeSpawner) spawn(node string, socksPort int) (process, error) {
 	handler := serveSocksConn
 	if opts.closeFirst && n == 1 {
 		handler = func(c net.Conn) { _ = c.Close() }
+	} else if opts.hangFirst && n == 1 {
+		handler = func(c net.Conn) {
+			defer c.Close()
+			<-p.exit
+		}
 	}
 	go func() {
 		for {
@@ -1269,4 +1276,100 @@ func TestPoolCloseWhileSpawnInFlightKillsProcess(t *testing.T) {
 	if !fp.Killed() {
 		t.Fatal("late-spawned process was not killed after pool.close()")
 	}
+}
+
+// TestSocks5HandshakeTimeoutNotExtendedByLongerCtx verifies that a caller
+// context deadline longer than socks5HandshakeTimeout does not extend the
+// SOCKS5 handshake deadline, so a wedged backend times out promptly and
+// pool.dial evicts and retries on a fresh spawn.
+func TestSocks5HandshakeTimeoutNotExtendedByLongerCtx(t *testing.T) {
+	prevTimeout := socks5HandshakeTimeout
+	socks5HandshakeTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { socks5HandshakeTimeout = prevTimeout })
+
+	t.Run("socks5Dial_caps_at_handshake_timeout", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		stop := make(chan struct{})
+		t.Cleanup(func() {
+			close(stop)
+			_ = ln.Close()
+		})
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					<-stop
+				}(c)
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		conn, err := socks5Dial(ctx, ln.Addr().String(), "localhost", 8080)
+		elapsed := time.Since(start)
+		if conn != nil {
+			_ = conn.Close()
+			t.Fatal("socks5Dial unexpectedly succeeded against hanging proxy")
+		}
+		if err == nil {
+			t.Fatal("socks5Dial returned nil error, want timeout")
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("caller ctx expired (%v); socks5Dial should time out before caller deadline", ctx.Err())
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("socks5Dial err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("socks5Dial took %v, want ~%v", elapsed, socks5HandshakeTimeout)
+		}
+
+		// A shorter caller deadline still tightens the handshake timeout.
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer shortCancel()
+		shortStart := time.Now()
+		if _, err := socks5Dial(shortCtx, ln.Addr().String(), "localhost", 8080); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("short ctx socks5Dial err = %v, want context.DeadlineExceeded", err)
+		}
+		if d := time.Since(shortStart); d > socks5HandshakeTimeout+500*time.Millisecond {
+			t.Fatalf("short ctx socks5Dial took %v, want ~25ms", d)
+		}
+	})
+
+	t.Run("pool_dial_evicts_wedged_backend_and_retries", func(t *testing.T) {
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer backend.Close()
+		port := portOf(t, backend.URL)
+
+		s, sp := newTestServer(t, fakeOpts{hangFirst: true}, time.Minute)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		conn, err := s.handler.pool.dial(ctx, "laptop", port)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("pool.dial failed instead of evicting and retrying: %v", err)
+		}
+		_ = conn.Close()
+		if elapsed > 2*time.Second {
+			t.Fatalf("pool.dial took %v, want eviction after ~%v", elapsed, socks5HandshakeTimeout)
+		}
+		if n := sp.count(); n != 2 {
+			t.Fatalf("spawns = %d, want 2 (wedged backend evicted, retried once)", n)
+		}
+		waitFor(t, 5*time.Second, func() bool { return sp.first().Killed() })
+	})
 }

@@ -1975,3 +1975,16 @@ func TestB1PeerRelayRoamStaleRetriesAfterTransientFailure(t *testing.T) {
 		t.Fatal("isPeerRelayRoamStale = false after failed probes, want true")
 	}
 }
+
+func TestPeerRelayQUICRTTClampsZeroElapsed(t *testing.T) {
+	t.Parallel()
+	if got := peerRelayQUICRTT(nil, 0); got != time.Nanosecond {
+		t.Fatalf("peerRelayQUICRTT(nil, 0) = %v, want %v", got, time.Nanosecond)
+	}
+	if got := peerRelayQUICRTT(nil, -5*time.Millisecond); got != time.Nanosecond {
+		t.Fatalf("peerRelayQUICRTT(nil, -5ms) = %v, want %v", got, time.Nanosecond)
+	}
+	if got := peerRelayQUICRTT(nil, 15*time.Millisecond); got != 15*time.Millisecond {
+		t.Fatalf("peerRelayQUICRTT(nil, 15ms) = %v, want 15ms", got)
+	}
+}

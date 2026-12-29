@@ -4,14 +4,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/quic-go/quic-go"
+
 	"tunn.sh/internal/x/link"
 )
 
@@ -343,5 +348,41 @@ func TestBinderUnbindEmitsValidControlDatagram(t *testing.T) {
 	}
 	if dst.String() != relayAddr.String() {
 		t.Fatalf("Unbind dst = %v, want %v", dst, relayAddr)
+	}
+}
+
+func TestPacketConnBufferMethodsAndNoQUICWarning(t *testing.T) {
+	local := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5556}
+	parentClosed := make(chan struct{})
+	defer close(parentClosed)
+	pc := NewPacketConn(
+		func(p []byte, _ net.Addr) (int, error) { return len(p), nil },
+		func() net.Addr { return local },
+		parentClosed,
+	)
+	defer pc.Close()
+
+	var (
+		rc interface{ SetReadBuffer(int) error }  = pc
+		wc interface{ SetWriteBuffer(int) error } = pc
+	)
+	if err := rc.SetReadBuffer(7 << 20); err != nil {
+		t.Fatalf("SetReadBuffer: %v", err)
+	}
+	if err := wc.SetWriteBuffer(7 << 20); err != nil {
+		t.Fatalf("SetWriteBuffer: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	tr := &quic.Transport{Conn: pc}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("quic.Transport.Close: %v", err)
+	}
+	if got := logBuf.String(); strings.Contains(got, "buffer") || strings.Contains(got, "UDPConn") {
+		t.Fatalf("unexpected quic-go buffer warning logged: %q", got)
 	}
 }

@@ -39,6 +39,8 @@ var (
 type udpBundle struct {
 	pc           net.PacketConn
 	tr           *quic.Transport
+	relayMu      sync.Mutex
+	relayClosed  bool
 	relayTr      *quic.Transport
 	genevePC     *geneve.PacketConn
 	geneveBinder *geneve.Binder
@@ -80,12 +82,10 @@ func wireUDP(ctx context.Context, pc net.PacketConn, tr *quic.Transport) *udpBun
 	stunPC := stun.NewChanConn(tr.WriteTo, tr.Conn.LocalAddr, stunCh, closed)
 	genevePC := geneve.NewPacketConn(tr.WriteTo, tr.Conn.LocalAddr, closed)
 	geneveBinder := geneve.NewBinder(tr.WriteTo, closed)
-	relayTr := &quic.Transport{Conn: genevePC}
 	udpCtx, udpCancel := context.WithCancel(ctx)
 	b := &udpBundle{
 		pc:           pc,
 		tr:           tr,
-		relayTr:      relayTr,
 		genevePC:     genevePC,
 		geneveBinder: geneveBinder,
 		stunCh:       stunCh,
@@ -120,8 +120,13 @@ func (b *udpBundle) close() {
 		if b.closed != nil {
 			close(b.closed)
 		}
-		if b.relayTr != nil {
-			_ = b.relayTr.Close()
+		b.relayMu.Lock()
+		b.relayClosed = true
+		relayTr := b.relayTr
+		b.relayTr = nil
+		b.relayMu.Unlock()
+		if relayTr != nil {
+			_ = relayTr.Close()
 		}
 		if b.genevePC != nil {
 			_ = b.genevePC.Close()
@@ -336,9 +341,24 @@ func (u *udpTransport) quicTransport() *quic.Transport {
 	return nil
 }
 
+func (b *udpBundle) getRelayTransport() *quic.Transport {
+	if b == nil || b.genevePC == nil {
+		return nil
+	}
+	b.relayMu.Lock()
+	defer b.relayMu.Unlock()
+	if b.relayClosed {
+		return nil
+	}
+	if b.relayTr == nil {
+		b.relayTr = &quic.Transport{Conn: b.genevePC}
+	}
+	return b.relayTr
+}
+
 func (u *udpTransport) relayQUICTransport() *quic.Transport {
 	if b := u.currentBundle(); b != nil {
-		return b.relayTr
+		return b.getRelayTransport()
 	}
 	return nil
 }

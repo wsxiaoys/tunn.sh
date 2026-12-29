@@ -30,6 +30,12 @@ const FileName = "known_hosts"
 // host key for the target. Ensure never overwrites a mismatched pin.
 var ErrHostKeyMismatch = errors.New("knownhosts: host key mismatch")
 
+var (
+	utf8BOM    = []byte{0xEF, 0xBB, 0xBF}
+	utf16LEBOM = []byte{0xFF, 0xFE}
+	utf16BEBOM = []byte{0xFE, 0xFF}
+)
+
 // Path returns the managed known_hosts file path under dataDir, or "" if
 // dataDir is empty or whitespace-only.
 func Path(dataDir string) string {
@@ -108,13 +114,41 @@ func Ensure(path, target, port, hostKey string) error {
 		}
 	}
 
+	if bytes.HasPrefix(existing, utf16LEBOM) || bytes.HasPrefix(existing, utf16BEBOM) {
+		return fmt.Errorf("knownhosts: %s uses unsupported UTF-16 encoding (BOM detected)", path)
+	}
+	hadUTF8BOM := bytes.HasPrefix(existing, utf8BOM)
+	if hadUTF8BOM {
+		existing = existing[len(utf8BOM):]
+	}
+
 	if exists && len(existing) > 0 {
-		cb, err := xknownhosts.New(path)
+		verifyPath := path
+		if hadUTF8BOM {
+			tmp, err := os.CreateTemp(dir, "known_hosts.bom-*.tmp")
+			if err != nil {
+				return fmt.Errorf("knownhosts: create temp for BOM verification: %w", err)
+			}
+			tmpName := tmp.Name()
+			defer os.Remove(tmpName)
+			if _, err := tmp.Write(existing); err != nil {
+				_ = tmp.Close()
+				return fmt.Errorf("knownhosts: write temp for BOM verification: %w", err)
+			}
+			if err := tmp.Close(); err != nil {
+				return fmt.Errorf("knownhosts: close temp for BOM verification: %w", err)
+			}
+			verifyPath = tmpName
+		}
+		cb, err := xknownhosts.New(verifyPath)
 		if err != nil {
 			return fmt.Errorf("knownhosts: parse %s: %w", path, err)
 		}
 		err = cb(addr, &net.TCPAddr{}, pub)
 		if err == nil {
+			if hadUTF8BOM {
+				return writeAtomic(path, existing)
+			}
 			return nil
 		}
 		var ke *xknownhosts.KeyError
