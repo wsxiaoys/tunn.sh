@@ -25,7 +25,9 @@ When enabled by the user:
 - The tunnel routes device traffic (excluding local/private LAN ranges) through
   an in-process userspace network stack and forwards it end-to-end encrypted
   over QUIC directly to the user's own chosen room node, authenticated with the
-  device's Ed25519 SSH key and pinned to the node's Ed25519 host key.
+  device's SSH key (a non-exportable NIST P-256 key in Apple Secure Enclave when
+  supported, with a software Ed25519 fallback) and pinned to the node's Ed25519
+  host key.
 - There is no developer-operated VPN server or exit infrastructure: traffic
   exits only through the user's own machine.
 - **Zero data collection or logging:** No VPN or session traffic is logged,
@@ -47,8 +49,10 @@ analytics.
 
 ## No accounts, no sign-in
 
-The app has no account system and no sign-in. On first launch it generates an
-Ed25519 key pair on the device and lands on the **Get started** (**Connect your
+The app has no account system and no sign-in. On first launch it generates a
+non-exportable NIST P-256 key pair in Apple Secure Enclave when supported (or
+falls back to a software Ed25519 key pair in the device Keychain when Secure
+Enclave is unavailable) and lands on the **Get started** (**Connect your
 machines**) screen, where the user can tap **Create a room** to start a new
 room directly with this device's key, or tap **Join an existing room** to pair
 from the devices tab of `ssh tunn.sh` by scanning its QR code or pasting its

@@ -428,7 +428,7 @@ content:
     authentication completes (bounded by `prefaceTimeout`) and is never served
     if authentication fails. On verification, the node atomically checks room
     membership and registers the connection in `exitRegistry` under its
-    authorization lock (`authExitConn`), closing the TOCTOU window with
+    authorization lock (`authExitConnWithRoute`), closing the TOCTOU window with
     `setKeys` revocation (`exitRegistry.CloseByOwner`).
   - **Public-only egress guard & DNS-rebinding protection (`internal/exit/guard.go`):**
     Every outbound TCP stream (Streams 1..N) and RFC 9221 QUIC Datagram UDP

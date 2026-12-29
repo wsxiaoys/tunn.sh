@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-12-22
+Last updated: 2026-12-29
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-<name>.md` with a real
@@ -212,11 +212,13 @@ Related: `internal/server/drain.go`, `internal/interedge/interedge.go`,
 
 ---
 
-## Technical debt backlog (2026-12-16 status)
+## Technical debt backlog (2026-12-29 status)
 
 Deferred items from the December 2026 codebase-wide technical debt review — worth doing on demand, not urgent:
 
-- **Split remaining large Go packages & Flutter files on demand**: On the Go side, `internal/muxer`, `internal/x/link/dial`, `internal/node`, `internal/server`, and `internal/push` have been split/decomposed; remaining >1k-LOC non-test/non-generated Go files include `internal/x/link/internal/resume/session.go` and `internal/x/stun/conn.go`. On the Flutter side, `app_palette.dart`, `app_shell.dart`, `browser_page.dart`, `theme_sheet.dart`, `terminal_video_player.dart`, `room_info_page.dart`, `terminal_floating_dock.dart`, `terminal_dev_preview_overlay.dart`, and `inbox_page.dart` have been split/decomposed; remaining >1k-LOC non-generated Dart files include `terminal_file_viewer.dart`, `terminal_page.dart`, `feedback_sheet.dart`, `viewport_render_object.dart`, and `flutter/lib/core/presentation/inline_comments/inline_comments_widgets.dart`.
+- **Split remaining large Go packages & Flutter files on demand** (2026-12-29 snapshot at `4e1981da`, tracked non-test, non-generated files >1,000 LOC):
+  - **Go (14 files — 12 runtime/CLI plus 2 tooling/test-harness files):** `internal/x/stun/conn.go` (1,712), `cmd/tunn/daemon_supervisor.go` (1,674), `internal/x/link/dial/upgrade.go` (1,420), `internal/x/link/dial/degrade.go` (1,416), `internal/x/link/internal/resume/session.go` (1,373), `cmd/libtunn/gen_exports.go` (1,304; `//go:build ignore` FFI codegen), `internal/x/testing/natlab/natlab.go` (1,273; test simulator), `internal/x/link/dial/learn.go` (1,207), `internal/server/expose.go` (1,178), `internal/x/link/dial/race.go` (1,088), `internal/node/sshd.go` (1,047), `cmd/tunn/expose_supervisor.go` (1,032), `internal/tun/dns.go` (1,029), and `internal/mesh/mesh.go` (1,009). (`internal/muxer` and `internal/push` remain below 1k LOC per file.)
+  - **Dart (10 files, excluding `test/`, `test_live/`, `*_test.dart`, and `*.g.dart`):** `flutter/lib/features/room/presentation/widgets/invite_sheet.dart` (1,268), `flutter/lib/features/browser/presentation/exit_network_coordinator.dart` (1,240), `flutter/lib/core/presentation/inline_comments/inline_comments_widgets.dart` (1,161), `flutter/lib/features/feedback/presentation/feedback_sheet.dart` (1,123), `flutter/lib/features/terminal/presentation/terminal_page.dart` (1,093), `flutter/packages/vt/lib/src/viewport_render_object.dart` (1,072), `flutter/lib/features/room/presentation/room_page.dart` (1,060), `flutter/lib/features/terminal/presentation/terminal_session_controller.dart` (1,045), `flutter/lib/features/browser/presentation/browser_tab_state.dart` (1,015), and `flutter/lib/features/terminal/presentation/widgets/terminal_file_viewer.dart` (1,008). (Previously split files `app_palette.dart`, `app_shell.dart`, `browser_page.dart`, `theme_sheet.dart`, `terminal_video_player.dart`, `room_info_page.dart`, `terminal_floating_dock.dart`, and `inbox_page.dart` remain below 1k LOC.)
 - **Third-party fork hygiene & build scripts**: Document/upstream `dartssh2_conduit` fork deltas, and remove the private `markdown_engine_flutter/src/built_in_mermaid.dart` import when exported upstream.
 - **Flutter `material_ui` migration**: Migrate `package:flutter/material.dart` imports to `package:material_ui/material_ui.dart` once the ecosystem stabilizes.
 
