@@ -1710,6 +1710,7 @@ func TestNodePoolSyncExit(t *testing.T) {
 		wantCleared bool
 	}{
 		{"unchanged", hk1, []NodeEntry{{Name: "tokyo-vps", HostKey: hk1}}, false},
+		{"unchanged_trailing_newline", hk1, []NodeEntry{{Name: "tokyo-vps", HostKey: hk1 + "\n"}}, false},
 		{"rotated_key", hk1, []NodeEntry{{Name: "tokyo-vps", HostKey: hk2}}, true},
 		{"unpinned_key", hk2, []NodeEntry{{Name: "tokyo-vps", HostKey: ""}}, true},
 		{"removed", hk2, nil, true},
@@ -1732,5 +1733,105 @@ func TestNodePoolSyncExit(t *testing.T) {
 		if ec.SelectedNode().Name != wantName || s.closed.Load() != tc.wantCleared {
 			t.Fatalf("%s: node=%q closed=%v, want %q/%v", tc.name, ec.SelectedNode().Name, s.closed.Load(), wantName, tc.wantCleared)
 		}
+	}
+}
+
+// TestNodePoolResetPostRoamDialProceedsWhileOldDialBlocked verifies that if
+// Dial 1 blocks briefly ignoring context cancellation across Reset(), a new
+// post-Reset() Dial 2 proceeds immediately without waiting on Dial 1 or
+// inheriting pre-reset context.Canceled, and Dial 1 finishing later neither
+// clobbers Dial 2's pooled client nor leaks a late SSH client.
+func TestNodePoolResetPostRoamDialProceedsWhileOldDialBlocked(t *testing.T) {
+	t.Parallel()
+	_, hk := testSignerAndHostKey(t)
+
+	for _, lateSuccess := range []bool{false, true} {
+		name := "old_dial_returns_canceled"
+		if lateSuccess {
+			name = "old_dial_returns_late_client"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cl1, cleanup1 := dialTestSSHClient(t, nil)
+			t.Cleanup(cleanup1)
+			cl2, cleanup2 := dialTestSSHClient(t, nil)
+			t.Cleanup(cleanup2)
+
+			dial1Started := make(chan struct{})
+			releaseDial1 := make(chan struct{})
+			dial1Done := make(chan struct{})
+			var dialCalls atomic.Int32
+			var released1, released2 atomic.Bool
+
+			pool := NewNodePool(NodePoolConfig{
+				Dialer: funcDialer(func(ctx context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+					n := dialCalls.Add(1)
+					if n == 1 {
+						close(dial1Started)
+						<-releaseDial1 // ignores ctx cancel briefly
+						defer close(dial1Done)
+						if lateSuccess {
+							return cl1, func() { released1.Store(true) }, nil
+						}
+						return nil, nil, ctx.Err()
+					}
+					return cl2, func() { released2.Store(true) }, nil
+				}),
+				DialChannel: func(_ context.Context, cl *ssh.Client, _ string, _ time.Duration) (net.Conn, error) {
+					if cl != cl2 {
+						return nil, errors.New("unexpected ssh client")
+					}
+					a, b := net.Pipe()
+					_ = b.Close()
+					return a, nil
+				},
+			})
+			defer pool.Close()
+			pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: hk}})
+
+			// Start Dial 1 and wait until it is blocked inside Dialer.Dial.
+			err1Ch := dialNodeAsync(context.Background(), pool, "laptop", "80")
+			awaitCh(t, dial1Started, 2*time.Second, "dial 1 start")
+
+			// Roam reset fires while Dial 1 is still blocked.
+			pool.Reset()
+
+			// Dial 2 arrives immediately after Reset() while Dial 1 is STILL blocked.
+			err2Ch := dialNodeAsync(context.Background(), pool, "laptop", "80")
+			if err := awaitCh(t, err2Ch, 500*time.Millisecond, "post-reset Dial 2"); err != nil {
+				close(releaseDial1)
+				t.Fatalf("post-reset Dial 2 failed while Dial 1 was still blocked: %v", err)
+			}
+			if got := dialCalls.Load(); got != 2 {
+				close(releaseDial1)
+				t.Fatalf("dialCalls = %d, want 2 (post-reset Dial 2 did not start fresh dial)", got)
+			}
+
+			// Now let old Dial 1 finish.
+			close(releaseDial1)
+			awaitCh(t, dial1Done, 2*time.Second, "dial 1 finish")
+			err1 := awaitCh(t, err1Ch, 2*time.Second, "pre-reset Dial 1")
+			if lateSuccess {
+				requireNodeErr(t, err1, NodeErrReplaced)
+				if !released1.Load() {
+					t.Fatal("late Dial 1 release func was not called (leaked SSH client)")
+				}
+			} else if !errors.Is(err1, context.Canceled) {
+				t.Fatalf("pre-reset Dial 1 err = %v, want context.Canceled", err1)
+			}
+
+			// Dial 3 must reuse Dial 2's healthy pooled client (not clobbered by Dial 1).
+			c3, err := pool.DialNode(context.Background(), "laptop", "80")
+			if err != nil {
+				t.Fatalf("Dial 3 after old Dial 1 finished: %v", err)
+			}
+			_ = c3.Close()
+			if got := dialCalls.Load(); got != 2 {
+				t.Fatalf("dialCalls after Dial 3 = %d, want 2 (Dial 1 clobbered Dial 2 pool state)", got)
+			}
+			if released2.Load() {
+				t.Fatal("Dial 2 healthy client was unexpectedly released")
+			}
+		})
 	}
 }

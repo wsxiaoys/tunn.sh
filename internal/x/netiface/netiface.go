@@ -462,11 +462,13 @@ var virtualPrefixes = []string{
 	"docker", "veth", "br-", "bridge", "virbr", "vmnet", "vboxnet",
 	"utun", "wg", "tailscale", "tun", "tap", "zt", "cni", "flannel",
 	"podman", "lxc", "kube", "nerdctl",
+	"vethernet", "hyper-v", "vmware", "virtualbox", "wireguard", "wintun", "zerotier",
 }
 
 func virtualName(name string) bool {
+	lower := strings.ToLower(name)
 	for _, p := range virtualPrefixes {
-		if strings.HasPrefix(name, p) {
+		if strings.HasPrefix(lower, p) {
 			return true
 		}
 	}
@@ -474,10 +476,10 @@ func virtualName(name string) bool {
 }
 
 // noisyRoamPrefixes name virtual, peer-to-peer, loopback, and OS-internal
-// interfaces (particularly on iOS/macOS) whose transient address/link churn
-// should not trigger network-roam or NAT-cache fingerprint changes.
-// VPN/tunnel interfaces such as utun* are deliberately excluded from this list
-// so VPN/Tailscale switches remain visible to roam detection.
+// interfaces (particularly on iOS/macOS and Unix hypervisors) whose transient
+// address/link churn should not trigger network-roam or NAT-cache fingerprint
+// changes. VPN/tunnel interfaces such as utun*, wg*, and tailscale* are
+// deliberately excluded so VPN switches remain visible to roam detection.
 var noisyRoamPrefixes = []string{
 	"awdl",
 	"llw",
@@ -486,24 +488,48 @@ var noisyRoamPrefixes = []string{
 	"ipsec",
 	"bridge",
 	"lo",
+	"vmnet",
+	"vboxnet",
 }
 
-// IsNoisyRoamIface reports whether name belongs to an internal, loopback, or
-// peer-to-peer interface family that should be excluded from roam and NAT-cache
-// interface fingerprints. It matches "lo" or "loopback" exactly, or a known
-// noisy prefix followed strictly by ASCII digits (e.g. awdl0, llw0, anpi0,
-// ap1, ipsec0, bridge0, lo0) so human-readable adapter names such as Windows
-// "Local Area Connection" or "Apple Mobile Device Ethernet" are never matched.
+// noisyRoamNamedPrefixes match human-readable virtual switch and loopback
+// adapter names (primarily on Windows) whose non-default address churn should
+// not trigger network-roam or NAT-cache resets. VPN adapters (Tailscale,
+// WireGuard) are deliberately excluded so VPN switches remain visible, and
+// netmon exempts whichever interface carries the active default route (e.g. a
+// Hyper-V VM using vEthernet (External)).
+var noisyRoamNamedPrefixes = []string{
+	"vethernet ",
+	"vethernet(",
+	"vmware ",
+	"virtualbox ",
+	"hyper-v ",
+	"loopback pseudo-interface",
+}
+
+// IsNoisyRoamIface reports whether name belongs to an internal, loopback,
+// hypervisor virtual-switch, or peer-to-peer interface family that should be
+// excluded from roam and NAT-cache interface fingerprints. It matches "lo",
+// "loopback", or "vethernet" exactly, a known noisy prefix followed strictly by
+// ASCII digits (e.g. awdl0, llw0, anpi0, ap1, ipsec0, bridge0, lo0, vmnet1,
+// vboxnet0), or a known Windows virtual-switch / loopback adapter prefix so
+// physical names such as "Ethernet", "Wi-Fi", "Local Area Connection", or
+// "Apple Mobile Device Ethernet" are never matched.
 func IsNoisyRoamIface(name string) bool {
 	if name == "" {
 		return false
 	}
 	lower := strings.ToLower(name)
-	if lower == "lo" || lower == "loopback" {
+	if lower == "lo" || lower == "loopback" || lower == "vethernet" {
 		return true
 	}
 	for _, p := range noisyRoamPrefixes {
 		if rest, ok := strings.CutPrefix(lower, p); ok && allASCIIDigits(rest) {
+			return true
+		}
+	}
+	for _, p := range noisyRoamNamedPrefixes {
+		if strings.HasPrefix(lower, p) {
 			return true
 		}
 	}

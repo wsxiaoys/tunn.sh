@@ -3231,3 +3231,124 @@ func setStatusForTest(c *Client, st Status) {
 	c.mu.Unlock()
 	c.drainNotify()
 }
+
+func TestClientStatusDirectSilentBlackholeEvictsWithoutPeerRelayProbe(t *testing.T) {
+	t.Parallel()
+
+	t.Run("confirmed_silent_blackhole_evicts_and_never_probes_peer_relay", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			sess := newFakeStatsExitSession("lan-direct", SessionStats{
+				SmoothedRTT:     2 * time.Millisecond,
+				PacketsSent:     20,
+				PacketsReceived: 20,
+			})
+			var peerRelayCalls atomic.Int32
+			c := NewClient(ClientConfig{
+				ProbeDelay:          50 * time.Millisecond,
+				HealthCheckInterval: 20 * time.Millisecond,
+				Dial: staticDial(DialResult{
+					Session:  sess,
+					PathKind: "direct",
+					RTT:      2 * time.Millisecond,
+				}),
+				PeerRelayDial: func(context.Context, ExitNode) (DialResult, error) {
+					peerRelayCalls.Add(1)
+					return DialResult{}, errors.New("unexpected peer-relay probe on LAN direct")
+				},
+			})
+			defer c.Close()
+
+			st, err := c.Select(context.Background(), ExitNode{Name: "lan-box"})
+			if err != nil {
+				t.Fatalf("Select: %v", err)
+			}
+			if st != StatusDirect {
+				t.Fatalf("Select status = %q, want %q", st, StatusDirect)
+			}
+
+			// Initial anchor window.
+			time.Sleep(25 * time.Millisecond)
+			synctest.Wait()
+
+			// Two consecutive silent-blackhole windows: PacketsSent advances,
+			// PacketsReceived stays frozen.
+			for _, sent := range []uint64{30, 40} {
+				sess.setStats(SessionStats{
+					SmoothedRTT:     2 * time.Millisecond,
+					PacketsSent:     sent,
+					PacketsReceived: 20,
+				})
+				time.Sleep(25 * time.Millisecond)
+				synctest.Wait()
+			}
+
+			if got := c.Status(); got != StatusIdle {
+				t.Fatalf("Status after confirmed LAN silent blackhole = %q, want %q", got, StatusIdle)
+			}
+			if got := sess.closed.Load(); got != 1 {
+				t.Fatalf("sess.closed = %d, want 1", got)
+			}
+			if got := peerRelayCalls.Load(); got != 0 {
+				t.Fatalf("PeerRelayDial calls = %d, want 0", got)
+			}
+		})
+	})
+
+	t.Run("transient_blip_does_not_evict_status_direct", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			sess := newFakeStatsExitSession("lan-direct", SessionStats{
+				SmoothedRTT:     2 * time.Millisecond,
+				PacketsSent:     20,
+				PacketsReceived: 20,
+			})
+			c := NewClient(ClientConfig{
+				ProbeDelay:          50 * time.Millisecond,
+				HealthCheckInterval: 20 * time.Millisecond,
+				Dial: staticDial(DialResult{
+					Session:  sess,
+					PathKind: "direct",
+					RTT:      2 * time.Millisecond,
+				}),
+			})
+			defer c.Close()
+
+			if _, err := c.Select(context.Background(), ExitNode{Name: "lan-box"}); err != nil {
+				t.Fatalf("Select: %v", err)
+			}
+
+			// Anchor window.
+			time.Sleep(25 * time.Millisecond)
+			synctest.Wait()
+
+			// Single silent window (transient blip), then inbound packet arrives.
+			sess.setStats(SessionStats{
+				SmoothedRTT:     2 * time.Millisecond,
+				PacketsSent:     30,
+				PacketsReceived: 20,
+			})
+			time.Sleep(25 * time.Millisecond)
+			synctest.Wait()
+
+			if got := c.Status(); got != StatusDirect {
+				t.Fatalf("Status evicted on single transient silent window: %q", got)
+			}
+
+			sess.setStats(SessionStats{
+				SmoothedRTT:     2 * time.Millisecond,
+				PacketsSent:     40,
+				PacketsReceived: 25,
+			})
+			time.Sleep(25 * time.Millisecond)
+			synctest.Wait()
+
+			if got := c.Status(); got != StatusDirect {
+				t.Fatalf("Status = %q after recovery from blip, want %q", got, StatusDirect)
+			}
+			if got := sess.closed.Load(); got != 0 {
+				t.Fatalf("sess.closed = %d, want 0", got)
+			}
+		})
+	})
+}

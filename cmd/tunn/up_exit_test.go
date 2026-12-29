@@ -1321,3 +1321,150 @@ func TestRunRoomInfoJSONProxyCommandModes(t *testing.T) {
 		})
 	}
 }
+
+func TestUpExitRoomInfoEvictsIdleDirectOnOfflineOrSinceChange(t *testing.T) {
+	statusEnv(t)
+	withAppDeps(t)
+
+	// Verify parseRoomInfo preserves the RFC3339 "since" timestamp from info --json.
+	t1 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(45 * time.Second)
+	parsed, err := parseRoomInfo([]byte(`{"self":"dev","nodes":[{"name":"lan-exit","status":"online","relay":true,"host_key":"hk-lan","since":"2026-05-01T10:00:00Z"}]}`))
+	if err != nil {
+		t.Fatalf("parseRoomInfo: %v", err)
+	}
+	if len(parsed.Nodes) != 1 || parsed.Nodes[0].Since == nil || !parsed.Nodes[0].Since.Equal(t1) {
+		t.Fatalf("parsed since = %+v, want %v", parsed.Nodes, t1)
+	}
+
+	var (
+		mu       sync.Mutex
+		status   = "online"
+		sincePtr = &t1
+		fetchErr error
+	)
+	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
+		mu.Lock()
+		st, sp, err := status, sincePtr, fetchErr
+		mu.Unlock()
+		if err != nil {
+			return roomInfo{}, err
+		}
+		var sinceCopy *time.Time
+		if sp != nil {
+			cp := *sp
+			sinceCopy = &cp
+		}
+		return roomInfo{Nodes: []exitNodeInfo{
+			{Name: "lan-exit", Status: st, Relay: true, NAT: "cone", HostKey: "hk-lan", Since: sinceCopy},
+		}}, nil
+	}
+
+	var (
+		sessMu   sync.Mutex
+		sessions []*fakeExitSession
+	)
+	appDeps.Daemon.ExitDial = func(_ string, _ io.Writer) exit.DialFunc {
+		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			s := &fakeExitSession{}
+			sessMu.Lock()
+			sessions = append(sessions, s)
+			sessMu.Unlock()
+			return exit.DialResult{Session: s, PathKind: string(exit.StatusDirect)}, nil
+		}
+	}
+
+	addr, _, _, _ := startTestUpServer(t, true)
+	baseURL := "http://" + addr
+
+	getExit := func(path string) exitStatus {
+		t.Helper()
+		resp, err := http.Get(baseURL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		var out exitStatus
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return out
+	}
+	selectLan := func() exitStatus {
+		t.Helper()
+		resp, err := http.Post(baseURL+"/v1/exit", "application/json", strings.NewReader(`{"enabled":true,"node":"lan-exit"}`))
+		if err != nil {
+			t.Fatalf("POST /v1/exit: %v", err)
+		}
+		defer resp.Body.Close()
+		var out exitStatus
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode POST /v1/exit: %v", err)
+		}
+		return out
+	}
+
+	// 1. Select lan-exit (online, since=t1) -> StatusDirect.
+	if sel := selectLan(); sel.Status != string(exit.StatusDirect) {
+		t.Fatalf("initial status = %q, want %q", sel.Status, exit.StatusDirect)
+	}
+
+	// 2. Refresh with unchanged online + same since=t1 -> must NOT evict.
+	if same := getExit("/v1/exit?refresh=1"); same.Status != string(exit.StatusDirect) {
+		t.Fatalf("unchanged refresh evicted active session: status=%q", same.Status)
+	}
+
+	// 3. Transient FetchRoomInfo error -> must NOT falsely evict.
+	mu.Lock()
+	fetchErr = errors.New("temporary relay timeout")
+	mu.Unlock()
+	if transient := getExit("/v1/exit?refresh=1"); transient.Status != string(exit.StatusDirect) {
+		t.Fatalf("transient fetch error evicted active session: status=%q", transient.Status)
+	}
+
+	// 4. Node flips offline while idle -> immediately evicted to StatusIdle.
+	mu.Lock()
+	fetchErr = nil
+	status = "offline"
+	sincePtr = nil
+	mu.Unlock()
+	afterOffline := getExit("/v1/exit?refresh=1")
+	if afterOffline.Status != string(exit.StatusIdle) {
+		t.Fatalf("status after offline refresh = %q, want %q", afterOffline.Status, exit.StatusIdle)
+	}
+	if afterOffline.SelectedNode != "lan-exit" {
+		t.Fatalf("selected_node = %q, want lan-exit preserved", afterOffline.SelectedNode)
+	}
+	sessMu.Lock()
+	s1 := sessions[0]
+	sessMu.Unlock()
+	if !s1.closed.Load() {
+		t.Fatal("idle StatusDirect session 1 was not closed when node went offline")
+	}
+
+	// 5. Node comes back online with since=t1, re-select -> StatusDirect.
+	mu.Lock()
+	status = "online"
+	sincePtr = &t1
+	mu.Unlock()
+	_ = getExit("/v1/exit?refresh=1")
+	if sel := selectLan(); sel.Status != string(exit.StatusDirect) {
+		t.Fatalf("re-select status = %q, want %q", sel.Status, exit.StatusDirect)
+	}
+
+	// 6. Node restarts fast without being observed offline (since changes t1 -> t2):
+	//    idle StatusDirect session must be proactively evicted to StatusIdle.
+	mu.Lock()
+	sincePtr = &t2
+	mu.Unlock()
+	afterRestart := getExit("/v1/exit?refresh=1")
+	if afterRestart.Status != string(exit.StatusIdle) {
+		t.Fatalf("status after since-change refresh = %q, want %q", afterRestart.Status, exit.StatusIdle)
+	}
+	sessMu.Lock()
+	s2 := sessions[len(sessions)-1]
+	sessMu.Unlock()
+	if !s2.closed.Load() {
+		t.Fatal("idle StatusDirect session 2 was not closed when node since timestamp changed")
+	}
+}

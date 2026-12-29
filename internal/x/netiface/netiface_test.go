@@ -661,3 +661,86 @@ func TestHasRoutedPublicIPv6SplitRouteAndUnroutedV6(t *testing.T) {
 		t.Fatalf("CanRoute(public IPv6 with no v6 default route) = true, want false")
 	}
 }
+
+func TestBuildWindowsVirtualNICClassification(t *testing.T) {
+	t.Parallel()
+	raw := []rawIface{
+		{Name: "Wi-Fi", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.1.50/24")}},
+		{Name: "Ethernet", Up: true, Addrs: []netip.Prefix{pfx(t, "10.10.0.50/24")}},
+		{Name: "vEthernet (WSL (Hyper-V firewall))", Up: true, Addrs: []netip.Prefix{pfx(t, "172.24.16.1/20")}},
+		{Name: "vEthernet (Default Switch)", Up: true, Addrs: []netip.Prefix{pfx(t, "172.28.144.1/20")}},
+		{Name: "VMware Network Adapter VMnet1", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.152.1/24")}},
+		{Name: "VMware Network Adapter VMnet8", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.234.1/24")}},
+		{Name: "VirtualBox Host-Only Network", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.56.1/24")}},
+		{Name: "Tailscale", Up: true, Addrs: []netip.Prefix{pfx(t, "fd7a:115c:a1e0::1/128")}},
+		{Name: "WireGuard Tunnel", Up: true, Addrs: []netip.Prefix{pfx(t, "10.66.66.2/32")}},
+	}
+
+	got := build(raw, "Wi-Fi", "Wi-Fi")
+	byIface := make(map[string]Addr, len(got))
+	for _, a := range got {
+		byIface[a.Iface] = a
+	}
+
+	wantPrio := map[string]int{
+		"Wi-Fi":                              prioDefault,
+		"Ethernet":                           prioPhysical,
+		"vEthernet (WSL (Hyper-V firewall))": prioVirtual,
+		"vEthernet (Default Switch)":         prioVirtual,
+		"VMware Network Adapter VMnet1":      prioVirtual,
+		"VMware Network Adapter VMnet8":      prioVirtual,
+		"VirtualBox Host-Only Network":       prioVirtual,
+		"Tailscale":                          prioVirtual,
+		"WireGuard Tunnel":                   prioVirtual,
+	}
+	for name, want := range wantPrio {
+		a, ok := byIface[name]
+		if !ok {
+			t.Errorf("interface %q missing from build() output", name)
+			continue
+		}
+		if a.Priority != want {
+			t.Errorf("interface %q priority = %d, want %d", name, a.Priority, want)
+		}
+	}
+
+	// vEthernet (WSL ...) must remain included in List() so Windows <-> WSL2
+	// direct QUIC SameSubnet matching continues to work.
+	if _, ok := SameSubnet(got, addr(t, "172.24.16.42")); !ok {
+		t.Fatal("SameSubnet failed to match WSL2 peer 172.24.16.42 on vEthernet (WSL)")
+	}
+}
+
+func TestIsNoisyRoamIfaceWindowsVirtualAdapters(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"vEthernet (WSL)", true},
+		{"vEthernet (WSL (Hyper-V firewall))", true},
+		{"vEthernet (Default Switch)", true},
+		{"vEthernet (External)", true},
+		{"VMware Network Adapter VMnet1", true},
+		{"VMware Network Adapter VMnet8", true},
+		{"VirtualBox Host-Only Network", true},
+		{"VirtualBox Host-Only Ethernet Adapter", true},
+		{"Hyper-V Virtual Ethernet Adapter", true},
+		{"Loopback Pseudo-Interface 1", true},
+		{"vmnet1", true},
+		{"vmnet8", true},
+		{"vboxnet0", true},
+		// Physical and VPN adapters remain visible to roam detection.
+		{"Ethernet", false},
+		{"Ethernet 2", false},
+		{"Wi-Fi", false},
+		{"Tailscale", false},
+		{"WireGuard", false},
+		{"WireGuard Tunnel", false},
+	}
+	for _, tc := range cases {
+		if got := IsNoisyRoamIface(tc.name); got != tc.want {
+			t.Errorf("IsNoisyRoamIface(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

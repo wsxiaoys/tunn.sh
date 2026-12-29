@@ -11,6 +11,7 @@ import (
 
 var (
 	errSessionClosed     = errors.New("exit: transport closed")
+	errSessionBlackholed = errors.New("exit: transport blackholed")
 	errPeerRelayDegraded = errors.New("exit: peer-relay degraded")
 )
 
@@ -67,6 +68,10 @@ func (c *Client) prepareProbeLocked(
 
 	needMonitor := closedCh != nil
 	switch st {
+	case StatusDirect:
+		if hasStats {
+			needMonitor = true
+		}
 	case StatusDirectWAN:
 		if c.peerRelayDialFn != nil && (curRTT >= c.peerRelayRTTThreshold || hasStats) {
 			needMonitor = true
@@ -104,9 +109,12 @@ func (c *Client) sessionMonitorLoop(
 ) {
 	defer cancel()
 
-	// For non-probed statuses (e.g. LAN StatusDirect), only watch closedCh for
-	// proactive eviction (e.g. OnPortHopExhausted / CloseOnRoamFail).
-	if curStatus != StatusDirectWAN && curStatus != StatusPeerRelay {
+	// For non-monitored statuses (or LAN StatusDirect without live QUIC stats),
+	// only watch closedCh for proactive eviction (e.g. OnPortHopExhausted /
+	// CloseOnRoamFail). When StatusDirect has live QUIC stats, run periodic
+	// silent-blackhole health checks without WAN->peer-relay lateral probing.
+	if (curStatus != StatusDirectWAN && curStatus != StatusPeerRelay && curStatus != StatusDirect) ||
+		(curStatus == StatusDirect && !hasStats) {
 		if closedCh == nil {
 			return
 		}
@@ -397,6 +405,14 @@ func (c *Client) sessionMonitorLoop(
 			if healthyWindow {
 				degradeAttempt = 0
 				nextDegradeProbeAt = time.Time{}
+			}
+
+			if curStatus == StatusDirect && degradedTrigger && stats.tr.SilentConfirmed() {
+				c.logf("exit: direct session silent blackhole node=%s rtt=%s",
+					node.Name, curRTT.Round(time.Millisecond))
+				cancelActiveProbe()
+				c.evictActiveSession(myGen, curMS, errSessionBlackholed)
+				return
 			}
 
 			if curStatus == StatusDirectWAN && degradedTrigger {

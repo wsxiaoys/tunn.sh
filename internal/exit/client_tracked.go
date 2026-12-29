@@ -281,6 +281,46 @@ func (c *Client) releaseStreamLocked(ms *managedSession, touch bool) {
 	}
 }
 
+// EvictNodeSession proactively evicts the currently active session if the
+// selected exit node matches nodeName (case-insensitively) and a live session
+// exists. Unlike Clear, the selected node remains intact so subsequent traffic
+// lazily redials once the node recovers; unlike Reset, any in-flight dial is
+// left undisturbed. Returns true if an active session was evicted.
+func (c *Client) EvictNodeSession(nodeName string, reason error) bool {
+	if c == nil {
+		return false
+	}
+	want := normalizeNodeKey(nodeName)
+	if want == "" {
+		return false
+	}
+	var (
+		oldSess ExitSession
+		curName string
+	)
+	c.mu.Lock()
+	if !c.closed && c.sess != nil && normalizeNodeKey(c.node.Name) == want {
+		c.gen++
+		c.cancelProbeLocked()
+		curName = c.node.Name
+		oldSess = c.sess.sess
+		c.sess = nil
+		c.relayName = ""
+		c.switchedAt = time.Time{}
+		c.status = StatusIdle
+		c.lastErr = reason
+	}
+	c.mu.Unlock()
+
+	if oldSess != nil {
+		c.logf("exit: session evicted node=%s err=%v", curName, reason)
+		_ = oldSess.Close()
+		c.drainNotify()
+		return true
+	}
+	return false
+}
+
 // evictActiveSession evicts ms only if it is still the active session for gen.
 // Unlike evictSession (used by stream holders on DialTCP/OpenUDP failure), it
 // never decrements ms.active or touches c.retiring when ms has already been

@@ -41,6 +41,8 @@ type simOptions struct {
 	v6StatefulFirewall bool
 	withAltDirectIP    bool
 	withSecondExit     bool
+	lanExit            bool
+	disablePortHop     bool
 	portHopMaxHops     int
 	portHopInterval    time.Duration
 	portHopCooldown    time.Duration
@@ -150,6 +152,7 @@ func newExitSim(t *testing.T, opts simOptions) *exitSim {
 			EnableIPv6:         opts.enableIPv6,
 			V6StatefulFirewall: opts.v6StatefulFirewall,
 			WithAltDirectIP:    withAlt,
+			LAN:                opts.lanExit,
 		})
 	}
 	s.exitA = newExit("exit-a", opts.withAltDirectIP)
@@ -202,7 +205,7 @@ func newExitSim(t *testing.T, opts simOptions) *exitSim {
 			dcfg.ActiveMigrateTimeout = 600 * time.Millisecond
 		},
 		ConfigureExitMigrate: func(mcfg *dial.ExitMigrateConfig) {
-			mcfg.EnablePortHop = true
+			mcfg.EnablePortHop = !opts.disablePortHop
 			mcfg.PortHopInterval = opts.portHopInterval
 			mcfg.PortHopCooldown = opts.portHopCooldown
 			mcfg.PortHopMaxHops = opts.portHopMaxHops

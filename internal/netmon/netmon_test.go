@@ -1171,3 +1171,68 @@ func TestWatcherWarmsNAT64OnStartAndEmit(t *testing.T) {
 		}
 	})
 }
+
+func TestFingerprintWindowsVirtualSwitchChurnAndHyperVVMDefaultRoute(t *testing.T) {
+	t.Parallel()
+
+	base := []netiface.Addr{
+		{Iface: "Wi-Fi", IP: netip.MustParseAddr("192.168.1.50"), Prefix: netip.MustParsePrefix("192.168.1.0/24")},
+		{Iface: "Ethernet", IP: netip.MustParseAddr("10.10.0.50"), Prefix: netip.MustParsePrefix("10.10.0.0/24")},
+	}
+	route := netiface.DefaultRoute{
+		Iface4:   "Wi-Fi",
+		Gateway4: netip.MustParseAddr("192.168.1.1"),
+	}
+	baseFP := fingerprintWithRoute(base, route)
+
+	// Virtual switch IP churn (WSL2 restart, Default Switch re-DHCP, VMware/VirtualBox
+	// host-only adapters) must not alter the host fingerprint when Wi-Fi is default.
+	withSwitchesA := append(append([]netiface.Addr(nil), base...),
+		netiface.Addr{Iface: "vEthernet (WSL (Hyper-V firewall))", IP: netip.MustParseAddr("172.24.16.1"), Prefix: netip.MustParsePrefix("172.24.16.0/20")},
+		netiface.Addr{Iface: "vEthernet (Default Switch)", IP: netip.MustParseAddr("172.28.144.1"), Prefix: netip.MustParsePrefix("172.28.144.0/20")},
+		netiface.Addr{Iface: "VMware Network Adapter VMnet1", IP: netip.MustParseAddr("192.168.152.1"), Prefix: netip.MustParsePrefix("192.168.152.0/24")},
+		netiface.Addr{Iface: "VirtualBox Host-Only Network", IP: netip.MustParseAddr("192.168.56.1"), Prefix: netip.MustParsePrefix("192.168.56.0/24")},
+	)
+	if got := fingerprintWithRoute(withSwitchesA, route); got != baseFP {
+		t.Fatalf("Windows virtual switches changed fingerprint: got %q, want %q", got, baseFP)
+	}
+
+	withSwitchesB := append(append([]netiface.Addr(nil), base...),
+		netiface.Addr{Iface: "vEthernet (WSL (Hyper-V firewall))", IP: netip.MustParseAddr("172.30.112.1"), Prefix: netip.MustParsePrefix("172.30.112.0/20")},
+		netiface.Addr{Iface: "vEthernet (Default Switch)", IP: netip.MustParseAddr("172.31.64.1"), Prefix: netip.MustParsePrefix("172.31.64.0/20")},
+	)
+	if got := fingerprintWithRoute(withSwitchesB, route); got != baseFP {
+		t.Fatalf("WSL/Default Switch IP change altered fingerprint: got %q, want %q", got, baseFP)
+	}
+
+	// VPN transitions (Tailscale / WireGuard) must remain visible to roam detection.
+	for _, vpn := range []netiface.Addr{
+		{Iface: "Tailscale", IP: netip.MustParseAddr("100.100.1.5"), Prefix: netip.MustParsePrefix("100.100.1.5/32")},
+		{Iface: "WireGuard Tunnel", IP: netip.MustParseAddr("10.66.66.2"), Prefix: netip.MustParsePrefix("10.66.66.2/32")},
+	} {
+		withVPN := append(append([]netiface.Addr(nil), base...), vpn)
+		if got := fingerprintWithRoute(withVPN, route); got == baseFP {
+			t.Fatalf("adding VPN %q did not change fingerprint %q", vpn.Iface, baseFP)
+		}
+	}
+
+	// Hyper-V VM whose default route itself is a Hyper-V external vSwitch must
+	// NOT be filtered out as offline, and IP changes on it must still trigger roams.
+	vmA := []netiface.Addr{
+		{Iface: "vEthernet (External)", IP: netip.MustParseAddr("192.168.10.20"), Prefix: netip.MustParsePrefix("192.168.10.0/24")},
+	}
+	vmRoute := netiface.DefaultRoute{
+		Iface4:   "vEthernet (External)",
+		Gateway4: netip.MustParseAddr("192.168.10.1"),
+	}
+	vmFPA := fingerprintWithRoute(vmA, vmRoute)
+	if vmFPA == "" {
+		t.Fatal("default-route vEthernet (External) was filtered out to empty fingerprint")
+	}
+	vmB := []netiface.Addr{
+		{Iface: "vEthernet (External)", IP: netip.MustParseAddr("192.168.10.21"), Prefix: netip.MustParsePrefix("192.168.10.0/24")},
+	}
+	if got := fingerprintWithRoute(vmB, vmRoute); got == vmFPA {
+		t.Fatalf("IP change on default-route vEthernet (External) kept identical fingerprint %q", vmFPA)
+	}
+}

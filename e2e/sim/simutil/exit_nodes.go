@@ -63,7 +63,11 @@ func (n *ExitNode) HandlePunch(ctx context.Context, req link.PunchReq) link.Punc
 	resp := n.Ln.HandlePunch(ctx, req)
 	var cands []link.Candidate
 	if n.EP.Kind() != natlab.Symmetric {
-		cands = append(cands, SrflxCand(n.EP.PublicAddr()))
+		if n.EP.PublicAddr().Addr().IsPrivate() {
+			cands = append(cands, HostCand(n.EP.PublicAddr()))
+		} else {
+			cands = append(cands, SrflxCand(n.EP.PublicAddr()))
+		}
 	}
 	if v6 := n.EP.V6Addr(); v6.IsValid() {
 		cands = append(cands, HostCand(v6))
@@ -90,6 +94,7 @@ type ExitNodeConfig struct {
 	EnableIPv6         bool
 	V6StatefulFirewall bool
 	WithAltDirectIP    bool
+	LAN                bool
 }
 
 // NewExitNode creates and starts a simulated exit node on wan.
@@ -171,7 +176,12 @@ func NewExitNode(t testing.TB, ctx context.Context, wan *natlab.WAN, cfg ExitNod
 		return ln
 	}
 
-	ep := wan.Add(cfg.Name, cfg.NAT)
+	var ep *natlab.Endpoint
+	if cfg.LAN {
+		ep = wan.AddLAN(cfg.Name)
+	} else {
+		ep = wan.Add(cfg.Name, cfg.NAT)
+	}
 	ep.SetImpairment(natlab.Impairment{Latency: 10 * time.Millisecond})
 	if cfg.EnableIPv6 {
 		ep.EnableIPv6(cfg.V6StatefulFirewall)

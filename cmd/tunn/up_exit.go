@@ -42,13 +42,14 @@ const (
 // exitNodeInfo is a room node entry parsed from `ssh <relay> info --json` and
 // exposed in LocalAPI exit responses.
 type exitNodeInfo struct {
-	Name     string `json:"name"`
-	Status   string `json:"status"`
-	Platform string `json:"platform,omitempty"`
-	Note     string `json:"note,omitempty"`
-	HostKey  string `json:"host_key,omitempty"`
-	NAT      string `json:"nat,omitempty"`
-	Relay    bool   `json:"relay,omitempty"`
+	Name     string     `json:"name"`
+	Status   string     `json:"status"`
+	Platform string     `json:"platform,omitempty"`
+	Note     string     `json:"note,omitempty"`
+	HostKey  string     `json:"host_key,omitempty"`
+	NAT      string     `json:"nat,omitempty"`
+	Relay    bool       `json:"relay,omitempty"`
+	Since    *time.Time `json:"since,omitempty"`
 }
 
 // exitStatus is the LocalAPI representation of the local mixed exit proxy and
@@ -288,14 +289,22 @@ type roomInfoCache struct {
 	fetchFn      func(context.Context, string) (roomInfo, error)
 	localNameFn  func() string
 
-	mu             sync.Mutex
-	relay          string
-	roles          *roomRoles
-	rolesFetchedAt time.Time
-	nodes          []exitNodeInfo
-	nodesErr       string
-	nodesFetchedAt time.Time
-	inFlight       *roomInfoFetchCall
+	mu              sync.Mutex
+	relay           string
+	roles           *roomRoles
+	rolesFetchedAt  time.Time
+	nodes           []exitNodeInfo
+	nodesErr        string
+	nodesFetchedAt  time.Time
+	lastOnlineSince map[string]time.Time
+	onNodesUpdate   func(nodes []exitNodeInfo, prevOnlineSince map[string]time.Time)
+	inFlight        *roomInfoFetchCall
+}
+
+func (c *roomInfoCache) setOnNodesUpdate(fn func(nodes []exitNodeInfo, prevOnlineSince map[string]time.Time)) {
+	c.mu.Lock()
+	c.onNodesUpdate = fn
+	c.mu.Unlock()
 }
 
 func newRoomInfoCache(
@@ -362,6 +371,11 @@ func (c *roomInfoCache) startFetchLocked(ctx context.Context, relay string) *roo
 		}
 
 		now := time.Now()
+		var (
+			onUpdate        func(nodes []exitNodeInfo, prevOnlineSince map[string]time.Time)
+			prevOnlineSince map[string]time.Time
+			nodesSnap       []exitNodeInfo
+		)
 		c.mu.Lock()
 		relayChanged := c.relay != relay
 		c.relay = relay
@@ -371,9 +385,13 @@ func (c *roomInfoCache) startFetchLocked(ctx context.Context, relay string) *roo
 			if relayChanged {
 				c.nodes = nil
 				c.nodesFetchedAt = time.Time{}
+				c.lastOnlineSince = nil
 			}
 			c.nodesErr = err.Error()
 		} else {
+			if relayChanged {
+				c.lastOnlineSince = nil
+			}
 			if info.Roles != nil {
 				cp := *info.Roles
 				c.roles = &cp
@@ -386,9 +404,26 @@ func (c *roomInfoCache) startFetchLocked(ctx context.Context, relay string) *roo
 			}
 			sorted := filterLocalExitNode(info.Nodes, local)
 			sortExitNodes(sorted)
+			if len(c.lastOnlineSince) > 0 {
+				prevOnlineSince = make(map[string]time.Time, len(c.lastOnlineSince))
+				for k, v := range c.lastOnlineSince {
+					prevOnlineSince[k] = v
+				}
+			}
+			nextOnlineSince := make(map[string]time.Time, len(sorted))
+			for _, n := range sorted {
+				if n.Status == "online" && n.Since != nil && !n.Since.IsZero() {
+					if key := strings.ToLower(strings.TrimSpace(n.Name)); key != "" {
+						nextOnlineSince[key] = *n.Since
+					}
+				}
+			}
+			c.lastOnlineSince = nextOnlineSince
 			c.nodes = sorted
 			c.nodesErr = ""
 			c.nodesFetchedAt = now
+			onUpdate = c.onNodesUpdate
+			nodesSnap = append([]exitNodeInfo(nil), c.nodes...)
 		}
 		call.nodes = append([]exitNodeInfo(nil), c.nodes...)
 		call.err = c.nodesErr
@@ -396,6 +431,9 @@ func (c *roomInfoCache) startFetchLocked(ctx context.Context, relay string) *roo
 			c.inFlight = nil
 		}
 		c.mu.Unlock()
+		if onUpdate != nil {
+			onUpdate(nodesSnap, prevOnlineSince)
+		}
 	}()
 
 	return call
@@ -485,11 +523,46 @@ func (c *roomInfoCache) cachedNodes(relay string) ([]exitNodeInfo, string) {
 	return append([]exitNodeInfo(nil), c.nodes...), c.nodesErr
 }
 
+// reconcileExitClientWithRoomNodes proactively evicts an active exit transport
+// when a fresh roomInfoCache snapshot observes the selected exit node turn
+// offline/absent or restart with a changed lease timestamp (since), covering
+// idle LAN sessions well before the 25s QUICKeepAlive / 60s idle timeout.
+func reconcileExitClientWithRoomNodes(exitClient *exit.Client, nodes []exitNodeInfo, prevOnlineSince map[string]time.Time) {
+	if exitClient == nil {
+		return
+	}
+	st := exitClient.State()
+	if st.Node.Name == "" || st.Status == exit.StatusIdle || st.Status == exit.StatusUDPBlocked {
+		return
+	}
+	want := strings.ToLower(strings.TrimSpace(st.Node.Name))
+	for _, n := range nodes {
+		if strings.ToLower(strings.TrimSpace(n.Name)) != want {
+			continue
+		}
+		if n.Status != "online" {
+			exitClient.EvictNodeSession(st.Node.Name, fmt.Errorf("exit node %s is %s", st.Node.Name, n.Status))
+			return
+		}
+		if n.Since != nil && !n.Since.IsZero() {
+			if prev, ok := prevOnlineSince[want]; ok && !n.Since.Equal(prev) {
+				exitClient.EvictNodeSession(st.Node.Name, fmt.Errorf("exit node %s restarted", st.Node.Name))
+			}
+		}
+		return
+	}
+	exitClient.EvictNodeSession(st.Node.Name, fmt.Errorf("exit node %s is no longer available", st.Node.Name))
+}
+
 func (rt *upRuntime) roomInfo() *roomInfoCache {
 	rt.exitMu.Lock()
 	if rt.roomCache == nil {
 		deps := rt.deps.resolve()
-		rt.roomCache = newRoomInfoCache(rt.shutdownCh, nil, deps.FetchRoomInfo, deps.LocalNodeName)
+		c := newRoomInfoCache(rt.shutdownCh, nil, deps.FetchRoomInfo, deps.LocalNodeName)
+		c.setOnNodesUpdate(func(nodes []exitNodeInfo, prevOnlineSince map[string]time.Time) {
+			reconcileExitClientWithRoomNodes(rt.exitClient, nodes, prevOnlineSince)
+		})
+		rt.roomCache = c
 	}
 	c := rt.roomCache
 	rt.exitMu.Unlock()
