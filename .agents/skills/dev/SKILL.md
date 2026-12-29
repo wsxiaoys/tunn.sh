@@ -22,7 +22,7 @@ over-plan a small change.
 
 **No backward compatibility.** Prefer a clean break — rename, remove, replace —
 and warn what to redo, rather than adding migration paths or dual readers. Fold
-design answers into the repo docs (plan / BACKLOG), not just chat.
+design answers into the repo docs / plan, not just chat.
 
 ## 2. Milestone — only when it is milestone-sized
 
