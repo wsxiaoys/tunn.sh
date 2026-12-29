@@ -16,6 +16,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/pair"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
@@ -840,5 +841,166 @@ func TestConnectEnrollOnlyEdgeCases(t *testing.T) {
 	}
 	if out, stderr, code := runSSH(t, kc, "download linux/amd64"); code != 1 || out != "" || !strings.Contains(stderr, "no SSH key") {
 		t.Fatalf("keyless ssh download = (%d, out=%q, err=%q)", code, out, stderr)
+	}
+}
+
+func TestConnectDeviceSelfEnrollRotatesMatchingHostKey(t *testing.T) {
+	t.Parallel()
+	h := newConnectHarness(t)
+
+	// Add a pure Device key (e.g. hardware key) that mints self-enroll tickets.
+	devSigner, devKey := mintSigner(t)
+	mustEnrollDevice(t, h.s, h.room.ID, devKey, "workstation-a-key")
+
+	// 1. Existing legacy node (node-only, Unrestricted, HostKey == hostKeyA) with a Note.
+	_, legacyKey := mintSigner(t)
+	hostSignerA, hostKeyA := mintSigner(t)
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, legacyKey, store.EnrollNodeOptions{
+		Name:       "workstation-a",
+		HostKey:    hostKeyA,
+		Restricted: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Connect once with a Note and disconnect so LastNotes caches it.
+	legacySess, _ := connectNodeTunnel(t, h.s, legacyKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		Shell:    "herdr",
+		Note:     "primary dev workstation",
+		Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+	})
+	_ = legacySess.Close()
+
+	// Pure Device runs `ssh tunn.sh connect` -> receives --enroll-ticket.
+	bootOut := mustRunSSH(t, dialSSH(t, h.addr, devSigner), "connect")
+	tk1 := extractEnrollTicket(t, bootOut)
+
+	// Machine redeems ticket with host_ed25519 -> rotates workstation-a in-place!
+	out, stderr, code := runSSH(t, dialSSH(t, h.addr, hostSignerA), "connect --enroll-only --ticket "+tk1)
+	if code != 0 || stderr != "" {
+		t.Fatalf("self-enroll rotate = (%d, err=%q, out=%q)", code, stderr, out)
+	}
+	var er1 enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &er1); err != nil {
+		t.Fatalf("unmarshal enrollResult(%q): %v", out, err)
+	}
+	if er1.Name != "workstation-a" || er1.Room != h.room.ID || er1.Restricted {
+		t.Fatalf("enrollResult = %+v, want Name=workstation-a Room=%s Restricted=false", er1, h.room.ID)
+	}
+	// Exactly 1 node in the room (no duplicate node-xxxx), old key released, Note & HostKey preserved.
+	roomAfter1, _, _ := h.s.Mesh.Store.Room(h.room.ID)
+	if len(roomAfter1.Nodes) != 1 || roomAfter1.Nodes[0].Name != "workstation-a" || roomAfter1.Nodes[0].Key != hostKeyA || roomAfter1.Nodes[0].HostKey != hostKeyA || roomAfter1.Nodes[0].Restricted {
+		t.Fatalf("room nodes after rotate = %+v", roomAfter1.Nodes)
+	}
+	if _, ok, err := h.s.Mesh.Store.Lookup(legacyKey); err != nil || ok {
+		t.Fatalf("legacyKey still indexed after node-only rotation: ok=%v err=%v", ok, err)
+	}
+	_, infoByName := decodeInfoByName(t, []byte(mustRunSSH(t, dialSSH(t, h.addr, devSigner), "info --json")))
+	if ndInfo, ok := infoByName["workstation-a"]; !ok || ndInfo.Note != "primary dev workstation" || ndInfo.HostKey != hostKeyA || ndInfo.Restricted {
+		t.Fatalf("info --json after rotate = (%+v, ok=%v)", ndInfo, ok)
+	}
+	// Single-use ticket cannot be replayed after rotation.
+	otherSigner, _ := mintSigner(t)
+	if out2, err2, code2 := runSSH(t, dialSSH(t, h.addr, otherSigner), "connect --enroll-only --ticket "+tk1); code2 != 1 || out2 != "" || !strings.Contains(err2, "already been used or expired") {
+		t.Fatalf("replayed ticket after rotate = (%d, out=%q, err=%q)", code2, out2, err2)
+	}
+
+	// 2. Dual Device+Node legacy node + optional --name rename (and rename clash rejection).
+	hostSignerB, hostKeyB := mintSigner(t)
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, h.adminKey, store.EnrollNodeOptions{
+		Name:       "workstation-b",
+		HostKey:    hostKeyB,
+		Restricted: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tk2 := extractEnrollTicket(t, mustRunSSH(t, dialSSH(t, h.addr, devSigner), "connect --name workstation-a"))
+	// Clashing --name fails cleanly without rotating or consuming tk2.
+	if outC, errC, codeC := runSSH(t, dialSSH(t, h.addr, hostSignerB), "connect --enroll-only --ticket "+tk2+" --name workstation-a"); codeC != 1 || outC != "" || !strings.Contains(errC, "already used") {
+		t.Fatalf("clashing rename during rotate = (%d, out=%q, err=%q)", codeC, outC, errC)
+	}
+	if _, ok, _ := h.s.Mesh.Store.Lookup(hostKeyB); ok {
+		t.Fatal("hostKeyB unexpectedly rotated on clashing --name")
+	}
+	// Valid --name using the still-valid tk2 rotates and renames atomically while preserving adminKey as Device.
+	outB, errB, codeB := runSSH(t, dialSSH(t, h.addr, hostSignerB), "connect --enroll-only --ticket "+tk2+" --name workstation-b-new")
+	if codeB != 0 || errB != "" {
+		t.Fatalf("dual rotate+rename = (%d, err=%q, out=%q)", codeB, errB, outB)
+	}
+	var er2 enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(outB)), &er2); err != nil || er2.Name != "workstation-b-new" || !er2.Restricted {
+		t.Fatalf("dual rotate+rename result = (%+v, %v, raw=%q)", er2, err, outB)
+	}
+	if lr, ok, err := h.s.Mesh.Store.Lookup(h.adminKey); err != nil || !ok || !lr.IsDevice() || lr.IsNode() {
+		t.Fatalf("adminKey Lookup after dual rotate = (%+v, %v, %v), want Device-only", lr, ok, err)
+	}
+	if lr, ok, err := h.s.Mesh.Store.Lookup(hostKeyB); err != nil || !ok || lr.IsDevice() || !lr.IsNode() || lr.Node.Name != "workstation-b-new" || !lr.Node.Restricted {
+		t.Fatalf("hostKeyB Lookup after dual rotate = (%+v, %v, %v)", lr, ok, err)
+	}
+
+	// 3. Multiple historical nodes sharing the same HostKey -> deterministic refusal, no duplicate created.
+	ambSigner, ambKey := mintSigner(t)
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, testKey(t), store.EnrollNodeOptions{Name: "dup-a", HostKey: ambKey}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, testKey(t), store.EnrollNodeOptions{Name: "dup-b", HostKey: ambKey}); err != nil {
+		t.Fatal(err)
+	}
+	roomBeforeAmb, _, _ := h.s.Mesh.Store.Room(h.room.ID)
+	tkAmb := extractEnrollTicket(t, mustRunSSH(t, dialSSH(t, h.addr, devSigner), "connect"))
+	if outA, errA, codeA := runSSH(t, dialSSH(t, h.addr, ambSigner), "connect --enroll-only --ticket "+tkAmb); codeA != 1 || outA != "" || !strings.Contains(errA, "multiple nodes in this room share this machine's host key") {
+		t.Fatalf("ambiguous HostKey = (%d, out=%q, err=%q)", codeA, outA, errA)
+	}
+	if roomAfterAmb, _, _ := h.s.Mesh.Store.Room(h.room.ID); roomAfterAmb.Rev != roomBeforeAmb.Rev || len(roomAfterAmb.Nodes) != len(roomBeforeAmb.Nodes) {
+		t.Fatalf("ambiguous HostKey mutated room: rev %d->%d nodes %d->%d", roomBeforeAmb.Rev, roomAfterAmb.Rev, len(roomBeforeAmb.Nodes), len(roomAfterAmb.Nodes))
+	}
+
+	// 4. Genuinely new machine (HostKey matches no node in room) still creates a new Restricted node.
+	freshSigner, freshKey := mintSigner(t)
+	tkFresh := extractEnrollTicket(t, mustRunSSH(t, dialSSH(t, h.addr, devSigner), "connect --name fresh-workstation"))
+	outF, errF, codeF := runSSH(t, dialSSH(t, h.addr, freshSigner), "connect --enroll-only --ticket "+tkFresh+" --name fresh-workstation")
+	if codeF != 0 || errF != "" {
+		t.Fatalf("fresh enroll = (%d, err=%q, out=%q)", codeF, errF, outF)
+	}
+	var erFresh enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(outF)), &erFresh); err != nil || erFresh.Name != "fresh-workstation" || !erFresh.Restricted {
+		t.Fatalf("fresh enrollResult = (%+v, %v)", erFresh, err)
+	}
+	if lr, ok, _ := h.s.Mesh.Store.Lookup(freshKey); !ok || !lr.IsNode() || !lr.Node.Restricted || lr.Node.HostKey != freshKey {
+		t.Fatalf("fresh Lookup = (%+v, %v)", lr, ok)
+	}
+
+	// 5. Cross-room isolation & ErrKeyTaken:
+	//    Room B has a node with HostKey == crossKey, Room A does not -> Room A enrolls crossKey fresh without touching Room B.
+	_, otherAdminKey := mintSigner(t)
+	otherRoom, err := h.s.Mesh.Store.CreateRoom(otherAdminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossSigner, crossKey := mintSigner(t)
+	otherLegacyKey := testKey(t)
+	if _, err := h.s.Mesh.EnrollNode(otherRoom.ID, otherLegacyKey, store.EnrollNodeOptions{Name: "other-workstation", HostKey: crossKey}); err != nil {
+		t.Fatal(err)
+	}
+	tkCross := extractEnrollTicket(t, mustRunSSH(t, dialSSH(t, h.addr, devSigner), "connect --name room-a-box"))
+	if outX, errX, codeX := runSSH(t, dialSSH(t, h.addr, crossSigner), "connect --enroll-only --ticket "+tkCross+" --name room-a-box"); codeX != 0 || errX != "" {
+		t.Fatalf("cross-room fresh enroll = (%d, err=%q, out=%q)", codeX, errX, outX)
+	}
+	if lr, ok, _ := h.s.Mesh.Store.Lookup(otherLegacyKey); !ok || lr.Room.ID != otherRoom.ID || lr.Node.Name != "other-workstation" {
+		t.Fatalf("otherRoom node unexpectedly mutated: (%+v, %v)", lr, ok)
+	}
+
+	//    Key already enrolled in otherRoom is rejected with ErrKeyTaken even if h.room has a node with matching HostKey.
+	takenSigner, takenKey := mintSigner(t)
+	if _, err := h.s.Mesh.EnrollNode(otherRoom.ID, takenKey, store.EnrollNodeOptions{Name: "taken-box"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, testKey(t), store.EnrollNodeOptions{Name: "matching-hk-local", HostKey: takenKey}); err != nil {
+		t.Fatal(err)
+	}
+	tkTaken := extractEnrollTicket(t, mustRunSSH(t, dialSSH(t, h.addr, devSigner), "connect"))
+	if outT, errT, codeT := runSSH(t, dialSSH(t, h.addr, takenSigner), "connect --enroll-only --ticket "+tkTaken); codeT != 1 || outT != "" || !strings.Contains(errT, "already belongs to room "+otherRoom.ID) {
+		t.Fatalf("ErrKeyTaken with matching HostKey = (%d, out=%q, err=%q)", codeT, outT, errT)
 	}
 }

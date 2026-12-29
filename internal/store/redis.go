@@ -633,16 +633,18 @@ func (s *Redis) RemoveNode(roomID, name string) (Node, error) {
 
 // EnrollNode enrolls keyLine as a node of roomID according to opts.
 // If keyLine is already a node of roomID, its existing record is returned
-// unchanged. When opts.ExpectedRev > 0, enrollment fails with ErrRevMismatch
-// unless the room is at opts.ExpectedRev.
-func (s *Redis) EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Node, error) {
+// unchanged. When opts.RotateMatchingHostKey is set and opts.HostKey matches
+// keyLine, a unique existing node in roomID with that HostKey is rotated
+// in-place to keyLine. When opts.ExpectedRev > 0, enrollment fails with
+// ErrRevMismatch unless the room is at opts.ExpectedRev.
+func (s *Redis) EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (EnrollNodeResult, error) {
 	in, err := prepareEnrollNode(keyLine, opts)
 	if err != nil {
-		return Node{}, err
+		return EnrollNodeResult{}, err
 	}
 	ctx, cancel := redisCtx()
 	defer cancel()
-	return writeRoom(s, ctx, roomID, in.key, func(r *Room, keyOwner string) (Node, roomDelta, error) {
+	return writeRoom(s, ctx, roomID, in.key, func(r *Room, keyOwner string) (EnrollNodeResult, roomDelta, error) {
 		return r.enrollNodeAtRev(in, opts.ExpectedRev, keyOwner, time.Now().UTC())
 	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }

@@ -64,6 +64,9 @@ type nodeDirectory interface {
 	lastNotes(keys []string) map[string]string
 	// delLastNote deletes any cached last-known note for node key (e.g. on revoke).
 	delLastNote(key string)
+	// moveLastNote migrates any cached last-known note (or liveNote when
+	// non-empty) from oldKey to newKey and deletes oldKey's cached note.
+	moveLastNote(oldKey, newKey, liveNote string)
 	// registration returns an opaque token identifying the latest known
 	// registration of key in roomID, or ("", false) when none is known.
 	registration(roomID, key string) (string, bool)
@@ -184,6 +187,22 @@ func (d *localDirectory) delLastNote(key string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.lastNote, key)
+}
+
+func (d *localDirectory) moveLastNote(oldKey, newKey, liveNote string) {
+	if oldKey == "" || newKey == "" || oldKey == newKey {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	note := proto.NormalizeNote(liveNote)
+	if note == "" {
+		note = d.lastNote[oldKey]
+	}
+	if note != "" {
+		d.lastNote[newKey] = note
+	}
+	delete(d.lastNote, oldKey)
 }
 
 func (d *localDirectory) get(roomID, key string) *Node {

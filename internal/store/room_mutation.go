@@ -201,13 +201,14 @@ func (r *Room) removeDevice(name string) (Device, roomDelta, error) {
 
 // addNodeInput is a validated AddNode / AddNodeWithOptions / EnrollNode request.
 type addNodeInput struct {
-	key           string
-	keyComment    string
-	name          string // "" derives the name (or reuses existing device name)
-	hostKey       string // optional SSH host key stored at enrollment time when Node.HostKey == ""
-	restricted    bool
-	upstream      string
-	suffixOnClash bool
+	key                   string
+	keyComment            string
+	name                  string // "" derives the name (or reuses existing device name)
+	hostKey               string // optional SSH host key stored at enrollment time when Node.HostKey == ""
+	restricted            bool
+	upstream              string
+	suffixOnClash         bool
+	rotateMatchingHostKey bool
 }
 
 // prepareAddNode normalizes keyLine and validates name when given.
@@ -240,10 +241,27 @@ func prepareEnrollNode(keyLine string, opts EnrollNodeOptions) (addNodeInput, er
 		return addNodeInput{}, err
 	}
 	in.hostKey = strings.TrimSpace(opts.HostKey)
+	if in.hostKey != "" {
+		if norm, err := NormalizeKey(in.hostKey); err == nil {
+			in.hostKey = norm
+		}
+	}
 	in.restricted = opts.Restricted
 	in.upstream = opts.Upstream
 	in.suffixOnClash = opts.SuffixOnClash
+	in.rotateMatchingHostKey = opts.RotateMatchingHostKey
 	return in, nil
+}
+
+func hostKeyMatches(stored, normKey string) bool {
+	if stored == "" || normKey == "" {
+		return false
+	}
+	if stored == normKey {
+		return true
+	}
+	norm, err := NormalizeKey(stored)
+	return err == nil && norm == normKey
 }
 
 // addNode adds in's key as a node of r.
@@ -294,10 +312,14 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 
 // enrollNode enrolls in's key as a node of r: idempotent no-op if already a
 // node of r (backfilling HostKey only when currently empty and in.hostKey is
-// non-empty), ErrKeyTaken if in another room.
-func (r *Room) enrollNode(in addNodeInput, keyOwner string, now time.Time) (Node, roomDelta, error) {
+// non-empty), ErrKeyTaken if in another room. When in.rotateMatchingHostKey is
+// set and in.hostKey == in.key, a unique existing node in r whose HostKey
+// matches in.key is rotated in-place (preserving its metadata and Restricted
+// policy, and honoring an explicit in.name rename when requested); multiple
+// matching nodes return ErrAmbiguousHostKey.
+func (r *Room) enrollNode(in addNodeInput, keyOwner string, now time.Time) (EnrollNodeResult, roomDelta, error) {
 	if keyOwner != "" && keyOwner != r.ID {
-		return Node{}, roomDelta{}, ErrKeyTaken
+		return EnrollNodeResult{}, roomDelta{}, ErrKeyTaken
 	}
 	if keyOwner == r.ID {
 		if idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Key == in.key }); idx >= 0 {
@@ -305,18 +327,69 @@ func (r *Room) enrollNode(in addNodeInput, keyOwner string, now time.Time) (Node
 			if n.HostKey == "" && in.hostKey != "" {
 				n.HostKey = in.hostKey
 				r.Nodes[idx] = n
-				return n, roomDelta{changed: true}, nil
+				return EnrollNodeResult{Node: n}, roomDelta{changed: true}, nil
 			}
-			return n, roomDelta{}, nil
+			return EnrollNodeResult{Node: n}, roomDelta{}, nil
 		}
 	}
-	return r.addNode(in, keyOwner, now)
+	if in.rotateMatchingHostKey && in.hostKey != "" && in.hostKey == in.key {
+		matchIdx := -1
+		for i, n := range r.Nodes {
+			if hostKeyMatches(n.HostKey, in.key) {
+				if matchIdx >= 0 {
+					return EnrollNodeResult{}, roomDelta{}, ErrAmbiguousHostKey
+				}
+				matchIdx = i
+			}
+		}
+		if matchIdx >= 0 {
+			return r.rotateMatchedHostKeyNode(matchIdx, in, keyOwner)
+		}
+	}
+	n, delta, err := r.addNode(in, keyOwner, now)
+	if err != nil {
+		return EnrollNodeResult{}, roomDelta{}, err
+	}
+	return EnrollNodeResult{Node: n}, delta, nil
+}
+
+// rotateMatchedHostKeyNode atomically rotates r.Nodes[idx] to in.key via
+// rotateNodeKey semantics, preserving Name (unless in.name requests a rename),
+// HostKey, Restricted, Upstream, Added, and Room.Devices membership.
+func (r *Room) rotateMatchedHostKeyNode(idx int, in addNodeInput, newKeyOwner string) (EnrollNodeResult, roomDelta, error) {
+	oldNode := r.Nodes[idx]
+	renamed := in.name != "" && in.name != oldNode.Name
+	if renamed && r.nameTakenByOther(in.name, in.key) {
+		return EnrollNodeResult{}, roomDelta{}, ErrNameTaken
+	}
+	n, delta, err := r.rotateNodeKey(rotateNodeKeyInput{
+		oldKey:          oldNode.Key,
+		newKey:          in.key,
+		newKeyIsEd25519: true,
+	}, newKeyOwner)
+	if err != nil {
+		return EnrollNodeResult{}, roomDelta{}, err
+	}
+	if n.HostKey != in.key {
+		n.HostKey = in.key
+		r.Nodes[idx] = n
+	}
+	if renamed {
+		n.Name = in.name
+		r.Nodes[idx] = n
+		sortNodes(r.Nodes)
+		if dIdx := slices.IndexFunc(r.Devices, func(d Device) bool { return d.Key == n.Key }); dIdx >= 0 {
+			r.Devices[dIdx].Name = in.name
+			sortDevices(r.Devices)
+		}
+	}
+	return EnrollNodeResult{Node: n, RotatedFrom: oldNode.Key}, delta, nil
 }
 
 // enrollNodeAtRev enforces expectedRev (when > 0) before enrolling in's key.
-func (r *Room) enrollNodeAtRev(in addNodeInput, expectedRev uint64, keyOwner string, now time.Time) (Node, roomDelta, error) {
+func (r *Room) enrollNodeAtRev(in addNodeInput, expectedRev uint64, keyOwner string, now time.Time) (EnrollNodeResult, roomDelta, error) {
 	if expectedRev > 0 && r.Rev != expectedRev {
-		return Node{}, roomDelta{}, ErrRevMismatch
+		return EnrollNodeResult{}, roomDelta{}, ErrRevMismatch
 	}
 	return r.enrollNode(in, keyOwner, now)
 }

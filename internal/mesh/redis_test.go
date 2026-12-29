@@ -1439,3 +1439,73 @@ func TestRedisDirectoryHolderServesFromRAM(t *testing.T) {
 		t.Fatalf("holder after forget = %+v, %v; want the lease from Redis", got, ok)
 	}
 }
+
+func TestRedisEnrollNodeRotateMatchingHostKeyMultiEdge(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+
+	legacyKey := newKey(t)
+	hostKey := newKey(t)
+	peerKey := f.addNode(t, a, "peer-box")
+	if _, err := a.EnrollNode(f.room, legacyKey, store.EnrollNodeOptions{
+		Name:       "workstation-a",
+		HostKey:    hostKey,
+		Restricted: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Connect both legacyKey (with a Note) and peerKey on edge B.
+	legacyNode := connectHello(t, b, legacyKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		Shell:    "herdr",
+		Note:     "edge-b workstation note",
+		Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+	})
+	waitFor(t, "legacy lease registered on b", func() bool {
+		l, ok := leaseOf(t, b, legacyKey)
+		return ok && l.EdgeID == "b"
+	})
+	peerNode := connectLeased(t, b, peerKey)
+
+	// Rotate matching HostKey on edge A.
+	rBefore, _, _ := a.Store.Room(f.room)
+	nd, err := a.EnrollNode(f.room, hostKey, store.EnrollNodeOptions{
+		ExpectedRev:           rBefore.Rev,
+		HostKey:               hostKey,
+		Restricted:            true, // must preserve Restricted=false
+		RotateMatchingHostKey: true,
+	})
+	if err != nil || nd.Key != hostKey || nd.Name != "workstation-a" || nd.Restricted {
+		t.Fatalf("a.EnrollNode(rotate) = (%+v, %v)", nd, err)
+	}
+
+	// Edge B reconciles room.changed, kicks legacyNode, and pushes updated caller keys to peerNode.
+	if got := recvKick(t, legacyNode); got != ErrMemberRevoke.Error() {
+		t.Fatalf("legacyNode kicked with %q, want %q", got, ErrMemberRevoke.Error())
+	}
+	timeout := time.AfterFunc(2*time.Second, func() { peerNode.sess.Close() })
+	defer timeout.Stop()
+	for {
+		msg, err := peerNode.ctrl.Recv()
+		if err != nil || msg.Type != proto.TypeKeys {
+			t.Fatalf("peer keys push = %+v, %v", msg, err)
+		}
+		if sameKeys(msg.AuthorizedKeys, f.admin, hostKey) {
+			break
+		}
+	}
+
+	// Redis note migrated from legacyKey to hostKey and visible from edge B.
+	if got, err := f.mr.Get(redisNodeNoteKey(hostKey)); err != nil || got != "edge-b workstation note" {
+		t.Fatalf("redis note for hostKey = (%q, %v), want %q", got, err, "edge-b workstation note")
+	}
+	if f.mr.Exists(redisNodeNoteKey(legacyKey)) {
+		t.Fatalf("redis note for legacyKey still exists")
+	}
+	if got := b.LastNotes([]string{hostKey})[hostKey]; got != "edge-b workstation note" {
+		t.Fatalf("b.LastNotes(hostKey) = %q, want %q", got, "edge-b workstation note")
+	}
+}

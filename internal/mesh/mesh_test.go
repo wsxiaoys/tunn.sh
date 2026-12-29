@@ -1779,3 +1779,169 @@ func TestTypeWelcomeAndTypeKeysIncludeSelfRestrictedAndSelfIsDevice(t *testing.T
 			gpuMsg.SelfRestricted, gpuMsg.SelfIsDevice)
 	}
 }
+
+func TestEnrollNodeRotateMatchingHostKey(t *testing.T) {
+	t.Parallel()
+
+	t.Run("online_node_only_kicked_note_migrated_and_peers_synced", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		peer := connectNode(t, f.m, f.gpu)
+
+		legacyKey := newKey(t)
+		hostKey := newKey(t)
+		if _, err := f.m.EnrollNode(f.room, legacyKey, store.EnrollNodeOptions{
+			Name:       "workstation-a",
+			HostKey:    hostKey,
+			Restricted: false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Record SSHSeen on legacyKey and connect it online with a Note.
+		detach := f.m.AttachSSH(legacyKey)
+		detach()
+		legacySess := connectHello(t, f.m, legacyKey, proto.Msg{
+			Type:     proto.TypeHello,
+			Platform: "linux/amd64",
+			Shell:    "herdr",
+			Note:     "primary dev box",
+			Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		})
+		// Drain peer's initial TypeKeys from enrolling legacyKey.
+		_ = recvUntilType(t, peer.ctrl, proto.TypeKeys)
+
+		rBefore, _, _ := f.m.Store.Room(f.room)
+		nd, err := f.m.EnrollNode(f.room, hostKey, store.EnrollNodeOptions{
+			ExpectedRev:           rBefore.Rev,
+			HostKey:               hostKey,
+			Restricted:            true, // must preserve existing Restricted=false
+			SuffixOnClash:         true,
+			RotateMatchingHostKey: true,
+		})
+		if err != nil {
+			t.Fatalf("Mesh.EnrollNode(rotate): %v", err)
+		}
+		if nd.Key != hostKey || nd.Name != "workstation-a" || nd.Restricted || nd.HostKey != hostKey {
+			t.Fatalf("rotated node = %+v, want workstation-a key=hostKey restricted=false", nd)
+		}
+
+		// Old live tunnel is kicked with ErrMemberRevoke.
+		kickMsg := recvUntilType(t, legacySess.ctrl, proto.TypeError)
+		if kickMsg.Error != ErrMemberRevoke.Error() {
+			t.Fatalf("old tunnel kick = %q, want %q", kickMsg.Error, ErrMemberRevoke.Error())
+		}
+
+		// Cached note migrated from legacyKey to hostKey.
+		notes := f.m.LastNotes([]string{legacyKey, hostKey})
+		if notes[hostKey] != "primary dev box" || notes[legacyKey] != "" {
+			t.Fatalf("LastNotes = %+v, want hostKey=%q legacyKey=\"\"", notes, "primary dev box")
+		}
+
+		// Old node-only key's SSHSeen was dropped.
+		if on, last := f.m.SSHSeen(legacyKey); on || !last.IsZero() {
+			t.Fatalf("SSHSeen(legacyKey) = (%v, %v), want (false, zero)", on, last)
+		}
+
+		// Peer receives updated TypeKeys containing hostKey and NOT legacyKey.
+		keysMsg := recvUntilType(t, peer.ctrl, proto.TypeKeys)
+		if !sameKeys(keysMsg.AuthorizedKeys, f.admin, f.mac, f.cpu, hostKey) {
+			t.Fatalf("peer AuthorizedKeys = %v, want [admin, mac, cpu, hostKey]", keysMsg.AuthorizedKeys)
+		}
+	})
+
+	t.Run("dual_device_online_kicked_with_no_longer_node_and_preserves_device_seen", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		peer := connectNode(t, f.m, f.gpu)
+
+		hostKey := newKey(t)
+		if _, err := f.m.EnrollNode(f.room, f.admin, store.EnrollNodeOptions{
+			Name:       "workstation-b",
+			HostKey:    hostKey,
+			Restricted: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		detach := f.m.AttachSSH(f.admin)
+		detach()
+		dualSess := connectHello(t, f.m, f.admin, proto.Msg{
+			Type:     proto.TypeHello,
+			Platform: "darwin/arm64",
+			Shell:    "herdr",
+			Note:     "dual role laptop",
+			Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		})
+		_ = recvUntilType(t, peer.ctrl, proto.TypeKeys)
+
+		rBefore, _, _ := f.m.Store.Room(f.room)
+		nd, err := f.m.EnrollNode(f.room, hostKey, store.EnrollNodeOptions{
+			ExpectedRev:           rBefore.Rev,
+			HostKey:               hostKey,
+			Restricted:            false, // must preserve Restricted=true
+			RotateMatchingHostKey: true,
+		})
+		if err != nil {
+			t.Fatalf("Mesh.EnrollNode(rotate dual): %v", err)
+		}
+		if nd.Key != hostKey || nd.Name != "workstation-b" || !nd.Restricted {
+			t.Fatalf("rotated dual node = %+v", nd)
+		}
+
+		// Old live tunnel is kicked with ErrNoLongerNode (still a Device).
+		kickMsg := recvUntilType(t, dualSess.ctrl, proto.TypeError)
+		if kickMsg.Error != ErrNoLongerNode.Error() {
+			t.Fatalf("dual tunnel kick = %q, want %q", kickMsg.Error, ErrNoLongerNode.Error())
+		}
+		// Note migrated to hostKey.
+		if got := f.m.LastNotes([]string{hostKey})[hostKey]; got != "dual role laptop" {
+			t.Fatalf("LastNotes(hostKey) = %q, want %q", got, "dual role laptop")
+		}
+		// Device SSHSeen is preserved for f.admin.
+		if _, last := f.m.SSHSeen(f.admin); last.IsZero() {
+			t.Fatalf("SSHSeen(admin) was unexpectedly dropped")
+		}
+		// Peer still authorizes f.admin (Device) and does NOT add restricted hostKey.
+		keysMsg := recvUntilType(t, peer.ctrl, proto.TypeKeys)
+		if !sameKeys(keysMsg.AuthorizedKeys, f.admin, f.mac, f.cpu) {
+			t.Fatalf("peer AuthorizedKeys = %v, want [admin, mac, cpu]", keysMsg.AuthorizedKeys)
+		}
+	})
+
+	t.Run("offline_node_note_preserved_across_rotation", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		legacyKey := newKey(t)
+		hostKey := newKey(t)
+		if _, err := f.m.EnrollNode(f.room, legacyKey, store.EnrollNodeOptions{
+			Name:    "offline-box",
+			HostKey: hostKey,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sess := connectHello(t, f.m, legacyKey, proto.Msg{
+			Type:     proto.TypeHello,
+			Platform: "linux/amd64",
+			Shell:    "herdr",
+			Note:     "offline cached note",
+			Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		})
+		_ = sess.sess.Close()
+		<-sess.done
+
+		if got := f.m.LastNotes([]string{legacyKey})[legacyKey]; got != "offline cached note" {
+			t.Fatalf("pre-rotate LastNotes = %q", got)
+		}
+		nd, err := f.m.EnrollNode(f.room, hostKey, store.EnrollNodeOptions{
+			HostKey:               hostKey,
+			Restricted:            true,
+			RotateMatchingHostKey: true,
+		})
+		if err != nil || nd.Name != "offline-box" || nd.Restricted {
+			t.Fatalf("EnrollNode(rotate offline) = (%+v, %v)", nd, err)
+		}
+		notes := f.m.LastNotes([]string{legacyKey, hostKey})
+		if notes[hostKey] != "offline cached note" || notes[legacyKey] != "" {
+			t.Fatalf("post-rotate LastNotes = %+v", notes)
+		}
+	})
+}

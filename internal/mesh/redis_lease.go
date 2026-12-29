@@ -293,6 +293,36 @@ func (d *redisDirectory) delLastNote(key string) {
 	}
 }
 
+// moveLastNote migrates tunn:node:<oldKey>:note (or liveNote when non-empty)
+// to tunn:node:<newKey>:note and deletes the old key.
+func (d *redisDirectory) moveLastNote(oldKey, newKey, liveNote string) {
+	if oldKey == "" || newKey == "" || oldKey == newKey {
+		return
+	}
+	d.local.moveLastNote(oldKey, newKey, liveNote)
+	ctx, cancel := redisCtx()
+	defer cancel()
+	note := proto.NormalizeNote(liveNote)
+	if note == "" {
+		if raw, err := d.c.Get(ctx, redisNodeNoteKey(oldKey)).Result(); err == nil {
+			note = proto.NormalizeNote(raw)
+		}
+	}
+	if note != "" {
+		if _, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
+			p.Set(ctx, redisNodeNoteKey(newKey), note, noteCacheTTL)
+			p.Del(ctx, redisNodeNoteKey(oldKey))
+			return nil
+		}); err != nil {
+			slog.Warn("mesh redis migrate node note failed", "err", err)
+		}
+		return
+	}
+	if err := d.c.Del(ctx, redisNodeNoteKey(oldKey)).Err(); err != nil {
+		slog.Warn("mesh redis del node note failed", "err", err)
+	}
+}
+
 func (d *redisDirectory) get(roomID, key string) *Node { return d.local.get(roomID, key) }
 
 func (d *redisDirectory) inRoom(roomID string) []*Node { return d.local.inRoom(roomID) }

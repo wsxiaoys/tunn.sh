@@ -601,7 +601,7 @@ func TestRedisEnrollNodeAtRev(t *testing.T) {
 	}
 	k5 := newKey(t)
 	n5, err := cache.EnrollNode(room.ID, k5, EnrollNodeOptions{ExpectedRev: r.Rev, Name: "rig-redis"})
-	if err != nil || n5.Name != "rig-redis" {
+	if err != nil || n5.Node.Name != "rig-redis" {
 		t.Fatalf("Cache.EnrollNode(named) = (%+v, %v), want rig-redis", n5, err)
 	}
 	if _, err := cache.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "rig-redis"}); !errors.Is(err, ErrNameTaken) {
@@ -626,7 +626,7 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnrollNode(restricted=true): %v", err)
 	}
-	if !nd.Restricted {
+	if !nd.Node.Restricted {
 		t.Fatalf("returned node Restricted = false, want true")
 	}
 	if res, ok, err := s.Lookup(kRestricted); err != nil || !ok || !res.IsNode() || !res.Node.Restricted {
@@ -639,7 +639,7 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-enroll kRestricted(false): %v", err)
 	}
-	if !nd2.Restricted {
+	if !nd2.Node.Restricted {
 		t.Fatalf("re-enroll kRestricted(false) changed Restricted to false, want preserved true")
 	}
 	rAfter, _, _ := s.Room(room.ID)
@@ -653,7 +653,7 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnrollNode: %v", err)
 	}
-	if un.Restricted {
+	if un.Node.Restricted {
 		t.Fatalf("EnrollNode Restricted = true, want false")
 	}
 	rBefore, _, _ = s.Room(room.ID)
@@ -661,7 +661,7 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-enroll kUnrestricted(true): %v", err)
 	}
-	if un2.Restricted {
+	if un2.Node.Restricted {
 		t.Fatalf("re-enroll kUnrestricted(true) changed Restricted to true, want preserved false")
 	}
 	rAfter, _, _ = s.Room(room.ID)
@@ -678,7 +678,7 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Cache.EnrollNode(restricted=true): %v", err)
 	}
-	if !cnd.Restricted {
+	if !cnd.Node.Restricted {
 		t.Fatalf("Cache.EnrollNode returned Restricted=false, want true")
 	}
 	if res, ok, err := cache.Lookup(kCached); err != nil || !ok || !res.IsNode() || !res.Node.Restricted {
@@ -706,7 +706,7 @@ func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
 		Upstream:      "now",
 		SuffixOnClash: true,
 	})
-	if err != nil || n1.Name != "sb-a1b2" || !n1.Restricted || n1.Upstream != "now/sb-a1b2" {
+	if err != nil || n1.Node.Name != "sb-a1b2" || !n1.Node.Restricted || n1.Node.Upstream != "now/sb-a1b2" {
 		t.Fatalf("n1 = (%+v, %v), want name=sb-a1b2 restricted=true upstream=now/sb-a1b2", n1, err)
 	}
 
@@ -717,7 +717,7 @@ func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
 		Upstream:      "now",
 		SuffixOnClash: true,
 	})
-	if err != nil || n2.Name != "sb-a1b2-1" || !n2.Restricted || n2.Upstream != "now/sb-a1b2" {
+	if err != nil || n2.Node.Name != "sb-a1b2-1" || !n2.Node.Restricted || n2.Node.Upstream != "now/sb-a1b2" {
 		t.Fatalf("n2 = (%+v, %v), want name=sb-a1b2-1 restricted=true upstream=now/sb-a1b2", n2, err)
 	}
 
@@ -727,7 +727,7 @@ func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
 		Restricted:    true,
 		SuffixOnClash: true,
 	})
-	if err != nil || n1Again.Name != "sb-a1b2" || n1Again.Upstream != "now/sb-a1b2" {
+	if err != nil || n1Again.Node.Name != "sb-a1b2" || n1Again.Node.Upstream != "now/sb-a1b2" {
 		t.Fatalf("re-enroll k1 = (%+v, %v), want preserved name=sb-a1b2 upstream=now/sb-a1b2", n1Again, err)
 	}
 
@@ -811,4 +811,89 @@ func TestRedisEnrollNodeHostKey(t *testing.T) {
 	t.Parallel()
 	_, s := newRedis(t)
 	testEnrollNodeHostKey(t, s)
+}
+
+func TestRedisEnrollNodeRotateMatchingHostKeyAndIndex(t *testing.T) {
+	t.Parallel()
+	mr, s := newRedis(t)
+	testEnrollNodeRotateMatchingHostKey(t, s)
+
+	// Explicit Redis tunn:key:* and store.Cache live-read assertions for both
+	// dual Device+Node and Node-only in-place HostKey rotation.
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	cache := NewCache(NewRedis(client, "edge-1"))
+	cache.Resync()
+
+	dualKey := newKey(t)
+	room, err := cache.CreateRoomWithName(dualKey, "workstation-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyA := newKey(t)
+	if _, err := cache.EnrollNode(room.ID, dualKey, EnrollNodeOptions{
+		Name:       "workstation-a",
+		HostKey:    hostKeyA,
+		Restricted: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rotate dual Device+Node key via matching HostKey: tunn:key:<dualKey> stays indexed.
+	r1, _, _ := cache.Room(room.ID)
+	rotDual, err := cache.EnrollNode(room.ID, hostKeyA, EnrollNodeOptions{
+		ExpectedRev:           r1.Rev,
+		HostKey:               hostKeyA,
+		Restricted:            true,
+		RotateMatchingHostKey: true,
+	})
+	if err != nil || rotDual.RotatedFrom != dualKey || rotDual.Node.Restricted || rotDual.Node.Name != "workstation-a" {
+		t.Fatalf("Cache.EnrollNode(rotate dual) = (%+v, %v)", rotDual, err)
+	}
+	if got, err := mr.Get(redisKeyKey(dualKey)); err != nil || got != room.ID {
+		t.Fatalf("tunn:key:<dualKey> = (%q, %v), want %q", got, err, room.ID)
+	}
+	if got, err := mr.Get(redisKeyKey(hostKeyA)); err != nil || got != room.ID {
+		t.Fatalf("tunn:key:<hostKeyA> = (%q, %v), want %q", got, err, room.ID)
+	}
+	if lr, ok, err := cache.Lookup(dualKey); err != nil || !ok || !lr.IsDevice() || lr.IsNode() {
+		t.Fatalf("Cache.Lookup(dualKey) = (%+v, %v, %v), want Device-only", lr, ok, err)
+	}
+	if lr, ok, err := cache.Lookup(hostKeyA); err != nil || !ok || lr.IsDevice() || !lr.IsNode() || lr.Node.Name != "workstation-a" {
+		t.Fatalf("Cache.Lookup(hostKeyA) = (%+v, %v, %v), want Node-only workstation-a", lr, ok, err)
+	}
+
+	// Rotate Node-only key via matching HostKey: old tunn:key:<oldNodeKey> MUST be deleted.
+	oldNodeKey := newKey(t)
+	hostKeyB := newKey(t)
+	if _, err := cache.EnrollNode(room.ID, oldNodeKey, EnrollNodeOptions{
+		Name:       "workstation-b",
+		HostKey:    hostKeyB,
+		Restricted: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r2, _, _ := cache.Room(room.ID)
+	rotNode, err := cache.EnrollNode(room.ID, hostKeyB, EnrollNodeOptions{
+		ExpectedRev:           r2.Rev,
+		Name:                  "workstation-b-renamed",
+		HostKey:               hostKeyB,
+		Restricted:            true,
+		RotateMatchingHostKey: true,
+	})
+	if err != nil || rotNode.RotatedFrom != oldNodeKey || rotNode.Node.Name != "workstation-b-renamed" || rotNode.Node.Restricted {
+		t.Fatalf("Cache.EnrollNode(rotate node-only) = (%+v, %v)", rotNode, err)
+	}
+	if mr.Exists(redisKeyKey(oldNodeKey)) {
+		t.Fatalf("tunn:key:<oldNodeKey> still exists after node-only HostKey rotation")
+	}
+	if got, err := mr.Get(redisKeyKey(hostKeyB)); err != nil || got != room.ID {
+		t.Fatalf("tunn:key:<hostKeyB> = (%q, %v), want %q", got, err, room.ID)
+	}
+	if lr, ok, err := cache.Lookup(oldNodeKey); err != nil || ok {
+		t.Fatalf("Cache.Lookup(oldNodeKey) = (%+v, %v, %v), want miss", lr, ok, err)
+	}
+	if lr, ok, err := cache.Lookup(hostKeyB); err != nil || !ok || !lr.IsNode() || lr.Node.Name != "workstation-b-renamed" {
+		t.Fatalf("Cache.Lookup(hostKeyB) = (%+v, %v, %v), want workstation-b-renamed", lr, ok, err)
+	}
 }

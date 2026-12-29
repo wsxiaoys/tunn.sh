@@ -141,15 +141,40 @@ func (m *Mesh) RemoveNode(roomID, name string) error {
 }
 
 // EnrollNode authorizes key as a node of roomID according to opts, pushes
-// updated caller-key sets to online nodes, and notifies room watchers.
+// updated caller-key sets to online nodes, and notifies room watchers. When
+// opts.RotateMatchingHostKey rotates an existing node in-place, the old live
+// tunnel (if online on this edge) is disconnected and its cached note is
+// migrated to the new key.
 func (m *Mesh) EnrollNode(roomID, key string, opts store.EnrollNodeOptions) (store.Node, error) {
-	nd, err := m.Store.EnrollNode(roomID, key, opts)
+	res, err := m.Store.EnrollNode(roomID, key, opts)
 	if err != nil {
-		return nd, err
+		return store.Node{}, err
+	}
+	if oldKey := res.RotatedFrom; oldKey != "" && oldKey != res.Node.Key {
+		var isDevice bool
+		if room, ok, rerr := m.Store.Room(roomID); rerr == nil && ok {
+			_, isDevice = room.DeviceByKey(oldKey)
+		}
+		var liveNote string
+		oldNode := m.node(roomID, oldKey)
+		if oldNode != nil {
+			liveNote = oldNode.Note()
+		}
+		m.nodes.moveLastNote(oldKey, res.Node.Key, liveNote)
+		if oldNode != nil {
+			if isDevice {
+				oldNode.kick(ErrNoLongerNode.Error())
+			} else {
+				oldNode.kick(ErrMemberRevoke.Error())
+			}
+		}
+		if !isDevice {
+			m.dropSeen(oldKey)
+		}
 	}
 	m.syncKeys(roomID)
 	m.changed(roomID)
-	return nd, nil
+	return res.Node, nil
 }
 
 // RotateNodeKey atomically rotates a node's room-member key from oldKey to

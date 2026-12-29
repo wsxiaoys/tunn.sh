@@ -30,14 +30,15 @@ import (
 
 // Errors returned by Store.
 var (
-	ErrNoRoom      = errors.New("room not found")
-	ErrNoMember    = errors.New("member not found")
-	ErrKeyTaken    = errors.New("key already belongs to a room")
-	ErrNameTaken   = errors.New("name already used in this room")
-	ErrBadName     = errors.New("name must be 1-32 chars of a-z 0-9 -, not starting or ending with -")
-	ErrLastDevice  = errors.New("cannot remove the room's last device key")
-	ErrRoomCreated = errors.New("key already has a room")
-	ErrRevMismatch = errors.New("store: room revision mismatch")
+	ErrNoRoom           = errors.New("room not found")
+	ErrNoMember         = errors.New("member not found")
+	ErrKeyTaken         = errors.New("key already belongs to a room")
+	ErrNameTaken        = errors.New("name already used in this room")
+	ErrBadName          = errors.New("name must be 1-32 chars of a-z 0-9 -, not starting or ending with -")
+	ErrLastDevice       = errors.New("cannot remove the room's last device key")
+	ErrRoomCreated      = errors.New("key already has a room")
+	ErrRevMismatch      = errors.New("store: room revision mismatch")
+	ErrAmbiguousHostKey = errors.New("multiple nodes in this room share this host key")
 	// ErrUnavailable is what Lookup and Room wrap when the store could not
 	// be read (Redis down): not an answer about the key or the room. Its
 	// text is what a caller is told; the wrapped detail is for the log.
@@ -265,7 +266,7 @@ type Store interface {
 	SetNodeHostKey(roomID, key, hostKey string) (Node, error)
 	RotateNodeKey(roomID, oldKey, newKey string) (Node, error)
 	RemoveNode(roomID, name string) (Node, error)
-	EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Node, error)
+	EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (EnrollNodeResult, error)
 
 	CloseRoom(roomID string) (Room, error)
 	// Warnings found while loading (skipped entries, device-less rooms).
@@ -301,12 +302,21 @@ func (r EditNodeResult) Changed() bool {
 // node at any revision with a derived name, unrestricted, no upstream, and
 // failing with ErrNameTaken if an explicit Name collides.
 type EnrollNodeOptions struct {
-	ExpectedRev   uint64 // 0 = skip revision CAS check; > 0 requires Room.Rev == ExpectedRev
-	Name          string // "" derives the name (or reuses existing device name)
-	HostKey       string // optional SSH host key (authorized_keys format); stored when Node.HostKey == ""
-	Restricted    bool   // sets Node.Restricted for newly enrolled nodes
-	Upstream      string // optional exec upstream key (stored as "<upstream>/<upstream-name>") or pre-formatted handle for newly enrolled nodes
-	SuffixOnClash bool   // when Name is taken by another key, append a suffix instead of returning ErrNameTaken
+	ExpectedRev           uint64 // 0 = skip revision CAS check; > 0 requires Room.Rev == ExpectedRev
+	Name                  string // "" derives the name (or reuses existing device name)
+	HostKey               string // optional SSH host key (authorized_keys format); stored when Node.HostKey == ""
+	Restricted            bool   // sets Node.Restricted for newly enrolled nodes
+	Upstream              string // optional exec upstream key (stored as "<upstream>/<upstream-name>") or pre-formatted handle for newly enrolled nodes
+	SuffixOnClash         bool   // when Name is taken by another key, append a suffix instead of returning ErrNameTaken
+	RotateMatchingHostKey bool   // when HostKey matches normalized keyLine and a unique node in the room has that HostKey, rotate it in-place instead of creating a duplicate
+}
+
+// EnrollNodeResult reports the enrolled or in-place rotated node. When
+// RotateMatchingHostKey rotated an existing node in-place, RotatedFrom holds
+// the node's previous normalized auth key (empty otherwise).
+type EnrollNodeResult struct {
+	Node        Node
+	RotatedFrom string
 }
 
 // PushEndpoint is a paired app's registered push notification endpoint.
@@ -729,14 +739,16 @@ func (s *Local) RemoveNode(roomID, name string) (Node, error) {
 
 // EnrollNode enrolls keyLine as a node of roomID according to opts.
 // If keyLine is already a node of roomID, its existing record is returned
-// unchanged. When opts.ExpectedRev > 0, enrollment fails with ErrRevMismatch
-// unless the room is at opts.ExpectedRev.
-func (s *Local) EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Node, error) {
+// unchanged. When opts.RotateMatchingHostKey is set and opts.HostKey matches
+// keyLine, a unique existing node in roomID with that HostKey is rotated
+// in-place to keyLine. When opts.ExpectedRev > 0, enrollment fails with
+// ErrRevMismatch unless the room is at opts.ExpectedRev.
+func (s *Local) EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (EnrollNodeResult, error) {
 	in, err := prepareEnrollNode(keyLine, opts)
 	if err != nil {
-		return Node{}, err
+		return EnrollNodeResult{}, err
 	}
-	return mutateLocal(s, roomID, in.key, func(r *Room, keyOwner string) (Node, roomDelta, error) {
+	return mutateLocal(s, roomID, in.key, func(r *Room, keyOwner string) (EnrollNodeResult, roomDelta, error) {
 		return r.enrollNodeAtRev(in, opts.ExpectedRev, keyOwner, time.Now().UTC())
 	})
 }
