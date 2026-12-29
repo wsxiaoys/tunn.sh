@@ -9,6 +9,8 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keycap.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_paste_key.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:vt/vt.dart';
 
@@ -31,12 +33,15 @@ void main() {
     VoidCallback? onUpload,
     bool hasRecentScreenshot = false,
     VoidCallback? onUploadLongPress,
+    AppPalette palette = AppPalette.catppuccin,
+    Brightness brightness = Brightness.dark,
+    bool? useNativePasteControl,
   }) {
     final bar = TerminalKeyboardBar(
       controller: controller,
       focusNode: focusNode,
-      palette: AppPalette.catppuccin,
-      brightness: Brightness.dark,
+      palette: palette,
+      brightness: brightness,
       rows: rows,
       inputLineActive: inputLineActive,
       keyboardUp: keyboardUp,
@@ -45,6 +50,7 @@ void main() {
       onUpload: onUpload,
       hasRecentScreenshot: hasRecentScreenshot,
       onUploadLongPress: onUploadLongPress,
+      useNativePasteControl: useNativePasteControl,
     );
     return MaterialApp(
       home: Scaffold(
@@ -82,6 +88,9 @@ void main() {
     VoidCallback? onUpload,
     bool hasRecentScreenshot = false,
     VoidCallback? onUploadLongPress,
+    AppPalette palette = AppPalette.catppuccin,
+    Brightness brightness = Brightness.dark,
+    bool? useNativePasteControl,
   }) async {
     tester.view.physicalSize = viewport;
     tester.view.devicePixelRatio = 1.0;
@@ -114,6 +123,9 @@ void main() {
         onUpload: onUpload,
         hasRecentScreenshot: hasRecentScreenshot,
         onUploadLongPress: onUploadLongPress,
+        palette: palette,
+        brightness: brightness,
+        useNativePasteControl: useNativePasteControl,
       ),
     );
     return (
@@ -1122,6 +1134,293 @@ group('partitionTerminalKeyboardItems', () {
       );
     });
   });
+  });
+
+  group('iOS native UIPasteControl paste key', () {
+    Future<void> dispatchNativePasteCall(
+      WidgetTester tester,
+      int viewId,
+      String method, [
+      Object? arguments,
+    ]) async {
+      final channelName = terminalIosPasteControlChannelName(viewId);
+      final encoded = const StandardMethodCodec().encodeMethodCall(
+        MethodCall(method, arguments),
+      );
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        channelName,
+        encoded,
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    ({List<Map<Object?, Object?>> creates, int? Function() lastViewId})
+    mockPlatformViews(WidgetTester tester) {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final creates = <Map<Object?, Object?>>[];
+      int? lastViewId;
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views, (
+        call,
+      ) async {
+        if (call.method == 'create') {
+          final args = Map<Object?, Object?>.from(call.arguments as Map);
+          creates.add(args);
+          lastViewId = args['id'] as int;
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          SystemChannels.platform_views,
+          null,
+        ),
+      );
+      return (creates: creates, lastViewId: () => lastViewId);
+    }
+
+    testWidgets(
+      'mounts UiKitView with matching keycap bounds and delivers pasted text without calling Clipboard.getData',
+      (tester) async {
+        final pv = mockPlatformViews(tester);
+        final messenger = tester.binding.defaultBinaryMessenger;
+        var clipboardReads = 0;
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (
+          call,
+        ) async {
+          if (call.method == 'Clipboard.getData') {
+            clipboardReads += 1;
+          }
+          return null;
+        });
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          ),
+        );
+
+        final (:session, controller: _, :focusNode) = await pumpBar(
+          tester,
+          hostName: 'ovis-ios-paste',
+          connect: true,
+          withFocusWrapper: true,
+          useNativePasteControl: true,
+        );
+        await tester.pump();
+
+        expect(find.byKey(keyboardBarPasteKey), findsOneWidget);
+        expect(find.byIcon(Icons.content_paste_rounded), findsNothing);
+        final uiKitViewFinder = find.byType(UiKitView);
+        expect(uiKitViewFinder, findsOneWidget);
+
+        // Keycap outer box matches neighboring icon keys (44x36), and the
+        // embedded UiKitView sits cleanly inside the 1pt border (42x34).
+        final outerContainer = find
+            .descendant(
+              of: find.byKey(keyboardBarPasteKey),
+              matching: find.byType(Container),
+            )
+            .first;
+        expect(
+          tester.getSize(outerContainer),
+          const Size(
+            terminalKeyboardIconKeyMinWidth,
+            terminalKeyboardKeyHeight,
+          ),
+        );
+        expect(
+          tester.getSize(uiKitViewFinder),
+          const Size(
+            terminalKeyboardIconKeyMinWidth - 2,
+            terminalKeyboardKeyHeight - 2,
+          ),
+        );
+
+        final uiKitView = tester.widget<UiKitView>(uiKitViewFinder);
+        expect(uiKitView.viewType, terminalIosPasteControlViewType);
+        final params = Map<String, Object?>.from(
+          uiKitView.creationParams as Map,
+        );
+        expect(
+          params['foregroundColor'],
+          AppPalette.catppuccin.foregroundFor(Brightness.dark).toARGB32(),
+        );
+        expect(
+          params['backgroundColor'],
+          terminalKeycapColor(
+            AppPalette.catppuccin,
+            Brightness.dark,
+          ).toARGB32(),
+        );
+        expect(params['cornerRadius'], terminalKeyboardKeyRadius - 1);
+        expect(params['isDark'], isTrue);
+
+        final viewId = pv.lastViewId();
+        expect(viewId, isNotNull);
+
+        await dispatchNativePasteCall(tester, viewId!, 'onPaste', 'ls -la');
+        final sent = String.fromCharCodes(session.sent.expand((c) => c));
+        expect(sent, contains('ls -la'));
+        expect(clipboardReads, 0);
+        expect(focusNode.hasFocus, isTrue);
+      },
+    );
+
+    testWidgets(
+      'empty or null native paste payload is a safe no-op and respects inputLineActive focus semantics',
+      (tester) async {
+        final pv = mockPlatformViews(tester);
+        final (:session, controller: _, :focusNode) = await pumpBar(
+          tester,
+          hostName: 'ovis-ios-paste-empty',
+          connect: true,
+          withFocusWrapper: true,
+          inputLineActive: true,
+          useNativePasteControl: true,
+        );
+        await tester.pump();
+
+        final viewId = pv.lastViewId()!;
+        await dispatchNativePasteCall(tester, viewId, 'onPaste');
+        await dispatchNativePasteCall(tester, viewId, 'onPaste', '');
+        expect(session.sent, isEmpty);
+        expect(focusNode.hasFocus, isFalse);
+
+        // Non-empty paste in inputLineActive mode pastes without pulling up
+        // the terminal focus / soft keyboard.
+        await dispatchNativePasteCall(tester, viewId, 'onPaste', 'pwd');
+        final sent = String.fromCharCodes(session.sent.expand((c) => c));
+        expect(sent, contains('pwd'));
+        expect(focusNode.hasFocus, isFalse);
+      },
+    );
+
+    testWidgets(
+      'syncs updated style tokens over the per-view channel when palette or brightness changes',
+      (tester) async {
+        final pv = mockPlatformViews(tester);
+        final (session: _, :controller, :focusNode) = await pumpBar(
+          tester,
+          hostName: 'ovis-ios-paste-theme',
+          palette: AppPalette.tunn,
+          useNativePasteControl: true,
+        );
+        await tester.pump();
+
+        final viewId = pv.lastViewId()!;
+        final styleCalls = <Map<String, Object?>>[];
+        final channel = MethodChannel(
+          terminalIosPasteControlChannelName(viewId),
+        );
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          (call) async {
+            if (call.method == 'updateStyle') {
+              styleCalls.add(Map<String, Object?>.from(call.arguments as Map));
+            }
+            return null;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            channel,
+            null,
+          ),
+        );
+
+        // Re-pumping with identical style sends nothing.
+        await tester.pumpWidget(
+          buildBar(
+            controller,
+            focusNode,
+            palette: AppPalette.tunn,
+            useNativePasteControl: true,
+          ),
+        );
+        await tester.pump();
+        expect(styleCalls, isEmpty);
+
+        // Switching to light mode pushes updated light colors.
+        await tester.pumpWidget(
+          buildBar(
+            controller,
+            focusNode,
+            palette: AppPalette.tunn,
+            brightness: Brightness.light,
+            useNativePasteControl: true,
+          ),
+        );
+        await tester.pump();
+        expect(styleCalls, hasLength(1));
+        expect(
+          styleCalls.single['foregroundColor'],
+          AppPalette.tunn.foregroundFor(Brightness.light).toARGB32(),
+        );
+        expect(
+          styleCalls.single['backgroundColor'],
+          terminalKeycapColor(AppPalette.tunn, Brightness.light).toARGB32(),
+        );
+        expect(styleCalls.single['isDark'], isFalse);
+      },
+    );
+
+    testWidgets(
+      'onFallbackPaste reads Clipboard.getData and non-iOS empty clipboard is a no-op',
+      (tester) async {
+        final pv = mockPlatformViews(tester);
+        final messenger = tester.binding.defaultBinaryMessenger;
+        String? clipboardText = 'fallback-text';
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (
+          call,
+        ) async {
+          if (call.method == 'Clipboard.getData') {
+            return clipboardText == null
+                ? null
+                : <String, dynamic>{'text': clipboardText};
+          }
+          return null;
+        });
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          ),
+        );
+
+        final (:session, :controller, :focusNode) = await pumpBar(
+          tester,
+          hostName: 'ovis-ios-paste-fallback',
+          connect: true,
+          useNativePasteControl: true,
+        );
+        await tester.pump();
+
+        final viewId = pv.lastViewId()!;
+        await dispatchNativePasteCall(tester, viewId, 'onFallbackPaste');
+        await pumpTransition(tester);
+        expect(
+          String.fromCharCodes(session.sent.expand((c) => c)),
+          contains('fallback-text'),
+        );
+
+        // Non-iOS path with empty clipboard stays a safe no-op.
+        clipboardText = null;
+        session.sent.clear();
+        await tester.pumpWidget(
+          buildBar(
+            controller,
+            focusNode,
+            useNativePasteControl: false,
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(UiKitView), findsNothing);
+        await tester.tap(find.byIcon(Icons.content_paste_rounded));
+        await pumpTransition(tester);
+        expect(session.sent, isEmpty);
+      },
+    );
   });
 }
 

@@ -24,6 +24,9 @@ const keyboardBarTabKey = Key('keyboardBarTab');
 /// The Enter key in the standard keyboard bar.
 const keyboardBarEnterKey = Key('keyboardBarEnter');
 
+/// The Paste key in the standard keyboard bar.
+const keyboardBarPasteKey = Key('keyboardBarPaste');
+
 /// Identifies the 2-row quick-reply keypad shown while an agent is blocked.
 const keyboardBarBlockedKeypadKey = Key('keyboardBarBlockedKeypad');
 
