@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"tunn.sh/internal/selfupdate"
 )
@@ -22,7 +23,9 @@ func stageBinary(t *testing.T, body []byte) ([]string, string, string) {
 	if err := os.WriteFile(payload, body, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ssh := []string{testExe(t), syncTestHelperArg + "cat", payload, "--"}
+	// TestDownloadBinaryPreflight skips Windows and runs POSIX scripts; using
+	// /bin/sh avoids re-execing the Go test binary (~1s/call under -race).
+	ssh := []string{"/bin/sh", "-c", `cat "$1"`, "sh", payload}
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD-CACHE-BINARY"), 0o755); err != nil {
 		t.Fatal(err)
@@ -51,6 +54,8 @@ func TestDownloadBinaryPreflight(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX #!/bin/sh scripts; Windows preflight is exercised via selfupdate")
 	}
+	// Required when downloadURL is "": selfupdate.Download refuses command
+	// fallback while AllowedURLPrefix is non-empty.
 	oldPrefix := selfupdate.AllowedURLPrefix
 	selfupdate.AllowedURLPrefix = ""
 	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
@@ -58,21 +63,36 @@ func TestDownloadBinaryPreflight(t *testing.T) {
 	// which can hit Linux ETXTBSY (golang/go#22315) under concurrent forks.
 	platform := runtime.GOOS + "/" + runtime.GOARCH
 	cases := []struct {
-		name    string
-		body    string
-		wantErr bool
+		name             string
+		body             string
+		wantErr          bool
+		preflightTimeout time.Duration
 	}{
-		{"working binary", "#!/bin/sh\nexit 0\n", false},
-		{"non-zero exit", "#!/bin/sh\nexit 1\n", true},
-		{"not a program", "this is not an executable\n", true},
-		{"hangs past the deadline", "#!/bin/sh\nexec sleep 30\n", true},
+		{"working binary", "#!/bin/sh\nexit 0\n", false, 0},
+		{"non-zero exit", "#!/bin/sh\nexit 1\n", true, 0},
+		{"not a program", "this is not an executable\n", true, 0},
+		{"hangs past the deadline", "#!/bin/sh\nexec sleep 30\n", true, 250 * time.Millisecond},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.preflightTimeout > 0 {
+				orig := preflightCheck
+				t.Cleanup(func() { preflightCheck = orig })
+				preflightCheck = func(ctx context.Context, path string) error {
+					pctx, cancel := context.WithTimeout(ctx, tc.preflightTimeout)
+					defer cancel()
+					return orig(pctx, path)
+				}
+			}
 			sshCmd, dir, bin := stageBinary(t, []byte(tc.body))
 			err := downloadBinary(context.Background(), sshCmd, "tunn.sh", platform, dir, shaOf([]byte(tc.body)), "")
-			if tc.wantErr && err == nil {
-				t.Fatal("downloadBinary accepted a binary that fails the pre-flight check")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("downloadBinary accepted a binary that fails the pre-flight check")
+				}
+				if !strings.Contains(err.Error(), "pre-flight check failed") {
+					t.Fatalf("downloadBinary err = %v, want pre-flight check failure", err)
+				}
 			}
 			if !tc.wantErr && err != nil {
 				t.Fatalf("downloadBinary = %v, want nil", err)

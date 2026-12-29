@@ -14,11 +14,6 @@ import (
 	"tunn.sh/internal/x/stun"
 )
 
-type publishedSnap struct {
-	cands []link.Candidate
-	nat   string
-}
-
 // controllableSTUN is a tiny local STUN server whose returned XOR-MAPPED-ADDRESS
 // and drop behavior can be mutated dynamically during a test.
 type controllableSTUN struct {

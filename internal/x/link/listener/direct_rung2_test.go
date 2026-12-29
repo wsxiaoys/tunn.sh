@@ -3,9 +3,7 @@ package listener
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -13,69 +11,10 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/quic-go/quic-go"
-
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
-
-// quicDialErr opens a tunn-direct/3 QUIC connection to the listener's shared
-// port, pinning the server certificate's ed25519 key against the host key and
-// carrying token and flags in the TLS 1.3 ServerName.
-func quicDialErr(t *testing.T, dl *Listener, hostPriv ed25519.PrivateKey, token string, flags byte) (*quic.Conn, error) {
-	t.Helper()
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tr := &quic.Transport{Conn: pc}
-	tlsConf := &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{link.DirectALPN3},
-		ServerName:         link.EncodeDirectSNI(token, flags),
-		MinVersion:         tls.VersionTLS13,
-		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-			c, err := x509.ParseCertificate(raw[0])
-			if err != nil {
-				return err
-			}
-			pub, ok := c.PublicKey.(ed25519.PublicKey)
-			if !ok || !pub.Equal(hostPriv.Public()) {
-				return errors.New("listener cert key does not match host key")
-			}
-			return nil
-		},
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, tlsConf, testQUICConfig())
-	if err != nil {
-		_ = tr.Close()
-		_ = pc.Close()
-		return nil, err
-	}
-	t.Cleanup(func() {
-		_ = conn.CloseWithError(0, "")
-		_ = tr.Close()
-		_ = pc.Close()
-	})
-	return conn, nil
-}
-
-// quicDial opens a tunn-direct/3 QUIC connection to the listener's shared port,
-// failing the test if the dial fails.
-func quicDial(t *testing.T, dl *Listener, hostPriv ed25519.PrivateKey, token string, flags byte) *quic.Conn {
-	t.Helper()
-	conn, err := quicDialErr(t, dl, hostPriv, token, flags)
-	if err != nil {
-		t.Fatalf("quic dial: %v", err)
-	}
-	if got := conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPN3 {
-		t.Fatalf("negotiated ALPN = %q; want %q", got, link.DirectALPN3)
-	}
-	return conn
-}
 
 // Direct QUIC stream end-to-end: HandlePunch admits a token, caller pins the
 // listener's cert, OnStream echoes bytes, and a 2nd stream on DirectALPN3 is
@@ -290,11 +229,6 @@ func TestSprayBackoffFirstRetryFasterThanInterval(t *testing.T) {
 	if elapsed := third.Sub(first); elapsed >= 150*time.Millisecond {
 		t.Fatalf("third probe arrived %v after the first; want < 150ms (25ms+50ms backoff)", elapsed)
 	}
-}
-
-// sprayRegistered reports whether a spray for token is currently registered.
-func sprayRegistered(d *Listener, token string) bool {
-	return d.punch.hasSpray(token)
 }
 
 // An empty token gets an explicit refusal rather than a link.

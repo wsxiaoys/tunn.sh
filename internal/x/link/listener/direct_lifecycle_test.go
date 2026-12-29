@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -15,8 +14,155 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/testport"
 	"tunn.sh/internal/x/link"
 )
+
+func TestNewFixedPort(t *testing.T) {
+	t.Parallel()
+	key := hostKey(t)
+	var freePort int
+	l := testport.RetryBind(t, 8, func() (*Listener, error) {
+		freePort = testport.FreeUDPPort(t)
+		return New(Config{
+			HostKey:     key,
+			Port:        freePort,
+			StunPrimary: "off",
+			DisableMDNS: true,
+			Log:         io.Discard,
+		})
+	})
+	defer l.Close()
+
+	if l.Port() != freePort {
+		t.Fatalf("l.Port() = %d, want %d", l.Port(), freePort)
+	}
+	if got := l.pc.LocalAddr().(*net.UDPAddr).Port; got != freePort {
+		t.Fatalf("bound UDP socket port = %d, want %d", got, freePort)
+	}
+	for _, c := range l.Candidates() {
+		if c.Type == "host" && c.Port != freePort {
+			t.Errorf("host candidate port = %d, want %d (candidate %+v)", c.Port, freePort, c)
+		}
+	}
+}
+
+func TestNewFixedPortOccupiedFails(t *testing.T) {
+	t.Parallel()
+	holder, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		t.Fatalf("holder udp :0: %v", err)
+	}
+	defer holder.Close()
+	busyPort := holder.LocalAddr().(*net.UDPAddr).Port
+
+	l, err := New(Config{
+		HostKey:     hostKey(t),
+		Port:        busyPort,
+		StunPrimary: "off",
+		DisableMDNS: true,
+		Log:         io.Discard,
+	})
+	if err == nil {
+		if l != nil {
+			_ = l.Close()
+		}
+		t.Fatalf("New(occupied port=%d) succeeded, want error", busyPort)
+	}
+	if l != nil {
+		_ = l.Close()
+		t.Fatalf("New(occupied port=%d) returned non-nil Listener alongside error %v", busyPort, err)
+	}
+}
+
+func TestNewDefaultPortRandom(t *testing.T) {
+	t.Parallel()
+	l, err := New(Config{
+		HostKey:     hostKey(t),
+		StunPrimary: "off",
+		DisableMDNS: true,
+		Log:         io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("New(port=0): %v", err)
+	}
+	if l == nil {
+		t.Fatal("New(port=0) returned nil")
+	}
+	defer l.Close()
+
+	if l.Port() <= 0 || l.Port() > 65535 {
+		t.Fatalf("ephemeral l.Port() = %d, want 1..65535", l.Port())
+	}
+}
+
+func TestNewInvalidPort(t *testing.T) {
+	t.Parallel()
+	for _, bad := range []int{-1, 65536} {
+		l, err := New(Config{
+			HostKey:     hostKey(t),
+			Port:        bad,
+			StunPrimary: "off",
+			DisableMDNS: true,
+			Log:         io.Discard,
+		})
+		if err == nil {
+			if l != nil {
+				_ = l.Close()
+			}
+			t.Errorf("New(port=%d) succeeded, want error", bad)
+		}
+		if l != nil {
+			_ = l.Close()
+			t.Errorf("New(port=%d) returned non-nil Listener", bad)
+		}
+	}
+}
+
+// When Port == 0 and UDP bind fails (e.g. UDP-restricted host), New returns a
+// non-nil relay-only Listener (Port() == 0, Candidates() == nil) whose resume
+// manager and revocation still operate.
+func TestNewPortZeroBindFailureReturnsRelayOnlyListener(t *testing.T) {
+	t.Parallel()
+	l, err := New(Config{
+		HostKey:     hostKey(t),
+		Port:        0,
+		StunPrimary: "off",
+		DisableMDNS: true,
+		ListenUDP: func(string, string) (net.PacketConn, error) {
+			return nil, errors.New("udp restricted")
+		},
+		OnStream: echoStream,
+		Log:      io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("New(port=0, bind failure) returned err = %v, want nil", err)
+	}
+	if l == nil {
+		t.Fatal("New(port=0, bind failure) returned nil Listener, want relay-only Listener")
+	}
+	defer l.Close()
+
+	if l.Port() != 0 {
+		t.Fatalf("l.Port() = %d, want 0", l.Port())
+	}
+	if cands := l.Candidates(); cands != nil {
+		t.Fatalf("l.Candidates() = %v, want nil", cands)
+	}
+	if !l.ResumeEnabled() {
+		t.Fatal("l.ResumeEnabled() = false, want true in relay-only mode")
+	}
+	// Control-plane calls are safe and report direct links unavailable.
+	if resp := l.HandlePunch(t.Context(), link.PunchReq{Token: "tok"}); resp.OK {
+		t.Fatalf("HandlePunch on relay-only listener returned OK=true")
+	}
+	if resp, _ := l.HandleRelay(t.Context(), link.RelayControl{Role: "relay"}); resp.OK {
+		t.Fatalf("HandleRelay on relay-only listener returned OK=true")
+	}
+	l.RotateTicketKey()
+	l.CloseResumeByOwner("ssh:test")
+}
 
 func TestDeriveQUICKeysDeterministicAndDistinct(t *testing.T) {
 	t.Parallel()
@@ -97,10 +243,7 @@ func TestVerifySourceAddressTriggersRetry(t *testing.T) {
 	tok := "retry-test-tok"
 	dl.tokens.add(tok)
 
-	rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	rawPC := loopbackPacketConn(t)
 	sniff := &retrySniffConn{PacketConn: rawPC}
 	tr := &quic.Transport{Conn: sniff}
 	defer func() {
@@ -108,23 +251,7 @@ func TestVerifySourceAddressTriggersRetry(t *testing.T) {
 		_ = rawPC.Close()
 	}()
 
-	tlsConf := &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{link.DirectALPN3},
-		ServerName:         link.EncodeDirectSNI(tok, 0),
-		MinVersion:         tls.VersionTLS13,
-		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-			c, err := x509.ParseCertificate(raw[0])
-			if err != nil {
-				return err
-			}
-			pub, ok := c.PublicKey.(ed25519.PublicKey)
-			if !ok || !pub.Equal(key.Public()) {
-				return errors.New("cert mismatch")
-			}
-			return nil
-		},
-	}
+	tlsConf := directClientTLS3(key.Public().(ed25519.PublicKey), tok, 0, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -171,10 +298,7 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 	// before the server dequeues packet 2, packet 2 can land right after c1
 	// frees its slot below and occupy a half-open unauth slot until
 	// HandshakeIdleTimeout (5s).
-	pc3, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pc3 := loopbackPacketConn(t)
 	tr3 := &quic.Transport{Conn: pc3}
 	tls3 := directClientTLS3(key.Public().(ed25519.PublicKey), tokExcess, link.DirectFlagDiag, nil)
 	tls3.CurvePreferences = []tls.CurveID{tls.X25519}

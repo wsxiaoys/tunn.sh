@@ -4,75 +4,20 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
-	"crypto/x509"
-	"errors"
 	"net"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/internal/geneve"
 )
 
 // ── rung-3 (tunn-direct/3) direct handshake auth ─────────────────────────────
 
-// pinClientTLS builds the caller's QUIC TLS config: it pins the node's host key,
-// and — when v3 is set — offers tunn-direct/3 with the token and flags carried
-// in the ServerName, exactly as dial.pinTLSDirect does. When v3 is false it
-// offers the removed legacy "tunn-direct/2" ALPN with no SNI.
-func pinClientTLS(hostPriv ed25519.PrivateKey, v3 bool, token string, flags byte) *tls.Config {
-	cfg := &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"tunn-direct/2"},
-		MinVersion:         tls.VersionTLS13,
-		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-			if len(raw) == 0 {
-				return errors.New("no certificate")
-			}
-			c, err := x509.ParseCertificate(raw[0])
-			if err != nil {
-				return err
-			}
-			pub, ok := c.PublicKey.(ed25519.PublicKey)
-			if !ok || !pub.Equal(hostPriv.Public()) {
-				return errors.New("node certificate does not match its host key")
-			}
-			return nil
-		},
-	}
-	if v3 {
-		cfg.NextProtos = []string{link.DirectALPN3}
-		if sni := link.EncodeDirectSNI(token, flags); sni != "" {
-			cfg.ServerName = sni
-		}
-	}
-	return cfg
-}
-
-// clientTLS3 is pinClientTLS(t, ..., v3: true) for the common case.
 func clientTLS3(t *testing.T, hostPriv ed25519.PrivateKey, token string, flags byte) *tls.Config {
 	t.Helper()
-	return pinClientTLS(hostPriv, true, token, flags)
-}
-
-// loopbackPacketConn binds a loopback UDP socket for one end of a test link.
-func loopbackPacketConn(t *testing.T) net.PacketConn {
-	t.Helper()
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pc
-}
-
-// testQUICConfig returns a client QUIC config whose HandshakeIdleTimeout won't
-// preempt the test's context deadline (quic-go defaults to 5s when unset, which
-// can flake under -race + parallel package load on macOS CI runners).
-func testQUICConfig() *quic.Config {
-	return &quic.Config{HandshakeIdleTimeout: 15 * time.Second}
+	return directClientTLS3(hostPriv.Public().(ed25519.PublicKey), token, flags, nil)
 }
 
 // dialDirect dials the node's QUIC listener over pc with the given TLS config.
@@ -98,22 +43,8 @@ func dialDirect(t *testing.T, pc net.PacketConn, dl *Listener, tlsConf *tls.Conf
 // dialErr dials and returns the error instead of failing, for refusal cases.
 func dialErr(t *testing.T, dl *Listener, hostPriv ed25519.PrivateKey, token string, flags byte) error {
 	t.Helper()
-	pc := loopbackPacketConn(t)
-	tr := &quic.Transport{Conn: pc}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, pinClientTLS(hostPriv, true, token, flags), testQUICConfig())
-	if err != nil {
-		_ = tr.Close()
-		_ = pc.Close()
-		return err
-	}
-	t.Cleanup(func() {
-		_ = conn.CloseWithError(0, "")
-		_ = tr.Close()
-		_ = pc.Close()
-	})
-	return nil
+	_, err := quicDialErr(t, dl, hostPriv, token, flags)
+	return err
 }
 
 // An unknown or empty token is refused during the TLS handshake, and a token
@@ -219,7 +150,13 @@ func TestDirectV3RejectsV2Caller(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
-	if _, err := tr.Dial(ctx, addr, pinClientTLS(priv, false, "", 0), testQUICConfig()); err == nil {
+	v2TLS := &tls.Config{
+		InsecureSkipVerify:    true,
+		NextProtos:            []string{"tunn-direct/2"},
+		MinVersion:            tls.VersionTLS13,
+		VerifyPeerCertificate: pinHostKeyVerifier(priv.Public().(ed25519.PublicKey)),
+	}
+	if _, err := tr.Dial(ctx, addr, v2TLS, testQUICConfig()); err == nil {
 		t.Fatal("legacy tunn-direct/2 caller was accepted")
 	}
 }
@@ -310,36 +247,6 @@ func TestDirectV3ConnectsInOneRTT(t *testing.T) {
 	t.Logf("rtt=%v rung3=%v", rtt, connect3)
 }
 
-// constSessionCache mirrors dial.ticketCache's host-key binding: it keeps one
-// ClientSessionState and ignores the session key, because the node's SNI carries
-// a fresh one-time punch token on every dial, so a stdlib cache keyed by the
-// ServerName would never resume.
-type constSessionCache struct {
-	mu sync.Mutex
-	cs *tls.ClientSessionState
-}
-
-func (c *constSessionCache) Get(string) (*tls.ClientSessionState, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.cs, c.cs != nil
-}
-
-func (c *constSessionCache) Put(_ string, cs *tls.ClientSessionState) {
-	if cs == nil {
-		return
-	}
-	c.mu.Lock()
-	c.cs = cs
-	c.mu.Unlock()
-}
-
-func (c *constSessionCache) loaded() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.cs != nil
-}
-
 // TestDirectV30RTT proves the node's direct listener supports QUIC 0-RTT: after
 // one connect warms a session ticket, a second connect with a NEW punch token
 // (hence a new SNI) resumes from that ticket and the node reports Used0RTT, and
@@ -419,39 +326,12 @@ func TestDirectV30RTT(t *testing.T) {
 
 // ── ticket-only (warm LAN) resumption ────────────────────────────────────────
 
-// ticketClientTLS builds a caller TLS config for a ticket-only dial: the SNI is
-// link.EncodeDirectTicketSNI(flags) (no punch token), the node's host key is
-// pinned, and tunn-direct/3 is offered.
-func ticketClientTLS(hostPriv ed25519.PrivateKey, flags byte) *tls.Config {
-	return &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{link.DirectALPN3},
-		MinVersion:         tls.VersionTLS13,
-		ServerName:         link.EncodeDirectTicketSNI(flags),
-		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-			if len(raw) == 0 {
-				return errors.New("no certificate")
-			}
-			c, err := x509.ParseCertificate(raw[0])
-			if err != nil {
-				return err
-			}
-			pub, ok := c.PublicKey.(ed25519.PublicKey)
-			if !ok || !pub.Equal(hostPriv.Public()) {
-				return errors.New("node certificate does not match its host key")
-			}
-			return nil
-		},
-	}
-}
-
 // warmTicket mints a ticket-only-capable session on the node: it dials with a
 // fresh token SNI (so the node serves rung 3) and waits for the client cache to
 // receive the TLS session ticket.
 func warmTicket(t *testing.T, tr *quic.Transport, addr *net.UDPAddr, hostPriv ed25519.PrivateKey, token string, cache tls.ClientSessionCache) {
 	t.Helper()
-	tlsWarm := pinClientTLS(hostPriv, true, token, link.DirectFlagDiag)
-	tlsWarm.ClientSessionCache = cache
+	tlsWarm := directClientTLS3(hostPriv.Public().(ed25519.PublicKey), token, link.DirectFlagDiag, cache)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	conn, err := tr.Dial(ctx, addr, tlsWarm, testQUICConfig())
@@ -582,86 +462,6 @@ func TestDirectV3TicketOnlyRefusedAfterKeyRotation(t *testing.T) {
 	}
 }
 
-// ── Geneve peer-relay test client helpers ────────────────────────────────────
-
-// geneveTestClient is a lightweight caller A endpoint with a raw UDP socket,
-// Geneve Binder, virtual geneve.PacketConn, and relay quic.Transport.
-type geneveTestClient struct {
-	pc      net.PacketConn
-	tr      *quic.Transport
-	gpc     *geneve.PacketConn
-	binder  *geneve.Binder
-	relayTr *quic.Transport
-	closed  chan struct{}
-}
-
-func newGeneveTestClient(t *testing.T, pc net.PacketConn) *geneveTestClient {
-	t.Helper()
-	if pc == nil {
-		pc = loopbackPacketConn(t)
-	}
-	closed := make(chan struct{})
-	tr := &quic.Transport{Conn: pc}
-	gpc := geneve.NewPacketConn(tr.WriteTo, pc.LocalAddr, closed)
-	binder := geneve.NewBinder(tr.WriteTo, closed)
-	relayTr := &quic.Transport{Conn: gpc}
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		buf := make([]byte, 65535)
-		for {
-			n, addr, err := tr.ReadNonQUICPacket(ctx, buf)
-			if err != nil {
-				return
-			}
-			raw := buf[:n]
-			et, vni, ok := link.ParseGeneveHeader(raw)
-			if !ok {
-				continue
-			}
-			switch et {
-			case link.GeneveProtoControl:
-				binder.HandleControl(vni, addr, raw[link.GeneveHeaderLen:])
-			case link.GeneveProtoQUIC:
-				if ap, ok := geneve.UDPAddrPort(addr); ok {
-					gpc.Deliver(vni, ap, raw[link.GeneveHeaderLen:])
-				}
-			}
-		}
-	}()
-	t.Cleanup(func() {
-		cancel()
-		close(closed)
-		_ = relayTr.Close()
-		_ = gpc.Close()
-		_ = tr.Close()
-		_ = pc.Close()
-	})
-	return &geneveTestClient{
-		pc:      pc,
-		tr:      tr,
-		gpc:     gpc,
-		binder:  binder,
-		relayTr: relayTr,
-		closed:  closed,
-	}
-}
-
-// dialGeneveRelay binds caller A with R on (vni, tokA) and dials target B
-// end-to-end over Geneve with B's host key, punchTok, and flags.
-func (c *geneveTestClient) dial(ctx context.Context, rAddr *net.UDPAddr, vni uint32, tokA string, targetPriv ed25519.PrivateKey, punchTok string, flags byte, cache tls.ClientSessionCache, early bool) (*quic.Conn, error) {
-	if err := c.binder.Bind(ctx, rAddr, vni, tokA, false); err != nil {
-		return nil, err
-	}
-	ap, _ := geneve.UDPAddrPort(rAddr)
-	gaddr := geneve.NewAddr(ap, vni)
-	tlsx := directClientTLS3(targetPriv.Public().(ed25519.PublicKey), punchTok, flags, cache)
-	qconf := relayQUICListenerConfig()
-	if early && cache != nil {
-		return c.relayTr.DialEarly(ctx, gaddr, tlsx, qconf)
-	}
-	return c.relayTr.Dial(ctx, gaddr, tlsx, qconf)
-}
-
 // TestRelayLeg0RTTResume proves that end-to-end tunn-direct/3 over the Geneve
 // peer relay resumes in 0-RTT directly with target B: after one Geneve-relayed
 // handshake warms B's session ticket, a second Geneve-relayed connection on a
@@ -690,7 +490,8 @@ func TestRelayLeg0RTTResume(t *testing.T) {
 	armPair(101, "rl0warmA", "rl0warmB", "rl0punch1")
 	armPair(102, "rl0earlyA", "rl0earlyB", "rl0punch2")
 
-	cl := newGeneveTestClient(t, nil)
+	cl, clCleanup := newGeneveTestClient(t, context.Background(), nil)
+	defer clCleanup()
 	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.port}
 	cache := &constSessionCache{}
 
