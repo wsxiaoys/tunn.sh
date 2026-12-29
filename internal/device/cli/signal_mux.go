@@ -12,6 +12,7 @@ import (
 
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 const (
@@ -90,6 +91,7 @@ type signalMux struct {
 
 	mu            sync.Mutex
 	stopped       bool
+	retiring      bool
 	up            signalUpstream
 	upCtx         context.Context
 	upCancel      context.CancelFunc
@@ -653,10 +655,11 @@ func (p *signalMux) dispatch(up signalUpstream, resp proto.SignalResp) {
 		}
 		return
 	}
+	denied := !resp.OK && resp.Code == link.ErrCodeDenied
 	pr, ok := p.pending[upID]
 	if ok {
 		pr.gotFrame = true
-		if !resp.More {
+		if !resp.More || denied {
 			delete(p.pending, upID)
 		}
 		if p.up == up {
@@ -672,6 +675,24 @@ func (p *signalMux) dispatch(up signalUpstream, resp proto.SignalResp) {
 		return // response for a request we already failed or never tracked
 	}
 	resp.ID = pr.id
+	if denied {
+		// Retire the poisoned upstream before delivering ErrCodeDenied so any
+		// subsequent request immediately after the caller reads this response
+		// cannot reuse the denied upstream (and in standalone mode, the
+		// listener is already closed so the next call respawns cleanly).
+		p.dropUpstream(up, ErrSignalDenied)
+		if !p.persistent {
+			p.mu.Lock()
+			p.retiring = true
+			p.mu.Unlock()
+			_ = p.ln.Close()
+		}
+		_ = pr.conn.writeResp(resp)
+		if !p.persistent {
+			p.stop(ErrSignalDenied)
+		}
+		return
+	}
 	if err := pr.conn.writeResp(resp); err != nil {
 		if resp.More {
 			p.mu.Lock()
@@ -693,6 +714,12 @@ func (p *signalMux) acceptLoop() {
 	for {
 		c, err := p.ln.Accept()
 		if err != nil {
+			p.mu.Lock()
+			retiring := p.retiring
+			p.mu.Unlock()
+			if retiring {
+				return
+			}
 			p.stop(fmt.Errorf("signal: accept: %w", err))
 			return
 		}

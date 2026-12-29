@@ -151,8 +151,26 @@ func (c signalClient) requestStream(ctx context.Context, relay, op, target strin
 	}
 	sock := c.socketPath(relay)
 	req := proto.SignalReq{ID: 1, Op: op, Target: target, Payload: raw}
-	emitted, err := c.roundTripStream(ctx, sock, req, onResp)
+	var denied bool
+	wrapped := func(resp proto.SignalResp) bool {
+		if !resp.OK && resp.Code == link.ErrCodeDenied {
+			denied = true
+		}
+		if onResp != nil {
+			return onResp(resp)
+		}
+		return true
+	}
+	before := time.Now()
+	emitted, err := c.roundTripStream(ctx, sock, req, wrapped)
 	if err == nil {
+		if denied {
+			// Defense-in-depth for pre-existing warm proxies (e.g. an older
+			// proxy binary that does not self-retire on ErrCodeDenied): retire
+			// only if it predates this attempt so a freshly rebuilt upstream is
+			// never disturbed.
+			c.retire(relay, before)
+		}
 		return nil
 	}
 	if errors.Is(err, errSignalStalled) {

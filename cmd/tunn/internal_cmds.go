@@ -164,9 +164,9 @@ func runSignal(args []string, stderr io.Writer) int {
 		Idle:  idleDur,
 		SSH:   strings.Fields(os.Getenv("TUNN_SSH")),
 	}); err != nil {
-		// An idle exit, a network-change teardown and a signal-driven shutdown
-		// are all clean, not errors.
-		if errors.Is(err, cli.ErrSignalIdle) || errors.Is(err, cli.ErrSignalNetChanged) || errors.Is(err, context.Canceled) {
+		// An idle exit, a network-change teardown, a retire/denied self-heal,
+		// and a signal-driven shutdown are all clean, not errors.
+		if errors.Is(err, cli.ErrSignalIdle) || errors.Is(err, cli.ErrSignalNetChanged) || errors.Is(err, cli.ErrSignalRetired) || errors.Is(err, cli.ErrSignalDenied) || errors.Is(err, context.Canceled) {
 			return 0
 		}
 		fmt.Fprintln(stderr, "tunn.sh: _signal:", err)

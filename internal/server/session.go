@@ -87,7 +87,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 	case "sync":
 		code = s.cmdSyncWithLookup(sess, args[1:], res, ok)
 	case "signal":
-		code = s.cmdSignal(sess)
+		code = s.cmdSignalWithLookup(sess.Context(), sess, res, ok)
 	case "diag":
 		code = s.cmdDiag(sess, args[1:])
 	case "push":

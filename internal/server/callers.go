@@ -19,12 +19,14 @@ import (
 // per distinct live caller per interval, noise next to the grants' own reads.
 const callerSweepInterval = 5 * time.Second
 
-// callerSession is one live `ssh -J` (or -L) channel this edge granted: the
-// caller's member key, the node it reaches, and how to end it.
+// callerSession is one live caller session this edge granted (`ssh -J`,
+// `diag`, or room-scoped `signal`): the caller's member key, the target node
+// key (empty for room-scoped sessions such as `signal`), and how to end it.
 type callerSession struct {
-	caller, node string // member keys
+	caller, node string // member keys; node == "" means room-scoped (e.g. signal)
+	kind         string // optional log prefix (default "ssh -J")
 	fingerprint  string // the caller's, for the log
-	close        func() // closes the caller's channel and the node stream
+	close        func() // closes the caller's channel / stream
 
 	ended atomic.Bool // set by the first end; the event path and the sweep may both reach it
 }
@@ -44,7 +46,11 @@ func (s *callerSession) log(room string) bool {
 	if !s.ended.CompareAndSwap(false, true) {
 		return false
 	}
-	slog.Info("ssh -J caller revoked", "fp", s.fingerprint, "room", room)
+	kind := s.kind
+	if kind == "" {
+		kind = "ssh -J"
+	}
+	slog.Info(kind+" caller revoked", "fp", s.fingerprint, "room", room)
 	return true
 }
 
@@ -206,12 +212,17 @@ func (c *callerSessions) closed(room string, s *callerSession) {
 	s.log(room)
 }
 
-// admits is the predicate handleDirectTCPIP's grant applied (Mesh.Resolve),
-// on the caller's Lookup: the caller is still a member of room (a paired
-// device included), and Allowed still holds for it on the node.
+// admits is the predicate a caller session's grant applied, on the caller's
+// Lookup: the caller is still a member of room (a paired device included), and
+// when nodeKey is non-empty, Allowed still holds for it on that target node.
+// Room-scoped sessions (nodeKey == "", such as `signal`) remain admitted for as
+// long as the caller key still belongs to room.
 func admits(res store.LookupResult, ok bool, room, nodeKey string) bool {
 	if !ok || res.Room.ID != room {
 		return false
+	}
+	if nodeKey == "" {
+		return true
 	}
 	node, ok := res.Room.NodeByKey(nodeKey)
 	return ok && mesh.Allowed(res.Device, res.Node, node)
