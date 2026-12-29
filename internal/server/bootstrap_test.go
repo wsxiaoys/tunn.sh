@@ -380,13 +380,22 @@ func TestInstallSnippetPS1AndUpgradeStructure(t *testing.T) {
 		"System.Security.Cryptography.SHA256",
 		`"$bin.old.$PID"`,
 		"Move-Item -LiteralPath $bak -Destination $bin -Force",
-		"[Environment]::GetEnvironmentVariable('Path', 'User')",
-		"[Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')",
+		"[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames",
+		"[Microsoft.Win32.RegistryValueKind]::ExpandString",
+		"SendMessageTimeoutW",
 		"& $bin install --relay 'example.com:2222'",
 		"ProxyJump example.com",
 		"[Text.UTF8Encoding]::new($false)",
 		"\n'@\n",
 	)
+	// SendMessageTimeoutW and Add-Type must be gated inside `if (-not $inUserPath)`.
+	ifNotInUser := strings.Index(s, "if (-not $inUserPath)")
+	addTypeIdx := strings.Index(s, "Add-Type -Namespace 'TunnNative'")
+	sendMsgIdx := strings.Index(s, "SendMessageTimeoutW")
+	finallyIdx := strings.Index(s, "$envKey.Dispose()")
+	if !(ifNotInUser >= 0 && addTypeIdx > ifNotInUser && sendMsgIdx > addTypeIdx && finallyIdx > sendMsgIdx) {
+		t.Errorf("WM_SETTINGCHANGE broadcast must live inside if (-not $inUserPath): if=%d addType=%d sendMsg=%d finally=%d", ifNotInUser, addTypeIdx, sendMsgIdx, finallyIdx)
+	}
 	if !strings.HasSuffix(s, "\n}\n") || strings.Index(s, "& {") > strings.Index(s, "$ErrorActionPreference = 'Stop'") {
 		t.Errorf("installSnippetPS1 scriptblock scoping invalid:\n%s", s)
 	}

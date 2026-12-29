@@ -222,7 +222,7 @@ func newDaemonHarness(t *testing.T, wantGOOS string) *daemonHarness {
 	pidAlive = func(pid int) bool { return h.alive[pid] }
 	// killPID records the pid and marks the process dead, so Disconnect's
 	// wait loop cannot spin and no real signal is sent.
-	killPID = func(pid int) error {
+	killPID = func(pid int, _ string) error {
 		h.killed = append(h.killed, pid)
 		h.alive[pid] = false
 		return nil
@@ -698,12 +698,7 @@ func TestInstallDaemonFallbackNoSystemd(t *testing.T) {
 func TestInstallDaemonFallbackReplacesDetached(t *testing.T) {
 	h := newDaemonHarness(t, "linux")
 	h.systemd = false
-	if err := os.MkdirAll(h.state, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(pidFilePath(h.state), []byte("4242\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h.holdLock(t, 4242)
 	h.alive[4242] = true
 	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
 	if err != nil {
@@ -721,6 +716,36 @@ func TestInstallDaemonFallbackReplacesDetached(t *testing.T) {
 	}
 	if !strings.Contains(h.logString(), "about to restart") {
 		t.Fatalf("expected a restart warning to the | sh user, got %q", h.logString())
+	}
+}
+
+// A stale daemon.pid whose flock is NOT held must never be killed by
+// installDetached, even when pidAlive reports the PID as live (PID reuse).
+func TestInstallDaemonFallbackIgnoresStalePID(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	h.systemd = false
+	if err := os.MkdirAll(h.state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pidFilePath(h.state), []byte("4242\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.alive[4242] = true
+	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
+	if err != nil {
+		t.Fatalf("InstallDaemon: %v", err)
+	}
+	if !res.Fallback {
+		t.Fatalf("expected detached fallback, got %+v", res)
+	}
+	if len(h.detached) != 1 {
+		t.Fatalf("want 1 detached launch, got %v", h.detached)
+	}
+	if strings.Contains(h.detached[0], "kill 4242") || strings.Contains(h.detached[0], "sleep ") {
+		t.Fatalf("stale PID without flock must not be killed: %q", h.detached[0])
+	}
+	if strings.Contains(h.logString(), "about to restart") {
+		t.Fatalf("stale PID must not trigger restart warning: %q", h.logString())
 	}
 }
 

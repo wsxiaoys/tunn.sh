@@ -332,6 +332,9 @@ func runConnect(args []string, stderr io.Writer) int {
 		if appDeps.GOOS == "windows" {
 			noMgr = "no Windows Task Scheduler here"
 		}
+		if res.FallbackReason != "" {
+			noMgr = res.FallbackReason
+		}
 		if alreadyRunning {
 			fmt.Fprintf(stderr, "✔ reloaded node (background mode)\n"+
 				"  %s, so the daemon runs detached (log: %s)\n"+
@@ -433,6 +436,15 @@ func runDaemon(args []string, stderr io.Writer) int {
 	}
 
 	if *logPath != "" {
+		// Windows Task Scheduler XML cannot carry environment variables, so
+		// when TUNN_STATE is unset and --log points at <stateDir>/daemon.log,
+		// derive TUNN_STATE from the log directory so daemon.pid, daemon.sock,
+		// and daemon.log stay co-located.
+		if os.Getenv("TUNN_STATE") == "" && strings.EqualFold(filepath.Base(*logPath), "daemon.log") {
+			if dir := filepath.Dir(*logPath); dir != "" && dir != "." && filepath.IsAbs(dir) {
+				_ = os.Setenv("TUNN_STATE", dir)
+			}
+		}
 		detachDaemonConsole()
 	}
 

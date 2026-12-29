@@ -877,22 +877,72 @@ func restrictWindowsKeyACL(t *testing.T, keyPath string) {
 	}
 }
 
-func getWindowsUserPath(t *testing.T) string {
+type windowsUserPathSnapshot struct {
+	exists bool
+	kind   string
+	value  string
+}
+
+func getWindowsUserPath(t *testing.T) windowsUserPathSnapshot {
 	t.Helper()
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-		`[Environment]::GetEnvironmentVariable('Path', 'User')`)
+	script := `$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+if ($null -eq $k) { Write-Output 'ABSENT'; exit 0 }
+try {
+  $names = $k.GetValueNames()
+  if ($names -notcontains 'Path') { Write-Output 'ABSENT'; exit 0 }
+  $kind = $k.GetValueKind('Path').ToString()
+  $val = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+  Write-Output ("PRESENT|" + $kind + "|" + $val)
+} finally {
+  $k.Dispose()
+}`
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("read User PATH: %v", err)
 	}
-	return strings.TrimRight(string(out), "\r\n")
+	raw := strings.TrimRight(string(out), "\r\n")
+	if raw == "ABSENT" || !strings.HasPrefix(raw, "PRESENT|") {
+		return windowsUserPathSnapshot{}
+	}
+	rest := strings.TrimPrefix(raw, "PRESENT|")
+	kind, val, ok := strings.Cut(rest, "|")
+	if !ok {
+		t.Fatalf("unexpected User PATH snapshot format: %q", raw)
+	}
+	return windowsUserPathSnapshot{exists: true, kind: kind, value: val}
 }
 
-func setWindowsUserPath(t *testing.T, val string) {
+func setWindowsUserPath(t *testing.T, snap windowsUserPathSnapshot) {
 	t.Helper()
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-		`[Environment]::SetEnvironmentVariable('Path', $env:TUNN_RESTORE_PATH, 'User')`)
-	cmd.Env = append(os.Environ(), "TUNN_RESTORE_PATH="+val)
+	script := `$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+if ($null -eq $k) {
+  if ($env:TUNN_RESTORE_EXISTS -ne '1') { exit 0 }
+  $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+}
+try {
+  if ($env:TUNN_RESTORE_EXISTS -ne '1') {
+    try { $k.DeleteValue('Path', $false) } catch {}
+    exit 0
+  }
+  $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+  if ($env:TUNN_RESTORE_KIND) {
+    try { $kind = [Enum]::Parse([Microsoft.Win32.RegistryValueKind], $env:TUNN_RESTORE_KIND, $true) } catch {}
+  }
+  $k.SetValue('Path', $env:TUNN_RESTORE_PATH, $kind)
+} finally {
+  $k.Dispose()
+}`
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	existsStr := "0"
+	if snap.exists {
+		existsStr = "1"
+	}
+	cmd.Env = append(os.Environ(),
+		"TUNN_RESTORE_EXISTS="+existsStr,
+		"TUNN_RESTORE_KIND="+snap.kind,
+		"TUNN_RESTORE_PATH="+snap.value,
+	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Errorf("restore User PATH: %v\n%s", err, out)
 	}
@@ -1131,6 +1181,96 @@ func TestWindowsPS1BlockInstallerBOMAndReadOnlyCRLF(t *testing.T) {
 					t.Fatalf("embedded comment marker ate user Host stanza:\n%s", got)
 				}
 			})
+		})
+	}
+}
+
+// TestWindowsPS1UserPathExpandSZ verifies on live Windows PowerShell 5.1 and
+// PowerShell 7 that ps1PathSetup:
+//  1. Preserves REG_EXPAND_SZ (ExpandString) and unexpanded %USERPROFILE%
+//     entries in HKCU\Environment\Path.
+//  2. Defaults to REG_EXPAND_SZ when HKCU\Environment\Path is absent.
+//  3. Skips Add-Type / SendMessageTimeoutW broadcast on idempotent re-runs.
+func TestWindowsPS1UserPathExpandSZ(t *testing.T) {
+	origUserPath := getWindowsUserPath(t)
+	t.Cleanup(func() { setWindowsUserPath(t, origUserPath) })
+
+	var shells []struct {
+		name string
+		exe  string
+	}
+	for _, cand := range []struct{ name, bin string }{
+		{"powershell-5.1", "powershell.exe"},
+		{"pwsh-7", "pwsh.exe"},
+	} {
+		if p, err := exec.LookPath(cand.bin); err == nil {
+			shells = append(shells, struct{ name, exe string }{cand.name, p})
+		}
+	}
+	if len(shells) == 0 {
+		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
+	}
+
+	for _, sh := range shells {
+		sh := sh
+		t.Run(sh.name, func(t *testing.T) {
+			cacheDir := filepath.Join(t.TempDir(), ".cache", "tunn.sh")
+			if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			binPath := filepath.Join(cacheDir, "tunn.exe")
+			if err := os.WriteFile(binPath, []byte("fake"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. Pre-seed HKCU\Environment\Path as REG_EXPAND_SZ with %USERPROFILE%\mytools.
+			setWindowsUserPath(t, windowsUserPathSnapshot{
+				exists: true,
+				kind:   "ExpandString",
+				value:  `%USERPROFILE%\mytools`,
+			})
+
+			runSetup := `$ErrorActionPreference = 'Stop'
+$cache = ` + psq(cacheDir) + `
+$bin = ` + psq(binPath) + `
+` + ps1PathSetup + `
+Write-Output ("USER32_LOADED=" + ($null -ne ('TunnNative.User32' -as [type])))
+Write-Output ("SESS_HAS_CACHE=" + ($env:Path -like ('*' + $cache + '*')))
+`
+			out1 := runPS(t, sh.exe, os.Environ(), runSetup)
+			if !strings.Contains(out1, "USER32_LOADED=True") {
+				t.Fatalf("first run should broadcast via TunnNative.User32:\n%s", out1)
+			}
+			if !strings.Contains(out1, "SESS_HAS_CACHE=True") {
+				t.Fatalf("first run should add cache to session PATH:\n%s", out1)
+			}
+
+			after1 := getWindowsUserPath(t)
+			if !after1.exists || after1.kind != "ExpandString" {
+				t.Fatalf("after first run: exists=%v kind=%q, want ExpandString", after1.exists, after1.kind)
+			}
+			wantVal := `%USERPROFILE%\mytools;` + cacheDir
+			if after1.value != wantVal {
+				t.Fatalf("after first run: raw Path = %q, want %q (must keep %%USERPROFILE%% unexpanded)", after1.value, wantVal)
+			}
+
+			// 2. Idempotent re-run in a fresh shell must skip Add-Type / SendMessageTimeoutW.
+			out2 := runPS(t, sh.exe, os.Environ(), runSetup)
+			if !strings.Contains(out2, "USER32_LOADED=False") {
+				t.Fatalf("idempotent re-run must skip Add-Type/SendMessageTimeoutW:\n%s", out2)
+			}
+			after2 := getWindowsUserPath(t)
+			if !after2.exists || after2.kind != "ExpandString" || after2.value != wantVal {
+				t.Fatalf("after idempotent re-run: %+v, want ExpandString %q", after2, wantVal)
+			}
+
+			// 3. When HKCU\Environment\Path is absent, ps1PathSetup defaults to ExpandString.
+			setWindowsUserPath(t, windowsUserPathSnapshot{exists: false})
+			_ = runPS(t, sh.exe, os.Environ(), runSetup)
+			afterAbsent := getWindowsUserPath(t)
+			if !afterAbsent.exists || afterAbsent.kind != "ExpandString" || afterAbsent.value != cacheDir {
+				t.Fatalf("after absent Path: %+v, want ExpandString %q", afterAbsent, cacheDir)
+			}
 		})
 	}
 }

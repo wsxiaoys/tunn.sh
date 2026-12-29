@@ -16,11 +16,15 @@ func defaultStartDetached(line string) error {
 	return cmd.Start()
 }
 
+func defaultStartDetachedDirect(_ string, _ []string, _ []string) (detachedProcess, error) {
+	return nil, errors.New("direct detached daemon launch is only supported on Windows")
+}
+
 func defaultPIDAlive(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }
 
-func defaultKillPID(pid int) error {
+func defaultKillPID(pid int, _ string) error {
 	return syscall.Kill(pid, syscall.SIGTERM)
 }
 

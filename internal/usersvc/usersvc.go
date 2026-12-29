@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Runner runs a service-manager verb to completion and returns its combined
@@ -118,6 +119,14 @@ type Options struct {
 	// it has rewritten a changed unit, with the path it wrote. It is not called for
 	// an unchanged unit, or when there is no unit to refresh.
 	Refreshed func(path string)
+	// Ready, when non-nil, is polled after `schtasks /Run` succeeds until it
+	// returns true or ReadyTimeout elapses. If the task never starts (for
+	// example, an InteractiveToken task in Session-0 / headless SSH),
+	// InstallSchtasks removes the non-starting task and returns
+	// ErrTaskDidNotStart so the caller can fall back cleanly.
+	Ready        func() bool
+	ReadyTimeout time.Duration
+	ReadyPoll    time.Duration
 }
 
 // log is the writer for operator-facing notes; never nil.

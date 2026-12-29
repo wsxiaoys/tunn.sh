@@ -144,7 +144,11 @@ func runInstall(args []string, stderr io.Writer) int {
 
 	binStatus := binPath
 	if appDeps.GOOS == "windows" {
-		binStatus += " (added to User PATH)"
+		if appDeps.InWindowsUserPath != nil && appDeps.InWindowsUserPath(filepath.Dir(binPath)) {
+			binStatus += " (in User PATH)"
+		} else {
+			binStatus += " (not in User PATH)"
+		}
 	} else if _, err := os.Lstat(filepath.Join(home, ".local", "bin", "tunn")); err == nil {
 		binStatus += " (linked ~/.local/bin/tunn)"
 	}
@@ -203,4 +207,35 @@ func fetchRoomID(ctx context.Context, sshCmd []string, relay string) (string, er
 		return "", err
 	}
 	return resp.Room, nil
+}
+
+// windowsUserPathContains reports whether dir appears in a semicolon-delimited
+// Windows User PATH value (matching raw or expanded entries case-insensitively
+// and ignoring trailing path separators).
+func windowsUserPathContains(rawPath, dir string, expand func(string) string) bool {
+	normDir := normalizeWindowsPathEntry(dir)
+	if normDir == "" || strings.TrimSpace(rawPath) == "" {
+		return false
+	}
+	for _, entry := range strings.Split(rawPath, ";") {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		if strings.EqualFold(normalizeWindowsPathEntry(entry), normDir) {
+			return true
+		}
+		if expand != nil {
+			if exp := expand(entry); strings.EqualFold(normalizeWindowsPathEntry(exp), normDir) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizeWindowsPathEntry(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.ReplaceAll(p, "/", `\`)
+	p = strings.TrimRight(p, `\`)
+	return p
 }

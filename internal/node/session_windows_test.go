@@ -292,15 +292,15 @@ func TestWindowsDaemonProcessAlive(t *testing.T) {
 	}
 	pid := cmd.Process.Pid
 	t.Cleanup(func() {
-		_ = defaultKillPID(pid)
+		_ = defaultKillPID(pid, sh)
 		_ = cmd.Wait()
 	})
 
 	if !defaultPIDAlive(pid) {
 		t.Fatalf("defaultPIDAlive(child=%d) = false, want true", pid)
 	}
-	if err := defaultKillPID(pid); err != nil {
-		t.Fatalf("defaultKillPID(%d): %v", pid, err)
+	if err := defaultKillPID(pid, sh); err != nil {
+		t.Fatalf("defaultKillPID(%d, %q): %v", pid, sh, err)
 	}
 	_ = cmd.Wait()
 	eventually(t, 5*time.Second, "killed child PID to report not alive", func() bool {
@@ -374,8 +374,19 @@ func TestDaemonSubprocessHideWindowConsole(t *testing.T) {
 }
 
 func TestDaemonDetachedHideWindowConsole(t *testing.T) {
-	t.Run("startDetachedCmd", func(t *testing.T) {
-		assertDetachedHiddenConsole(t, startDetachedCmd("echo ok"))
+	t.Run("startDetachedCmd uses CREATE_NO_WINDOW", func(t *testing.T) {
+		cmd := startDetachedCmd("echo ok")
+		assertHiddenConsoleNoWindow(t, cmd)
+		if cmd.SysProcAttr.CreationFlags&windows.CREATE_NEW_PROCESS_GROUP == 0 {
+			t.Errorf("CreationFlags = %#x, want CREATE_NEW_PROCESS_GROUP", cmd.SysProcAttr.CreationFlags)
+		}
+		if cmd.SysProcAttr.CreationFlags&windows.DETACHED_PROCESS != 0 {
+			t.Errorf("CreationFlags = %#x, startDetachedCmd must not pass DETACHED_PROCESS to PowerShell", cmd.SysProcAttr.CreationFlags)
+		}
+	})
+
+	t.Run("detachedDaemonCmd uses DETACHED_PROCESS", func(t *testing.T) {
+		assertDetachedHiddenConsole(t, detachedDaemonCmd("tunn.exe", []string{"_daemon"}, nil))
 	})
 
 	t.Run("defaultExecSelf detached", func(t *testing.T) {
@@ -433,22 +444,38 @@ func TestWindowsDefaultExecSelfTaskSchedulerAndDetached(t *testing.T) {
 	origExit := winExecExit
 	origRun := runService
 	origStart := winExecStart
+	origRunning := isDaemonRunning
+	origSchWait := schtasksStartupWait
+	origSchPoll := schtasksStartupPoll
+	schtasksStartupWait = 50 * time.Millisecond
+	schtasksStartupPoll = 5 * time.Millisecond
 	t.Cleanup(func() {
 		winExecExit = origExit
 		runService = origRun
 		winExecStart = origStart
+		isDaemonRunning = origRunning
+		schtasksStartupWait = origSchWait
+		schtasksStartupPoll = origSchPoll
 	})
 
-	t.Run("Task Scheduler restart", func(t *testing.T) {
+	t.Run("Task Scheduler restart succeeds when replacement starts", func(t *testing.T) {
 		stateDir := t.TempDir()
 		xmlPath := usersvc.TaskXMLPath(stateDir, windowsTaskName)
 		if err := os.WriteFile(xmlPath, []byte("xml"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		var calls []string
+		started := false
 		runService = func(name string, args ...string) ([]byte, error) {
 			calls = append(calls, strings.Join(append([]string{name}, args...), " "))
+			started = true
 			return nil, nil
+		}
+		isDaemonRunning = func(string) bool { return started }
+		detachedCalled := false
+		winExecStart = func(cmd *exec.Cmd) error {
+			detachedCalled = true
+			return nil
 		}
 		exited := -1
 		winExecExit = func(code int) { exited = code }
@@ -459,8 +486,52 @@ func TestWindowsDefaultExecSelfTaskSchedulerAndDetached(t *testing.T) {
 		if exited != 0 {
 			t.Errorf("winExecExit = %d, want 0", exited)
 		}
+		if detachedCalled {
+			t.Errorf("detached fallback should not run when scheduled task started")
+		}
 		if len(calls) != 1 || calls[0] != "schtasks /Run /TN tunn-node" {
 			t.Errorf("calls = %v, want [schtasks /Run /TN tunn-node]", calls)
+		}
+	})
+
+	t.Run("Task Scheduler silent Session-0 no-op falls back to detached", func(t *testing.T) {
+		stateDir := t.TempDir()
+		xmlPath := usersvc.TaskXMLPath(stateDir, windowsTaskName)
+		if err := os.WriteFile(xmlPath, []byte("xml"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lock, err := lockDaemon(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.release()
+
+		var calls []string
+		runService = func(name string, args ...string) ([]byte, error) {
+			calls = append(calls, strings.Join(append([]string{name}, args...), " "))
+			return nil, nil // asynchronous exit 0, but task never starts
+		}
+		isDaemonRunning = daemonRunning // real flock check: false after our lock is released
+		var captured *exec.Cmd
+		winExecStart = func(cmd *exec.Cmd) error {
+			captured = cmd
+			return nil
+		}
+		exited := -1
+		winExecExit = func(code int) { exited = code }
+
+		if err := defaultExecSelf("tunn.exe", []string{"tunn.exe", "_daemon", "--relay", "tunn.sh"}, []string{"TUNN_STATE=" + stateDir}); err != nil {
+			t.Fatalf("defaultExecSelf: %v", err)
+		}
+		if len(calls) != 1 || calls[0] != "schtasks /Run /TN tunn-node" {
+			t.Errorf("calls = %v, want [schtasks /Run /TN tunn-node]", calls)
+		}
+		if captured == nil {
+			t.Fatal("expected detached fallback spawn when scheduled task did not start")
+		}
+		assertDetachedHiddenConsole(t, captured)
+		if exited != 0 {
+			t.Errorf("winExecExit = %d, want 0", exited)
 		}
 	})
 
@@ -768,7 +839,7 @@ func TestWindowsToolhelpDescendantSweep(t *testing.T) {
 	}
 	siblingPID := sibling.Process.Pid
 	t.Cleanup(func() {
-		_ = defaultKillPID(siblingPID)
+		_ = defaultKillPID(siblingPID, psPath)
 		_ = sibling.Wait()
 	})
 
@@ -783,7 +854,7 @@ func TestWindowsToolhelpDescendantSweep(t *testing.T) {
 	}
 	parentPID := parent.Process.Pid
 	t.Cleanup(func() {
-		_ = defaultKillPID(parentPID)
+		_ = defaultKillPID(parentPID, psPath)
 		_ = parent.Wait()
 	})
 
@@ -802,7 +873,7 @@ func TestWindowsToolhelpDescendantSweep(t *testing.T) {
 		return true
 	})
 	t.Cleanup(func() {
-		_ = defaultKillPID(grandchildPID)
+		_ = defaultKillPID(grandchildPID, psPath)
 	})
 
 	parentCreated, ok := processCreationTime(uint32(parentPID))
@@ -1186,5 +1257,196 @@ func TestWindowsJobTerminateNonZeroAndSignalNaturalExitGuard(t *testing.T) {
 		if s.winTermSig != "" {
 			t.Fatalf("winTermSig = %q after procDone closed, want empty", s.winTermSig)
 		}
+	})
+}
+
+func copyTestExeAsTunn(t *testing.T, dir string) string {
+	t.Helper()
+	src, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read test exe: %v", err)
+	}
+	dst := filepath.Join(dir, "tunn.exe")
+	if err := os.WriteFile(dst, raw, 0o755); err != nil {
+		t.Fatalf("write %s: %v", dst, err)
+	}
+	return dst
+}
+
+// TestWindowsDirectDetachedLaunchCmdOnlyPath verifies on real Windows that
+// installDetached spawns tunn.exe directly without relying on powershell.exe
+// (even with a stripped cmd.exe-only PATH), confirms startup liveness via the
+// daemon.pid flock, and surfaces immediate exit failures cleanly.
+func TestWindowsDirectDetachedLaunchCmdOnlyPath(t *testing.T) {
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	// System32 contains cmd.exe but NOT powershell.exe (which lives under
+	// System32\WindowsPowerShell\v1.0) or pwsh.exe.
+	cmdOnlyPath := filepath.Join(sysRoot, "System32")
+	t.Setenv("PATH", cmdOnlyPath)
+	if _, err := exec.LookPath("cmd.exe"); err != nil {
+		t.Skipf("cmd.exe not found in %s: %v", cmdOnlyPath, err)
+	}
+	if p, err := exec.LookPath("powershell.exe"); err == nil {
+		t.Fatalf("expected powershell.exe absent from stripped PATH, found %s", p)
+	}
+
+	cacheDir := t.TempDir()
+	stateDir := t.TempDir()
+	tunnBin := copyTestExeAsTunn(t, cacheDir)
+	markerOut := filepath.Join(t.TempDir(), "launched.txt")
+
+	t.Setenv("TUNN_WIN_DETACHED_HELPER", "hold")
+	t.Setenv("TUNN_WIN_DETACHED_STATE", stateDir)
+	t.Setenv("TUNN_WIN_DETACHED_OUT", markerOut)
+
+	var log bytes.Buffer
+	cfg := Config{
+		Server:     "tunn.sh",
+		SSH:        []string{"ssh"},
+		CacheDir:   cacheDir,
+		StateDir:   stateDir,
+		DataDir:    t.TempDir(),
+		DirectPort: 41234,
+		Log:        &log,
+	}
+	t.Cleanup(func() {
+		_ = defaultSignalStopEvent(stateDir)
+		eventually(t, 5*time.Second, "detached helper to stop", func() bool {
+			return !daemonRunning(stateDir)
+		})
+	})
+
+	res, err := installDetached(cfg, tunnBin, &log)
+	if err != nil {
+		t.Fatalf("installDetached with cmd-only PATH failed: %v", err)
+	}
+	if !res.Fallback {
+		t.Fatalf("expected Fallback=true, got %+v", res)
+	}
+	if !daemonRunning(stateDir) {
+		t.Fatalf("daemonRunning(stateDir) = false after installDetached returned nil")
+	}
+	launched, err := os.ReadFile(markerOut)
+	if err != nil {
+		t.Fatalf("read launched marker: %v", err)
+	}
+	if !strings.Contains(string(launched), "_daemon|--relay|tunn.sh|--log|"+daemonLogPath(stateDir)) {
+		t.Errorf("unexpected detached argv: %q", string(launched))
+	}
+	if !strings.Contains(string(launched), "TUNN_DIRECT_PORT=41234") {
+		t.Errorf("detached child missing TUNN_DIRECT_PORT=41234: %q", string(launched))
+	}
+
+	// Immediate exit must fail loudly rather than returning success.
+	t.Run("immediate exit surfaces error", func(t *testing.T) {
+		failState := t.TempDir()
+		t.Setenv("TUNN_WIN_DETACHED_HELPER", "exit0")
+		t.Setenv("TUNN_WIN_DETACHED_STATE", failState)
+		failCfg := cfg
+		failCfg.StateDir = failState
+		if _, err := installDetached(failCfg, tunnBin, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "exited immediately") {
+			t.Fatalf("installDetached(exit0) err = %v, want immediate exit error", err)
+		}
+	})
+}
+
+// TestWindowsPIDReuseGuardLive verifies on real Windows that:
+//  1. A stale daemon.pid pointing to an unrelated live process (without flock
+//     held) is never killed by installDetached.
+//  2. defaultKillPID refuses to terminate an unrelated live process (or a
+//     tunn.exe at a different path) via QueryFullProcessImageName verification.
+//  3. defaultKillPID terminates a real tunn.exe when the normalized path matches.
+func TestWindowsPIDReuseGuardLive(t *testing.T) {
+	cmdExe, err := exec.LookPath("cmd.exe")
+	if err != nil {
+		t.Skipf("cmd.exe not found: %v", err)
+	}
+	// Start a harmless unrelated live process (cmd.exe waiting on stdin).
+	unrelated := exec.Command(cmdExe, "/c", "more")
+	inPipe, err := unrelated.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unrelated.Start(); err != nil {
+		t.Fatalf("start unrelated cmd.exe: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = inPipe.Close()
+		if unrelated.Process != nil {
+			_ = unrelated.Process.Kill()
+		}
+		_ = unrelated.Wait()
+	})
+	unrelatedPID := unrelated.Process.Pid
+	if !defaultPIDAlive(unrelatedPID) {
+		t.Fatalf("unrelated pid %d is not alive", unrelatedPID)
+	}
+
+	// 1. defaultKillPID must refuse to kill unrelated cmd.exe (both with and without expectedBin).
+	cacheDir := t.TempDir()
+	tunnBin := copyTestExeAsTunn(t, cacheDir)
+	for _, wantBin := range []string{tunnBin, ""} {
+		if err := defaultKillPID(unrelatedPID, wantBin); !errors.Is(err, errPIDImageMismatch) {
+			t.Fatalf("defaultKillPID(cmd.exe, %q) = %v, want errPIDImageMismatch", wantBin, err)
+		}
+		if !defaultPIDAlive(unrelatedPID) {
+			t.Fatalf("unrelated cmd.exe (pid %d) was killed despite mismatch", unrelatedPID)
+		}
+	}
+
+	// 2. Stale daemon.pid (no flock held) pointing to unrelatedPID must not be killed by installDetached.
+	stateDir := t.TempDir()
+	if err := os.WriteFile(pidFilePath(stateDir), []byte(strconv.Itoa(unrelatedPID)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TUNN_WIN_DETACHED_HELPER", "hold")
+	t.Setenv("TUNN_WIN_DETACHED_STATE", stateDir)
+	t.Setenv("TUNN_WIN_DETACHED_OUT", "")
+	cfg := Config{
+		Server:   "tunn.sh",
+		SSH:      []string{"ssh"},
+		CacheDir: cacheDir,
+		StateDir: stateDir,
+		DataDir:  t.TempDir(),
+		Log:      &bytes.Buffer{},
+	}
+	t.Cleanup(func() {
+		_ = defaultSignalStopEvent(stateDir)
+		eventually(t, 5*time.Second, "tunn helper to exit", func() bool {
+			return !daemonRunning(stateDir)
+		})
+	})
+
+	if _, err := installDetached(cfg, tunnBin, &bytes.Buffer{}); err != nil {
+		t.Fatalf("installDetached with stale unrelated PID: %v", err)
+	}
+	if !defaultPIDAlive(unrelatedPID) {
+		t.Fatalf("installDetached killed unrelated process (pid %d) from stale daemon.pid", unrelatedPID)
+	}
+
+	// 3. Running tunn.exe helper: wrong expectedBin path refuses; matching path terminates cleanly.
+	tunnPID := readPID(pidFilePath(stateDir))
+	if tunnPID <= 0 || !defaultPIDAlive(tunnPID) {
+		t.Fatalf("expected live tunn helper PID, got %d", tunnPID)
+	}
+	wrongBin := filepath.Join(t.TempDir(), "tunn.exe")
+	if err := defaultKillPID(tunnPID, wrongBin); !errors.Is(err, errPIDImageMismatch) {
+		t.Fatalf("defaultKillPID(tunnPID, wrongBin) = %v, want errPIDImageMismatch", err)
+	}
+	if !defaultPIDAlive(tunnPID) {
+		t.Fatalf("tunn helper was killed despite wrong expected path")
+	}
+	if err := defaultKillPID(tunnPID, tunnBin); err != nil {
+		t.Fatalf("defaultKillPID(tunnPID, matching tunnBin): %v", err)
+	}
+	eventually(t, 5*time.Second, "matching tunn helper to terminate", func() bool {
+		return !defaultPIDAlive(tunnPID)
 	})
 }

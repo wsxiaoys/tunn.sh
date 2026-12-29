@@ -897,7 +897,12 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 				t.Skip("current test process is not elevated; skipping elevated --system/--session check")
 			}
 
-			elevDir := t.TempDir()
+			// Keep the temp path short so <elevState>\daemon.sock fits within the 108-byte AF_UNIX limit.
+			elevDir, err := os.MkdirTemp("", "tunn-elev-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(elevDir) })
 			elevState := filepath.Join(elevDir, "state")
 			elevCache := filepath.Join(elevDir, "cache")
 			elevData := filepath.Join(elevDir, "data")
@@ -943,13 +948,35 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 				t.Fatalf("expected %s removed after disconnect, got err=%v", xmlPath, err)
 			}
 
-			// --session must force <LogonTrigger> + InteractiveToken even when elevated.
-			if out, err := runElev("connect", "--session", "--relay", fmt.Sprintf("127.0.0.1:%d", deadPort)); err != nil {
-				t.Fatalf("elevated connect --session: %v\n%s", err, out)
+			// --session must force <LogonTrigger> + InteractiveToken even when elevated
+			// (or cleanly remove the non-starting task and fall back to detached on headless Session-0).
+			sessOut, err := runElev("connect", "--session", "--relay", fmt.Sprintf("127.0.0.1:%d", deadPort))
+			if err != nil {
+				t.Fatalf("elevated connect --session: %v\n%s", err, sessOut)
 			}
-			xmlText = readUTF16OrUTF8(t, xmlPath)
-			if !strings.Contains(xmlText, "<LogonTrigger>") || !strings.Contains(xmlText, "<LogonType>InteractiveToken</LogonType>") {
-				t.Fatalf("--session task XML missing LogonTrigger/InteractiveToken:\n%s", xmlText)
+			if _, statErr := os.Stat(xmlPath); statErr == nil {
+				xmlText = readUTF16OrUTF8(t, xmlPath)
+				if !strings.Contains(xmlText, "<LogonTrigger>") || !strings.Contains(xmlText, "<LogonType>InteractiveToken</LogonType>") {
+					t.Fatalf("--session task XML missing LogonTrigger/InteractiveToken:\n%s", xmlText)
+				}
+			} else {
+				if !strings.Contains(sessOut, "--system") {
+					t.Fatalf("elevated Session-0 fallback missing --system hint:\n%s", sessOut)
+				}
+				stOut, stErr := runElev("status", "--json")
+				if stErr != nil {
+					t.Fatalf("elevated --session fallback status --json: %v\n%s", stErr, stOut)
+				}
+				var st struct {
+					Running bool   `json:"running"`
+					Mode    string `json:"mode"`
+				}
+				if err := json.Unmarshal([]byte(stOut), &st); err != nil {
+					t.Fatalf("parse status --json (%q): %v", stOut, err)
+				}
+				if !st.Running || st.Mode != "detached" {
+					t.Fatalf("elevated --session fallback status = %+v, want Running=true Mode=detached", st)
+				}
 			}
 			if out, err := runElev("disconnect"); err != nil {
 				t.Fatalf("elevated disconnect (--session): %v\n%s", err, out)

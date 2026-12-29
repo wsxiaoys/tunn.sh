@@ -175,7 +175,44 @@ func waitOutput(t *testing.T, ch *fakeSSHChannel, want string) {
 	})
 }
 
+func runDetachedTestHelper(mode string) int {
+	switch mode {
+	case "exit0":
+		return 0
+	case "exit1":
+		return 1
+	case "hang-nolock":
+		time.Sleep(10 * time.Second)
+		return 0
+	case "hold":
+		stateDir := os.Getenv("TUNN_WIN_DETACHED_STATE")
+		if stateDir == "" {
+			return 2
+		}
+		l, err := lockDaemon(stateDir)
+		if err != nil {
+			return 3
+		}
+		defer l.release()
+		if outFile := os.Getenv("TUNN_WIN_DETACHED_OUT"); outFile != "" {
+			content := strings.Join(os.Args, "|") + "\nTUNN_DIRECT_PORT=" + os.Getenv("TUNN_DIRECT_PORT") + "\n"
+			_ = os.WriteFile(outFile, []byte(content), 0o600)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		watchCtx, cleanup := watchStopEvent(ctx, stateDir)
+		defer cleanup()
+		<-watchCtx.Done()
+		return 0
+	default:
+		return 4
+	}
+}
+
 func TestMain(m *testing.M) {
+	if mode := os.Getenv("TUNN_WIN_DETACHED_HELPER"); mode != "" {
+		os.Exit(runDetachedTestHelper(mode))
+	}
 	// Scrub host muxer environment markers (e.g. REX_SERVER / REX_BLOCK when
 	// tests run inside a live Rex terminal) so plain-shell unit tests never
 	// pick up the developer's host muxer. Tests that exercise Rex override the

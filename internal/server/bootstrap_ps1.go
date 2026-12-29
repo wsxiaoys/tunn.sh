@@ -8,19 +8,39 @@ import (
 // psq single-quotes s for PowerShell.
 func psq(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
-// ps1PathSetup idempotently adds $cache to the Windows User PATH and the
-// current PowerShell session PATH when $bin exists.
+// ps1PathSetup idempotently adds $cache to the Windows User PATH (preserving
+// REG_EXPAND_SZ and unexpanded %VAR% entries via DoNotExpandEnvironmentNames)
+// and the current PowerShell session PATH when $bin exists. The
+// WM_SETTINGCHANGE broadcast runs only when HKCU\Environment\Path is modified.
 const ps1PathSetup = `if (Test-Path -LiteralPath $bin) {
   $normCache = $cache.TrimEnd('\', '/')
-  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-  $userEntries = if ($userPath) { @($userPath -split ';' | Where-Object { $_ -ne '' }) } else { @() }
-  $inUserPath = $false
-  foreach ($e in $userEntries) {
-    if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) { $inUserPath = $true; break }
-  }
-  if (-not $inUserPath) {
-    $newUserPath = if ($userEntries.Count -gt 0) { ($userEntries -join ';') + ';' + $cache } else { $cache }
-    [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+  $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+  if ($null -eq $envKey) { $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }
+  try {
+    $rawUserPath = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $userPathStr = if ($rawUserPath -is [string]) { $rawUserPath } else { '' }
+    $userEntries = if ($userPathStr) { @($userPathStr -split ';' | Where-Object { $_ -ne '' }) } else { @() }
+    $inUserPath = $false
+    foreach ($e in $userEntries) {
+      $exp = [Environment]::ExpandEnvironmentVariables($e)
+      if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase) -or $exp.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) {
+        $inUserPath = $true
+        break
+      }
+    }
+    if (-not $inUserPath) {
+      $newUserPath = if ($userEntries.Count -gt 0) { ($userEntries -join ';') + ';' + $cache } else { $cache }
+      $envKey.SetValue('Path', $newUserPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+      try {
+        if (-not ('TunnNative.User32' -as [type])) {
+          Add-Type -Namespace 'TunnNative' -Name 'User32' -MemberDefinition '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+        }
+        $res = [UIntPtr]::Zero
+        $null = [TunnNative.User32]::SendMessageTimeoutW([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res)
+      } catch {}
+    }
+  } finally {
+    if ($null -ne $envKey) { $envKey.Dispose() }
   }
   $sessEntries = if ($env:Path) { @($env:Path -split ';' | Where-Object { $_ -ne '' }) } else { @() }
   $inSessPath = $false
