@@ -123,6 +123,45 @@ class _ThrowingPushHostApi extends TunnPushHostApi {
   Future<String?> getInitialDeepLink() async => _fail('getInitialDeepLink');
 }
 
+class _GatedKeychainPushService extends FakePushService {
+  _GatedKeychainPushService({
+    super.status,
+    this.onSyncKeychain,
+    this.onClearKeychain,
+  });
+
+  Future<bool> Function()? onSyncKeychain;
+  Future<bool> Function()? onClearKeychain;
+
+  @override
+  Future<bool> syncSharedPushKeychain({
+    required String x25519PrivHex,
+    required String roomId,
+    required Map<String, String> nodes,
+    String? hwKeyId,
+  }) async {
+    keychainSyncs.add({
+      'x25519_priv': x25519PrivHex,
+      if (hwKeyId != null && hwKeyId.isNotEmpty) 'hw_key_id': hwKeyId,
+      'room_id': roomId,
+      'nodes': Map<String, String>.from(nodes),
+    });
+    if (onSyncKeychain != null) {
+      return onSyncKeychain!();
+    }
+    return syncShouldSucceed;
+  }
+
+  @override
+  Future<bool> clearSharedPushKeychain() async {
+    clearSharedKeychainCalls += 1;
+    if (onClearKeychain != null) {
+      return onClearKeychain!();
+    }
+    return true;
+  }
+}
+
 void main() {
   group('PushController & NativePushRelayClient', () {
     ({
@@ -967,6 +1006,329 @@ void main() {
         expect(h.pushController.showDeniedHint, isFalse);
         expect(h.pushService.requestPermissionCalls, 0);
         expect(h.execCmds, isEmpty);
+      },
+    );
+
+    test(
+      'handleClearIdentity serializes clearSharedPushKeychain and unregister after in-flight sync/register without poisoning dedup keys',
+      () async {
+        final identity = _realEd25519Identity();
+        final room = RoomInfo(
+          room: 'room-1',
+          self: 'ios',
+          nodes: [
+            RoomNode(
+              name: 'gpu',
+              status: NodeStatus.online,
+              hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0xab)),
+            ),
+          ],
+        );
+        final repo = InMemoryRoomRepository(identity: identity, paired: true);
+        final roomController = RoomController(
+          repo,
+          FakeRoomClient(info: room),
+          agentsDecoder: const FakeRoomAgentsDecoder(),
+        );
+
+        final keychainEvents = <String>[];
+        var keychainInFlight = 0;
+        var maxKeychainConcurrent = 0;
+        final firstSyncGate = Completer<bool>();
+        Completer<bool>? syncGate = firstSyncGate;
+
+        final pushService = _GatedKeychainPushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.authorized,
+            env: 'sandbox',
+            token: 'deadbeef01234567',
+          ),
+          onSyncKeychain: () async {
+            keychainInFlight += 1;
+            if (keychainInFlight > maxKeychainConcurrent) {
+              maxKeychainConcurrent = keychainInFlight;
+            }
+            keychainEvents.add('sync:start');
+            try {
+              final gate = syncGate;
+              if (gate != null) {
+                syncGate = null;
+                return await gate.future;
+              }
+              return true;
+            } finally {
+              keychainEvents.add('sync:end');
+              keychainInFlight -= 1;
+            }
+          },
+          onClearKeychain: () async {
+            keychainInFlight += 1;
+            if (keychainInFlight > maxKeychainConcurrent) {
+              maxKeychainConcurrent = keychainInFlight;
+            }
+            keychainEvents.add('clear:start');
+            try {
+              return true;
+            } finally {
+              keychainEvents.add('clear:end');
+              keychainInFlight -= 1;
+            }
+          },
+        );
+
+        final relayEvents = <String>[];
+        var relayInFlight = 0;
+        var maxRelayConcurrent = 0;
+        final firstRegisterGate = Completer<void>();
+        Completer<void>? registerGate = firstRegisterGate;
+
+        final relayClient = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                final label = cmd.startsWith('push register')
+                    ? 'register'
+                    : 'unregister';
+                relayInFlight += 1;
+                if (relayInFlight > maxRelayConcurrent) {
+                  maxRelayConcurrent = relayInFlight;
+                }
+                relayEvents.add('$label:start');
+                try {
+                  if (label == 'register' && registerGate != null) {
+                    final gate = registerGate!;
+                    registerGate = null;
+                    await gate.future;
+                  }
+                  return '{"ok":true,"stdout":""}';
+                } finally {
+                  relayEvents.add('$label:end');
+                  relayInFlight -= 1;
+                }
+              },
+        );
+
+        final pushController = PushController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+          agentsDecoder: const FakeRoomAgentsDecoder(),
+        );
+        addTearDown(() {
+          pushController.dispose();
+          roomController.dispose();
+          pushService.dispose();
+        });
+
+        pushController.start();
+        await roomController.init();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(keychainEvents, ['sync:start']);
+        expect(relayEvents, ['register:start']);
+        expect(keychainInFlight, 1);
+        expect(relayInFlight, 1);
+
+        final clearFuture = pushController.handleClearIdentity(
+          identity,
+          repo.relay,
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        // Neither clearSharedPushKeychain nor unregister may overlap the
+        // in-flight sync/register RPCs.
+        expect(keychainEvents, ['sync:start']);
+        expect(relayEvents, ['register:start']);
+        expect(maxKeychainConcurrent, 1);
+        expect(maxRelayConcurrent, 1);
+
+        firstSyncGate.complete(true);
+        firstRegisterGate.complete();
+        await clearFuture;
+
+        expect(maxKeychainConcurrent, 1);
+        expect(keychainEvents, [
+          'sync:start',
+          'sync:end',
+          'clear:start',
+          'clear:end',
+        ]);
+        expect(maxRelayConcurrent, 1);
+        expect(relayEvents, [
+          'register:start',
+          'register:end',
+          'unregister:start',
+          'unregister:end',
+        ]);
+
+        // Re-pairing with the exact same room/identity/token must trigger a
+        // fresh Keychain sync and a fresh token registration (neither dedup key
+        // was poisoned by the stale completions above).
+        await roomController.refresh();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(keychainEvents, [
+          'sync:start',
+          'sync:end',
+          'clear:start',
+          'clear:end',
+          'sync:start',
+          'sync:end',
+        ]);
+        expect(relayEvents, [
+          'register:start',
+          'register:end',
+          'unregister:start',
+          'unregister:end',
+          'register:start',
+          'register:end',
+        ]);
+        expect(maxKeychainConcurrent, 1);
+        expect(maxRelayConcurrent, 1);
+      },
+    );
+
+    test(
+      'failing in-flight syncSharedPushKeychain and registerToken never poison subsequent clearSharedPushKeychain or unregister',
+      () async {
+        final identity = _realEd25519Identity();
+        final room = RoomInfo(
+          room: 'room-1',
+          self: 'ios',
+          nodes: [
+            RoomNode(
+              name: 'gpu',
+              status: NodeStatus.online,
+              hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0xab)),
+            ),
+          ],
+        );
+        final repo = InMemoryRoomRepository(identity: identity, paired: true);
+        final roomController = RoomController(
+          repo,
+          FakeRoomClient(info: room),
+          agentsDecoder: const FakeRoomAgentsDecoder(),
+        );
+
+        final keychainEvents = <String>[];
+        var keychainInFlight = 0;
+        var maxKeychainConcurrent = 0;
+        final syncGate = Completer<bool>();
+
+        final pushService = _GatedKeychainPushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.authorized,
+            env: 'sandbox',
+            token: 'deadbeef01234567',
+          ),
+          onSyncKeychain: () async {
+            keychainInFlight += 1;
+            if (keychainInFlight > maxKeychainConcurrent) {
+              maxKeychainConcurrent = keychainInFlight;
+            }
+            keychainEvents.add('sync:start');
+            try {
+              return await syncGate.future;
+            } finally {
+              keychainEvents.add('sync:end');
+              keychainInFlight -= 1;
+            }
+          },
+          onClearKeychain: () async {
+            keychainInFlight += 1;
+            if (keychainInFlight > maxKeychainConcurrent) {
+              maxKeychainConcurrent = keychainInFlight;
+            }
+            keychainEvents.add('clear:start');
+            try {
+              return true;
+            } finally {
+              keychainEvents.add('clear:end');
+              keychainInFlight -= 1;
+            }
+          },
+        );
+
+        final relayEvents = <String>[];
+        var relayInFlight = 0;
+        var maxRelayConcurrent = 0;
+        final registerGate = Completer<void>();
+
+        final relayClient = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                final label = cmd.startsWith('push register')
+                    ? 'register'
+                    : 'unregister';
+                relayInFlight += 1;
+                if (relayInFlight > maxRelayConcurrent) {
+                  maxRelayConcurrent = relayInFlight;
+                }
+                relayEvents.add('$label:start');
+                try {
+                  if (label == 'register') {
+                    await registerGate.future;
+                  }
+                  return '{"ok":true,"stdout":""}';
+                } finally {
+                  relayEvents.add('$label:end');
+                  relayInFlight -= 1;
+                }
+              },
+        );
+
+        final pushController = PushController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+          agentsDecoder: const FakeRoomAgentsDecoder(),
+        );
+        addTearDown(() {
+          pushController.dispose();
+          roomController.dispose();
+          pushService.dispose();
+        });
+
+        pushController.start();
+        await roomController.init();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(keychainEvents, ['sync:start']);
+        expect(relayEvents, ['register:start']);
+
+        final clearFuture = pushController.handleClearIdentity(
+          identity,
+          repo.relay,
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        syncGate.completeError(StateError('keychain failure'));
+        registerGate.completeError(StateError('relay failure'));
+        await clearFuture;
+
+        expect(maxKeychainConcurrent, 1);
+        expect(keychainEvents, [
+          'sync:start',
+          'sync:end',
+          'clear:start',
+          'clear:end',
+        ]);
+        expect(maxRelayConcurrent, 1);
+        expect(relayEvents, [
+          'register:start',
+          'register:end',
+          'unregister:start',
+          'unregister:end',
+        ]);
       },
     );
   });

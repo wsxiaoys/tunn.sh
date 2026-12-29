@@ -55,6 +55,10 @@ class PushController extends ChangeNotifier {
   bool _initialNotificationChecked = false;
   bool _started = false;
   bool _disposed = false;
+  int _identityEpoch = 0;
+
+  Future<void> _keychainRpcTail = Future<void>.value();
+  Future<void> _relayRpcTail = Future<void>.value();
 
   String? _lastRegisteredKey;
   String? _lastKeychainDigest;
@@ -164,21 +168,34 @@ class PushController extends ChangeNotifier {
     RoomIdentity? identity,
     RelayConfig relay,
   ) async {
+    _identityEpoch += 1;
     _lastRegisteredKey = null;
     _lastKeychainDigest = null;
     _lastReconciledNotificationsDigest = null;
     _statusCheckedForPaired = false;
-    try {
-      await _pushService.clearSharedPushKeychain();
-    } catch (error) {
-      debugPrint('push: clearSharedPushKeychain failed: $error');
-    }
-    if (identity != null && relay.isValid) {
+
+    final clearKeychainFuture = _enqueueKeychainRpc(() async {
       try {
-        await _relayClient.unregister(relay: relay, identity: identity);
+        await _pushService.clearSharedPushKeychain();
       } catch (error) {
-        debugPrint('push: unregister failed: $error');
+        debugPrint('push: clearSharedPushKeychain failed: $error');
       }
+    });
+
+    Future<void>? unregisterFuture;
+    if (identity != null && relay.isValid) {
+      unregisterFuture = _enqueueRelayRpc(() async {
+        try {
+          await _relayClient.unregister(relay: relay, identity: identity);
+        } catch (error) {
+          debugPrint('push: unregister failed: $error');
+        }
+      });
+    }
+
+    await clearKeychainFuture;
+    if (unregisterFuture != null) {
+      await unregisterFuture;
     }
   }
 
@@ -240,6 +257,7 @@ class PushController extends ChangeNotifier {
   void _onRoomChanged() {
     if (_disposed) return;
     if (_roomController.status == RoomStatus.needsSetup) {
+      _identityEpoch += 1;
       _lastRegisteredKey = null;
       _lastKeychainDigest = null;
       _lastReconciledNotificationsDigest = null;
@@ -343,6 +361,30 @@ class PushController extends ChangeNotifier {
     }
   }
 
+  Future<void> _enqueueKeychainRpc(Future<void> Function() op) {
+    final next = _keychainRpcTail.then((_) async {
+      try {
+        await op();
+      } catch (error) {
+        debugPrint('push: keychain RPC failed: $error');
+      }
+    });
+    _keychainRpcTail = next;
+    return next;
+  }
+
+  Future<void> _enqueueRelayRpc(Future<void> Function() op) {
+    final next = _relayRpcTail.then((_) async {
+      try {
+        await op();
+      } catch (error) {
+        debugPrint('push: relay RPC failed: $error');
+      }
+    });
+    _relayRpcTail = next;
+    return next;
+  }
+
   Future<void> _registerCurrentToken({bool force = false}) async {
     if (_disposed || !_isPaired) return;
     if (_authorizationStatus == PushAuthorizationStatus.denied) return;
@@ -352,31 +394,40 @@ class PushController extends ChangeNotifier {
     final relay = _roomController.relay;
     if (!relay.isValid) return;
 
+    final platform = _platform;
+    final env = _env;
     final key =
-        '${relay.endpoint}|${identity.fingerprintSha256}|$_platform|$_env|$token';
+        '${relay.endpoint}|${identity.fingerprintSha256}|$platform|$env|$token';
     if (!force && _lastRegisteredKey == key) return;
 
-    try {
-      await _relayClient.registerToken(
-        relay: relay,
-        identity: identity,
-        platform: _platform,
-        env: _env,
-        token: token,
-      );
-      if (!_disposed) {
-        _lastRegisteredKey = key;
+    final epoch = _identityEpoch;
+    await _enqueueRelayRpc(() async {
+      if (_disposed || epoch != _identityEpoch || !_isPaired) return;
+      if (_authorizationStatus == PushAuthorizationStatus.denied) return;
+      if (!force && _lastRegisteredKey == key) return;
+      try {
+        await _relayClient.registerToken(
+          relay: relay,
+          identity: identity,
+          platform: platform,
+          env: env,
+          token: token,
+        );
+        if (!_disposed && epoch == _identityEpoch) {
+          _lastRegisteredKey = key;
+        }
+      } catch (error) {
+        // Non-fatal: log and retry on the next token/room/resume event.
+        debugPrint('push: registerToken failed: $error');
       }
-    } catch (error) {
-      // Non-fatal: log and retry on the next token/room/resume event.
-      debugPrint('push: registerToken failed: $error');
-    }
+    });
   }
 
   Future<void> _syncSharedKeychain({
     required RoomIdentity identity,
     required RoomInfo room,
   }) async {
+    if (_disposed) return;
     final material = buildSharedPushKeychainMaterial(
       identity,
       decoder: _agentsDecoder,
@@ -390,19 +441,25 @@ class PushController extends ChangeNotifier {
       nodes: nodes,
     );
     if (_lastKeychainDigest == digest) return;
-    try {
-      final ok = await _pushService.syncSharedPushKeychain(
-        x25519PrivHex: material.x25519PrivHex,
-        hwKeyId: material.hwKeyId,
-        roomId: room.room,
-        nodes: nodes,
-      );
-      if (ok && !_disposed) {
-        _lastKeychainDigest = digest;
+
+    final epoch = _identityEpoch;
+    await _enqueueKeychainRpc(() async {
+      if (_disposed || epoch != _identityEpoch) return;
+      if (_lastKeychainDigest == digest) return;
+      try {
+        final ok = await _pushService.syncSharedPushKeychain(
+          x25519PrivHex: material.x25519PrivHex,
+          hwKeyId: material.hwKeyId,
+          roomId: room.room,
+          nodes: nodes,
+        );
+        if (ok && !_disposed && epoch == _identityEpoch) {
+          _lastKeychainDigest = digest;
+        }
+      } catch (error) {
+        debugPrint('push: syncSharedPushKeychain failed: $error');
       }
-    } catch (error) {
-      debugPrint('push: syncSharedPushKeychain failed: $error');
-    }
+    });
   }
 
   Future<void> _reconcileDeliveredNotifications(RoomInfo room) async {
@@ -466,6 +523,7 @@ class PushController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _identityEpoch += 1;
     _roomController.removeListener(_onRoomChanged);
     unawaited(_tokenSub?.cancel());
     unawaited(_tapSub?.cancel());
