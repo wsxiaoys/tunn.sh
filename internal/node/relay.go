@@ -258,11 +258,6 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 			<-waitErr
 			return errTunnelNetChanged
 		}
-		if errors.Is(err, errKeyRotated) {
-			_ = conn.Close()
-			<-waitErr
-			return errKeyRotated
-		}
 		if err != nil {
 			var fatal *FatalError
 			if errors.As(err, &fatal) {
@@ -307,9 +302,6 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 		herr := <-result
 		if netChanged.Load() {
 			return errTunnelNetChanged
-		}
-		if errors.Is(herr, errKeyRotated) {
-			return errKeyRotated
 		}
 		if herr != nil {
 			var fatal *FatalError
@@ -379,9 +371,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	direct.SetRoom(w.Room, w.Name)
 	srv.agents.setLiveCounts(w.LiveCounts)
 	srv.setKeys(w.AuthorizedKeys)
-	if !cfg.crashRecoveryProbe {
-		syncSSHConfigFromControl(cfg, w, srv.hostKey.PublicKey())
-	}
+	syncSSHConfigFromControl(cfg, w, srv.hostKey.PublicKey())
 	srv.agents.setControl(ctrl)
 	defer srv.agents.setControl(nil)
 
@@ -448,12 +438,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	}
 
 	fatal := make(chan error, 1)
-	var rotated atomic.Bool
-	var crashRoleAck chan proto.Msg
 	ctrlDone := make(chan struct{})
-	if cfg.crashRecoveryProbe {
-		crashRoleAck = make(chan proto.Msg, 1)
-	}
 	go func() {
 		defer close(ctrlDone)
 		for {
@@ -466,19 +451,6 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 				srv.agents.setLiveCounts(m.LiveCounts)
 				srv.setKeys(m.AuthorizedKeys)
 				syncSSHConfigFromControl(cfg, m, srv.hostKey.PublicKey())
-			case proto.TypeRotateKeyAck:
-				if cfg.crashRecoveryProbe {
-					select {
-					case crashRoleAck <- m:
-					default:
-					}
-					continue
-				}
-				if handleRotateKeyAck(cfg, m) {
-					rotated.Store(true)
-					sess.Close()
-					return
-				}
 			case proto.TypeError:
 				fatal <- &FatalError{m.Error}
 				sess.Close()
@@ -491,72 +463,13 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 		<-ctrlDone
 	}()
 
-	var crashRecoveryDone chan struct{}
-	if cfg.crashRecoveryProbe {
-		if noID, dev := crashRecoveryImpliesNoSSHIdentity(cfg, w, srv.hostKey.PublicKey()); noID {
-			completeCrashRecovery(cfg, true, dev)
-		} else if w.SignalStream {
-			completeCrashRecovery(cfg, false, false)
-		} else if w.RotateChallenge != "" && strings.TrimSpace(w.NodeKey) != "" {
-			// Query authoritative Restricted status via a zero-mutation no-op
-			// TypeRotateKey (oldKey == newKey == host_ed25519) before deciding
-			// whether to pin IdentityFile <host_ed25519>. Fail safe to
-			// routing-only tunn.conf if the server rejects or does not reply.
-			if err := sendRotateKey(ctrl, srv, w); err != nil {
-				completeCrashRecovery(cfg, true, false)
-			} else {
-				crashRecoveryDone = make(chan struct{})
-				go func() {
-					defer close(crashRecoveryDone)
-					timer := time.NewTimer(500 * time.Millisecond)
-					defer timer.Stop()
-					noID := true
-					dev := false
-					select {
-					case ack := <-crashRoleAck:
-						if ack.OK {
-							dev = ack.IsDevice
-							if !ack.IsDevice && !ack.Restricted {
-								noID = false
-							}
-						}
-					case <-ctrlDone:
-					case <-timer.C:
-					}
-					completeCrashRecovery(cfg, noID, dev)
-				}()
-			}
-		} else {
-			// Cannot prove non-Device & non-Restricted: fail safe to routing-only tunn.conf.
-			completeCrashRecovery(cfg, true, false)
-		}
-	}
-	if crashRecoveryDone != nil {
-		defer func() {
-			_ = sess.Close()
-			<-crashRecoveryDone
-		}()
-	}
-
-	if !cfg.crashRecoveryProbe && shouldAutoRotateKey(cfg, w) && srv.rotateAttempted.CompareAndSwap(false, true) {
-		if err := sendRotateKey(ctrl, srv, w); err != nil {
-			fmt.Fprintf(cfg.Log, "tunn.sh: key migration request failed: %v\n", err)
-		}
-	}
-
 	for {
 		st, err := sess.AcceptStream()
 		if err != nil {
-			if rotated.Load() {
-				return errKeyRotated
-			}
 			select {
 			case f := <-fatal:
 				return f
 			case <-time.After(50 * time.Millisecond):
-			}
-			if rotated.Load() {
-				return errKeyRotated
 			}
 			return err
 		}

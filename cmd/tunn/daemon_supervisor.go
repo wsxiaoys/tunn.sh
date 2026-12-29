@@ -87,8 +87,6 @@ type daemonSupervisorConfig struct {
 	MDNSSet                bool
 	DirectPortOverride     int
 	DirectPortSet          bool
-	UseHostKeyOverride     bool
-	UseHostKeySet          bool
 	NoSSHIdentityOverride  bool
 	NoSSHIdentitySet       bool
 	HasLocalDeviceOverride bool
@@ -608,11 +606,7 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool) node.Config {
 
 	cfg := nodeConfig(relay, shell, noRelay, noMDNS, directPort)
 	cfg.Foreground = d.cfg.Mode == daemonModeForegroundNode
-	cfg.UseHostKey = p.Node.UseHostKey
 	cfg.HasLocalDevice = p.Device.Enabled
-	if applyOverrides && d.cfg.UseHostKeySet {
-		cfg.UseHostKey = d.cfg.UseHostKeyOverride
-	}
 	if applyOverrides && d.cfg.NoSSHIdentitySet {
 		cfg.NoSSHIdentity = d.cfg.NoSSHIdentityOverride
 	}
@@ -671,7 +665,7 @@ func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 		if p, _ := prefs.Load(env.DataDir()); p.SSHConfig {
 			freshEnroll := applyOverrides && (d.cfg.NoSSHIdentitySet || d.cfg.HasLocalDeviceSet)
 			var sshErr error
-			if cfg.UseHostKey && !freshEnroll {
+			if !freshEnroll && node.IsDefaultSSH(cfg.SSH) {
 				_, sshErr = node.EnsureSSHConfigForHostKey(cfg)
 			} else {
 				_, sshErr = node.InstallSSHConfig(cfg)

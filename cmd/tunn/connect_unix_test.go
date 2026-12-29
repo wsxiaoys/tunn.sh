@@ -663,8 +663,8 @@ func TestConnectEnrollTicketDeviceSelfEnroll(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", "")
 
 	// Place a passphrase-protected default key in ~/.ssh/id_ed25519 to verify
-	// Device self-enroll (UseHostKey=true) does not trip CheckIdentity and does
-	// not write IdentityFile into tunn.conf.
+	// Device self-enroll (isolated host_ed25519) does not trip CheckIdentity and
+	// does not write IdentityFile into tunn.conf.
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -727,13 +727,13 @@ func TestConnectEnrollTicketDeviceSelfEnroll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !saved.Node.Enabled || !saved.Node.UseHostKey {
-		t.Fatalf("saved Node prefs = %+v, want Enabled=true UseHostKey=true", saved.Node)
+	if !saved.Node.Enabled {
+		t.Fatalf("saved Node prefs = %+v, want Enabled=true", saved.Node)
 	}
 	if rawPrefs, rerr := os.ReadFile(prefs.Path(dataDir)); rerr != nil {
 		t.Fatal(rerr)
-	} else if strings.Contains(string(rawPrefs), "no_ssh_identity") || strings.Contains(string(rawPrefs), "has_local_device") {
-		t.Fatalf("prefs.json must not persist no_ssh_identity or has_local_device:\n%s", string(rawPrefs))
+	} else if strings.Contains(string(rawPrefs), "use_host_key") || strings.Contains(string(rawPrefs), "no_ssh_identity") || strings.Contains(string(rawPrefs), "has_local_device") {
+		t.Fatalf("prefs.json must not persist retired host-key/role flags:\n%s", string(rawPrefs))
 	}
 
 	// tunn.conf must have routing directives ONLY and NO IdentityFile.
@@ -792,13 +792,13 @@ func TestConnectEnrollCodeHeadlessAndRestricted(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !saved.Node.UseHostKey {
-				t.Fatalf("saved Node prefs = %+v, want UseHostKey=true", saved.Node)
+			if !saved.Node.Enabled {
+				t.Fatalf("saved Node prefs = %+v, want Enabled=true", saved.Node)
 			}
 			if rawPrefs, rerr := os.ReadFile(prefs.Path(dataDir)); rerr != nil {
 				t.Fatal(rerr)
-			} else if strings.Contains(string(rawPrefs), "no_ssh_identity") || strings.Contains(string(rawPrefs), "has_local_device") {
-				t.Fatalf("prefs.json must not persist no_ssh_identity or has_local_device:\n%s", string(rawPrefs))
+			} else if strings.Contains(string(rawPrefs), "use_host_key") || strings.Contains(string(rawPrefs), "no_ssh_identity") || strings.Contains(string(rawPrefs), "has_local_device") {
+				t.Fatalf("prefs.json must not persist retired host-key/role flags:\n%s", string(rawPrefs))
 			}
 
 			incBytes, err := os.ReadFile(sshconfig.IncludePath(cfgPath))
@@ -867,7 +867,7 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 	cfgPath := filepath.Join(home, ".ssh", "config")
 
 	// 1. `tunn connect --code ... -f` enrolls host_ed25519 and starts foreground
-	// node with Foreground=true, UseHostKey=true without writing prefs.json.
+	// node with Foreground=true without writing prefs.json.
 	withAppDeps(t)
 	var gotCfg node.Config
 	appDeps.EnrollNode = func(_ context.Context, cfg node.Config, opts node.EnrollOptions) (node.EnrollResult, error) {
@@ -885,8 +885,8 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 	if code := run([]string{"connect", "--code", "ABCD-EFGH", "-f"}, &out, &errb); code != 0 {
 		t.Fatalf("connect --code -f exit = %d, want 0 (stderr %q)", code, errb.String())
 	}
-	if !gotCfg.Foreground || !gotCfg.UseHostKey {
-		t.Fatalf("foreground enrolled node.Config = {Foreground:%v UseHostKey:%v}, want both true", gotCfg.Foreground, gotCfg.UseHostKey)
+	if !gotCfg.Foreground {
+		t.Fatalf("foreground enrolled node.Config.Foreground = false, want true")
 	}
 	if _, err := os.Stat(prefs.Path(dataDir)); !os.IsNotExist(err) {
 		t.Fatalf("connect --code -f must not create prefs.json")
@@ -906,7 +906,6 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 		t.Run(fgCase.name, func(t *testing.T) {
 			pre := prefs.Default()
 			pre.SSHConfig = true
-			pre.Node.UseHostKey = false
 			if err := prefs.Save(dataDir, pre); err != nil {
 				t.Fatal(err)
 			}
@@ -929,9 +928,9 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 			if code := run(fgCase.args, &out, &errb); code != 0 {
 				t.Fatalf("%v exit = %d, want 0 (stderr %q)", fgCase.args, code, errb.String())
 			}
-			if !fgCfg.Foreground || !fgCfg.UseHostKey || !fgCfg.NoSSHIdentity {
-				t.Fatalf("fgCfg = {Foreground:%v UseHostKey:%v NoSSHIdentity:%v}, want all true",
-					fgCfg.Foreground, fgCfg.UseHostKey, fgCfg.NoSSHIdentity)
+			if !fgCfg.Foreground || !fgCfg.NoSSHIdentity {
+				t.Fatalf("fgCfg = {Foreground:%v NoSSHIdentity:%v}, want both true",
+					fgCfg.Foreground, fgCfg.NoSSHIdentity)
 			}
 			incBytes, err := os.ReadFile(sshconfig.IncludePath(cfgPath))
 			if err != nil {
@@ -976,20 +975,18 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 		return started
 	}
 
-	// 2. When unified daemon restarts a UseHostKey=true node (with no cached
+	// 2. When unified daemon restarts a node (with no cached
 	// NoSSHIdentity/HasLocalDevice in prefs.json), startNodeLocked preserves
 	// an existing routing-only tunn.conf untouched until TypeWelcome arrives.
 	saved := prefs.Default()
 	saved.SSHConfig = true
 	saved.Node.Enabled = true
-	saved.Node.UseHostKey = true
 	if err := prefs.Save(dataDir, saved); err != nil {
 		t.Fatal(err)
 	}
 	startedCfg := startDaemonOnce(t)
-	if startedCfg.Foreground || !startedCfg.UseHostKey {
-		t.Fatalf("daemon node.Config = {Foreground:%v UseHostKey:%v}, want false/true",
-			startedCfg.Foreground, startedCfg.UseHostKey)
+	if startedCfg.Foreground {
+		t.Fatalf("daemon node.Config.Foreground = true, want false")
 	}
 	incBytes, err := os.ReadFile(sshconfig.IncludePath(cfgPath))
 	if err != nil {
@@ -1007,8 +1004,8 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 		t.Fatal(err)
 	}
 	startedCfg = startDaemonOnce(t)
-	if !startedCfg.UseHostKey {
-		t.Fatalf("split daemon node.Config.UseHostKey = false, want true")
+	if startedCfg.Foreground {
+		t.Fatalf("split daemon node.Config.Foreground = true, want false")
 	}
 	incBytes, err = os.ReadFile(sshconfig.IncludePath(cfgPath))
 	if err != nil {
@@ -1026,15 +1023,15 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 		t.Fatalf("split Host *.tunn missing isolated host_ed25519:\n%s", string(incBytes)[i:])
 	}
 
-	// 4. When unified daemon starts with UseHostKey=true and tunn.conf does not
-	// exist yet, startNodeLocked installs a fail-safe routing-only tunn.conf
+	// 4. When unified daemon starts and tunn.conf does not exist yet,
+	// startNodeLocked installs a fail-safe routing-only tunn.conf
 	// (no IdentityFile on either stanza) until TypeWelcome syncs the live role.
 	if err := os.Remove(sshconfig.IncludePath(cfgPath)); err != nil {
 		t.Fatal(err)
 	}
 	startedCfg = startDaemonOnce(t)
-	if !startedCfg.UseHostKey {
-		t.Fatalf("missing-conf daemon node.Config.UseHostKey = false, want true")
+	if startedCfg.Foreground {
+		t.Fatalf("missing-conf daemon node.Config.Foreground = true, want false")
 	}
 	incBytes, err = os.ReadFile(sshconfig.IncludePath(cfgPath))
 	if err != nil {

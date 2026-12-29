@@ -3,8 +3,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,19 +20,11 @@ import (
 	"golang.org/x/crypto/ssh/agent"
 
 	"tunn.sh/internal/env"
-	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
-	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/winconsole"
 )
-
-// errKeyRotated is returned by handshake/runOnce after the server commits
-// TypeRotateKey and the local daemon persists UseHostKey=true, signalling Run
-// to immediately reconnect using the isolated host_ed25519 uplink without
-// backoff.
-var errKeyRotated = errors.New("node key rotated to host_ed25519; reconnecting")
 
 // IsDefaultSSH reports whether sshCmd represents the default stock ssh binary
 // with no custom arguments or overrides (nil, empty, or ["ssh"] / ["ssh.exe"]).
@@ -68,17 +58,10 @@ func HostKeySSHArgs(sshBin, hostKeyPath string) []string {
 }
 
 // useHostKeyActive reports whether cfg should dial the relay using the
-// isolated <DataDir>/host_ed25519 identity instead of stock ssh's ~/.ssh/config
-// and ssh-agent resolution.
+// isolated <DataDir>/host_ed25519 identity (always active when DataDir is set
+// and no custom cfg.SSH override is configured).
 func useHostKeyActive(cfg Config) bool {
-	if strings.TrimSpace(cfg.DataDir) == "" || !IsDefaultSSH(cfg.SSH) {
-		return false
-	}
-	if cfg.UseHostKey {
-		return true
-	}
-	p, err := prefs.Load(cfg.DataDir)
-	return err == nil && p.Node.UseHostKey
+	return strings.TrimSpace(cfg.DataDir) != "" && IsDefaultSSH(cfg.SSH)
 }
 
 // effectiveSSH returns the ssh argv prefix to invoke for cfg: isolated
@@ -379,163 +362,11 @@ func lastNonEmptyLine(s string) string {
 	return last
 }
 
-// shouldAutoRotateKey enforces the eligibility guard for legacy-node automatic
-// key rotation to <dataDir>/host_ed25519:
-//   - persistent managed daemon (!Foreground),
-//   - not already using host_ed25519 (!cfg.UseHostKey && !prefs.Node.UseHostKey),
-//   - no custom non-default TUNN_SSH override (IsDefaultSSH(cfg.SSH)),
-//   - server advertised RotateChallenge and NodeKey in TypeWelcome.
-func shouldAutoRotateKey(cfg Config, w proto.Msg) bool {
-	if cfg.Foreground || cfg.UseHostKey || cfg.crashRecoveryProbe {
-		return false
-	}
-	if strings.TrimSpace(cfg.DataDir) == "" || !IsDefaultSSH(cfg.SSH) {
-		return false
-	}
-	if w.RotateChallenge == "" || w.Room == "" || strings.TrimSpace(w.NodeKey) == "" {
-		return false
-	}
-	p, err := prefs.Load(cfg.DataDir)
-	if err != nil {
-		return false
-	}
-	return !p.Node.UseHostKey
-}
-
-// sendRotateKey signs the domain-separated RotateKeyTranscript with the node's
-// persistent ed25519 host key and sends TypeRotateKey over ctrl.
-func sendRotateKey(ctrl *proto.Conn, srv *innerServer, w proto.Msg) error {
-	oldKey := strings.TrimSpace(w.NodeKey)
-	newKey := srv.hostKeyString()
-	transcript := proto.RotateKeyTranscript(w.Room, oldKey, newKey, w.RotateChallenge)
-	sig, err := srv.hostKey.Sign(rand.Reader, transcript)
-	if err != nil {
-		return fmt.Errorf("sign rotate transcript: %w", err)
-	}
-	return ctrl.Send(proto.Msg{
-		Type:      proto.TypeRotateKey,
-		NewKey:    newKey,
-		Sig:       base64.StdEncoding.EncodeToString(ssh.Marshal(sig)),
-		Challenge: w.RotateChallenge,
-	})
-}
-
-// handleRotateKeyAck processes the relay's TypeRotateKeyAck. On OK it persists
-// UseHostKey=true, writes ~/.ssh/config.d/tunn.conf directly from m.Restricted
-// and m.IsDevice (when prefs.SSHConfig is enabled), and returns true so the
-// caller triggers a clean immediate reconnect using isolated host_ed25519. On
-// failure it logs a warning and returns false so the node keeps running on its
-// current key.
-func handleRotateKeyAck(cfg Config, m proto.Msg) bool {
-	if cfg.Foreground {
-		return false
-	}
-	if !m.OK {
-		reason := strings.TrimSpace(m.Error)
-		if reason == "" {
-			reason = "unknown error"
-		}
-		fmt.Fprintf(cfg.Log, "tunn.sh: key migration to host_ed25519 declined (%s); staying on current SSH key\n", reason)
-		return false
-	}
-
-	updated, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
-		cur.Node.Enabled = true
-		cur.Node.UseHostKey = true
-		return nil
-	})
-	if err != nil {
-		fmt.Fprintf(cfg.Log, "tunn.sh: key migration prefs update failed: %v\n", err)
-		updated, _ = prefs.Load(cfg.DataDir)
-	}
-	if updated.SSHConfig {
-		isDevice := m.IsDevice || updated.Device.Enabled
-		relayID, targetID := hostKeySplitIdentities(HostKeyPath(cfg.DataDir), isDevice, m.Restricted)
-		if _, err := InstallSSHConfigSplit(cfg, relayID, targetID); err != nil {
-			fmt.Fprintf(cfg.Log, "tunn.sh: key migration ssh config refresh: %v\n", err)
-		}
-	}
-	fmt.Fprintf(cfg.Log, "tunn.sh: migrated node key to %s; reconnecting\n", HostKeyPath(cfg.DataDir))
-	return true
-}
-
-// canCrashRecoverHostKey reports whether a legacy daemon whose auth failed may
-// probe connecting with an already-present <DataDir>/host_ed25519 key (recovering
-// from a crash right after server-side RotateNodeKey committed before local
-// prefs.json was written).
-func canCrashRecoverHostKey(cfg Config, hostKeyExisted bool) bool {
-	if !hostKeyExisted || cfg.Foreground || cfg.UseHostKey {
-		return false
-	}
-	if strings.TrimSpace(cfg.DataDir) == "" || !IsDefaultSSH(cfg.SSH) {
-		return false
-	}
-	p, err := prefs.Load(cfg.DataDir)
-	if err != nil {
-		return false
-	}
-	return !p.Node.UseHostKey
-}
-
-// isAuthFailureError reports whether err from a legacy-key attempt indicates
-// that the legacy SSH key was rejected by the relay (mesh ErrNotNodeKey,
-// OpenSSH Permission denied, or :443 unauthorized).
-func isAuthFailureError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var fatal *FatalError
-	if errors.As(err, &fatal) {
-		msg := strings.ToLower(fatal.Msg)
-		return strings.Contains(msg, "not authorized as a node") ||
-			strings.Contains(msg, "permission denied")
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "permission denied") ||
-		strings.Contains(msg, "relay rejected the credential")
-}
-
-// crashRecoveryImpliesNoSSHIdentity reports whether local state or the relay's
-// TypeWelcome AuthorizedKeys prove that tunn.conf must remain routing-only (no
-// IdentityFile) after crash recovery:
-//   - prefs already has Device.Enabled,
-//   - w.SelfIsDevice or w.SelfRestricted is true,
-//   - an existing managed tunn.conf already omits IdentityFile, or
-//   - any local legacy SSH key (tunn.conf IdentityFile, ssh -G identity,
-//     default ~/.ssh/id_* keys, or ssh-agent signers, excluding host_ed25519)
-//     appears in w.AuthorizedKeys (which includes every room Device key).
-func crashRecoveryImpliesNoSSHIdentity(cfg Config, w proto.Msg, hostPub ssh.PublicKey) (noSSHIdentity, detectedDevice bool) {
-	if cur, err := prefs.Load(cfg.DataDir); err == nil && cur.Device.Enabled {
-		return true, true
-	}
-	if w.SelfIsDevice != nil && *w.SelfIsDevice {
-		return true, true
-	}
-	if w.SelfRestricted != nil && *w.SelfRestricted {
-		return true, false
-	}
-	home, _ := os.UserHomeDir()
-	var candidatePaths []string
-	if home != "" {
-		if existingID, installed := sshconfig.InstalledIdentity(filepath.Join(home, ".ssh", "config")); installed {
-			if existingID == "" {
-				return true, false
-			}
-			candidatePaths = append(candidatePaths, existingID)
-		}
-	}
-	if localKeyMatchesAuthorizedKeys(cfg, w.AuthorizedKeys, hostPub, false, candidatePaths...) {
-		return true, true
-	}
-	return false, false
-}
-
-// localKeyMatchesAuthorizedKeys reports whether any local SSH identity on this
-// machine (excluding <DataDir>/host_ed25519) matches an entry in
-// authorizedKeys. When devicesOnly is true, entries explicitly annotated as
-// peer nodes without a device role (`node=...` without `device=...`) are
-// skipped so only room Device keys trigger a match.
-func localKeyMatchesAuthorizedKeys(cfg Config, authorizedKeys []string, hostPub ssh.PublicKey, devicesOnly bool, extraCandidates ...string) bool {
+// localDeviceKeyMatchesAuthorizedKeys reports whether any local SSH identity on
+// this machine (excluding <DataDir>/host_ed25519) matches a room Device entry
+// in authorizedKeys (entries explicitly annotated as peer nodes without a
+// device role — `node=...` without `device=...` — are skipped).
+func localDeviceKeyMatchesAuthorizedKeys(cfg Config, authorizedKeys []string, hostPub ssh.PublicKey) bool {
 	var hostMarshal string
 	if hostPub != nil {
 		hostMarshal = string(hostPub.Marshal())
@@ -550,11 +381,9 @@ func localKeyMatchesAuthorizedKeys(cfg Config, authorizedKeys []string, hostPub 
 		if m == hostMarshal {
 			continue
 		}
-		if devicesOnly {
-			pid := proto.ParseAuthorizedKeyComment(comment)
-			if pid.Device == "" && pid.Node != "" {
-				continue
-			}
+		pid := proto.ParseAuthorizedKeyComment(comment)
+		if pid.Device == "" && pid.Node != "" {
+			continue
 		}
 		authKeys[m] = true
 	}
@@ -563,7 +392,7 @@ func localKeyMatchesAuthorizedKeys(cfg Config, authorizedKeys []string, hostPub 
 	}
 
 	home, _ := os.UserHomeDir()
-	candidatePaths := append([]string(nil), extraCandidates...)
+	var candidatePaths []string
 	var agentAddrs []string
 
 	sshgCtx, cancelSSHG := context.WithTimeout(context.Background(), 2*time.Second)
@@ -672,32 +501,6 @@ func publicKeyFromIdentityFile(path string) ssh.PublicKey {
 		return perr.PublicKey
 	}
 	return nil
-}
-
-// completeCrashRecovery persists UseHostKey=true and refreshes tunn.conf after
-// a crash-recovery probe succeeds with <DataDir>/host_ed25519.
-func completeCrashRecovery(cfg Config, noSSHIdentity, detectedDevice bool) {
-	if cfg.Foreground {
-		return
-	}
-	updated, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
-		cur.Node.Enabled = true
-		cur.Node.UseHostKey = true
-		return nil
-	})
-	if err != nil {
-		fmt.Fprintf(cfg.Log, "tunn.sh: crash recovery prefs update failed: %v\n", err)
-		return
-	}
-	if updated.SSHConfig {
-		isDevice := detectedDevice || updated.Device.Enabled
-		restricted := noSSHIdentity || updated.Device.Enabled
-		relayID, targetID := hostKeySplitIdentities(HostKeyPath(cfg.DataDir), isDevice, restricted)
-		if _, err := InstallSSHConfigSplit(cfg, relayID, targetID); err != nil {
-			fmt.Fprintf(cfg.Log, "tunn.sh: crash recovery ssh config refresh: %v\n", err)
-		}
-	}
-	fmt.Fprintf(cfg.Log, "tunn.sh: recovered node key migration using %s\n", HostKeyPath(cfg.DataDir))
 }
 
 // stderrTailWriter forwards writes to dst while retaining the last maxBytes
