@@ -740,7 +740,25 @@ void main() {
       // Scenario 10: relay-first-punch-carryover (P0-3)
       'relay-first-punch-carryover': (env) {
         final baseProfile = qaBaseNetProfile(env.netProfile);
+        final wanDelayMs = baseProfile == 'slow' ? 60 : 0;
         late int flowsBefore;
+        var wanUnblocked = false;
+        Future<void>? wanUnblockFuture;
+        Future<void> unblockWanUdp() async {
+          await qaPostFaultJson(env.faultCtrlUrl, '/wan_udp/clean');
+          if (wanDelayMs > 0) {
+            await qaPostFaultJson(
+              env.faultCtrlUrl,
+              '/wan_udp/impair',
+              <String, Object?>{
+                'delay_ms': wanDelayMs,
+                'jitter_ms': 0,
+                'loss_pct': 0,
+              },
+            );
+          }
+        }
+
         return qaRunScenario(
           env,
           scenario: 'relay-first-punch-carryover',
@@ -751,28 +769,18 @@ void main() {
               '/wan_node/start',
             );
             final wanNodeName = wanInfo['node_name'] as String;
-            // Block WAN UDP briefly (600ms) while keeping its post-expiry RTT low
-            // (~36ms on clean, ~120ms on slow): Relay TCP deterministically wins the
-            // initial Relay-First race on both clean and slow profiles, then Track B
-            // settles well inside DefaultCarryoverTimeout (2s) with an RTT that
-            // passes acceptUpgrade and completes carryoverSwap -> direct-wan.
+            // Hold WAN UDP blackholed indefinitely until Relay TCP wins the
+            // initial Relay-First race, then unblock on the first relay link
+            // event (with wanDelayMs impairment applied on slow) so the
+            // post-unblock RTT (~2ms on clean, ~120ms on slow) comfortably
+            // beats the live relay under pathscore.ShouldSwitch
+            // (TierBonusDirectWAN -45ms, HysteresisMinGain 25ms) regardless of
+            // cold vs warm RelayPool startup timing.
             await qaPostFaultJson(env.faultCtrlUrl, '/wan_udp/clean');
             await qaPostFaultJson(
               env.faultCtrlUrl,
-              '/wan_udp/impair',
-              <String, Object?>{
-                'delay_ms': baseProfile == 'slow' ? 60 : 18,
-                'jitter_ms': 0,
-                'loss_pct': 0,
-              },
-            );
-            await qaPostFaultJson(
-              env.faultCtrlUrl,
               '/wan_udp/blackhole',
-              <String, Object?>{
-                'mode': 'all',
-                'duration_ms': baseProfile == 'slow' ? 3500 : 600,
-              },
+              <String, Object?>{'mode': 'all'},
             );
             final udpBefore = await qaGetFaultJson(
               env.faultCtrlUrl,
@@ -781,7 +789,20 @@ void main() {
             flowsBefore = qaUdpTotalFlows(udpBefore);
             return wanNodeName;
           },
-          afterCleanup: () => qaPostFaultJson(env.faultCtrlUrl, '/wan_udp/clean'),
+          onEvent: (event) {
+            if (!wanUnblocked &&
+                event.kind == 'link' &&
+                event.fields['route'] == TunnelRouteKind.relay) {
+              wanUnblocked = true;
+              wanUnblockFuture = unblockWanUdp().catchError((_) {});
+            }
+          },
+          afterCleanup: () async {
+            if (wanUnblockFuture != null) {
+              await wanUnblockFuture;
+            }
+            await qaPostFaultJson(env.faultCtrlUrl, '/wan_udp/clean');
+          },
           body: (harness) async {
             final session = harness.session;
             final log = harness.log;

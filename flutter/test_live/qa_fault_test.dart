@@ -949,6 +949,28 @@ void main() {
           );
           await qaPostFaultJson(env.faultCtrlUrl, '/node/restart');
 
+          // Clean L1 termination (stream_closed) parks at disconnected without
+          // waking a sleeping node in the background; user intent triggers L2
+          // reconnect (PR #1232).
+          await qaWaitUntil(
+            () =>
+                session.status == TerminalConnectionStatus.disconnected ||
+                session.status == TerminalConnectionStatus.failed ||
+                (harness.disconnectCount >= 1 &&
+                    session.isConnected &&
+                    !session.isCtrlDegraded &&
+                    session.tabs.isNotEmpty),
+            timeout: const Duration(seconds: 35),
+            description: 'L1 disconnect after /node/restart',
+          );
+          if (session.status == TerminalConnectionStatus.disconnected) {
+            expect(
+              session.reconnectOnUserIntent(),
+              isTrue,
+              reason: 'user-intent L2 reconnect must start from disconnected',
+            );
+          }
+
           await qaWaitUntil(
             () =>
                 session.status == TerminalConnectionStatus.failed ||
@@ -957,7 +979,7 @@ void main() {
                     !session.isCtrlDegraded &&
                     session.tabs.isNotEmpty),
             timeout: const Duration(seconds: 35),
-            description: 'L2 auto-reconnect after /node/restart',
+            description: 'L2 reconnect after /node/restart',
           );
 
           expect(harness.disconnectCount, greaterThanOrEqualTo(1));
@@ -1024,13 +1046,32 @@ void main() {
 
           await qaWaitUntil(
             () =>
+                session.status == TerminalConnectionStatus.disconnected ||
                 session.status == TerminalConnectionStatus.failed ||
                 (harness.disconnectCount >= 1 &&
                     session.isConnected &&
                     !session.isCtrlDegraded &&
                     session.tabs.isNotEmpty),
             timeout: const Duration(seconds: 35),
-            description: 'L2 auto-reconnect after /node/restart',
+            description: 'L1 disconnect after /node/restart',
+          );
+          if (session.status == TerminalConnectionStatus.disconnected) {
+            expect(
+              session.reconnectOnUserIntent(),
+              isTrue,
+              reason: 'user-intent L2 reconnect must start from disconnected',
+            );
+          }
+
+          await qaWaitUntil(
+            () =>
+                session.status == TerminalConnectionStatus.failed ||
+                (harness.disconnectCount >= 1 &&
+                    session.isConnected &&
+                    !session.isCtrlDegraded &&
+                    session.tabs.isNotEmpty),
+            timeout: const Duration(seconds: 35),
+            description: 'L2 reconnect after /node/restart',
           );
           expect(harness.disconnectCount, greaterThanOrEqualTo(1));
           expect(session.isConnected, isTrue);
@@ -1260,6 +1301,26 @@ void main() {
               '/profile',
               <String, Object?>{'profile': baseProfile},
             );
+
+            await qaWaitUntil(
+              () =>
+                  session.status == TerminalConnectionStatus.disconnected ||
+                  session.status == TerminalConnectionStatus.failed ||
+                  (harness.disconnectCount >= 1 &&
+                      session.isConnected &&
+                      !session.isCtrlDegraded &&
+                      session.tabs.isNotEmpty),
+              timeout: const Duration(seconds: 35),
+              description: 'L1 disconnect after GraceTTL expiry',
+            );
+            if (session.status == TerminalConnectionStatus.disconnected) {
+              expect(
+                session.reconnectOnUserIntent(),
+                isTrue,
+                reason:
+                    'user-intent L2 reconnect must start from disconnected',
+              );
+            }
 
             await qaWaitUntil(
               () =>

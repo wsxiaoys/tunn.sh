@@ -182,12 +182,13 @@ class _UnusedRoomClient implements RoomClient {
 }
 
 class QaEventLogger {
-  QaEventLogger(String outDir)
+  QaEventLogger(String outDir, {this.onEvent})
     : _file = File('$outDir/client_events.jsonl'),
       _outDir = outDir;
 
   final File _file;
   final String _outDir;
+  final void Function(TerminalEvent event)? onEvent;
   final List<TerminalEvent> events = <TerminalEvent>[];
 
   void log(
@@ -210,6 +211,7 @@ class QaEventLogger {
       '${jsonEncode(event.toJson())}\n',
       mode: FileMode.append,
     );
+    onEvent?.call(event);
   }
 
   void dumpVt(String step, VtTerminal terminal) {
@@ -471,6 +473,7 @@ class QaSessionHarness {
     String? nodeHostKey,
     int maxAutoReconnectAttempts = 0,
     Duration statePollInterval = const Duration(milliseconds: 500),
+    void Function(TerminalEvent event)? onEvent,
   }) async {
     final targetNodeName = nodeName ?? env.nodeName;
     var resolvedNodeHostKey = nodeHostKey?.trim() ?? '';
@@ -484,7 +487,7 @@ class QaSessionHarness {
       );
       resolvedNodeHostKey = (hostKeys[targetNodeName] as String?)?.trim() ?? '';
     }
-    final log = QaEventLogger(env.outDir);
+    final log = QaEventLogger(env.outDir, onEvent: onEvent);
 
     // Ensure libtunn.so is loaded via TUNN_DIAL_LIB.
     final dialLib = TunnDialLibrary.tryLoad();
@@ -722,6 +725,7 @@ Future<void> qaRunScenario(
   Duration statePollInterval = const Duration(milliseconds: 500),
   Future<String?> Function()? beforeOpen,
   Future<void> Function()? afterCleanup,
+  void Function(TerminalEvent event)? onEvent,
   required Future<void> Function(QaSessionHarness harness) body,
 }) async {
   final baseProfile = qaBaseNetProfile(env.netProfile);
@@ -748,6 +752,7 @@ Future<void> qaRunScenario(
       nodeName: nodeName,
       maxAutoReconnectAttempts: maxAutoReconnectAttempts,
       statePollInterval: statePollInterval,
+      onEvent: onEvent,
     );
     await body(harness);
   } on Object catch (err) {
