@@ -20,10 +20,18 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_coordinator.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_reconnect_coordinator.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_focus_tracker.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_transport.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
@@ -1065,6 +1073,339 @@ void main() {
     });
   });
 
+  group('transport teardown on stream_closed, stream_error, and dispose', () {
+    test(
+      'clean stream_closed closes session, cancels subscriptions, detaches tunnelRoute, cancels pending resize timer, and clears hasCtrl',
+      () async {
+        final fake = FakeAsync();
+        final firstRoute = ValueNotifier<TunnelRoute?>(_route());
+        const state = TermState(
+          cwd: '/home/dev',
+          muxer: 'hc',
+          tabs: [TerminalTab(id: 't1', title: 'main', active: true)],
+        );
+        final first = _TrackedTeardownSession(state: state, route: firstRoute);
+        final second = _TrackedTeardownSession(state: state);
+        final repo = FakeTerminalRepository.counting((i) => i == 0 ? first : second);
+        late final TerminalSessionController controller;
+        await _fakeStep(fake, (_) {
+          controller = TerminalSessionController(
+            host: buildHost('teardown-stream-closed'),
+            repository: repo,
+            pollingPolicy: const TerminalCtrlPollingPolicy.fixed(Duration(milliseconds: 50)),
+            reconnectInitialDelay: const Duration(milliseconds: 10),
+            reconnectMaxDelay: const Duration(milliseconds: 20),
+          );
+          unawaited(controller.connect());
+        });
+        addTearDown(() {
+          fake.run((_) => controller.dispose());
+          firstRoute.dispose();
+        });
+
+        expect((controller.status, controller.tunnelRoute, controller.hasCtrl), (
+          TerminalConnectionStatus.connected,
+          firstRoute.value,
+          true,
+        ));
+
+        var notifications = 0;
+        controller.addListener(() => notifications += 1);
+
+        // Queue a debounced resize (250 ms) that must be cancelled on drop.
+        fake.run((_) => controller.handleViewportResize(110, 35, 880, 560));
+        final resizesBeforeDrop = first.resizes.length;
+
+        await _fakeStep(fake, (_) => first.triggerDrop());
+        expect((controller.status, controller.isReconnecting, controller.tunnelRoute, controller.hasCtrl), (
+          TerminalConnectionStatus.disconnected,
+          false,
+          null,
+          false,
+        ));
+        expect(first.closeCount, 1);
+        expect((first.stdoutCancelCount, first.stderrCancelCount, first.doneCancelCount), (1, 1, 1));
+
+        // Subsequent route updates on the old session must not notify or repopulate tunnelRoute.
+        final notificationsAfterDrop = notifications;
+        firstRoute.value = _route(rtt: const Duration(milliseconds: 99));
+        expect((controller.tunnelRoute, notifications), (null, notificationsAfterDrop));
+
+        // Pending debounced resize timer must be cancelled (no resize sent after drop).
+        expect(fake.pendingTimers, isEmpty);
+        await _fakeElapse(fake, const Duration(milliseconds: 500));
+        expect(first.resizes.length, resizesBeforeDrop);
+      },
+    );
+
+    test(
+      'stream_error tears down session, subscriptions, tunnelRoute, and pending resize timer when auto-reconnect is suppressed (userDisconnected == true)',
+      () async {
+        final fake = FakeAsync();
+        final firstRoute = ValueNotifier<TunnelRoute?>(_route());
+        final first = _TrackedTeardownSession(route: firstRoute);
+        final host = buildHost('teardown-error-user-disc');
+        final terminal = VtTerminal(cols: 80, rows: 24);
+        final keyboard = TerminalKeyboardController(VtKeyboard(terminal));
+        var status = TerminalConnectionStatus.idle;
+        var disposed = false;
+        var notifications = 0;
+        late final TerminalSessionTransport transport;
+        late final TerminalReconnectCoordinator reconnect;
+        late final TerminalTunnelRouteTracker routeTracker;
+        late final TerminalSessionIoBridge io;
+        late final TerminalCtrlCoordinator ctrl;
+        late final RemoteGitBranchResolver branchResolver;
+
+        await _fakeStep(fake, (_) {
+          branchResolver = RemoteGitBranchResolver(onBranchChanged: () => notifications += 1);
+          final focus = TerminalSessionFocusTracker(
+            isDisposed: () => disposed,
+            isConnected: () => status == TerminalConnectionStatus.connected,
+            getAux: () => transport.aux,
+          );
+          routeTracker = TerminalTunnelRouteTracker(
+            noticeDelay: const Duration(milliseconds: 1500),
+            isDisposed: () => disposed,
+            isConnected: () => status == TerminalConnectionStatus.connected,
+            onNotifyStatus: () => notifications += 1,
+            emitEvent: (_, _) {},
+            onLinkRestored: () {},
+          );
+          ctrl = TerminalCtrlCoordinator(
+            switchRedrawGrace: const Duration(milliseconds: 400),
+            branchResolver: branchResolver,
+            isConnected: () => status == TerminalConnectionStatus.connected,
+            getAux: () => transport.aux,
+            onNotifyStatus: () => notifications += 1,
+            onCwdChanged: (_) {},
+            emitEvent: (_, _) {},
+          );
+          io = TerminalSessionIoBridge(
+            hostName: host.name,
+            terminal: terminal,
+            keyboard: keyboard,
+            getSession: () => transport.session,
+            isConnected: () => status == TerminalConnectionStatus.connected,
+            hadMuxer: () => false,
+            onNotifyStatus: () => notifications += 1,
+            onTerminalOutput: (_) {},
+            onStreamError: (error, [stackTrace]) => transport.handleStreamError(error, stackTrace),
+          );
+          final filesCache = TerminalFilesCache(
+            openSftp: () => Future.error(UnsupportedError('unused')),
+            exec: (command, {timeout = const Duration(seconds: 8)}) =>
+                Future.error(UnsupportedError('unused')),
+          );
+          transport = TerminalSessionTransport(
+            host: host,
+            repository: FakeTerminalRepository.immediate(first),
+            prefetchDebounce: const Duration(milliseconds: 1200),
+            keyboard: keyboard,
+            terminal: terminal,
+            latencyTracker: null,
+            ctrl: ctrl,
+            focus: focus,
+            routeTracker: routeTracker,
+            io: io,
+            getReconnect: () => reconnect,
+            getFilesCache: () => filesCache,
+            getStatus: () => status,
+            setStatus: (next, {reason}) {
+              status = next;
+              routeTracker.syncNotice();
+            },
+            isDisposed: () => disposed,
+            notifyStatus: () => notifications += 1,
+            onFail: (_) => status = TerminalConnectionStatus.failed,
+            getLatencyTab: () => null,
+            onLastTabClosed: () {},
+          );
+          reconnect = TerminalReconnectCoordinator(
+            initialDelay: const Duration(milliseconds: 10),
+            maxDelay: const Duration(milliseconds: 20),
+            maxAttempts: 3,
+            getStatus: () => status,
+            isSessionAlive: () => transport.isSessionAlive,
+            closeSessionForReconnect: transport.closeSessionForReconnect,
+            markReconnectDisconnected: () => status = TerminalConnectionStatus.disconnected,
+            connect: transport.connect,
+            writeTerminal: io.writeTerminal,
+            onNotifyListeners: () => notifications += 1,
+            onAppPaused: () {},
+            onResumeAliveSession: ({required bool isActive}) {},
+            onPrepareResumeReconnect: () {},
+          );
+          unawaited(transport.connect());
+        });
+        addTearDown(() {
+          fake.run((_) {
+            disposed = true;
+            io.dispose();
+            reconnect.dispose();
+            ctrl.dispose();
+            branchResolver.dispose();
+            routeTracker.dispose();
+            transport.dispose();
+            keyboard.dispose();
+            terminal.dispose();
+          });
+          firstRoute.dispose();
+        });
+
+        expect((status, routeTracker.tunnelRoute, transport.aux != null), (
+          TerminalConnectionStatus.connected,
+          firstRoute.value,
+          true,
+        ));
+
+        fake.run((_) {
+          io.handleViewportResize(110, 35, 880, 560);
+          reconnect.onUserDisconnect();
+        });
+        final resizesBeforeError = first.resizes.length;
+
+        await _fakeStep(fake, (_) => first.emitStdoutError(StateError('stream reset')));
+        expect((status, reconnect.userDisconnected, reconnect.isReconnecting), (
+          TerminalConnectionStatus.failed,
+          true,
+          false,
+        ));
+        expect((routeTracker.tunnelRoute, transport.session, transport.aux), (null, null, null));
+        expect(first.closeCount, 1);
+        expect((first.stdoutCancelCount, first.stderrCancelCount, first.doneCancelCount), (1, 1, 1));
+        expect(terminalGridText(terminal), contains('stream reset'));
+
+        final notificationsAfterError = notifications;
+        firstRoute.value = _route(rtt: const Duration(milliseconds: 88));
+        expect((routeTracker.tunnelRoute, notifications), (null, notificationsAfterError));
+
+        expect(fake.pendingTimers, isEmpty);
+        await _fakeElapse(fake, const Duration(milliseconds: 500));
+        expect(first.resizes.length, resizesBeforeError);
+      },
+    );
+
+    test(
+      'stream_error tears down errored session before subsequent reconnect and connect',
+      () async {
+        final fake = FakeAsync();
+        final firstRoute = ValueNotifier<TunnelRoute?>(_route());
+        final secondRoute = ValueNotifier<TunnelRoute?>(
+          _route(kind: TunnelRouteKind.direct, rtt: const Duration(milliseconds: 3)),
+        );
+        final thirdRoute = ValueNotifier<TunnelRoute?>(
+          _route(kind: TunnelRouteKind.direct, rtt: const Duration(milliseconds: 4)),
+        );
+        final first = _TrackedTeardownSession(route: firstRoute);
+        final second = _TrackedTeardownSession(route: secondRoute);
+        final third = _TrackedTeardownSession(route: thirdRoute);
+        final sessions = [first, second, third];
+        final repo = FakeTerminalRepository.counting((i) => sessions[i]);
+        late final TerminalSessionController controller;
+        await _fakeStep(fake, (_) {
+          controller = TerminalSessionController(
+            host: buildHost('teardown-error-reconnect'),
+            repository: repo,
+            pollingPolicy: const TerminalCtrlPollingPolicy.fixed(Duration(milliseconds: 50)),
+            maxAutoReconnectAttempts: 0,
+          );
+          unawaited(controller.connect());
+        });
+        addTearDown(() {
+          fake.run((_) => controller.dispose());
+          firstRoute.dispose();
+          secondRoute.dispose();
+          thirdRoute.dispose();
+        });
+
+        var notifications = 0;
+        controller.addListener(() => notifications += 1);
+        fake.run((_) {
+          controller.notifyFocus();
+          controller.handleViewportResize(110, 35, 880, 560);
+        });
+        final firstResizesBeforeError = first.resizes.length;
+        expect(first.focusCalls, 1);
+
+        // First drop via stdout stream error, followed by explicit reconnect().
+        await _fakeStep(fake, (_) => first.emitStdoutError('broken pipe'));
+        expect((controller.status, controller.tunnelRoute, controller.hasCtrl), (
+          TerminalConnectionStatus.failed,
+          null,
+          false,
+        ));
+        expect(first.closeCount, 1);
+        expect((first.stdoutCancelCount, first.stderrCancelCount, first.doneCancelCount), (1, 1, 1));
+        final notificationsAfterFirstError = notifications;
+        firstRoute.value = _route(rtt: const Duration(milliseconds: 77));
+        expect((controller.tunnelRoute, notifications), (null, notificationsAfterFirstError));
+        expect(fake.pendingTimers, isEmpty);
+        await _fakeElapse(fake, const Duration(milliseconds: 500));
+        expect(first.resizes.length, firstResizesBeforeError);
+
+        await _fakeStep(fake, (_) => unawaited(controller.reconnect()));
+        expect((repo.connectCount, controller.status, controller.tunnelRoute, controller.hasCtrl), (
+          2,
+          TerminalConnectionStatus.connected,
+          secondRoute.value,
+          true,
+        ));
+        expect((first.closeCount, second.focusCalls), (1, 1));
+
+        // Second drop via done error, followed by explicit connect().
+        fake.run((_) => controller.handleViewportResize(120, 40, 960, 640));
+        final secondResizesBeforeError = second.resizes.length;
+        await _fakeStep(fake, (_) => second.triggerDoneError('eof error'));
+        expect((controller.status, controller.tunnelRoute, controller.hasCtrl), (
+          TerminalConnectionStatus.failed,
+          null,
+          false,
+        ));
+        expect(second.closeCount, 1);
+        expect((second.stdoutCancelCount, second.stderrCancelCount, second.doneCancelCount), (1, 1, 1));
+        expect(fake.pendingTimers, isEmpty);
+        await _fakeElapse(fake, const Duration(milliseconds: 500));
+        expect(second.resizes.length, secondResizesBeforeError);
+
+        await _fakeStep(fake, (_) => unawaited(controller.connect()));
+        expect((repo.connectCount, controller.status, controller.tunnelRoute, controller.hasCtrl), (
+          3,
+          TerminalConnectionStatus.connected,
+          thirdRoute.value,
+          true,
+        ));
+        expect((second.closeCount, third.focusCalls), (1, 1));
+      },
+    );
+
+    test('dispose swallows async session.close() rejection without uncaught error', () async {
+      final uncaught = <Object>[];
+      await runZonedGuarded<Future<void>>(
+        () async {
+          final session = FakeTerminalSession(
+            onStdoutCancel: () async => throw StateError('cancel rejected'),
+            closeError: StateError('close rejected'),
+          );
+          final controller = TerminalSessionController(
+            host: buildHost('dispose-close-error'),
+            repository: FakeTerminalRepository.immediate(session),
+          );
+          await controller.connect();
+          expect(controller.status, TerminalConnectionStatus.connected);
+
+          controller.dispose();
+          await _flush();
+          await _flush();
+
+          expect(session.closeCount, 1);
+        },
+        (error, _) => uncaught.add(error),
+      );
+      expect(uncaught, isEmpty);
+    });
+  });
+
   group('foreground resume active vs inactive disconnected tabs', () {
     test('workspace handleAppResumed reconnects active disconnected tab but leaves inactive disconnected tab parked', () async {
       final sessionsByHost = <String, List<FakeTerminalSession>>{'inactive-node': [], 'active-node': []};
@@ -1376,4 +1717,110 @@ class _HungShellSshClient implements SSHClient {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _CancelTrackedDoneFuture implements Future<void> {
+  _CancelTrackedDoneFuture(this._completer, this._onCancel);
+
+  final Completer<void> _completer;
+  final VoidCallback _onCancel;
+
+  @override
+  Stream<void> asStream() {
+    final controller = StreamController<void>(onCancel: _onCancel);
+    unawaited(
+      _completer.future.then(
+        (_) {
+          if (!controller.isClosed) {
+            controller.add(null);
+          }
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          if (!controller.isClosed) {
+            controller.addError(error, stackTrace);
+          }
+        },
+      ),
+    );
+    return controller.stream;
+  }
+
+  @override
+  Future<void> catchError(Function onError, {bool Function(Object error)? test}) =>
+      _completer.future.catchError(onError, test: test);
+
+  @override
+  Future<R> then<R>(FutureOr<R> Function(void value) onValue, {Function? onError}) =>
+      _completer.future.then(onValue, onError: onError);
+
+  @override
+  Future<void> timeout(Duration timeLimit, {FutureOr<void> Function()? onTimeout}) =>
+      _completer.future.timeout(timeLimit, onTimeout: onTimeout);
+
+  @override
+  Future<void> whenComplete(FutureOr<void> Function() action) =>
+      _completer.future.whenComplete(action);
+}
+
+class _TrackedTeardownSession extends ControllableAuxSession {
+  _TrackedTeardownSession({super.state, super.route});
+
+  int stdoutCancelCount = 0;
+  int stderrCancelCount = 0;
+  int doneCancelCount = 0;
+
+  late final StreamController<Uint8List> _trackedStdout =
+      StreamController<Uint8List>(onCancel: () => stdoutCancelCount += 1);
+  late final StreamController<Uint8List> _trackedStderr =
+      StreamController<Uint8List>(onCancel: () => stderrCancelCount += 1);
+  final Completer<void> _trackedDone = Completer<void>();
+  late final Future<void> _doneFuture = _CancelTrackedDoneFuture(
+    _trackedDone,
+    () => doneCancelCount += 1,
+  );
+
+  @override
+  Stream<Uint8List> get stdout => _trackedStdout.stream;
+
+  @override
+  Stream<Uint8List> get stderr => _trackedStderr.stream;
+
+  @override
+  Future<void> get done => _doneFuture;
+
+  @override
+  bool get isAlive => alive && !_trackedDone.isCompleted;
+
+  @override
+  void emitStdoutError(Object error) {
+    if (!_trackedStdout.isClosed) {
+      _trackedStdout.addError(error);
+    }
+  }
+
+  @override
+  void triggerDrop() {
+    alive = false;
+    if (!_trackedDone.isCompleted) {
+      _trackedDone.complete();
+    }
+  }
+
+  void triggerDoneError([Object error = 'stream error']) {
+    alive = false;
+    if (!_trackedDone.isCompleted) {
+      _trackedDone.completeError(error);
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    closeCount += 1;
+    alive = false;
+    if (!_trackedDone.isCompleted) {
+      _trackedDone.complete();
+    }
+    unawaited(_trackedStdout.close());
+    unawaited(_trackedStderr.close());
+  }
 }
