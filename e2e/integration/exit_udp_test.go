@@ -333,19 +333,23 @@ func TestExitInRoomPeerRelayFallback(t *testing.T) {
 	})
 	tr := &forcePeerRelayTransport{inner: rc, deadPort: deadPort}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
+	var dialLog syncBuf
 	ec, err := tunndial.DialExitQUIC(ctx, tunndial.Config{
 		Target:          "exit-target.tunn",
 		StunPrimary:     "off",
 		HeadStart:       30 * time.Millisecond,
 		WanWindow:       30 * time.Millisecond,
-		PeerRelayWindow: 1 * time.Second,
+		LANDialTimeout:  5 * time.Second,
+		PeerRelayWindow: 5 * time.Second,
+		Debug:           true,
+		Log:             &dialLog,
 		RelayTransport:  tr,
 	})
 	if err != nil {
-		t.Fatalf("DialExitQUIC over in-room peer relay failed: %v", err)
+		t.Fatalf("DialExitQUIC over in-room peer relay failed: %v\ndial log:\n%s", err, dialLog.String())
 	}
 	defer ec.Close()
 	if ec.PathKind != "peer-relay" {

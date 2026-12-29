@@ -183,6 +183,20 @@ func TestResumeClientSwapTransportFromBlackholedChannelPipe(t *testing.T) {
 	if string(buf) != "before-swap" {
 		t.Fatalf("server got %q, want %q", buf, "before-swap")
 	}
+	// Confirm a server->client frame arrives before blackholing: resume.Client.open
+	// pipelines 0-RTT DATA behind frameOpen, so reading server->client data proves
+	// readLoopOpen has already consumed frameOK and cleared openPending (otherwise
+	// blackholing could swallow frameOK and wedge SwapTransport in waitOpenConfirmed).
+	if _, err := serverConn.Write([]byte("before-swap-ack")); err != nil {
+		t.Fatalf("server Write before swap: %v", err)
+	}
+	ackBuf := make([]byte, len("before-swap-ack"))
+	if _, err := io.ReadFull(clientConn, ackBuf); err != nil {
+		t.Fatalf("client Read before swap: %v", err)
+	}
+	if string(ackBuf) != "before-swap-ack" {
+		t.Fatalf("client got %q, want %q", ackBuf, "before-swap-ack")
+	}
 
 	// Blackhole the relay channel (VPN off: Read/Write/Close all hang).
 	bhCh.blackhole()
