@@ -16,6 +16,7 @@ import (
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/winconsole"
 )
 
@@ -647,7 +648,7 @@ func startSignalUpstream(ctx context.Context, cfg SignalProxyConfig) (*exec.Cmd,
 	sshCmd := cfg.resolvedSSH()
 	proxyCmd := ""
 	if !cfg.disableSSH443 {
-		if pc, ok := ssh443Proxy(ctx, cfg.Relay, sshCmd); ok {
+		if pc, ok := ssh443ProxyForHost(ctx, cfg.Relay, sshresolve.DefaultTargetProbeHost, sshCmd); ok {
 			proxyCmd = pc
 		}
 	}

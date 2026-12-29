@@ -276,10 +276,11 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		fmt.Fprint(sess, connectAlreadyNodeScript(s.Public, res.Room.ID, res.Node.Name, opts.ps1))
 		return 0
 	case ok && res.IsDevice() && !hasJoin:
-		// Mint a short-lived, single-use Restricted enrollment ticket so local
+		// Mint a short-lived, single-use unrestricted enrollment ticket so local
 		// `tunn connect --enroll-ticket` enrolls the machine's dedicated
-		// host_ed25519 key instead of enrolling the interactive Device key.
-		ticket, err := s.mintTicket(res.Room.ID, res.Room.Rev, "", selfEnrollTicketTTL)
+		// host_ed25519 key with outbound peer access instead of enrolling the
+		// interactive Device key.
+		ticket, err := s.mintTicketWithRestricted(res.Room.ID, res.Room.Rev, "", false, selfEnrollTicketTTL)
 		if err != nil {
 			fmt.Fprint(sess, connectErrorLine("tunn.sh: failed to mint enrollment ticket", opts.ps1, 1))
 			return 1

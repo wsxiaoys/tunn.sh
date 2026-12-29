@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,7 +21,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
@@ -89,11 +88,8 @@ func newUpExitClientConfig(
 		}
 	}
 	return exitdial.NewExitClientConfig(exitdial.ExitClientOptions{
-		BuildDialConfig: func(_ context.Context, target string) dial.Config {
-			sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
-			if len(sshCmd) == 0 {
-				sshCmd = []string{"ssh"}
-			}
+		BuildDialConfig: func(dctx context.Context, target string) dial.Config {
+			sshCmd := sshresolve.ResolveTargetSSH(dctx, strings.Fields(os.Getenv("TUNN_SSH")), target)
 			dcfg := dial.Config{
 				Relay:          relay,
 				Target:         target,
@@ -101,25 +97,16 @@ func newUpExitClientConfig(
 				Log:            logw,
 				OnPeerEndpoint: onBypassIP,
 				RelayTransport: cli.NewTransport(cli.TransportConfig{
-					Relay:    relay,
-					Target:   target,
-					Port:     "22",
-					SSH:      sshCmd,
-					StateDir: env.StateDir(),
+					Relay:  relay,
+					Target: target,
+					Port:   "22",
+					SSH:    sshCmd,
 				}),
 			}
 			device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
 			return dcfg
 		},
-		SignerSource: newDesktopExitSignerSource(relay),
-		OnAuthSuccess: func(fp string) {
-			_ = ssh443.SaveCachedCallerFP(env.StateDir(), relay, fp)
-		},
-		OnAuthFailure: func(err error) {
-			if errors.Is(err, exit.ErrAuth) {
-				_ = ssh443.ClearCachedCallerFP(env.StateDir(), relay)
-			}
-		},
+		SignerSource:  newDesktopExitSignerSource(relay),
 		SubscribeRoam: netmon.Subscribe,
 		Log:           logw,
 		LogPrefix:     "tunn up",
@@ -127,17 +114,21 @@ func newUpExitClientConfig(
 }
 
 // fetchRoomNodesArgsFor builds the OpenSSH arguments for `ssh <relay> info --json`,
-// reusing the shared cli.ControlMasterArgsFor builder.
-func fetchRoomNodesArgsFor(goos, relay string) []string {
+// reusing the shared cli.ControlMasterArgsFor builder and explicitly setting
+// ProxyCommand for `Host *.tunn` so OpenSSH never inherits `Host <relay>`'s
+// managed `ProxyCommand tunn dial %h %p`.
+func fetchRoomNodesArgsFor(ctx context.Context, goos, relay string, sshCmd []string) []string {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
 	host, _ := link.SplitRelayHostPort(relay)
-	return append(cli.ControlMasterArgsFor(goos, relay), host, "info", "--json")
+	args := cli.ControlMasterArgsFor(goos, relay)
+	args = append(args, cli.TargetProxyCommandArgs(ctx, relay, sshCmd)...)
+	return append(args, host, "info", "--json")
 }
 
-// runRoomInfoJSONFor runs `ssh <relay> info --json` for target goos and returns
-// its stdout bytes.
+// runRoomInfoJSONFor runs `ssh <relay> info --json` for target goos using
+// `Host *.tunn`'s resolved identity and returns its stdout bytes.
 func runRoomInfoJSONFor(ctx context.Context, goos, relay string) ([]byte, error) {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
@@ -145,11 +136,8 @@ func runRoomInfoJSONFor(ctx context.Context, goos, relay string) ([]byte, error)
 	fetchCtx, cancel := context.WithTimeout(ctx, exitNodesFetchTimeout)
 	defer cancel()
 
-	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
-	if len(sshCmd) == 0 {
-		sshCmd = []string{"ssh"}
-	}
-	args := fetchRoomNodesArgsFor(goos, relay)
+	sshCmd := sshresolve.ResolveTargetSSH(fetchCtx, strings.Fields(os.Getenv("TUNN_SSH")), "")
+	args := fetchRoomNodesArgsFor(fetchCtx, goos, relay, sshCmd)
 
 	cmd := exec.CommandContext(fetchCtx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
 	cmd.Env = env.SubprocessEnv()
@@ -166,18 +154,15 @@ func runRoomInfoJSONFor(ctx context.Context, goos, relay string) ([]byte, error)
 }
 
 // roomInfo is the combined result parsed from a single `ssh <relay> info --json`
-// call: caller room roles (nil when undetermined -> fail-open), caller SSH key
-// fingerprint (when present on the self device entry), and room nodes.
+// call: caller room roles (nil when undetermined -> fail-open) and room nodes.
 type roomInfo struct {
-	Roles    *roomRoles
-	CallerFP string
-	Nodes    []exitNodeInfo
+	Roles *roomRoles
+	Nodes []exitNodeInfo
 }
 
-// parseRoomInfo parses caller room roles, caller SSH key fingerprint, and room
-// nodes from a single `ssh <relay> info --json` payload. When neither device
-// nor node role can be determined, Roles is left nil (fail-open) while Nodes
-// are still returned.
+// parseRoomInfo parses caller room roles and room nodes from a single
+// `ssh <relay> info --json` payload. When neither device nor node role can be
+// determined, Roles is left nil (fail-open) while Nodes are still returned.
 func parseRoomInfo(raw []byte) (roomInfo, error) {
 	var payload struct {
 		Self    string         `json:"self"`
@@ -194,17 +179,6 @@ func parseRoomInfo(raw []byte) (roomInfo, error) {
 
 	self := strings.TrimSpace(payload.Self)
 	isDevice := payload.Devices != nil
-	var callerFP string
-	if payload.Devices != nil {
-		for _, d := range *payload.Devices {
-			if d.Self {
-				if fp := strings.TrimSpace(d.Fingerprint); fp != "" {
-					callerFP = fp
-					break
-				}
-			}
-		}
-	}
 	isNode := false
 	if self != "" {
 		for _, n := range payload.Nodes {
@@ -222,29 +196,19 @@ func parseRoomInfo(raw []byte) (roomInfo, error) {
 		}
 	}
 	return roomInfo{
-		Roles:    roles,
-		CallerFP: callerFP,
-		Nodes:    payload.Nodes,
+		Roles: roles,
+		Nodes: payload.Nodes,
 	}, nil
 }
 
-// fetchRoomInfoFor fetches caller room roles, caller fingerprint, and room
-// nodes in a single `ssh <relay> info --json` call for target goos, seeding
-// the per-relay caller-key cache when the relay reports the caller's own
-// device fingerprint.
+// fetchRoomInfoFor fetches caller room roles and room nodes in a single
+// `ssh <relay> info --json` call for target goos.
 func fetchRoomInfoFor(ctx context.Context, goos, relay string) (roomInfo, error) {
 	out, err := runRoomInfoJSONFor(ctx, goos, relay)
 	if err != nil {
 		return roomInfo{}, err
 	}
-	info, err := parseRoomInfo(out)
-	if err != nil {
-		return roomInfo{}, err
-	}
-	if info.CallerFP != "" {
-		_ = ssh443.SaveCachedCallerFP(env.StateDir(), relay, info.CallerFP)
-	}
-	return info, nil
+	return parseRoomInfo(out)
 }
 
 // exitNodeRank orders relay-capable, online, non-symmetric nodes first.

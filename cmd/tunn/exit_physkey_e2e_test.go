@@ -10,7 +10,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -26,7 +25,6 @@ import (
 	"golang.org/x/crypto/ssh/agent"
 
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/x/link"
 )
 
@@ -231,7 +229,6 @@ func TestDesktopExitNodeHardwareKeyE2EAndCacheLifecycle(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			stateDir := t.TempDir()
 			home := t.TempDir()
 
 			authKey := tc.makeAuthKey(t)
@@ -241,10 +238,12 @@ func TestDesktopExitNodeHardwareKeyE2EAndCacheLifecycle(t *testing.T) {
 
 			ag := newCountingDesktopExitAgent(decoySK, decoyECDSA, authKey, rotKey)
 			src := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
-				StateDir: stateDir,
 				UserHome: func() (string, error) { return home, nil },
 				Getenv:   func(string) string { return "" },
-				RunSSHG: func(context.Context, string) ([]byte, error) {
+				RunSSHG: func(_ context.Context, host string) ([]byte, error) {
+					if host != "probe.tunn" {
+						t.Errorf("RunSSHG host = %q, want probe.tunn", host)
+					}
 					return []byte("identityagent /fake/hardware.sock\n"), nil
 				},
 				DialAgent: func(context.Context, string) (io.ReadWriteCloser, error) {
@@ -263,49 +262,58 @@ func TestDesktopExitNodeHardwareKeyE2EAndCacheLifecycle(t *testing.T) {
 			})
 			defer stopSrv()
 
-			dialOnce := func() (string, error) {
+			dialOnce := func(s exit.SignerSource) (string, error) {
 				cc, closeConn := dialTestExitQUIC(t, addr)
 				defer closeConn()
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				sess, err := exit.DialSession(ctx, cc, hostPub, src)
+				sess, err := exit.DialSession(ctx, cc, hostPub, s)
 				if err != nil {
-					if errors.Is(err, exit.ErrAuth) {
-						_ = ssh443.ClearCachedCallerFP(stateDir, "tunn.sh")
-					}
 					return "", err
 				}
 				fp := sess.AuthFingerprint()
-				if fp != "" {
-					_ = ssh443.SaveCachedCallerFP(stateDir, "tunn.sh", fp)
-				}
 				_ = sess.Close()
 				return fp, nil
 			}
 
-			// 1. Initial Exit Node connect succeeds and persists matched FP.
-			gotFP, err := dialOnce()
+			// 1. Initial Exit Node connect succeeds with authKey.
+			gotFP, err := dialOnce(src)
 			if err != nil {
 				t.Fatalf("initial Exit Node dial: %v", err)
 			}
 			if gotFP != activeFP {
 				t.Fatalf("initial AuthFingerprint = %q, want %q", gotFP, activeFP)
 			}
-			if cached := ssh443.LoadCachedCallerFP(stateDir, "tunn.sh"); cached != activeFP {
-				t.Fatalf("cached FP = %q, want %q", cached, activeFP)
-			}
 
-			// 2. Reconnect hits 1-key fast path: 0 Sign() calls on ALL decoy keys!
+			// 2. Pinning Host *.tunn with IdentityFile <auth>.pub + IdentitiesOnly yes
+			//    authenticates with 0 Sign() calls on ALL decoy keys.
+			authPubPath := filepath.Join(home, ".ssh", "auth.pub")
+			if err := os.MkdirAll(filepath.Dir(authPubPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(authPubPath, ssh.MarshalAuthorizedKey(authKey.PublicKey()), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			pinnedSrc := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
+				UserHome: func() (string, error) { return home, nil },
+				Getenv:   func(string) string { return "" },
+				RunSSHG: func(context.Context, string) ([]byte, error) {
+					return []byte("identityagent /fake/hardware.sock\nidentitiesonly yes\nidentityfile " + authPubPath + "\n"), nil
+				},
+				DialAgent: func(context.Context, string) (io.ReadWriteCloser, error) {
+					return ag.dialConn()
+				},
+			})
 			ag.ResetCounts()
-			gotFP, err = dialOnce()
+			gotFP, err = dialOnce(pinnedSrc)
 			if err != nil {
-				t.Fatalf("reconnect Exit Node dial: %v", err)
+				t.Fatalf("pinned Exit Node dial: %v", err)
 			}
 			if gotFP != activeFP {
-				t.Fatalf("reconnect AuthFingerprint = %q, want %q", gotFP, activeFP)
+				t.Fatalf("pinned AuthFingerprint = %q, want %q", gotFP, activeFP)
 			}
 			if got := ag.SignCount(authKey); got != 1 {
-				t.Fatalf("reconnect authKey Sign() = %d, want 1", got)
+				t.Fatalf("pinned authKey Sign() = %d, want 1", got)
 			}
 			for label, decoy := range map[string]ssh.Signer{
 				"decoyECDSA": decoyECDSA,
@@ -313,12 +321,11 @@ func TestDesktopExitNodeHardwareKeyE2EAndCacheLifecycle(t *testing.T) {
 				"rotKey":     rotKey,
 			} {
 				if got := ag.SignCount(decoy); got != 0 {
-					t.Fatalf("reconnect %s Sign() = %d, want 0", label, got)
+					t.Fatalf("pinned %s Sign() = %d, want 0", label, got)
 				}
 			}
 
-			// 3. Server rotates key (revokes authKey, authorizes rotKey): stale cache
-			// recovers cleanly on Stream 0 without manual cache deletion and updates cache.
+			// 3. Server rotates key (revokes authKey, authorizes rotKey): unpinned dial recovers cleanly.
 			rotFP := ssh.FingerprintSHA256(rotKey.PublicKey())
 			activeMu.Lock()
 			activeWire = rotKey.PublicKey().Marshal()
@@ -326,106 +333,13 @@ func TestDesktopExitNodeHardwareKeyE2EAndCacheLifecycle(t *testing.T) {
 			activeMu.Unlock()
 
 			ag.ResetCounts()
-			gotFP, err = dialOnce()
+			gotFP, err = dialOnce(src)
 			if err != nil {
 				t.Fatalf("post-rotation Exit Node dial: %v", err)
 			}
 			if gotFP != rotFP {
 				t.Fatalf("post-rotation AuthFingerprint = %q, want %q", gotFP, rotFP)
 			}
-			if cached := ssh443.LoadCachedCallerFP(stateDir, "tunn.sh"); cached != rotFP {
-				t.Fatalf("cached FP after rotation = %q, want %q", cached, rotFP)
-			}
-
-			// 4. Subsequent reconnect calls Sign() 0 times on revoked key and all decoys.
-			ag.ResetCounts()
-			gotFP, err = dialOnce()
-			if err != nil {
-				t.Fatalf("post-rotation cached reconnect: %v", err)
-			}
-			if gotFP != rotFP {
-				t.Fatalf("post-rotation cached reconnect AuthFingerprint = %q, want %q", gotFP, rotFP)
-			}
-			if got := ag.SignCount(rotKey); got != 1 {
-				t.Fatalf("post-rotation cached reconnect rotKey Sign() = %d, want 1", got)
-			}
-			for label, decoy := range map[string]ssh.Signer{
-				"revokedAuthKey": authKey,
-				"decoyECDSA":     decoyECDSA,
-				"decoySK":        decoySK,
-			} {
-				if got := ag.SignCount(decoy); got != 0 {
-					t.Fatalf("post-rotation cached reconnect %s Sign() = %d, want 0", label, got)
-				}
-			}
 		})
-	}
-}
-
-func TestParseRoomInfoExtractsCallerFPForFirstExitConnect(t *testing.T) {
-	stateDir := t.TempDir()
-	t.Setenv("TUNN_STATE", stateDir)
-
-	authKey := newFakeSKEdSigner(t)
-	decoyECDSA := generateTestECDSAKey(t)
-	decoySK := newFakeSKEdSigner(t)
-	wantFP := ssh.FingerprintSHA256(authKey.PublicKey())
-
-	infoJSON := `{"room":"test-room","self":"macbook","nodes":[{"name":"tokyo","status":"online","relay":true}],"devices":[{"name":"iphone","fingerprint":"SHA256:other","self":false},{"name":"macbook","fingerprint":"` + wantFP + `","self":true}]}`
-	info, err := parseRoomInfo([]byte(infoJSON))
-	if err != nil {
-		t.Fatalf("parseRoomInfo: %v", err)
-	}
-	if info.CallerFP != wantFP {
-		t.Fatalf("parseRoomInfo CallerFP = %q, want %q", info.CallerFP, wantFP)
-	}
-
-	// Seeding the cache from info --json ensures even the VERY FIRST Exit Node
-	// connect hits the 1-key fast path with 0 decoy Sign() calls.
-	if err := ssh443.SaveCachedCallerFP(stateDir, "tunn.sh", info.CallerFP); err != nil {
-		t.Fatalf("SaveCachedCallerFP: %v", err)
-	}
-
-	ag := newCountingDesktopExitAgent(decoyECDSA, decoySK, authKey)
-	src := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
-		StateDir: stateDir,
-		UserHome: func() (string, error) { return t.TempDir(), nil },
-		Getenv:   func(string) string { return "" },
-		RunSSHG: func(context.Context, string) ([]byte, error) {
-			return []byte("identityagent /fake/hardware.sock\n"), nil
-		},
-		DialAgent: func(context.Context, string) (io.ReadWriteCloser, error) {
-			return ag.dialConn()
-		},
-	})
-
-	wantWire := authKey.PublicKey().Marshal()
-	addr, hostPub, stopSrv := startTestExitQUICServer(t, func(pubKeyWire []byte, fp string) bool {
-		return bytes.Equal(pubKeyWire, wantWire) && fp == wantFP
-	})
-	defer stopSrv()
-
-	cc, closeConn := dialTestExitQUIC(t, addr)
-	defer closeConn()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	sess, err := exit.DialSession(ctx, cc, hostPub, src)
-	if err != nil {
-		t.Fatalf("first Exit Node DialSession: %v", err)
-	}
-	_ = sess.Close()
-
-	if got := ag.SignCount(authKey); got != 1 {
-		t.Fatalf("first Exit Node connect authKey Sign() = %d, want 1", got)
-	}
-	if got := ag.SignCount(decoyECDSA); got != 0 {
-		t.Fatalf("first Exit Node connect decoyECDSA Sign() = %d, want 0", got)
-	}
-	if got := ag.SignCount(decoySK); got != 0 {
-		t.Fatalf("first Exit Node connect decoySK Sign() = %d, want 0", got)
-	}
-	// Verify caller-keys.json was written under stateDir.
-	if _, err := os.Stat(filepath.Join(stateDir, "caller-keys.json")); err != nil {
-		t.Fatalf("caller-keys.json missing: %v", err)
 	}
 }

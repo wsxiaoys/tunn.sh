@@ -19,6 +19,7 @@ import (
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/winconsole"
 )
 
@@ -124,6 +125,7 @@ type exposeSupervisorConfig struct {
 
 	Start          exposeStarter
 	Netmon         func(ctx context.Context) (<-chan netmon.Change, func())
+	ResolveSSH     func(ctx context.Context, sshCmd []string) []string
 	SSH443Policy   func(dataDir string) string
 	SSH443URL      func(relay string) (string, bool)
 	Executable     func() (string, error)
@@ -154,6 +156,11 @@ func (c exposeSupervisorConfig) withDefaults() exposeSupervisorConfig {
 	}
 	if c.Netmon == nil {
 		c.Netmon = netmon.Subscribe
+	}
+	if c.ResolveSSH == nil {
+		c.ResolveSSH = func(ctx context.Context, sshCmd []string) []string {
+			return sshresolve.ResolveTargetSSH(ctx, sshCmd, "")
+		}
 	}
 	if c.SSH443Policy == nil {
 		c.SSH443Policy = ssh443.SSH443ModeForDir
@@ -625,7 +632,7 @@ func (w *exposeWorker) run() {
 		w.mu.Lock()
 		w.relay = relay
 		w.mu.Unlock()
-		sshCmd := w.cfg.SSH()
+		sshCmd := w.cfg.ResolveSSH(w.ctx, w.cfg.SSH())
 		spec := buildExposeSSHSpec(w.rule, relay, sshCmd, useFallback, w.cfg.SSH443URL, w.cfg.Executable)
 
 		if attemptNum > 0 {
@@ -940,7 +947,7 @@ func exposeSSH443ProxyCommand(
 		u = "wss://" + host + ":443"
 	}
 	ids := ssh443.IdentityFlags(sshCmd)
-	return ssh443.ProxyCommandWithRelay(exe, relay, u, ids)
+	return ssh443.ProxyCommandWithRelayForHost(exe, relay, sshresolve.DefaultTargetProbeHost, u, ids)
 }
 
 // quoteRemoteArg POSIX-quotes s when it contains whitespace or shell quote

@@ -423,7 +423,7 @@ func TestIsolatedUplinkAndSSH443IgnoreUserSSHConfig(t *testing.T) {
 func TestInstallSSHConfigRoleAware(t *testing.T) {
 	env := newHostKeyTestEnv(t, nil)
 
-	// 1. Restricted Device node: both Host tunn.sh and Host *.tunn omit identity directives.
+	// 1. Restricted Device node: Host tunn.sh omits identity directives, Host *.tunn pins isolated host_ed25519.
 	cfgDeviceRestricted := Config{
 		Server:         "tunn.sh",
 		SSH:            []string{"ssh"},
@@ -441,7 +441,7 @@ func TestInstallSSHConfigRoleAware(t *testing.T) {
 	}
 	relayPart, targetPart := splitTunnConfStanzas(t, string(incBytes))
 	assertStanzaIdentity(t, "device_restricted Host tunn.sh", relayPart, env.hostKeyPath, false)
-	assertStanzaIdentity(t, "device_restricted Host *.tunn", targetPart, env.hostKeyPath, false)
+	assertStanzaIdentity(t, "device_restricted Host *.tunn", targetPart, env.hostKeyPath, true)
 	if !strings.Contains(string(incBytes), "ProxyCommand ") || !strings.Contains(string(incBytes), "ServerAliveInterval 0") {
 		t.Fatalf("Device/Restricted tunn.conf missing routing directives:\n%s", string(incBytes))
 	}
@@ -809,41 +809,36 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- Run(ctx, cfg) }()
 
-			// 1. Starts Restricted=true: neither stanza has IdentityFile.
+			// 1. Starts Restricted=true: Host tunn.sh omits identity, Host *.tunn pins isolated host_ed25519.
 			initial := waitForTunnConf(t, env.incPath, func(s string) bool {
-				return strings.Contains(s, "Host *.tunn") && !strings.Contains(s, "IdentityFile")
+				return strings.Count(s, "IdentityAgent none") == 1
 			})
 			r0, t0 := splitTunnConfStanzas(t, initial)
 			assertStanzaIdentity(t, "initial Host tunn.sh", r0, env.hostKeyPath, false)
-			assertStanzaIdentity(t, "initial Host *.tunn", t0, env.hostKeyPath, false)
+			assertStanzaIdentity(t, "initial Host *.tunn", t0, env.hostKeyPath, true)
 
-			// 2. Admin toggles Restricted -> false: Host tunn.sh stays clean, Host *.tunn pins isolated host_ed25519.
+			// 2. Admin toggles Restricted -> false: Host tunn.sh stays clean, Host *.tunn stays pinned.
 			pushCh <- proto.Msg{
 				Type:           proto.TypeKeys,
 				AuthorizedKeys: authKeys,
 				SelfRestricted: boolPtr(false),
 				SelfIsDevice:   boolPtr(devCase.selfIsDevice),
 			}
-			unrestricted := waitForTunnConf(t, env.incPath, func(s string) bool {
-				return strings.Contains(s, "IdentityAgent none")
-			})
-			r1, t1 := splitTunnConfStanzas(t, unrestricted)
-			assertStanzaIdentity(t, "unrestricted Host tunn.sh", r1, env.hostKeyPath, false)
-			assertStanzaIdentity(t, "unrestricted Host *.tunn", t1, env.hostKeyPath, true)
-
-			// 3. Admin toggles Restricted -> true: Host *.tunn strips IdentityFile/IdentitiesOnly/IdentityAgent.
+			// 3. Admin toggles Restricted -> true: Host tunn.sh stays clean, Host *.tunn stays pinned.
 			pushCh <- proto.Msg{
 				Type:           proto.TypeKeys,
 				AuthorizedKeys: authKeys,
 				SelfRestricted: boolPtr(true),
 				SelfIsDevice:   boolPtr(devCase.selfIsDevice),
 			}
-			restrictedAgain := waitForTunnConf(t, env.incPath, func(s string) bool {
-				return !strings.Contains(s, "IdentityFile")
-			})
-			r2, t2 := splitTunnConfStanzas(t, restrictedAgain)
+			// Read back tunn.conf and verify split invariants remain intact.
+			finalBytes, err := os.ReadFile(env.incPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r2, t2 := splitTunnConfStanzas(t, string(finalBytes))
 			assertStanzaIdentity(t, "re-restricted Host tunn.sh", r2, env.hostKeyPath, false)
-			assertStanzaIdentity(t, "re-restricted Host *.tunn", t2, env.hostKeyPath, false)
+			assertStanzaIdentity(t, "re-restricted Host *.tunn", t2, env.hostKeyPath, true)
 
 			// prefs.json must never cache no_ssh_identity or has_local_device.
 			if rawPrefs, err := os.ReadFile(prefs.Path(env.dataDir)); err != nil {
@@ -899,18 +894,18 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 		assertStanzaIdentity(t, "headless initial Host tunn.sh", r0, env.hostKeyPath, true)
 		assertStanzaIdentity(t, "headless initial Host *.tunn", t0, env.hostKeyPath, true)
 
-		// 2. Toggle Restricted -> true: both blocks strip identity directives.
+		// 2. Toggle Restricted -> true: Host tunn.sh strips identity directives while Host *.tunn stays pinned.
 		pushCh <- proto.Msg{
 			Type:           proto.TypeKeys,
 			SelfRestricted: boolPtr(true),
 			SelfIsDevice:   boolPtr(false),
 		}
 		stripped := waitForTunnConf(t, env.incPath, func(s string) bool {
-			return !strings.Contains(s, "IdentityFile")
+			return strings.Count(s, "IdentityAgent none") == 1
 		})
 		r1, t1 := splitTunnConfStanzas(t, stripped)
 		assertStanzaIdentity(t, "headless restricted Host tunn.sh", r1, env.hostKeyPath, false)
-		assertStanzaIdentity(t, "headless restricted Host *.tunn", t1, env.hostKeyPath, false)
+		assertStanzaIdentity(t, "headless restricted Host *.tunn", t1, env.hostKeyPath, true)
 
 		// 3. Toggle Restricted -> false: both blocks restore isolated host_ed25519.
 		pushCh <- proto.Msg{
@@ -1006,7 +1001,7 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 }
 
 func TestEnsureSSHConfigForHostKey(t *testing.T) {
-	t.Run("missing_tunn_conf_installs_fail_safe_routing_only", func(t *testing.T) {
+	t.Run("missing_tunn_conf_installs_fail_safe_split_target_pinned", func(t *testing.T) {
 		env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
 			p.SSHConfig = true
 		})
@@ -1024,9 +1019,9 @@ func TestEnsureSSHConfigForHostKey(t *testing.T) {
 		}
 		relayPart, targetPart := splitTunnConfStanzas(t, string(incBytes))
 		assertStanzaIdentity(t, "missing Host tunn.sh", relayPart, env.hostKeyPath, false)
-		assertStanzaIdentity(t, "missing Host *.tunn", targetPart, env.hostKeyPath, false)
+		assertStanzaIdentity(t, "missing Host *.tunn", targetPart, env.hostKeyPath, true)
 		if !strings.Contains(string(incBytes), "ProxyCommand ") || !strings.Contains(string(incBytes), "ServerAliveInterval 0") {
-			t.Fatalf("routing-only tunn.conf missing routing directives:\n%s", string(incBytes))
+			t.Fatalf("fail-safe tunn.conf missing routing directives:\n%s", string(incBytes))
 		}
 	})
 
@@ -1181,14 +1176,41 @@ func TestLiveSSHConfigSyncWithoutNodeEnabled(t *testing.T) {
 		SelfIsDevice:   boolPtr(false),
 	}
 	stripped := waitForTunnConf(t, env.incPath, func(s string) bool {
-		return !strings.Contains(s, "IdentityFile")
+		return strings.Count(s, "IdentityAgent none") == 1
 	})
 	r1, t1 := splitTunnConfStanzas(t, stripped)
 	assertStanzaIdentity(t, "keys Host tunn.sh", r1, env.hostKeyPath, false)
-	assertStanzaIdentity(t, "keys Host *.tunn", t1, env.hostKeyPath, false)
+	assertStanzaIdentity(t, "keys Host *.tunn", t1, env.hostKeyPath, true)
 
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("Run returned %v, want nil", err)
+	}
+}
+
+func TestHostKeySplitIdentities(t *testing.T) {
+	const keyPath = "/home/dev/.local/share/tunn.sh/host_ed25519"
+	iso := sshconfig.IsolatedIdentity(keyPath)
+	for _, tc := range []struct {
+		name       string
+		isDevice   bool
+		restricted bool
+		wantRelay  sshconfig.HostIdentity
+		wantTarget sshconfig.HostIdentity
+	}{
+		{"device_unrestricted", true, false, sshconfig.HostIdentity{}, iso},
+		{"device_restricted", true, true, sshconfig.HostIdentity{}, iso},
+		{"headless_restricted", false, true, sshconfig.HostIdentity{}, iso},
+		{"headless_unrestricted", false, false, iso, iso},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRelay, gotTarget := hostKeySplitIdentities(keyPath, tc.isDevice, tc.restricted)
+			if gotRelay != tc.wantRelay {
+				t.Errorf("relayID = %+v, want %+v", gotRelay, tc.wantRelay)
+			}
+			if gotTarget != tc.wantTarget {
+				t.Errorf("targetID = %+v, want %+v", gotTarget, tc.wantTarget)
+			}
+		})
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/x/link"
 )
 
@@ -437,7 +438,7 @@ func (c signalClient) retire(relay string, before time.Time) {
 // effort, and returns. It is what `tunn _signal --warm` and the installers call
 // so the very first resolve/punch after setup is warm.
 func WarmSignal(ctx context.Context, relay string) error {
-	return (signalClient{}).warm(ctx, relay)
+	return (signalClient{sshCmd: sshresolve.ResolveTargetSSH(ctx, signalSSHCmd(), "")}).warm(ctx, relay)
 }
 
 func (c signalClient) warm(ctx context.Context, relay string) error {
@@ -500,7 +501,11 @@ func (c signalClient) launch(relay, sock string) error {
 		return err
 	}
 	defer devnull.Close()
-	cmd := exec.Command(exe, "_signal", "--relay", relay, "--sock", sock)
+	args := []string{"_signal", "--relay", relay, "--sock", sock}
+	for _, tok := range c.sshCmd {
+		args = append(args, "--ssh-arg", tok)
+	}
+	cmd := exec.Command(exe, args...)
 	cmd.Env = env.SubprocessEnv()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
 	detachChild(cmd)

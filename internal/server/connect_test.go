@@ -152,7 +152,7 @@ func TestConnectWithoutCode(t *testing.T) {
 	t.Parallel()
 	h := newConnectHarness(t)
 
-	// 1. Room creator device mints a single-use Restricted self-enroll ticket
+	// 1. Room creator device mints a single-use unrestricted self-enroll ticket
 	//    and emits --enroll-ticket without enrolling the Device key as a Node.
 	out := mustRunSSH(t, dialSSH(t, h.addr, h.adminSigner), "connect")
 	if !strings.Contains(out, `exec "$bin" connect --relay`) || strings.Contains(out, "not authorized as a node") {
@@ -160,8 +160,8 @@ func TestConnectWithoutCode(t *testing.T) {
 	}
 	tk := extractEnrollTicket(t, out)
 	claims, err := h.s.verifyTicket(tk, time.Now())
-	if err != nil || claims.RoomID != h.room.ID || claims.ExpectedRev != h.room.Rev || !claims.isRestricted() {
-		t.Fatalf("self-enroll ticket claims = (%+v, %v), want room=%s rev=%d restricted=true", claims, err, h.room.ID, h.room.Rev)
+	if err != nil || claims.RoomID != h.room.ID || claims.ExpectedRev != h.room.Rev || claims.isRestricted() {
+		t.Fatalf("self-enroll ticket claims = (%+v, %v), want room=%s rev=%d restricted=false", claims, err, h.room.ID, h.room.Rev)
 	}
 	room, ok, err := h.s.Mesh.Store.Room(h.room.ID)
 	if err != nil || !ok {
@@ -593,10 +593,10 @@ func TestConnectRenameSelfEnrollAndNodeNameRefusal(t *testing.T) {
 		t.Fatalf("redeem self-enroll ticket = (%d, err=%q, out=%q)", enrollCode, enrollErr, enrollOut)
 	}
 	var er enrollResult
-	if err := json.Unmarshal([]byte(strings.TrimSpace(enrollOut)), &er); err != nil || er.Name != "custom-node" || er.Room != h.room.ID || !er.Restricted {
+	if err := json.Unmarshal([]byte(strings.TrimSpace(enrollOut)), &er); err != nil || er.Name != "custom-node" || er.Room != h.room.ID || er.Restricted {
 		t.Fatalf("enrollResult = (%+v, %v, raw=%q)", er, err, enrollOut)
 	}
-	if lr, ok, _ := h.s.Mesh.Store.Lookup(hostKey); !ok || !lr.IsNode() || lr.Node.Name != "custom-node" || !lr.Node.Restricted || lr.Node.HostKey != hostKey {
+	if lr, ok, _ := h.s.Mesh.Store.Lookup(hostKey); !ok || !lr.IsNode() || lr.Node.Name != "custom-node" || lr.Node.Restricted || lr.Node.HostKey != hostKey {
 		t.Fatalf("enrolled host key Lookup = (%+v, %v)", lr, ok)
 	}
 	// Single-use ticket cannot be replayed by another key.
@@ -956,7 +956,7 @@ func TestConnectDeviceSelfEnrollRotatesMatchingHostKey(t *testing.T) {
 		t.Fatalf("ambiguous HostKey mutated room: rev %d->%d nodes %d->%d", roomBeforeAmb.Rev, roomAfterAmb.Rev, len(roomBeforeAmb.Nodes), len(roomAfterAmb.Nodes))
 	}
 
-	// 4. Genuinely new machine (HostKey matches no node in room) still creates a new Restricted node.
+	// 4. Genuinely new machine (HostKey matches no node in room) enrolled via Device self-enroll creates an unrestricted node.
 	freshSigner, freshKey := mintSigner(t)
 	tkFresh := extractEnrollTicket(t, mustRunSSH(t, dialSSH(t, h.addr, devSigner), "connect --name fresh-workstation"))
 	outF, errF, codeF := runSSH(t, dialSSH(t, h.addr, freshSigner), "connect --enroll-only --ticket "+tkFresh+" --name fresh-workstation")
@@ -964,10 +964,10 @@ func TestConnectDeviceSelfEnrollRotatesMatchingHostKey(t *testing.T) {
 		t.Fatalf("fresh enroll = (%d, err=%q, out=%q)", codeF, errF, outF)
 	}
 	var erFresh enrollResult
-	if err := json.Unmarshal([]byte(strings.TrimSpace(outF)), &erFresh); err != nil || erFresh.Name != "fresh-workstation" || !erFresh.Restricted {
+	if err := json.Unmarshal([]byte(strings.TrimSpace(outF)), &erFresh); err != nil || erFresh.Name != "fresh-workstation" || erFresh.Restricted {
 		t.Fatalf("fresh enrollResult = (%+v, %v)", erFresh, err)
 	}
-	if lr, ok, _ := h.s.Mesh.Store.Lookup(freshKey); !ok || !lr.IsNode() || !lr.Node.Restricted || lr.Node.HostKey != freshKey {
+	if lr, ok, _ := h.s.Mesh.Store.Lookup(freshKey); !ok || !lr.IsNode() || lr.Node.Restricted || lr.Node.HostKey != freshKey {
 		t.Fatalf("fresh Lookup = (%+v, %v)", lr, ok)
 	}
 

@@ -26,6 +26,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -1092,7 +1093,7 @@ func (d *daemonSupervisor) syncSignalMux() {
 			defer close(sigDone)
 			_ = d.deps.RunSignal(sigCtx, cli.SignalProxyConfig{
 				Relay:            relay,
-				SSH:              strings.Fields(os.Getenv("TUNN_SSH")),
+				SSH:              sshresolve.ResolveTargetSSH(sigCtx, strings.Fields(os.Getenv("TUNN_SSH")), ""),
 				Log:              d.panelLog,
 				OpenUplink:       d.signalOpener.OpenSignalStream,
 				UplinkReady:      d.signalOpener.Available,

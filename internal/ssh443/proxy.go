@@ -5,11 +5,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
-
-	"golang.org/x/crypto/ssh"
 )
 
 // TransportReportEnv names an optional file path where ProxyAutoWithOptions records which
@@ -25,14 +24,13 @@ var dialTCPAuto = func(ctx context.Context, addr string) (net.Conn, error) {
 	return d.DialContext(ctx, "tcp", addr)
 }
 
-// DialOptions configures caller signer resolution and fingerprint caching for
-// DialWithOptions.
+// DialOptions configures caller signer resolution for DialWithOptions.
 type DialOptions struct {
 	Relay          string
+	ConfigHost     string
 	SSH            []string
 	Identities     []string
 	HintIdentities []string
-	StateDir       string
 	// TouchHint, when non-nil (interactive TTY stderr only — never stdout or
 	// daemon log files), receives a concise prompt when waiting on hardware
 	// key / Touch ID confirmation.
@@ -42,11 +40,31 @@ type DialOptions struct {
 	SignerOptions *CallerSignerOptions
 }
 
+func relayHostPortFromWSURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return "tunn.sh"
+	}
+	host, port := SplitRelay(u.Host)
+	if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+	if host == "" {
+		return "tunn.sh"
+	}
+	defaultPort := "80"
+	if strings.EqualFold(u.Scheme, "wss") {
+		defaultPort = "443"
+	}
+	if port == "" || port == defaultPort {
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
 // DialWithOptions dials the ws:// or wss:// URL and authenticates using the
 // unified caller signer resolver (ResolveCallerSigners). The first identity
-// the relay accepts wins, its SHA-256 fingerprint is recorded for the relay in
-// the caller-key cache (advancing or clearing stale entries on rejection), and
-// its live net.Conn is returned.
+// the relay accepts wins and its live net.Conn is returned.
 func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Conn, error) {
 	var resolverOpts CallerSignerOptions
 	if opts.SignerOptions != nil {
@@ -60,6 +78,9 @@ func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Con
 		relay = relayHostPortFromWSURL(raw)
 	}
 	resolverOpts.Relay = relay
+	if strings.TrimSpace(opts.ConfigHost) != "" {
+		resolverOpts.ConfigHost = strings.TrimSpace(opts.ConfigHost)
+	}
 	if len(opts.SSH) > 0 {
 		resolverOpts.SSH = opts.SSH
 	}
@@ -69,9 +90,6 @@ func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Con
 	if len(opts.HintIdentities) > 0 {
 		resolverOpts.HintIdentities = opts.HintIdentities
 	}
-	if opts.StateDir != "" {
-		resolverOpts.StateDir = opts.StateDir
-	}
 
 	items, cleanup, err := resolveCallerSigners(ctx, resolverOpts)
 	if err != nil {
@@ -79,30 +97,19 @@ func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Con
 	}
 	defer cleanup()
 
-	relayKey := CanonicalRelayKey(relay)
-	cachedFP := LoadCachedCallerFP(resolverOpts.StateDir, relayKey)
-
 	var lastErr error
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		sg := WrapSignerWithTouchHint(item.signer, opts.TouchHint, item.fromAgent)
-		fp := ssh.FingerprintSHA256(sg.PublicKey())
 		conn, err := DialURL(ctx, raw, sg)
 		if err != nil {
 			if errors.Is(err, errUnauthorized) {
-				if cachedFP != "" && fp == cachedFP {
-					_ = ClearCachedCallerFP(resolverOpts.StateDir, relayKey)
-					cachedFP = ""
-				}
 				lastErr = err
 				continue
 			}
 			return nil, err
-		}
-		if fp != cachedFP {
-			_ = SaveCachedCallerFP(resolverOpts.StateDir, relayKey, fp)
 		}
 		return conn, nil
 	}

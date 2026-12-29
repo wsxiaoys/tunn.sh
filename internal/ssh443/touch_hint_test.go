@@ -235,7 +235,6 @@ func TestDialWithOptionsTouchHintNeverPollutesStream(t *testing.T) {
 	var hint safeBuffer
 	conn, err := DialWithOptions(context.Background(), wsURL, DialOptions{
 		Relay:     "tunn.sh",
-		StateDir:  t.TempDir(),
 		TouchHint: &hint,
 		SignerOptions: &CallerSignerOptions{
 			UserHome: func() (string, error) { return t.TempDir(), nil },

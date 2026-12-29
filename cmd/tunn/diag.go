@@ -14,6 +14,7 @@ import (
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netcheck"
+	"tunn.sh/internal/ssh443/sshresolve"
 )
 
 // runNetcheck is `tunn netcheck`: a standalone local network check (NAT class,
@@ -63,12 +64,9 @@ func runPing(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: "+usagePing)
 		return exitUsage
 	}
-	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
-	if len(sshCmd) == 0 {
-		sshCmd = []string{"ssh"}
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	sshCmd := sshresolve.ResolveTargetSSH(ctx, strings.Fields(os.Getenv("TUNN_SSH")), rest[0])
 	res, err := ping.Ping(ctx, ping.PingConfig{
 		Relay:  *relay,
 		Target: rest[0],

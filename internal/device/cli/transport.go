@@ -28,6 +28,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/x/link"
 )
 
@@ -44,11 +45,10 @@ const (
 
 // TransportConfig configures the desktop stock-ssh Transport.
 type TransportConfig struct {
-	Relay    string   // relay ssh host (or host:port): "tunn.sh"
-	Target   string   // the node as ProxyCommand named it: "gpu.tunn"
-	Port     string   // inner ssh port (default "22")
-	SSH      []string // ssh command prefix (TUNN_SSH), default ["ssh"]
-	StateDir string   // optional state dir for caller-key cache (defaults to env.StateDir())
+	Relay  string   // relay ssh host (or host:port): "tunn.sh"
+	Target string   // the node as ProxyCommand named it: "gpu.tunn"
+	Port   string   // inner ssh port (default "22")
+	SSH    []string // ssh command prefix (TUNN_SSH), default ["ssh"]
 }
 
 // Transport is the desktop link.RelayTransport and diagnostic transport: it runs
@@ -57,11 +57,10 @@ type TransportConfig struct {
 // handshake — the punch connection and the relay fallback share one
 // short-lived ControlMaster socket.
 type Transport struct {
-	sshCmd   []string
-	relay    string
-	target   string
-	port     string
-	stateDir string
+	sshCmd []string
+	relay  string
+	target string
+	port   string
 
 	// proxyCmd, when set, is an ssh ProxyCommand that tunnels every relay ssh
 	// through the relay's :443 SSH-over-HTTPS endpoint (a network that blocks
@@ -118,7 +117,6 @@ func NewTransport(cfg TransportConfig) *Transport {
 		relay:     cfg.Relay,
 		target:    cfg.Target,
 		port:      port,
-		stateDir:  cfg.StateDir,
 		lazyProxy: true,
 		signal:    signalClient{sshCmd: sshCmd},
 	}
@@ -162,7 +160,7 @@ func (t *Transport) resolveProxyCmd(ctx context.Context) string {
 		gen := t.proxyGen
 		t.proxyMu.Unlock()
 
-		pc, _ := ssh443Proxy(ctx, t.relay, t.sshCmd)
+		pc, _ := ssh443ProxyForHost(ctx, t.relay, sshresolve.TargetIdentityHost(t.target), t.sshCmd)
 		if ctx.Err() != nil {
 			return ""
 		}
@@ -537,9 +535,6 @@ func (t *Transport) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	var info proto.ResolveInfo
 	if err := json.Unmarshal(resp.Payload, &info); err != nil {
 		return proto.ResolveInfo{}, fmt.Errorf("resolve: %w", err)
-	}
-	if fp := strings.TrimSpace(info.CallerFP); fp != "" {
-		_ = ssh443.SaveCachedCallerFP(t.stateDir, t.relay, fp)
 	}
 	return info, nil
 }

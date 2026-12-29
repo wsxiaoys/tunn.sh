@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +18,10 @@ import (
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/knownhosts"
+	"tunn.sh/internal/node"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 )
 
@@ -65,9 +69,11 @@ func runDial(args []string, stderr io.Writer) int {
 		}
 		return 0
 	}
+	dataDir := env.DataDir()
 	cacheDir := env.CacheDir()
 	stateDir := env.StateDir()
-	khPath := knownhosts.Path(env.DataDir())
+	khPath := knownhosts.Path(dataDir)
+	targetSSH := sshresolve.ResolveTargetSSH(ctx, sshCmd, target)
 	tracker := newDialSessionTracker(stateDir, target, port)
 	cfg := dial.Config{
 		Relay:  *relay,
@@ -75,13 +81,12 @@ func runDial(args []string, stderr io.Writer) int {
 		Port:   port,
 		Log:    stderr,
 		RelayTransport: cli.NewTransport(cli.TransportConfig{
-			Relay:    *relay,
-			Target:   target,
-			Port:     port,
-			SSH:      sshCmd,
-			StateDir: stateDir,
+			Relay:  *relay,
+			Target: target,
+			Port:   port,
+			SSH:    targetSSH,
 		}),
-		OnSync:  func() { cli.SpawnSync(*relay, cacheDir, stateDir) },
+		OnSync:  func() { cli.SpawnSyncWithSSH(*relay, cacheDir, stateDir, targetSSH) },
 		OnRoute: tracker.UpdateRoute,
 		OnHostKey: func(hostKey string) {
 			if khPath == "" {
@@ -93,9 +98,57 @@ func runDial(args []string, stderr io.Writer) int {
 		},
 	}
 	device.ApplyDialEnv(&cfg, cacheDir, stateDir)
-	return runDialSession(ctx, func(dctx context.Context) (net.Conn, error) {
-		return dial.Dial(dctx, cfg)
+	var dialErr error
+	code := runDialSession(ctx, func(dctx context.Context) (net.Conn, error) {
+		conn, err := dial.Dial(dctx, cfg)
+		dialErr = err
+		return conn, err
 	}, tracker, os.Stdin, os.Stdout, stderr)
+	if code != 0 {
+		if hint := dialDeniedHostKeyHint(dialErr, targetSSH, dataDir); hint != "" {
+			fmt.Fprintln(stderr, hint)
+		}
+	}
+	return code
+}
+
+func dialDeniedHostKeyHint(err error, sshCmd []string, dataDir string) string {
+	if err == nil || !isDialDeniedError(err) || !sshCmdUsesHostKey(sshCmd, dataDir) {
+		return ""
+	}
+	return "tunn.sh: hint: this machine dialed *.tunn with its node key (host_ed25519), which may be Restricted; disable Restricted for this node in `ssh tunn.sh` ([1] nodes -> e) or the tunn.sh app to allow outbound *.tunn access"
+}
+
+func isDialDeniedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if link.ErrorCode(err) == link.ErrCodeDenied {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), link.ErrDenied)
+}
+
+func sshCmdUsesHostKey(sshCmd []string, dataDir string) bool {
+	hostKeyPath := strings.TrimSpace(node.HostKeyPath(dataDir))
+	if hostKeyPath == "" {
+		return false
+	}
+	want := filepath.Clean(hostKeyPath)
+	home, _ := os.UserHomeDir()
+	for _, raw := range ssh443.IdentityFlags(sshCmd) {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if home != "" && (strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`)) {
+			p = filepath.Join(home, filepath.FromSlash(strings.ReplaceAll(p[2:], `\`, "/")))
+		}
+		if filepath.Clean(p) == want {
+			return true
+		}
+	}
+	return false
 }
 
 func runDialSession(

@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -594,8 +595,7 @@ func TestSSH443AlwaysModeUsesIdentityAgentWithoutStrictIdentityFile(t *testing.T
 	// Simulate what `tunn _ssh443 --relay tunn.sh <url>` executes with SSH_AUTH_SOCK=""
 	// and `ssh -G` reporting IdentityAgent + default IdentityFile ~/.ssh/id_rsa.
 	conn, err := ssh443.DialWithOptions(context.Background(), wsURL, ssh443.DialOptions{
-		Relay:    "tunn.sh",
-		StateDir: t.TempDir(),
+		Relay: "tunn.sh",
 		SignerOptions: &ssh443.CallerSignerOptions{
 			UserHome: func() (string, error) { return t.TempDir(), nil },
 			Getenv:   func(string) string { return "" },
@@ -758,6 +758,178 @@ func TestSpliceRelayConnBlackholeExitsOnStdinEOF(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			_ = client.Close()
 			t.Fatal("spliceRelayConn hung after stdin EOF on silent *net.TCPConn")
+		}
+	})
+}
+
+func TestTransportProxyCmdAndSSH443UseTargetConfigHost(t *testing.T) {
+	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
+
+	for _, mode := range []string{"auto", "always"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(dialSSH443Env, mode)
+			tr := NewTransport(TransportConfig{
+				Relay:  "tunn.sh",
+				Target: "gpu.tunn",
+				SSH:    []string{"ssh", "-i", "/data/host_ed25519", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"},
+			})
+			pc := tr.resolveProxyCmd(context.Background())
+			if !strings.Contains(pc, "--ssh-host gpu.tunn") {
+				t.Fatalf("mode=%s proxyCmd = %q, want --ssh-host gpu.tunn", mode, pc)
+			}
+			if !strings.Contains(pc, "-i /data/host_ed25519") && !strings.Contains(pc, `-i "/data/host_ed25519"`) {
+				t.Fatalf("mode=%s proxyCmd = %q, want forwarded -i /data/host_ed25519", mode, pc)
+			}
+		})
+	}
+}
+
+func TestProxySSH443AutoResolvesConfigHostNotRelay(t *testing.T) {
+	var resolvedHosts []string
+	origResolve := resolveSSHIdentity
+	resolveSSHIdentity = func(_ []string, host, port string) string {
+		resolvedHosts = append(resolvedHosts, host+"|"+port)
+		return "/data/host_ed25519"
+	}
+	t.Cleanup(func() { resolveSSHIdentity = origResolve })
+
+	var gotWSIDs []string
+	err := ProxySSH443Auto(context.Background(), SSH443AutoConfig{
+		Relay:      "tunn.sh",
+		ConfigHost: "gpu.tunn",
+		Target:     "tunn.sh",
+		Port:       "22",
+		WSURL:      "wss://tunn.sh:443",
+		Stdin:      bytes.NewReader(nil),
+		Stdout:     io.Discard,
+		dialTCP: func(_ context.Context, _ string) (net.Conn, error) {
+			return nil, errors.New("tcp blocked")
+		},
+		dialWS: func(_ context.Context, _ string, ids []string) (net.Conn, error) {
+			gotWSIDs = append([]string(nil), ids...)
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ProxySSH443Auto: %v", err)
+	}
+	if len(resolvedHosts) != 1 || resolvedHosts[0] != "gpu.tunn|" {
+		t.Fatalf("resolvedHosts = %v, want [gpu.tunn|]", resolvedHosts)
+	}
+	if len(gotWSIDs) != 1 || gotWSIDs[0] != "/data/host_ed25519" {
+		t.Fatalf("gotWSIDs = %v, want [/data/host_ed25519]", gotWSIDs)
+	}
+}
+
+func TestDialRelayHostStillResolvesRelayHost(t *testing.T) {
+	var resolvedHosts []string
+	origResolve := resolveSSHIdentity
+	resolveSSHIdentity = func(_ []string, host, port string) string {
+		resolvedHosts = append(resolvedHosts, host+"|"+port)
+		return ""
+	}
+	t.Cleanup(func() { resolveSSHIdentity = origResolve })
+
+	t.Setenv(dialSSH443Env, "always")
+	t.Setenv(dialSSH443URLEnv, "ws://127.0.0.1:1")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_ = DialRelayHost(ctx, RelayHostConfig{
+		Relay:  "tunn.sh",
+		Target: "tunn.sh",
+		Port:   "22",
+		SSH:    []string{"ssh"},
+		Stdin:  bytes.NewReader(nil),
+		Stdout: io.Discard,
+	})
+	if len(resolvedHosts) != 1 || resolvedHosts[0] != "tunn.sh|22" {
+		t.Fatalf("DialRelayHost resolvedHosts = %v, want [tunn.sh|22]", resolvedHosts)
+	}
+}
+
+func TestSyncCmdWithSSHAndSignalIdentityIsolation(t *testing.T) {
+	sshCmd := []string{"ssh", "-i", "/data/host_ed25519", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"}
+	cmd := syncCmdWithSSH("/usr/local/bin/tunn", "tunn.sh", "/cache", "/state", sshCmd)
+	joined := strings.Join(cmd.Args, " ")
+	for _, want := range []string{"_sync", "--relay tunn.sh", "--ssh-arg ssh", "--ssh-arg -i", "--ssh-arg /data/host_ed25519", "--ssh-arg IdentityAgent=none"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("syncCmdWithSSH args = %q, missing %q", joined, want)
+		}
+	}
+
+	c1 := signalClient{runtimeDir: "/tmp/rt", sshCmd: []string{"ssh"}, home: "/home/dev", hasHome: true, agentSock: "/tmp/a.sock", hasAgent: true}
+	c2 := signalClient{runtimeDir: "/tmp/rt", sshCmd: sshCmd, home: "/home/dev", hasHome: true, agentSock: "/tmp/a.sock", hasAgent: true}
+	if c1.socketPath("tunn.sh") == c2.socketPath("tunn.sh") {
+		t.Fatalf("signal sockets collided across distinct sshCmd identities: %q", c1.socketPath("tunn.sh"))
+	}
+}
+
+func TestTargetProxyCommandArgs(t *testing.T) {
+	sshCmd := []string{"ssh", "-i", "/data/host_ed25519", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"}
+
+	t.Run("auto mode uses probe.tunn and forwards -i", func(t *testing.T) {
+		t.Setenv(dialSSH443Env, "auto")
+		t.Setenv(dialSSH443URLEnv, "")
+		args := TargetProxyCommandArgs(context.Background(), "tunn.sh", sshCmd)
+		if len(args) != 2 || args[0] != "-o" {
+			t.Fatalf("TargetProxyCommandArgs = %#v, want [-o ProxyCommand=...]", args)
+		}
+		for _, want := range []string{
+			"ProxyCommand=",
+			"_ssh443",
+			"--tcp-host",
+			"--relay tunn.sh",
+			"--ssh-host probe.tunn",
+			"-i /data/host_ed25519",
+			"wss://tunn.sh:443",
+		} {
+			if !strings.Contains(args[1], want) {
+				t.Errorf("TargetProxyCommandArgs(auto) = %q, missing %q", args[1], want)
+			}
+		}
+	})
+
+	t.Run("always mode uses direct :443 with probe.tunn", func(t *testing.T) {
+		t.Setenv(dialSSH443Env, "always")
+		t.Setenv(dialSSH443URLEnv, "")
+		args := TargetProxyCommandArgs(context.Background(), "tunn.sh", sshCmd)
+		if len(args) != 2 || args[0] != "-o" {
+			t.Fatalf("TargetProxyCommandArgs = %#v, want [-o ProxyCommand=...]", args)
+		}
+		if strings.Contains(args[1], "--tcp-host") {
+			t.Errorf("TargetProxyCommandArgs(always) unexpectedly contains --tcp-host: %q", args[1])
+		}
+		for _, want := range []string{
+			"ProxyCommand=",
+			"_ssh443",
+			"--relay tunn.sh",
+			"--ssh-host probe.tunn",
+			"-i /data/host_ed25519",
+			"wss://tunn.sh:443",
+		} {
+			if !strings.Contains(args[1], want) {
+				t.Errorf("TargetProxyCommandArgs(always) = %q, missing %q", args[1], want)
+			}
+		}
+	})
+
+	t.Run("off mode disables ProxyCommand", func(t *testing.T) {
+		t.Setenv(dialSSH443Env, "off")
+		t.Setenv(dialSSH443URLEnv, "")
+		args := TargetProxyCommandArgs(context.Background(), "tunn.sh", sshCmd)
+		if len(args) != 2 || args[0] != "-o" || args[1] != "ProxyCommand=none" {
+			t.Fatalf("TargetProxyCommandArgs(off) = %#v, want [-o ProxyCommand=none]", args)
+		}
+	})
+
+	t.Run("non-22 relay without :443 URL disables ProxyCommand", func(t *testing.T) {
+		t.Setenv(dialSSH443Env, "auto")
+		t.Setenv(dialSSH443URLEnv, "")
+		args := TargetProxyCommandArgs(context.Background(), "relay.example:2222", sshCmd)
+		if len(args) != 2 || args[0] != "-o" || args[1] != "ProxyCommand=none" {
+			t.Fatalf("TargetProxyCommandArgs(relay:2222) = %#v, want [-o ProxyCommand=none]", args)
 		}
 	})
 }

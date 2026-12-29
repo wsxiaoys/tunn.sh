@@ -6,12 +6,172 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/naming"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/winconsole"
 )
+
+// DefaultTargetProbeHost is a canonical synthetic hostname matching
+// `Host *.tunn` used for `ssh -G` identity lookup when an outbound caller has
+// no specific peer hostname (e.g. `tunn up` info polling, Exit Node auth,
+// `tunn expose`, `tunn _sync`, or `tunn _signal`).
+const DefaultTargetProbeHost = "probe" + naming.TargetSuffix
+
+const targetSSHGTimeout = 3 * time.Second
+
+// TargetIdentityHost returns a hostname matching `Host *.tunn` for `ssh -G`
+// identity resolution: target itself (without trailing dot) when it already
+// ends with ".tunn", "<target>.tunn" when target is a bare node label, or
+// DefaultTargetProbeHost otherwise.
+func TargetIdentityHost(target string) string {
+	t := strings.TrimSuffix(strings.TrimSpace(target), ".")
+	if t == "" {
+		return DefaultTargetProbeHost
+	}
+	if strings.HasSuffix(strings.ToLower(t), naming.TargetSuffix) {
+		return t
+	}
+	if !strings.ContainsAny(t, ".:/ \t") {
+		return t + naming.TargetSuffix
+	}
+	return DefaultTargetProbeHost
+}
+
+// ResolveTargetSSH returns an ssh argv prefix carrying the SSH identity options
+// (`IdentityFile`, `IdentitiesOnly`, `IdentityAgent`) resolved from `Host *.tunn`
+// (via `ssh -G <TargetIdentityHost(target)>`), so outbound relay connections
+// made on behalf of `*.tunn` (`_signal`, `resolve`, `punch`, `ssh -W`, `_sync`,
+// `info --json`, `expose@<relay>`) authenticate with the `Host *.tunn` identity
+// instead of falling through to `Host <relay>`.
+//
+// When sshCmd already contains explicit identity overrides (-i / -o IdentityFile /
+// -o IdentityAgent / -o IdentitiesOnly, e.g. from TUNN_SSH), sshCmd is returned
+// unchanged. On `ssh -G` failure, sshCmd is returned unchanged.
+func ResolveTargetSSH(ctx context.Context, sshCmd []string, target string) []string {
+	return resolveTargetSSHWith(ctx, sshCmd, target, RunSSHG)
+}
+
+func resolveTargetSSHWith(ctx context.Context, sshCmd []string, target string, runSSHG ssh443.SSHGRunner) []string {
+	base := append([]string(nil), sshCmd...)
+	if len(base) == 0 {
+		base = []string{"ssh"}
+	}
+	if ssh443.HasExplicitIdentityArgs(base) {
+		return base
+	}
+	if runSSHG == nil {
+		return base
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		ctx, cancel = context.WithTimeout(ctx, targetSSHGTimeout)
+		defer cancel()
+	}
+	out, err := runSSHG(ctx, base, TargetIdentityHost(target))
+	if err != nil || len(out) == 0 {
+		return base
+	}
+	extra := FormatSSHIdentityArgs(ssh443.ParseSSHGOutput(string(out)))
+	if len(extra) == 0 {
+		return base
+	}
+	return append(base, extra...)
+}
+
+// FormatSSHIdentityArgs converts identity directives parsed from `ssh -G` into
+// OpenSSH CLI flags (`-i`, `-o IdentitiesOnly=yes|no`, `-o IdentityAgent=...`).
+// OpenSSH's built-in default IdentityFile list (emitted when no IdentityFile
+// directive was configured) is omitted so callers without custom `Host *.tunn`
+// identity settings keep a clean argv.
+func FormatSSHIdentityArgs(cfg ssh443.SSHGConfig) []string {
+	return formatSSHIdentityArgsFor(runtime.GOOS, cfg)
+}
+
+func formatSSHIdentityArgsFor(goos string, cfg ssh443.SSHGConfig) []string {
+	var args []string
+	if len(cfg.IdentityFiles) > 0 && !isDefaultOpenSSHIdentityFiles(cfg.IdentityFiles) {
+		seen := make(map[string]struct{}, len(cfg.IdentityFiles))
+		for _, raw := range cfg.IdentityFiles {
+			f := strings.TrimSpace(raw)
+			if f == "" || strings.EqualFold(f, "none") {
+				continue
+			}
+			if _, dup := seen[f]; dup {
+				continue
+			}
+			seen[f] = struct{}{}
+			args = append(args, "-i", f)
+		}
+	}
+	agent := ""
+	if cfg.IdentityAgentSet {
+		agent = strings.TrimSpace(cfg.IdentityAgent)
+	}
+	if len(args) == 0 && !cfg.IdentitiesOnly && agent == "" {
+		return nil
+	}
+	if cfg.IdentitiesOnly {
+		args = append(args, "-o", "IdentitiesOnly=yes")
+	} else {
+		// Explicitly clear IdentitiesOnly whenever Host *.tunn emits identity
+		// overrides without IdentitiesOnly yes (e.g. an agent-only config), so
+		// a Host <relay> block's `IdentitiesOnly yes` cannot leak in.
+		args = append(args, "-o", "IdentitiesOnly=no")
+	}
+	if agent != "" {
+		args = append(args, "-o", "IdentityAgent="+quoteSSHOptionValue(agent))
+	} else if goos != "windows" {
+		// Host *.tunn pinned IdentityFile/IdentitiesOnly without setting an
+		// explicit IdentityAgent (so it uses default SSH_AUTH_SOCK). Pass
+		// IdentityAgent=SSH_AUTH_SOCK explicitly on Unix so connecting to
+		// <relay> never inherits a hardware-key IdentityAgent from Host <relay>.
+		args = append(args, "-o", "IdentityAgent=SSH_AUTH_SOCK")
+	}
+	return args
+}
+
+func quoteSSHOptionValue(val string) string {
+	if !strings.ContainsAny(val, " \t") {
+		return val
+	}
+	return `"` + strings.ReplaceAll(val, `"`, `\"`) + `"`
+}
+
+var defaultOpenSSHIdentityNames = map[string]bool{
+	"id_rsa":        true,
+	"id_dsa":        true,
+	"id_ecdsa":      true,
+	"id_ecdsa_sk":   true,
+	"id_ed25519":    true,
+	"id_ed25519_sk": true,
+	"id_xmss":       true,
+}
+
+func isDefaultOpenSSHIdentityFiles(files []string) bool {
+	if len(files) < 3 {
+		return false
+	}
+	for _, raw := range files {
+		p := strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/")
+		idx := strings.LastIndex(p, "/.ssh/")
+		if idx < 0 {
+			return false
+		}
+		name := p[idx+len("/.ssh/"):]
+		if !defaultOpenSSHIdentityNames[name] {
+			return false
+		}
+	}
+	return true
+}
 
 func init() {
 	ssh443.RegisterSSHG(RunSSHG)

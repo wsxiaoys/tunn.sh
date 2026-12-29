@@ -81,6 +81,14 @@ func ControlMasterArgsFor(goos, relay string) []string {
 // warm relay ControlMaster to refresh the client, the ssh config block and the
 // room skill. Best effort: any failure is silent. TUNN_SYNC=false disables it.
 func SpawnSync(relay, cacheDir, stateDir string) {
+	SpawnSyncWithSSH(relay, cacheDir, stateDir, nil)
+}
+
+// SpawnSyncWithSSH is like SpawnSync, forwarding sshCmd via repeatable
+// `--ssh-arg` flags so the detached `tunn _sync` authenticates with the
+// caller's resolved `Host *.tunn` identity instead of falling back to
+// `Host <relay>`.
+func SpawnSyncWithSSH(relay, cacheDir, stateDir string, sshCmd []string) {
 	if !env.Bool("TUNN_SYNC", true) {
 		return
 	}
@@ -97,7 +105,7 @@ func SpawnSync(relay, cacheDir, stateDir string) {
 	if err != nil {
 		return
 	}
-	cmd := syncCmd(exe, relay, cacheDir, stateDir)
+	cmd := syncCmdWithSSH(exe, relay, cacheDir, stateDir, sshCmd)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
 	detachChild(cmd)
 	if err := cmd.Start(); err != nil {
@@ -111,7 +119,15 @@ func SpawnSync(relay, cacheDir, stateDir string) {
 }
 
 func syncCmd(exe, relay, cacheDir, stateDir string) *exec.Cmd {
-	cmd := exec.Command(exe, "_sync", "--relay", relay, "--cache", cacheDir, "--state", stateDir)
+	return syncCmdWithSSH(exe, relay, cacheDir, stateDir, nil)
+}
+
+func syncCmdWithSSH(exe, relay, cacheDir, stateDir string, sshCmd []string) *exec.Cmd {
+	args := []string{"_sync", "--relay", relay, "--cache", cacheDir, "--state", stateDir}
+	for _, tok := range sshCmd {
+		args = append(args, "--ssh-arg", tok)
+	}
+	cmd := exec.Command(exe, args...)
 	cmd.Env = env.SubprocessEnv()
 	return cmd
 }

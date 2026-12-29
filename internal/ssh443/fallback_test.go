@@ -66,13 +66,13 @@ func TestSSH443ModePrefs(t *testing.T) {
 
 func TestProxyCommandAutoForOS(t *testing.T) {
 	t.Parallel()
-	unixGot := proxyCommandWithRelayFor("linux", "/opt/my dir/tunn", "%h", "%p", "", "wss://tunn.sh:443", []string{"/home/u/my key/id_ed25519"})
+	unixGot := proxyCommandWithRelayFor("linux", "/opt/my dir/tunn", "%h", "%p", "", "", "wss://tunn.sh:443", []string{"/home/u/my key/id_ed25519"})
 	unixWant := `'/opt/my dir/tunn' _ssh443 --tcp-host %h --tcp-port %p -i '/home/u/my key/id_ed25519' wss://tunn.sh:443`
 	if unixGot != unixWant {
 		t.Errorf("linux proxyCommandWithRelayFor =\n%s\nwant\n%s", unixGot, unixWant)
 	}
 
-	winGot := proxyCommandWithRelayFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "%h", "%p", "", "wss://tunn.sh:443", []string{`C:\Users\dev user\.ssh\id_ed25519`})
+	winGot := proxyCommandWithRelayFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "%h", "%p", "", "", "wss://tunn.sh:443", []string{`C:\Users\dev user\.ssh\id_ed25519`})
 	winWant := `"C:/Users/dev user/.cache/tunn.sh/tunn.exe" _ssh443 --tcp-host "%h" --tcp-port "%p" -i "C:/Users/dev user/.ssh/id_ed25519" wss://tunn.sh:443`
 	if winGot != winWant {
 		t.Errorf("windows proxyCommandWithRelayFor =\n%s\nwant\n%s", winGot, winWant)
