@@ -21,9 +21,8 @@ type dialAttempt struct {
 }
 
 type managedSession struct {
-	sess     ExitSession
-	active   int
-	retiring bool
+	sess   ExitSession
+	active int
 }
 
 // Client manages the lifecycle of the active exit node transport:
@@ -415,7 +414,7 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 	c.logf("exit: select node=%s", node.Name)
 	dialCtx = c.contextWithExcludedRelays(dialCtx, node.Name, "")
 	res, err := c.dialFn(dialCtx, node)
-	out := c.commitDial(res, err, dialCommitOpts{
+	return c.commitDial(res, err, dialCommitOpts{
 		node:        node,
 		myGen:       myGen,
 		attempt:     attempt,
@@ -423,7 +422,6 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 		logVerb:     "select",
 		logDone:     "selected",
 	})
-	return out.st, out.err
 }
 
 type dialCommitOpts struct {
@@ -432,19 +430,11 @@ type dialCommitOpts struct {
 	attempt          *dialAttempt
 	clearOnFail      bool
 	preserveRemoteIP bool
-	claimStream      bool
 	logVerb          string
 	logDone          string
 }
 
-type dialCommitResult struct {
-	ms    *managedSession
-	st    Status
-	stale bool
-	err   error
-}
-
-func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) dialCommitResult {
+func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) (Status, error) {
 	var dialRemoteIP netip.Addr
 	if dialErr == nil && res.Session != nil {
 		dialRemoteIP = resolveDialRemoteIP(res)
@@ -464,9 +454,9 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 			_ = res.Session.Close()
 		}
 		if closed {
-			return dialCommitResult{st: StatusIdle, err: ErrClientClosed}
+			return StatusIdle, ErrClientClosed
 		}
-		return dialCommitResult{st: st, stale: true, err: dialErr}
+		return st, dialErr
 	}
 	if dialErr == nil && res.Session == nil {
 		dialErr = errors.New("exit: dial returned nil session")
@@ -492,13 +482,10 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 		c.mu.Unlock()
 		c.drainNotify()
 		c.logf("exit: %s failed node=%s status=%s err=%v", opts.logVerb, opts.node.Name, st, dialErr)
-		return dialCommitResult{st: st, err: dialErr}
+		return st, dialErr
 	}
 
 	ms := &managedSession{sess: res.Session}
-	if opts.claimStream {
-		ms.active = 1
-	}
 	c.sess = ms
 	if !opts.preserveRemoteIP || dialRemoteIP.IsValid() {
 		c.remoteIP = dialRemoteIP
@@ -525,7 +512,7 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 	}
 
 	c.logf("exit: %s node=%s path=%s remote=%s", opts.logDone, opts.node.Name, st, formatRemoteIP(remoteIP))
-	return dialCommitResult{ms: ms, st: st}
+	return st, nil
 }
 
 // Clear clears the exit node selection, closes any active transport, and resets
