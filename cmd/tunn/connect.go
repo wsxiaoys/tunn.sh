@@ -159,6 +159,9 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 
 	if foreground {
+		if appDeps.BindForegroundJob != nil {
+			appDeps.BindForegroundJob()
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		supCfg := daemonSupervisorConfig{

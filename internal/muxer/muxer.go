@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tunn.sh/internal/winconsole"
 )
 
 // DefaultSampleBudget bounds one muxer state query when a provider does not
@@ -375,19 +377,24 @@ func NestingEnv(k string) bool {
 	return false
 }
 
+func muxerCommand(ctx context.Context, dir, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
 // runContext runs a muxer's query; a test replaces it.
 var runContext = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).Output()
+	return muxerCommand(ctx, "", name, args...).Output()
 }
 
 // runContextDir runs a muxer action with an explicit working directory (when
 // dir != ""); a test replaces it.
 var runContextDir = func(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	if dir != "" {
-		cmd.Dir = dir
-	}
-	return cmd.Output()
+	return muxerCommand(ctx, dir, name, args...).Output()
 }
 
 // homeDir returns the current user's home directory, or "" when unknown.

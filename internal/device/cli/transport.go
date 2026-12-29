@@ -29,6 +29,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
+	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link"
 )
 
@@ -49,6 +50,12 @@ type TransportConfig struct {
 	Target string   // the node as ProxyCommand named it: "gpu.tunn"
 	Port   string   // inner ssh port (default "22")
 	SSH    []string // ssh command prefix (TUNN_SSH), default ["ssh"]
+	// HideWindow suppresses creating a visible console window for DialRelay
+	// children on Windows (CREATE_NO_WINDOW). Leave false for interactive CLI
+	// callers (`tunn dial`) so OpenSSH can still prompt for key passphrases or
+	// FIDO2 touch when attached to a console; console-less parents still hide
+	// automatically via winconsole.HasConsoleWindow.
+	HideWindow bool
 }
 
 // Transport is the desktop link.RelayTransport and diagnostic transport: it runs
@@ -57,10 +64,14 @@ type TransportConfig struct {
 // handshake — the punch connection and the relay fallback share one
 // short-lived ControlMaster socket.
 type Transport struct {
-	sshCmd []string
-	relay  string
-	target string
-	port   string
+	sshCmd     []string
+	relay      string
+	target     string
+	port       string
+	hideWindow bool
+
+	// hasConsoleWindow overrides winconsole.HasConsoleWindow in tests.
+	hasConsoleWindow func() bool
 
 	// proxyCmd, when set, is an ssh ProxyCommand that tunnels every relay ssh
 	// through the relay's :443 SSH-over-HTTPS endpoint (a network that blocks
@@ -113,12 +124,13 @@ func NewTransport(cfg TransportConfig) *Transport {
 		port = "22"
 	}
 	return &Transport{
-		sshCmd:    sshCmd,
-		relay:     cfg.Relay,
-		target:    cfg.Target,
-		port:      port,
-		lazyProxy: true,
-		signal:    signalClient{sshCmd: sshCmd},
+		sshCmd:     sshCmd,
+		relay:      cfg.Relay,
+		target:     cfg.Target,
+		port:       port,
+		hideWindow: cfg.HideWindow,
+		lazyProxy:  true,
+		signal:     signalClient{sshCmd: sshCmd},
 	}
 }
 
@@ -286,11 +298,9 @@ func (t *Transport) DialRelay(ctx context.Context) (link.Duplex, error) {
 		return nil, err
 	}
 	t.ensureControlMaster(ctx)
-	args := t.relayArgs(pc)
 	// CommandContext so a loser's dial is reaped when its attempt is canceled;
 	// the winner's context is never canceled, so the process outlives the race.
-	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), args...)...)
-	cmd.Env = env.SubprocessEnv()
+	cmd := t.dialRelayCmd(ctx, pc)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -451,6 +461,27 @@ func (t *Transport) relayArgs(proxyCmd string) []string {
 	return append(t.baseArgs(false, proxyCmd), "-W", dest+":"+t.port, host)
 }
 
+func (t *Transport) shouldHideRelayWindow() bool {
+	if t.hideWindow {
+		return true
+	}
+	hasConsole := t.hasConsoleWindow
+	if hasConsole == nil {
+		hasConsole = winconsole.HasConsoleWindow
+	}
+	return !hasConsole()
+}
+
+func (t *Transport) dialRelayCmd(ctx context.Context, proxyCmd string) *exec.Cmd {
+	args := t.relayArgs(proxyCmd)
+	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), args...)...)
+	cmd.Env = env.SubprocessEnv()
+	if t.shouldHideRelayWindow() {
+		winconsole.HideWindow(cmd)
+	}
+	return cmd
+}
+
 // controlPath is the ControlMaster socket ssh invocations share.
 func (t *Transport) controlPath() string { return ControlSocketPath() }
 
@@ -479,6 +510,7 @@ func (t *Transport) runControlMasterOp(goos string, ctx context.Context, op stri
 	args = append(args, host)
 	cmd := exec.CommandContext(pctx, t.sshCmd[0], args...)
 	cmd.Env = env.SubprocessEnv()
+	winconsole.HideWindow(cmd)
 	return cmd.Run()
 }
 
@@ -521,6 +553,13 @@ func (t *Transport) diagArgs(proxyCmd string) []string {
 	return append(t.baseArgs(true, proxyCmd), host, "diag", t.target)
 }
 
+func (t *Transport) dialDiagCmd(ctx context.Context, proxyCmd string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), t.diagArgs(proxyCmd)...)...)
+	cmd.Env = env.SubprocessEnv()
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
 // Resolve asks the relay for the target's metadata over the warm `_signal` proxy.
 func (t *Transport) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, diag.ResolveTimeout)
@@ -548,8 +587,7 @@ func (t *Transport) DialDiag(ctx context.Context) (diag.Stream, error) {
 		return nil, err
 	}
 	t.ensureControlMaster(ctx)
-	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), t.diagArgs(pc)...)...)
-	cmd.Env = env.SubprocessEnv()
+	cmd := t.dialDiagCmd(ctx, pc)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

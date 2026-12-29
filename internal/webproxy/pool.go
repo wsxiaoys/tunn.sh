@@ -15,6 +15,7 @@ import (
 
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/winconsole"
 )
 
 const (
@@ -24,6 +25,10 @@ const (
 	// readyPollInterval is how often the freshly picked loopback port is probed
 	// while waiting for ssh to bind it.
 	readyPollInterval = 20 * time.Millisecond
+	// execWaitDelay bounds how long cmd.Wait waits for inherited stdio pipes
+	// after the ssh child exits, as defense-in-depth alongside Job Object /
+	// process-group teardown.
+	execWaitDelay = 2 * time.Second
 )
 
 // process is a spawned dynamic-forward backend: a real `ssh -N -D` child in
@@ -533,14 +538,32 @@ func (c *poolConn) CloseWrite() error {
 type execProcess struct {
 	cmd    *exec.Cmd
 	stderr *syncBuffer
+	ctrl   *procController
+}
+
+func startExecProcess(cmd *exec.Cmd, errb *syncBuffer) (*execProcess, error) {
+	setProcGroup(cmd)
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = execWaitDelay
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &execProcess{
+		cmd:    cmd,
+		stderr: errb,
+		ctrl:   attachProcController(cmd),
+	}, nil
 }
 
 func (p *execProcess) Wait() error {
-	return p.cmd.Wait()
+	err := p.cmd.Wait()
+	p.ctrl.Finish()
+	return err
 }
 
 func (p *execProcess) Kill() error {
-	return killProcessGroup(p.cmd)
+	return p.ctrl.Kill()
 }
 
 func (p *execProcess) Stderr() string { return p.stderr.String() }
@@ -562,11 +585,8 @@ func (h *Handler) spawnSSH(node string, socksPort int) (process, error) {
 	errb := &syncBuffer{}
 	cmd.Stderr = errb
 	cmd.Stdout = io.Discard
-	setProcGroup(cmd)
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	return &execProcess{cmd: cmd, stderr: errb}, nil
+	winconsole.HideWindow(cmd)
+	return startExecProcess(cmd, errb)
 }
 
 // freeLoopbackPort picks an unused loopback port for a new dynamic-forward

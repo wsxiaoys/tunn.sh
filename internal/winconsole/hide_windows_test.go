@@ -76,3 +76,7 @@ func TestHideWindowDetachedProcessSkipsCreateNoWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestHasConsoleWindowNoPanic(t *testing.T) {
+	_ = HasConsoleWindow()
+}

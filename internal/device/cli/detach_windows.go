@@ -7,11 +7,14 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/windows"
+
+	"tunn.sh/internal/winconsole"
 )
 
 func detachChild(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW,
-		HideWindow:    true,
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NEW_PROCESS_GROUP
+	winconsole.HideWindow(cmd)
 }

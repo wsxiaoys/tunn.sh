@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link"
 )
 
@@ -129,5 +130,6 @@ func syncCmdWithSSH(exe, relay, cacheDir, stateDir string, sshCmd []string) *exe
 	}
 	cmd := exec.Command(exe, args...)
 	cmd.Env = env.SubprocessEnv()
+	winconsole.HideWindow(cmd)
 	return cmd
 }

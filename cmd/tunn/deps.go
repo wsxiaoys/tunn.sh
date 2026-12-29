@@ -198,11 +198,12 @@ func (d exitSignerDeps) resolve() exitSignerDeps {
 // defaultCLIDeps(); tests override fields via a scoped copy restored on
 // t.Cleanup, or inject daemonDeps/exitSignerDeps directly.
 type cliDeps struct {
-	GOOS          string
-	DefaultPort   int
-	Executable    func() (string, error)
-	DetachConsole func()
-	LookPath      func(file string) (string, error)
+	GOOS              string
+	DefaultPort       int
+	Executable        func() (string, error)
+	DetachConsole     func()
+	BindForegroundJob func()
+	LookPath          func(file string) (string, error)
 
 	ChooseShell   func(current string) (string, bool, error)
 	ChooseSetup   func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error)
@@ -223,23 +224,24 @@ type cliDeps struct {
 
 func defaultCLIDeps() cliDeps {
 	return cliDeps{
-		GOOS:          runtime.GOOS,
-		DefaultPort:   webproxy.DefaultPort,
-		Executable:    os.Executable,
-		DetachConsole: detachUpConsole,
-		LookPath:      exec.LookPath,
-		ChooseShell:   ChooseShell,
-		ChooseSetup:   ChooseSetup,
-		InstallDaemon: node.InstallDaemon,
-		EnrollNode:    node.Enroll,
-		FetchRoom:     fetchRoomID,
-		WarmSignal:    cli.WarmSignal,
-		RunJournalctl: defaultRunJournalctl,
-		ProbeUp:       probeUp,
-		WaitUpReady:   waitUpReady,
-		FetchUpStatus: fetchUpStatus,
-		OpenBrowser:   openBrowser,
-		IsHeadless:    isHeadlessEnv,
+		GOOS:              runtime.GOOS,
+		DefaultPort:       webproxy.DefaultPort,
+		Executable:        os.Executable,
+		DetachConsole:     detachUpConsole,
+		BindForegroundJob: bindForegroundJobObject,
+		LookPath:          exec.LookPath,
+		ChooseShell:       ChooseShell,
+		ChooseSetup:       ChooseSetup,
+		InstallDaemon:     node.InstallDaemon,
+		EnrollNode:        node.Enroll,
+		FetchRoom:         fetchRoomID,
+		WarmSignal:        cli.WarmSignal,
+		RunJournalctl:     defaultRunJournalctl,
+		ProbeUp:           probeUp,
+		WaitUpReady:       waitUpReady,
+		FetchUpStatus:     fetchUpStatus,
+		OpenBrowser:       openBrowser,
+		IsHeadless:        isHeadlessEnv,
 		Daemon: daemonDeps{
 			RunNode:         node.Run,
 			RunSignal:       cli.RunSignalProxyPersistent,

@@ -667,10 +667,11 @@ func runInProcessPing(ctx context.Context, relay, target string, logw io.Writer)
 		Count:  3,
 		Log:    logw,
 		Transport: cli.NewTransport(cli.TransportConfig{
-			Relay:  relay,
-			Target: target,
-			Port:   "22",
-			SSH:    sshCmd,
+			Relay:      relay,
+			Target:     target,
+			Port:       "22",
+			SSH:        sshCmd,
+			HideWindow: true,
 		}),
 	})
 }

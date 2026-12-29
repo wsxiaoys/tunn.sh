@@ -4,9 +4,37 @@ package main
 
 import (
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 )
+
+type exposeProc struct {
+	cmd  *exec.Cmd
+	mu   sync.Mutex
+	done bool
+}
+
+func prepareExposeProc(cmd *exec.Cmd) *exposeProc {
+	setExposeCmdCancel(cmd)
+	return &exposeProc{cmd: cmd}
+}
+
+func (*exposeProc) Attach() {}
+
+func (p *exposeProc) Finish() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.done {
+		p.mu.Unlock()
+		return
+	}
+	p.done = true
+	p.mu.Unlock()
+	_ = killExposeProcessGroup(p.cmd)
+}
 
 func setExposeCmdCancel(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {

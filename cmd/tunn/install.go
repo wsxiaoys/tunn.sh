@@ -19,6 +19,7 @@ import (
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
+	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link"
 )
 
@@ -186,6 +187,7 @@ func fetchRoomID(ctx context.Context, sshCmd []string, relay string) (string, er
 
 	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
 	cmd.Env = env.SubprocessEnv()
+	winconsole.HideWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

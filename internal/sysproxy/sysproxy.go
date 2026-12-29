@@ -18,6 +18,8 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+
+	"tunn.sh/internal/winconsole"
 )
 
 // Runner is the process boundary. The real implementation shells out; tests
@@ -120,10 +122,15 @@ func restorePAC(r Runner, statePath string, getenv func(string) string, lookPath
 // wins in the child environment, so this overrides any inherited LC_ALL.
 type execRunner struct{}
 
-func (execRunner) Run(name string, args ...string) ([]byte, error) {
+func buildExecCmd(name string, args ...string) *exec.Cmd {
 	cmd := exec.Command(name, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
-	return cmd.Output()
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
+func (execRunner) Run(name string, args ...string) ([]byte, error) {
+	return buildExecCmd(name, args...).Output()
 }
 
 // isSameTunnPAC reports whether a and b point to the same PAC endpoint
