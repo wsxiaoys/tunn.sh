@@ -389,17 +389,30 @@ func TestRunResumeReattachRevoked(t *testing.T) {
 	t.Parallel()
 	const owner = "ssh:revoked"
 	rec := &connRecorder{}
+	firstDone := make(chan struct{})
+	revoked := make(chan struct{})
+	var revokeOnce sync.Once
+	releaseRevoked := func() { revokeOnce.Do(func() { close(revoked) }) }
+	var served atomic.Int32
 	pr, pw := io.Pipe()
 	h := startResumeRun(t, owner, func(m *resume.Manager, c net.Conn) {
+		n := served.Add(1)
 		rec.add(c)
+		if n > 1 {
+			<-revoked
+		}
 		// Serve over a wrapper whose Close half-closes the stream instead of
 		// resetting the whole QUIC connection: the sim's own Close tears the
 		// connection down, which would discard the manager's frameInvalid
 		// rejection before the client can read it.
 		_ = m.Serve(softClose{c})
+		if n == 1 {
+			close(firstDone)
+		}
 	}, pr, Config{
 		HeadStart: 3 * time.Second,
 	})
+	t.Cleanup(releaseRevoked)
 
 	if _, err := pw.Write([]byte("first\n")); err != nil {
 		t.Fatal(err)
@@ -408,16 +421,24 @@ func TestRunResumeReattachRevoked(t *testing.T) {
 		t.Fatalf("no first echo; got %q", h.out.String())
 	}
 
-	// Sever the transport and, before the client's ~200ms reconnect, revoke the
-	// session the way setKeys does.
+	// Sever the transport, wait for the node-side Serve call to detach the
+	// session, and revoke it before releasing the client's immediate (0ms
+	// first-detach) reconnect so REATTACH deterministically observes the
+	// revoked state instead of reattaching first and receiving graceful CLOSE.
 	first := rec.first()
 	if first == nil {
 		t.Fatal("no transport was recorded")
 	}
 	_ = first.Close()
+	select {
+	case <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial server transport did not detach after close")
+	}
 	if n := h.mgr.CloseByOwner(owner); n != 1 {
 		t.Fatalf("CloseByOwner closed %d sessions, want 1", n)
 	}
+	releaseRevoked()
 
 	select {
 	case err := <-h.done:
