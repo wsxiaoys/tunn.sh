@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -69,10 +70,30 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
 
   late TextEditingValue _currentEditingState = _initEditingState;
 
+  // iOS only repeats a held Backspace while text remains in the UITextInput
+  // buffer (~100 ms/repeat). A 32-space sentinel gives >3 s of headroom if
+  // setEditingState resets are delayed, while non-iOS keeps the 2-space
+  // sentinel.
+  static const _defaultDeleteSentinel = '  ';
+  static final _iosDeleteSentinel = ' ' * 32;
+
+  static const _defaultDeleteInitEditingState = TextEditingValue(
+    text: _defaultDeleteSentinel,
+    selection: TextSelection.collapsed(offset: _defaultDeleteSentinel.length),
+  );
+  static final _iosDeleteInitEditingState = TextEditingValue(
+    text: _iosDeleteSentinel,
+    selection: TextSelection.collapsed(offset: _iosDeleteSentinel.length),
+  );
+  static const _emptyInitEditingState = TextEditingValue(
+    selection: TextSelection.collapsed(offset: 0),
+  );
+
   TextEditingValue? _lastCommittedValue;
   String? _lastCommittedDelta;
   int _lastCommittedSentinelLen = 0;
   bool _lastCommittedMovedCursorLeft = false;
+  int? _lastDeletedSentinelLen;
 
   static bool _isKnownAutoPair(String? text) =>
       text != null && _knownAutoPairs.contains(text);
@@ -82,20 +103,21 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
     _lastCommittedDelta = null;
     _lastCommittedSentinelLen = 0;
     _lastCommittedMovedCursorLeft = false;
+    _lastDeletedSentinelLen = null;
   }
 
   bool get hasInputConnection => _connection != null && _connection!.attached;
 
   bool get _shouldCreateInputConnection => !widget.readOnly;
 
-  TextEditingValue get _initEditingState => widget.deleteDetection
-      ? const TextEditingValue(
-          text: '  ',
-          selection: TextSelection.collapsed(offset: 2),
-        )
-      : const TextEditingValue(
-          selection: TextSelection.collapsed(offset: 0),
-        );
+  TextEditingValue get _initEditingState {
+    if (!widget.deleteDetection) {
+      return _emptyInitEditingState;
+    }
+    return defaultTargetPlatform == TargetPlatform.iOS
+        ? _iosDeleteInitEditingState
+        : _defaultDeleteInitEditingState;
+  }
 
   TextInputConfiguration get _inputConfiguration => TextInputConfiguration(
     inputType: widget.inputType,
@@ -283,6 +305,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
       return;
     }
 
+    final lastDeletedSentinelLen = _lastDeletedSentinelLen;
     _clearLastCommitted();
 
     final sentinel = _initEditingState.text;
@@ -300,12 +323,46 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
         insertedPrefixLen = sentinel.length;
       }
     } else if (sentinel.isNotEmpty && sentinel.startsWith(value.text)) {
-      widget.onDelete();
+      // If consecutive delete callbacks arrive before the platform processes
+      // setEditingState(_initEditingState) (e.g. held Backspace on iOS:
+      // 32 -> 31 -> 30 -> 29), diff against the previous shortened length
+      // instead of the full sentinel so earlier deletions are not
+      // double-counted. Once the platform applies the reset, a subsequent
+      // callback has length >= lastDeletedSentinelLen and diffs against the
+      // full sentinel again.
+      final newLen = value.text.length;
+      final baselineLen =
+          (lastDeletedSentinelLen != null &&
+              lastDeletedSentinelLen < sentinel.length &&
+              newLen < lastDeletedSentinelLen)
+          ? lastDeletedSentinelLen
+          : sentinel.length;
+      final deletedCount = baselineLen - newLen;
+      _lastDeletedSentinelLen = newLen;
+      for (var i = 0; i < deletedCount; i++) {
+        widget.onDelete();
+      }
     } else if (sentinel.isNotEmpty && value.text.endsWith(sentinel)) {
-      final delta = value.text.substring(0, value.text.length - sentinel.length);
+      final delta = value.text.substring(
+        0,
+        value.text.length - sentinel.length,
+      );
       if (delta.isNotEmpty) {
         insertedDelta = delta;
         insertedPrefixLen = 0;
+      }
+    } else if (sentinel.isNotEmpty &&
+        lastDeletedSentinelLen != null &&
+        lastDeletedSentinelLen > 0 &&
+        lastDeletedSentinelLen < sentinel.length &&
+        value.text.startsWith(sentinel.substring(0, lastDeletedSentinelLen))) {
+      // Insertion arrived on top of a shortened sentinel before the platform
+      // processed our reset to _initEditingState (e.g. typing immediately
+      // after a held Backspace on iOS).
+      final delta = value.text.substring(lastDeletedSentinelLen);
+      if (delta.isNotEmpty) {
+        insertedDelta = delta;
+        insertedPrefixLen = lastDeletedSentinelLen;
       }
     } else if (value.text.isNotEmpty) {
       insertedDelta = value.text;
