@@ -357,6 +357,9 @@ func TestSignalKeyIdentityAgentOverrides(t *testing.T) {
 			{"consumed_by_prev_flag", []string{"ssh", "-i", "-o", "IdentityAgent=none"}},
 			{"empty_value_fail_closed", []string{"ssh", "-o", "IdentityAgent=", "-o", "IdentityAgent=none"}},
 			{"quoted_empty_value_fail_closed", []string{"ssh", "-o", `IdentityAgent=""`, "-o", "IdentityAgent=none"}},
+			{"unknown_short_opt_fail_closed", []string{"ssh", "-Z", "-o", "IdentityAgent=none"}},
+			{"unknown_long_opt_fail_closed", []string{"ssh", "--unknown", "-o", "IdentityAgent=none"}},
+			{"bare_identity_agent_fail_closed", []string{"ssh", "-o", "IdentityAgent", "-o", "IdentityAgent=none"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				kA := keyFor(tc.sshCmd, "linux", agentA)
@@ -373,7 +376,7 @@ func TestSignalKeyIdentityAgentOverrides(t *testing.T) {
 		cmd := []string{"ssh", "-o", "IdentityAgent=SSH_AUTH_SOCK"}
 		kEmpty := keyFor(cmd, "windows", "")
 		kPipe := keyFor(cmd, "windows", winDefaultSSHAgentPipe)
-		kOther := keyFor(cmd, "windows", `\.\pipepassword`)
+		kOther := keyFor(cmd, "windows", `\\.\pipe\1password`)
 		if kPipe != kEmpty {
 			t.Fatalf("windows default pipe key = %q, want empty key %q", kPipe, kEmpty)
 		}
