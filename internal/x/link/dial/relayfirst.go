@@ -205,6 +205,7 @@ func (r *runner) escalateRelayFirst(
 		// for seamless carryover if direct-wan has not won first.
 		prRun := &raceRun{
 			allowRelay:     false,
+			callerSrflx:    run.callerSrflx,
 			skipPeerRelays: run.skipPeerRelays,
 		}
 		go func() {

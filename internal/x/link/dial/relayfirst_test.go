@@ -19,6 +19,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/resume"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/testing/natlab"
 )
 
@@ -1050,5 +1051,250 @@ func TestRelayFirstTrackCCarryoverAndNoDoubleUpgradeWait(t *testing.T) {
 		}
 		cancel()
 		<-done
+	})
+}
+
+type logHookWriter struct {
+	onWrite func(string)
+}
+
+func (w *logHookWriter) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite(string(p))
+	}
+	return len(p), nil
+}
+
+// TestRelayFirstCarryoverRedialCancelsAndNoSrflxRace verifies two invariants
+// when a Relay-First session drops and enters redialWithReason while Track C
+// peer-relay carryover is still active:
+//  1. redialWithReason cancels the obsolete carryover context promptly without
+//     blocking on a slow or hanging Track C signaling stream.
+//  2. Track C offer delivery (launchPeerRelayOpts) reads its immutable
+//     raceRun.callerSrflx snapshot instead of runner.srflx, so overlapping
+//     redialWithReason -> learnPeerOpts mutating runner.srflx produces zero
+//     data races and still evaluates srflx reachability against the race's
+//     snapshotted callerSrflx.
+func TestRelayFirstCarryoverRedialCancelsAndNoSrflxRace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("redial_cancels_carryover_promptly_and_nonblocking", func(t *testing.T) {
+		t.Parallel()
+		streamStarted := make(chan struct{})
+		streamCanceled := make(chan struct{})
+		unblockStream := make(chan struct{})
+		var streamCalls atomic.Int32
+		tr := &stubRelayTransport{
+			DialRelayFn: func(context.Context) (link.Duplex, error) {
+				return nopDuplex{}, nil
+			},
+			RelayStreamFn: func(ctx context.Context, _ link.RelayReq, _ func(link.RelayOffer) bool) (link.RelayResp, error) {
+				if streamCalls.Add(1) == 1 {
+					close(streamStarted)
+					<-ctx.Done()
+					close(streamCanceled)
+					// Stay blocked after cancellation to prove redialWithReason
+					// does not wait for a slow signaling transport to unwind.
+					<-unblockStream
+					return link.RelayResp{}, ctx.Err()
+				}
+				return link.RelayResp{Error: "no peer relay"}, nil
+			},
+		}
+		r := newPeerRelayRunner(t, Config{
+			Target:           "x",
+			HeadStart:        10 * time.Millisecond,
+			CarryoverTimeout: 5 * time.Second,
+		}, tr)
+		r.resumeMode = true
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		w, carry, err := r.relayFirstRace(ctx, peer{})
+		if err != nil || w == nil || w.kind != "relay" {
+			t.Fatalf("relayFirstRace = (%+v, %v), want relay winner", w, err)
+		}
+		defer w.rw.Close()
+		if carry == nil {
+			t.Fatal("carry = nil, want non-nil carryover channel")
+		}
+
+		select {
+		case <-streamStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Track C RelayStream did not start")
+		}
+		select {
+		case <-streamCanceled:
+			t.Fatal("carryover context canceled prematurely before redial")
+		default:
+		}
+
+		// Trigger redial while Track C is still active and pinned behind unblockStream.
+		conn, err := r.redialWithReason(ctx, errors.New("transport drop"))
+		if err != nil {
+			t.Fatalf("redialWithReason: %v", err)
+		}
+		_ = conn.Close()
+
+		// Carryover context must have been canceled promptly (well under 5s timeout).
+		select {
+		case <-streamCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("redialWithReason did not cancel obsolete carryover context promptly")
+		}
+
+		// Unblock the stream goroutine and confirm carryover drains cleanly and
+		// clears carryoverCancel.
+		close(unblockStream)
+		select {
+		case cw, ok := <-carry:
+			if ok && cw != nil {
+				cw.close()
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("carry channel did not close after carryover cancellation")
+		}
+		r.carryoverMu.Lock()
+		stillSet := r.carryoverCancel != nil
+		r.carryoverMu.Unlock()
+		if stillSet {
+			t.Fatal("carryoverCancel was not cleared after directTracker finished")
+		}
+	})
+
+	t.Run("concurrent_track_c_launch_peer_relay_and_redial_learn_no_srflx_race", func(t *testing.T) {
+		t.Parallel()
+		key := testHostKey(t)
+		hostKeyLine := authKeyLine(t, key)
+
+		releaseOffer := make(chan struct{})
+		dialingPeerRelay := make(chan struct{}, 1)
+		var dialRelayCalls atomic.Int32
+		var peerRelayDialed atomic.Int32
+		var punchCalls atomic.Int32
+
+		tr := &stubRelayTransport{
+			StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+				punchCalls.Add(1)
+				return &linktest.PunchFunc{
+					ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
+						return link.PunchResp{
+							OK:      true,
+							HostKey: hostKeyLine,
+							Resume:  true,
+						}, nil
+					},
+				}, nil
+			},
+			DialRelayFn: func(context.Context) (link.Duplex, error) {
+				switch dialRelayCalls.Add(1) {
+				case 1:
+					// Track A initial central-relay win.
+					return nopDuplex{}, nil
+				case 2:
+					// Transient non-fail-fast error inside fastRedial so
+					// redialWithReason falls through to learn() -> learnPeerOpts
+					// and mutates r.srflx / r.srflx6.
+					return nil, errors.New("transient relay hiccup")
+				default:
+					// Fallback raceRedial central-relay recovery.
+					return nopDuplex{}, nil
+				}
+			},
+			RelayStreamFn: func(ctx context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+				select {
+				case <-releaseOffer:
+				case <-ctx.Done():
+					return link.RelayResp{}, ctx.Err()
+				}
+				onOffer(link.RelayOffer{
+					Name:          "pr-carry-race",
+					Amp:           false,
+					VNI:           612,
+					Token:         "bind-carry-race",
+					TargetHostKey: hostKeyLine,
+					PunchToken:    "tok-carry-race",
+					// Non-AMP srflx-only offer: peerRelayTargetTimeoutOpts requires
+					// a non-nil callerSrflx to dial it, proving launchPeerRelayOpts
+					// observed the race's snapshotted callerSrflx even while redial's
+					// learnPeerOpts concurrently resets r.srflx to nil.
+					Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.2", Port: 41000}},
+				})
+				return link.RelayResp{OK: true}, nil
+			},
+		}
+
+		r := newPeerRelayRunner(t, Config{
+			Target:           "x",
+			Debug:            true,
+			HeadStart:        10 * time.Millisecond,
+			WanWindow:        20 * time.Millisecond,
+			PeerRelayWindow:  20 * time.Millisecond,
+			CarryoverTimeout: 3 * time.Second,
+			// Disable STUN so learnPeerOpts writes r.srflx = nil immediately.
+			StunPrimary:   "off",
+			StunSecondary: "off",
+			Log: &logHookWriter{onWrite: func(line string) {
+				if strings.Contains(line, "peer-relay: dialing pr-carry-race") {
+					select {
+					case dialingPeerRelay <- struct{}{}:
+					default:
+					}
+				}
+			}},
+		}, tr)
+		r.resumeMode = true
+		r.srflx = &link.Candidate{Type: "srflx", Host: "198.51.100.1", Port: 40000}
+		r.dialFn = func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error) {
+			peerRelayDialed.Add(1)
+			return nil, errors.New("probe done")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		w, carry, err := r.relayFirstRace(ctx, peer{})
+		if err != nil || w == nil || w.kind != "relay" {
+			t.Fatalf("relayFirstRace = (%+v, %v), want relay winner", w, err)
+		}
+		defer w.rw.Close()
+		if carry == nil {
+			t.Fatal("carry = nil, want non-nil carryover channel")
+		}
+
+		// Trigger Track C offer delivery; as soon as launchPeerRelayOpts logs its
+		// entry (strictly before peerRelayTargetTimeoutOpts reads callerSrflx),
+		// run redialWithReason -> learnPeerOpts concurrently with zero happens-before
+		// edge between launchPeerRelayOpts's read and learnPeerOpts's write of r.srflx.
+		close(releaseOffer)
+		select {
+		case <-dialingPeerRelay:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Track C did not reach launchPeerRelayOpts")
+		}
+
+		conn, err := r.redialWithReason(ctx, errors.New("transport drop"))
+		if err != nil {
+			t.Fatalf("redialWithReason: %v", err)
+		}
+		_ = conn.Close()
+
+		select {
+		case cw, ok := <-carry:
+			if ok && cw != nil {
+				cw.close()
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("carry channel did not close")
+		}
+
+		if punchCalls.Load() == 0 {
+			t.Fatal("expected redialWithReason to fall through fastRedial into learnPeerOpts")
+		}
+		if peerRelayDialed.Load() == 0 {
+			t.Fatal("expected Track C launchPeerRelayOpts to dial srflx candidate using snapshotted callerSrflx")
+		}
 	})
 }

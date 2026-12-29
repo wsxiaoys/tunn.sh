@@ -122,6 +122,7 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	defer cleanup()
 	r.cancelUpgradeProbe()
 	r.cancelActiveMigrate()
+	r.cancelCarryover()
 	if dropErr != nil {
 		r.dbg("resume: transport dropped (%v); reconnecting", dropErr)
 	} else {
