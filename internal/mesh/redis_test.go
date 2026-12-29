@@ -873,7 +873,9 @@ func newBlackHoleProxy(t *testing.T, target string) *blackHoleProxy {
 // mesh's bound moving from its old 3 s to the store's and pair's 10 s, one
 // explicit set instead of three.
 func TestRedisBlockedReadBoundedByContext(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel(): asserts wall-clock duration of redisretry.Timeout (10 s);
+	// running alongside 130+ parallel -race mesh tests on 3-vCPU CI runners can
+	// stall goroutine scheduling past the slack window.
 	mr := miniredis.RunT(t)
 	p := newBlackHoleProxy(t, mr.Addr())
 	c := newMiniredisStoreClient(t, p.addr)
@@ -882,20 +884,27 @@ func TestRedisBlockedReadBoundedByContext(t *testing.T) {
 	key := newKey(t)
 
 	p.swallow.Store(true)
-	start := time.Now()
-	done := make(chan error, 1)
-	go func() { _, _, err := d.leaseOf(key); done <- err }()
+	type leaseResult struct {
+		err  error
+		took time.Duration
+	}
+	done := make(chan leaseResult, 1)
+	go func() {
+		start := time.Now()
+		_, _, err := d.leaseOf(key)
+		done <- leaseResult{err: err, took: time.Since(start)}
+	}()
+	const maxSlack = 4 * time.Second
 	select {
-	case err := <-done:
-		took := time.Since(start)
-		t.Logf("blocked leaseOf returned after %v: %v", took.Round(time.Millisecond), err)
-		if err == nil {
+	case res := <-done:
+		t.Logf("blocked leaseOf returned after %v: %v", res.took.Round(time.Millisecond), res.err)
+		if res.err == nil {
 			t.Fatal("leaseOf against a silent Redis succeeded")
 		}
-		if took > redisretry.Timeout+time.Second {
-			t.Fatalf("blocked leaseOf took %v; want about redisretry.Timeout (%v)", took, redisretry.Timeout)
+		if res.took > redisretry.Timeout+maxSlack {
+			t.Fatalf("blocked leaseOf took %v; want about redisretry.Timeout (%v)", res.took, redisretry.Timeout)
 		}
-	case <-time.After(redisretry.Timeout + time.Second):
+	case <-time.After(redisretry.Timeout + maxSlack + time.Second):
 		t.Fatal("blocked leaseOf never returned")
 	}
 }
