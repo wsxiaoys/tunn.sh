@@ -521,7 +521,7 @@ class InboxCoordinator extends ChangeNotifier {
     if (room == null || room.room.isEmpty) return;
     final projection = project(room);
     final liveBlockedIds = <String>{
-      for (final item in projection.unreadItems)
+      for (final item in projection.needsAttentionItems)
         if (item.isLiveBlocked) item.entry.id,
     };
     final next = markAllInboxRead(

@@ -509,7 +509,7 @@ void main() {
       expect(pushService.drainDeliveredAlertsCalls, greaterThanOrEqualTo(1));
       // Node is online and tab-9 already moved on to working -> auto-marked
       // read so Unread stays clean and badge stays hidden.
-      expect(find.byKey(const ValueKey('inbox-section-needs-action')), findsNothing);
+      expect(find.byKey(const ValueKey('inbox-section-needs-attention')), findsNothing);
       expect(
         tester
             .widget<Badge>(find.byKey(const ValueKey('nav-inbox-badge')))

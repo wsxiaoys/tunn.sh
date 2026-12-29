@@ -159,7 +159,7 @@ List<BlockedAgentTarget> resolveBlockedAgentTargets({
   // 1. Seed from Inbox projection (already reconciled with live room nodes and
   // carrying push preview snippets/timestamps).
   if (inboxProjection != null) {
-    for (final item in inboxProjection.unreadItems) {
+    for (final item in inboxProjection.needsAttentionItems) {
       if (!item.isLiveBlocked) continue;
       final entry = item.entry;
       final live = item.liveAgent;

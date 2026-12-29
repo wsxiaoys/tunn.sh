@@ -104,7 +104,7 @@ void main() {
       final projection = projectInbox(room, entries);
 
       final inboxBlockedOrder = [
-        for (final item in projection.unreadItems)
+        for (final item in projection.needsAttentionItems)
           if (item.isLiveBlocked) '${item.entry.nodeName}:${item.entry.tab}',
       ];
 

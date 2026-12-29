@@ -311,14 +311,6 @@ class InboxProjectionItem {
   bool get isLiveBlocked =>
       isLiveAlert && entry.alertState == AgentState.blocked;
 
-  /// True when the agent is currently online and still `error` on this alert.
-  bool get isLiveError =>
-      isLiveAlert && entry.alertState == AgentState.error;
-
-  /// True when this item is pinned to the top `Needs Action` section (live
-  /// `blocked` or live `error`).
-  bool get isLiveActionRequired => isLiveBlocked || isLiveError;
-
   /// Live `blocked` reminders cannot be manually marked read until resolved.
   bool get canMarkRead => !isLiveBlocked;
 
@@ -351,53 +343,46 @@ class InboxProjectionItem {
   );
 }
 
-/// The projected Inbox state for a room: `Needs Action` live alerts,
-/// chronological `Recent` stream, unread/badge counts, and live working/idle
+/// The projected Inbox state for a room: `Needs attention` items (matching the
+/// Inbox nav badge 1:1), chronological `Recent` history, and live working/idle
 /// counts for empty-state hints.
 class InboxProjection {
   const InboxProjection({
-    required this.needsActionItems,
+    required this.needsAttentionItems,
     required this.recentItems,
-    required this.unreadItems,
-    required this.badgeCount,
     required this.workingCount,
     required this.idleCount,
   });
 
   static const InboxProjection empty = InboxProjection(
-    needsActionItems: <InboxProjectionItem>[],
+    needsAttentionItems: <InboxProjectionItem>[],
     recentItems: <InboxProjectionItem>[],
-    unreadItems: <InboxProjectionItem>[],
-    badgeCount: 0,
     workingCount: 0,
     idleCount: 0,
   );
 
-  /// Live `blocked` and `error` alerts pinned to the top `Needs Action`
-  /// section, ordered by urgency (`blocked` before `error`).
-  final List<InboxProjectionItem> needsActionItems;
+  /// Items needing attention (`unread` or still-live `blocked`) shown in the
+  /// top `Needs attention` section, ordered by urgency (`blocked` oldest-first
+  /// -> `error` newest-first -> `done` newest-first -> non-live unread
+  /// newest-first).
+  final List<InboxProjectionItem> needsAttentionItems;
 
-  /// Remaining persisted entries (`done` completions, resolved alerts, etc.,
-  /// excluding items already shown in [needsActionItems]), sorted
+  /// Remaining persisted entries (`!item.needsAttention`), sorted
   /// chronologically newest-first.
   final List<InboxProjectionItem> recentItems;
 
-  /// Items needing attention (`unread` or still-live `blocked`), sorted by
-  /// urgency.
-  final List<InboxProjectionItem> unreadItems;
-
-  /// Nav badge count (equals [unreadItems.length]).
-  final int badgeCount;
+  /// Nav badge count (always equals [needsAttentionItems.length]).
+  int get badgeCount => needsAttentionItems.length;
 
   final int workingCount;
   final int idleCount;
 
-  /// True when both [needsActionItems] and [recentItems] are empty.
-  bool get isEmpty => needsActionItems.isEmpty && recentItems.isEmpty;
+  /// True when both [needsAttentionItems] and [recentItems] are empty.
+  bool get isEmpty => needsAttentionItems.isEmpty && recentItems.isEmpty;
 
-  /// True when at least one `unread` item in [unreadItems] can be manually
-  /// marked read (i.e. is not a live `blocked` alert).
-  bool get hasMarkableUnreadItems => unreadItems.any(
+  /// True when at least one `unread` item in [needsAttentionItems] can be
+  /// manually marked read (i.e. is not a live `blocked` alert).
+  bool get hasMarkableUnreadItems => needsAttentionItems.any(
     (item) => item.entry.status == InboxItemStatus.unread && item.canMarkRead,
   );
 }
@@ -423,8 +408,7 @@ InboxProjection projectInbox(RoomInfo room, List<InboxEntry> entries) {
     }
   }
 
-  final unreadItems = <InboxProjectionItem>[];
-  final needsActionItems = <InboxProjectionItem>[];
+  final needsAttentionItems = <InboxProjectionItem>[];
   final recentItems = <InboxProjectionItem>[];
 
   for (final entry in entries) {
@@ -444,24 +428,20 @@ InboxProjection projectInbox(RoomInfo room, List<InboxEntry> entries) {
       isLiveAlert: isLiveAlert,
     );
     if (item.needsAttention) {
-      unreadItems.add(item);
-    }
-    if (item.isLiveActionRequired) {
-      needsActionItems.add(item);
+      needsAttentionItems.add(item);
     } else {
       recentItems.add(item);
     }
   }
 
-  needsActionItems.sort(_compareUnreadProjectionItems);
+  needsAttentionItems.sort(_compareUnreadProjectionItems);
   recentItems.sort(_compareAllProjectionItems);
-  unreadItems.sort(_compareUnreadProjectionItems);
 
   return InboxProjection(
-    needsActionItems: List<InboxProjectionItem>.unmodifiable(needsActionItems),
+    needsAttentionItems: List<InboxProjectionItem>.unmodifiable(
+      needsAttentionItems,
+    ),
     recentItems: List<InboxProjectionItem>.unmodifiable(recentItems),
-    unreadItems: List<InboxProjectionItem>.unmodifiable(unreadItems),
-    badgeCount: unreadItems.length,
     workingCount: workingCount,
     idleCount: idleCount,
   );
