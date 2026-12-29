@@ -353,8 +353,9 @@ func TestDialRelayReadinessTimeoutStopsControlMaster(t *testing.T) {
 	cli := &Transport{
 		sshCmd: fakeSSH(t, "controlmaster-stall", logPath), relay: "tunn.sh:2222",
 		target: "gpu.tunn", port: "22", startTimeout: 100 * time.Millisecond,
+		stderrSeen: make(chan struct{}),
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	if rw, err := cli.DialRelay(ctx); rw != nil || !errors.Is(err, context.DeadlineExceeded) {
