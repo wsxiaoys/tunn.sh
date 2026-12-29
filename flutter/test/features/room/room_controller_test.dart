@@ -7,9 +7,39 @@ import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/room_doubles.dart';
+
+class _GatedRoomRepository extends InMemoryRoomRepository {
+  _GatedRoomRepository({super.relay, super.paired});
+
+  Completer<void>? loadRelayGate;
+  Completer<void>? loadIdentityGate;
+  Completer<void>? saveRelayGate;
+
+  @override
+  Future<RelayConfig> loadRelay() async {
+    final gate = loadRelayGate;
+    if (gate != null) await gate.future;
+    return super.loadRelay();
+  }
+
+  @override
+  Future<RoomIdentity?> loadIdentity() async {
+    final gate = loadIdentityGate;
+    if (gate != null) await gate.future;
+    return super.loadIdentity();
+  }
+
+  @override
+  Future<void> saveRelay(RelayConfig config) async {
+    final gate = saveRelayGate;
+    if (gate != null) await gate.future;
+    await super.saveRelay(config);
+  }
+}
 
 const _cachedRoom = RoomInfo(
   room: 'ab12',
@@ -481,5 +511,239 @@ void main() {
       expect(c.liveSnapshotVersion, vBefore);
       expect(c.room, rBefore);
     });
+
+    test(
+      'disconnect swallows throwing onUnpair with zero uncaught zone errors while resetting state and storage',
+      () async {
+        for (final syncThrow in [false, true]) {
+          final repo = InMemoryRoomRepository(
+            paired: true,
+            activeInvite: ActiveInvite(
+              secret: 'sec-1',
+              kind: InviteKind.node,
+              code: 'ABC-1',
+              commandOrLink: 'ssh tunn.sh connect --code ABC-1 | sh',
+              expiresAt: DateTime.utc(2026, 12, 20, 12, 5),
+            ),
+          );
+          final uncaught = <Object>[];
+          late RoomController c;
+          await runZonedGuarded(
+            () async {
+              c = RoomController(
+                repo,
+                FakeRoomClient(info: _cachedRoom),
+                onUnpair: (_, _) {
+                  if (syncThrow) throw StateError('sync unpair boom');
+                  return Future<void>.error(StateError('async unpair boom'));
+                },
+              );
+              addTearDown(c.dispose);
+              await c.init();
+              await c.disconnect();
+              await pumpEventQueue();
+            },
+            (error, _) => uncaught.add(error),
+          );
+
+          expect(uncaught, isEmpty);
+          expect(c.status, RoomStatus.needsSetup);
+          expect(c.room, isNull);
+          expect(await repo.loadPaired(), isFalse);
+          expect(repo.cachedRoom, isNull);
+          expect(repo.activeInvite, isNull);
+        }
+      },
+    );
+
+    test(
+      'dispose or disconnect while init is suspended on loadRelay or loadIdentity prevents createIdentity and fetchRoom',
+      () async {
+        for (final gateName in ['loadRelay', 'loadIdentity']) {
+          for (final useDispose in [true, false]) {
+            final gate = Completer<void>();
+            final repo = _GatedRoomRepository(paired: true);
+            if (gateName == 'loadRelay') {
+              repo.loadRelayGate = gate;
+            } else {
+              repo.loadIdentityGate = gate;
+            }
+            final client = FakeRoomClient(info: _cachedRoom);
+            final c = RoomController(repo, client);
+            if (!useDispose) addTearDown(c.dispose);
+
+            final initFuture = c.init();
+            await pumpEventQueue();
+            if (useDispose) {
+              c.dispose();
+            } else {
+              await c.disconnect();
+            }
+            gate.complete();
+            await initFuture;
+
+            expect(
+              repo.createCount,
+              0,
+              reason: 'gate=$gateName dispose=$useDispose',
+            );
+            expect(
+              client.fetchCount,
+              0,
+              reason: 'gate=$gateName dispose=$useDispose',
+            );
+            if (!useDispose) {
+              expect(c.status, RoomStatus.needsSetup);
+            }
+          }
+        }
+      },
+    );
+
+    test(
+      'dispose while regenerateIdentity is suspended on onUnpair skips createIdentity and storage writes',
+      () async {
+        final unpairGate = Completer<void>();
+        final invite = ActiveInvite(
+          secret: 'sec-regen',
+          kind: InviteKind.node,
+          code: 'REG-1',
+          commandOrLink: 'ssh tunn.sh connect --code REG-1 | sh',
+          expiresAt: DateTime.utc(2026, 12, 20, 12, 5),
+        );
+        final repo = InMemoryRoomRepository(paired: true, activeInvite: invite);
+        final c = RoomController(
+          repo,
+          FakeRoomClient(info: _cachedRoom),
+          onUnpair: (_, _) => unpairGate.future,
+        );
+        await c.init();
+        expect(repo.createCount, 1);
+
+        final regenFuture = c.regenerateIdentity();
+        await pumpEventQueue();
+        c.dispose();
+        unpairGate.complete();
+        await regenFuture;
+
+        expect(repo.createCount, 1);
+        expect(repo.paired, isTrue);
+        expect(repo.cachedRoom, _cachedRoom);
+        expect(repo.activeInvite, invite);
+      },
+    );
+
+    test(
+      'self-hosted jump-relay pairWithLink completes setRelay + connect cleanly, and disconnect or dispose during setRelay aborts connect',
+      () async {
+        // 1. Happy path: setRelay(jump) bumps _stateEpoch yet connect() still runs.
+        {
+          final repo = _GatedRoomRepository();
+          final client = FakeRoomClient(info: _freshRoom);
+          final pairing = ScriptedNativePairing();
+          final c = RoomController(repo, client, pairingClient: pairing.client);
+          addTearDown(c.dispose);
+          await c.init();
+
+          final pairFuture = c.pairWithLink(
+            'https://app.tunn.sh/#t=secret123&relay=wss://relay.example.com',
+          );
+          await pumpEventQueue();
+          pairing.push({'type': 'pending', 'fingerprint': 'SHA256:jump-fp'});
+          await pumpEventQueue();
+          expect(c.pairingPhase, PairingPhase.pending);
+
+          pairing.push({
+            'type': 'welcome',
+            'room': 'ab12',
+            'name': 'iphone',
+            'jump': 'ssh.example.com:2222',
+          });
+          await pairFuture;
+
+          expect(c.status, RoomStatus.ready);
+          expect(c.isFinishingPairing, isFalse);
+          expect(
+            c.relay,
+            const RelayConfig(host: 'ssh.example.com', port: 2222),
+          );
+          expect(client.fetchCount, 1);
+          expect(client.lastRelay, c.relay);
+        }
+
+        // 2. disconnect() / dispose() while suspended inside await setRelay(jump) aborts connect().
+        for (final useDispose in [false, true]) {
+          final repo = _GatedRoomRepository();
+          final client = FakeRoomClient(info: _freshRoom);
+          final pairing = ScriptedNativePairing();
+          final c = RoomController(repo, client, pairingClient: pairing.client);
+          if (!useDispose) addTearDown(c.dispose);
+          await c.init();
+
+          repo.saveRelayGate = Completer<void>();
+          final pairFuture = c.pairWithLink(
+            'https://app.tunn.sh/#t=secret123&relay=wss://relay.example.com',
+          );
+          await pumpEventQueue();
+          pairing.push({
+            'type': 'welcome',
+            'room': 'ab12',
+            'name': 'iphone',
+            'jump': 'ssh.example.com:2222',
+          });
+          await pumpEventQueue();
+          expect(c.isFinishingPairing, isTrue);
+
+          if (useDispose) {
+            c.dispose();
+          } else {
+            await c.disconnect();
+            expect(c.isFinishingPairing, isFalse);
+            expect(c.status, RoomStatus.needsSetup);
+          }
+          repo.saveRelayGate!.complete();
+          await pairFuture;
+
+          expect(client.fetchCount, 0, reason: 'dispose=$useDispose');
+          expect(c.isFinishingPairing, isFalse);
+          if (!useDispose) {
+            expect(c.status, RoomStatus.needsSetup);
+          }
+        }
+      },
+    );
+
+    test(
+      'clearRelayHostKey racing with disconnect or dispose during saveRelay aborts refresh',
+      () async {
+        for (final useDispose in [false, true]) {
+          final repo = _GatedRoomRepository(
+            relay: const RelayConfig(hostKey: 'ssh-ed25519 AAAAold'),
+            paired: true,
+          );
+          final client = FakeRoomClient(info: _cachedRoom);
+          final c = RoomController(repo, client);
+          if (!useDispose) addTearDown(c.dispose);
+          await c.init();
+          expect(client.fetchCount, 1);
+
+          repo.saveRelayGate = Completer<void>();
+          final clearFuture = c.clearRelayHostKey();
+          await pumpEventQueue();
+          if (useDispose) {
+            c.dispose();
+          } else {
+            await c.disconnect();
+          }
+          repo.saveRelayGate!.complete();
+          await clearFuture;
+
+          expect(client.fetchCount, 1, reason: 'dispose=$useDispose');
+          if (!useDispose) {
+            expect(c.status, RoomStatus.needsSetup);
+          }
+        }
+      },
+    );
   });
 }

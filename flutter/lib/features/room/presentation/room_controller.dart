@@ -167,18 +167,42 @@ class RoomController extends ChangeNotifier {
     );
   }
 
+  Future<void> _runUnpairBestEffort(
+    RoomIdentity? identity,
+    RelayConfig relay,
+  ) async {
+    final onUnpair = _onUnpair;
+    if (onUnpair == null) return;
+    try {
+      await onUnpair(identity, relay);
+    } catch (_) {
+      // Best-effort: never block regenerating or disconnecting on an
+      // unpair/push-unregister error, and never leak an unhandled async error.
+    }
+  }
+
   /// Loads the persisted identity and relay, generating a keypair on the very
   /// first launch, then either opens the room (already enrolled) or shows
   /// onboarding.
   Future<void> init() async {
+    if (_disposed) return;
+    final epoch = _stateEpoch;
     _status = RoomStatus.loading;
     _errorMessage = null;
     _notify();
 
-    _relay = await _repository.loadRelay();
+    final relay = await _repository.loadRelay();
+    if (_disposed || epoch != _stateEpoch) return;
+    _relay = relay;
+
     final existing = await _repository.loadIdentity();
-    _identity = existing ?? await _repository.createIdentity();
+    if (_disposed || epoch != _stateEpoch) return;
+    final identity = existing ?? await _repository.createIdentity();
+    if (_disposed || epoch != _stateEpoch) return;
+    _identity = identity;
+
     final paired = await _repository.loadPaired();
+    if (_disposed || epoch != _stateEpoch) return;
     if (paired == false) {
       // The user explicitly disconnected (or regenerated the key). Stay on
       // onboarding without probing the relay, so killing and relaunching the
@@ -207,32 +231,33 @@ class RoomController extends ChangeNotifier {
     // Stale-while-revalidate: render the last-known room straight away (the
     // AppBar refresh button shows its spinner while connecting) and let the
     // relay fetch below replace it.
-    _setRawRoom(await _repository.loadCachedRoom(), isLiveSnapshot: false);
+    final cachedRoom = await _repository.loadCachedRoom();
+    if (_disposed || epoch != _stateEpoch) return;
+    _setRawRoom(cachedRoom, isLiveSnapshot: false);
     await _refresh(trigger: RefreshTrigger.initial);
   }
 
   /// Regenerates the identity (a fresh key the caller re-enrolls).
   Future<void> regenerateIdentity() async {
-    _stateEpoch += 1;
+    if (_disposed) return;
+    final epoch = ++_stateEpoch;
     _refreshInFlight = null;
     _refreshTrigger = RefreshTrigger.none;
+    _finishingPairing = false;
     cancelPairing();
     final outgoingIdentity = _identity;
     final outgoingRelay = _relay;
-    final onUnpair = _onUnpair;
-    if (onUnpair != null) {
-      try {
-        await onUnpair(outgoingIdentity, outgoingRelay);
-      } catch (_) {
-        // Best-effort: never block regenerating the local identity on an
-        // unpair/push-unregister error, while ensuring any outgoing hardware
-        // key stays alive until unpair signing finishes.
-      }
-    }
-    _identity = await _repository.createIdentity();
+    await _runUnpairBestEffort(outgoingIdentity, outgoingRelay);
+    if (_disposed || epoch != _stateEpoch) return;
+    final identity = await _repository.createIdentity();
+    if (_disposed || epoch != _stateEpoch) return;
+    _identity = identity;
     await _repository.savePaired(false);
+    if (_disposed || epoch != _stateEpoch) return;
     await _repository.saveCachedRoom(null);
+    if (_disposed || epoch != _stateEpoch) return;
     await _repository.saveActiveInvite(null);
+    if (_disposed || epoch != _stateEpoch) return;
     _clearRoomState();
     _status = RoomStatus.needsSetup;
     _notify();
@@ -243,27 +268,29 @@ class RoomController extends ChangeNotifier {
   /// state is persisted, so a relaunch stays on onboarding instead of probing
   /// the relay and reconnecting.
   Future<void> disconnect() async {
-    _stateEpoch += 1;
+    if (_disposed) return;
+    final epoch = ++_stateEpoch;
     _refreshInFlight = null;
     _refreshTrigger = RefreshTrigger.none;
+    _finishingPairing = false;
+    cancelPairing();
     final outgoingIdentity = _identity;
     final outgoingRelay = _relay;
-    final onUnpair = _onUnpair;
-    if (onUnpair != null) {
-      unawaited(onUnpair(outgoingIdentity, outgoingRelay));
-    }
+    unawaited(_runUnpairBestEffort(outgoingIdentity, outgoingRelay));
     _clearRoomState();
     _errorMessage = null;
     _status = RoomStatus.needsSetup;
     _notify();
     await _repository.savePaired(false);
+    if (_disposed || epoch != _stateEpoch) return;
     await _repository.saveCachedRoom(null);
+    if (_disposed || epoch != _stateEpoch) return;
     await _repository.saveActiveInvite(null);
   }
 
-
   Future<void> setRelay(RelayConfig config) async {
-    _stateEpoch += 1;
+    if (_disposed) return;
+    final epoch = ++_stateEpoch;
     _refreshInFlight = null;
     _refreshTrigger = RefreshTrigger.none;
     final endpointChanged =
@@ -274,6 +301,7 @@ class RoomController extends ChangeNotifier {
         : (hasExplicitKey ? config : config.copyWith(hostKey: _relay.hostKey));
     _relay = effective;
     await _repository.saveRelay(effective);
+    if (_disposed || epoch != _stateEpoch) return;
     _notify();
   }
 
@@ -281,8 +309,13 @@ class RoomController extends ChangeNotifier {
   /// `ssh-keygen -R <host>`), persists the cleared config, and triggers a fresh
   /// room fetch so the next connection performs TOFU and pins the new key.
   Future<void> clearRelayHostKey() async {
+    if (_disposed) return;
+    final epoch = ++_stateEpoch;
+    _refreshInFlight = null;
+    _refreshTrigger = RefreshTrigger.none;
     _relay = _relay.copyWith(hostKey: '');
     await _repository.saveRelay(_relay);
+    if (_disposed || epoch != _stateEpoch) return;
     _notify();
     await _refresh();
   }
@@ -294,6 +327,7 @@ class RoomController extends ChangeNotifier {
   /// connects to the room. Returns once pairing settles; a failure is left in
   /// [pairingError], a cancel leaves no error.
   Future<void> pairWithLink(String raw) async {
+    if (_disposed) return;
     final identity = _identity;
     if (identity == null || _pairingPhase != PairingPhase.idle) return;
     final PairingLink link;
@@ -320,7 +354,7 @@ class RoomController extends ChangeNotifier {
       link: link,
       identity: identity,
       onPending: (fingerprint) {
-        if (!identical(_pairing, session)) return;
+        if (_disposed || !identical(_pairing, session)) return;
         _pairingPhase = PairingPhase.pending;
         _pairingFingerprint = fingerprint;
         _notify();
@@ -331,15 +365,17 @@ class RoomController extends ChangeNotifier {
     try {
       welcome = await session.result;
     } on PairingFailure catch (failure) {
-      if (identical(_pairing, session)) {
+      if (!_disposed && identical(_pairing, session)) {
         _endPairing(failure.cancelled ? null : failure.message);
       }
       return;
     } on Object catch (error) {
-      if (identical(_pairing, session)) _endPairing(error.toString());
+      if (!_disposed && identical(_pairing, session)) {
+        _endPairing(error.toString());
+      }
       return;
     }
-    if (!identical(_pairing, session)) return;
+    if (_disposed || !identical(_pairing, session)) return;
     // Transition directly from pairing approval to room connecting without
     // flashing the onboarding buttons while an optional jump relay is saved.
     _pairing = null;
@@ -356,10 +392,13 @@ class RoomController extends ChangeNotifier {
       if (jump != null && jump.endpoint != _relay.endpoint) {
         await setRelay(jump);
       }
+      if (_disposed || !_finishingPairing) return;
       await connect();
     } finally {
-      _finishingPairing = false;
-      _notify();
+      if (_finishingPairing) {
+        _finishingPairing = false;
+        _notify();
+      }
     }
   }
 
@@ -386,6 +425,7 @@ class RoomController extends ChangeNotifier {
     _disposed = true;
     _stateEpoch += 1;
     _refreshInFlight = null;
+    _finishingPairing = false;
     _clearLiveOverridesAndTombstones();
     _pairing?.cancel();
     _pairing = null;
@@ -709,6 +749,7 @@ class RoomController extends ChangeNotifier {
     bool fallbackToOnboardingOnDenial = false,
     RefreshTrigger trigger = RefreshTrigger.manual,
   }) {
+    if (_disposed) return Future<void>.value();
     final inFlight = _refreshInFlight;
     if (inFlight != null) {
       return inFlight;
