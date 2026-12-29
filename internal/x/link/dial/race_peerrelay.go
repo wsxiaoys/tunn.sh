@@ -614,10 +614,7 @@ func peerRelayQUICRTT(qconn *quic.Conn, dialElapsed time.Duration) time.Duration
 			return st.SmoothedRTT
 		}
 	}
-	if dialElapsed > 0 {
-		return clampRTT(dialElapsed)
-	}
-	return 0
+	return clampRTT(dialElapsed)
 }
 
 func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool, guard *peerRelayUnbindGuard) (*winner, error) {

@@ -130,16 +130,18 @@ func (p *NodePool) timeout() time.Duration {
 	return DefaultNodeDialTimeout
 }
 
-// DialSSHChannel opens a direct-tcpip channel to 127.0.0.1:<port> on cl using
+// DialSSHChannel opens a direct-tcpip channel to localhost:<port> on cl using
 // cl.DialContext bounded by timeout (and ctx), so a half-open mobile SSH
-// connection cannot wedge callers indefinitely.
+// connection cannot wedge callers indefinitely. Using "localhost" lets the
+// remote node's sshd try 127.0.0.1 first and fall back to [::1] for IPv6-only
+// dev servers.
 func DialSSHChannel(ctx context.Context, cl *ssh.Client, port string, timeout time.Duration) (net.Conn, error) {
 	if timeout <= 0 {
 		timeout = DefaultNodeDialTimeout
 	}
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return cl.DialContext(dctx, "tcp", net.JoinHostPort("127.0.0.1", port))
+	return cl.DialContext(dctx, "tcp", net.JoinHostPort("localhost", port))
 }
 
 // UpdateNodes replaces the node map atomically. A node that is removed, or
@@ -238,7 +240,7 @@ func (p *NodePool) Close() {
 // DialNode connects to <port> on the named node. Port 22 connects directly to
 // the node's inner sshd over a raw transport connection when the dialer
 // implements RawNodeDialer; all other ports open a direct-tcpip stream to
-// 127.0.0.1:<port> over the node's pooled SSH client.
+// localhost:<port> over the node's pooled SSH client.
 func (p *NodePool) DialNode(ctx context.Context, node, port string) (net.Conn, error) {
 	key := NodeKey(node)
 	p.mu.Lock()

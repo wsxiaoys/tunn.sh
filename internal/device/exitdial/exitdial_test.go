@@ -596,6 +596,58 @@ func TestNodePoolResetRejectsLateDialSuccess(t *testing.T) {
 	}
 }
 
+// TestDialSSHChannelTargetsLocalhost verifies that DialSSHChannel opens a
+// direct-tcpip channel to "localhost:<port>" (not "127.0.0.1:<port>") so the
+// remote node's sshd can reach IPv6-only [::1] dev servers as well as IPv4.
+func TestDialSSHChannelTargetsLocalhost(t *testing.T) {
+	t.Parallel()
+	type directReq struct {
+		Host       string
+		Port       uint32
+		OriginAddr string
+		OriginPort uint32
+	}
+	gotCh := make(chan directReq, 1)
+	cl, cleanup := dialTestSSHClient(t, func(nc ssh.NewChannel) {
+		if nc.ChannelType() != "direct-tcpip" {
+			_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
+			return
+		}
+		var req directReq
+		if err := ssh.Unmarshal(nc.ExtraData(), &req); err != nil {
+			_ = nc.Reject(ssh.Prohibited, "bad payload")
+			return
+		}
+		gotCh <- req
+		ch, chReqs, err := nc.Accept()
+		if err != nil {
+			return
+		}
+		go ssh.DiscardRequests(chReqs)
+		_, _ = ch.Write([]byte("ok"))
+		_ = ch.Close()
+	})
+	defer cleanup()
+
+	conn, err := DialSSHChannel(context.Background(), cl, "5173", 2*time.Second)
+	if err != nil {
+		t.Fatalf("DialSSHChannel: %v", err)
+	}
+	defer conn.Close()
+
+	req := awaitCh(t, gotCh, 2*time.Second, "direct-tcpip channel open")
+	if req.Host != "localhost" || req.Port != 5173 {
+		t.Fatalf("direct-tcpip target = %s:%d, want localhost:5173", req.Host, req.Port)
+	}
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(got) != "ok" {
+		t.Fatalf("channel payload = %q, want %q", string(got), "ok")
+	}
+}
+
 // TestDialSSHChannelRespectsTimeout verifies that DialSSHChannel bounds
 // cl.DialContext on a half-open SSH connection (one that never answers
 // direct-tcpip channel opens) rather than hanging indefinitely.

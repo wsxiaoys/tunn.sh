@@ -1,12 +1,14 @@
 package knownhosts
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -318,5 +320,167 @@ func TestEnsureConcurrent(t *testing.T) {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("missing line %q", want)
 		}
+	}
+}
+
+func TestEnsureBOMHandling(t *testing.T) {
+	t.Parallel()
+
+	assertNoTempLeftovers := func(t *testing.T, dir string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		for _, ent := range entries {
+			if strings.Contains(ent.Name(), ".tmp") {
+				t.Errorf("leftover temp file in %s: %s", dir, ent.Name())
+			}
+		}
+	}
+
+	t.Run("utf8_bom_mismatch_fails_closed_without_modifying_file", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		path := Path(dir)
+		_, key1 := genEd25519Key(t)
+		_, key2 := genEd25519Key(t)
+
+		orig := append([]byte{0xEF, 0xBB, 0xBF}, []byte("gpu.tunn "+key1+"\n")...)
+		if err := os.WriteFile(path, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		err := Ensure(path, "gpu.tunn", "22", key2)
+		if !errors.Is(err, ErrHostKeyMismatch) {
+			t.Fatalf("Ensure err = %v, want ErrHostKeyMismatch", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, orig) {
+			t.Fatalf("file changed on UTF-8 BOM mismatch:\ngot:  %x\nwant: %x", got, orig)
+		}
+		assertNoTempLeftovers(t, dir)
+	})
+
+	t.Run("utf8_bom_match_strips_bom_on_disk", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		path := Path(dir)
+		pub1, key1 := genEd25519Key(t)
+
+		stripped := []byte("gpu.tunn " + key1 + "\n")
+		orig := append([]byte{0xEF, 0xBB, 0xBF}, stripped...)
+		if err := os.WriteFile(path, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := Ensure(path, "gpu.tunn", "22", key1); err != nil {
+			t.Fatalf("Ensure matching UTF-8 BOM: %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, stripped) {
+			t.Fatalf("known_hosts after UTF-8 BOM match = %q, want %q", string(got), string(stripped))
+		}
+		// Standard xknownhosts.New must now match line 1 directly.
+		cb, err := xknownhosts.New(path)
+		if err != nil {
+			t.Fatalf("xknownhosts.New: %v", err)
+		}
+		if err := cb("gpu.tunn:22", &net.TCPAddr{}, pub1); err != nil {
+			t.Fatalf("xknownhosts callback after BOM strip: %v", err)
+		}
+		assertNoTempLeftovers(t, dir)
+	})
+
+	t.Run("utf8_bom_different_host_strips_bom_and_appends", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		path := Path(dir)
+		_, key1 := genEd25519Key(t)
+		_, key2 := genEd25519Key(t)
+
+		line1 := "alpha.tunn " + key1 + "\n"
+		orig := append([]byte{0xEF, 0xBB, 0xBF}, []byte(line1)...)
+		if err := os.WriteFile(path, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := Ensure(path, "beta.tunn", "22", key2); err != nil {
+			t.Fatalf("Ensure append with UTF-8 BOM: %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := line1 + "beta.tunn " + key2 + "\n"
+		if string(got) != want {
+			t.Fatalf("known_hosts = %q, want %q", string(got), want)
+		}
+		assertNoTempLeftovers(t, dir)
+	})
+
+	t.Run("utf8_bom_only_file_rewritten_cleanly", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		path := Path(dir)
+		_, key1 := genEd25519Key(t)
+
+		if err := os.WriteFile(path, []byte{0xEF, 0xBB, 0xBF}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := Ensure(path, "gpu.tunn", "22", key1); err != nil {
+			t.Fatalf("Ensure on BOM-only file: %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "gpu.tunn " + key1 + "\n"
+		if string(got) != want {
+			t.Fatalf("known_hosts = %q, want %q", string(got), want)
+		}
+		assertNoTempLeftovers(t, dir)
+	})
+
+	for _, tc := range []struct {
+		name string
+		bom  []byte
+	}{
+		{"utf16le", []byte{0xFF, 0xFE}},
+		{"utf16be", []byte{0xFE, 0xFF}},
+	} {
+		t.Run(tc.name+"_bom_rejected_fail_closed", func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			path := Path(dir)
+			_, key1 := genEd25519Key(t)
+
+			orig := append(append([]byte(nil), tc.bom...), []byte("g\x00p\x00u\x00")...)
+			if err := os.WriteFile(path, orig, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			err := Ensure(path, "gpu.tunn", "22", key1)
+			if err == nil {
+				t.Fatalf("Ensure on %s BOM succeeded, want error", tc.name)
+			}
+			if !strings.Contains(err.Error(), "UTF-16") {
+				t.Fatalf("Ensure err = %v, want UTF-16 diagnostic", err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, orig) {
+				t.Fatalf("file changed on %s BOM rejection:\ngot:  %x\nwant: %x", tc.name, got, orig)
+			}
+			assertNoTempLeftovers(t, dir)
+		})
 	}
 }

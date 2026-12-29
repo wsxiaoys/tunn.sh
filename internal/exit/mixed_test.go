@@ -1279,7 +1279,10 @@ func TestMixedProxyRejectsInvalidTunnHostsLocally(t *testing.T) {
 			return nil, fmt.Errorf("unexpected direct dial %s", addr)
 		},
 	})
-	for _, host := range []string{"a.b.tunn", "sub.node.tunn.", ".tunn", ".tunn.", "-bad.tunn", "bad_label.tunn", "A.B.TUNN"} {
+	for _, host := range []string{
+		"a.b.tunn", "sub.node.tunn.", ".tunn", ".tunn.", "-bad.tunn", "bad_label.tunn", "A.B.TUNN",
+		"foo.tunn..", "foo.tunn...", ".tunn..", "FOO.TUNN..",
+	} {
 		assertAllProtocolsRejected(t, proxyAddr, host, 8080, 8080, socks5RepConnectionNotAllowed, "invalid .tunn host", resetCalls, assertNoUpstream)
 	}
 }
@@ -2859,6 +2862,8 @@ func TestMixedProxySOCKS5UDPAssociateRoundTripAndCleanup(t *testing.T) {
 	// 3. Datagrams targeting *.tunn or non-public literals are dropped (never reach exit).
 	droppedTargets := []TargetAddr{
 		{ATYP: AtypDomain, Domain: "gpu.tunn", Port: 53},
+		{ATYP: AtypDomain, Domain: "foo.tunn..", Port: 53},
+		{ATYP: AtypDomain, Domain: "FOO.TUNN...", Port: 53},
 		{ATYP: AtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: 53},
 		{ATYP: AtypIPv4, IP: netip.MustParseAddr("10.0.0.1"), Port: 53},
 		{ATYP: AtypIPv4, IP: netip.MustParseAddr("192.168.1.1"), Port: 53},
@@ -2974,6 +2979,10 @@ func TestMixedProxySOCKS5UDPAssociateRejections(t *testing.T) {
 	}{
 		{"gpu.tunn", 53},
 		{"a.b.tunn", 53},
+		{"foo.tunn..", 53},
+		{"foo.tunn...", 53},
+		{".tunn..", 53},
+		{"FOO.TUNN..", 53},
 		{"10.0.0.1", 53},
 		{"192.168.1.1", 53},
 		{"169.254.169.254", 53},
@@ -3397,5 +3406,36 @@ func TestMixedProxySOCKS5UDPAssociateSTUNPortDirect(t *testing.T) {
 	case extra := <-directPC.sentCh:
 		t.Fatalf("unexpected direct UDP packet for non-3478 target: %+v", extra)
 	default:
+	}
+}
+
+func TestHasTunnSuffix(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"foo.tunn", true},
+		{"foo.tunn.", true},
+		{"foo.tunn..", true},
+		{"foo.tunn...", true},
+		{".tunn", true},
+		{".tunn.", true},
+		{".tunn..", true},
+		{"FOO.TUNN..", true},
+		{"  foo.tunn..  ", true},
+		{"a.b.tunn...", true},
+		{"example.com", false},
+		{"example.com..", false},
+		{"tunn", false},
+		{"tunn..", false},
+		{"foo.tunn.example.com", false},
+		{"...", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := hasTunnSuffix(tc.host); got != tc.want {
+			t.Errorf("hasTunnSuffix(%q) = %v, want %v", tc.host, got, tc.want)
+		}
 	}
 }

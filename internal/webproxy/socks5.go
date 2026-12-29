@@ -25,14 +25,13 @@ const (
 	// socks5RepConnRefused is the reply code a SOCKS5 server returns when the
 	// requested target port is not accepting connections (RFC 1928 §6).
 	socks5RepConnRefused = 0x05
-
-	// socks5HandshakeTimeout bounds the SOCKS5 negotiation when the caller's
-	// context carries no deadline. A half-open `ssh -N -D` child can accept the
-	// TCP connection yet never answer, and without a bound the request would
-	// hang for the child's whole lifetime (up to the ssh ServerAliveInterval
-	// dead window) instead of failing fast.
-	socks5HandshakeTimeout = 10 * time.Second
 )
+
+// socks5HandshakeTimeout bounds the SOCKS5 negotiation so a half-open
+// `ssh -N -D` child that accepts TCP yet never answers fails fast and is
+// evicted before a longer caller context deadline (such as a 30s HTTP request)
+// expires. A var so tests can shorten it without waiting 10 seconds.
+var socks5HandshakeTimeout = 10 * time.Second
 
 // ReplyError is a SOCKS5 server reply carrying a non-zero status code.
 type ReplyError struct {
@@ -59,9 +58,9 @@ var socksReplyText = map[byte]string{
 }
 
 // socks5Dial opens a TCP connection to host:port through the SOCKS5 proxy at
-// proxyAddr, using CONNECT and the no-auth method. The negotiation is bounded:
-// by ctx's deadline when it has one, otherwise by socks5HandshakeTimeout, and
-// it is aborted promptly if ctx is cancelled mid-handshake.
+// proxyAddr, using CONNECT and the no-auth method. The negotiation is bounded
+// by socks5HandshakeTimeout, tightened to ctx's deadline when ctx expires
+// sooner, and aborted promptly if ctx is cancelled mid-handshake.
 func socks5Dial(ctx context.Context, proxyAddr, host string, port int) (net.Conn, error) {
 	d := net.Dialer{Timeout: 10 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
@@ -69,7 +68,7 @@ func socks5Dial(ctx context.Context, proxyAddr, host string, port int) (net.Conn
 		return nil, fmt.Errorf("socks5: dial proxy %s: %w", proxyAddr, err)
 	}
 	deadline := time.Now().Add(socks5HandshakeTimeout)
-	if dl, ok := ctx.Deadline(); ok {
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
 	if err := conn.SetDeadline(deadline); err != nil {
