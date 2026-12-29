@@ -14,18 +14,31 @@ import '../../support/mock_room_management_service.dart';
 import '../../support/room_doubles.dart';
 
 class _GatedRoomManagementService extends MockRoomManagementService {
-  _GatedRoomManagementService({this.onPoll}) : super(roomId: 'calm-otter-42');
+  _GatedRoomManagementService({this.onPoll, super.initialInvite})
+    : super(roomId: 'calm-otter-42');
 
+  Completer<void>? restoreGate;
   Completer<void>? listNodesGate;
+  Object? listNodesError;
   Completer<void>? startInviteGate;
   final Future<InviteStatus> Function(String secret)? onPoll;
   final List<String> events = <String>[];
   final List<String> polledSecrets = <String>[];
 
   @override
+  Future<ActiveInvite?> restoreActiveInvite() async {
+    events.add('restoreActiveInvite:start');
+    if (restoreGate != null) await restoreGate!.future;
+    final result = await super.restoreActiveInvite();
+    events.add('restoreActiveInvite:end');
+    return result;
+  }
+
+  @override
   Future<List<RoomNode>> listNodes() async {
     events.add('listNodes:start');
     if (listNodesGate != null) await listNodesGate!.future;
+    if (listNodesError != null) throw listNodesError!;
     final result = await super.listNodes();
     events.add('listNodes:end');
     return result;
@@ -38,6 +51,16 @@ class _GatedRoomManagementService extends MockRoomManagementService {
     final result = await super.startInvite(kind);
     events.add('startInvite:end');
     return result;
+  }
+
+  @override
+  Future<void> renameNode({
+    required String oldName,
+    required String newName,
+  }) async {
+    events.add('renameNode:start');
+    await super.renameNode(oldName: oldName, newName: newName);
+    events.add('renameNode:end');
   }
 
   @override
@@ -101,6 +124,178 @@ void main() {
         expect(notifications, beforeDispose);
       },
     );
+
+    test(
+      'clearRoomState during in-flight startInvite drops stale invite, does not restart polling, and drops queued actions cleanly',
+      () {
+        fakeAsync((async) {
+          final service = _GatedRoomManagementService(
+            onPoll: (_) async => const InviteStatus(state: InviteState.waiting),
+          )..startInviteGate = Completer<void>();
+          final controller = RoomManagementController(service: service);
+          controller.registerInviteView();
+
+          ActiveInvite? started;
+          bool? queuedOk;
+          unawaited(
+            controller.startInvite(InviteKind.node).then((v) => started = v),
+          );
+          unawaited(
+            controller
+                .renameNode(oldName: 'workstation-a', newName: 'renamed')
+                .then((v) => queuedOk = v),
+          );
+          async.flushMicrotasks();
+          expect(controller.busy, isTrue);
+          expect(service.events, ['startInvite:start']);
+
+          controller.clearRoomState();
+          service.startInviteGate!.complete();
+          async.flushMicrotasks();
+
+          expect(started, isNull);
+          expect(queuedOk, isFalse);
+          expect(service.events, ['startInvite:start', 'startInvite:end']);
+          expect(controller.activeInvite, isNull);
+          expect(controller.busy, isFalse);
+          expect(controller.errorMessage, isNull);
+
+          async.elapse(const Duration(seconds: 5));
+          expect(service.polledSecrets, isEmpty);
+          controller.dispose();
+        });
+      },
+    );
+
+    test(
+      'clearRoomState during in-flight restore, syncMembers, refresh, and approved poll drops stale writes and errors',
+      () async {
+        // 1. restore() suspended on restoreActiveInvite()
+        fakeAsync((async) {
+          final persisted = ActiveInvite(
+            secret: 'sec-stale',
+            kind: InviteKind.node,
+            code: 'STL-1',
+            commandOrLink: 'ssh tunn.sh connect --code STL-1 | sh',
+            expiresAt: DateTime.utc(2026, 12, 20, 12, 5),
+          );
+          final service = _GatedRoomManagementService(
+            initialInvite: persisted,
+            onPoll: (_) async => const InviteStatus(state: InviteState.waiting),
+          )..restoreGate = Completer<void>();
+          final controller = RoomManagementController(service: service);
+          controller.registerInviteView();
+
+          unawaited(controller.restore());
+          async.flushMicrotasks();
+          controller.clearRoomState();
+          service.restoreGate!.complete();
+          async.flushMicrotasks();
+
+          expect(controller.activeInvite, isNull);
+          expect(controller.nodes, isEmpty);
+          expect(controller.devices, isEmpty);
+          async.elapse(const Duration(seconds: 3));
+          expect(service.polledSecrets, isEmpty);
+          controller.dispose();
+        });
+
+        // 2. syncMembers() suspended on listNodes()
+        {
+          final service = _GatedRoomManagementService()
+            ..listNodesGate = Completer<void>();
+          final controller = RoomManagementController(service: service);
+          addTearDown(controller.dispose);
+
+          final syncFuture = controller.syncMembers();
+          await pumpEventQueue();
+          controller.clearRoomState();
+          var notificationsAfterClear = 0;
+          controller.addListener(() => notificationsAfterClear += 1);
+          service.listNodesGate!.complete();
+          await syncFuture;
+
+          expect(controller.nodes, isEmpty);
+          expect(controller.devices, isEmpty);
+          expect(notificationsAfterClear, 0);
+        }
+
+        // 3. refresh() suspended on listNodes() (success & error suppression)
+        {
+          final service = _GatedRoomManagementService()
+            ..listNodesGate = Completer<void>();
+          final controller = RoomManagementController(service: service);
+          addTearDown(controller.dispose);
+
+          final refreshOk = controller.refresh();
+          await pumpEventQueue();
+          controller.clearRoomState();
+          service.listNodesGate!.complete();
+          await refreshOk;
+
+          expect(controller.nodes, isEmpty);
+          expect(controller.devices, isEmpty);
+          expect(controller.busy, isFalse);
+
+          service
+            ..listNodesGate = Completer<void>()
+            ..listNodesError = StateError('stale room failure');
+          final refreshErr = controller.refresh();
+          await pumpEventQueue();
+          controller.clearRoomState();
+          service.listNodesGate!.complete();
+          await refreshErr;
+
+          expect(controller.errorMessage, isNull);
+          expect(controller.busy, isFalse);
+        }
+
+        // 4. _pollInviteOnce() (InviteState.approved awaiting listNodes)
+        fakeAsync((async) {
+          final service = _GatedRoomManagementService(
+            onPoll: (_) async => const InviteStatus(
+              state: InviteState.approved,
+              name: 'gpu-box',
+            ),
+          );
+          final controller = RoomManagementController(service: service);
+          controller.registerInviteView();
+
+          unawaited(controller.startInvite(InviteKind.node));
+          async.flushMicrotasks();
+          expect(controller.activeInvite, isNotNull);
+
+          service.listNodesGate = Completer<void>();
+          async.elapse(const Duration(seconds: 1));
+          expect(service.events, contains('listNodes:start'));
+
+          controller.clearRoomState();
+          service.listNodesGate!.complete();
+          async.flushMicrotasks();
+
+          expect(controller.nodes, isEmpty);
+          expect(controller.devices, isEmpty);
+          expect(controller.activeInvite, isNull);
+          expect(controller.takeInviteNotice(), isNull);
+          final pollsBefore = service.polledSecrets.length;
+          async.elapse(const Duration(seconds: 3));
+          expect(service.polledSecrets.length, pollsBefore);
+          controller.dispose();
+        });
+      },
+    );
+
+    test('clearRoomState resets roomClosed after closeRoom', () async {
+      final service = _GatedRoomManagementService();
+      final controller = RoomManagementController(service: service);
+      addTearDown(controller.dispose);
+
+      expect(await controller.closeRoom(), isTrue);
+      expect(controller.roomClosed, isTrue);
+
+      controller.clearRoomState();
+      expect(controller.roomClosed, isFalse);
+    });
   });
 
   group('RoomManagementController invite polling', () {
