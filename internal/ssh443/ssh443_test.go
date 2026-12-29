@@ -609,3 +609,30 @@ func TestUpgradeNonAuthStatusNotUnauthorized(t *testing.T) {
 		})
 	}
 }
+
+func TestProxyCommandPercentEscaping(t *testing.T) {
+	t.Parallel()
+	winExe := `C:\Users\100%dev\.cache\tunn.sh\tunn.exe`
+	winID := `C:\Users\100%dev\.ssh\id_ed25519`
+	winURL := "wss://tunn.sh:443/ws%20path"
+
+	gotWin := proxyCommandFor("windows", winExe, winURL, []string{winID})
+	wantWin := `"C:/Users/100%%dev/.cache/tunn.sh/tunn.exe" _ssh443 -i "C:/Users/100%%dev/.ssh/id_ed25519" "wss://tunn.sh:443/ws%%20path"`
+	if gotWin != wantWin {
+		t.Errorf("windows proxyCommandFor(%%) =\n%s\nwant\n%s", gotWin, wantWin)
+	}
+
+	gotWinAuto := autoProxyCommandFor("windows", winExe, "tunn.sh", "", winURL, []string{winID})
+	wantWinAuto := `"C:/Users/100%%dev/.cache/tunn.sh/tunn.exe" _ssh443 --tcp-host "%h" --tcp-port "%p" --relay tunn.sh -i "C:/Users/100%%dev/.ssh/id_ed25519" "wss://tunn.sh:443/ws%%20path"`
+	if gotWinAuto != wantWinAuto {
+		t.Errorf("windows autoProxyCommandFor(%%) =\n%s\nwant\n%s", gotWinAuto, wantWinAuto)
+	}
+
+	unixExe := "/opt/100%dev/tunn"
+	unixID := "/home/100%dev/.ssh/id_ed25519"
+	gotUnixAuto := autoProxyCommandFor("linux", unixExe, "tunn.sh", "", winURL, []string{unixID})
+	wantUnixAuto := `/opt/100%%dev/tunn _ssh443 --tcp-host %h --tcp-port %p --relay tunn.sh -i /home/100%%dev/.ssh/id_ed25519 wss://tunn.sh:443/ws%%20path`
+	if gotUnixAuto != wantUnixAuto {
+		t.Errorf("linux autoProxyCommandFor(%%) =\n%s\nwant\n%s", gotUnixAuto, wantUnixAuto)
+	}
+}

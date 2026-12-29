@@ -18,6 +18,8 @@
 package sshconfig
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/user"
@@ -25,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf16"
 
 	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/env"
@@ -88,10 +91,36 @@ func defaultSSHDir(goos string) string {
 	return ""
 }
 
+func hasNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] > 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// escapeSSHTokens doubles literal '%' characters for OpenSSH ssh_config
+// directives that expand %-tokens (ProxyCommand, IdentityFile, IdentityAgent,
+// UserKnownHostsFile) per ssh_config(5).
+func escapeSSHTokens(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
+}
+
+// unescapeSSHTokens reverses escapeSSHTokens when reading back rendered
+// IdentityFile / IdentityAgent directives so Refresh and InstalledIdentity
+// round-trip paths containing '%' idempotently.
+func unescapeSSHTokens(s string) string {
+	return strings.ReplaceAll(s, "%%", "%")
+}
+
 func includeDirectiveFor(goos, configPath, sshDir string) string {
 	if goos == "windows" {
 		cfgDir := stdpath.Dir(stdpath.Clean(strings.ReplaceAll(configPath, `\`, "/")))
-		if sshDir != "" {
+		// Win32-OpenSSH fails relative Include resolution on non-ASCII profile
+		// paths, so emit a quoted absolute Include directive whenever either
+		// configPath or sshDir contains any non-ASCII byte.
+		if sshDir != "" && !hasNonASCII(configPath) && !hasNonASCII(sshDir) {
 			wantDir := stdpath.Clean(strings.ReplaceAll(sshDir, `\`, "/"))
 			if strings.EqualFold(cfgDir, wantDir) {
 				return IncludeLine
@@ -111,7 +140,7 @@ func includeDirectiveFor(goos, configPath, sshDir string) string {
 
 func formatIncludeLine(incPath string) string {
 	p := stdpath.Clean(strings.ReplaceAll(incPath, `\`, "/"))
-	if strings.ContainsAny(p, " \t") {
+	if strings.ContainsAny(p, " \t") || hasNonASCII(p) {
 		return fmt.Sprintf(`Include "%s"`, p)
 	}
 	return "Include " + p
@@ -197,7 +226,7 @@ func knownHostsDirectiveFor(goos, dataDir, sshDir string) string {
 }
 
 func formatKnownHostsLine(khPath string) string {
-	p := stdpath.Clean(strings.ReplaceAll(khPath, `\`, "/"))
+	p := escapeSSHTokens(stdpath.Clean(strings.ReplaceAll(khPath, `\`, "/")))
 	if strings.ContainsAny(p, " \t") {
 		return fmt.Sprintf(`UserKnownHostsFile "%s"`, p)
 	}
@@ -232,7 +261,7 @@ func dialBlockSplitFor(goos, relay, port string, relayID, targetID HostIdentity,
 		if binPath == "" {
 			binPath = "tunn.exe"
 		}
-		slashBin := strings.ReplaceAll(binPath, `\`, "/")
+		slashBin := escapeSSHTokens(strings.ReplaceAll(binPath, `\`, "/"))
 		pc = fmt.Sprintf(`"%s" %s`, slashBin, dialArgs(relay))
 	} else {
 		pc = proxyCommand(relay)
@@ -263,6 +292,7 @@ func formatIdentityValue(identity string) string {
 	if strings.Contains(id, `\`) {
 		id = strings.ReplaceAll(id, `\`, "/")
 	}
+	id = escapeSSHTokens(id)
 	if strings.ContainsAny(id, " \t") {
 		return fmt.Sprintf(`"%s"`, id)
 	}
@@ -315,18 +345,65 @@ func dialArgs(relay string) string {
 	if relay == "" || relay == "tunn.sh" {
 		return "dial -- %h %p"
 	}
-	return fmt.Sprintf("dial --relay %s -- %%h %%p", relay)
+	return fmt.Sprintf("dial --relay %s -- %%h %%p", escapeSSHTokens(relay))
+}
+
+var (
+	utf8BOM    = []byte{0xEF, 0xBB, 0xBF}
+	utf16LEBOM = []byte{0xFF, 0xFE}
+	utf16BEBOM = []byte{0xFE, 0xFF}
+)
+
+func hasBOM(b []byte) bool {
+	return bytes.HasPrefix(b, utf8BOM) || bytes.HasPrefix(b, utf16LEBOM) || bytes.HasPrefix(b, utf16BEBOM)
+}
+
+// decodeConfigBytes decodes raw SSH config bytes into BOM-less UTF-8 text.
+// It strips UTF-8 BOMs, decodes UTF-16LE and UTF-16BE BOMs (reporting
+// transcoded=true so callers can emit a stderr notice), and fails closed on
+// odd-length truncated UTF-16 files or files containing raw NUL bytes.
+func decodeConfigBytes(b []byte) (text string, transcoded bool, err error) {
+	if len(b) == 0 {
+		return "", false, nil
+	}
+	if bytes.HasPrefix(b, utf8BOM) {
+		rest := b[len(utf8BOM):]
+		if bytes.IndexByte(rest, 0) >= 0 {
+			return "", false, fmt.Errorf("ssh config contains NUL bytes (possibly binary or corrupted); re-save as UTF-8")
+		}
+		return string(rest), false, nil
+	}
+	if bytes.HasPrefix(b, utf16LEBOM) || bytes.HasPrefix(b, utf16BEBOM) {
+		var order binary.ByteOrder = binary.LittleEndian
+		label := "UTF-16LE"
+		if bytes.HasPrefix(b, utf16BEBOM) {
+			order = binary.BigEndian
+			label = "UTF-16BE"
+		}
+		payload := b[2:]
+		if len(payload)%2 != 0 {
+			return "", false, fmt.Errorf("truncated %s ssh config (odd byte length %d); re-save as UTF-8", label, len(b))
+		}
+		u16 := make([]uint16, len(payload)/2)
+		for i := range u16 {
+			v := order.Uint16(payload[i*2 : i*2+2])
+			if v == 0 {
+				return "", false, fmt.Errorf("%s ssh config contains NUL code unit (possibly UTF-32 or binary); re-save as UTF-8", label)
+			}
+			u16[i] = v
+		}
+		return string(utf16.Decode(u16)), true, nil
+	}
+	if bytes.IndexByte(b, 0) >= 0 {
+		return "", false, fmt.Errorf("ssh config contains NUL bytes (possibly UTF-16 without BOM or binary); re-save as UTF-8")
+	}
+	return string(b), false, nil
 }
 
 // Replace drops any existing managed block from existing and appends block,
 // preserving the rest of the file.
 func Replace(existing, block string) string {
-	if i := strings.Index(existing, BlockStart); i >= 0 {
-		if rel := strings.Index(existing[i+len(BlockStart):], BlockEnd); rel >= 0 {
-			j := i + len(BlockStart) + rel
-			existing = existing[:i] + existing[j+len(BlockEnd):]
-		}
-	}
+	existing, _ = stripAllBlocks(existing)
 	existing = strings.TrimRight(existing, "\n")
 	if existing == "" {
 		return block
@@ -346,68 +423,223 @@ func EnsureInclude(existing string) string {
 // moving Include below a Host/Match block requires `Host *` or `Match all`
 // above it to keep the Include unconditional).
 func EnsureIncludeFor(existing, includeLine string) string {
-	return ensureIncludeForPath(existing, includeLine, IncludeRel)
+	next, _ := ensureIncludeForPath(runtime.GOOS, existing, includeLine, IncludeRel)
+	return next
 }
 
-func ensureIncludeForPath(existing, includeLine, incPath string) string {
-	existing = normalizeConfigText(existing)
-	existing, _ = stripAllBlocks(existing)
+type includeToken struct {
+	raw   string
+	value string
+}
 
-	candidates := managedIncludeCandidates(incPath)
-	candidates[includeLine] = true
+type parsedIncludeLine struct {
+	indent string
+	tokens []includeToken
+}
 
-	lines := strings.Split(existing, "\n")
-	foundIdx := -1
-	var staleIndices []int
-	for i, line := range lines {
-		t := strings.TrimSpace(line)
-		if !candidates[t] {
-			continue
+// parseIncludeLine parses an OpenSSH Include directive line per ssh_config(5):
+// case-insensitive "Include" followed by whitespace (' '/'	') or '=' (with
+// optional surrounding whitespace), strips unquoted trailing "# ..." comments,
+// and tokenizes quoted and unquoted path arguments while preserving each
+// token's exact raw spelling and quoting.
+func parseIncludeLine(line string) (parsedIncludeLine, bool) {
+	trimmedRight := strings.TrimRight(line, "\r")
+	i := 0
+	for i < len(trimmedRight) && (trimmedRight[i] == ' ' || trimmedRight[i] == '\t') {
+		i++
+	}
+	indent := trimmedRight[:i]
+	s := trimmedRight[i:]
+	const kw = "Include"
+	if len(s) <= len(kw) || !strings.EqualFold(s[:len(kw)], kw) {
+		return parsedIncludeLine{}, false
+	}
+	rest := s[len(kw):]
+	j := 0
+	for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+		j++
+	}
+	hasWS := j > 0
+	if j < len(rest) && rest[j] == '=' {
+		j++
+		for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+			j++
 		}
-		if foundIdx < 0 {
-			foundIdx = i
-		} else {
-			staleIndices = append(staleIndices, i)
+	} else if !hasWS {
+		return parsedIncludeLine{}, false
+	}
+	args := rest[j:]
+
+	inQuote := false
+	for k := 0; k < len(args); k++ {
+		if args[k] == '"' {
+			inQuote = !inQuote
+		} else if !inQuote && args[k] == '#' {
+			args = args[:k]
+			break
 		}
 	}
-	if foundIdx >= 0 {
-		// Replace the first managed Include line in place if its form changed
-		// (e.g. relative <-> absolute), and drop any duplicate managed lines.
-		lines[foundIdx] = includeLine
-		if len(staleIndices) == 0 {
-			return strings.Join(lines, "\n")
+	if inQuote {
+		return parsedIncludeLine{}, false
+	}
+
+	var tokens []includeToken
+	k := 0
+	for k < len(args) {
+		for k < len(args) && (args[k] == ' ' || args[k] == '\t') {
+			k++
 		}
-		for i := len(staleIndices) - 1; i >= 0; i-- {
-			idx := staleIndices[i]
+		if k >= len(args) {
+			break
+		}
+		start := k
+		var val strings.Builder
+		for k < len(args) {
+			ch := args[k]
+			if ch == '"' {
+				inQuote = !inQuote
+				k++
+				continue
+			}
+			if !inQuote && (ch == ' ' || ch == '\t') {
+				break
+			}
+			val.WriteByte(ch)
+			k++
+		}
+		if inQuote {
+			return parsedIncludeLine{}, false
+		}
+		tokens = append(tokens, includeToken{
+			raw:   args[start:k],
+			value: val.String(),
+		})
+	}
+	if len(tokens) == 0 {
+		return parsedIncludeLine{}, false
+	}
+	return parsedIncludeLine{
+		indent: indent,
+		tokens: tokens,
+	}, true
+}
+
+func normalizeIncludePattern(p string) string {
+	return stdpath.Clean(strings.ReplaceAll(p, `\`, "/"))
+}
+
+func isManagedIncludePattern(goos, pattern string, targets ...string) bool {
+	norm := normalizeIncludePattern(pattern)
+	for _, target := range targets {
+		if target == "" {
+			continue
+		}
+		want := normalizeIncludePattern(target)
+		if goos == "windows" {
+			if strings.EqualFold(norm, want) {
+				return true
+			}
+		} else if norm == want {
+			return true
+		}
+	}
+	return false
+}
+
+func ensureIncludeForPath(goos, existing, includeLine, incPath string) (string, bool) {
+	hadUTF8BOM := strings.HasPrefix(existing, string(utf8BOM))
+	norm := normalizeConfigText(existing)
+	afterBlocks, strippedBlock := stripAllBlocks(norm)
+
+	wantParsed, ok := parseIncludeLine(includeLine)
+	var wantRaw, wantVal string
+	if ok && len(wantParsed.tokens) > 0 {
+		wantRaw = wantParsed.tokens[0].raw
+		wantVal = wantParsed.tokens[0].value
+	}
+
+	lines := strings.Split(afterBlocks, "\n")
+	foundFirst := false
+	modifiedInc := false
+	var deleteIndices []int
+
+	for i, line := range lines {
+		parsed, ok := parseIncludeLine(line)
+		if !ok {
+			continue
+		}
+		var userTokens []string
+		var managedTokens []includeToken
+		firstManagedPos := -1
+		for _, tok := range parsed.tokens {
+			if isManagedIncludePattern(goos, tok.value, IncludeRel, incPath, wantVal) {
+				if firstManagedPos < 0 {
+					firstManagedPos = len(userTokens)
+				}
+				managedTokens = append(managedTokens, tok)
+			} else {
+				userTokens = append(userTokens, tok.raw)
+			}
+		}
+		if len(managedTokens) == 0 {
+			continue
+		}
+
+		if !foundFirst {
+			foundFirst = true
+			if len(userTokens) == 0 {
+				if strings.TrimSpace(line) != includeLine {
+					lines[i] = parsed.indent + includeLine
+					modifiedInc = true
+				}
+			} else if len(managedTokens) != 1 || (wantRaw != "" && managedTokens[0].raw != wantRaw) {
+				rebuilt := make([]string, 0, len(userTokens)+1)
+				rebuilt = append(rebuilt, userTokens[:firstManagedPos]...)
+				if wantRaw != "" {
+					rebuilt = append(rebuilt, wantRaw)
+				}
+				rebuilt = append(rebuilt, userTokens[firstManagedPos:]...)
+				lines[i] = parsed.indent + "Include " + strings.Join(rebuilt, " ")
+				modifiedInc = true
+			}
+			continue
+		}
+
+		modifiedInc = true
+		if len(userTokens) > 0 {
+			lines[i] = parsed.indent + "Include " + strings.Join(userTokens, " ")
+		} else {
+			deleteIndices = append(deleteIndices, i)
+		}
+	}
+
+	if foundFirst {
+		if !hadUTF8BOM && !strippedBlock && !modifiedInc {
+			return existing, false
+		}
+		for i := len(deleteIndices) - 1; i >= 0; i-- {
+			idx := deleteIndices[i]
 			before := strings.TrimRight(strings.Join(lines[:idx], "\n"), "\n")
 			after := strings.TrimLeft(strings.Join(lines[idx+1:], "\n"), "\n")
 			lines = strings.Split(joinAroundRemoval(before, after), "\n")
 		}
-		return strings.Join(lines, "\n")
+		return strings.Join(lines, "\n"), true
 	}
-	trimmed := strings.TrimLeft(existing, "\n")
-	if trimmed == "" {
-		return includeLine + "\n"
-	}
-	return includeLine + "\n\n" + strings.TrimRight(trimmed, "\n") + "\n"
-}
 
-func managedIncludeCandidates(incPath string) map[string]bool {
-	absSlash := stdpath.Clean(strings.ReplaceAll(incPath, `\`, "/"))
-	return map[string]bool{
-		IncludeLine:                           true,
-		formatIncludeLine(incPath):            true,
-		"Include " + absSlash:                 true,
-		fmt.Sprintf(`Include "%s"`, absSlash): true,
+	trimmed := strings.TrimLeft(afterBlocks, "\n")
+	if trimmed == "" {
+		return includeLine + "\n", true
 	}
+	return includeLine + "\n\n" + strings.TrimRight(trimmed, "\n") + "\n", true
 }
 
 // Install atomically installs or updates the managed ssh config at
 // IncludePath(path) (~/.ssh/config.d/tunn.conf) and ensures path
 // (~/.ssh/config) includes it via IncludeLine, migrating any legacy inline
 // managed block. Content is written as UTF-8 without BOM using LF line
-// endings. When dialMode is true, binPath is used on Windows (defaulting to
-// <CacheDir>/tunn.exe when empty).
+// endings when modified; untouched BOM-less configs (including read-only CRLF
+// and symlinks) are left untouched. When dialMode is true, binPath is used on
+// Windows (defaulting to <CacheDir>/tunn.exe when empty).
 func Install(path, relay, port, identity string, dialMode bool, binPath string) (changed bool, err error) {
 	id := HostIdentity{File: identity}
 	return InstallSplit(path, relay, port, id, id, dialMode, binPath)
@@ -442,23 +674,48 @@ func installSplitFor(goos, path, relay, port string, relayID, targetID HostIdent
 	if incErr != nil && !os.IsNotExist(incErr) {
 		return false, incErr
 	}
+
+	// Read and decode configPath BEFORE mutating disk so truncated UTF-16 or
+	// binary/NUL configs fail closed without modifying either file.
+	b, cfgErr := os.ReadFile(path)
+	if cfgErr != nil && !os.IsNotExist(cfgErr) {
+		return false, cfgErr
+	}
+	var decoded string
+	var transcoded bool
+	var hadBOM bool
+	if cfgErr == nil {
+		hadBOM = hasBOM(b)
+		decoded, transcoded, err = decodeConfigBytes(b)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	incLine := includeDirectiveFor(goos, path, defaultSSHDir(goos))
+	var nextCfg string
+	var cfgChanged bool
+	if cfgErr != nil {
+		nextCfg = incLine + "\n"
+		cfgChanged = true
+	} else if hadBOM {
+		nextCfg, _ = ensureIncludeForPath(goos, normalizeConfigText(decoded), incLine, incPath)
+		cfgChanged = true
+	} else {
+		nextCfg, cfgChanged = ensureIncludeForPath(goos, decoded, incLine, incPath)
+	}
+
 	incChanged := incErr != nil || string(incBytes) != blk
 	if incChanged {
 		if err := writeAtomic(incPath, []byte(blk)); err != nil {
 			return false, err
 		}
 	}
-
-	b, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return false, err
-	}
-	raw := string(b)
-	incLine := includeDirectiveFor(goos, path, defaultSSHDir(goos))
-	next := ensureIncludeForPath(raw, incLine, incPath)
-	cfgChanged := err != nil || next != raw
 	if cfgChanged {
-		if err := writeAtomic(path, []byte(next)); err != nil {
+		if transcoded {
+			fmt.Fprintf(os.Stderr, "tunn.sh: transcoded UTF-16 SSH config %s to UTF-8\n", path)
+		}
+		if err := writeAtomic(path, []byte(nextCfg)); err != nil {
 			return false, err
 		}
 	}
@@ -470,31 +727,75 @@ func installSplitFor(goos, path, relay, port string, relayID, targetID HostIdent
 // block from path, preserving the rest of the file and trimming excess blank
 // lines. It returns (false, nil) when nothing managed exists.
 func Remove(path string) (removed bool, err error) {
+	return removeFor(runtime.GOOS, path)
+}
+
+func removeFor(goos, path string) (removed bool, err error) {
 	path = absConfigPath(path)
 	incPath := IncludePath(path)
+
+	// Read and decode configPath BEFORE mutating disk (including deleting
+	// incPath) so truncated UTF-16 or binary/NUL configs fail closed cleanly.
+	b, cfgErr := os.ReadFile(path)
+	if cfgErr != nil && !os.IsNotExist(cfgErr) {
+		return false, cfgErr
+	}
+	var next string
+	var cfgNeedsWrite bool
+	var transcoded bool
+	if cfgErr == nil {
+		var decoded string
+		decoded, transcoded, err = decodeConfigBytes(b)
+		if err != nil {
+			return false, err
+		}
+		existing := normalizeConfigText(decoded)
+		var strippedBlock, strippedInc bool
+		next, strippedBlock = stripAllBlocks(existing)
+		next, strippedInc = stripIncludeLinesFor(goos, next, incPath)
+		cfgNeedsWrite = strippedBlock || strippedInc
+	}
+
 	if err := os.Remove(incPath); err == nil {
 		removed = true
 	} else if !os.IsNotExist(err) {
 		return false, err
 	}
 
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return removed, nil
-		}
-		return false, err
-	}
-	existing := normalizeConfigText(string(b))
-	next, strippedBlock := stripAllBlocks(existing)
-	next, strippedInc := stripIncludeLines(next, incPath)
-	if !strippedBlock && !strippedInc {
+	if !cfgNeedsWrite {
 		return removed, nil
+	}
+	if transcoded {
+		fmt.Fprintf(os.Stderr, "tunn.sh: transcoded UTF-16 SSH config %s to UTF-8\n", path)
 	}
 	if err := writeAtomic(path, []byte(next)); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+func findBlockLines(lines []string) (startIdx, endIdx int, ok bool) {
+	startIdx = -1
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == BlockStart {
+			startIdx = i
+			continue
+		}
+		if startIdx >= 0 && t == BlockEnd {
+			return startIdx, i, true
+		}
+	}
+	return -1, -1, false
+}
+
+func extractBlock(existing string) (string, bool) {
+	lines := strings.Split(existing, "\n")
+	startIdx, endIdx, ok := findBlockLines(lines)
+	if !ok {
+		return "", false
+	}
+	return strings.Join(lines[startIdx:endIdx+1], "\n"), true
 }
 
 func stripAllBlocks(existing string) (string, bool) {
@@ -510,44 +811,58 @@ func stripAllBlocks(existing string) (string, bool) {
 }
 
 func stripBlock(existing string) (string, bool) {
-	start := strings.Index(existing, BlockStart)
-	if start < 0 {
+	lines := strings.Split(existing, "\n")
+	startIdx, endIdx, ok := findBlockLines(lines)
+	if !ok {
 		return existing, false
 	}
-	relEnd := strings.Index(existing[start+len(BlockStart):], BlockEnd)
-	if relEnd < 0 {
-		return existing, false
-	}
-	end := start + len(BlockStart) + relEnd
-	afterEnd := end + len(BlockEnd)
-	if afterEnd < len(existing) && existing[afterEnd] == '\n' {
-		afterEnd++
-	}
-	before := strings.TrimRight(existing[:start], "\n")
-	after := strings.TrimLeft(existing[afterEnd:], "\n")
+	before := strings.TrimRight(strings.Join(lines[:startIdx], "\n"), "\n")
+	after := strings.TrimLeft(strings.Join(lines[endIdx+1:], "\n"), "\n")
 	return joinAroundRemoval(before, after), true
 }
 
 func stripIncludeLines(existing, incPath string) (string, bool) {
-	candidates := managedIncludeCandidates(incPath)
+	return stripIncludeLinesFor(runtime.GOOS, existing, incPath)
+}
+
+func stripIncludeLinesFor(goos, existing, incPath string) (string, bool) {
+	lines := strings.Split(existing, "\n")
 	removed := false
-	for {
-		lines := strings.Split(existing, "\n")
-		idx := -1
-		for i, line := range lines {
-			if candidates[strings.TrimSpace(line)] {
-				idx = i
-				break
+	var deleteIndices []int
+	for i, line := range lines {
+		parsed, ok := parseIncludeLine(line)
+		if !ok {
+			continue
+		}
+		var kept []string
+		matched := false
+		for _, tok := range parsed.tokens {
+			if isManagedIncludePattern(goos, tok.value, IncludeRel, incPath) {
+				matched = true
+			} else {
+				kept = append(kept, tok.raw)
 			}
 		}
-		if idx < 0 {
-			return existing, removed
+		if !matched {
+			continue
 		}
 		removed = true
+		if len(kept) > 0 {
+			lines[i] = parsed.indent + "Include " + strings.Join(kept, " ")
+		} else {
+			deleteIndices = append(deleteIndices, i)
+		}
+	}
+	if !removed {
+		return existing, false
+	}
+	for i := len(deleteIndices) - 1; i >= 0; i-- {
+		idx := deleteIndices[i]
 		before := strings.TrimRight(strings.Join(lines[:idx], "\n"), "\n")
 		after := strings.TrimLeft(strings.Join(lines[idx+1:], "\n"), "\n")
-		existing = joinAroundRemoval(before, after)
+		lines = strings.Split(joinAroundRemoval(before, after), "\n")
 	}
+	return strings.Join(lines, "\n"), true
 }
 
 func joinAroundRemoval(before, after string) string {
@@ -592,33 +907,58 @@ func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 		return false, incErr
 	}
 	hasIncFile := incErr == nil
+	var incText string
+	if hasIncFile {
+		incDecoded, _, err := decodeConfigBytes(incBytes)
+		if err != nil {
+			return false, err
+		}
+		incText = normalizeConfigText(incDecoded)
+	}
 
 	cfgBytes, cfgErr := os.ReadFile(path)
 	if cfgErr != nil && !os.IsNotExist(cfgErr) {
 		return false, cfgErr
 	}
-	rawCfg := string(cfgBytes)
-	existingCfg := normalizeConfigText(rawCfg)
+	var decodedCfg string
+	var transcoded bool
+	var hadBOM bool
+	if cfgErr == nil {
+		hadBOM = hasBOM(cfgBytes)
+		decodedCfg, transcoded, err = decodeConfigBytes(cfgBytes)
+		if err != nil {
+			return false, err
+		}
+	}
+	existingCfg := normalizeConfigText(decodedCfg)
 
 	var oldBlock string
 	if hasIncFile {
-		oldBlock = normalizeConfigText(string(incBytes))
+		oldBlock = incText
 	} else {
-		start := strings.Index(existingCfg, BlockStart)
-		if start < 0 {
+		var ok bool
+		oldBlock, ok = extractBlock(existingCfg)
+		if !ok {
 			return false, nil
 		}
-		relEnd := strings.Index(existingCfg[start+len(BlockStart):], BlockEnd)
-		if relEnd < 0 {
-			return false, nil
-		}
-		end := start + len(BlockStart) + relEnd
-		oldBlock = existingCfg[start : end+len(BlockEnd)]
 	}
 
 	port, relayID, targetID := blockIdentities(oldBlock)
 	khLine := knownHostsDirectiveFor(goos, env.DataDir(), defaultSSHDir(goos))
 	blk := dialBlockSplitFor(goos, relay, port, relayID, targetID, binPath, khLine)
+
+	incLine := includeDirectiveFor(goos, path, defaultSSHDir(goos))
+	var nextCfg string
+	var cfgChanged bool
+	if cfgErr != nil {
+		nextCfg = incLine + "\n"
+		cfgChanged = true
+	} else if hadBOM {
+		nextCfg, _ = ensureIncludeForPath(goos, existingCfg, incLine, incPath)
+		cfgChanged = true
+	} else {
+		nextCfg, cfgChanged = ensureIncludeForPath(goos, decodedCfg, incLine, incPath)
+	}
 
 	incChanged := !hasIncFile || string(incBytes) != blk
 	if incChanged {
@@ -626,11 +966,10 @@ func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 			return false, err
 		}
 	}
-
-	incLine := includeDirectiveFor(goos, path, defaultSSHDir(goos))
-	nextCfg := ensureIncludeForPath(rawCfg, incLine, incPath)
-	cfgChanged := cfgErr != nil || nextCfg != rawCfg
 	if cfgChanged {
+		if transcoded {
+			fmt.Fprintf(os.Stderr, "tunn.sh: transcoded UTF-16 SSH config %s to UTF-8\n", path)
+		}
 		if err := writeAtomic(path, []byte(nextCfg)); err != nil {
 			return false, err
 		}
@@ -644,20 +983,22 @@ func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 // the block omits IdentityFile).
 func InstalledIdentity(configPath string) (identity string, installed bool) {
 	if b, err := os.ReadFile(IncludePath(configPath)); err == nil {
-		s := string(b)
-		if strings.Contains(s, BlockStart) {
-			_, relayID, targetID := blockIdentities(s)
-			if relayID.File != "" {
-				return relayID.File, true
+		if decoded, _, derr := decodeConfigBytes(b); derr == nil {
+			s := normalizeConfigText(decoded)
+			if blk, ok := extractBlock(s); ok {
+				_, relayID, targetID := blockIdentities(blk)
+				if relayID.File != "" {
+					return relayID.File, true
+				}
+				return targetID.File, true
 			}
-			return targetID.File, true
 		}
 	}
 	if b, err := os.ReadFile(configPath); err == nil {
-		s := string(b)
-		if start := strings.Index(s, BlockStart); start >= 0 {
-			if end := strings.Index(s[start:], BlockEnd); end >= 0 {
-				_, relayID, targetID := blockIdentities(s[start : start+end+len(BlockEnd)])
+		if decoded, _, derr := decodeConfigBytes(b); derr == nil {
+			s := normalizeConfigText(decoded)
+			if blk, ok := extractBlock(s); ok {
+				_, relayID, targetID := blockIdentities(blk)
 				if relayID.File != "" {
 					return relayID.File, true
 				}
@@ -729,13 +1070,13 @@ func blockIdentities(block string) (port string, relayID, targetID HostIdentity)
 			continue
 		}
 		if v, ok := cutConfigDirective(t, "IdentityFile"); ok && dst.File == "" {
-			dst.File = unquoteConfigValue(v)
+			dst.File = unescapeSSHTokens(unquoteConfigValue(v))
 		} else if v, ok := cutConfigDirective(t, "IdentitiesOnly"); ok {
 			if strings.EqualFold(strings.TrimSpace(v), "yes") {
 				dst.IdentitiesOnly = true
 			}
 		} else if v, ok := cutConfigDirective(t, "IdentityAgent"); ok && dst.IdentityAgent == "" {
-			dst.IdentityAgent = unquoteConfigValue(v)
+			dst.IdentityAgent = unescapeSSHTokens(unquoteConfigValue(v))
 		}
 	}
 	if relayID.File == "" {
@@ -889,6 +1230,9 @@ $cfg = Join-Path $sshDir 'config'
 $start = ` + psq(BlockStart) + `
 $end = ` + psq(BlockEnd) + `
 $incLine = ` + psq(IncludeLine) + `
+if ($sshDir -match '[^\x00-\x7F]') {
+  $incLine = 'Include "' + ($inc -replace '\\', '/') + '"'
+}
 $block = @'
 ` + body + `
 '@
@@ -909,14 +1253,17 @@ $rawOrig = ''
 $hasBOM = $false
 if ($cfgExists) {
   $bytes = [IO.File]::ReadAllBytes($cfg)
-  if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $hasBOM = $true }
+  if (
+    ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) -or
+    ($bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF)))
+  ) { $hasBOM = $true }
   $rawOrig = [IO.File]::ReadAllText($cfg)
   $raw = $rawOrig -replace "` + "`r`n" + `", "` + "`n" + `"
   $skip = $false
   foreach ($line in ($raw -split "` + "`n" + `")) {
-    if (-not $skip -and $line.StartsWith($start)) { $skip = $true; $buf.Clear(); [void]$buf.Add($line); continue }
+    if (-not $skip -and $line.Trim() -eq $start) { $skip = $true; $buf.Clear(); [void]$buf.Add($line); continue }
     if ($skip) {
-      if ($line.StartsWith($end)) { $skip = $false; $buf.Clear(); $stripped = $true; continue }
+      if ($line.Trim() -eq $end) { $skip = $false; $buf.Clear(); $stripped = $true; continue }
       [void]$buf.Add($line)
       continue
     }
@@ -931,8 +1278,8 @@ if ($cfgExists) {
     $kept.RemoveAt(0)
   }
 }
-if ($cfgExists -and $hasInc -and -not $stripped -and -not $hasBOM -and -not $rawOrig.Contains("` + "`r`n" + `")) {
-  # Already includes tunn.conf cleanly; leave $cfg untouched (preserves symlinks/read-only).
+if ($cfgExists -and $hasInc -and -not $stripped -and -not $hasBOM) {
+  # Already includes tunn.conf cleanly; leave $cfg untouched (preserves symlinks/read-only/CRLF).
 } else {
   if ($hasInc) {
     $out = ($kept -join "` + "`n" + `") + "` + "`n" + `"
