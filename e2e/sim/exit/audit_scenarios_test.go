@@ -198,3 +198,133 @@ func TestExitSimSilent5TupleBlackhole(t *testing.T) {
 		t.Fatalf("echoTCP after 5-tuple recovery: %v", err)
 	}
 }
+
+// TestExitSimLANDirectHardBlackhole probes a LAN StatusDirect exit node that
+// hard-crashes/blackholes mid-session while TCP/UDP traffic is active.
+// Verifies exit.Client detects the silent blackhole on StatusDirect and
+// proactively evicts to StatusIdle without launching unnecessary WAN->AMP
+// lateral probes, and lazily redials cleanly once the exit node returns.
+func TestExitSimLANDirectHardBlackhole(t *testing.T) {
+	t.Parallel()
+	opts := defaultSimOptions(504)
+	opts.lanExit = true
+	opts.disablePortHop = true
+	opts.probeDelay = 100 * time.Millisecond
+	opts.healthInterval = 80 * time.Millisecond
+	sim := newExitSim(t, opts)
+	// Keep AMPs enabled so we also prove StatusDirect does not wastefully
+	// probe peer-relays on a LAN direct link.
+	sim.amp1.Enabled.Store(true)
+	sim.amp2.Enabled.Store(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"})
+	if err != nil {
+		t.Fatalf("Select(exit-a LAN): %v", err)
+	}
+	if st != exit.StatusDirect {
+		t.Fatalf("initial status = %q, want %q", st, exit.StatusDirect)
+	}
+	if err := sim.echoTCP(ctx, "lan-before-blackhole"); err != nil {
+		t.Fatalf("echoTCP before blackhole: %v", err)
+	}
+	if err := sim.echoUDP(ctx, "lan-udp-before-blackhole"); err != nil {
+		t.Fatalf("echoUDP before blackhole: %v", err)
+	}
+
+	relayCallsBefore := len(sim.getRelayCalls())
+	stopPump := sim.startTrafficPumper(ctx)
+	defer stopPump()
+
+	blackholedAt := time.Now()
+	sim.exitA.EP.Blackhole(true)
+
+	// Wait up to 3s for exit.Client to detect the silent blackhole on
+	// StatusDirect and proactively evict to StatusIdle (well below the 60s
+	// QUIC idle timeout).
+	simutil.WaitUntil(t, 3*time.Second, "LAN StatusDirect silent-blackhole eviction", func() bool {
+		return sim.client.Status() == exit.StatusIdle
+	})
+	elapsed := time.Since(blackholedAt)
+	stopPump()
+
+	relayCallsAfter := len(sim.getRelayCalls())
+	t.Logf("LAN StatusDirect hard blackhole after %s: status=%q newRelayCalls=%d",
+		elapsed.Round(time.Millisecond), sim.client.Status(), relayCallsAfter-relayCallsBefore)
+
+	if relayCallsAfter != relayCallsBefore {
+		t.Fatalf("StatusDirect monitor triggered %d unexpected peer-relay lateral probes (before=%d after=%d)",
+			relayCallsAfter-relayCallsBefore, relayCallsBefore, relayCallsAfter)
+	}
+
+	// Restore LAN exit node and verify next TCP + UDP traffic lazily redials.
+	sim.exitA.EP.Blackhole(false)
+	if err := sim.echoTCP(ctx, "lan-after-recovery"); err != nil {
+		t.Fatalf("echoTCP after LAN recovery: %v", err)
+	}
+	if err := sim.echoUDP(ctx, "lan-udp-after-recovery"); err != nil {
+		t.Fatalf("echoUDP after LAN recovery: %v", err)
+	}
+	if got := sim.client.Status(); got != exit.StatusDirect {
+		t.Fatalf("status after LAN recovery = %q, want %q", got, exit.StatusDirect)
+	}
+}
+
+// TestExitSimLANDirectIdleOfflineAndSinceRestart verifies that an idle LAN
+// StatusDirect session (zero traffic sent, well before the 25s QUICKeepAlive)
+// is immediately evicted to StatusIdle when room state signals the exit node
+// went offline or restarted (since change), and that subsequent TCP/UDP traffic
+// lazily redials cleanly once the exit node is reachable again.
+func TestExitSimLANDirectIdleOfflineAndSinceRestart(t *testing.T) {
+	t.Parallel()
+	opts := defaultSimOptions(505)
+	opts.lanExit = true
+	opts.disablePortHop = true
+	sim := newExitSim(t, opts)
+	sim.amp1.Enabled.Store(false)
+	sim.amp2.Enabled.Store(false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"})
+	if err != nil {
+		t.Fatalf("Select(exit-a LAN): %v", err)
+	}
+	if st != exit.StatusDirect {
+		t.Fatalf("initial status = %q, want %q", st, exit.StatusDirect)
+	}
+	if err := sim.echoTCP(ctx, "idle-lan-before"); err != nil {
+		t.Fatalf("echoTCP before: %v", err)
+	}
+
+	// Simulate hard crash while session is completely idle (no traffic pumped).
+	sim.exitA.EP.Blackhole(true)
+	if !sim.client.EvictNodeSession("exit-a", context.Canceled) {
+		t.Fatal("EvictNodeSession(exit-a) returned false for active idle LAN session")
+	}
+	if got := sim.client.Status(); got != exit.StatusIdle {
+		t.Fatalf("status after idle offline eviction = %q, want %q", got, exit.StatusIdle)
+	}
+	if got := sim.client.SelectedNode().Name; got != "exit-a" {
+		t.Fatalf("SelectedNode = %q, want exit-a preserved", got)
+	}
+	// Evicting an already-idle session is a clean no-op.
+	if sim.client.EvictNodeSession("exit-a", context.Canceled) {
+		t.Fatal("second EvictNodeSession on idle client returned true")
+	}
+
+	// Node restarts and comes back online: next TCP+UDP lazily redials immediately.
+	sim.exitA.EP.Blackhole(false)
+	if err := sim.echoTCP(ctx, "idle-lan-after-restart-tcp"); err != nil {
+		t.Fatalf("echoTCP after restart: %v", err)
+	}
+	if err := sim.echoUDP(ctx, "idle-lan-after-restart-udp"); err != nil {
+		t.Fatalf("echoUDP after restart: %v", err)
+	}
+	if got := sim.client.Status(); got != exit.StatusDirect {
+		t.Fatalf("status after lazy redial = %q, want %q", got, exit.StatusDirect)
+	}
+}

@@ -157,7 +157,7 @@ func (p *NodePool) UpdateNodes(nodes []NodeEntry) {
 		if key == "" {
 			continue
 		}
-		if old := prev[key]; old != nil && old.hostKey == e.HostKey {
+		if old := prev[key]; old != nil && old.hostKey == strings.TrimSpace(e.HostKey) {
 			next[key] = old
 			continue
 		}
@@ -184,7 +184,7 @@ func (p *NodePool) SyncExit(exitClient *exit.Client) {
 		return
 	}
 	entry, pub, ok := p.Lookup(sel.Name)
-	if !ok || pub == nil || strings.TrimSpace(entry.HostKey) == "" || entry.HostKey != sel.HostKey {
+	if !ok || pub == nil || strings.TrimSpace(entry.HostKey) == "" || strings.TrimSpace(entry.HostKey) != strings.TrimSpace(sel.HostKey) {
 		exitClient.ClearIfSelected(sel)
 	}
 }
@@ -353,37 +353,41 @@ func (p *NodePool) DialNode(ctx context.Context, node, port string) (net.Conn, e
 			cl, release, err := p.dialer.Dial(dctx, ns.entry.Name, ns.pub)
 			if err != nil {
 				ns.mu.Lock()
-				attempt.err = err
-				ns.dialing = false
-				ns.dialCancel = nil
-				ns.dialAttempt = nil
-				close(attempt.done)
+				if ns.dialAttempt == attempt {
+					ns.dialing = false
+					ns.dialCancel = nil
+					ns.dialAttempt = nil
+				}
 				ns.mu.Unlock()
+				attempt.finish(false, err)
 				return
 			}
 
 			stale := !p.isCurrent(key, ns)
 			ns.mu.Lock()
 			if stale || ns.closed || ns.gen != gen {
-				attempt.replaced = true
-				ns.dialing = false
-				ns.dialCancel = nil
-				ns.dialAttempt = nil
+				if ns.dialAttempt == attempt {
+					ns.dialing = false
+					ns.dialCancel = nil
+					ns.dialAttempt = nil
+				}
 				ns.mu.Unlock()
 				_ = cl.Close()
 				if release != nil {
 					release()
 				}
-				close(attempt.done)
+				attempt.finish(true, nil)
 				return
 			}
 			ns.client = cl
 			ns.release = release
-			ns.dialing = false
-			ns.dialCancel = nil
-			ns.dialAttempt = nil
-			close(attempt.done)
+			if ns.dialAttempt == attempt {
+				ns.dialing = false
+				ns.dialCancel = nil
+				ns.dialAttempt = nil
+			}
 			ns.mu.Unlock()
+			attempt.finish(false, nil)
 		}()
 
 		select {
@@ -479,8 +483,17 @@ func isChannelTransportError(callerCtx context.Context, err error) bool {
 
 type nodeDialAttempt struct {
 	done     chan struct{}
+	once     sync.Once
 	replaced bool
 	err      error
+}
+
+func (a *nodeDialAttempt) finish(replaced bool, err error) {
+	a.once.Do(func() {
+		a.replaced = replaced
+		a.err = err
+		close(a.done)
+	})
 }
 
 type nodeState struct {
@@ -504,7 +517,7 @@ func newNodeState(e NodeEntry) *nodeState {
 	genCtx, genCancel := context.WithCancel(context.Background())
 	ns := &nodeState{
 		entry:     e,
-		hostKey:   e.HostKey,
+		hostKey:   strings.TrimSpace(e.HostKey),
 		genCtx:    genCtx,
 		genCancel: genCancel,
 	}
@@ -566,6 +579,9 @@ func (ns *nodeState) teardown(markClosed bool) {
 	cl, rel := ns.client, ns.release
 	ns.client, ns.release = nil, nil
 	cancel := ns.dialCancel
+	ns.dialing = false
+	ns.dialAttempt = nil
+	ns.dialCancel = nil
 	genCancel := ns.genCancel
 	if !markClosed {
 		ns.genCtx, ns.genCancel = context.WithCancel(context.Background())

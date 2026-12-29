@@ -239,6 +239,29 @@ func (w *WAN) Add(name string, kind NATKind) *Endpoint {
 	return ep
 }
 
+// AddLAN creates a directly reachable RFC1918 endpoint on the virtual network
+// (modelling a same-LAN host reachable without NAT at 10.0.0.x:<port>).
+func (w *WAN) AddLAN(name string) *Endpoint {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.nextHost++
+	host := w.nextHost
+	ep := &Endpoint{
+		wan:         w,
+		name:        name,
+		kind:        Public,
+		privateIP:   netip.AddrFrom4([4]byte{10, 0, 0, byte(host)}),
+		privatePort: uint16(20000 + host),
+		inbox:       make(chan dgram, 1024),
+		closed:      make(chan struct{}),
+		ddl:         make(chan struct{}, 1),
+		rnd:         rand.New(rand.NewSource(w.seed + int64(host)*7919)),
+	}
+	ep.publicIP = ep.privateIP
+	w.registerLocked(netip.AddrPortFrom(ep.publicIP, ep.privatePort), ep)
+	return ep
+}
+
 // AddSplit creates an endpoint like Add (using direct as its default exit NAT)
 // and also allocates a second proxy NAT router with a distinct external IP and
 // port block. Destinations marked with ProxyRoute exit through the proxy NAT

@@ -276,6 +276,12 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	defer d.sigGrace.Stop()
 
 	d.roomCache = newRoomInfoCache(d.shutdownCh, d.effectiveRelay, d.deps.FetchRoomInfo, d.deps.LocalNodeName)
+	d.roomCache.setOnNodesUpdate(func(nodes []exitNodeInfo, prevOnlineSince map[string]time.Time) {
+		d.devMu.Lock()
+		ec := d.devExitClient
+		d.devMu.Unlock()
+		reconcileExitClientWithRoomNodes(ec, nodes, prevOnlineSince)
+	})
 	if cfg.Mode == daemonModeUnified {
 		d.exposeSup = newExposeSupervisor(ctx, exposeSupervisorConfig{
 			Relay:   d.effectiveRelay,
