@@ -5,20 +5,23 @@ import (
 	"time"
 
 	"charm.land/ssh"
+	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/store"
 )
 
 type nodeJSON struct {
 	Name        string    `json:"name"`
+	Room        string    `json:"room,omitempty"`
 	Fingerprint string    `json:"fingerprint"`
 	Restricted  bool      `json:"restricted"`
 	Added       time.Time `json:"added"`
 }
 
-func toNodeJSON(nd store.Node) nodeJSON {
+func toNodeJSON(nd store.Node, roomID string) nodeJSON {
 	return nodeJSON{
 		Name:        nd.Name,
+		Room:        roomID,
 		Fingerprint: nd.Fingerprint(),
 		Restricted:  nd.Restricted,
 		Added:       nd.Added,
@@ -90,18 +93,36 @@ func (s *Server) cmdNodeAdd(sess ssh.Session, res store.LookupResult, ok bool) i
 	if opts.has("--restricted") {
 		restricted = opts.flag("--restricted")
 	}
-	addOpts := store.AddNodeOptions{
-		Name:       opts.str("--name"),
-		Restricted: restricted,
+	name := opts.str("--name")
+	var (
+		hostKey               string
+		rotateMatchingHostKey bool
+	)
+	if pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(key)); err == nil && isEd25519PublicKey(pk) {
+		hostKey = store.KeyString(pk)
+		rotateMatchingHostKey = true
 	}
-	nd, err := s.Mesh.AddNodeWithOptions(roomID, key, addOpts)
+	nd, err := s.Mesh.EnrollNode(roomID, key, store.EnrollNodeOptions{
+		Name:                  name,
+		HostKey:               hostKey,
+		Restricted:            restricted,
+		RotateMatchingHostKey: rotateMatchingHostKey,
+	})
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
+	if name != "" && name != nd.Name {
+		updated, uerr := s.Mesh.UpdateNode(roomID, nd.Name, name)
+		if uerr != nil {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", uerr)
+			return 1
+		}
+		nd = updated
+	}
 
 	if opts.flag("--json") {
-		return writeJSON(sess, toNodeJSON(nd))
+		return writeJSON(sess, toNodeJSON(nd, roomID))
 	}
 	fmt.Fprintf(sess, "added node %s\n", nd.Name)
 	return 0
@@ -140,7 +161,7 @@ func (s *Server) cmdNodeEdit(sess ssh.Session, res store.LookupResult, ok bool) 
 	nd := editRes.Node
 
 	if opts.flag("--json") {
-		return writeJSON(sess, toNodeJSON(nd))
+		return writeJSON(sess, toNodeJSON(nd, roomID))
 	}
 	if editRes.Renamed {
 		fmt.Fprintf(sess, "renamed %s -> %s\n", target, nd.Name)

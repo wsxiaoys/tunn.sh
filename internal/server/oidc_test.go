@@ -263,7 +263,7 @@ func TestOIDCConfigValidation(t *testing.T) {
 		{
 			name: "issuer_without_oidc_cap",
 			upstreams: map[string]ExecUpstreamSpec{
-				"now": {URL: "https://now.example", Ticket: true, Caps: []string{ExecCapTouch}, Issuer: "https://now.tunn.sh"},
+				"now": {URL: "https://now.example", Caps: []string{ExecCapAmp}, Issuer: "https://now.tunn.sh"},
 			},
 			wantSub: "issuer requires cap",
 		},
@@ -578,7 +578,7 @@ func TestConnectOIDCTwoDoorKeylessAndExecAutoBind(t *testing.T) {
 		"connect --oidc",
 		"connect --oidc=",
 		"connect --oidc eyJ.a.b --code ABCD-EFGH",
-		"connect --oidc eyJ.a.b --ticket tk_abc",
+		"connect --ticket tk_abc",
 	} {
 		if o, err := parseConnectArgs(bad); err == nil {
 			t.Errorf("parseConnectArgs(%q) unexpectedly accepted as %+v", bad, o)
@@ -656,7 +656,7 @@ func TestConnectOIDCTwoDoorKeylessAndExecAutoBind(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "exec-ok") {
 		t.Fatalf("cmdExec #1: code=%d out=%q stderr=%q", code, out, stderr)
 	}
-	if execHits.Load() != 1 || lastExec().Ticket != "" {
+	if execHits.Load() != 1 {
 		t.Fatalf("cmdExec #1 upstream hits=%d req=%+v", execHits.Load(), lastExec())
 	}
 	rAfterBind, ok, err := s.Mesh.Store.Room(room.ID)
@@ -792,7 +792,7 @@ func TestConnectOIDCTwoDoorKeylessAndExecAutoBind(t *testing.T) {
 	}
 }
 
-func TestWakeOIDCOnlyUpstreamOmitsTicket(t *testing.T) {
+func TestWakeOIDCUpstreamTouch(t *testing.T) {
 	t.Parallel()
 	edKey := newTestEd25519OIDCKey(t, "now-k1")
 	upstream, _, execHits, _, lastExec := newMockOIDCUpstream(t, "now", []testOIDCKey{edKey}, "max-age=600")
@@ -800,7 +800,7 @@ func TestWakeOIDCOnlyUpstreamOmitsTicket(t *testing.T) {
 	s := newSSHTestServer(t, Config{
 		Public: "tunn.sh",
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"now": {URL: upstream.URL, Ticket: false, Caps: []string{ExecCapOIDC, ExecCapTouch}},
+			"now": {URL: upstream.URL, Caps: []string{ExecCapOIDC, ExecCapTouch}},
 		},
 	})
 	s.wakeTimeout = 80 * time.Millisecond
@@ -818,7 +818,7 @@ func TestWakeOIDCOnlyUpstreamOmitsTicket(t *testing.T) {
 
 	// Trigger wakeIfOffline; upstream returns 200 and node does not attach within
 	// 80ms timeout, so we verify POST /v1/exec was sent with ["touch", "sb-wake"]
-	// and an empty Ticket (since Ticket: false).
+	// with ["touch", "sb-wake"].
 	err := s.wakeIfOffline(context.Background(), devKey, "sb-wake", fmt.Errorf("offline"), "", false)
 	if err == nil || !strings.Contains(err.Error(), "did not wake in time") {
 		t.Fatalf("wakeIfOffline err = %v, want timeout wakeError", err)
@@ -827,7 +827,7 @@ func TestWakeOIDCOnlyUpstreamOmitsTicket(t *testing.T) {
 		t.Fatalf("wake upstream hits = %d, want 1", execHits.Load())
 	}
 	got := lastExec()
-	if got.User != "now" || got.RoomID != room.ID || got.Ticket != "" || len(got.Args) != 2 || got.Args[0] != "touch" || got.Args[1] != "sb-wake" {
+	if got.User != "now" || got.RoomID != room.ID || len(got.Args) != 2 || got.Args[0] != "touch" || got.Args[1] != "sb-wake" {
 		t.Fatalf("wake execRequest = %+v", got)
 	}
 }

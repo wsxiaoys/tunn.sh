@@ -607,7 +607,7 @@ func TestRelayPeerRelayDisabledTargetAndGuard(t *testing.T) {
 		edgeA := newRedisServer(t, mr, freeEdgeAddr(t))
 		edgeB := newSSHTestServer(t, Config{
 			RedisURL: "redis://" + mr.Addr(), EdgeAddr: freeEdgeAddr(t),
-			ExecUpstreams: map[string]ExecUpstreamSpec{"amp": {URL: upstream.URL, Ticket: false, Caps: []string{ExecCapAmp}}},
+			ExecUpstreams: map[string]ExecUpstreamSpec{"amp": {URL: upstream.URL, Caps: []string{ExecCapAmp}}},
 		})
 		adminKey, targetKey := testKey(t), testKey(t)
 		room := mustCreateRoom(t, edgeA, adminKey)

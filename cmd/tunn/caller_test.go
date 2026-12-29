@@ -524,6 +524,9 @@ func TestDefaultExitNodeUsesInjectedLocalName(t *testing.T) {
 
 func TestConnectStartupDescription(t *testing.T) {
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 
 	statusEnv(t)
 
@@ -606,6 +609,9 @@ func TestConnectStartupDescription(t *testing.T) {
 
 func TestConnectPersistFlags(t *testing.T) {
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 
 	statusEnv(t)
 

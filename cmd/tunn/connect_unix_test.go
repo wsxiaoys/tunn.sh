@@ -28,7 +28,13 @@ import (
 func stubConnectNoop(t *testing.T) *int {
 	t.Helper()
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 	daemonCalls := 0
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		p.SSHConfig = false
@@ -48,6 +54,9 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	cfgPath := filepath.Join(home, ".ssh", "config")
 
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 
 	daemonCalls := 0
 	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
@@ -147,6 +156,9 @@ func TestConnectRefusesEncryptedIdentity(t *testing.T) {
 	t.Setenv("TUNN_SSH", "ssh -i "+keyPath)
 
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 	daemonCalls := 0
 	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 		daemonCalls++
@@ -226,6 +238,9 @@ func TestConnectForegroundSkipsInstallAndPrefs(t *testing.T) {
 			cfgPath := filepath.Join(home, ".ssh", "config")
 
 			withAppDeps(t)
+			appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+				return node.EnrollResult{}, false, nil
+			}
 
 			shellCalls, setupCalls, daemonCalls, runCalls := 0, 0, 0, 0
 			appDeps.ChooseShell = func(string) (string, bool, error) {
@@ -281,6 +296,9 @@ func TestConnectAndInstallPreserveConcurrentPrefsDuringPrompt(t *testing.T) {
 	dataDir := filepath.Join(home, "data")
 
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 
 	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
@@ -399,6 +417,9 @@ func TestConnectRejectsUninstalledMuxerFlagsAndEnv(t *testing.T) {
 			t.Setenv("TUNN_SHELL", tc.envShell)
 
 			withAppDeps(t)
+			appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+				return node.EnrollResult{}, false, nil
+			}
 
 			var looked []string
 			appDeps.LookPath = func(file string) (string, error) {
@@ -484,6 +505,9 @@ func TestConnectRejectsUninstalledMuxerFromChooseShell(t *testing.T) {
 	t.Setenv("SHELL", "/bin/zsh")
 
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 
 	appDeps.LookPath = func(string) (string, error) {
 		return "", errors.New("not found")
@@ -540,6 +564,9 @@ func TestConnectDoesNotRejectNonMuxerShell(t *testing.T) {
 func TestDirectPortFlagAndEnv(t *testing.T) {
 	statusEnv(t)
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 
 	validCases := []struct {
 		name     string
@@ -634,6 +661,9 @@ func TestDirectPortFlagAndEnv(t *testing.T) {
 func TestConnectInstallPropagatesDirectPort(t *testing.T) {
 	statusEnv(t)
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 
 	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 	appDeps.ChooseSetup = func(prefs.Prefs, setupContext) (prefs.Prefs, bool, bool, error) {
@@ -656,7 +686,7 @@ func TestConnectInstallPropagatesDirectPort(t *testing.T) {
 	}
 }
 
-func TestConnectEnrollTicketDeviceSelfEnroll(t *testing.T) {
+func TestConnectLocalSelfEnrollDeviceNode(t *testing.T) {
 	home, _ := statusEnv(t)
 	dataDir := filepath.Join(home, "data")
 	cfgPath := filepath.Join(home, ".ssh", "config")
@@ -682,17 +712,20 @@ func TestConnectEnrollTicketDeviceSelfEnroll(t *testing.T) {
 	}
 
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 	var (
-		enrollOpts  node.EnrollOptions
+		selfOpts    node.SelfEnrollOptions
 		installCfg  node.Config
 		daemonCalls int
 	)
-	appDeps.EnrollNode = func(_ context.Context, cfg node.Config, opts node.EnrollOptions) (node.EnrollResult, error) {
-		enrollOpts = opts
+	appDeps.SelfEnrollNode = func(_ context.Context, cfg node.Config, opts node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		selfOpts = opts
 		if _, _, _, err := node.EnsureHostKey(cfg.DataDir); err != nil {
-			return node.EnrollResult{}, err
+			return node.EnrollResult{}, false, err
 		}
-		return node.EnrollResult{Name: "macbook", Room: "amber-fox-42", Restricted: true}, nil
+		return node.EnrollResult{Name: "macbook", Room: "amber-fox-42", Restricted: false}, true, nil
 	}
 	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
@@ -707,12 +740,12 @@ func TestConnectEnrollTicketDeviceSelfEnroll(t *testing.T) {
 	}
 
 	var out, errb strings.Builder
-	code := run([]string{"connect", "--enroll-ticket", "tk.selfenroll", "--name", "macbook", "--shell", "zsh"}, &out, &errb)
+	code := run([]string{"connect", "--name", "macbook", "--shell", "zsh"}, &out, &errb)
 	if code != 0 {
-		t.Fatalf("connect --enroll-ticket exit = %d, want 0 (stderr %q)", code, errb.String())
+		t.Fatalf("connect --name exit = %d, want 0 (stderr %q)", code, errb.String())
 	}
-	if enrollOpts.Ticket != "tk.selfenroll" || enrollOpts.Name != "macbook" {
-		t.Fatalf("EnrollNode opts = %+v", enrollOpts)
+	if selfOpts.Name != "macbook" {
+		t.Fatalf("SelfEnrollNode opts = %+v", selfOpts)
 	}
 	if daemonCalls != 1 {
 		t.Fatalf("InstallDaemon calls = %d, want 1", daemonCalls)
@@ -772,6 +805,9 @@ func TestConnectEnrollCodeHeadlessAndRestricted(t *testing.T) {
 			cfgPath := filepath.Join(home, ".ssh", "config")
 
 			withAppDeps(t)
+			appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+				return node.EnrollResult{}, false, nil
+			}
 			var gotCode string
 			appDeps.EnrollNode = func(_ context.Context, cfg node.Config, opts node.EnrollOptions) (node.EnrollResult, error) {
 				gotCode = opts.Code
@@ -842,6 +878,9 @@ func TestConnectEnrollFailureDoesNotMutateLocalState(t *testing.T) {
 	cfgPath := filepath.Join(home, ".ssh", "config")
 
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 	daemonCalls := 0
 	appDeps.EnrollNode = func(_ context.Context, _ node.Config, opts node.EnrollOptions) (node.EnrollResult, error) {
 		_, _ = opts.Stderr.Write([]byte("tunn.sh: invitation denied\n"))
@@ -866,21 +905,35 @@ func TestConnectEnrollFailureDoesNotMutateLocalState(t *testing.T) {
 		t.Fatalf("failed enroll created ~/.ssh/config")
 	}
 
-	// Mutually exclusive --enroll-ticket, --code, and --oidc return exitUsage.
+	// Mutually exclusive --code + --oidc returns exitUsage.
 	for _, badArgs := range [][]string{
-		{"connect", "--enroll-ticket", "tk", "--code", "ABCD-EFGH"},
 		{"connect", "--oidc", "eyJ.a.b", "--code", "ABCD-EFGH"},
-		{"connect", "--oidc", "eyJ.a.b", "--enroll-ticket", "tk"},
 	} {
 		errb.Reset()
 		if code := run(badArgs, &out, &errb); code != exitUsage {
 			t.Fatalf("%v exit = %d, want %d", badArgs, code, exitUsage)
 		}
 	}
-	// --name without --enroll-ticket or --code returns exitUsage.
+	// Custom TUNN_SSH (!UseHostKeyActive) skips SelfEnrollNode cleanly.
+	t.Setenv("TUNN_SSH", "ssh -i /custom/key")
+	selfCalled := false
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		selfCalled = true
+		return node.EnrollResult{}, false, nil
+	}
+	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
+	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+		p.SSHConfig = false
+		p.Skill = false
+		return p, false, false, nil
+	}
+	appDeps.InstallDaemon = func(node.Config, string) (node.InstallResult, error) {
+		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
+	}
 	errb.Reset()
-	if code := run([]string{"connect", "--name", "orphan"}, &out, &errb); code != exitUsage {
-		t.Fatalf("--name without enroll exit = %d, want %d (stderr %q)", code, exitUsage, errb.String())
+	_ = run([]string{"connect", "--name", "custom-box", "--shell", "zsh"}, &out, &errb)
+	if selfCalled {
+		t.Fatal("SelfEnrollNode must not run when custom TUNN_SSH disables UseHostKeyActive")
 	}
 }
 
@@ -892,6 +945,9 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 	// 1. `tunn connect --code ... -f` enrolls host_ed25519 and starts foreground
 	// node with Foreground=true without writing prefs.json.
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 	var gotCfg node.Config
 	appDeps.EnrollNode = func(_ context.Context, cfg node.Config, opts node.EnrollOptions) (node.EnrollResult, error) {
 		if _, _, _, err := node.EnsureHostKey(cfg.DataDir); err != nil {
@@ -917,13 +973,13 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 
 	// 1b. When prefs.json ALREADY exists with SSHConfig=true
 	// (e.g. a Device machine that previously ran `tunn install` or `tunn up`),
-	// `tunn connect --enroll-ticket ... -f` and restricted `--code ... -f` must
+	// `tunn connect --name ... -f` (self-enroll), restricted `--code ... -f`, and `--oidc ... -f` must
 	// propagate NoSSHIdentity=true in memory and keep tunn.conf free of IdentityFile.
 	for _, fgCase := range []struct {
 		name string
 		args []string
 	}{
-		{"enroll_ticket_foreground", []string{"connect", "--enroll-ticket", "tk.fg", "-f"}},
+		{"self_enroll_foreground", []string{"connect", "--name", "macbook", "-f"}},
 		{"restricted_code_foreground", []string{"connect", "--code", "ABCD-EFGH", "-f"}},
 		{"oidc_foreground", []string{"connect", "--oidc", "eyJ.oidc.fg", "--name", "sb-fg", "-f"}},
 	} {
@@ -942,6 +998,12 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 					return node.EnrollResult{}, err
 				}
 				return node.EnrollResult{Name: "macbook", Room: "amber-fox-42", Restricted: true}, nil
+			}
+			appDeps.SelfEnrollNode = func(_ context.Context, cfg node.Config, _ node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+				if _, _, _, err := node.EnsureHostKey(cfg.DataDir); err != nil {
+					return node.EnrollResult{}, false, err
+				}
+				return node.EnrollResult{Name: "macbook", Room: "amber-fox-42", Restricted: true}, true, nil
 			}
 			appDeps.Daemon.RunNode = func(_ context.Context, cfg node.Config) error {
 				fgCfg = cfg
@@ -1190,6 +1252,9 @@ func TestConnectOIDCFlagForwardsTokenAndSetsRestrictedNode(t *testing.T) {
 	home, _ := statusEnv(t)
 	_ = home
 	withAppDeps(t)
+	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+		return node.EnrollResult{}, false, nil
+	}
 
 	var gotOpts node.EnrollOptions
 	var gotCfg node.Config
@@ -1210,7 +1275,7 @@ func TestConnectOIDCFlagForwardsTokenAndSetsRestrictedNode(t *testing.T) {
 	if code := run([]string{"connect", "--oidc", jwt, "--name", "sb-1", "-f"}, &out, &errb); code != 0 {
 		t.Fatalf("connect --oidc -f exit = %d, want 0 (stderr=%q)", code, errb.String())
 	}
-	if gotOpts.OIDC != jwt || gotOpts.Name != "sb-1" || gotOpts.Code != "" || gotOpts.Ticket != "" {
+	if gotOpts.OIDC != jwt || gotOpts.Name != "sb-1" || gotOpts.Code != "" {
 		t.Fatalf("EnrollNode opts = %+v, want OIDC=%q Name=sb-1", gotOpts, jwt)
 	}
 	if !gotCfg.NoSSHIdentity || gotCfg.HasLocalDevice || !gotCfg.Foreground {

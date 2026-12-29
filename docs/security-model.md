@@ -120,11 +120,10 @@ flowchart LR
     never being able to open the room TUI or manage room membership.
 - **Unified node identity (`$data/host_ed25519`):** Every node persists a
   dedicated, passphrase-less Ed25519 key at `~/.local/share/tunn.sh/host_ed25519`
-  (`0600`, `$TUNN_DATA/host_ed25519`). During enrollment (`connect --code` or
-  `connect --enroll-ticket` via `--enroll-only`), the node authenticates with
-  this key using isolated SSH flags (`-i $data/host_ed25519 -o IdentitiesOnly=yes -o IdentityAgent=none`),
-  so the relay records **`host_ed25519.pub` as both `Node.Key` and
-  `Node.HostKey` at enrollment time**—eliminating the first-connect
+  (`0600`, `$TUNN_DATA/host_ed25519`). During enrollment (`connect --code` / `connect --oidc` via `--enroll-only`,
+  or local Device self-enrollment via `node add --restricted=false` passing
+  `host_ed25519.pub` on stdin), the relay records **`host_ed25519.pub` as both
+  `Node.Key` and `Node.HostKey` at enrollment time**—eliminating the first-connect
   node-to-relay `HostKey` TOFU window where `Node.HostKey` was previously
   learned lazily on the first `TypeHello`. Reusing `host_ed25519` across SSH
   `USERAUTH`, SSH `KEX` host-key signing, QUIC TLS 1.3 `CertificateVerify`,
@@ -140,18 +139,19 @@ flowchart LR
   `Host tunn.sh` free of `IdentityFile` and `Host *.tunn` pinned to isolated
   `host_ed25519` if missing) until `TypeWelcome` / `TypeKeys` syncs the
   authoritative role live.
-- **Zero-trust `Restricted: true` default for invited/ticketed nodes,
+- **Zero-trust `Restricted: true` default for invited/OIDC nodes,
   unrestricted Device self-enrollment, & `Host tunn.sh` vs `Host *.tunn`
   identity separation:** All third-party and automated node enrollment entry
-  points—`connect --code`, TUI `[1] nodes → i`, mobile/macOS app `InviteSheet`,
-  CLI `invite approve` and `node add`, and `--ticket` minted by `rig`/`now`
-  (`cmdExec`)—strictly default newly enrolled nodes to `Restricted: true` (zero
-  lateral SSH access to other nodes in the room). When an authenticated
-  `device` self-enrolls its own workstation via `ssh tunn.sh connect | sh`, the
-  relay does **not** enroll the interactive Device key as a node; instead, it
-  mints a short-lived (5-minute), single-use, `Room.Rev`-bound enrollment
-  ticket (`--enroll-ticket`) with `Restricted: false`, and local `tunn connect`
-  redeems it with `$data/host_ed25519`. In `~/.ssh/config.d/tunn.conf` on a
+  points—`connect --code`, `connect --oidc`, TUI `[1] nodes → i`, mobile/macOS
+  app `InviteSheet`, and CLI `invite approve` and `node add`—strictly default
+  newly enrolled nodes to `Restricted: true` (zero lateral SSH access to other
+  nodes in the room). When an authenticated `device` self-enrolls its own
+  workstation via `ssh tunn.sh connect | sh` or bare `tunn connect`, the relay
+  does **not** enroll the interactive Device key as a node; instead, local
+  `tunn connect` probes `$data/host_ed25519` via `info --json` and, when not
+  yet enrolled (or when `--name` is specified), invokes `ssh tunn.sh node add
+  --restricted=false [--name <name>] --json` with `$data/host_ed25519.pub` on
+  stdin using the caller's Device key. In `~/.ssh/config.d/tunn.conf` on a
   `tunn connect` node:
   - `Host tunn.sh` omits `IdentityFile` whenever `isDevice || restricted`, so
     room administration (`ssh tunn.sh`) stays gated by the user's interactive
@@ -516,7 +516,7 @@ content:
 We prefer to be explicit about where trust still exists today:
 
 1. **Caller-side first-connect host key pinning (TOFU):** For nodes enrolled
-   via `tunn connect --code` or Device self-enrollment (`--enroll-ticket`),
+   via `tunn connect --code`, `tunn connect --oidc`, or Device self-enrollment (`node add --restricted=false`),
    node-to-relay `Node.HostKey` TOFU is eliminated—the room binds
    `Node.HostKey = Node.Key` (`host_ed25519.pub`) at enrollment/approval time
    rather than learning it lazily on first `TypeHello`. On a *caller's* first
@@ -612,7 +612,7 @@ We prefer to be explicit about where trust still exists today:
 | Desktop hardware-key caller auth (`ssh -G` `IdentityAgent`/`.pub` matching, `Host *.tunn` outbound identity separation, TTY touch hint) & FIDO2 SK User Presence verification (`:22`, `:443`, `tunn-exit/1`) | [internal/ssh443/signers.go](../internal/ssh443/signers.go), [internal/ssh443/sshresolve/resolve.go](../internal/ssh443/sshresolve/resolve.go), [internal/ssh443/touch_hint.go](../internal/ssh443/touch_hint.go), [internal/ssh443/proxy.go](../internal/ssh443/proxy.go), [cmd/tunn/exit_signer.go](../cmd/tunn/exit_signer.go), [internal/server/server.go](../internal/server/server.go), [internal/node/sshd.go](../internal/node/sshd.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go), [internal/exit/client.go](../internal/exit/client.go), [internal/exit/server.go](../internal/exit/server.go) |
 | Session resume 1-RTT HMAC-SHA256 reattach & owner revocation | [internal/x/link/internal/resume/proto.go](../internal/x/link/internal/resume/proto.go), [internal/x/link/internal/resume/manager.go](../internal/x/link/internal/resume/manager.go) |
 | Room roles (`device`, `node`, optional `Restricted`), `RotateNodeKey`, & membership store | [internal/store/store.go](../internal/store/store.go), [internal/store/room_mutation.go](../internal/store/room_mutation.go) |
-| Unified `host_ed25519` uplink isolation, Device self-enroll (`Restricted: false` ticket), `Host tunn.sh` vs `Host *.tunn` split, & algorithm-agnostic `TypeRotateKey` protocol | [internal/node/hostkey.go](../internal/node/hostkey.go), [internal/node/sshconfig.go](../internal/node/sshconfig.go), [internal/proto/proto.go](../internal/proto/proto.go), [internal/mesh/mesh.go](../internal/mesh/mesh.go), [internal/server/connect.go](../internal/server/connect.go), [internal/server/ticket.go](../internal/server/ticket.go) |
+| Unified `host_ed25519` uplink isolation, Device self-enroll (`node add --restricted=false`), `Host tunn.sh` vs `Host *.tunn` split, & algorithm-agnostic `TypeRotateKey` protocol | [internal/node/hostkey.go](../internal/node/hostkey.go), [internal/node/sshconfig.go](../internal/node/sshconfig.go), [internal/proto/proto.go](../internal/proto/proto.go), [internal/mesh/mesh.go](../internal/mesh/mesh.go), [internal/server/connect.go](../internal/server/connect.go), [internal/server/node.go](../internal/server/node.go) |
 | Device pairing (`#fragment` token, challenge signature) & node invite codes | [internal/pair/pair.go](../internal/pair/pair.go), [internal/relayproto/relayproto.go](../internal/relayproto/relayproto.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
 | Hardware-backed mobile/macOS P-256 keys (Secure Enclave, StrongBox/TEE, `libtunn` callbacks, Flutter `SSHCallbackKeyPair`) | [flutter/ios/Shared/HardwareKeyStore.swift](../flutter/ios/Shared/HardwareKeyStore.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt), [cmd/libtunn/hwsigner.go](../cmd/libtunn/hwsigner.go), [flutter/lib/core/domain/hardware_key_info.dart](../flutter/lib/core/domain/hardware_key_info.dart), [flutter/lib/core/ssh/ssh_client_factory.dart](../flutter/lib/core/ssh/ssh_client_factory.dart) |
 | E2EE push alert & Room Agents sealing (P-256 ECDH & X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 sig) | [internal/node/alert.go](../internal/node/alert.go), [internal/proto/dek_p256.go](../internal/proto/dek_p256.go), [internal/proto/agents_open.go](../internal/proto/agents_open.go), [cmd/libtunn/agentsapi.go](../cmd/libtunn/agentsapi.go) |
@@ -623,4 +623,4 @@ We prefer to be explicit about where trust still exists today:
 | Mobile System VPN (gVisor userspace netstack, Fake-IP DNS, OS TUN fd bridge) | [internal/tun/engine.go](../internal/tun/engine.go), [internal/tun/stack.go](../internal/tun/stack.go), [internal/tun/dns.go](../internal/tun/dns.go), [internal/tun/device.go](../internal/tun/device.go) |
 | Self-update URL prefix pinning (`DefaultAllowedURLPrefix`, `ValidateDownloadURL`, SSH fallback refusal) | [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go) |
 | Locally rendered built-in `SKILL.md` & room ID validation (`ValidRoom`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |
-| Opt-in public web expose (`ssh -R` edge forwarding, HMAC hostname derivation, route leases & revocation, Host-isolated `edgehttp` proxy, `X-Tunn-*` stripping, `interedge` HTTP/WS/SSE forwarding) | [internal/expose/hostname.go](../internal/expose/hostname.go), [internal/expose/registry.go](../internal/expose/registry.go), [internal/server/ticket.go](../internal/server/ticket.go), [internal/server/expose.go](../internal/server/expose.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go), [internal/edgehttp/expose.go](../internal/edgehttp/expose.go), [internal/interedge/splice.go](../internal/interedge/splice.go) |
+| Opt-in public web expose (`ssh -R` edge forwarding, HMAC hostname derivation, route leases & revocation, Host-isolated `edgehttp` proxy, `X-Tunn-*` stripping, `interedge` HTTP/WS/SSE forwarding) | [internal/expose/hostname.go](../internal/expose/hostname.go), [internal/expose/registry.go](../internal/expose/registry.go), [internal/server/hostkey.go](../internal/server/hostkey.go), [internal/server/expose.go](../internal/server/expose.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go), [internal/edgehttp/expose.go](../internal/edgehttp/expose.go), [internal/interedge/splice.go](../internal/interedge/splice.go) |

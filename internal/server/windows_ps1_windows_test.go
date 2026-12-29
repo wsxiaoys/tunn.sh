@@ -237,7 +237,7 @@ func TestWindowsPS1ConnectScriptsParse(t *testing.T) {
 	pub := Public{Host: "tunn.sh", Port: "22"}
 	scripts := map[string]string{
 		"bootstrap-ssh":          bootstrapScriptPS1(pub, cs, "", connectOpts{ps1: true, system: true, shell: "pwsh -NoLogo"}),
-		"bootstrap-https-fg":     bootstrapScriptPS1(pub, cs, "https://releases.example.com/v1", connectOpts{ps1: true, foreground: true, session: true}),
+		"bootstrap-https-fg":     bootstrapScriptPS1(pub, cs, "https://releases.example.com/v1", connectOpts{ps1: true, foreground: true, session: true, name: "win-mbp"}),
 		"install-ssh":            installSnippetPS1(pub, cs, ""),
 		"install-https":          installSnippetPS1(pub, cs, "https://releases.example.com/v1"),
 		"install-http":           installSnippetHTTPPS1(pub, cs, "", "https://tunn.sh"),

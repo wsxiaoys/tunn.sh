@@ -124,7 +124,7 @@ type Config struct {
 	// ssh-agent / Secretive handle authentication. Not persisted in prefs.json.
 	NoSSHIdentity bool
 
-	// HasLocalDevice is an in-memory hint (e.g. from --enroll-ticket or
+	// HasLocalDevice is an in-memory hint (e.g. from local Device self-enrollment or
 	// prefs.Device.Enabled) that this machine is also a room Device so
 	// `Host <relay>` stays free of IdentityFile even when Restricted is off
 	// and `Host *.tunn` pins isolated <DataDir>/host_ed25519. Not persisted

@@ -84,8 +84,8 @@ func TestBootstrapScript(t *testing.T) {
 	}
 
 	fg := bootstrapScript(ParsePublic("example.com:2222"), cs, "", connectOpts{foreground: true})
-	if !strings.Contains(fg, `exec "$bin" _daemon --relay`) {
-		t.Errorf("foreground script should exec _daemon:\n%s", fg)
+	if !strings.Contains(fg, `exec "$bin" connect --relay 'example.com:2222' --foreground`) {
+		t.Errorf("foreground script should exec connect --foreground:\n%s", fg)
 	}
 	if regexp.MustCompile(`\bdaemon\b`).MatchString(fg) {
 		t.Errorf("foreground script should not mention bare daemon verb:\n%s", fg)
@@ -100,19 +100,16 @@ func TestBootstrapScript(t *testing.T) {
 		`download "$platform" </dev/null`,
 	)
 
-	// Deferred enrollment (--code and --enroll-ticket) forwards flags to `tunn connect`.
+	// All enrollment modes (--code, --oidc, and bare Device self-enroll) forward
+	// --foreground and --name directly to `tunn connect`.
 	withCode := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{code: "K7QW29XM4T", name: "gpu-1"})
 	assertContainsAll(t, "bootstrapScript --code", withCode,
 		`exec "$bin" connect --relay 'tunn.sh' --code 'K7QW2-9XM4T' --name 'gpu-1'`,
 	)
-	withTicket := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{enrollTicket: "tk_abc.def", name: "macbook", foreground: true})
-	assertContainsAll(t, "bootstrapScript --enroll-ticket --foreground", withTicket,
-		`exec "$bin" connect --relay 'tunn.sh' --foreground --enroll-ticket 'tk_abc.def' --name 'macbook'`,
+	withName := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{name: "macbook", foreground: true})
+	assertContainsAll(t, "bootstrapScript --name --foreground", withName,
+		`exec "$bin" connect --relay 'tunn.sh' --foreground --name 'macbook'`,
 	)
-	// Server-side --ticket is never leaked to the bootstrapper.
-	if srvTicket := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{ticket: "tk_server.only", name: "box"}); strings.Contains(srvTicket, "tk_server.only") || strings.Contains(srvTicket, "--name") {
-		t.Errorf("the bootstrapper leaked server-side --ticket or --name:\n%s", srvTicket)
-	}
 
 	dial := installSnippet(ParsePublic("example.com:2222"), cs, "")
 	warm := `_signal --relay 'example.com:2222' --warm`
@@ -146,7 +143,7 @@ func TestBootstrapScript(t *testing.T) {
 		"default":      s,
 		"multi":        multi,
 		"withCode":     withCode,
-		"withTicket":   withTicket,
+		"withName":     withName,
 		"missing":      bootstrapScript(ParsePublic("tunn.sh"), newClientSet(), "", connectOpts{}),
 		"denied":       deniedScript(ParsePublic("tunn.sh"), "ssh-ed25519 AAAA"),
 		"inviteErr":    inviteErrorScript(ParsePublic("tunn.sh"), "nope"),
@@ -417,7 +414,7 @@ func TestInstallSnippetPS1AndUpgradeStructure(t *testing.T) {
 		name   string
 		script string
 	}{
-		{"bootstrap-ssh", bootstrapScriptPS1(pub, cs, "", connectOpts{ps1: true})},
+		{"bootstrap-ssh", bootstrapScriptPS1(pub, cs, "", connectOpts{ps1: true, name: "win-mbp", foreground: true})},
 		{"bootstrap-https", bootstrapScriptPS1(pub, cs, "https://releases.example.com/v1", connectOpts{ps1: true})},
 		{"install-ssh", s},
 		{"install-https", installSnippetPS1(pub, cs, "https://releases.example.com/v1")},

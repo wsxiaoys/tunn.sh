@@ -153,7 +153,6 @@ type Server struct {
 	proxyProtocol     bool
 	sshLimiter        *sshConnLimiter
 	roomCreateLimiter *roomCreateLimiter
-	ticketLimiter     *roomCreateLimiter
 	oidcLimiter       *roomCreateLimiter
 	metrics           *metrics.Metrics
 
@@ -162,7 +161,6 @@ type Server struct {
 	jwksCache     *jwksCache
 	execSigner    ed25519.PrivateKey
 	execClient    *http.Client
-	ticketKey     []byte
 	exposeHostKey []byte
 
 	wakeGroup   singleflight.Group
@@ -203,8 +201,7 @@ func New(cfg Config) (*Server, error) {
 		proxyProtocol:     cfg.SSHProxyProtocol,
 		sshLimiter:        defaultSSHConnLimiter(),
 		roomCreateLimiter: defaultRoomCreateLimiter(),
-		ticketLimiter:     defaultTicketLimiter(),
-		oidcLimiter:       defaultTicketLimiter(),
+		oidcLimiter:       defaultOIDCLimiter(),
 		metrics:           m,
 		execUpstreams:     execUpstreams,
 		oidcIssuers:       oidcIssuers,
@@ -424,7 +421,6 @@ func (s *Server) initSSH(cfg Config) error {
 	if len(s.execUpstreams) > 0 && len(keyMat.execSigner) != ed25519.PrivateKeySize {
 		return errors.New("config: --exec-upstreams requires an Ed25519 SSH host key")
 	}
-	s.ticketKey = keyMat.ticketKey
 	s.exposeHostKey = keyMat.exposeHostKey
 	s.execSigner = keyMat.execSigner
 	// Presence for the TUI's devices tab: attach only after the client proves
@@ -546,7 +542,6 @@ const (
 // ExecUpstreamSpec is the configuration form of an exec upstream entry.
 type ExecUpstreamSpec struct {
 	URL    string
-	Ticket bool
 	Caps   []string
 	Issuer string
 }
@@ -554,7 +549,6 @@ type ExecUpstreamSpec struct {
 // ExecUpstream is the validated runtime representation of an exec upstream.
 type ExecUpstream struct {
 	URL    *url.URL
-	Ticket bool
 	Caps   map[string]bool
 	Issuer string
 }
@@ -606,8 +600,8 @@ func parseExecUpstreams(raw map[string]ExecUpstreamSpec, pub Public) (map[string
 				}
 				caps[c] = true
 			}
-			if caps[ExecCapTouch] && !spec.Ticket && !caps[ExecCapOIDC] {
-				return nil, nil, fmt.Errorf("bad exec upstream for %q: caps require ticket: true or cap %q", user, ExecCapOIDC)
+			if caps[ExecCapTouch] && !caps[ExecCapOIDC] {
+				return nil, nil, fmt.Errorf("bad exec upstream for %q: cap %q requires cap %q", user, ExecCapTouch, ExecCapOIDC)
 			}
 		}
 
@@ -641,7 +635,6 @@ func parseExecUpstreams(raw map[string]ExecUpstreamSpec, pub Public) (map[string
 
 		out[user] = &ExecUpstream{
 			URL:    u,
-			Ticket: spec.Ticket,
 			Caps:   caps,
 			Issuer: issuer,
 		}

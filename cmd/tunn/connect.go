@@ -76,35 +76,19 @@ func runConnect(args []string, stderr io.Writer) int {
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
 	directPort := fs.Int("direct-port", 0, "fixed UDP port for direct links (1-65535, 0 = random; env TUNN_DIRECT_PORT)")
-	enrollTicket := fs.String("enroll-ticket", "", "self-enrollment ticket from relay (enrolls host_ed25519)")
 	inviteCode := fs.String("code", "", "room invite code (enrolls host_ed25519)")
 	oidcToken := fs.String("oidc", "", "OIDC JWT enrollment token (enrolls host_ed25519)")
-	nodeName := fs.String("name", "", "optional node name (used with --enroll-ticket, --code, or --oidc)")
+	nodeName := fs.String("name", "", "optional node name")
 	systemFlag := fs.Bool("system", false, "install a boot-level scheduled task (Windows, requires Administrator)")
 	sessionFlag := fs.Bool("session", false, "install a session-level logon task even when elevated (Windows)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
-	ticketVal := strings.TrimSpace(*enrollTicket)
 	codeVal := strings.TrimSpace(*inviteCode)
 	oidcVal := strings.TrimSpace(*oidcToken)
 	nameVal := strings.TrimSpace(*nodeName)
-	joinCount := 0
-	if ticketVal != "" {
-		joinCount++
-	}
-	if codeVal != "" {
-		joinCount++
-	}
-	if oidcVal != "" {
-		joinCount++
-	}
-	if joinCount > 1 {
-		fmt.Fprintln(stderr, "tunn.sh: --enroll-ticket, --code, and --oidc cannot be used together")
-		return exitUsage
-	}
-	if nameVal != "" && joinCount == 0 {
-		fmt.Fprintln(stderr, "tunn.sh: --name requires --enroll-ticket, --code, or --oidc")
+	if codeVal != "" && oidcVal != "" {
+		fmt.Fprintln(stderr, "tunn.sh: --code and --oidc cannot be used together")
 		return exitUsage
 	}
 	if *systemFlag && *sessionFlag {
@@ -145,14 +129,14 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 
 	var (
-		enrolling bool
-		enrollRes node.EnrollResult
+		enrolling    bool
+		selfEnrolled bool
+		enrollRes    node.EnrollResult
 	)
-	if ticketVal != "" || codeVal != "" || oidcVal != "" {
+	if codeVal != "" || oidcVal != "" {
 		enrolling = true
 		enrollCtx, stopEnroll := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		res, err := appDeps.EnrollNode(enrollCtx, cfg, node.EnrollOptions{
-			Ticket: ticketVal,
 			Code:   codeVal,
 			OIDC:   oidcVal,
 			Name:   nameVal,
@@ -168,7 +152,28 @@ func runConnect(args []string, stderr io.Writer) int {
 		}
 		enrollRes = res
 		cfg.NoSSHIdentity = enrollRes.Restricted
-		cfg.HasLocalDevice = ticketVal != ""
+		cfg.HasLocalDevice = false
+	} else if node.UseHostKeyActive(cfg) {
+		enrollCtx, stopEnroll := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		res, didEnroll, err := appDeps.SelfEnrollNode(enrollCtx, cfg, node.SelfEnrollOptions{
+			Name:   nameVal,
+			Stderr: stderr,
+		})
+		stopEnroll()
+		if err != nil {
+			var eerr *node.EnrollError
+			if !errors.As(err, &eerr) || !eerr.AlreadyReported {
+				fmt.Fprintln(stderr, "tunn.sh:", err)
+			}
+			return exitErr
+		}
+		if didEnroll {
+			enrolling = true
+			selfEnrolled = true
+			enrollRes = res
+			cfg.NoSSHIdentity = enrollRes.Restricted
+			cfg.HasLocalDevice = true
+		}
 	}
 
 	if foreground {
@@ -256,7 +261,7 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 	if enrolling {
 		cfg.NoSSHIdentity = enrollRes.Restricted
-		cfg.HasLocalDevice = ticketVal != "" || updatedPrefs.Device.Enabled
+		cfg.HasLocalDevice = selfEnrolled || updatedPrefs.Device.Enabled
 	} else {
 		cfg.HasLocalDevice = updatedPrefs.Device.Enabled
 	}

@@ -16,8 +16,8 @@ ssh tunn.sh
 
 # 2. on the node: single static binary, outbound-only (add --name <name> to set the node name)
 ssh tunn.sh connect --code <code> | sh
-# or non-interactively with an enrollment ticket:
-# ssh tunn.sh connect --name <name> --ticket <ticket> | sh
+# or non-interactively with an OIDC token:
+# ssh tunn.sh connect --name <name> --oidc <jwt> | sh
 
 # 3. back on your computer: list nodes in your room
 ssh tunn.sh info
