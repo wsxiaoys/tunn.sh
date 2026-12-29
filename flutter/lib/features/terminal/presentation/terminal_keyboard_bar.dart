@@ -9,7 +9,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_blocked_keypad.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keyboard_bar_keys.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keycap.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_paste_key.dart';
 import 'package:vt/vt.dart';
 
 export 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart'
@@ -21,7 +20,6 @@ export 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_la
         keyboardBarEdgeFadeKey,
         keyboardBarEnterKey,
         keyboardBarExitBlockedKey,
-        keyboardBarPasteKey,
         keyboardBarShowKeyboardKey,
         keyboardBarSymbolsKey,
         keyboardBarTabKey,
@@ -46,7 +44,6 @@ class TerminalKeyboardBar extends StatefulWidget {
     this.onUpload,
     this.hasRecentScreenshot = false,
     this.onUploadLongPress,
-    this.useNativePasteControl,
     super.key,
   });
 
@@ -90,10 +87,6 @@ class TerminalKeyboardBar extends StatefulWidget {
   /// Optional long-press action on the upload keycap (opens the local file
   /// picker).
   final VoidCallback? onUploadLongPress;
-
-  /// Test-only override for whether the Paste key mounts iOS's native
-  /// `UIPasteControl` platform view. Null defaults to `Platform.isIOS`.
-  final bool? useNativePasteControl;
 
   /// Vertical padding applied above and below the keycap row(s) of
   /// [TerminalKeyboardBar].
@@ -548,13 +541,11 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           onPressed: () => _sendKey(key),
         );
       case TerminalKeyboardAction.paste:
-        return TerminalPasteKey(
-          key: keyboardBarPasteKey,
+        return TerminalKeyboardKey(
+          icon: Icons.content_paste_rounded,
           palette: palette,
           brightness: brightness,
-          useNativePasteControl: widget.useNativePasteControl,
-          onPasteText: _deliverPastedText,
-          onFallbackPaste: _paste,
+          onPressed: _paste,
         );
       case TerminalKeyboardAction.upload:
         return _buildUploadKey();
@@ -718,19 +709,16 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     _focusTerminal();
   }
 
-  void _deliverPastedText(String? text) {
-    if (text != null && text.isNotEmpty) {
-      controller.paste(text);
-    }
-    _focusTerminal();
-  }
-
   Future<void> _paste() async {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     if (!mounted) {
       return;
     }
-    _deliverPastedText(data?.text);
+    final text = data?.text;
+    if (text != null && text.isNotEmpty) {
+      controller.paste(text);
+    }
+    _focusTerminal();
   }
 
   void _focusTerminal() {
