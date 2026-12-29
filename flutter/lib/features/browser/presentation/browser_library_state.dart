@@ -104,6 +104,9 @@ class BrowserLibraryState extends ChangeNotifier {
     String? title,
     String? iconDataUrl,
   }) async {
+    if (_disposed) {
+      return;
+    }
     final trimmed = url.trim();
     if (trimmed.isEmpty) {
       return;
@@ -134,6 +137,9 @@ class BrowserLibraryState extends ChangeNotifier {
 
   /// Unpins the bookmark for [url]. An unknown URL is a no-op.
   Future<void> removeBookmark(String url) async {
+    if (_disposed) {
+      return;
+    }
     final before = _bookmarks.length;
     final target = normalizeBrowserSlotUrl(url);
     _bookmarks.removeWhere(
@@ -163,6 +169,9 @@ class BrowserLibraryState extends ChangeNotifier {
     required String newUrl,
     required bool standalone,
   }) async {
+    if (_disposed) {
+      return;
+    }
     final index = _bookmarks.indexWhere((bookmark) => bookmark.url == url);
     if (index == -1) {
       return;
@@ -218,7 +227,7 @@ class BrowserLibraryState extends ChangeNotifier {
 
   /// Drops [url] from the recents. An unknown URL is a no-op.
   Future<void> removeRecent(String url) async {
-    if (!_recent.remove(url)) {
+    if (_disposed || !_recent.remove(url)) {
       return;
     }
     if (!_disposed) {
@@ -229,7 +238,7 @@ class BrowserLibraryState extends ChangeNotifier {
 
   /// Drops every recent URL, keeping the bookmarks.
   Future<void> clearRecents() async {
-    if (_recent.isEmpty) {
+    if (_disposed || _recent.isEmpty) {
       return;
     }
     _recent.clear();
@@ -259,6 +268,9 @@ class BrowserLibraryState extends ChangeNotifier {
   }
 
   Future<void> _persistBookmarks() async {
+    if (_disposed) {
+      return;
+    }
     final storage = _storage;
     if (storage == null) {
       return;
@@ -267,6 +279,9 @@ class BrowserLibraryState extends ChangeNotifier {
   }
 
   Future<void> _persistRecents() async {
+    if (_disposed) {
+      return;
+    }
     final storage = _storage;
     if (storage == null) {
       return;
@@ -289,6 +304,9 @@ class BrowserLibraryState extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) {
+      return;
+    }
     _disposed = true;
     super.dispose();
   }
