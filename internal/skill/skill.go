@@ -8,15 +8,22 @@
 package skill
 
 import (
+	"bytes"
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"tunn.sh/internal/atomicfile"
 )
 
 //go:embed SKILL.md
 var markdown string
+
+// symlinkFn is os.Symlink, a test seam for forcing copy-fallback mode on Unix.
+var symlinkFn = os.Symlink
 
 // ValidRoom reports whether room is a safe, well-formed room ID: non-empty,
 // at most 64 bytes, containing only ASCII lowercase letters a-z, digits 0-9,
@@ -59,17 +66,18 @@ func InstallRoom(room string) error {
 // (~/.agents/skills/tunn/SKILL.md) and refreshes per-agent links where those
 // agents are installed. Clients should call InstallRoom so the embedded
 // SKILL.md is rendered locally from a validated room ID rather than accepting
-// raw markdown from the server. The main file is written through a unique temp
-// file in the target directory and renamed into place, so a reader never sees a
-// half-written skill and concurrent installs cannot clash. It is idempotent and
-// runs on every connect/sync.
+// raw markdown from the server. Unchanged files are left untouched and changed
+// files are replaced atomically via atomicfile.WriteManaged, so concurrent
+// readers never see a half-written skill or an os.RemoveAll gap. It is
+// idempotent and runs on every connect/sync.
 func Install(content string) error {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return err
 	}
+	want := []byte(content)
 	main := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
-	if err := writeFileAtomic(main, []byte(content), 0o644); err != nil {
+	if err := writeSkillIfChanged(main, want); err != nil {
 		return err
 	}
 	for _, dir := range []string{
@@ -80,7 +88,7 @@ func Install(content string) error {
 		if _, err := os.Stat(filepath.Dir(filepath.Dir(dir))); err != nil {
 			continue
 		}
-		if err := linkOrCopy(dir, filepath.Dir(main)); err != nil {
+		if err := linkOrCopy(dir, filepath.Dir(main), want); err != nil {
 			return err
 		}
 	}
@@ -125,8 +133,10 @@ func UninstallIn(home string) (removed bool, err error) {
 }
 
 // linkOrCopy makes dir a symlink to srcDir, falling back to a copy of
-// srcDir/SKILL.md when symlinks are unavailable.
-func linkOrCopy(dir, srcDir string) error {
+// SKILL.md when symlinks are unavailable. When dir is already a regular
+// directory (copy-fallback mode), it updates dir/SKILL.md atomically in place
+// without calling os.RemoveAll(dir) or re-attempting os.Symlink.
+func linkOrCopy(dir, srcDir string, content []byte) error {
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return err
 	}
@@ -134,56 +144,43 @@ func linkOrCopy(dir, srcDir string) error {
 	if err != nil {
 		rel = srcDir
 	}
-	if target, err := os.Readlink(dir); err == nil && target == rel {
-		return nil
-	}
-	if _, err := os.Lstat(dir); err == nil {
-		if err := os.RemoveAll(dir); err != nil {
-			return err
+	if fi, err := os.Lstat(dir); err == nil {
+		if isRegularDir(dir, fi) {
+			return writeSkillIfChanged(filepath.Join(dir, "SKILL.md"), content)
 		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if target, rerr := os.Readlink(dir); rerr == nil && target == rel {
+				if _, serr := os.Stat(filepath.Join(dir, "SKILL.md")); serr == nil {
+					return nil
+				}
+			}
+		}
+		// Broken/mismatched symlink, junction, or stray non-directory file.
+		// Try os.Remove first so Windows junctions and symlinks are removed
+		// cleanly without recursing into their targets.
+		if rerr := os.Remove(dir); rerr != nil {
+			if rerr := os.RemoveAll(dir); rerr != nil {
+				return rerr
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	if err := os.Symlink(rel, dir); err == nil {
+	if err := symlinkFn(rel, dir); err == nil {
 		return nil
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	b, err := os.ReadFile(filepath.Join(srcDir, "SKILL.md"))
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(filepath.Join(dir, "SKILL.md"), b, 0o644)
+	return writeSkillIfChanged(filepath.Join(dir, "SKILL.md"), content)
 }
 
-// writeFileAtomic writes b to path through a unique temp file in the same
-// directory, then renames it into place (atomic), so a reader never sees a
-// half-written file and two writers cannot collide on a fixed temp name.
-func writeFileAtomic(path string, b []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+func writeSkillIfChanged(path string, content []byte) error {
+	if cur, err := atomicfile.ReadFile(path); err == nil && bytes.Equal(cur, content) {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, "SKILL.md.*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Chmod(tmp, mode); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return atomicfile.WriteManaged(path, "SKILL.md.*.tmp", content, 0o644)
 }

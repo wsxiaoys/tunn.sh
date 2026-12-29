@@ -10,9 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
+
+	"tunn.sh/internal/flock"
 )
 
 func shaOf(b []byte) string {
@@ -745,5 +750,185 @@ func TestDownloadRefusesUntrustedAndFallbackWhenPinned(t *testing.T) {
 	}
 	if preflightCalls != 0 {
 		t.Errorf("Preflight ran %d times on rejected downloads, want 0", preflightCalls)
+	}
+}
+
+func TestReplaceFileSamePIDUniqueBackupNames(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dst := filepath.Join(dir, BinaryName())
+	if err := os.WriteFile(dst, []byte("v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var backups []string
+	var mu sync.Mutex
+	busyErr := syscall.EPERM
+	rename := func(oldpath, newpath string) error {
+		if oldpath != dst && newpath == dst {
+			if _, err := os.Stat(dst); err == nil {
+				return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: busyErr}
+			}
+		}
+		if oldpath == dst && strings.HasPrefix(filepath.Base(newpath), BinaryName()+".old.") {
+			mu.Lock()
+			backups = append(backups, newpath)
+			mu.Unlock()
+		}
+		return os.Rename(oldpath, newpath)
+	}
+
+	// Two consecutive same-PID fallback swaps must generate distinct
+	// <dst>.old.<pid>.<hex> backup names.
+	for i, body := range []string{"v2", "v3"} {
+		src := filepath.Join(dir, "tunn.dl."+strconv.Itoa(i))
+		if err := os.WriteFile(src, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ReplaceFileWith(src, dst, rename); err != nil {
+			t.Fatalf("swap %d failed: %v", i, err)
+		}
+	}
+	if len(backups) != 2 {
+		t.Fatalf("recorded %d backups, want 2: %v", len(backups), backups)
+	}
+	if backups[0] == backups[1] {
+		t.Fatalf("same-PID replacements collided on backup name %q", backups[0])
+	}
+	wantPrefix := dst + ".old." + strconv.Itoa(os.Getpid()) + "."
+	for _, b := range backups {
+		if !strings.HasPrefix(b, wantPrefix) || len(b) <= len(wantPrefix) {
+			t.Errorf("backup %q does not match %q<hex>", b, wantPrefix)
+		}
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != "v3" {
+		t.Fatalf("final dst = %q (err=%v), want v3", got, err)
+	}
+}
+
+func TestReplaceFileConcurrentLockProtectsRollbackBackup(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dst := filepath.Join(dir, BinaryName())
+	if err := os.WriteFile(dst, []byte("v1-orig"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcA := filepath.Join(dir, "tunn.dl.a")
+	srcB := filepath.Join(dir, "tunn.dl.b")
+	if err := os.WriteFile(srcA, []byte("v2-fail"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcB, []byte("v2-ok"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	movedAside := make(chan string, 1)
+	releaseA := make(chan struct{})
+	renameA := func(oldpath, newpath string) error {
+		if oldpath == srcA && newpath == dst {
+			if _, err := os.Stat(dst); err == nil {
+				return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EPERM}
+			}
+			// Wait while holding .update.lock with active rollback backup on disk,
+			// then fail so ReplaceFileWith must roll back bak -> dst.
+			<-releaseA
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EPERM}
+		}
+		if oldpath == dst && strings.HasPrefix(filepath.Base(newpath), BinaryName()+".old.") {
+			if err := os.Rename(oldpath, newpath); err != nil {
+				return err
+			}
+			movedAside <- newpath
+			return nil
+		}
+		return os.Rename(oldpath, newpath)
+	}
+
+	errA := make(chan error, 1)
+	go func() {
+		errA <- ReplaceFileWith(srcA, dst, renameA)
+	}()
+
+	bakPath := <-movedAside
+
+	// While Worker A holds .update.lock mid-swap, CleanupStaleBackups must NOT
+	// delete Worker A's active rollback backup.
+	CleanupStaleBackups(dir)
+	if _, err := os.Stat(bakPath); err != nil {
+		t.Fatalf("CleanupStaleBackups deleted active rollback backup %s mid-swap: %v", bakPath, err)
+	}
+
+	// Start concurrent Worker B: it must block on .update.lock until Worker A
+	// finishes rolling back dst and releases the lock.
+	bEntered := make(chan struct{}, 1)
+	errB := make(chan error, 1)
+	go func() {
+		errB <- ReplaceFileWith(srcB, dst, func(oldpath, newpath string) error {
+			select {
+			case bEntered <- struct{}{}:
+			default:
+			}
+			return os.Rename(oldpath, newpath)
+		})
+	}()
+
+	select {
+	case <-bEntered:
+		t.Fatal("Worker B entered rename while Worker A still held .update.lock")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Release Worker A: it fails srcA->dst and restores bakPath->dst cleanly.
+	close(releaseA)
+	if err := <-errA; !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("Worker A err = %v, want EPERM", err)
+	}
+	if err := <-errB; err != nil {
+		t.Fatalf("Worker B err = %v, want nil", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != "v2-ok" {
+		t.Fatalf("final dst = %q (err=%v), want v2-ok", got, err)
+	}
+}
+
+func TestCleanupStaleBackups(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dst := filepath.Join(dir, BinaryName())
+	keep := filepath.Join(dir, "unrelated.dat")
+	stale1 := dst + ".old"
+	stale2 := dst + ".old.12345.aabbccddeeff"
+	for _, f := range []string{dst, keep, stale1, stale2} {
+		if err := os.WriteFile(f, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// While .update.lock is held, CleanupStaleBackups skips without blocking.
+	guard, err := flock.Lock(updateLockPath(dst), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	CleanupStaleBackups(dir)
+	for _, f := range []string{stale1, stale2} {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("CleanupStaleBackups deleted %s while .update.lock was held", f)
+		}
+	}
+	_ = guard.Release()
+
+	// Once unlocked, CleanupStaleBackups deletes stale backups and keeps live files.
+	CleanupStaleBackups(dir)
+	for _, f := range []string{stale1, stale2} {
+		if _, err := os.Stat(f); !os.IsNotExist(err) {
+			t.Fatalf("stale backup %s remained after CleanupStaleBackups: %v", f, err)
+		}
+	}
+	for _, f := range []string{dst, keep} {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("live file %s was unexpectedly removed: %v", f, err)
+		}
 	}
 }

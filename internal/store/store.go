@@ -25,6 +25,7 @@ import (
 
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/proto"
 )
 
@@ -795,19 +796,7 @@ func (s *Local) writeLocked(r *Room) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(s.dir, ".room-*.json.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), filepath.Join(s.dir, RoomFile(r.ID)))
+	return atomicfile.Write(filepath.Join(s.dir, RoomFile(r.ID)), ".room-*.json.tmp", b, 0o600)
 }
 
 // encodeRoom is the stored form of a room, shared by every provider: a

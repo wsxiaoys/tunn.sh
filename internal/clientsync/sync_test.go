@@ -720,3 +720,27 @@ func TestRunAndDownloadBinaryPassTargetProxyCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestRunCleansStaleBackupsBeforeCooldown(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	ssh := []string{testExe(t), syncTestHelperArg + "touch", marker, "--"}
+	if err := writeStamp(filepath.Join(dir, "sync.stamp"), stamp{last: time.Now().Unix(), failures: 0}); err != nil {
+		t.Fatal(err)
+	}
+	staleBak := filepath.Join(dir, selfupdate.BinaryName()+".old.4242.aabbccddeeff")
+	if err := os.WriteFile(staleBak, []byte("stale-old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: ssh}); err != nil {
+		t.Fatalf("Run within cooldown = %v, want nil", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Error("Run ran ssh within the cooldown")
+	}
+	if _, err := os.Stat(staleBak); !os.IsNotExist(err) {
+		t.Errorf("stale backup %s was not cleaned up before cooldown early-return", staleBak)
+	}
+}

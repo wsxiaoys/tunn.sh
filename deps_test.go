@@ -336,6 +336,8 @@ func TestProtoStdlibOnly(t *testing.T) {
 	// and cmd/libtunn's closure, so no target grows a dependency it did not
 	// already have. The rest of the package's dependencies stay enforced.
 	modAllowed := map[string][]string{
+		"./internal/atomicfile": {"golang.org/x/sys"},
+		"./internal/skill":      {"golang.org/x/sys"},
 		"./internal/netmon":     {"golang.org/x/sys"},
 		"./internal/proto":      {"golang.org/x/crypto", "golang.org/x/sys"},
 		"./internal/flock":      {"golang.org/x/sys"},

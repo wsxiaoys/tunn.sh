@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/flock"
@@ -92,6 +93,10 @@ func Run(ctx context.Context, cfg Config) error {
 		return nil
 	}
 	defer guard.Release()
+
+	// Reclaim unlocked .old.* self-update backups on startup even before the
+	// cooldown early-return so caller-only Windows hosts do not leak binaries.
+	selfupdate.CleanupStaleBackups(dir)
 
 	stampPath := filepath.Join(state, "sync.stamp")
 	st := readStamp(stampPath)
@@ -195,7 +200,7 @@ func due(s stamp, now time.Time) bool {
 }
 
 func readStamp(path string) stamp {
-	b, err := os.ReadFile(path)
+	b, err := atomicfile.ReadFile(path)
 	if err != nil {
 		return stamp{}
 	}
@@ -211,22 +216,8 @@ func readStamp(path string) stamp {
 }
 
 func writeStamp(path string, s stamp) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, "sync.stamp.*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	if _, err := fmt.Fprintf(f, "%d %d\n", s.last, s.failures); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
+	data := []byte(fmt.Sprintf("%d %d\n", s.last, s.failures))
+	return atomicfile.WriteManaged(path, "sync.stamp.*.tmp", data, 0o644)
 }
 
 // eligible reports whether the running executable is the sync-managed binary

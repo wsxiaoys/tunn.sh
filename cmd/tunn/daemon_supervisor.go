@@ -26,6 +26,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/link/listener"
@@ -202,6 +203,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			return exitErr
 		}
 		defer lock.Release()
+		selfupdate.CleanupStaleBackups(env.CacheDir())
 	}
 
 	watchCtx := parentCtx

@@ -6,6 +6,7 @@ package selfupdate
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/flock"
 	"tunn.sh/internal/winconsole"
 )
 
@@ -222,23 +224,73 @@ func ReplaceFile(src, dst string) error {
 	return ReplaceFileWith(src, dst, os.Rename)
 }
 
+func updateLockPath(dst string) string {
+	return filepath.Join(filepath.Dir(dst), filepath.Base(dst)+".update.lock")
+}
+
+func uniqueBackupPath(dst string) string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%s.old.%d.%x", dst, os.Getpid(), time.Now().UnixNano())
+	}
+	return dst + ".old." + strconv.Itoa(os.Getpid()) + "." + hex.EncodeToString(b[:])
+}
+
+func isBackupName(base, name string) bool {
+	return name == base+".old" || strings.HasPrefix(name, base+".old.")
+}
+
+func hasStaleBackups(dst string) bool {
+	dir := filepath.Dir(dst)
+	base := filepath.Base(dst)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if isBackupName(base, e.Name()) {
+			return true
+		}
+	}
+	return false
+}
+
 // removeStaleBackups best-effort deletes dst.old and any dst.old.* files in
 // dst's directory, ignoring failures (e.g. a locked binary on Windows).
+// Callers MUST hold updateLockPath(dst) so an active concurrent swap's
+// rollback backup is never removed mid-flight.
 func removeStaleBackups(dst string) {
 	dir := filepath.Dir(dst)
 	base := filepath.Base(dst)
-	oldExact := base + ".old"
-	oldPrefix := base + ".old."
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		name := e.Name()
-		if name == oldExact || strings.HasPrefix(name, oldPrefix) {
-			_ = os.Remove(filepath.Join(dir, name))
+		if isBackupName(base, e.Name()) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
+}
+
+// CleanupStaleBackups best-effort deletes unlocked .old and .old.* backup
+// binaries in cacheDir under a non-blocking .update.lock try-lock. If another
+// process holds .update.lock (an active binary swap), CleanupStaleBackups
+// returns immediately without touching any backup file.
+func CleanupStaleBackups(cacheDir string) {
+	if cacheDir == "" {
+		return
+	}
+	dst := filepath.Join(cacheDir, BinaryName())
+	if !hasStaleBackups(dst) {
+		return
+	}
+	guard, err := flock.TryLock(updateLockPath(dst), 0o644)
+	if err != nil {
+		return
+	}
+	defer guard.Release()
+	removeStaleBackups(dst)
 }
 
 // ReplaceFileWith is ReplaceFile with a caller-supplied rename function (for
@@ -247,7 +299,13 @@ func ReplaceFileWith(src, dst string, rename func(oldpath, newpath string) error
 	if rename == nil {
 		rename = os.Rename
 	}
-	err := rename(src, dst)
+	guard, err := flock.Lock(updateLockPath(dst), 0o644)
+	if err != nil {
+		return fmt.Errorf("selfupdate: lock: %w", err)
+	}
+	defer guard.Release()
+
+	err = rename(src, dst)
 	if err == nil {
 		removeStaleBackups(dst)
 		return nil
@@ -256,11 +314,12 @@ func ReplaceFileWith(src, dst string, rename func(oldpath, newpath string) error
 		return err
 	}
 	// Move the existing binary aside to a per-attempt unique backup name,
-	// install the new one, then best-effort remove stale backups. Using a
-	// unique name avoids colliding with a locked leftover .old file on Windows.
+	// install the new one, then best-effort remove stale backups while holding
+	// .update.lock. Using <dst>.old.<pid>.<rand-hex> avoids colliding with
+	// locked backups from earlier attempts by the same or another PID.
 	// If the move-aside fails (e.g. dst does not exist) there is nothing to
 	// restore, so surface the original rename error.
-	bak := dst + ".old." + strconv.Itoa(os.Getpid())
+	bak := uniqueBackupPath(dst)
 	if rerr := rename(dst, bak); rerr != nil {
 		return err
 	}
@@ -386,7 +445,7 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 	}
 
 	dst := filepath.Join(cfg.CacheDir, BinaryName())
-	removeStaleBackups(dst)
+	CleanupStaleBackups(cfg.CacheDir)
 
 	f, err := os.CreateTemp(cfg.CacheDir, tempPatternFor(runtime.GOOS))
 	if err != nil {
