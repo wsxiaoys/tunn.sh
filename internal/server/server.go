@@ -253,6 +253,7 @@ func New(cfg Config) (*Server, error) {
 	s.initMetrics(cfg, m)
 	s.Mesh.OnRoomChanged(s.callers.recheck)
 	s.Expose.WatchRoomChanges(s.Mesh)
+	s.Expose.WatchExposeRevokes(s.Mesh)
 	s.Mesh.SetSignalHandler(s.ServeSignalStream)
 	s.sweepStop = s.callers.sweep(callerSweepInterval)
 	// A node is told which client build the server serves for its platform;

@@ -205,6 +205,7 @@ type cliDeps struct {
 	ExposeInitialWait         time.Duration
 	ExposeForegroundStart     exposeStarter
 	ExposeForegroundSignalCtx func() (context.Context, context.CancelFunc)
+	FetchRoomExposes          func(ctx context.Context, relay string) ([]exposeRoomRoute, error)
 
 	Daemon     daemonDeps
 	ExitSigner exitSignerDeps
@@ -238,6 +239,7 @@ func defaultCLIDeps() cliDeps {
 		InWindowsUserPath:         inWindowsUserPath,
 		ExposeInitialWait:         5 * time.Second,
 		ExposeForegroundSignalCtx: defaultExposeForegroundSignalCtx,
+		FetchRoomExposes:          defaultFetchRoomExposes,
 		Daemon: daemonDeps{
 			RunNode:         node.Run,
 			RunSignal:       cli.RunSignalProxyPersistent,

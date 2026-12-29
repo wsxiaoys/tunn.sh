@@ -460,7 +460,7 @@ func TestRedisLeaseTTLRefreshTakeoverAndCloseCleanup(t *testing.T) {
 		RoomID:    "lucky-ibis-234567",
 		Name:      "web",
 		MemberKey: key,
-		OnClose: func() {
+		OnClose: func(expose.CloseReason) {
 			closed1.Add(1)
 			// Re-entrant calls into registry must never deadlock.
 			if lbl, err := reg.BuildHostLabel("lucky-ibis-234567", "web"); err == nil {
@@ -477,7 +477,7 @@ func TestRedisLeaseTTLRefreshTakeoverAndCloseCleanup(t *testing.T) {
 		RoomID:    "lucky-ibis-234567",
 		Name:      "api",
 		MemberKey: key,
-		OnClose:   func() { closed2.Add(1) },
+		OnClose:   func(expose.CloseReason) { closed2.Add(1) },
 	})
 	if err != nil {
 		t.Fatalf("Register rt2: %v", err)
@@ -604,7 +604,7 @@ func TestMemberRevocationAndRestrictionLocalMesh(t *testing.T) {
 			RoomID:    roomID,
 			Name:      name,
 			MemberKey: memberKey,
-			OnClose:   func() { closes.Add(1) },
+			OnClose:   func(expose.CloseReason) { closes.Add(1) },
 		})
 		if err != nil {
 			t.Fatalf("Register(%q, %q): %v", roomID, name, err)
@@ -758,7 +758,7 @@ func TestMemberRevocationAndRestrictionCrossEdgeRedis(t *testing.T) {
 		RoomID:    room.ID,
 		Name:      "devapp",
 		MemberKey: dev2Key,
-		OnClose:   func() { devClosed.Add(1) },
+		OnClose:   func(expose.CloseReason) { devClosed.Add(1) },
 	})
 	if err != nil {
 		t.Fatalf("Register devRt: %v", err)
@@ -767,7 +767,7 @@ func TestMemberRevocationAndRestrictionCrossEdgeRedis(t *testing.T) {
 		RoomID:    room.ID,
 		Name:      "nodeapp",
 		MemberKey: node1Key,
-		OnClose:   func() { nodeClosed.Add(1) },
+		OnClose:   func(expose.CloseReason) { nodeClosed.Add(1) },
 	})
 	if err != nil {
 		t.Fatalf("Register nodeRt: %v", err)
@@ -836,7 +836,7 @@ func TestRecheckKeepsRoutesOnStoreOutage(t *testing.T) {
 		RoomID:    "quiet-newt-345678",
 		Name:      "web",
 		MemberKey: testKey(t),
-		OnClose:   func() { closed.Add(1) },
+		OnClose:   func(expose.CloseReason) { closed.Add(1) },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -938,7 +938,7 @@ func TestPendingRouteHiddenUntilActivateAndStillRevoked(t *testing.T) {
 		Name:      "admin",
 		MemberKey: memberKey,
 		Pending:   true,
-		OnClose:   func() { closed.Store(true) },
+		OnClose:   func(expose.CloseReason) { closed.Store(true) },
 	})
 	if err != nil {
 		t.Fatalf("Register second pending: %v", err)
@@ -1000,7 +1000,7 @@ func TestSameMemberLocalTakeoverAndDifferentMemberConflict(t *testing.T) {
 				RoomID:    roomID,
 				Name:      "web",
 				MemberKey: member1,
-				OnClose: func() {
+				OnClose: func(expose.CloseReason) {
 					oldClosed.Add(1)
 					// Re-entrant UnregisterRoute on the replaced route must be a safe no-op.
 					if rt1 != nil && reg.UnregisterRoute(rt1) {
@@ -1018,7 +1018,7 @@ func TestSameMemberLocalTakeoverAndDifferentMemberConflict(t *testing.T) {
 				RoomID:    strings.ToUpper(roomID),
 				Name:      "WEB",
 				MemberKey: member1,
-				OnClose:   func() { newClosed.Add(1) },
+				OnClose:   func(expose.CloseReason) { newClosed.Add(1) },
 			})
 			if err != nil {
 				t.Fatalf("same-member takeover Register: %v", err)
@@ -1112,7 +1112,7 @@ func TestRedisCrossEdgeSameMemberTakeoverAndConflict(t *testing.T) {
 		RoomID:    roomID,
 		Name:      "app",
 		MemberKey: member1,
-		OnClose:   func() { closedA.Add(1) },
+		OnClose:   func(expose.CloseReason) { closedA.Add(1) },
 	})
 	if err != nil {
 		t.Fatalf("edgeA Register: %v", err)
@@ -1183,7 +1183,7 @@ func TestRedisCrossEdgeSameMemberTakeoverAndConflict(t *testing.T) {
 		RoomID:    roomID,
 		Name:      "api",
 		MemberKey: member1,
-		OnClose:   func() { closedA2.Add(1) },
+		OnClose:   func(expose.CloseReason) { closedA2.Add(1) },
 	})
 	if err != nil {
 		t.Fatalf("edgeA Register api: %v", err)
@@ -1273,7 +1273,7 @@ func TestRedisErrorDuringLocalTakeoverKeepsExistingRoute(t *testing.T) {
 		RoomID:    roomID,
 		Name:      "web",
 		MemberKey: member,
-		OnClose:   func() { closed.Add(1) },
+		OnClose:   func(expose.CloseReason) { closed.Add(1) },
 	})
 	if err != nil {
 		t.Fatalf("Register rt1: %v", err)
@@ -1316,5 +1316,247 @@ func TestRedisErrorDuringLocalTakeoverKeepsExistingRoute(t *testing.T) {
 	}
 	if closed.Load() != 0 {
 		t.Fatalf("rt1 unexpectedly closed on RefreshLeases after recovery")
+	}
+}
+
+func TestLocalConflictErrorListByRoomAndRevoke(t *testing.T) {
+	t.Parallel()
+
+	reg := expose.New(t.Context(), expose.Options{HostKey: testHostKey, SweepInterval: -1})
+	defer reg.Close()
+
+	keyA := testKey(t)
+	keyB := testKey(t)
+	const room1 = "amber-otter-3k9m2a"
+	const room2 = "brisk-fox-234567"
+
+	var gotReason expose.CloseReason
+	var closed atomic.Int32
+	rt1, err := reg.Register(expose.RegisterParams{
+		RoomID:    room1,
+		Name:      "web",
+		MemberKey: keyA,
+		OnClose: func(reason expose.CloseReason) {
+			gotReason = reason
+			closed.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Register web: %v", err)
+	}
+	if _, err := reg.Register(expose.RegisterParams{
+		RoomID:    room1,
+		Name:      "api",
+		MemberKey: keyB,
+	}); err != nil {
+		t.Fatalf("Register api: %v", err)
+	}
+	// Pending route is not returned by local ListByRoom until activated.
+	if _, err := reg.Register(expose.RegisterParams{
+		RoomID:    room1,
+		Name:      "pending-app",
+		MemberKey: keyB,
+		Pending:   true,
+	}); err != nil {
+		t.Fatalf("Register pending: %v", err)
+	}
+	if _, err := reg.Register(expose.RegisterParams{
+		RoomID:    room2,
+		Name:      "other",
+		MemberKey: keyB,
+	}); err != nil {
+		t.Fatalf("Register other room: %v", err)
+	}
+
+	// Conflict returns *ConflictError with same-room MemberKey and unwraps to ErrConflict.
+	_, err = reg.Register(expose.RegisterParams{
+		RoomID:    room1,
+		Name:      "WEB",
+		MemberKey: keyB,
+	})
+	if !errors.Is(err, expose.ErrConflict) {
+		t.Fatalf("conflict err = %v, want ErrConflict", err)
+	}
+	var ce *expose.ConflictError
+	if !errors.As(err, &ce) {
+		t.Fatalf("conflict err = %T, want *expose.ConflictError", err)
+	}
+	if ce.HostLabel != rt1.HostLabel || ce.Name != "web" || ce.MemberKey != keyA {
+		t.Fatalf("ConflictError = %+v, want label=%q name=web memberKey=%q", ce, rt1.HostLabel, keyA)
+	}
+
+	// ListByRoom returns sorted active routes for room1 only.
+	routes, err := reg.ListByRoom(t.Context(), room1)
+	if err != nil {
+		t.Fatalf("ListByRoom: %v", err)
+	}
+	if len(routes) != 2 || routes[0].Name != "api" || routes[1].Name != "web" {
+		t.Fatalf("ListByRoom(room1) = %+v, want [api, web]", routes)
+	}
+
+	// Revoke removes route and delivers CloseReason{Revoked: true, RevokedBy: ...}.
+	found, err := reg.Revoke(t.Context(), room1, "web", `device "laptop"`)
+	if err != nil || !found {
+		t.Fatalf("Revoke(web) = (%v, %v), want (true, nil)", found, err)
+	}
+	if closed.Load() != 1 || !gotReason.Revoked || gotReason.RevokedBy != `device "laptop"` {
+		t.Fatalf("OnClose = (count=%d, reason=%+v), want revoked by device laptop", closed.Load(), gotReason)
+	}
+	found, err = reg.Revoke(t.Context(), room1, "web", `device "laptop"`)
+	if err != nil || found {
+		t.Fatalf("second Revoke(web) = (%v, %v), want (false, nil)", found, err)
+	}
+}
+
+func TestRedisRoomIndexListByRoomPruneAndCrossEdgeRevoke(t *testing.T) {
+	t.Parallel()
+
+	mr := miniredis.RunT(t)
+	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = c.Close() })
+
+	stA := store.NewCache(store.NewRedis(c, "edge-a"))
+	stB := store.NewCache(store.NewRedis(c, "edge-b"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	meshA := mesh.NewRedis(ctx, stA, c, "edge-a", "10.0.0.1:7000", "sea")
+	meshB := mesh.NewRedis(ctx, stB, c, "edge-b", "10.0.0.2:7000", "iad")
+
+	regA := expose.New(ctx, expose.Options{
+		HostKey:       testHostKey,
+		Redis:         c,
+		EdgeID:        "edge-a",
+		EdgeAddr:      "10.0.0.1:7000",
+		LeaseTTL:      10 * time.Second,
+		LeaseRefresh:  time.Hour,
+		SweepInterval: -1,
+	})
+	defer regA.Close()
+	regA.WatchExposeRevokes(meshA)
+
+	regB := expose.New(ctx, expose.Options{
+		HostKey:       testHostKey,
+		Redis:         c,
+		EdgeID:        "edge-b",
+		EdgeAddr:      "10.0.0.2:7000",
+		LeaseTTL:      10 * time.Second,
+		LeaseRefresh:  time.Hour,
+		SweepInterval: -1,
+	})
+	defer regB.Close()
+	regB.WatchExposeRevokes(meshB)
+
+	// Wait for both Redis pub/sub subscriptions to be live.
+	waitFor(t, "pubsub subscribers", func() bool {
+		m, err := c.PubSubNumSub(t.Context(), store.RedisEvents).Result()
+		return err == nil && m[store.RedisEvents] >= 2
+	})
+
+	const roomID = "amber-otter-3k9m2a"
+	keyA := testKey(t)
+	keyB := testKey(t)
+
+	var revokeMu sync.Mutex
+	var revokedReason expose.CloseReason
+	var closedA atomic.Int32
+	rtA, err := regA.Register(expose.RegisterParams{
+		RoomID:    roomID,
+		Name:      "fct",
+		MemberKey: keyA,
+		OnClose: func(reason expose.CloseReason) {
+			revokeMu.Lock()
+			revokedReason = reason
+			revokeMu.Unlock()
+			closedA.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("regA.Register(fct): %v", err)
+	}
+
+	// Verify Redis ZSET index and unchanged Lease JSON schema (no owner_name).
+	idxKey := expose.RedisRoomExposesKey(roomID)
+	members, err := mr.ZMembers(idxKey)
+	if err != nil || len(members) != 1 || members[0] != rtA.HostLabel {
+		t.Fatalf("ZMembers(%s) = (%v, %v), want [%s]", idxKey, members, err, rtA.HostLabel)
+	}
+	rawLease, err := mr.Get(expose.RedisLeaseKey(rtA.HostLabel))
+	if err != nil {
+		t.Fatalf("Get lease: %v", err)
+	}
+	var leaseMap map[string]any
+	if err := json.Unmarshal([]byte(rawLease), &leaseMap); err != nil {
+		t.Fatalf("unmarshal lease: %v", err)
+	}
+	if _, hasOwnerName := leaseMap["owner_name"]; hasOwnerName {
+		t.Fatalf("lease JSON unexpectedly contains owner_name: %s", rawLease)
+	}
+
+	// Cross-edge conflict returns *ConflictError with MemberKey from Redis lease.
+	_, err = regB.Register(expose.RegisterParams{
+		RoomID:    roomID,
+		Name:      "fct",
+		MemberKey: keyB,
+	})
+	var ce *expose.ConflictError
+	if !errors.As(err, &ce) || !errors.Is(err, expose.ErrConflict) {
+		t.Fatalf("cross-edge conflict err = %v, want *ConflictError", err)
+	}
+	if ce.MemberKey != keyA || ce.HostLabel != rtA.HostLabel || ce.Name != "fct" {
+		t.Fatalf("cross-edge ConflictError = %+v, want member=%q label=%q name=fct", ce, keyA, rtA.HostLabel)
+	}
+
+	// Inject an expired-score ZSET member and a missing-lease stale ZSET member.
+	_, _ = c.ZAdd(t.Context(), idxKey,
+		redis.Z{Score: float64(time.Now().Unix() - 60), Member: "old-abcdefgh"},
+		redis.Z{Score: float64(time.Now().Unix() + 60), Member: "ghost-abcdefgh"},
+	).Result()
+
+	// ListByRoom on Edge B prunes both dead entries and returns only fct.
+	routes, err := regB.ListByRoom(t.Context(), roomID)
+	if err != nil {
+		t.Fatalf("regB.ListByRoom: %v", err)
+	}
+	if len(routes) != 1 || routes[0].Name != "fct" || routes[0].Lease.MemberKey != keyA {
+		t.Fatalf("regB.ListByRoom = %+v, want [fct owned by keyA]", routes)
+	}
+	members, err = mr.ZMembers(idxKey)
+	if err != nil || len(members) != 1 || members[0] != rtA.HostLabel {
+		t.Fatalf("ZMembers after prune = (%v, %v), want [%s]", members, err, rtA.HostLabel)
+	}
+
+	// RefreshLeases keeps ZSET index fresh.
+	if !regA.RefreshLeases() {
+		t.Fatal("regA.RefreshLeases() = false")
+	}
+
+	// Stale HandleRemoteRevoke with wrong owner token does NOT evict rtA.
+	regA.HandleRemoteRevoke(rtA.HostLabel, "wrong-token", `node "intruder"`)
+	if closedA.Load() != 0 || regA.Count() != 1 {
+		t.Fatalf("wrong-token HandleRemoteRevoke evicted active route (closed=%d, count=%d)", closedA.Load(), regA.Count())
+	}
+
+	// Cross-edge Revoke from Edge B deletes Redis lease + ZSET and publishes expose.revoke to Edge A.
+	found, err := regB.Revoke(t.Context(), roomID, "fct", `node "devbox"`)
+	if err != nil || !found {
+		t.Fatalf("regB.Revoke(fct) = (%v, %v), want (true, nil)", found, err)
+	}
+	if mr.Exists(expose.RedisLeaseKey(rtA.HostLabel)) {
+		t.Fatal("Redis lease still exists after cross-edge Revoke")
+	}
+	waitFor(t, "edge A route evicted via expose.revoke", func() bool {
+		return closedA.Load() == 1 && regA.Count() == 0
+	})
+	revokeMu.Lock()
+	gotRev := revokedReason
+	revokeMu.Unlock()
+	if !gotRev.Revoked || gotRev.RevokedBy != `node "devbox"` {
+		t.Fatalf("edge A CloseReason = %+v, want Revoked=true RevokedBy=node devbox", gotRev)
+	}
+
+	// ListByRoom is now empty.
+	routes, err = regB.ListByRoom(t.Context(), roomID)
+	if err != nil || len(routes) != 0 {
+		t.Fatalf("post-revoke ListByRoom = (%+v, %v), want empty", routes, err)
 	}
 }

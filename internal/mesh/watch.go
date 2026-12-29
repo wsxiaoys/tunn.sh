@@ -161,6 +161,44 @@ func (m *Mesh) notifyRoomChanged(roomID string) {
 	}
 }
 
+// OnExposeRevoke registers fn to run when another edge publishes an
+// expose.revoke event on tunn:events.
+func (m *Mesh) OnExposeRevoke(fn func(hostLabel, ownerToken, by string)) {
+	if fn == nil {
+		return
+	}
+	m.exposeRevokeMu.Lock()
+	var next []func(hostLabel, ownerToken, by string)
+	if cur := m.exposeRevoke.Load(); cur != nil {
+		next = make([]func(hostLabel, ownerToken, by string), len(*cur)+1)
+		copy(next, *cur)
+		next[len(*cur)] = fn
+	} else {
+		next = []func(hostLabel, ownerToken, by string){fn}
+	}
+	m.exposeRevoke.Store(&next)
+	m.exposeRevokeMu.Unlock()
+}
+
+func (m *Mesh) notifyExposeRevoke(hostLabel, ownerToken, by string) {
+	hooks := m.exposeRevoke.Load()
+	if hooks == nil {
+		return
+	}
+	for _, fn := range *hooks {
+		fn(hostLabel, ownerToken, by)
+	}
+}
+
+// PublishExposeRevoke publishes an expose.revoke event on tunn:events so a
+// peer edge holding hostLabel tears down its session immediately.
+func (m *Mesh) PublishExposeRevoke(hostLabel, ownerToken, by string) {
+	if m == nil || hostLabel == "" {
+		return
+	}
+	m.events.exposeRevoke(hostLabel, ownerToken, by)
+}
+
 // dropSeen forgets key's last-seen record, so a key that is removed and later
 // re-added starts with no last-seen timestamp until it connects again.
 func (m *Mesh) dropSeen(key string) {

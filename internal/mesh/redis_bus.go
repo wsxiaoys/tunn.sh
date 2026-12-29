@@ -37,11 +37,12 @@ type redisBus struct {
 	pingTimeout  time.Duration
 
 	// Reactions to other edges' messages, set before run.
-	onRoomChanged func(roomID string, rev uint64, closed bool)
-	onKick        func(key string, olderThan epoch)
-	onNodeOnline  func(key string, l nodeLease)
-	onNodeOffline func(key string, e epoch) string
-	onLiveChanged func(roomID, fp string)
+	onRoomChanged  func(roomID string, rev uint64, closed bool)
+	onKick         func(key string, olderThan epoch)
+	onNodeOnline   func(key string, l nodeLease)
+	onNodeOffline  func(key string, e epoch) string
+	onLiveChanged  func(roomID, fp string)
+	onExposeRevoke func(hostLabel, ownerToken, by string)
 	// onResync runs on every (re)subscribe: messages may have been missed,
 	// so the edge re-reads what it depends on (there is no replay).
 	onResync func()
@@ -70,6 +71,24 @@ func (b *redisBus) liveChanged(roomID, fp string) {
 	payload, _ := json.Marshal(meshEvent{Type: eventLive, Edge: b.edgeID, Room: roomID, Key: fp})
 	if err := b.c.Publish(ctx, redisEvents, payload).Err(); err != nil {
 		slog.Warn("mesh redis publish live event failed", "room", roomID, "err", err)
+	}
+}
+
+func (b *redisBus) exposeRevoke(hostLabel, ownerToken, by string) {
+	if hostLabel == "" {
+		return
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	payload, _ := json.Marshal(meshEvent{
+		Type:       eventExposeRevoke,
+		Edge:       b.edgeID,
+		HostLabel:  hostLabel,
+		OwnerToken: ownerToken,
+		By:         by,
+	})
+	if err := b.c.Publish(ctx, redisEvents, payload).Err(); err != nil {
+		slog.Warn("mesh redis publish expose.revoke event failed", "host", hostLabel, "err", err)
 	}
 }
 
@@ -117,6 +136,10 @@ func (b *redisBus) handle(payload string) {
 	case eventLive:
 		if b.onLiveChanged != nil && ev.Room != "" {
 			b.onLiveChanged(ev.Room, ev.Key)
+		}
+	case eventExposeRevoke:
+		if b.onExposeRevoke != nil && ev.HostLabel != "" {
+			b.onExposeRevoke(ev.HostLabel, ev.OwnerToken, ev.By)
 		}
 	}
 }

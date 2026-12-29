@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -159,6 +160,8 @@ func TestExposeOnlyDaemonDoesNotForceEnableNode(t *testing.T) {
 // Node and Device are both disabled.
 func TestDisconnectAndDownKeepDaemonRunningForExpose(t *testing.T) {
 	statusEnv(t)
+	deps := withAppDeps(t)
+	deps.FetchRoomExposes = func(context.Context, string) ([]exposeRoomRoute, error) { return nil, nil }
 	dataDir := env.DataDir()
 
 	_, sockPath, daemonDone := startExposeTestDaemon(t, prefs.Prefs{
@@ -888,5 +891,444 @@ func TestStopCLIOfflineFallbackKeepsOrCleansService(t *testing.T) {
 		if !strings.Contains(errb.String(), "tunn.sh: removed test service") {
 			t.Fatalf("offline disconnect stderr = %q, want disconnect action output", errb.String())
 		}
+	})
+}
+
+// TestExposeAddRollbackOnDeterministicErrorAndKeepRetryOnNetworkError verifies:
+//   - Deterministic server failures (conflict, restricted, disabled, invalid_name)
+//     on `tunn expose` print exact diagnostics, exit non-zero, roll back newly
+//     added prefs.json rules (or restore previous rules on update), and stop the
+//     worker with zero ghost retries.
+//   - Transient network errors keep persistence + background retry intact.
+func TestExposeAddRollbackOnDeterministicErrorAndKeepRetryOnNetworkError(t *testing.T) {
+	statusEnv(t)
+	deps := withAppDeps(t)
+	deps.FetchRoomExposes = func(context.Context, string) ([]exposeRoomRoute, error) { return nil, nil }
+	deps.ExposeInitialWait = 2 * time.Second
+	dataDir := env.DataDir()
+
+	var attempts atomic.Int32
+	mode := atomic.Pointer[string]{}
+	setMode := func(m string) { mode.Store(&m) }
+	setMode("ok")
+
+	starter := func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+		attempts.Add(1)
+		p := newFakeExposeProc()
+		m := *mode.Load()
+		go func() {
+			switch m {
+			case "ok":
+				p.writeStdout(fmt.Sprintf("tunn.sh expose active:\n  https://%s-room.expose.example.com\nPress Ctrl-C to stop.\n", spec.Rule.Name))
+				<-ctx.Done()
+				p.finish(ctx.Err())
+			case "conflict":
+				p.writeStderr("Warning: remote port forwarding failed for listen port 80\n")
+				p.writeStderr(fmt.Sprintf(`tunn.sh: expose %q failed: already exposed by node "workstation-b" (https://%s-abcdefgh.expose.example.com)`+"\n", spec.Rule.Name, spec.Rule.Name))
+				p.finish(errors.New("exit status 1"))
+			case "restricted":
+				p.writeStderr("tunn.sh: permission denied (restricted nodes cannot expose public routes)\n")
+				p.finish(errors.New("exit status 1"))
+			case "network":
+				p.writeStderr("ssh: connect to host tunn.sh port 22: Network is unreachable\n")
+				p.finish(errors.New("exit status 255"))
+			}
+		}()
+		return p, nil
+	}
+
+	if err := prefs.Save(dataDir, prefs.Prefs{
+		SSHConfig: true,
+		Node:      prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
+		Expose:    []prefs.ExposeRule{{Name: "existing", Target: "127.0.0.1:4000"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		Mode:            daemonModeUnified,
+		PanelListenAddr: "127.0.0.1:0",
+		SkipLogFile:     true,
+		Deps: daemonDeps{
+			ExposeStart:  starter,
+			ExposeNetmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+		},
+	}, nil)
+	dc := newDaemonClient(sockPath)
+	waitForCond(t, 3*time.Second, "existing rule connected", func() bool {
+		l, err := dc.exposeList(context.Background())
+		return err == nil && len(l.Rules) == 1 && l.Rules[0].State == exposeStateConnected
+	})
+
+	// 1. New rule hits conflict -> exact stderr with owner, non-zero exit, rolled back from prefs & supervisor.
+	setMode("conflict")
+	attemptsBefore := attempts.Load()
+	var out, errb strings.Builder
+	if code := run([]string{"expose", "3000", "--name", "taken"}, &out, &errb); code != exitErr {
+		t.Fatalf("conflict expose exit = %d, want %d (out=%q err=%q)", code, exitErr, out.String(), errb.String())
+	}
+	if !strings.Contains(errb.String(), `already exposed by node "workstation-b"`) {
+		t.Fatalf("conflict stderr = %q, want owner workstation-b", errb.String())
+	}
+	// LocalAPI status returned error_code & conflict_owner; check directly too.
+	stConflict, err := dc.exposeAdd(context.Background(), exposeAddReq{Name: "taken", Target: "3000", WaitMs: 2000})
+	if err != nil {
+		t.Fatalf("dc.exposeAdd(conflict): %v", err)
+	}
+	if stConflict.ErrorCode != exposeErrConflict || stConflict.ConflictOwner != "workstation-b" {
+		t.Fatalf("stConflict = %+v, want error_code=conflict conflict_owner=workstation-b", stConflict)
+	}
+	pAfter, _ := prefs.Load(dataDir)
+	if len(pAfter.Expose) != 1 || pAfter.Expose[0].Name != "existing" {
+		t.Fatalf("prefs after conflict rollback = %+v, want only [existing]", pAfter.Expose)
+	}
+	if l, err := dc.exposeList(context.Background()); err != nil || len(l.Rules) != 1 || l.Rules[0].Name != "existing" {
+		t.Fatalf("exposeList after conflict rollback = (%+v, %v), want only [existing]", l, err)
+	}
+	if attempts.Load() != attemptsBefore+2 {
+		t.Fatalf("unexpected retry attempts after rollback: got %d, want %d", attempts.Load(), attemptsBefore+2)
+	}
+
+	// 2. Updating an existing rule that hits restricted -> restores previous rule in prefs & supervisor.
+	setMode("restricted")
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"expose", "5000", "--name", "existing"}, &out, &errb); code != exitErr {
+		t.Fatalf("restricted update exit = %d, want %d", code, exitErr)
+	}
+	if !strings.Contains(errb.String(), "restricted nodes cannot expose") {
+		t.Fatalf("restricted stderr = %q", errb.String())
+	}
+	pAfter, _ = prefs.Load(dataDir)
+	if len(pAfter.Expose) != 1 || pAfter.Expose[0].Target != "127.0.0.1:4000" {
+		t.Fatalf("prefs after update rollback = %+v, want restored target 127.0.0.1:4000", pAfter.Expose)
+	}
+
+	// 3. Transient network error -> does NOT roll back; stays persisted and reconnecting in background.
+	setMode("network")
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"expose", "8080", "--name", "flaky"}, &out, &errb); code != 0 {
+		t.Fatalf("network error expose exit = %d, want 0 (out=%q err=%q)", code, out.String(), errb.String())
+	}
+	pAfter, _ = prefs.Load(dataDir)
+	if len(pAfter.Expose) != 2 {
+		t.Fatalf("prefs after transient network error = %+v, want 2 persisted rules", pAfter.Expose)
+	}
+	if l, err := dc.exposeList(context.Background()); err != nil || len(l.Rules) != 2 {
+		t.Fatalf("exposeList after transient network error = (%+v, %v), want 2 rules", l, err)
+	}
+}
+
+// TestExposeRemoteRevokeCleansPrefsWithoutDisturbingNode verifies that when a
+// live expose route receives a server revoke notice, the daemon stops
+// reconnecting that route and removes it from prefs.json without disturbing
+// sibling expose routes or the Node subsystem.
+func TestExposeRemoteRevokeCleansPrefsWithoutDisturbingNode(t *testing.T) {
+	statusEnv(t)
+	dataDir := env.DataDir()
+
+	procCh := make(chan *fakeExposeProc, 4)
+	var webStarts atomic.Int32
+	starter := func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+		p := newFakeExposeProc()
+		if spec.Rule.Name == "web" {
+			webStarts.Add(1)
+			procCh <- p
+		}
+		go func() {
+			p.writeStdout(fmt.Sprintf("tunn.sh expose active:\n  https://%s-room.expose.example.com\nPress Ctrl-C to stop.\n", spec.Rule.Name))
+			if spec.Rule.Name != "web" {
+				<-ctx.Done()
+				p.finish(ctx.Err())
+			}
+		}()
+		return p, nil
+	}
+
+	if err := prefs.Save(dataDir, prefs.Prefs{
+		SSHConfig: true,
+		Node:      prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
+		Expose: []prefs.ExposeRule{
+			{Name: "web", Target: "127.0.0.1:3000"},
+			{Name: "api", Target: "127.0.0.1:8080"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		Mode:            daemonModeUnified,
+		PanelListenAddr: "127.0.0.1:0",
+		SkipLogFile:     true,
+		Deps: daemonDeps{
+			ExposeStart:  starter,
+			ExposeNetmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+		},
+	}, nil)
+	dc := newDaemonClient(sockPath)
+	waitForCond(t, 3*time.Second, "both web and api connected", func() bool {
+		l, err := dc.exposeList(context.Background())
+		return err == nil && len(l.Rules) == 2 && l.Rules[0].State == exposeStateConnected && l.Rules[1].State == exposeStateConnected
+	})
+
+	webProc := <-procCh
+	webProc.writeStderr(`tunn.sh: expose "web" revoked by device "laptop-1"` + "\n")
+	webProc.finish(errors.New("exit status 1"))
+
+	waitForCond(t, 3*time.Second, "web removed from prefs and daemon", func() bool {
+		p, err := prefs.Load(dataDir)
+		if err != nil || len(p.Expose) != 1 || p.Expose[0].Name != "api" {
+			return false
+		}
+		l, lerr := dc.exposeList(context.Background())
+		return lerr == nil && len(l.Rules) == 1 && l.Rules[0].Name == "api"
+	})
+
+	// Node subsystem and sibling api route stay untouched; web never reconnects.
+	if !dc.probe() {
+		t.Fatal("daemon stopped unexpectedly after single route revoke")
+	}
+	if webStarts.Load() != 1 {
+		t.Fatalf("webStarts = %d, want 1 (must not auto-reconnect)", webStarts.Load())
+	}
+}
+
+// TestExposeListUnifiedLocalAndRoomRoutes verifies `tunn expose ls`, `--local`,
+// `--json`, deduplication, graceful offline fallback, and `expose rm` hint.
+func TestExposeListUnifiedLocalAndRoomRoutes(t *testing.T) {
+	statusEnv(t)
+	deps := withAppDeps(t)
+	deps.Daemon.LocalNodeName = func() string { return "workstation-a" }
+
+	_, sockPath, _ := startExposeTestDaemon(t, prefs.Prefs{
+		SSHConfig: true,
+		Node:      prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
+		Expose:    []prefs.ExposeRule{{Name: "web", Target: "127.0.0.1:3000"}},
+	}, nil)
+	dc := newDaemonClient(sockPath)
+	waitForCond(t, 3*time.Second, "local web connected", func() bool {
+		l, err := dc.exposeList(context.Background())
+		return err == nil && len(l.Rules) == 1 && l.Rules[0].State == exposeStateConnected
+	})
+
+	var fetchCalls atomic.Int32
+	deps.FetchRoomExposes = func(_ context.Context, _ string) ([]exposeRoomRoute, error) {
+		fetchCalls.Add(1)
+		return []exposeRoomRoute{
+			// Duplicate of local connected route -> must deduplicate in table output.
+			{Name: "web", URL: "https://web-room.expose.example.com", Owner: "workstation-a", OwnerKind: "node"},
+			// Remote-only route held by another node.
+			{Name: "fct", URL: "https://fct-abcdefgh.expose.example.com", Owner: "workstation-b", OwnerKind: "node"},
+		}, nil
+	}
+
+	// 1. Default `tunn expose ls` merges local + remote with NODE column and deduplicates "web".
+	var out, errb strings.Builder
+	if code := run([]string{"expose", "ls"}, &out, &errb); code != 0 || errb.String() != "" {
+		t.Fatalf("expose ls = (%d, out=%q, err=%q)", code, out.String(), errb.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 { // header + fct + web
+		t.Fatalf("expose ls lines = %d, want 3 (header + 2 deduplicated routes):\n%s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], "NODE") || !strings.Contains(lines[0], "TARGET") {
+		t.Fatalf("header = %q, want NODE and TARGET columns", lines[0])
+	}
+	if !strings.Contains(out.String(), "workstation-a (local)") || !strings.Contains(out.String(), "127.0.0.1:3000") {
+		t.Fatalf("missing local route details:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "workstation-b") || !strings.Contains(out.String(), "https://fct-abcdefgh.expose.example.com") {
+		t.Fatalf("missing remote route details:\n%s", out.String())
+	}
+
+	// 2. `--json` preserves `rules` and adds `room_routes`.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"expose", "ls", "--json"}, &out, &errb); code != 0 {
+		t.Fatalf("expose ls --json = (%d, err=%q)", code, errb.String())
+	}
+	var listResp exposeListResp
+	if err := json.Unmarshal([]byte(out.String()), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Rules) != 1 || len(listResp.RoomRoutes) != 2 {
+		t.Fatalf("ls --json = %+v, want 1 rule + 2 room_routes", listResp)
+	}
+
+	// 3. `--local` skips remote query completely.
+	callsBefore := fetchCalls.Load()
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"expose", "ls", "--local", "--json"}, &out, &errb); code != 0 {
+		t.Fatalf("expose ls --local --json = (%d, err=%q)", code, errb.String())
+	}
+	if fetchCalls.Load() != callsBefore {
+		t.Fatalf("--local still called FetchRoomExposes (%d -> %d)", callsBefore, fetchCalls.Load())
+	}
+	if strings.Contains(out.String(), "room_routes") {
+		t.Fatalf("--local JSON unexpectedly included room_routes: %s", out.String())
+	}
+
+	// 4. Offline / legacy server error degrades gracefully with exit 0 and stderr note.
+	deps.FetchRoomExposes = func(context.Context, string) ([]exposeRoomRoute, error) {
+		return nil, errors.New("connection refused")
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"expose", "ls"}, &out, &errb); code != 0 {
+		t.Fatalf("offline expose ls exit = %d, want 0", code)
+	}
+	if !strings.Contains(out.String(), "workstation-a (local)") || !strings.Contains(errb.String(), "connection refused") {
+		t.Fatalf("offline fallback out=%q err=%q", out.String(), errb.String())
+	}
+
+	// 5. `tunn expose rm <remote-name>` prints local-not-found + remote revoke hint.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"expose", "rm", "fct"}, &out, &errb); code != 0 {
+		t.Fatalf("expose rm fct exit = %d, want 0", code)
+	}
+	if !strings.Contains(errb.String(), `ssh expose@tunn.sh rm fct`) {
+		t.Fatalf("expose rm missing stderr = %q, want remote revoke hint", errb.String())
+	}
+}
+
+// TestExposeRealOpenSSHConflictAndRevoke verifies end-to-end with the real
+// OpenSSH client and local tunn.sh server that:
+//   - Removing ExitOnForwardFailure=yes delivers exact server conflict errors
+//     (error_code=conflict, conflict_owner) to exposeSupervisor.
+//   - Remote `ssh expose@... rm <name>` delivers the revoke stderr notice to
+//     the owning exposeSupervisor, stops reconnects, and invokes OnRevoked.
+func TestExposeRealOpenSSHConflictAndRevoke(t *testing.T) {
+	t.Parallel()
+	sshPath, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("ssh binary not found on PATH")
+	}
+
+	const exposeDomain = "expose.example.com"
+	dir := t.TempDir()
+
+	mintKeyFile := func(name string) (string, string) {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sshPub, err := gossh.NewPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		authStr := strings.TrimSpace(string(gossh.MarshalAuthorizedKey(sshPub)))
+		pemBlock, err := gossh.MarshalPrivateKey(priv, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pth := filepath.Join(dir, name)
+		if err := os.WriteFile(pth, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return authStr, pth
+	}
+
+	devKey, devKeyPath := mintKeyFile("dev_ed25519")
+	nodeKey, nodeKeyPath := mintKeyFile("node_ed25519")
+
+	srv, err := server.New(server.Config{
+		HostKeyPath:  filepath.Join(dir, "host_ed25519"),
+		Public:       "tunn.sh",
+		WebAddr:      "127.0.0.1:0",
+		ExposeDomain: exposeDomain,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	room, err := srv.Mesh.Store.CreateRoom(devKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Mesh.Store.AddNode(room.ID, nodeKey, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	sshLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.SSH.Serve(sshLn) }()
+	t.Cleanup(func() { _ = sshLn.Close() })
+
+	sshCmdFor := func(keyPath string) []string {
+		return []string{
+			sshPath,
+			"-F", "/dev/null",
+			"-i", keyPath,
+			"-o", "IdentitiesOnly=yes",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-o", "LogLevel=ERROR",
+		}
+	}
+
+	// 1. node-a exposes "app" via exposeSupervisor.
+	revokedCh := make(chan string, 1)
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	supA := newExposeSupervisor(ctxA, exposeSupervisorConfig{
+		Relay:        func() string { return sshLn.Addr().String() },
+		DataDir:      func() string { return dir },
+		SSH:          func() []string { return sshCmdFor(nodeKeyPath) },
+		SSH443Policy: func(string) string { return "off" },
+		Netmon:       func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+		OnRevoked:    func(name string) { revokedCh <- name },
+	})
+	defer supA.StopAll()
+
+	supA.Upsert(prefs.ExposeRule{Name: "app", Target: "127.0.0.1:3000"})
+	stA, ok := supA.WaitInitial(context.Background(), "app", 10*time.Second)
+	if !ok || stA.State != exposeStateConnected {
+		t.Fatalf("supA WaitInitial = (%+v, %v), want connected", stA, ok)
+	}
+
+	// 2. Device tries to expose the same name "app" via exposeSupervisor -> gets exact conflict_owner="node-a".
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	supB := newExposeSupervisor(ctxB, exposeSupervisorConfig{
+		Relay:        func() string { return sshLn.Addr().String() },
+		DataDir:      func() string { return dir },
+		SSH:          func() []string { return sshCmdFor(devKeyPath) },
+		SSH443Policy: func(string) string { return "off" },
+		Netmon:       func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+	})
+	defer supB.StopAll()
+
+	supB.Upsert(prefs.ExposeRule{Name: "app", Target: "127.0.0.1:4000"})
+	stB, ok := supB.WaitInitial(context.Background(), "app", 10*time.Second)
+	if !ok || stB.State != exposeStateError {
+		t.Fatalf("supB WaitInitial = (%+v, %v), want state=error", stB, ok)
+	}
+	if stB.ErrorCode != exposeErrConflict || stB.ConflictOwner != "node-a" || !strings.Contains(stB.LastError, `already exposed by node "node-a"`) {
+		t.Fatalf("supB conflict status = %+v, want error_code=conflict conflict_owner=node-a", stB)
+	}
+	supB.StopAll()
+
+	// 3. Device revokes "app" using real OpenSSH `ssh expose@... rm app`.
+	host, port, _ := net.SplitHostPort(sshLn.Addr().String())
+	rmArgs := append(sshCmdFor(devKeyPath)[1:], "-T", "-o", "BatchMode=yes", "-p", port, "expose@"+host, "rm", "app")
+	rmOut, err := exec.Command(sshPath, rmArgs...).CombinedOutput()
+	if err != nil || !strings.Contains(string(rmOut), "revoked expose route app") {
+		t.Fatalf("ssh rm app = (%v, %q), want revoked expose route app", err, string(rmOut))
+	}
+
+	select {
+	case got := <-revokedCh:
+		if got != "app" {
+			t.Fatalf("OnRevoked(%q), want app", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for supA OnRevoked after real OpenSSH rm")
+	}
+	waitForCond(t, 3*time.Second, "supA worker removed", func() bool {
+		return supA.Count() == 0
 	})
 }

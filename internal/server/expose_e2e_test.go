@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -1075,4 +1076,92 @@ func TestExposeE2EMultiRouteSingleRouteTakeover(t *testing.T) {
 		}
 		mustExposeGet(t, p.webAddrA, apiHost, "/", 200, "edgeB-api")
 	})
+}
+
+func TestExposeCrossEdgeListAndRevokeE2E(t *testing.T) {
+	t.Parallel()
+	pair := startCrossEdgeExposePair(t)
+
+	devSigner, devKey := mintSigner(t)
+	room := mustCreateRoom(t, pair.edgeA, devKey)
+	nodeSigner, nodeKey := mintSigner(t)
+	mustAddNode(t, pair.edgeA, room.ID, nodeKey, "node-a")
+
+	// Node A connects to Edge A and opens an interactive expose@ session for "fct".
+	cOwner := dialSSHAs(t, pair.sshAddrA, "expose", nodeSigner)
+	ln, err := cOwner.Listen("tcp", "fct:80")
+	if err != nil {
+		t.Fatalf("Listen fct on Edge A: %v", err)
+	}
+	defer ln.Close()
+	sess, err := cOwner.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ownerStderr strings.Builder
+	sess.Stderr = &ownerStderr
+	if err := sess.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	readExposeBanner(t, stdout, 2*time.Second)
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- sess.Wait() }()
+
+	// Wait for room replication on Edge B, then list via Edge B.
+	var listOut exposeRoomListOutput
+	waitForTimeout(t, "Edge B sees fct in ls --json", 3*time.Second, func() bool {
+		so, _, code := runSSH(t, dialSSHAs(t, pair.sshAddrB, "expose", devSigner), "ls --json")
+		if code != 0 {
+			return false
+		}
+		var out exposeRoomListOutput
+		if json.Unmarshal([]byte(so), &out) != nil {
+			return false
+		}
+		listOut = out
+		return len(out.Routes) == 1 && out.Routes[0].Name == "fct"
+	})
+	if listOut.Routes[0].Owner != "node-a" || listOut.Routes[0].OwnerKind != "node" {
+		t.Fatalf("Edge B ls --json route = %+v, want owner=node-a kind=node", listOut.Routes[0])
+	}
+
+	// Device revokes "fct" from Edge B -> Edge A session receives stderr notice and closes immediately.
+	devName := room.Devices[0].Name
+	rmOut, rmErr, rmCode := runSSH(t, dialSSHAs(t, pair.sshAddrB, "expose", devSigner), "rm fct")
+	if rmCode != 0 || rmErr != "" || !strings.Contains(rmOut, "revoked expose route fct") {
+		t.Fatalf("Edge B rm fct = (%d, out=%q, err=%q)", rmCode, rmOut, rmErr)
+	}
+
+	select {
+	case werr := <-waitDone:
+		if werr == nil {
+			t.Fatal("expected revoked Edge A session to exit non-zero")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for cross-edge expose.revoke to close Edge A session")
+	}
+	wantNotice := fmt.Sprintf(`tunn.sh: expose "fct" revoked by device %q`, devName)
+	if !strings.Contains(ownerStderr.String(), wantNotice) {
+		t.Fatalf("Edge A owner stderr = %q, want %q", ownerStderr.String(), wantNotice)
+	}
+	waitSSHClosed(t, cOwner, "cross-edge revoked owner conn")
+
+	// Edge B ls --json is now empty.
+	so, _, code := runSSH(t, dialSSHAs(t, pair.sshAddrB, "expose", devSigner), "ls --json")
+	if code != 0 {
+		t.Fatalf("post-revoke Edge B ls --json code = %d", code)
+	}
+	var emptyOut exposeRoomListOutput
+	if err := json.Unmarshal([]byte(so), &emptyOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyOut.Routes) != 0 {
+		t.Fatalf("post-revoke routes = %+v, want empty", emptyOut.Routes)
+	}
 }

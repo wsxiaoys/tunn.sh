@@ -161,12 +161,13 @@ func (l nodeLease) info(key, name string) NodeInfo {
 
 // Event types on tunn:events.
 const (
-	eventRoomChanged = store.EventRoomChanged // a room's membership, access or metadata changed
-	eventNodeOnline  = "node.online"          // a node registered on an edge
-	eventNodeOffline = "node.offline"         // a node disconnected from an edge
-	eventNodeKick    = "node.kick"            // a node reconnected: drop its tunnels older than OlderThan
-	eventAgents      = "agents"               // a node's agent snapshot changed (payload-less wake)
-	eventLive        = "live"                 // a room's live-summary opt-in changed: clear optional fp and re-sync keys
+	eventRoomChanged  = store.EventRoomChanged // a room's membership, access or metadata changed
+	eventNodeOnline   = "node.online"          // a node registered on an edge
+	eventNodeOffline  = "node.offline"         // a node disconnected from an edge
+	eventNodeKick     = "node.kick"            // a node reconnected: drop its tunnels older than OlderThan
+	eventAgents       = "agents"               // a node's agent snapshot changed (payload-less wake)
+	eventLive         = "live"                 // a room's live-summary opt-in changed: clear optional fp and re-sync keys
+	eventExposeRevoke = "expose.revoke"        // an expose route was revoked: evict matching local route on holding edge
 )
 
 // meshEvent is one message on tunn:events. Edge is the sending edge, so an
@@ -175,15 +176,18 @@ const (
 // carries the lease the edge wrote, for the other edges' presence views;
 // agents carries only {room, node} as a payload-less wake.
 type meshEvent struct {
-	Type      string `json:"type"`
-	Edge      string `json:"edge"`
-	Room      string `json:"room,omitempty"`
-	Node      string `json:"node,omitempty"`
-	Rev       uint64 `json:"rev,omitempty"`
-	Closed    bool   `json:"closed,omitempty"`
-	Key       string `json:"key,omitempty"`
-	Epoch     epoch  `json:"epoch,omitempty"`
-	OlderThan epoch  `json:"older_than,omitempty"`
+	Type       string `json:"type"`
+	Edge       string `json:"edge"`
+	Room       string `json:"room,omitempty"`
+	Node       string `json:"node,omitempty"`
+	Rev        uint64 `json:"rev,omitempty"`
+	Closed     bool   `json:"closed,omitempty"`
+	Key        string `json:"key,omitempty"`
+	Epoch      epoch  `json:"epoch,omitempty"`
+	OlderThan  epoch  `json:"older_than,omitempty"`
+	HostLabel  string `json:"host_label,omitempty"`
+	OwnerToken string `json:"owner_token,omitempty"`
+	By         string `json:"by,omitempty"`
 
 	Lease *nodeLease `json:"lease,omitempty"`
 }
@@ -309,6 +313,7 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 		room, _ := dir.forgetRoom(key, e)
 		return room
 	}
+	bus.onExposeRevoke = m.notifyExposeRevoke
 	bus.onLiveChanged = func(roomID, fp string) {
 		if fp != "" {
 			if obs := m.live(); obs != nil {

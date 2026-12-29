@@ -297,8 +297,10 @@ type Mesh struct {
 	// roomChangedMu guards appending to roomChanged; notifyRoomChanged reads
 	// the atomic slice snapshot lock-free so callbacks can run without holding
 	// any lock.
-	roomChangedMu sync.Mutex
-	roomChanged   atomic.Pointer[[]func(roomID string)]
+	roomChangedMu  sync.Mutex
+	roomChanged    atomic.Pointer[[]func(roomID string)]
+	exposeRevokeMu sync.Mutex
+	exposeRevoke   atomic.Pointer[[]func(hostLabel, ownerToken, by string)]
 	// liveObserver is the hook SetLiveObserver registers; nil until then.
 	liveObserver atomic.Pointer[LiveObserver]
 	// signalHandler is the hook SetSignalHandler registers; nil until then.
