@@ -274,7 +274,7 @@ func bootstrapScript(pub Public, clients *clientSet, dlBaseURL string, opts conn
 	// The bootstrapper execs `connect` when local enrollment is deferred
 	// (--enroll-ticket or --code) or in normal install mode, and `_daemon`
 	// when an already-enrolled node asked for --foreground (debug/CI).
-	deferredEnroll := opts.enrollTicket != "" || opts.code != ""
+	deferredEnroll := opts.enrollTicket != "" || opts.code != "" || opts.oidc != ""
 	verb := "connect"
 	if opts.foreground && !deferredEnroll {
 		verb = "_daemon"
@@ -290,6 +290,10 @@ func bootstrapScript(pub Public, clients *clientSet, dlBaseURL string, opts conn
 	if opts.code != "" {
 		extra.WriteString(" --code ")
 		extra.WriteString(shq(formatConnectCode(opts.code)))
+	}
+	if opts.oidc != "" {
+		extra.WriteString(" --oidc ")
+		extra.WriteString(shq(opts.oidc))
 	}
 	if deferredEnroll && opts.name != "" {
 		extra.WriteString(" --name ")

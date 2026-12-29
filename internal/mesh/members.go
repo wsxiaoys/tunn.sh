@@ -1,6 +1,8 @@
 package mesh
 
 import (
+	"time"
+
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
@@ -209,6 +211,25 @@ func (m *Mesh) rotateNodeKey(roomID, oldKey, newKey, note string) (store.Node, b
 	m.syncKeys(roomID)
 	m.changed(roomID)
 	return nd, isDevice, nil
+}
+
+// EnsureOIDCRule idempotently ensures an OIDC trust rule exists on roomID.
+func (m *Mesh) EnsureOIDCRule(roomID string, rule store.OIDCRule) error {
+	if err := m.Store.EnsureOIDCRule(roomID, rule); err != nil {
+		return err
+	}
+	m.changed(roomID)
+	return nil
+}
+
+// ClaimOIDCJTI atomically claims a single-use OIDC JWT jti for ttl.
+func (m *Mesh) ClaimOIDCJTI(jti string, ttl time.Duration) (bool, error) {
+	return m.Store.ClaimOIDCJTI(jti, ttl)
+}
+
+// ReleaseOIDCJTI releases an OIDC JWT jti claim after a transient failure.
+func (m *Mesh) ReleaseOIDCJTI(jti string) error {
+	return m.Store.ReleaseOIDCJTI(jti)
 }
 
 // CloseRoom deletes the room and disconnects all of its nodes.

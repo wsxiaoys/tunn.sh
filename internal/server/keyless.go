@@ -74,7 +74,7 @@ func (s *Server) cmdKeylessConnect(sess ssh.Session) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: --enroll-only requires an SSH public key")
 		return 1
 	}
-	if strings.ContainsAny(opts.code, "\x00\n\r") || strings.ContainsAny(opts.ticket, "\x00\n\r") {
+	if strings.ContainsAny(opts.code, "\x00\n\r") || strings.ContainsAny(opts.ticket, "\x00\n\r") || strings.ContainsAny(opts.oidc, "\x00\n\r") {
 		fmt.Fprint(sess, connectErrorLine("tunn.sh: invalid flag value", opts.ps1, 2))
 		return 2
 	}
@@ -169,6 +169,9 @@ func buildConnectRemoteCmd(opts connectOpts) string {
 	}
 	if opts.ticket != "" {
 		parts = append(parts, "--ticket", remoteWord(opts.ticket))
+	}
+	if opts.oidc != "" {
+		parts = append(parts, "--oidc", remoteWord(opts.oidc))
 	}
 	if opts.name != "" {
 		parts = append(parts, "--name", remoteWord(opts.name))

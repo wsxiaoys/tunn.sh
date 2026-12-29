@@ -724,10 +724,42 @@ func TestParseConfigExecUpstreams(t *testing.T) {
 		}
 	})
 
+	t.Run("object_oidc_with_touch_and_issuer", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{
+				"--rooms", "/tmp/rooms",
+				"--key", "/tmp/host_ed25519",
+				"--exec-upstreams", `{"now":{"url":"http://127.0.0.1:8092","caps":["oidc","touch"],"issuer":"https://now.example/"}}`,
+			},
+			mapEnv(nil),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		want := map[string]server.ExecUpstreamSpec{
+			"now": {
+				URL:    "http://127.0.0.1:8092",
+				Ticket: false,
+				Caps:   []string{server.ExecCapOIDC, server.ExecCapTouch},
+				Issuer: "https://now.example",
+			},
+		}
+		if !reflect.DeepEqual(cfg.ExecUpstreams, want) {
+			t.Errorf("ExecUpstreams = %#v, want %#v", cfg.ExecUpstreams, want)
+		}
+	})
+
 	for _, tc := range []struct {
 		name string
 		raw  string
 	}{
+		{name: "issuer_without_oidc_cap", raw: `{"now":{"url":"https://now.example","ticket":true,"caps":["touch"],"issuer":"https://now.tunn.sh"}}`},
+		{name: "issuer_http_non_loopback", raw: `{"now":{"url":"https://now.example","caps":["oidc"],"issuer":"http://now.tunn.sh"}}`},
+		{name: "issuer_with_query", raw: `{"now":{"url":"https://now.example","caps":["oidc"],"issuer":"https://now.tunn.sh?a=1"}}`},
+		{name: "issuer_with_fragment", raw: `{"now":{"url":"https://now.example","caps":["oidc"],"issuer":"https://now.tunn.sh#frag"}}`},
 		{name: "malformed_json", raw: `{ops:http://127.0.0.1:8090}`},
 		{name: "truncated_json", raw: `{"ops":`},
 		{name: "json_array", raw: `["http://127.0.0.1:8090"]`},

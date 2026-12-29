@@ -27,6 +27,7 @@ import (
 //	tunn:rooms                hash: room id → the room's revision
 //	tunn:push:<fp>            a paired app's PushEndpoint JSON (no TTL)
 //	tunn:push:live-start:<fp> cross-edge push-to-start claim (TTL)
+//	tunn:oidc:jti:<jti>       cross-edge single-use OIDC JWT replay claim (TTL)
 //	tunn:events               the pub/sub channel room.changed is published on
 //
 // Every mutation runs under WATCH on the room and key-index keys it reads and
@@ -56,6 +57,7 @@ const (
 	redisRoomsKey        = "tunn:rooms"
 	redisPushPrefix      = "tunn:push:"
 	redisLiveStartPrefix = "tunn:push:live-start:"
+	redisOIDCJTIPrefix   = "tunn:oidc:jti:"
 
 	// RedisEvents is the pub/sub channel the edges share; the store publishes
 	// EventRoomChanged on it, the mesh the node events.
@@ -76,6 +78,7 @@ func redisRoomKey(id string) string      { return redisRoomPrefix + id }
 func redisKeyKey(key string) string      { return redisKeyPrefix + key }
 func redisPushKey(fp string) string      { return redisPushPrefix + fp }
 func redisLiveStartKey(fp string) string { return redisLiveStartPrefix + fp }
+func redisOIDCJTIKey(jti string) string  { return redisOIDCJTIPrefix + jti }
 
 // OpenRedis connects to the Redis at url (redis:// or rediss://) and checks
 // that it answers. Its room.changed events name no edge, so every edge
@@ -647,6 +650,52 @@ func (s *Redis) EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Enro
 	return writeRoom(s, ctx, roomID, in.key, func(r *Room, keyOwner string) (EnrollNodeResult, roomDelta, error) {
 		return r.enrollNodeAtRev(in, opts.ExpectedRev, keyOwner, time.Now().UTC())
 	}, redisRoomKey(roomID), redisKeyKey(in.key))
+}
+
+// EnsureOIDCRule idempotently ensures rule exists in roomID's OIDC trust rules.
+// If an identical rule (same Issuer and Claims) is already present, it commits
+// nothing and does not advance Room.Rev.
+func (s *Redis) EnsureOIDCRule(roomID string, rule OIDCRule) error {
+	in, err := prepareOIDCRule(rule, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	_, err = writeRoom(s, ctx, roomID, "", func(r *Room, _ string) (struct{}, roomDelta, error) {
+		delta, err := r.ensureOIDCRule(in)
+		return struct{}{}, delta, err
+	}, redisRoomKey(roomID))
+	return err
+}
+
+// ClaimOIDCJTI atomically claims jti across edges via SET NX PX for ttl.
+// Returns true if this edge won the claim.
+func (s *Redis) ClaimOIDCJTI(jti string, ttl time.Duration) (bool, error) {
+	if jti == "" || ttl <= 0 {
+		return false, errors.New("store: invalid oidc jti claim")
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	ok, err := s.c.SetNX(ctx, redisOIDCJTIKey(jti), "1", ttl).Result()
+	if err != nil {
+		return false, unavailable(err)
+	}
+	return ok, nil
+}
+
+// ReleaseOIDCJTI deletes an active jti claim so a caller may retry after a
+// transient enrollment failure.
+func (s *Redis) ReleaseOIDCJTI(jti string) error {
+	if jti == "" {
+		return nil
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	if err := s.c.Del(ctx, redisOIDCJTIKey(jti)).Err(); err != nil {
+		return unavailable(err)
+	}
+	return nil
 }
 
 // CloseRoom tombstones a room and frees all of its keys; the closed room is
