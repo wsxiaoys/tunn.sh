@@ -7,14 +7,17 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/windows"
@@ -523,6 +526,665 @@ func TestWindowsDefaultExecSelfTaskSchedulerAndDetached(t *testing.T) {
 		}
 		if exited != 0 {
 			t.Errorf("winExecExit = %d, want 0", exited)
+		}
+	})
+}
+
+// withTerminfo is a no-op on Windows because Windows ConPTY does not consult
+// /usr/share/terminfo (see terminfo_windows.go). Shared tests in env_test.go
+// call withTerminfo so Unix tests stay hermetic while Windows uses its native
+// ConPTY TERM rules.
+func withTerminfo(t *testing.T, _ ...string) {
+	t.Helper()
+}
+
+func decodeWinEnvBlock(t *testing.T, block []uint16) []string {
+	t.Helper()
+	if len(block) < 2 || block[len(block)-1] != 0 || block[len(block)-2] != 0 {
+		t.Fatalf("env block is not double-NUL terminated: len=%d tail=%v", len(block), block[max(0, len(block)-4):])
+	}
+	var out []string
+	start := 0
+	for i := 0; i < len(block)-1; i++ {
+		if block[i] == 0 {
+			if i == start {
+				break
+			}
+			out = append(out, string(utf16.Decode(block[start:i])))
+			start = i + 1
+		}
+	}
+	return out
+}
+
+func TestResolveTermWindows(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"dumb", "dumb"},
+		{"xterm", "xterm"},
+		{"xterm-256color", "xterm-256color"},
+		{"xterm-ghostty", "xterm-256color"},
+		{"wezterm", "xterm-256color"},
+		{"kitty", "xterm-256color"},
+		{"alacritty", "xterm-256color"},
+	}
+	for _, tc := range cases {
+		if got := resolveTerm(tc.in); got != tc.want {
+			t.Errorf("resolveTerm(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestBuildWinEnvBlockCaseInsensitiveDedup(t *testing.T) {
+	t.Parallel()
+	in := []string{
+		"lang=C",
+		`Path=C:\old`,
+		"TERM=xterm",
+		"COLORTERM=truecolor",
+		`=D:=D:\work`,
+		`=C:=C:\home`,
+		"LANG=en_US.UTF-8",
+		`PATH=C:\new`,
+		"term=xterm-256color",
+		"colorterm=24bit",
+	}
+	got := decodeWinEnvBlock(t, buildWinEnvBlock(in))
+
+	want := []string{
+		`=C:=C:\home`,
+		`=D:=D:\work`,
+		"colorterm=24bit",
+		"LANG=en_US.UTF-8",
+		`PATH=C:\new`,
+		"term=xterm-256color",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("buildWinEnvBlock() = %q, want %q", got, want)
+	}
+}
+
+func TestBuildEnvCaseInsensitiveWindowsSSHStrip(t *testing.T) {
+	// Ensure original state is restored on cleanup, then seed mixed-case keys.
+	for _, k := range []string{"SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION", "SSH_AUTH_SOCK"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	for k, v := range map[string]string{
+		"ssh_tty":        "/dev/pts/9",
+		"Ssh_Client":     "203.0.113.9 1111 2222",
+		"ssh_connection": "203.0.113.9 1111 10.0.0.1 2222",
+		"ssh_auth_sock":  "/stale/node/agent.sock",
+	} {
+		if err := os.Setenv(k, v); err != nil {
+			t.Fatalf("Setenv(%s): %v", k, err)
+		}
+	}
+
+	conn := fakeConn{
+		remote: &net.TCPAddr{IP: net.ParseIP("198.51.100.7"), Port: 40000},
+		local:  &net.TCPAddr{IP: net.ParseIP("198.51.100.8"), Port: 22},
+	}
+	env := buildEnv(nil, nil, "/forwarded/agent.sock", conn)
+
+	var clients, conns, socks, ttys []string
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToUpper(k) {
+		case "SSH_TTY":
+			ttys = append(ttys, kv)
+		case "SSH_CLIENT":
+			clients = append(clients, kv)
+		case "SSH_CONNECTION":
+			conns = append(conns, kv)
+		case "SSH_AUTH_SOCK":
+			socks = append(socks, kv)
+		}
+		if strings.Contains(v, "203.0.113.9") || strings.Contains(v, "/stale/node/agent.sock") {
+			t.Errorf("stale parent SSH var leaked: %q", kv)
+		}
+	}
+	if len(ttys) != 0 {
+		t.Errorf("SSH_TTY leaked: %v", ttys)
+	}
+	if !slices.Equal(clients, []string{"SSH_CLIENT=198.51.100.7 40000 22"}) {
+		t.Errorf("SSH_CLIENT = %v", clients)
+	}
+	if !slices.Equal(conns, []string{"SSH_CONNECTION=198.51.100.7 40000 198.51.100.8 22"}) {
+		t.Errorf("SSH_CONNECTION = %v", conns)
+	}
+	if !slices.Equal(socks, []string{"SSH_AUTH_SOCK=/forwarded/agent.sock"}) {
+		t.Errorf("SSH_AUTH_SOCK = %v", socks)
+	}
+}
+
+func TestWindowsShellCandidatesMSIXDemoted(t *testing.T) {
+	touch := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("msix_demoted_below_powershell", func(t *testing.T) {
+		root := t.TempDir()
+		msixDir := filepath.Join(root, "AppData", "Local", "Microsoft", "WindowsApps")
+		winPSDir := filepath.Join(root, "WindowsPowerShell", "v1.0")
+		sysDir := filepath.Join(root, "System32")
+
+		msixPwsh := filepath.Join(msixDir, "pwsh.exe")
+		winPS := filepath.Join(winPSDir, "powershell.exe")
+		cmdExe := filepath.Join(sysDir, "cmd.exe")
+		touch(msixPwsh)
+		touch(winPS)
+		touch(cmdExe)
+
+		t.Setenv("PATH", strings.Join([]string{msixDir, winPSDir, sysDir}, string(os.PathListSeparator)))
+		t.Setenv("COMSPEC", cmdExe)
+
+		cands := windowsShellCandidates()
+		if len(cands) < 3 {
+			t.Fatalf("candidates = %+v, want >= 3", cands)
+		}
+		if !sameWinPath(cands[0].path, winPS) || !cands[0].isPowerShell || cands[0].isMSIX {
+			t.Errorf("cands[0] = %+v, want powershell.exe first", cands[0])
+		}
+		if !sameWinPath(cands[1].path, msixPwsh) || !cands[1].isPowerShell || !cands[1].isMSIX {
+			t.Errorf("cands[1] = %+v, want MSIX pwsh.exe demoted below powershell.exe", cands[1])
+		}
+		if !sameWinPath(cands[2].path, cmdExe) || cands[2].isPowerShell {
+			t.Errorf("cands[2] = %+v, want cmd.exe third", cands[2])
+		}
+
+		sh, isPS := resolveWindowsShell()
+		if !sameWinPath(sh, winPS) || !isPS {
+			t.Errorf("resolveWindowsShell() = (%q, %v), want (%q, true)", sh, isPS, winPS)
+		}
+
+		// Explicit --shell pwsh still honors the user's explicit choice.
+		explicit := customShell("pwsh")
+		if !sameWinPath(explicit.Path, msixPwsh) {
+			t.Errorf("customShell(pwsh).Path = %q, want %q", explicit.Path, msixPwsh)
+		}
+	})
+
+	t.Run("non_msix_pwsh_preferred_over_msix_and_powershell", func(t *testing.T) {
+		root := t.TempDir()
+		msixDir := filepath.Join(root, "AppData", "Local", "Microsoft", "WindowsApps")
+		pwsh7Dir := filepath.Join(root, "Program Files", "PowerShell", "7")
+		winPSDir := filepath.Join(root, "WindowsPowerShell", "v1.0")
+		sysDir := filepath.Join(root, "System32")
+
+		msixPwsh := filepath.Join(msixDir, "pwsh.exe")
+		nonMSIXPwsh := filepath.Join(pwsh7Dir, "pwsh.exe")
+		winPS := filepath.Join(winPSDir, "powershell.exe")
+		cmdExe := filepath.Join(sysDir, "cmd.exe")
+		touch(msixPwsh)
+		touch(nonMSIXPwsh)
+		touch(winPS)
+		touch(cmdExe)
+
+		// Put MSIX dir AHEAD of non-MSIX pwsh on PATH.
+		t.Setenv("PATH", strings.Join([]string{msixDir, pwsh7Dir, winPSDir, sysDir}, string(os.PathListSeparator)))
+		t.Setenv("COMSPEC", cmdExe)
+
+		cands := windowsShellCandidates()
+		if len(cands) < 4 {
+			t.Fatalf("candidates = %+v, want >= 4", cands)
+		}
+		if !sameWinPath(cands[0].path, nonMSIXPwsh) || cands[0].isMSIX {
+			t.Errorf("cands[0] = %+v, want non-MSIX pwsh.exe first", cands[0])
+		}
+		if !sameWinPath(cands[1].path, winPS) {
+			t.Errorf("cands[1] = %+v, want powershell.exe second", cands[1])
+		}
+		if !sameWinPath(cands[2].path, msixPwsh) || !cands[2].isMSIX {
+			t.Errorf("cands[2] = %+v, want MSIX pwsh.exe third", cands[2])
+		}
+	})
+}
+
+func TestWindowsToolhelpDescendantSweep(t *testing.T) {
+	t.Parallel()
+	psPath, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		t.Skip("powershell.exe not found")
+	}
+
+	// Start an unrelated sibling process that must NOT be killed by the sweep.
+	sibling := exec.Command(psPath, "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 120")
+	if err := sibling.Start(); err != nil {
+		t.Fatalf("start sibling: %v", err)
+	}
+	siblingPID := sibling.Process.Pid
+	t.Cleanup(func() {
+		_ = defaultKillPID(siblingPID)
+		_ = sibling.Wait()
+	})
+
+	// Start a parent outside any Job Object that spawns a sleeping grandchild.
+	script := "$g = Start-Process -FilePath '" + psPath + "' -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 120' -WindowStyle Hidden -PassThru; [Console]::Out.WriteLine('SWEEP_PIDS:' + $PID + ':' + $g.Id); [Console]::Out.Flush(); Start-Sleep -Seconds 120"
+	parent := exec.Command(psPath, "-NoProfile", "-NonInteractive", "-Command", script)
+	var out lockedBuf
+	parent.Stdout = &out
+	parent.Stderr = &out
+	if err := parent.Start(); err != nil {
+		t.Fatalf("start parent: %v", err)
+	}
+	parentPID := parent.Process.Pid
+	t.Cleanup(func() {
+		_ = defaultKillPID(parentPID)
+		_ = parent.Wait()
+	})
+
+	pidRe := regexp.MustCompile(`SWEEP_PIDS:(\d+):(\d+)`)
+	var grandchildPID int
+	eventually(t, 20*time.Second, "SWEEP_PIDS output", func() bool {
+		m := pidRe.FindStringSubmatch(out.String())
+		if len(m) != 3 {
+			return false
+		}
+		g, err := strconv.Atoi(m[2])
+		if err != nil || g <= 0 {
+			return false
+		}
+		grandchildPID = g
+		return true
+	})
+	t.Cleanup(func() {
+		_ = defaultKillPID(grandchildPID)
+	})
+
+	parentCreated, ok := processCreationTime(uint32(parentPID))
+	if !ok {
+		t.Fatalf("processCreationTime(%d) failed", parentPID)
+	}
+
+	// PID-reuse guard: a root creation timestamp newer than the grandchild must
+	// not terminate the grandchild.
+	futureVal := filetimeToUint64(parentCreated) + uint64(time.Hour/100)
+	futureFT := windows.Filetime{
+		LowDateTime:  uint32(futureVal),
+		HighDateTime: uint32(futureVal >> 32),
+	}
+	sweepWinDescendants(uint32(parentPID), futureFT, 1)
+	if !defaultPIDAlive(grandchildPID) {
+		t.Fatalf("grandchild PID %d was killed despite future rootCreated (PID-reuse guard failed)", grandchildPID)
+	}
+
+	// With the real parentCreated timestamp, the grandchild is terminated while
+	// the unrelated sibling stays alive.
+	sweepWinDescendants(uint32(parentPID), parentCreated, 1)
+	eventually(t, 5*time.Second, "grandchild PID to terminate", func() bool {
+		return !defaultPIDAlive(grandchildPID)
+	})
+	if !defaultPIDAlive(siblingPID) {
+		t.Fatalf("unrelated sibling PID %d was terminated by sweepWinDescendants", siblingPID)
+	}
+}
+
+func TestWindowsShellFallbackOnCreateProcessFailure(t *testing.T) {
+	psPath, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		t.Skip("powershell.exe not found")
+	}
+	cmdPath, err := exec.LookPath("cmd.exe")
+	if err != nil {
+		t.Skip("cmd.exe not found")
+	}
+
+	t.Run("exec_and_conpty_fallback_to_powershell", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fakeDir, "pwsh.exe"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", strings.Join([]string{fakeDir, filepath.Dir(psPath), filepath.Dir(cmdPath)}, string(os.PathListSeparator)))
+		t.Setenv("COMSPEC", cmdPath)
+
+		srv := newInnerServer(hostKey(t), "")
+		var logBuf lockedBuf
+		srv.log = &logBuf
+		key := signer(t)
+		srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(key.PublicKey()))})
+
+		cl, err := dial(t, srv, key)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+
+		// 1. Non-interactive exec falls back to powershell.exe (v5) and logs one warning.
+		sess, err := cl.NewSession()
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		out, err := sess.Output(`Write-Output ('FALLBACK_EXEC_PS' + $PSVersionTable.PSVersion.Major)`)
+		_ = sess.Close()
+		if err != nil {
+			t.Fatalf("exec fallback failed: %v (out=%q)", err, string(out))
+		}
+		if !strings.Contains(string(out), "FALLBACK_EXEC_PS5") {
+			t.Fatalf("exec fallback output = %q, want FALLBACK_EXEC_PS5", string(out))
+		}
+		if got := strings.Count(logBuf.String(), "fell back to"); got != 1 {
+			t.Errorf("fallback warning count = %d, want 1; log:\n%s", got, logBuf.String())
+		}
+
+		// 2. Non-zero exit from the working fallback shell must NOT trigger further fallback.
+		sess2, err := cl.NewSession()
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		err = sess2.Run(`exit 17`)
+		_ = sess2.Close()
+		var ee *ssh.ExitError
+		if !errors.As(err, &ee) || ee.ExitStatus() != 17 {
+			t.Fatalf("Run(exit 17) = %v, want exit 17", err)
+		}
+
+		// 3. ConPTY interactive shell falls back to powershell.exe with zero handle leaks.
+		ptySess, err := cl.NewSession()
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		defer ptySess.Close()
+		if err := ptySess.RequestPty("xterm-256color", 24, 80, ssh.TerminalModes{}); err != nil {
+			t.Fatalf("RequestPty: %v", err)
+		}
+		stdin, err := ptySess.StdinPipe()
+		if err != nil {
+			t.Fatalf("StdinPipe: %v", err)
+		}
+		var ptyOut lockedBuf
+		ptySess.Stdout = &ptyOut
+		ptySess.Stderr = &ptyOut
+		if err := ptySess.Shell(); err != nil {
+			t.Fatalf("Shell: %v", err)
+		}
+		if _, err := io.WriteString(stdin, "Write-Output ('FALLBACK_PTY_PS' + $PSVersionTable.PSVersion.Major)\r\n"); err != nil {
+			t.Fatalf("write pty cmd: %v", err)
+		}
+		waitForOutput(t, &ptyOut, "FALLBACK_PTY_PS5", 20*time.Second)
+		if _, err := io.WriteString(stdin, "exit 0\r\n"); err != nil {
+			t.Fatalf("write exit: %v", err)
+		}
+		if err := ptySess.Wait(); err != nil {
+			t.Fatalf("ptySess.Wait: %v", err)
+		}
+	})
+
+	t.Run("exec_fallback_to_cmd_exe_rebuilds_args", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fakeDir, "pwsh.exe"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fakeDir, "powershell.exe"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", strings.Join([]string{fakeDir, filepath.Dir(cmdPath)}, string(os.PathListSeparator)))
+		t.Setenv("COMSPEC", cmdPath)
+
+		srv := newInnerServer(hostKey(t), "")
+		key := signer(t)
+		srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(key.PublicKey()))})
+
+		cl, err := dial(t, srv, key)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		sess, err := cl.NewSession()
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		defer sess.Close()
+		var stdout, stderr bytes.Buffer
+		sess.Stdout = &stdout
+		sess.Stderr = &stderr
+		err = sess.Run(`echo CMD_FALLBACK_OK & exit 7`)
+		var ee *ssh.ExitError
+		if !errors.As(err, &ee) || ee.ExitStatus() != 7 {
+			t.Fatalf("cmd fallback Run err = %v, want exit 7 (stdout=%q stderr=%q)", err, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "CMD_FALLBACK_OK") {
+			t.Errorf("stdout = %q, want CMD_FALLBACK_OK", stdout.String())
+		}
+	})
+
+	t.Run("explicit_shell_never_falls_back", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fakeDir, "pwsh.exe"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", strings.Join([]string{fakeDir, filepath.Dir(psPath), filepath.Dir(cmdPath)}, string(os.PathListSeparator)))
+		t.Setenv("COMSPEC", cmdPath)
+
+		srv := newInnerServer(hostKey(t), "pwsh.exe")
+		key := signer(t)
+		srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(key.PublicKey()))})
+
+		cl, err := dial(t, srv, key)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		sess, err := cl.NewSession()
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		defer sess.Close()
+		if err := sess.RequestPty("xterm-256color", 24, 80, ssh.TerminalModes{}); err != nil {
+			t.Fatalf("RequestPty: %v", err)
+		}
+		if err := sess.Shell(); err != nil {
+			t.Fatalf("Shell: %v", err)
+		}
+		err = sess.Wait()
+		var ee *ssh.ExitError
+		if !errors.As(err, &ee) || ee.ExitStatus() != 127 {
+			t.Fatalf("explicit broken --shell Wait = %v, want exit 127 (no fallback)", err)
+		}
+	})
+}
+
+func TestWindowsExecUTF8AndExitCodes(t *testing.T) {
+	t.Parallel()
+	srv := newInnerServer(hostKey(t), "")
+	key := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(key.PublicKey()))})
+
+	cl, err := dial(t, srv, key)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+
+	t.Run("utf8_without_bom", func(t *testing.T) {
+		sess, err := cl.NewSession()
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		defer sess.Close()
+		out, err := sess.Output(`Write-Output '日本語 café 🚀'`)
+		if err != nil {
+			t.Fatalf("Output: %v (out=%q)", err, string(out))
+		}
+		if bytes.HasPrefix(out, []byte{0xef, 0xbb, 0xbf}) {
+			t.Fatalf("stdout starts with UTF-8 BOM: %x", out)
+		}
+		if got := strings.TrimSpace(string(out)); got != "日本語 café 🚀" {
+			t.Fatalf("stdout = %q, want %q", got, "日本語 café 🚀")
+		}
+	})
+
+	cases := []struct {
+		name     string
+		cmd      string
+		wantCode int
+		wantOut  string
+	}{
+		{"external_exit_42", `cmd.exe /c exit 42`, 42, ""},
+		{"trailing_comment", `cmd.exe /c exit 42 # comment`, 42, ""},
+		{"fail_then_succeed", `cmd.exe /c exit 42; Write-Output ok`, 0, "ok"},
+		{"explicit_exit_7", `exit 7`, 7, ""},
+		{"cmdlet_error", `Get-Item 'C:\definitely_nonexistent_tunn_path_9f8e7d'`, 1, ""},
+		{"external_exit_0", `cmd.exe /c exit 0`, 0, ""},
+		{"syntax_error", `if (`, 1, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sess, err := cl.NewSession()
+			if err != nil {
+				t.Fatalf("NewSession: %v", err)
+			}
+			defer sess.Close()
+			var stdout, stderr bytes.Buffer
+			sess.Stdout = &stdout
+			sess.Stderr = &stderr
+			err = sess.Run(tc.cmd)
+			if tc.wantCode == 0 {
+				if err != nil {
+					t.Fatalf("Run(%q) err = %v, want nil (stdout=%q stderr=%q)", tc.cmd, err, stdout.String(), stderr.String())
+				}
+			} else {
+				var ee *ssh.ExitError
+				if !errors.As(err, &ee) {
+					t.Fatalf("Run(%q) err = %v (%T), want *ssh.ExitError(%d)", tc.cmd, err, err, tc.wantCode)
+				}
+				if ee.ExitStatus() != tc.wantCode {
+					t.Fatalf("Run(%q) ExitStatus = %d, want %d (stdout=%q stderr=%q)", tc.cmd, ee.ExitStatus(), tc.wantCode, stdout.String(), stderr.String())
+				}
+			}
+			if tc.wantOut != "" && !strings.Contains(stdout.String(), tc.wantOut) {
+				t.Errorf("Run(%q) stdout = %q, want substring %q", tc.cmd, stdout.String(), tc.wantOut)
+			}
+		})
+	}
+}
+
+func TestWindowsNonPTYSignalExitSignal(t *testing.T) {
+	t.Parallel()
+	srv := newInnerServer(hostKey(t), "")
+	key := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(key.PublicKey()))})
+
+	cl, err := dial(t, srv, key)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+
+	for _, tc := range []struct {
+		sig     ssh.Signal
+		wantSig string
+	}{
+		{ssh.SIGINT, "INT"},
+		{ssh.SIGTERM, "TERM"},
+		{ssh.SIGKILL, "KILL"},
+	} {
+		t.Run(tc.wantSig, func(t *testing.T) {
+			sess, err := cl.NewSession()
+			if err != nil {
+				t.Fatalf("NewSession: %v", err)
+			}
+			defer sess.Close()
+			var out lockedBuf
+			sess.Stdout = &out
+			sess.Stderr = &out
+
+			if err := sess.Start(`[Console]::Out.WriteLine('SIGNAL_READY'); [Console]::Out.Flush(); Start-Sleep -Seconds 30`); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			eventually(t, 15*time.Second, "SIGNAL_READY", func() bool {
+				return strings.Contains(out.String(), "SIGNAL_READY")
+			})
+
+			if err := sess.Signal(tc.sig); err != nil {
+				t.Fatalf("Signal(%s): %v", tc.sig, err)
+			}
+			waitDone := make(chan error, 1)
+			go func() { waitDone <- sess.Wait() }()
+			select {
+			case err := <-waitDone:
+				var ee *ssh.ExitError
+				if !errors.As(err, &ee) {
+					t.Fatalf("Wait after %s = %v (%T), want *ssh.ExitError with signal %s", tc.sig, err, err, tc.wantSig)
+				}
+				if ee.Signal() != tc.wantSig {
+					t.Fatalf("Wait after %s: Signal() = %q, ExitStatus() = %d, want Signal() == %q", tc.sig, ee.Signal(), ee.ExitStatus(), tc.wantSig)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("timed out waiting for non-PTY process to exit after %s", tc.sig)
+			}
+		})
+	}
+}
+
+func TestWindowsJobTerminateNonZeroAndSignalNaturalExitGuard(t *testing.T) {
+	t.Parallel()
+
+	t.Run("winJob_Terminate_reports_nonzero_exit_code", func(t *testing.T) {
+		psPath, err := exec.LookPath("powershell.exe")
+		if err != nil {
+			t.Skip("powershell.exe not found")
+		}
+		var inRead, inWrite, outRead, outWrite, errRead, errWrite windows.Handle
+		if err := windows.CreatePipe(&inRead, &inWrite, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := windows.CreatePipe(&outRead, &outWrite, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := windows.CreatePipe(&errRead, &errWrite, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(inWrite)
+		defer windows.CloseHandle(outRead)
+		defer windows.CloseHandle(errRead)
+
+		cmd := exec.Command(psPath, "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30")
+		proc, err := startWinProcess(cmd, 0, inRead, outWrite, errWrite)
+		_ = windows.CloseHandle(inRead)
+		_ = windows.CloseHandle(outWrite)
+		_ = windows.CloseHandle(errWrite)
+		if err != nil {
+			t.Fatalf("startWinProcess: %v", err)
+		}
+		defer func() {
+			untrackChild(cmd)
+			_ = proc.job.Close()
+			proc.closeHandle()
+			if cmd.Process != nil {
+				_ = cmd.Process.Release()
+			}
+		}()
+
+		if err := proc.job.Terminate(143); err != nil {
+			t.Fatalf("job.Terminate(143): %v", err)
+		}
+		_ = proc.job.Close()
+		code, err := proc.waitExitCode()
+		if err != nil {
+			t.Fatalf("waitExitCode: %v", err)
+		}
+		if code != 143 {
+			t.Fatalf("exit code after job.Terminate(143) = %d, want 143 (must not be 0)", code)
+		}
+	})
+
+	t.Run("signal_after_procDone_does_not_record_winTermSig", func(t *testing.T) {
+		closedDone := make(chan struct{})
+		close(closedDone)
+		s := &session{}
+		s.winProcDone = closedDone
+		s.signal("TERM")
+		if s.winTermSig != "" {
+			t.Fatalf("winTermSig = %q after procDone closed, want empty", s.winTermSig)
 		}
 	})
 }
