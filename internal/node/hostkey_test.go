@@ -522,62 +522,50 @@ func TestInstallSSHConfigRoleAware(t *testing.T) {
 
 func TestLegacyAutoMigrationE2E(t *testing.T) {
 	cases := []struct {
-		name               string
-		isDevice           bool
-		restricted         bool
-		sshConfigEnabled   bool
-		wantNoSSHIdentity  bool
-		wantHasLocalDevice bool
-		wantRelayPinned    bool
-		wantTargetPinned   bool
+		name             string
+		isDevice         bool
+		restricted       bool
+		sshConfigEnabled bool
+		wantRelayPinned  bool
+		wantTargetPinned bool
 	}{
 		{
-			name:               "device_unrestricted_splits_relay_and_target",
-			isDevice:           true,
-			restricted:         false,
-			sshConfigEnabled:   true,
-			wantNoSSHIdentity:  false,
-			wantHasLocalDevice: true,
-			wantRelayPinned:    false,
-			wantTargetPinned:   true,
+			name:             "device_unrestricted_splits_relay_and_target",
+			isDevice:         true,
+			restricted:       false,
+			sshConfigEnabled: true,
+			wantRelayPinned:  false,
+			wantTargetPinned: true,
 		},
 		{
-			name:               "device_restricted_strips_both_blocks",
-			isDevice:           true,
-			restricted:         true,
-			sshConfigEnabled:   true,
-			wantNoSSHIdentity:  true,
-			wantHasLocalDevice: true,
-			wantRelayPinned:    false,
-			wantTargetPinned:   false,
+			name:             "device_restricted_strips_both_blocks",
+			isDevice:         true,
+			restricted:       true,
+			sshConfigEnabled: true,
+			wantRelayPinned:  false,
+			wantTargetPinned: false,
 		},
 		{
-			name:               "headless_non_restricted_sets_host_key_identity",
-			isDevice:           false,
-			restricted:         false,
-			sshConfigEnabled:   true,
-			wantNoSSHIdentity:  false,
-			wantHasLocalDevice: false,
-			wantRelayPinned:    true,
-			wantTargetPinned:   true,
+			name:             "headless_non_restricted_sets_host_key_identity",
+			isDevice:         false,
+			restricted:       false,
+			sshConfigEnabled: true,
+			wantRelayPinned:  true,
+			wantTargetPinned: true,
 		},
 		{
-			name:               "restricted_node_strips_identity_file",
-			isDevice:           false,
-			restricted:         true,
-			sshConfigEnabled:   true,
-			wantNoSSHIdentity:  true,
-			wantHasLocalDevice: false,
-			wantRelayPinned:    false,
-			wantTargetPinned:   false,
+			name:             "restricted_node_strips_identity_file",
+			isDevice:         false,
+			restricted:       true,
+			sshConfigEnabled: true,
+			wantRelayPinned:  false,
+			wantTargetPinned: false,
 		},
 		{
-			name:               "ssh_config_disabled_leaves_tunn_conf_untouched",
-			isDevice:           false,
-			restricted:         false,
-			sshConfigEnabled:   false,
-			wantNoSSHIdentity:  false,
-			wantHasLocalDevice: false,
+			name:             "ssh_config_disabled_leaves_tunn_conf_untouched",
+			isDevice:         false,
+			restricted:       false,
+			sshConfigEnabled: false,
 		},
 	}
 
@@ -727,11 +715,10 @@ func TestLegacyAutoMigrationE2E(t *testing.T) {
 			if !gotPrefs.Node.UseHostKey {
 				t.Errorf("prefs.Node.UseHostKey = false, want true")
 			}
-			if gotPrefs.Node.NoSSHIdentity != tc.wantNoSSHIdentity {
-				t.Errorf("prefs.Node.NoSSHIdentity = %v, want %v", gotPrefs.Node.NoSSHIdentity, tc.wantNoSSHIdentity)
-			}
-			if gotPrefs.Node.HasLocalDevice != tc.wantHasLocalDevice {
-				t.Errorf("prefs.Node.HasLocalDevice = %v, want %v", gotPrefs.Node.HasLocalDevice, tc.wantHasLocalDevice)
+			if rawPrefs, rerr := os.ReadFile(prefs.Path(env.dataDir)); rerr != nil {
+				t.Fatal(rerr)
+			} else if strings.Contains(string(rawPrefs), "no_ssh_identity") || strings.Contains(string(rawPrefs), "has_local_device") {
+				t.Errorf("prefs.json must not persist no_ssh_identity or has_local_device:\n%s", string(rawPrefs))
 			}
 
 			if !tc.sshConfigEnabled {
@@ -1480,7 +1467,6 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 			env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
 				p.SSHConfig = true
 				p.Device.Enabled = false
-				p.Node.NoSSHIdentity = false
 			})
 			authKeys := tc.setupLocal(t, env.home, env.cfgPath, env.dataDir)
 
@@ -1563,8 +1549,10 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 			if !gotPrefs.Node.UseHostKey {
 				t.Fatalf("prefs.Node.UseHostKey = false, want true")
 			}
-			if gotPrefs.Node.NoSSHIdentity != tc.wantNoSSHIdentity {
-				t.Fatalf("prefs.Node.NoSSHIdentity = %v, want %v", gotPrefs.Node.NoSSHIdentity, tc.wantNoSSHIdentity)
+			if rawPrefs, rerr := os.ReadFile(prefs.Path(env.dataDir)); rerr != nil {
+				t.Fatal(rerr)
+			} else if strings.Contains(string(rawPrefs), "no_ssh_identity") || strings.Contains(string(rawPrefs), "has_local_device") {
+				t.Fatalf("prefs.json must not persist no_ssh_identity or has_local_device:\n%s", string(rawPrefs))
 			}
 
 			incBytes, err := os.ReadFile(env.incPath)
@@ -1693,110 +1681,135 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 		})
 	}
 
-	t.Run("device_node_toggles_restricted_live_preserving_clean_relay_host", func(t *testing.T) {
-		env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
-			p.SSHConfig = true
-			p.Node.UseHostKey = true
-			p.Node.HasLocalDevice = true
-			p.Node.NoSSHIdentity = true
+	for _, devCase := range []struct {
+		name         string
+		selfIsDevice bool
+		installKey   bool
+	}{
+		// Restarted Device+Node with device.enabled=false where Node.Key (host_ed25519) !=
+		// Device.Key (~/.ssh/id_ed25519): server reports SelfIsDevice=false, and local
+		// Device key in AuthorizedKeys keeps Host tunn.sh clean without prefs caching.
+		{"device_node_local_key_device_disabled", false, true},
+		// Restarted Device+Node with device.enabled=false where server reports SelfIsDevice=true.
+		{"device_node_server_self_is_device_disabled", true, false},
+	} {
+		t.Run(devCase.name, func(t *testing.T) {
+			t.Setenv("SSH_AUTH_SOCK", "")
+			env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+				p.SSHConfig = true
+				p.Device.Enabled = false
+				p.Node.UseHostKey = true
+			})
+
+			var authKeys []string
+			if devCase.installKey {
+				_, _, devKeyStr := newTestEd25519Key(t)
+				sshDir := filepath.Join(env.home, ".ssh")
+				if err := os.MkdirAll(sshDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519.pub"), []byte(devKeyStr+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				authKeys = []string{devKeyStr + " device=macbook"}
+			}
+
+			if _, err := InstallSSHConfigSplit(Config{
+				Server:  "tunn.sh",
+				SSH:     []string{"ssh"},
+				DataDir: env.dataDir,
+			}, sshconfig.HostIdentity{}, sshconfig.HostIdentity{}); err != nil {
+				t.Fatal(err)
+			}
+			// Record ~/.ssh/config mtime to verify live sync never rewrites it when Include exists.
+			past := time.Now().Add(-time.Minute).Truncate(time.Second)
+			if err := os.Chtimes(env.cfgPath, past, past); err != nil {
+				t.Fatal(err)
+			}
+
+			pushCh := make(chan proto.Msg, 4)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			relayMock := newLivePushMock(ctx, proto.Msg{
+				Type:           proto.TypeWelcome,
+				Version:        proto.Version,
+				Room:           "calm-otter-42",
+				Name:           "macbook",
+				AuthorizedKeys: authKeys,
+				SelfRestricted: boolPtr(true),
+				SelfIsDevice:   boolPtr(devCase.selfIsDevice),
+			}, pushCh)
+
+			cfg, _ := env.runConfig(t, relayMock)
+			cfg.UseHostKey = true
+
+			done := make(chan error, 1)
+			go func() { done <- Run(ctx, cfg) }()
+
+			// 1. Starts Restricted=true: neither stanza has IdentityFile.
+			initial := waitForTunnConf(t, env.incPath, func(s string) bool {
+				return strings.Contains(s, "Host *.tunn") && !strings.Contains(s, "IdentityFile")
+			})
+			r0, t0 := splitTunnConfStanzas(t, initial)
+			assertStanzaIdentity(t, "initial Host tunn.sh", r0, env.hostKeyPath, false)
+			assertStanzaIdentity(t, "initial Host *.tunn", t0, env.hostKeyPath, false)
+
+			// 2. Admin toggles Restricted -> false: Host tunn.sh stays clean, Host *.tunn pins isolated host_ed25519.
+			pushCh <- proto.Msg{
+				Type:           proto.TypeKeys,
+				AuthorizedKeys: authKeys,
+				SelfRestricted: boolPtr(false),
+				SelfIsDevice:   boolPtr(devCase.selfIsDevice),
+			}
+			unrestricted := waitForTunnConf(t, env.incPath, func(s string) bool {
+				return strings.Contains(s, "IdentityAgent none")
+			})
+			r1, t1 := splitTunnConfStanzas(t, unrestricted)
+			assertStanzaIdentity(t, "unrestricted Host tunn.sh", r1, env.hostKeyPath, false)
+			assertStanzaIdentity(t, "unrestricted Host *.tunn", t1, env.hostKeyPath, true)
+
+			// 3. Admin toggles Restricted -> true: Host *.tunn strips IdentityFile/IdentitiesOnly/IdentityAgent.
+			pushCh <- proto.Msg{
+				Type:           proto.TypeKeys,
+				AuthorizedKeys: authKeys,
+				SelfRestricted: boolPtr(true),
+				SelfIsDevice:   boolPtr(devCase.selfIsDevice),
+			}
+			restrictedAgain := waitForTunnConf(t, env.incPath, func(s string) bool {
+				return !strings.Contains(s, "IdentityFile")
+			})
+			r2, t2 := splitTunnConfStanzas(t, restrictedAgain)
+			assertStanzaIdentity(t, "re-restricted Host tunn.sh", r2, env.hostKeyPath, false)
+			assertStanzaIdentity(t, "re-restricted Host *.tunn", t2, env.hostKeyPath, false)
+
+			// prefs.json must never cache no_ssh_identity or has_local_device.
+			if rawPrefs, err := os.ReadFile(prefs.Path(env.dataDir)); err != nil {
+				t.Fatal(err)
+			} else if strings.Contains(string(rawPrefs), "no_ssh_identity") || strings.Contains(string(rawPrefs), "has_local_device") {
+				t.Fatalf("prefs.json unexpectedly persisted role cache:\n%s", string(rawPrefs))
+			}
+
+			// ~/.ssh/config must not have been rewritten when Include was already present.
+			if fi, err := os.Stat(env.cfgPath); err != nil || !fi.ModTime().Equal(past) {
+				t.Fatalf("~/.ssh/config was unexpectedly rewritten (mtime=%v, want %v)", fi.ModTime(), past)
+			}
+
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("Run returned %v", err)
+			}
 		})
-
-		if _, err := InstallSSHConfig(Config{
-			Server:         "tunn.sh",
-			SSH:            []string{"ssh"},
-			DataDir:        env.dataDir,
-			UseHostKey:     true,
-			HasLocalDevice: true,
-			NoSSHIdentity:  true,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		// Record ~/.ssh/config mtime to verify live sync never rewrites it when Include exists.
-		past := time.Now().Add(-time.Minute).Truncate(time.Second)
-		if err := os.Chtimes(env.cfgPath, past, past); err != nil {
-			t.Fatal(err)
-		}
-
-		pushCh := make(chan proto.Msg, 4)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		// Server sees Node.Key (host_ed25519) != Device.Key (Secretive), so SelfIsDevice is false.
-		relayMock := newLivePushMock(ctx, proto.Msg{
-			Type:           proto.TypeWelcome,
-			Version:        proto.Version,
-			Room:           "calm-otter-42",
-			Name:           "macbook",
-			SelfRestricted: boolPtr(true),
-			SelfIsDevice:   boolPtr(false),
-		}, pushCh)
-
-		cfg, _ := env.runConfig(t, relayMock)
-		cfg.UseHostKey = true
-		cfg.HasLocalDevice = true
-		cfg.NoSSHIdentity = true
-
-		done := make(chan error, 1)
-		go func() { done <- Run(ctx, cfg) }()
-
-		// 1. Starts Restricted=true: neither stanza has IdentityFile.
-		initial := waitForTunnConf(t, env.incPath, func(s string) bool {
-			return strings.Contains(s, "Host *.tunn") && !strings.Contains(s, "IdentityFile")
-		})
-		r0, t0 := splitTunnConfStanzas(t, initial)
-		assertStanzaIdentity(t, "initial Host tunn.sh", r0, env.hostKeyPath, false)
-		assertStanzaIdentity(t, "initial Host *.tunn", t0, env.hostKeyPath, false)
-
-		// 2. Admin toggles Restricted -> false: Host tunn.sh stays clean, Host *.tunn pins isolated host_ed25519.
-		pushCh <- proto.Msg{
-			Type:           proto.TypeKeys,
-			SelfRestricted: boolPtr(false),
-			SelfIsDevice:   boolPtr(false),
-		}
-		unrestricted := waitForTunnConf(t, env.incPath, func(s string) bool {
-			return strings.Contains(s, "IdentityAgent none")
-		})
-		r1, t1 := splitTunnConfStanzas(t, unrestricted)
-		assertStanzaIdentity(t, "unrestricted Host tunn.sh", r1, env.hostKeyPath, false)
-		assertStanzaIdentity(t, "unrestricted Host *.tunn", t1, env.hostKeyPath, true)
-		if gp, err := prefs.Load(env.dataDir); err != nil || gp.Node.NoSSHIdentity || !gp.Node.HasLocalDevice {
-			t.Fatalf("prefs after unrestrict = %+v (err=%v), want NoSSHIdentity=false HasLocalDevice=true", gp.Node, err)
-		}
-
-		// 3. Admin toggles Restricted -> true: Host *.tunn strips IdentityFile/IdentitiesOnly/IdentityAgent.
-		pushCh <- proto.Msg{
-			Type:           proto.TypeKeys,
-			SelfRestricted: boolPtr(true),
-			SelfIsDevice:   boolPtr(false),
-		}
-		restrictedAgain := waitForTunnConf(t, env.incPath, func(s string) bool {
-			return !strings.Contains(s, "IdentityFile")
-		})
-		r2, t2 := splitTunnConfStanzas(t, restrictedAgain)
-		assertStanzaIdentity(t, "re-restricted Host tunn.sh", r2, env.hostKeyPath, false)
-		assertStanzaIdentity(t, "re-restricted Host *.tunn", t2, env.hostKeyPath, false)
-		if gp, err := prefs.Load(env.dataDir); err != nil || !gp.Node.NoSSHIdentity || !gp.Node.HasLocalDevice {
-			t.Fatalf("prefs after re-restrict = %+v (err=%v), want NoSSHIdentity=true HasLocalDevice=true", gp.Node, err)
-		}
-
-		// ~/.ssh/config must not have been rewritten when Include was already present.
-		if fi, err := os.Stat(env.cfgPath); err != nil || !fi.ModTime().Equal(past) {
-			t.Fatalf("~/.ssh/config was unexpectedly rewritten (mtime=%v, want %v)", fi.ModTime(), past)
-		}
-
-		cancel()
-		if err := <-done; err != nil {
-			t.Fatalf("Run returned %v", err)
-		}
-	})
+	}
 
 	t.Run("headless_node_toggles_both_blocks_live", func(t *testing.T) {
+		t.Setenv("SSH_AUTH_SOCK", "")
 		env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
 			p.SSHConfig = true
 			p.Node.UseHostKey = true
-			p.Node.HasLocalDevice = false
-			p.Node.NoSSHIdentity = false
 		})
+		_, _, remoteDevKey := newTestEd25519Key(t)
+		remoteAuthKeys := []string{remoteDevKey + " device=admin"}
 
 		pushCh := make(chan proto.Msg, 4)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1807,6 +1820,7 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 			Version:        proto.Version,
 			Room:           "calm-otter-42",
 			Name:           "builder",
+			AuthorizedKeys: remoteAuthKeys,
 			SelfRestricted: boolPtr(false),
 			SelfIsDevice:   boolPtr(false),
 		}, pushCh)
@@ -1841,6 +1855,7 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 		// 3. Toggle Restricted -> false: both blocks restore isolated host_ed25519.
 		pushCh <- proto.Msg{
 			Type:           proto.TypeKeys,
+			AuthorizedKeys: remoteAuthKeys,
 			SelfRestricted: boolPtr(false),
 			SelfIsDevice:   boolPtr(false),
 		}
@@ -1926,5 +1941,128 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+func TestEnsureSSHConfigForHostKey(t *testing.T) {
+	t.Run("missing_tunn_conf_installs_fail_safe_routing_only", func(t *testing.T) {
+		env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+			p.SSHConfig = true
+			p.Node.UseHostKey = true
+		})
+		cfg := Config{
+			Server:     "tunn.sh",
+			SSH:        []string{"ssh"},
+			DataDir:    env.dataDir,
+			UseHostKey: true,
+		}
+		if _, err := EnsureSSHConfigForHostKey(cfg); err != nil {
+			t.Fatalf("EnsureSSHConfigForHostKey: %v", err)
+		}
+		incBytes, err := os.ReadFile(env.incPath)
+		if err != nil {
+			t.Fatalf("read tunn.conf: %v", err)
+		}
+		relayPart, targetPart := splitTunnConfStanzas(t, string(incBytes))
+		assertStanzaIdentity(t, "missing Host tunn.sh", relayPart, env.hostKeyPath, false)
+		assertStanzaIdentity(t, "missing Host *.tunn", targetPart, env.hostKeyPath, false)
+		if !strings.Contains(string(incBytes), "ProxyCommand ") || !strings.Contains(string(incBytes), "ServerAliveInterval 0") {
+			t.Fatalf("routing-only tunn.conf missing routing directives:\n%s", string(incBytes))
+		}
+	})
+
+	t.Run("existing_tunn_conf_and_include_left_untouched", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			isDevice bool
+			restrict bool
+		}{
+			{"routing_only", false, true},
+			{"device_split", true, false},
+			{"headless_both_pinned", false, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+					p.SSHConfig = true
+					p.Node.UseHostKey = true
+				})
+				cfg := Config{
+					Server:     "tunn.sh",
+					SSH:        []string{"ssh"},
+					DataDir:    env.dataDir,
+					UseHostKey: true,
+				}
+				relayID, targetID := hostKeySplitIdentities(env.hostKeyPath, tc.isDevice, tc.restrict)
+				if _, err := InstallSSHConfigSplit(cfg, relayID, targetID); err != nil {
+					t.Fatal(err)
+				}
+				beforeInc, err := os.ReadFile(env.incPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				past := time.Now().Add(-time.Minute).Truncate(time.Second)
+				if err := os.Chtimes(env.incPath, past, past); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(env.cfgPath, past, past); err != nil {
+					t.Fatal(err)
+				}
+
+				if _, err := EnsureSSHConfigForHostKey(cfg); err != nil {
+					t.Fatalf("EnsureSSHConfigForHostKey: %v", err)
+				}
+				afterInc, err := os.ReadFile(env.incPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(afterInc) != string(beforeInc) {
+					t.Fatalf("tunn.conf modified:\ngot:\n%s\nwant:\n%s", string(afterInc), string(beforeInc))
+				}
+				if fi, err := os.Stat(env.incPath); err != nil || !fi.ModTime().Equal(past) {
+					t.Fatalf("tunn.conf mtime changed (%v != %v)", fi.ModTime(), past)
+				}
+				if fi, err := os.Stat(env.cfgPath); err != nil || !fi.ModTime().Equal(past) {
+					t.Fatalf("~/.ssh/config mtime changed (%v != %v)", fi.ModTime(), past)
+				}
+			})
+		}
+	})
+
+	t.Run("existing_tunn_conf_without_include_restores_include_preserving_identities", func(t *testing.T) {
+		env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+			p.SSHConfig = true
+			p.Node.UseHostKey = true
+		})
+		cfg := Config{
+			Server:     "tunn.sh",
+			SSH:        []string{"ssh"},
+			DataDir:    env.dataDir,
+			UseHostKey: true,
+		}
+		relayID, targetID := hostKeySplitIdentities(env.hostKeyPath, true, false)
+		if _, err := InstallSSHConfigSplit(cfg, relayID, targetID); err != nil {
+			t.Fatal(err)
+		}
+		// Strip the Include from ~/.ssh/config to simulate manual user edit.
+		if err := os.WriteFile(env.cfgPath, []byte("Host foo\n  User alice\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := EnsureSSHConfigForHostKey(cfg); err != nil {
+			t.Fatalf("EnsureSSHConfigForHostKey: %v", err)
+		}
+		cfgBytes, err := os.ReadFile(env.cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(cfgBytes), "Include ") {
+			t.Fatalf("~/.ssh/config missing restored Include:\n%s", string(cfgBytes))
+		}
+		incBytes, err := os.ReadFile(env.incPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, tg := splitTunnConfStanzas(t, string(incBytes))
+		assertStanzaIdentity(t, "preserved Host tunn.sh", r, env.hostKeyPath, false)
+		assertStanzaIdentity(t, "preserved Host *.tunn", tg, env.hostKeyPath, true)
 	})
 }

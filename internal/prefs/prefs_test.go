@@ -782,10 +782,10 @@ func TestNodePrefsUseHostKeyRoundTrip(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 
-	// Default prefs omit use_host_key, no_ssh_identity, and has_local_device.
+	// Default prefs omit use_host_key (and never serialize removed cache fields).
 	def := Default()
-	if def.Node.UseHostKey || def.Node.NoSSHIdentity || def.Node.HasLocalDevice {
-		t.Fatalf("Default() Node = %+v, want UseHostKey=false NoSSHIdentity=false HasLocalDevice=false", def.Node)
+	if def.Node.UseHostKey {
+		t.Fatalf("Default() Node = %+v, want UseHostKey=false", def.Node)
 	}
 	if err := Save(dir, def); err != nil {
 		t.Fatalf("Save default: %v", err)
@@ -795,28 +795,76 @@ func TestNodePrefsUseHostKeyRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(raw), "use_host_key") || strings.Contains(string(raw), "no_ssh_identity") || strings.Contains(string(raw), "has_local_device") {
-		t.Fatalf("default prefs.json should omit false host-key flags:\n%s", string(raw))
+		t.Fatalf("default prefs.json should omit host-key/removed flags:\n%s", string(raw))
 	}
 
-	// Update sets UseHostKey, NoSSHIdentity, and HasLocalDevice and persists cleanly.
+	// Update sets UseHostKey and persists cleanly without removed cache fields.
 	updated, err := Update(dir, func(cur *Prefs) error {
 		cur.Node.Enabled = true
 		cur.Node.UseHostKey = true
-		cur.Node.NoSSHIdentity = true
-		cur.Node.HasLocalDevice = true
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if !updated.Node.UseHostKey || !updated.Node.NoSSHIdentity || !updated.Node.HasLocalDevice {
-		t.Fatalf("Update returned %+v", updated.Node)
+	if !updated.Node.UseHostKey {
+		t.Fatalf("Update returned %+v, want UseHostKey=true", updated.Node)
+	}
+	raw, err = os.ReadFile(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "no_ssh_identity") || strings.Contains(string(raw), "has_local_device") {
+		t.Fatalf("prefs.json must never serialize removed cache fields:\n%s", string(raw))
 	}
 	loaded, err := Load(dir)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if !loaded.Node.Enabled || !loaded.Node.UseHostKey || !loaded.Node.NoSSHIdentity || !loaded.Node.HasLocalDevice {
-		t.Fatalf("Load returned %+v, want Enabled=true UseHostKey=true NoSSHIdentity=true HasLocalDevice=true", loaded.Node)
+	if !loaded.Node.Enabled || !loaded.Node.UseHostKey {
+		t.Fatalf("Load returned %+v, want Enabled=true UseHostKey=true", loaded.Node)
+	}
+}
+
+func TestNodePrefsLegacyCachedFieldsIgnoredAndDropped(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	legacyJSON := `{
+  "ssh_config": true,
+  "node": {
+    "enabled": true,
+    "peer_relay": true,
+    "mdns": true,
+    "use_host_key": true,
+    "no_ssh_identity": true,
+    "has_local_device": true
+  }
+}
+`
+	if err := os.WriteFile(Path(dir), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load legacy prefs.json: %v", err)
+	}
+	if !loaded.SSHConfig || !loaded.Node.Enabled || !loaded.Node.UseHostKey {
+		t.Fatalf("Load legacy prefs = %+v, want SSHConfig=true Node.Enabled=true Node.UseHostKey=true", loaded)
+	}
+
+	if err := Save(dir, loaded); err != nil {
+		t.Fatalf("Save after loading legacy prefs: %v", err)
+	}
+	raw, err := os.ReadFile(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "no_ssh_identity") || strings.Contains(string(raw), "has_local_device") {
+		t.Fatalf("Save should drop legacy cached fields:\n%s", string(raw))
+	}
+	if !strings.Contains(string(raw), `"use_host_key": true`) {
+		t.Fatalf("Save should preserve use_host_key:\n%s", string(raw))
 	}
 }

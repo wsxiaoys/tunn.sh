@@ -123,15 +123,17 @@ type Config struct {
 	// after --enroll-only or during an in-process key rotation reconnect).
 	UseHostKey bool
 
-	// NoSSHIdentity tells InstallSSHConfig that this node is Restricted (or
-	// should omit IdentityFile from ~/.ssh/config.d/tunn.conf so ~/.ssh/config
-	// and ssh-agent / Secretive handle authentication).
+	// NoSSHIdentity is an in-memory hint (e.g. from enrollment) telling
+	// InstallSSHConfig that this node is Restricted and should omit
+	// IdentityFile from ~/.ssh/config.d/tunn.conf so ~/.ssh/config and
+	// ssh-agent / Secretive handle authentication. Not persisted in prefs.json.
 	NoSSHIdentity bool
 
-	// HasLocalDevice records that this machine is also a room Device (e.g. a
-	// workstation enrolled via --enroll-ticket or rotated from a dual Device+Node
-	// key) so `Host <relay>` stays free of IdentityFile even when Restricted is
-	// off and `Host *.tunn` pins isolated <DataDir>/host_ed25519.
+	// HasLocalDevice is an in-memory hint (e.g. from --enroll-ticket or
+	// prefs.Device.Enabled) that this machine is also a room Device so
+	// `Host <relay>` stays free of IdentityFile even when Restricted is off
+	// and `Host *.tunn` pins isolated <DataDir>/host_ed25519. Not persisted
+	// in prefs.json.
 	HasLocalDevice bool
 
 	// Foreground marks ephemeral foreground runs (`tunn connect -f`), which

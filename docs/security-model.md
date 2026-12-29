@@ -180,14 +180,17 @@ flowchart LR
      `Node.Restricted`, `Node.Upstream`, `Node.Added`, and leaving
      `Room.Devices` untouched.
   4. `TypeRotateKeyAck` returns `IsDevice` and `Restricted` so the daemon
-     persists `HasLocalDevice` / `NoSSHIdentity`, writes the split `tunn.conf`
-     (always omitting `IdentityFile` on `Host tunn.sh` for Device+Node or
-     Restricted nodes, and pinning isolated `host_ed25519` on `Host *.tunn`
-     only when unrestricted), and reconnects immediately with isolated
-     `host_ed25519`. If a crash occurs between server commit and persisting
-     local `UseHostKey=true`, legacy auth rejection triggers a one-shot
-     role-aware recovery fallback to `$data/host_ed25519` (failing safe to no
-     `IdentityFile` in `tunn.conf`).
+     persists `UseHostKey=true`, writes the split `tunn.conf` directly from
+     the live role (without caching `HasLocalDevice` / `NoSSHIdentity` in
+     `prefs.json`; always omitting `IdentityFile` on `Host tunn.sh` for
+     Device+Node or Restricted nodes, and pinning isolated `host_ed25519` on
+     `Host *.tunn` only when unrestricted), and reconnects immediately with
+     isolated `host_ed25519`. On subsequent daemon restarts, existing
+     `tunn.conf` is preserved (or initialized routing-only if missing) until
+     `TypeWelcome` / `TypeKeys` syncs the authoritative role live. If a crash
+     occurs between server commit and persisting local `UseHostKey=true`,
+     legacy auth rejection triggers a one-shot role-aware recovery fallback to
+     `$data/host_ed25519` (failing safe to no `IdentityFile` in `tunn.conf`).
 - **Immediate revocation:** When a key is removed from a room, the relay pushes
   the updated authorized-key set to online nodes (`setKeys`). Each node:
   1. Immediately closes all active inner SSH connections authenticated by the
