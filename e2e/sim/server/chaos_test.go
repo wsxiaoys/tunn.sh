@@ -2,13 +2,21 @@ package serversim
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/yamux"
+	gossh "golang.org/x/crypto/ssh"
+
 	"tunn.sh/e2e/sim/simutil"
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/testing/natlab"
 )
 
@@ -214,5 +222,198 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	}
 	if err := finalDrv.IntegrityErr(); err != nil {
 		failf("final fresh integrity error: %v", err)
+	}
+}
+
+// TestServerSimMalformedSignalFrameIsolation connects a misbehaving restricted
+// node that returns non-JSON, empty, and >8192B punch payloads over StreamPunch
+// against a real internal/server.Server SSH `signal` session, while a healthy
+// concurrent signal request to `target` is in flight on the same stream.
+func TestServerSimMalformedSignalFrameIsolation(t *testing.T) {
+	t.Parallel()
+	opts := defaultSimOptions(4401)
+	opts.directCandidates = false
+	opts.numPeerRelays = 0
+	sim := newServerSim(t, opts)
+
+	// Enroll and connect a misbehaving restricted node over real SSH subsystem.
+	badSigner, badPub := mintSSHSigner(t)
+	if _, err := sim.srv.Mesh.AddNodeWithOptions(sim.roomID, badPub, store.AddNodeOptions{
+		Name:       "faulty",
+		Restricted: true,
+	}); err != nil {
+		t.Fatalf("AddNodeWithOptions(faulty): %v", err)
+	}
+	badSSH, err := gossh.Dial("tcp", sim.addr, &gossh.ClientConfig{
+		User:            "tunn",
+		Auth:            []gossh.AuthMethod{gossh.PublicKeys(badSigner)},
+		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("faulty ssh dial: %v", err)
+	}
+	t.Cleanup(func() { _ = badSSH.Close() })
+	badCh, badReqs, err := badSSH.OpenChannel("session", nil)
+	if err != nil {
+		t.Fatalf("faulty open channel: %v", err)
+	}
+	go gossh.DiscardRequests(badReqs)
+	if ok, err := badCh.SendRequest("subsystem", true, gossh.Marshal(struct{ Name string }{proto.Subsystem})); err != nil || !ok {
+		t.Fatalf("faulty subsystem: ok=%v err=%v", ok, err)
+	}
+	ycfg := yamux.DefaultConfig()
+	ycfg.LogOutput = io.Discard
+	badSess, err := yamux.Client(badCh, ycfg)
+	if err != nil {
+		t.Fatalf("faulty yamux.Client: %v", err)
+	}
+	t.Cleanup(func() { _ = badSess.Close() })
+	ctrlSt, err := badSess.OpenStream()
+	if err != nil {
+		t.Fatalf("faulty ctrl open: %v", err)
+	}
+	badCtrl := proto.NewConn(ctrlSt)
+	if err := badCtrl.Send(proto.Msg{
+		Type: proto.TypeHello, Version: proto.Version,
+		Platform: "linux/amd64", Streams: []string{proto.StreamSSH, proto.StreamPunch},
+	}); err != nil {
+		t.Fatalf("faulty hello: %v", err)
+	}
+	if w, err := badCtrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
+		t.Fatalf("faulty welcome: (%+v, %v)", w, err)
+	}
+
+	holdPunch := make(chan struct{})
+	holdStarted := make(chan struct{}, 2)
+	t.Cleanup(func() { close(holdPunch) })
+	go func() {
+		for {
+			st, err := badSess.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func(st *yamux.Stream) {
+				defer st.Close()
+				h, err := proto.ReadStreamHeader(st)
+				if err != nil || h.Kind != proto.StreamPunch {
+					return
+				}
+				var req link.PunchReq
+				if err := proto.ReadPunchLine(st, &req); err != nil {
+					return
+				}
+				switch req.Token {
+				case "hold":
+					holdStarted <- struct{}{}
+					<-holdPunch
+					_, _ = io.WriteString(st, `{"ok":true}`+"\n")
+				case "invalid-json":
+					_, _ = io.WriteString(st, "<<<not-json>>>\n")
+				case "oversized-json":
+					_, _ = io.WriteString(st, `{"pad":"`+strings.Repeat("z", 8170)+`"}`+"\n")
+				}
+			}(st)
+		}
+	}()
+
+	simutil.WaitUntil(t, 3*time.Second, "faulty node online", func() bool {
+		return sim.srv.Mesh.HoldsNode(sim.roomID, badPub)
+	})
+
+	// Open real SSH `signal` session as admin.
+	adminSSH, err := gossh.Dial("tcp", sim.addr, &gossh.ClientConfig{
+		User:            "tunn",
+		Auth:            []gossh.AuthMethod{gossh.PublicKeys(sim.adminSigner)},
+		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("admin ssh dial: %v", err)
+	}
+	t.Cleanup(func() { _ = adminSSH.Close() })
+	sigSess, err := adminSSH.NewSession()
+	if err != nil {
+		t.Fatalf("admin NewSession: %v", err)
+	}
+	t.Cleanup(func() { _ = sigSess.Close() })
+	sigIn, err := sigSess.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigOut, err := sigSess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sigSess.Start("signal"); err != nil {
+		t.Fatalf("start signal: %v", err)
+	}
+
+	readResp := func() proto.SignalResp {
+		t.Helper()
+		ch := make(chan struct {
+			resp proto.SignalResp
+			err  error
+		}, 1)
+		go func() {
+			var r proto.SignalResp
+			err := proto.ReadSignalResp(sigOut, &r)
+			ch <- struct {
+				resp proto.SignalResp
+				err  error
+			}{r, err}
+		}()
+		select {
+		case res := <-ch:
+			if res.err != nil {
+				t.Fatalf("ReadSignalResp failed (signal stream broken): %v", res.err)
+			}
+			return res.resp
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for SignalResp")
+			return proto.SignalResp{}
+		}
+	}
+
+	// Keep ID=1 in flight so we can also test duplicate active req.ID.
+	pHold, _ := json.Marshal(link.PunchReq{Token: "hold", Version: 1})
+	if err := proto.WriteSignalReq(sigIn, proto.SignalReq{ID: 1, Op: proto.SignalOpPunch, Target: "faulty", Payload: pHold}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-holdStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hold punch did not reach faulty node")
+	}
+
+	// Trigger invalid JSON and oversized JSON punch responses from faulty node.
+	for i, tok := range []string{"invalid-json", "oversized-json"} {
+		id := uint64(2 + i)
+		p, _ := json.Marshal(link.PunchReq{Token: tok, Version: 1})
+		if err := proto.WriteSignalReq(sigIn, proto.SignalReq{ID: id, Op: proto.SignalOpPunch, Target: "faulty", Payload: p}); err != nil {
+			t.Fatal(err)
+		}
+		r := readResp()
+		if r.ID != id || r.OK || r.Error == "" {
+			t.Fatalf("%s resp = %+v, want error frame", tok, r)
+		}
+	}
+
+	// Duplicate active ID=1 returns error frame without killing the stream.
+	if err := proto.WriteSignalReq(sigIn, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "target"}); err != nil {
+		t.Fatal(err)
+	}
+	if rDup := readResp(); rDup.ID != 1 || rDup.OK || !strings.Contains(rDup.Error, "duplicate") {
+		t.Fatalf("duplicate ID resp = %+v, want duplicate error frame", rDup)
+	}
+
+	// Healthy resolve to target over the exact same signal stream still succeeds.
+	if err := proto.WriteSignalReq(sigIn, proto.SignalReq{ID: 10, Op: proto.SignalOpResolve, Target: "target"}); err != nil {
+		t.Fatal(err)
+	}
+	r10 := readResp()
+	var info proto.ResolveInfo
+	if r10.ID != 10 || !r10.OK || json.Unmarshal(r10.Payload, &info) != nil || info.Name != "target" {
+		t.Fatalf("healthy resolve after faulty punch = %+v", r10)
 	}
 }

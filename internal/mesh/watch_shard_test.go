@@ -242,7 +242,9 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 	m := New(gStore)
 	dir := newRedisDirectory(c, "a", "a.internal:7443", "")
 	// Hold a node in room.ID so onResync reconciles it without kicking it.
-	dir.put(&Node{Room: room.ID, Key: nodeKey, Kinds: []string{proto.StreamSSH}, roomRev: fullRoom.Rev})
+	nd := &Node{Room: room.ID, Key: nodeKey, Kinds: []string{proto.StreamSSH}}
+	nd.roomRev.Store(fullRoom.Rev)
+	dir.put(nd)
 	bus := newRedisBus(c, "a")
 	bus.pingInterval = 25 * time.Millisecond
 	bus.pingTimeout = 150 * time.Millisecond

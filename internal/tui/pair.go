@@ -157,11 +157,14 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			name = dev.Name
 			return dev.Name, err
 		})
-		m.link, m.mode = nil, modeNormal
 		if err != nil {
+			if l.Done() {
+				m.link, m.mode = nil, modeNormal
+			}
 			m.setFlash("error: " + err.Error())
 			return m, nil
 		}
+		m.link, m.mode = nil, modeNormal
 		m.refresh()
 		if node {
 			m.setTab(tabNodes)

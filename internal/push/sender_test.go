@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -407,9 +408,9 @@ func TestSenderRateLimitAndBucketIsolation(t *testing.T) {
 		t.Fatal("empty token unexpectedly enqueued")
 	}
 	sender.mu.Lock()
-	_, hasA := sender.limiters[""]
-	_, hasD := sender.dismissLimiters[""]
-	_, hasL := sender.liveLimiters[""]
+	hasA := sender.limiters.has("")
+	hasD := sender.dismissLimiters.has("")
+	hasL := sender.liveLimiters.has("")
 	sender.mu.Unlock()
 	if hasA || hasD || hasL {
 		t.Fatalf("empty token created limiter entries: alert=%v dismiss=%v live=%v", hasA, hasD, hasL)
@@ -592,5 +593,88 @@ func TestNewFromEnv(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSenderTokenLimiterBoundedLRUUnderChurn(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	now := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	sender := NewSender(&stubProvider{}, nil, SenderOptions{
+		Workers:   1,
+		QueueSize: 4,
+		Now:       nowFn,
+	})
+	defer sender.Close()
+
+	// Exhaust a hot token's alert bucket first, then churn 3x cap unique tokens
+	// while periodically touching the hot token to verify LRU retention and cap.
+	const hotTok = "tok-hot"
+	for range DefaultTokenBurst {
+		if !sender.allowToken(hotTok) {
+			t.Fatal("hot token burst unexpectedly rejected")
+		}
+	}
+	if sender.allowToken(hotTok) {
+		t.Fatal("hot token unexpectedly allowed past burst")
+	}
+
+	n := limiterSweepThreshold * 3
+	start := time.Now()
+	for i := 0; i < n; i++ {
+		tok := fmt.Sprintf("tok-%d", i)
+		sender.allowToken(tok)
+		sender.allowDismissToken(tok)
+		sender.allowLiveToken(tok)
+		if i%(limiterSweepThreshold/2) == 0 {
+			// Touch hotTok so it stays near the MRU head and remains rate-limited.
+			if sender.allowToken(hotTok) {
+				t.Fatalf("hot token bucket reset prematurely at iter %d", i)
+			}
+		}
+	}
+	elapsed := time.Since(start)
+
+	sender.mu.Lock()
+	alertLen := sender.limiters.len()
+	dismissLen := sender.dismissLimiters.len()
+	liveLen := sender.liveLimiters.len()
+	hasHot := sender.limiters.has(hotTok)
+	hasOldest := sender.limiters.has("tok-0")
+	sender.mu.Unlock()
+
+	if alertLen > limiterSweepThreshold || dismissLen > limiterSweepThreshold || liveLen > limiterSweepThreshold {
+		t.Fatalf("limiter sizes exceeded cap %d: alert=%d dismiss=%d live=%d",
+			limiterSweepThreshold, alertLen, dismissLen, liveLen)
+	}
+	if !hasHot {
+		t.Fatal("recently-touched hot token was evicted from LRU")
+	}
+	if hasOldest {
+		t.Fatal("oldest token tok-0 was not evicted after 3x cap churn")
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("token churn took %v (expected linear O(1) per op)", elapsed)
+	}
+
+	// Advancing past limiterStaleAge prunes stale entries on next insert.
+	advance(limiterStaleAge + time.Second)
+	sender.allowToken("tok-after-expiry")
+	sender.mu.Lock()
+	afterLen := sender.limiters.len()
+	sender.mu.Unlock()
+	if afterLen != 1 {
+		t.Fatalf("stale entries not evicted after expiry window: len=%d, want 1", afterLen)
 	}
 }

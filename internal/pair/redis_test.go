@@ -196,9 +196,6 @@ func TestRedisDecisionsAcrossEdges(t *testing.T) {
 		{func(l *Link) {
 			_ = l.Approve(func(Claim) (string, error) { return "", fmt.Errorf("enroll: %w", store.ErrKeyTaken) })
 		}, store.ErrKeyTaken, "enroll: " + store.ErrKeyTaken.Error()},
-		{func(l *Link) {
-			_ = l.Approve(func(Claim) (string, error) { return "", fmt.Errorf("enroll: %w", store.ErrNameTaken) })
-		}, store.ErrNameTaken, "enroll: " + store.ErrNameTaken.Error()},
 	} {
 		l := a.Create("room-1", KindNode)
 		got := claimAsync(context.Background(), b, l.Secret, Claim{Kind: KindNode, Key: "node-key"})

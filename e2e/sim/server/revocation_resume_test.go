@@ -13,6 +13,7 @@ import (
 
 	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/store"
 	"tunn.sh/internal/x/testing/natlab"
 )
 
@@ -556,5 +557,145 @@ func TestServerSimResumeGraceTTLExpiryAndMultiClientReconnect(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	})
+}
+
+// ── Test 3: Mesh.Serve Lookup -> register TOCTOU Chaos ──────────────────────
+
+type simLookupHookStore struct {
+	store.Store
+	mu    sync.Mutex
+	hooks map[string]func()
+}
+
+func (s *simLookupHookStore) armOnce(key string, fn func()) {
+	s.mu.Lock()
+	if s.hooks == nil {
+		s.hooks = map[string]func(){}
+	}
+	s.hooks[key] = fn
+	s.mu.Unlock()
+}
+
+func (s *simLookupHookStore) Lookup(key string) (store.LookupResult, bool, error) {
+	res, ok, err := s.Store.Lookup(key)
+	s.mu.Lock()
+	fn := s.hooks[key]
+	delete(s.hooks, key)
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return res, ok, err
+}
+
+// TestServerSimLookupToRegisterRevocationAndDeleteTOCTOU deterministically
+// injects a caller revocation and a node deletion in the narrow window between
+// Store.Lookup and Mesh.register during real SSH node reconnect.
+func TestServerSimLookupToRegisterRevocationAndDeleteTOCTOU(t *testing.T) {
+	t.Parallel()
+
+	t.Run("device_revoked_during_target_reconnect", func(t *testing.T) {
+		t.Parallel()
+		opts := defaultSimOptions(4301)
+		opts.innerSSHAuth = true
+		opts.directCandidates = false
+		opts.numPeerRelays = 0
+		sim := newServerSim(t, opts)
+		target := sim.nodes["target"]
+
+		devBSigner, devBPub := mintSSHSigner(t)
+		if _, err := sim.srv.Mesh.AddDevice(sim.roomID, devBPub, "device-b"); err != nil {
+			t.Fatalf("AddDevice(device-b): %v", err)
+		}
+		waitTargetAuthorizedKey(t, target, devBPub, true, 5*time.Second)
+
+		adminPool := &relayssh.RelayPool{}
+		devBPool := &relayssh.RelayPool{}
+		t.Cleanup(func() {
+			_ = adminPool.Close()
+			_ = devBPool.Close()
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		adminSess, err := dialInnerSSHSession(ctx, sim, "admin", sim.adminSigner, adminPool)
+		if err != nil {
+			t.Fatalf("admin dial: %v", err)
+		}
+		defer adminSess.Close()
+
+		devBSess, err := dialInnerSSHSession(ctx, sim, "device-b", devBSigner, devBPool)
+		if err != nil {
+			t.Fatalf("device-b dial: %v", err)
+		}
+		defer devBSess.Close()
+
+		if err := adminSess.drv.SendBurst(6, 192, 5*time.Second); err != nil {
+			t.Fatalf("admin pre-burst: %v", err)
+		}
+		if err := devBSess.drv.SendBurst(6, 192, 5*time.Second); err != nil {
+			t.Fatalf("device-b pre-burst: %v", err)
+		}
+
+		// Drop target, wrap Store so RemoveDevice fires right between Lookup and register.
+		sim.DropNode("target")
+		hook := &simLookupHookStore{Store: sim.srv.Mesh.Store}
+		sim.srv.Mesh.Store = hook
+		hook.armOnce(target.sshPubStr, func() {
+			if err := sim.srv.Mesh.RemoveDevice(sim.roomID, "device-b"); err != nil {
+				t.Errorf("RemoveDevice(device-b) in Lookup->register window: %v", err)
+			}
+		})
+
+		sim.ReconnectNode("target")
+
+		// Target must NOT retain device-b in its authorized keys, device-b must
+		// be terminated and refused on redial, and admin must stay healthy.
+		waitTargetAuthorizedKey(t, target, devBPub, false, 3*time.Second)
+		if !devBSess.waitClosed(3 * time.Second) {
+			t.Fatalf("revoked device-b session survived Lookup->register TOCTOU reconnect")
+		}
+		reDialCtx, reDialCancel := context.WithTimeout(ctx, 3*time.Second)
+		freshPool := &relayssh.RelayPool{}
+		badSess, badErr := dialInnerSSHSession(reDialCtx, sim, "device-b-redial", devBSigner, freshPool)
+		reDialCancel()
+		_ = freshPool.Close()
+		if badErr == nil {
+			badSess.Close()
+			t.Fatal("revoked device-b established a fresh session after TOCTOU reconnect")
+		}
+		if err := adminSess.drv.SendBurst(10, 256, 8*time.Second); err != nil {
+			t.Fatalf("admin post-reconnect burst failed: %v", err)
+		}
+		if err := adminSess.drv.IntegrityErr(); err != nil {
+			t.Fatalf("admin integrity error: %v", err)
+		}
+	})
+
+	t.Run("node_deleted_during_target_reconnect", func(t *testing.T) {
+		t.Parallel()
+		opts := defaultSimOptions(4302)
+		opts.directCandidates = false
+		opts.numPeerRelays = 0
+		sim := newServerSim(t, opts)
+		target := sim.nodes["target"]
+
+		sim.DropNode("target")
+		hook := &simLookupHookStore{Store: sim.srv.Mesh.Store}
+		sim.srv.Mesh.Store = hook
+		hook.armOnce(target.sshPubStr, func() {
+			if err := sim.srv.Mesh.RemoveNode(sim.roomID, "target"); err != nil {
+				t.Errorf("RemoveNode(target) in Lookup->register window: %v", err)
+			}
+		})
+
+		if err := target.connect("", sim.addr); err == nil {
+			t.Fatal("deleted target node unexpectedly completed connect (zombie tunnel)")
+		}
+		simutil.WaitUntil(t, 2*time.Second, "deleted target not held in mesh", func() bool {
+			return !sim.srv.Mesh.HoldsNode(sim.roomID, target.sshPubStr)
+		})
 	})
 }

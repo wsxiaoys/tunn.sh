@@ -308,13 +308,13 @@ func (m *Mesh) syncKeys(roomID string) {
 		_, isDevice := room.DeviceByKey(nd.Key)
 		selfRestricted := nd.Restricted
 		selfIsDevice := isDevice
-		n.control(proto.Msg{
+		n.controlRev(proto.Msg{
 			Type:           proto.TypeKeys,
 			AuthorizedKeys: CallerKeys(room, nd),
 			LiveCounts:     liveCounts,
 			SelfRestricted: &selfRestricted,
 			SelfIsDevice:   &selfIsDevice,
-		})
+		}, room.Rev)
 	}
 }
 

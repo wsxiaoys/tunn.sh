@@ -2,6 +2,8 @@ package pair
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,13 +88,36 @@ func NewRedis(c *redis.Client, watchRoom RoomWatchFunc) *Registry {
 	return r
 }
 
+// approveLeaseTTL bounds how long an in-flight Approve holds exclusive
+// ownership of a Redis link so a crashed edge never locks a link permanently.
+// Overridable in tests.
+var approveLeaseTTL = 30 * time.Second
+
+type redisApprovalLease struct {
+	Token string    `json:"token"`
+	Until time.Time `json:"until"`
+}
+
 // redisLink is the value of tunn:pair:<secret>.
 type redisLink struct {
-	Room    string      `json:"room"`
-	Kind    Kind        `json:"kind"`
-	Expires time.Time   `json:"expires"`
-	Claim   *Claim      `json:"claim,omitempty"`
-	Result  *wireResult `json:"result,omitempty"` // set once decided
+	Room      string              `json:"room"`
+	Kind      Kind                `json:"kind"`
+	Expires   time.Time           `json:"expires"`
+	Claim     *Claim              `json:"claim,omitempty"`
+	Approving *redisApprovalLease `json:"approving,omitempty"`
+	Result    *wireResult         `json:"result,omitempty"` // set once decided
+}
+
+func (rl redisLink) isApproving(now time.Time) bool {
+	return rl.Approving != nil && rl.Approving.Token != "" && rl.Approving.Until.After(now)
+}
+
+func newApproveToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
 // wireResult is a Result in Redis. Code names a sentinel error the claimer
@@ -235,6 +260,8 @@ func (s *redisLinks) claim(ctx context.Context, secret string, c Claim, onPendin
 	l := &Link{Secret: secret, Kind: rl.Kind, Room: rl.Room, Expires: rl.Expires}
 	expire := time.NewTimer(time.Until(rl.Expires))
 	defer expire.Stop()
+	expireC := expire.C
+	expired := false
 	// The poll cadence: a healthy read waits a jittered poll (redisretry.Jitter),
 	// a read that failed backs off (Min redisPoll, cap redisPollMax), and a run
 	// of failures that lasts the link's life gives up — the link is gone, or
@@ -260,6 +287,10 @@ func (s *redisLinks) claim(ctx context.Context, secret string, c Claim, onPendin
 		case cur.Result != nil:
 			res := cur.Result.result()
 			return cur.Room, res.Name, res.Err
+		case expired && !cur.isApproving(s.now()):
+			if room, name, ferr, done := s.tryExpire(l); done {
+				return room, name, ferr
+			}
 		}
 		wait := redisretry.Jitter(s.poll)
 		if err == nil {
@@ -278,10 +309,13 @@ func (s *redisLinks) claim(ctx context.Context, secret string, c Claim, onPendin
 			poll.Stop()
 			bo.Reset()
 		case <-poll.C:
-		case <-expire.C:
+		case <-expireC:
 			poll.Stop()
-			s.finish(l, Result{Err: ErrInvalid})
-			return "", "", ErrInvalid
+			expired = true
+			expireC = nil
+			if room, name, ferr, done := s.tryExpire(l); done {
+				return room, name, ferr
+			}
 		case <-ctx.Done():
 			poll.Stop()
 			s.finish(l, Result{Err: ctx.Err()})
@@ -301,7 +335,7 @@ func (s *redisLinks) get(roomID, secret string) (*Link, error) {
 	if !ok || rl.Room != roomID {
 		return nil, ErrInvalid
 	}
-	if rl.Result == nil && s.now().After(rl.Expires) {
+	if rl.Result == nil && !rl.isApproving(s.now()) && s.now().After(rl.Expires) {
 		return nil, ErrInvalid
 	}
 	return &Link{
@@ -329,7 +363,7 @@ func (s *redisLinks) state(l *Link) (string, Claim, bool, string) {
 	if rl.Result != nil {
 		return stateFromResult(rl.Result.result())
 	}
-	if s.now().After(rl.Expires) {
+	if !rl.isApproving(s.now()) && s.now().After(rl.Expires) {
 		return StateExpired, Claim{}, false, ""
 	}
 	if rl.Claim != nil {
@@ -346,7 +380,7 @@ func (s *redisLinks) pending(l *Link) (Claim, bool) {
 		slog.Warn("pair redis read link failed", "room", l.Room, "err", err)
 		return Claim{}, false
 	}
-	if !ok || rl.Claim == nil || rl.Result != nil {
+	if !ok || rl.Claim == nil || rl.Result != nil || (!rl.isApproving(s.now()) && s.now().After(rl.Expires)) {
 		return Claim{}, false
 	}
 	return *rl.Claim, true
@@ -360,16 +394,164 @@ func (s *redisLinks) done(l *Link) bool {
 		slog.Warn("pair redis read link failed", "room", l.Room, "err", err)
 		return false
 	}
-	return !ok || rl.Result != nil || (rl.Claim == nil && s.now().After(rl.Expires))
+	if !ok || rl.Result != nil {
+		return true
+	}
+	if rl.isApproving(s.now()) {
+		return false
+	}
+	return rl.Claim == nil && s.now().After(rl.Expires)
+}
+
+func (s *redisLinks) approve(l *Link, add func(Claim) (string, error)) error {
+	token := newApproveToken()
+	var (
+		c       Claim
+		expired bool
+	)
+	ctx, cancel := redisCtx()
+	err := s.cas(ctx, l.Secret, func(cur redisLink, ok bool) (redisLink, time.Duration, bool, error) {
+		expired = false
+		if !ok || cur.Result != nil {
+			return redisLink{}, 0, false, errors.New("nothing is waiting")
+		}
+		now := s.now()
+		if !cur.isApproving(now) && now.After(cur.Expires) {
+			expired = true
+			cur.Approving = nil
+			cur.Result = encodeResult(Result{Err: ErrInvalid})
+			return cur, decidedTTL, true, nil
+		}
+		if cur.Claim == nil {
+			return redisLink{}, 0, false, errors.New("nothing is waiting")
+		}
+		if cur.isApproving(now) {
+			return redisLink{}, 0, false, ErrApprovalInProgress
+		}
+		c = *cur.Claim
+		cur.Approving = &redisApprovalLease{Token: token, Until: now.Add(approveLeaseTTL)}
+		ttl := cur.Expires.Sub(now)
+		if ttl < approveLeaseTTL {
+			ttl = approveLeaseTTL
+		}
+		return cur, ttl, true, nil
+	})
+	cancel()
+	if err != nil {
+		return err
+	}
+	if expired {
+		return ErrInvalid
+	}
+
+	committed := false
+	defer func() {
+		if !committed {
+			s.releaseApprove(l, token)
+		}
+	}()
+
+	name, addErr := add(c)
+	if addErr != nil && isRecoverableApproveErr(addErr) {
+		return addErr
+	}
+
+	fctx, fcancel := redisCtx()
+	defer fcancel()
+	if ferr := s.cas(fctx, l.Secret, func(cur redisLink, ok bool) (redisLink, time.Duration, bool, error) {
+		if !ok || cur.Result != nil {
+			return redisLink{}, 0, false, nil
+		}
+		if cur.Approving != nil && cur.Approving.Token != token {
+			return redisLink{}, 0, false, nil
+		}
+		cur.Approving = nil
+		cur.Result = encodeResult(Result{Name: name, Err: addErr})
+		return cur, decidedTTL, true, nil
+	}); ferr != nil {
+		slog.Warn("pair redis finalize approve failed", "room", l.Room, "err", ferr)
+	}
+	committed = true
+	return addErr
+}
+
+func (s *redisLinks) releaseApprove(l *Link, token string) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	err := s.cas(ctx, l.Secret, func(cur redisLink, ok bool) (redisLink, time.Duration, bool, error) {
+		if !ok || cur.Result != nil || cur.Approving == nil || cur.Approving.Token != token {
+			return redisLink{}, 0, false, nil
+		}
+		cur.Approving = nil
+		now := s.now()
+		ttl := cur.Expires.Sub(now)
+		if ttl <= 0 {
+			cur.Result = encodeResult(Result{Err: ErrInvalid})
+			return cur, decidedTTL, true, nil
+		}
+		return cur, ttl, true, nil
+	})
+	if err != nil {
+		slog.Warn("pair redis release approve lease failed", "room", l.Room, "err", err)
+	}
+}
+
+// tryExpire attempts to expire l once its timer fires. If an approval is
+// actively holding a lease, it returns done=false so the claimer waits for
+// the approval outcome instead of preempting it.
+func (s *redisLinks) tryExpire(l *Link) (room, name string, err error, done bool) {
+	var (
+		gotRoom   string
+		gotRes    Result
+		decided   bool
+		approving bool
+	)
+	ctx, cancel := redisCtx()
+	defer cancel()
+	cerr := s.cas(ctx, l.Secret, func(cur redisLink, ok bool) (redisLink, time.Duration, bool, error) {
+		gotRoom, gotRes, decided, approving = "", Result{}, false, false
+		if !ok {
+			gotRes = Result{Err: ErrInvalid}
+			decided = true
+			return redisLink{}, 0, false, nil
+		}
+		if cur.Result != nil {
+			gotRoom = cur.Room
+			gotRes = cur.Result.result()
+			decided = true
+			return redisLink{}, 0, false, nil
+		}
+		if cur.isApproving(s.now()) {
+			approving = true
+			return redisLink{}, 0, false, nil
+		}
+		cur.Approving = nil
+		cur.Result = encodeResult(Result{Err: ErrInvalid})
+		gotRes = Result{Err: ErrInvalid}
+		decided = true
+		return cur, decidedTTL, true, nil
+	})
+	if cerr != nil {
+		slog.Warn("pair redis expire link failed", "room", l.Room, "err", cerr)
+		return "", "", ErrInvalid, true
+	}
+	if approving {
+		return "", "", nil, false
+	}
+	if decided {
+		return gotRoom, gotRes.Name, gotRes.Err, true
+	}
+	return "", "", ErrInvalid, true
 }
 
 func (s *redisLinks) finish(l *Link, res Result) {
 	ctx, cancel := redisCtx()
 	defer cancel()
 	err := s.cas(ctx, l.Secret, func(cur redisLink, ok bool) (redisLink, time.Duration, bool, error) {
-		if !ok || cur.Result != nil {
-			return redisLink{}, 0, false, nil // expired, or already decided
+		if !ok || cur.Result != nil || cur.isApproving(s.now()) {
+			return redisLink{}, 0, false, nil // expired, already decided, or actively approving
 		}
+		cur.Approving = nil
 		cur.Result = encodeResult(res)
 		return cur, decidedTTL, true, nil
 	})

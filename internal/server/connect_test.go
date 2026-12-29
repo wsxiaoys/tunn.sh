@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -489,7 +490,8 @@ func TestConnectCodeWithName(t *testing.T) {
 		t.Fatalf("Lookup = (%+v, %v, %v)", lr, ok, err)
 	}
 
-	// 3. Conflicting name returns exit 1 + descriptive stderr and does not enroll.
+	// 3. Conflicting name returns store.ErrNameTaken, does not enroll, and
+	// leaves the invite pending so the admin can retry with a free name.
 	link2 := h.s.Pair.Create(h.room.ID, pair.KindNode)
 	t.Cleanup(link2.Cancel)
 	node2Signer, node2Key := mintSigner(t)
@@ -499,14 +501,28 @@ func TestConnectCodeWithName(t *testing.T) {
 		done2 <- result{o, e, cd}
 	}()
 	_ = waitPendingClaim(t, link2, "second connect --enroll-only --code --name pending claim")
-	if err := link2.Approve(enrollFn); err == nil {
-		t.Fatal("Approve with conflicting name succeeded")
-	}
-	if res2 := <-done2; res2.code != 1 || res2.out != "" || !strings.Contains(res2.stderr, "already used in this room") {
-		t.Fatalf("conflicting invite = %+v", res2)
+	if err := link2.Approve(enrollFn); !errors.Is(err, store.ErrNameTaken) {
+		t.Fatalf("Approve with conflicting name err = %v, want store.ErrNameTaken", err)
 	}
 	if _, ok, err := h.s.Mesh.Store.Lookup(node2Key); err != nil || ok {
-		t.Fatalf("node2 unexpectedly enrolled")
+		t.Fatalf("node2 unexpectedly enrolled after ErrNameTaken")
+	}
+	if link2.Done() {
+		t.Fatal("link2 finalized after recoverable ErrNameTaken")
+	}
+	if err := link2.Approve(func(c pair.Claim) (string, error) {
+		nd, err := h.s.Mesh.EnrollNode(h.room.ID, c.Key, store.EnrollNodeOptions{Name: "rig-code-2"})
+		return nd.Name, err
+	}); err != nil {
+		t.Fatalf("retry Approve with free name: %v", err)
+	}
+	res2 := <-done2
+	if res2.code != 0 {
+		t.Fatalf("retry approved = %+v", res2)
+	}
+	var got2 enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res2.out)), &got2); err != nil || got2.Name != "rig-code-2" {
+		t.Fatalf("retry approved JSON = (%+v, %v, raw=%q)", got2, err, res2.out)
 	}
 }
 

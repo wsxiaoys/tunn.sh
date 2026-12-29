@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"tunn.sh/internal/store"
 )
 
 // Kind is what a link enrolls: a paired browser or a node.
@@ -141,10 +143,15 @@ func stateFromResult(res Result) (state string, claim Claim, hasClaim bool, name
 
 // Errors returned to a claiming app or machine.
 var (
-	ErrInvalid  = errors.New("this pairing link is invalid, expired or already used; ask for a new one")
-	ErrDenied   = errors.New("this device was not approved")
-	ErrCanceled = errors.New("the pairing dialog was closed")
+	ErrInvalid            = errors.New("this pairing link is invalid, expired or already used; ask for a new one")
+	ErrDenied             = errors.New("this device was not approved")
+	ErrCanceled           = errors.New("the pairing dialog was closed")
+	ErrApprovalInProgress = errors.New("approval already in progress")
 )
+
+func isRecoverableApproveErr(err error) bool {
+	return errors.Is(err, store.ErrNameTaken) || errors.Is(err, store.ErrUnavailable)
+}
 
 // Registry is the set of live pairing links and invite codes. Where they
 // live is its linkStore: in this process (New) or in a Redis shared by every
@@ -171,7 +178,10 @@ type linkStore interface {
 	done(l *Link) bool
 	// state returns the current lifecycle state of l, as Link.State.
 	state(l *Link) (state string, claim Claim, hasClaim bool, name string)
-	// finish decides l once; later calls do nothing.
+	// approve atomically guards, executes add, and finalizes l (or releases
+	// the approving lock on recoverable errors).
+	approve(l *Link, add func(Claim) (string, error)) error
+	// finish decides l once; later calls (or calls during an active approval) do nothing.
 	finish(l *Link, res Result)
 }
 
@@ -208,6 +218,8 @@ type Link struct {
 	// Used by localLinks only, guarded by its mu.
 	claim        *Claim
 	result       chan Result // buffered 1; the claimer waits on it
+	approving    bool
+	approveDone  chan struct{}
 	done         bool
 	hasResult    bool
 	res          Result
@@ -286,16 +298,13 @@ func (l *Link) State() (state string, claim Claim, hasClaim bool, name string) {
 }
 
 // Approve accepts the pending claim: add authorizes the claim's key and
-// returns the member's name. Errors from add are passed to the claimer and
-// returned.
+// returns the member's name. While add runs, concurrent Deny/Cancel/expiry
+// cannot preempt the approval and duplicate Approve calls are rejected with
+// ErrApprovalInProgress. Recoverable errors (store.ErrNameTaken,
+// store.ErrUnavailable) release the approving lock so the caller may retry;
+// terminal outcomes finalize the link once and wake the claimer.
 func (l *Link) Approve(add func(Claim) (string, error)) error {
-	c, ok := l.Pending()
-	if !ok {
-		return errors.New("nothing is waiting")
-	}
-	name, err := add(c)
-	l.reg.links.finish(l, Result{Name: name, Err: err})
-	return err
+	return l.reg.links.approve(l, add)
 }
 
 // Deny refuses the pending claim.

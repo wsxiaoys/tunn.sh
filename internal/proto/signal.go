@@ -2,6 +2,7 @@ package proto
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 
 	"tunn.sh/internal/x/link"
@@ -75,6 +76,19 @@ func WriteSignalReq(w io.Writer, req SignalReq) error { return writeLine(w, req)
 // ReadStreamHeader it reads byte by byte, so nothing after the line is consumed
 // from r.
 func ReadSignalReq(r io.Reader, req *SignalReq) error { return readLine(r, req) }
+
+// MarshalSignalRespLine encodes resp as a single newline-terminated JSON line
+// bounded by maxPunchLine (8192 bytes before '\n').
+func MarshalSignalRespLine(resp SignalResp) ([]byte, error) {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxPunchLine {
+		return nil, errors.New("signaling: line too long")
+	}
+	return append(b, '\n'), nil
+}
 
 // WriteSignalResp writes resp as one NDJSON line.
 func WriteSignalResp(w io.Writer, resp SignalResp) error { return writeLine(w, resp) }
