@@ -30,11 +30,13 @@ jobs:
   # Windows together.
   changes:
     name: detect changes
-    # Master pushes only: the path filter needs the push's `before` sha, which a
-    # pull_request event does not carry, and nothing on a PR consumes its outputs.
+    # Master pushes and workflow_dispatch only: nothing on a PR consumes its outputs.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       go: ${{ steps.filter.outputs.go }}
       flutter: ${{ steps.filter.outputs.flutter }}
@@ -50,13 +52,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      # Disable Go cache saving here so short-circuiting on go.mod/go.sum does
+      # not poison the shared Linux Go cache key with an empty archive.
       - uses: actions/setup-go@v7
         if: github.event_name != 'workflow_dispatch'
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       - id: filter
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           emit_all_true() {
@@ -70,10 +77,39 @@ jobs:
             exit 0
           fi
 
-          before="${{ github.event.before }}"
-          if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$before^{commit}" 2>/dev/null; then
-            files=$(git diff --name-only "$before...HEAD" || true)
+          # Diff against the newest ancestor green build.yml run on master rather
+          # than github.event.before so cancelled intermediate runs cannot hide
+          # untested non-Go changes from subsequent pushes.
+          head_sha=$(git rev-parse HEAD)
+          base_sha=""
+          if runs_json=$(gh api "repos/${REPO}/actions/workflows/build.yml/runs?branch=master&status=success&per_page=20"); then
+            if candidates=$(jq -r --arg head "$head_sha" '
+              .workflow_runs[]?
+              | select((.event == "push" or .event == "workflow_dispatch") and (.head_sha | type == "string") and .head_sha != "" and .head_sha != $head)
+              | .head_sha
+            ' <<< "$runs_json"); then
+              while IFS= read -r sha; do
+                [ -n "$sha" ] || continue
+                if git cat-file -e "${sha}^{commit}" 2>/dev/null && git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then
+                  base_sha="$sha"
+                  break
+                fi
+              done <<< "$candidates"
+            else
+              echo "warning: failed to parse build.yml workflow_runs JSON; failing open" >&2
+            fi
           else
+            echo "warning: failed to query last successful master build.yml run; failing open" >&2
+          fi
+
+          if [ -n "$base_sha" ]; then
+            echo "Diffing against last green master build.yml run: $base_sha..$head_sha"
+            if ! files=$(git diff --name-only "$base_sha..HEAD"); then
+              echo "warning: git diff $base_sha..HEAD failed; failing open" >&2
+              files=""
+            fi
+          else
+            echo "No valid ancestor green master build.yml run found; failing open"
             files=""
           fi
 
@@ -314,6 +350,15 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version-file: flutter/.fvmrc
+          channel: stable
+          cache: true
       - name: select & pre-boot iOS Simulator
         run: |
           set -euo pipefail
@@ -333,19 +378,11 @@ jobs:
           ')
           echo "Using iOS Simulator UDID: $SIM_UDID"
           echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
-          # Boot asynchronously so the simulator finishes launching while Go,
-          # Flutter, and TunnDial.xcframework build. Close stdio so the step
-          # returns immediately without waiting for the background boot process.
+          # Boot asynchronously after Go and Flutter caches finish extracting
+          # (avoiding disk/CPU contention during setup) so the simulator finishes
+          # launching while pub get, --config-only, and TunnDial.xcframework run.
+          # Close stdio so the step returns immediately without waiting.
           (xcrun simctl boot "$SIM_UDID" >/dev/null 2>&1 || true) >/dev/null 2>&1 </dev/null &
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version-file: flutter/.fvmrc
-          channel: stable
-          cache: true
       - name: flutter pub get & iOS simulator config
         working-directory: flutter
         run: |
@@ -508,10 +545,12 @@ jobs:
         working-directory: flutter
     steps:
       - uses: actions/checkout@v7
+      # Keep cache disabled here so only `test` writes the full Linux Go cache
+      # on go.sum bumps (flutter compiles only ./cmd/libtunn and finishes sooner).
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       - uses: subosito/flutter-action@v2
         with:
           flutter-version-file: flutter/.fvmrc
@@ -589,10 +628,12 @@ jobs:
         working-directory: flutter
     steps:
       - uses: actions/checkout@v7
+      # Keep cache disabled here so only `test` writes the full Linux Go cache
+      # on go.sum bumps (android compiles only ./cmd/libtunn and finishes sooner).
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       - uses: subosito/flutter-action@v2
         with:
           flutter-version-file: flutter/.fvmrc
@@ -633,10 +674,13 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+      # Keep cache disabled here too: test_release_ios.sh only runs stdlib-only
+      # gen_exports.go and finishes in ~15s, which would otherwise race `test`
+      # and save a near-empty Linux Go cache when build.yml or export.go changes.
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       - name: release-ios script tests
         run: sh flutter/tool/test_release_ios.sh
 
