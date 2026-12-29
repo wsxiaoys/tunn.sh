@@ -168,10 +168,6 @@ func TestDisconnectAndDownKeepDaemonRunningForExpose(t *testing.T) {
 		Expose:    []prefs.ExposeRule{{Name: "api", Target: "8080"}},
 	}, nil)
 
-	// Isolate XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS so node.Disconnect never talks to a host systemd bus.
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
-
 	dc := newDaemonClient(sockPath)
 	waitForCond(t, 3*time.Second, "expose rule api connected", func() bool {
 		l, err := dc.exposeList(context.Background())
@@ -310,8 +306,6 @@ func TestDisconnectAndDownKeepDaemonRunningForExpose(t *testing.T) {
 // expose routes does NOT shut down the unified daemon while Node is active.
 func TestExposeRmAllKeepsDaemonAliveWhenNodeRunning(t *testing.T) {
 	statusEnv(t)
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
 	_, sockPath, _ := startExposeTestDaemon(t, prefs.Prefs{
 		SSHConfig: true,
 		Node:      prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
@@ -794,8 +788,6 @@ func TestStopEndpointsReturnPostStopSubsystemSummary(t *testing.T) {
 func TestStopCLIOfflineFallbackKeepsOrCleansService(t *testing.T) {
 	t.Run("disconnect_down_then_expose_rm_last", func(t *testing.T) {
 		statusEnv(t)
-		t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
 		deps := withAppDeps(t)
 		deps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
 
@@ -864,8 +856,6 @@ func TestStopCLIOfflineFallbackKeepsOrCleansService(t *testing.T) {
 
 	t.Run("expose_rm_offline_keeps_service_when_node_enabled_then_disconnect_cleans", func(t *testing.T) {
 		statusEnv(t)
-		t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
 		deps := withAppDeps(t)
 
 		disconnectCalls := 0
