@@ -243,6 +243,7 @@ func (c *Client) sessionMonitorLoop(
 			kindOK = false
 		}
 		curSnap := out.curSnap
+		forceCloseOld := curSnap.LossRate >= 1.0
 		// Refresh live metrics right before the switch gate without advancing
 		// the periodic packet-loss/silent-blackhole evaluation window.
 		if hasStats {
@@ -250,9 +251,17 @@ func (c *Client) sessionMonitorLoop(
 			if liveRTT > 0 {
 				curSnap.RTT = liveRTT
 			}
-			if liveLoss > curSnap.LossRate {
+			if curSnap.LossRate >= 1.0 && liveLoss < 1.0 {
+				// Live inbound packets arrived while the probe was in flight,
+				// disproving a silent blackhole. Drop the stale 100% loss
+				// snapshot so a recovered fast path is not downgraded and a
+				// still-alive degraded session drains in-flight streams cleanly.
+				curSnap.LossRate = liveLoss
+				curSnap.LossDeg = pathscore.IsLossDegraded(liveLoss, curSnap.RTT)
+			} else if liveLoss > curSnap.LossRate {
 				curSnap.LossRate = liveLoss
 			}
+			forceCloseOld = liveLoss >= 1.0
 		}
 		candSnap := pathscore.Snapshot{
 			Kind:    string(candStatus),
@@ -262,7 +271,7 @@ func (c *Client) sessionMonitorLoop(
 		if kindOK && out.res.RTT > 0 && out.res.HandshakeLost == 0 && pathscore.ShouldSwitch(curSnap, candSnap, out.opts) {
 			cancelActiveProbe()
 			candRemoteIP := resolveDialRemoteIP(out.res)
-			c.swapSessionWithClose(myGen, curMS, out.res.Session, candStatus, candRelay, candRemoteIP, out.res.RTT, curSnap.RTT, curSnap.LossRate >= 1.0)
+			c.swapSessionWithClose(myGen, curMS, out.res.Session, candStatus, candRelay, candRemoteIP, out.res.RTT, curSnap.RTT, forceCloseOld)
 			return true
 		}
 		_ = out.res.Session.Close()

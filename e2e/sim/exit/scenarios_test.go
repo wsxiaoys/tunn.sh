@@ -22,6 +22,10 @@ import (
 func TestExitSimDirectDegradeHotSwapAndRecover(t *testing.T) {
 	t.Parallel()
 	opts := defaultSimOptions(101)
+	// Keep 2*healthInterval (300ms) > degraded direct RTT (260ms) so the
+	// 20ms->260ms latency step exercises RTT/soft-loss hot-swap with graceful
+	// drain rather than racing a sub-RTT silent-blackhole window.
+	opts.healthInterval = 150 * time.Millisecond
 	sim := newExitSim(t, opts)
 	sim.amp2.Enabled.Store(false) // deterministic AMP-1 target
 

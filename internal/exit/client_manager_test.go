@@ -3111,6 +3111,118 @@ func TestClientPeerRelayRoamCloseDoesNotPoisonDegradedRelayTracker(t *testing.T)
 	}
 }
 
+func TestClientSilentBlackholeRecoveryBeforeProbeSwap(t *testing.T) {
+	t.Parallel()
+
+	runCase := func(
+		t *testing.T,
+		recoveryStats *SessionStats,
+		wantStatus Status,
+		wantClosedBeforeRelease int32,
+		wantClosedAfterRelease int32,
+		wantAmpClosed int32,
+	) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			directSess := newFakeStatsExitSession("direct-wan", SessionStats{
+				SmoothedRTT:     30 * time.Millisecond,
+				PacketsSent:     20,
+				PacketsReceived: 20,
+			})
+			ampSess := &fakeExitSession{node: "amp-1"}
+
+			var probeCount atomic.Int32
+			c := NewClient(ClientConfig{
+				ProbeDelay:          5 * time.Second,
+				HealthCheckInterval: 10 * time.Millisecond,
+				ProbeBackoff:        []time.Duration{5 * time.Second},
+				Dial: staticDial(DialResult{
+					Session:  directSess,
+					PathKind: "direct-wan",
+					RTT:      30 * time.Millisecond,
+				}),
+				PeerRelayDial: func(context.Context, ExitNode) (DialResult, error) {
+					probeCount.Add(1)
+					if recoveryStats != nil {
+						directSess.setStats(*recoveryStats)
+					}
+					return DialResult{
+						Session:   ampSess,
+						PathKind:  "peer-relay",
+						RelayName: "amp-1",
+						RTT:       75 * time.Millisecond,
+					}, nil
+				},
+			})
+			defer c.Close()
+
+			if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+				t.Fatalf("Select: %v", err)
+			}
+			inFlight, err := c.DialTCP(context.Background(), "example.com", 443)
+			if err != nil {
+				t.Fatalf("DialTCP in-flight: %v", err)
+			}
+
+			// Anchor initial stats on first health tick.
+			time.Sleep(10 * time.Millisecond)
+			synctest.Wait()
+
+			// Feed 2 consecutive silent windows (PacketsSent advances, PacketsReceived frozen).
+			for _, sent := range []uint64{30, 40} {
+				directSess.setStats(SessionStats{
+					SmoothedRTT:     30 * time.Millisecond,
+					PacketsSent:     sent,
+					PacketsReceived: 20,
+				})
+				time.Sleep(10 * time.Millisecond)
+				synctest.Wait()
+			}
+
+			if got := probeCount.Load(); got != 1 {
+				t.Fatalf("probeCount = %d, want 1", got)
+			}
+			if got := c.Status(); got != wantStatus {
+				t.Fatalf("Status = %q, want %q", got, wantStatus)
+			}
+			if got := directSess.closed.Load(); got != wantClosedBeforeRelease {
+				t.Fatalf("directSess.closed before in-flight release = %d, want %d", got, wantClosedBeforeRelease)
+			}
+			if got := ampSess.closed.Load(); got != wantAmpClosed {
+				t.Fatalf("ampSess.closed = %d, want %d", got, wantAmpClosed)
+			}
+
+			_ = inFlight.Close()
+			if got := directSess.closed.Load(); got != wantClosedAfterRelease {
+				t.Fatalf("directSess.closed after in-flight release = %d, want %d", got, wantClosedAfterRelease)
+			}
+		})
+	}
+
+	t.Run("recovered_degraded_path_gracefully_drains_inflight_stream", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, &SessionStats{
+			SmoothedRTT:     262 * time.Millisecond,
+			PacketsSent:     40,
+			PacketsReceived: 35,
+		}, StatusPeerRelay, 0, 1, 0)
+	})
+
+	t.Run("recovered_fast_path_cancels_spurious_downgrade", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, &SessionStats{
+			SmoothedRTT:     25 * time.Millisecond,
+			PacketsSent:     40,
+			PacketsReceived: 35,
+		}, StatusDirectWAN, 0, 0, 1)
+	})
+
+	t.Run("still_blackholed_path_force_closes_old_session", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, nil, StatusPeerRelay, 1, 1, 0)
+	})
+}
+
 func setStatusForTest(c *Client, st Status) {
 	c.mu.Lock()
 	if !c.closed {
