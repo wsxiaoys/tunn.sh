@@ -44,6 +44,7 @@ type simOptions struct {
 	disableRelayFirst bool
 	disablePeerRelay  bool
 	innerSSHAuth      bool
+	wrapStore         func(store.Store) store.Store
 
 	headStart             time.Duration
 	wanWindow             time.Duration
@@ -900,6 +901,9 @@ func (s *serverSim) startServerLocked(bindAddr string) (*server.Server, net.List
 	})
 	if err != nil {
 		s.t.Fatalf("server.New: %v", err)
+	}
+	if s.opts.wrapStore != nil {
+		srv.Mesh.Store = s.opts.wrapStore(srv.Mesh.Store)
 	}
 
 	var ln net.Listener

@@ -601,6 +601,11 @@ func TestServerSimLookupToRegisterRevocationAndDeleteTOCTOU(t *testing.T) {
 		opts.innerSSHAuth = true
 		opts.directCandidates = false
 		opts.numPeerRelays = 0
+		var hook *simLookupHookStore
+		opts.wrapStore = func(st store.Store) store.Store {
+			hook = &simLookupHookStore{Store: st}
+			return hook
+		}
 		sim := newServerSim(t, opts)
 		target := sim.nodes["target"]
 
@@ -639,10 +644,9 @@ func TestServerSimLookupToRegisterRevocationAndDeleteTOCTOU(t *testing.T) {
 			t.Fatalf("device-b pre-burst: %v", err)
 		}
 
-		// Drop target, wrap Store so RemoveDevice fires right between Lookup and register.
+		// Drop target and arm the Store lookup hook so RemoveDevice fires right
+		// between Lookup and register without mutating srv.Mesh.Store concurrently.
 		sim.DropNode("target")
-		hook := &simLookupHookStore{Store: sim.srv.Mesh.Store}
-		sim.srv.Mesh.Store = hook
 		hook.armOnce(target.sshPubStr, func() {
 			if err := sim.srv.Mesh.RemoveDevice(sim.roomID, "device-b"); err != nil {
 				t.Errorf("RemoveDevice(device-b) in Lookup->register window: %v", err)
@@ -679,12 +683,15 @@ func TestServerSimLookupToRegisterRevocationAndDeleteTOCTOU(t *testing.T) {
 		opts := defaultSimOptions(4302)
 		opts.directCandidates = false
 		opts.numPeerRelays = 0
+		var hook *simLookupHookStore
+		opts.wrapStore = func(st store.Store) store.Store {
+			hook = &simLookupHookStore{Store: st}
+			return hook
+		}
 		sim := newServerSim(t, opts)
 		target := sim.nodes["target"]
 
 		sim.DropNode("target")
-		hook := &simLookupHookStore{Store: sim.srv.Mesh.Store}
-		sim.srv.Mesh.Store = hook
 		hook.armOnce(target.sshPubStr, func() {
 			if err := sim.srv.Mesh.RemoveNode(sim.roomID, "target"); err != nil {
 				t.Errorf("RemoveNode(target) in Lookup->register window: %v", err)
