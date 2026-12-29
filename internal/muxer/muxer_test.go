@@ -144,26 +144,6 @@ func TestProgramName(t *testing.T) {
 	}
 }
 
-func TestMuxerCwdNoMuxer(t *testing.T) {
-	withRun(t, func(_ context.Context, name string, _ ...string) ([]byte, error) {
-		t.Fatalf("ran %q unexpectedly", name)
-		return nil, nil
-	})
-	// pid 0: no process to name, so the registry reads nothing.
-	if got := muxerCwd(context.Background(), Query{Shell: "bash -l"}); got != "" {
-		t.Fatalf("muxerCwd = %q, want none", got)
-	}
-}
-
-func TestMuxerCwdMuxerFailureFallsThrough(t *testing.T) {
-	withRun(t, func(_ context.Context, name string, _ ...string) ([]byte, error) {
-		return nil, context.DeadlineExceeded
-	})
-	if got := muxerCwd(context.Background(), Query{PID: 42, Shell: "zellij"}); got != "" {
-		t.Fatalf("muxerCwd = %q, want none after a failed query", got)
-	}
-}
-
 func TestHerdrPaneCwd(t *testing.T) {
 	t.Parallel()
 	work := t.TempDir()
@@ -177,18 +157,13 @@ func TestHerdrPaneCwd(t *testing.T) {
 	}
 }
 
-func TestZellijPaneCwd(t *testing.T) {
-	t.Parallel()
-	work := t.TempDir()
-	other := t.TempDir()
-	out := []byte(`{"panes":[{"is_focused":false,"pane_cwd":` + strconv.Quote(other) +
-		`},{"is_focused":true,"pane_cwd":` + strconv.Quote(work) + `}]}`)
-	if got := zellijPaneCwd(out); got != work {
-		t.Fatalf("zellijPaneCwd = %q, want %q", got, work)
+func mustParseZellijPanes(t *testing.T, out []byte) []zellijPane {
+	t.Helper()
+	panes, err := zellijPanesErr(out)
+	if err != nil {
+		t.Fatalf("zellijPanesErr: %v", err)
 	}
-	if got := zellijPaneCwd([]byte("not json")); got != "" {
-		t.Fatalf("zellijPaneCwd(bad) = %q, want none", got)
-	}
+	return panes
 }
 
 func TestHerdrTabsParse(t *testing.T) {
@@ -196,18 +171,21 @@ func TestHerdrTabsParse(t *testing.T) {
 	out := []byte(`{"result":{"tabs":[` +
 		`{"tab_id":"w1:t1","workspace_id":"w1","number":1,"label":"agents","focused":true,"pane_count":1},` +
 		`{"tab_id":"w1:t2","workspace_id":"w1","number":2,"label":"logs","focused":false,"pane_count":1}]}}`)
-	tabs := herdrTabsParse(out)
-	if len(tabs) != 2 {
-		t.Fatalf("tabs = %+v, want 2", tabs)
+	parsed, err := herdrTabsParseErr(out)
+	if err != nil {
+		t.Fatalf("herdrTabsParseErr err = %v", err)
 	}
-	if !sameTab(tabs[0], Tab{ID: "w1:t1", Title: "agents", Workspace: "w1", Active: true}) {
-		t.Errorf("tab 0 = %+v", tabs[0])
+	if len(parsed) != 2 {
+		t.Fatalf("tabs = %+v, want 2", parsed)
 	}
-	if !sameTab(tabs[1], Tab{ID: "w1:t2", Title: "logs", Workspace: "w1", Active: false}) {
-		t.Errorf("tab 1 = %+v", tabs[1])
+	if !sameTab(parsed[0].tab, Tab{ID: "w1:t1", Title: "agents", Workspace: "w1", Active: true}) || parsed[0].number != 1 {
+		t.Errorf("tab 0 = %+v", parsed[0])
 	}
-	if got := herdrTabsParse([]byte("not json")); got != nil {
-		t.Errorf("herdrTabsParse(bad) = %+v, want none", got)
+	if !sameTab(parsed[1].tab, Tab{ID: "w1:t2", Title: "logs", Workspace: "w1", Active: false}) || parsed[1].number != 2 {
+		t.Errorf("tab 1 = %+v", parsed[1])
+	}
+	if got, err := herdrTabsParseErr([]byte("not json")); err == nil || got != nil {
+		t.Errorf("herdrTabsParseErr(bad) = (%+v, %v), want (nil, err)", got, err)
 	}
 }
 
@@ -399,7 +377,7 @@ func TestZellijTabsParse(t *testing.T) {
 		`{"tab_id":0,"tab_name":"Tab #1","is_focused":false,"pane_cwd":"/nope"},` +
 		`{"tab_id":1,"tab_name":"editor","is_focused":true,"pane_cwd":` + strconv.Quote(work) + `},` +
 		`{"tab_id":1,"tab_name":"editor","is_focused":false,"pane_cwd":"/nope"}]`)
-	tabs, cwd := zellijTabsParse(zellijPanes(out))
+	tabs, cwd := zellijTabsParse(mustParseZellijPanes(t, out))
 	if cwd != work {
 		t.Fatalf("cwd = %q, want %q", cwd, work)
 	}
@@ -414,11 +392,11 @@ func TestZellijTabsParse(t *testing.T) {
 	}
 	// Older zellij wraps the array in {"panes":[…]}; both read.
 	wrapped := []byte(`{"panes":[{"tab_id":2,"tab_name":"logs","is_focused":true,"pane_cwd":` + strconv.Quote(work) + `}]}`)
-	if got, _ := zellijTabsParse(zellijPanes(wrapped)); len(got) != 1 || got[0].Title != "logs" {
+	if got, _ := zellijTabsParse(mustParseZellijPanes(t, wrapped)); len(got) != 1 || got[0].Title != "logs" {
 		t.Errorf("wrapped listing = %+v", got)
 	}
-	if got := zellijPanes([]byte("not json")); got != nil {
-		t.Errorf("zellijPanes(bad) = %+v, want none", got)
+	if got, err := zellijPanesErr([]byte("not json")); err == nil || got != nil {
+		t.Errorf("zellijPanesErr(bad) = (%+v, %v), want (nil, err)", got, err)
 	}
 }
 
@@ -529,9 +507,12 @@ func TestHerdrTabStatusParse(t *testing.T) {
 		`{"pane_id":"w1:p1","status":{"state":"done"}},` +
 		`{"pane_id":"w1:p2","status":{"state":"blocked","kind":"question","msg":"Which branch?"}}` +
 		`]}]}}`)
-	tabs := herdrTabsParse(out)
-	if len(tabs) != 5 {
-		t.Fatalf("tabs = %+v, want 5", tabs)
+	parsed, err := herdrTabsParseErr(out)
+	if err != nil {
+		t.Fatalf("herdrTabsParseErr err = %v", err)
+	}
+	if len(parsed) != 5 {
+		t.Fatalf("tabs = %+v, want 5", parsed)
 	}
 	want := []*AgentStatus{
 		{State: "blocked", Kind: "permission", Msg: "Allow git push?"},
@@ -541,17 +522,17 @@ func TestHerdrTabStatusParse(t *testing.T) {
 	}
 	for i, w := range want {
 		if w == nil {
-			if tabs[i].Status != nil {
-				t.Errorf("tab %d status = %+v, want none", i, tabs[i].Status)
+			if parsed[i].tab.Status != nil {
+				t.Errorf("tab %d status = %+v, want none", i, parsed[i].tab.Status)
 			}
 			continue
 		}
-		if tabs[i].Status == nil || *tabs[i].Status != *w {
-			t.Errorf("tab %d status = %+v, want %+v", i, tabs[i].Status, w)
+		if parsed[i].tab.Status == nil || *parsed[i].tab.Status != *w {
+			t.Errorf("tab %d status = %+v, want %+v", i, parsed[i].tab.Status, w)
 		}
 	}
 	// The pane rollup picks blocked over done.
-	if got := tabs[4].Status; got == nil || got.State != "blocked" || got.Kind != "question" || got.Msg != "Which branch?" {
+	if got := parsed[4].tab.Status; got == nil || got.State != "blocked" || got.Kind != "question" || got.Msg != "Which branch?" {
 		t.Errorf("rolled-up pane status = %+v", got)
 	}
 }
@@ -564,9 +545,16 @@ func TestHerdrStatusTolerantShapes(t *testing.T) {
 		`{"tab_id":"w1:t1","label":"unknown","agent_status":"unknown"},` +
 		`{"tab_id":"w1:t2","label":"bogus","status":{"state":"thinking"}},` +
 		`{"tab_id":"w1:t3","label":"pending","agent_status":"pending"}]}}`)
-	for _, tab := range herdrTabsParse(out) {
-		if tab.Status != nil {
-			t.Errorf("tab %s status = %+v, want none", tab.ID, tab.Status)
+	parsed, err := herdrTabsParseErr(out)
+	if err != nil {
+		t.Fatalf("herdrTabsParseErr err = %v", err)
+	}
+	if len(parsed) != 3 {
+		t.Fatalf("tabs = %+v, want 3", parsed)
+	}
+	for _, p := range parsed {
+		if p.tab.Status != nil {
+			t.Errorf("tab %s status = %+v, want none", p.tab.ID, p.tab.Status)
 		}
 	}
 }
@@ -643,7 +631,7 @@ func TestZellijTabStatusParse(t *testing.T) {
 		`"agent_status":"working"},` +
 		`{"tab_id":1,"tab_name":"editor","is_focused":false,"pane_cwd":"/nope",` +
 		`"status":{"state":"blocked","kind":"question","msg":"Continue?"}}]`)
-	tabs, cwd := zellijTabsParse(zellijPanes(out))
+	tabs, cwd := zellijTabsParse(mustParseZellijPanes(t, out))
 	if cwd != work {
 		t.Fatalf("cwd = %q, want %q", cwd, work)
 	}
@@ -659,7 +647,7 @@ func TestZellijTabStatusParse(t *testing.T) {
 
 	// A version that reports no status leaves every tab's status nil.
 	quiet := []byte(`[{"tab_id":0,"tab_name":"shell","is_focused":true,"pane_cwd":"/nope"}]`)
-	qt, _ := zellijTabsParse(zellijPanes(quiet))
+	qt, _ := zellijTabsParse(mustParseZellijPanes(t, quiet))
 	if len(qt) != 1 || qt[0].Status != nil {
 		t.Errorf("quiet zellij tabs = %+v, want one status-less tab", qt)
 	}
@@ -702,7 +690,6 @@ func TestZellijSessionPropagation(t *testing.T) {
 
 	// Named session propagates -s <name> before action on every CLI call.
 	named := Query{Shell: "zellij attach -c work"}
-	_ = muxerCwd(ctx, named)
 	namedWithCwd := named
 	namedWithCwd.NeedCwd = true
 	_, _, _ = (zellijMuxer{}).Tabs(ctx, namedWithCwd)
@@ -712,11 +699,10 @@ func TestZellijSessionPropagation(t *testing.T) {
 
 	// Bare zellij (no session in --shell) omits -s.
 	bare := Query{Shell: "zellij"}
-	_ = muxerCwd(ctx, bare)
+	_, _, _ = (zellijMuxer{}).Tabs(ctx, bare)
 	_, _ = DoTabAction(ctx, bare, TabRequest{Action: "select", ID: "2"})
 
 	want := []string{
-		"zellij -s work action list-panes --json",
 		"zellij -s work action list-panes --json",
 		"zellij -s work action go-to-tab-by-id 1",
 		"zellij -s work action new-tab -- claude",
@@ -730,7 +716,7 @@ func TestZellijSessionPropagation(t *testing.T) {
 }
 
 // TestZellij046Fixture pins parsing of real Zellij 0.46.1 `list-panes --json`:
-// plugin panes are skipped (in both Cwd and Tabs), PascalCase program_status[]
+// plugin panes are skipped in Tabs, PascalCase program_status[]
 // entries roll up by priority, and harness detection uses program_status[].app
 // first, falling back to pane_command when no PID is reported.
 func TestZellij046Fixture(t *testing.T) {
@@ -793,12 +779,7 @@ func TestZellij046Fixture(t *testing.T) {
 		}
 	]`)
 
-	// zellijPaneCwd ignores the focused plugin pane and picks the non-plugin pane.
-	if got := zellijPaneCwd(out); got != work {
-		t.Fatalf("zellijPaneCwd = %q, want %q", got, work)
-	}
-
-	tabs, cwd := zellijTabsParse(zellijPanes(out))
+	tabs, cwd := zellijTabsParse(mustParseZellijPanes(t, out))
 	if cwd != work {
 		t.Fatalf("cwd = %q, want %q", cwd, work)
 	}
@@ -847,7 +828,7 @@ func TestZellijTabsPaneCwd(t *testing.T) {
 		// Tab 2: no valid cwd -> paneCwd stays empty.
 		`{"tab_id":2,"tab_name":"no-cwd","is_focused":false,"pane_cwd":"/no/such/dir"}]`)
 
-	tabs, cwd := zellijTabsParse(zellijPanes(out))
+	tabs, cwd := zellijTabsParse(mustParseZellijPanes(t, out))
 	if cwd != dirB {
 		t.Fatalf("cwd = %q, want %q", cwd, dirB)
 	}
@@ -868,7 +849,7 @@ func TestZellijTabsPaneCwd(t *testing.T) {
 	out2 := []byte(`[` +
 		`{"tab_id":0,"tab_name":"focused-first","is_focused":true,"pane_cwd":` + strconv.Quote(dirA) + `},` +
 		`{"tab_id":0,"tab_name":"focused-first","is_focused":false,"pane_cwd":` + strconv.Quote(dirB) + `}]`)
-	tabs2, _ := zellijTabsParse(zellijPanes(out2))
+	tabs2, _ := zellijTabsParse(mustParseZellijPanes(t, out2))
 	if len(tabs2) != 1 || tabs2[0].paneCwd != dirA {
 		t.Errorf("focused-first paneCwd = %+v, want %q", tabs2, dirA)
 	}

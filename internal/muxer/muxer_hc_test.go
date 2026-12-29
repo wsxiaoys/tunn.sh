@@ -35,9 +35,6 @@ func TestHCProviderRegistry(t *testing.T) {
 	if got := found.ChildEnv(); got != nil {
 		t.Errorf("hc ChildEnv = %v, want nil", got)
 	}
-	if got := found.Cwd(context.Background(), Query{Shell: "hc attach"}); got != "" {
-		t.Errorf("hc Cwd = %q, want empty", got)
-	}
 	for _, k := range []string{"HC_TERMINAL_ID", "HC_SCOPE", "HC_SOCKET", "HC_SESSION"} {
 		if !found.StripEnv(k) || !NestingEnv(k) {
 			t.Errorf("NestingEnv/StripEnv(%q) = false, want true", k)
