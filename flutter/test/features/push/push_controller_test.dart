@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
@@ -44,6 +45,82 @@ RoomIdentity _realEd25519Identity() {
     fingerprintSha256: generated.details.fingerprintSha256,
     comment: generated.details.comment,
   );
+}
+
+class _ThrowingPushHostApi extends TunnPushHostApi {
+  _ThrowingPushHostApi(this.errorToThrow);
+
+  final Object errorToThrow;
+  final List<String> calls = <String>[];
+
+  Never _fail(String method) {
+    calls.add(method);
+    throw errorToThrow;
+  }
+
+  @override
+  Future<BridgePushPermissionResult> requestPermission() async =>
+      _fail('requestPermission');
+
+  @override
+  Future<BridgePushStatus> getStatus() async => _fail('getStatus');
+
+  @override
+  Future<BridgePushTapPayload?> getInitialNotification() async =>
+      _fail('getInitialNotification');
+
+  @override
+  Future<bool> syncSharedPushKeychain(
+    BridgeSharedPushKeychain keychain,
+  ) async => _fail('syncSharedPushKeychain');
+
+  @override
+  Future<bool> clearSharedPushKeychain() async =>
+      _fail('clearSharedPushKeychain');
+
+  @override
+  Future<List<BridgeDeliveredPushAlert>> drainDeliveredAlerts() async =>
+      _fail('drainDeliveredAlerts');
+
+  @override
+  Future<List<BridgePushAlertDismissEvent>> drainDismissedAlerts() async =>
+      _fail('drainDismissedAlerts');
+
+  @override
+  Future<void> clearDeliveredNotifications(String? node, String? tab) async =>
+      _fail('clearDeliveredNotifications');
+
+  @override
+  Future<void> reconcileDeliveredNotifications(
+    String roomId,
+    List<String> onlineNodes,
+    List<String> activeAlertIds,
+  ) async => _fail('reconcileDeliveredNotifications');
+
+  @override
+  Future<void> clearBadge() async => _fail('clearBadge');
+
+  @override
+  Future<bool> openSettings() async => _fail('openSettings');
+
+  @override
+  Future<bool> isLiveActivitySupported() async =>
+      _fail('isLiveActivitySupported');
+
+  @override
+  Future<void> setLiveActivityEnabled(bool enabled) async =>
+      _fail('setLiveActivityEnabled');
+
+  @override
+  Future<void> syncLiveActivity(BridgeLiveActivityCounts counts) async =>
+      _fail('syncLiveActivity');
+
+  @override
+  Future<void> endLiveActivity(bool dismissImmediately) async =>
+      _fail('endLiveActivity');
+
+  @override
+  Future<String?> getInitialDeepLink() async => _fail('getInitialDeepLink');
 }
 
 void main() {
@@ -1101,5 +1178,96 @@ void main() {
       ),
     );
     expect((clearUpdate?.kind, clearUpdate?.token, clearUpdate?.env), (LiveActivityTokenKind.clearUpdate, null, 'sandbox'));
+  });
+
+  group('PigeonPushService host-API fallbacks', () {
+    for (final (label, error, suffix) in [
+      (
+        'MissingPluginException',
+        MissingPluginException('No implementation found'),
+        'test_push_missing_plugin',
+      ),
+      (
+        'PlatformException',
+        PlatformException(code: 'push_error', message: 'native failure'),
+        'test_push_platform_error',
+      ),
+    ]) {
+      test('returns fallback defaults on $label', () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        final hostApi = _ThrowingPushHostApi(error);
+        final service = PigeonPushService(
+          hostApi: hostApi,
+          messageChannelSuffix: suffix,
+        );
+        addTearDown(service.dispose);
+
+        final permission = await service.requestPermission();
+        expect(permission.granted, isFalse);
+        expect(permission.status, PushAuthorizationStatus.unknown);
+
+        final status = await service.getStatus();
+        expect(status.status, PushAuthorizationStatus.unknown);
+        expect(status.platform, 'ios');
+        expect(status.env, 'prod');
+        expect(status.token, isNull);
+
+        expect(await service.getInitialNotification(), isNull);
+        expect(
+          await service.syncSharedPushKeychain(
+            x25519PrivHex: 'aa' * 32,
+            roomId: 'room-1',
+            nodes: const {'workstation-a': 'ssh-ed25519 AAAA'},
+            hwKeyId: 'hw-1',
+          ),
+          isFalse,
+        );
+        expect(await service.clearSharedPushKeychain(), isFalse);
+        await service.clearDeliveredNotifications(
+          node: 'workstation-a',
+          tab: 'tab-1',
+        );
+        await service.clearBadge();
+        expect(await service.openSystemSettings(), isFalse);
+        expect(await service.drainDeliveredAlerts(), isEmpty);
+        expect(await service.drainDismissedAlerts(), isEmpty);
+        await service.reconcileDeliveredNotifications(
+          roomId: '',
+          onlineNodes: const {'workstation-a'},
+          activeAlertIds: const {'alert-1'},
+        );
+        await service.reconcileDeliveredNotifications(
+          roomId: 'room-1',
+          onlineNodes: const {'workstation-a'},
+          activeAlertIds: const {'alert-1'},
+        );
+        expect(await service.isLiveActivitySupported(), isFalse);
+        await service.setLiveActivityEnabled(true);
+        await service.syncLiveActivity(
+          const LiveActivityCounts(working: 1, done: 2),
+        );
+        await service.endLiveActivity(dismissImmediately: true);
+        expect(await service.getInitialDeepLink(), isNull);
+
+        expect(hostApi.calls, const [
+          'requestPermission',
+          'getStatus',
+          'getInitialNotification',
+          'syncSharedPushKeychain',
+          'clearSharedPushKeychain',
+          'clearDeliveredNotifications',
+          'clearBadge',
+          'openSettings',
+          'drainDeliveredAlerts',
+          'drainDismissedAlerts',
+          'reconcileDeliveredNotifications',
+          'isLiveActivitySupported',
+          'setLiveActivityEnabled',
+          'syncLiveActivity',
+          'endLiveActivity',
+          'getInitialDeepLink',
+        ]);
+      });
+    }
   });
 }
