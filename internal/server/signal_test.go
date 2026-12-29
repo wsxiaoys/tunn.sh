@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,7 +130,13 @@ func servePunchNode(sess *yamux.Session, resp link.PunchResp, reqs chan<- link.P
 	}()
 }
 
-func serveSlowPunchNode(sess *yamux.Session, delay time.Duration) {
+// serveBarrierPunchNode accepts StreamPunch streams on sess and holds every
+// response until want punches are concurrently in flight at the node. This
+// deterministically proves server-side concurrency without wall-clock sleeps
+// or timing thresholds that flake under CI load.
+func serveBarrierPunchNode(sess *yamux.Session, want int) {
+	var arrived atomic.Int32
+	release := make(chan struct{})
 	go func() {
 		for {
 			st, err := sess.AcceptStream()
@@ -146,7 +153,14 @@ func serveSlowPunchNode(sess *yamux.Session, delay time.Duration) {
 				if err := proto.ReadPunchLine(st, &req); err != nil {
 					return
 				}
-				time.Sleep(delay)
+				if arrived.Add(1) == int32(want) {
+					close(release)
+				}
+				select {
+				case <-release:
+				case <-sess.CloseChan():
+					return
+				}
 				_ = proto.WritePunchLine(st, link.PunchResp{OK: true, HostKey: fakeNodeHostKey})
 			}(st)
 		}
@@ -431,8 +445,7 @@ func TestCmdSignalMultiplexesErrorsAndEOF(t *testing.T) {
 	nodeSess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{
 		Platform: "linux/amd64", Streams: []string{proto.StreamSSH, proto.StreamPunch}, HostKey: fakeNodeHostKey,
 	})
-	const delay = 200 * time.Millisecond
-	serveSlowPunchNode(nodeSess, delay)
+	serveBarrierPunchNode(nodeSess, 2)
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 
 	caller := &testSSHSession{pk: adminPK}
@@ -449,12 +462,8 @@ func TestCmdSignalMultiplexesErrorsAndEOF(t *testing.T) {
 		writeSignalReq(t, caller, req)
 	}
 
-	start := time.Now()
 	if code := s.cmdSignalWith(context.Background(), caller); code != 0 {
 		t.Fatalf("cmdSignal = %d, stderr %s", code, caller.err.String())
-	}
-	if elapsed := time.Since(start); elapsed > delay*17/10 {
-		t.Fatalf("two pipelined punches took %v; want ~one delay (%v)", elapsed, delay)
 	}
 
 	byID := map[uint64]proto.SignalResp{}
@@ -869,8 +878,7 @@ func TestNodeUplinkSignalStream(t *testing.T) {
 	if !welcome.SignalStream {
 		t.Fatal("non-restricted node welcome.SignalStream = false, want true")
 	}
-	const delay = 150 * time.Millisecond
-	serveSlowPunchNode(gpuSess, delay)
+	serveBarrierPunchNode(gpuSess, 2)
 
 	sigSt := openSignalYamuxStream(t, sess, proto.StreamSignal)
 	punchPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
@@ -880,7 +888,6 @@ func TestNodeUplinkSignalStream(t *testing.T) {
 		{ID: 3, Op: proto.SignalOpPunch, Target: "gpu", Payload: punchPayload},
 		{ID: 4, Op: proto.SignalOpResolve, Target: "nope"},
 	}
-	start := time.Now()
 	for _, r := range reqs {
 		if err := proto.WriteSignalReq(sigSt, r); err != nil {
 			t.Fatalf("WriteSignalReq %d: %v", r.ID, err)
@@ -893,9 +900,6 @@ func TestNodeUplinkSignalStream(t *testing.T) {
 			t.Fatalf("ReadSignalResp: %v", err)
 		}
 		byID[resp.ID] = resp
-	}
-	if elapsed := time.Since(start); elapsed > delay*18/10 {
-		t.Fatalf("two concurrent punches over uplink took %v; want ~one delay (%v)", elapsed, delay)
 	}
 	var info proto.ResolveInfo
 	if r := byID[1]; !r.OK || json.Unmarshal(r.Payload, &info) != nil || info.Name != "gpu" || info.HostKey != fakeNodeHostKey {
