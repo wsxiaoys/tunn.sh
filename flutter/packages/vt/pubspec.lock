@@ -95,10 +95,10 @@ packages:
     dependency: "direct main"
     description:
       name: ghostty_dart
-      sha256: "7b21b2645857d95d6ca053f6b3a96ab0bb7e78d16861cd8468c49bb107e32250"
+      sha256: "769a12d801e5ab97203d1f8eb476387d499b2b967f0b1d44d5b57cb341c52406"
       url: "https://pub.dev"
     source: hosted
-    version: "0.1.1"
+    version: "0.1.8"
   hooks:
     dependency: transitive
     description:
