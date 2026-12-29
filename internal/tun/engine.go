@@ -287,11 +287,13 @@ func (e *Engine) DirectResolver() *net.Resolver {
 					dialFn = dialDirectTCP
 				}
 				var lastErr error
-				for _, addr := range servers {
+				for i, addr := range servers {
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
-					c, err := dialFn(ctx, addr, e.cfg.ProtectFD)
+					attemptCtx, attemptCancel := tcpAttemptContext(ctx, len(servers)-i)
+					c, err := dialFn(attemptCtx, addr, e.cfg.ProtectFD)
+					attemptCancel()
 					if err == nil {
 						return c, nil
 					}

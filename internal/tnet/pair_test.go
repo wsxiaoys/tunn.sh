@@ -154,3 +154,30 @@ func TestPairErrorFormatting(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestParsePairingLinkExplicitRelayHost(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		raw      string
+		wantHost string
+	}{
+		{"implicit default relay", "https://app.tunn.sh/#t=tok", ""},
+		{"explicit custom wss", "https://app.tunn.sh/#t=tok&relay=wss://selfhosted.example", "selfhosted.example"},
+		{"explicit custom wss with port", "https://app.tunn.sh/#t=tok&relay=wss://selfhosted.example:8443", "selfhosted.example"},
+		{"explicit custom ws ipv4 with port", "https://app.tunn.sh/#t=tok&relay=ws://127.0.0.1:9090/", "127.0.0.1"},
+		{"explicit ipv6 with port", "https://app.tunn.sh/#t=tok&relay=wss://[2001:db8::1]:443", "2001:db8::1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parsePairingLink(tc.raw)
+			if err != nil {
+				t.Fatalf("parsePairingLink(%q): %v", tc.raw, err)
+			}
+			if got.explicitRelayHost != tc.wantHost {
+				t.Fatalf("explicitRelayHost = %q, want %q", got.explicitRelayHost, tc.wantHost)
+			}
+		})
+	}
+}

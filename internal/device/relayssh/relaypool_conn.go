@@ -17,6 +17,12 @@ import (
 // connection so withRelay retires the poisoned entry and retries on a fresh dial.
 var errRelayConnStalled = errors.New("tunn.sh: relay connection stalled")
 
+// errSignalMuxDead marks a multiplexed `signal` session whose stream ended
+// (EOF/write error) independently of healthy sibling streams sharing the pooled
+// SSH connection. Callers must retire (activeRefs-aware) rather than hard-drop
+// the owning relayConn so sibling DialRelay/RoomWatch streams survive.
+var errSignalMuxDead = errors.New("tunn.sh: relay signal mux closed")
+
 // muxCall tracks one in-flight newRelaySignalMux for a relayConn so concurrent
 // callers coalesce without holding rc.mu across the network.
 type muxCall struct {
@@ -148,6 +154,17 @@ func (rc *relayConn) ensureMux(ctx context.Context) (*relaySignalMux, error) {
 	}
 }
 
+func (rc *relayConn) unbindMux(m *relaySignalMux) {
+	if m == nil {
+		return
+	}
+	rc.mu.Lock()
+	if rc.mux == m {
+		rc.mux = nil
+	}
+	rc.mu.Unlock()
+}
+
 func (rc *relayConn) openMux(call *muxCall) {
 	onStall := func() {
 		if rc.pool != nil {
@@ -156,8 +173,12 @@ func (rc *relayConn) openMux(call *muxCall) {
 			rc.retire()
 		}
 	}
-	m, err := newRelaySignalMux(rc.client, rc.pool, onStall)
+	onDead := func(deadMux *relaySignalMux) {
+		rc.unbindMux(deadMux)
+	}
+	m, err := newRelaySignalMux(rc.client, rc.pool, onStall, onDead)
 	var lateMux *relaySignalMux
+	startRead := false
 	rc.mu.Lock()
 	if err == nil {
 		if rc.closed {
@@ -166,6 +187,7 @@ func (rc *relayConn) openMux(call *muxCall) {
 			err = net.ErrClosed
 		} else {
 			rc.mux = m
+			startRead = true
 		}
 	}
 	if rc.muxOpening == call {
@@ -174,6 +196,9 @@ func (rc *relayConn) openMux(call *muxCall) {
 	rc.mu.Unlock()
 	if lateMux != nil {
 		lateMux.close()
+	}
+	if startRead {
+		m.start()
 	}
 	call.mux = m
 	call.err = err

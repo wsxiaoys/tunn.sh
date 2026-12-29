@@ -789,3 +789,89 @@ func TestChannelPipeBlackholeSetDeadlineUnblocksReadWrite(t *testing.T) {
 		})
 	}
 }
+
+type blackholeCloseWriteSSHChannel struct {
+	*blackholeSSHChannel
+	closeWriteEntered chan struct{}
+	closeWriteOnce    sync.Once
+}
+
+func newBlackholeCloseWriteSSHChannel(t *testing.T) *blackholeCloseWriteSSHChannel {
+	t.Helper()
+	return &blackholeCloseWriteSSHChannel{
+		blackholeSSHChannel: newBlackholeSSHChannel(t),
+		closeWriteEntered:   make(chan struct{}),
+	}
+}
+
+func (c *blackholeCloseWriteSSHChannel) CloseWrite() error {
+	c.closeWriteOnce.Do(func() { close(c.closeWriteEntered) })
+	<-c.release
+	return nil
+}
+
+// TestChannelPipeBlackholeCloseWriteBounded verifies that CloseWrite() on a
+// blackholed ssh.Channel never hangs indefinitely (neither standalone nor when
+// raced with Close(), as happens during bridge.Session.Close()).
+func TestChannelPipeBlackholeCloseWriteBounded(t *testing.T) {
+	t.Parallel()
+
+	t.Run("close_unblocks_blocked_close_write", func(t *testing.T) {
+		t.Parallel()
+		ch := newBlackholeCloseWriteSSHChannel(t)
+		p := newChannelPipe(ch, nil)
+
+		cwErr := make(chan error, 1)
+		go func() { cwErr <- p.CloseWrite() }()
+		waitClosed(t, ch.closeWriteEntered, 2*time.Second, "channel CloseWrite entered")
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- p.Close() }()
+		if err := waitChan(t, closeDone, 500*time.Millisecond, "Close while CloseWrite blocked"); err != nil {
+			t.Fatalf("Close err = %v, want nil", err)
+		}
+		if err := waitChan(t, cwErr, 500*time.Millisecond, "CloseWrite unblock after Close"); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("CloseWrite err = %v, want net.ErrClosed", err)
+		}
+	})
+
+	t.Run("standalone_close_write_bounded_on_blackhole", func(t *testing.T) {
+		t.Parallel()
+		ch := newBlackholeCloseWriteSSHChannel(t)
+		p := newChannelPipe(ch, nil)
+
+		cwErr := make(chan error, 1)
+		go func() { cwErr <- p.CloseWrite() }()
+
+		err := waitChan(t, cwErr, 1*time.Second, "standalone CloseWrite on blackholed ssh.Channel")
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("standalone CloseWrite err = %v, want os.ErrDeadlineExceeded", err)
+		}
+	})
+
+	t.Run("close_write_after_blocked_write_unblocks_on_close", func(t *testing.T) {
+		t.Parallel()
+		ch := newBlackholeCloseWriteSSHChannel(t)
+		p := newChannelPipe(ch, nil)
+
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := p.Write([]byte("blocked-write"))
+			writeErr <- err
+		}()
+		waitClosed(t, ch.writeEntered, 2*time.Second, "channel Write entered")
+
+		cwErr := make(chan error, 1)
+		go func() { cwErr <- p.CloseWrite() }()
+
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close err = %v", err)
+		}
+		if err := waitChan(t, writeErr, 500*time.Millisecond, "Write unblock after Close"); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Write err = %v, want net.ErrClosed", err)
+		}
+		if err := waitChan(t, cwErr, 500*time.Millisecond, "CloseWrite unblock after Close"); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("CloseWrite err = %v, want net.ErrClosed", err)
+		}
+	})
+}

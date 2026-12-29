@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/pem"
 	"errors"
 	"net"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -815,5 +817,295 @@ func TestECDSAP256PairRelayDialAnd443AuthEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(string(out), room.ID) {
 		t.Fatalf(":443 info --json = %q, want room %q", string(out), room.ID)
+	}
+}
+
+func TestPairStaleCompletionAfterLogoutDoesNotResurrect(t *testing.T) {
+	t.Parallel()
+	f := newEdgePairFixture(t, "jump.example")
+	dir := t.TempDir()
+
+	c, err := tnet.Open(context.Background(), tnet.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	link := f.reg.Create(f.room, pair.KindDevice)
+	pendingCh := make(chan struct{}, 1)
+	resCh := make(chan error, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	go func() {
+		_, err := c.Pair(ctx, tnet.PairOptions{
+			Link:      f.pairingLink(link.Secret),
+			Label:     "stale-dev",
+			OnPending: func(string) { pendingCh <- struct{}{} },
+		})
+		resCh <- err
+	}()
+
+	select {
+	case <-pendingCh:
+	case err := <-resCh:
+		t.Fatalf("Pair finished before pending: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for pending")
+	}
+
+	if err := c.Logout(ctx); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	_ = link.Approve(func(cl pair.Claim) (string, error) {
+		dev, err := f.mesh.EnrollDevice(f.room, cl.Key, cl.Label)
+		return dev.Name, err
+	})
+
+	select {
+	case err := <-resCh:
+		if err == nil {
+			t.Fatal("stale in-flight Pair succeeded after Logout, expected error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stale in-flight Pair did not exit promptly after Logout")
+	}
+
+	if c.Paired() {
+		t.Fatal("stale in-flight Pair resurrected Paired()=true after Logout")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale in-flight Pair resurrected state.json after Logout: stat err=%v", err)
+	}
+}
+
+func TestConcurrentPairDoesNotMintDuplicateKeysOrDevices(t *testing.T) {
+	t.Parallel()
+	f := newEdgePairFixture(t, "jump.example")
+	dir := t.TempDir()
+
+	c, err := tnet.Open(context.Background(), tnet.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const racers = 4
+	links := make([]*pair.Link, racers)
+	for i := range racers {
+		links[i] = f.reg.Create(f.room, pair.KindDevice)
+	}
+
+	firstPending := make(chan struct{})
+	var pendingOnce sync.Once
+	var enrolled atomic.Int32
+
+	type outcome struct {
+		idx int
+		err error
+	}
+	resCh := make(chan outcome, racers)
+
+	go func() {
+		_, err := c.Pair(ctx, tnet.PairOptions{
+			Link:  f.pairingLink(links[0].Secret),
+			Label: "device-0",
+			OnPending: func(string) {
+				pendingOnce.Do(func() { close(firstPending) })
+			},
+		})
+		resCh <- outcome{idx: 0, err: err}
+	}()
+
+	select {
+	case <-firstPending:
+	case o := <-resCh:
+		t.Fatalf("first Pair returned early: %v", o.err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for first Pair pending")
+	}
+
+	for i := 1; i < racers; i++ {
+		i := i
+		go func() {
+			_, err := c.Pair(ctx, tnet.PairOptions{
+				Link:  f.pairingLink(links[i].Secret),
+				Label: "device-dup",
+				OnPending: func(string) {
+					_ = links[i].Approve(func(cl pair.Claim) (string, error) {
+						enrolled.Add(1)
+						dev, err := f.mesh.EnrollDevice(f.room, cl.Key, cl.Label)
+						return dev.Name, err
+					})
+				},
+			})
+			resCh <- outcome{idx: i, err: err}
+		}()
+	}
+
+	time.Sleep(150 * time.Millisecond)
+	if err := links[0].Approve(func(cl pair.Claim) (string, error) {
+		enrolled.Add(1)
+		dev, err := f.mesh.EnrollDevice(f.room, cl.Key, cl.Label)
+		return dev.Name, err
+	}); err != nil {
+		t.Fatalf("Approve link 0: %v", err)
+	}
+
+	var successes int
+	for range racers {
+		o := <-resCh
+		if o.err == nil {
+			successes++
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("concurrent Pair successes = %d, want 1", successes)
+	}
+	if got := enrolled.Load(); got != 1 {
+		t.Fatalf("concurrent Pair enrolled %d devices (duplicate keys minted), want 1", got)
+	}
+}
+
+func TestPairCustomRelayFallbackWhenWelcomeJumpEmpty(t *testing.T) {
+	t.Parallel()
+	f := newEdgePairFixture(t, "")
+	dir := t.TempDir()
+
+	c, err := tnet.Open(context.Background(), tnet.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	link := f.reg.Create(f.room, pair.KindDevice)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pendingCh := make(chan struct{}, 1)
+	type pairRes struct {
+		st  tnet.Status
+		err error
+	}
+	resCh := make(chan pairRes, 1)
+	go func() {
+		st, err := c.Pair(ctx, tnet.PairOptions{
+			Link:      f.pairingLink(link.Secret),
+			Label:     "selfhosted-dev",
+			OnPending: func(string) { pendingCh <- struct{}{} },
+		})
+		resCh <- pairRes{st: st, err: err}
+	}()
+
+	<-pendingCh
+	if err := link.Approve(func(cl pair.Claim) (string, error) {
+		dev, err := f.mesh.EnrollDevice(f.room, cl.Key, cl.Label)
+		return dev.Name, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("Pair: %v", res.err)
+	}
+	if res.st.Relay != "127.0.0.1" {
+		t.Fatalf("Pair with empty welcome.Jump and &relay=%s got Relay=%q, want %q", f.wsURL, res.st.Relay, "127.0.0.1")
+	}
+	_ = c.Close()
+
+	c2, err := tnet.Open(ctx, tnet.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer c2.Close()
+	if got := c2.Status().Relay; got != "127.0.0.1" {
+		t.Fatalf("reopened Relay=%q, want 127.0.0.1", got)
+	}
+}
+
+func TestWatchNodesPinsAndPersistsTOFUHostKey(t *testing.T) {
+	t.Parallel()
+	srv, err := server.New(server.Config{
+		Addr:        "",
+		WebAddr:     "127.0.0.1:0",
+		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
+		Public:      "tunn.sh",
+		WebOrigins:  []string{"https://app.tunn.sh"},
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	sshLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sshLn.Close() })
+	go func() { _ = srv.SSH.Serve(sshLn) }()
+
+	_, adminPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminSigner, err := ssh.NewSignerFromKey(adminPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := srv.Mesh.Store.CreateRoom(store.KeyString(adminSigner.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, devPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devSigner, err := ssh.NewSignerFromKey(devPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Mesh.EnrollDevice(room.ID, store.KeyString(devSigner.PublicKey()), "watcher"); err != nil {
+		t.Fatal(err)
+	}
+
+	block, err := ssh.MarshalPrivateKey(devPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	stateJSON := `{"private_key_pem":` + `"` + strings.ReplaceAll(string(pem.EncodeToMemory(block)), "\n", `\n`) + `","relay":"` + sshLn.Addr().String() + `","room":"` + room.ID + `","device_name":"watcher"}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(stateJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := tnet.Open(context.Background(), tnet.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer wcancel()
+	if err := c.WatchNodes(wctx, func([]byte) {
+		wcancel()
+	}); err != nil {
+		t.Fatalf("WatchNodes: %v", err)
+	}
+
+	if got := c.Status().RelayHostKey; !strings.HasPrefix(got, "ssh-") {
+		t.Fatalf("Status().RelayHostKey after WatchNodes = %q, want ssh-* TOFU key", got)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"host_key_pin": "ssh-`) {
+		t.Fatalf("WatchNodes did not persist TOFU host_key_pin to state.json:\n%s", raw)
 	}
 }

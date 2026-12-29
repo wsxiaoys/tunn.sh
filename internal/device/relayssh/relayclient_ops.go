@@ -41,7 +41,7 @@ func (c *RelayClient) RelayStream(ctx context.Context, req link.RelayReq, onOffe
 	if err == nil || ctx.Err() != nil || !relayConnDead(err) {
 		return term, wrapRelayRefusal(err)
 	}
-	if errors.Is(err, errRelayConnStalled) {
+	if errors.Is(err, errRelayConnStalled) || errors.Is(err, errSignalMuxDead) {
 		c.cfg.Pool.retire(rc)
 	} else {
 		c.cfg.Pool.drop(rc)

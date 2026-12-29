@@ -2208,3 +2208,143 @@ func (c *cancelOnFirstWrite) Write(p []byte) (int, error) {
 }
 
 func (c *cancelOnFirstWrite) Close() error { return c.w.Close() }
+
+// TestRelaySignalMuxDeadUnbindsAndPreservesSiblingDialRelay verifies that when
+// a pooled relaySignalMux dies (signal session EOF/error), it unbinds promptly
+// from its pool entry without poisoning subsequent signaling or tearing down
+// healthy sibling DialRelay terminal streams sharing that SSH connection.
+func TestRelaySignalMuxDeadUnbindsAndPreservesSiblingDialRelay(t *testing.T) {
+	t.Parallel()
+
+	t.Run("idle_signal_eof_unbinds_without_killing_sibling_or_poisoning", func(t *testing.T) {
+		t.Parallel()
+		var sigCount atomic.Int32
+		killFirstSig := make(chan struct{})
+		firstSigClosed := make(chan struct{})
+
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			echoDirectTCPIP: true,
+			onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+				if cmd != "signal" {
+					_ = r.Reply(false, nil)
+					_ = ch.Close()
+					return
+				}
+				_ = r.Reply(true, nil)
+				seq := sigCount.Add(1)
+				if seq == 1 {
+					go func() {
+						<-killFirstSig
+						_ = ch.Close()
+						close(firstSigClosed)
+					}()
+				}
+				serveSignalLoop(ch, func(req proto.SignalReq, write func(proto.SignalResp)) bool {
+					switch req.Op {
+					case proto.SignalOpPing:
+						write(signalRespOK(req.ID, false, nil))
+					case proto.SignalOpResolve:
+						write(signalRespOK(req.ID, false, proto.ResolveInfo{
+							Name:       fmt.Sprintf("sig-%d", seq),
+							Candidates: []link.Candidate{},
+						}))
+					}
+					return true
+				})
+			},
+		})
+
+		pool := newTestPool(t)
+		client := NewRelayClient(srv.cfg(t, pool))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		liveStream, err := client.DialRelay(ctx)
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer liveStream.Close()
+		assertStreamEcho(t, liveStream, "before-eof\n")
+
+		info1, err := client.Resolve(ctx)
+		if err != nil || info1.Name != "sig-1" {
+			t.Fatalf("Resolve #1 = (%+v, %v), want sig-1", info1, err)
+		}
+		rc := pool.cached(client.key)
+		if rc == nil {
+			t.Fatal("expected cached relayConn")
+		}
+
+		close(killFirstSig)
+		waitClosed(t, firstSigClosed, 2*time.Second, "first signal session closed")
+
+		linktest.Eventually(t, 2*time.Second, "dead signal mux unbound from relayConn", func() bool {
+			rc.mu.Lock()
+			m := rc.mux
+			rc.mu.Unlock()
+			return m == nil
+		})
+
+		assertStreamEcho(t, liveStream, "after-eof\n")
+
+		info2, err := client.Resolve(ctx)
+		if err != nil || info2.Name != "sig-2" {
+			t.Fatalf("Resolve #2 = (%+v, %v), want sig-2", info2, err)
+		}
+		assertStreamEcho(t, liveStream, "after-resolve2\n")
+	})
+
+	t.Run("inflight_signal_eof_retires_without_killing_sibling", func(t *testing.T) {
+		t.Parallel()
+		var sigCount atomic.Int32
+		req1Seen := make(chan struct{})
+
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			echoDirectTCPIP: true,
+			onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+				if cmd != "signal" {
+					_ = r.Reply(false, nil)
+					_ = ch.Close()
+					return
+				}
+				_ = r.Reply(true, nil)
+				seq := sigCount.Add(1)
+				serveSignalLoop(ch, func(req proto.SignalReq, write func(proto.SignalResp)) bool {
+					switch req.Op {
+					case proto.SignalOpPing:
+						write(signalRespOK(req.ID, false, nil))
+					case proto.SignalOpResolve:
+						if seq == 1 {
+							close(req1Seen)
+							_ = ch.Close()
+							return false
+						}
+						write(signalRespOK(req.ID, false, proto.ResolveInfo{
+							Name:       fmt.Sprintf("recovered-%d", seq),
+							Candidates: []link.Candidate{},
+						}))
+					}
+					return true
+				})
+			},
+		})
+
+		pool := newTestPool(t)
+		client := NewRelayClient(srv.cfg(t, pool))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		liveStream, err := client.DialRelay(ctx)
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer liveStream.Close()
+		assertStreamEcho(t, liveStream, "before-inflight\n")
+
+		info, err := client.Resolve(ctx)
+		if err != nil || !strings.HasPrefix(info.Name, "recovered-") {
+			t.Fatalf("Resolve after mid-RPC signal EOF = (%+v, %v), want recovered-*", info, err)
+		}
+		assertStreamEcho(t, liveStream, "after-inflight\n")
+	})
+}

@@ -323,6 +323,9 @@ func (h *dnsHandler) handleLocal(raw []byte) (resp []byte, direct *parsedDNSQuer
 	if err != nil {
 		return nil, nil, true, err
 	}
+	if hdr.Response {
+		return nil, nil, true, nil
+	}
 	q, err := p.Question()
 	if err != nil {
 		resp, berr := buildEmptyDNSResponse(hdr, dnsmessage.Question{}, false, dnsmessage.RCodeFormatError)
@@ -460,7 +463,19 @@ func (h *dnsHandler) normalizeUpstreamEntry(raw string) (string, bool) {
 		}
 		return net.JoinHostPort(ip.String(), "53"), true
 	}
+	if len(entry) >= 2 && entry[0] == '[' && entry[len(entry)-1] == ']' {
+		if ip, err := netip.ParseAddr(entry[1 : len(entry)-1]); err == nil {
+			ip = ip.Unmap()
+			if h.isLoopUpstreamIP(ip) {
+				return "", false
+			}
+			return net.JoinHostPort(ip.String(), "53"), true
+		}
+	}
 	if host, port, err := net.SplitHostPort(entry); err == nil {
+		if port == "" {
+			port = "53"
+		}
 		if ip, err := netip.ParseAddr(host); err == nil {
 			ip = ip.Unmap()
 			if h.isLoopUpstreamIP(ip) {
@@ -468,6 +483,7 @@ func (h *dnsHandler) normalizeUpstreamEntry(raw string) (string, bool) {
 			}
 			return net.JoinHostPort(ip.String(), port), true
 		}
+		return net.JoinHostPort(host, port), true
 	}
 	return entry, true
 }
@@ -558,17 +574,79 @@ func (h *dnsHandler) exchangeUpstreamUDP(ctx context.Context, server string, raw
 	}
 	buf := make([]byte, dnsMaxUDPSize)
 	for {
-		n, _, err := pc.ReadFrom(buf)
+		n, raddr, err := pc.ReadFrom(buf)
 		if err != nil {
 			return nil, err
 		}
-		if len(raw) >= 2 && (n < 2 || buf[0] != raw[0] || buf[1] != raw[1]) {
+		if !udpAddrMatches(raddr, ua) {
+			continue
+		}
+		if !isMatchingDNSResponse(buf[:n], raw) {
 			continue
 		}
 		resp := make([]byte, n)
 		copy(resp, buf[:n])
 		return resp, nil
 	}
+}
+
+func udpAddrMatches(got net.Addr, want *net.UDPAddr) bool {
+	if got == nil || want == nil {
+		return false
+	}
+	wantAP := want.AddrPort()
+	if !wantAP.IsValid() {
+		return false
+	}
+	var gotAP netip.AddrPort
+	if ga, ok := got.(*net.UDPAddr); ok {
+		gotAP = ga.AddrPort()
+	} else if parsed, err := netip.ParseAddrPort(got.String()); err == nil {
+		gotAP = parsed
+	} else {
+		return false
+	}
+	return gotAP.IsValid() && gotAP.Addr().Unmap() == wantAP.Addr().Unmap() && gotAP.Port() == wantAP.Port()
+}
+
+func isMatchingDNSResponse(resp, query []byte) bool {
+	if len(resp) < 12 {
+		return false
+	}
+	// Require QR=1 (response bit set) so reflected queries are ignored.
+	if (resp[2] & 0x80) == 0 {
+		return false
+	}
+	if len(query) >= 2 && (resp[0] != query[0] || resp[1] != query[1]) {
+		return false
+	}
+	return true
+}
+
+func isFailoverDNSRCode(resp []byte) bool {
+	if len(resp) < 12 {
+		return false
+	}
+	rcode := dnsmessage.RCode(resp[3] & 0x0f)
+	return rcode == dnsmessage.RCodeServerFailure || rcode == dnsmessage.RCodeRefused
+}
+
+func tcpAttemptContext(ctx context.Context, remaining int) (context.Context, context.CancelFunc) {
+	if remaining <= 1 {
+		return ctx, func() {}
+	}
+	rem := dnsUpstreamWait
+	if dl, ok := ctx.Deadline(); ok {
+		rem = time.Until(dl)
+		if rem <= 0 {
+			return ctx, func() {}
+		}
+	}
+	budget := rem / time.Duration(remaining)
+	if budget < 200*time.Millisecond && rem > 200*time.Millisecond {
+		budget = 200 * time.Millisecond
+	}
+	return context.WithTimeout(ctx, budget)
 }
 
 func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte, error) {
@@ -638,7 +716,10 @@ func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte
 
 	launched := 0
 	inFlight := 0
-	var lastErr error
+	var (
+		lastErr      error
+		fallbackResp []byte
+	)
 
 	launchServer(0)
 	launched = 1
@@ -668,18 +749,28 @@ func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte
 	for inFlight > 0 {
 		select {
 		case <-ctx.Done():
+			if fallbackResp != nil {
+				return fallbackResp, nil
+			}
 			return nil, ctx.Err()
 		case res := <-resCh:
 			inFlight--
 			if res.err == nil {
-				return res.resp, nil
-			}
-			lastErr = res.err
-			if res.elapsed < syncFailThreshold {
+				if !isFailoverDNSRCode(res.resp) {
+					return res.resp, nil
+				}
+				if fallbackResp == nil {
+					fallbackResp = res.resp
+				}
 				syncFailed[res.serverIdx] = true
+			} else {
+				lastErr = res.err
+				if res.elapsed < syncFailThreshold {
+					syncFailed[res.serverIdx] = true
+				}
 			}
 			// Advance immediately to the next untried distinct server on
-			// synchronous failure (e.g. IPv4 ENETUNREACH on IPv6-only NAT64).
+			// synchronous failure or SERVFAIL/REFUSED failover.
 			if inFlight == 0 && launched < len(servers) {
 				launchServer(launched)
 				launched++
@@ -716,6 +807,9 @@ func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte
 			}
 		}
 	}
+	if fallbackResp != nil {
+		return fallbackResp, nil
+	}
 	if lastErr != nil {
 		return nil, lastErr
 	}
@@ -731,22 +825,41 @@ func (h *dnsHandler) forwardUpstreamTCP(ctx context.Context, raw []byte) ([]byte
 	if dialFn == nil {
 		dialFn = dialDirectTCP
 	}
-	var lastErr error
-	for _, srv := range servers {
+	var (
+		lastErr      error
+		fallbackResp []byte
+	)
+	for i, srv := range servers {
 		if ctx.Err() != nil {
+			if fallbackResp != nil {
+				return fallbackResp, nil
+			}
 			return nil, ctx.Err()
 		}
-		conn, err := dialFn(ctx, srv, h.protectFD)
+		attemptCtx, attemptCancel := tcpAttemptContext(ctx, len(servers)-i)
+		conn, err := dialFn(attemptCtx, srv, h.protectFD)
+		if err != nil {
+			attemptCancel()
+			lastErr = err
+			continue
+		}
+		resp, err := exchangeDNSConnTCP(attemptCtx, conn, raw)
+		_ = conn.Close()
+		attemptCancel()
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		resp, err := exchangeDNSConnTCP(ctx, conn, raw)
-		_ = conn.Close()
-		if err == nil {
-			return resp, nil
+		if isFailoverDNSRCode(resp) {
+			if fallbackResp == nil {
+				fallbackResp = resp
+			}
+			continue
 		}
-		lastErr = err
+		return resp, nil
+	}
+	if fallbackResp != nil {
+		return fallbackResp, nil
 	}
 	return nil, lastErr
 }
@@ -761,7 +874,14 @@ func exchangeDNSConnTCP(ctx context.Context, conn net.Conn, raw []byte) ([]byte,
 	if err := writeDNSMessageTCP(conn, raw); err != nil {
 		return nil, err
 	}
-	return readDNSMessageTCP(conn)
+	resp, err := readDNSMessageTCP(conn)
+	if err != nil {
+		return nil, err
+	}
+	if !isMatchingDNSResponse(resp, raw) {
+		return nil, errors.New("tun: invalid upstream TCP DNS response")
+	}
+	return resp, nil
 }
 
 // directDNSUDPConn adapts dnsHandler.forwardUpstreamUDP to net.Conn +

@@ -41,6 +41,7 @@ type relaySignalMux struct {
 	pingTimeout       time.Duration
 	nowFn             func() time.Time
 	onStall           func()
+	onDead            func(*relaySignalMux)
 
 	mu       sync.Mutex
 	nextID   uint64
@@ -52,6 +53,8 @@ type relaySignalMux struct {
 	writeMu    sync.Mutex
 	closeOne   sync.Once
 	retireOnce sync.Once
+	deadOnce   sync.Once
+	startOnce  sync.Once
 }
 
 func (m *relaySignalMux) clockNow() time.Time {
@@ -128,8 +131,10 @@ func (w *signalWaiter) pop() (proto.SignalResp, bool, error) {
 	return proto.SignalResp{}, false, w.err
 }
 
-// newRelaySignalMux opens the `signal` session on cl.
-func newRelaySignalMux(cl *ssh.Client, pool *RelayPool, onStall func()) (*relaySignalMux, error) {
+// newRelaySignalMux opens the `signal` session on cl. The caller must invoke
+// start() after binding the mux to its owning relayConn so readLoop's onDead
+// callback cannot race ahead of binding.
+func newRelaySignalMux(cl *ssh.Client, pool *RelayPool, onStall func(), onDead func(*relaySignalMux)) (*relaySignalMux, error) {
 	if cl == nil {
 		return nil, net.ErrClosed
 	}
@@ -167,11 +172,17 @@ func newRelaySignalMux(cl *ssh.Client, pool *RelayPool, onStall func()) (*relayS
 		pingTimeout:       pool.effectiveSignalPingTimeout(),
 		nowFn:             nowFn,
 		onStall:           onStall,
+		onDead:            onDead,
 		pending:           map[uint64]*signalWaiter{},
 		lastRecv:          nowFn(),
 	}
-	go m.readLoop()
 	return m, nil
+}
+
+func (m *relaySignalMux) start() {
+	m.startOnce.Do(func() {
+		go m.readLoop()
+	})
 }
 
 // signalPayload marshals an op payload to raw JSON; a nil payload is empty.
@@ -424,7 +435,9 @@ func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target s
 				m.stall(serr)
 				return serr
 			}
-			return err
+			werr := fmt.Errorf("%w: write: %w", errSignalMuxDead, err)
+			m.fail(werr)
+			return werr
 		}
 	case <-opCtx.Done():
 		m.mu.Lock()
@@ -553,7 +566,7 @@ func (m *relaySignalMux) readLoop() {
 	for {
 		var resp proto.SignalResp
 		if err := proto.ReadSignalResp(m.stdout, &resp); err != nil {
-			m.fail(fmt.Errorf("signal: upstream ended: %w", err))
+			m.fail(fmt.Errorf("%w: signal: upstream ended: %w", errSignalMuxDead, err))
 			return
 		}
 		m.dispatch(resp)
@@ -576,7 +589,8 @@ func (m *relaySignalMux) dispatch(resp proto.SignalResp) {
 	}
 }
 
-// fail records the mux's death and fails every in-flight request.
+// fail records the mux's death, fails every in-flight request, closes the
+// dead signal session, and unbinds it from its owning relayConn.
 func (m *relaySignalMux) fail(err error) {
 	m.mu.Lock()
 	if m.dead == nil {
@@ -587,6 +601,10 @@ func (m *relaySignalMux) fail(err error) {
 	m.mu.Unlock()
 	for _, w := range pend {
 		w.fail(err)
+	}
+	m.close()
+	if m.onDead != nil {
+		m.deadOnce.Do(func() { m.onDead(m) })
 	}
 }
 
