@@ -7,7 +7,7 @@ extension _BrowserPageActions on _BrowserPageState {
       node: node,
       ports: widget.quickPorts,
     );
-    if (port == null) {
+    if (!mounted || widget.workspace.isDisposed || port == null) {
       return;
     }
     await widget.workspace.openUrl('${node.name}.tunn:$port');
@@ -19,7 +19,7 @@ extension _BrowserPageActions on _BrowserPageState {
       showDragHandle: true,
       builder: (context) => BrowserNodesSheet(nodes: _onlineNodes),
     );
-    if (node == null) {
+    if (!mounted || node == null) {
       return;
     }
     await _launchNode(node);
@@ -110,6 +110,9 @@ extension _BrowserPageActions on _BrowserPageState {
         );
       case BrowserPageAction.copyUrl:
         await Clipboard.setData(ClipboardData(text: workspace.url));
+        if (!mounted) {
+          return;
+        }
         _showSnackBar('URL copied');
       case BrowserPageAction.findInPage:
         _openFindBar();
