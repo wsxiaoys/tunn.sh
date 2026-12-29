@@ -1,6 +1,7 @@
 package dial
 
 import (
+	"net/netip"
 	"sync"
 	"time"
 
@@ -88,12 +89,13 @@ type pathController struct {
 	parkedRoute *winner
 
 	// Persistent post-downgrade state.
-	directDegraded     bool
-	degradedAt         time.Time
-	degradedRTT        time.Duration
-	degradedLoss       bool
-	degradedPeerRelays map[string]time.Time
-	rejectedPeerRelays map[string]time.Time
+	directDegraded      bool
+	degradedAt          time.Time
+	degradedRTT         time.Duration
+	degradedLoss        bool
+	degradedDirectAddrs map[netip.AddrPort]time.Time
+	degradedPeerRelays  map[string]time.Time
+	rejectedPeerRelays  map[string]time.Time
 
 	// Hedged-fallback protection against short-lived direct ping-pong.
 	hedgeStreak    int
@@ -260,6 +262,7 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 		pc.degradedAt = time.Time{}
 		pc.degradedRTT = 0
 		pc.degradedLoss = false
+		pc.degradedDirectAddrs = nil
 		pc.degradedPeerRelays = nil
 		pc.rejectedPeerRelays = nil
 		pc.tierChangedAt = time.Time{}
@@ -415,6 +418,42 @@ func (pc *pathController) activePeerRelayName() string {
 		return ""
 	}
 	return pc.activePeerRelay
+}
+
+// skippedDirectAddrs returns the normalized direct remote AddrPorts that should
+// be excluded during alt-direct degradation probes: current (when valid) plus
+// any recently degraded direct remotes whose cooldown hold has not elapsed.
+// Expired entries are pruned.
+func (pc *pathController) skippedDirectAddrs(current netip.AddrPort, hold time.Duration, now time.Time) []netip.AddrPort {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	var (
+		out  []netip.AddrPort
+		seen map[netip.AddrPort]struct{}
+	)
+	add := func(ap netip.AddrPort) {
+		if !ap.IsValid() {
+			return
+		}
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+		if seen == nil {
+			seen = make(map[netip.AddrPort]struct{})
+		}
+		if _, dup := seen[ap]; dup {
+			return
+		}
+		seen[ap] = struct{}{}
+		out = append(out, ap)
+	}
+	add(current)
+	for ap, at := range pc.degradedDirectAddrs {
+		if hold <= 0 || now.Sub(at) < hold {
+			add(ap)
+		} else {
+			delete(pc.degradedDirectAddrs, ap)
+		}
+	}
+	return out
 }
 
 // skippedPeerRelays returns the set of peer-relay names that should be skipped
@@ -808,6 +847,49 @@ func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {
 	} else {
 		pc.activePeerRelay = ""
 		pc.peerRelayBoundEpoch = 0
+	}
+	pc.pendingUpgrade = false
+	pc.pendingUpgradeEpoch = 0
+	pc.upgradeFailStreak = 0
+	if newTier == pathDirect {
+		pc.directDegraded = false
+		pc.degradedAt = time.Time{}
+		pc.degradedRTT = 0
+		pc.degradedLoss = false
+		pc.lastDirectAt = now
+	} else {
+		pc.lastDirectAt = time.Time{}
+	}
+	if pc.linkDown {
+		pc.parkedRoute = w
+		return nil
+	}
+	return w
+}
+
+// commitAltDirectDegrade commits a swap onto an alternate direct candidate
+// while recording degradedAddr in degradedDirectAddrs so subsequent
+// degradation within cooldown cannot ping-pong back to the previous direct
+// address (e.g. IPv6 <-> IPv4 flapping under sustained upload stall).
+func (pc *pathController) commitAltDirectDegrade(w *winner, degradedAddr netip.AddrPort, now time.Time) *winner {
+	if w == nil {
+		return nil
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	newTier := tierForKind(w.kind)
+	pc.tier = newTier
+	pc.tierChangedAt = now
+	pc.routeKind = w.kind
+	pc.routeAmp = w.amp
+	pc.activePeerRelay = ""
+	pc.peerRelayBoundEpoch = 0
+	if degradedAddr.IsValid() {
+		ap := netip.AddrPortFrom(degradedAddr.Addr().Unmap(), degradedAddr.Port())
+		if pc.degradedDirectAddrs == nil {
+			pc.degradedDirectAddrs = make(map[netip.AddrPort]time.Time)
+		}
+		pc.degradedDirectAddrs[ap] = now
 	}
 	pc.pendingUpgrade = false
 	pc.pendingUpgradeEpoch = 0

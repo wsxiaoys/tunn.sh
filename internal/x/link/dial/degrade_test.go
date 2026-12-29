@@ -642,3 +642,179 @@ func TestUpgradeLoopDirectWANHealthPeerRelayPolicy(t *testing.T) {
 		})
 	}
 }
+
+type toggleDelayConn struct {
+	net.Conn
+	delay  time.Duration
+	active *atomic.Bool
+}
+
+func (c *toggleDelayConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err == nil && c.active.Load() {
+		time.Sleep(c.delay)
+	}
+	return n, err
+}
+
+func (c *toggleDelayConn) Write(b []byte) (int, error) {
+	if c.active.Load() {
+		time.Sleep(c.delay)
+	}
+	return c.Conn.Write(b)
+}
+
+// TestDirectDegradeAltDirectNoPingPongFlap regresses dual-stack direct upload
+// degradation flapping (e.g. IPv6 -> IPv4 -> IPv6 -> IPv4 forever): when
+// candidate A degrades and hops to alt-direct B, and B subsequently degrades
+// within UpgradeCooldown, recovery must skip both B and A and fall back to
+// relay instead of flapping back to A.
+func TestDirectDegradeAltDirectNoPingPongFlap(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	var mgrRef atomic.Pointer[resume.Manager]
+	var stallB atomic.Bool
+
+	serveA := func(c net.Conn) {
+		if err := mgrRef.Load().Serve(c); err != nil {
+			_ = c.Close()
+		}
+	}
+	serveB := func(c net.Conn) {
+		dc := &toggleDelayConn{Conn: c, delay: 260 * time.Millisecond, active: &stallB}
+		if err := mgrRef.Load().Serve(dc); err != nil {
+			_ = c.Close()
+		}
+	}
+
+	nodeA := startTestNode(t, key, "", serveA)
+	nodeB := startTestNode(t, key, "", serveB)
+	cands := []link.Candidate{
+		{Type: "host", Host: "127.0.0.1", Port: nodeA.Port},
+		{Type: "host", Host: "127.0.0.1", Port: nodeB.Port},
+	}
+
+	cl, mgr, r, relayDials, _ := newAltDirectDegradeRunner(t, 2*time.Second, nodeA.Port, cands, key, nil)
+	mgrRef.Store(mgr)
+	// Keep UpgradeCooldown well above test duration so nodeA stays in the
+	// degraded-direct cooldown ledger when nodeB degrades.
+	r.cfg.UpgradeCooldown = 30 * time.Second
+	r.cfg.directRemoteAddrFn = nil
+	r.directRemoteAddrFn = func() net.Addr {
+		if qp := r.currentDirectPipe(); qp != nil && qp.activeConn() != nil {
+			return qp.activeConn().RemoteAddr()
+		}
+		return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: nodeA.Port}
+	}
+
+	var (
+		dialMu sync.Mutex
+		dialed []netip.AddrPort
+	)
+	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		if ap, ok := udpAddrPort(addr); ok {
+			dialMu.Lock()
+			dialed = append(dialed, ap)
+			dialMu.Unlock()
+		}
+		return r.quicTransport().Dial(ctx, addr, tlsCfg, qc)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	addrA := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(nodeA.Port))
+	addrB := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(nodeB.Port))
+
+	// Step 1: nodeA degrades -> hops to alt-direct nodeB.
+	if res := r.handlePathHealth(ctx, cl, pathDirect); res != directHealthHopped {
+		t.Fatalf("first handlePathHealth = %v, want directHealthHopped", res)
+	}
+	if qp := r.currentDirectPipe(); qp == nil || qp.activeConn() == nil {
+		t.Fatal("expected active direct pipe on nodeB after first hop")
+	} else if gotAP, ok := udpAddrPort(qp.activeConn().RemoteAddr()); !ok || gotAP != addrB {
+		t.Fatalf("active direct remote after first hop = %v, want %s", qp.activeConn().RemoteAddr(), addrB)
+	}
+	if relayDials.Load() != 0 {
+		t.Fatalf("relayDials after first hop = %d, want 0", relayDials.Load())
+	}
+
+	// Step 2: nodeB now stalls under upload too -> must NOT ping-pong back to
+	// nodeA; must skip both nodeA and nodeB and downgrade to relay.
+	dialMu.Lock()
+	dialed = nil
+	dialMu.Unlock()
+	stallB.Store(true)
+	r.portHops.Store(maxPortHops)
+	r.observeDirectRTT(550 * time.Millisecond)
+
+	if res := r.handlePathHealth(ctx, cl, pathDirect); res != directHealthDowngraded {
+		t.Fatalf("second handlePathHealth = %v, want directHealthDowngraded (must not flap back to nodeA)", res)
+	}
+	if r.currentTier() != pathRelay {
+		t.Fatalf("tier after second degradation = %v, want pathRelay", r.currentTier())
+	}
+	if relayDials.Load() != 1 {
+		t.Fatalf("relayDials after second degradation = %d, want 1", relayDials.Load())
+	}
+	dialMu.Lock()
+	secondDials := append([]netip.AddrPort(nil), dialed...)
+	dialMu.Unlock()
+	for _, ap := range secondDials {
+		if ap == addrA || ap == addrB {
+			t.Fatalf("second degradation re-dialed degraded direct addr %s: %v", ap, secondDials)
+		}
+	}
+}
+
+func TestPathControllerDegradedDirectAddrsExpiryAndRoamClear(t *testing.T) {
+	t.Parallel()
+	var pc pathController
+	t0 := time.Unix(1_700_000_000, 0)
+	pc.initFP("wifi-a")
+
+	v6 := netip.MustParseAddrPort("[2001:db8::1]:40000")
+	v4Mapped := netip.MustParseAddrPort("[::ffff:198.51.100.1]:40000")
+	v4 := netip.MustParseAddrPort("198.51.100.1:40000")
+
+	w := &winner{kind: "direct-wan"}
+	pc.commitAltDirectDegrade(w, v6, t0)
+
+	got := pc.skippedDirectAddrs(v4Mapped, 30*time.Second, t0.Add(5*time.Second))
+	if len(got) != 2 {
+		t.Fatalf("skippedDirectAddrs = %v, want 2 entries (%s, %s)", got, v4, v6)
+	}
+	has := func(addrs []netip.AddrPort, want netip.AddrPort) bool {
+		for _, ap := range addrs {
+			if ap == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(got, v4) || !has(got, v6) {
+		t.Fatalf("skippedDirectAddrs = %v, want both %s and %s", got, v4, v6)
+	}
+
+	// After cooldown elapses, v6 expires and only current v4 remains.
+	gotExpired := pc.skippedDirectAddrs(v4, 30*time.Second, t0.Add(30*time.Second))
+	if len(gotExpired) != 1 || gotExpired[0] != v4 {
+		t.Fatalf("skippedDirectAddrs after expiry = %v, want [%s]", gotExpired, v4)
+	}
+
+	// Re-record v6, then trigger a network roam -> cleared immediately.
+	pc.commitAltDirectDegrade(w, v6, t0.Add(31*time.Second))
+	dec := pc.onRoamEvent(roamEvent{
+		source: roamSourceNetmon,
+		kind:   link.NetChangeIface,
+		fp:     "lte-b",
+		at:     t0.Add(32 * time.Second),
+	}, roamPolicyCfg{upgradeCooldown: 30 * time.Second})
+	if !dec.newEpoch {
+		t.Fatal("expected roam to start a new epoch")
+	}
+	gotAfterRoam := pc.skippedDirectAddrs(v4, 30*time.Second, t0.Add(32*time.Second))
+	if len(gotAfterRoam) != 1 || gotAfterRoam[0] != v4 {
+		t.Fatalf("skippedDirectAddrs after roam = %v, want [%s]", gotAfterRoam, v4)
+	}
+}

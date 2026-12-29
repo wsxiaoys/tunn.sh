@@ -40,6 +40,11 @@ type raceOpts struct {
 	// AddrPort. Used when probing alternate direct candidates during direct
 	// path degradation so we do not re-dial the already-degraded remote.
 	skipDirectAddr netip.AddrPort
+	// skipDirectAddrs, when non-empty, excludes all direct candidates (static
+	// LAN, wanDirect, wanPunch, and dynamic prflx) matching any normalized
+	// AddrPort in the slice (e.g. active degraded direct remote plus recently
+	// degraded direct remotes still within cooldown).
+	skipDirectAddrs []netip.AddrPort
 	// skipDirectIPs, when non-empty, excludes all direct candidates (static LAN,
 	// wanDirect, wanPunch, and dynamic prflx) matching any unmapped IP address
 	// in the slice regardless of port.

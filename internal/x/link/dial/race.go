@@ -238,19 +238,16 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	token := r.token
 	tlsx := r.tlsx
 
-	var skipDirect netip.AddrPort
-	if opts.skipDirectAddr.IsValid() {
-		skipDirect = netip.AddrPortFrom(opts.skipDirectAddr.Addr().Unmap(), opts.skipDirectAddr.Port())
-	}
+	skipAddrs := buildSkipAddrSet(opts.skipDirectAddr, opts.skipDirectAddrs)
 	skipIPs := buildSkipIPSet(opts.skipDirectIPs)
 
 	var dc directCandidates
 	if !opts.peerRelayOnly {
 		dc = r.prepareDirectCandidates(ctx, p.cands, r.srflx, r.noHairpin.Load())
-		if skipDirect.IsValid() {
-			dc.LAN = filterSkipDirectAddr(dc.LAN, skipDirect)
-			dc.WANDirect = filterSkipDirectAddr(dc.WANDirect, skipDirect)
-			dc.WANPunch = filterSkipDirectAddr(dc.WANPunch, skipDirect)
+		if len(skipAddrs) > 0 {
+			dc.LAN = filterSkipDirectAddrs(dc.LAN, skipAddrs)
+			dc.WANDirect = filterSkipDirectAddrs(dc.WANDirect, skipAddrs)
+			dc.WANPunch = filterSkipDirectAddrs(dc.WANPunch, skipAddrs)
 		}
 		if len(skipIPs) > 0 {
 			dc.LAN = filterSkipDirectIPs(dc.LAN, skipIPs)
@@ -329,8 +326,8 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	}
 
 	launched := link.NewLaunchedSet()
-	if skipDirect.IsValid() {
-		launched.Mark(skipDirect)
+	for ap := range skipAddrs {
+		launched.Mark(ap)
 	}
 
 	for _, c := range launched.Filter(orderCandidates(lan)) {

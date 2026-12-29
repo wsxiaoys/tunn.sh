@@ -671,15 +671,34 @@ func (r *runner) tryPortHop(ctx context.Context, cl *resume.Client, info directD
 	return true
 }
 
-func filterSkipDirectAddr(cands []link.Candidate, skip netip.AddrPort) []link.Candidate {
-	if !skip.IsValid() || len(cands) == 0 {
+func buildSkipAddrSet(single netip.AddrPort, extra []netip.AddrPort) map[netip.AddrPort]struct{} {
+	var set map[netip.AddrPort]struct{}
+	add := func(ap netip.AddrPort) {
+		if !ap.IsValid() {
+			return
+		}
+		if set == nil {
+			set = make(map[netip.AddrPort]struct{}, 1+len(extra))
+		}
+		set[netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())] = struct{}{}
+	}
+	add(single)
+	for _, ap := range extra {
+		add(ap)
+	}
+	return set
+}
+
+func filterSkipDirectAddrs(cands []link.Candidate, skip map[netip.AddrPort]struct{}) []link.Candidate {
+	if len(skip) == 0 || len(cands) == 0 {
 		return cands
 	}
-	skip = netip.AddrPortFrom(skip.Addr().Unmap(), skip.Port())
 	out := make([]link.Candidate, 0, len(cands))
 	for _, c := range cands {
-		if ap, ok := candidateAddrPort(c); ok && ap == skip {
-			continue
+		if ap, ok := candidateAddrPort(c); ok {
+			if _, excluded := skip[ap]; excluded {
+				continue
+			}
 		}
 		out = append(out, c)
 	}
@@ -737,7 +756,7 @@ func (r *runner) currentDirectRemoteAddr() (netip.AddrPort, bool) {
 	return netip.AddrPort{}, false
 }
 
-func (r *runner) trySwapAltDirect(ctx context.Context, cl *resume.Client, w *winner, info directDegradeInfo, curKind string) bool {
+func (r *runner) trySwapAltDirect(ctx context.Context, cl *resume.Client, w *winner, info directDegradeInfo, curKind string, degradedAddr netip.AddrPort) bool {
 	if w == nil {
 		return false
 	}
@@ -754,6 +773,9 @@ func (r *runner) trySwapAltDirect(ctx context.Context, cl *resume.Client, w *win
 				pathSnapshot{Tier: pathDirect, Kind: w.kind, RTT: reattachRTT, LossDeg: loss.hasLoss},
 				switchOpts{IgnoreDwell: true},
 			)
+		},
+		commit: func(w *winner) *winner {
+			return r.pathCtrl.commitAltDirectDegrade(w, degradedAddr, r.clockNow())
 		},
 	})
 	if swapErr != nil {
@@ -793,14 +815,18 @@ func (r *runner) recoverDirectDegrade(ctx context.Context, cl *resume.Client, in
 		curKind = "direct"
 	}
 	skipAddr, hasSkip := r.currentDirectRemoteAddr()
-	cand := r.probeDirectDegradeConcurrent(ctx, info, curKind, skipAddr, hasSkip)
+	var skipAddrs []netip.AddrPort
+	if hasSkip {
+		skipAddrs = r.pathCtrl.skippedDirectAddrs(skipAddr, r.upgradeCooldown(), r.clockNow())
+	}
+	cand := r.probeDirectDegradeConcurrent(ctx, info, curKind, skipAddrs)
 	if r.directDegradeStale(info.healthGen, info.roamEpoch) {
 		cand.w.close()
 		return directHealthOK
 	}
 	switch cand.stage {
 	case degradeStageAltDirect:
-		if r.trySwapAltDirect(ctx, cl, cand.w, info, curKind) {
+		if r.trySwapAltDirect(ctx, cl, cand.w, info, curKind, skipAddr) {
 			return directHealthHopped
 		}
 		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
@@ -841,7 +867,7 @@ func (r *runner) degradeHeadStart(base, budget time.Duration) time.Duration {
 	return base
 }
 
-func (r *runner) runAltDirectProbeUnlocked(sessCtx, rctx context.Context, info directDegradeInfo, curKind string, skipAddr netip.AddrPort) *winner {
+func (r *runner) runAltDirectProbeUnlocked(sessCtx, rctx context.Context, info directDegradeInfo, curKind string, skipAddrs []netip.AddrPort) *winner {
 	pr := r.newProbeRunner()
 	if err := pr.initUDP(r.sessionCtx(sessCtx), &pr.waiter); err != nil {
 		if r.dialFn == nil {
@@ -879,7 +905,7 @@ func (r *runner) runAltDirectProbeUnlocked(sessCtx, rctx context.Context, info d
 			r.lastPeer = p
 		}
 	}
-	if len(filterSkipDirectAddr(p.cands, skipAddr)) == 0 {
+	if len(filterSkipDirectAddrs(p.cands, buildSkipAddrSet(netip.AddrPort{}, skipAddrs))) == 0 {
 		pr.shutdownUDP()
 		return nil
 	}
@@ -907,10 +933,10 @@ func (r *runner) runAltDirectProbeUnlocked(sessCtx, rctx context.Context, info d
 		)
 	}
 	w, _, err := pr.runRace(rctx, p, raceOpts{
-		allowRelay:     false,
-		allowPeerRelay: false,
-		acceptDirect:   acceptDirect,
-		skipDirectAddr: skipAddr,
+		allowRelay:      false,
+		allowPeerRelay:  false,
+		acceptDirect:    acceptDirect,
+		skipDirectAddrs: skipAddrs,
 	})
 	if err != nil || w == nil {
 		pr.shutdownUDP()
@@ -987,7 +1013,7 @@ func (r *runner) runCentralRelayDowngradeUnlocked(rctx context.Context) *winner 
 // probes under a single raceMu acquisition with bounded per-stage head starts
 // so fast higher-tier candidates preempt lower tiers while stalled stages
 // overlap concurrently instead of stacking serially.
-func (r *runner) probeDirectDegradeConcurrent(ctx context.Context, info directDegradeInfo, curKind string, skipAddr netip.AddrPort, hasSkip bool) degradeCandidate {
+func (r *runner) probeDirectDegradeConcurrent(ctx context.Context, info directDegradeInfo, curKind string, skipAddrs []netip.AddrPort) degradeCandidate {
 	pctx, cleanup := r.beginUpgradeProbe(ctx)
 	defer cleanup()
 	if r.detachAt.Load() != 0 || r.currentTier() != pathDirect || r.directDegradeStale(info.healthGen, info.roamEpoch) {
@@ -1040,9 +1066,9 @@ func (r *runner) probeDirectDegradeConcurrent(ctx context.Context, info directDe
 		prDone    <-chan struct{}
 		relayDone <-chan struct{}
 	)
-	if hasSkip {
+	if len(skipAddrs) > 0 {
 		altDone = launch(degradeStageAltDirect, func() *winner {
-			return r.runAltDirectProbeUnlocked(ctx, rctx, info, curKind, skipAddr)
+			return r.runAltDirectProbeUnlocked(ctx, rctx, info, curKind, skipAddrs)
 		})
 		headStart := r.degradeHeadStart(degradeAltDirectHeadStart, budget)
 		t := time.NewTimer(headStart)
@@ -1296,7 +1322,7 @@ func (r *runner) probeDowngrade(ctx context.Context, cl *resume.Client, info dir
 	if ctx.Err() != nil || r.currentTier() != pathDirect || !cl.Connected() || r.directDegradeStale(info.healthGen, info.roamEpoch) {
 		return false
 	}
-	cand := r.probeDirectDegradeConcurrent(ctx, info, "", netip.AddrPort{}, false)
+	cand := r.probeDirectDegradeConcurrent(ctx, info, "", nil)
 	if r.directDegradeStale(info.healthGen, info.roamEpoch) {
 		cand.w.close()
 		return false
