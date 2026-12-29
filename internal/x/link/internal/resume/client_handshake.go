@@ -202,15 +202,6 @@ func (c *Client) probeRTT(ctx context.Context, tr net.Conn, timeout time.Duratio
 	return br, rtt, nil
 }
 
-// reattachLocked performs the 1-RTT tunnres! REATTACH on tr with a monotonic
-// epoch and HMAC-SHA256 authenticator. When br is nil, magic is prepended in
-// the same Write and RTT is measured across REATTACH → OK; when br is non-nil
-// (following probeRTT), magic was already written and measuredRTT is preserved.
-// Caller must hold swapMu.
-func (c *Client) reattachLocked(ctx context.Context, tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, notifyRTT bool) (*bufio.Reader, uint64, time.Duration, error) {
-	return c.reattachLockedHook(ctx, tr, br, measuredRTT, c.cfg.HandshakeTimeout, notifyRTT, nil)
-}
-
 // swapReattachTimeout bounds the frozen REATTACH round trip of a live transport
 // swap so a candidate that blackholes after probeRTT cannot freeze a healthy
 // live session for the full HandshakeTimeout.
@@ -222,6 +213,11 @@ func (c *Client) swapReattachTimeout(probeTimeout time.Duration) time.Duration {
 	return t
 }
 
+// reattachLockedHook performs the 1-RTT tunnres! REATTACH on tr with a monotonic
+// epoch and HMAC-SHA256 authenticator. When br is nil, magic is prepended in
+// the same Write and RTT is measured across REATTACH → OK; when br is non-nil
+// (following probeRTT), magic was already written and measuredRTT is preserved.
+// Caller must hold swapMu.
 func (c *Client) reattachLockedHook(ctx context.Context, tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, timeout time.Duration, notifyRTT bool, beforeAttach func()) (*bufio.Reader, uint64, time.Duration, error) {
 	if ctx != nil && ctx.Err() != nil {
 		_ = tr.Close()

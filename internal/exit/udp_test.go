@@ -99,6 +99,20 @@ func TestDecodeUDPFrameInvalid(t *testing.T) {
 			t.Errorf("case %d: DecodeUDPFrame(%x) succeeded, want error", i, raw)
 		}
 	}
+	if _, _, err := parseSOCKS5UDPRequest([]byte{0, 0, 0, 0x99, 1, 2, 3, 4, 0, 53}); !errors.Is(err, ErrInvalidUDPFrame) {
+		t.Fatalf("parseSOCKS5UDPRequest(bad ATYP) err = %v, want ErrInvalidUDPFrame", err)
+	}
+	if b, err := EncodeTCPRequest("::ffff:1.2.3.4", 443); err != nil || len(b) != 21 || b[2] != AtypIPv6 {
+		t.Fatalf("EncodeTCPRequest(4in6) = (%x, %v), want 21-byte AtypIPv6", b, err)
+	}
+	if b, err := EncodeTCPRequest("fe80::1%eth0", 80); err != nil || b[2] != AtypDomain {
+		t.Fatalf("EncodeTCPRequest(zoned v6) = (%x, %v), want AtypDomain", b, err)
+	}
+	for _, tc := range [][2]string{{"", "exit: invalid domain length 0"}, {string(bytes.Repeat([]byte("a"), maxDomainLen+1)), "exit: invalid domain length 256"}} {
+		if _, err := EncodeTCPRequest(tc[0], 80); err == nil || err.Error() != tc[1] {
+			t.Fatalf("EncodeTCPRequest(len=%d) err = %v, want %q", len(tc[0]), err, tc[1])
+		}
+	}
 }
 
 func TestFragmentReassembleRoundTripAndOutOfOrder(t *testing.T) {
@@ -662,25 +676,11 @@ func TestUDPNATEchoFragmentationCtrlCloseAndGuard(t *testing.T) {
 		},
 	}
 
-	key := newTestSigner(t)
-	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
-		return ServeOptions{
-			PrefaceTimeout: 5 * time.Second,
-			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
-				return true
-			},
-		}
-	})
+	sess, cleanup := dialTestSession(t, srv)
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
-	if err != nil {
-		t.Fatalf("DialSession: %v", err)
-	}
-	defer sess.Close()
 
 	// 1. Disallowed destinations must be dropped silently BEFORE creating any NAT socket.
 	uGuard, err := sess.OpenUDP()
@@ -891,25 +891,11 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 		},
 	}
 
-	key := newTestSigner(t)
-	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
-		return ServeOptions{
-			PrefaceTimeout: 5 * time.Second,
-			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
-				return true
-			},
-		}
-	})
+	sess, cleanup := dialTestSession(t, srv)
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sess.Close()
 
 	u, _ := sess.OpenUDP()
 	defer u.Close()
@@ -1157,25 +1143,11 @@ func TestUDPNATManagerNonBlockingDNS(t *testing.T) {
 		ListenUDP: newRedirectListenUDP(echoAddr, nil, nil, nil),
 	}
 
-	key := newTestSigner(t)
-	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
-		return ServeOptions{
-			PrefaceTimeout: 5 * time.Second,
-			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
-				return true
-			},
-		}
-	})
+	sess, cleanup := dialTestSession(t, srv)
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
-	if err != nil {
-		t.Fatalf("DialSession: %v", err)
-	}
-	defer sess.Close()
 
 	// Warm the DNS cache for cached.example before starting the blocked lookup.
 	uCached, err := sess.OpenUDP()

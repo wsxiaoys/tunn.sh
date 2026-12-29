@@ -7,8 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,11 +24,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/prefs"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/usersvc"
-	"tunn.sh/internal/x/link"
-	tunndial "tunn.sh/internal/x/link/dial"
-	"tunn.sh/internal/x/link/linktest"
 )
 
 func TestSelfBuildIsSha256(t *testing.T) {
@@ -947,98 +941,6 @@ func TestDeferredUpgradeStaysArmedWhileSessionActive(t *testing.T) {
 	})
 }
 
-type upgradeResumeTransport struct {
-	*linktest.StubRelayTransport
-	srv     *innerServer
-	mu      sync.Mutex
-	offline bool
-	last    net.Conn
-}
-
-func newUpgradeResumeTransport(srv *innerServer) *upgradeResumeTransport {
-	u := &upgradeResumeTransport{srv: srv}
-	u.StubRelayTransport = &linktest.StubRelayTransport{
-		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
-			return upgradeResumePunch{hostKey: u.srv.hostKeyString()}, nil
-		},
-		DialRelayFn: func(context.Context) (link.Duplex, error) {
-			u.mu.Lock()
-			off := u.offline
-			u.mu.Unlock()
-			if off {
-				return nil, errors.New("offline")
-			}
-			cc, sc := net.Pipe()
-			go u.srv.serveStream(sc)
-			if err := proto.WriteStreamHeader(cc, proto.StreamSSHResume); err != nil {
-				_ = cc.Close()
-				return nil, err
-			}
-			u.mu.Lock()
-			u.last = cc
-			u.mu.Unlock()
-			return upgradePipeDuplex{cc}, nil
-		},
-	}
-	return u
-}
-
-func (u *upgradeResumeTransport) setOffline(v bool) {
-	u.mu.Lock()
-	u.offline = v
-	u.mu.Unlock()
-}
-
-func (u *upgradeResumeTransport) cut() {
-	u.mu.Lock()
-	c := u.last
-	u.mu.Unlock()
-	if c != nil {
-		_ = c.Close()
-	}
-}
-
-type upgradeResumePunch struct{ hostKey string }
-
-func (p upgradeResumePunch) Exchange(link.PunchReq) (link.PunchResp, error) {
-	return link.PunchResp{OK: true, Resume: true, HostKey: p.hostKey}, nil
-}
-func (upgradeResumePunch) Close() error { return nil }
-
-type upgradePipeDuplex struct{ net.Conn }
-
-func (upgradePipeDuplex) CloseWrite() error { return nil }
-
-func dialSSHOverResume(t *testing.T, srv *innerServer, tr *upgradeResumeTransport, k ssh.Signer, probeCh <-chan struct{}) *ssh.Client {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	conn, err := tunndial.Dial(ctx, tunndial.Config{
-		Relay:          "127.0.0.1:2222",
-		Target:         "node.tunn",
-		StunPrimary:    "off",
-		DisableMDNS:    true,
-		Log:            io.Discard,
-		RelayTransport: tr,
-		Probe:          probeCh,
-	})
-	if err != nil {
-		t.Fatalf("dial.Dial(resume): %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	sc, chans, reqs, err := ssh.NewClientConn(conn, "tunn.sh", &ssh.ClientConfig{
-		User:            "x",
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(k)},
-		HostKeyCallback: ssh.FixedHostKey(srv.hostKey.PublicKey()),
-	})
-	if err != nil {
-		t.Fatalf("inner ssh over resume: %v", err)
-	}
-	cl := ssh.NewClient(sc, chans, reqs)
-	t.Cleanup(func() { _ = cl.Close() })
-	return cl
-}
-
 func TestDeferredUpgradeFiresWithOnlyDetachedResumeSession(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	srv := newInnerServer(hostKey(t), "")
@@ -1050,7 +952,7 @@ func TestDeferredUpgradeFiresWithOnlyDetachedResumeSession(t *testing.T) {
 
 	k := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
-	tr := newUpgradeResumeTransport(srv)
+	tr := newResumeTestTransport(srv)
 	_ = dialSSHOverResume(t, srv, tr, k, nil)
 
 	// Detach: the transport is cut and cannot reattach.
@@ -1080,7 +982,7 @@ func TestDeferredUpgradeFiresWhenConnectedResumeSessionFallsQuiet(t *testing.T) 
 
 	k := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
-	tr := newUpgradeResumeTransport(srv)
+	tr := newResumeTestTransport(srv)
 	probeCh := make(chan struct{}, 1)
 	_ = dialSSHOverResume(t, srv, tr, k, probeCh)
 

@@ -149,11 +149,7 @@ func newSessionStatsTracker(initialRTT time.Duration) *sessionStatsTracker {
 // off-cadence probe gates (probeDue / acceptProbeOutcome) so a sub-RTT burst
 // right after a health tick cannot falsely look like a silent blackhole.
 func (t *sessionStatsTracker) liveSnapshot(sess ExitSession) (curRTT time.Duration, lossRate float64) {
-	sp, ok := sess.(sessionStatsProvider)
-	if !ok {
-		return t.initialRTT, 0
-	}
-	st, ok := sp.Stats()
+	st, ok := sessionStatsSnapshot(sess)
 	if !ok {
 		return t.initialRTT, 0
 	}
@@ -161,11 +157,7 @@ func (t *sessionStatsTracker) liveSnapshot(sess ExitSession) (curRTT time.Durati
 }
 
 func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lossRate float64, degradedTrigger bool, healthyWindow bool) {
-	sp, ok := sess.(sessionStatsProvider)
-	if !ok {
-		return t.initialRTT, 0, false, false
-	}
-	st, ok := sp.Stats()
+	st, ok := sessionStatsSnapshot(sess)
 	if !ok {
 		return t.initialRTT, 0, false, false
 	}

@@ -3,7 +3,6 @@ package exit
 import (
 	"bufio"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -189,20 +188,15 @@ func (a *socks5UDPAssoc) sendDirectIP(ip netip.Addr, port uint16, payload []byte
 	if !ip.IsValid() || ip.Zone() != "" {
 		return
 	}
-	u := ip.Unmap()
-	atyp := byte(AtypIPv6)
-	if u.Is4() {
-		atyp = AtypIPv4
-	}
-	if a.server.isSelfUDPTarget(TargetAddr{ATYP: atyp, IP: u, Port: port}) {
+	ap := netip.AddrPortFrom(ip.Unmap(), port)
+	if a.server.isSelfUDPTarget(targetAddrFromAddrPort(ap)) {
 		return
 	}
 	pc := a.getOrOpenDirectPC(udpConn)
 	if pc == nil {
 		return
 	}
-	dst := net.UDPAddrFromAddrPort(netip.AddrPortFrom(u, port))
-	if _, err := pc.WriteTo(payload, dst); err == nil {
+	if _, err := pc.WriteTo(payload, net.UDPAddrFromAddrPort(ap)); err == nil {
 		a.touch()
 	}
 }
@@ -296,21 +290,9 @@ func (s *MixedServer) handleSOCKS5UDPAssociate(conn net.Conn, br *bufio.Reader, 
 			_ = writeSOCKS5Reply(conn, socks5RepAddrNotSupported)
 			return
 		}
-		if hasTunnSuffix(trimmed) {
+		if !isAllowedSOCKS5Domain(trimmed) {
 			_ = writeSOCKS5Reply(conn, socks5RepConnectionNotAllowed)
 			return
-		}
-		lower := strings.TrimSuffix(strings.ToLower(trimmed), ".")
-		if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") {
-			_ = writeSOCKS5Reply(conn, socks5RepConnectionNotAllowed)
-			return
-		}
-		unbracketed := strings.TrimSuffix(strings.TrimPrefix(trimmed, "["), "]")
-		if ip, err := netip.ParseAddr(unbracketed); err == nil {
-			if !IsAllowedExitIP(ip) {
-				_ = writeSOCKS5Reply(conn, socks5RepConnectionNotAllowed)
-				return
-			}
 		}
 	default:
 		_ = writeSOCKS5Reply(conn, socks5RepAddrNotSupported)
@@ -486,13 +468,8 @@ func (s *MixedServer) isSelfUDPTarget(target TargetAddr) bool {
 	if target.Port == 0 {
 		return false
 	}
-	var host string
-	switch target.ATYP {
-	case AtypIPv4, AtypIPv6:
-		host = target.IP.String()
-	case AtypDomain:
-		host = target.Domain
-	default:
+	host, ok := target.host()
+	if !ok {
 		return false
 	}
 	if s.isSelfTarget(host, target.Port) {
@@ -538,13 +515,8 @@ func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {
 		if s.isSelfUDPTarget(target) {
 			continue
 		}
-		var targetHost string
-		switch target.ATYP {
-		case AtypIPv4, AtypIPv6:
-			targetHost = target.IP.String()
-		case AtypDomain:
-			targetHost = target.Domain
-		default:
+		targetHost, ok := target.host()
+		if !ok {
 			continue
 		}
 		// Always send STUN probes (UDP/3478) directly so NAT detection and P2P
@@ -581,19 +553,11 @@ func (s *MixedServer) udpAssocDirectRecvLoop(assoc *socks5UDPAssoc, directPC net
 		if !ok {
 			continue
 		}
-		src := TargetAddr{Port: srcAP.Port()}
-		if srcAP.Addr().Is4() {
-			src.ATYP = AtypIPv4
-			src.IP = srcAP.Addr()
-		} else {
-			src.ATYP = AtypIPv6
-			src.IP = srcAP.Addr()
-		}
 		clientAddr := assoc.getClientAddr()
 		if !clientAddr.IsValid() {
 			continue
 		}
-		pkt, err := encodeSOCKS5UDPResponse(src, buf[:n])
+		pkt, err := encodeSOCKS5UDPResponse(targetAddrFromAddrPort(srcAP), buf[:n])
 		if err != nil {
 			continue
 		}
@@ -654,53 +618,15 @@ func (s *MixedServer) udpAssocIdleLoop(assoc *socks5UDPAssoc) {
 // parseSOCKS5UDPRequest parses an RFC 1928 §7 UDP request packet:
 // [RSV 2B (0x0000)][FRAG 1B (0x00)][ATYP 1B][DST.ADDR var][DST.PORT 2B][DATA].
 func parseSOCKS5UDPRequest(pkt []byte) (TargetAddr, []byte, error) {
-	if len(pkt) < 4 {
+	if len(pkt) < 4 || pkt[0] != 0x00 || pkt[1] != 0x00 || pkt[2] != 0x00 {
+		// RSV must be 0x0000 and fragmentation (FRAG != 0) is not supported.
 		return TargetAddr{}, nil, ErrInvalidUDPFrame
 	}
-	if pkt[0] != 0x00 || pkt[1] != 0x00 {
+	t, consumed, err := decodeTargetAddr(pkt[3:])
+	if err != nil {
 		return TargetAddr{}, nil, ErrInvalidUDPFrame
 	}
-	if pkt[2] != 0x00 {
-		// Fragmentation (FRAG != 0) is not supported.
-		return TargetAddr{}, nil, ErrInvalidUDPFrame
-	}
-	atyp := pkt[3]
-	off := 4
-	t := TargetAddr{ATYP: atyp}
-	switch atyp {
-	case AtypIPv4:
-		if len(pkt) < off+4+2 {
-			return TargetAddr{}, nil, ErrInvalidUDPFrame
-		}
-		var raw [4]byte
-		copy(raw[:], pkt[off:off+4])
-		t.IP = netip.AddrFrom4(raw)
-		off += 4
-	case AtypIPv6:
-		if len(pkt) < off+16+2 {
-			return TargetAddr{}, nil, ErrInvalidUDPFrame
-		}
-		var raw [16]byte
-		copy(raw[:], pkt[off:off+16])
-		t.IP = netip.AddrFrom16(raw)
-		off += 16
-	case AtypDomain:
-		if len(pkt) < off+1 {
-			return TargetAddr{}, nil, ErrInvalidUDPFrame
-		}
-		dlen := int(pkt[off])
-		off++
-		if dlen == 0 || len(pkt) < off+dlen+2 {
-			return TargetAddr{}, nil, ErrInvalidUDPFrame
-		}
-		t.Domain = string(pkt[off : off+dlen])
-		off += dlen
-	default:
-		return TargetAddr{}, nil, ErrInvalidUDPFrame
-	}
-	t.Port = binary.BigEndian.Uint16(pkt[off : off+2])
-	off += 2
-	return t, pkt[off:], nil
+	return t, pkt[3+consumed:], nil
 }
 
 // encodeSOCKS5UDPResponse encodes an RFC 1928 §7 UDP response packet:
@@ -717,6 +643,21 @@ func encodeSOCKS5UDPResponse(src TargetAddr, payload []byte) ([]byte, error) {
 	return out, nil
 }
 
+func isAllowedSOCKS5Domain(trimmed string) bool {
+	if trimmed == "" || hasTunnSuffix(trimmed) {
+		return false
+	}
+	lower := strings.TrimSuffix(strings.ToLower(trimmed), ".")
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") {
+		return false
+	}
+	unbracketed := strings.TrimSuffix(strings.TrimPrefix(trimmed, "["), "]")
+	if ip, err := netip.ParseAddr(unbracketed); err == nil {
+		return IsAllowedExitIP(ip)
+	}
+	return true
+}
+
 // isAllowedSOCKS5UDPTarget enforces client-side target filtering on SOCKS5 UDP
 // datagrams: reject port 0, *.tunn domains, and non-public IP literals. Public
 // domains pass through for remote resolution on the exit node (which also
@@ -729,22 +670,7 @@ func isAllowedSOCKS5UDPTarget(t TargetAddr) bool {
 	case AtypIPv4, AtypIPv6:
 		return IsAllowedExitIP(t.IP)
 	case AtypDomain:
-		dom := strings.TrimSpace(t.Domain)
-		if dom == "" {
-			return false
-		}
-		if hasTunnSuffix(dom) {
-			return false
-		}
-		lower := strings.TrimSuffix(strings.ToLower(dom), ".")
-		if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") {
-			return false
-		}
-		unbracketed := strings.TrimSuffix(strings.TrimPrefix(dom, "["), "]")
-		if ip, err := netip.ParseAddr(unbracketed); err == nil {
-			return IsAllowedExitIP(ip)
-		}
-		return true
+		return isAllowedSOCKS5Domain(strings.TrimSpace(t.Domain))
 	default:
 		return false
 	}
@@ -763,20 +689,13 @@ func udpAddrToAddrPort(a net.Addr) (netip.AddrPort, bool) {
 }
 
 func writeSOCKS5ReplyAddr(w io.Writer, rep byte, ap netip.AddrPort) error {
-	addr := ap.Addr().Unmap()
-	var buf []byte
-	if addr.Is4() {
-		a4 := addr.As4()
-		buf = make([]byte, 0, 10)
-		buf = append(buf, socks5Ver, rep, 0x00, AtypIPv4)
-		buf = append(buf, a4[:]...)
-	} else {
-		a16 := addr.As16()
-		buf = make([]byte, 0, 22)
-		buf = append(buf, socks5Ver, rep, 0x00, AtypIPv6)
-		buf = append(buf, a16[:]...)
+	addrBytes, err := encodeTargetAddr(targetAddrFromAddrPort(ap))
+	if err != nil {
+		return err
 	}
-	buf = binary.BigEndian.AppendUint16(buf, ap.Port())
-	_, err := w.Write(buf)
+	buf := make([]byte, 0, 3+len(addrBytes))
+	buf = append(buf, socks5Ver, rep, 0x00)
+	buf = append(buf, addrBytes...)
+	_, err = w.Write(buf)
 	return err
 }

@@ -26,12 +26,11 @@ type SignerSource func(ctx context.Context) (signers []ssh.Signer, cleanup func(
 // Session is an authenticated client-side QUIC exit session (Stream 0 control,
 // Stream 1..N outbound TCP, and RFC 9221 QUIC Datagram outbound UDP).
 type Session struct {
-	conn     *quic.Conn
-	stream0  *quic.Stream
-	authFP   string
-	notices  chan byte
-	closeErr func() error
-	once     sync.Once
+	conn    *quic.Conn
+	stream0 *quic.Stream
+	authFP  string
+	notices chan byte
+	once    sync.Once
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -330,57 +329,12 @@ func (s *Session) Stats() (SessionStats, bool) {
 	}, true
 }
 
-// DialTCP opens a new outbound TCP stream (Stream 1..N) to host:port through
-// the exit node.
-func (s *Session) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
-	req, err := EncodeTCPRequest(host, port)
-	if err != nil {
-		return nil, err
-	}
-	st, err := s.conn.OpenStreamSync(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = st.SetDeadline(dl)
-	}
-	stopCancel := context.AfterFunc(ctx, func() {
-		st.CancelRead(0)
-		st.CancelWrite(0)
-	})
-	defer stopCancel()
-
-	if _, err := st.Write(req); err != nil {
-		st.CancelRead(0)
-		_ = st.Close()
-		return nil, ctxOrErr(ctx, err)
-	}
-	var status [1]byte
-	if _, err := io.ReadFull(st, status[:]); err != nil {
-		st.CancelRead(0)
-		_ = st.Close()
-		return nil, ctxOrErr(ctx, err)
-	}
-	if status[0] != StatusOK {
-		st.CancelRead(0)
-		_ = st.Close()
-		return nil, StatusError(status[0])
-	}
-	if !stopCancel() {
-		st.CancelRead(0)
-		_ = st.Close()
-		return nil, ctx.Err()
-	}
-	_ = st.SetDeadline(time.Time{})
-	return &streamNetConn{Stream: st, conn: s.conn}, nil
+func abortStream(st *quic.Stream) {
+	st.CancelRead(0)
+	_ = st.Close()
 }
 
-// DialTCPEager opens an outbound TCP stream (Stream 1..N) and sends the
-// [TCPRequest] header immediately without waiting for the 1-byte server status
-// reply. Callers can pipeline initial payload bytes in the same QUIC flight;
-// the 1-byte server status is consumed lazily on the first Read (translating
-// any non-StatusOK byte into an immediate read error).
-func (s *Session) DialTCPEager(ctx context.Context, host string, port uint16) (net.Conn, error) {
+func (s *Session) openTCPStream(ctx context.Context, host string, port uint16, waitStatus bool) (*quic.Stream, error) {
 	req, err := EncodeTCPRequest(host, port)
 	if err != nil {
 		return nil, err
@@ -398,16 +352,50 @@ func (s *Session) DialTCPEager(ctx context.Context, host string, port uint16) (n
 	})
 	if _, err := st.Write(req); err != nil {
 		stopCancel()
-		st.CancelRead(0)
-		_ = st.Close()
+		abortStream(st)
 		return nil, ctxOrErr(ctx, err)
 	}
+	if waitStatus {
+		var status [1]byte
+		if _, err := io.ReadFull(st, status[:]); err != nil {
+			stopCancel()
+			abortStream(st)
+			return nil, ctxOrErr(ctx, err)
+		}
+		if status[0] != StatusOK {
+			stopCancel()
+			abortStream(st)
+			return nil, StatusError(status[0])
+		}
+	}
 	if !stopCancel() {
-		st.CancelRead(0)
-		_ = st.Close()
+		abortStream(st)
 		return nil, ctx.Err()
 	}
 	_ = st.SetDeadline(time.Time{})
+	return st, nil
+}
+
+// DialTCP opens a new outbound TCP stream (Stream 1..N) to host:port through
+// the exit node.
+func (s *Session) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	st, err := s.openTCPStream(ctx, host, port, true)
+	if err != nil {
+		return nil, err
+	}
+	return &streamNetConn{Stream: st, conn: s.conn}, nil
+}
+
+// DialTCPEager opens an outbound TCP stream (Stream 1..N) and sends the
+// [TCPRequest] header immediately without waiting for the 1-byte server status
+// reply. Callers can pipeline initial payload bytes in the same QUIC flight;
+// the 1-byte server status is consumed lazily on the first Read (translating
+// any non-StatusOK byte into an immediate read error).
+func (s *Session) DialTCPEager(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	st, err := s.openTCPStream(ctx, host, port, false)
+	if err != nil {
+		return nil, err
+	}
 	statusDeadline, _ := ctx.Deadline()
 	return &eagerStreamNetConn{
 		streamNetConn:  streamNetConn{Stream: st, conn: s.conn},
@@ -437,9 +425,7 @@ func (s *Session) Close() error {
 			_ = s.stream0.Close()
 		}
 		s.s0WriteMu.Unlock()
-		if s.closeErr != nil {
-			err = s.closeErr()
-		} else if s.conn != nil {
+		if s.conn != nil {
 			err = s.conn.CloseWithError(0, "")
 		}
 	})
@@ -547,8 +533,7 @@ func (c *eagerStreamNetConn) Read(p []byte) (int, error) {
 		c.dlMu.Unlock()
 		if err != nil {
 			c.statusErr = err
-			c.Stream.CancelRead(0)
-			_ = c.Stream.Close()
+			abortStream(c.Stream)
 			if !c.closed.Load() && c.onStatusErr != nil {
 				connAlive := c.conn != nil && c.conn.Context().Err() == nil
 				c.onStatusErr(err, userDLSet, connAlive)
@@ -557,8 +542,7 @@ func (c *eagerStreamNetConn) Read(p []byte) (int, error) {
 		}
 		if status[0] != StatusOK {
 			c.statusErr = StatusError(status[0])
-			c.Stream.CancelRead(0)
-			_ = c.Stream.Close()
+			abortStream(c.Stream)
 		}
 	})
 	if c.statusErr != nil {

@@ -260,28 +260,9 @@ func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64, ti
 			err    error
 		)
 		if c.cfg.HedgeDial != nil {
-			dialDone := make(chan struct{})
-			go func() {
-				for {
-					st, recvWake := c.s.hedgeStateWait(gen, start, recvSeq)
-					if st == hedgeClosed || st == hedgeResolved {
-						hcancel()
-						return
-					}
-					select {
-					case <-dialDone:
-						return
-					case <-hctx.Done():
-						return
-					case <-c.s.done:
-						hcancel()
-						return
-					case <-recvWake:
-					}
-				}
-			}()
+			stopWatch := c.watchHedgeCancel(hctx, hcancel, gen, start, recvSeq)
 			tr, commit, err = c.cfg.HedgeDial(hctx)
-			close(dialDone)
+			stopWatch()
 		} else {
 			tr, err = c.dial()
 		}
@@ -297,6 +278,38 @@ func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64, ti
 		}
 		c.trySwapOrHandoffCtx(hctx, gen, start, recvSeq, timeout, hedgedResult{tr: tr, commit: commit})
 	}()
+}
+
+// watchHedgeCancel cancels cancel ONLY if session s resolves or closes while
+// an in-flight hedge step runs. Calling stopWatch signals exit and waits for
+// the watcher goroutine WITHOUT invoking cancel.
+func (c *Client) watchHedgeCancel(ctx context.Context, cancel context.CancelFunc, gen uint64, start time.Time, recvSeq uint64) func() {
+	done := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		for {
+			st, recvWake := c.s.hedgeStateWait(gen, start, recvSeq)
+			if st == hedgeClosed || st == hedgeResolved {
+				cancel()
+				return
+			}
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-c.s.done:
+				cancel()
+				return
+			case <-recvWake:
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-watchDone
+	}
 }
 
 // trySwapOrHandoffCtx installs a speculatively dialed transport via live
@@ -319,30 +332,10 @@ func (c *Client) trySwapOrHandoffCtx(parentCtx context.Context, gen uint64, star
 			baseCtx = context.Background()
 		}
 		pctx, pcancel := context.WithCancel(baseCtx)
-		probeDone := make(chan struct{})
-		watchDone := make(chan struct{})
-		go func() {
-			defer close(watchDone)
-			defer pcancel()
-			for {
-				st, recvWake := c.s.hedgeStateWait(gen, start, recvSeq)
-				if st == hedgeClosed || st == hedgeResolved {
-					return
-				}
-				select {
-				case <-probeDone:
-					return
-				case <-pctx.Done():
-					return
-				case <-c.s.done:
-					return
-				case <-recvWake:
-				}
-			}
-		}()
+		stopWatch := c.watchHedgeCancel(pctx, pcancel, gen, start, recvSeq)
 		br, probeRTT, err := c.probeRTT(pctx, hr.tr, timeout)
-		close(probeDone)
-		<-watchDone
+		stopWatch()
+		pcancel()
 		if err != nil {
 			if c.s.clockNow().Sub(start) >= timeout {
 				c.s.severIfStale(gen, start, recvSeq)

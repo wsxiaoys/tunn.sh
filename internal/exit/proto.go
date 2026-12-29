@@ -252,40 +252,30 @@ type TargetAddr struct {
 	Port   uint16
 }
 
-// EncodeTCPRequest encodes [Ver=1][Cmd=TCP][ATYP][Addr][Port].
-func EncodeTCPRequest(host string, port uint16) ([]byte, error) {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if ip.Zone() != "" {
-			// Preserve zone as domain so the server rejects it via guard rather
-			// than silently stripping it.
-			return encodeDomainTCPRequest(host, port)
-		}
-		if ip.Is4() {
-			a4 := ip.As4()
-			buf := make([]byte, 0, 3+4+2)
-			buf = append(buf, ProtoVersion, CmdTCP, AtypIPv4)
-			buf = append(buf, a4[:]...)
-			buf = binary.BigEndian.AppendUint16(buf, port)
-			return buf, nil
-		}
-		a16 := ip.As16()
-		buf := make([]byte, 0, 3+16+2)
-		buf = append(buf, ProtoVersion, CmdTCP, AtypIPv6)
-		buf = append(buf, a16[:]...)
-		buf = binary.BigEndian.AppendUint16(buf, port)
-		return buf, nil
+func (t TargetAddr) host() (string, bool) {
+	switch t.ATYP {
+	case AtypIPv4, AtypIPv6:
+		return t.IP.String(), true
+	case AtypDomain:
+		return t.Domain, true
+	default:
+		return "", false
 	}
-	return encodeDomainTCPRequest(host, port)
 }
 
-func encodeDomainTCPRequest(domain string, port uint16) ([]byte, error) {
-	if len(domain) == 0 || len(domain) > maxDomainLen {
-		return nil, fmt.Errorf("exit: invalid domain length %d", len(domain))
+// EncodeTCPRequest encodes [Ver=1][Cmd=TCP][ATYP][Addr][Port].
+func EncodeTCPRequest(host string, port uint16) ([]byte, error) {
+	t, err := TargetAddrFromHostPort(host, port)
+	if err != nil {
+		return nil, err
 	}
-	buf := make([]byte, 0, 4+len(domain)+2)
-	buf = append(buf, ProtoVersion, CmdTCP, AtypDomain, byte(len(domain)))
-	buf = append(buf, domain...)
-	buf = binary.BigEndian.AppendUint16(buf, port)
+	addrBytes, err := encodeTargetAddr(t)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0, 2+len(addrBytes))
+	buf = append(buf, ProtoVersion, CmdTCP)
+	buf = append(buf, addrBytes...)
 	return buf, nil
 }
 
