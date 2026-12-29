@@ -102,6 +102,21 @@ docker:
 test:
 	$(GO) test ./... -count=1
 
+FUZZTIME  ?= 15s
+FUZZ_PKGS ?= ./internal/tun ./internal/x/link ./internal/x/link/internal/resume ./internal/exit ./internal/sshconfig
+
+## fuzz: run all Go native fuzz targets across parser packages (override FUZZTIME=30s)
+.PHONY: fuzz
+fuzz:
+	@set -eu; \
+	for pkg in $(FUZZ_PKGS); do \
+		tests=$$($(GO) test -list '^Fuzz' "$$pkg" | grep '^Fuzz' || true); \
+		for fn in $$tests; do \
+			echo "=== fuzz $$pkg :: $$fn (FUZZTIME=$(FUZZTIME)) ==="; \
+			$(GO) test -run '^$$' -fuzz "^$${fn}\$$" -fuzztime="$(FUZZTIME)" "$$pkg"; \
+		done; \
+	done
+
 ## ffi-exports: regenerate iOS export list, xcconfig, and Dart/Swift/C FFI bindings from cmd/libtunn/export.go
 .PHONY: ffi-exports
 ffi-exports:

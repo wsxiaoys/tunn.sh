@@ -436,7 +436,7 @@ func (h *dnsHandler) policyDefaultUpstreamDNSServers() []string {
 }
 
 func (h *dnsHandler) isLoopUpstreamIP(ip netip.Addr) bool {
-	ip = ip.Unmap()
+	ip = ip.WithZone("").Unmap()
 	if !ip.IsValid() || ip.IsUnspecified() {
 		return true
 	}
@@ -473,6 +473,9 @@ func (h *dnsHandler) normalizeUpstreamEntry(raw string) (string, bool) {
 		}
 	}
 	if host, port, err := net.SplitHostPort(entry); err == nil {
+		if strings.TrimSpace(host) == "" {
+			return "", false
+		}
 		if port == "" {
 			port = "53"
 		}

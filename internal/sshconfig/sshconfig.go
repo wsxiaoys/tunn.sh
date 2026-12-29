@@ -140,7 +140,7 @@ func includeDirectiveFor(goos, configPath, sshDir string) string {
 
 func formatIncludeLine(incPath string) string {
 	p := stdpath.Clean(strings.ReplaceAll(incPath, `\`, "/"))
-	if strings.ContainsAny(p, " \t") || hasNonASCII(p) {
+	if strings.ContainsAny(p, " \t#") || strings.HasPrefix(p, "=") || hasNonASCII(p) {
 		return fmt.Sprintf(`Include "%s"`, p)
 	}
 	return "Include " + p
