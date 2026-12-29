@@ -280,6 +280,7 @@ func isInterEdgeSessionError(sess *yamux.Session, err error) bool {
 		return true
 	}
 	return errors.Is(err, yamux.ErrSessionShutdown) ||
+		errors.Is(err, yamux.ErrRemoteGoAway) ||
 		errors.Is(err, yamux.ErrConnectionReset) ||
 		errors.Is(err, yamux.ErrStreamsExhausted) ||
 		errors.Is(err, net.ErrClosed)
@@ -290,8 +291,11 @@ func isInterEdgeSessionError(sess *yamux.Session, err error) bool {
 // goroutine blocked in Stream.Read; expiring the read deadline wakes blocked
 // reads immediately (matching internal/mesh/splice.go abort semantics).
 func abortInterEdgeStream(c net.Conn) {
-	_ = c.Close()
+	// Expire deadlines BEFORE Close so a stalled yamux sendClose (which blocks
+	// on ConnectionWriteTimeout under hashicorp/yamux#192) cannot delay waking
+	// a blocked Read.
 	_ = c.SetDeadline(time.Now())
+	_ = c.Close()
 }
 
 // abortOnCloseConn wraps an inter-edge stream so Close aborts both read and
@@ -314,8 +318,8 @@ func newAbortOnCloseConn(c net.Conn) *abortOnCloseConn {
 func (c *abortOnCloseConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
-		err = c.Conn.Close()
 		_ = c.Conn.SetDeadline(time.Now())
+		err = c.Conn.Close()
 		close(c.closed)
 	})
 	return err
@@ -343,31 +347,21 @@ func dialInterEdgeExpose(ctx context.Context, peers *interedge.Pool, remoteEdgeA
 			}
 			return nil, fmt.Errorf("inter-edge peer mismatch at %s: got %s, want %s", remoteEdgeAddr, sess.Edge, lease.EdgeID)
 		}
-		st, err := sess.OpenStream()
-		if err != nil {
-			_ = sess.Close()
-			if attempt == 0 {
-				continue
-			}
-			return nil, err
-		}
 		// Apply only the stream-level OpenTimeout as the yamux deadline and let
-		// context.AfterFunc enforce ctx cancellation/deadline. Clamping the
-		// yamux deadline to ctx.Deadline() races yamux's timer against ctx's
-		// own timer, allowing ReadResult to return yamux.ErrTimeout before
-		// ctx.Err() becomes context.DeadlineExceeded.
-		_ = st.SetDeadline(time.Now().Add(exposeInterEdgeOpenTimeout))
-		stopCancel := context.AfterFunc(ctx, func() {
-			abortInterEdgeStream(st)
-		})
+		// OpenAndWriteBounded / context.AfterFunc enforce ctx cancellation and
+		// deadline. Clamping the yamux deadline to ctx.Deadline() races yamux's
+		// timer against ctx's own timer, allowing ReadResult to return
+		// yamux.ErrTimeout before ctx.Err() becomes context.DeadlineExceeded.
+		deadline := time.Now().Add(exposeInterEdgeOpenTimeout)
 		open := interedge.Open{
 			Room:   lease.RoomID,
 			Target: label,
 			Kind:   interedge.KindExposeHTTP,
 		}
-		if err := interedge.WriteOpen(st, open); err != nil {
-			stopCancel()
-			abortInterEdgeStream(st)
+		st, err := interedge.OpenAndWriteBounded(ctx, sess.Session, deadline, func(st *yamux.Stream) error {
+			return interedge.WriteOpen(st, open)
+		})
+		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -379,10 +373,17 @@ func dialInterEdgeExpose(ctx context.Context, peers *interedge.Pool, remoteEdgeA
 			}
 			return nil, err
 		}
+		_ = st.SetReadDeadline(deadline)
+		stopCancel := context.AfterFunc(ctx, func() {
+			abortInterEdgeStream(st)
+		})
 		result, err := interedge.ReadResult(st)
 		if err != nil {
-			stopCancel()
-			abortInterEdgeStream(st)
+			if stopCancel() {
+				abortInterEdgeStream(st)
+			} else {
+				_ = st.SetDeadline(time.Now())
+			}
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -395,7 +396,7 @@ func dialInterEdgeExpose(ctx context.Context, peers *interedge.Pool, remoteEdgeA
 			return nil, err
 		}
 		if !stopCancel() {
-			abortInterEdgeStream(st)
+			_ = st.SetDeadline(time.Now())
 			return nil, ctx.Err()
 		}
 		if result == interedge.ResultOffline {

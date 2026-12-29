@@ -94,6 +94,7 @@ func (s *Server) handleSkillsSession(sess ssh.Session, res store.LookupResult, o
 // `skills@<host>` (used by modern `scp -r skills@tunn.sh:tunn ~/.agents/skills/`
 // and `sftp skills@tunn.sh`).
 func (s *Server) handleSFTP(sess ssh.Session) {
+	sess = s.wrapSessionPty(sess)
 	if sess.PublicKey() == nil {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: an SSH public key is required for sftp")
 		_ = sess.Exit(1)
