@@ -269,7 +269,7 @@ func TestRaceSkipsUnreachableIPv6Candidates(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			defer cancel()
-			_, _ = r.raceMode(ctx, peer{cands: cands}, false, false, false)
+			_, _, _ = r.runRace(ctx, peer{cands: cands}, raceOpts{allowRelay: false, allowPeerRelay: false, eagerPeerRelay: false})
 
 			mu.Lock()
 			defer mu.Unlock()
@@ -383,7 +383,7 @@ func TestRelayFirstAndPeerRelaySkipUnreachableIPv6(t *testing.T) {
 		run := r.newRace()
 		cnt := newCounter()
 		ch := make(chan *winner, 4)
-		r.launchPeerRelay(ctx, off, ch, cnt, run)
+		r.launchPeerRelayOpts(ctx, off, ch, cnt, run, nil, nil)
 		cnt.relayStarted()
 		<-cnt.done
 

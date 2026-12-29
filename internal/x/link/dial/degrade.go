@@ -494,14 +494,6 @@ func (r *runner) confirmPathDegradation(ctx context.Context, cl *resume.Client, 
 	return directDegradeInfo{}, false, false
 }
 
-func (r *runner) handleDirectHealth(ctx context.Context, cl *resume.Client) directHealthResult {
-	return r.handlePathHealth(ctx, cl, pathDirect)
-}
-
-func (r *runner) handlePeerRelayHealth(ctx context.Context, cl *resume.Client) directHealthResult {
-	return r.handlePathHealth(ctx, cl, pathPeerRelay)
-}
-
 func (r *runner) handlePathHealth(ctx context.Context, cl *resume.Client, tier pathTier) directHealthResult {
 	if r.degradeWake != nil {
 		select {

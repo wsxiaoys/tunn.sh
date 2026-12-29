@@ -170,29 +170,6 @@ func TestHasRoutedPublicIPv6(t *testing.T) {
 	}
 }
 
-func TestHasULAIPv6(t *testing.T) {
-	t.Parallel()
-	if HasULAIPv6(nil) {
-		t.Error("HasULAIPv6(nil) = true, want false")
-	}
-	noULA := []Addr{
-		{IP: addr(t, "192.168.1.20")},
-		{IP: addr(t, "2001:db8::1")},
-		{IP: addr(t, "fe80::1")},
-	}
-	if HasULAIPv6(noULA) {
-		t.Error("HasULAIPv6(v4 + global v6 + link-local) = true, want false")
-	}
-	withFD := append(append([]Addr(nil), noULA...), Addr{IP: addr(t, "fd00::1")})
-	if !HasULAIPv6(withFD) {
-		t.Error("HasULAIPv6(with fd00::1) = false, want true")
-	}
-	withFC := append(append([]Addr(nil), noULA...), Addr{IP: addr(t, "fc00::1")})
-	if !HasULAIPv6(withFC) {
-		t.Error("HasULAIPv6(with fc00::1) = false, want true")
-	}
-}
-
 // TestBuildCapsGlobalIPv6PerPrefix verifies that build caps global unicast IPv6
 // addresses to at most 2 per (iface, /64 prefix) after deterministic sorting so
 // SLAAC privacy address accumulation cannot flood candidate lists, while

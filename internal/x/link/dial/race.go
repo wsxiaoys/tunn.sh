@@ -226,27 +226,8 @@ func (r *runner) watchPrflx(
 	}
 }
 
-// raceMode is race with an explicit policy: allowRelay false omits the central
-// relay fallback (the background upgrade races only direct and peer-relay
-// paths, since the session already rides a relay) and lets the caller's
-// bounded context end the race instead of a relay-start signal; allowPeerRelay
-// false omits the peer-relay stage too; eagerPeerRelay starts the peer-relay
-// stage concurrently with direct at t=0 instead of holding it behind the LAN
-// head start and WAN window. Only upgrades from the central relay (pathRelay)
-// set eagerPeerRelay: on pathPeerRelay it stays false so a fast in-room peer
-// relay that fails lateral hysteresis cannot win at t=0 and starve a slower
-// reachable direct upgrade.
-func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRelay, eagerPeerRelay bool) (*winner, error) {
-	w, _, err := r.runRace(ctx, p, raceOpts{
-		allowRelay:     allowRelay,
-		allowPeerRelay: allowPeerRelay,
-		eagerPeerRelay: eagerPeerRelay,
-	})
-	return w, err
-}
-
 // runRace is the unified multi-stage transport race serving both sequential
-// escalation (race / raceMode) and Relay-First carryover (relayFirstRace).
+// escalation (race) and Relay-First carryover (relayFirstRace).
 func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <-chan *winner, error) {
 	raceCtx, cancelRace := context.WithCancel(ctx)
 	defer cancelRace()

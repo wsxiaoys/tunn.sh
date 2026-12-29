@@ -399,7 +399,7 @@ func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time, stageDon
 	}
 }
 
-// launchPeerRelay dials one peer-relay or AMP relay R in parallel: for each
+// launchPeerRelayOpts dials one peer-relay or AMP relay R in parallel: for each
 // usable candidate of R it completes the 3-way anti-amplification Geneve bind
 // (BindReq → BindChallenge → BindAnswer) and immediately pipelines an
 // end-to-end rung-3 QUIC handshake to target B over the virtual Geneve
@@ -408,10 +408,6 @@ func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time, stageDon
 // by lanDialTimeout, and a blind srflx dial that cannot plausibly land is
 // skipped (see peerRelayTargetTimeout) so an unreachable relay fails fast.
 // It returns true if at least one candidate dial was launched.
-func (r *runner) launchPeerRelay(ctx context.Context, off link.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun) bool {
-	return r.launchPeerRelayOpts(ctx, off, ch, cnt, run, nil, nil)
-}
-
 func (r *runner) launchPeerRelayOpts(ctx context.Context, off link.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun, stage *stageTracker, deliver func(*attempt, *winner)) bool {
 	pub, err := parseHostKey(off.TargetHostKey)
 	if err != nil || off.VNI == 0 || off.VNI > link.GeneveMaxVNI || off.Token == "" || off.PunchToken == "" {

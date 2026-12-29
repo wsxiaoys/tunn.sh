@@ -1236,9 +1236,9 @@ func TestPeerRelayOnlyAndProbePeerRelayOnlySkipPunchReq(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		w, err := r.probePeerRelayOnly(ctx)
+		w, err := r.probePeerRelayOnlyOpts(ctx, nil)
 		if err != nil || w == nil {
-			t.Fatalf("probePeerRelayOnly = (%v, %v), want winner", w, err)
+			t.Fatalf("probePeerRelayOnlyOpts = (%v, %v), want winner", w, err)
 		}
 		defer w.close()
 		if w.kind != "peer-relay" || w.relayName != "amp-direct-wan" {

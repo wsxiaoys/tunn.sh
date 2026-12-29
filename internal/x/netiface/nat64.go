@@ -109,19 +109,6 @@ func (p NAT64Prefix) Synthesize(v4 netip.Addr) (netip.Addr, bool) {
 	return netip.AddrFrom16(b), true
 }
 
-// SynthesizeAddrPort synthesizes the IPv4 address of ap into p while
-// preserving its port.
-func (p NAT64Prefix) SynthesizeAddrPort(ap netip.AddrPort) (netip.AddrPort, bool) {
-	if !ap.IsValid() {
-		return netip.AddrPort{}, false
-	}
-	v6, ok := p.Synthesize(ap.Addr())
-	if !ok {
-		return netip.AddrPort{}, false
-	}
-	return netip.AddrPortFrom(v6, ap.Port()), true
-}
-
 // extractNAT64Prefix extracts a NAT64 prefix from a single AAAA record returned
 // for ipv4only.arpa per RFC 7050 §3 and RFC 6052 §2.2. Standard prefix lengths
 // are checked in order /96, /64, /56, /48, /40, /32, verifying that the u-octet

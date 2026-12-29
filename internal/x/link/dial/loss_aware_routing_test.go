@@ -218,14 +218,14 @@ func TestPeerRelayRuntimeDegradeToAlternatePeerRelayAndRoamReset(t *testing.T) {
 	r.pathCtrl.initFP("wifi-1")
 	r.setActiveDirect(&winner{kind: "peer-relay", relayName: "r1", rw: &quicPipe{}})
 
-	// Seed degraded RTT on r1 to mark health suspect, then invoke handlePeerRelayHealth.
+	// Seed degraded RTT on r1 to mark health suspect, then invoke handlePathHealth.
 	r.observeDirectRTT(550 * time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	res := r.handlePeerRelayHealth(ctx, cl)
+	res := r.handlePathHealth(ctx, cl, pathPeerRelay)
 	if res != directHealthDowngraded {
-		t.Fatalf("handlePeerRelayHealth = %v, want directHealthDowngraded", res)
+		t.Fatalf("handlePathHealth(pathPeerRelay) = %v, want directHealthDowngraded", res)
 	}
 	if r.currentTier() != pathPeerRelay {
 		t.Fatalf("tier = %v, want pathPeerRelay (alternate r2)", r.currentTier())

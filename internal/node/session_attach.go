@@ -1,27 +1,6 @@
 package node
 
-import (
-	"context"
-
-	"tunn.sh/internal/muxer"
-)
-
-// attachCommand is the command the node execs for an interactive login whose
-// --shell names a muxer. A provider with an ensure step may return an
-// id-qualified attach (creating a unit first when the target has none); otherwise
-// the configured shell is used unchanged.
-func attachCommand(ctx context.Context, shell string) string {
-	if shell == "" {
-		return shell
-	}
-	q := muxer.Query{Shell: shell}
-	if m := muxer.Active(ctx, q); m != nil {
-		if cmd := muxer.EnsureAttachUnit(ctx, m, q); cmd != "" {
-			return cmd
-		}
-	}
-	return shell
-}
+import "tunn.sh/internal/muxer"
 
 // shellAttach resolves the active muxer for s.srv.shell and runs its
 // attach-time ensure step under a bounded context, returning the muxer (if any)

@@ -1047,8 +1047,8 @@ func TestDirectHealthTracker(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if res := r.handleDirectHealth(ctx, cl); res != directHealthOK {
-			t.Fatalf("handleDirectHealth on clean transport after single spike = %v, want directHealthOK", res)
+		if res := r.handlePathHealth(ctx, cl, pathDirect); res != directHealthOK {
+			t.Fatalf("handlePathHealth(pathDirect) on clean transport after single spike = %v, want directHealthOK", res)
 		}
 		r.health.mu.Lock()
 		suspect := r.health.suspect

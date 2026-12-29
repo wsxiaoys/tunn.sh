@@ -219,10 +219,10 @@ func TestDirectDegradeConcurrentStagesAvoidSerialStacking(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	start := time.Now()
-	res := r.handleDirectHealth(ctx, cl)
+	res := r.handlePathHealth(ctx, cl, pathDirect)
 	elapsed := time.Since(start)
 	if res != directHealthDowngraded {
-		t.Fatalf("handleDirectHealth = %v, want directHealthDowngraded", res)
+		t.Fatalf("handlePathHealth(pathDirect) = %v, want directHealthDowngraded", res)
 	}
 	if r.currentTier() != pathRelay {
 		t.Fatalf("tier = %v, want pathRelay", r.currentTier())
@@ -357,8 +357,8 @@ func TestDirectDegradeTriesAltDirectBeforeRelay(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if res := r.handleDirectHealth(ctx, cl); res != directHealthHopped {
-		t.Fatalf("handleDirectHealth = %v, want directHealthHopped", res)
+	if res := r.handlePathHealth(ctx, cl, pathDirect); res != directHealthHopped {
+		t.Fatalf("handlePathHealth(pathDirect) = %v, want directHealthHopped", res)
 	}
 	if r.currentTier() != pathDirect || r.portHops.Load() != 0 || relayDials.Load() != 0 || tr.calls.Load() != 0 {
 		t.Fatalf("post-hop state: tier=%v portHops=%d relayDials=%d prCalls=%d", r.currentTier(), r.portHops.Load(), relayDials.Load(), tr.calls.Load())
@@ -422,8 +422,8 @@ func TestDirectDegradeAltDirectRejectsLossyAndFallsThroughToRelay(t *testing.T) 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if res := r.handleDirectHealth(ctx, cl); res != directHealthDowngraded {
-		t.Fatalf("handleDirectHealth = %v, want directHealthDowngraded", res)
+	if res := r.handlePathHealth(ctx, cl, pathDirect); res != directHealthDowngraded {
+		t.Fatalf("handlePathHealth(pathDirect) = %v, want directHealthDowngraded", res)
 	}
 	if altDials.Load() == 0 || r.currentTier() != pathRelay || relayDials.Load() != 1 {
 		t.Fatalf("state: altDials=%d tier=%v relayDials=%d", altDials.Load(), r.currentTier(), relayDials.Load())
@@ -445,8 +445,8 @@ func TestDirectDegradeNoAltDirectCandidatesFastFallbackToRelay(t *testing.T) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if res := r.handleDirectHealth(ctx, cl); res != directHealthDowngraded {
-		t.Fatalf("handleDirectHealth = %v, want directHealthDowngraded", res)
+	if res := r.handlePathHealth(ctx, cl, pathDirect); res != directHealthDowngraded {
+		t.Fatalf("handlePathHealth(pathDirect) = %v, want directHealthDowngraded", res)
 	}
 	if directDials.Load() != 0 || r.currentTier() != pathRelay || relayDials.Load() != 1 {
 		t.Fatalf("state: directDials=%d tier=%v relayDials=%d", directDials.Load(), r.currentTier(), relayDials.Load())

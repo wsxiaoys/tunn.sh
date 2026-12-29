@@ -245,18 +245,18 @@ func TestActiveMigrateGateRejectReturnsMeasuredProbeRTT(t *testing.T) {
 	r.setActiveDirect(&winner{kind: "direct", rw: qp})
 
 	var seenRTT time.Duration
-	gotRTT, ok := r.tryActiveMigrateGate(ctx, func(probeRTT time.Duration) bool {
+	gotRTT, ok, _ := r.tryActiveMigrateGateEpoch(ctx, 0, true, func(probeRTT time.Duration) bool {
 		seenRTT = probeRTT
 		return false
 	})
 	if ok {
-		t.Fatal("tryActiveMigrateGate returned ok=true despite rejecting gate")
+		t.Fatal("tryActiveMigrateGateEpoch returned ok=true despite rejecting gate")
 	}
 	if seenRTT <= 0 {
 		t.Fatalf("gate observed probeRTT = %s, want > 0", seenRTT)
 	}
 	if gotRTT != seenRTT {
-		t.Fatalf("tryActiveMigrateGate returned probeRTT = %s, want %s", gotRTT, seenRTT)
+		t.Fatalf("tryActiveMigrateGateEpoch returned probeRTT = %s, want %s", gotRTT, seenRTT)
 	}
 }
 
@@ -463,8 +463,8 @@ func TestB5AndH1ActiveMigrateResetsPortHopsAndSeedsProbeRTT(t *testing.T) {
 		t.Parallel()
 		r, _, ctx := newDirectQUICRunner(t, Config{}, "tok-b5h1-roam", nil)
 		r.portHops.Store(maxPortHops)
-		if !r.tryActiveMigrate(ctx) {
-			t.Fatal("tryActiveMigrate returned false, want true")
+		if ok, _ := r.tryActiveMigrateEpoch(ctx, 0); !ok {
+			t.Fatal("tryActiveMigrateEpoch returned false, want true")
 		}
 		if got := r.portHops.Load(); got != 0 {
 			t.Fatalf("portHops after roam active migrate = %d, want 0", got)
@@ -482,9 +482,9 @@ func TestB5AndH1ActiveMigrateResetsPortHopsAndSeedsProbeRTT(t *testing.T) {
 		t.Parallel()
 		r, _, ctx := newDirectQUICRunner(t, Config{}, "tok-b5h1-hop", nil)
 		r.portHops.Store(2)
-		hopRTT, ok := r.tryActiveMigrateGate(ctx, func(time.Duration) bool { return true })
+		hopRTT, ok, _ := r.tryActiveMigrateGateEpoch(ctx, 0, true, func(time.Duration) bool { return true })
 		if !ok || hopRTT <= 0 {
-			t.Fatalf("tryActiveMigrateGate = (%s, %v), want (>0, true)", hopRTT, ok)
+			t.Fatalf("tryActiveMigrateGateEpoch = (%s, %v), want (>0, true)", hopRTT, ok)
 		}
 		if got := r.portHops.Load(); got != 2 {
 			t.Fatalf("portHops after port-hop migrate = %d, want 2 (unchanged)", got)

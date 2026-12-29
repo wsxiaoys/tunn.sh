@@ -509,22 +509,22 @@ func TestNATCacheSkipsUnusableConeWithoutPrimaryMapping(t *testing.T) {
 	defer probeCancel()
 	// 2s is a retry/deadline budget (not a wall-clock assertion) exceeding
 	// defaultBindTimeout*defaultBindRetries with headroom under -race.
-	dual, rawSrflx, _, err := r.detectSTUNDual(probeCtx, primary.addr.String(), []string{sec1.addr.String(), sec2.addr.String()}, 2*time.Second, 0)
+	dual, rawSrflx, _, err := r.detectSTUNDualWithV6(probeCtx, primary.addr.String(), []string{sec1.addr.String(), sec2.addr.String()}, r.hasRoutedPublicIPv6(), 2*time.Second, 0)
 	if err != nil {
-		t.Fatalf("detectSTUNDual error = %v", err)
+		t.Fatalf("detectSTUNDualWithV6 error = %v", err)
 	}
 	if dual.V4.Class != stun.NATCone {
-		t.Fatalf("detectSTUNDual V4.Class = %q; want %q", dual.V4.Class, stun.NATCone)
+		t.Fatalf("detectSTUNDualWithV6 V4.Class = %q; want %q", dual.V4.Class, stun.NATCone)
 	}
 	if dual.V4.Mapped.IsValid() {
-		t.Fatalf("detectSTUNDual V4.Mapped = %v; want invalid (silent primary)", dual.V4.Mapped)
+		t.Fatalf("detectSTUNDualWithV6 V4.Mapped = %v; want invalid (silent primary)", dual.V4.Mapped)
 	}
 	wantMapped := dual.V4.EffectiveMapped()
 	if !wantMapped.IsValid() {
-		t.Fatalf("detectSTUNDual V4.EffectiveMapped() = %v; want valid consensus mapping", wantMapped)
+		t.Fatalf("detectSTUNDualWithV6 V4.EffectiveMapped() = %v; want valid consensus mapping", wantMapped)
 	}
 	if rawSrflx == nil || rawSrflx.Host != wantMapped.Addr().Unmap().String() || rawSrflx.Port != int(wantMapped.Port()) {
-		t.Fatalf("detectSTUNDual srflx = %+v; want %v", rawSrflx, wantMapped)
+		t.Fatalf("detectSTUNDualWithV6 srflx = %+v; want %v", rawSrflx, wantMapped)
 	}
 
 	// Run gatherStun through the cache path: it must return the consensus srflx

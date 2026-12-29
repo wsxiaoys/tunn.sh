@@ -326,29 +326,19 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 	}()
 }
 
-// tryActiveMigrate runs an ungated (gate == nil) active connection migration.
-// Callers enforce ActiveMigrateCooldown when appropriate (see
+// tryActiveMigrateEpoch runs an ungated (gate == nil) active connection
+// migration. Callers enforce ActiveMigrateCooldown when appropriate (see
 // probeOnNetworkChange).
-func (r *runner) tryActiveMigrate(ctx context.Context) bool {
-	ok, _ := r.tryActiveMigrateEpoch(ctx, 0)
-	return ok
-}
-
 func (r *runner) tryActiveMigrateEpoch(ctx context.Context, epoch uint64) (ok, contended bool) {
 	_, ok, contended = r.tryActiveMigrateGateEpoch(ctx, epoch, false, nil)
 	return ok, contended
 }
 
-// tryActiveMigrateGate is tryActiveMigrate with an RTT gate: after the new
-// path's 1-RTT probe succeeds and BEFORE switching to it, gate(probeRTT) is
-// consulted; a nil gate accepts any validated path. It returns the measured
-// probe RTT (0 when the probe did not complete) and whether the migration
-// landed.
-func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Duration) bool) (probeRTT time.Duration, ok bool) {
-	probeRTT, ok, _ = r.tryActiveMigrateGateEpoch(ctx, 0, true, gate)
-	return probeRTT, ok
-}
-
+// tryActiveMigrateGateEpoch runs active connection migration with an optional
+// RTT gate: after the new path's 1-RTT probe succeeds and BEFORE switching to
+// it, gate(probeRTT) is consulted; a nil gate accepts any validated path. It
+// returns the measured probe RTT (0 when the probe did not complete), whether
+// the migration landed, and whether raceMu was contended.
 func (r *runner) tryActiveMigrateGateEpoch(ctx context.Context, epoch uint64, isPortHop bool, gate func(time.Duration) bool) (probeRTT time.Duration, ok bool, contended bool) {
 	if r.cfg.onActiveMigrate != nil {
 		defer func() { r.cfg.onActiveMigrate(ok) }()

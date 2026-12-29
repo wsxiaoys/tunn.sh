@@ -706,7 +706,6 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 	}
 	outcomes := make([]LegOutcome, len(legs))
 	finished := make([]bool, len(legs))
-	resolved := make([]bool, len(legs))
 	isDup := make([]bool, len(legs))
 	legRoutes := make([]legRoute, len(legs))
 	routes := make(map[[12]byte]chan []byte, len(legs)+1)
@@ -732,7 +731,6 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 			continue
 		}
 		if leg.Addr != nil {
-			resolved[i] = true
 			if useDedup {
 				k := leg.Addr.String()
 				if _, dup := seenAddrs[k]; dup {
@@ -775,13 +773,12 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 	go rd.run()
 
 	type legEvent struct {
-		idx      int
-		addr     *net.UDPAddr
-		resolved bool
-		dup      bool
-		mapped   netip.AddrPort
-		rtt      time.Duration
-		err      error
+		idx    int
+		addr   *net.UDPAddr
+		dup    bool
+		mapped netip.AddrPort
+		rtt    time.Duration
+		err    error
 	}
 
 	v4Ctx, v4Cancel := context.WithCancel(ctx)
@@ -853,7 +850,7 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 					seenMu.Lock()
 					if prev, dup := seenAddrs[k]; dup && prev < idx {
 						seenMu.Unlock()
-						legCh <- legEvent{idx: idx, addr: addr, resolved: true, dup: true}
+						legCh <- legEvent{idx: idx, addr: addr, dup: true}
 						return
 					}
 					seenAddrs[k] = idx
@@ -863,7 +860,7 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 			v4StopMu.Lock()
 			if v4Stopped || v4Ctx.Err() != nil {
 				v4StopMu.Unlock()
-				legCh <- legEvent{idx: idx, addr: addr, resolved: true, err: v4Ctx.Err()}
+				legCh <- legEvent{idx: idx, addr: addr, err: v4Ctx.Err()}
 				return
 			}
 			v4BindWG.Add(1)
@@ -872,12 +869,11 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 			res := c.bindOne(v4Ctx, pc, addr, lr.txID, lr.replies)
 			v4BindWG.Done()
 			legCh <- legEvent{
-				idx:      idx,
-				addr:     addr,
-				resolved: true,
-				mapped:   res.mapped,
-				rtt:      res.rtt,
-				err:      res.err,
+				idx:    idx,
+				addr:   addr,
+				mapped: res.mapped,
+				rtt:    res.rtt,
+				err:    res.err,
 			}
 		}(i, leg, legRoutes[i])
 	}
@@ -943,9 +939,6 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 			return
 		}
 		finished[ev.idx] = true
-		if ev.resolved {
-			resolved[ev.idx] = true
-		}
 		if ev.dup {
 			isDup[ev.idx] = true
 			return

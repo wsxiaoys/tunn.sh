@@ -288,18 +288,6 @@ func HasRoutedPublicIPv6(addrs []Addr) bool {
 	return false
 }
 
-// HasULAIPv6 reports whether addrs contains at least one IPv6 Unique Local
-// Address (fc00::/7, RFC 4193).
-func HasULAIPv6(addrs []Addr) bool {
-	for _, a := range addrs {
-		ip := a.IP.Unmap()
-		if ip.Is6() && ip.IsPrivate() {
-			return true
-		}
-	}
-	return false
-}
-
 func usableAddr(ip netip.Addr, allowCGNAT bool) bool {
 	if !ip.IsValid() {
 		return false

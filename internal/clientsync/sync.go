@@ -250,10 +250,6 @@ func syncBaseArgs(relay string) []string {
 	return cli.ControlMasterArgs(relay)
 }
 
-func syncBaseArgsFor(goos, relay string) []string {
-	return cli.ControlMasterArgsFor(goos, relay)
-}
-
 // runSSH runs the ssh command with args and returns its stdout.
 func runSSH(ctx context.Context, sshCmd, args []string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)

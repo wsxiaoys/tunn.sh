@@ -15,10 +15,6 @@ import (
 	"tunn.sh/internal/x/link"
 )
 
-func (r *runner) launchProbe(ctx context.Context, c link.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun) {
-	r.launchProbeOpts(ctx, c, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run)
-}
-
 // launchHappyEyeballs launches cands with an RFC 8305-style IPv6 head start:
 // when cands contains both IPv6 and IPv4 addresses, IPv6 starts immediately and
 // IPv4 waits up to happyEyeballsDelay, canceling the stagger immediately if all
@@ -128,7 +124,7 @@ func (r *runner) launchWANDirect(ctx context.Context, cands []link.Candidate, ch
 	})
 }
 
-// launchProbeOpts is launchProbe with an explicit per-candidate dial timeout and
+// launchProbeOpts dials a single direct candidate with an explicit timeout and
 // 0-RTT policy. A peer-relay host candidate uses lanDialTimeout (a same-LAN R
 // answers in milliseconds); a peer-relay leg may use allow0RTT so a cached
 // session ticket resumes.
