@@ -62,15 +62,9 @@ func (s *Server) cmdInstall(sess ssh.Session, args []string) int {
 	return 0
 }
 
-// installSnippet is the default (dial) Unix installer: fetch the tunn client
-// (best effort), link it onto PATH (clientLink), and exec `tunn install` to
-// run the interactive setup checklist and apply chosen components. If the
-// download fails, it falls back cleanly to writing the ProxyJump ssh config
-// block so `ssh <name>.tunn` still works without the client binary.
-func installSnippet(pub Public, clients *clientSet, dlBaseURL string) string {
-	fetch, _ := clientInstallScript(pub, clients, dlBaseURL, false, `"$cache/tunn"`)
+func renderUnixInstallSnippet(comment, fetch string, pub Public) string {
 	return `#!/bin/sh
-# tunn.sh installer — pipe me to sh:  ` + pub.SSH() + ` install | sh
+# tunn.sh installer — pipe me to sh:  ` + comment + `
 set -eu
 umask 077
 # Install the tunn client at $cache/tunn, then run ` + "`tunn install`" + ` so you can
@@ -79,6 +73,31 @@ umask 077
   TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$cache/tunn" install --relay ` + shq(pub.Jump()) + `
 fi
 ` + sshconfig.BlockInstaller(pub.Host, sshconfig.Block(pub.Host, pub.Port, ""))
+}
+
+func renderPS1InstallSnippet(comment string, silentProgress bool, fetch string, pub Public) string {
+	progress := ""
+	if silentProgress {
+		progress = "$ProgressPreference = 'SilentlyContinue'\n"
+	}
+	return `# tunn.sh installer (PowerShell) — run:  ` + comment + `
+& {
+$ErrorActionPreference = 'Stop'
+` + progress + fetch + `if (Test-Path -LiteralPath $bin) {
+` + ps1UpgradeGuard("  ") + ps1RunClient("  ", "install --relay "+psq(pub.Jump()), "install") + `} else {
+` + sshconfig.BlockInstallerPS1(pub.Host, sshconfig.Block(pub.Host, pub.Port, "")) + `}
+}
+`
+}
+
+// installSnippet is the default (dial) Unix installer: fetch the tunn client
+// (best effort), link it onto PATH (clientLink), and exec `tunn install` to
+// run the interactive setup checklist and apply chosen components. If the
+// download fails, it falls back cleanly to writing the ProxyJump ssh config
+// block so `ssh <name>.tunn` still works without the client binary.
+func installSnippet(pub Public, clients *clientSet, dlBaseURL string) string {
+	fetch, _ := clientInstallScript(pub, clients, dlBaseURL, false, `"$cache/tunn"`)
+	return renderUnixInstallSnippet(pub.SSH()+" install | sh", fetch, pub)
 }
 
 // installSnippetPS1 is the Windows PowerShell (5.1 and 7+) dial installer:
@@ -90,32 +109,7 @@ fi
 // interactive session when piped to `Invoke-Expression`.
 func installSnippetPS1(pub Public, clients *clientSet, dlBaseURL string) string {
 	fetch := clientInstallScriptPS1(pub, clients, dlBaseURL)
-	progress := ""
-	if dlBaseURL != "" {
-		progress = "$ProgressPreference = 'SilentlyContinue'\n"
-	}
-	return `# tunn.sh installer (PowerShell) — run:  ` + pub.SSH() + ` install --ps1 | Out-String | iex
-& {
-$ErrorActionPreference = 'Stop'
-` + progress + fetch + `if (Test-Path -LiteralPath $bin) {
-` + ps1UpgradeGuard("  ") + `  $prevCache = $env:TUNN_CACHE
-  $prevSSH = $env:TUNN_SSH
-  $prevEAP = $ErrorActionPreference
-  $env:TUNN_CACHE = $cache
-  $env:TUNN_SSH = $sshSpec
-  $ErrorActionPreference = 'Continue'
-  try {
-    & $bin install --relay ` + psq(pub.Jump()) + `
-    if ($LASTEXITCODE -ne 0) { throw "tunn.exe install failed (exit $LASTEXITCODE)" }
-  } finally {
-    $env:TUNN_CACHE = $prevCache
-    $env:TUNN_SSH = $prevSSH
-    $ErrorActionPreference = $prevEAP
-  }
-} else {
-` + sshconfig.BlockInstallerPS1(pub.Host, sshconfig.Block(pub.Host, pub.Port, "")) + `}
-}
-`
+	return renderPS1InstallSnippet(pub.SSH()+" install --ps1 | Out-String | iex", dlBaseURL != "", fetch, pub)
 }
 
 func sanitizeBaseURL(baseURL string) string {
@@ -131,16 +125,7 @@ func sanitizeBaseURL(baseURL string) string {
 func installSnippetHTTP(pub Public, clients *clientSet, dlBaseURL, reqBaseURL string) string {
 	reqBaseURL = sanitizeBaseURL(reqBaseURL)
 	fetch := clientInstallScriptHTTP(clients, dlBaseURL, reqBaseURL)
-	return `#!/bin/sh
-# tunn.sh installer — pipe me to sh:  curl -fsSL ` + reqBaseURL + `/install.sh | sh
-set -eu
-umask 077
-# Install the tunn client at $cache/tunn, then run ` + "`tunn install`" + ` so you can
-# choose what to set up. Best effort: without it the fallback block uses ProxyJump.
-` + fetch + `if [ -x "$cache/tunn" ]; then
-  TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$cache/tunn" install --relay ` + shq(pub.Jump()) + `
-fi
-` + sshconfig.BlockInstaller(pub.Host, sshconfig.Block(pub.Host, pub.Port, ""))
+	return renderUnixInstallSnippet("curl -fsSL "+reqBaseURL+"/install.sh | sh", fetch, pub)
 }
 
 // installSnippetHTTPPS1 is the HTTPS Windows PowerShell (5.1 and 7+) device
@@ -148,29 +133,7 @@ fi
 func installSnippetHTTPPS1(pub Public, clients *clientSet, dlBaseURL, reqBaseURL string) string {
 	reqBaseURL = sanitizeBaseURL(reqBaseURL)
 	fetch := clientInstallScriptHTTPPS1(clients, dlBaseURL, reqBaseURL)
-	return `# tunn.sh installer (PowerShell) — run:  irm ` + reqBaseURL + `/install.ps1 | iex
-& {
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-` + fetch + `if (Test-Path -LiteralPath $bin) {
-` + ps1UpgradeGuard("  ") + `  $prevCache = $env:TUNN_CACHE
-  $prevSSH = $env:TUNN_SSH
-  $prevEAP = $ErrorActionPreference
-  $env:TUNN_CACHE = $cache
-  $env:TUNN_SSH = $sshSpec
-  $ErrorActionPreference = 'Continue'
-  try {
-    & $bin install --relay ` + psq(pub.Jump()) + `
-    if ($LASTEXITCODE -ne 0) { throw "tunn.exe install failed (exit $LASTEXITCODE)" }
-  } finally {
-    $env:TUNN_CACHE = $prevCache
-    $env:TUNN_SSH = $prevSSH
-    $ErrorActionPreference = $prevEAP
-  }
-} else {
-` + sshconfig.BlockInstallerPS1(pub.Host, sshconfig.Block(pub.Host, pub.Port, "")) + `}
-}
-`
+	return renderPS1InstallSnippet("irm "+reqBaseURL+"/install.ps1 | iex", true, fetch, pub)
 }
 
 // httpInstaller adapts Server's Public config and clientSet to

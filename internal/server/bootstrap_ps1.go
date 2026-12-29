@@ -141,6 +141,25 @@ func ps1UpgradeGuard(ind string) string {
 		ind + `}` + "\n"
 }
 
+// ps1RunClient invokes `& $bin <args>` with TUNN_CACHE, TUNN_SSH, and
+// ErrorActionPreference scoped to a try/finally block.
+func ps1RunClient(indent, args, verb string) string {
+	return indent + `$prevCache = $env:TUNN_CACHE` + "\n" +
+		indent + `$prevSSH = $env:TUNN_SSH` + "\n" +
+		indent + `$prevEAP = $ErrorActionPreference` + "\n" +
+		indent + `$env:TUNN_CACHE = $cache` + "\n" +
+		indent + `$env:TUNN_SSH = $sshSpec` + "\n" +
+		indent + `$ErrorActionPreference = 'Continue'` + "\n" +
+		indent + `try {` + "\n" +
+		indent + `  & $bin ` + args + "\n" +
+		indent + `  if ($LASTEXITCODE -ne 0) { throw "tunn.exe ` + verb + ` failed (exit $LASTEXITCODE)" }` + "\n" +
+		indent + `} finally {` + "\n" +
+		indent + `  $env:TUNN_CACHE = $prevCache` + "\n" +
+		indent + `  $env:TUNN_SSH = $prevSSH` + "\n" +
+		indent + `  $ErrorActionPreference = $prevEAP` + "\n" +
+		indent + `}` + "\n"
+}
+
 func ps1BuildInstallScript(clients *clientSet, sshExtraInit, fetchBody string) string {
 	return ps1DetectAndSha256 + `$sums = @{
 ` + ps1PlatformSums(clients) + `}
@@ -316,29 +335,12 @@ $ErrorActionPreference = 'Stop'
 ` + progress + fetch + `if (-not (Test-Path -LiteralPath $bin)) {
   throw "tunn.sh: failed to install tunn.exe for $platform"
 }
-` + ps1UpgradeGuard("") + `$prevCache = $env:TUNN_CACHE
-$prevSSH = $env:TUNN_SSH
-$prevEAP = $ErrorActionPreference
-$env:TUNN_CACHE = $cache
-$env:TUNN_SSH = $sshSpec
-$ErrorActionPreference = 'Continue'
-try {
-  & $bin ` + strings.Join(args, " ") + `
-  if ($LASTEXITCODE -ne 0) { throw "tunn.exe connect failed (exit $LASTEXITCODE)" }
-} finally {
-  $env:TUNN_CACHE = $prevCache
-  $env:TUNN_SSH = $prevSSH
-  $ErrorActionPreference = $prevEAP
-}
-}
+` + ps1UpgradeGuard("") + ps1RunClient("", strings.Join(args, " "), "connect") + `}
 `
 }
 
 func deniedScriptPS1(pub Public, _ string) string {
-	msg := "tunn.sh: this machine's SSH key is not authorized as a node.\n" +
-		"Mint an invite code in the room's TUI (a device key, " + pub.SSH() + ", [1] nodes -> i), then run:\n\n" +
-		"  " + pub.SSH() + " connect --ps1 --code <code> | Out-String | iex\n"
-	return "& {\n[Console]::Error.WriteLine(" + psq(msg) + ")\nexit 1\n}\n"
+	return inviteErrorScriptPS1(pub, "this machine's SSH key is not authorized as a node.")
 }
 
 func inviteErrorScriptPS1(pub Public, reason string) string {

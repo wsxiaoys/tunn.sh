@@ -307,16 +307,7 @@ set -eu
 
 // deniedScript tells an unauthorized machine how to join with an invite code.
 func deniedScript(pub Public, _ string) string {
-	return `#!/bin/sh
-cat >&2 <<'EOF'
-tunn.sh: this machine's SSH key is not authorized as a node.
-Mint an invite code in the room's TUI (a device key, ` + pub.SSH() + `, [1] nodes → i), then run:
-
-  ` + pub.SSH() + ` connect --code <code> | sh
-
-EOF
-exit 1
-`
+	return inviteErrorScript(pub, "this machine's SSH key is not authorized as a node.")
 }
 
 // inviteErrorScript tells a machine why its invite did not go through, and
