@@ -654,7 +654,18 @@ func (s *MixedServer) handleConn(conn net.Conn) {
 // *.tunn boundary on TCP, HTTP, and UDP ASSOCIATE so malformed or multi-label
 // *.tunn hosts never leak to the exit node or direct dialer.
 func hasTunnSuffix(host string) bool {
-	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	h := strings.ToLower(host)
+	for {
+		prev := h
+		h = strings.TrimSpace(h)
+		h = strings.TrimRight(h, ".")
+		if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+			h = h[1 : len(h)-1]
+		}
+		if h == prev {
+			break
+		}
+	}
 	return strings.HasSuffix(h, naming.TargetSuffix)
 }
 
