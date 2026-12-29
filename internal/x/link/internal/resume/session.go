@@ -806,45 +806,10 @@ func (s *session) reattachWithEpoch(tr net.Conn, peerRecv, epoch uint64, mac []b
 		return 0, 0, codeUnrecov
 	}
 	s.lastReattachEpoch = epoch
-	old := s.tr
-	s.gen++
-	gen = s.gen
-	s.tr = tr
-	var routeChanged bool
-	if r := connRouteKind(tr); r != "" && r != s.route {
-		s.route = r
-		routeChanged = true
-	}
-	s.connected = true
-	s.detachPendingGen = 0
-	s.lastDropErr = nil
-	if peerRecv > s.peerAckedOffset {
-		s.peerAckedOffset = peerRecv
-	}
-	s.sentOffset = peerRecv
-	s.wireOffset = peerRecv
-	s.trimLocked()
-	now := s.clockNow()
-	s.lastRecv = now
-	s.lastData = now
-	s.pingSent = nil
-	s.detachedAt = time.Time{}
-	s.rotateWriteProbeLocked()
 	serverRecv = s.recvOffset
-	if serverRecv > s.lastAckedRecv {
-		s.lastAckedRecv = serverRecv
-	}
-	s.pruneAckLocked(s.lastAckedRecv)
-	s.broadcastLocked()
-	s.broadcastRecvLocked()
+	gen, old, routeChanged := s.installReattachLocked(tr, peerRecv, serverRecv, 0)
 	s.mu.Unlock()
-	if old != nil {
-		go old.Close()
-	}
-	if routeChanged {
-		go s.notifyRouteChange()
-	}
-	s.notifyConn()
+	s.finishReattach(old, routeChanged, nil)
 	return gen, serverRecv, 0
 }
 
@@ -867,11 +832,17 @@ func (s *session) setReattachHook(tr net.Conn, replayStart, sentRecv, peerMaxBac
 		s.mu.Unlock()
 		return 0, false
 	}
-	old := s.tr
+	gen, old, routeChanged := s.installReattachLocked(tr, replayStart, sentRecv, peerMaxBackup)
+	s.mu.Unlock()
+	s.finishReattach(old, routeChanged, beforeNotify)
+	return gen, true
+}
+
+func (s *session) installReattachLocked(tr net.Conn, replayStart, ackRecv, peerMaxBackup uint64) (gen uint64, old net.Conn, routeChanged bool) {
+	old = s.tr
 	s.gen++
-	gen := s.gen
+	gen = s.gen
 	s.tr = tr
-	var routeChanged bool
 	if r := connRouteKind(tr); r != "" && r != s.route {
 		s.route = r
 		routeChanged = true
@@ -888,8 +859,8 @@ func (s *session) setReattachHook(tr net.Conn, replayStart, sentRecv, peerMaxBac
 	s.sentOffset = replayStart
 	s.wireOffset = replayStart
 	s.trimLocked()
-	if sentRecv > s.lastAckedRecv {
-		s.lastAckedRecv = sentRecv
+	if ackRecv > s.lastAckedRecv {
+		s.lastAckedRecv = ackRecv
 	}
 	s.pruneAckLocked(s.lastAckedRecv)
 	now := s.clockNow()
@@ -900,7 +871,10 @@ func (s *session) setReattachHook(tr net.Conn, replayStart, sentRecv, peerMaxBac
 	s.rotateWriteProbeLocked()
 	s.broadcastLocked()
 	s.broadcastRecvLocked()
-	s.mu.Unlock()
+	return gen, old, routeChanged
+}
+
+func (s *session) finishReattach(old net.Conn, routeChanged bool, beforeNotify func()) {
 	if old != nil {
 		go old.Close()
 	}
@@ -911,7 +885,6 @@ func (s *session) setReattachHook(tr net.Conn, replayStart, sentRecv, peerMaxBac
 		beforeNotify()
 	}
 	s.notifyConn()
-	return gen, true
 }
 
 // setOpen installs the first transport generation for a new session (already
