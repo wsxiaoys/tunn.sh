@@ -8,8 +8,72 @@ import (
 	"strings"
 )
 
-// Tabs returns the cached live hc terminals as flat Tab units, synced with any
-// queued server events.
+const (
+	hcWorkspaceLabelKey = "workspace"
+	hcDefaultWorkspace  = "main"
+)
+
+// hcValidWorkspace returns a trimmed non-empty native workspace identifier
+// matching Flutter's isNativeTerminalWorkspace contract, or "" if raw is empty
+// or path-like ("/...", "~", "~/...").
+func hcValidWorkspace(raw string) string {
+	ws := strings.TrimSpace(raw)
+	if ws == "" || strings.HasPrefix(ws, "/") || ws == "~" || strings.HasPrefix(ws, "~/") {
+		return ""
+	}
+	return ws
+}
+
+// hcTerminalWorkspace returns t's sanitized labels["workspace"] value, or "".
+func hcTerminalWorkspace(t *hcTerminal) string {
+	if t == nil || len(t.Labels) == 0 {
+		return ""
+	}
+	return hcValidWorkspace(t.Labels[hcWorkspaceLabelKey])
+}
+
+func hcResolvedWorkspace(t *hcTerminal) string {
+	if ws := hcTerminalWorkspace(t); ws != "" {
+		return ws
+	}
+	return hcDefaultWorkspace
+}
+
+func (h *hcHub) hasWorkspaceLocked() bool {
+	for _, addr := range h.order {
+		if t := h.terms[addr]; hcTerminalLive(t) && hcTerminalWorkspace(t) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *hcHub) neighbourUnitLocked(id string) string {
+	if h.hasWorkspaceLocked() {
+		if t := h.terms[id]; t != nil {
+			targetWS := hcResolvedWorkspace(t)
+			sameWS := make([]string, 0, len(h.order))
+			for _, addr := range h.order {
+				if addr == id {
+					sameWS = append(sameWS, addr)
+					continue
+				}
+				if other := h.terms[addr]; hcTerminalLive(other) && hcResolvedWorkspace(other) == targetWS {
+					sameWS = append(sameWS, other.Address)
+				}
+			}
+			if next := neighbourUnit(sameWS, id); next != "" {
+				return next
+			}
+		}
+	}
+	return neighbourUnit(h.liveIDsLocked(), id)
+}
+
+// Tabs returns the cached live hc terminals as Tab units, synced with any
+// queued server events. When any live terminal carries a valid
+// labels["workspace"] value, Workspace and WorkspaceLabel are populated
+// (defaulting unlabeled terminals to "main"); otherwise both remain empty.
 func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 	hc, err := h.ensureConnected(ctx)
 	if err != nil {
@@ -23,6 +87,7 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 	var tabs []Tab
 	cwd := ""
 	activeUnit := firstNonEmpty(q.Unit, h.lastUnit)
+	hasWorkspace := h.hasWorkspaceLocked()
 	for _, addr := range h.order {
 		t := h.terms[addr]
 		if !hcTerminalLive(t) {
@@ -32,13 +97,19 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 		paneCwd := hcTerminalCwd(t)
 		status, statusTitle, statusApp := hcTerminalStatusDetails(t)
 		labelIn := hcTerminalLabelInput(t, statusTitle, statusApp)
+		ws := ""
+		if hasWorkspace {
+			ws = hcResolvedWorkspace(t)
+		}
 		tabs = append(tabs, Tab{
-			ID:      t.Address,
-			Title:   resolveTabTitle(labelIn),
-			App:     resolveTabApp(labelIn),
-			Active:  active,
-			Status:  status,
-			paneCwd: paneCwd,
+			ID:             t.Address,
+			Title:          resolveTabTitle(labelIn),
+			App:            resolveTabApp(labelIn),
+			Workspace:      ws,
+			WorkspaceLabel: ws,
+			Active:         active,
+			Status:         status,
+			paneCwd:        paneCwd,
 		})
 		if q.NeedCwd && active {
 			cwd = paneCwd
@@ -120,6 +191,7 @@ func (h *hcHub) FirstLiveID(ctx context.Context) (string, error) {
 }
 
 // NewTab starts a new terminal via `terminal.run` RPC and returns its address.
+// A valid non-"main" opts.Workspace is forwarded as labels["workspace"].
 func (h *hcHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, error) {
 	argv, err := harnessCommand(opts.Harness, opts.Prompt)
 	if err != nil {
@@ -138,6 +210,9 @@ func (h *hcHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, e
 	}
 	if len(argv) > 0 {
 		params["argv"] = argv
+	}
+	if ws := hcValidWorkspace(opts.Workspace); ws != "" && ws != hcDefaultWorkspace {
+		params["labels"] = map[string]string{hcWorkspaceLabelKey: ws}
 	}
 
 	raw, err := hc.client.Call(ctx, "terminal.run", params)
@@ -159,8 +234,9 @@ func (h *hcHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, e
 }
 
 // CloseTab kills terminal id via `terminal.kill` RPC, preserving q.Unit when
-// closing a non-active terminal or returning the surviving neighbour when
-// closing the active terminal.
+// closing a non-active terminal or returning the surviving neighbour (preferring
+// the same workspace when workspace grouping is active) when closing the active
+// terminal.
 func (h *hcHub) CloseTab(ctx context.Context, q Query, id string) (string, error) {
 	hc, err := h.ensureConnected(ctx)
 	if err != nil {
@@ -172,7 +248,7 @@ func (h *hcHub) CloseTab(ctx context.Context, q Query, id string) (string, error
 	nextUnit := ""
 	if closingActive {
 		h.mu.Lock()
-		nextUnit = neighbourUnit(h.liveIDsLocked(), id)
+		nextUnit = h.neighbourUnitLocked(id)
 		h.mu.Unlock()
 	}
 
@@ -240,8 +316,8 @@ func (h *hcHub) EnsureAttachUnit(ctx context.Context, _ Query) error {
 	return nil
 }
 
-// FallbackUnit picks a surviving neighbour terminal address after closedUnit
-// exits.
+// FallbackUnit picks a surviving neighbour terminal address (preferring the
+// same workspace when workspace grouping is active) after closedUnit exits.
 func (h *hcHub) FallbackUnit(ctx context.Context, _ Query, closedUnit string) string {
 	hc, err := h.ensureConnected(ctx)
 	if err != nil {
@@ -250,9 +326,9 @@ func (h *hcHub) FallbackUnit(ctx context.Context, _ Query, closedUnit string) st
 	hc.syncEvents(ctx)
 
 	h.mu.Lock()
-	ids := h.liveIDsLocked()
+	next := h.neighbourUnitLocked(closedUnit)
 	h.mu.Unlock()
-	return neighbourUnit(ids, closedUnit)
+	return next
 }
 
 // ReadScreen reads the visible screen text of terminal id via OpenRPC

@@ -7,10 +7,12 @@ import (
 )
 
 // hcMuxer drives herdr-core (hc), herdr's headless runtime. Unlike the TUI
-// muxers, hc has a flat machine × terminal model: no tabs, workspaces, panes,
-// or shared focus. All terminal inspection, lifecycle mutations, and live
-// streams flow over hc's local framed JSON-RPC 2.0 Unix socket (hcHub and
-// hcStream), and agent status comes from OSC 7501 only, never guessed from
+// muxers, hc has a flat machine × terminal model: no tabs, panes, or shared
+// focus, with optional workspace grouping via terminal labels["workspace"]
+// (defaulting unlabeled terminals to "main" whenever any live terminal carries
+// a valid workspace label). All terminal inspection, lifecycle mutations, and
+// live streams flow over hc's local framed JSON-RPC 2.0 Unix socket (hcHub
+// and hcStream), and agent status comes from OSC 7501 only, never guessed from
 // screen text.
 type hcMuxer struct{}
 
@@ -43,9 +45,11 @@ func (hcMuxer) StripEnv(key string) bool {
 
 func (hcMuxer) ChildEnv() []string { return nil }
 
-// Tabs lists hc's live terminals as flat units (empty Workspace) via the
-// persistent framed hcHub. Because hc has no shared focus, Active simply
-// follows the session's remembered pick (q.Unit).
+// Tabs lists hc's live terminals via the persistent framed hcHub. When any
+// live terminal carries a valid labels["workspace"] value, Workspace and
+// WorkspaceLabel are populated (defaulting unlabeled terminals to "main");
+// otherwise both stay empty for flat-list display. Because hc has no shared
+// focus, Active simply follows the session's remembered pick (q.Unit).
 func (hcMuxer) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 	sock, err := hcSocketPath()
 	if err != nil {
@@ -112,7 +116,8 @@ func (hcMuxer) SelectTab(_ context.Context, _ Query, id string) (string, error) 
 	return id, nil
 }
 
-// NewTab starts a new terminal via hcHub (`terminal.run` RPC), starting the
+// NewTab starts a new terminal via hcHub (`terminal.run` RPC), forwarding a
+// valid non-"main" opts.Workspace as labels["workspace"] and starting the
 // local core once via `hc server start` when no socket exists and HC_SOCKET is
 // unset. Returns the created terminal's address.
 func (hcMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, error) {
