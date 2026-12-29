@@ -662,9 +662,6 @@ func (p *signalMux) startProbe(up signalUpstream, wait bool) <-chan bool {
 func (p *signalMux) stop(err error) error {
 	p.once.Do(func() {
 		p.stopErr = err
-		if p.muxCancel != nil {
-			p.muxCancel()
-		}
 		p.mu.Lock()
 		p.stopped = true
 		up := p.up
@@ -698,8 +695,16 @@ func (p *signalMux) stop(err error) error {
 			conns = append(conns, c)
 		}
 		p.conns = map[*signalClientConn]struct{}{}
+		// Close the listener before releasing p.mu and before canceling muxCtx,
+		// waking ping waiters, or failing pending callers so any caller that
+		// retries immediately observes !signalDialable(sock) and spawns a fresh
+		// proxy rather than dialing into this dying listener's backlog.
+		_ = p.ln.Close()
 		p.mu.Unlock()
 
+		if p.muxCancel != nil {
+			p.muxCancel()
+		}
 		if upCancel != nil {
 			upCancel()
 		}
@@ -718,7 +723,6 @@ func (p *signalMux) stop(err error) error {
 		if onUpClose != nil {
 			onUpClose()
 		}
-		_ = p.ln.Close()
 		for _, pr := range pend {
 			pr.conn.enqueue(proto.SignalResp{ID: pr.id, Error: proto.SignalUnavailable})
 		}
