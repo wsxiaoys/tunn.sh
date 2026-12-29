@@ -2,8 +2,6 @@ package server
 
 import (
 	"fmt"
-	"io"
-	"text/tabwriter"
 	"time"
 
 	"charm.land/ssh"
@@ -13,47 +11,79 @@ import (
 	"tunn.sh/internal/store"
 )
 
+var (
+	inviteHelp = mgmtHelp{
+		usage: "invite <command> [args]",
+		rows: [][2]string{
+			{"create --kind <node|device> [--json]", "create a one-time node invite code or device pairing link"},
+			{"status <secret> [--json]", "check an invite's state and any pending claim"},
+			{"approve <secret> [--name <name>] [--restricted=<bool>] [--json]", "approve a pending claim"},
+			{"deny <secret> [--json]", "deny a pending claim"},
+			{"cancel <secret> [--json]", "cancel an invite"},
+		},
+	}
+	inviteCreateHelp = mgmtHelp{
+		usage: "invite create --kind <node|device> [--json]",
+		rows: [][2]string{
+			{"--kind <node|device>", "type of invite to create (required)"},
+			{"--json", "print result as JSON"},
+		},
+	}
+	inviteStatusHelp = mgmtHelp{
+		usage: "invite status <secret> [--json]",
+		rows:  jsonFlagRows,
+	}
+	inviteApproveHelp = mgmtHelp{
+		usage: "invite approve <secret> [--name <name>] [--restricted=<bool>] [--json]",
+		rows: [][2]string{
+			{"--name <name>", "override the member name"},
+			{"--restricted=<bool>", "restrict the enrolled node (node invites only, default true)"},
+			{"--json", "print result as JSON"},
+		},
+	}
+)
+
 func (s *Server) cmdInviteMgmt(sess ssh.Session, args []string, res store.LookupResult, ok bool) int {
-	if len(args) == 0 {
-		s.writeInviteHelp(sess)
-		return 0
+	return s.dispatchMgmtGroup(sess, "invite", args, res, ok, inviteHelp, map[string]mgmtHandler{
+		"create":  s.cmdInviteCreate,
+		"status":  s.cmdInviteStatus,
+		"approve": s.cmdInviteApprove,
+		"deny": func(sess ssh.Session, res store.LookupResult, ok bool) int {
+			return s.cmdInviteDecide(sess, res, ok, "deny")
+		},
+		"cancel": func(sess ssh.Session, res store.LookupResult, ok bool) int {
+			return s.cmdInviteDecide(sess, res, ok, "cancel")
+		},
+	})
+}
+
+func (s *Server) requirePair(sess ssh.Session, res store.LookupResult, ok bool) bool {
+	if !s.authorizeRoomAdmin(sess, res, ok, "manage invites") {
+		return false
 	}
-	switch args[0] {
-	case "help", "-h", "--help":
-		s.writeInviteHelp(sess)
-		return 0
-	case "create":
-		return s.cmdInviteCreate(sess, res, ok)
-	case "status":
-		return s.cmdInviteStatus(sess, res, ok)
-	case "approve":
-		return s.cmdInviteApprove(sess, res, ok)
-	case "deny":
-		return s.cmdInviteDeny(sess, res, ok)
-	case "cancel":
-		return s.cmdInviteCancel(sess, res, ok)
-	default:
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: unknown invite subcommand %q\n\n", args[0])
-		s.writeInviteHelp(sess.Stderr())
-		return 2
+	if s.Pair == nil {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: invites are disabled on this server")
+		return false
 	}
+	return true
+}
+
+func (s *Server) lookupInviteForAdmin(sess ssh.Session, res store.LookupResult, ok bool, secret string) (*pair.Link, bool) {
+	if !s.requirePair(sess, res, ok) {
+		return nil, false
+	}
+	l, err := s.Pair.Get(res.Room.ID, secret)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		return nil, false
+	}
+	return l, true
 }
 
 func (s *Server) cmdInviteCreate(sess ssh.Session, res store.LookupResult, ok bool) int {
-	opts, err := parseMgmtArgs(sess.RawCommand(), 2, mgmtSpec{
-		flags: map[string]mgmtFlagKind{
-			"--kind": flagString,
-			"--json": flagBool,
-		},
-	})
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n\n", err)
-		s.writeInviteCreateHelp(sess.Stderr())
-		return 2
-	}
-	if opts.help {
-		s.writeInviteCreateHelp(sess)
-		return 0
+	opts, code, cont := s.parseMgmtSubcmd(sess, "", map[string]mgmtFlagKind{"--kind": flagString, "--json": flagBool}, inviteCreateHelp)
+	if !cont {
+		return code
 	}
 	var kind pair.Kind
 	switch opts.str("--kind") {
@@ -62,16 +92,9 @@ func (s *Server) cmdInviteCreate(sess ssh.Session, res store.LookupResult, ok bo
 	case string(pair.KindDevice):
 		kind = pair.KindDevice
 	default:
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: --kind must be node or device")
-		fmt.Fprintln(sess.Stderr())
-		s.writeInviteCreateHelp(sess.Stderr())
-		return 2
+		return s.mgmtUsageErr(sess, "--kind must be node or device", inviteCreateHelp)
 	}
-	if !s.authorizeRoomAdmin(sess, res, ok, "manage invites") {
-		return 1
-	}
-	if s.Pair == nil {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: invites are disabled on this server")
+	if !s.requirePair(sess, res, ok) {
 		return 1
 	}
 
@@ -107,34 +130,12 @@ func (s *Server) cmdInviteCreate(sess ssh.Session, res store.LookupResult, ok bo
 }
 
 func (s *Server) cmdInviteStatus(sess ssh.Session, res store.LookupResult, ok bool) int {
-	opts, err := parseMgmtArgs(sess.RawCommand(), 2, mgmtSpec{
-		minPos:  1,
-		maxPos:  1,
-		posName: "invite secret",
-		flags: map[string]mgmtFlagKind{
-			"--json": flagBool,
-		},
-	})
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n\n", err)
-		s.writeInviteStatusHelp(sess.Stderr())
-		return 2
+	opts, code, cont := s.parseMgmtSubcmd(sess, "invite secret", jsonOnlyFlags, inviteStatusHelp)
+	if !cont {
+		return code
 	}
-	if opts.help {
-		s.writeInviteStatusHelp(sess)
-		return 0
-	}
-	if !s.authorizeRoomAdmin(sess, res, ok, "manage invites") {
-		return 1
-	}
-	if s.Pair == nil {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: invites are disabled on this server")
-		return 1
-	}
-
-	l, err := s.Pair.Get(res.Room.ID, opts.arg(0))
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+	l, found := s.lookupInviteForAdmin(sess, res, ok, opts.arg(0))
+	if !found {
 		return 1
 	}
 	state, claim, hasClaim, name := l.State()
@@ -181,43 +182,18 @@ func (s *Server) cmdInviteStatus(sess ssh.Session, res store.LookupResult, ok bo
 }
 
 func (s *Server) cmdInviteApprove(sess ssh.Session, res store.LookupResult, ok bool) int {
-	opts, err := parseMgmtArgs(sess.RawCommand(), 2, mgmtSpec{
-		minPos:  1,
-		maxPos:  1,
-		posName: "invite secret",
-		flags: map[string]mgmtFlagKind{
-			"--name":       flagString,
-			"--restricted": flagBool,
-			"--json":       flagBool,
-		},
-	})
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n\n", err)
-		s.writeInviteApproveHelp(sess.Stderr())
-		return 2
+	opts, code, cont := s.parseMgmtSubcmd(sess, "invite secret", map[string]mgmtFlagKind{
+		"--name": flagString, "--restricted": flagBool, "--json": flagBool,
+	}, inviteApproveHelp)
+	if !cont {
+		return code
 	}
-	if opts.help {
-		s.writeInviteApproveHelp(sess)
-		return 0
-	}
-	if !s.authorizeRoomAdmin(sess, res, ok, "manage invites") {
-		return 1
-	}
-	if s.Pair == nil {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: invites are disabled on this server")
-		return 1
-	}
-
-	l, err := s.Pair.Get(res.Room.ID, opts.arg(0))
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+	l, found := s.lookupInviteForAdmin(sess, res, ok, opts.arg(0))
+	if !found {
 		return 1
 	}
 	if l.Kind == pair.KindDevice && opts.has("--restricted") {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: --restricted is only valid for node invites")
-		fmt.Fprintln(sess.Stderr())
-		s.writeInviteApproveHelp(sess.Stderr())
-		return 2
+		return s.mgmtUsageErr(sess, "--restricted is only valid for node invites", inviteApproveHelp)
 	}
 
 	wantName := opts.str("--name")
@@ -227,7 +203,7 @@ func (s *Server) cmdInviteApprove(sess ssh.Session, res store.LookupResult, ok b
 	}
 
 	var enrolledName, fp string
-	err = l.Approve(func(c pair.Claim) (string, error) {
+	err := l.Approve(func(c pair.Claim) (string, error) {
 		fp = c.Fingerprint
 		if l.Kind == pair.KindNode {
 			name := wantName
@@ -274,47 +250,17 @@ func (s *Server) cmdInviteApprove(sess ssh.Session, res store.LookupResult, ok b
 	return 0
 }
 
-func (s *Server) cmdInviteDeny(sess ssh.Session, res store.LookupResult, ok bool) int {
-	return s.cmdInviteDecide(sess, res, ok, "deny")
-}
-
-func (s *Server) cmdInviteCancel(sess ssh.Session, res store.LookupResult, ok bool) int {
-	return s.cmdInviteDecide(sess, res, ok, "cancel")
-}
-
 func (s *Server) cmdInviteDecide(sess ssh.Session, res store.LookupResult, ok bool, action string) int {
-	opts, err := parseMgmtArgs(sess.RawCommand(), 2, mgmtSpec{
-		minPos:  1,
-		maxPos:  1,
-		posName: "invite secret",
-		flags: map[string]mgmtFlagKind{
-			"--json": flagBool,
-		},
-	})
-	helpFn := s.writeInviteDenyHelp
-	if action == "cancel" {
-		helpFn = s.writeInviteCancelHelp
+	help := mgmtHelp{
+		usage: "invite " + action + " <secret> [--json]",
+		rows:  jsonFlagRows,
 	}
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n\n", err)
-		helpFn(sess.Stderr())
-		return 2
+	opts, code, cont := s.parseMgmtSubcmd(sess, "invite secret", jsonOnlyFlags, help)
+	if !cont {
+		return code
 	}
-	if opts.help {
-		helpFn(sess)
-		return 0
-	}
-	if !s.authorizeRoomAdmin(sess, res, ok, "manage invites") {
-		return 1
-	}
-	if s.Pair == nil {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: invites are disabled on this server")
-		return 1
-	}
-
-	l, err := s.Pair.Get(res.Room.ID, opts.arg(0))
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+	l, found := s.lookupInviteForAdmin(sess, res, ok, opts.arg(0))
+	if !found {
 		return 1
 	}
 
@@ -343,95 +289,4 @@ func (s *Server) cmdInviteDecide(sess ssh.Session, res store.LookupResult, ok bo
 	}
 	fmt.Fprintf(sess, "%s invite %s\n", actualState, l.Secret)
 	return 0
-}
-
-func (s *Server) writeInviteHelp(w io.Writer) {
-	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" invite <command> [args]")
-	fmt.Fprintln(w)
-	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	lines := [][2]string{
-		{"create --kind <node|device> [--json]", "create a one-time node invite code or device pairing link"},
-		{"status <secret> [--json]", "check an invite's state and any pending claim"},
-		{"approve <secret> [--name <name>] [--restricted=<bool>] [--json]", "approve a pending claim"},
-		{"deny <secret> [--json]", "deny a pending claim"},
-		{"cancel <secret> [--json]", "cancel an invite"},
-	}
-	for _, l := range lines {
-		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
-	}
-	tw.Flush()
-}
-
-func (s *Server) writeInviteCreateHelp(w io.Writer) {
-	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" invite create --kind <node|device> [--json]")
-	fmt.Fprintln(w)
-	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	lines := [][2]string{
-		{"--kind <node|device>", "type of invite to create (required)"},
-		{"--json", "print result as JSON"},
-	}
-	for _, l := range lines {
-		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
-	}
-	tw.Flush()
-}
-
-func (s *Server) writeInviteStatusHelp(w io.Writer) {
-	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" invite status <secret> [--json]")
-	fmt.Fprintln(w)
-	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	lines := [][2]string{
-		{"--json", "print result as JSON"},
-	}
-	for _, l := range lines {
-		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
-	}
-	tw.Flush()
-}
-
-func (s *Server) writeInviteApproveHelp(w io.Writer) {
-	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" invite approve <secret> [--name <name>] [--restricted=<bool>] [--json]")
-	fmt.Fprintln(w)
-	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	lines := [][2]string{
-		{"--name <name>", "override the member name"},
-		{"--restricted=<bool>", "restrict the enrolled node (node invites only, default true)"},
-		{"--json", "print result as JSON"},
-	}
-	for _, l := range lines {
-		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
-	}
-	tw.Flush()
-}
-
-func (s *Server) writeInviteDenyHelp(w io.Writer) {
-	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" invite deny <secret> [--json]")
-	fmt.Fprintln(w)
-	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	lines := [][2]string{
-		{"--json", "print result as JSON"},
-	}
-	for _, l := range lines {
-		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
-	}
-	tw.Flush()
-}
-
-func (s *Server) writeInviteCancelHelp(w io.Writer) {
-	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" invite cancel <secret> [--json]")
-	fmt.Fprintln(w)
-	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	lines := [][2]string{
-		{"--json", "print result as JSON"},
-	}
-	for _, l := range lines {
-		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
-	}
-	tw.Flush()
 }

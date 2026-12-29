@@ -2,8 +2,6 @@ package server
 
 import (
 	"fmt"
-	"io"
-	"text/tabwriter"
 	"time"
 
 	"charm.land/ssh"
@@ -27,62 +25,64 @@ func toNodeJSON(nd store.Node) nodeJSON {
 	}
 }
 
-func (s *Server) cmdNode(sess ssh.Session, args []string, res store.LookupResult, ok bool) int {
-	if len(args) == 0 {
-		s.writeNodeHelp(sess)
-		return 0
+var (
+	nodeHelp = mgmtHelp{
+		usage: "node <command> [args]",
+		rows: [][2]string{
+			{"add [--key <pubkey>] [--name <name>] [--restricted=<bool>] [--json]", "authorize a node key"},
+			{"edit <name> [--name <new>] [--restricted=<bool>] [--json]", "rename or restrict a node"},
+			{"revoke <name> [--json]", "revoke a node (disconnects if online)"},
+		},
 	}
-	switch args[0] {
-	case "help", "-h", "--help":
-		s.writeNodeHelp(sess)
-		return 0
-	case "add":
-		return s.cmdNodeAdd(sess, res, ok)
-	case "edit":
-		return s.cmdNodeEdit(sess, res, ok)
-	case "revoke":
-		return s.cmdNodeRevoke(sess, res, ok)
-	default:
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: unknown node subcommand %q\n\n", args[0])
-		s.writeNodeHelp(sess.Stderr())
-		return 2
+	nodeAddHelp = mgmtHelp{
+		usage: "node add [--key <pubkey>] [--name <name>] [--restricted=<bool>] [--json]",
+		rows: [][2]string{
+			{"--key <pubkey>", "authorized_keys public key (reads one line from stdin if omitted)"},
+			{"--name <name>", "node name (derived from key comment if omitted)"},
+			{"--restricted=<bool>", "restrict the node from reaching other nodes (default true)"},
+			{"--json", "print result as JSON"},
+		},
 	}
-}
+	nodeEditHelp = mgmtHelp{
+		usage: "node edit <name> [--name <new>] [--restricted=<bool>] [--json]",
+		rows: [][2]string{
+			{"--name <new>", "rename the node (also renames the same key's device entry, if present)"},
+			{"--restricted=<bool>", "set whether the node is restricted (true or false)"},
+			{"--json", "print result as JSON"},
+		},
+	}
+	nodeRevokeHelp = mgmtHelp{
+		usage: "node revoke <name> [--json]",
+		rows:  jsonFlagRows,
+		footer: []string{
+			"Revokes the node and disconnects it if online. If the same key is also a device,",
+			"its device access is kept.",
+		},
+	}
+)
 
-func (s *Server) authorizeNodeAdmin(sess ssh.Session, res store.LookupResult, ok bool) bool {
-	return s.authorizeRoomAdmin(sess, res, ok, "manage nodes")
+func (s *Server) cmdNode(sess ssh.Session, args []string, res store.LookupResult, ok bool) int {
+	return s.dispatchMgmtGroup(sess, "node", args, res, ok, nodeHelp, map[string]mgmtHandler{
+		"add":    s.cmdNodeAdd,
+		"edit":   s.cmdNodeEdit,
+		"revoke": s.cmdNodeRevoke,
+	})
 }
 
 func (s *Server) cmdNodeAdd(sess ssh.Session, res store.LookupResult, ok bool) int {
-	opts, err := parseMgmtArgs(sess.RawCommand(), 2, mgmtSpec{
-		flags: map[string]mgmtFlagKind{
-			"--key":        flagSpan,
-			"--name":       flagString,
-			"--restricted": flagBool,
-			"--json":       flagBool,
-		},
-	})
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n\n", err)
-		s.writeNodeAddHelp(sess.Stderr())
-		return 2
+	opts, code, cont := s.parseMgmtSubcmd(sess, "", map[string]mgmtFlagKind{
+		"--key": flagSpan, "--name": flagString, "--restricted": flagBool, "--json": flagBool,
+	}, nodeAddHelp)
+	if !cont {
+		return code
 	}
-	if opts.help {
-		s.writeNodeAddHelp(sess)
-		return 0
-	}
-	if !s.authorizeNodeAdmin(sess, res, ok) {
+	if !s.authorizeRoomAdmin(sess, res, ok, "manage nodes") {
 		return 1
 	}
 
-	key := opts.str("--key")
-	if !opts.has("--key") {
-		line, err := readOneLine(sess)
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
-		key = line
+	key, keyOK := readMgmtKey(sess, opts)
+	if !keyOK {
+		return 1
 	}
 
 	roomID := res.Room.ID
@@ -108,32 +108,16 @@ func (s *Server) cmdNodeAdd(sess ssh.Session, res store.LookupResult, ok bool) i
 }
 
 func (s *Server) cmdNodeEdit(sess ssh.Session, res store.LookupResult, ok bool) int {
-	opts, err := parseMgmtArgs(sess.RawCommand(), 2, mgmtSpec{
-		minPos:  1,
-		maxPos:  1,
-		posName: "node name",
-		flags: map[string]mgmtFlagKind{
-			"--name":       flagString,
-			"--restricted": flagBool,
-			"--json":       flagBool,
-		},
-	})
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n\n", err)
-		s.writeNodeEditHelp(sess.Stderr())
-		return 2
-	}
-	if opts.help {
-		s.writeNodeEditHelp(sess)
-		return 0
+	opts, code, cont := s.parseMgmtSubcmd(sess, "node name", map[string]mgmtFlagKind{
+		"--name": flagString, "--restricted": flagBool, "--json": flagBool,
+	}, nodeEditHelp)
+	if !cont {
+		return code
 	}
 	if !opts.has("--name") && !opts.has("--restricted") {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: at least one of --name or --restricted is required")
-		fmt.Fprintln(sess.Stderr())
-		s.writeNodeEditHelp(sess.Stderr())
-		return 2
+		return s.mgmtUsageErr(sess, "at least one of --name or --restricted is required", nodeEditHelp)
 	}
-	if !s.authorizeNodeAdmin(sess, res, ok) {
+	if !s.authorizeRoomAdmin(sess, res, ok, "manage nodes") {
 		return 1
 	}
 
@@ -167,24 +151,11 @@ func (s *Server) cmdNodeEdit(sess ssh.Session, res store.LookupResult, ok bool) 
 }
 
 func (s *Server) cmdNodeRevoke(sess ssh.Session, res store.LookupResult, ok bool) int {
-	opts, err := parseMgmtArgs(sess.RawCommand(), 2, mgmtSpec{
-		minPos:  1,
-		maxPos:  1,
-		posName: "node name",
-		flags: map[string]mgmtFlagKind{
-			"--json": flagBool,
-		},
-	})
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n\n", err)
-		s.writeNodeRevokeHelp(sess.Stderr())
-		return 2
+	opts, code, cont := s.parseMgmtSubcmd(sess, "node name", jsonOnlyFlags, nodeRevokeHelp)
+	if !cont {
+		return code
 	}
-	if opts.help {
-		s.writeNodeRevokeHelp(sess)
-		return 0
-	}
-	if !s.authorizeNodeAdmin(sess, res, ok) {
+	if !s.authorizeRoomAdmin(sess, res, ok, "manage nodes") {
 		return 1
 	}
 
@@ -225,70 +196,4 @@ func (s *Server) cmdNodeRevoke(sess ssh.Session, res store.LookupResult, ok bool
 		fmt.Fprintf(sess, "revoked node %s\n", target)
 	}
 	return 0
-}
-
-func (s *Server) writeNodeHelp(w io.Writer) {
-	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" node <command> [args]")
-	fmt.Fprintln(w)
-	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	lines := [][2]string{
-		{"add [--key <pubkey>] [--name <name>] [--restricted=<bool>] [--json]", "authorize a node key"},
-		{"edit <name> [--name <new>] [--restricted=<bool>] [--json]", "rename or restrict a node"},
-		{"revoke <name> [--json]", "revoke a node (disconnects if online)"},
-	}
-	for _, l := range lines {
-		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
-	}
-	tw.Flush()
-}
-
-func (s *Server) writeNodeAddHelp(w io.Writer) {
-	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" node add [--key <pubkey>] [--name <name>] [--restricted=<bool>] [--json]")
-	fmt.Fprintln(w)
-	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	lines := [][2]string{
-		{"--key <pubkey>", "authorized_keys public key (reads one line from stdin if omitted)"},
-		{"--name <name>", "node name (derived from key comment if omitted)"},
-		{"--restricted=<bool>", "restrict the node from reaching other nodes (default true)"},
-		{"--json", "print result as JSON"},
-	}
-	for _, l := range lines {
-		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
-	}
-	tw.Flush()
-}
-
-func (s *Server) writeNodeEditHelp(w io.Writer) {
-	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" node edit <name> [--name <new>] [--restricted=<bool>] [--json]")
-	fmt.Fprintln(w)
-	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	lines := [][2]string{
-		{"--name <new>", "rename the node (also renames the same key's device entry, if present)"},
-		{"--restricted=<bool>", "set whether the node is restricted (true or false)"},
-		{"--json", "print result as JSON"},
-	}
-	for _, l := range lines {
-		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
-	}
-	tw.Flush()
-}
-
-func (s *Server) writeNodeRevokeHelp(w io.Writer) {
-	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" node revoke <name> [--json]")
-	fmt.Fprintln(w)
-	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	lines := [][2]string{
-		{"--json", "print result as JSON"},
-	}
-	for _, l := range lines {
-		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
-	}
-	tw.Flush()
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Revokes the node and disconnects it if online. If the same key is also a device,")
-	fmt.Fprintln(w, "its device access is kept.")
 }
