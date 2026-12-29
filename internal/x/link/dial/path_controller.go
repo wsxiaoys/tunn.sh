@@ -575,11 +575,7 @@ func (pc *pathController) publishRoute(w *winner) *winner {
 	defer pc.mu.Unlock()
 	pc.routeKind = w.kind
 	pc.routeAmp = w.amp
-	if pc.linkDown {
-		pc.parkedRoute = w
-		return nil
-	}
-	return w
+	return pc.publishOrParkLocked(w)
 }
 
 // parkRoute records routeKind and routeAmp immediately and parks w until
@@ -593,10 +589,6 @@ func (pc *pathController) parkRoute(w *winner) {
 	pc.routeAmp = w.amp
 	pc.parkedRoute = w
 	pc.mu.Unlock()
-}
-
-func (pc *pathController) reportOrPark(w *winner) *winner {
-	return pc.publishRoute(w)
 }
 
 // reportOrParkIfTier records routeKind and routeAmp and returns w (or parks it
@@ -614,11 +606,7 @@ func (pc *pathController) reportOrParkIfTier(w *winner, wantTier pathTier) *winn
 	}
 	pc.routeKind = w.kind
 	pc.routeAmp = w.amp
-	if pc.linkDown {
-		pc.parkedRoute = w
-		return nil
-	}
-	return w
+	return pc.publishOrParkLocked(w)
 }
 
 func (pc *pathController) flushParkedRoute() *winner {
@@ -737,6 +725,30 @@ func (pc *pathController) canSwitchToWithLoss(cand pathSnapshot, curRTT time.Dur
 	return ok
 }
 
+func evalSwitchDetailed(cur, cand pathSnapshot, changedAt time.Time, minDwell time.Duration, now time.Time) (ok, dwellBlocked bool) {
+	opts := switchOpts{
+		MinDwell:    minDwell,
+		IgnoreDwell: changedAt.IsZero(),
+	}
+	if !changedAt.IsZero() {
+		opts.Elapsed = now.Sub(changedAt)
+	}
+	if shouldSwitch(cur, cand, opts) {
+		return true, false
+	}
+	if !opts.IgnoreDwell && cur.RTT > 0 && cur.RTT < DirectDegradeHardRTT && !cur.IsLossDegraded() &&
+		!cand.IsLossDegraded() && cand.RTT < DirectDegradeHardRTT {
+		effMinDwell := minDwell
+		if effMinDwell <= 0 {
+			effMinDwell = DefaultMinDwell
+		}
+		if opts.Elapsed < effMinDwell {
+			return false, true
+		}
+	}
+	return false, false
+}
+
 // canSwitchToDetailed evaluates shouldSwitch and also reports when a false
 // result was blocked by an active MinDwell window (rather than candidate
 // RTT/loss quality).
@@ -754,33 +766,13 @@ func (pc *pathController) canSwitchToDetailed(cand pathSnapshot, curRTT time.Dur
 			return false, false
 		}
 	}
-	opts := switchOpts{
-		MinDwell:    minDwell,
-		IgnoreDwell: changedAt.IsZero(),
-	}
-	if !changedAt.IsZero() {
-		opts.Elapsed = now.Sub(changedAt)
-	}
 	cur := pathSnapshot{
 		Tier:     curTier,
 		Kind:     curKind,
 		RTT:      curRTT,
 		LossRate: curLossRate,
 	}
-	if shouldSwitch(cur, cand, opts) {
-		return true, false
-	}
-	if !opts.IgnoreDwell && cur.RTT > 0 && cur.RTT < DirectDegradeHardRTT && !cur.IsLossDegraded() &&
-		!cand.IsLossDegraded() && cand.RTT < DirectDegradeHardRTT {
-		effMinDwell := minDwell
-		if effMinDwell <= 0 {
-			effMinDwell = DefaultMinDwell
-		}
-		if opts.Elapsed < effMinDwell {
-			return false, true
-		}
-	}
-	return false, false
+	return evalSwitchDetailed(cur, cand, changedAt, minDwell, now)
 }
 
 func (pc *pathController) canDowngradeTo(info directDegradeInfo, cand pathSnapshot, minDwell time.Duration, now time.Time) bool {
@@ -801,44 +793,18 @@ func (pc *pathController) canDowngradeFromToDetailed(fromTier pathTier, info dir
 	if curKind == "" {
 		curKind = fromTier.String()
 	}
-	opts := switchOpts{
-		MinDwell:    minDwell,
-		IgnoreDwell: changedAt.IsZero(),
-	}
-	if !changedAt.IsZero() {
-		opts.Elapsed = now.Sub(changedAt)
-	}
 	cur := pathSnapshot{
 		Tier:    fromTier,
 		Kind:    curKind,
 		RTT:     info.rtt,
 		LossDeg: info.lossDegraded,
 	}
-	if shouldSwitch(cur, cand, opts) {
-		return true, false
-	}
-	if !opts.IgnoreDwell && cur.RTT > 0 && cur.RTT < DirectDegradeHardRTT && !cur.IsLossDegraded() &&
-		!cand.IsLossDegraded() && cand.RTT < DirectDegradeHardRTT {
-		effMinDwell := minDwell
-		if effMinDwell <= 0 {
-			effMinDwell = DefaultMinDwell
-		}
-		if opts.Elapsed < effMinDwell {
-			return false, true
-		}
-	}
-	return false, false
+	return evalSwitchDetailed(cur, cand, changedAt, minDwell, now)
 }
 
-func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {
-	if w == nil {
-		return nil
-	}
-	pc.mu.Lock()
-	defer pc.mu.Unlock()
+func (pc *pathController) applyWinnerRouteLocked(w *winner) pathTier {
 	newTier := tierForKind(w.kind)
 	pc.tier = newTier
-	pc.tierChangedAt = now
 	pc.routeKind = w.kind
 	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
@@ -851,6 +817,10 @@ func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {
 	pc.pendingUpgrade = false
 	pc.pendingUpgradeEpoch = 0
 	pc.upgradeFailStreak = 0
+	return newTier
+}
+
+func (pc *pathController) clearDirectDegradedLocked(newTier pathTier, now time.Time) {
 	if newTier == pathDirect {
 		pc.directDegraded = false
 		pc.degradedAt = time.Time{}
@@ -860,11 +830,26 @@ func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {
 	} else {
 		pc.lastDirectAt = time.Time{}
 	}
+}
+
+func (pc *pathController) publishOrParkLocked(w *winner) *winner {
 	if pc.linkDown {
 		pc.parkedRoute = w
 		return nil
 	}
 	return w
+}
+
+func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {
+	if w == nil {
+		return nil
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	newTier := pc.applyWinnerRouteLocked(w)
+	pc.tierChangedAt = now
+	pc.clearDirectDegradedLocked(newTier, now)
+	return pc.publishOrParkLocked(w)
 }
 
 // commitAltDirectDegrade commits a swap onto an alternate direct candidate
@@ -877,13 +862,8 @@ func (pc *pathController) commitAltDirectDegrade(w *winner, degradedAddr netip.A
 	}
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	newTier := tierForKind(w.kind)
-	pc.tier = newTier
+	newTier := pc.applyWinnerRouteLocked(w)
 	pc.tierChangedAt = now
-	pc.routeKind = w.kind
-	pc.routeAmp = w.amp
-	pc.activePeerRelay = ""
-	pc.peerRelayBoundEpoch = 0
 	if degradedAddr.IsValid() {
 		ap := netip.AddrPortFrom(degradedAddr.Addr().Unmap(), degradedAddr.Port())
 		if pc.degradedDirectAddrs == nil {
@@ -891,23 +871,8 @@ func (pc *pathController) commitAltDirectDegrade(w *winner, degradedAddr netip.A
 		}
 		pc.degradedDirectAddrs[ap] = now
 	}
-	pc.pendingUpgrade = false
-	pc.pendingUpgradeEpoch = 0
-	pc.upgradeFailStreak = 0
-	if newTier == pathDirect {
-		pc.directDegraded = false
-		pc.degradedAt = time.Time{}
-		pc.degradedRTT = 0
-		pc.degradedLoss = false
-		pc.lastDirectAt = now
-	} else {
-		pc.lastDirectAt = time.Time{}
-	}
-	if pc.linkDown {
-		pc.parkedRoute = w
-		return nil
-	}
-	return w
+	pc.clearDirectDegradedLocked(newTier, now)
+	return pc.publishOrParkLocked(w)
 }
 
 func (pc *pathController) commitDowngrade(w *winner, info directDegradeInfo, now time.Time) *winner {
@@ -916,31 +881,14 @@ func (pc *pathController) commitDowngrade(w *winner, info directDegradeInfo, now
 	}
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	newTier := tierForKind(w.kind)
-	pc.tier = newTier
+	pc.applyWinnerRouteLocked(w)
 	pc.tierChangedAt = now
-	pc.routeKind = w.kind
-	pc.routeAmp = w.amp
-	if newTier == pathPeerRelay {
-		pc.activePeerRelay = normalizePeerRelayName(w.relayName)
-		pc.peerRelayBoundEpoch = pc.roamEpoch
-	} else {
-		pc.activePeerRelay = ""
-		pc.peerRelayBoundEpoch = 0
-	}
-	pc.pendingUpgrade = false
-	pc.pendingUpgradeEpoch = 0
 	pc.directDegraded = true
 	pc.degradedAt = now
 	pc.degradedRTT = info.rtt
 	pc.degradedLoss = info.lossDegraded
 	pc.lastDirectAt = time.Time{}
-	pc.upgradeFailStreak = 0
-	if pc.linkDown {
-		pc.parkedRoute = w
-		return nil
-	}
-	return w
+	return pc.publishOrParkLocked(w)
 }
 
 func (pc *pathController) commitPeerRelayDegrade(w *winner, degradedRelay string, info directDegradeInfo, now time.Time) *winner {
@@ -949,43 +897,17 @@ func (pc *pathController) commitPeerRelayDegrade(w *winner, degradedRelay string
 	}
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	newTier := tierForKind(w.kind)
-	pc.tier = newTier
+	newTier := pc.applyWinnerRouteLocked(w)
 	pc.tierChangedAt = now
-	pc.routeKind = w.kind
-	pc.routeAmp = w.amp
-	activeName := normalizePeerRelayName(w.relayName)
-	if newTier == pathPeerRelay {
-		pc.activePeerRelay = activeName
-		pc.peerRelayBoundEpoch = pc.roamEpoch
-	} else {
-		pc.activePeerRelay = ""
-		pc.peerRelayBoundEpoch = 0
-	}
 	degradedRelay = normalizePeerRelayName(degradedRelay)
-	if degradedRelay != "" && (newTier != pathPeerRelay || activeName != degradedRelay) {
+	if degradedRelay != "" && (newTier != pathPeerRelay || pc.activePeerRelay != degradedRelay) {
 		if pc.degradedPeerRelays == nil {
 			pc.degradedPeerRelays = make(map[string]time.Time)
 		}
 		pc.degradedPeerRelays[degradedRelay] = now
 	}
-	pc.pendingUpgrade = false
-	pc.pendingUpgradeEpoch = 0
-	pc.upgradeFailStreak = 0
-	if newTier == pathDirect {
-		pc.directDegraded = false
-		pc.degradedAt = time.Time{}
-		pc.degradedRTT = 0
-		pc.degradedLoss = false
-		pc.lastDirectAt = now
-	} else {
-		pc.lastDirectAt = time.Time{}
-	}
-	if pc.linkDown {
-		pc.parkedRoute = w
-		return nil
-	}
-	return w
+	pc.clearDirectDegradedLocked(newTier, now)
+	return pc.publishOrParkLocked(w)
 }
 
 // commitHedgeFallback transitions the session onto the hedged relay route under
@@ -1035,33 +957,15 @@ func (pc *pathController) commitRedial(w *winner, park bool, now time.Time) {
 	}
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	newTier := tierForKind(w.kind)
-	pc.tier = newTier
-	pc.routeKind = w.kind
-	pc.routeAmp = w.amp
-	if newTier == pathPeerRelay {
-		pc.activePeerRelay = normalizePeerRelayName(w.relayName)
-		pc.peerRelayBoundEpoch = pc.roamEpoch
-	} else {
-		pc.activePeerRelay = ""
-		pc.peerRelayBoundEpoch = 0
-	}
-	pc.pendingUpgrade = false
-	pc.pendingUpgradeEpoch = 0
+	newTier := pc.applyWinnerRouteLocked(w)
 	if park {
 		pc.parkedRoute = w
 	}
-	pc.upgradeFailStreak = 0
+	pc.clearDirectDegradedLocked(newTier, now)
 	if newTier == pathDirect {
-		pc.directDegraded = false
-		pc.degradedAt = time.Time{}
-		pc.degradedRTT = 0
-		pc.degradedLoss = false
 		pc.tierChangedAt = now
-		pc.lastDirectAt = now
 	} else {
 		pc.tierChangedAt = time.Time{}
-		pc.lastDirectAt = time.Time{}
 	}
 }
 
