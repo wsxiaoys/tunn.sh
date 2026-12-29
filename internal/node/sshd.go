@@ -832,6 +832,8 @@ func (s *innerServer) serveConn(c net.Conn) {
 	s.mu.Lock()
 	s.connActive[sc] = ac
 	s.mu.Unlock()
+	var chanWG sync.WaitGroup
+	defer chanWG.Wait()
 	defer s.untrackConn(sc)
 	listener.OnConnRouteChange(c, func(newRoute string) {
 		s.updateSSHRoute(sc, newRoute)
@@ -857,7 +859,11 @@ func (s *innerServer) serveConn(c net.Conn) {
 	// fingerprint, so setKeys can revoke it — active or detached — when the
 	// key is removed. A bare (non-resume) conn has no VirtualConn to bind.
 	s.bindSSHResumeOwner(c, sc)
-	go handleGlobalRequests(reqs)
+	chanWG.Add(1)
+	go func() {
+		defer chanWG.Done()
+		handleGlobalRequests(reqs)
+	}()
 	for nc := range chans {
 		switch nc.ChannelType() {
 		case "session":
@@ -865,7 +871,11 @@ func (s *innerServer) serveConn(c net.Conn) {
 			if err != nil {
 				continue
 			}
-			go newSession(s, sc, ch, cs).serve(creqs)
+			chanWG.Add(1)
+			go func() {
+				defer chanWG.Done()
+				newSession(s, sc, ch, cs).serve(creqs)
+			}()
 		case "direct-tcpip":
 			go s.forward(nc, cs)
 		default:
