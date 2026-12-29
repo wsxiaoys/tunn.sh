@@ -22,7 +22,7 @@ Create a key in Secretive **without** checking *Require Authentication*:
 ```sshconfig
 Host tunn.sh *.tunn
   IdentityAgent ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
-  IdentityFile ~/.ssh/secretive-silent.pub
+  IdentityFile ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/PublicKeys/<key-id>.pub
   IdentitiesOnly yes
 ```
 
@@ -32,11 +32,23 @@ so agent key ordering never unexpectedly triggers the Touch ID key.
 
 > **What about Touch ID-gated keys?** Using a Touch ID key in Secretive is
 > possible, but avoiding prompt fatigue across `ssh tunn.sh info`,
-> `skills@tunn.sh`, peer SSH, and local AI agents requires carefully designing
-> your SSH config hierarchy (for example, `Match` blocks or `ControlPersist`).
-> Power users who want per-action biometric gating can tailor that in
-> `~/.ssh/config`; for everyone else, a notify-only Secure Enclave key is the
-> recommended setup.
+> `skills@tunn.sh`, peer SSH, and local AI agents requires either SSH
+> connection multiplexing (`ControlMaster` / `ControlPersist`) or a carefully
+> designed SSH config hierarchy. For most people, a notify-only Secure Enclave
+> key above is the recommended setup. If you prefer Touch ID, add
+> `ControlPersist` so one tap covers up to 8 hours (until the Mac sleeps or
+> changes networks):
+>
+> ```sshconfig
+> Host tunn.sh *.tunn
+>   IdentityAgent ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
+>   IdentityFile ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/PublicKeys/<key-id>.pub
+>   IdentitiesOnly yes
+>   ControlMaster auto
+>   ControlPath ~/.ssh/cm-%C
+>   ControlPersist 8h
+>   ServerAliveInterval 30
+> ```
 
 ## Other platforms & agents
 
