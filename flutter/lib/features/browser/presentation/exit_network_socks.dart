@@ -94,6 +94,7 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
       _roomController = roomController;
     }
     if (updateSocksProxy && !identical(_socksProxy, socksProxy)) {
+      _proxyGeneration += 1;
       _socksProxy = socksProxy;
       _startedTarget = null;
       _socksNodesSynced = null;
@@ -295,10 +296,12 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
       return false;
     }
     final beforeAddr = proxy.endpoint?.addr;
+    final generation = _proxyGeneration;
     unawaited(
       _runBackgroundSocksReset(
         proxy: proxy,
         beforeAddr: beforeAddr,
+        generation: generation,
         isStillCurrent: isStillCurrent,
       ),
     );
@@ -308,11 +311,16 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
   Future<void> _runBackgroundSocksReset({
     required BrowserSocksProxy proxy,
     required String? beforeAddr,
+    required int generation,
     required bool Function() isStillCurrent,
   }) async {
     try {
       final endpoint = await proxy.resetAsync();
-      if (_disposed || !isStillCurrent()) {
+      if (_disposed ||
+          !isStillCurrent() ||
+          _proxyGeneration != generation ||
+          !identical(_socksProxy, proxy) ||
+          !proxy.isRunning) {
         return;
       }
       if (beforeAddr != null && endpoint.addr != beforeAddr) {
@@ -358,6 +366,7 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
     final target = _currentRoomTarget()!;
     final previousTarget = _startedTarget;
     if (previousTarget != target) {
+      _proxyGeneration += 1;
       proxy.stop();
       _startedTarget = null;
       _socksNodesSynced = null;
