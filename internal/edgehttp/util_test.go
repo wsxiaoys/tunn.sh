@@ -188,3 +188,39 @@ func TestLimiterIPv6BucketingAndNormalization(t *testing.T) {
 		t.Fatalf("normalizeRateLimitKey(non-IP) = %q, want %q", got, "unknown-client")
 	}
 }
+
+func TestNormalizeRateLimitKey(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"ipv4 bare", "198.51.100.7", "198.51.100.7"},
+		{"ipv4 port", "198.51.100.7:54321", "198.51.100.7"},
+		{"ipv4 mapped ipv6", "::ffff:192.0.2.1", "192.0.2.1"},
+		{"ipv4 mapped ipv6 bracketed", "[::ffff:192.0.2.1]", "192.0.2.1"},
+		{"ipv4 mapped ipv6 bracketed port", "[::ffff:192.0.2.1]:443", "192.0.2.1"},
+		{"ipv4 mapped ipv6 zoned", "::ffff:192.0.2.1%eth0", "192.0.2.1"},
+		{"ipv6 bare", "2001:db8::1", "2001:db8::/64"},
+		{"ipv6 bracketed", "[2001:db8::1]", "2001:db8::/64"},
+		{"ipv6 bracketed whitespace", "  [2001:db8::1]  ", "2001:db8::/64"},
+		{"ipv6 bracketed zone", "[2001:db8::1%eth0]", "2001:db8::/64"},
+		{"ipv6 bracketed port", "[2001:db8::1]:8443", "2001:db8::/64"},
+		{"ipv6 bracketed zone port", "[2001:db8::1%eth0]:8443", "2001:db8::/64"},
+		{"ipv6 zone bare", "2001:db8::ffff%en0", "2001:db8::/64"},
+		{"non-ip bracketed preserved", "[not-an-ip]", "[not-an-ip]"},
+		{"non-ip trimmed", "  unknown-client  ", "unknown-client"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := normalizeRateLimitKey(tc.raw)
+			if got != tc.want {
+				t.Errorf("normalizeRateLimitKey(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+			if again := normalizeRateLimitKey(got); again != got {
+				t.Errorf("normalizeRateLimitKey(%q) not idempotent: got %q", got, again)
+			}
+		})
+	}
+}

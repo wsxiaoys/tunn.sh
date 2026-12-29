@@ -94,10 +94,11 @@ func sanitizeRequestHost(raw string) string {
 	h, port := host, ""
 	if sh, sp, err := net.SplitHostPort(host); err == nil {
 		h, port = sh, sp
-		p, perr := strconv.Atoi(port)
-		if perr != nil || p < 1 || p > 65535 {
+		p, perr := strconv.ParseUint(port, 10, 16)
+		if perr != nil || p == 0 {
 			return siteHost
 		}
+		port = strconv.FormatUint(p, 10)
 	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		h = host[1 : len(host)-1]
 	}
