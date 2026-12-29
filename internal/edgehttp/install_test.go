@@ -225,6 +225,8 @@ func TestRequestBaseURLSanitization(t *testing.T) {
 		{"whitespace rejected", "bad host", "https://tunn.sh"},
 		{"sub-delims rejected", "tunn.sh$(id)", "https://tunn.sh"},
 		{"invalid port rejected", "tunn.sh:99999", "https://tunn.sh"},
+		{"signed port rejected", "tunn.sh:+80", "https://tunn.sh"},
+		{"ipv6 signed port rejected", "[::1]:+443", "https://tunn.sh"},
 		{"bracketed IPv6 loopback uses http", "[::1]", "http://[::1]"},
 		{"bracketed IPv6 loopback with port uses http", "[::1]:8080", "http://[::1]:8080"},
 		{"valid custom host", "relay.example.com:8443", "https://relay.example.com:8443"},
