@@ -9,15 +9,22 @@ import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart'
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_connection_status.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_coordinator.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_reconnect_coordinator.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_connection_status.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_focus_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
 import 'package:vt/vt.dart';
+
+typedef _DetachedTransportSession = ({
+  StreamSubscription<String>? stdoutSub,
+  StreamSubscription<String>? stderrSub,
+  StreamSubscription<void>? doneSub,
+  SshTerminalSession? session,
+});
 
 /// Owns the live [SshTerminalSession] handle, stdout/stderr/done stream
 /// subscriptions, connection/disconnection lifecycle, roaming rehome, stream
@@ -158,8 +165,14 @@ class TerminalSessionTransport {
       if (_isDisposed() ||
           generation != _connectionGeneration ||
           _disconnecting) {
-        unawaited(session.close());
+        unawaited(_cancelQuietly(session.close));
         return;
+      }
+      if (_session != null ||
+          _stdoutSubscription != null ||
+          _stderrSubscription != null ||
+          _doneSubscription != null) {
+        unawaited(_closeDetached(_detachActiveSession()));
       }
       connectStopwatch.stop();
       _session = session;
@@ -177,35 +190,21 @@ class TerminalSessionTransport {
           .transform(const Utf8Decoder(allowMalformed: true))
           .listen(_io.writeTerminalOutput, onError: handleStreamError);
       _doneSubscription = session.done.asStream().listen((_) {
-        if (_getStatus() == TerminalConnectionStatus.connected &&
-            !_disconnecting) {
-          final closingLastTab = _ctrl.isClosingLastTab;
-          if (!closingLastTab && reconnect.userDisconnected) {
-            return;
-          }
-          _io.releaseResizeHold();
-          _io.disarmSilentReconnectReset();
-          if (closingLastTab) {
-            reconnect.onUserDisconnect();
-            _setStatus(
-              TerminalConnectionStatus.disconnected,
-              reason: 'last_tab_closed',
-            );
-            _ctrl.stopPolling();
-            _ctrl.clearStatus();
-            unawaited(resetFilesCache());
-            _onLastTabClosed();
-            return;
-          }
-          _setStatus(
-            TerminalConnectionStatus.disconnected,
-            reason: 'stream_closed',
-          );
-          _ctrl.stopPolling();
-          _ctrl.clearStatus();
-          unawaited(resetFilesCache());
-          _notifyStatus();
+        if (_isDisposed() ||
+            _getStatus() != TerminalConnectionStatus.connected ||
+            _disconnecting) {
+          return;
         }
+        if (!_ctrl.isClosingLastTab && reconnect.userDisconnected) {
+          return;
+        }
+        if (_teardownPassiveDrop(
+          status: TerminalConnectionStatus.disconnected,
+          reason: 'stream_closed',
+        )) {
+          return;
+        }
+        _notifyStatus();
       }, onError: handleStreamError);
 
       _setStatus(
@@ -305,53 +304,61 @@ class TerminalSessionTransport {
   Future<void> closeSession({String? reason}) async {
     final reconnect = _getReconnect();
     _connectionGeneration += 1;
-    _focus.onDisconnected();
-    _io.releaseResizeHold();
-    _io.disarmSilentReconnectReset();
+    final detached = _detachActiveSession();
 
     // Stop reporting a live session before the awaited work, so no listener can
     // observe "connected" with the session already gone.
     _setStatus(TerminalConnectionStatus.disconnected, reason: reason);
-    _notifyStatus();
-
     _ctrl.stopPolling();
     _ctrl.clearStatus(
       preservePendingNavigation:
           reason == 'reconnect' && reconnect.isSilentReconnect,
     );
+    _notifyStatus();
+
+    await _cancelQuietly(resetFilesCache);
+    await _closeDetached(detached);
+  }
+
+  /// Synchronously detaches the active session, its stream subscriptions,
+  /// route listener, focus connection state, and pending resize/reset timers,
+  /// returning the captured handles for asynchronous cancellation and closure.
+  _DetachedTransportSession _detachActiveSession() {
+    _focus.onDisconnected();
+    _io.releaseResizeHold();
+    _io.disarmSilentReconnectReset();
+    _io.cancelPendingResize();
     _firstStdoutRecordedForConnection = false;
     _sinceConnectedStopwatch = null;
-    try {
-      await resetFilesCache();
-    } on Object {
-      // The cache is being discarded; failing to release it must not abort the
-      // teardown.
-    }
-    _io.cancelPendingResize();
-    await _cancelQuietly(() => _stdoutSubscription?.cancel());
-    await _cancelQuietly(() => _stderrSubscription?.cancel());
-    await _cancelQuietly(() => _doneSubscription?.cancel());
+    _routeTracker.detach();
+    final detached = (
+      stdoutSub: _stdoutSubscription,
+      stderrSub: _stderrSubscription,
+      doneSub: _doneSubscription,
+      session: _session,
+    );
     _stdoutSubscription = null;
     _stderrSubscription = null;
     _doneSubscription = null;
-
-    _routeTracker.detach();
-
-    final session = _session;
     _session = null;
-    try {
-      await session?.close();
-    } on Object {
-      // A close failure must not block teardown; the transport is already
-      // being discarded.
-    }
+    return detached;
+  }
+
+  Future<void> _closeDetached(_DetachedTransportSession detached) async {
+    await _cancelQuietly(() => detached.stdoutSub?.cancel());
+    await _cancelQuietly(() => detached.stderrSub?.cancel());
+    await _cancelQuietly(() => detached.doneSub?.cancel());
+    await _cancelQuietly(() => detached.session?.close());
   }
 
   /// Awaits one teardown step, swallowing a failure: a subscription that
   /// refuses to cancel must not leave the session half-closed.
   Future<void> _cancelQuietly(Future<void>? Function() cancel) async {
     try {
-      await cancel();
+      final future = cancel();
+      if (future != null) {
+        await future;
+      }
     } on Object {
       // Best-effort: the session is being discarded either way.
     }
@@ -379,29 +386,41 @@ class TerminalSessionTransport {
     unawaited(roaming.rehome().catchError(handleStreamError));
   }
 
-  void handleStreamError(Object error, [StackTrace? stackTrace]) {
-    if (_isDisposed() || _getStatus() != TerminalConnectionStatus.connected) {
-      return;
-    }
+  bool _teardownPassiveDrop({
+    required TerminalConnectionStatus status,
+    required String reason,
+  }) {
     final closingLastTab = _ctrl.isClosingLastTab;
-    final reconnect = _getReconnect();
-    _io.releaseResizeHold();
-    _io.disarmSilentReconnectReset();
+    final detached = _detachActiveSession();
     _ctrl.stopPolling();
     _ctrl.clearStatus();
-    _firstStdoutRecordedForConnection = false;
-    _sinceConnectedStopwatch = null;
-    unawaited(resetFilesCache());
+    unawaited(_cancelQuietly(resetFilesCache));
     if (closingLastTab) {
-      reconnect.onUserDisconnect();
+      _getReconnect().onUserDisconnect();
       _setStatus(
         TerminalConnectionStatus.disconnected,
         reason: 'last_tab_closed',
       );
+      unawaited(_closeDetached(detached));
       _onLastTabClosed();
+      return true;
+    }
+    _setStatus(status, reason: reason);
+    unawaited(_closeDetached(detached));
+    return false;
+  }
+
+  void handleStreamError(Object error, [StackTrace? stackTrace]) {
+    if (_isDisposed() || _getStatus() != TerminalConnectionStatus.connected) {
       return;
     }
-    _setStatus(TerminalConnectionStatus.failed, reason: 'stream_error');
+    if (_teardownPassiveDrop(
+      status: TerminalConnectionStatus.failed,
+      reason: 'stream_error',
+    )) {
+      return;
+    }
+    final reconnect = _getReconnect();
     if (reconnect.userDisconnected) {
       _io.writeTerminal('\r\n$error\r\n');
       _notifyStatus();
@@ -434,14 +453,8 @@ class TerminalSessionTransport {
 
   void dispose() {
     _connectionGeneration += 1;
-    unawaited(resetFilesCache());
-    unawaited(_stdoutSubscription?.cancel());
-    unawaited(_stderrSubscription?.cancel());
-    unawaited(_doneSubscription?.cancel());
-    final session = _session;
-    _session = null;
-    if (session != null) {
-      unawaited(session.close());
-    }
+    final detached = _detachActiveSession();
+    unawaited(_cancelQuietly(resetFilesCache));
+    unawaited(_closeDetached(detached));
   }
 }
