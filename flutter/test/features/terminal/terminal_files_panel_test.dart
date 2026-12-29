@@ -902,6 +902,114 @@ void main() {
       expect(find.byType(TerminalFileViewer), findsOneWidget);
       expect(find.textContaining('recovered-file'), findsOneWidget);
     });
+
+    testWidgets(
+      'TerminalDiffViewerPage reloads when path, repo, relativePath, or staged changes on the same session',
+      (tester) async {
+        const repoA = '/home/dev/repo';
+        const repoB = '/home/dev/repo-b';
+        const changeA = GitChange(x: ' ', y: 'M', path: 'src/a.dart');
+        const changeB = GitChange(x: ' ', y: 'M', path: 'src/b.dart');
+        const changeBStaged = GitChange(x: 'M', y: ' ', path: 'src/b.dart');
+        final staleGate = Completer<ExecOutput>();
+
+        final env = _panelSession(
+          home: '/home/dev',
+          cwd: repoA,
+          pendingExec: {diffCmd(repoA, changeA, staged: false): staleGate.future},
+          execResults: {
+            diffCmd(repoA, changeB, staged: false): _execOut('@@ -1 +1 @@\n-old-b\n+fresh-unstaged-b\n'),
+            diffCmd(repoA, changeBStaged, staged: true): _execOut('@@ -1 +1 @@\n-old-b\n+fresh-staged-b\n'),
+            diffCmd(repoB, changeBStaged, staged: true): _execOut('@@ -1 +1 @@\n-old-repo-b\n+fresh-repo-b\n'),
+          },
+        );
+
+        Future<void> pumpDiff({
+          required String repo,
+          required String relativePath,
+          required bool staged,
+          bool settle = true,
+        }) async {
+          await pumpTerminalApp(
+            tester,
+            TerminalDiffViewerPage(
+              session: env.session,
+              palette: AppPalette.catppuccin,
+              brightness: Brightness.dark,
+              path: '$repo/$relativePath',
+              repo: repo,
+              relativePath: relativePath,
+              staged: staged,
+            ),
+            scaffold: false,
+          );
+          await (settle ? pumpTransition(tester) : tester.pump());
+        }
+
+        // Start loading diff A (kept pending to verify stale responses drop).
+        await pumpDiff(repo: repoA, relativePath: 'src/a.dart', staged: false, settle: false);
+        expect(find.byKey(const ValueKey('terminal-diff-loading')), findsOneWidget);
+
+        // Switch path/relativePath on the same session; fresh diff B loads.
+        await pumpDiff(repo: repoA, relativePath: 'src/b.dart', staged: false);
+        expect(find.text('b.dart'), findsOneWidget);
+        expect(find.textContaining('fresh-unstaged-b'), findsOneWidget);
+
+        // Late completion of diff A must not overwrite diff B.
+        staleGate.complete(_execOut('@@ -1 +1 @@\n-old-a\n+stale-a\n'));
+        await pumpTransition(tester);
+        expect(find.textContaining('stale-a'), findsNothing);
+        expect(find.textContaining('fresh-unstaged-b'), findsOneWidget);
+
+        // Toggle staged on the same session and file.
+        await pumpDiff(repo: repoA, relativePath: 'src/b.dart', staged: true);
+        expect(find.textContaining('Staged · ~/repo/src'), findsOneWidget);
+        expect(find.textContaining('fresh-staged-b'), findsOneWidget);
+        expect(find.textContaining('fresh-unstaged-b'), findsNothing);
+
+        // Switch repo on the same session.
+        await pumpDiff(repo: repoB, relativePath: 'src/b.dart', staged: true);
+        expect(find.textContaining('Staged · ~/repo-b/src'), findsOneWidget);
+        expect(find.textContaining('fresh-repo-b'), findsOneWidget);
+        expect(find.textContaining('fresh-staged-b'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'TerminalFileViewerPage fatal-error header shows Back, name, and subtitle without Insert-path and reloads on recovery',
+      (tester) async {
+        // Reconnect recovery from fatal error.
+        final reconnectEnv = docSession('a.txt', 'reconnected-body', connected: false, openSftpFailures: 1);
+        await _pumpViewerPage(tester, reconnectEnv.session, '/home/dev/docs/a.txt');
+        expect(find.textContaining(_kNotConnected), findsOneWidget);
+        expect(find.byTooltip('Back'), findsOneWidget);
+        expect(find.text('a.txt'), findsOneWidget);
+        expect(find.text('/home/dev/docs'), findsOneWidget);
+        expect(find.byTooltip('Insert path'), findsNothing);
+        expect(find.byTooltip('Float window'), findsNothing);
+
+        reconnectEnv.session.setConnected(true);
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('reconnected-body'), findsOneWidget);
+        expect(find.byTooltip('Insert path'), findsOneWidget);
+
+        // linkReconnecting recovery from fatal error.
+        final linkEnv = docSession('b.txt', 'link-recovered-body', linkReconnecting: true, openSftpFailures: 1);
+        await _pumpViewerPage(tester, linkEnv.session, '/home/dev/docs/b.txt');
+        expect(find.textContaining(_kNotConnected), findsOneWidget);
+        expect(find.byTooltip('Back'), findsOneWidget);
+        expect(find.text('b.txt'), findsOneWidget);
+        expect(find.text('/home/dev/docs'), findsOneWidget);
+        expect(find.byTooltip('Insert path'), findsNothing);
+
+        linkEnv.session.setLinkReconnecting(false);
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('link-recovered-body'), findsOneWidget);
+        expect(find.byTooltip('Insert path'), findsOneWidget);
+      },
+    );
   });
 }
 
