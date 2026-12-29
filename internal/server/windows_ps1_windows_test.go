@@ -37,90 +37,15 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 		t.Skipf("ssh not on PATH: %v", err)
 	}
 
-	// Build a real tunn-windows-<arch>.exe binary for the server to hand out.
-	clientsDir := t.TempDir()
-	clientName := fmt.Sprintf("tunn-windows-%s.exe", runtime.GOARCH)
-	builtClient := filepath.Join(clientsDir, clientName)
-	buildCmd := exec.Command("go", "build", "-o", builtClient, "../../cmd/tunn")
-	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build tunn.exe: %v\n%s", err, out)
-	}
-	wantSHA, err := selfupdate.FileSHA256(builtClient)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Bind an ephemeral loopback port and start a real tunn.sh SSH server.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	publicAddr := "127.0.0.1:" + port
-
-	srvDir := t.TempDir()
-	srv, err := New(Config{
-		Addr:        ln.Addr().String(),
-		Public:      publicAddr,
-		HostKeyPath: filepath.Join(srvDir, "host_ed25519"),
-		RoomsDir:    filepath.Join(srvDir, "rooms"),
-		ClientsDir:  clientsDir,
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
-	go func() { _ = srv.SSH.Serve(ln) }()
-
-	// Generate a throwaway caller SSH key and register it in a room so `install`
-	// and `download` succeed.
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sshPub, err := gossh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := srv.Mesh.Store.CreateRoom(store.KeyString(sshPub)); err != nil {
-		t.Fatalf("CreateRoom: %v", err)
-	}
-
-	keyDir := t.TempDir()
-	keyPath := filepath.Join(keyDir, "caller_ed25519")
-	pemBlock, err := gossh.MarshalPrivateKey(priv, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	restrictWindowsKeyACL(t, keyPath)
+	clientsDir, wantSHA := buildWindowsTunnClient(t)
+	srv, port := startWindowsSSHServer(t, clientsDir)
+	sshBase := enrollWindowsCallerKey(t, srv)
 
 	// Save and restore User PATH registry value so the test leaves the runner clean.
 	origUserPath := getWindowsUserPath(t)
 	t.Cleanup(func() { setWindowsUserPath(t, origUserPath) })
 
-	// Discover available PowerShell binaries: Windows PowerShell 5.1 and PS 7+.
-	var shells []struct {
-		name string
-		exe  string
-	}
-	for _, cand := range []struct{ name, bin string }{
-		{"powershell-5.1", "powershell.exe"},
-		{"pwsh-7", "pwsh.exe"},
-	} {
-		if p, err := exec.LookPath(cand.bin); err == nil {
-			shells = append(shells, struct{ name, exe string }{cand.name, p})
-		}
-	}
-	if len(shells) == 0 {
-		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
-	}
-
-	sshBase := fmt.Sprintf("ssh -i %s -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o BatchMode=yes", keyPath)
+	shells := discoverPowerShells(t)
 
 	for _, sh := range shells {
 		sh := sh
@@ -297,21 +222,7 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 // Windows PowerShell 5.1 and PowerShell 7+.
 func TestWindowsPS1ConnectScriptsParse(t *testing.T) {
 	t.Parallel()
-	var shells []struct {
-		name string
-		exe  string
-	}
-	for _, cand := range []struct{ name, bin string }{
-		{"powershell-5.1", "powershell.exe"},
-		{"pwsh-7", "pwsh.exe"},
-	} {
-		if p, err := exec.LookPath(cand.bin); err == nil {
-			shells = append(shells, struct{ name, exe string }{cand.name, p})
-		}
-	}
-	if len(shells) == 0 {
-		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
-	}
+	shells := discoverPowerShells(t)
 
 	clientsDir := t.TempDir()
 	for _, name := range []string{"tunn-windows-amd64.exe", "tunn-windows-arm64.exe"} {
@@ -319,7 +230,7 @@ func TestWindowsPS1ConnectScriptsParse(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cs, err := loadClientSet(clientsDir, "")
+	cs, err := loadClientSet("", clientsDir)
 	if err != nil {
 		t.Fatalf("loadClientSet: %v", err)
 	}
@@ -339,6 +250,14 @@ func TestWindowsPS1ConnectScriptsParse(t *testing.T) {
 		"keyless-connect-port":   keylessBootstrapScriptPS1(Public{Host: "example.com", Port: "2222"}, buildConnectRemoteCmd(connectOpts{ps1: true, foreground: true, shell: "echo {"})),
 		"keyless-install":        keylessBootstrapScriptPS1(pub, buildInstallRemoteCmd(true, true)),
 		"keyless-install-nodial": keylessBootstrapScriptPS1(pub, buildInstallRemoteCmd(false, true)),
+	}
+	for _, key := range []string{"bootstrap-ssh", "bootstrap-https-fg"} {
+		if scripts[key] == noClientScriptPS1 {
+			t.Fatalf("%s unexpectedly fell back to noClientScriptPS1", key)
+		}
+		if !strings.Contains(scripts[key], "connect --relay") {
+			t.Fatalf("%s missing 'connect --relay':\n%s", key, scripts[key])
+		}
 	}
 
 	for _, sh := range shells {
@@ -374,42 +293,8 @@ func TestWindowsPS1KeylessLive(t *testing.T) {
 		t.Skipf("ssh-keygen not on PATH: %v", err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	publicAddr := "127.0.0.1:" + port
-
-	srvDir := t.TempDir()
-	srv, err := New(Config{
-		Addr:        ln.Addr().String(),
-		Public:      publicAddr,
-		HostKeyPath: filepath.Join(srvDir, "host_ed25519"),
-		RoomsDir:    filepath.Join(srvDir, "rooms"),
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
-	go func() { _ = srv.SSH.Serve(ln) }()
-
-	var shells []struct {
-		name string
-		exe  string
-	}
-	for _, cand := range []struct{ name, bin string }{
-		{"powershell-5.1", "powershell.exe"},
-		{"pwsh-7", "pwsh.exe"},
-	} {
-		if p, err := exec.LookPath(cand.bin); err == nil {
-			shells = append(shells, struct{ name, exe string }{cand.name, p})
-		}
-	}
-	if len(shells) == 0 {
-		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
-	}
+	_, port := startWindowsSSHServer(t, "")
+	shells := discoverPowerShells(t)
 
 	keylessSSH := fmt.Sprintf("ssh -F NUL -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -p %s 127.0.0.1", port)
 	reexecSSH := "ssh -F NUL -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o BatchMode=yes"
@@ -555,19 +440,7 @@ func TestWindowsPS1UpgradeLive(t *testing.T) {
 		t.Skipf("ssh not on PATH: %v", err)
 	}
 
-	// Build a real tunn-windows-<arch>.exe binary for the server to hand out.
-	clientsDir := t.TempDir()
-	clientName := fmt.Sprintf("tunn-windows-%s.exe", runtime.GOARCH)
-	builtClient := filepath.Join(clientsDir, clientName)
-	buildCmd := exec.Command("go", "build", "-o", builtClient, "../../cmd/tunn")
-	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build tunn.exe: %v\n%s", err, out)
-	}
-	wantSHA, err := selfupdate.FileSHA256(builtClient)
-	if err != nil {
-		t.Fatal(err)
-	}
+	clientsDir, wantSHA := buildWindowsTunnClient(t)
 
 	// Build a tiny helper exe once to stand in as a stale existing tunn.exe.
 	// If executed, it writes a marker file named by TUNN_STALE_MARKER.
@@ -603,76 +476,14 @@ func main() {
 		t.Fatal(err)
 	}
 
-	// Bind an ephemeral loopback port and start a real tunn.sh SSH server.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	publicAddr := "127.0.0.1:" + port
-
-	srvDir := t.TempDir()
-	srv, err := New(Config{
-		Addr:        ln.Addr().String(),
-		Public:      publicAddr,
-		HostKeyPath: filepath.Join(srvDir, "host_ed25519"),
-		RoomsDir:    filepath.Join(srvDir, "rooms"),
-		ClientsDir:  clientsDir,
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
-	go func() { _ = srv.SSH.Serve(ln) }()
-
-	// Generate a throwaway room-owner SSH key so `install`, `download`, and
-	// `connect --ps1` all succeed against the in-process server.
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sshPub, err := gossh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := srv.Mesh.Store.CreateRoom(store.KeyString(sshPub)); err != nil {
-		t.Fatalf("CreateRoom: %v", err)
-	}
-
-	keyDir := t.TempDir()
-	keyPath := filepath.Join(keyDir, "caller_ed25519")
-	pemBlock, err := gossh.MarshalPrivateKey(priv, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	restrictWindowsKeyACL(t, keyPath)
+	srv, port := startWindowsSSHServer(t, clientsDir)
+	sshBase := enrollWindowsCallerKey(t, srv)
 
 	// Save and restore User PATH registry value so the test leaves the runner clean.
 	origUserPath := getWindowsUserPath(t)
 	t.Cleanup(func() { setWindowsUserPath(t, origUserPath) })
 
-	// Discover available PowerShell binaries: Windows PowerShell 5.1 and PS 7+.
-	var shells []struct {
-		name string
-		exe  string
-	}
-	for _, cand := range []struct{ name, bin string }{
-		{"powershell-5.1", "powershell.exe"},
-		{"pwsh-7", "pwsh.exe"},
-	} {
-		if p, err := exec.LookPath(cand.bin); err == nil {
-			shells = append(shells, struct{ name, exe string }{cand.name, p})
-		}
-	}
-	if len(shells) == 0 {
-		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
-	}
-
-	sshBase := fmt.Sprintf("ssh -i %s -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o BatchMode=yes", keyPath)
+	shells := discoverPowerShells(t)
 
 	listOldEntries := func(t *testing.T, cacheDir string) []string {
 		t.Helper()
@@ -849,6 +660,96 @@ func main() {
 	}
 }
 
+type psShell struct{ name, exe string }
+
+func discoverPowerShells(t *testing.T) []psShell {
+	t.Helper()
+	var shells []psShell
+	for _, cand := range []struct{ name, bin string }{
+		{"powershell-5.1", "powershell.exe"},
+		{"pwsh-7", "pwsh.exe"},
+	} {
+		if p, err := exec.LookPath(cand.bin); err == nil {
+			shells = append(shells, psShell{name: cand.name, exe: p})
+		}
+	}
+	if len(shells) == 0 {
+		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
+	}
+	return shells
+}
+
+func buildWindowsTunnClient(t *testing.T) (clientsDir, wantSHA string) {
+	t.Helper()
+	clientsDir = t.TempDir()
+	clientName := fmt.Sprintf("tunn-windows-%s.exe", runtime.GOARCH)
+	builtClient := filepath.Join(clientsDir, clientName)
+	buildCmd := exec.Command("go", "build", "-o", builtClient, "../../cmd/tunn")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build tunn.exe: %v\n%s", err, out)
+	}
+	var err error
+	wantSHA, err = selfupdate.FileSHA256(builtClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return clientsDir, wantSHA
+}
+
+func startWindowsSSHServer(t *testing.T, clientsDir string) (srv *Server, port string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	_, port, _ = net.SplitHostPort(ln.Addr().String())
+	publicAddr := "127.0.0.1:" + port
+
+	srvDir := t.TempDir()
+	srv, err = New(Config{
+		Addr:        ln.Addr().String(),
+		Public:      publicAddr,
+		HostKeyPath: filepath.Join(srvDir, "host_ed25519"),
+		RoomsDir:    filepath.Join(srvDir, "rooms"),
+		ClientsDir:  clientsDir,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	go func() { _ = srv.SSH.Serve(ln) }()
+	return srv, port
+}
+
+func enrollWindowsCallerKey(t *testing.T, srv *Server) (sshBase string) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := gossh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Mesh.Store.CreateRoom(store.KeyString(sshPub)); err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	keyDir := t.TempDir()
+	keyPath := filepath.Join(keyDir, "caller_ed25519")
+	pemBlock, err := gossh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restrictWindowsKeyACL(t, keyPath)
+	return fmt.Sprintf("ssh -i %s -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o BatchMode=yes", keyPath)
+}
+
 func runPSAllowError(psExe string, env []string, script string) (string, error) {
 	cmd := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.Env = env
@@ -1011,21 +912,7 @@ func replaceEnv(base []string, overrides map[string]string) []string {
 // USERPROFILE, and embedded-comment marker configs.
 func TestWindowsPS1BlockInstallerBOMAndReadOnlyCRLF(t *testing.T) {
 	t.Parallel()
-	var shells []struct {
-		name string
-		exe  string
-	}
-	for _, cand := range []struct{ name, bin string }{
-		{"powershell-5.1", "powershell.exe"},
-		{"pwsh-7", "pwsh.exe"},
-	} {
-		if p, err := exec.LookPath(cand.bin); err == nil {
-			shells = append(shells, struct{ name, exe string }{cand.name, p})
-		}
-	}
-	if len(shells) == 0 {
-		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
-	}
+	shells := discoverPowerShells(t)
 
 	encodeUTF16 := func(s string, le bool) []byte {
 		u16 := utf16.Encode([]rune(s))
@@ -1195,21 +1082,7 @@ func TestWindowsPS1UserPathExpandSZ(t *testing.T) {
 	origUserPath := getWindowsUserPath(t)
 	t.Cleanup(func() { setWindowsUserPath(t, origUserPath) })
 
-	var shells []struct {
-		name string
-		exe  string
-	}
-	for _, cand := range []struct{ name, bin string }{
-		{"powershell-5.1", "powershell.exe"},
-		{"pwsh-7", "pwsh.exe"},
-	} {
-		if p, err := exec.LookPath(cand.bin); err == nil {
-			shells = append(shells, struct{ name, exe string }{cand.name, p})
-		}
-	}
-	if len(shells) == 0 {
-		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
-	}
+	shells := discoverPowerShells(t)
 
 	for _, sh := range shells {
 		sh := sh
