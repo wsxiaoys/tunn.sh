@@ -3,7 +3,9 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strconv"
@@ -315,5 +317,277 @@ func TestSCPReadAckBounded(t *testing.T) {
 	err := scpReadAck(bufio.NewReaderSize(strings.NewReader(payload), 64))
 	if err == nil || !strings.Contains(err.Error(), "scp client error") || len(err.Error()) > 128 {
 		t.Fatalf("scpReadAck() = %v (len=%d), want bounded scp client error", err, len(err.Error()))
+	}
+}
+
+// Regression test for GHSA-2cq8-f6vp-3rjq (pkg/sftp < v1.13.13):
+// RequestServer previously registered handles in openRequests before
+// Request.open/opendir initialized Request.Method and reader/lister state.
+// Pipelining SSH_FXP_OPEN+SSH_FXP_READ or SSH_FXP_OPENDIR+SSH_FXP_READDIR
+// against the predicted sequential handle triggered a data race and panic
+// in the edge process.
+func TestSkillsSFTPPipelinedOpenReadRace(t *testing.T) {
+	t.Parallel()
+	f := newSkillsTestFixture(t)
+	want := skill.Markdown(f.room)
+
+	client := dialSSHAs(t, f.addr, "skills", f.device)
+	sess, err := client.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		t.Fatalf("StdinPipe: %v", err)
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := sess.RequestSubsystem("sftp"); err != nil {
+		t.Fatalf("RequestSubsystem(sftp): %v", err)
+	}
+
+	const (
+		fxpInit    byte = 1
+		fxpVersion byte = 2
+		fxpOpen    byte = 3
+		fxpClose   byte = 4
+		fxpRead    byte = 5
+		fxpOpendir byte = 11
+		fxpReaddir byte = 12
+		fxpStatus  byte = 101
+		fxpHandle  byte = 102
+		fxpData    byte = 103
+		fxpName    byte = 104
+
+		fxfRead uint32 = 0x00000001
+	)
+
+	frame := func(typ byte, body []byte) []byte {
+		pkt := make([]byte, 0, 5+len(body))
+		pkt = binary.BigEndian.AppendUint32(pkt, uint32(1+len(body)))
+		pkt = append(pkt, typ)
+		pkt = append(pkt, body...)
+		return pkt
+	}
+	appendStr := func(b []byte, s string) []byte {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(s)))
+		return append(b, s...)
+	}
+	readPkt := func(r io.Reader) (byte, []byte, error) {
+		var hdr [4]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return 0, nil, err
+		}
+		n := binary.BigEndian.Uint32(hdr[:])
+		if n < 1 || n > 1<<20 {
+			return 0, nil, fmt.Errorf("invalid sftp packet length %d", n)
+		}
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return 0, nil, err
+		}
+		return buf[0], buf[1:], nil
+	}
+	parseHandle := func(payload []byte) (string, error) {
+		if len(payload) < 8 {
+			return "", fmt.Errorf("short handle payload: %d", len(payload))
+		}
+		hlen := binary.BigEndian.Uint32(payload[4:8])
+		if len(payload) < 8+int(hlen) {
+			return "", fmt.Errorf("truncated handle payload: %d < %d", len(payload), 8+hlen)
+		}
+		return string(payload[8 : 8+hlen]), nil
+	}
+
+	// Handshake: SSH_FXP_INIT -> SSH_FXP_VERSION.
+	initBody := binary.BigEndian.AppendUint32(nil, 3)
+	if _, err := stdin.Write(frame(fxpInit, initBody)); err != nil {
+		t.Fatalf("write INIT: %v", err)
+	}
+	typ, _, err := readPkt(stdout)
+	if err != nil || typ != fxpVersion {
+		t.Fatalf("read VERSION = (%d, %v), want %d", typ, err, fxpVersion)
+	}
+
+	const (
+		rounds         = 32
+		pipelinedReads = 4
+	)
+	var reqID uint32 = 1
+	nextID := func() uint32 {
+		id := reqID
+		reqID++
+		return id
+	}
+	handleSeq := 0
+
+	// Phase 1: pipelined SSH_FXP_OPEN + SSH_FXP_READ against predicted handle.
+	for range rounds {
+		handleSeq++
+		predicted := strconv.Itoa(handleSeq)
+		openID := nextID()
+
+		var burst bytes.Buffer
+		openBody := binary.BigEndian.AppendUint32(nil, openID)
+		openBody = appendStr(openBody, "/tunn/SKILL.md")
+		openBody = binary.BigEndian.AppendUint32(openBody, fxfRead)
+		openBody = binary.BigEndian.AppendUint32(openBody, 0) // empty attrs
+		burst.Write(frame(fxpOpen, openBody))
+
+		readIDs := make(map[uint32]bool, pipelinedReads)
+		for range pipelinedReads {
+			rid := nextID()
+			readIDs[rid] = true
+			rb := binary.BigEndian.AppendUint32(nil, rid)
+			rb = appendStr(rb, predicted)
+			rb = binary.BigEndian.AppendUint64(rb, 0)
+			rb = binary.BigEndian.AppendUint32(rb, 64)
+			burst.Write(frame(fxpRead, rb))
+		}
+
+		if _, err := stdin.Write(burst.Bytes()); err != nil {
+			t.Fatalf("write OPEN+READ burst (round %d): %v", handleSeq, err)
+		}
+
+		var actualHandle string
+		for range 1 + pipelinedReads {
+			rt, payload, err := readPkt(stdout)
+			if err != nil {
+				t.Fatalf("read OPEN+READ reply (round %d): %v", handleSeq, err)
+			}
+			if len(payload) < 4 {
+				t.Fatalf("short reply payload: type=%d len=%d", rt, len(payload))
+			}
+			id := binary.BigEndian.Uint32(payload[:4])
+			switch {
+			case id == openID:
+				if rt != fxpHandle {
+					t.Fatalf("OPEN reply type = %d, want HANDLE (%d)", rt, fxpHandle)
+				}
+				actualHandle, err = parseHandle(payload)
+				if err != nil {
+					t.Fatalf("parseHandle: %v", err)
+				}
+			case readIDs[id]:
+				if rt != fxpData && rt != fxpStatus {
+					t.Fatalf("pipelined READ reply type = %d, want DATA or STATUS", rt)
+				}
+				if rt == fxpData && len(payload) >= 8 {
+					dlen := binary.BigEndian.Uint32(payload[4:8])
+					if len(payload) < 8+int(dlen) {
+						t.Fatalf("truncated DATA payload: %d < %d", len(payload), 8+dlen)
+					}
+					got := string(payload[8 : 8+dlen])
+					if !strings.HasPrefix(want, got) {
+						t.Fatalf("pipelined READ data %q is not prefix of SKILL.md", got)
+					}
+				}
+			default:
+				t.Fatalf("unexpected reply id %d (type %d)", id, rt)
+			}
+		}
+
+		closeID := nextID()
+		cb := binary.BigEndian.AppendUint32(nil, closeID)
+		cb = appendStr(cb, actualHandle)
+		if _, err := stdin.Write(frame(fxpClose, cb)); err != nil {
+			t.Fatalf("write CLOSE: %v", err)
+		}
+		rt, _, err := readPkt(stdout)
+		if err != nil || rt != fxpStatus {
+			t.Fatalf("CLOSE reply = (%d, %v), want STATUS", rt, err)
+		}
+	}
+
+	// Phase 2: pipelined SSH_FXP_OPENDIR + SSH_FXP_READDIR against predicted handle.
+	for range rounds {
+		handleSeq++
+		predicted := strconv.Itoa(handleSeq)
+		openID := nextID()
+
+		var burst bytes.Buffer
+		openBody := binary.BigEndian.AppendUint32(nil, openID)
+		openBody = appendStr(openBody, "/tunn")
+		burst.Write(frame(fxpOpendir, openBody))
+
+		readIDs := make(map[uint32]bool, pipelinedReads)
+		for range pipelinedReads {
+			rid := nextID()
+			readIDs[rid] = true
+			rb := binary.BigEndian.AppendUint32(nil, rid)
+			rb = appendStr(rb, predicted)
+			burst.Write(frame(fxpReaddir, rb))
+		}
+
+		if _, err := stdin.Write(burst.Bytes()); err != nil {
+			t.Fatalf("write OPENDIR+READDIR burst (round %d): %v", handleSeq, err)
+		}
+
+		var actualHandle string
+		for range 1 + pipelinedReads {
+			rt, payload, err := readPkt(stdout)
+			if err != nil {
+				t.Fatalf("read OPENDIR+READDIR reply (round %d): %v", handleSeq, err)
+			}
+			if len(payload) < 4 {
+				t.Fatalf("short reply payload: type=%d len=%d", rt, len(payload))
+			}
+			id := binary.BigEndian.Uint32(payload[:4])
+			switch {
+			case id == openID:
+				if rt != fxpHandle {
+					t.Fatalf("OPENDIR reply type = %d, want HANDLE (%d)", rt, fxpHandle)
+				}
+				actualHandle, err = parseHandle(payload)
+				if err != nil {
+					t.Fatalf("parseHandle: %v", err)
+				}
+			case readIDs[id]:
+				if rt != fxpName && rt != fxpStatus {
+					t.Fatalf("pipelined READDIR reply type = %d, want NAME or STATUS", rt)
+				}
+			default:
+				t.Fatalf("unexpected reply id %d (type %d)", id, rt)
+			}
+		}
+
+		closeID := nextID()
+		cb := binary.BigEndian.AppendUint32(nil, closeID)
+		cb = appendStr(cb, actualHandle)
+		if _, err := stdin.Write(frame(fxpClose, cb)); err != nil {
+			t.Fatalf("write CLOSE: %v", err)
+		}
+		rt, _, err := readPkt(stdout)
+		if err != nil || rt != fxpStatus {
+			t.Fatalf("CLOSE reply = (%d, %v), want STATUS", rt, err)
+		}
+	}
+
+	if err := stdin.Close(); err != nil {
+		t.Fatalf("stdin.Close: %v", err)
+	}
+	if _, err := io.Copy(io.Discard, stdout); err != nil {
+		t.Fatalf("drain sftp stdout: %v", err)
+	}
+	_ = sess.Close()
+
+	// Confirm the edge server remains healthy for subsequent SFTP clients.
+	sc, err := sftp.NewClient(dialSSHAs(t, f.addr, "skills", f.device))
+	if err != nil {
+		t.Fatalf("post-burst sftp.NewClient: %v", err)
+	}
+	defer sc.Close()
+	rf, err := sc.Open("/tunn/SKILL.md")
+	if err != nil {
+		t.Fatalf("post-burst Open: %v", err)
+	}
+	got, err := io.ReadAll(rf)
+	_ = rf.Close()
+	if err != nil || string(got) != want {
+		t.Fatalf("post-burst SKILL.md mismatch: err=%v len=%d", err, len(got))
 	}
 }
