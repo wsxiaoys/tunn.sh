@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -176,15 +177,73 @@ func expandHomePath(raw, home string) string {
 	return raw
 }
 
-func expandSSHPath(raw, home string, getenv func(string) string) string {
+func replacePercentPercent(s string) string {
+	if !strings.Contains(s, "%%") {
+		return s
+	}
+	return strings.ReplaceAll(s, "%%", "%")
+}
+
+func expandBracedEnv(s string, getenv func(string) string) string {
+	if getenv == nil || !strings.Contains(s, "${") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if i+1 < len(s) && s[i] == '$' && s[i+1] == '{' {
+			if end := strings.IndexByte(s[i+2:], '}'); end > 0 {
+				b.WriteString(getenv(s[i+2 : i+2+end]))
+				i += 2 + end + 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+// expandSSHPath expands OpenSSH IdentityFile path tokens: leading ~, leading
+// %d / %d/ / %d\, and %% -> %. It intentionally does NOT expand $VAR or
+// ${ENV}, preserving literal $ characters in Windows/Unix paths.
+func expandSSHPath(raw, home string) string {
 	if raw == "" {
 		return ""
 	}
-	expanded := os.Expand(raw, getenv)
+	if raw == "~" || raw == "%d" {
+		if home != "" {
+			return home
+		}
+		return raw
+	}
+	if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) {
+		rest := replacePercentPercent(raw[2:])
+		if home != "" {
+			return filepath.Join(home, filepath.FromSlash(strings.ReplaceAll(rest, `\`, "/")))
+		}
+		return raw[:2] + rest
+	}
+	if strings.HasPrefix(raw, "%d/") || strings.HasPrefix(raw, `%d\`) {
+		rest := replacePercentPercent(raw[3:])
+		if home != "" {
+			return filepath.Join(home, filepath.FromSlash(strings.ReplaceAll(rest, `\`, "/")))
+		}
+		return raw[:3] + rest
+	}
+	return replacePercentPercent(raw)
+}
+
+// expandIdentityAgentPath expands OpenSSH IdentityAgent syntax: braced ${ENV}
+// references (not bare $VAR), followed by ~, leading %d, and %%.
+func expandIdentityAgentPath(raw, home string, getenv func(string) string) string {
+	if raw == "" {
+		return ""
+	}
+	expanded := expandBracedEnv(raw, getenv)
 	if expanded == "" {
 		return ""
 	}
-	return expandHomePath(expanded, home)
+	return expandSSHPath(expanded, home)
 }
 
 func resolveIdentityAgentPath(cfg SSHGConfig, home string, getenv func(string) string) string {
@@ -196,7 +255,7 @@ func resolveIdentityAgentPath(cfg SSHGConfig, home string, getenv func(string) s
 		if val == "SSH_AUTH_SOCK" {
 			return strings.TrimSpace(getenv("SSH_AUTH_SOCK"))
 		}
-		return expandSSHPath(val, home, getenv)
+		return expandIdentityAgentPath(val, home, getenv)
 	}
 	if sock := strings.TrimSpace(getenv("SSH_AUTH_SOCK")); sock != "" {
 		return sock
@@ -213,12 +272,38 @@ type resolvedSigner struct {
 	fromAgent bool
 }
 
+// agentListTimeout caps how long ResolveCallerSigners waits for an ssh-agent
+// to dial and reply to List()/Signers() before abandoning the wedged agent so
+// fallback to on-disk IdentityFile retains budget within callers such as
+// exit.DialSession (dialSessionAuthTimeout).
+var agentListTimeout = 2 * time.Second
+
+type onceRWC struct {
+	rwc  io.ReadWriteCloser
+	once sync.Once
+	err  error
+}
+
+func newOnceRWC(rwc io.ReadWriteCloser) *onceRWC {
+	return &onceRWC{rwc: rwc}
+}
+
+func (o *onceRWC) Read(p []byte) (int, error)  { return o.rwc.Read(p) }
+func (o *onceRWC) Write(p []byte) (int, error) { return o.rwc.Write(p) }
+func (o *onceRWC) Close() error {
+	o.once.Do(func() {
+		o.err = o.rwc.Close()
+	})
+	return o.err
+}
+
 type agentPool struct {
 	ctx     context.Context
 	addr    string
 	dial    func(ctx context.Context, addr string) (io.ReadWriteCloser, error)
 	dialed  bool
 	conn    io.ReadWriteCloser
+	stopCtx func() bool
 	signers []ssh.Signer
 }
 
@@ -227,19 +312,49 @@ func (a *agentPool) load() []ssh.Signer {
 		return a.signers
 	}
 	a.dialed = true
-	if a.addr == "" || a.dial == nil {
+	if a.addr == "" || a.dial == nil || a.ctx.Err() != nil {
 		return nil
 	}
-	rwc, err := a.dial(a.ctx, a.addr)
+
+	listTimeout := agentListTimeout
+	if dl, ok := a.ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return nil
+		}
+		if half := rem / 2; half < listTimeout {
+			listTimeout = half
+		}
+	}
+	listCtx, listCancel := context.WithTimeout(a.ctx, listTimeout)
+	defer listCancel()
+
+	rwc, err := a.dial(listCtx, a.addr)
 	if err != nil || rwc == nil {
 		return nil
 	}
-	signers, err := agent.NewClient(rwc).Signers()
-	if err != nil || len(signers) == 0 {
-		_ = rwc.Close()
+	closer := newOnceRWC(rwc)
+
+	stopList := context.AfterFunc(listCtx, func() {
+		_ = closer.Close()
+	})
+	signers, err := agent.NewClient(closer).Signers()
+	if !stopList() {
+		_ = closer.Close()
 		return nil
 	}
-	a.conn = rwc
+	if err != nil || len(signers) == 0 {
+		_ = closer.Close()
+		return nil
+	}
+
+	// Bind retained agent connection teardown to the caller's ctx so a stalled
+	// signer.Sign() (e.g. wedged third-party agent or unconfirmed hardware
+	// prompt) unblocks promptly on ctx cancellation or deadline.
+	a.stopCtx = context.AfterFunc(a.ctx, func() {
+		_ = closer.Close()
+	})
+	a.conn = closer
 	a.signers = signers
 	return a.signers
 }
@@ -258,6 +373,10 @@ func (a *agentPool) match(pub ssh.PublicKey) (ssh.Signer, bool) {
 }
 
 func (a *agentPool) closeNow() {
+	if a.stopCtx != nil {
+		a.stopCtx()
+		a.stopCtx = nil
+	}
 	if a.conn != nil {
 		_ = a.conn.Close()
 		a.conn = nil
@@ -280,10 +399,15 @@ func (a *agentPool) finalizeCleanup(kept []resolvedSigner) func() {
 		return func() {}
 	}
 	conn := a.conn
+	stopCtx := a.stopCtx
 	a.conn = nil
+	a.stopCtx = nil
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			if stopCtx != nil {
+				stopCtx()
+			}
 			_ = conn.Close()
 		})
 	}
@@ -402,6 +526,9 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, func() {}, err
+	}
 	getenv := opts.Getenv
 	if getenv == nil {
 		getenv = os.Getenv
@@ -496,6 +623,10 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 			seenPub[keyBlob] = struct{}{}
 			kept = append(kept, res)
 		}
+		if err := ctx.Err(); err != nil {
+			ag.closeNow()
+			return nil, func() {}, err
+		}
 		if len(kept) == 0 {
 			ag.closeNow()
 			if passError != nil {
@@ -525,7 +656,7 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 	seenPaths := make(map[string]struct{}, len(rawIdentityFiles))
 	var identityPaths []string
 	for _, raw := range rawIdentityFiles {
-		p := expandSSHPath(strings.TrimSpace(raw), home, getenv)
+		p := expandSSHPath(strings.TrimSpace(raw), home)
 		if p == "" {
 			continue
 		}
@@ -554,6 +685,10 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 			}
 			seenPub[keyBlob] = struct{}{}
 			kept = append(kept, res)
+		}
+		if err := ctx.Err(); err != nil {
+			ag.closeNow()
+			return nil, func() {}, err
 		}
 		if len(kept) == 0 {
 			ag.closeNow()
@@ -674,6 +809,10 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 	combined = append(combined, tier3Files...)
 	combined = append(combined, tier4SKAgent...)
 
+	if err := ctx.Err(); err != nil {
+		ag.closeNow()
+		return nil, func() {}, err
+	}
 	if len(combined) == 0 {
 		ag.closeNow()
 		return nil, func() {}, errors.New("ssh443: no SSH identity (ssh-agent, -i, or ~/.ssh/id_ed25519)")

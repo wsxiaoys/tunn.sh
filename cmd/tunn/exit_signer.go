@@ -42,6 +42,9 @@ func newDesktopExitSignerSourceWithDeps(relay string, deps exitSignerDeps) exit.
 			Getenv:     deps.Getenv,
 		})
 		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, func() {}, ctx.Err()
+			}
 			return nil, func() {}, errors.New("exit: no usable SSH signers found")
 		}
 		return signers, cleanup, nil

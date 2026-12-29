@@ -259,3 +259,243 @@ func TestProxyAutoWithOptionsReportsTransportAndSplices(t *testing.T) {
 		t.Fatalf("transport report = %q, want 443", got)
 	}
 }
+
+func startTest443BannerRelay(t *testing.T, banner string) (wsURL, keyPath string) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath = writeTestKey(t, priv, nil)
+	sg, err := SignersFromEnv(keyPath)
+	if err != nil || len(sg) == 0 {
+		t.Fatalf("SignersFromEnv: %v", err)
+	}
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateRoom(store.KeyString(sg[0].PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(edgehttp.New(edgehttp.Config{
+		Mesh: mesh.New(st),
+		HandleSSH: func(c net.Conn) {
+			defer c.Close()
+			_, _ = io.WriteString(c, banner)
+		},
+	}).Handler())
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http"), keyPath
+}
+
+// TestDialAutoWithOptionsMiddlebox22Fallback verifies that L7 middleboxes that
+// complete TCP SYN-ACK on :22 and then silently blackhole, emit an HTTP
+// captive-portal redirect, immediately RST/close, or send a short non-SSH
+// prefix all cleanly fall back to :443 WSS.
+func TestDialAutoWithOptionsMiddlebox22Fallback(t *testing.T) {
+	wsURL, keyPath := startTest443BannerRelay(t, "SSH-2.0-via443-middlebox\r\n")
+
+	cases := []struct {
+		name     string
+		handle22 func(c net.Conn, release <-chan struct{})
+		maxDur   time.Duration
+	}{
+		{
+			name: "silent_l7_blackhole",
+			handle22: func(c net.Conn, release <-chan struct{}) {
+				defer c.Close()
+				<-release
+			},
+			maxDur: 1500 * time.Millisecond,
+		},
+		{
+			name: "http_captive_portal",
+			handle22: func(c net.Conn, _ <-chan struct{}) {
+				defer c.Close()
+				_, _ = io.WriteString(c, "HTTP/1.1 302 Found\r\nLocation: http://portal.local/\r\n\r\n")
+			},
+			maxDur: 600 * time.Millisecond,
+		},
+		{
+			name: "immediate_rst_or_close",
+			handle22: func(c net.Conn, _ <-chan struct{}) {
+				if tc, ok := c.(*net.TCPConn); ok {
+					_ = tc.SetLinger(0)
+				}
+				_ = c.Close()
+			},
+			maxDur: 600 * time.Millisecond,
+		},
+		{
+			name: "short_non_ssh_then_eof",
+			handle22: func(c net.Conn, _ <-chan struct{}) {
+				defer c.Close()
+				_, _ = io.WriteString(c, "HI")
+			},
+			maxDur: 600 * time.Millisecond,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			release := make(chan struct{})
+			defer close(release)
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go tc.handle22(c, release)
+				}
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			start := time.Now()
+			conn, usedWS, err := DialAutoWithOptions(ctx, ln.Addr().String(), wsURL, DialOptions{
+				Identities: []string{keyPath},
+			})
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("DialAutoWithOptions(%s): %v", tc.name, err)
+			}
+			defer conn.Close()
+			if !usedWS {
+				t.Fatalf("%s: usedWS = false, want true", tc.name)
+			}
+			if elapsed > tc.maxDur {
+				t.Fatalf("%s: fallback took %v, want <= %v", tc.name, elapsed, tc.maxDur)
+			}
+			got, err := io.ReadAll(conn)
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			if string(got) != "SSH-2.0-via443-middlebox\r\n" {
+				t.Fatalf("banner = %q, want SSH-2.0-via443-middlebox", got)
+			}
+		})
+	}
+}
+
+// TestDialAutoWithOptionsHealthyHighRTT22Wins verifies that a healthy high-RTT
+// :22 SSH server delivering its banner after 320ms (past SSH443AutoHeadStart)
+// is not falsely preempted by :443 and delivers the exact intact SSH-2.0-...
+// stream via prependConn.
+func TestDialAutoWithOptionsHealthyHighRTT22Wins(t *testing.T) {
+	wsURL, keyPath := startTest443BannerRelay(t, "SSH-2.0-via443-should-lose\r\n")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var accepted atomic.Int32
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		accepted.Add(1)
+		defer c.Close()
+		time.Sleep(320 * time.Millisecond)
+		// Send fragmented banner to exercise prependConn replay across partial reads.
+		_, _ = io.WriteString(c, "SS")
+		time.Sleep(10 * time.Millisecond)
+		_, _ = io.WriteString(c, "H-2.0-highrtt-via22\r\n")
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, usedWS, err := DialAutoWithOptions(ctx, ln.Addr().String(), wsURL, DialOptions{
+		Identities: []string{keyPath},
+	})
+	if err != nil {
+		t.Fatalf("DialAutoWithOptions: %v", err)
+	}
+	defer conn.Close()
+	if usedWS {
+		t.Fatal("usedWS = true, want false (healthy high-RTT :22 should win over :443)")
+	}
+	if accepted.Load() != 1 {
+		t.Fatalf("accepted = %d, want 1", accepted.Load())
+	}
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(got) != "SSH-2.0-highrtt-via22\r\n" {
+		t.Fatalf("stream = %q, want SSH-2.0-highrtt-via22\\r\\n", got)
+	}
+}
+
+func TestPrependConnReplayAndKeepAlive(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.WriteString(c, "SSH-")
+		time.Sleep(10 * time.Millisecond)
+		_, _ = io.WriteString(c, "2.0-OpenSSH_9.9\r\nEXTRA")
+	}()
+
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := verifySSHBanner(context.Background(), raw)
+	if err != nil {
+		t.Fatalf("verifySSHBanner: %v", err)
+	}
+	defer verified.Close()
+
+	// KeepAlive forwarding to underlying *net.TCPConn must succeed.
+	kc, ok := verified.(interface {
+		SetKeepAlive(bool) error
+		SetKeepAlivePeriod(time.Duration) error
+	})
+	if !ok {
+		t.Fatal("verified conn does not implement SetKeepAlive/SetKeepAlivePeriod")
+	}
+	if err := kc.SetKeepAlive(true); err != nil {
+		t.Fatalf("SetKeepAlive: %v", err)
+	}
+	if err := kc.SetKeepAlivePeriod(30 * time.Second); err != nil {
+		t.Fatalf("SetKeepAlivePeriod: %v", err)
+	}
+
+	// Read 2 bytes at a time across the prepended prefix and trailing stream.
+	var out bytes.Buffer
+	chunk := make([]byte, 2)
+	for {
+		n, err := verified.Read(chunk)
+		if n > 0 {
+			out.Write(chunk[:n])
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+	}
+	want := "SSH-2.0-OpenSSH_9.9\r\nEXTRA"
+	if out.String() != want {
+		t.Fatalf("replayed stream = %q, want %q", out.String(), want)
+	}
+}
