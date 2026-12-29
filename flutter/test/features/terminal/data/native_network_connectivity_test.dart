@@ -426,4 +426,208 @@ void main() {
     expect(factoryCalls, 0);
     await connectivity.dispose();
   });
+
+  test('dispose delivers onDone to active subscribers, cancels upstream subscriptions, and is idempotent', () async {
+    var pathCancels = 0;
+    var ifCancels = 0;
+    final pathController = StreamController<BridgeNetworkPathSnapshot>(
+      onCancel: () => pathCancels++,
+    );
+    final ifController = StreamController<BridgeNetworkInterfacesSnapshot>(
+      onCancel: () => ifCancels++,
+    );
+    final connectivity = NativeNetworkConnectivity(
+      pathStreamFactory: () => pathController.stream,
+      interfacesStreamFactory: () => ifController.stream,
+      onInterfacesChanged: (_) {},
+    );
+    connectivity.startInterfaceSync();
+
+    final done = Completer<void>();
+    final events = <void>[];
+    connectivity.onNetworkChanged.listen(
+      events.add,
+      onDone: done.complete,
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    await connectivity.dispose();
+    await done.future;
+
+    expect(events, isEmpty);
+    expect(pathCancels, 1);
+    expect(ifCancels, 1);
+
+    // Calling dispose again is a safe no-op.
+    await connectivity.dispose();
+    expect(pathCancels, 1);
+    expect(ifCancels, 1);
+
+    await pathController.close();
+    await ifController.close();
+  });
+
+  test('onNetworkChanged after dispose returns a broadcast empty stream without invoking pathStreamFactory', () async {
+    var pathFactoryCalls = 0;
+    final connectivity = NativeNetworkConnectivity(
+      pathStreamFactory: () {
+        pathFactoryCalls++;
+        return const Stream<BridgeNetworkPathSnapshot>.empty();
+      },
+    );
+
+    await connectivity.dispose();
+
+    final stream = connectivity.onNetworkChanged;
+    expect(stream.isBroadcast, isTrue);
+
+    final done = Completer<void>();
+    final events = <void>[];
+    stream.listen(events.add, onDone: done.complete);
+    await done.future;
+
+    expect(events, isEmpty);
+    expect(pathFactoryCalls, 0);
+  });
+
+  test('buffered path and interface events arriving after dispose do not emit or invoke onInterfacesChanged', () async {
+    final pathStream = _LateDeliveryStream<BridgeNetworkPathSnapshot>();
+    final ifStream = _LateDeliveryStream<BridgeNetworkInterfacesSnapshot>();
+    final ifaceSnapshots = <String>[];
+    final networkEvents = <void>[];
+    final networkErrors = <Object>[];
+
+    final connectivity = NativeNetworkConnectivity(
+      pathStreamFactory: () => pathStream,
+      interfacesStreamFactory: () => ifStream,
+      onInterfacesChanged: ifaceSnapshots.add,
+    );
+    connectivity.startInterfaceSync();
+
+    final done = Completer<void>();
+    connectivity.onNetworkChanged.listen(
+      networkEvents.add,
+      onError: networkErrors.add,
+      onDone: done.complete,
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    // Seed baseline so a subsequent distinct snapshot would emit if not disposed.
+    pathStream.emit(
+      BridgeNetworkPathSnapshot(
+        status: BridgeNetworkPathStatus.satisfied,
+        primaryInterface: 'en0:wifi',
+        interfaces: ['en0:wifi'],
+        gateways: ['192.168.1.1'],
+        isExpensive: false,
+        isConstrained: false,
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(networkEvents, isEmpty);
+
+    await connectivity.dispose();
+    await done.future;
+    expect(pathStream.cancelled, isTrue);
+    expect(ifStream.cancelled, isTrue);
+
+    // Simulate buffered native events arriving after dispose.
+    pathStream.emit(
+      BridgeNetworkPathSnapshot(
+        status: BridgeNetworkPathStatus.satisfied,
+        primaryInterface: 'pdp_ip0:cellular',
+        interfaces: ['pdp_ip0:cellular'],
+        gateways: ['10.0.0.1'],
+        isExpensive: true,
+        isConstrained: false,
+        interfacesSnapshot: BridgeNetworkInterfacesSnapshot(
+          interfaces: [
+            BridgeNetworkInterface(
+              name: 'rmnet0',
+              addrs: ['10.0.0.2/24'],
+              isDefault: true,
+              isUp: true,
+              isLoopback: false,
+              isPointToPoint: false,
+            ),
+          ],
+        ),
+      ),
+    );
+    pathStream.emitError(StateError('late native error'), StackTrace.empty);
+    ifStream.emit(
+      BridgeNetworkInterfacesSnapshot(
+        interfaces: [
+          BridgeNetworkInterface(
+            name: 'wlan0',
+            addrs: ['192.168.1.50/24'],
+            isDefault: true,
+            isUp: true,
+            isLoopback: false,
+            isPointToPoint: false,
+          ),
+        ],
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    expect(networkEvents, isEmpty);
+    expect(networkErrors, isEmpty);
+    expect(ifaceSnapshots, isEmpty);
+  });
+}
+
+class _LateDeliveryStream<T> extends Stream<T> {
+  void Function(T)? _onData;
+  void Function(Object, StackTrace)? _onError;
+  bool cancelled = false;
+
+  void emit(T event) => _onData?.call(event);
+
+  void emitError(Object error, StackTrace stackTrace) =>
+      _onError?.call(error, stackTrace);
+
+  @override
+  StreamSubscription<T> listen(
+    void Function(T event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    _onData = onData;
+    if (onError is void Function(Object, StackTrace)) {
+      _onError = onError;
+    }
+    return _LateDeliverySubscription<T>(() => cancelled = true);
+  }
+}
+
+class _LateDeliverySubscription<T> implements StreamSubscription<T> {
+  _LateDeliverySubscription(this._onCancel);
+
+  final void Function() _onCancel;
+
+  @override
+  Future<void> cancel() async => _onCancel();
+
+  @override
+  void onData(void Function(T data)? handleData) {}
+
+  @override
+  void onDone(void Function()? handleDone) {}
+
+  @override
+  void onError(Function? handleError) {}
+
+  @override
+  void pause([Future<void>? resumeSignal]) {}
+
+  @override
+  void resume() {}
+
+  @override
+  bool get isPaused => false;
+
+  @override
+  Future<E> asFuture<E>([E? futureValue]) => Completer<E>().future;
 }

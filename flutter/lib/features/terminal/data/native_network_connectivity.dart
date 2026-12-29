@@ -84,6 +84,9 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
         )
         .listen(
           (BridgeNetworkInterfacesSnapshot snapshot) {
+            if (_disposed) {
+              return;
+            }
             _onInterfacesChanged?.call(encodeInterfacesSnapshot(snapshot));
           },
           onError: (Object _) {},
@@ -95,12 +98,18 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
     _disposed = true;
     final ifSub = _interfacesSubscription;
     _interfacesSubscription = null;
+    final controller = _controller;
+    _controller = null;
     await _stopNativeStream();
     await ifSub?.cancel();
+    if (controller != null && !controller.isClosed) {
+      await controller.close();
+    }
   }
 
   @override
-  Stream<void> get onNetworkChanged => _ensureController().stream;
+  Stream<void> get onNetworkChanged =>
+      _disposed ? const Stream<void>.empty() : _ensureController().stream;
 
   StreamController<void> _ensureController() {
     return _controller ??= StreamController<void>.broadcast(
@@ -111,6 +120,9 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   }
 
   void _startNativeStream() {
+    if (_disposed) {
+      return;
+    }
     _hasBaseline = false;
     _lastCanonical = null;
     _filter.reset();
@@ -122,12 +134,17 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
         .listen(
           _handleSnapshot,
           onError: (Object error, StackTrace stackTrace) {
-            _controller?.addError(error, stackTrace);
+            if (!_disposed && _controller?.isClosed == false) {
+              _controller?.addError(error, stackTrace);
+            }
           },
         );
   }
 
   void _handleSnapshot(BridgeNetworkPathSnapshot snapshot) {
+    if (_disposed) {
+      return;
+    }
     final ifSnapshot = snapshot.interfacesSnapshot;
     if (ifSnapshot != null) {
       _onInterfacesChanged?.call(encodeInterfacesSnapshot(ifSnapshot));
@@ -162,7 +179,9 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
     if (canonical != _lastCanonical) {
       if (_filter.isActionable(canonical)) {
         _lastCanonical = canonical;
-        _controller?.add(null);
+        if (!_disposed && _controller?.isClosed == false) {
+          _controller?.add(null);
+        }
       }
     }
   }
