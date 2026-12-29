@@ -8,6 +8,7 @@ import 'package:tunn_app/core/domain/browser_view_pool.dart';
 import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
@@ -29,7 +30,10 @@ void main() {
     FloatingBrowserCoordinator coordinator,
     String nodeId,
   })
-  buildCoordinatorHarness({String nodeName = 'node-a'}) {
+  buildCoordinatorHarness({
+    String nodeName = 'node-a',
+    FakeSftpSession? sftpSession,
+  }) {
     final drivers = FakeBrowserDriverFactory();
     final released = <String>[];
     final pool = BrowserViewPool(
@@ -46,13 +50,14 @@ void main() {
     );
     final host = buildHost(nodeName).copyWith(name: nodeName);
     terminalWs.open(host);
-    final sftpSession = FakeSftpSession(home: '/home/dev');
+    final effectiveSftpSession =
+        sftpSession ?? FakeSftpSession(home: '/home/dev');
     final toasts = <String>[];
 
     final coordinator = FloatingBrowserCoordinator(
       browserWorkspace: browserWs,
       workspaceController: terminalWs,
-      sftpRepository: FakeSftpRepository(sftpSession),
+      sftpRepository: FakeSftpRepository(effectiveSftpSession),
       isMounted: () => true,
       showToast: toasts.add,
       clock: () => DateTime.utc(2026, 12, 26, 12),
@@ -70,7 +75,7 @@ void main() {
       browserWs: browserWs,
       termSession: termSession,
       terminalWs: terminalWs,
-      sftpSession: sftpSession,
+      sftpSession: effectiveSftpSession,
       toasts: toasts,
       coordinator: coordinator,
       nodeId: host.id,
@@ -450,5 +455,296 @@ void main() {
         });
       },
     );
+
+    test(
+      'disposing coordinator within 120ms of fallback send cancels pending Enter timer',
+      () {
+        fakeAsync((async) {
+          final h = buildCoordinatorHarness();
+          unawaited(h.terminalWs.activeSession!.connect());
+          async.flushMicrotasks();
+          h.coordinator.prepareOpenTerminalUrl(
+            'http://node-a.tunn:5173/dashboard',
+            initialCommentMode: true,
+          );
+          final tab = h.browserWs.rootTabState.activeFloatingTabForNode(
+            h.nodeId,
+          )!;
+          const comments = <TerminalInlineComment>[
+            TerminalInlineComment(
+              id: 'c-1',
+              kind: TerminalInlineCommentKind.text,
+              targetLabel: 'Title',
+              anchor: 'h1',
+              comment: 'Tighten copy',
+            ),
+          ];
+          tab.setComments(comments);
+
+          bool? sent;
+          unawaited(
+            h.coordinator
+                .sendComments(
+                  nodeId: h.nodeId,
+                  tab: tab,
+                  comments: comments,
+                  floatToTerminal: () async {},
+                )
+                .then((result) => sent = result),
+          );
+          async.flushMicrotasks();
+
+          expect(sent, isTrue);
+          expect(async.pendingTimers, isNotEmpty);
+          expect(h.termSession.sentStrings, hasLength(1));
+          expect(h.termSession.sentStrings.single, isNot('\r'));
+
+          h.coordinator.dispose();
+          expect(async.pendingTimers, isEmpty);
+
+          async.elapse(const Duration(milliseconds: 200));
+          expect(h.termSession.sentStrings, hasLength(1));
+          expect(h.termSession.sentStrings.contains('\r'), isFalse);
+        });
+      },
+    );
+
+    test(
+      'rapid back-to-back fallback sends within 120ms flush first Enter before second prompt',
+      () {
+        fakeAsync((async) {
+          final h = buildCoordinatorHarness();
+          unawaited(h.terminalWs.activeSession!.connect());
+          async.flushMicrotasks();
+          h.coordinator.prepareOpenTerminalUrl(
+            'http://node-a.tunn:5173/dashboard',
+            initialCommentMode: true,
+          );
+          final tab = h.browserWs.rootTabState.activeFloatingTabForNode(
+            h.nodeId,
+          )!;
+
+          const firstComments = <TerminalInlineComment>[
+            TerminalInlineComment(
+              id: 'c-1',
+              kind: TerminalInlineCommentKind.text,
+              targetLabel: 'First',
+              anchor: '.first',
+              comment: 'First change',
+            ),
+          ];
+          const secondComments = <TerminalInlineComment>[
+            TerminalInlineComment(
+              id: 'c-2',
+              kind: TerminalInlineCommentKind.text,
+              targetLabel: 'Second',
+              anchor: '.second',
+              comment: 'Second change',
+            ),
+          ];
+
+          bool? firstSent;
+          unawaited(
+            h.coordinator
+                .sendComments(
+                  nodeId: h.nodeId,
+                  tab: tab,
+                  comments: firstComments,
+                  floatToTerminal: () async {},
+                )
+                .then((result) => firstSent = result),
+          );
+          async.flushMicrotasks();
+          expect(firstSent, isTrue);
+          expect(h.termSession.sentStrings, hasLength(1));
+
+          // Send a second batch before the first 120ms Enter timer fires.
+          async.elapse(const Duration(milliseconds: 40));
+          bool? secondSent;
+          unawaited(
+            h.coordinator
+                .sendComments(
+                  nodeId: h.nodeId,
+                  tab: tab,
+                  comments: secondComments,
+                  floatToTerminal: () async {},
+                )
+                .then((result) => secondSent = result),
+          );
+          async.flushMicrotasks();
+          expect(secondSent, isTrue);
+
+          // First prompt -> flushed '\r' -> second prompt; second '\r' pending.
+          expect(h.termSession.sentStrings, hasLength(3));
+          expect(h.termSession.sentStrings[0], contains('First change'));
+          expect(h.termSession.sentStrings[1], '\r');
+          expect(h.termSession.sentStrings[2], contains('Second change'));
+          expect(async.pendingTimers, hasLength(1));
+
+          // Second Enter fires 120ms after the second send.
+          async.elapse(const Duration(milliseconds: 120));
+          expect(h.termSession.sentStrings, hasLength(4));
+          expect(h.termSession.sentStrings[3], '\r');
+          expect(async.pendingTimers, isEmpty);
+        });
+      },
+    );
+
+    test(
+      'closing floating tab or tearing down room during screenshot upload returns false without throwing',
+      () async {
+        // Case 1: Floating tab is closed while SFTP upload is in flight.
+        final tabCloseGate = Completer<List<SftpEntry>>();
+        final h = buildCoordinatorHarness(
+          sftpSession: FakeSftpSession(
+            home: '/home/dev',
+            listGate: tabCloseGate,
+          ),
+        );
+        await h.terminalWs.activeSession!.connect();
+        h.coordinator.prepareOpenTerminalUrl(
+          'http://node-a.tunn:5173/dashboard',
+          initialCommentMode: true,
+        );
+        final tab = h.browserWs.rootTabState.activeFloatingTabForNode(
+          h.nodeId,
+        )!;
+        final comments = <TerminalInlineComment>[
+          TerminalInlineComment(
+            id: 'shot-1',
+            kind: TerminalInlineCommentKind.screenshot,
+            targetLabel: 'Annotated screenshot',
+            anchor: '/dashboard',
+            comment: 'Header spacing',
+            screenshotBytes: Uint8List.fromList(const <int>[1, 2, 3, 4]),
+          ),
+        ];
+        tab.setComments(comments);
+
+        var floatedBack = 0;
+        final sendFuture = h.coordinator.sendComments(
+          nodeId: h.nodeId,
+          tab: tab,
+          comments: comments,
+          floatToTerminal: () async => floatedBack += 1,
+        );
+        await pumpEventQueue();
+
+        await h.browserWs.rootTabState.closeFloatingTab(tab.id);
+        expect(tab.isDisposed, isTrue);
+
+        tabCloseGate.complete(const <SftpEntry>[]);
+        expect(await sendFuture, isFalse);
+        expect(floatedBack, 0);
+        expect(h.termSession.sentStrings, isEmpty);
+
+        // Case 2: Room workspaces tear down while SFTP upload is in flight.
+        final roomTeardownGate = Completer<List<SftpEntry>>();
+        final h2 = buildCoordinatorHarness(
+          sftpSession: FakeSftpSession(
+            home: '/home/dev',
+            listGate: roomTeardownGate,
+          ),
+        );
+        await h2.terminalWs.activeSession!.connect();
+        h2.coordinator.prepareOpenTerminalUrl(
+          'http://node-a.tunn:5173/room',
+          initialCommentMode: true,
+        );
+        final tab2 = h2.browserWs.rootTabState.activeFloatingTabForNode(
+          h2.nodeId,
+        )!;
+        tab2.setComments(comments);
+
+        var floatedBack2 = 0;
+        final sendFuture2 = h2.coordinator.sendComments(
+          nodeId: h2.nodeId,
+          tab: tab2,
+          comments: comments,
+          floatToTerminal: () async => floatedBack2 += 1,
+        );
+        await pumpEventQueue();
+
+        h2.browserWs.dispose();
+        await h2.terminalWs.close(h2.terminalWs.activeSession!);
+        expect(h2.browserWs.isDisposed, isTrue);
+        expect(tab2.isDisposed, isTrue);
+
+        roomTeardownGate.complete(const <SftpEntry>[]);
+        expect(await sendFuture2, isFalse);
+        expect(floatedBack2, 0);
+        expect(h2.termSession.sentStrings, isEmpty);
+      },
+    );
+
+    test(
+      'disposing coordinator while screenshot upload is in flight cancels active upload',
+      () async {
+        final uploadGate = Completer<List<SftpEntry>>();
+        final sftpSession = _CancellableFakeSftpSession(
+          home: '/home/dev',
+          listGate: uploadGate,
+        );
+        final h = buildCoordinatorHarness(sftpSession: sftpSession);
+        await h.terminalWs.activeSession!.connect();
+        h.coordinator.prepareOpenTerminalUrl(
+          'http://node-a.tunn:5173/dashboard',
+          initialCommentMode: true,
+        );
+        final tab = h.browserWs.rootTabState.activeFloatingTabForNode(
+          h.nodeId,
+        )!;
+        final comments = <TerminalInlineComment>[
+          TerminalInlineComment(
+            id: 'shot-1',
+            kind: TerminalInlineCommentKind.screenshot,
+            targetLabel: 'Annotated screenshot',
+            anchor: '/dashboard',
+            comment: 'Header spacing',
+            screenshotBytes: Uint8List.fromList(const <int>[1, 2, 3, 4]),
+          ),
+        ];
+        tab.setComments(comments);
+
+        var floatedBack = 0;
+        final sendFuture = h.coordinator.sendComments(
+          nodeId: h.nodeId,
+          tab: tab,
+          comments: comments,
+          floatToTerminal: () async => floatedBack += 1,
+        );
+        await pumpEventQueue();
+
+        expect(sftpSession.listed, isNotEmpty);
+        expect(sftpSession.closeCount, 0);
+
+        h.coordinator.dispose();
+        expect(await sendFuture, isFalse);
+        expect(sftpSession.closeCount, 1);
+        expect(sftpSession.writtenFiles, isEmpty);
+        expect(floatedBack, 0);
+        expect(h.toasts, isEmpty);
+        expect(h.termSession.sentStrings, isEmpty);
+        expect(tab.comments, comments);
+      },
+    );
   });
+}
+
+class _CancellableFakeSftpSession extends FakeSftpSession {
+  _CancellableFakeSftpSession({
+    required super.home,
+    required Completer<List<SftpEntry>> listGate,
+  }) : _gate = listGate,
+       super(listGate: listGate);
+
+  final Completer<List<SftpEntry>> _gate;
+
+  @override
+  Future<void> close() async {
+    await super.close();
+    if (!_gate.isCompleted) {
+      _gate.completeError(StateError('SFTP session closed'));
+    }
+  }
 }
