@@ -1390,7 +1390,12 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 				if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "~/.ssh/nonexistent", true, ""); err != nil {
 					t.Fatal(err)
 				}
-				sockPath := filepath.Join(t.TempDir(), "agent.sock")
+				sockDir, err := os.MkdirTemp("/tmp", "tunn-agent-*")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+				sockPath := filepath.Join(sockDir, "agent.sock")
 				ln, err := net.Listen("unix", sockPath)
 				if err != nil {
 					t.Fatal(err)

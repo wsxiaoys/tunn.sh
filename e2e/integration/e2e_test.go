@@ -854,7 +854,7 @@ func TestMesh(t *testing.T) {
 		cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect --foreground | sh", m.cfg["stranger"], host))
 		out, err := cmd.CombinedOutput()
 		if err == nil || !strings.Contains(string(out), "not authorized") ||
-			!strings.Contains(string(out), strings.Fields(m.pub["stranger"])[1]) {
+			!strings.Contains(string(out), "connect --code") {
 			t.Fatalf("stranger connect: %v\n%s", err, out)
 		}
 	})

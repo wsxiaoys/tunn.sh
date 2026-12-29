@@ -841,6 +841,10 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 						legCh <- legEvent{idx: idx, err: ctx.Err()}
 						return
 					}
+					if v4Ctx.Err() != nil {
+						legCh <- legEvent{idx: idx, err: v4Ctx.Err()}
+						return
+					}
 					legCh <- legEvent{idx: idx, err: wrapResolveErr(lg.Server, rerr)}
 					return
 				}
@@ -1008,12 +1012,11 @@ drainedV4:
 		if !finished[i] {
 			if ctx.Err() != nil {
 				outcomes[i].Err = ctx.Err()
-			} else if resolved[i] {
-				outcomes[i].Err = ErrNoResponse
 			} else {
-				outcomes[i].Err = wrapResolveErr(legs[i].Server, context.Canceled)
+				// Canceled by consensus early exit before this leg completed.
+				outcomes[i].Err = ErrNoResponse
 			}
-		} else if ctx.Err() == nil && resolved[i] && errors.Is(outcomes[i].Err, context.Canceled) {
+		} else if ctx.Err() == nil && errors.Is(outcomes[i].Err, context.Canceled) {
 			// Canceled by consensus early exit, not parent cancellation.
 			outcomes[i].Err = ErrNoResponse
 		}

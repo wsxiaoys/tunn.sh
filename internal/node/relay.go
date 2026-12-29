@@ -241,9 +241,21 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 		result <- handshake(sess, cfg, srv, direct, connected, fallback)
 	}()
 
+	formatWaitErr := func(werr error) error {
+		if werr == nil {
+			return errors.New("ssh exited")
+		}
+		if summary := stderrTail.summary(); summary != "" {
+			return fmt.Errorf("ssh: %w (%s)", werr, summary)
+		}
+		return fmt.Errorf("ssh: %w", werr)
+	}
+
 	select {
 	case err := <-result:
 		if netChanged.Load() {
+			sess.Close()
+			<-waitErr
 			return errTunnelNetChanged
 		}
 		if errors.Is(err, errKeyRotated) {
@@ -251,7 +263,41 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 			<-waitErr
 			return errKeyRotated
 		}
-		return err
+		if err != nil {
+			var fatal *FatalError
+			if errors.As(err, &fatal) {
+				sess.Close()
+				<-waitErr
+				return err
+			}
+		}
+		// Handshake or yamux saw EOF/broken pipe/session shutdown, which often
+		// races slightly ahead of cmd.Wait when ssh exits on an auth/connect
+		// failure. Close stdin without killing the child yet and give cmd.Wait
+		// a brief grace window to reap an already-exiting ssh process and drain
+		// stderrTail so OpenSSH/ssh443 diagnostics are preserved.
+		_ = stdin.Close()
+		grace := time.NewTimer(500 * time.Millisecond)
+		defer grace.Stop()
+		select {
+		case werr := <-waitErr:
+			sess.Close()
+			if werr != nil {
+				return formatWaitErr(werr)
+			}
+			if err != nil {
+				return err
+			}
+			return errors.New("ssh exited")
+		case <-ctx.Done():
+			sess.Close()
+			<-waitErr
+			return err
+		case <-grace.C:
+			sess.Close()
+			<-waitErr
+			return err
+		}
 	case err := <-waitErr:
 		// ssh exited (network / auth failure, or the server hung up).
 		// Close the yamux session so handshake unblocks and joins before
@@ -271,13 +317,7 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 				return herr
 			}
 		}
-		if err == nil {
-			return errors.New("ssh exited")
-		}
-		if summary := stderrTail.summary(); summary != "" {
-			return fmt.Errorf("ssh: %w (%s)", err, summary)
-		}
-		return fmt.Errorf("ssh: %w", err)
+		return formatWaitErr(err)
 	}
 }
 

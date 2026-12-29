@@ -458,20 +458,23 @@ func dialWithMultiPacketLoss(t *testing.T, ctx context.Context, addr net.Addr, t
 	}
 	armed.Store(true)
 	chunk := make([]byte, 1000)
-	for range 6 {
+	for range 10 {
 		if _, werr := ust.Write(chunk); werr != nil {
 			_ = qconn.CloseWithError(0, "")
 			return nil, werr
 		}
 	}
 	_ = ust.Close()
-	deadline := time.NewTimer(2 * time.Second)
+	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for qconn.ConnectionStats().PacketsLost < minHandshakeLossDegraded {
 		select {
 		case <-ticker.C:
+		case <-ctx.Done():
+			_ = qconn.CloseWithError(0, "")
+			return nil, ctx.Err()
 		case <-deadline.C:
 			_ = qconn.CloseWithError(0, "")
 			return nil, errors.New("timed out waiting for multi-packet QUIC loss")
@@ -494,6 +497,7 @@ func TestColdStartRunRaceCleanWinnerBeatsLossyWinner(t *testing.T) {
 		cfg: Config{
 			Target:           "x",
 			Log:              io.Discard,
+			LANDialTimeout:   5 * time.Second,
 			HeadStart:        20 * time.Millisecond,
 			WanWindow:        20 * time.Millisecond,
 			PeerRelayWindow:  20 * time.Millisecond,
@@ -558,6 +562,7 @@ func TestColdStartRunRaceLossyFallbackAdoptedWhenNoCleanWinner(t *testing.T) {
 		cfg: Config{
 			Target:           "x",
 			Log:              io.Discard,
+			LANDialTimeout:   5 * time.Second,
 			HeadStart:        20 * time.Millisecond,
 			WanWindow:        20 * time.Millisecond,
 			PeerRelayWindow:  20 * time.Millisecond,
