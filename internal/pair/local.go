@@ -38,9 +38,13 @@ func (s *localLinks) gcLocked() {
 		if l.approving {
 			continue
 		}
-		if now.After(l.Expires) && l.claim == nil {
-			l.done = true
-			delete(s.links, secret)
+		if now.After(l.Expires) {
+			if l.claim != nil {
+				s.finishLocked(l, Result{Err: ErrInvalid})
+			} else {
+				l.done = true
+				delete(s.links, secret)
+			}
 		}
 	}
 }
@@ -143,7 +147,7 @@ func (s *localLinks) done(l *Link) bool {
 	if l.approving {
 		return false
 	}
-	return l.claim == nil && s.now().After(l.Expires)
+	return s.now().After(l.Expires)
 }
 
 func (s *localLinks) state(l *Link) (string, Claim, bool, string) {
@@ -193,6 +197,9 @@ func (s *localLinks) approve(l *Link, add func(Claim) (string, error)) error {
 		if !committed {
 			s.mu.Lock()
 			l.approving = false
+			if !l.done && s.now().After(l.Expires) {
+				s.finishLocked(l, Result{Err: ErrInvalid})
+			}
 			ch := l.approveDone
 			l.approveDone = nil
 			if ch != nil {

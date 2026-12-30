@@ -400,7 +400,7 @@ func (s *redisLinks) done(l *Link) bool {
 	if rl.isApproving(s.now()) {
 		return false
 	}
-	return rl.Claim == nil && s.now().After(rl.Expires)
+	return s.now().After(rl.Expires)
 }
 
 func (s *redisLinks) approve(l *Link, add func(Claim) (string, error)) error {
