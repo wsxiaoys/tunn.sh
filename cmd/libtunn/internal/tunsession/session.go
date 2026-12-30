@@ -50,17 +50,19 @@ var _ Client = (*tnet.Client)(nil)
 
 // Config configures a managed TUN VPN session.
 type Config struct {
-	Device         wgtun.Device
-	MTU            int
-	Relay          string
-	Signer         ssh.Signer
-	HostKeyPin     string
-	Nodes          []exitdial.NodeEntry
-	ExitNode       string
-	RoutePolicy    exitroute.Policy
-	UpstreamDNS    string
-	Cache          link.CacheStore
-	SetExitTimeout time.Duration
+	Device                wgtun.Device
+	MTU                   int
+	Relay                 string
+	Signer                ssh.Signer
+	HostKeyPin            string
+	Nodes                 []exitdial.NodeEntry
+	ExitNode              string
+	RoutePolicy           exitroute.Policy
+	UpstreamDNS           string
+	InitialInterfaceIndex uint32
+	RewriteHosts          []string
+	Cache                 link.CacheStore
+	SetExitTimeout        time.Duration
 	// Optional TUN engine sizing overrides (zero leaves internal/tun defaults).
 	TCPCopyBufferSize       int
 	TCPReceiveBufferSize    int
@@ -179,6 +181,10 @@ func Start(cfg Config) (*Session, error) {
 		ctx:                     ctx,
 		cancel:                  cancel,
 	}
+	if cfg.InitialInterfaceIndex != 0 {
+		s.binder.SetInterfaceIndex(cfg.InitialInterfaceIndex)
+		sessionLogf(logw, "tun: initial interface %d", cfg.InitialInterfaceIndex)
+	}
 
 	open := cfg.OpenClient
 	if open == nil {
@@ -258,6 +264,10 @@ func Start(cfg Config) (*Session, error) {
 		return nil, err
 	}
 	s.engine.Store(eng)
+	if len(cfg.RewriteHosts) > 0 {
+		eng.SetRewriteHosts(cfg.RewriteHosts)
+		sessionLogf(logw, "tun: rewrite hosts count=%d", len(cfg.RewriteHosts))
+	}
 
 	if strings.TrimSpace(cfg.ExitNode) != "" {
 		selCtx, selCancel := context.WithTimeout(ctx, setExitTimeout)
@@ -483,6 +493,14 @@ func (s *Session) SelectedExitNode() string {
 // ExitStatus returns the current exit client status.
 func (s *Session) ExitStatus() exit.Status {
 	return s.exitClient.Status()
+}
+
+// RoutePolicy returns the canonical active exit routing policy string.
+func (s *Session) RoutePolicy() string {
+	if eng := s.engine.Load(); eng != nil {
+		return eng.Policy().String()
+	}
+	return ""
 }
 
 // LogWriter returns the session's diagnostic log writer.

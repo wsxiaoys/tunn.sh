@@ -6,9 +6,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +20,7 @@ import (
 	"time"
 
 	"tunn.sh/cmd/libtunn/internal/tunsession"
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/tnet"
@@ -28,16 +33,42 @@ const tunSetExitTimeout = 15 * time.Second
 // errUnknownTUN is the reply for a handle no live TUN engine owns.
 var errUnknownTUN = errors.New("unknown tun instance")
 
+type tunNetworkConfigReply struct {
+	OK                bool     `json:"ok"`
+	MTU               int      `json:"mtu"`
+	LocalAddress      string   `json:"local_address"`
+	PrefixLength      int      `json:"prefix_length"`
+	SubnetMask        string   `json:"subnet_mask"`
+	DNSAddress        string   `json:"dns_address"`
+	ExcludedIPv4CIDRs []string `json:"excluded_ipv4_cidrs"`
+	IncludedIPv4CIDRs []string `json:"included_ipv4_cidrs"`
+}
+
+type tunStartConfig struct {
+	MTU                   int                  `json:"mtu"`
+	Relay                 string               `json:"relay"`
+	HostKey               string               `json:"host_key"`
+	Nodes                 []exitdial.NodeEntry `json:"nodes"`
+	ExitNode              string               `json:"exit_node"`
+	RoutePolicy           string               `json:"route_policy"`
+	UpstreamDNS           string               `json:"upstream_dns"`
+	InitialInterfaceIndex int                  `json:"initial_if_index"`
+	RewriteHosts          []string             `json:"rewrite_hosts"`
+}
+
 type tunStartReply struct {
+	OK     bool   `json:"ok"`
 	ID     string `json:"id"`
 	Node   string `json:"node"`
 	Status string `json:"status"`
+	Policy string `json:"policy"`
 }
 
 type tunSetExitReply struct {
 	OK     bool   `json:"ok"`
 	Node   string `json:"node"`
 	Status string `json:"status"`
+	Policy string `json:"policy"`
 }
 
 type tunSetRoutePolicyReply struct {
@@ -62,6 +93,167 @@ type tunStatusReply struct {
 	Status string        `json:"status"`
 	Policy string        `json:"policy"`
 	Stats  tunStatsReply `json:"stats"`
+}
+
+type tunStartParams struct {
+	MTU                   int
+	Relay                 string
+	KeyPEM                string
+	HostKeyLine           string
+	Nodes                 []exitdial.NodeEntry
+	ExitNode              string
+	RoutePolicy           string
+	UpstreamDNS           string
+	InitialInterfaceIndex uint32
+	RewriteHosts          []string
+}
+
+func tunNetworkConfigForMTU(mtu int) tunNetworkConfigReply {
+	cfg := tun.DefaultNetworkConfig(mtu)
+	excluded := make([]string, len(cfg.ExcludedIPv4CIDRs))
+	for i, p := range cfg.ExcludedIPv4CIDRs {
+		excluded[i] = p.String()
+	}
+	included := make([]string, len(cfg.IncludedIPv4CIDRs))
+	for i, p := range cfg.IncludedIPv4CIDRs {
+		included[i] = p.String()
+	}
+	return tunNetworkConfigReply{
+		OK:                true,
+		MTU:               cfg.MTU,
+		LocalAddress:      cfg.LocalAddress.String(),
+		PrefixLength:      cfg.PrefixLength,
+		SubnetMask:        cfg.SubnetMask.String(),
+		DNSAddress:        cfg.DNSAddress.String(),
+		ExcludedIPv4CIDRs: excluded,
+		IncludedIPv4CIDRs: included,
+	}
+}
+
+// tunNetworkConfig returns the authoritative platform TUN network parameters
+// as JSON. Pure and stateless: never calls applyTUNMemoryLimit, never opens
+// tnet, and never allocates gVisor or registry state.
+func tunNetworkConfig() string {
+	return jsonString(tunNetworkConfigForMTU(platformTUNProfile().effectiveMTU()))
+}
+
+// sanitizeOSUpstreamDNS parses a comma-separated list of raw OS DNS resolver
+// literals (bare IPv4/IPv6, bracketed IPv6, optional :port, optional %zone),
+// unmaps ::ffff: IPv4-mapped IPv6 addresses, rejects loop and unusable ranges
+// (0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 198.18.0.0/15, 224.0.0.0/3, ::,
+// ::1, fe80::/10, ff00::/8), deduplicates while preserving order, formats each
+// entry as host:port (defaulting port 53), and appends "default" when at least
+// one usable server remains. Returns "" when no usable OS resolvers remain.
+func sanitizeOSUpstreamDNS(rawCSV string) string {
+	if strings.TrimSpace(rawCSV) == "" {
+		return ""
+	}
+	parts := strings.Split(rawCSV, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts)+1)
+	for _, raw := range parts {
+		norm, ok := sanitizeOSUpstreamDNSEntry(raw)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	out = append(out, "default")
+	return strings.Join(out, ",")
+}
+
+func sanitizeOSUpstreamDNSEntry(raw string) (string, bool) {
+	entry := strings.TrimSpace(raw)
+	if entry == "" || strings.EqualFold(entry, "default") {
+		return "", false
+	}
+
+	host := entry
+	var port uint16 = 53
+
+	if strings.HasPrefix(entry, "[") {
+		closeIdx := strings.IndexByte(entry, ']')
+		if closeIdx < 0 {
+			return "", false
+		}
+		host = entry[1:closeIdx]
+		rest := entry[closeIdx+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") {
+				return "", false
+			}
+			portStr := rest[1:]
+			if portStr != "" {
+				p, err := strconv.ParseUint(portStr, 10, 16)
+				if err != nil || p == 0 {
+					return "", false
+				}
+				port = uint16(p)
+			}
+		}
+	} else if strings.Count(entry, ":") == 1 {
+		colonIdx := strings.LastIndexByte(entry, ':')
+		host = entry[:colonIdx]
+		portStr := entry[colonIdx+1:]
+		if portStr != "" {
+			p, err := strconv.ParseUint(portStr, 10, 16)
+			if err != nil || p == 0 {
+				return "", false
+			}
+			port = uint16(p)
+		}
+	}
+
+	if pctIdx := strings.IndexByte(host, '%'); pctIdx >= 0 {
+		host = host[:pctIdx]
+	}
+	if host == "" {
+		return "", false
+	}
+
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return "", false
+	}
+	addr = addr.WithZone("").Unmap()
+	if !isUsableOSUpstreamDNS(addr) {
+		return "", false
+	}
+	return netip.AddrPortFrom(addr, port).String(), true
+}
+
+func isUsableOSUpstreamDNS(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		// Reject 0.0.0.0/8, 127.0.0.0/8, 224.0.0.0/3 (multicast & reserved).
+		if b[0] == 0 || b[0] == 127 || b[0] >= 224 {
+			return false
+		}
+		// Reject 169.254.0.0/16 (link-local).
+		if b[0] == 169 && b[1] == 254 {
+			return false
+		}
+		// Reject 198.18.0.0/15 (TUN virtual DNS, local IP, and Fake-IP subnet).
+		if b[0] == 198 && (b[1]&0xfe) == 18 {
+			return false
+		}
+		return true
+	}
+	// Reject ::, ::1, fe80::/10, ff00::/8.
+	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+		return false
+	}
+	return true
 }
 
 // openTUNFromFD opens an OS TUN file descriptor as a wireguard-go tun.Device.
@@ -141,8 +333,8 @@ func tunLogf(w io.Writer, format string, args ...any) {
 
 // tunStart starts a pure-Go L3/L4 TUN engine on fd and returns:
 //
-//	{"id":"tun-1","node":"<exitNode>","status":"<status>"}   on success
-//	{"error":"..."}                                          on failure
+//	{"ok":true,"id":"tun-1","node":"<exitNode>","status":"<status>","policy":"<policy>"}   on success
+//	{"error":"..."}                                                                        on failure
 //
 // Ownership of fd (> 0) transfers unconditionally to tunStart: on any error
 // path (including argument validation before openTUNFromFD), fd is closed so
@@ -155,20 +347,89 @@ func tunStart(fd, mtu int, relay, keyPEM, hostKeyLine, nodesJSON, exitNode, rout
 		}
 	}()
 
-	cfg, err := relayConfig(relay, keyPEM, hostKeyLine)
-	if err != nil {
-		return errorJSON(err)
-	}
 	nodes, err := parseNodes(nodesJSON)
 	if err != nil {
 		return errorJSON(err)
 	}
-	policy, err := exitroute.ParsePolicy(routePolicy)
+
+	fdOwned = false
+	return tunStartWithParams(fd, tunStartParams{
+		MTU:         mtu,
+		Relay:       relay,
+		KeyPEM:      keyPEM,
+		HostKeyLine: hostKeyLine,
+		Nodes:       nodes,
+		ExitNode:    exitNode,
+		RoutePolicy: routePolicy,
+		UpstreamDNS: upstreamDNS,
+	})
+}
+
+// tunStartJSON atomically starts a pure-Go L3/L4 TUN engine from a JSON
+// configuration payload with keyPEM passed separately (never embedded in
+// configJSON). It sanitizes upstream_dns via sanitizeOSUpstreamDNS, binds
+// initial_if_index before opening tnet/TUN/exit, configures rewrite_hosts
+// before selecting exit_node, and unconditionally closes fd (> 0) on any error.
+func tunStartJSON(fd int, keyPEM, configJSON string) string {
+	fdOwned := true
+	defer func() {
+		if fdOwned && fd > 0 {
+			closeOwnedTUNFD(fd)
+		}
+	}()
+
+	trimmed := strings.TrimSpace(configJSON)
+	if trimmed == "" || trimmed[0] != '{' {
+		return errorJSON(errors.New("tun: config must be a JSON object"))
+	}
+	var req tunStartConfig
+	if err := json.Unmarshal([]byte(trimmed), &req); err != nil {
+		return errorJSON(fmt.Errorf("tun: config: %w", err))
+	}
+	if req.MTU < 0 {
+		return errorJSON(fmt.Errorf("tun: invalid mtu %d", req.MTU))
+	}
+	if req.InitialInterfaceIndex < 0 || uint64(req.InitialInterfaceIndex) > math.MaxUint32 {
+		return errorJSON(fmt.Errorf("tun: invalid initial_if_index %d", req.InitialInterfaceIndex))
+	}
+	mtu := req.MTU
+	if mtu == 0 {
+		mtu = platformTUNProfile().effectiveMTU()
+	}
+
+	fdOwned = false
+	return tunStartWithParams(fd, tunStartParams{
+		MTU:                   mtu,
+		Relay:                 req.Relay,
+		KeyPEM:                keyPEM,
+		HostKeyLine:           req.HostKey,
+		Nodes:                 req.Nodes,
+		ExitNode:              req.ExitNode,
+		RoutePolicy:           req.RoutePolicy,
+		UpstreamDNS:           sanitizeOSUpstreamDNS(req.UpstreamDNS),
+		InitialInterfaceIndex: uint32(req.InitialInterfaceIndex),
+		RewriteHosts:          req.RewriteHosts,
+	})
+}
+
+func tunStartWithParams(fd int, params tunStartParams) string {
+	fdOwned := true
+	defer func() {
+		if fdOwned && fd > 0 {
+			closeOwnedTUNFD(fd)
+		}
+	}()
+
+	cfg, err := relayConfig(params.Relay, params.KeyPEM, params.HostKeyLine)
+	if err != nil {
+		return errorJSON(err)
+	}
+	policy, err := exitroute.ParsePolicy(params.RoutePolicy)
 	if err != nil {
 		return errorJSON(err)
 	}
 	fdOwned = false
-	dev, err := openTUNFromFD(fd, mtu)
+	dev, err := openTUNFromFD(fd, params.MTU)
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -201,19 +462,21 @@ func tunStart(fd, mtu int, relay, keyPEM, hostKeyLine, nodesJSON, exitNode, rout
 	)
 
 	sessCfg := tunsession.Config{
-		Device:          dev,
-		MTU:             mtu,
-		Relay:           cfg.Relay,
-		Signer:          cfg.Signer,
-		HostKeyPin:      hostKeyLine,
-		Nodes:           nodes,
-		ExitNode:        exitNode,
-		RoutePolicy:     policy,
-		UpstreamDNS:     upstreamDNS,
-		Cache:           cache,
-		SetExitTimeout:  tunSetExitTimeout,
-		Log:             logw,
-		ProtectOverride: currentTunProtectCallback,
+		Device:                dev,
+		MTU:                   params.MTU,
+		Relay:                 cfg.Relay,
+		Signer:                cfg.Signer,
+		HostKeyPin:            params.HostKeyLine,
+		Nodes:                 params.Nodes,
+		ExitNode:              params.ExitNode,
+		RoutePolicy:           policy,
+		UpstreamDNS:           params.UpstreamDNS,
+		InitialInterfaceIndex: params.InitialInterfaceIndex,
+		RewriteHosts:          params.RewriteHosts,
+		Cache:                 cache,
+		SetExitTimeout:        tunSetExitTimeout,
+		Log:                   logw,
+		ProtectOverride:       currentTunProtectCallback,
 		OnExitStatus: func(node string, status exit.Status) {
 			gateMu.Lock()
 			if aborted {
@@ -244,6 +507,7 @@ func tunStart(fd, mtu int, relay, keyPEM, hostKeyLine, nodesJSON, exitNode, rout
 
 	initialNode := sess.SelectedExitNode()
 	initialStatus := string(sess.ExitStatus())
+	initialPolicy := sess.RoutePolicy()
 
 	tunMu.Lock()
 	tunInstances[id] = sess
@@ -280,9 +544,11 @@ func tunStart(fd, mtu int, relay, keyPEM, hostKeyLine, nodesJSON, exitNode, rout
 	}
 
 	return jsonString(tunStartReply{
+		OK:     true,
 		ID:     id,
 		Node:   initialNode,
 		Status: initialStatus,
+		Policy: initialPolicy,
 	})
 }
 
@@ -334,6 +600,7 @@ func tunSetExit(id, nodeName string) string {
 		OK:     true,
 		Node:   selected,
 		Status: string(st),
+		Policy: sess.RoutePolicy(),
 	})
 }
 

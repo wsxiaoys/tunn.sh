@@ -206,6 +206,9 @@ func c_tunn_ssh_sftp_transfer(
 @_silgen_name("tunn_ssh_write")
 func c_tunn_ssh_write(_ cID: UInt64, _ cData: UnsafePointer<UInt8>?, _ cLen: Int32) -> Int32
 
+@_silgen_name("tunn_tun_network_config")
+func c_tunn_tun_network_config() -> UnsafeMutablePointer<CChar>?
+
 @_silgen_name("tunn_tun_notify_network_change")
 func c_tunn_tun_notify_network_change(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 
@@ -250,6 +253,13 @@ func c_tunn_tun_start(
   _ exitNode: UnsafePointer<CChar>?,
   _ routePolicy: UnsafePointer<CChar>?,
   _ upstreamDNS: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_tun_start_json")
+func c_tunn_tun_start_json(
+  _ fd: Int32,
+  _ keyPEM: UnsafePointer<CChar>?,
+  _ configJSON: UnsafePointer<CChar>?
 ) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("tunn_tun_status")

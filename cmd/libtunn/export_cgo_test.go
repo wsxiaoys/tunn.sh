@@ -92,6 +92,16 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
+		"tunn_tun_network_config": func() string {
+			p := tunn_tun_network_config()
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_tun_start_json": func() string {
+			p := tunn_tun_start_json(0, nil, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
 		"tunn_tun_start": func() string {
 			p := tunn_tun_start(0, 0, nil, nil, nil, nil, nil, nil, nil)
 			defer tunn_dial_free(p)

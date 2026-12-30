@@ -74,6 +74,7 @@ _tunn_ssh_sftp_op
 _tunn_ssh_sftp_open
 _tunn_ssh_sftp_transfer
 _tunn_ssh_write
+_tunn_tun_network_config
 _tunn_tun_notify_network_change
 _tunn_tun_set_default_interface
 _tunn_tun_set_exit
@@ -82,6 +83,7 @@ _tunn_tun_set_rewrite_hosts
 _tunn_tun_set_route_policy
 _tunn_tun_set_status_callback
 _tunn_tun_start
+_tunn_tun_start_json
 _tunn_tun_status
 _tunn_tun_stop
 _tunn_tun_update_nodes
