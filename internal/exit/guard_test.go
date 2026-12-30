@@ -150,3 +150,74 @@ func TestResolveAndFilter(t *testing.T) {
 		t.Errorf("port 0 err = %v, want ErrAddrNotAllowed", err)
 	}
 }
+
+func TestResolveAndFilterSecurityGuards(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// M-GUARD-1: empty and whitespace-only domains must fail closed without DNS lookup.
+	for _, tc := range []struct {
+		name   string
+		domain string
+	}{
+		{"empty_domain", ""},
+		{"whitespace_domain", "   \t "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookupCalled := 0
+			spy := func(context.Context, string) ([]netip.Addr, error) {
+				lookupCalled++
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			}
+			_, err := resolveAndFilter(ctx, TargetAddr{ATYP: AtypDomain, Domain: tc.domain, Port: 80}, spy)
+			if !errors.Is(err, ErrAddrNotAllowed) {
+				t.Fatalf("resolveAndFilter(domain=%q) err = %v, want ErrAddrNotAllowed", tc.domain, err)
+			}
+			if lookupCalled != 0 {
+				t.Fatalf("resolveAndFilter(domain=%q) invoked lookup %d times, want 0", tc.domain, lookupCalled)
+			}
+		})
+	}
+
+	// M-GUARD-2: bracketed IPv6 literals sent as ATYP=Domain must be parsed & rejected without DNS lookup.
+	for _, domain := range []string{"[::1]", "[fe80::1%eth0]"} {
+		t.Run("bracketed_"+domain, func(t *testing.T) {
+			lookupCalled := 0
+			spy := func(context.Context, string) ([]netip.Addr, error) {
+				lookupCalled++
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			}
+			_, err := resolveAndFilter(ctx, TargetAddr{ATYP: AtypDomain, Domain: domain, Port: 443}, spy)
+			if !errors.Is(err, ErrAddrNotAllowed) {
+				t.Fatalf("resolveAndFilter(domain=%q) err = %v, want ErrAddrNotAllowed", domain, err)
+			}
+			if lookupCalled != 0 {
+				t.Fatalf("resolveAndFilter(domain=%q) invoked lookup %d times, want 0", domain, lookupCalled)
+			}
+		})
+	}
+
+	// M-GUARD-3: unknown ATYP must return ErrUnsupported.
+	t.Run("unknown_atyp", func(t *testing.T) {
+		_, err := resolveAndFilter(ctx, TargetAddr{ATYP: 0x99, Port: 80}, nil)
+		if !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("resolveAndFilter(ATYP=0x99) err = %v, want ErrUnsupported", err)
+		}
+	})
+
+	// M-GUARD-4: 4-in-6 IPv4-mapped IPv6 addresses returned by DNS lookup must be unmapped to pure IPv4.
+	t.Run("ipv4_mapped_ipv6_unmapped", func(t *testing.T) {
+		lookup := func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("::ffff:93.184.216.34")}, nil
+		}
+		got, err := resolveAndFilter(ctx, TargetAddr{ATYP: AtypDomain, Domain: "v4in6.example", Port: 443}, lookup)
+		if err != nil {
+			t.Fatalf("resolveAndFilter(4in6) unexpected err: %v", err)
+		}
+		want := netip.MustParseAddr("93.184.216.34")
+		if len(got) != 1 || !got[0].Is4() || got[0].Is4In6() || got[0] != want {
+			t.Fatalf("resolveAndFilter(4in6) = %v (is4=%v, is4in6=%v), want unmapped IPv4 [%v]",
+				got, len(got) > 0 && got[0].Is4(), len(got) > 0 && got[0].Is4In6(), want)
+		}
+	})
+}

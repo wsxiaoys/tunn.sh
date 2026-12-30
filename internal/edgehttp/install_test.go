@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -236,5 +237,105 @@ func TestRequestBaseURLSanitization(t *testing.T) {
 				t.Errorf("requestBaseURL(Host=%q) = %q, want %q", tc.host, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestInstallHostAndProtoSecurityGuards(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubInstaller{}
+	h := New(Config{Installer: stub}).Handler()
+
+	// Non-positive ports (M-INST-1) and leading dot/hyphen hostnames (M-INST-2)
+	// must fall back to siteHost on both /install.sh and /install.ps1.
+	badHosts := []struct {
+		name string
+		host string
+	}{
+		{"port_zero", "tunn.sh:0"},
+		{"negative_port", "tunn.sh:-1"},
+		{"custom_host_port_zero", "relay.example.com:0"},
+		{"leading_hyphen_flag", "-o"},
+		{"leading_hyphen_host", "-evil.com"},
+		{"leading_dot_host", ".evil.com"},
+	}
+	for _, tc := range badHosts {
+		t.Run("host/"+tc.name, func(t *testing.T) {
+			for _, path := range []string{"/install.sh", "/install.ps1"} {
+				req := httptest.NewRequest(http.MethodGet, "http://tunn.sh"+path, nil)
+				req.Host = tc.host
+				if got := requestBaseURL(req); got != "https://tunn.sh" {
+					t.Errorf("%s requestBaseURL(Host=%q) = %q, want https://tunn.sh", path, tc.host, got)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s status = %d, want 200", path, rec.Code)
+				}
+				body := rec.Body.String()
+				if !strings.Contains(body, "https://tunn.sh") {
+					t.Errorf("%s body = %q, want fallback https://tunn.sh", path, body)
+				}
+				if strings.Contains(body, tc.host) {
+					t.Errorf("%s reflected untrusted Host %q in body %q", path, tc.host, body)
+				}
+			}
+		})
+	}
+
+	// Untrusted X-Forwarded-Proto values (M-INST-4) must be ignored (never reflected).
+	protoCases := []struct {
+		name string
+		host string
+		xfp  string
+		tls  bool
+		want string
+	}{
+		{"javascript_scheme", "tunn.sh", "javascript", false, "https://tunn.sh"},
+		{"shell_injection_scheme", "tunn.sh", `https";id;#`, false, "https://tunn.sh"},
+		{"javascript_on_loopback_falls_back_http", "127.0.0.1:8080", "javascript", false, "http://127.0.0.1:8080"},
+		{"untrusted_scheme_with_tls_falls_back_https", "127.0.0.1:8443", "ftp", true, "https://127.0.0.1:8443"},
+	}
+	for _, tc := range protoCases {
+		t.Run("xfp/"+tc.name, func(t *testing.T) {
+			for _, path := range []string{"/install.sh", "/install.ps1"} {
+				req := httptest.NewRequest(http.MethodGet, "http://tunn.sh"+path, nil)
+				req.Host = tc.host
+				req.Header.Set("X-Forwarded-Proto", tc.xfp)
+				if tc.tls {
+					req.TLS = &tls.ConnectionState{}
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s status = %d, want 200", path, rec.Code)
+				}
+				body := rec.Body.String()
+				if !strings.Contains(body, tc.want) {
+					t.Errorf("%s body = %q, want %q", path, body, tc.want)
+				}
+				if strings.Contains(body, tc.xfp+"://") {
+					t.Errorf("%s reflected untrusted X-Forwarded-Proto %q in body %q", path, tc.xfp, body)
+				}
+			}
+		})
+	}
+}
+
+func TestDownloadRouteRejectsDirectory(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	stub := &stubInstaller{
+		files: map[string]ClientDownload{
+			"linux/arm64": {Path: dir, Filename: "tunn-linux-arm64"},
+		},
+	}
+	h := New(Config{Installer: stub}).Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "https://tunn.sh/dl/linux/arm64", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /dl/linux/arm64 pointing to directory = %d, want 404", rec.Code)
 	}
 }

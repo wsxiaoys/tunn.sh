@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -618,5 +619,173 @@ func TestSSHUpgradeRemoteAddr(t *testing.T) {
 		if got := s.sshRemoteAddr(r, fallback).String(); got != tc.want {
 			t.Errorf("sshRemoteAddr(%q) = %q, want %q", tc.remote, got, tc.want)
 		}
+	}
+}
+
+func signRawSSHAuthHeader(t *testing.T, s gossh.Signer, msg, ts string) string {
+	t.Helper()
+	sig, err := s.Sign(rand.Reader, []byte(msg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(s.PublicKey().Marshal()) + "." + ts + "." +
+		base64.RawURLEncoding.EncodeToString(gossh.Marshal(sig))
+}
+
+func TestSSHUpgradeAuthTimestampBoundaries(t *testing.T) {
+	t.Parallel()
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mesh.New(st)
+	admin := signer(t)
+	if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{Mesh: m, HandleSSH: func(net.Conn) {}})
+
+	// Use fresh unix timestamps per subcase; +32s avoids a 1s clock-tick race at +31s.
+	cases := []struct {
+		name   string
+		offset int64
+		want   bool
+	}{
+		{"past_outside_window_31s", -31, false},
+		{"future_outside_window_32s", 32, false},
+		{"past_inside_window_25s", -25, true},
+		{"future_inside_window_25s", 25, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := strconv.FormatInt(time.Now().Unix()+tc.offset, 10)
+			r := upgradeRequest()
+			r.Header.Set(sshAuthHeader, authHeader(t, admin, r, ts))
+			_, got := s.verifyUpgradeAuth(r)
+			if got != tc.want {
+				t.Fatalf("offset=%ds: verifyUpgradeAuth = %v, want %v", tc.offset, got, tc.want)
+			}
+		})
+	}
+}
+
+type rolelessLookupStore struct {
+	store.Store
+	room      store.Room
+	targetKey string
+}
+
+func (s *rolelessLookupStore) Lookup(key string) (store.LookupResult, bool, error) {
+	if key == s.targetKey {
+		return store.LookupResult{Room: s.room, Device: nil, Node: nil}, true, nil
+	}
+	return s.Store.Lookup(key)
+}
+
+func TestSSHUpgradeAuthRejectsRolelessLookupResult(t *testing.T) {
+	t.Parallel()
+	base, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := signer(t)
+	room, err := base.CreateRoom(store.KeyString(admin.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghost := signer(t)
+	fakeStore := &rolelessLookupStore{
+		Store:     base,
+		room:      room,
+		targetKey: store.KeyString(ghost.PublicKey()),
+	}
+	var handleCalled atomic.Bool
+	srv := New(Config{
+		Mesh: mesh.New(fakeStore),
+		HandleSSH: func(c net.Conn) {
+			handleCalled.Store(true)
+			_ = c.Close()
+		},
+	})
+
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	r := upgradeRequest()
+	r.Header.Set(sshAuthHeader, authHeader(t, ghost, r, ts))
+	if res, ok := srv.verifyUpgradeAuth(r); ok {
+		t.Fatalf("verifyUpgradeAuth accepted roleless LookupResult: %+v", res)
+	}
+
+	tsrv := httptest.NewServer(srv.Handler())
+	t.Cleanup(tsrv.Close)
+	wsURL := "ws" + strings.TrimPrefix(tsrv.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		Host:       "tunn.sh",
+		HTTPHeader: http.Header{sshAuthHeader: {r.Header.Get(sshAuthHeader)}},
+	})
+	if err == nil {
+		t.Fatal("expected roleless upgrade to be rejected, got WebSocket 101")
+	}
+	if resp == nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("rejected upgrade status = %+v, want 200 landing page (no upgrade)", resp)
+	}
+	if handleCalled.Load() {
+		t.Fatal("HandleSSH was called for roleless LookupResult")
+	}
+}
+
+func TestSSHUpgradeAuthBindsMethodAndPath(t *testing.T) {
+	t.Parallel()
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mesh.New(st)
+	admin := signer(t)
+	if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{Mesh: m, HandleSSH: func(net.Conn) {}})
+
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+
+	// 1. Canonical message for non-GET / non-root must include actual method and path.
+	postReq := httptest.NewRequest(http.MethodPost, "https://tunn.sh/v1/ssh", nil)
+	postReq.Host = "tunn.sh"
+	wantPostMsg := "tunn.sh-ssh-443\nPOST\n/v1/ssh\ntunn.sh\n" + ts
+	if got := sshAuthMessage(postReq, ts); got != wantPostMsg {
+		t.Fatalf("sshAuthMessage(POST /v1/ssh) = %q, want %q", got, wantPostMsg)
+	}
+
+	// 2. Signature over canonical POST /v1/ssh succeeds for POST /v1/ssh.
+	postReq.Header.Set(sshAuthHeader, signRawSSHAuthHeader(t, admin, wantPostMsg, ts))
+	if _, ok := s.verifyUpgradeAuth(postReq); !ok {
+		t.Fatal("verifyUpgradeAuth rejected valid canonical POST /v1/ssh signature")
+	}
+
+	// 3. Replaying a GET / signature on a different method or path must be rejected.
+	getMsg := "tunn.sh-ssh-443\nGET\n/\ntunn.sh\n" + ts
+	getHdr := signRawSSHAuthHeader(t, admin, getMsg, ts)
+
+	rValid := upgradeRequest()
+	rValid.Header.Set(sshAuthHeader, getHdr)
+	if _, ok := s.verifyUpgradeAuth(rValid); !ok {
+		t.Fatal("verifyUpgradeAuth rejected valid GET / signature")
+	}
+
+	rMethodReplay := upgradeRequest()
+	rMethodReplay.Method = http.MethodPost
+	rMethodReplay.Header.Set(sshAuthHeader, getHdr)
+	if _, ok := s.verifyUpgradeAuth(rMethodReplay); ok {
+		t.Fatal("verifyUpgradeAuth accepted GET / signature replayed on POST /")
+	}
+
+	rPathReplay := upgradeRequest()
+	rPathReplay.URL.Path = "/v1/ssh"
+	rPathReplay.Header.Set(sshAuthHeader, getHdr)
+	if _, ok := s.verifyUpgradeAuth(rPathReplay); ok {
+		t.Fatal("verifyUpgradeAuth accepted GET / signature replayed on GET /v1/ssh")
 	}
 }
