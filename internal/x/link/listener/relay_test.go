@@ -1002,3 +1002,66 @@ func TestTargetUnbindIgnoresUnauthenticatedAndLosingConn(t *testing.T) {
 		t.Fatal("timed out waiting for GeneveUnbind after authenticated winner closed")
 	}
 }
+
+func TestRelayTableBindReqRetryReusesUnexpiredChallenge(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		tt := newRelayTable(30*time.Second, 60*time.Second, 8)
+		defer tt.Close()
+
+		const vni = uint32(0x8899aa)
+		tokA := "0123456789abcdef0123456789abcdef"
+		tokB := "fedcba9876543210fedcba9876543210"
+		if _, ok := tt.install(vni, tokA, tokB, nil, nil, 0, 0); !ok {
+			t.Fatal("install failed")
+		}
+
+		h := newRelayTableHarness(t, tt, vni)
+		addrA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41001}
+		addrA2 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41002}
+		addrB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 20), Port: 42001}
+		h.bindPeer(addrB, tokB)
+
+		// A BindReq retry from the same (addr, side) before BindAnswer arrives
+		// (common whenever client<->relay RTT > bindInitialBackoff) must reuse
+		// the unexpired challenge nonce rather than invalidating the in-flight
+		// BindAnswer and dropping pipelined QUIC Initial packets.
+		nonce1 := h.sendBindReq(addrA, tokA)
+		time.Sleep(25 * time.Millisecond)
+		nonce2 := h.sendBindReq(addrA, tokA)
+		if nonce2 != nonce1 {
+			t.Fatalf("BindReq retry issued new nonce %x, want reused %x", nonce2, nonce1)
+		}
+		if acks := h.sendBindAns(addrA, nonce1, tokA); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
+			t.Fatalf("BindAnswer for first challenge after BindReq retry failed: %+v", acks)
+		}
+		pkt := h.makeQUICPkt("pipelined-initial")
+		tt.forward(vni, addrA, pkt, h.writeTo)
+		if pkts := h.popSent(); len(pkts) != 1 || !bytes.Equal(pkts[0].data, pkt) || pkts[0].dst.String() != addrB.String() {
+			t.Fatalf("pipelined QUIC packet after BindAnswer = %+v, want forwarded to %s", pkts, addrB)
+		}
+
+		// Once dataSeq advances, a subsequent BindReq from another candidate
+		// must NOT reuse the pre-data challenge nonce (it needs a fresh anchor).
+		nonceCand := h.sendBindReq(addrA2, tokA)
+		tt.forward(vni, addrA, h.makeQUICPkt("active-data"), h.writeTo)
+		_ = h.popSent()
+		nonceCandFresh := h.sendBindReq(addrA2, tokA)
+		if nonceCandFresh == nonceCand {
+			t.Fatalf("BindReq after dataSeq advance reused stale nonce %x", nonceCand)
+		}
+		if acks := h.sendBindAns(addrA2, nonceCand, tokA); len(acks) != 0 {
+			t.Fatalf("stale pre-data nonce unexpectedly accepted: %+v", acks)
+		}
+
+		// After challenge TTL expires, BindReq must rotate to a fresh nonce.
+		time.Sleep(relayChallengeTTL + time.Second)
+		nonceAfterExp := h.sendBindReq(addrA2, tokA)
+		if nonceAfterExp == nonceCandFresh {
+			t.Fatalf("BindReq after challenge expiry reused expired nonce %x", nonceCandFresh)
+		}
+		if acks := h.sendBindAns(addrA2, nonceCandFresh, tokA); len(acks) != 0 {
+			t.Fatalf("expired nonce unexpectedly accepted: %+v", acks)
+		}
+	})
+}

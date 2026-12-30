@@ -784,7 +784,7 @@ func TestClientPeerRelayProbeRejectedWhenInsufficientMarginOrLossy(t *testing.T)
 			name:          "lossy candidate rejected",
 			directRTT:     250 * time.Millisecond,
 			relayRTT:      60 * time.Millisecond,
-			handshakeLost: 1,
+			handshakeLost: 2,
 		},
 	}
 
@@ -3350,5 +3350,107 @@ func TestClientStatusDirectSilentBlackholeEvictsWithoutPeerRelayProbe(t *testing
 				t.Fatalf("sess.closed = %d, want 0", got)
 			}
 		})
+	})
+}
+
+func TestClientPeerRelayLateralSwitchToleratesSingleHandshakeLoss(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		relay1 := newFakeStatsExitSession("amp-1", SessionStats{
+			SmoothedRTT: 70 * time.Millisecond,
+			PacketsSent: 100,
+			PacketsLost: 0,
+		})
+		relay2Lossy := newFakeStatsExitSession("amp-2-lossy", SessionStats{
+			SmoothedRTT: 70 * time.Millisecond,
+			PacketsSent: 10,
+			PacketsLost: 0,
+		})
+		relay2SingleLoss := newFakeStatsExitSession("amp-2-single", SessionStats{
+			SmoothedRTT: 70 * time.Millisecond,
+			PacketsSent: 10,
+			PacketsLost: 0,
+		})
+
+		var probeCount atomic.Int32
+		c := NewClient(ClientConfig{
+			ProbeDelay:          500 * time.Millisecond,
+			HealthCheckInterval: 10 * time.Millisecond,
+			ProbeBackoff:        []time.Duration{20 * time.Millisecond},
+			Dial: staticDial(DialResult{
+				Session:   relay1,
+				PathKind:  "peer-relay",
+				RelayName: "amp-1",
+				RemoteIP:  netip.MustParseAddr("198.51.100.2"),
+				RTT:       70 * time.Millisecond,
+			}),
+			PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+				if probeCount.Add(1) == 1 {
+					// Multi-packet handshake loss (>= 2) must still be rejected.
+					return DialResult{
+						Session:       relay2Lossy,
+						PathKind:      "peer-relay",
+						RelayName:     "amp-2",
+						RemoteIP:      netip.MustParseAddr("198.51.100.3"),
+						RTT:           70 * time.Millisecond,
+						HandshakeLost: 2,
+					}, nil
+				}
+				// Single transient/pre-pairing Initial loss (== 1) must be accepted.
+				return DialResult{
+					Session:       relay2SingleLoss,
+					PathKind:      "peer-relay",
+					RelayName:     "amp-2",
+					RemoteIP:      netip.MustParseAddr("198.51.100.3"),
+					RTT:           70 * time.Millisecond,
+					HandshakeLost: 1,
+				}, nil
+			},
+		})
+		defer c.Close()
+
+		if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+			t.Fatalf("Select: %v", err)
+		}
+
+		// Anchor window, then trigger 2 degraded RTT windows on amp-1.
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+		relay1.setStats(SessionStats{
+			SmoothedRTT: 320 * time.Millisecond,
+			PacketsSent: 120,
+			PacketsLost: 3,
+		})
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+		relay1.setStats(SessionStats{
+			SmoothedRTT: 320 * time.Millisecond,
+			PacketsSent: 140,
+			PacketsLost: 6,
+		})
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+
+		// Probe 1 (HandshakeLost == 2) must be rejected and closed.
+		if relay2Lossy.closed.Load() != 1 {
+			t.Fatalf("relay2Lossy.closed = %d, want 1", relay2Lossy.closed.Load())
+		}
+		if relay1.closed.Load() != 0 {
+			t.Fatalf("relay1 unexpectedly closed after HandshakeLost==2 probe")
+		}
+
+		// Advance past backoff (20ms) for probe 2 (HandshakeLost == 1), which must succeed.
+		time.Sleep(25 * time.Millisecond)
+		synctest.Wait()
+
+		if relay1.closed.Load() != 1 {
+			t.Fatalf("expected lateral switch on HandshakeLost==1 probe; relay1.closed=%d probes=%d", relay1.closed.Load(), probeCount.Load())
+		}
+		if got := c.RemoteIP(); got != netip.MustParseAddr("198.51.100.3") {
+			t.Fatalf("RemoteIP = %v, want 198.51.100.3", got)
+		}
+		if relay2SingleLoss.closed.Load() != 0 {
+			t.Fatalf("relay2SingleLoss unexpectedly closed: %d", relay2SingleLoss.closed.Load())
+		}
 	})
 }
