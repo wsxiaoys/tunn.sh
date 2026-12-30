@@ -1,16 +1,24 @@
 package sh.tunn.app
 
+import android.content.Context
+import android.net.ConnectivityManager
 import android.net.IpPrefix
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.anyBoolean
 import org.mockito.ArgumentMatchers.anyInt
 import org.mockito.ArgumentMatchers.anyString
+import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.times
@@ -285,5 +293,150 @@ class TunnVpnDnsTest {
         TunnVpnRuntime.onPhysicalNetworkChanged()
         drain()
         assertEquals(listOf("tun-roam"), nativeApi.notifiedNetworkChangeIds)
+    }
+
+    private fun testVpnServiceWithConnectivityManager(
+        cm: ConnectivityManager,
+        request: NetworkRequest,
+    ): TunnVpnService = object : TunnVpnService() {
+        override fun getSystemService(name: String): Any? =
+            if (name == Context.CONNECTIVITY_SERVICE) cm else null
+
+        override fun buildPhysicalNetworkRequest(): NetworkRequest = request
+    }
+
+    private fun mockWifiCapabilities(): NetworkCapabilities =
+        mock(NetworkCapabilities::class.java).also { caps ->
+            `when`(caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)).thenReturn(false)
+            `when`(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(true)
+            `when`(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true)
+        }
+
+    @Test
+    fun startNetworkMonitorAcceptsImmediateCallbackDuringRegistration() = withVpnRuntimeHarness(queued = false) {
+        val runtimeSvc = makeService(fd = 77)
+        TunnVpnRuntime.detectPhysicalNetworkHandleOverride = { 10L }
+        TunnVpnRuntime.detectUpstreamDnsOverride = { "" }
+        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+            """{"id":"tun-roam","node":"tokyo","status":"direct-wan"}"""
+        }
+        TunnVpnRuntime.requestStart(context, defaultParams(exitNode = "tokyo", routePolicy = "all", keyPEM = "TEST-KEY")) {}
+        TunnVpnRuntime.onServiceStart(runtimeSvc)
+
+        val cm = mock(ConnectivityManager::class.java)
+        val request = mock(NetworkRequest::class.java)
+        val net20 = mock(Network::class.java).also { `when`(it.networkHandle).thenReturn(20L) }
+        val wifiCaps = mockWifiCapabilities()
+        `when`(cm.getNetworkCapabilities(net20)).thenReturn(wifiCaps)
+
+        var registeredCallback: ConnectivityManager.NetworkCallback? = null
+        doAnswer { invocation ->
+            val cb = invocation.getArgument<ConnectivityManager.NetworkCallback>(1)
+            registeredCallback = cb
+            // Synchronously dispatch onAvailable before registerNetworkCallback returns.
+            cb.onAvailable(net20)
+            null
+        }.`when`(cm).registerNetworkCallback(
+            any(NetworkRequest::class.java),
+            any(ConnectivityManager.NetworkCallback::class.java),
+        )
+
+        val svc = testVpnServiceWithConnectivityManager(cm, request)
+        svc.startNetworkMonitor(initialPhysicalHandle = 10L)
+
+        assertNotNull(registeredCallback)
+        assertEquals(
+            "synchronous callback during registerNetworkCallback must be accepted",
+            listOf("tun-roam"),
+            nativeApi.notifiedNetworkChangeIds,
+        )
+
+        svc.stopNetworkMonitor()
+        verify(cm).unregisterNetworkCallback(registeredCallback!!)
+    }
+
+    @Test
+    fun staleNetworkCallbackAfterStopOrRestartIsIgnoredWithoutMutatingRoamTracker() = withVpnRuntimeHarness(queued = false) {
+        val runtimeSvc = makeService(fd = 77)
+        TunnVpnRuntime.detectPhysicalNetworkHandleOverride = { 10L }
+        TunnVpnRuntime.detectUpstreamDnsOverride = { "" }
+        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+            """{"id":"tun-roam","node":"tokyo","status":"direct-wan"}"""
+        }
+        TunnVpnRuntime.requestStart(context, defaultParams(exitNode = "tokyo", routePolicy = "all", keyPEM = "TEST-KEY")) {}
+        TunnVpnRuntime.onServiceStart(runtimeSvc)
+
+        val cm = mock(ConnectivityManager::class.java)
+        val request = mock(NetworkRequest::class.java)
+        val net10 = mock(Network::class.java).also { `when`(it.networkHandle).thenReturn(10L) }
+        val net20 = mock(Network::class.java).also { `when`(it.networkHandle).thenReturn(20L) }
+        val wifiCaps = mockWifiCapabilities()
+        `when`(cm.getNetworkCapabilities(net10)).thenReturn(wifiCaps)
+        `when`(cm.getNetworkCapabilities(net20)).thenReturn(wifiCaps)
+
+        val lpA = mock(LinkProperties::class.java).also {
+            `when`(it.interfaceName).thenReturn("wlan0")
+            `when`(it.linkAddresses).thenReturn(emptyList())
+        }
+        val lpB = mock(LinkProperties::class.java).also {
+            `when`(it.interfaceName).thenReturn("wlan1")
+            `when`(it.linkAddresses).thenReturn(emptyList())
+        }
+
+        val registered = mutableListOf<ConnectivityManager.NetworkCallback>()
+        doAnswer { invocation ->
+            registered.add(invocation.getArgument(1))
+            null
+        }.`when`(cm).registerNetworkCallback(
+            any(NetworkRequest::class.java),
+            any(ConnectivityManager.NetworkCallback::class.java),
+        )
+
+        val svc = testVpnServiceWithConnectivityManager(cm, request)
+
+        // Session 1: start and stop monitor; stale cb1 callbacks after stop must be ignored.
+        svc.startNetworkMonitor(initialPhysicalHandle = 10L)
+        assertEquals(1, registered.size)
+        val cb1 = registered[0]
+        svc.stopNetworkMonitor()
+
+        cb1.onAvailable(net20)
+        cb1.onCapabilitiesChanged(net20, wifiCaps)
+        cb1.onLinkPropertiesChanged(net20, lpA)
+        cb1.onLost(net10)
+        assertTrue(
+            "stale callbacks after stopNetworkMonitor must not trigger roam",
+            nativeApi.notifiedNetworkChangeIds.isEmpty(),
+        )
+
+        // Session 2: restart monitor; stale cb1 callbacks must neither trigger roam nor mutate roamTracker.
+        svc.startNetworkMonitor(initialPhysicalHandle = 10L)
+        assertEquals(2, registered.size)
+        val cb2 = registered[1]
+        cb2.onAvailable(net10)
+
+        cb1.onAvailable(net20)
+        cb1.onCapabilitiesChanged(net20, wifiCaps)
+        cb1.onLinkPropertiesChanged(net10, lpA)
+        cb1.onLost(net10)
+        assertTrue(
+            "stale cb1 callbacks after restart must not trigger roam",
+            nativeApi.notifiedNetworkChangeIds.isEmpty(),
+        )
+
+        // Confirm roamTracker state was not mutated by stale cb1.onLost or cb1.onLinkPropertiesChanged:
+        // re-delivering net10 and recording the first link signature on cb2 must not roam.
+        cb2.onAvailable(net10)
+        cb2.onLinkPropertiesChanged(net10, lpB)
+        assertTrue(
+            "roamTracker must not be mutated by stale cb1 deliveries",
+            nativeApi.notifiedNetworkChangeIds.isEmpty(),
+        )
+
+        // Confirm the active cb2 callback still triggers a genuine roam on link signature change.
+        cb2.onLinkPropertiesChanged(net10, lpA)
+        assertEquals(listOf("tun-roam"), nativeApi.notifiedNetworkChangeIds)
+
+        svc.stopNetworkMonitor()
     }
 }
