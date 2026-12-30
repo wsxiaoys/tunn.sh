@@ -162,31 +162,30 @@ func newTestECDSASigner(t *testing.T) (*ecdsa.PrivateKey, ssh.Signer) {
 	return priv, s
 }
 
-// mockSignerAgent serves arbitrary ssh.Signers (including synthetic SK signers
-// not supported by agent.NewKeyring) over the ssh-agent protocol.
-type mockSignerAgent struct {
-	signers []ssh.Signer
+type unsupportedAgentOps struct{}
+
+func (unsupportedAgentOps) Add(agent.AddedKey) error       { return errors.New("unsupported") }
+func (unsupportedAgentOps) Remove(ssh.PublicKey) error     { return errors.New("unsupported") }
+func (unsupportedAgentOps) RemoveAll() error               { return errors.New("unsupported") }
+func (unsupportedAgentOps) Lock([]byte) error              { return errors.New("unsupported") }
+func (unsupportedAgentOps) Unlock([]byte) error            { return errors.New("unsupported") }
+func (unsupportedAgentOps) Signers() ([]ssh.Signer, error) { return nil, errors.New("unsupported") }
+func (unsupportedAgentOps) Extension(string, []byte) ([]byte, error) {
+	return nil, agent.ErrExtensionUnsupported
 }
 
-func (m *mockSignerAgent) List() ([]*agent.Key, error) {
-	keys := make([]*agent.Key, 0, len(m.signers))
-	for _, s := range m.signers {
+func listAgentSigners(signers []ssh.Signer) []*agent.Key {
+	keys := make([]*agent.Key, 0, len(signers))
+	for _, s := range signers {
 		pub := s.PublicKey()
-		keys = append(keys, &agent.Key{
-			Format: pub.Type(),
-			Blob:   pub.Marshal(),
-		})
+		keys = append(keys, &agent.Key{Format: pub.Type(), Blob: pub.Marshal()})
 	}
-	return keys, nil
+	return keys
 }
 
-func (m *mockSignerAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
-	return m.SignWithFlags(key, data, 0)
-}
-
-func (m *mockSignerAgent) SignWithFlags(key ssh.PublicKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
+func signWithAgentSigners(signers []ssh.Signer, key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 	want := key.Marshal()
-	for _, s := range m.signers {
+	for _, s := range signers {
 		if bytes.Equal(s.PublicKey().Marshal(), want) {
 			return s.Sign(rand.Reader, data)
 		}
@@ -194,40 +193,26 @@ func (m *mockSignerAgent) SignWithFlags(key ssh.PublicKey, data []byte, _ agent.
 	return nil, errors.New("key not found in mock agent")
 }
 
-func (m *mockSignerAgent) Add(agent.AddedKey) error       { return errors.New("unsupported") }
-func (m *mockSignerAgent) Remove(ssh.PublicKey) error     { return errors.New("unsupported") }
-func (m *mockSignerAgent) RemoveAll() error               { return errors.New("unsupported") }
-func (m *mockSignerAgent) Lock([]byte) error              { return errors.New("unsupported") }
-func (m *mockSignerAgent) Unlock([]byte) error            { return errors.New("unsupported") }
-func (m *mockSignerAgent) Signers() ([]ssh.Signer, error) { return m.signers, nil }
+// mockSignerAgent serves arbitrary ssh.Signers (including synthetic SK signers
+// not supported by agent.NewKeyring) over the ssh-agent protocol.
+type mockSignerAgent struct {
+	unsupportedAgentOps
+	signers []ssh.Signer
+}
+
+func (m *mockSignerAgent) List() ([]*agent.Key, error) { return listAgentSigners(m.signers), nil }
+
+func (m *mockSignerAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	return m.SignWithFlags(key, data, 0)
+}
+
+func (m *mockSignerAgent) SignWithFlags(key ssh.PublicKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
+	return signWithAgentSigners(m.signers, key, data)
+}
 
 func startMockSignerAgent(t *testing.T, signers ...ssh.Signer) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "tsock")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "a.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	ag := &mockSignerAgent{signers: signers}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_ = agent.ServeAgent(ag, c)
-			}(c)
-		}
-	}()
-	return sock
+	return serveUnixAgent(t, &mockSignerAgent{signers: signers}, nil)
 }
 
 func writeTestOpenSSHKeyAt(t *testing.T, path string, priv any, passphrase []byte) {
@@ -633,30 +618,7 @@ func startCountingMockAgent(t *testing.T, signers ...ssh.Signer) (string, *count
 		mockSignerAgent: mockSignerAgent{signers: signers},
 		counts:          counts,
 	}
-	dir, err := os.MkdirTemp("", "tunn-cag-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "a.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_ = agent.ServeAgent(ag, c)
-			}(c)
-		}
-	}()
-	return sock, ag
+	return serveUnixAgent(t, ag, nil), ag
 }
 
 func (a *countingMockAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {

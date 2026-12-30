@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -115,10 +116,7 @@ func runExec(ch ssh.Channel, cmd string) {
 	}
 }
 
-// startRelay builds a real internal/edgehttp.Server wired to a real SSH server, plus
-// a room whose admin key is the caller's. It returns the ws:// address and the
-// SSH host key the caller must pin.
-func startRelay(t *testing.T, admin ssh.Signer) (string, ssh.PublicKey) {
+func newRelayHandler(t *testing.T, admin ssh.Signer) (http.Handler, ssh.PublicKey) {
 	t.Helper()
 	handleSSH, hostKey := startSSHD(t)
 	st, err := store.Open("")
@@ -129,7 +127,16 @@ func startRelay(t *testing.T, admin ssh.Signer) (string, ssh.PublicKey) {
 	if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(edgehttp.New(edgehttp.Config{Mesh: m, HandleSSH: handleSSH}).Handler())
+	return edgehttp.New(edgehttp.Config{Mesh: m, HandleSSH: handleSSH}).Handler(), hostKey
+}
+
+// startRelay builds a real internal/edgehttp.Server wired to a real SSH server, plus
+// a room whose admin key is the caller's. It returns the ws:// address and the
+// SSH host key the caller must pin.
+func startRelay(t *testing.T, admin ssh.Signer) (string, ssh.PublicKey) {
+	t.Helper()
+	hdl, hostKey := newRelayHandler(t, admin)
+	srv := httptest.NewServer(hdl)
 	t.Cleanup(srv.Close)
 	return strings.TrimPrefix(srv.URL, "http://"), hostKey
 }

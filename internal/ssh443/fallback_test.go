@@ -519,6 +519,7 @@ func TestPrependConnReplayAndKeepAlive(t *testing.T) {
 // path: CloseWrite() returns nil (TCP FIN-WAIT-1) without unblocking Read,
 // whereas Close() immediately unblocks Read with net.ErrClosed.
 type blackholeCloseWriteConn struct {
+	stubNetConn
 	mu          sync.Mutex
 	written     bytes.Buffer
 	closeWrites atomic.Int32
@@ -555,12 +556,6 @@ func (c *blackholeCloseWriteConn) Close() error {
 	}
 	return nil
 }
-
-func (c *blackholeCloseWriteConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
-func (c *blackholeCloseWriteConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
-func (c *blackholeCloseWriteConn) SetDeadline(time.Time) error      { return nil }
-func (c *blackholeCloseWriteConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *blackholeCloseWriteConn) SetWriteDeadline(time.Time) error { return nil }
 
 // TestSpliceBlackholeExitsOnStdinEOF verifies that Splice closes the
 // underlying transport immediately on stdin EOF instead of calling
