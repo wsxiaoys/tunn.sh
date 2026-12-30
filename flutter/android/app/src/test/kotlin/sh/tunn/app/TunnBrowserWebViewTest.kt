@@ -3,7 +3,10 @@ package sh.tunn.app
 import android.net.Uri
 import android.webkit.WebSettings
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.Mockito.mock
@@ -252,5 +255,272 @@ class TunnBrowserWebViewTest {
                 targetUrl = "",
             ),
         )
+    }
+
+    @Test
+    fun parseInitialProxyParamsValidatesCreationParamsAndRejectsInvalidInputs() {
+        assertEquals(
+            BridgeBrowserProxyConfig(host = "", port = 0L),
+            TunnBrowserWebView.parseInitialProxyParams(emptyMap()),
+        )
+        assertEquals(
+            BridgeBrowserProxyConfig(host = "", port = 0L),
+            TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "", "proxyPort" to 0)),
+        )
+        assertEquals(
+            BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L),
+            TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to " 127.0.0.1 ", "proxyPort" to 1080)),
+        )
+        assertEquals(
+            BridgeBrowserProxyConfig(host = "::1", port = 65535L),
+            TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "::1", "proxyPort" to 65535L)),
+        )
+        assertEquals(
+            BridgeBrowserProxyConfig(host = "[::1]", port = 8080L),
+            TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "[::1]", "proxyPort" to 8080)),
+        )
+
+        // Invalid combinations must fail validation instead of silently clearing or crashing.
+        assertNull(TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "127.0.0.1", "proxyPort" to 0)))
+        assertNull(TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "127.0.0.1")))
+        assertNull(TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "", "proxyPort" to 8080)))
+        assertNull(TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyPort" to 8080)))
+        assertNull(TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "bad host", "proxyPort" to 8080)))
+        assertNull(TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "127.0.0.1", "proxyPort" to -1)))
+        assertNull(TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "127.0.0.1", "proxyPort" to 65536)))
+        assertNull(TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "127.0.0.1", "proxyPort" to 4294967296L)))
+        assertNull(TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "[::1", "proxyPort" to 8080)))
+        assertNull(TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to 1234, "proxyPort" to 8080)))
+        assertNull(TunnBrowserWebView.parseInitialProxyParams(mapOf("proxyHost" to "127.0.0.1", "proxyPort" to "8080")))
+    }
+
+    @Test
+    fun proxyControllerAppliesBracketedIpv6RuleAndFlushesPendingUrlOnlyAfterCompletion() {
+        val loadedUrls = mutableListOf<String>()
+        val appliedRules = mutableListOf<String>()
+        var pendingApplyCallback: (() -> Unit)? = null
+
+        val controller = TunnBrowserProxyController(
+            initialProxy = BridgeBrowserProxyConfig(host = "::1", port = 65535L),
+            isDisposed = { false },
+            onIssueLoad = loadedUrls::add,
+            isProxyOverrideSupported = { true },
+            setProxyOverride = { ruleUrl, onApplied ->
+                appliedRules.add(ruleUrl)
+                pendingApplyCallback = onApplied
+            },
+            clearProxyOverride = { error("clearProxyOverride should not be called") },
+            logWarning = { _, _ -> },
+        )
+
+        controller.pendingLoadUrl = "http://workstation-a.tunn:8080"
+        var completionError: Throwable? = RuntimeException("sentinel")
+        controller.applyProxy { err -> completionError = err }
+
+        assertEquals(listOf("http://[::1]:65535"), appliedRules)
+        assertFalse(controller.isProxyReady)
+        assertTrue(loadedUrls.isEmpty())
+
+        // Complete async setProxyOverride -> proxyReady flips true and queued URL loads.
+        pendingApplyCallback!!.invoke()
+        assertTrue(controller.isProxyReady)
+        assertNull(completionError)
+        assertEquals(listOf("http://workstation-a.tunn:8080"), loadedUrls)
+
+        // Already-bracketed IPv6 must not double-bracket.
+        controller.updateProxy(BridgeBrowserProxyConfig(host = "[::1]", port = 65535L)) { err ->
+            completionError = err
+        }
+        assertEquals(listOf("http://[::1]:65535", "http://[::1]:65535"), appliedRules)
+        pendingApplyCallback.invoke()
+        assertTrue(controller.isProxyReady)
+        assertNull(completionError)
+    }
+
+    @Test
+    fun proxyControllerFailsClosedWhenProxyOverrideUnsupportedForNonEmptyProxy() {
+        val loadedUrls = mutableListOf<String>()
+        var setCalls = 0
+        var clearCalls = 0
+
+        val controller = TunnBrowserProxyController(
+            initialProxy = BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L),
+            isDisposed = { false },
+            onIssueLoad = loadedUrls::add,
+            isProxyOverrideSupported = { false },
+            setProxyOverride = { _, _ -> setCalls += 1 },
+            clearProxyOverride = { _ -> clearCalls += 1 },
+            logWarning = { _, _ -> },
+        )
+
+        controller.pendingLoadUrl = "https://internal.tunn/secret"
+        var callbackError: Throwable? = null
+        controller.applyProxy { err -> callbackError = err }
+
+        assertFalse(controller.isProxyReady)
+        assertTrue(loadedUrls.isEmpty())
+        assertEquals(0, setCalls)
+        assertEquals(0, clearCalls)
+        assertTrue(callbackError is IllegalStateException)
+
+        // Subsequent load requests stay queued and are never loaded unproxied.
+        controller.requestLoadOrQueue("https://internal.tunn/next")
+        assertTrue(loadedUrls.isEmpty())
+    }
+
+    @Test
+    fun proxyControllerAllowsClearSentinelWhenProxyOverrideUnsupported() {
+        val loadedUrls = mutableListOf<String>()
+        var clearCalls = 0
+
+        val controller = TunnBrowserProxyController(
+            initialProxy = BridgeBrowserProxyConfig(host = "", port = 0L),
+            isDisposed = { false },
+            onIssueLoad = loadedUrls::add,
+            isProxyOverrideSupported = { false },
+            setProxyOverride = { _, _ -> error("setProxyOverride should not be called") },
+            clearProxyOverride = { _ -> clearCalls += 1 },
+            logWarning = { _, _ -> },
+        )
+
+        controller.pendingLoadUrl = "https://workstation-a.tunn/vpn"
+        var completionCalled = false
+        var completionError: Throwable? = RuntimeException("sentinel")
+        controller.applyProxy { err ->
+            completionCalled = true
+            completionError = err
+        }
+
+        assertTrue(completionCalled)
+        assertNull(completionError)
+        assertTrue(controller.isProxyReady)
+        assertEquals(0, clearCalls)
+        assertEquals(listOf("https://workstation-a.tunn/vpn"), loadedUrls)
+    }
+
+    @Test
+    fun proxyControllerFailsClosedOnInvalidInitialParamsAndRenderRecovery() {
+        val loadedUrls = mutableListOf<String>()
+        var setCalls = 0
+        var clearCalls = 0
+        val warnings = mutableListOf<String>()
+
+        val controller = TunnBrowserProxyController(
+            initialProxy = TunnBrowserWebView.parseInitialProxyParams(
+                mapOf("proxyHost" to "127.0.0.1", "proxyPort" to 0),
+            ),
+            isDisposed = { false },
+            onIssueLoad = loadedUrls::add,
+            isProxyOverrideSupported = { true },
+            setProxyOverride = { _, _ -> setCalls += 1 },
+            clearProxyOverride = { _ -> clearCalls += 1 },
+            logWarning = { msg, _ -> warnings.add(msg) },
+        )
+
+        controller.pendingLoadUrl = "https://internal.tunn/init"
+        // Must not throw during init (onComplete = null) and must not load unproxied.
+        controller.applyProxy()
+
+        assertFalse(controller.isProxyReady)
+        assertTrue(loadedUrls.isEmpty())
+        assertEquals(0, setCalls)
+        assertEquals(0, clearCalls)
+        assertEquals(1, warnings.size)
+
+        // Render process recovery must stay fail-closed rather than treating invalid params as clear.
+        controller.reapplyForRecovery("https://internal.tunn/recovered")
+        assertFalse(controller.isProxyReady)
+        assertTrue(loadedUrls.isEmpty())
+        assertEquals(0, setCalls)
+        assertEquals(0, clearCalls)
+    }
+
+    @Test
+    fun proxyControllerCatchesSetAndClearExceptionsWithoutCrashingOrLoadingUnproxied() {
+        val loadedUrls = mutableListOf<String>()
+        val setBoom = IllegalArgumentException("Invalid proxy rule")
+        val clearBoom = RuntimeException("Clear failed")
+        var shouldThrowSet = true
+
+        val controller = TunnBrowserProxyController(
+            initialProxy = BridgeBrowserProxyConfig(host = "::1", port = 8080L),
+            isDisposed = { false },
+            onIssueLoad = loadedUrls::add,
+            isProxyOverrideSupported = { true },
+            setProxyOverride = { _, onApplied ->
+                if (shouldThrowSet) throw setBoom
+                onApplied()
+            },
+            clearProxyOverride = { _ -> throw clearBoom },
+            logWarning = { _, _ -> },
+        )
+
+        controller.pendingLoadUrl = "https://internal.tunn/private"
+        var capturedError: Throwable? = null
+        controller.applyProxy { err -> capturedError = err }
+
+        assertSame(setBoom, capturedError)
+        assertFalse(controller.isProxyReady)
+        assertTrue(loadedUrls.isEmpty())
+
+        // clearProxyOverride exception is also caught without crashing or loading unproxied.
+        capturedError = null
+        controller.updateProxy(BridgeBrowserProxyConfig(host = "", port = 0L)) { err ->
+            capturedError = err
+        }
+        assertSame(clearBoom, capturedError)
+        assertFalse(controller.isProxyReady)
+        assertTrue(loadedUrls.isEmpty())
+
+        // Once a valid update succeeds later, pending URL flushes normally.
+        shouldThrowSet = false
+        capturedError = RuntimeException("sentinel")
+        controller.updateProxy(BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L)) { err ->
+            capturedError = err
+        }
+        assertNull(capturedError)
+        assertTrue(controller.isProxyReady)
+        assertEquals(listOf("https://internal.tunn/private"), loadedUrls)
+    }
+
+    @Test
+    fun proxyControllerIgnoresStaleAsyncCompletionAfterSubsequentFailure() {
+        val loadedUrls = mutableListOf<String>()
+        var staleCallback: (() -> Unit)? = null
+        var failNext = false
+
+        val controller = TunnBrowserProxyController(
+            initialProxy = BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L),
+            isDisposed = { false },
+            onIssueLoad = loadedUrls::add,
+            isProxyOverrideSupported = { true },
+            setProxyOverride = { _, onApplied ->
+                if (failNext) {
+                    throw IllegalStateException("Proxy update failed")
+                }
+                staleCallback = onApplied
+            },
+            clearProxyOverride = { onApplied -> onApplied() },
+            logWarning = { _, _ -> },
+        )
+
+        controller.pendingLoadUrl = "https://internal.tunn/page"
+        var firstCallbackDone = false
+        controller.applyProxy { firstCallbackDone = true }
+        assertFalse(controller.isProxyReady)
+
+        // Newer update fails synchronously -> controller must stay fail-closed even when stale callback fires.
+        failNext = true
+        var secondError: Throwable? = null
+        controller.updateProxy(BridgeBrowserProxyConfig(host = "::1", port = 8080L)) { err ->
+            secondError = err
+        }
+        assertTrue(secondError is IllegalStateException)
+        assertFalse(controller.isProxyReady)
+
+        staleCallback!!.invoke()
+        assertTrue(firstCallbackDone)
+        assertFalse(controller.isProxyReady)
+        assertTrue(loadedUrls.isEmpty())
     }
 }
