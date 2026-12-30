@@ -10,21 +10,6 @@ import (
 	"time"
 )
 
-// sendFrame writes one frame to tr, refusing to write to a transport that has
-// been superseded by a newer generation. Each transport generation has its own
-// net.Conn and single writeLoop goroutine, so writes do not share a mutex
-// across generations (a stalled old generation must never block a reattached
-// one).
-func (s *session) sendFrame(tr net.Conn, gen uint64, typ byte, payload []byte) error {
-	s.mu.Lock()
-	stale := s.gen != gen || (typ != frameClose && s.closed)
-	s.mu.Unlock()
-	if stale {
-		return errStaleGen
-	}
-	return writeFrame(tr, typ, payload)
-}
-
 // readLoop consumes frames from one transport until it fails or the session
 // ends, then detaches. br is shared with the handshake so buffered bytes are not
 // lost. While the session is frozen for a live transport swap it parks at a
@@ -33,8 +18,9 @@ func (s *session) sendFrame(tr net.Conn, gen uint64, typ byte, payload []byte) e
 func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 	var dropErr error
 	defer func() { s.detachWithReason(gen, dropErr) }()
+	frameBuf := make([]byte, frameHeaderLen+maxDataChunk)
 	for {
-		typ, payload, err := readFrame(br)
+		typ, payload, err := readFrameInto(br, frameBuf)
 		if err != nil {
 			dropErr = fmt.Errorf("read: %w", err)
 			// If a live transport swap is in flight (s.frozen), defer detach
@@ -69,12 +55,18 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 		switch typ {
 		case frameData:
 			s.lastData = s.lastRecv
+			wasEmpty := s.inc.len() == 0
 			s.inc.push(payload)
 			s.recvOffset += uint64(len(payload))
+			woke := false
 			if s.recvOffset-s.lastAckedRecv >= s.ackThresholdLocked() {
+				before := s.wake
 				s.queueAckLocked(s.recvOffset)
+				woke = s.wake != before
 			}
-			s.broadcastLocked()
+			if !woke && wasEmpty && len(payload) > 0 {
+				s.broadcastLocked()
+			}
 			s.mu.Unlock()
 		case frameAck:
 			if len(payload) == ackPayloadLen {
@@ -290,8 +282,21 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 			if f.typ == framePing {
 				s.pushPingLocked(s.clockNow())
 			}
+			inBuf := len(f.payload) <= maxDataChunk
+			var frameLen int
+			if inBuf {
+				frameLen = frameHeaderLen + len(f.payload)
+				frameBuf[0] = f.typ
+				binary.BigEndian.PutUint32(frameBuf[1:frameHeaderLen], uint32(len(f.payload)))
+				copy(frameBuf[frameHeaderLen:frameLen], f.payload)
+			}
 			s.mu.Unlock()
-			err := s.sendFrame(tr, gen, f.typ, f.payload)
+			var err error
+			if inBuf {
+				err = writeAll(tr, frameBuf[:frameLen])
+			} else {
+				err = writeFrame(tr, f.typ, f.payload)
+			}
 			if f.typ == frameClose {
 				if err == nil && s.waitForPeerClose() {
 					// Wait boundedly for the peer to process frameClose and
@@ -454,11 +459,13 @@ func (s *session) read(p []byte) (int, error) {
 	defer s.mu.Unlock()
 	for {
 		if s.inc.len() > 0 {
+			wasBackpressured := s.backpressuredLocked()
 			n := s.inc.read(p)
-			// Wake a read loop parked on receive backpressure: the consumer
-			// just made room (or, if the queue is still at its cap, the loop
-			// re-evaluates and parks again).
-			s.broadcastLocked()
+			// Wake a read loop parked on receive backpressure when the
+			// consumer actually relieved backpressure.
+			if wasBackpressured && !s.backpressuredLocked() {
+				s.broadcastLocked()
+			}
 			return n, nil
 		}
 		if s.closed {
