@@ -43,16 +43,24 @@ func (s *rexStream) Read(p []byte) (int, error) {
 // for 10-20s.
 var rexFocusTimeout = 3 * time.Second
 
-func (s *rexStream) focusContext(ctx context.Context) (context.Context, context.CancelFunc) {
+// boundContext derives a context from ctx that is also cancelled when s.ctx
+// ends, preserving caller deadlines and values. Callers must defer the returned
+// cancel func.
+func (s *rexStream) boundContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
-		ctx = context.Background()
+		if s.ctx != nil {
+			return s.ctx, func() {}
+		}
+		return context.Background(), func() {}
 	}
-	base := s.ctx
-	if base == nil {
+	if s.ctx == nil {
 		return ctx, func() {}
 	}
 	merged, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(base, cancel)
+	stop := context.AfterFunc(s.ctx, cancel)
+	if s.ctx.Err() != nil {
+		cancel()
+	}
 	return merged, func() {
 		stop()
 		cancel()
@@ -65,7 +73,7 @@ func (s *rexStream) FocusContext(ctx context.Context) error {
 	if s.ctrl == nil {
 		return nil
 	}
-	fctx, cancel := s.focusContext(ctx)
+	fctx, cancel := s.boundContext(ctx)
 	defer cancel()
 	return s.takeOwnership(fctx)
 }
@@ -85,7 +93,7 @@ func (s *rexStream) BlurContext(ctx context.Context) error {
 	if s.ctrl == nil {
 		return nil
 	}
-	fctx, cancel := s.focusContext(ctx)
+	fctx, cancel := s.boundContext(ctx)
 	defer cancel()
 	s.ownOpMu.Lock()
 	defer s.ownOpMu.Unlock()
