@@ -103,10 +103,10 @@ func (c *daemonClient) matchesBinary(bin string) bool {
 }
 
 func (c *daemonClient) post(ctx context.Context, path string, reqBody any, respOut any) error {
-	return c.postTimeout(ctx, path, reqBody, respOut, 15*time.Second)
+	return c.doJSON(ctx, http.MethodPost, path, reqBody, respOut, 15*time.Second)
 }
 
-func (c *daemonClient) postTimeout(ctx context.Context, path string, reqBody any, respOut any, timeout time.Duration) error {
+func (c *daemonClient) doJSON(ctx context.Context, method, path string, reqBody, respOut any, timeout time.Duration) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		b, err := json.Marshal(reqBody)
@@ -115,7 +115,7 @@ func (c *daemonClient) postTimeout(ctx context.Context, path string, reqBody any
 		}
 		bodyReader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://daemon"+path, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, "http://daemon"+path, bodyReader)
 	if err != nil {
 		return err
 	}
@@ -215,39 +215,14 @@ func (c *daemonClient) deviceStop(ctx context.Context) (deviceStopResp, error) {
 }
 
 func (c *daemonClient) exposeList(ctx context.Context) (exposeListResp, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://daemon/v1/expose", nil)
-	if err != nil {
-		return exposeListResp{}, err
-	}
-	client := c.httpClient(10 * time.Second)
-	resp, err := client.Do(req)
-	if err != nil {
-		return exposeListResp{}, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return exposeListResp{}, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var errObj struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(raw, &errObj) == nil && errObj.Error != "" {
-			return exposeListResp{}, errors.New(errObj.Error)
-		}
-		return exposeListResp{}, fmt.Errorf("/v1/expose: %s", resp.Status)
-	}
 	var out exposeListResp
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return exposeListResp{}, err
-	}
-	return out, nil
+	err := c.doJSON(ctx, http.MethodGet, "/v1/expose", nil, &out, 10*time.Second)
+	return out, err
 }
 
 func (c *daemonClient) exposeAdd(ctx context.Context, req exposeAddReq) (exposeStatus, error) {
 	var out exposeStatus
-	err := c.postTimeout(ctx, "/v1/expose/add", req, &out, 20*time.Second)
+	err := c.doJSON(ctx, http.MethodPost, "/v1/expose/add", req, &out, 20*time.Second)
 	return out, err
 }
 
