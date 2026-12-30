@@ -110,106 +110,91 @@ func joinSnippetLinesWithinCap(lines []string, maxBytes int) string {
 	return strings.Join(out, "\n")
 }
 
+// skipANSICSI advances past an ECMA-48 CSI sequence starting immediately after
+// its introducer (ESC '[' or UTF-8 C1 CSI 0xC2 0x9B).
+func skipANSICSI[S ~string | ~[]byte](s S, i int) int {
+	n := len(s)
+	for i < n && s[i] >= 0x30 && s[i] <= 0x3f {
+		i++
+	}
+	for i < n && s[i] >= 0x20 && s[i] <= 0x2f {
+		i++
+	}
+	if i < n && s[i] >= 0x40 && s[i] <= 0x7e {
+		i++
+	}
+	return i
+}
+
+// skipANSIString advances past an ANSI string sequence (OSC, DCS, SOS, PM,
+// APC) starting immediately after its introducer until BEL (0x07), 7-bit ST
+// (ESC '\'), UTF-8 C1 ST (0xC2 0x9C), or EOF.
+func skipANSIString[S ~string | ~[]byte](s S, i int) int {
+	n := len(s)
+	for i < n {
+		if s[i] == 0x07 {
+			return i + 1
+		}
+		if s[i] == 0x1b && i+1 < n && s[i+1] == '\\' {
+			return i + 2
+		}
+		if s[i] == 0xc2 && i+1 < n && s[i+1] == 0x9c {
+			return i + 2
+		}
+		i++
+	}
+	return n
+}
+
+// ansiEscapeLen returns the byte length of an ANSI/VT escape sequence starting
+// at s[i], or 0 if s[i] does not begin a recognized escape sequence.
+func ansiEscapeLen[S ~string | ~[]byte](s S, i int) int {
+	n := len(s)
+	switch s[i] {
+	case 0x1b:
+		if i+1 >= n {
+			return 1
+		}
+		switch s[i+1] {
+		case '[':
+			return skipANSICSI(s, i+2) - i
+		case ']', 'P', 'X', '^', '_':
+			return skipANSIString(s, i+2) - i
+		default:
+			// Short ESC sequence: ESC intermediates(0x20..0x2F)* final(0x30..0x7E).
+			j := i + 1
+			for j < n && s[j] >= 0x20 && s[j] <= 0x2f {
+				j++
+			}
+			if j < n && s[j] >= 0x30 && s[j] <= 0x7e {
+				j++
+			}
+			return j - i
+		}
+	case 0xc2:
+		if i+1 < n {
+			switch s[i+1] {
+			case 0x9b: // C1 CSI (U+009B)
+				return skipANSICSI(s, i+2) - i
+			case 0x9d: // C1 OSC (U+009D)
+				return skipANSIString(s, i+2) - i
+			}
+		}
+	}
+	return 0
+}
+
 // stripANSI removes 7-bit ESC sequences (CSI, OSC, DCS/SOS/PM/APC, and short
 // ESC sequences) and 8-bit C1 CSI/OSC sequences from s.
 func stripANSI(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
-	n := len(s)
-	for i := 0; i < n; {
-		c := s[i]
-		if c == 0x1b {
-			if i+1 >= n {
-				break
-			}
-			next := s[i+1]
-			switch next {
-			case '[':
-				// CSI: ESC [ params intermediates final (0x40..0x7E)
-				i += 2
-				for i < n && s[i] >= 0x30 && s[i] <= 0x3f {
-					i++
-				}
-				for i < n && s[i] >= 0x20 && s[i] <= 0x2f {
-					i++
-				}
-				if i < n && s[i] >= 0x40 && s[i] <= 0x7e {
-					i++
-				}
-			case ']':
-				// OSC: ESC ] ... (BEL | ST)
-				i += 2
-				for i < n {
-					if s[i] == 0x07 {
-						i++
-						break
-					}
-					if s[i] == 0x1b && i+1 < n && s[i+1] == '\\' {
-						i += 2
-						break
-					}
-					i++
-				}
-			case 'P', 'X', '^', '_':
-				// DCS, SOS, PM, APC: terminated by ST (ESC \) or BEL.
-				i += 2
-				for i < n {
-					if s[i] == 0x07 {
-						i++
-						break
-					}
-					if s[i] == 0x1b && i+1 < n && s[i+1] == '\\' {
-						i += 2
-						break
-					}
-					i++
-				}
-			default:
-				// Short ESC sequence: ESC intermediates(0x20..0x2F)* final(0x30..0x7E).
-				i++
-				for i < n && s[i] >= 0x20 && s[i] <= 0x2f {
-					i++
-				}
-				if i < n && s[i] >= 0x30 && s[i] <= 0x7e {
-					i++
-				}
-			}
+	for i := 0; i < len(s); {
+		if skip := ansiEscapeLen(s, i); skip > 0 {
+			i += skip
 			continue
 		}
-		// 8-bit C1 CSI (U+009B -> 0xC2 0x9B) and OSC (U+009D -> 0xC2 0x9D).
-		if c == 0xc2 && i+1 < n && (s[i+1] == 0x9b || s[i+1] == 0x9d) {
-			kind := s[i+1]
-			i += 2
-			if kind == 0x9b {
-				for i < n && s[i] >= 0x30 && s[i] <= 0x3f {
-					i++
-				}
-				for i < n && s[i] >= 0x20 && s[i] <= 0x2f {
-					i++
-				}
-				if i < n && s[i] >= 0x40 && s[i] <= 0x7e {
-					i++
-				}
-			} else {
-				for i < n {
-					if s[i] == 0x07 {
-						i++
-						break
-					}
-					if s[i] == 0xc2 && i+1 < n && s[i+1] == 0x9c {
-						i += 2
-						break
-					}
-					if s[i] == 0x1b && i+1 < n && s[i+1] == '\\' {
-						i += 2
-						break
-					}
-					i++
-				}
-			}
-			continue
-		}
-		b.WriteByte(c)
+		b.WriteByte(s[i])
 		i++
 	}
 	return b.String()
