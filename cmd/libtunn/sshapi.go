@@ -114,11 +114,9 @@ var sshRelayTransport = func(c *tnet.Client, target, port string) link.RelayTran
 	return c.RelayTransport(target, port)
 }
 
-// sshOnSftpModeReady is an optional hook installed by the SFTP subsystem
-// (T-321) to auto-open the initial sftp_id when a session connects in
-// mode == "sftp". Returning (sftpID, nil) causes ready to emit
-// {"event":"ready","sftp_id":sftpID}.
-var sshOnSftpModeReady func(sess *sshSession) (uint64, error)
+// sshOnSftpModeReady auto-opens the initial sftp_id when a session connects in
+// mode == "sftp", emitting {"event":"ready","sftp_id":sftpID}. Mutable for tests.
+var sshOnSftpModeReady = openSFTPHandleForSession
 
 type sshConnectRequest struct {
 	Mode         string   `json:"mode"`
@@ -1217,6 +1215,35 @@ func sshClose(id uint64) {
 	}()
 }
 
+// openWithAbandon runs open bounded by ctx and closes any late-opened value if
+// ctx finishes first.
+func openWithAbandon[T io.Closer](ctx context.Context, open func() (T, error)) (T, error) {
+	type res struct {
+		val T
+		err error
+	}
+	ch := make(chan res)
+	abandoned := make(chan struct{})
+	go func() {
+		val, err := open()
+		select {
+		case ch <- res{val: val, err: err}:
+		case <-abandoned:
+			if err == nil {
+				_ = val.Close()
+			}
+		}
+	}()
+	var zero T
+	select {
+	case r := <-ch:
+		return r.val, r.err
+	case <-ctx.Done():
+		close(abandoned)
+		return zero, ctx.Err()
+	}
+}
+
 // sshExec opens a new ssh.Session on the live *ssh.Client identified by id,
 // runs cmd capturing stdout and stderr within timeoutMs (default 8000ms), and
 // returns {"stdout":"...","stderr":"...","exit_code":N} (with exit_code: -1 on
@@ -1243,43 +1270,15 @@ func sshExec(id uint64, cmd string, timeoutMs int) string {
 	execCtx, execCancel := context.WithTimeout(sess.ctx, timeout)
 	defer execCancel()
 
-	// Open the SSH session with an abandonment guard so a stalled transport
-	// never blocks past execCtx without closing the shared parent *ssh.Client.
-	type openRes struct {
-		s   *ssh.Session
-		err error
-	}
-	openCh := make(chan openRes)
-	openAbandoned := make(chan struct{})
-	go func() {
-		s, oerr := client.NewSession()
-		if oerr != nil {
-			select {
-			case openCh <- openRes{err: oerr}:
-			case <-openAbandoned:
-			}
-			return
-		}
-		select {
-		case openCh <- openRes{s: s}:
-		case <-openAbandoned:
-			_ = s.Close()
-		}
-	}()
-
-	var execSess *ssh.Session
-	select {
-	case res := <-openCh:
-		if res.err != nil {
-			return sshErrorJSON(classifySSHError(res.err), res.err)
-		}
-		execSess = res.s
-	case <-execCtx.Done():
-		close(openAbandoned)
+	execSess, err := openWithAbandon(execCtx, client.NewSession)
+	if err != nil {
 		if sess.ctx.Err() != nil {
 			return sshErrorJSON(sshErrSessionClosed, sess.ctx.Err())
 		}
-		return jsonString(sshExecReply{ExitCode: -1})
+		if execCtx.Err() != nil {
+			return jsonString(sshExecReply{ExitCode: -1})
+		}
+		return sshErrorJSON(classifySSHError(err), err)
 	}
 
 	var stdoutBuf, stderrBuf sshLockedBuffer
@@ -1356,41 +1355,17 @@ func sshCtrlOpen(
 	dialCtx, dialCancel := context.WithTimeout(sess.ctx, dialTimeout)
 	defer dialCancel()
 
-	type dialRes struct {
-		conn net.Conn
-		err  error
-	}
-	dialCh := make(chan dialRes)
-	dialAbandoned := make(chan struct{})
-	go func() {
-		c, derr := client.Dial("tcp", "tunn.ctrl:0")
-		if derr != nil {
-			select {
-			case dialCh <- dialRes{err: derr}:
-			case <-dialAbandoned:
-			}
-			return
-		}
-		select {
-		case dialCh <- dialRes{conn: c}:
-		case <-dialAbandoned:
-			_ = c.Close()
-		}
-	}()
-
-	var ctrlConn net.Conn
-	select {
-	case res := <-dialCh:
-		if res.err != nil {
-			return sshErrorJSON(classifySSHError(res.err), res.err)
-		}
-		ctrlConn = res.conn
-	case <-dialCtx.Done():
-		close(dialAbandoned)
+	ctrlConn, err := openWithAbandon(dialCtx, func() (net.Conn, error) {
+		return client.Dial("tcp", "tunn.ctrl:0")
+	})
+	if err != nil {
 		if sess.ctx.Err() != nil {
 			return sshErrorJSON(sshErrSessionClosed, sess.ctx.Err())
 		}
-		return sshErrorJSON(sshErrTimeout, dialCtx.Err())
+		if dialCtx.Err() != nil {
+			return sshErrorJSON(sshErrTimeout, dialCtx.Err())
+		}
+		return sshErrorJSON(classifySSHError(err), err)
 	}
 
 	sshMu.Lock()
