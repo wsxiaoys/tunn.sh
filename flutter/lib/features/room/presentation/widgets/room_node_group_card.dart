@@ -68,13 +68,13 @@ class RoomNodeStatusIndicator extends StatelessWidget {
   }
 }
 
-/// Compact lock icon shown inline beside a restricted node's name in both
-/// the Room page and Members view.
-class RoomNodeRestrictedIndicator extends StatelessWidget {
-  const RoomNodeRestrictedIndicator({this.size = 13, super.key});
+/// Compact key icon shown inline beside an unrestricted (full-access) node's
+/// name on the Room page so elevated-privilege nodes stay immediately visible.
+class RoomNodeFullAccessIndicator extends StatelessWidget {
+  const RoomNodeFullAccessIndicator({this.size = 14, super.key});
 
   static const String tooltipMessage =
-      'Restricted — accepts connections, cannot reach other nodes';
+      'Full access — can reach other nodes in this room';
 
   final double size;
 
@@ -83,10 +83,10 @@ class RoomNodeRestrictedIndicator extends StatelessWidget {
     return Tooltip(
       message: tooltipMessage,
       child: Icon(
-        Icons.lock_outline_rounded,
+        Icons.key_rounded,
         size: size,
         color: Theme.of(context).colorScheme.onSurfaceVariant,
-        semanticLabel: 'Restricted',
+        semanticLabel: 'Full access',
       ),
     );
   }
@@ -177,10 +177,10 @@ class RoomCompactNodeRow extends StatelessWidget {
                             ),
                           ),
                         ),
-                        if (node.restricted) ...[
+                        if (!node.restricted) ...[
                           const SizedBox(width: 5),
-                          RoomNodeRestrictedIndicator(
-                            key: ValueKey('room-node-restricted:${node.name}'),
+                          RoomNodeFullAccessIndicator(
+                            key: ValueKey('room-node-full-access:${node.name}'),
                           ),
                         ],
                         if (isPinned) ...[

@@ -1275,9 +1275,9 @@ void main() {
     );
   });
 
-  group('restricted node indicator', () {
+  group('room node access indicators', () {
     testWidgets(
-      'renders compact lock icon with tooltip across Tier 1, Tier 2, Sleeping, and Offline rows and hides it for unrestricted nodes',
+      'renders compact key icon with tooltip for full-access nodes across Tier 1, Tier 2, Sleeping, and Offline rows while keeping restricted nodes silent',
       (tester) async {
         tester.view.physicalSize = const Size(420, 1200);
         tester.view.devicePixelRatio = 1.0;
@@ -1338,7 +1338,7 @@ void main() {
         await tester.pumpWidget(
           wrapRoomPage(
             controller,
-            pinnedNodes: const {'build-box'},
+            pinnedNodes: const {'workstation-a', 'build-box'},
             onTogglePinNode: (_) {},
             onOpenNodeWeb: (_) {},
           ),
@@ -1352,61 +1352,74 @@ void main() {
         );
         await tester.pump();
 
-        // No plain-text Restricted label anywhere in Room rows.
+        // No lock icons or plain-text access labels appear in Room rows.
+        expect(find.byIcon(Icons.lock_outline_rounded), findsNothing);
         expect(find.text('Restricted'), findsNothing);
+        expect(find.text('Full access'), findsNothing);
 
-        // Restricted nodes across all tiers show the lock icon + tooltip + semantics.
-        for (final name in [
-          'build-box',
-          'staging-box',
-          'sandbox-01',
-          'archive-01',
-        ]) {
-          final indicator = find.byKey(ValueKey('room-node-restricted:$name'));
-          expect(indicator, findsOneWidget);
-          expect(
-            tester.widget(indicator),
-            isA<RoomNodeRestrictedIndicator>(),
-          );
-          final tooltip = tester.widget<Tooltip>(
-            find.descendant(of: indicator, matching: find.byType(Tooltip)),
-          );
-          expect(tooltip.message, RoomNodeRestrictedIndicator.tooltipMessage);
-          final icon = tester.widget<Icon>(
-            find.descendant(of: indicator, matching: find.byType(Icon)),
-          );
-          expect(icon.icon, Icons.lock_outline_rounded);
-          expect(icon.semanticLabel, 'Restricted');
-        }
-
-        // Unrestricted nodes across all tiers show no indicator.
+        // Full-access (!restricted) nodes across all tiers render the key indicator.
         for (final name in [
           'workstation-a',
           'dev-east',
           'sandbox-open',
           'archive-open',
         ]) {
+          final indicator = find.byKey(ValueKey('room-node-full-access:$name'));
+          expect(indicator, findsOneWidget);
+          expect(
+            tester.widget(indicator),
+            isA<RoomNodeFullAccessIndicator>(),
+          );
+          final tooltip = tester.widget<Tooltip>(
+            find.descendant(of: indicator, matching: find.byType(Tooltip)),
+          );
+          expect(tooltip.message, RoomNodeFullAccessIndicator.tooltipMessage);
+          final icon = tester.widget<Icon>(
+            find.descendant(of: indicator, matching: find.byType(Icon)),
+          );
+          expect(icon.icon, Icons.key_rounded);
+          expect(icon.size, 14);
+          expect(icon.semanticLabel, 'Full access');
+        }
+
+        // Restricted nodes across all tiers stay completely silent.
+        for (final name in [
+          'build-box',
+          'staging-box',
+          'sandbox-01',
+          'archive-01',
+        ]) {
+          expect(
+            find.byKey(ValueKey('room-node-full-access:$name')),
+            findsNothing,
+          );
           expect(
             find.byKey(ValueKey('room-node-restricted:$name')),
             findsNothing,
           );
         }
 
-        // Pinned + restricted node renders [name] [lock] [pin] in order.
-        final lockRect = tester.getRect(
-          find.byKey(const ValueKey('room-node-restricted:build-box')),
+        // Pinned + full-access node renders [name] [key] [pin] in order.
+        final keyRect = tester.getRect(
+          find.byKey(const ValueKey('room-node-full-access:workstation-a')),
         );
         final pinRect = tester.getRect(
-          find.byKey(const ValueKey('room-node-pin:build-box')),
+          find.byKey(const ValueKey('room-node-pin:workstation-a')),
         );
-        expect(lockRect.right, lessThan(pinRect.left));
+        expect(keyRect.right, lessThan(pinRect.left));
 
-        // Offline restricted indicator inherits the row's 0.55 dimmed Opacity.
+        // Pinned + restricted node still shows pin without key indicator.
+        expect(
+          find.byKey(const ValueKey('room-node-pin:build-box')),
+          findsOneWidget,
+        );
+
+        // Offline full-access indicator inherits the row's 0.55 dimmed Opacity.
         final offlineOpacity = tester.widget<Opacity>(
           find
               .ancestor(
                 of: find.byKey(
-                  const ValueKey('room-node-restricted:archive-01'),
+                  const ValueKey('room-node-full-access:archive-open'),
                 ),
                 matching: find.byType(Opacity),
               )
@@ -1417,7 +1430,7 @@ void main() {
     );
 
     testWidgets(
-      'pinned + restricted long node name ellipsizes cleanly without overflow at 360px and 1.3x text scale',
+      'pinned + full-access long node name ellipsizes cleanly without overflow at 360px and 1.3x text scale',
       (tester) async {
         tester.view.physicalSize = const Size(360, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -1426,7 +1439,7 @@ void main() {
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
 
         const longName =
-            'very-long-restricted-and-pinned-node-hostname-that-must-ellipsize';
+            'very-long-full-access-and-pinned-node-hostname-that-must-ellipsize';
         final controller = await createReadyRoomController(
           nodes: [
             RoomNode(
@@ -1434,7 +1447,6 @@ void main() {
               status: NodeStatus.online,
               platform: 'linux/amd64',
               note: 'long note for narrow mobile viewport testing',
-              restricted: true,
               agents: [
                 testRoomAgent('t-1', AgentState.idle, title: 'shell'),
               ],
@@ -1459,13 +1471,17 @@ void main() {
         await tester.pump();
         expect(tester.takeException(), isNull);
 
-        final lockFinder = find.byKey(
-          const ValueKey('room-node-restricted:$longName'),
+        expect(find.byIcon(Icons.lock_outline_rounded), findsNothing);
+        final keyFinder = find.byKey(
+          const ValueKey('room-node-full-access:$longName'),
         );
         final pinFinder = find.byKey(const ValueKey('room-node-pin:$longName'));
-        expect(lockFinder, findsOneWidget);
+        expect(keyFinder, findsOneWidget);
         expect(pinFinder, findsOneWidget);
-        expect(tester.getRect(lockFinder).right, lessThan(tester.getRect(pinFinder).left));
+        expect(
+          tester.getRect(keyFinder).right,
+          lessThan(tester.getRect(pinFinder).left),
+        );
         expect(tester.getRect(pinFinder).right, lessThanOrEqualTo(360));
       },
     );

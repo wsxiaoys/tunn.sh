@@ -343,9 +343,16 @@ class _MemberNodeRow extends StatelessWidget {
         ),
       ),
       title: node.name,
-      titleTrailing: node.restricted
-          ? RoomNodeRestrictedIndicator(
-              key: ValueKey('member-node-restricted:${node.name}'),
+      titleTrailing: !node.restricted
+          ? Tooltip(
+              message: RoomNodeFullAccessIndicator.tooltipMessage,
+              child: TunnStatusPill(
+                key: ValueKey('member-node-full-access:${node.name}'),
+                label: 'Full access',
+                icon: Icons.key_rounded,
+                color: scheme.primary,
+                compact: true,
+              ),
             )
           : null,
       subtitle: subtitleParts.join(' · '),
