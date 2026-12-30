@@ -410,7 +410,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.go == 'true'
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -418,6 +421,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: go vet & test (windows caller packages)
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -431,6 +435,7 @@ jobs:
           go test -v -count=1 @pkgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: live PowerShell 5.1 + 7 & Win32-OpenSSH test
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -513,6 +518,7 @@ jobs:
           "TUNN_WIN_TUNN_BIN=$tunnBin" >> $env:GITHUB_ENV
           "TUNN_WIN_SERVER_BIN=$serverBin" >> $env:GITHUB_ENV
       - name: restricted Windows node E2E
+        timeout-minutes: 15
         shell: pwsh
         env:
           TUNN_WIN_E2E: '1'
@@ -522,6 +528,46 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -v -count=1 -timeout 10m ./e2e/integration/winnode
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Join tunn.sh room for live debugging on failure
+        if: failure() && github.event_name != 'pull_request'
+        timeout-minutes: 30
+        shell: pwsh
+        env:
+          TUNN_DEBUG_ROOM: ${{ secrets.TUNN_DEBUG_ROOM }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:TUNN_DEBUG_ROOM) {
+            Write-Host "TUNN_DEBUG_ROOM secret is not configured; skipping live debug enrollment."
+            exit 0
+          }
+          $sentinel = Join-Path $env:RUNNER_TEMP 'tunn-debug-done'
+          Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+          $uri = "$($env:ACTIONS_ID_TOKEN_REQUEST_URL)&audience=https://tunn.sh/rooms/$($env:TUNN_DEBUG_ROOM)"
+          $jwt = (Invoke-RestMethod -Headers @{ Authorization = "bearer $($env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)" } -Uri $uri).value
+          $nodeName = "ci-win-$($env:GITHUB_RUN_ID)"
+          Write-Host "Enrolling live debug node $nodeName (create $sentinel or run 'ssh tunn.sh node revoke $nodeName' to finish early)..."
+          $job = Start-Job -ArgumentList $jwt, $nodeName -ScriptBlock {
+            param($jwtArg, $nameArg)
+            ssh -o StrictHostKeyChecking=accept-new tunn.sh connect --ps1 --oidc $jwtArg --foreground --name $nameArg | Out-String | iex
+          }
+          try {
+            while ($job.State -eq 'Running') {
+              Receive-Job -Job $job
+              if (Test-Path -LiteralPath $sentinel) {
+                Write-Host "Debug sentinel detected ($sentinel); stopping live debug session."
+                break
+              }
+              Start-Sleep -Seconds 2
+            }
+            Receive-Job -Job $job
+          } finally {
+            Stop-Job -Job $job -ErrorAction SilentlyContinue | Out-Null
+            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue | Out-Null
+            Get-Process -Name 'tunn' -ErrorAction SilentlyContinue | Where-Object {
+              $_.Path -and ($_.Path -like "$env:USERPROFILE*" -or $_.Path -like "$env:LOCALAPPDATA*")
+            } | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+          exit 0
       - name: cleanup restricted Windows node E2E
         if: always()
         shell: pwsh
