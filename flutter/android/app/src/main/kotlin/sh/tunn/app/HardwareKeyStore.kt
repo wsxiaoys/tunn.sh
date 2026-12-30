@@ -4,7 +4,6 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
-import android.security.keystore.StrongBoxUnavailableException
 import androidx.annotation.RequiresApi
 import org.bouncycastle.asn1.sec.SECNamedCurves
 import org.bouncycastle.util.encoders.Base64
@@ -107,9 +106,6 @@ data class HardwareKeyRecord(
 internal interface HardwareKeyStoreApi {
     fun isHardwareKeySupported(): Boolean
     fun generateHardwareKey(keyId: String): HardwareKeyRecord
-    fun getHardwarePublicKey(keyId: String): HardwareKeyRecord?
-    fun signHardwareKey(keyId: String, payload: ByteArray): ByteArray
-    fun ecdhHardwareKey(keyId: String, peerUncompressedPub65: ByteArray): ByteArray
     fun deleteHardwareKey(keyId: String)
 }
 
@@ -135,16 +131,16 @@ internal interface HardwareKeyStoreBackend {
     /**
      * Generates a P-256 (`secp256r1`) key with `PURPOSE_SIGN | PURPOSE_AGREE_KEY`
      * and `DIGEST_SHA256` at [alias]. When [strongBox] is `true`, requests
-     * StrongBox hardware backing and throws [StrongBoxUnavailableException] (or
+     * StrongBox hardware backing and throws `StrongBoxUnavailableException` (or
      * provider/parameter exception) if StrongBox is unavailable.
      */
     fun generateP256Key(alias: String, strongBox: Boolean): GeneratedKey
 
     fun loadPublicKey(alias: String): StoredPublicKey?
 
-    fun signSha256Ecdsa(alias: String, payload: ByteArray): ByteArray?
+    fun signSha256Ecdsa(alias: String, payload: ByteArray, validateSecurityLevel: (Int) -> Unit): ByteArray?
 
-    fun agreeEcdh(alias: String, peerPublicKey: ECPublicKey): ByteArray?
+    fun agreeEcdh(alias: String, peerPublicKey: ECPublicKey, validateSecurityLevel: (Int) -> Unit): ByteArray?
 
     fun deleteKey(alias: String)
 }
@@ -289,79 +285,31 @@ object HardwareKeyStore : HardwareKeyStoreApi {
 
         // Replace any stale key for this keyId before generating a fresh key.
         runCatching { currentBackend.deleteKey(alias) }
-
-        val generated = try {
-            generateStrongBoxOrTee(currentBackend, alias)
-        } catch (e: HardwareKeyStoreException) {
-            runCatching { currentBackend.deleteKey(alias) }
-            throw e
-        } catch (e: Throwable) {
-            runCatching { currentBackend.deleteKey(alias) }
-            throw HardwareKeyStoreException.keystoreError(
-                "Failed to generate Android Keystore P-256 key: ${e.message ?: e.javaClass.simpleName}",
-                e,
-            )
-        }
-
-        val backing = backingForSecurityLevel(generated.securityLevel)
-        if (backing == null) {
-            runCatching { currentBackend.deleteKey(alias) }
-            throw HardwareKeyStoreException.unsupported(
-                "Android Keystore key is not hardware-backed (securityLevel=${generated.securityLevel}).",
-            )
-        }
-
-        val (openSSH, fingerprint) = try {
-            formatOpenSSHP256PublicKey(generated.publicKeyUncompressed)
+        return try {
+            val generated = runKeystoreCall("Failed to generate Android Keystore P-256 key") {
+                generateStrongBoxOrTee(currentBackend, alias)
+            }
+            val backing = requireHardwareBacking(generated.securityLevel, "Android Keystore key is not hardware-backed")
+            buildHardwareKeyRecord(keyId, generated.publicKeyUncompressed, backing)
         } catch (e: Throwable) {
             runCatching { currentBackend.deleteKey(alias) }
             throw e
         }
-
-        return HardwareKeyRecord(
-            keyId = keyId,
-            publicKeyOpenSSH = openSSH,
-            fingerprintSha256 = fingerprint,
-            backing = backing,
-            publicKeyUncompressed = generated.publicKeyUncompressed.copyOf(),
-        )
     }
 
     /**
      * Looks up an existing hardware key by [keyId] and returns its public key
      * metadata, or `null` if absent (or on API < 31).
      */
-    override fun getHardwarePublicKey(keyId: String): HardwareKeyRecord? {
+    fun getHardwarePublicKey(keyId: String): HardwareKeyRecord? {
         val alias = keystoreAlias(keyId)
         val currentBackend = backend
-        if (currentBackend.apiLevel() < MIN_HARDWARE_KEY_API) {
-            return null
-        }
-
-        val stored = try {
+        if (currentBackend.apiLevel() < MIN_HARDWARE_KEY_API) return null
+        val stored = runKeystoreCall("Failed to load Android Keystore key") {
             currentBackend.loadPublicKey(alias)
-        } catch (e: HardwareKeyStoreException) {
-            throw e
-        } catch (e: Throwable) {
-            throw HardwareKeyStoreException.keystoreError(
-                "Failed to load Android Keystore key: ${e.message ?: e.javaClass.simpleName}",
-                e,
-            )
         } ?: return null
-
-        val backing = backingForSecurityLevel(stored.securityLevel)
-            ?: throw HardwareKeyStoreException.unsupported(
-                "Android Keystore key is not hardware-backed (securityLevel=${stored.securityLevel}).",
-            )
-
-        val (openSSH, fingerprint) = formatOpenSSHP256PublicKey(stored.publicKeyUncompressed)
-        return HardwareKeyRecord(
-            keyId = keyId,
-            publicKeyOpenSSH = openSSH,
-            fingerprintSha256 = fingerprint,
-            backing = backing,
-            publicKeyUncompressed = stored.publicKeyUncompressed.copyOf(),
-        )
+        val backing = requireHardwareBacking(stored.securityLevel, "Android Keystore key is not hardware-backed")
+        return buildHardwareKeyRecord(keyId, stored.publicKeyUncompressed, backing)
     }
 
     /**
@@ -371,19 +319,8 @@ object HardwareKeyStore : HardwareKeyStoreApi {
     override fun deleteHardwareKey(keyId: String) {
         val alias = keystoreAlias(keyId)
         val currentBackend = backend
-        if (currentBackend.apiLevel() < MIN_HARDWARE_KEY_API) {
-            return
-        }
-        try {
-            currentBackend.deleteKey(alias)
-        } catch (e: HardwareKeyStoreException) {
-            throw e
-        } catch (e: Throwable) {
-            throw HardwareKeyStoreException.keystoreError(
-                "Failed to delete Android Keystore key: ${e.message ?: e.javaClass.simpleName}",
-                e,
-            )
-        }
+        if (currentBackend.apiLevel() < MIN_HARDWARE_KEY_API) return
+        runKeystoreCall("Failed to delete Android Keystore key") { currentBackend.deleteKey(alias) }
     }
 
     // MARK: - Signing & ECDH
@@ -393,39 +330,15 @@ object HardwareKeyStore : HardwareKeyStoreApi {
      * identified by [keyId], returning a verified canonical ASN.1 DER X9.62
      * signature (`SEQUENCE { INTEGER r, INTEGER s }`).
      */
-    override fun signHardwareKey(keyId: String, payload: ByteArray): ByteArray {
+    fun signHardwareKey(keyId: String, payload: ByteArray): ByteArray {
         val alias = keystoreAlias(keyId)
         val currentBackend = backend
         requireSupportedApi(currentBackend)
-
-        val stored = try {
-            currentBackend.loadPublicKey(alias)
-        } catch (e: HardwareKeyStoreException) {
-            throw e
-        } catch (e: Throwable) {
-            throw HardwareKeyStoreException.keystoreError(
-                "Failed to inspect Android Keystore key: ${e.message ?: e.javaClass.simpleName}",
-                e,
-            )
+        val rawDer = runCryptoCall("Hardware ECDSA signing failed") {
+            currentBackend.signSha256Ecdsa(alias, payload) { level ->
+                requireHardwareBacking(level, "Refusing to sign with non-hardware-backed key")
+            }
         } ?: throw HardwareKeyStoreException.keyNotFound(keyId)
-
-        if (backingForSecurityLevel(stored.securityLevel) == null) {
-            throw HardwareKeyStoreException.unsupported(
-                "Refusing to sign with non-hardware-backed key (securityLevel=${stored.securityLevel}).",
-            )
-        }
-
-        val rawDer = try {
-            currentBackend.signSha256Ecdsa(alias, payload)
-        } catch (e: HardwareKeyStoreException) {
-            throw e
-        } catch (e: Throwable) {
-            throw HardwareKeyStoreException.cryptoError(
-                "Hardware ECDSA signing failed: ${e.message ?: e.javaClass.simpleName}",
-                e,
-            )
-        } ?: throw HardwareKeyStoreException.keyNotFound(keyId)
-
         return canonicalizeECDSAP256SignatureDER(rawDer)
     }
 
@@ -433,39 +346,15 @@ object HardwareKeyStore : HardwareKeyStoreApi {
      * Computes a 32-byte raw NIST P-256 ECDH shared secret (X coordinate)
      * against [peerUncompressedPub65] (`0x04 || X(32) || Y(32)`).
      */
-    override fun ecdhHardwareKey(keyId: String, peerUncompressedPub65: ByteArray): ByteArray {
+    fun ecdhHardwareKey(keyId: String, peerUncompressedPub65: ByteArray): ByteArray {
         val alias = keystoreAlias(keyId)
         val currentBackend = backend
         requireSupportedApi(currentBackend)
-
         val peerPublicKey = uncompressed65ToJcaPublicKey(peerUncompressedPub65)
-
-        val stored = try {
-            currentBackend.loadPublicKey(alias)
-        } catch (e: HardwareKeyStoreException) {
-            throw e
-        } catch (e: Throwable) {
-            throw HardwareKeyStoreException.keystoreError(
-                "Failed to inspect Android Keystore key: ${e.message ?: e.javaClass.simpleName}",
-                e,
-            )
-        } ?: throw HardwareKeyStoreException.keyNotFound(keyId)
-
-        if (backingForSecurityLevel(stored.securityLevel) == null) {
-            throw HardwareKeyStoreException.unsupported(
-                "Refusing ECDH with non-hardware-backed key (securityLevel=${stored.securityLevel}).",
-            )
-        }
-
-        val shared = try {
-            currentBackend.agreeEcdh(alias, peerPublicKey)
-        } catch (e: HardwareKeyStoreException) {
-            throw e
-        } catch (e: Throwable) {
-            throw HardwareKeyStoreException.cryptoError(
-                "Hardware P-256 ECDH failed: ${e.message ?: e.javaClass.simpleName}",
-                e,
-            )
+        val shared = runCryptoCall("Hardware P-256 ECDH failed") {
+            currentBackend.agreeEcdh(alias, peerPublicKey) { level ->
+                requireHardwareBacking(level, "Refusing ECDH with non-hardware-backed key")
+            }
         } ?: throw HardwareKeyStoreException.keyNotFound(keyId)
 
         if (shared.size != P256_SHARED_SECRET_BYTE_LENGTH || isAllZeroBytes(shared)) {
@@ -717,6 +606,15 @@ object HardwareKeyStore : HardwareKeyStoreApi {
         else -> null
     }
 
+    private fun requireHardwareBacking(securityLevel: Int, reason: String): String =
+        backingForSecurityLevel(securityLevel)
+            ?: throw HardwareKeyStoreException.unsupported("$reason (securityLevel=$securityLevel).")
+
+    private fun buildHardwareKeyRecord(keyId: String, publicKeyUncompressed: ByteArray, backing: String): HardwareKeyRecord {
+        val (openSSH, fingerprint) = formatOpenSSHP256PublicKey(publicKeyUncompressed)
+        return HardwareKeyRecord(keyId, openSSH, fingerprint, backing, publicKeyUncompressed.copyOf())
+    }
+
     private fun bigIntegerToFixed32(value: BigInteger): ByteArray {
         if (value.signum() < 0) {
             throw HardwareKeyStoreException.invalidPublicKey("Negative EC point coordinate.")
@@ -854,7 +752,7 @@ object HardwareKeyStore : HardwareKeyStoreApi {
         return false
     }
 
-    private fun isAllZeroBytes(bytes: ByteArray): Boolean {
+    internal fun isAllZeroBytes(bytes: ByteArray): Boolean {
         var acc = 0
         for (b in bytes) {
             acc = acc or (b.toInt() and 0xff)
@@ -868,47 +766,53 @@ object HardwareKeyStore : HardwareKeyStoreApi {
  * All API 31+ keystore calls are isolated inside [Api31KeyStore] so pre-API 31
  * runtimes never resolve API 31+ symbols.
  */
+private inline fun <T> runKeystoreCall(message: String, block: () -> T): T =
+    runMappedError(message, HardwareKeyStoreException::keystoreError, block)
+
+private inline fun <T> runCryptoCall(message: String, block: () -> T): T =
+    runMappedError(message, HardwareKeyStoreException::cryptoError, block)
+
+private inline fun <T> runMappedError(
+    message: String,
+    wrap: (String, Throwable) -> HardwareKeyStoreException,
+    block: () -> T,
+): T = try {
+    block()
+} catch (e: HardwareKeyStoreException) {
+    throw e
+} catch (e: Throwable) {
+    throw wrap("$message: ${e.message ?: e.javaClass.simpleName}", e)
+}
+
 private object AndroidKeyStoreBackend : HardwareKeyStoreBackend {
     override fun apiLevel(): Int = Build.VERSION.SDK_INT
 
-    override fun generateP256Key(
-        alias: String,
-        strongBox: Boolean,
-    ): HardwareKeyStoreBackend.GeneratedKey {
+    private fun requireApi31() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            throw HardwareKeyStoreException.unsupported(
-                "Android hardware P-256 keys require API 31+.",
-            )
+            throw HardwareKeyStoreException.unsupported("Android hardware P-256 keys require API 31+.")
         }
+    }
+
+    override fun generateP256Key(alias: String, strongBox: Boolean): HardwareKeyStoreBackend.GeneratedKey {
+        requireApi31()
         return Api31KeyStore.generateP256Key(alias, strongBox)
     }
 
-    override fun loadPublicKey(alias: String): HardwareKeyStoreBackend.StoredPublicKey? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
-        return Api31KeyStore.loadPublicKey(alias)
+    override fun loadPublicKey(alias: String): HardwareKeyStoreBackend.StoredPublicKey? =
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) null else Api31KeyStore.loadPublicKey(alias)
+
+    override fun signSha256Ecdsa(alias: String, payload: ByteArray, validateSecurityLevel: (Int) -> Unit): ByteArray? {
+        requireApi31()
+        return Api31KeyStore.signSha256Ecdsa(alias, payload, validateSecurityLevel)
     }
 
-    override fun signSha256Ecdsa(alias: String, payload: ByteArray): ByteArray? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            throw HardwareKeyStoreException.unsupported(
-                "Android hardware P-256 keys require API 31+.",
-            )
-        }
-        return Api31KeyStore.signSha256Ecdsa(alias, payload)
-    }
-
-    override fun agreeEcdh(alias: String, peerPublicKey: ECPublicKey): ByteArray? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            throw HardwareKeyStoreException.unsupported(
-                "Android hardware P-256 keys require API 31+.",
-            )
-        }
-        return Api31KeyStore.agreeEcdh(alias, peerPublicKey)
+    override fun agreeEcdh(alias: String, peerPublicKey: ECPublicKey, validateSecurityLevel: (Int) -> Unit): ByteArray? {
+        requireApi31()
+        return Api31KeyStore.agreeEcdh(alias, peerPublicKey, validateSecurityLevel)
     }
 
     override fun deleteKey(alias: String) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        Api31KeyStore.deleteKey(alias)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Api31KeyStore.deleteKey(alias)
     }
 
     @RequiresApi(Build.VERSION_CODES.S)
@@ -934,12 +838,8 @@ private object AndroidKeyStoreBackend : HardwareKeyStoreBackend {
                 .setIsStrongBoxBacked(strongBox)
                 .build()
 
-            val keyPair = try {
-                generator.initialize(spec)
-                generator.generateKeyPair()
-            } catch (e: StrongBoxUnavailableException) {
-                throw e
-            }
+            generator.initialize(spec)
+            val keyPair = generator.generateKeyPair()
 
             val ecPublic = keyPair.public as? ECPublicKey
                 ?: throw HardwareKeyStoreException.cryptoError(
@@ -969,16 +869,16 @@ private object AndroidKeyStoreBackend : HardwareKeyStoreBackend {
             )
         }
 
-        fun signSha256Ecdsa(alias: String, payload: ByteArray): ByteArray? {
-            val privateKey = loadPrivateKey(alias) ?: return null
+        fun signSha256Ecdsa(alias: String, payload: ByteArray, validateSecurityLevel: (Int) -> Unit): ByteArray? {
+            val privateKey = loadVerifiedPrivateKey(alias, validateSecurityLevel) ?: return null
             val signer = Signature.getInstance("SHA256withECDSA")
             signer.initSign(privateKey)
             signer.update(payload)
             return signer.sign()
         }
 
-        fun agreeEcdh(alias: String, peerPublicKey: ECPublicKey): ByteArray? {
-            val privateKey = loadPrivateKey(alias) ?: return null
+        fun agreeEcdh(alias: String, peerPublicKey: ECPublicKey, validateSecurityLevel: (Int) -> Unit): ByteArray? {
+            val privateKey = loadVerifiedPrivateKey(alias, validateSecurityLevel) ?: return null
             val agreement = KeyAgreement.getInstance("ECDH", ANDROID_KEYSTORE)
             agreement.init(privateKey)
             agreement.doPhase(peerPublicKey, true)
@@ -987,16 +887,18 @@ private object AndroidKeyStoreBackend : HardwareKeyStoreBackend {
 
         fun deleteKey(alias: String) {
             val ks = openKeyStore()
-            if (ks.containsAlias(alias)) {
-                ks.deleteEntry(alias)
-            }
+            if (ks.containsAlias(alias)) ks.deleteEntry(alias)
         }
 
-        private fun loadPrivateKey(alias: String): PrivateKey? {
-            val ks = openKeyStore()
-            if (!ks.containsAlias(alias)) return null
-            val entry = ks.getEntry(alias, null) as? KeyStore.PrivateKeyEntry ?: return null
-            return entry.privateKey
+        private fun loadVerifiedPrivateKey(alias: String, validateSecurityLevel: (Int) -> Unit): PrivateKey? {
+            val (privateKey, securityLevel) = runKeystoreCall("Failed to inspect Android Keystore key") {
+                val ks = openKeyStore()
+                if (!ks.containsAlias(alias)) return null
+                val entry = ks.getEntry(alias, null) as? KeyStore.PrivateKeyEntry ?: return null
+                entry.privateKey to readSecurityLevel(entry.privateKey)
+            }
+            validateSecurityLevel(securityLevel)
+            return privateKey
         }
 
         private fun readSecurityLevel(privateKey: PrivateKey): Int {
