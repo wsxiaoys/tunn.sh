@@ -819,3 +819,138 @@ func TestParseConfigExposeDomain(t *testing.T) {
 		}
 	})
 }
+
+func TestParseConfigOIDCIssuers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("default_empty", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519"},
+			mapEnv(nil),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		if len(cfg.OIDCIssuers) != 0 {
+			t.Errorf("OIDCIssuers = %#v, want empty", cfg.OIDCIssuers)
+		}
+	})
+
+	t.Run("empty_object", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519", "--oidc-issuers", "{}"},
+			mapEnv(nil),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		if cfg.OIDCIssuers != nil {
+			t.Errorf("OIDCIssuers = %#v, want nil", cfg.OIDCIssuers)
+		}
+	})
+
+	t.Run("github_actions_from_env_default_ttl", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		raw := `{"https://token.actions.githubusercontent.com/":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","required_claims":["repository"]}}`
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519"},
+			mapEnv(map[string]string{"TUNN_OIDC_ISSUERS": raw}),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		want := map[string]server.ExternalOIDCIssuerSpec{
+			"https://token.actions.githubusercontent.com": {
+				JWKSURI:        "https://token.actions.githubusercontent.com/.well-known/jwks",
+				RequiredClaims: []string{"repository"},
+				TTL:            "4h",
+			},
+		}
+		if !reflect.DeepEqual(cfg.OIDCIssuers, want) {
+			t.Errorf("OIDCIssuers = %#v, want %#v", cfg.OIDCIssuers, want)
+		}
+	})
+
+	t.Run("flag_overrides_env_and_custom_ttl", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		rawFlag := `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","required_claims":["repository","ref"],"ttl":"2h"}}`
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519", "--oidc-issuers", rawFlag},
+			mapEnv(map[string]string{"TUNN_OIDC_ISSUERS": `{"https://other.example":{"jwks_uri":"https://other.example/jwks"}}`}),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		want := map[string]server.ExternalOIDCIssuerSpec{
+			"https://token.actions.githubusercontent.com": {
+				JWKSURI:        "https://token.actions.githubusercontent.com/.well-known/jwks",
+				RequiredClaims: []string{"repository", "ref"},
+				TTL:            "2h",
+			},
+		}
+		if !reflect.DeepEqual(cfg.OIDCIssuers, want) {
+			t.Errorf("OIDCIssuers = %#v, want %#v", cfg.OIDCIssuers, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "malformed_json", raw: `{bad`},
+		{name: "json_array", raw: `[]`},
+		{name: "json_null", raw: `null`},
+		{name: "null_value", raw: `{"https://token.actions.githubusercontent.com":null}`},
+		{name: "string_value", raw: `{"https://token.actions.githubusercontent.com":"https://token.actions.githubusercontent.com/.well-known/jwks"}`},
+		{name: "unknown_field", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","bogus":true}}`},
+		{name: "non_https_issuer", raw: `{"http://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks"}}`},
+		{name: "issuer_with_query", raw: `{"https://token.actions.githubusercontent.com?a=1":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks"}}`},
+		{name: "duplicate_canonical_issuer", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks"},"https://token.actions.githubusercontent.com/":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks"}}`},
+		{name: "missing_jwks_uri", raw: `{"https://token.actions.githubusercontent.com":{}}`},
+		{name: "non_https_jwks_uri", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"http://token.actions.githubusercontent.com/.well-known/jwks"}}`},
+		{name: "jwks_uri_with_query", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks?v=1"}}`},
+		{name: "jwks_uri_with_fragment", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks#k"}}`},
+		{name: "jwks_uri_with_userinfo", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://u:p@token.actions.githubusercontent.com/.well-known/jwks"}}`},
+		{name: "empty_required_claim", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","required_claims":[" "]}}`},
+		{name: "duplicate_required_claim", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","required_claims":["repository","repository"]}}`},
+		{name: "reserved_claim_iss", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","required_claims":["iss"]}}`},
+		{name: "reserved_claim_aud", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","required_claims":["aud"]}}`},
+		{name: "reserved_claim_exp", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","required_claims":["exp"]}}`},
+		{name: "reserved_claim_nbf", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","required_claims":["nbf"]}}`},
+		{name: "reserved_claim_iat", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","required_claims":["iat"]}}`},
+		{name: "reserved_claim_jti", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","required_claims":["jti"]}}`},
+		{name: "invalid_ttl", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","ttl":"forever"}}`},
+		{name: "zero_ttl", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","ttl":"0s"}}`},
+		{name: "negative_ttl", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","ttl":"-1h"}}`},
+		{name: "over_max_ttl", raw: `{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","ttl":"24h1s"}}`},
+	} {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			var stderr bytes.Buffer
+			_, err := parseConfig(
+				[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519", "--oidc-issuers", tc.raw},
+				mapEnv(nil),
+				&stderr,
+			)
+			if err == nil {
+				t.Fatalf("parseConfig(%q) succeeded, want error", tc.raw)
+			}
+			if errors.Is(err, errUsage) {
+				t.Fatalf("parseConfig(%q) returned errUsage: %v", tc.raw, err)
+			}
+			if !strings.Contains(err.Error(), "--oidc-issuers") {
+				t.Errorf("parseConfig(%q) error = %q, want --oidc-issuers context", tc.raw, err.Error())
+			}
+		})
+	}
+}

@@ -623,3 +623,93 @@ func TestCacheLookupAuthoritativeBypassesStaleCache(t *testing.T) {
 		t.Fatalf("B Lookup(box) after LookupAuthoritative = (%v, %v), want (true, nil)", ok, err)
 	}
 }
+
+func TestCacheExpiryFilteringAndNoRedisHammer(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
+
+	admin := newKey(t)
+	dualKey := newKey(t)
+	ephKey := newKey(t)
+
+	room, err := a.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddDevice(room.ID, dualKey, "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Now().UTC().Add(50 * time.Millisecond)
+	if _, err := a.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
+		Name:      "ci-runner",
+		ExpiresAt: &exp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.EnrollNode(room.ID, dualKey, EnrollNodeOptions{
+		Name:      "laptop",
+		ExpiresAt: &exp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		b.deliver(t)
+	}
+	// Warm edge B's cache before expiry.
+	if res, ok, err := b.Lookup(ephKey); err != nil || !ok || !res.IsNode() {
+		t.Fatalf("B pre-expiry Lookup(ephKey) = (%+v, %v, %v)", res, ok, err)
+	}
+	a.rec.take()
+	b.rec.take()
+
+	// Wait past ExpiresAt.
+	time.Sleep(70 * time.Millisecond)
+
+	// Repeated Cache.Lookup(ephKey) must return miss directly from RAM with ZERO Redis hits.
+	for range 5 {
+		if res, ok, err := a.Lookup(ephKey); err != nil || ok {
+			t.Fatalf("A Lookup(expired ephKey) = (%+v, %v, %v), want miss", res, ok, err)
+		}
+		if res, ok, err := b.Lookup(ephKey); err != nil || ok {
+			t.Fatalf("B Lookup(expired ephKey) = (%+v, %v, %v), want miss", res, ok, err)
+		}
+	}
+	wantCmds(t, "A expired Cache.Lookup", a.rec.take())
+	wantCmds(t, "B expired Cache.Lookup", b.rec.take())
+
+	// Cache.Room filters expired nodes from RAM with ZERO Redis hits.
+	rA, ok, err := a.Room(room.ID)
+	if err != nil || !ok || len(rA.Nodes) != 0 {
+		t.Fatalf("A Room(expired) = (%+v, %v, %v), want 0 nodes", rA.Nodes, ok, err)
+	}
+	wantCmds(t, "A expired Cache.Room", a.rec.take())
+
+	// Dual-role key returns Device with Node == nil from RAM with ZERO Redis hits.
+	dualRes, dualOK, err := b.Lookup(dualKey)
+	if err != nil || !dualOK || !dualRes.IsDevice() || dualRes.IsNode() || len(dualRes.Room.Nodes) != 0 {
+		t.Fatalf("B Lookup(dual expired) = (%+v, %v, %v), want Device-only with 0 nodes", dualRes, dualOK, err)
+	}
+	wantCmds(t, "B dual expired Cache.Lookup", b.rec.take())
+
+	// LookupAuthoritative hits Redis and also filters expired nodes.
+	if res, ok, err := b.LookupAuthoritative(ephKey); err != nil || ok {
+		t.Fatalf("B LookupAuthoritative(expired) = (%+v, %v, %v), want miss", res, ok, err)
+	}
+	if len(b.rec.take()) == 0 {
+		t.Fatal("LookupAuthoritative did not read from Redis")
+	}
+
+	// PruneExpiredNodes on A publishes room.changed and evicts expired keys cleanly on B.
+	pruned, err := a.PruneExpiredNodes(room.ID)
+	if err != nil || len(pruned) != 2 {
+		t.Fatalf("A PruneExpiredNodes = (%+v, %v), want 2", pruned, err)
+	}
+	ev := b.deliver(t)
+	if ev.Room != room.ID {
+		t.Fatalf("unexpected room.changed event: %+v", ev)
+	}
+	if mr.Exists(redisKeyKey(ephKey)) {
+		t.Fatal("tunn:key:<ephKey> not deleted after PruneExpiredNodes")
+	}
+}

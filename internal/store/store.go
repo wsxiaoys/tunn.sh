@@ -61,12 +61,31 @@ type Device struct {
 // Node is one machine running `connect` that reaches the room's other nodes
 // (unless Restricted is set, in which case it only accepts inbound connections).
 type Node struct {
-	Name       string    `json:"name"` // the node's address: ssh -J tunn.sh <name>
-	Key        string    `json:"key"`
-	HostKey    string    `json:"host_key,omitempty"`
-	Restricted bool      `json:"restricted,omitempty"`
-	Upstream   string    `json:"upstream,omitempty"` // "<upstream>/<upstream-name>" (legacy: "<upstream>")
-	Added      time.Time `json:"added"`
+	Name       string     `json:"name"` // the node's address: ssh -J tunn.sh <name>
+	Key        string     `json:"key"`
+	HostKey    string     `json:"host_key,omitempty"`
+	Restricted bool       `json:"restricted,omitempty"`
+	Upstream   string     `json:"upstream,omitempty"` // "<upstream>/<upstream-name>" (legacy: "<upstream>")
+	Added      time.Time  `json:"added"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+}
+
+// Expired reports whether n has an expiration timestamp at or before now.
+func (n Node) Expired(now time.Time) bool {
+	return n.ExpiresAt != nil && !now.Before(*n.ExpiresAt)
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
+func (n Node) clone() Node {
+	n.ExpiresAt = cloneTimePtr(n.ExpiresAt)
+	return n
 }
 
 // UpstreamTarget splits n.Upstream into the exec upstream key and the
@@ -193,6 +212,9 @@ func (r Room) clone() Room {
 	c := r
 	c.Devices = slices.Clone(r.Devices)
 	c.Nodes = slices.Clone(r.Nodes)
+	for i := range c.Nodes {
+		c.Nodes[i].ExpiresAt = cloneTimePtr(c.Nodes[i].ExpiresAt)
+	}
 	if r.OIDC != nil {
 		c.OIDC = make([]OIDCRule, len(r.OIDC))
 		for i, rule := range r.OIDC {
@@ -200,11 +222,31 @@ func (r Room) clone() Room {
 			c.OIDC[i] = rule
 		}
 	}
-	if r.ClosedAt != nil {
-		t := *r.ClosedAt
-		c.ClosedAt = &t
-	}
+	c.ClosedAt = cloneTimePtr(r.ClosedAt)
 	return c
+}
+
+// filterExpiredNodes returns a room value with expired nodes omitted from
+// Nodes without mutating the receiver slice, plus whether any node was stripped.
+func (r Room) filterExpiredNodes(now time.Time) (Room, bool) {
+	hasExpired := false
+	for _, n := range r.Nodes {
+		if n.Expired(now) {
+			hasExpired = true
+			break
+		}
+	}
+	if !hasExpired {
+		return r, false
+	}
+	filtered := make([]Node, 0, len(r.Nodes))
+	for _, n := range r.Nodes {
+		if !n.Expired(now) {
+			filtered = append(filtered, n)
+		}
+	}
+	r.Nodes = filtered
+	return r, true
 }
 
 // LookupResult is a key's membership in one room: the room itself plus the
@@ -245,7 +287,8 @@ func (l LookupResult) IsDevice() bool { return l.Device != nil }
 // IsNode reports whether the key is a node of the room.
 func (l LookupResult) IsNode() bool { return l.Node != nil }
 
-func lookupInRoom(r Room, key string) (LookupResult, bool) {
+func lookupInRoom(r Room, key string, now time.Time) (LookupResult, bool) {
+	r, _ = r.filterExpiredNodes(now)
 	res := LookupResult{Room: r}
 	if d, ok := r.DeviceByKey(key); ok {
 		res.Device = &d
@@ -286,9 +329,12 @@ type Store interface {
 	RotateNodeKey(roomID, oldKey, newKey string) (Node, error)
 	RemoveNode(roomID, name string) (Node, error)
 	EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (EnrollNodeResult, error)
+	PruneExpiredNodes(roomID string) ([]Node, error)
 
 	// OIDC trust rules and cross-edge single-use JTI replay protection.
 	EnsureOIDCRule(roomID string, rule OIDCRule) error
+	AddOIDCRule(roomID string, rule OIDCRule) (OIDCRule, error)
+	RemoveOIDCRule(roomID, name string) (OIDCRule, error)
 	ClaimOIDCJTI(jti string, ttl time.Duration) (bool, error)
 	ReleaseOIDCJTI(jti string) error
 
@@ -326,13 +372,14 @@ func (r EditNodeResult) Changed() bool {
 // node at any revision with a derived name, unrestricted, no upstream, and
 // failing with ErrNameTaken if an explicit Name collides.
 type EnrollNodeOptions struct {
-	ExpectedRev           uint64 // 0 = skip revision CAS check; > 0 requires Room.Rev == ExpectedRev
-	Name                  string // "" derives the name (or reuses existing device name)
-	HostKey               string // optional SSH host key (authorized_keys format); stored when Node.HostKey == ""
-	Restricted            bool   // sets Node.Restricted for newly enrolled nodes
-	Upstream              string // optional exec upstream key (stored as "<upstream>/<upstream-name>") or pre-formatted handle for newly enrolled nodes
-	SuffixOnClash         bool   // when Name is taken by another key, append a suffix instead of returning ErrNameTaken
-	RotateMatchingHostKey bool   // when HostKey matches normalized keyLine and a unique node in the room has that HostKey, rotate it in-place instead of creating a duplicate
+	ExpectedRev           uint64     // 0 = skip revision CAS check; > 0 requires Room.Rev == ExpectedRev
+	Name                  string     // "" derives the name (or reuses existing device name)
+	HostKey               string     // optional SSH host key (authorized_keys format); stored when Node.HostKey == ""
+	Restricted            bool       // sets Node.Restricted for newly enrolled nodes
+	Upstream              string     // optional exec upstream key (stored as "<upstream>/<upstream-name>") or pre-formatted handle for newly enrolled nodes
+	SuffixOnClash         bool       // when Name is taken by another key, append a suffix instead of returning ErrNameTaken
+	RotateMatchingHostKey bool       // when HostKey matches normalized keyLine and a unique node in the room has that HostKey, rotate it in-place instead of creating a duplicate
+	ExpiresAt             *time.Time // optional hard expiration timestamp for ephemeral nodes
 }
 
 // EnrollNodeResult reports the enrolled or in-place rotated node. When
@@ -528,7 +575,7 @@ func (s *Local) Lookup(key string) (LookupResult, bool, error) {
 		return LookupResult{}, false, nil
 	}
 	r := s.rooms[id]
-	res, ok := lookupInRoom(r.clone(), key)
+	res, ok := lookupInRoom(r.clone(), key, time.Now())
 	return res, ok, nil
 }
 
@@ -540,15 +587,23 @@ func (s *Local) Room(id string) (Room, bool, error) {
 	if !ok {
 		return Room{}, false, nil
 	}
-	return r.clone(), true, nil
+	filtered, _ := r.clone().filterExpiredNodes(time.Now())
+	return filtered, true, nil
 }
 
 // mutateLocal applies fn to the room roomID and persists the result: it loads
-// the room, resolves lookupKey's owner in the key index, runs fn, applies the
-// delta to the index, and writes the room. A failed write restores the room
-// and the index. lookupKey is "" for operations that do not touch the key
-// index. It takes s.mu.
+// a working clone of the room, prunes expired nodes, resolves lookupKey's owner
+// in the key index, runs fn, merges deltas safely, writes the room, and only
+// then swaps the in-memory room and key index. Any error leaves s.rooms,
+// s.byKey, and disk untouched. lookupKey is "" for operations that do not touch
+// the key index. It takes s.mu.
 func mutateLocal[T any](s *Local, roomID, lookupKey string, fn func(r *Room, keyOwner string) (T, roomDelta, error)) (T, error) {
+	return mutateLocalWithPrune(s, roomID, lookupKey, func(r *Room, keyOwner string, _ []Node) (T, roomDelta, error) {
+		return fn(r, keyOwner)
+	})
+}
+
+func mutateLocalWithPrune[T any](s *Local, roomID, lookupKey string, fn func(r *Room, keyOwner string, pruned []Node) (T, roomDelta, error)) (T, error) {
 	var zero T
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -560,29 +615,28 @@ func mutateLocal[T any](s *Local, roomID, lookupKey string, fn func(r *Room, key
 	if lookupKey != "" {
 		keyOwner = s.byKey[lookupKey]
 	}
-	before := r.clone()
-	out, delta, err := fn(r, keyOwner)
+	work := r.clone()
+	pruned, pruneDelta := work.pruneExpiredNodes(time.Now())
+	if lookupKey != "" && slices.Contains(pruneDelta.release, lookupKey) {
+		keyOwner = ""
+	}
+	out, fnDelta, err := fn(&work, keyOwner, pruned)
 	if err != nil {
 		return zero, err
 	}
+	delta := mergeRoomDeltas(pruneDelta, fnDelta)
 	if !delta.changed {
 		return out, nil
 	}
-	for _, k := range delta.claim {
-		s.byKey[k] = r.ID
+	if err := s.saveLocked(&work); err != nil {
+		return zero, err
 	}
+	*r = work
 	for _, k := range delta.release {
 		delete(s.byKey, k)
 	}
-	if err := s.saveLocked(r); err != nil {
-		*r = before
-		for _, k := range delta.claim {
-			delete(s.byKey, k)
-		}
-		for _, k := range delta.release {
-			s.byKey[k] = r.ID
-		}
-		return zero, err
+	for _, k := range delta.claim {
+		s.byKey[k] = r.ID
 	}
 	return out, nil
 }
@@ -782,6 +836,15 @@ func (s *Local) EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Enro
 	})
 }
 
+// PruneExpiredNodes physically removes expired nodes from roomID and releases
+// their non-device keys from the key index. It is idempotent and only advances
+// Room.Rev when at least one node is pruned.
+func (s *Local) PruneExpiredNodes(roomID string) ([]Node, error) {
+	return mutateLocalWithPrune(s, roomID, "", func(_ *Room, _ string, pruned []Node) ([]Node, roomDelta, error) {
+		return pruned, roomDelta{}, nil
+	})
+}
+
 // EnsureOIDCRule idempotently ensures rule exists in roomID's OIDC trust rules.
 // If an identical rule (same Issuer and Claims) is already present, it is a
 // no-op and does not advance Room.Rev.
@@ -795,6 +858,26 @@ func (s *Local) EnsureOIDCRule(roomID string, rule OIDCRule) error {
 		return struct{}{}, delta, err
 	})
 	return err
+}
+
+// AddOIDCRule strictly adds rule to roomID's OIDC trust rules, validating Name
+// and Issuer and rejecting duplicate rule names with ErrNameTaken.
+func (s *Local) AddOIDCRule(roomID string, rule OIDCRule) (OIDCRule, error) {
+	in, err := prepareAddOIDCRule(rule, time.Now().UTC())
+	if err != nil {
+		return OIDCRule{}, err
+	}
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (OIDCRule, roomDelta, error) {
+		return r.addOIDCRule(in)
+	})
+}
+
+// RemoveOIDCRule removes the OIDC trust rule named name from roomID, returning
+// ErrNoMember if absent.
+func (s *Local) RemoveOIDCRule(roomID, name string) (OIDCRule, error) {
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (OIDCRule, roomDelta, error) {
+		return r.removeOIDCRule(name)
+	})
 }
 
 // ClaimOIDCJTI atomically claims jti for ttl to enforce single-use OIDC JWTs.

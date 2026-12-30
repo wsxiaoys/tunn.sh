@@ -849,3 +849,47 @@ func TestMarshalInfoJSONPersistedHostKey(t *testing.T) {
 		}
 	}
 }
+
+func TestInfoJSONExpiresAt(t *testing.T) {
+	t.Parallel()
+	admin := store.Device{Name: "admin", Key: "a"}
+	exp := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	room := store.Room{
+		ID:      "calm-otter-42",
+		Devices: []store.Device{admin},
+		Nodes: []store.Node{
+			{Name: "ci-123", Key: "c", Restricted: true, ExpiresAt: &exp},
+			{Name: "workstation-a", Key: "w"},
+		},
+	}
+	b, err := marshalInfoJSONWithAgents(room, store.LookupResult{Room: room, Device: &admin}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, byName := decodeInfoByName(t, b)
+	if byName["ci-123"].ExpiresAt == nil || !byName["ci-123"].ExpiresAt.Equal(exp) {
+		t.Fatalf("ci-123 ExpiresAt = %v, want %v", byName["ci-123"].ExpiresAt, exp)
+	}
+	if byName["workstation-a"].ExpiresAt != nil {
+		t.Fatalf("workstation-a ExpiresAt = %v, want nil", byName["workstation-a"].ExpiresAt)
+	}
+
+	var raw struct {
+		Nodes []map[string]any `json:"nodes"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range raw.Nodes {
+		switch n["name"] {
+		case "workstation-a":
+			if _, present := n["expires_at"]; present {
+				t.Errorf("persistent node unexpectedly serialized expires_at: %v", n)
+			}
+		case "ci-123":
+			if got, ok := n["expires_at"].(string); !ok || got != "2026-12-30T12:00:00Z" {
+				t.Errorf("ci-123 expires_at = %#v, want 2026-12-30T12:00:00Z", n["expires_at"])
+			}
+		}
+	}
+}

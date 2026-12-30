@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	gossh "golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/store"
 )
 
@@ -519,19 +521,20 @@ func TestOIDCJWTVerificationAndJWKSCache(t *testing.T) {
 	rules := []store.OIDCRule{
 		{Name: "ci", Issuer: iss, Claims: map[string]string{"repo": "org/app", "env": "prod"}},
 	}
-	if _, ok := matchOIDCRule(nil, iss, map[string]any{"repo": "org/app"}); ok {
+	issCfg := oidcIssuer{issuer: iss}
+	if _, ok := matchOIDCRule(nil, issCfg, map[string]any{"repo": "org/app"}); ok {
 		t.Error("empty rules matched")
 	}
-	if _, ok := matchOIDCRule(rules, iss, map[string]any{"repo": "org/app", "env": "prod", "extra": "ok"}); !ok {
+	if _, ok := matchOIDCRule(rules, issCfg, map[string]any{"repo": "org/app", "env": "prod", "extra": "ok"}); !ok {
 		t.Error("exact matching claims did not match")
 	}
-	if _, ok := matchOIDCRule(rules, iss, map[string]any{"repo": "org/app", "env": "staging"}); ok {
+	if _, ok := matchOIDCRule(rules, issCfg, map[string]any{"repo": "org/app", "env": "staging"}); ok {
 		t.Error("mismatched claim value matched")
 	}
-	if _, ok := matchOIDCRule(rules, iss, map[string]any{"repo": "org/app", "env": true}); ok {
+	if _, ok := matchOIDCRule(rules, issCfg, map[string]any{"repo": "org/app", "env": true}); ok {
 		t.Error("non-string claim matched")
 	}
-	if _, ok := matchOIDCRule(rules, "https://other.example", map[string]any{"repo": "org/app", "env": "prod"}); ok {
+	if _, ok := matchOIDCRule(rules, oidcIssuer{issuer: "https://other.example"}, map[string]any{"repo": "org/app", "env": "prod"}); ok {
 		t.Error("wrong issuer matched")
 	}
 }
@@ -829,5 +832,566 @@ func TestWakeOIDCUpstreamTouch(t *testing.T) {
 	got := lastExec()
 	if got.User != "now" || got.RoomID != room.ID || len(got.Args) != 2 || got.Args[0] != "touch" || got.Args[1] != "sb-wake" {
 		t.Fatalf("wake execRequest = %+v", got)
+	}
+}
+
+func TestParseExternalOIDCIssuersValidation(t *testing.T) {
+	t.Parallel()
+
+	// 1. Valid external issuer without ExecUpstreams initializes jwksCache and defaults TTL to 4h.
+	s, err := New(Config{
+		Public: "tunn.sh",
+		OIDCIssuers: map[string]ExternalOIDCIssuerSpec{
+			"https://token.actions.githubusercontent.com/": {
+				JWKSURI:        "https://token.actions.githubusercontent.com/.well-known/jwks",
+				RequiredClaims: []string{"repository"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New() unexpected error: %v", err)
+	}
+	defer s.Close()
+	if s.execClient != nil {
+		t.Fatalf("execClient = non-nil, want nil when ExecUpstreams is empty")
+	}
+	if s.jwksCache == nil {
+		t.Fatalf("jwksCache = nil, want initialized when OIDCIssuers is non-empty")
+	}
+	iss, ok := s.oidcIssuers["https://token.actions.githubusercontent.com"]
+	if !ok || !iss.external || iss.ttl != 4*time.Hour || len(iss.requiredClaims) != 1 || iss.requiredClaims[0] != "repository" {
+		t.Fatalf("parsed external issuer = %+v (ok=%v)", iss, ok)
+	}
+	if got := s.ExternalOIDCIssuers(); len(got) != 1 || got[0] != "https://token.actions.githubusercontent.com" {
+		t.Fatalf("ExternalOIDCIssuers() = %#v", got)
+	}
+
+	// 2. Rejects duplicate canonical issuers.
+	if _, err := New(Config{
+		Public: "tunn.sh",
+		OIDCIssuers: map[string]ExternalOIDCIssuerSpec{
+			"https://token.actions.githubusercontent.com":  {JWKSURI: "https://token.actions.githubusercontent.com/.well-known/jwks"},
+			"https://token.actions.githubusercontent.com/": {JWKSURI: "https://token.actions.githubusercontent.com/.well-known/jwks"},
+		},
+	}); err == nil || !strings.Contains(err.Error(), "duplicate canonical issuer") {
+		t.Fatalf("duplicate canonical issuer err = %v, want duplicate error", err)
+	}
+
+	// 3. Rejects collision with ExecUpstreams default OIDC issuer (https://now.tunn.sh).
+	if _, err := New(Config{
+		Public: "tunn.sh",
+		ExecUpstreams: map[string]ExecUpstreamSpec{
+			"now": {URL: "http://127.0.0.1:8090", Caps: []string{ExecCapOIDC}},
+		},
+		OIDCIssuers: map[string]ExternalOIDCIssuerSpec{
+			"https://now.tunn.sh": {JWKSURI: "https://now.tunn.sh/.well-known/jwks"},
+		},
+	}); err == nil || !strings.Contains(err.Error(), "collides with exec upstream") {
+		t.Fatalf("collision with default exec upstream issuer err = %v, want collision error", err)
+	}
+
+	// 4. Rejects collision with ExecUpstreams explicit OIDC issuer.
+	if _, err := New(Config{
+		Public: "tunn.sh",
+		ExecUpstreams: map[string]ExecUpstreamSpec{
+			"now": {URL: "http://127.0.0.1:8090", Caps: []string{ExecCapOIDC}, Issuer: "https://oidc.example.com/"},
+		},
+		OIDCIssuers: map[string]ExternalOIDCIssuerSpec{
+			"https://oidc.example.com": {JWKSURI: "https://oidc.example.com/.well-known/jwks"},
+		},
+	}); err == nil || !strings.Contains(err.Error(), "collides with exec upstream") {
+		t.Fatalf("collision with explicit exec upstream issuer err = %v, want collision error", err)
+	}
+
+	// 5. Rejects invalid TTLs, invalid jwks_uri, and reserved required_claims.
+	for _, tc := range []struct {
+		name string
+		spec ExternalOIDCIssuerSpec
+	}{
+		{name: "ttl_zero", spec: ExternalOIDCIssuerSpec{JWKSURI: "https://iss.example/jwks", TTL: "0s"}},
+		{name: "ttl_negative", spec: ExternalOIDCIssuerSpec{JWKSURI: "https://iss.example/jwks", TTL: "-5m"}},
+		{name: "ttl_too_large", spec: ExternalOIDCIssuerSpec{JWKSURI: "https://iss.example/jwks", TTL: "25h"}},
+		{name: "jwks_http_remote", spec: ExternalOIDCIssuerSpec{JWKSURI: "http://iss.example/jwks"}},
+		{name: "jwks_empty", spec: ExternalOIDCIssuerSpec{JWKSURI: ""}},
+		{name: "reserved_required_claim", spec: ExternalOIDCIssuerSpec{JWKSURI: "https://iss.example/jwks", RequiredClaims: []string{"jti"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := New(Config{
+				Public: "tunn.sh",
+				OIDCIssuers: map[string]ExternalOIDCIssuerSpec{
+					"https://iss.example": tc.spec,
+				},
+			}); err == nil {
+				t.Fatalf("New(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestRuleMeetsIssuerPolicy(t *testing.T) {
+	t.Parallel()
+	internalIss := oidcIssuer{issuer: "https://now.tunn.sh", external: false}
+	if err := ruleMeetsIssuerPolicy(store.OIDCRule{Name: "now", Issuer: internalIss.issuer}, internalIss); err != nil {
+		t.Fatalf("internal issuer empty claims err = %v, want nil", err)
+	}
+
+	extIss := oidcIssuer{
+		issuer:         "https://token.actions.githubusercontent.com",
+		external:       true,
+		requiredClaims: []string{"repository"},
+		ttl:            4 * time.Hour,
+	}
+	if err := ruleMeetsIssuerPolicy(store.OIDCRule{Name: "ci", Issuer: extIss.issuer}, extIss); err == nil {
+		t.Fatal("external issuer accepted empty claims")
+	}
+	if err := ruleMeetsIssuerPolicy(store.OIDCRule{Name: "ci", Issuer: extIss.issuer, Claims: map[string]string{"ref": "refs/heads/main"}}, extIss); err == nil {
+		t.Fatal("external issuer accepted missing required_claims")
+	}
+	for _, reserved := range []string{"iss", "aud", "exp", "nbf", "iat", "jti"} {
+		if err := ruleMeetsIssuerPolicy(store.OIDCRule{
+			Name:   "ci",
+			Issuer: extIss.issuer,
+			Claims: map[string]string{"repository": "org/repo", reserved: "x"},
+		}, extIss); err == nil {
+			t.Fatalf("external issuer accepted reserved claim %q", reserved)
+		}
+	}
+	validRule := store.OIDCRule{
+		Name:   "ci",
+		Issuer: extIss.issuer,
+		Claims: map[string]string{"repository": "org/repo"},
+	}
+	if err := ruleMeetsIssuerPolicy(validRule, extIss); err != nil {
+		t.Fatalf("valid rule err = %v, want nil", err)
+	}
+
+	// matchOIDCRule skips policy-violating persisted rules, while allowing valid sibling rules.
+	staleRule := store.OIDCRule{
+		Name:   "stale",
+		Issuer: extIss.issuer,
+		Claims: map[string]string{"ref": "refs/heads/main"},
+	}
+	if _, ok := matchOIDCRule([]store.OIDCRule{staleRule}, extIss, map[string]any{"ref": "refs/heads/main", "repository": "org/repo"}); ok {
+		t.Fatal("stale rule missing required_claims matched")
+	}
+	if got, ok := matchOIDCRule([]store.OIDCRule{staleRule, validRule}, extIss, map[string]any{"ref": "refs/heads/main", "repository": "org/repo"}); !ok || got.Name != "ci" {
+		t.Fatalf("matchOIDCRule with stale + valid rule = (%+v, %v), want ci", got, ok)
+	}
+}
+
+func TestOIDCMgmtCLI(t *testing.T) {
+	t.Parallel()
+
+	// Part A: server with no --oidc-issuers configured (disabled).
+	t.Run("disabled_server", func(t *testing.T) {
+		t.Parallel()
+		s, addr := startSSHTestServer(t)
+		devSigner, devKey := mintSigner(t)
+		room := mustCreateRoom(t, s, devKey)
+		c := dialSSH(t, addr, devSigner)
+		unkSigner, _ := mintSigner(t)
+		cu := dialSSH(t, addr, unkSigner)
+
+		// Default `help` does NOT mention oidc.
+		helpOut := mustRunSSH(t, c, "help")
+		if strings.Contains(helpOut, "oidc") {
+			t.Fatalf("default help unexpectedly mentions oidc:\n%s", helpOut)
+		}
+
+		// Bare `oidc` shows no rules and disabled note.
+		out := mustRunSSH(t, c, "oidc")
+		if !strings.Contains(out, room.ID) || !strings.Contains(out, "disabled") {
+			t.Fatalf("oidc output = %q, want room ID and disabled note", out)
+		}
+
+		// `oidc --json` returns empty non-null arrays.
+		jsonOut := mustRunSSH(t, c, "oidc --json")
+		var info oidcInfoJSON
+		if err := json.Unmarshal([]byte(jsonOut), &info); err != nil {
+			t.Fatalf("unmarshal oidc --json %q: %v", jsonOut, err)
+		}
+		if info.Room != room.ID || info.Rules == nil || len(info.Rules) != 0 || info.AllowedIssuers == nil || len(info.AllowedIssuers) != 0 {
+			t.Fatalf("oidc --json = %+v (raw=%s)", info, jsonOut)
+		}
+
+		// `oidc add` returns clear disabled error.
+		_, stderr, code := runSSH(t, c, "oidc add gh-ci --issuer https://token.actions.githubusercontent.com --claim repository=org/repo")
+		if code != 1 || !strings.Contains(stderr, "not enabled") {
+			t.Fatalf("oidc add when disabled = (%d, %q), want exit 1 with disabled error", code, stderr)
+		}
+
+		// `oidc help` / `--help` / `-h` work for both device and unknown keys.
+		for _, cl := range []*gossh.Client{c, cu} {
+			for _, cmd := range []string{"oidc help", "oidc --help", "oidc -h"} {
+				h := mustRunSSH(t, cl, cmd)
+				if !strings.Contains(h, "oidc add") || !strings.Contains(h, "disabled") {
+					t.Fatalf("%q = %q", cmd, h)
+				}
+			}
+		}
+	})
+
+	// Part B: server with external issuer + internal exec upstream.
+	t.Run("configured_server", func(t *testing.T) {
+		t.Parallel()
+		ghIssuer := "https://token.actions.githubusercontent.com"
+		edKey := newTestEd25519OIDCKey(t, "now-k1")
+		upstream, _, _, _, _ := newMockOIDCUpstream(t, "now", []testOIDCKey{edKey}, "max-age=600")
+		t.Cleanup(upstream.Close)
+
+		s := newSSHTestServer(t, Config{
+			Public: "tunn.sh",
+			ExecUpstreams: map[string]ExecUpstreamSpec{
+				"now": {URL: upstream.URL, Caps: []string{ExecCapOIDC, ExecCapTouch}},
+			},
+			OIDCIssuers: map[string]ExternalOIDCIssuerSpec{
+				ghIssuer: {
+					JWKSURI:        "https://token.actions.githubusercontent.com/.well-known/jwks",
+					RequiredClaims: []string{"repository"},
+					TTL:            "4h",
+				},
+			},
+		})
+		addr := listenSSHTest(t, s, false).Addr().String()
+
+		devSigner, devKey := mintSigner(t)
+		room := mustCreateRoom(t, s, devKey)
+		// Seed an internal `now` rule to verify it is shown, cannot be clobbered, and can be removed.
+		if err := s.Mesh.Store.EnsureOIDCRule(room.ID, store.OIDCRule{
+			Name:   "now",
+			Issuer: "https://now.tunn.sh",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		nodeSigner, nodeKey := mintSigner(t)
+		if _, err := s.Mesh.AddNode(room.ID, nodeKey, "workstation-a"); err != nil {
+			t.Fatal(err)
+		}
+		unkSigner, _ := mintSigner(t)
+
+		cDev := dialSSH(t, addr, devSigner)
+		cNode := dialSSH(t, addr, nodeSigner)
+		cUnk := dialSSH(t, addr, unkSigner)
+
+		// Default `ssh tunn.sh help` still omits oidc.
+		if helpOut := mustRunSSH(t, cDev, "help"); strings.Contains(helpOut, "oidc") {
+			t.Fatalf("default help unexpectedly mentions oidc:\n%s", helpOut)
+		}
+
+		// Non-device node and unknown key are rejected for info/add/rm.
+		for _, cmd := range []string{
+			"oidc",
+			"oidc --json",
+			"oidc add gh --issuer " + ghIssuer + " --claim repository=org/app",
+			"oidc rm now",
+		} {
+			if _, stderr, code := runSSH(t, cNode, cmd); code != 1 || !strings.Contains(stderr, "only a device key may manage OIDC rules") {
+				t.Fatalf("node %q = (%d, %q), want device-only rejection", cmd, code, stderr)
+			}
+			if _, stderr, code := runSSH(t, cUnk, cmd); code != 1 || !strings.Contains(stderr, "permission denied") {
+				t.Fatalf("unknown %q = (%d, %q), want permission denied", cmd, code, stderr)
+			}
+		}
+
+		// Unknown subcommand (e.g. `ls`) returns usage exit 2.
+		if _, stderr, code := runSSH(t, cDev, "oidc ls"); code != 2 || !strings.Contains(stderr, "unknown oidc subcommand") {
+			t.Fatalf("oidc ls = (%d, %q), want exit 2", code, stderr)
+		}
+
+		// Help lists configured external issuer.
+		if h := mustRunSSH(t, cDev, "oidc help"); !strings.Contains(h, ghIssuer) || !strings.Contains(h, "repository") || !strings.Contains(h, "4h") {
+			t.Fatalf("oidc help = %q", h)
+		}
+
+		// Add rule with repeatable --claim (including a value containing `=`).
+		addOut := mustRunSSH(t, cDev, "oidc add gh-ci --issuer "+ghIssuer+"/ --claim repository=org/app --claim=ref=refs/heads/main --claim custom=a=b --json")
+		var added oidcRuleJSON
+		if err := json.Unmarshal([]byte(addOut), &added); err != nil {
+			t.Fatalf("unmarshal oidc add --json %q: %v", addOut, err)
+		}
+		if added.Name != "gh-ci" || added.Room != room.ID || added.Issuer != ghIssuer || added.Added.IsZero() {
+			t.Fatalf("added = %+v", added)
+		}
+		if added.Claims["repository"] != "org/app" || added.Claims["ref"] != "refs/heads/main" || added.Claims["custom"] != "a=b" {
+			t.Fatalf("added.Claims = %#v", added.Claims)
+		}
+
+		// Plain-text add works too.
+		if out := mustRunSSH(t, cDev, "oidc add gh-ci-2 --issuer "+ghIssuer+" --claim repository=org/other"); strings.TrimSpace(out) != "added OIDC rule gh-ci-2" {
+			t.Fatalf("plain add = %q", out)
+		}
+
+		// Bare `oidc` and `oidc --json` list all rules + configured external issuers (not internal `now`).
+		infoText := mustRunSSH(t, cDev, "oidc")
+		for _, want := range []string{room.ID, "gh-ci", "gh-ci-2", "now", "repository=org/app", ghIssuer, "required: repository", "ttl: 4h"} {
+			if !strings.Contains(infoText, want) {
+				t.Fatalf("oidc text missing %q:\n%s", want, infoText)
+			}
+		}
+		infoRaw := mustRunSSH(t, cDev, "oidc --json")
+		var info oidcInfoJSON
+		if err := json.Unmarshal([]byte(infoRaw), &info); err != nil {
+			t.Fatalf("unmarshal oidc --json: %v", err)
+		}
+		if info.Room != room.ID || len(info.Rules) != 3 || len(info.AllowedIssuers) != 1 || info.AllowedIssuers[0].Issuer != ghIssuer || info.AllowedIssuers[0].TTL != "4h" {
+			t.Fatalf("oidc --json = %+v", info)
+		}
+
+		// Validation rejections on `oidc add`:
+		for _, tc := range []struct {
+			name     string
+			cmd      string
+			wantCode int
+			wantErr  string
+		}{
+			{name: "missing_issuer", cmd: "oidc add r1 --claim repository=org/app", wantCode: 2, wantErr: "--issuer"},
+			{name: "missing_claim", cmd: "oidc add r1 --issuer " + ghIssuer, wantCode: 2, wantErr: "--claim"},
+			{name: "bad_name", cmd: "oidc add Bad_Name --issuer " + ghIssuer + " --claim repository=org/app", wantCode: 1, wantErr: store.ErrBadName.Error()},
+			{name: "unknown_issuer", cmd: "oidc add r1 --issuer https://unknown.example --claim repository=org/app", wantCode: 1, wantErr: ghIssuer},
+			{name: "internal_issuer_rejected", cmd: "oidc add r1 --issuer https://now.tunn.sh --claim env=prod", wantCode: 1, wantErr: ghIssuer},
+			{name: "claim_missing_eq", cmd: "oidc add r1 --issuer " + ghIssuer + " --claim repository", wantCode: 1, wantErr: "expected k=v"},
+			{name: "claim_empty_val", cmd: "oidc add r1 --issuer " + ghIssuer + " --claim repository=", wantCode: 1, wantErr: "non-empty"},
+			{name: "claim_duplicate_key", cmd: "oidc add r1 --issuer " + ghIssuer + " --claim repository=org/a --claim repository=org/b", wantCode: 1, wantErr: "duplicate --claim key"},
+			{name: "claim_reserved_iss", cmd: "oidc add r1 --issuer " + ghIssuer + " --claim repository=org/a --claim iss=x", wantCode: 1, wantErr: "reserved"},
+			{name: "claim_reserved_jti", cmd: "oidc add r1 --issuer " + ghIssuer + " --claim repository=org/a --claim jti=x", wantCode: 1, wantErr: "reserved"},
+			{name: "missing_required_claim", cmd: "oidc add r1 --issuer " + ghIssuer + " --claim ref=refs/heads/main", wantCode: 1, wantErr: `requires claim "repository"`},
+			{name: "duplicate_rule_name", cmd: "oidc add gh-ci --issuer " + ghIssuer + " --claim repository=org/other", wantCode: 1, wantErr: store.ErrNameTaken.Error()},
+			{name: "cannot_clobber_internal_rule", cmd: "oidc add now --issuer " + ghIssuer + " --claim repository=org/other", wantCode: 1, wantErr: store.ErrNameTaken.Error()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, stderr, code := runSSH(t, cDev, tc.cmd)
+				if code != tc.wantCode || !strings.Contains(stderr, tc.wantErr) {
+					t.Fatalf("%q = (%d, %q), want (%d, contains %q)", tc.cmd, code, stderr, tc.wantCode, tc.wantErr)
+				}
+			})
+		}
+
+		// Remove external rule (plain text), internal rule (--json), and absent rule (ErrNoMember).
+		if out := mustRunSSH(t, cDev, "oidc rm gh-ci-2"); strings.TrimSpace(out) != "removed OIDC rule gh-ci-2" {
+			t.Fatalf("oidc rm plain = %q", out)
+		}
+		rmJSON := mustRunSSH(t, cDev, "oidc rm now --json")
+		if strings.TrimSpace(rmJSON) != `{"name":"now","removed":true}` {
+			t.Fatalf("oidc rm --json = %q", rmJSON)
+		}
+		if _, stderr, code := runSSH(t, cDev, "oidc rm does-not-exist"); code != 1 || !strings.Contains(stderr, store.ErrNoMember.Error()) {
+			t.Fatalf("oidc rm absent = (%d, %q), want ErrNoMember", code, stderr)
+		}
+	})
+}
+
+func TestExternalOIDCEnrollmentE2E(t *testing.T) {
+	t.Parallel()
+
+	rsKey := newTestRS256OIDCKey(t, "gh-rs-1")
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/.well-known/jwks" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]any{rsKey.jwk}})
+	}))
+	t.Cleanup(jwksSrv.Close)
+
+	ghIssuer := jwksSrv.URL
+	shortIssuer := jwksSrv.URL + "/short"
+
+	clientsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(clientsDir, "tunn-linux-amd64"), []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newSSHTestServer(t, Config{
+		Public:     "tunn.sh",
+		ClientsDir: clientsDir,
+		OIDCIssuers: map[string]ExternalOIDCIssuerSpec{
+			ghIssuer: {
+				JWKSURI:        jwksSrv.URL + "/.well-known/jwks",
+				RequiredClaims: []string{"repository"},
+				TTL:            "2h",
+			},
+			shortIssuer: {
+				JWKSURI:        jwksSrv.URL + "/.well-known/jwks",
+				RequiredClaims: []string{"repository"},
+				TTL:            "200ms",
+			},
+		},
+	})
+	addr := listenSSHTest(t, s, false).Addr().String()
+
+	devSigner, devKey := mintSigner(t)
+	room := mustCreateRoom(t, s, devKey)
+	cDev := dialSSH(t, addr, devSigner)
+
+	// Add a persistent node to verify `info --json` omits expires_at for persistent nodes.
+	_, permKey := mintSigner(t)
+	if _, err := s.Mesh.AddNode(room.ID, permKey, "workstation-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	mintJWT := func(issuer, jti string, extra map[string]any) string {
+		claims := map[string]any{
+			"iss": issuer,
+			"aud": "https://tunn.sh/rooms/" + room.ID,
+			"jti": jti,
+			"exp": time.Now().Add(5 * time.Minute).Unix(),
+		}
+		for k, v := range extra {
+			claims[k] = v
+		}
+		return signTestJWT(t, map[string]any{"alg": "RS256", "kid": rsKey.kid}, claims, rsKey)
+	}
+
+	// 1. Verify-time policy enforcement: a persisted room rule missing a newly
+	// required claim (`repository`) is rejected at cmdOIDC time even if already in store.
+	if err := s.Mesh.Store.EnsureOIDCRule(room.ID, store.OIDCRule{
+		Name:   "stale-rule",
+		Issuer: ghIssuer,
+		Claims: map[string]string{"ref": "refs/heads/main"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ciSigner, ciKey := mintSigner(t)
+	cCI := dialSSH(t, addr, ciSigner)
+
+	jwtStale := mintJWT(ghIssuer, "jti-stale-1", map[string]any{
+		"repository": "org/app",
+		"ref":        "refs/heads/main",
+	})
+	if _, stderr, code := runSSH(t, cCI, "connect --enroll-only --oidc "+jwtStale+" --name ci-100"); code != 1 || !strings.Contains(stderr, "does not match any room trust rule") {
+		t.Fatalf("stale rule Door 2 = (%d, %q), want rule mismatch", code, stderr)
+	}
+
+	// 2. Add a policy-compliant rule via `ssh tunn.sh oidc add`.
+	mustRunSSH(t, cDev, "oidc add gh-ci --issuer "+ghIssuer+" --claim repository=org/app")
+
+	// Door 1 succeeds without burning JTI.
+	jwt1 := mintJWT(ghIssuer, "jti-ext-1", map[string]any{"repository": "org/app"})
+	door1Out, door1Err, door1Code := runSSH(t, cCI, "connect --oidc "+jwt1+" --name ci-100")
+	if door1Code != 0 || !strings.Contains(door1Out, "--oidc '"+jwt1+"'") || !strings.Contains(door1Out, "--name 'ci-100'") {
+		t.Fatalf("Door 1 = (%d, out=%q, err=%q)", door1Code, door1Out, door1Err)
+	}
+
+	// Door 2 enrolls restricted node with Upstream == "" and ExpiresAt ≈ now + 2h.
+	before := time.Now().UTC()
+	door2Out, door2Err, door2Code := runSSH(t, cCI, "connect --enroll-only --oidc "+jwt1+" --name ci-100")
+	after := time.Now().UTC()
+	if door2Code != 0 {
+		t.Fatalf("Door 2 = (%d, stderr=%q)", door2Code, door2Err)
+	}
+	var res enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(door2Out)), &res); err != nil {
+		t.Fatalf("unmarshal enrollResult %q: %v", door2Out, err)
+	}
+	if res.Name != "ci-100" || res.Room != room.ID || !res.Restricted || res.ExpiresAt == nil {
+		t.Fatalf("enrollResult = %+v, want restricted ci-100 with ExpiresAt", res)
+	}
+	if res.ExpiresAt.Before(before.Add(2*time.Hour-5*time.Second)) || res.ExpiresAt.After(after.Add(2*time.Hour+5*time.Second)) {
+		t.Fatalf("enrollResult.ExpiresAt = %v, want ≈ now+2h (%v..%v)", res.ExpiresAt, before.Add(2*time.Hour), after.Add(2*time.Hour))
+	}
+
+	// Persisted node has Restricted=true, Upstream="", HostKey=ciKey, ExpiresAt matching enrollResult.
+	lr, ok, err := s.Mesh.Store.Lookup(ciKey)
+	if err != nil || !ok || !lr.IsNode() {
+		t.Fatalf("Lookup(ciKey) = (%+v, %v, %v)", lr, ok, err)
+	}
+	if !lr.Node.Restricted || lr.Node.Upstream != "" || lr.Node.HostKey != ciKey || lr.Node.ExpiresAt == nil || !lr.Node.ExpiresAt.Equal(*res.ExpiresAt) {
+		t.Fatalf("persisted node = %+v, want Restricted=true Upstream=\"\" ExpiresAt=%v", lr.Node, res.ExpiresAt)
+	}
+
+	// 3. `info --json` exposes expires_at for ci-100 and omits it for workstation-a.
+	infoRaw := mustRunSSH(t, cDev, "info --json")
+	var rawInfo struct {
+		Nodes []map[string]any `json:"nodes"`
+	}
+	if err := json.Unmarshal([]byte(infoRaw), &rawInfo); err != nil {
+		t.Fatalf("unmarshal info --json: %v", err)
+	}
+	seenCI, seenPerm := false, false
+	for _, n := range rawInfo.Nodes {
+		switch n["name"] {
+		case "ci-100":
+			seenCI = true
+			expStr, ok := n["expires_at"].(string)
+			if !ok || expStr == "" {
+				t.Fatalf("ci-100 missing expires_at in info --json: %v", n)
+			}
+			parsedExp, err := time.Parse(time.RFC3339Nano, expStr)
+			if err != nil || !parsedExp.Equal(*res.ExpiresAt) {
+				t.Fatalf("ci-100 expires_at = %q (err=%v), want %v", expStr, err, res.ExpiresAt)
+			}
+		case "workstation-a":
+			seenPerm = true
+			if _, present := n["expires_at"]; present {
+				t.Fatalf("workstation-a unexpectedly has expires_at: %v", n)
+			}
+		}
+	}
+	if !seenCI || !seenPerm {
+		t.Fatalf("info --json missing nodes: seenCI=%v seenPerm=%v raw=%s", seenCI, seenPerm, infoRaw)
+	}
+
+	// 4. `node revoke ci-100` removes the node cleanly.
+	mustRunSSH(t, cDev, "node revoke ci-100")
+	if _, ok, err := s.Mesh.Store.Lookup(ciKey); err != nil || ok {
+		t.Fatalf("Lookup(ciKey) after revoke = (ok=%v, err=%v), want not found", ok, err)
+	}
+
+	// 5. Expiry removes short-TTL external OIDC node automatically.
+	mustRunSSH(t, cDev, "oidc add gh-short --issuer "+shortIssuer+" --claim repository=org/app")
+	shortSigner, shortKey := mintSigner(t)
+	cShort := dialSSH(t, addr, shortSigner)
+	jwtShort := mintJWT(shortIssuer, "jti-short-1", map[string]any{"repository": "org/app"})
+	shortOut, shortErr, shortCode := runSSH(t, cShort, "connect --enroll-only --oidc "+jwtShort+" --name ci-short")
+	if shortCode != 0 {
+		t.Fatalf("short-TTL Door 2 = (%d, stderr=%q)", shortCode, shortErr)
+	}
+	if !strings.Contains(shortOut, `"expires_at":`) {
+		t.Fatalf("short-TTL enrollResult missing expires_at: %s", shortOut)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if _, ok, err := s.Mesh.Store.Lookup(shortKey); err != nil || ok {
+		t.Fatalf("Lookup(shortKey) after TTL expiry = (ok=%v, err=%v), want expired/not found", ok, err)
+	}
+	if infoAfter := mustRunSSH(t, cDev, "info --json"); strings.Contains(infoAfter, `"ci-short"`) {
+		t.Fatalf("expired node ci-short still present in info --json: %s", infoAfter)
+	}
+}
+
+func TestMgmtArgsRepeatFlag(t *testing.T) {
+	t.Parallel()
+	spec := mgmtSpec{
+		minPos:  1,
+		maxPos:  1,
+		posName: "rule name",
+		flags:   map[string]mgmtFlagKind{"--issuer": flagString, "--claim": flagRepeat, "--json": flagBool},
+	}
+	p, err := parseMgmtArgs("oidc add gh-ci --issuer https://token.actions.githubusercontent.com --claim repository=org/app --claim=ref=refs/heads/main --claim custom=a=b --json", 2, spec)
+	if err != nil {
+		t.Fatalf("parseMgmtArgs() err = %v", err)
+	}
+	if p.arg(0) != "gh-ci" || p.str("--issuer") != "https://token.actions.githubusercontent.com" || !p.flag("--json") {
+		t.Fatalf("parsed = %+v", p)
+	}
+	want := []string{"repository=org/app", "ref=refs/heads/main", "custom=a=b"}
+	got := p.strs("--claim")
+	if len(got) != len(want) {
+		t.Fatalf("strs(--claim) = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("strs(--claim)[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	for _, raw := range []string{
+		"oidc add gh-ci --claim",
+		"oidc add gh-ci --claim=",
+		"oidc add gh-ci --claim --json",
+	} {
+		if _, err := parseMgmtArgs(raw, 2, spec); err == nil || !strings.Contains(err.Error(), "requires a value") {
+			t.Fatalf("parseMgmtArgs(%q) err = %v, want requires a value", raw, err)
+		}
 	}
 }

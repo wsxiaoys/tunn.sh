@@ -217,6 +217,29 @@ func (m *Mesh) rotateNodeKey(roomID, oldKey, newKey, note string) (store.Node, b
 	return nd, isDevice, nil
 }
 
+// PruneExpiredNodes physically removes expired nodes from roomID in the store,
+// cleans up cached note/seen state for pruned non-device keys, pushes updated
+// caller keys to remaining online nodes, and notifies room watchers.
+func (m *Mesh) PruneExpiredNodes(roomID string) ([]store.Node, error) {
+	pruned, err := m.Store.PruneExpiredNodes(roomID)
+	if err != nil || len(pruned) == 0 {
+		return pruned, err
+	}
+	room, ok, rerr := m.Store.Room(roomID)
+	for _, nd := range pruned {
+		if rerr == nil && ok {
+			if _, isDev := room.DeviceByKey(nd.Key); isDev {
+				continue
+			}
+		}
+		m.nodes.delLastNote(nd.Key)
+		m.dropSeen(nd.Key)
+	}
+	m.syncKeys(roomID)
+	m.changed(roomID)
+	return pruned, nil
+}
+
 // EnsureOIDCRule idempotently ensures an OIDC trust rule exists on roomID.
 func (m *Mesh) EnsureOIDCRule(roomID string, rule store.OIDCRule) error {
 	if err := m.Store.EnsureOIDCRule(roomID, rule); err != nil {
@@ -224,6 +247,28 @@ func (m *Mesh) EnsureOIDCRule(roomID string, rule store.OIDCRule) error {
 	}
 	m.changed(roomID)
 	return nil
+}
+
+// AddOIDCRule strictly adds a named OIDC trust rule to roomID and notifies
+// room watchers.
+func (m *Mesh) AddOIDCRule(roomID string, rule store.OIDCRule) (store.OIDCRule, error) {
+	added, err := m.Store.AddOIDCRule(roomID, rule)
+	if err != nil {
+		return store.OIDCRule{}, err
+	}
+	m.changed(roomID)
+	return added, nil
+}
+
+// RemoveOIDCRule removes the named OIDC trust rule from roomID and notifies
+// room watchers.
+func (m *Mesh) RemoveOIDCRule(roomID, name string) (store.OIDCRule, error) {
+	removed, err := m.Store.RemoveOIDCRule(roomID, name)
+	if err != nil {
+		return store.OIDCRule{}, err
+	}
+	m.changed(roomID)
+	return removed, nil
 }
 
 // ClaimOIDCJTI atomically claims a single-use OIDC JWT jti for ttl.

@@ -80,6 +80,9 @@ type Config struct {
 	// specifications for `ssh <user>@tunn.sh`. Requests are signed with the
 	// server's Ed25519 SSH host private key.
 	ExecUpstreams map[string]ExecUpstreamSpec
+	// OIDCIssuers, when non-empty, maps canonical external OIDC issuer URLs to
+	// their static JWKS URI, required room-rule claims, and node TTL.
+	OIDCIssuers map[string]ExternalOIDCIssuerSpec
 	// MetricsAddr is the listen address for the dedicated Prometheus /metrics
 	// HTTP server ("" = off). Never mounted on WebAddr.
 	MetricsAddr string
@@ -179,6 +182,10 @@ func New(cfg Config) (*Server, error) {
 	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
 	pub := ParsePublic(cfg.Public)
 	execUpstreams, oidcIssuers, err := parseExecUpstreams(cfg.ExecUpstreams, pub)
+	if err != nil {
+		return nil, err
+	}
+	oidcIssuers, err = parseExternalOIDCIssuers(cfg.OIDCIssuers, oidcIssuers)
 	if err != nil {
 		return nil, err
 	}

@@ -40,6 +40,10 @@
 #   TUNN_EXEC_UPSTREAMS JSON object mapping SSH username to HTTP(S) upstream
 #                 origin for exec proxy routing, e.g.
 #                 '{"ops":"http://127.0.0.1:8090"}' (unset = off)
+#   TUNN_OIDC_ISSUERS JSON object mapping canonical external OIDC issuer URLs
+#                 to {"jwks_uri":"...","required_claims":[...],"ttl":"4h"} for
+#                 room-scoped workload enrollment (default TTL 4h, max 24h;
+#                 unset = off)
 #   TUNN_EXPOSE_DOMAIN dedicated public domain for ssh -R web expose, e.g.
 #                 "expose.example.com" (unset = off)
 #

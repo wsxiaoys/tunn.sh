@@ -3,6 +3,7 @@ package mesh
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/proto"
@@ -36,9 +37,10 @@ func CallerKeys(r store.Room, target store.Node) []string {
 			byKey[d.Key] = id
 		}
 	}
+	now := time.Now()
 	for i := range r.Nodes {
 		n := &r.Nodes[i]
-		if n.Key == target.Key {
+		if n.Key == target.Key || n.Expired(now) {
 			continue
 		}
 		_, alreadyAllowed := byKey[n.Key]
@@ -63,7 +65,11 @@ func CallerKeys(r store.Room, target store.Node) []string {
 // Reachable lists the room's nodes caller may reach, by name.
 func Reachable(r store.Room, caller store.LookupResult) []store.Node {
 	var out []store.Node
+	now := time.Now()
 	for _, n := range r.Nodes {
+		if n.Expired(now) {
+			continue
+		}
 		if Allowed(caller.Device, caller.Node, n) {
 			out = append(out, n)
 		}

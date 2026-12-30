@@ -50,6 +50,7 @@ var (
 	ErrNoLongerNode   = errors.New("this key is no longer a node")
 	ErrRoomClosed     = errors.New("room closed")
 	ErrMemberRevoke   = errors.New("key revoked")
+	ErrNodeExpired    = errors.New("node registration expired")
 	ErrUnsupported    = errors.New("unsupported")
 	ErrTooManyStreams = errors.New("node has too many concurrent streams")
 )
@@ -511,6 +512,21 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	}
 	room, nd = postRes.Room, *postRes.Node
 	n.roomRev.Store(room.Rev)
+
+	if nd.ExpiresAt != nil {
+		now := time.Now()
+		if nd.Expired(now) {
+			return fail(ErrNodeExpired)
+		}
+		roomID := room.ID
+		expiryTimer := time.AfterFunc(nd.ExpiresAt.Sub(now), func() {
+			n.kick(ErrNodeExpired.Error())
+			go func() {
+				_, _ = m.PruneExpiredNodes(roomID)
+			}()
+		})
+		defer expiryTimer.Stop()
+	}
 
 	_, isDevice := room.DeviceByKey(nd.Key)
 	selfRestricted := nd.Restricted
