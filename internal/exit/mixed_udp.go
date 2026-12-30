@@ -3,6 +3,7 @@ package exit
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,14 @@ const (
 	udpBindRetryDeadline = 2 * time.Second
 	maxSOCKS5UDPPacket   = 65535
 	stunUDPPort          = 3478
+
+	// socks5MaxIPHeaderLen is the worst-case RFC 1928 §7 IP header size:
+	// [RSV 2B][FRAG 1B][ATYP 1B][IPv6 16B][PORT 2B] = 22 bytes.
+	socks5MaxIPHeaderLen = 3 + 1 + 16 + 2
+
+	// socks5UDPRecvBufMaxKeepCap caps the per-association reusable SOCKS5 UDP
+	// response buffer so idle associations never pin 64 KiB on iOS.
+	socks5UDPRecvBufMaxKeepCap = 4096
 )
 
 var listenPacket = net.ListenPacket
@@ -539,10 +548,45 @@ func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {
 	}
 }
 
+// prependSOCKS5UDPHeaderInPlace writes the RFC 1928 §7 IPv4 (10 B) or IPv6 (22 B)
+// SOCKS5 UDP response header immediately before buf[payloadOff : payloadOff+payloadLen]
+// and returns the full packet slice with zero allocations and zero payload copies.
+func prependSOCKS5UDPHeaderInPlace(buf []byte, payloadOff, payloadLen int, srcAP netip.AddrPort) ([]byte, bool) {
+	if !srcAP.IsValid() || payloadOff < socks5MaxIPHeaderLen || payloadLen < 0 || payloadOff+payloadLen > len(buf) {
+		return nil, false
+	}
+	ip := srcAP.Addr().Unmap()
+	var start int
+	if ip.Is4() {
+		const hdrLen = 3 + 1 + 4 + 2 // 10 bytes
+		start = payloadOff - hdrLen
+		a4 := ip.As4()
+		buf[start] = 0x00
+		buf[start+1] = 0x00
+		buf[start+2] = 0x00
+		buf[start+3] = AtypIPv4
+		copy(buf[start+4:start+8], a4[:])
+		binary.BigEndian.PutUint16(buf[start+8:start+10], srcAP.Port())
+	} else if ip.Is6() {
+		const hdrLen = 3 + 1 + 16 + 2 // 22 bytes
+		start = payloadOff - hdrLen
+		a16 := ip.As16()
+		buf[start] = 0x00
+		buf[start+1] = 0x00
+		buf[start+2] = 0x00
+		buf[start+3] = AtypIPv6
+		copy(buf[start+4:start+20], a16[:])
+		binary.BigEndian.PutUint16(buf[start+20:start+22], srcAP.Port())
+	} else {
+		return nil, false
+	}
+	return buf[start : payloadOff+payloadLen], true
+}
+
 func (s *MixedServer) udpAssocDirectRecvLoop(assoc *socks5UDPAssoc, directPC net.PacketConn, udpConn *net.UDPConn) {
-	buf := make([]byte, maxSOCKS5UDPPacket)
+	buf := make([]byte, socks5MaxIPHeaderLen+maxSOCKS5UDPPacket)
 	for {
-		n, from, err := directPC.ReadFrom(buf)
+		n, from, err := directPC.ReadFrom(buf[socks5MaxIPHeaderLen:])
 		if err != nil {
 			if assoc.isClosed() || assoc.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
@@ -557,8 +601,8 @@ func (s *MixedServer) udpAssocDirectRecvLoop(assoc *socks5UDPAssoc, directPC net
 		if !clientAddr.IsValid() {
 			continue
 		}
-		pkt, err := encodeSOCKS5UDPResponse(targetAddrFromAddrPort(srcAP), buf[:n])
-		if err != nil {
+		pkt, ok := prependSOCKS5UDPHeaderInPlace(buf, socks5MaxIPHeaderLen, n, srcAP)
+		if !ok {
 			continue
 		}
 		assoc.touch()
@@ -567,6 +611,7 @@ func (s *MixedServer) udpAssocDirectRecvLoop(assoc *socks5UDPAssoc, directPC net
 }
 
 func (s *MixedServer) udpAssocRecvLoop(assoc *socks5UDPAssoc, udpConn *net.UDPConn) {
+	var respBuf []byte
 	for {
 		src, payload, err := assoc.udpSess.Receive(assoc.ctx)
 		if err != nil {
@@ -580,12 +625,17 @@ func (s *MixedServer) udpAssocRecvLoop(assoc *socks5UDPAssoc, udpConn *net.UDPCo
 		if !clientAddr.IsValid() {
 			continue
 		}
-		pkt, err := encodeSOCKS5UDPResponse(src, payload)
+		pkt, err := appendSOCKS5UDPResponse(respBuf[:0], src, payload)
 		if err != nil {
 			continue
 		}
 		assoc.touch()
 		_, _ = udpConn.WriteToUDPAddrPort(pkt, clientAddr)
+		if cap(pkt) <= socks5UDPRecvBufMaxKeepCap {
+			respBuf = pkt
+		} else {
+			respBuf = nil
+		}
 	}
 }
 
@@ -629,18 +679,42 @@ func parseSOCKS5UDPRequest(pkt []byte) (TargetAddr, []byte, error) {
 	return t, pkt[3+consumed:], nil
 }
 
-// encodeSOCKS5UDPResponse encodes an RFC 1928 §7 UDP response packet:
-// [RSV 0x0000][FRAG 0x00][ATYP][ADDR][PORT][PAYLOAD].
-func encodeSOCKS5UDPResponse(src TargetAddr, payload []byte) ([]byte, error) {
-	addrBytes, err := encodeTargetAddr(src)
+// appendSOCKS5UDPResponse appends an RFC 1928 §7 UDP response packet
+// ([RSV 0x0000][FRAG 0x00][ATYP][ADDR][PORT][PAYLOAD]) directly onto dst.
+func appendSOCKS5UDPResponse(dst []byte, src TargetAddr, payload []byte) ([]byte, error) {
+	dst = append(dst, 0x00, 0x00, 0x00)
+	var err error
+	dst, err = appendTargetAddr(dst, src)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]byte, 0, 3+len(addrBytes)+len(payload))
-	out = append(out, 0x00, 0x00, 0x00)
-	out = append(out, addrBytes...)
-	out = append(out, payload...)
-	return out, nil
+	dst = append(dst, payload...)
+	return dst, nil
+}
+
+// encodeSOCKS5UDPResponse encodes an RFC 1928 §7 UDP response packet:
+// [RSV 0x0000][FRAG 0x00][ATYP][ADDR][PORT][PAYLOAD].
+func encodeSOCKS5UDPResponse(src TargetAddr, payload []byte) ([]byte, error) {
+	addrLen := targetAddrEncodedLen(src)
+	if addrLen == 0 {
+		return nil, ErrUnsupported
+	}
+	switch src.ATYP {
+	case AtypIPv4:
+		if !src.IP.IsValid() || !src.IP.Is4() {
+			return nil, ErrInvalidUDPFrame
+		}
+	case AtypIPv6:
+		if !src.IP.IsValid() || !src.IP.Is6() {
+			return nil, ErrInvalidUDPFrame
+		}
+	case AtypDomain:
+		if len(src.Domain) == 0 || len(src.Domain) > maxDomainLen {
+			return nil, fmt.Errorf("exit: invalid domain length %d", len(src.Domain))
+		}
+	}
+	out := make([]byte, 0, 3+addrLen+len(payload))
+	return appendSOCKS5UDPResponse(out, src, payload)
 }
 
 func isAllowedSOCKS5Domain(trimmed string) bool {
@@ -689,13 +763,12 @@ func udpAddrToAddrPort(a net.Addr) (netip.AddrPort, bool) {
 }
 
 func writeSOCKS5ReplyAddr(w io.Writer, rep byte, ap netip.AddrPort) error {
-	addrBytes, err := encodeTargetAddr(targetAddrFromAddrPort(ap))
+	var arr [socks5MaxIPHeaderLen]byte
+	buf := append(arr[:0], socks5Ver, rep, 0x00)
+	buf, err := appendTargetAddr(buf, targetAddrFromAddrPort(ap))
 	if err != nil {
 		return err
 	}
-	buf := make([]byte, 0, 3+len(addrBytes))
-	buf = append(buf, socks5Ver, rep, 0x00)
-	buf = append(buf, addrBytes...)
 	_, err = w.Write(buf)
 	return err
 }
