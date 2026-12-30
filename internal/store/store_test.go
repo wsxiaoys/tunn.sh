@@ -306,6 +306,15 @@ func memStore(t *testing.T) Store {
 	return s
 }
 
+func openLocal(t *testing.T, dir string) Store {
+	t.Helper()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func TestNodes(t *testing.T) { testNodes(t, memStore(t)) }
 
 func testNodes(t *testing.T, s Store) {
@@ -442,8 +451,15 @@ func TestLegacyKindAndNoDeviceWarn(t *testing.T) {
 func TestDevices(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	s, _ := Open(dir)
-	room, _ := s.CreateRoom(newKey(t))
+	testDevices(t, openLocal(t, dir), func() Store { return openLocal(t, dir) })
+}
+
+func testDevices(t *testing.T, s Store, reopen func() Store) {
+	t.Helper()
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	dk := newKey(t)
 	d, err := s.EnrollDevice(room.ID, dk, "Chrome macOS")
 	if err != nil || d.Name != "chrome-macos" || d.Label() != "device" {
@@ -459,6 +475,20 @@ func TestDevices(t *testing.T) {
 	if d3, err := s.EnrollDevice(room.ID, newKey(t), "!!"); err != nil || d3.Name != "device" {
 		t.Fatalf("default-named device: %+v %v", d3, err)
 	}
+	// A key of another room is taken; explicit AddDevice on an existing device is ErrKeyTaken.
+	other, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnrollDevice(other.ID, dk, "x"); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("device of another room: %v", err)
+	}
+	if _, err := s.AddDevice(room.ID, room.Devices[0].Key, "x"); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("existing device key via AddDevice: %v", err)
+	}
+	if r, _, _ := s.Room(room.ID); len(r.Devices) != 4 || len(r.Nodes) != 0 {
+		t.Fatalf("room before AddNode: %+v", r)
+	}
 	// An enrolled device can also be added as a node (dual presence).
 	if n, err := s.AddNode(room.ID, dk, ""); err != nil || n.Name != "chrome-macos" {
 		t.Fatalf("AddNode(enrolled device) = (%+v, %v), want chrome-macos", n, err)
@@ -470,9 +500,9 @@ func TestDevices(t *testing.T) {
 	if len(r.Devices) != 4 || len(r.Nodes) != 1 {
 		t.Fatalf("room: %+v", r)
 	}
-	s2, err := Open(dir)
-	if err != nil || len(s2.Warnings()) != 0 {
-		t.Fatalf("reopen: %v %v", err, s2.Warnings())
+	s2 := reopen()
+	if len(s2.Warnings()) != 0 {
+		t.Fatalf("warnings: %v", s2.Warnings())
 	}
 	if res, ok, _ := s2.Lookup(dk); !ok || !res.IsDevice() || !res.IsNode() || res.Name() != "laptop-chrome" {
 		t.Fatalf("reloaded: %+v", res)
@@ -561,11 +591,18 @@ func TestRoomJSONSchema(t *testing.T) {
 // indexed until removed from both lists.
 func TestDualPresenceKeyIndex(t *testing.T) {
 	t.Parallel()
-	s, err := Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := memStore(t)
 	local := s.(*Local)
+	testDualPresenceKeyIndex(t, s, func(key string) (string, bool) {
+		local.mu.Lock()
+		defer local.mu.Unlock()
+		id, ok := local.byKey[key]
+		return id, ok
+	})
+}
+
+func testDualPresenceKeyIndex(t *testing.T, s Store, keyOwner func(key string) (roomID string, indexed bool)) {
+	t.Helper()
 	admin, dual := newKey(t), newKey(t)
 	room, err := s.CreateRoom(admin)
 	if err != nil {
@@ -590,11 +627,8 @@ func TestDualPresenceKeyIndex(t *testing.T) {
 	if err != nil || !ok || res.IsDevice() || !res.IsNode() {
 		t.Fatalf("Lookup after RemoveDevice = (%+v, %v, %v)", res, ok, err)
 	}
-	local.mu.Lock()
-	gotOwner := local.byKey[dual]
-	local.mu.Unlock()
-	if gotOwner != room.ID {
-		t.Fatalf("byKey[dual] = %q, want %q", gotOwner, room.ID)
+	if gotOwner, indexed := keyOwner(dual); !indexed || gotOwner != room.ID {
+		t.Fatalf("keyOwner(dual) after RemoveDevice = (%q, %v), want (%q, true)", gotOwner, indexed, room.ID)
 	}
 
 	// Remove from Nodes: now in neither list, so key is released.
@@ -604,11 +638,8 @@ func TestDualPresenceKeyIndex(t *testing.T) {
 	if _, ok, err := s.Lookup(dual); err != nil || ok {
 		t.Fatalf("Lookup after RemoveNode = (%v, %v), want (false, nil)", ok, err)
 	}
-	local.mu.Lock()
-	_, stillIndexed := local.byKey[dual]
-	local.mu.Unlock()
-	if stillIndexed {
-		t.Fatal("byKey still holds dual key after removal from both lists")
+	if gotOwner, stillIndexed := keyOwner(dual); stillIndexed {
+		t.Fatalf("key index still holds dual key (%q) after removal from both lists", gotOwner)
 	}
 }
 
@@ -800,11 +831,13 @@ func TestLocalCloseRoomTombstoneAndReload(t *testing.T) {
 
 func TestLocalCreateRoomBoundedRetries(t *testing.T) {
 	t.Parallel()
-	s, err := Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := memStore(t)
 	local := s.(*Local)
+	testCreateRoomBoundedRetries(t, s, func(fn func() string) { local.roomIDGen = fn })
+}
+
+func testCreateRoomBoundedRetries(t *testing.T, s Store, setGen func(func() string)) {
+	t.Helper()
 	existing, err := s.CreateRoom(newKey(t))
 	if err != nil {
 		t.Fatal(err)
@@ -812,10 +845,10 @@ func TestLocalCreateRoomBoundedRetries(t *testing.T) {
 
 	// Exhausted against an active room ID.
 	attempts := 0
-	local.roomIDGen = func() string {
+	setGen(func() string {
 		attempts++
 		return existing.ID
-	}
+	})
 	if _, err := s.CreateRoom(newKey(t)); err == nil {
 		t.Fatal("CreateRoom succeeded despite always colliding with active room")
 	}
@@ -838,10 +871,11 @@ func TestLocalCreateRoomBoundedRetries(t *testing.T) {
 
 func TestLocalEnrollNodeAtRev(t *testing.T) {
 	t.Parallel()
-	s, err := Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testEnrollNodeAtRev(t, memStore(t))
+}
+
+func testEnrollNodeAtRev(t *testing.T, s Store) string {
+	t.Helper()
 	room, err := s.CreateRoom(newKey(t))
 	if err != nil {
 		t.Fatal(err)
@@ -884,14 +918,16 @@ func TestLocalEnrollNodeAtRev(t *testing.T) {
 			t.Fatalf("EnrollNode node %q has Restricted=true, want false", n.Name)
 		}
 	}
+	return room.ID
 }
 
 func TestLocalEnrollNodeAtRevRestricted(t *testing.T) {
 	t.Parallel()
-	s, err := Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testEnrollNodeAtRevRestricted(t, memStore(t))
+}
+
+func testEnrollNodeAtRevRestricted(t *testing.T, s Store) string {
+	t.Helper()
 	room, err := s.CreateRoom(newKey(t))
 	if err != nil {
 		t.Fatal(err)
@@ -948,6 +984,7 @@ func TestLocalEnrollNodeAtRevRestricted(t *testing.T) {
 	if res, ok, err := s.Lookup(kUnrestricted); err != nil || !ok || !res.IsNode() || res.Node.Restricted {
 		t.Fatalf("Lookup(kUnrestricted) = (%+v, ok=%v, err=%v), want Restricted=false", res, ok, err)
 	}
+	return room.ID
 }
 
 func TestLocalEnrollNodeNamed(t *testing.T) {
@@ -991,10 +1028,11 @@ func TestLocalEnrollNodeNamed(t *testing.T) {
 func TestLocalEnrollDoorSuffixAndUpstream(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	s, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testEnrollDoorSuffixAndUpstream(t, openLocal(t, dir), func() Store { return openLocal(t, dir) })
+}
+
+func testEnrollDoorSuffixAndUpstream(t *testing.T, s Store, reopen func() Store) {
+	t.Helper()
 	room, err := s.CreateRoom(newKey(t))
 	if err != nil {
 		t.Fatal(err)
@@ -1085,11 +1123,8 @@ func TestLocalEnrollDoorSuffixAndUpstream(t *testing.T) {
 		t.Fatalf("renamed = %+v, want name=my-box upstream=now/sb-a1b2", renamed)
 	}
 
-	// Reload from disk preserves Upstream across rename.
-	s2, err := Open(dir)
-	if err != nil {
-		t.Fatalf("re-open: %v", err)
-	}
+	// Reload preserves Upstream across rename.
+	s2 := reopen()
 	res, ok, err := s2.Lookup(k1)
 	if err != nil || !ok || !res.IsNode() || res.Node.Name != "my-box" || res.Node.Upstream != "now/sb-a1b2" {
 		t.Fatalf("reloaded Lookup(k1) = (%+v, ok=%v, err=%v), want name=my-box upstream=now/sb-a1b2", res, ok, err)
