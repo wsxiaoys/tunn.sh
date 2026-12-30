@@ -9,7 +9,6 @@ import (
 	"testing"
 	"unsafe"
 
-	"tunn.sh/internal/device/bridge"
 	"tunn.sh/internal/tnet"
 )
 
@@ -99,43 +98,6 @@ func TestPairStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 
 	if started.Load() != 0 {
 		t.Fatalf("pairRunner was invoked %d times, want 0", started.Load())
-	}
-}
-
-// TestDialStartDartRejectsBadPortAndUninitializedAPI verifies that
-// tunn_dial_start rejects dartPort == 0 and an uninitialized Dart Native API
-// synchronously with {"error":...} before starting any session.
-func TestDialStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
-	key, _ := testKeyPEM(t)
-
-	origStart := dialStartSession
-	t.Cleanup(func() { dialStartSession = origStart })
-	var started atomic.Int32
-	dialStartSession = func(bridge.Config) (dialSession, error) {
-		started.Add(1)
-		return nil, nil
-	}
-
-	origInit := dartAPIInit.Swap(false)
-	t.Cleanup(func() {
-		dartAPIInit.Store(origInit)
-	})
-
-	// Uninitialized Dart API with a non-zero port must fail synchronously.
-	got := decodeReply(t, dialStartDart("127.0.0.1:22", "gpu.tunn", "22", key, "", "", 42, nil))
-	if got["error"] == nil {
-		t.Fatalf("uninitialized dartAPI = %v, want synchronous error", got)
-	}
-
-	// port == 0 must fail synchronously even if the Dart API is initialized.
-	dartAPIInit.Store(true)
-	got = decodeReply(t, dialStartDart("127.0.0.1:22", "gpu.tunn", "22", key, "", "", 0, nil))
-	if got["error"] == nil {
-		t.Fatalf("port == 0 = %v, want synchronous error", got)
-	}
-
-	if started.Load() != 0 {
-		t.Fatalf("dialStartSession was invoked %d times, want 0", started.Load())
 	}
 }
 

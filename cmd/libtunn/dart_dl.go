@@ -254,25 +254,6 @@ func pairStartDart(rawLink, keyPEM, label string, port int64, dartAPI unsafe.Poi
 	})
 }
 
-// dialStartDart is the testable Go implementation behind tunn_dial_start.
-func dialStartDart(relay, target, port, keyPEM, hostKeyLine, room string, dartPort int64, dartAPI unsafe.Pointer) string {
-	if dartPort == 0 {
-		return errorJSON(errors.New("dial: invalid port"))
-	}
-	if dartAPI != nil {
-		if err := initDartAPI(dartAPI); err != nil {
-			return errorJSON(err)
-		}
-	} else if !dartAPIReady() {
-		return errorJSON(errors.New("dial: dart api not initialized"))
-	}
-	return dialStart(
-		relay, target, port, keyPEM, hostKeyLine, room,
-		func(chunk []byte) bool { return postDartBytes(dartPort, chunk) },
-		func(msg string) bool { return postDartString(dartPort, msg) },
-	)
-}
-
 // sshConnectDart is the testable Go implementation behind tunn_ssh_connect.
 func sshConnectDart(reqJSON string, dartPort int64, dartAPI unsafe.Pointer) string {
 	if dartPort == 0 {

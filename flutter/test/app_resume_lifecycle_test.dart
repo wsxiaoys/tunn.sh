@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/native/tunn_ssh_backend.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
@@ -67,6 +68,7 @@ void main() {
     socksResetInvoker,
     Future<void> Function(List<String> events)? resetRelay,
     TunnDialBackend? dialLibrary,
+    TunnSshBackend? sshLibrary,
   }) async {
     final events = <String>[];
     final roomClient = FakeRoomClient(
@@ -125,6 +127,7 @@ void main() {
       socksProxy: socksProxy,
       resetRelay: resetRelay == null ? null : () => resetRelay(events),
       dialLibrary: dialLibrary,
+      sshLibrary: sshLibrary,
       roomWatch: watchSource,
     );
     addTearDown(deps.dispose);
@@ -386,31 +389,36 @@ void main() {
   );
 
   testWidgets(
-    'foreground resume invokes dialLibrary.probe(0) after resetRelay, while transient inactive -> resumed does not',
+    'foreground resume invokes sshLibrary.probe(0) after resetRelay, while transient inactive -> resumed does not',
     (tester) async {
       final dialEvents = <String>[];
-      final dialBackend = FakeTunnDialBackend(
-        '{}',
-        onProbe: (id) => dialEvents.add('dial_probe:$id'),
+      final dialBackend = FakeTunnDialBackend.named(
         onResetRelay: () => dialEvents.add('relay_reset'),
       );
-      final h = await pumpTunnApp(tester, dialLibrary: dialBackend);
+      final sshBackend = FakeTunnSshBackend(
+        onProbe: (id) => dialEvents.add('ssh_probe:$id'),
+      );
+      final h = await pumpTunnApp(
+        tester,
+        dialLibrary: dialBackend,
+        sshLibrary: sshBackend,
+      );
       h.events.clear();
       dialEvents.clear();
-      dialBackend.probes.clear();
+      sshBackend.probes.clear();
 
-      // Transient inactive -> resumed must NOT probe dial sessions.
+      // Transient inactive -> resumed must NOT probe SSH sessions.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await tester.pump();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await drainAsync(tester);
 
-      expect(dialBackend.probes, isEmpty);
+      expect(sshBackend.probes, isEmpty);
       expect(h.events, isEmpty);
       expect(dialEvents, isEmpty);
 
       // Real background (paused -> inactive -> resumed) must run resetRelay
-      // first, then invoke dialLibrary.probe(0).
+      // first, then invoke sshLibrary.probe(0).
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
@@ -419,17 +427,17 @@ void main() {
       await pumpUntilCondition(
         tester,
         () =>
-            dialBackend.probes.isNotEmpty &&
+            sshBackend.probes.isNotEmpty &&
             dialEvents.contains('relay_reset') &&
-            dialEvents.contains('dial_probe:0'),
+            dialEvents.contains('ssh_probe:0'),
         checkFirst: true,
         pollInterval: Duration.zero,
-        reason: 'resetRelay followed by dialLibrary.probe(0)',
+        reason: 'resetRelay followed by sshLibrary.probe(0)',
       );
 
-      expect(dialBackend.probes, [0]);
+      expect(sshBackend.probes, [0]);
       final resetIdx = dialEvents.indexOf('relay_reset');
-      final probeIdx = dialEvents.indexOf('dial_probe:0');
+      final probeIdx = dialEvents.indexOf('ssh_probe:0');
       expect(resetIdx, greaterThanOrEqualTo(0));
       expect(probeIdx, greaterThan(resetIdx));
     },

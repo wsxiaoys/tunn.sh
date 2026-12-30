@@ -362,18 +362,14 @@ class HardwareKeyStoreTest {
         assertEquals(HardwareKeyStore.BACKING_STRONGBOX, info.backing)
         assertEquals(info.publicKeyOpenSSH, HardwareKeyStore.getHardwarePublicKey("bridge-key")?.publicKeyOpenSSH)
 
-        val sig = bridge.signHardwareKey("bridge-key", "hello".toByteArray())
-        assertTrue(sig.isNotEmpty())
-        HardwareKeyStore.parseECDSAP256SignatureDER(sig)
-
         bridge.deleteHardwareKey("bridge-key")
         assertNull(HardwareKeyStore.getHardwarePublicKey("bridge-key"))
 
         try {
-            bridge.signHardwareKey("bridge-key", "hello".toByteArray())
+            bridge.generateHardwareKey("")
             fail("Expected KeyBridgeError")
         } catch (e: KeyBridgeError) {
-            assertEquals(HardwareKeyStoreException.CODE_KEY_NOT_FOUND, e.code)
+            assertEquals(HardwareKeyStoreException.CODE_INVALID_KEY_ID, e.code)
         }
     }
 

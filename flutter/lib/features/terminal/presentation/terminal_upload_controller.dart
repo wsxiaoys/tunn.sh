@@ -189,15 +189,28 @@ class TerminalUploadController extends ChangeNotifier {
         );
         existing.add(name);
         final remotePath = '$directory/$name';
-        await session.write(
-          remotePath,
-          item.file.openRead(),
-          item.file.size,
-          onProgress: (bytesSent) {
-            item.bytesSent = bytesSent;
-            _notify();
-          },
-        );
+        final localPath = item.file.localPath;
+        if (localPath != null && session is LocalFileUploadSftpSession) {
+          await session.writeFile(
+            remotePath,
+            localPath,
+            item.file.size,
+            onProgress: (bytesSent) {
+              item.bytesSent = bytesSent;
+              _notify();
+            },
+          );
+        } else {
+          await session.write(
+            remotePath,
+            item.file.openRead(),
+            item.file.size,
+            onProgress: (bytesSent) {
+              item.bytesSent = bytesSent;
+              _notify();
+            },
+          );
+        }
         item.remotePath = remotePath;
         item.done = true;
         _notify();

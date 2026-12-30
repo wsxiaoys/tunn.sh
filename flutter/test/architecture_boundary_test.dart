@@ -90,6 +90,26 @@ void main() {
       );
     });
 
+    test('zero files under lib/ import package:dartssh2', () {
+      final violations = <String>[];
+      for (final file in libFiles) {
+        for (final directive in directivesByFile[file]!) {
+          if (directive.rawUri.startsWith('package:dartssh2/')) {
+            violations.add(
+              '  $file -> ${directive.rawUri} (${directive.kind})',
+            );
+          }
+        }
+      }
+      expect(
+        violations,
+        isEmpty,
+        reason:
+            'package:dartssh2 has been removed; all inner SSH/SFTP runs in cmd/libtunn:\n'
+            '${violations.join('\n')}',
+      );
+    });
+
     test('core/ never depends on features/ or app/', () {
       final violations = <String>[];
 

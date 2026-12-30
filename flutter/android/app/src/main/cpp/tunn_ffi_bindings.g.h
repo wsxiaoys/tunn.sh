@@ -31,18 +31,6 @@ typedef int (*tunn_hardware_ecdh_fn)(
 typedef char *(*tunn_debug_log_clear_fn)(void);
 typedef char *(*tunn_debug_log_configure_fn)(const char *dir, int32_t enabled);
 typedef void (*tunn_dial_free_fn)(char *c);
-typedef void (*tunn_dial_probe_fn)(uint64_t cID);
-typedef char *(*tunn_dial_start_fn)(
-    const char *cRelay,
-    const char *cTarget,
-    const char *cPort,
-    const char *cKey,
-    const char *cHostKey,
-    const char *cRoom,
-    int64_t cPortID,
-    void *cDartAPI);
-typedef void (*tunn_dial_stop_fn)(uint64_t cID);
-typedef int32_t (*tunn_dial_write_fn)(uint64_t cID, const uint8_t *cData, int32_t cLen);
 typedef char *(*tunn_ed25519_generate_fn)(const char *cRequest);
 typedef char *(*tunn_netcheck_fn)(const char *cRelay);
 typedef char *(*tunn_netiface_set_fn)(const char *cJSON);
@@ -138,10 +126,6 @@ typedef struct {
     tunn_debug_log_clear_fn tunn_debug_log_clear;
     tunn_debug_log_configure_fn tunn_debug_log_configure;
     tunn_dial_free_fn tunn_dial_free;
-    tunn_dial_probe_fn tunn_dial_probe;
-    tunn_dial_start_fn tunn_dial_start;
-    tunn_dial_stop_fn tunn_dial_stop;
-    tunn_dial_write_fn tunn_dial_write;
     tunn_ed25519_generate_fn tunn_ed25519_generate;
     tunn_netcheck_fn tunn_netcheck;
     tunn_netiface_set_fn tunn_netiface_set;
@@ -197,10 +181,6 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
     out->tunn_debug_log_clear = (tunn_debug_log_clear_fn)dlsym(handle, "tunn_debug_log_clear");
     out->tunn_debug_log_configure = (tunn_debug_log_configure_fn)dlsym(handle, "tunn_debug_log_configure");
     out->tunn_dial_free = (tunn_dial_free_fn)dlsym(handle, "tunn_dial_free");
-    out->tunn_dial_probe = (tunn_dial_probe_fn)dlsym(handle, "tunn_dial_probe");
-    out->tunn_dial_start = (tunn_dial_start_fn)dlsym(handle, "tunn_dial_start");
-    out->tunn_dial_stop = (tunn_dial_stop_fn)dlsym(handle, "tunn_dial_stop");
-    out->tunn_dial_write = (tunn_dial_write_fn)dlsym(handle, "tunn_dial_write");
     out->tunn_ed25519_generate = (tunn_ed25519_generate_fn)dlsym(handle, "tunn_ed25519_generate");
     out->tunn_netcheck = (tunn_netcheck_fn)dlsym(handle, "tunn_netcheck");
     out->tunn_netiface_set = (tunn_netiface_set_fn)dlsym(handle, "tunn_netiface_set");
@@ -251,10 +231,6 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
         out->tunn_debug_log_clear != NULL &&
         out->tunn_debug_log_configure != NULL &&
         out->tunn_dial_free != NULL &&
-        out->tunn_dial_probe != NULL &&
-        out->tunn_dial_start != NULL &&
-        out->tunn_dial_stop != NULL &&
-        out->tunn_dial_write != NULL &&
         out->tunn_ed25519_generate != NULL &&
         out->tunn_netcheck != NULL &&
         out->tunn_netiface_set != NULL &&

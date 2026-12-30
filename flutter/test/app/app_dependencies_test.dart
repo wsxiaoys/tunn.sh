@@ -164,7 +164,7 @@ void main() {
     );
 
     test(
-      'owns RoomManagementController lifecycle, creates DialProbe from dialLibrary, and supplies demo repositories',
+      'owns RoomManagementController lifecycle, creates DialProbe from sshLibrary, and supplies demo repositories',
       () async {
         final roomController = RoomController(
           InMemoryRoomRepository(paired: true),
@@ -190,6 +190,7 @@ void main() {
           sftpRepository: NoNetworkSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
           dialLibrary: FakeTunnDialBackend('{}'),
+          sshLibrary: FakeTunnSshBackend(),
           roomManagementService: mgmtService,
         );
 

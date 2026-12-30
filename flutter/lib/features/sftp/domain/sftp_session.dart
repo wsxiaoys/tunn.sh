@@ -68,3 +68,14 @@ abstract class SftpSession {
 
   Future<void> close();
 }
+
+/// Optional fast-path implemented by SFTP sessions that can upload directly
+/// from an on-disk file path without buffering chunks through Dart.
+abstract interface class LocalFileUploadSftpSession implements SftpSession {
+  Future<void> writeFile(
+    String path,
+    String localPath,
+    int length, {
+    void Function(int bytesSent)? onProgress,
+  });
+}

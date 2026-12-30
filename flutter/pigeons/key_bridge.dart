@@ -39,11 +39,8 @@ class HardwareKeyInfo {
 /// Cross-platform bridge to native hardware-backed NIST P-256 keystores
 /// (Apple Secure Enclave on iOS/macOS, Android StrongBox/TEE Keystore).
 ///
-/// Canonical signature ABI contract (matching `cmd/libtunn`'s
-/// `tunn_set_hardware_signer_callback` from T-124):
-/// - [signHardwareKey] hashes `payload` with SHA-256 and signs with NIST P-256
-///   ECDSA, returning a canonical ASN.1 DER X9.62 signature
-///   (`SEQUENCE { INTEGER r, INTEGER s }`).
+/// Signing is invoked directly from Go `cmd/libtunn` via native C callbacks
+/// (`tunn_set_hardware_signer_callback` -> `HardwareKeyStore.signHardwareKey`).
 @HostApi()
 abstract class KeyBridge {
   @async
@@ -51,9 +48,6 @@ abstract class KeyBridge {
 
   @async
   HardwareKeyInfo generateHardwareKey(String keyId);
-
-  @async
-  Uint8List signHardwareKey(String keyId, Uint8List payload);
 
   @async
   void deleteHardwareKey(String keyId);

@@ -31,7 +31,6 @@ import (
 	wgtun "golang.zx2c4.com/wireguard/tun"
 
 	"tunn.sh/cmd/libtunn/internal/tunsession"
-	"tunn.sh/internal/device/bridge"
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/mesh"
@@ -39,6 +38,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/tnet"
+	"tunn.sh/internal/x/link/dial"
 )
 
 type testHWKey struct {
@@ -550,29 +550,43 @@ func TestHardwareSignerAllLibtunnSurfaces(t *testing.T) {
 		roomWatchStop(wid)
 	})
 
-	// 3. dial (dialStart) receives *hardwareSigner with working Sign().
-	t.Run("dial", func(t *testing.T) {
+	// 3. ssh (sshConnect probe mode) initializes hardware signer and dials via dial.Config.
+	t.Run("ssh_connect", func(t *testing.T) {
 		resetLibtunnClient()
-		origDialStart := dialStartSession
-		t.Cleanup(func() { dialStartSession = origDialStart })
+		origDial := sshDialTransport
+		t.Cleanup(func() { sshDialTransport = origDial })
 
-		var captured bridge.Config
-		dialStartSession = func(cfg bridge.Config) (dialSession, error) {
-			captured = cfg
-			return noopDialSession{}, nil
+		dialCalled := make(chan dial.Config, 1)
+		sshDialTransport = func(ctx context.Context, cfg dial.Config) (net.Conn, error) {
+			select {
+			case dialCalled <- cfg:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
 		}
-		reply := decodeReply(t, dialStart("tunn.sh:22", "gpu", "22", hw1.spec, hostKeyLine, "calm-otter-42", nil, nil))
+		reqJSON := jsonString(sshConnectRequest{
+			Mode:         sshModeProbe,
+			Relay:        "tunn.sh:22",
+			Target:       "gpu.tunn",
+			Port:         "22",
+			KeySpec:      hw1.spec,
+			RelayHostKey: hostKeyLine,
+			Room:         "calm-otter-42",
+		})
+		reply := decodeReply(t, sshConnect(reqJSON, nil, nil))
 		idFloat, _ := reply["id"].(float64)
 		if idFloat == 0 {
-			t.Fatalf("dialStart(hw1) = %v, want non-zero id", reply)
+			t.Fatalf("sshConnect(hw1) = %v, want non-zero id", reply)
 		}
-		t.Cleanup(func() { dialStop(uint64(idFloat)) })
-		if captured.Signer == nil || ssh.FingerprintSHA256(captured.Signer.PublicKey()) != ssh.FingerprintSHA256(hw1.pub) {
-			t.Fatalf("dialStart signer mismatch: %v", captured.Signer)
-		}
-		sig, err := captured.Signer.Sign(rand.Reader, []byte("dial-auth"))
-		if err != nil || hw1.pub.Verify([]byte("dial-auth"), sig) != nil {
-			t.Fatalf("dialStart signer Sign/Verify failed: %v", err)
+		t.Cleanup(func() { sshClose(uint64(idFloat)) })
+		select {
+		case cfg := <-dialCalled:
+			if cfg.Room != "calm-otter-42" || cfg.Target != "gpu.tunn" {
+				t.Fatalf("sshConnect dial.Config = %+v", cfg)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("sshConnect did not invoke sshDialTransport")
 		}
 	})
 
@@ -758,7 +772,7 @@ func TestHardwareSignerAllLibtunnSurfaces(t *testing.T) {
 		for name, raw := range map[string]string{
 			"roomInfo":       roomInfo("tunn.sh:22", hw1.spec, hostKeyLine),
 			"roomWatchStart": roomWatchStart("tunn.sh:22", hw1.spec, hostKeyLine, nil),
-			"dialStart":      dialStart("tunn.sh:22", "gpu", "22", hw1.spec, hostKeyLine, "", nil, nil),
+			"sshConnect":     sshConnect(jsonString(sshConnectRequest{Mode: sshModeProbe, Relay: "tunn.sh:22", Target: "gpu.tunn", Port: "22", KeySpec: hw1.spec, RelayHostKey: hostKeyLine}), nil, nil),
 			"socksStart":     socksStart("tunn.sh:22", hw1.spec, hostKeyLine, "[]"),
 			"pingNode":       pingNode("tunn.sh:22", "gpu", hw1.spec, hostKeyLine),
 			"pairStart":      pairStart("https://app.tunn.sh/#t=secret", hw1.spec, "Phone", nil),

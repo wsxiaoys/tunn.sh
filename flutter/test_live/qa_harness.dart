@@ -1,5 +1,5 @@
 // Headless cross-stack QA test suite for the real Flutter terminal stack:
-//   NativeTunnDial -> DartSshTerminalRepository -> TunnCtrlClient ->
+//   TunnSshLibrary -> NativeSshTerminalRepository -> TunnCtrlClient ->
 //   TerminalSessionController -> vt VtTerminal.
 //
 // Driven by `e2e/tools/qaharness` via `make qa` (sets TUNN_QA_ENV=<out>/env.json,
@@ -13,15 +13,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
-import 'package:tunn_app/core/native/tunn_dial_library.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
+import 'package:tunn_app/core/native/tunn_native_library.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
+import 'package:tunn_app/features/sftp/data/native_ssh_sftp_repository.dart';
+import 'package:tunn_app/features/terminal/data/native_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:vt/vt.dart';
 
@@ -488,11 +488,11 @@ class QaSessionHarness {
     final log = QaEventLogger(env.outDir, onEvent: onEvent);
 
     // Ensure libtunn.so is loaded via TUNN_DIAL_LIB.
-    final dialLib = TunnDialLibrary.tryLoad();
+    final nativeLib = TunnNativeLibrary.tryLoad();
     expect(
-      dialLib,
+      nativeLib?.ssh,
       isNotNull,
-      reason: 'TUNN_DIAL_LIB must load libtunn.so for NativeTunnDial',
+      reason: 'TUNN_DIAL_LIB must load libtunn.so with tunn_ssh_* symbols',
     );
 
     final keyPem = File(env.callerKeyPath).readAsStringSync();
@@ -527,9 +527,14 @@ class QaSessionHarness {
       return null;
     }
 
-    final repository = DartSshTerminalRepository(
-      resolveBastionHost: resolve,
-      tunnDial: NativeTunnDial(dialLib!),
+    final sftpRepository = NativeSshSftpRepository(
+      nativeLib!.ssh,
+      resolveRelayHost: resolve,
+    );
+    final repository = NativeSshTerminalRepository(
+      nativeLib.ssh,
+      resolveRelayHost: resolve,
+      openSharedSftp: sftpRepository.openShared,
       eventSink: log.recordTerminalEvent,
     );
     final session = TerminalSessionController(

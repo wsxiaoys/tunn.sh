@@ -281,18 +281,14 @@ private open class KeyBridgePigeonCodec : StandardMessageCodec() {
  * Cross-platform bridge to native hardware-backed NIST P-256 keystores
  * (Apple Secure Enclave on iOS/macOS, Android StrongBox/TEE Keystore).
  *
- * Canonical signature ABI contract (matching `cmd/libtunn`'s
- * `tunn_set_hardware_signer_callback` from T-124):
- * - [signHardwareKey] hashes `payload` with SHA-256 and signs with NIST P-256
- *   ECDSA, returning a canonical ASN.1 DER X9.62 signature
- *   (`SEQUENCE { INTEGER r, INTEGER s }`).
+ * Signing is invoked directly from Go `cmd/libtunn` via native C callbacks
+ * (`tunn_set_hardware_signer_callback` -> `HardwareKeyStore.signHardwareKey`).
  *
  * Generated interface from Pigeon that represents a handler of messages from Flutter.
  */
 interface KeyBridge {
   suspend fun isHardwareKeySupported(): Boolean
   suspend fun generateHardwareKey(keyId: String): HardwareKeyInfo
-  suspend fun signHardwareKey(keyId: String, payload: ByteArray): ByteArray
   suspend fun deleteHardwareKey(keyId: String)
 
   companion object {
@@ -330,26 +326,6 @@ interface KeyBridge {
             CoroutineScope(Dispatchers.Main).launch {
               val wrapped: List<Any?> = try {
                 listOf(api.generateHardwareKey(keyIdArg))
-              } catch (exception: Throwable) {
-                KeyBridgePigeonUtils.wrapError(exception)
-              }
-              reply.reply(wrapped)
-            }
-          }
-        } else {
-          channel.setMessageHandler(null)
-        }
-      }
-      run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.KeyBridge.signHardwareKey$separatedMessageChannelSuffix", codec)
-        if (api != null) {
-          channel.setMessageHandler { message, reply ->
-            val args = message as List<Any?>
-            val keyIdArg = args[0] as String
-            val payloadArg = args[1] as ByteArray
-            CoroutineScope(Dispatchers.Main).launch {
-              val wrapped: List<Any?> = try {
-                listOf(api.signHardwareKey(keyIdArg, payloadArg))
               } catch (exception: Throwable) {
                 KeyBridgePigeonUtils.wrapError(exception)
               }

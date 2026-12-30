@@ -17,34 +17,6 @@ typedef TunnDebugLogConfigureNative =
 typedef TunnDebugLogConfigureDart = Pointer<Utf8> Function(Pointer<Utf8>, int);
 typedef TunnDialFreeNative = Void Function(Pointer<Utf8>);
 typedef TunnDialFreeDart = void Function(Pointer<Utf8>);
-typedef TunnDialProbeNative = Void Function(Uint64);
-typedef TunnDialProbeDart = void Function(int);
-typedef TunnDialStartNative =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Int64,
-      Pointer<Void>,
-    );
-typedef TunnDialStartDart =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      int,
-      Pointer<Void>,
-    );
-typedef TunnDialStopNative = Void Function(Uint64);
-typedef TunnDialStopDart = void Function(int);
-typedef TunnDialWriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
-typedef TunnDialWriteDart = int Function(int, Pointer<Uint8>, int);
 typedef TunnEd25519GenerateNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnEd25519GenerateDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnNetcheckNative = Pointer<Utf8> Function(Pointer<Utf8>);
@@ -403,26 +375,6 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnDialFreeNative, TunnDialFreeDart>('tunn_dial_free');
 
   TunnDialFreeDart? tryLookupTunnDialFree() => _tryLookup(lookupTunnDialFree);
-
-  TunnDialProbeDart lookupTunnDialProbe() =>
-      _lib.lookupFunction<TunnDialProbeNative, TunnDialProbeDart>('tunn_dial_probe');
-
-  TunnDialProbeDart? tryLookupTunnDialProbe() => _tryLookup(lookupTunnDialProbe);
-
-  TunnDialStartDart lookupTunnDialStart() =>
-      _lib.lookupFunction<TunnDialStartNative, TunnDialStartDart>('tunn_dial_start');
-
-  TunnDialStartDart? tryLookupTunnDialStart() => _tryLookup(lookupTunnDialStart);
-
-  TunnDialStopDart lookupTunnDialStop() =>
-      _lib.lookupFunction<TunnDialStopNative, TunnDialStopDart>('tunn_dial_stop');
-
-  TunnDialStopDart? tryLookupTunnDialStop() => _tryLookup(lookupTunnDialStop);
-
-  TunnDialWriteDart lookupTunnDialWrite() =>
-      _lib.lookupFunction<TunnDialWriteNative, TunnDialWriteDart>('tunn_dial_write');
-
-  TunnDialWriteDart? tryLookupTunnDialWrite() => _tryLookup(lookupTunnDialWrite);
 
   TunnEd25519GenerateDart lookupTunnEd25519Generate() =>
       _lib.lookupFunction<TunnEd25519GenerateNative, TunnEd25519GenerateDart>('tunn_ed25519_generate');

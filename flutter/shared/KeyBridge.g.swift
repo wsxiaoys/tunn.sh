@@ -280,17 +280,13 @@ class KeyBridgePigeonCodec: FlutterStandardMessageCodec, @unchecked Sendable {
 /// Cross-platform bridge to native hardware-backed NIST P-256 keystores
 /// (Apple Secure Enclave on iOS/macOS, Android StrongBox/TEE Keystore).
 ///
-/// Canonical signature ABI contract (matching `cmd/libtunn`'s
-/// `tunn_set_hardware_signer_callback` from T-124):
-/// - [signHardwareKey] hashes `payload` with SHA-256 and signs with NIST P-256
-///   ECDSA, returning a canonical ASN.1 DER X9.62 signature
-///   (`SEQUENCE { INTEGER r, INTEGER s }`).
+/// Signing is invoked directly from Go `cmd/libtunn` via native C callbacks
+/// (`tunn_set_hardware_signer_callback` -> `HardwareKeyStore.signHardwareKey`).
 ///
 /// Generated protocol from Pigeon that represents a handler of messages from Flutter.
 protocol KeyBridge {
   func isHardwareKeySupported() async throws -> Bool
   func generateHardwareKey(keyId: String) async throws -> HardwareKeyInfo
-  func signHardwareKey(keyId: String, payload: FlutterStandardTypedData) async throws -> FlutterStandardTypedData
   func deleteHardwareKey(keyId: String) async throws
 }
 
@@ -331,24 +327,6 @@ class KeyBridgeSetup {
       }
     } else {
       generateHardwareKeyChannel.setMessageHandler(nil)
-    }
-    let signHardwareKeyChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.KeyBridge.signHardwareKey\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
-    if let api = api {
-      signHardwareKeyChannel.setMessageHandler { message, reply in
-        let args = message as! [Any?]
-        let keyIdArg = args[0] as! String
-        let payloadArg = args[1] as! FlutterStandardTypedData
-        Task { @MainActor in
-          do {
-            let result = try await api.signHardwareKey(keyId: keyIdArg, payload: payloadArg)
-            reply(wrapResult(result))
-          } catch {
-            reply(wrapError(error))
-          }
-        }
-      }
-    } else {
-      signHardwareKeyChannel.setMessageHandler(nil)
     }
     let deleteHardwareKeyChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.KeyBridge.deleteHardwareKey\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {

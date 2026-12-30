@@ -75,69 +75,6 @@ func cGoString(p *C.char) string {
 	return C.GoString(p)
 }
 
-// tunn_dial_start starts an in-process dial session for one tunn.sh target and
-// streams its SSH bytes (`Uint8List`) and JSON control events (`status`,
-// `closed`) to the Dart SendPort identified by cPortID (via Dart_PostCObject
-// after one-time Dart_InitializeApiDL with cDartAPI). Returns:
-//
-//	{"id":1}          on success
-//	{"error":"..."}   on failure
-//
-// The caller owns the returned string and frees it with tunn_dial_free. keyPEM
-// is the caller's OpenSSH/PEM Ed25519 private key (from the app's Keychain);
-// relayHostKey is the relay's public key in authorized_keys form (the pin), or
-// "" to accept any (not for production). cRoom is the room ID used for passive
-// LAN mDNS discovery, or "" when unknown.
-//
-//export tunn_dial_start
-func tunn_dial_start(cRelay, cTarget, cPort, cKey, cHostKey, cRoom *C.char, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
-	return C.CString(dialStartDart(
-		cGoString(cRelay), cGoString(cTarget), cGoString(cPort),
-		cGoString(cKey), cGoString(cHostKey),
-		cGoString(cRoom),
-		int64(cPortID), cDartAPI,
-	))
-}
-
-// tunn_dial_write enqueues outbound bytes for the live dial session identified
-// by cID without blocking. Returns:
-//
-//	 0  on success (including cLen == 0 when the session exists)
-//	-1  if cID is unknown, the session is closed, or cLen/cData are invalid
-//	-2  if the session's bounded write buffer is full
-//
-//export tunn_dial_write
-func tunn_dial_write(cID C.uint64_t, cData *C.uint8_t, cLen C.int32_t) C.int32_t {
-	if cLen < 0 {
-		return -1
-	}
-	var data []byte
-	if cLen > 0 {
-		if cData == nil {
-			return -1
-		}
-		data = unsafe.Slice((*byte)(unsafe.Pointer(cData)), int(cLen))
-	}
-	return C.int32_t(dialWrite(uint64(cID), data))
-}
-
-// tunn_dial_stop closes the dial session whose numeric handle tunn_dial_start
-// returned and drops it from the registry. It is idempotent.
-//
-//export tunn_dial_stop
-func tunn_dial_stop(cID C.uint64_t) {
-	dialStop(uint64(cID))
-}
-
-// tunn_dial_probe triggers an immediate liveness probe of the live resume
-// transport for the session identified by cID, or for every live dial session
-// when cID is 0. Strictly non-blocking.
-//
-//export tunn_dial_probe
-func tunn_dial_probe(cID C.uint64_t) {
-	dialProbe(uint64(cID))
-}
-
 // tunn_netcheck runs `tunn netcheck` for the given relay ("" => tunn.sh) and
 // returns its Result marshalled as JSON. It is BLOCKING, up to ~10s: the check
 // gathers the local NAT mapping over STUN and probes the relay edge, so the
@@ -433,7 +370,7 @@ func tunn_ssh_sftp_cancel(cTransferID C.uint64_t) {
 	sshSftpCancel(uint64(cTransferID))
 }
 
-// tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck,
+// tunn_dial_free releases a string returned by tunn_ssh_connect, tunn_netcheck,
 // tunn_ping, tunn_room_info, tunn_room_watch_start, tunn_pair_start,
 // tunn_relay_exec, tunn_relay_reset, tunn_open_room_agents_blob,
 // tunn_ed25519_generate, any tunn_ssh_* call, any tunn_socks_* call, or any tunn_tun_* call.
@@ -449,7 +386,7 @@ func tunn_dial_free(c *C.char) {
 //	{"output":"<raw room json>","relay_host_key":"ssh-ed25519 ..."}   on success
 //	{"error":"..."}                                                   on failure
 //
-// It warms the pool on the first call, so a later tunn_dial_start (a terminal
+// It warms the pool on the first call, so a later tunn_ssh_connect (a terminal
 // open) and the next room refresh reuse the same warm relay connection instead
 // of a fresh TCP + SSH handshake. keyPEM is the caller's OpenSSH/PEM Ed25519
 // private key; relayHostKey is the relay's public key in authorized_keys form

@@ -18,8 +18,6 @@ import 'package:tunn_app/core/native/tunn_ffi_isolate_ops.dart';
 import 'package:tunn_app/core/native/tunn_native_library.dart';
 import 'package:tunn_app/core/platform/pigeon_hardware_key_service.dart';
 import 'package:tunn_app/core/platform/share_handoff_service.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
-import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
@@ -49,8 +47,8 @@ import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/data/ping_probe.dart';
 import 'package:tunn_app/features/room/data/pinned_nodes_repository.dart';
 import 'package:tunn_app/features/room/data/room_agents_codec.dart';
+import 'package:tunn_app/features/room/data/native_dial_probe.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
-import 'package:tunn_app/features/room/data/tunn_dial_probe.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/dial_probe.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
@@ -65,11 +63,11 @@ import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
-import 'package:tunn_app/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:tunn_app/features/sftp/data/demo_sftp_repository.dart';
+import 'package:tunn_app/features/sftp/data/native_ssh_sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
-import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/data/demo_ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/data/native_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/data/kv_compose_draft_repository.dart';
 import 'package:tunn_app/features/terminal/data/native_network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
@@ -134,6 +132,7 @@ class AppDependencies {
     required this.systemVpn,
     required this.networkConnectivity,
     required this.dialLibrary,
+    required this.sshLibrary,
     required this.roomWatch,
     required this.roomManagementService,
     required this.roomManagementController,
@@ -200,6 +199,7 @@ class AppDependencies {
         ? null
         : TunnSocksProxy(socksLibrary);
     final dialLibrary = nativeLibrary?.dial;
+    final sshLibrary = nativeLibrary?.ssh;
     final agentsDecoder = CryptoRoomAgentsDecoder(backend: dialLibrary);
 
     final hardwareKeyService = PigeonHardwareKeyService();
@@ -252,10 +252,9 @@ class AppDependencies {
     disposers.add(liveActivityController.dispose);
     roomController.setOnUnpair(handleClearIdentity);
 
-    RoomTarget? resolveBastionHost(String id) =>
+    RoomTarget? resolveRelayHost(String id) =>
         roomController.isRelayHost(id) ? roomController.relayHost : null;
 
-    final tunnDial = dialLibrary == null ? null : NativeTunnDial(dialLibrary);
     final RoomWatchSource? roomWatch = dialLibrary == null
         ? null
         : NativeRoomWatch(dialLibrary);
@@ -272,16 +271,13 @@ class AppDependencies {
         ? null
         : () => resetRelayOffUiThread(dialLibrary);
 
-    final sshClientFactory = SshClientFactory(
-      resolveBastionHost: resolveBastionHost,
-      tunnDial: tunnDial,
-      hardwareKeyService: hardwareKeyService,
+    final sftpRepository = NativeSshSftpRepository(
+      sshLibrary,
+      resolveRelayHost: resolveRelayHost,
     );
-    final sftpRepository = DartSshSftpRepository(
-      clientFactory: sshClientFactory,
-    );
-    final terminalRepository = DartSshTerminalRepository(
-      clientFactory: sshClientFactory,
+    final terminalRepository = NativeSshTerminalRepository(
+      sshLibrary,
+      resolveRelayHost: resolveRelayHost,
       openSharedSftp: sftpRepository.openShared,
       eventSink: diagEventSink,
     );
@@ -329,6 +325,7 @@ class AppDependencies {
       systemVpn: systemVpnService,
       networkConnectivity: networkConnectivity,
       dialLibrary: dialLibrary,
+      sshLibrary: sshLibrary,
       resetRelay: resetRelay,
       roomWatch: roomWatch,
       roomManagementService: roomManagementService,
@@ -375,6 +372,7 @@ class AppDependencies {
     SystemVpnService? systemVpn,
     NetworkConnectivity? networkConnectivity,
     TunnDialBackend? dialLibrary,
+    TunnSshBackend? sshLibrary,
     Future<void> Function()? resetRelay,
     RoomWatchSource? roomWatch,
     RoomManagementService? roomManagementService,
@@ -461,6 +459,7 @@ class AppDependencies {
             resetSocksProxy:
                 resolvedBrowserWorkspace.resetSocksProxyInBackground,
             dialLibrary: dialLibrary,
+            sshLibrary: sshLibrary,
             resetRelay: resetRelay,
             pushController: pushController,
             liveActivityController: liveActivityController,
@@ -473,9 +472,7 @@ class AppDependencies {
 
     final resolvedDialProbe =
         dialProbe ??
-        (dialLibrary == null
-            ? null
-            : TunnDialProbe(NativeTunnDial(dialLibrary)));
+        (sshLibrary == null ? null : NativeDialProbe(sshLibrary));
 
     final resolvedDemoFactory =
         createDemoRepositories ??
@@ -531,6 +528,7 @@ class AppDependencies {
       systemVpn: systemVpn,
       networkConnectivity: networkConnectivity,
       dialLibrary: dialLibrary,
+      sshLibrary: sshLibrary,
       roomWatch: roomWatch,
       roomManagementService: roomManagementService,
       roomManagementController: resolvedRoomManagement,
@@ -571,6 +569,7 @@ class AppDependencies {
   final SystemVpnService? systemVpn;
   final NetworkConnectivity? networkConnectivity;
   final TunnDialBackend? dialLibrary;
+  final TunnSshBackend? sshLibrary;
   final RoomWatchSource? roomWatch;
   final RoomManagementService? roomManagementService;
   final RoomManagementController? roomManagementController;

@@ -24,8 +24,6 @@ const libtunnDartFFIContractPath = "../../testdata/contracts/libtunn_dart_ffi.js
 type libtunnDartFFIContractDoc struct {
 	Version                int                  `json:"version"`
 	Contract               string               `json:"contract"`
-	DialStart              []dartFFIContractRow `json:"dial_start"`
-	DialEvents             []dartFFIContractRow `json:"dial_events"`
 	SocksInputs            socksInputContract   `json:"socks_inputs"`
 	SocksStart             []dartFFIContractRow `json:"socks_start"`
 	SocksAck               []dartFFIContractRow `json:"socks_ack"`
@@ -101,74 +99,6 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 	return libtunnDartFFIContractDoc{
 		Version:  1,
 		Contract: "libtunn_dart_ffi",
-		DialStart: []dartFFIContractRow{
-			{
-				Name:        "ok",
-				Description: "tunn_dial_start succeeded and returned positive session handle",
-				ExpectOK:    true,
-				Wire:        rawFromJSONString(t, jsonString(map[string]uint64{"id": 1})),
-			},
-			{
-				Name:        "error_invalid_key",
-				Description: "tunn_dial_start failed with error envelope",
-				ExpectOK:    false,
-				Wire:        rawFromJSONString(t, errorJSON(errors.New("ssh: no key found"))),
-			},
-		},
-		DialEvents: []dartFFIContractRow{
-			{
-				Name:        "status_pending_link_up",
-				Description: "Initial link-up status before route selection completes",
-				ExpectOK:    true,
-				Wire:        rawFromJSONString(t, dialStatusEventJSON(link.Route{}, false, true, true, link.ReconnectStatus{})),
-			},
-			{
-				Name:        "status_ready_direct",
-				Description: "Direct route established with RTT and link up",
-				ExpectOK:    true,
-				Wire: rawFromJSONString(t, dialStatusEventJSON(
-					link.Route{Kind: "direct", RTT: 12 * time.Millisecond},
-					true, true, true, link.ReconnectStatus{},
-				)),
-			},
-			{
-				Name:        "status_ready_peer_relay_amp",
-				Description: "AMP-accelerated peer-relay route established with amp=true",
-				ExpectOK:    true,
-				Wire: rawFromJSONString(t, dialStatusEventJSON(
-					link.Route{Kind: "peer-relay", RTT: 42 * time.Millisecond, Amp: true},
-					true, true, true, link.ReconnectStatus{},
-				)),
-			},
-			{
-				Name:        "status_link_down_reconnecting",
-				Description: "Route degraded with link down and structured reconnect status",
-				ExpectOK:    true,
-				Wire: rawFromJSONString(t, dialStatusEventJSON(
-					link.Route{Kind: "direct-wan", RTT: 35 * time.Millisecond},
-					true, false, true,
-					link.ReconnectStatus{Phase: "dialing", Attempt: 2, LastErr: "i/o timeout"},
-				)),
-			},
-			{
-				Name:        "closed_clean",
-				Description: "Clean session close omits error field",
-				ExpectOK:    true,
-				Wire:        rawFromJSONString(t, dialClosedEventJSON(nil)),
-			},
-			{
-				Name:        "closed_canceled",
-				Description: "Context cancellation renders as clean close without error",
-				ExpectOK:    true,
-				Wire:        rawFromJSONString(t, dialClosedEventJSON(context.Canceled)),
-			},
-			{
-				Name:        "closed_error",
-				Description: "Non-cancellation failure carries error message",
-				ExpectOK:    false,
-				Wire:        rawFromJSONString(t, dialClosedEventJSON(errors.New("session reset"))),
-			},
-		},
 		SocksInputs: socksInputContract{
 			Nodes: mustRawJSON(t, []map[string]string{
 				{"name": "workstation-a", "host_key": sampleHostKey},
