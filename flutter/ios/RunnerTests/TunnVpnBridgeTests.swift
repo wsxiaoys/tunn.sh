@@ -631,6 +631,73 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertNil(TunnVpnShared.readLastError())
   }
 
+  @MainActor
+  func testHandleStatusChangeWhenProfileNotInstalledResetsStateAndSkipsSideEffects() async throws {
+    let f = BridgeFixture(status: .connected)
+    f.session.deferDisconnectErrorCallback = true
+
+    // Seed exit metadata via connected setExit.
+    f.session.ipcHandler = { _, reply in
+      reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, node: "tokyo", status: "peer-relay")))
+    }
+    let seededExit = try await f.bridge.setExit(nodeName: "tokyo")
+    XCTAssertEqual(seededExit.exitNode, "tokyo")
+    XCTAssertEqual(seededExit.exitStatus, "peer-relay")
+
+    // 1. Connected notification with profileInstalled == false must reset exit state
+    // and must NOT adopt vpn_live_status.json.
+    TunnVpnShared.writeLiveStatus(
+      TunnVpnLiveStatus(
+        launchID: "launch-uninstalled",
+        tunID: "tun-1",
+        seq: 1,
+        node: "london",
+        status: "direct-wan"
+      )
+    )
+    f.events.removeAll()
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: false)
+
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertFalse(f.events[0].profileInstalled)
+    XCTAssertEqual(f.events[0].status, .connected)
+    XCTAssertNil(f.events[0].exitNode)
+    XCTAssertEqual(f.events[0].exitStatus, "")
+    XCTAssertNil(f.events[0].lastError)
+    XCTAssertTrue(f.session.pendingDisconnectErrorCallbacks.isEmpty)
+
+    // 2. Disconnected notification with profileInstalled == false and a shared error
+    // must clear existing/shared lastError and must NOT invoke fetchLastDisconnectError.
+    TunnVpnShared.writeLastError("prior sticky error")
+    f.bridge.reconcileStateForGetState(status: .disconnected, profileInstalled: true)
+    XCTAssertEqual(f.bridge.snapshot(status: .disconnected, profileInstalled: true).lastError, "prior sticky error")
+
+    TunnVpnShared.writeLastError("uninstalled error")
+    f.session.status = .disconnected
+    f.events.removeAll()
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: false)
+
+    XCTAssertTrue(f.session.pendingDisconnectErrorCallbacks.isEmpty)
+    XCTAssertNil(TunnVpnShared.readLastError())
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertFalse(f.events[0].profileInstalled)
+    XCTAssertEqual(f.events[0].status, .disconnected)
+    XCTAssertNil(f.events[0].lastError)
+    XCTAssertNil(f.events[0].exitNode)
+    XCTAssertEqual(f.events[0].exitStatus, "")
+
+    // 3. Disconnected notification with profileInstalled == false and NO shared error
+    // must still NOT invoke fetchLastDisconnectError.
+    f.events.removeAll()
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: false)
+
+    XCTAssertTrue(f.session.pendingDisconnectErrorCallbacks.isEmpty)
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertFalse(f.events[0].profileInstalled)
+    XCTAssertEqual(f.events[0].status, .disconnected)
+    XCTAssertNil(f.events[0].lastError)
+  }
+
   // MARK: - PacketTunnelController IPC & Interface Dedup
 
   func testPacketTunnelControllerRejectsMalformedAndInactiveTunnelMessages() throws {
@@ -1114,13 +1181,25 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertTrue(state.stopRequested)
 
     // Disconnecting leaves state intact; disconnected consumes stopRequested & suppresses shared error.
-    state.reconcile(status: .disconnecting, profileInstalled: true)
+    state.startPending = true
+    XCTAssertFalse(state.reconcile(status: .disconnecting, profileInstalled: true))
     XCTAssertTrue(state.stopRequested)
+    XCTAssertTrue(state.startPending)
     TunnVpnShared.writeLastError("suppressed")
-    state.reconcile(status: .disconnected, profileInstalled: true)
+    XCTAssertFalse(state.reconcile(status: .disconnected, profileInstalled: true))
     XCTAssertFalse(state.stopRequested)
+    XCTAssertTrue(state.startPending)
     XCTAssertNil(state.lastError)
     XCTAssertNil(TunnVpnShared.readLastError())
+
+    // Disconnected without stopRequested or shared error requests disconnect error fetch
+    // while still preserving startPending for getState() polling.
+    XCTAssertTrue(state.reconcile(status: .disconnected, profileInstalled: true))
+    XCTAssertTrue(state.startPending)
+
+    // Uninstalled profile resets startPending and never requests disconnect error fetch.
+    XCTAssertFalse(state.reconcile(status: .disconnected, profileInstalled: false))
+    XCTAssertFalse(state.startPending)
 
     // snapshot suppresses lastError for active statuses and normalizes empty strings to nil.
     state.lastExitNode = ""
