@@ -145,17 +145,7 @@ func (d *redisDirectory) put(n *Node) *Node {
 	old := d.local.put(n)
 	d.held[n.Key] = heldNode{n: n, epoch: e}
 	delete(d.presence, n.Key) // this registration is the newest
-	if d.resyncActive > 0 {
-		if d.resyncForget == nil {
-			d.resyncForget = map[string]epoch{}
-		}
-		if prev, ok := d.resyncForget[n.Key]; !ok || e > prev {
-			d.resyncForget[n.Key] = e
-		}
-		if ol, ok := d.resyncOnline[n.Key]; ok && ol.Epoch <= e {
-			delete(d.resyncOnline, n.Key)
-		}
-	}
+	d.recordResyncForgetLocked(n.Key, e)
 	d.mu.Unlock()
 
 	// One MULTI/EXEC: no other client sees the lease without the node in
@@ -264,19 +254,11 @@ func (d *redisDirectory) lastNotes(keys []string) map[string]string {
 	}
 	out := make(map[string]string, len(keys))
 	for i, v := range vals {
-		if v == nil {
+		raw, ok := mgetValueBytes(v)
+		if !ok {
 			continue
 		}
-		var raw string
-		switch s := v.(type) {
-		case string:
-			raw = s
-		case []byte:
-			raw = string(s)
-		default:
-			continue
-		}
-		if note := proto.NormalizeNote(raw); note != "" {
+		if note := proto.NormalizeNote(string(raw)); note != "" {
 			out[keys[i]] = note
 		}
 	}
@@ -406,9 +388,42 @@ func (d *redisDirectory) leaseOf(key string) (l nodeLease, ok bool, err error) {
 // is the truth. A lease naming this edge, whose node is not here, is offline;
 // a read error is logged and offline too.
 func (d *redisDirectory) holder(key string) (nodeLease, bool) {
-	if l, ok := d.presenceHolder(key); ok {
+	if l, found, _ := d.lookupPresence(key); found {
 		return l, true
 	}
+	return d.holderFromRedis(key)
+}
+
+// holderCached returns node key's remote lease from the in-memory presence
+// view without falling back to a Redis GET on miss while d.live is true.
+// When the presence view is not live (e.g. unsubscribed), it falls back to
+// Redis GET.
+func (d *redisDirectory) holderCached(key string) (nodeLease, bool) {
+	l, found, live := d.lookupPresence(key)
+	if found {
+		return l, true
+	}
+	if live {
+		return nodeLease{}, false
+	}
+	return d.holderFromRedis(key)
+}
+
+// lookupPresence checks node key in the live in-memory presence view under a
+// single lock acquisition.
+func (d *redisDirectory) lookupPresence(key string) (l nodeLease, found, live bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.live {
+		return nodeLease{}, false, false
+	}
+	if l, ok := d.presence[key]; ok && d.shows(l) {
+		return l, true, true
+	}
+	return nodeLease{}, false, true
+}
+
+func (d *redisDirectory) holderFromRedis(key string) (nodeLease, bool) {
 	l, ok, err := d.leaseOf(key)
 	if err != nil {
 		slog.Warn("mesh redis read node lease failed", "err", err)
@@ -418,24 +433,6 @@ func (d *redisDirectory) holder(key string) (nodeLease, bool) {
 		return nodeLease{}, false
 	}
 	return l, true
-}
-
-// holderCached returns node key's remote lease from the in-memory presence
-// view without falling back to a Redis GET on miss while d.live is true.
-// When the presence view is not live (e.g. unsubscribed), it falls back to
-// holder (Redis GET).
-func (d *redisDirectory) holderCached(key string) (nodeLease, bool) {
-	d.mu.Lock()
-	if d.live {
-		l, ok := d.presence[key]
-		d.mu.Unlock()
-		if !ok || !d.shows(l) {
-			return nodeLease{}, false
-		}
-		return l, true
-	}
-	d.mu.Unlock()
-	return d.holder(key)
 }
 
 // registration returns the latest known registration epoch for key in roomID,
@@ -466,23 +463,6 @@ func (d *redisDirectory) registration(roomID, key string) (string, bool) {
 		return "", false
 	}
 	return string(best), true
-}
-
-// presenceHolder returns node key's lease from the live presence view, with
-// no Redis round trip, when it names another edge with an inter-edge
-// address. It reports false when the view is not live or does not hold the
-// key, so holder falls back to Redis.
-func (d *redisDirectory) presenceHolder(key string) (nodeLease, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.live {
-		return nodeLease{}, false
-	}
-	l, ok := d.presence[key]
-	if !ok || l.EdgeID == d.edgeID || l.EdgeAddr == "" {
-		return nodeLease{}, false
-	}
-	return l, true
 }
 
 // rooms lists the rooms this edge holds nodes of.
@@ -834,8 +814,18 @@ func (d *redisDirectory) stopAgentsWakes() {
 	}
 }
 
-// agents batch-reads tunn:node:<key>:agents for keys in one MGET round trip.
-func (d *redisDirectory) agents(keys []string) map[string]*proto.AgentsBlob {
+func mgetValueBytes(v any) ([]byte, bool) {
+	switch s := v.(type) {
+	case string:
+		return []byte(s), true
+	case []byte:
+		return s, true
+	default:
+		return nil, false
+	}
+}
+
+func (d *redisDirectory) readAgentsRecords(keys []string, what string) map[string]nodeAgentsRecord {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -847,29 +837,34 @@ func (d *redisDirectory) agents(keys []string) map[string]*proto.AgentsBlob {
 	defer cancel()
 	vals, err := d.c.MGet(ctx, rkeys...).Result()
 	if err != nil {
-		slog.Warn("mesh redis mget node agents failed", "count", len(keys), "err", err)
+		slog.Warn("mesh redis mget "+what+" failed", "count", len(keys), "err", err)
 		return nil
 	}
-	out := make(map[string]*proto.AgentsBlob, len(keys))
+	out := make(map[string]nodeAgentsRecord, len(keys))
 	for i, v := range vals {
-		if v == nil {
-			continue
-		}
-		var raw []byte
-		switch s := v.(type) {
-		case string:
-			raw = []byte(s)
-		case []byte:
-			raw = s
-		default:
+		raw, ok := mgetValueBytes(v)
+		if !ok {
 			continue
 		}
 		var rec nodeAgentsRecord
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			continue
 		}
+		out[keys[i]] = rec
+	}
+	return out
+}
+
+// agents batch-reads tunn:node:<key>:agents for keys in one MGET round trip.
+func (d *redisDirectory) agents(keys []string) map[string]*proto.AgentsBlob {
+	recs := d.readAgentsRecords(keys, "node agents")
+	if recs == nil {
+		return nil
+	}
+	out := make(map[string]*proto.AgentsBlob, len(recs))
+	for k, rec := range recs {
 		if rec.Blob != nil {
-			out[keys[i]] = rec.Blob
+			out[k] = rec.Blob
 		}
 	}
 	return out
@@ -878,40 +873,14 @@ func (d *redisDirectory) agents(keys []string) map[string]*proto.AgentsBlob {
 // agentCounts batch-reads opt-in desensitized AgentCounts from
 // tunn:node:<key>:agents for keys in one MGET round trip.
 func (d *redisDirectory) agentCounts(keys []string) map[string]proto.AgentCounts {
-	if len(keys) == 0 {
+	recs := d.readAgentsRecords(keys, "node agent counts")
+	if recs == nil {
 		return nil
 	}
-	rkeys := make([]string, len(keys))
-	for i, k := range keys {
-		rkeys[i] = redisNodeAgentsKey(k)
-	}
-	ctx, cancel := redisCtx()
-	defer cancel()
-	vals, err := d.c.MGet(ctx, rkeys...).Result()
-	if err != nil {
-		slog.Warn("mesh redis mget node agent counts failed", "count", len(keys), "err", err)
-		return nil
-	}
-	out := make(map[string]proto.AgentCounts, len(keys))
-	for i, v := range vals {
-		if v == nil {
-			continue
-		}
-		var raw []byte
-		switch s := v.(type) {
-		case string:
-			raw = []byte(s)
-		case []byte:
-			raw = s
-		default:
-			continue
-		}
-		var rec nodeAgentsRecord
-		if err := json.Unmarshal(raw, &rec); err != nil {
-			continue
-		}
+	out := make(map[string]proto.AgentCounts, len(recs))
+	for k, rec := range recs {
 		if rec.Counts != nil && rec.Counts.Valid() {
-			out[keys[i]] = *rec.Counts
+			out[k] = *rec.Counts
 		}
 	}
 	return out
