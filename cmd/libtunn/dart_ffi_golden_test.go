@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pkg/sftp"
+
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
@@ -47,6 +49,12 @@ type libtunnDartFFIContractDoc struct {
 	SSHEvents              []dartFFIContractRow `json:"ssh_events"`
 	SSHExec                []dartFFIContractRow `json:"ssh_exec"`
 	SSHCtrlOpen            []dartFFIContractRow `json:"ssh_ctrl_open"`
+	SSHSftpOpen            []dartFFIContractRow `json:"ssh_sftp_open"`
+	SSHSftpOpRequests      []dartFFIContractRow `json:"ssh_sftp_op_requests"`
+	SSHSftpOpReplies       []dartFFIContractRow `json:"ssh_sftp_op_replies"`
+	SSHSftpTransferRequest []dartFFIContractRow `json:"ssh_sftp_transfer_request"`
+	SSHSftpTransferStart   []dartFFIContractRow `json:"ssh_sftp_transfer_start"`
+	SSHSftpTransferEvents  []dartFFIContractRow `json:"ssh_sftp_transfer_events"`
 }
 
 type socksInputContract struct {
@@ -85,6 +93,10 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 		"-----END OPENSSH PRIVATE KEY-----\n"
 	const sampleRoomJSON = `{"room":"calm-otter-42","self":"dev","nodes":[{"name":"workstation-a","status":"online","note":""}]}`
 	progress45 := uint8(45)
+	sampleModMs := int64(1700000000000)
+	samplePermFile := uint32(0o644)
+	samplePermDir := uint32(0o755)
+	sampleTotal := int64(204800)
 
 	return libtunnDartFFIContractDoc{
 		Version:  1,
@@ -633,6 +645,229 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 				Wire:        rawFromJSONString(t, sshCtrlOpen(999999, nil, nil)),
 			},
 		},
+		SSHSftpOpen: []dartFFIContractRow{
+			{
+				Name:        "ok",
+				Description: "tunn_ssh_sftp_open returned independent numeric sftp_id handle",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(sshSftpOpenReply{SftpID: 5})),
+			},
+			{
+				Name:        "error_session_closed",
+				Description: "tunn_ssh_sftp_open rejected unknown session with session_closed code",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshSftpOpen(999999)),
+			},
+		},
+		SSHSftpOpRequests: []dartFFIContractRow{
+			{
+				Name:        "list",
+				Description: "tunn_ssh_sftp_op list directory request",
+				ExpectOK:    true,
+				Wire:        mustRawJSON(t, sshSftpOpRequest{Op: "list", Path: "/home/dev"}),
+			},
+			{
+				Name:        "stat",
+				Description: "tunn_ssh_sftp_op stat path request",
+				ExpectOK:    true,
+				Wire:        mustRawJSON(t, sshSftpOpRequest{Op: "stat", Path: "/home/dev/notes.md"}),
+			},
+			{
+				Name:        "resolve",
+				Description: "tunn_ssh_sftp_op resolve path request",
+				ExpectOK:    true,
+				Wire:        mustRawJSON(t, sshSftpOpRequest{Op: "resolve", Path: "."}),
+			},
+			{
+				Name:        "read",
+				Description: "tunn_ssh_sftp_op small-file read request with max_bytes guard",
+				ExpectOK:    true,
+				Wire:        mustRawJSON(t, sshSftpOpRequest{Op: "read", Path: "/home/dev/notes.md", MaxBytes: 1048576}),
+			},
+			{
+				Name:        "mkdir",
+				Description: "tunn_ssh_sftp_op mkdir request",
+				ExpectOK:    true,
+				Wire:        mustRawJSON(t, sshSftpOpRequest{Op: "mkdir", Path: "/home/dev/tmp"}),
+			},
+			{
+				Name:        "rename",
+				Description: "tunn_ssh_sftp_op rename request",
+				ExpectOK:    true,
+				Wire:        mustRawJSON(t, sshSftpOpRequest{Op: "rename", From: "/home/dev/a.txt", To: "/home/dev/b.txt"}),
+			},
+			{
+				Name:        "delete_dir",
+				Description: "tunn_ssh_sftp_op delete directory request",
+				ExpectOK:    true,
+				Wire:        mustRawJSON(t, sshSftpOpRequest{Op: "delete", Path: "/home/dev/tmp", IsDir: true}),
+			},
+		},
+		SSHSftpOpReplies: []dartFFIContractRow{
+			{
+				Name:        "list_ok",
+				Description: "tunn_ssh_sftp_op list returned sorted entries without dot entries",
+				ExpectOK:    true,
+				Wire: rawFromJSONString(t, jsonString(sshSftpListReply{
+					Entries: []sshSftpEntry{
+						{
+							Name:        "src",
+							Path:        "/home/dev/src",
+							Kind:        "directory",
+							Size:        4096,
+							ModifiedMs:  &sampleModMs,
+							Permissions: &samplePermDir,
+						},
+						{
+							Name:        "notes.md",
+							Path:        "/home/dev/notes.md",
+							Kind:        "file",
+							Size:        12,
+							ModifiedMs:  &sampleModMs,
+							Permissions: &samplePermFile,
+						},
+					},
+				})),
+			},
+			{
+				Name:        "stat_ok",
+				Description: "tunn_ssh_sftp_op stat returned single entry metadata",
+				ExpectOK:    true,
+				Wire: rawFromJSONString(t, jsonString(sshSftpStatReply{
+					Entry: sshSftpEntry{
+						Name:        "notes.md",
+						Path:        "/home/dev/notes.md",
+						Kind:        "file",
+						Size:        12,
+						ModifiedMs:  &sampleModMs,
+						Permissions: &samplePermFile,
+					},
+				})),
+			},
+			{
+				Name:        "stat_no_such_file",
+				Description: "tunn_ssh_sftp_op stat missing path maps to no_such_file",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshSftpErrorJSON(classifySFTPOpError(nil, sftp.ErrSSHFxNoSuchFile), sftp.ErrSSHFxNoSuchFile)),
+			},
+			{
+				Name:        "stat_permission_denied",
+				Description: "tunn_ssh_sftp_op stat forbidden path maps to permission_denied",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshSftpErrorJSON(classifySFTPOpError(nil, sftp.ErrSSHFxPermissionDenied), sftp.ErrSSHFxPermissionDenied)),
+			},
+			{
+				Name:        "stat_sftp_failure",
+				Description: "tunn_ssh_sftp_op stat generic SFTP status failure maps to sftp_failure",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshSftpErrorJSON(classifySFTPOpError(nil, sftp.ErrSSHFxFailure), sftp.ErrSSHFxFailure)),
+			},
+			{
+				Name:        "resolve_ok",
+				Description: "tunn_ssh_sftp_op resolve returned canonical path",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(sshSftpResolveReply{Path: "/home/dev"})),
+			},
+			{
+				Name:        "read_ok",
+				Description: "tunn_ssh_sftp_op read returned base64 payload",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(sshSftpReadReply{DataB64: "aGVsbG8K"})),
+			},
+			{
+				Name:        "read_too_large",
+				Description: "tunn_ssh_sftp_op read exceeded max_bytes guard",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshSftpErrorJSON(sftpErrTooLarge, &sftpTooLargeError{bytesRead: 2048, maxBytes: 1024})),
+			},
+			{
+				Name:        "mutation_ok",
+				Description: "tunn_ssh_sftp_op mkdir/rename/delete succeeded",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(sshSftpOKReply{OK: true})),
+			},
+			{
+				Name:        "error_session_closed",
+				Description: "tunn_ssh_sftp_op rejected unknown sftp_id with session_closed",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshSftpOp(999999, `{"op":"resolve","path":"."}`)),
+			},
+		},
+		SSHSftpTransferRequest: []dartFFIContractRow{
+			{
+				Name:        "download_to_file",
+				Description: "tunn_ssh_sftp_transfer download_to_file request with max_bytes",
+				ExpectOK:    true,
+				Wire: mustRawJSON(t, sshSftpTransferRequest{
+					Op:         "download_to_file",
+					RemotePath: "/home/dev/report.pdf",
+					LocalPath:  "/tmp/cache/report.pdf",
+					MaxBytes:   10485760,
+				}),
+			},
+			{
+				Name:        "upload_from_file",
+				Description: "tunn_ssh_sftp_transfer upload_from_file request",
+				ExpectOK:    true,
+				Wire: mustRawJSON(t, sshSftpTransferRequest{
+					Op:         "upload_from_file",
+					RemotePath: "/home/dev/upload.png",
+					LocalPath:  "/tmp/upload.png",
+				}),
+			},
+		},
+		SSHSftpTransferStart: []dartFFIContractRow{
+			{
+				Name:        "ok",
+				Description: "tunn_ssh_sftp_transfer returned transfer_id immediately",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(sshSftpTransferReply{TransferID: 9})),
+			},
+			{
+				Name:        "error_invalid_request",
+				Description: "tunn_ssh_sftp_transfer rejected unsupported op with invalid_request",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshSftpTransfer(1, `{"op":"unknown"}`, nil)),
+			},
+			{
+				Name:        "error_session_closed",
+				Description: "tunn_ssh_sftp_transfer rejected unknown sftp_id with session_closed",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshSftpTransfer(999999, `{"op":"download_to_file","remote_path":"/a","local_path":"/b"}`, nil)),
+			},
+		},
+		SSHSftpTransferEvents: []dartFFIContractRow{
+			{
+				Name:        "progress",
+				Description: "Streaming transfer progress event with bytes and total",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, sshSftpProgressEventJSON(65536, &sampleTotal)),
+			},
+			{
+				Name:        "done",
+				Description: "Streaming transfer terminal done event with total bytes",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, sshSftpDoneEventJSON(204800)),
+			},
+			{
+				Name:        "error_cancelled",
+				Description: "Streaming transfer cancelled via tunn_ssh_sftp_cancel",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshSftpTransferErrorEventJSON(sshErrCancelled, context.Canceled.Error(), 65536, 0)),
+			},
+			{
+				Name:        "error_too_large",
+				Description: "Download exceeded max_bytes guard with bytes_read and max_bytes",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshSftpTransferErrorEventJSON(sftpErrTooLarge, (&sftpTooLargeError{bytesRead: 204800, maxBytes: 102400}).Error(), 204800, 102400)),
+			},
+			{
+				Name:        "error_session_closed",
+				Description: "Transfer aborted when SFTP handle or SSH session closed",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshSftpTransferErrorEventJSON(sshErrSessionClosed, errSSHSessionClosed.Error(), 0, 0)),
+			},
+		},
 	}
 }
 
@@ -729,5 +964,25 @@ func TestLibtunnDartFFIContractGolden(t *testing.T) {
 	}
 	if _, err := parseSSHHostKeys(sshReq.HostKeys); err != nil {
 		t.Fatalf("parseSSHHostKeys(contract): %v", err)
+	}
+
+	// Verify ssh_sftp_op_requests and ssh_sftp_transfer_request unmarshal cleanly.
+	for _, row := range doc.SSHSftpOpRequests {
+		var opReq sshSftpOpRequest
+		if err := json.Unmarshal(row.Wire, &opReq); err != nil {
+			t.Fatalf("unmarshal ssh_sftp_op_requests/%s: %v", row.Name, err)
+		}
+		if opReq.Op == "" {
+			t.Fatalf("ssh_sftp_op_requests/%s has empty op", row.Name)
+		}
+	}
+	for _, row := range doc.SSHSftpTransferRequest {
+		var txReq sshSftpTransferRequest
+		if err := json.Unmarshal(row.Wire, &txReq); err != nil {
+			t.Fatalf("unmarshal ssh_sftp_transfer_request/%s: %v", row.Name, err)
+		}
+		if txReq.Op == "" || txReq.RemotePath == "" || txReq.LocalPath == "" {
+			t.Fatalf("ssh_sftp_transfer_request/%s = %+v", row.Name, txReq)
+		}
 	}
 }

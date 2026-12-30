@@ -103,6 +103,15 @@ typedef int32_t (*tunn_ssh_resize_fn)(
     int32_t cRows,
     int32_t cPxW,
     int32_t cPxH);
+typedef void (*tunn_ssh_sftp_cancel_fn)(uint64_t cTransferID);
+typedef void (*tunn_ssh_sftp_close_fn)(uint64_t cSftpID);
+typedef char *(*tunn_ssh_sftp_op_fn)(uint64_t cSftpID, const char *cOpJSON);
+typedef char *(*tunn_ssh_sftp_open_fn)(uint64_t cSessID);
+typedef char *(*tunn_ssh_sftp_transfer_fn)(
+    uint64_t cSftpID,
+    const char *cReqJSON,
+    int64_t cPortID,
+    void *cDartAPI);
 typedef int32_t (*tunn_ssh_write_fn)(uint64_t cID, const uint8_t *cData, int32_t cLen);
 typedef char *(*tunn_tun_notify_network_change_fn)(const char *id);
 typedef char *(*tunn_tun_set_default_interface_fn)(const char *id, unsigned int ifIndex);
@@ -162,6 +171,11 @@ typedef struct {
     tunn_ssh_exec_fn tunn_ssh_exec;
     tunn_ssh_probe_fn tunn_ssh_probe;
     tunn_ssh_resize_fn tunn_ssh_resize;
+    tunn_ssh_sftp_cancel_fn tunn_ssh_sftp_cancel;
+    tunn_ssh_sftp_close_fn tunn_ssh_sftp_close;
+    tunn_ssh_sftp_op_fn tunn_ssh_sftp_op;
+    tunn_ssh_sftp_open_fn tunn_ssh_sftp_open;
+    tunn_ssh_sftp_transfer_fn tunn_ssh_sftp_transfer;
     tunn_ssh_write_fn tunn_ssh_write;
     tunn_tun_notify_network_change_fn tunn_tun_notify_network_change;
     tunn_tun_set_default_interface_fn tunn_tun_set_default_interface;
@@ -216,6 +230,11 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
     out->tunn_ssh_exec = (tunn_ssh_exec_fn)dlsym(handle, "tunn_ssh_exec");
     out->tunn_ssh_probe = (tunn_ssh_probe_fn)dlsym(handle, "tunn_ssh_probe");
     out->tunn_ssh_resize = (tunn_ssh_resize_fn)dlsym(handle, "tunn_ssh_resize");
+    out->tunn_ssh_sftp_cancel = (tunn_ssh_sftp_cancel_fn)dlsym(handle, "tunn_ssh_sftp_cancel");
+    out->tunn_ssh_sftp_close = (tunn_ssh_sftp_close_fn)dlsym(handle, "tunn_ssh_sftp_close");
+    out->tunn_ssh_sftp_op = (tunn_ssh_sftp_op_fn)dlsym(handle, "tunn_ssh_sftp_op");
+    out->tunn_ssh_sftp_open = (tunn_ssh_sftp_open_fn)dlsym(handle, "tunn_ssh_sftp_open");
+    out->tunn_ssh_sftp_transfer = (tunn_ssh_sftp_transfer_fn)dlsym(handle, "tunn_ssh_sftp_transfer");
     out->tunn_ssh_write = (tunn_ssh_write_fn)dlsym(handle, "tunn_ssh_write");
     out->tunn_tun_notify_network_change = (tunn_tun_notify_network_change_fn)dlsym(handle, "tunn_tun_notify_network_change");
     out->tunn_tun_set_default_interface = (tunn_tun_set_default_interface_fn)dlsym(handle, "tunn_tun_set_default_interface");
@@ -265,6 +284,11 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
         out->tunn_ssh_exec != NULL &&
         out->tunn_ssh_probe != NULL &&
         out->tunn_ssh_resize != NULL &&
+        out->tunn_ssh_sftp_cancel != NULL &&
+        out->tunn_ssh_sftp_close != NULL &&
+        out->tunn_ssh_sftp_op != NULL &&
+        out->tunn_ssh_sftp_open != NULL &&
+        out->tunn_ssh_sftp_transfer != NULL &&
         out->tunn_ssh_write != NULL &&
         out->tunn_tun_notify_network_change != NULL &&
         out->tunn_tun_set_default_interface != NULL &&
