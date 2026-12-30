@@ -3,15 +3,20 @@ package node
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestNormalizeWindowsSFTPPath(t *testing.T) {
@@ -502,4 +507,267 @@ func TestSFTPDisconnectBriefBlipResumes(t *testing.T) {
 	if err != nil || string(got) != "part1-part2" {
 		t.Fatalf("uploaded file after brief blip = %q, %v; want %q", got, err, "part1-part2")
 	}
+}
+
+func TestSFTPDisconnectWatchStoppedIgnoresOnTransport(t *testing.T) {
+	t.Parallel()
+
+	var aborted atomic.Int32
+	w := newSFTPDisconnectWatch(20*time.Millisecond, func() {
+		aborted.Add(1)
+	})
+	t.Cleanup(w.stop)
+
+	w.stop()
+	w.mu.Lock()
+	genAfterStop := w.gen
+	w.mu.Unlock()
+
+	// Calling onTransport(false) after stop() must NOT arm a timer or bump gen.
+	w.onTransport(false)
+	w.mu.Lock()
+	timerAfter := w.timer
+	genAfter := w.gen
+	w.mu.Unlock()
+	if timerAfter != nil {
+		t.Fatal("onTransport(false) after stop() armed a timer")
+	}
+	if genAfter != genAfterStop {
+		t.Fatalf("onTransport(false) after stop() mutated gen: got %d, want %d", genAfter, genAfterStop)
+	}
+
+	time.Sleep(40 * time.Millisecond)
+	if got := aborted.Load(); got != 0 {
+		t.Fatalf("abort called %d times after stop(), want 0", got)
+	}
+}
+
+func TestSFTPDisconnectWatchRepeatedDisconnectDoesNotResetTimer(t *testing.T) {
+	t.Parallel()
+
+	aborted := make(chan struct{}, 2)
+	w := newSFTPDisconnectWatch(50*time.Millisecond, func() {
+		aborted <- struct{}{}
+	})
+	t.Cleanup(w.stop)
+
+	w.onTransport(false)
+	w.mu.Lock()
+	origTimer := w.timer
+	origGen := w.gen
+	w.mu.Unlock()
+	if origTimer == nil {
+		t.Fatal("first onTransport(false) did not arm timer")
+	}
+
+	// Second onTransport(false) must be a no-op (must not replace timer or bump gen).
+	w.onTransport(false)
+	w.mu.Lock()
+	sameTimer := w.timer == origTimer
+	sameGen := w.gen == origGen
+	w.mu.Unlock()
+	if !sameTimer || !sameGen {
+		t.Fatalf("repeated onTransport(false) reset timer/gen (sameTimer=%v, sameGen=%v)", sameTimer, sameGen)
+	}
+
+	// Repeated onTransport(false) pulses faster than grace must still allow the
+	// original grace timer to fire promptly rather than extending the deadline.
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(300 * time.Millisecond)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-aborted:
+			return
+		case <-ticker.C:
+			w.onTransport(false)
+		case <-deadline.C:
+			t.Fatal("repeated onTransport(false) delayed/prevented abort beyond grace window")
+		}
+	}
+}
+
+func TestSFTPDisconnectWatchStaleGenerationDoesNotAbort(t *testing.T) {
+	t.Parallel()
+
+	var aborted atomic.Int32
+	w := newSFTPDisconnectWatch(5*time.Millisecond, func() {
+		aborted.Add(1)
+	})
+	t.Cleanup(w.stop)
+
+	// Deterministically trigger the stale-generation race: hold w.mu across
+	// timer expiration so the AfterFunc goroutine is launched and blocked on
+	// w.mu.Lock(), then advance w.gen (as onTransport(true) does) while keeping
+	// w.stopped == false, and release w.mu.
+	firedWhileLocked := false
+	for attempt := 0; attempt < 5; attempt++ {
+		w.onTransport(false)
+		w.mu.Lock()
+		time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+		if w.timer != nil && !w.timer.Stop() {
+			// Timer already fired; its callback goroutine is now parked on w.mu.Lock().
+			w.gen++
+			w.timer = nil
+			firedWhileLocked = true
+			w.mu.Unlock()
+			break
+		}
+		w.timer = nil
+		w.mu.Unlock()
+	}
+	if !firedWhileLocked {
+		t.Fatal("failed to observe timer expiration while holding w.mu")
+	}
+
+	// Give the parked callback goroutine a brief moment to acquire w.mu and exit.
+	time.Sleep(30 * time.Millisecond)
+	if got := aborted.Load(); got != 0 {
+		t.Fatalf("stale-generation timer callback invoked abort %d times, want 0", got)
+	}
+	w.mu.Lock()
+	stopped := w.stopped
+	w.mu.Unlock()
+	if stopped {
+		t.Fatal("stale-generation timer callback marked watch as stopped")
+	}
+}
+
+type stalledSSHChannel struct {
+	writeEntered chan struct{}
+	enterOnce    sync.Once
+	release      chan struct{}
+	releaseOnce  sync.Once
+	writeCalls   atomic.Int32
+}
+
+func newStalledSSHChannel() *stalledSSHChannel {
+	return &stalledSSHChannel{
+		writeEntered: make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+}
+
+func (c *stalledSSHChannel) unblock() {
+	c.releaseOnce.Do(func() { close(c.release) })
+}
+
+func (c *stalledSSHChannel) Read(p []byte) (int, error) {
+	<-c.release
+	return 0, io.EOF
+}
+
+func (c *stalledSSHChannel) Write(p []byte) (int, error) {
+	c.writeCalls.Add(1)
+	c.enterOnce.Do(func() { close(c.writeEntered) })
+	<-c.release
+	return 0, io.ErrClosedPipe
+}
+
+func (c *stalledSSHChannel) Close() error      { c.unblock(); return nil }
+func (c *stalledSSHChannel) CloseWrite() error { return nil }
+func (c *stalledSSHChannel) SendRequest(string, bool, []byte) (bool, error) {
+	return false, nil
+}
+func (c *stalledSSHChannel) Stderr() io.ReadWriter { return io.Discard.(io.ReadWriter) }
+
+var _ ssh.Channel = (*stalledSSHChannel)(nil)
+
+func TestSFTPChannelConnAbortUnblocksAndRejectsWrites(t *testing.T) {
+	t.Parallel()
+
+	t.Run("post_abort_fast_path_never_enqueues_write", func(t *testing.T) {
+		t.Parallel()
+		// A closed abortCh with a buffered writeCh exercises the non-blocking
+		// pre-check at the top of Write(): it must deterministically return
+		// net.ErrClosed without ever sending onto writeCh.
+		closed := make(chan struct{})
+		close(closed)
+		c := &sftpChannelConn{
+			writeCh: make(chan sftpWriteReq, 64),
+			abortCh: closed,
+		}
+		for i := 0; i < 64; i++ {
+			n, err := c.Write([]byte("payload"))
+			if n != 0 || !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("iter %d: Write after abort = (%d, %v), want (0, net.ErrClosed)", i, n, err)
+			}
+		}
+		if got := len(c.writeCh); got != 0 {
+			t.Fatalf("Write after abort enqueued %d requests onto writeCh, want 0", got)
+		}
+	})
+
+	t.Run("post_abort_with_stalled_channel_returns_errclosed", func(t *testing.T) {
+		t.Parallel()
+		ch := newStalledSSHChannel()
+		c := newSFTPChannelConn(ch)
+		t.Cleanup(func() {
+			ch.unblock()
+			_ = c.Close()
+		})
+
+		c.abort(errSFTPDisconnected)
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.Write([]byte("after-abort"))
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("Write after abort err = %v, want net.ErrClosed", err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Write after abort blocked instead of returning net.ErrClosed")
+		}
+		if got := ch.writeCalls.Load(); got != 0 {
+			t.Fatalf("underlying channel Write called %d times after abort, want 0", got)
+		}
+	})
+
+	t.Run("concurrent_abort_unblocks_blocked_writes", func(t *testing.T) {
+		t.Parallel()
+		ch := newStalledSSHChannel()
+		c := newSFTPChannelConn(ch)
+		t.Cleanup(func() {
+			ch.unblock()
+			_ = c.Close()
+		})
+
+		// Writer 1 enters ch.Write and blocks waiting on req.done.
+		err1 := make(chan error, 1)
+		go func() {
+			_, err := c.Write([]byte("in-flight"))
+			err1 <- err
+		}()
+		select {
+		case <-ch.writeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for writer 1 to enter underlying ch.Write")
+		}
+
+		// Writer 2 blocks trying to send onto unbuffered writeCh while writeLoop is stuck.
+		err2 := make(chan error, 1)
+		go func() {
+			_, err := c.Write([]byte("waiting-on-writeCh"))
+			err2 <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+
+		// Concurrent abort must immediately unblock both writers with net.ErrClosed.
+		c.abort(errSFTPDisconnected)
+
+		for idx, chErr := range []chan error{err1, err2} {
+			select {
+			case err := <-chErr:
+				if !errors.Is(err, net.ErrClosed) {
+					t.Fatalf("writer %d err = %v, want net.ErrClosed", idx+1, err)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatalf("writer %d deadlocked after concurrent abort()", idx+1)
+			}
+		}
+	})
 }

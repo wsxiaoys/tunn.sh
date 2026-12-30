@@ -3,6 +3,7 @@ package edgehttp
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -11,10 +12,13 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/hashicorp/yamux"
+	"github.com/redis/go-redis/v9"
 
 	"tunn.sh/internal/expose"
 	"tunn.sh/internal/interedge"
@@ -212,6 +216,17 @@ func TestExposePreserveHostAndBasicAuth(t *testing.T) {
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong auth status = %d, want 401", rr.Code)
+	}
+
+	// Wrong username + correct password -> 401 (kills userMatch omission).
+	for _, badUser := range []string{"wrong", "bad"} {
+		req = httptest.NewRequest(http.MethodGet, "http://"+wantHost+"/", nil)
+		req.SetBasicAuth(badUser, "secret123")
+		rr = httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("wrong username %q + valid password status = %d, want 401", badUser, rr.Code)
+		}
 	}
 
 	// Valid auth -> 200 with preserved public Host.
@@ -704,5 +719,427 @@ func TestAbortInterEdgeStreamWakesReadWhenWriteStalled(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("abortInterEdgeStream did not wake blocked Read while transport write was stalled")
+	}
+}
+
+type failingRedisHook struct {
+	calls atomic.Int64
+}
+
+func (h *failingRedisHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *failingRedisHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		h.calls.Add(1)
+		return errors.New("injected redis lookup failure")
+	}
+}
+func (h *failingRedisHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func exposeRequestMetricTotal(t *testing.T, m *metrics.Metrics) float64 {
+	t.Helper()
+	mfs, err := m.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Gather metrics: %v", err)
+	}
+	var total float64
+	for _, mf := range mfs {
+		if mf.GetName() != "tunn_expose_requests_total" {
+			continue
+		}
+		for _, metric := range mf.GetMetric() {
+			total += metric.GetCounter().GetValue()
+		}
+	}
+	return total
+}
+
+func TestExposeEmptyLabelRejectedBeforeLookup(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	spy := &failingRedisHook{}
+	rdb.AddHook(spy)
+
+	reg := expose.New(context.Background(), expose.Options{
+		HostKey:       []byte("0123456789abcdef0123456789abcdef"),
+		Redis:         rdb,
+		SweepInterval: -1,
+	})
+	t.Cleanup(reg.Close)
+
+	m := metrics.New("")
+	h := New(Config{
+		ExposeDomain: "expose.example.com",
+		Expose:       reg,
+		Metrics:      m,
+	}).Handler()
+
+	// Empty label (".expose.example.com") must be rejected at edgehttp.go before
+	// serveExpose / LookupContext is ever reached: 404, 0 expose metrics, 0 Redis calls.
+	for _, host := range []string{".expose.example.com", "a.b.expose.example.com", "expose.example.com"} {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("GET http://%s/: status = %d, want 404", host, rr.Code)
+		}
+	}
+	if got := spy.calls.Load(); got != 0 {
+		t.Fatalf("expose Redis lookup called %d times for empty/invalid host labels, want 0", got)
+	}
+	if got := exposeRequestMetricTotal(t, m); got != 0 {
+		t.Fatalf("tunn_expose_requests_total = %v for empty/invalid host labels, want 0 (serveExpose must not run)", got)
+	}
+
+	// Control check: a syntactically valid unknown label DOES enter serveExpose
+	// and hits the failing Redis store (503 + metric incremented + spy > 0).
+	req := httptest.NewRequest(http.MethodGet, "http://app-12345678.expose.example.com/", nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("valid unknown label with failing Redis: status = %d, want 503", rr.Code)
+	}
+	if got := spy.calls.Load(); got == 0 {
+		t.Fatal("control check: expected spy Redis lookup to be called for valid label")
+	}
+	if got := exposeRequestMetricTotal(t, m); got != 1 {
+		t.Fatalf("control check: tunn_expose_requests_total = %v, want 1", got)
+	}
+}
+
+func TestExposeHandlerStripsXTunnHeaders(t *testing.T) {
+	t.Parallel()
+
+	reg := expose.New(context.Background(), expose.Options{
+		HostKey: []byte("0123456789abcdef0123456789abcdef"),
+	})
+	t.Cleanup(reg.Close)
+
+	var (
+		seenCustom  string
+		leakedXTunn []string
+	)
+	rt, err := reg.Register(expose.RegisterParams{
+		RoomID:    "room-handler",
+		Name:      "direct",
+		MemberKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyHandler",
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenCustom = r.Header.Get("X-Safe-Header")
+			for k := range r.Header {
+				if strings.HasPrefix(strings.ToLower(k), "x-tunn-") {
+					leakedXTunn = append(leakedXTunn, k)
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "handler-ok")
+		}),
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	h := New(Config{
+		ExposeDomain: "expose.example.com",
+		Expose:       reg,
+	}).Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "http://"+rt.HostLabel+".expose.example.com/check", nil)
+	req.Header.Set("X-Tunn-Key", "SHA256:spoofed")
+	req.Header.Set("X-Tunn-Name", "spoofed-device")
+	req.Header.Set("X-Tunn-Room", "spoofed-room")
+	req.Header["x-tunn-extra"] = []string{"sneaky"}
+	req.Header.Set("X-Safe-Header", "allowed")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK || rr.Body.String() != "handler-ok" {
+		t.Fatalf("response = (%d, %q), want (200, handler-ok)", rr.Code, rr.Body.String())
+	}
+	if seenCustom != "allowed" {
+		t.Fatalf("X-Safe-Header = %q, want allowed", seenCustom)
+	}
+	if len(leakedXTunn) != 0 {
+		t.Fatalf("rt.Handler saw spoofed X-Tunn-* headers: %v", leakedXTunn)
+	}
+}
+
+func TestExposeReverseProxyStripsXTunnTrailers(t *testing.T) {
+	t.Parallel()
+
+	reg := expose.New(context.Background(), expose.Options{
+		HostKey: []byte("0123456789abcdef0123456789abcdef"),
+	})
+	t.Cleanup(reg.Close)
+
+	type observed struct {
+		body            string
+		leakedTrailers  []string
+		safeTrailerSeen bool
+	}
+	obsCh := make(chan observed, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		var leaked []string
+		for k := range r.Trailer {
+			if strings.HasPrefix(strings.ToLower(k), "x-tunn-") {
+				leaked = append(leaked, k)
+			}
+		}
+		for _, v := range r.Header.Values("Trailer") {
+			if strings.Contains(strings.ToLower(v), "x-tunn-") {
+				leaked = append(leaked, "Trailer:"+v)
+			}
+		}
+		_, safeOK := r.Trailer["X-Safe-Trailer"]
+		obsCh <- observed{
+			body:            string(bodyBytes),
+			leakedTrailers:  leaked,
+			safeTrailerSeen: safeOK,
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(backend.Close)
+
+	rt, err := reg.Register(expose.RegisterParams{
+		RoomID:    "room-trailer",
+		Name:      "chunked",
+		MemberKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyTrailer",
+		Transport: &rewriteBaseTransport{base: backend.URL, rt: backend.Client().Transport},
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	front := httptest.NewServer(New(Config{
+		ExposeDomain: "expose.example.com",
+		Expose:       reg,
+	}).Handler())
+	t.Cleanup(front.Close)
+
+	// Send a real HTTP/1.1 chunked request with spoofed X-Tunn-* trailers and one benign trailer.
+	conn, err := net.DialTimeout("tcp", front.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial front: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	rawReq := "POST /upload HTTP/1.1\r\n" +
+		"Host: " + rt.HostLabel + ".expose.example.com\r\n" +
+		"Transfer-Encoding: chunked\r\n" +
+		"Trailer: X-Tunn-Key, X-Tunn-Room, X-Safe-Trailer\r\n" +
+		"Connection: close\r\n" +
+		"\r\n" +
+		"5\r\nhello\r\n" +
+		"0\r\n" +
+		"X-Tunn-Key: SHA256:spoofed-trailer\r\n" +
+		"X-Tunn-Room: spoofed-room\r\n" +
+		"X-Safe-Trailer: benign-value\r\n" +
+		"\r\n"
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		t.Fatalf("write raw chunked request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	select {
+	case obs := <-obsCh:
+		if obs.body != "hello" {
+			t.Fatalf("backend body = %q, want hello", obs.body)
+		}
+		if len(obs.leakedTrailers) != 0 {
+			t.Fatalf("backend saw spoofed X-Tunn-* trailers: %v", obs.leakedTrailers)
+		}
+		if !obs.safeTrailerSeen {
+			t.Fatal("expected non-X-Tunn trailer X-Safe-Trailer to be preserved")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for backend to observe chunked request")
+	}
+}
+
+func TestServeRemoteExposeStripsXTunnHeaders(t *testing.T) {
+	t.Parallel()
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	type peerObs struct {
+		custom      string
+		leakedXTunn []string
+	}
+	obsCh := make(chan peerObs, 1)
+
+	// Remote edge listener inspects the raw forwarded HTTP request directly
+	// (without passing through serveLocalExpose) so this test specifically guards
+	// serveRemoteExpose header stripping before crossing the inter-edge link.
+	lnB, addrB := listenInterEdgeTest(t, "edge-b", func(st *yamux.Stream, _ string) {
+		defer abortInterEdgeStream(st)
+		if _, err := interedge.ReadOpen(st); err != nil {
+			return
+		}
+		if err := interedge.WriteResult(st, interedge.ResultOK); err != nil {
+			return
+		}
+		req, err := http.ReadRequest(bufio.NewReader(st))
+		if err != nil {
+			return
+		}
+		var leaked []string
+		for k := range req.Header {
+			if strings.HasPrefix(strings.ToLower(k), "x-tunn-") {
+				leaked = append(leaked, k)
+			}
+		}
+		obsCh <- peerObs{
+			custom:      req.Header.Get("X-Safe-Header"),
+			leakedXTunn: leaked,
+		}
+		_, _ = io.WriteString(st, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nremote-ok")
+	})
+	t.Cleanup(func() {
+		lnB.CloseSessions()
+		_ = lnB.Close()
+	})
+
+	const label = "web-12345678"
+	leaseBytes, err := json.Marshal(expose.Lease{
+		EdgeID:    "edge-b",
+		EdgeAddr:  addrB,
+		RoomID:    "room-remote",
+		MemberKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyRemote",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mr.Set(expose.RedisLeaseKey(label), string(leaseBytes)); err != nil {
+		t.Fatal(err)
+	}
+
+	regA := expose.New(context.Background(), expose.Options{
+		HostKey:       []byte("0123456789abcdef0123456789abcdef"),
+		Redis:         rdb,
+		EdgeID:        "edge-a",
+		EdgeAddr:      "127.0.0.1:1",
+		SweepInterval: -1,
+	})
+	t.Cleanup(regA.Close)
+
+	peersA := interedge.NewPool("edge-a")
+	t.Cleanup(peersA.Close)
+
+	h := New(Config{
+		ExposeDomain: "expose.example.com",
+		Expose:       regA,
+		Peers:        peersA,
+	}).Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "http://"+label+".expose.example.com/hello", nil)
+	req.Header.Set("X-Tunn-Key", "SHA256:spoofed")
+	req.Header.Set("X-Tunn-Name", "spoofed-name")
+	req.Header.Set("X-Tunn-Room", "spoofed-room")
+	req.Header["x-tunn-extra"] = []string{"sneaky"}
+	req.Header.Set("X-Safe-Header", "keep-me")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK || rr.Body.String() != "remote-ok" {
+		t.Fatalf("remote expose response = (%d, %q), want (200, remote-ok)", rr.Code, rr.Body.String())
+	}
+	select {
+	case obs := <-obsCh:
+		if obs.custom != "keep-me" {
+			t.Fatalf("peer X-Safe-Header = %q, want keep-me", obs.custom)
+		}
+		if len(obs.leakedXTunn) != 0 {
+			t.Fatalf("serveRemoteExpose leaked X-Tunn-* headers to peer edge: %v", obs.leakedXTunn)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for peer edge observation")
+	}
+}
+
+func TestDialInterEdgeExposeRejectsPeerEdgeIDMismatch(t *testing.T) {
+	t.Parallel()
+
+	ln, addr := listenInterEdgeTest(t, "edge-wrong", func(st *yamux.Stream, _ string) {
+		defer abortInterEdgeStream(st)
+		if _, err := interedge.ReadOpen(st); err != nil {
+			return
+		}
+		_ = interedge.WriteResult(st, interedge.ResultOK)
+	})
+	t.Cleanup(func() {
+		ln.CloseSessions()
+		_ = ln.Close()
+	})
+
+	peers := interedge.NewPool("edge-a")
+	t.Cleanup(peers.Close)
+
+	conn, err := dialInterEdgeExpose(context.Background(), peers, addr, expose.Lease{
+		RoomID: "room-test",
+		EdgeID: "edge-expected",
+	}, "web-12345678")
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("dialInterEdgeExpose succeeded despite peer EdgeID mismatch, want error")
+	}
+	if !strings.Contains(err.Error(), "peer mismatch") {
+		t.Fatalf("dialInterEdgeExpose err = %v, want peer mismatch error", err)
+	}
+}
+
+func TestDialInterEdgeExposeRejectsNonOKResult(t *testing.T) {
+	t.Parallel()
+
+	for _, resCode := range []string{interedge.ResultDenied, interedge.ResultUnavailable, interedge.ResultUnsupported} {
+		t.Run(resCode, func(t *testing.T) {
+			t.Parallel()
+			ln, addr := listenInterEdgeTest(t, "edge-b", func(st *yamux.Stream, _ string) {
+				defer abortInterEdgeStream(st)
+				if _, err := interedge.ReadOpen(st); err != nil {
+					return
+				}
+				_ = interedge.WriteResult(st, resCode)
+			})
+			t.Cleanup(func() {
+				ln.CloseSessions()
+				_ = ln.Close()
+			})
+
+			peers := interedge.NewPool("edge-a")
+			t.Cleanup(peers.Close)
+
+			conn, err := dialInterEdgeExpose(context.Background(), peers, addr, expose.Lease{
+				RoomID: "room-test",
+				EdgeID: "edge-b",
+			}, "web-12345678")
+			if err == nil {
+				_ = conn.Close()
+				t.Fatalf("dialInterEdgeExpose succeeded on peer result %q, want error", resCode)
+			}
+			if errors.Is(err, errExposeRemoteNotFound) {
+				t.Fatalf("dialInterEdgeExpose(%q) err = %v, must not map to errExposeRemoteNotFound", resCode, err)
+			}
+			if !strings.Contains(err.Error(), "rejected") {
+				t.Fatalf("dialInterEdgeExpose(%q) err = %v, want rejected error", resCode, err)
+			}
+		})
 	}
 }
