@@ -45,10 +45,30 @@ class TunnShareBridge internal constructor(
     private val executorLock = Any()
     private var ioExecutor: ExecutorService? = null
 
-    private var binaryMessenger: BinaryMessenger? = null
-    private var eventChannel: IncomingSharesEventChannel? = null
+    private val stateLock = Any()
+    private var detachGeneration: Long = 0L
     private var eventSink: PigeonEventSink<BridgeSharePayload>? = null
     private var pendingPayload: BridgeSharePayload? = null
+
+    private var binaryMessenger: BinaryMessenger? = null
+    private var eventChannel: IncomingSharesEventChannel? = null
+
+    private fun isDetached(generation: Long): Boolean = synchronized(stateLock) {
+        detachGeneration != generation
+    }
+
+    private fun deleteBatchDirSync(batchId: String) {
+        if (!BATCH_ID_REGEX.matches(batchId)) {
+            return
+        }
+        runCatching {
+            val root = File(appContext.cacheDir, SHARED_INCOMING_DIR)
+            val target = File(root, batchId)
+            if (target.exists() && ShareStaging.isWithinBatchRoot(root, target)) {
+                target.deleteRecursively()
+            }
+        }
+    }
 
     private fun submitIoTask(task: () -> Unit) = synchronized(executorLock) {
         val existing = ioExecutor
@@ -71,7 +91,9 @@ class TunnShareBridge internal constructor(
         eventChannel = null
         binaryMessenger?.let { TunnShareHostApi.setUp(it, null) }
         binaryMessenger = null
-        eventSink = null
+        synchronized(stateLock) {
+            eventSink = null
+        }
     }
 
     fun register(flutterEngine: FlutterEngine) {
@@ -87,21 +109,35 @@ class TunnShareBridge internal constructor(
 
     fun detach() {
         detachBindings()
+        val stalePending = synchronized(stateLock) {
+            detachGeneration++
+            val existing = pendingPayload
+            pendingPayload = null
+            eventSink = null
+            existing
+        }
+        if (stalePending != null && stalePending.attachments.isNotEmpty()) {
+            cleanupShareBatch(stalePending.batchId)
+        }
         shutdownIoExecutor()
     }
 
     override fun onListen(p0: Any?, sink: PigeonEventSink<BridgeSharePayload>) {
-        eventSink = sink
+        synchronized(stateLock) {
+            eventSink = sink
+        }
     }
 
     override fun onCancel(p0: Any?) {
-        eventSink = null
+        synchronized(stateLock) {
+            eventSink = null
+        }
     }
 
-    override fun takePendingShare(): BridgeSharePayload? {
+    override fun takePendingShare(): BridgeSharePayload? = synchronized(stateLock) {
         val payload = pendingPayload
         pendingPayload = null
-        return payload
+        payload
     }
 
     override fun cleanupShareBatch(batchId: String) {
@@ -109,13 +145,7 @@ class TunnShareBridge internal constructor(
             return
         }
         submitIoTask {
-            runCatching {
-                val root = File(appContext.cacheDir, SHARED_INCOMING_DIR)
-                val target = File(root, batchId)
-                if (target.exists() && ShareStaging.isWithinBatchRoot(root, target)) {
-                    target.deleteRecursively()
-                }
-            }
+            deleteBatchDirSync(batchId)
         }
     }
 
@@ -140,6 +170,7 @@ class TunnShareBridge internal constructor(
             return
         }
 
+        val generation = synchronized(stateLock) { detachGeneration }
         val batchId = UUID.randomUUID().toString()
         if (uris.isEmpty()) {
             deliverPayload(
@@ -148,16 +179,29 @@ class TunnShareBridge internal constructor(
                     sharedText = sharedText,
                     sharedUrl = sharedUrl,
                     attachments = emptyList(),
-                )
+                ),
+                generation = generation,
             )
             return
         }
 
         submitIoTask {
+            if (isDetached(generation)) {
+                return@submitIoTask
+            }
             val batchDir = File(File(appContext.cacheDir, SHARED_INCOMING_DIR), batchId)
-            val attachments = copyUrisToBatch(uris, batchDir, intentMimeType)
+            val attachments = copyUrisToBatch(
+                uris = uris,
+                batchDir = batchDir,
+                fallbackMimeType = intentMimeType,
+                shouldAbort = { isDetached(generation) },
+            )
+            if (isDetached(generation)) {
+                deleteBatchDirSync(batchId)
+                return@submitIoTask
+            }
             if (sharedText == null && sharedUrl == null && attachments.isEmpty()) {
-                runCatching { batchDir.deleteRecursively() }
+                deleteBatchDirSync(batchId)
                 return@submitIoTask
             }
             deliverPayload(
@@ -166,18 +210,46 @@ class TunnShareBridge internal constructor(
                     sharedText = sharedText,
                     sharedUrl = sharedUrl,
                     attachments = attachments,
-                )
+                ),
+                generation = generation,
             )
         }
     }
 
-    private fun deliverPayload(payload: BridgeSharePayload) {
+    private fun deliverPayload(payload: BridgeSharePayload, generation: Long) {
         mainHandler.post {
-            val sink = eventSink
-            if (sink != null) {
-                sink.success(payload)
-            } else {
-                pendingPayload = payload
+            var isStale = false
+            var sink: PigeonEventSink<BridgeSharePayload>? = null
+            var replaced: BridgeSharePayload? = null
+            synchronized(stateLock) {
+                if (detachGeneration != generation) {
+                    isStale = true
+                } else {
+                    sink = eventSink
+                    if (sink == null) {
+                        replaced = pendingPayload
+                        pendingPayload = payload
+                    }
+                }
+            }
+            val activeSink = sink
+            val superseded = replaced
+            when {
+                isStale -> {
+                    if (payload.attachments.isNotEmpty()) {
+                        deleteBatchDirSync(payload.batchId)
+                    }
+                }
+                activeSink != null -> {
+                    activeSink.success(payload)
+                }
+                superseded != null && superseded.attachments.isNotEmpty() -> {
+                    if (isDetached(generation)) {
+                        deleteBatchDirSync(superseded.batchId)
+                    } else {
+                        cleanupShareBatch(superseded.batchId)
+                    }
+                }
             }
         }
     }
@@ -227,10 +299,11 @@ class TunnShareBridge internal constructor(
     private fun isAllowedShareUri(uri: Uri): Boolean =
         uri.scheme.equals(ContentResolver.SCHEME_CONTENT, ignoreCase = true)
 
-    private fun copyUrisToBatch(
+    internal fun copyUrisToBatch(
         uris: List<Uri>,
         batchDir: File,
         fallbackMimeType: String?,
+        shouldAbort: () -> Boolean = { false },
     ): List<BridgeSharedAttachment> {
         if (!batchDir.exists() && !batchDir.mkdirs()) {
             return emptyList()
@@ -240,6 +313,10 @@ class TunnShareBridge internal constructor(
         val results = ArrayList<BridgeSharedAttachment>(uris.size)
 
         for ((index, uri) in uris.withIndex()) {
+            if (shouldAbort()) {
+                break
+            }
+            var stagedFile: File? = null
             val attachment = runCatching {
                 val resolvedMime = resolver.getType(uri)?.takeIf { it.isNotBlank() }
                     ?: fallbackMimeType
@@ -250,6 +327,10 @@ class TunnShareBridge internal constructor(
                     usedNames,
                 )
                 val destFile = File(batchDir, safeName)
+                if (!ShareStaging.isWithinBatchRoot(batchDir, destFile)) {
+                    return@runCatching null
+                }
+                stagedFile = destFile
                 val copiedBytes = copyStreamBounded(uri, destFile) ?: run {
                     runCatching { destFile.delete() }
                     return@runCatching null
@@ -264,11 +345,16 @@ class TunnShareBridge internal constructor(
                     mimeType = finalMime,
                     isImage = isImage,
                 )
+            }.onFailure {
+                stagedFile?.let { file -> runCatching { file.delete() } }
             }.getOrNull()
 
             if (attachment != null) {
                 results.add(attachment)
             }
+        }
+        if (results.isEmpty()) {
+            runCatching { batchDir.deleteRecursively() }
         }
         return results
     }
@@ -309,7 +395,7 @@ class TunnShareBridge internal constructor(
     private fun guessMimeTypeFromName(fileName: String): String? {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
         if (ext.isEmpty()) return null
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+        return MimeTypeMap.getSingleton()?.getMimeTypeFromExtension(ext)
     }
 
     private fun isImageMimeOrName(mimeType: String?, fileName: String): Boolean {
