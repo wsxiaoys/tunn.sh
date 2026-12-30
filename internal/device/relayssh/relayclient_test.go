@@ -875,3 +875,54 @@ func TestChannelPipeBlackholeCloseWriteBounded(t *testing.T) {
 		}
 	})
 }
+
+// TestChannelPipeClosedFastPath verifies that CloseWrite on an already-closed
+// or deadline-exceeded pipe returns immediately without arming a timer, and
+// Write returns without dispatching to the underlying channel.
+func TestChannelPipeClosedFastPath(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		closeFn func(*channelPipe)
+		wantErr error
+	}{
+		{
+			name:    "closed",
+			closeFn: func(p *channelPipe) { _ = p.Close() },
+			wantErr: net.ErrClosed,
+		},
+		{
+			name:    "deadline_exceeded",
+			closeFn: func(p *channelPipe) { _ = p.SetDeadline(time.Now().Add(-time.Second)) },
+			wantErr: os.ErrDeadlineExceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ch := newBlackholeCloseWriteSSHChannel(t)
+			p := newChannelPipe(ch, nil)
+			tc.closeFn(p)
+
+			var afterFuncCalled atomic.Int32
+			p.afterFunc = func(time.Duration, func()) func() bool {
+				afterFuncCalled.Add(1)
+				return func() bool { return false }
+			}
+
+			if err := p.CloseWrite(); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("CloseWrite err = %v, want %v", err, tc.wantErr)
+			}
+			if got := afterFuncCalled.Load(); got != 0 {
+				t.Fatalf("CloseWrite armed afterFunc %d times on closed pipe, want 0", got)
+			}
+			if n, err := p.Write([]byte("after-close")); n != 0 || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Write = (%d, %v), want (0, %v)", n, err, tc.wantErr)
+			}
+			select {
+			case <-ch.writeEntered:
+				t.Fatal("Write unexpectedly dispatched to underlying channel after close")
+			default:
+			}
+		})
+	}
+}
