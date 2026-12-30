@@ -465,7 +465,8 @@ func BenchmarkTUNHandleUDPPacket(b *testing.B) {
 			defer drainWG.Done()
 			for {
 				select {
-				case <-sess.sendCh:
+				case pkt := <-sess.sendCh:
+					pkt.release()
 				case <-stopDrain:
 					return
 				}
