@@ -7,7 +7,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.net.Uri
-import android.os.Build
 import android.view.ViewGroup
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
@@ -24,18 +23,27 @@ internal class TunnBrowserDialogs(
     private val context: Context,
     private val isDisposed: () -> Boolean,
     private val onOpenNewTab: (String) -> Unit,
+    private val dialogBuilderFactory: (Activity) -> AlertDialog.Builder = { AlertDialog.Builder(it) },
 ) {
     private var activeDialog: AlertDialog? = null
+    private var activeCancelAction: (() -> Unit)? = null
 
     fun dismissActive() {
-        activeDialog?.dismiss()
+        val dialog = activeDialog
+        val cancelAction = activeCancelAction
         activeDialog = null
+        activeCancelAction = null
+        if (dialog != null) {
+            runCatching { dialog.dismiss() }
+        }
+        cancelAction?.invoke()
     }
 
     fun showLinkContextMenu(url: String): Boolean {
+        if (isDisposed()) return false
         val activity = resolveActivity() ?: return false
         val items = arrayOf("Open in New Tab", "Copy Link")
-        val dialog = AlertDialog.Builder(activity)
+        val dialog = dialogBuilderFactory(activity)
             .setTitle(url)
             .setItems(items) { _, which ->
                 if (isDisposed()) return@setItems
@@ -49,10 +57,12 @@ internal class TunnBrowserDialogs(
             }
             .create()
         dialog.setOnDismissListener {
-            if (activeDialog === dialog) activeDialog = null
+            if (activeDialog === dialog) {
+                activeDialog = null
+                activeCancelAction = null
+            }
         }
-        showDialog(dialog)
-        return true
+        return showDialog(dialog)
     }
 
     fun showJsAlert(
@@ -108,9 +118,9 @@ internal class TunnBrowserDialogs(
         ) { activity, builder, resolveOnce ->
             val input = EditText(activity).apply {
                 setText(defaultValue.orEmpty())
-                setSelection(text.length)
+                setSelection(text?.length ?: 0)
             }
-            val horizontalPad = (20 * activity.resources.displayMetrics.density).toInt()
+            val horizontalPad = (20 * (activity.resources?.displayMetrics?.density ?: 1f)).toInt()
             val container = FrameLayout(activity).apply {
                 setPadding(horizontalPad, 0, horizontalPad, 0)
                 addView(
@@ -124,7 +134,7 @@ internal class TunnBrowserDialogs(
             builder
                 .setView(container)
                 .setNegativeButton("Cancel") { _, _ -> resolveOnce(null) }
-                .setPositiveButton("OK") { _, _ -> resolveOnce(input.text.toString()) }
+                .setPositiveButton("OK") { _, _ -> resolveOnce(input.text?.toString().orEmpty()) }
         }
     }
 
@@ -145,44 +155,62 @@ internal class TunnBrowserDialogs(
                 onResolve(value)
             }
         }
+        val cancelAction = { resolveOnce(defaultValue) }
         if (isDisposed()) {
-            resolveOnce(defaultValue)
+            cancelAction()
             return true
         }
         val activity = resolveActivity() ?: run {
-            resolveOnce(defaultValue)
+            cancelAction()
             return true
         }
-        val builder = AlertDialog.Builder(activity)
+        val builder = dialogBuilderFactory(activity)
             .setTitle(dialogTitleForUrl(url))
             .setMessage(message.orEmpty())
-            .setOnCancelListener { resolveOnce(defaultValue) }
+            .setOnCancelListener { cancelAction() }
         configure(activity, builder, resolveOnce)
         val dialog = builder.create()
         dialog.setOnDismissListener {
-            if (activeDialog === dialog) activeDialog = null
-            resolveOnce(defaultValue)
+            if (activeDialog === dialog) {
+                activeDialog = null
+                activeCancelAction = null
+            }
+            cancelAction()
         }
-        showDialog(dialog)
+        showDialog(dialog, onCancel = cancelAction)
         return true
     }
 
-    private fun showDialog(dialog: AlertDialog) {
-        if (isDisposed()) return
-        activeDialog?.dismiss()
+    private fun showDialog(
+        dialog: AlertDialog,
+        onCancel: (() -> Unit)? = null,
+    ): Boolean {
+        if (isDisposed()) {
+            onCancel?.invoke()
+            return false
+        }
+        dismissActive()
         activeDialog = dialog
-        dialog.show()
+        activeCancelAction = onCancel
+        return try {
+            dialog.show()
+            true
+        } catch (_: RuntimeException) {
+            if (activeDialog === dialog) {
+                activeDialog = null
+                activeCancelAction = null
+            }
+            runCatching { dialog.dismiss() }
+            onCancel?.invoke()
+            false
+        }
     }
 
     private fun resolveActivity(): Activity? {
         var cur: Context? = context
         while (cur is ContextWrapper) {
             if (cur is Activity) {
-                if (cur.isFinishing) return null
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && cur.isDestroyed) {
-                    return null
-                }
-                return cur
+                return if (cur.isFinishing || cur.isDestroyed) null else cur
             }
             cur = cur.baseContext
         }

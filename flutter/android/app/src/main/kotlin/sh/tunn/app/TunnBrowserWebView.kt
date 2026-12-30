@@ -309,6 +309,7 @@ private class TunnBrowserPlatformView(
 
     private var poolEntry: PooledEntry? = null
     private lateinit var webView: WebView
+    private var webChromeClient: TunnBrowserWebChromeClient? = null
 
     private val swipeRefreshLayout: SwipeRefreshLayout = SwipeRefreshLayout(context)
     private val bridge = TunnBrowserHostBridge(
@@ -414,6 +415,8 @@ private class TunnBrowserPlatformView(
         poolLog("detachForHandoff tabId=${poolEntry?.tabId}")
         proxyController.clearPendingLoad()
         dialogs.dismissActive()
+        webChromeClient?.cancelPendingPopups()
+        webChromeClient = null
         bridge.shutdown()
         TunnBrowserViewPool.clearListeners(webView)
         swipeRefreshLayout.removeView(webView)
@@ -435,13 +438,16 @@ private class TunnBrowserPlatformView(
     }
 
     private fun installClients(target: WebView) {
+        this@TunnBrowserPlatformView.webChromeClient?.cancelPendingPopups()
+        val chromeClient = TunnBrowserWebChromeClient(
+            host = this@TunnBrowserPlatformView,
+            dialogs = dialogs,
+            mainHandler = mainHandler,
+        )
+        this@TunnBrowserPlatformView.webChromeClient = chromeClient
+        target.webChromeClient = chromeClient
         target.apply {
             webViewClient = TunnBrowserWebViewClient(this@TunnBrowserPlatformView)
-            webChromeClient = TunnBrowserWebChromeClient(
-                host = this@TunnBrowserPlatformView,
-                dialogs = dialogs,
-                mainHandler = mainHandler,
-            )
 
             setOnLongClickListener { view ->
                 val wv = view as? WebView ?: return@setOnLongClickListener false
@@ -646,6 +652,8 @@ private class TunnBrowserPlatformView(
         swipeRefreshLayout.isRefreshing = false
         isLoadingPage = false
         dialogs.dismissActive()
+        webChromeClient?.cancelPendingPopups()
+        webChromeClient = null
         bridge.resetInteractiveState()
         scrollChromeTracker.reset(scrollY = 0, collapsed = false)
         mainFrameLoadFailed = false
@@ -723,6 +731,8 @@ private class TunnBrowserPlatformView(
         disposed = true
         proxyController.clearPendingLoad()
         dialogs.dismissActive()
+        webChromeClient?.cancelPendingPopups()
+        webChromeClient = null
         bridge.shutdown()
 
         val entry = poolEntry
