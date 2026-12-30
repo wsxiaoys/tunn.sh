@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:tunn_app/core/domain/hardware_key_info.dart';
 
 /// Golden NIST P-256 test vectors matching `testdata/envelopes/p256_vectors.json`.
@@ -23,46 +21,13 @@ const String testP256OtherPublicKeyOpenSsh =
 const String testP256OtherFingerprintSha256 =
     'SHA256:gNZqMDbheSamHGrvu4fDIffOQDXtowoUVjrJhSotB6A';
 
-/// Encodes positive `(r, s)` into canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }`.
-Uint8List encodeEcdsaSignatureDer(BigInt r, BigInt s) {
-  Uint8List encodeInt(BigInt value) {
-    final hex = value.toRadixString(16);
-    final padded = hex.length.isOdd ? '0$hex' : hex;
-    final bytes = Uint8List(padded.length ~/ 2);
-    for (var i = 0; i < bytes.length; i++) {
-      bytes[i] = int.parse(padded.substring(i * 2, i * 2 + 2), radix: 16);
-    }
-    final needsZero = (bytes[0] & 0x80) != 0;
-    final out = Uint8List(2 + bytes.length + (needsZero ? 1 : 0));
-    out[0] = 0x02;
-    out[1] = bytes.length + (needsZero ? 1 : 0);
-    if (needsZero) {
-      out[2] = 0x00;
-      out.setRange(3, out.length, bytes);
-    } else {
-      out.setRange(2, out.length, bytes);
-    }
-    return out;
-  }
-
-  final rEnc = encodeInt(r);
-  final sEnc = encodeInt(s);
-  final seq = Uint8List(2 + rEnc.length + sEnc.length);
-  seq[0] = 0x30;
-  seq[1] = rEnc.length + sEnc.length;
-  seq.setRange(2, 2 + rEnc.length, rEnc);
-  seq.setRange(2 + rEnc.length, seq.length, sEnc);
-  return seq;
-}
-
-/// Canonical fake [HardwareKeyService] recording key lifecycle and signing calls.
+/// Canonical fake [HardwareKeyService] recording key lifecycle calls.
 class FakeHardwareKeyService implements HardwareKeyService {
   FakeHardwareKeyService({
     this.supported = true,
     this.backing = 'secure_enclave',
     this.publicKeyOpenSsh = testP256PublicKeyOpenSsh,
     this.fingerprintSha256 = testP256FingerprintSha256,
-    this.onSign,
     this.onGenerate,
     this.generateError,
     this.deleteError,
@@ -72,7 +37,6 @@ class FakeHardwareKeyService implements HardwareKeyService {
   String backing;
   String publicKeyOpenSsh;
   String fingerprintSha256;
-  Future<Uint8List> Function(String keyId, Uint8List payload)? onSign;
   Future<HardwareKeyMetadata> Function(String keyId)? onGenerate;
   Object? generateError;
   Object? deleteError;
@@ -80,17 +44,6 @@ class FakeHardwareKeyService implements HardwareKeyService {
   final Map<String, HardwareKeyMetadata> keys = <String, HardwareKeyMetadata>{};
   final List<String> generatedKeyIds = <String>[];
   final List<String> deletedKeyIds = <String>[];
-  final List<({String keyId, Uint8List payload})> signCalls =
-      <({String keyId, Uint8List payload})>[];
-
-  static final BigInt defaultR = BigInt.parse(
-    '8b1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd',
-    radix: 16,
-  );
-  static final BigInt defaultS = BigInt.parse(
-    '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef',
-    radix: 16,
-  );
 
   @override
   Future<bool> isHardwareKeySupported() async => supported;
@@ -112,16 +65,6 @@ class FakeHardwareKeyService implements HardwareKeyService {
           );
     keys[meta.keyId] = meta;
     return meta;
-  }
-
-  @override
-  Future<Uint8List> signHardwareKey(String keyId, Uint8List payload) async {
-    signCalls.add((keyId: keyId, payload: Uint8List.fromList(payload)));
-    final custom = onSign;
-    if (custom != null) {
-      return custom(keyId, payload);
-    }
-    return encodeEcdsaSignatureDer(defaultR, defaultS);
   }
 
   @override

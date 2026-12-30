@@ -43,11 +43,6 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
-		"tunn_dial_start": func() string {
-			p := tunn_dial_start(nil, nil, nil, nil, nil, nil, 0, nil)
-			defer tunn_dial_free(p)
-			return cGoString(p)
-		},
 		"tunn_ping": func() string { p := tunn_ping(nil, nil, nil, nil); defer tunn_dial_free(p); return cGoString(p) },
 		"tunn_socks_start": func() string {
 			p := tunn_socks_start(nil, nil, nil, nil)
@@ -176,11 +171,6 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 	tunn_ssh_ctrl_close(0)
 	tunn_ssh_sftp_close(0)
 	tunn_ssh_sftp_cancel(0)
-	if rc := tunn_dial_write(0, nil, 0); rc != -1 {
-		t.Fatalf("tunn_dial_write(0, nil, 0) = %d, want -1", rc)
-	}
-	tunn_dial_stop(0)
-	tunn_dial_probe(0)
 	tunn_socks_stop(nil)
 	tunn_room_watch_stop(nil)
 	tunn_pair_stop(nil)

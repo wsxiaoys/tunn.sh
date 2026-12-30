@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/dial_recorder_feedback.dart';
@@ -11,8 +12,8 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
-import 'package:tunn_app/features/room/data/tunn_dial_probe.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
+import 'package:tunn_app/features/room/domain/dial_probe.dart';
 import 'package:tunn_app/features/room/domain/dial_recorder.dart';
 import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -20,10 +21,62 @@ import 'package:tunn_app/features/room/presentation/dial_recorder_controller.dar
 import 'package:tunn_app/features/room/presentation/dial_recorder_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
-import '../../support/core_doubles.dart';
 import '../../support/feedback_doubles.dart';
 import '../../support/room_doubles.dart';
 import 'room_widget_test_support.dart';
+
+
+class _FakeDialProbeSession implements DialProbeSession {
+  _FakeDialProbeSession(this.target);
+
+  final String target;
+  final ValueNotifier<TunnelRoute?> routeNotifier = ValueNotifier<TunnelRoute?>(null);
+  final Completer<void> _done = Completer<void>();
+  bool closed = false;
+  bool stopped = false;
+  String? _closeError;
+
+  @override
+  ValueListenable<TunnelRoute?> get route => routeNotifier;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  String? get closeError => _closeError;
+
+  @override
+  Future<void> close() async {
+    if (closed) return;
+    closed = true;
+    stopped = true;
+    if (!_done.isCompleted) _done.complete();
+    routeNotifier.dispose();
+  }
+}
+
+class _FakeDialProbe implements DialProbe {
+  _FakeDialProbe({this.onSessionConnect});
+
+  final void Function(_FakeDialProbeSession session)? onSessionConnect;
+  final List<_FakeDialProbeSession> sessions = <_FakeDialProbeSession>[];
+
+  @override
+  Future<DialProbeSession> connect({
+    required String relayHost,
+    required int relayPort,
+    required String targetNode,
+    required String keyPem,
+    String relayHostKey = '',
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final target = targetNode.endsWith('.tunn') ? targetNode : '$targetNode.tunn';
+    final session = _FakeDialProbeSession(target);
+    sessions.add(session);
+    onSessionConnect?.call(session);
+    return session;
+  }
+}
 
 const _singleOnlineNode = [
   RoomNode(name: 'workstation-a', status: NodeStatus.online, platform: 'linux/amd64'),
@@ -99,7 +152,7 @@ Future<
     DebugLogStore debugLogStore,
     FakeNetcheckProbe netcheckProbe,
     FakePingProbe pingProbe,
-    FakeTunnDial tunnDial,
+    _FakeDialProbe tunnDial,
     FakeFeedbackService feedbackService,
     List<bool> wakelockCalls,
   })
@@ -108,7 +161,7 @@ _createRecorder({
   List<RoomNode> nodes = _singleOnlineNode,
   RoomController? roomController,
   DebugLogStore? debugLogStore,
-  void Function(FakeTunnDialSession session)? onConnect,
+  void Function(_FakeDialProbeSession session)? onConnect,
   bool autoShareFeedback = true,
   bool withFeedbackSubmitter = false,
   ScreenshotSignal? screenshotSignal,
@@ -124,14 +177,14 @@ _createRecorder({
   if (debugLogStore == null) addTearDown(store.dispose);
   final netcheckProbe = FakeNetcheckProbe();
   final pingProbe = _defaultPingProbe();
-  final tunnDial = FakeTunnDial.withSessions(onSessionConnect: onConnect);
+  final tunnDial = _FakeDialProbe(onSessionConnect: onConnect);
   final feedbackService = FakeFeedbackService();
   final wakelockCalls = <bool>[];
   final recorder = DialRecorderController(
     roomController: room,
     netcheckProbe: netcheckProbe,
     pingProbe: pingProbe,
-    dialProbe: TunnDialProbe(tunnDial),
+    dialProbe: tunnDial,
     debugLogStore: store,
     onSubmitFeedback: withFeedbackSubmitter
         ? _feedbackSubmitter(feedbackService, screenshotSignal: screenshotSignal)
@@ -161,7 +214,7 @@ _recordRouteTransitions({
   required List<TunnelRoute> transitions,
   void Function(DialRecorderController recorder)? afterTransitions,
 }) async {
-  FakeTunnDialSession? activeSession;
+  _FakeDialProbeSession? activeSession;
   final env = await _createRecorder(
     autoShareFeedback: false,
     holdDuration: const Duration(seconds: 30),
@@ -303,7 +356,7 @@ void main() {
         final screenshotSignal = FakeScreenshotSignal();
         addTearDown(screenshotSignal.dispose);
 
-        final pendingUpgrade = <FakeTunnDialSession>[];
+        final pendingUpgrade = <_FakeDialProbeSession>[];
         final env = await _createRecorder(
           nodes: const [
             RoomNode(name: 'workstation-a', status: NodeStatus.online, platform: 'linux/amd64'),
@@ -317,7 +370,7 @@ void main() {
           clock: () => DateTime(2026, 12, 13, 10),
           onConnect: (session) {
             debugLogFile.writeAsStringSync(
-              '10:01:00.000 INF dial target=${session.target.target}\n',
+              '10:01:00.000 INF dial target=${session.target}\n',
               mode: FileMode.append,
             );
             session.routeNotifier.value = const TunnelRoute(
@@ -372,7 +425,7 @@ void main() {
 
     test('stop() mid-hold, dispose() mid-hold, and loop mode behave cleanly', () async {
       // 1. stop() mid-hold cancels quickly and closes socket.
-      final connected1 = Completer<FakeTunnDialSession>();
+      final connected1 = Completer<_FakeDialProbeSession>();
       final env1 = await _createRecorder(
         autoShareFeedback: false,
         holdDuration: const Duration(seconds: 90),
@@ -389,7 +442,7 @@ void main() {
       expect(env1.wakelockCalls, const [true, false]);
 
       // 2. dispose() mid-hold closes socket without throwing.
-      final connected2 = Completer<FakeTunnDialSession>();
+      final connected2 = Completer<_FakeDialProbeSession>();
       final env2 = await _createRecorder(
         withFeedbackSubmitter: true,
         holdDuration: const Duration(seconds: 90),
@@ -572,7 +625,7 @@ void main() {
       // Controlled DialRecorderPage idle -> recording -> amp -> submitted.
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
-      final connected = Completer<FakeTunnDialSession>();
+      final connected = Completer<_FakeDialProbeSession>();
       final env = await _createRecorder(
         withFeedbackSubmitter: true,
         onConnect: (s) {
@@ -618,7 +671,7 @@ void main() {
       // autoStart: true with custom hold chip.
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
-      final autoConn = Completer<FakeTunnDialSession>();
+      final autoConn = Completer<_FakeDialProbeSession>();
       await tester.pumpWidget(
         MaterialApp(
           theme: AppTheme.build(brightness: Brightness.dark, palette: AppPalette.tunn),
@@ -627,12 +680,10 @@ void main() {
             roomController: roomController,
             netcheckProbe: FakeNetcheckProbe(),
             pingProbe: _defaultPingProbe(),
-            dialProbe: TunnDialProbe(
-              FakeTunnDial.withSessions(
-                onSessionConnect: (s) {
-                  if (!autoConn.isCompleted) autoConn.complete(s);
-                },
-              ),
+            dialProbe: _FakeDialProbe(
+              onSessionConnect: (s) {
+                if (!autoConn.isCompleted) autoConn.complete(s);
+              },
             ),
             debugLogStore: debugLogStore,
             onSubmitFeedback: _feedbackSubmitter(FakeFeedbackService()),

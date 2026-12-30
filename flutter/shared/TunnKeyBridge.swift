@@ -45,17 +45,6 @@ final class TunnKeyBridge: KeyBridge {
     }
   }
 
-  func signHardwareKey(
-    keyId: String,
-    payload: FlutterStandardTypedData
-  ) async throws -> FlutterStandardTypedData {
-    let payloadData = payload.data
-    let sig = try await runThrowing {
-      try HardwareKeyStore.signHardwareKey(keyId: keyId, payload: payloadData)
-    }
-    return FlutterStandardTypedData(bytes: sig)
-  }
-
   func deleteHardwareKey(keyId: String) async throws {
     try await runThrowing {
       try HardwareKeyStore.deleteHardwareKey(keyId: keyId)

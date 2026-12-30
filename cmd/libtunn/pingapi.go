@@ -33,7 +33,7 @@ const pingTimeout = 25 * time.Second
 //
 // Unlike the desktop `tunn ping` (which execs stock ssh), this drives the
 // shared tnet client's scoped relay transport — the same warm relay connection
-// tunn_dial_start and tunn_room_info reuse — so it works where there is no ssh
+// tunn_ssh_connect and tunn_room_info reuse — so it works where there is no ssh
 // binary (the iOS sandbox). keyPEM is the caller's OpenSSH/PEM Ed25519 private
 // key; hostKeyLine is the relay's public key in authorized_keys form (the pin),
 // or "" to accept any (not for production).

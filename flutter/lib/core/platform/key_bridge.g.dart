@@ -192,11 +192,8 @@ class _PigeonCodec extends StandardMessageCodec {
 /// Cross-platform bridge to native hardware-backed NIST P-256 keystores
 /// (Apple Secure Enclave on iOS/macOS, Android StrongBox/TEE Keystore).
 ///
-/// Canonical signature ABI contract (matching `cmd/libtunn`'s
-/// `tunn_set_hardware_signer_callback` from T-124):
-/// - [signHardwareKey] hashes `payload` with SHA-256 and signs with NIST P-256
-///   ECDSA, returning a canonical ASN.1 DER X9.62 signature
-///   (`SEQUENCE { INTEGER r, INTEGER s }`).
+/// Signing is invoked directly from Go `cmd/libtunn` via native C callbacks
+/// (`tunn_set_hardware_signer_callback` -> `HardwareKeyStore.signHardwareKey`).
 class KeyBridge {
   /// Constructor for [KeyBridge]. The [binaryMessenger] named argument is
   /// available for dependency injection. If it is left null, the default
@@ -248,24 +245,6 @@ class KeyBridge {
     )
     ;
     return pigeonVar_replyValue! as HardwareKeyInfo;
-  }
-
-  Future<Uint8List> signHardwareKey(String keyId, Uint8List payload) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.KeyBridge.signHardwareKey$pigeonVar_messageChannelSuffix';
-    final pigeonVar_channel = BasicMessageChannel<Object?>(
-      pigeonVar_channelName,
-      pigeonChannelCodec,
-      binaryMessenger: pigeonVar_binaryMessenger,
-    );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[keyId, payload]);
-    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
-    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
-        pigeonVar_replyList,
-        pigeonVar_channelName,
-        isNullValid: false,
-    )
-    ;
-    return pigeonVar_replyValue! as Uint8List;
   }
 
   Future<void> deleteHardwareKey(String keyId) async {

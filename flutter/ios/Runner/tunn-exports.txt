@@ -39,10 +39,6 @@
 _tunn_debug_log_clear
 _tunn_debug_log_configure
 _tunn_dial_free
-_tunn_dial_probe
-_tunn_dial_start
-_tunn_dial_stop
-_tunn_dial_write
 _tunn_ed25519_generate
 _tunn_netcheck
 _tunn_netiface_set

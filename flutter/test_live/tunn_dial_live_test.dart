@@ -1,22 +1,16 @@
-import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/native/tunn_dial_library.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/core/native/tunn_native_library.dart';
+import 'package:tunn_app/features/room/data/native_dial_probe.dart';
 
-/// An opt-in end-to-end check that the embedded Go `dial` engine, driven
-/// through dart:ffi, carries a real session to a real room node.
+/// An opt-in end-to-end check that the embedded Go `libtunn` engine, driven
+/// through dart:ffi, establishes a probe transport session to a real room node.
 ///
-/// Run it on a machine that both (a) has `libtunn.dylib` built (see
-/// `make dial-lib`) and (b) holds an SSH key enrolled in the room:
+/// Run it on a machine that both (a) has `libtunn` built (`make dial-lib`) and
+/// (b) holds an SSH key enrolled in the room:
 ///
 ///   TUNN_DIAL_LIVE=1 flutter test test_live/tunn_dial_live_test.dart
-///
-/// TUNN_DIAL_LIB / TUNN_DIAL_KEY / TUNN_DIAL_RELAY / TUNN_DIAL_NODE override the
-/// defaults (the built dylib, `~/.ssh/id_rsa`, `tunn.sh`, `tinybox`).
 void main() {
   final enabled = Platform.environment['TUNN_DIAL_LIVE'] == '1';
 
@@ -30,35 +24,29 @@ void main() {
       final node = Platform.environment['TUNN_DIAL_NODE'] ?? 'tinybox';
       final keyPem = File(keyPath).readAsStringSync();
 
-      final library = TunnDialLibrary.tryLoad(
+      final library = TunnNativeLibrary.tryLoad(
         overridePath: Platform.environment['TUNN_DIAL_LIB'],
       );
-      expect(library, isNotNull, reason: 'libtunn.dylib was not found');
+      expect(library?.ssh, isNotNull, reason: 'libtunn ssh symbols not found');
 
-      final dial = NativeTunnDial(library!);
-      final socket = await dial.connect(
-        TunnDialTarget(relay: relay, relayPort: 22, target: '$relay+$node'),
+      final probe = NativeDialProbe(library!.ssh!);
+      final session = await probe.connect(
+        relayHost: relay,
+        relayPort: 22,
+        targetNode: node,
         keyPem: keyPem,
         timeout: const Duration(seconds: 20),
       );
-
-      // The node's inner sshd sends its version banner the moment the direct
-      // link is up, so reading it proves the whole path: Dart → Go bridge →
-      // relay signaling → LAN/WAN direct (or relay) → the node.
-      final firstBytes = Completer<List<int>>();
-      final collected = <int>[];
-      final sub = socket.stream.listen((chunk) {
-        collected.addAll(chunk);
-        if (!firstBytes.isCompleted) {
-          firstBytes.complete(List<int>.of(collected));
+      try {
+        final deadline = DateTime.now().add(const Duration(seconds: 20));
+        while (session.route?.value == null &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
         }
-      });
-      final banner = await firstBytes.future.timeout(const Duration(seconds: 20));
-      await sub.cancel();
-      await socket.close();
-
-      final text = utf8.decode(banner, allowMalformed: true);
-      expect(text, startsWith('SSH-2.0'));
+        expect(session.route?.value, isNotNull);
+      } finally {
+        await session.close();
+      }
     },
     skip: enabled ? false : 'set TUNN_DIAL_LIVE=1 to run',
   );

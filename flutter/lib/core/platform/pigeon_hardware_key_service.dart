@@ -31,11 +31,6 @@ class PigeonHardwareKeyService implements HardwareKeyService {
   }
 
   @override
-  Future<Uint8List> signHardwareKey(String keyId, Uint8List payload) {
-    return _bridge.signHardwareKey(keyId, payload);
-  }
-
-  @override
   Future<void> deleteHardwareKey(String keyId) async {
     try {
       await _bridge.deleteHardwareKey(keyId);

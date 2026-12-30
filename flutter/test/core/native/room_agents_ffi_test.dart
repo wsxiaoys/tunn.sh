@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/native/tunn_native_library.dart';
@@ -11,6 +10,7 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
 import '../../support/native_test_helpers.dart';
+import '../../support/test_ssh_key.dart';
 
 Uint8List _hexDecode(String hex) {
   final out = Uint8List(hex.length ~/ 2);
@@ -140,11 +140,8 @@ void main() {
       final firstValid = validVectors.first;
       final sshPub = recipientIdentityMap['ssh_pub']! as String;
       final pub = parseEd25519HostKey(sshPub)!;
-      final secret64 = Uint8List(64)
-        ..setRange(0, 32, recipientSeed)
-        ..setRange(32, 64, pub);
       final identity = RoomIdentity(
-        privateKeyPem: OpenSSHEd25519KeyPair(pub, secret64, '').toPem(),
+        privateKeyPem: encodeOpenSshEd25519Pem(recipientSeed, pub),
         publicKeyOpenSsh: sshPub,
         fingerprintSha256: recipientIdentityMap['fingerprint']! as String,
       );

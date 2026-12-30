@@ -15,8 +15,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
-import 'package:tunn_app/core/native/tunn_dial_library.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
+import 'package:tunn_app/core/native/tunn_native_library.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -24,8 +23,8 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/sftp/data/dart_ssh_sftp_repository.dart';
-import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
+import 'package:tunn_app/features/sftp/data/native_ssh_sftp_repository.dart';
+import 'package:tunn_app/features/terminal/data/native_ssh_terminal_repository.dart';
 
 class _LiveRoomRepository implements RoomRepository {
   _LiveRoomRepository(this.identity, this.relay);
@@ -151,10 +150,10 @@ void main() {
   });
 
   test('opens a two-hop terminal session and runs a command', () async {
-    final dialLib = TunnDialLibrary.tryLoad();
-    final repository = DartSshTerminalRepository(
-      resolveBastionHost: resolve,
-      tunnDial: dialLib == null ? null : NativeTunnDial(dialLib),
+    final nativeLib = TunnNativeLibrary.tryLoad();
+    final repository = NativeSshTerminalRepository(
+      nativeLib?.ssh,
+      resolveRelayHost: resolve,
     );
     final marker = 'TUNN_E2E_OK_${DateTime.now().millisecondsSinceEpoch}';
     final session = await repository.connect(nodeHost, columns: 80, rows: 24);
@@ -178,10 +177,10 @@ void main() {
   });
 
   test('opens an SFTP session and lists the home directory', () async {
-    final dialLib = TunnDialLibrary.tryLoad();
-    final repository = DartSshSftpRepository(
-      resolveBastionHost: resolve,
-      tunnDial: dialLib == null ? null : NativeTunnDial(dialLib),
+    final nativeLib = TunnNativeLibrary.tryLoad();
+    final repository = NativeSshSftpRepository(
+      nativeLib?.ssh,
+      resolveRelayHost: resolve,
     );
     final session = await repository.connect(nodeHost);
     try {

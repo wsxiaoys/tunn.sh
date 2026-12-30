@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,11 +12,9 @@ import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/data/native_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
@@ -202,23 +199,31 @@ void main() {
   });
 
   test(
-    'R1: TerminalSessionController + AppResumeCoordinator with TunnDialSocket stays alive across paused -> inactive -> resumed + link down -> up and never enters TerminalOverlayDisconnected',
+    'R1: TerminalSessionController + AppResumeCoordinator with NativeSshTerminalSession stays alive across paused -> inactive -> resumed + link down -> up and never enters TerminalOverlayDisconnected',
     () async {
-      final backend = FakeTunnDialBackend('{"id":401}');
       late ReceivePort port;
-      final socket = await NativeTunnDial(
+      final backend = FakeTunnSshBackend(
+        onConnect: (req, dartPort, dartApi) {
+          scheduleMicrotask(() => port.sendPort.send('{"event":"ready"}'));
+          return '{"id":401}';
+        },
+      );
+      final nativeSession = await NativeSshTerminalRepository(
         backend,
         dartApi: nullptr,
         createReceivePort: () => port = ReceivePort(),
       ).connect(
-        const TunnDialTarget(relay: 'tunn.sh', relayPort: 22, target: 'gpu.tunn'),
-        keyPem: 'KEY',
-        timeout: const Duration(seconds: 5),
-      ) as TunnDialSocket;
-      addTearDown(socket.close);
+        buildHost('gpu').copyWith(
+          privateKey: 'KEY',
+          hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest',
+        ),
+        columns: 80,
+        rows: 24,
+      ) as NativeSshTerminalSession;
+      addTearDown(nativeSession.close);
 
-      final session = FakeTerminalSession(tunnelRoute: socket.route);
-      unawaited(socket.done.then((_) => session.alive = false));
+      final session = FakeTerminalSession(tunnelRoute: nativeSession.tunnelRoute);
+      unawaited(nativeSession.done.then((_) => session.alive = false));
       final terminalRepo = FakeTerminalRepository.counting((_) => session);
       final workspace = TerminalWorkspaceController(terminalRepo);
       addTearDown(workspace.dispose);
@@ -230,7 +235,7 @@ void main() {
       final coordinator = AppResumeCoordinator(
         roomController: roomController,
         workspaceController: workspace,
-        dialLibrary: backend,
+        sshLibrary: backend,
         resetRelay: () async {
           relayResets += 1;
           if (!relayResetDone.isCompleted) relayResetDone.complete();
@@ -794,13 +799,24 @@ void main() {
     );
   });
 
-  test('DartSshTerminalRepository.connect bounds a hung client.shell with AppFailure timeout', () async {
-    final fakeClient = _HungShellSshClient();
-    final repo = DartSshTerminalRepository(connectClient: (_) async => fakeClient);
-    final host = buildHost('hung-shell').copyWith(connectionTimeoutSeconds: 1);
+  test('NativeSshTerminalRepository.connect bounds a hung ready event with AppFailure timeout and closes session', () async {
+    final backend = FakeTunnSshBackend(connectReply: '{"id":777}');
+    final repo = NativeSshTerminalRepository(
+      backend,
+      dartApi: nullptr,
+      connectTimeoutSafetyBuffer: Duration.zero,
+    );
+    final host = buildHost('hung-shell').copyWith(
+      connectionTimeoutSeconds: 1,
+      privateKey: 'KEY',
+      hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest',
+    );
 
-    await expectLater(repo.connect(host, columns: 80, rows: 24, initialTabId: 't1'), throwsA(isA<AppFailure>()));
-    expect(fakeClient.closed, isTrue);
+    await expectLater(
+      repo.connect(host, columns: 80, rows: 24, initialTabId: 't1'),
+      throwsA(isA<AppFailure>()),
+    );
+    expect(backend.closes, [777]);
   });
 
   group('TerminalReconnectCoordinator', () {
@@ -1700,23 +1716,6 @@ void main() {
       expect(find.text('Connection lost'), findsNothing);
     });
   });
-}
-
-class _HungShellSshClient implements SSHClient {
-  bool closed = false;
-
-  @override
-  Future<SSHSession> shell({
-    SSHPtyConfig? pty = const SSHPtyConfig(),
-    SSHX11Config? x11,
-    Map<String, String>? environment,
-  }) => Completer<SSHSession>().future;
-
-  @override
-  void close() => closed = true;
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _CancelTrackedDoneFuture implements Future<void> {

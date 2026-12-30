@@ -1,0 +1,291 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:ffi';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/features/room/data/native_dial_probe.dart';
+import 'package:tunn_app/features/sftp/data/native_ssh_sftp_repository.dart';
+import 'package:tunn_app/features/terminal/data/native_ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/data/tunn_ctrl_client.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
+
+import '../../support/core_doubles.dart';
+import '../../support/test_ssh_key.dart';
+
+void main() {
+  const relayTarget = RoomTarget(
+    id: '__room_relay__',
+    name: 'tunn.sh',
+    host: 'relay.example.com',
+    port: 2222,
+    hostKey: testEd25519PublicKeyOpenSsh,
+  );
+  const nodeTarget = RoomTarget(
+    id: 'node-1',
+    name: 'gpu',
+    host: 'gpu.tunn',
+    port: 22,
+    privateKey: testEd25519PrivateKeyPem,
+    bastionHostId: '__room_relay__',
+    hostKey: testEd25519PublicKeyOpenSsh,
+    roomId: 'calm-otter-42',
+  );
+
+  group('NativeSshTerminalRepository & NativeSshTerminalSession', () {
+    test('connects terminal session, buffers early stdout, updates tunnelRoute, and supports send/resize/rehome/exec/openSftp/ctrl/close', () async {
+      late ReceivePort sessionPort;
+      late ReceivePort ctrlPort;
+      var portCount = 0;
+
+      final backend = FakeTunnSshBackend(
+        onConnect: (req, dartPort, dartApi) {
+          scheduleMicrotask(() {
+            sessionPort.sendPort.send(
+              '{"event":"status","state":"ready","route":"direct","rtt_ms":9,"link":"up"}',
+            );
+            sessionPort.sendPort.send(
+              '{"event":"ready","initial_tab_accepted":true}',
+            );
+            // Push early PTY banner before stdout listener attaches.
+            sessionPort.sendPort.send(Uint8List.fromList(utf8.encode('welcome\r\n')));
+          });
+          return '{"id":101}';
+        },
+        onExec: (sessId, cmd, timeoutMs) => jsonEncode({
+          'stdout': 'ok:$cmd',
+          'stderr': '',
+          'exit_code': 0,
+        }),
+        onCtrlOpen: (sessId, dartPort, dartApi) => '{"ctrl_id":55}',
+        onCtrlWrite: (ctrlId, data) {
+          // Respond to {"op":"state"}\n with a valid TermState JSON line.
+          scheduleMicrotask(() {
+            ctrlPort.sendPort.send(
+              Uint8List.fromList(
+                utf8.encode(
+                  '${jsonEncode({'cwd': '/home/dev', 'muxer': 'hc', 'tabs': <Object?>[]})}\n',
+                ),
+              ),
+            );
+          });
+          return 0;
+        },
+        onSftpOpen: (sessId) => '{"sftp_id":88}',
+      );
+
+      final sftpRepo = NativeSshSftpRepository(backend, dartApi: nullptr);
+      final termRepo = NativeSshTerminalRepository(
+        backend,
+        resolveRelayHost: (id) => id == relayTarget.id ? relayTarget : null,
+        openSharedSftp: sftpRepo.openShared,
+        dartApi: nullptr,
+        createReceivePort: () {
+          portCount += 1;
+          final p = ReceivePort();
+          if (portCount == 1) {
+            sessionPort = p;
+          } else {
+            ctrlPort = p;
+          }
+          return p;
+        },
+      );
+
+      final session = await termRepo.connect(
+        nodeTarget,
+        columns: 100,
+        rows: 32,
+        initialTabId: 'tab-7',
+        keepSize: true,
+      ) as NativeSshTerminalSession;
+
+      expect(session.isAlive, isTrue);
+      expect(session.initialTabAccepted, isTrue);
+      expect(session.tunnelRoute.value?.kind, 'direct');
+      expect(session.tunnelRoute.value?.rtt, const Duration(milliseconds: 9));
+
+      final connectReq = backend.connectCalls.single.request;
+      expect(connectReq['mode'], 'terminal');
+      expect(connectReq['cols'], 100);
+      expect(connectReq['rows'], 32);
+      expect(connectReq['initial_tab'], 'tab-7');
+      expect(connectReq['keep_size'], isTrue);
+      expect(connectReq['host_keys'], [testEd25519PublicKeyOpenSsh]);
+
+      // Early stdout chunk buffered before listener attaches.
+      final firstChunk = await session.stdout.first.timeout(const Duration(seconds: 2));
+      expect(utf8.decode(firstChunk), 'welcome\r\n');
+
+      await session.send(utf8.encode('ls\n'));
+      expect(utf8.decode(backend.writes.single.data), 'ls\n');
+
+      session.resize(120, 40, 960, 640);
+      expect(backend.resizes.single, (
+        sessionId: 101,
+        cols: 120,
+        rows: 40,
+        pxW: 960,
+        pxH: 640,
+      ));
+
+      await session.rehome();
+      expect(backend.probes, [101]);
+
+      final execOut = await session.exec('uname', timeout: const Duration(seconds: 3));
+      expect(execOut.stdout, 'ok:uname');
+      expect(execOut.exitCode, 0);
+      expect(backend.execCalls.single.timeoutMs, 3000);
+
+      // tunn.ctrl:0 channel works end-to-end via NativeCtrlTransport + TunnCtrlChannel.
+      final state = await session.fetchState();
+      expect(state, isA<TermState>());
+      expect(state!.cwd, '/home/dev');
+      expect(backend.ctrlOpens.single.sessionId, 101);
+
+      // Shared SFTP opens and closes without closing terminal session 101.
+      final sharedSftp = await session.openSftp();
+      await sharedSftp.close();
+      expect(backend.sftpOpens, [101]);
+      expect(backend.sftpCloses, [88]);
+      expect(backend.closes, isEmpty);
+
+      await session.close();
+      expect(session.isAlive, isFalse);
+      expect(backend.closes, [101]);
+    });
+
+    test('fails closed when backend is null, key is empty, or remote closes with host_key_mismatch', () async {
+      final unavailable = NativeSshTerminalRepository(null);
+      await expectLater(
+        unavailable.connect(nodeTarget, columns: 80, rows: 24),
+        throwsA(isA<AppFailure>()),
+      );
+
+      final emptyKeyBackend = FakeTunnSshBackend();
+      final repoEmptyKey = NativeSshTerminalRepository(
+        emptyKeyBackend,
+        dartApi: nullptr,
+      );
+      await expectLater(
+        repoEmptyKey.connect(
+          nodeTarget.copyWith(privateKey: ''),
+          columns: 80,
+          rows: 24,
+        ),
+        throwsA(isA<AppFailure>()),
+      );
+      expect(emptyKeyBackend.connectCalls, isEmpty);
+
+      late ReceivePort port;
+      final mismatchBackend = FakeTunnSshBackend(
+        onConnect: (req, dartPort, dartApi) {
+          scheduleMicrotask(() {
+            port.sendPort.send(
+              '{"event":"closed","code":"host_key_mismatch","error":"ssh: host key mismatch (got ssh-ed25519 SHA256:bad)"}',
+            );
+          });
+          return '{"id":55}';
+        },
+      );
+      final repoMismatch = NativeSshTerminalRepository(
+        mismatchBackend,
+        dartApi: nullptr,
+        createReceivePort: () => port = ReceivePort(),
+      );
+      await expectLater(
+        repoMismatch.connect(nodeTarget, columns: 80, rows: 24),
+        throwsA(
+          isA<AppFailure>().having(
+            (e) => '${e.cause}',
+            'cause',
+            contains('host key mismatch'),
+          ),
+        ),
+      );
+      expect(mismatchBackend.closes, [55]);
+    });
+  });
+
+  group('NativeDialProbe', () {
+    test('uses mode=probe, updates route on status events, and records closeError', () async {
+      late ReceivePort port;
+      final backend = FakeTunnSshBackend(connectReply: '{"id":909}');
+      final probe = NativeDialProbe(
+        backend,
+        dartApi: nullptr,
+        createReceivePort: () => port = ReceivePort(),
+      );
+
+      final session = await probe.connect(
+        relayHost: 'relay.example.com',
+        relayPort: 2222,
+        targetNode: 'gpu',
+        keyPem: testEd25519PrivateKeyPem,
+        relayHostKey: testEd25519PublicKeyOpenSsh,
+        timeout: const Duration(seconds: 10),
+      );
+
+      final req = backend.connectCalls.single.request;
+      expect(req['mode'], 'probe');
+      expect(req['relay'], 'relay.example.com:2222');
+      expect(req['target'], 'gpu.tunn');
+      expect(req['timeout_ms'], 10000);
+
+      port.sendPort.send(
+        '{"event":"status","state":"ready","route":"peer-relay","rtt_ms":21,"amp":true,"link":"up"}',
+      );
+      await pumpEventQueue();
+      expect(session.route?.value?.kind, 'peer-relay');
+      expect(session.route?.value?.amp, isTrue);
+
+      port.sendPort.send(
+        '{"event":"closed","code":"transport_closed","error":"peer disconnected"}',
+      );
+      await session.done.timeout(const Duration(seconds: 2));
+      expect(session.closeError, 'peer disconnected');
+
+      await session.close();
+      expect(backend.closes, [909]);
+    });
+  });
+
+  group('NativeCtrlTransport', () {
+    test('streams incoming bytes and closes on remote closed event or write failure', () async {
+      late ReceivePort port;
+      const writeRc = 0;
+      final backend = FakeTunnSshBackend(
+        ctrlOpenReply: '{"ctrl_id":77}',
+        onCtrlWrite: (_, _) => writeRc,
+      );
+      final transport = await NativeCtrlTransport.open(
+        backend: backend,
+        sessionId: 12,
+        dartApi: nullptr,
+        createReceivePort: () => port = ReceivePort(),
+      );
+
+      final received = <String>[];
+      final done = Completer<void>();
+      final sub = transport.incoming.listen(
+        (chunk) => received.add(utf8.decode(chunk)),
+        onDone: () {
+          if (!done.isCompleted) done.complete();
+        },
+      );
+      addTearDown(sub.cancel);
+
+      transport.send(utf8.encode('{"op":"focus"}\n'));
+      expect(backend.ctrlWrites.single.ctrlId, 77);
+
+      port.sendPort.send(Uint8List.fromList(utf8.encode('{"ok":true}\n')));
+      port.sendPort.send('{"event":"closed"}');
+      await done.future.timeout(const Duration(seconds: 2));
+      expect(received, ['{"ok":true}\n']);
+      await transport.close();
+    });
+  });
+}

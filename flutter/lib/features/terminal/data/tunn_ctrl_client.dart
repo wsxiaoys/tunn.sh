@@ -1,13 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
+import 'dart:isolate';
+import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
+import 'package:tunn_app/core/native/tunn_ffi_isolate_ops.dart';
+import 'package:tunn_app/core/native/tunn_ssh_backend.dart';
+import 'package:tunn_app/core/ssh/tunn_ssh_protocol.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
 /// The byte channel a [TunnCtrlClient] speaks the JSON-lines protocol over: a
-/// `direct-tcpip` forward to `tunn.ctrl:0`. Abstracted from [SSHForwardChannel]
-/// so the client is unit-testable without a real SSH connection.
+/// `direct-tcpip` forward to `tunn.ctrl:0`. Abstracted from FFI so the client
+/// is unit-testable without a real SSH connection.
 abstract interface class TunnCtrlTransport {
   /// Bytes received from the node.
   Stream<List<int>> get incoming;
@@ -19,21 +24,99 @@ abstract interface class TunnCtrlTransport {
   Future<void> close();
 }
 
-/// Adapts an [SSHForwardChannel] (the `direct-tcpip` forward to `tunn.ctrl:0`)
-/// to [TunnCtrlTransport].
-class SshForwardChannelTransport implements TunnCtrlTransport {
-  SshForwardChannelTransport(this._channel);
+/// Adapts `cmd/libtunn`'s `tunn_ssh_ctrl_open`/`write`/`close` `direct-tcpip`
+/// stream to [TunnCtrlTransport].
+class NativeCtrlTransport implements TunnCtrlTransport {
+  NativeCtrlTransport._(this._backend, this._ctrlId, this._receivePort) {
+    _portSub = _receivePort.listen(_handlePortMessage);
+  }
 
-  final SSHForwardChannel _channel;
+  /// Opens a `direct-tcpip` channel to `tunn.ctrl:0` on live SSH session
+  /// [sessionId] (offloaded via `TunnFfiWorkerPool` for real FFI backends).
+  static Future<NativeCtrlTransport> open({
+    required TunnSshBackend backend,
+    required int sessionId,
+    Pointer<Void>? dartApi,
+    ReceivePort Function()? createReceivePort,
+  }) async {
+    final receivePort = (createReceivePort ?? ReceivePort.new)();
+    final int ctrlId;
+    try {
+      final reply = await sshCtrlOpenOffUiThread(
+        backend,
+        sessionId: sessionId,
+        dartPort: receivePort.sendPort.nativePort,
+        dartApi: dartApi ?? NativeApi.initializeApiDLData,
+      );
+      ctrlId = parseTunnSshCtrlOpen(reply);
+    } catch (_) {
+      receivePort.close();
+      rethrow;
+    }
+    return NativeCtrlTransport._(backend, ctrlId, receivePort);
+  }
+
+  final TunnSshBackend _backend;
+  final int _ctrlId;
+  final ReceivePort _receivePort;
+  final StreamController<Uint8List> _incomingController =
+      StreamController<Uint8List>();
+  StreamSubscription<dynamic>? _portSub;
+  bool _closed = false;
+
+  void _handlePortMessage(dynamic message) {
+    if (_closed) return;
+    if (message is Uint8List) {
+      if (message.isNotEmpty && !_incomingController.isClosed) {
+        _incomingController.add(message);
+      }
+      return;
+    }
+    if (message is String) {
+      final event = parseTunnSshEvent(message);
+      if (event is TunnSshClosedEvent) {
+        _closeLocal();
+      }
+    }
+  }
+
+  void _closeLocal() {
+    if (_closed) return;
+    _closed = true;
+    final sub = _portSub;
+    _portSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
+    _receivePort.close();
+    if (!_incomingController.isClosed) {
+      unawaited(_incomingController.close());
+    }
+  }
 
   @override
-  Stream<List<int>> get incoming => _channel.stream;
+  Stream<List<int>> get incoming => _incomingController.stream;
 
   @override
-  void send(List<int> data) => _channel.sink.add(data);
+  void send(List<int> data) {
+    if (_closed) {
+      throw StateError('Control channel is closed.');
+    }
+    if (data.isEmpty) return;
+    final bytes = data is Uint8List ? data : Uint8List.fromList(data);
+    final rc = _backend.ctrlWrite(_ctrlId, bytes);
+    if (rc < 0) {
+      _closeLocal();
+      throw StateError('Control channel write failed ($rc).');
+    }
+  }
 
   @override
-  Future<void> close() => _channel.close();
+  Future<void> close() async {
+    if (_closed) return;
+    _closeLocal();
+    _backend.ctrlClose(_ctrlId);
+  }
 }
 
 /// Speaks the node's JSON-lines control protocol: one request object per line

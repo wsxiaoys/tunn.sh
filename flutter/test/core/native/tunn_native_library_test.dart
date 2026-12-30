@@ -5,8 +5,7 @@ import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/native/tunn_native_library.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/features/room/data/native_dial_probe.dart';
 
 import '../../support/native_test_helpers.dart';
 import '../../support/test_ssh_key.dart';
@@ -145,23 +144,20 @@ void main() {
       );
       expect(native, isNotNull);
       expect(native!.dial, isNotNull);
+      expect(native.ssh, isNotNull);
       expect(native.socks, isNotNull);
       expect(processCalls, 0);
       expect(native.dial!.resetRelay(), contains('"ok":true'));
       // Probe is void and strictly non-blocking for both 0 (all) and unknown IDs.
-      native.dial!.probe(0);
-      native.dial!.probe(999999);
+      native.ssh!.probe(0);
+      native.ssh!.probe(999999);
       expect(
-        native.dial!.write(999999, Uint8List.fromList([1, 2, 3])),
+        native.ssh!.write(999999, Uint8List.fromList([1, 2, 3])),
         -1,
       );
       expect(
-        native.dial!.start(
-          relay: '127.0.0.1:1',
-          target: 'gpu.tunn',
-          port: '22',
-          keyPem: 'bad-key',
-          relayHostKey: '',
+        native.ssh!.connect(
+          requestJson: '{}',
           dartPort: 0,
           dartApi: NativeApi.initializeApiDLData,
         ),
@@ -171,7 +167,7 @@ void main() {
     });
 
     test(
-      'NativeTunnDial pushes closed event over real Dart_PostCObject when dialing an unreachable loopback relay',
+      'NativeDialProbe pushes closed event over real Dart_PostCObject when dialing an unreachable loopback relay',
       () async {
         final existingDylib = requireOrSkipBuiltLibtunnDylib();
         if (existingDylib == null) {
@@ -184,26 +180,22 @@ void main() {
           environment: const {},
         );
         expect(native, isNotNull);
-        expect(native!.dial, isNotNull);
+        expect(native!.ssh, isNotNull);
 
         final keyPem = const TestSshKeyService().generateEd25519().privateKeyPem;
-        final dial = NativeTunnDial(native.dial!);
-        final socket =
-            await dial.connect(
-                  const TunnDialTarget(
-                    relay: '127.0.0.1',
-                    relayPort: 1,
-                    target: 'gpu.tunn',
-                  ),
-                  keyPem: keyPem,
-                  timeout: const Duration(seconds: 5),
-                )
-                as TunnDialSocket;
-        addTearDown(socket.close);
+        final probe = NativeDialProbe(native.ssh!);
+        final session = await probe.connect(
+          relayHost: '127.0.0.1',
+          relayPort: 1,
+          targetNode: 'gpu.tunn',
+          keyPem: keyPem,
+          timeout: const Duration(seconds: 5),
+        );
+        addTearDown(session.close);
 
-        await socket.done.timeout(const Duration(seconds: 10));
-        expect(socket.closeError, isNotNull);
-        expect(socket.closeError, isNotEmpty);
+        await session.done.timeout(const Duration(seconds: 10));
+        expect(session.closeError, isNotNull);
+        expect(session.closeError, isNotEmpty);
       },
     );
   });

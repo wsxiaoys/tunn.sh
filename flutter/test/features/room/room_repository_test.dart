@@ -1,12 +1,12 @@
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
 import 'package:tunn_app/features/room/data/native_ssh_key_service.dart';
+import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -132,12 +132,12 @@ void main() {
 
       final gen = service.generateEd25519(comment: 'me@tunn', passphrase: 's3');
       expect(jsonDecode(captured!), {'comment': 'me@tunn', 'passphrase': 's3'});
-      expect(SSHKeyPair.isEncryptedPem(gen.privateKeyPem), isFalse);
-      final pub = SSHKeyPair.fromPem(gen.privateKeyPem).first.toPublicKey().encode();
-      expect(gen.details.publicKeyOpenSsh, 'ssh-ed25519 ${base64.encode(pub)} me@tunn');
+      expect(parseOpenSshEd25519Seed32(gen.privateKeyPem), hasLength(32));
+      final pubBlob = base64Decode(gen.details.publicKeyOpenSsh.split(' ')[1]);
+      expect(gen.details.publicKeyOpenSsh, '$testEd25519PublicKeyOpenSsh me@tunn');
       expect(
         gen.details.fingerprintSha256,
-        'SHA256:${base64.encode(sha256.convert(pub).bytes).replaceAll('=', '')}',
+        'SHA256:${base64.encode(sha256.convert(pubBlob).bytes).replaceAll('=', '')}',
       );
 
       final bare = service.generateEd25519();

@@ -38,11 +38,6 @@ class TunnKeyBridge internal constructor(
         toBridgeInfo(store.generateHardwareKey(keyId))
     }
 
-    override suspend fun signHardwareKey(keyId: String, payload: ByteArray): ByteArray =
-        runBridgeCall {
-            store.signHardwareKey(keyId, payload)
-        }
-
     override suspend fun deleteHardwareKey(keyId: String) {
         runBridgeCall {
             store.deleteHardwareKey(keyId)

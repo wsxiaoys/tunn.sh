@@ -29,27 +29,6 @@ func c_tunn_debug_log_configure(
 @_silgen_name("tunn_dial_free")
 func c_tunn_dial_free(_ c: UnsafeMutablePointer<CChar>?)
 
-@_silgen_name("tunn_dial_probe")
-func c_tunn_dial_probe(_ cID: UInt64)
-
-@_silgen_name("tunn_dial_start")
-func c_tunn_dial_start(
-  _ cRelay: UnsafePointer<CChar>?,
-  _ cTarget: UnsafePointer<CChar>?,
-  _ cPort: UnsafePointer<CChar>?,
-  _ cKey: UnsafePointer<CChar>?,
-  _ cHostKey: UnsafePointer<CChar>?,
-  _ cRoom: UnsafePointer<CChar>?,
-  _ cPortID: Int64,
-  _ cDartAPI: UnsafeMutableRawPointer?
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_dial_stop")
-func c_tunn_dial_stop(_ cID: UInt64)
-
-@_silgen_name("tunn_dial_write")
-func c_tunn_dial_write(_ cID: UInt64, _ cData: UnsafePointer<UInt8>?, _ cLen: Int32) -> Int32
-
 @_silgen_name("tunn_ed25519_generate")
 func c_tunn_ed25519_generate(_ cRequest: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 
