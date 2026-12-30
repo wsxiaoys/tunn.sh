@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"syscall"
 	"time"
 
@@ -255,11 +256,11 @@ func (s *Redis) commitRoom(ctx context.Context, tx *redis.Tx, r *Room, claim, re
 		if err := setRoom(ctx, p, r); err != nil {
 			return err
 		}
-		for _, k := range claim {
-			p.Set(ctx, redisKeyKey(k), r.ID, 0)
-		}
 		for _, k := range release {
 			p.Del(ctx, redisKeyKey(k))
+		}
+		for _, k := range claim {
+			p.Set(ctx, redisKeyKey(k), r.ID, 0)
 		}
 		delPushKeys(ctx, p, dropPush)
 		p.HSet(ctx, redisRoomsKey, r.ID, r.Rev)
@@ -350,8 +351,7 @@ func retryableRead(err error) bool {
 // unavailable wraps a failed Redis read as ErrUnavailable.
 func unavailable(err error) error { return fmt.Errorf("%w (%v)", ErrUnavailable, err) }
 
-// Lookup finds the room and membership for key.
-func (s *Redis) Lookup(key string) (LookupResult, bool, error) {
+func (s *Redis) lookupRoomRaw(key string) (*Room, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
 	var r *Room
@@ -365,20 +365,28 @@ func (s *Redis) Lookup(key string) (LookupResult, bool, error) {
 		return err
 	})
 	if errors.Is(err, ErrNoRoom) || (err == nil && r == nil) {
-		return LookupResult{}, false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return LookupResult{}, false, unavailable(err)
+		return nil, unavailable(err)
 	}
-	res, ok := lookupInRoom(*r, key)
+	return r, nil
+}
+
+// Lookup finds the room and membership for key.
+func (s *Redis) Lookup(key string) (LookupResult, bool, error) {
+	r, err := s.lookupRoomRaw(key)
+	if err != nil || r == nil {
+		return LookupResult{}, false, err
+	}
+	res, ok := lookupInRoom(*r, key, time.Now())
 	if !ok {
 		return LookupResult{}, false, nil
 	}
 	return res, true, nil
 }
 
-// Room returns a snapshot of room id.
-func (s *Redis) Room(id string) (Room, bool, error) {
+func (s *Redis) roomRaw(id string) (Room, bool, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
 	var r *Room
@@ -395,15 +403,32 @@ func (s *Redis) Room(id string) (Room, bool, error) {
 	return *r, true, nil
 }
 
+// Room returns a snapshot of room id.
+func (s *Redis) Room(id string) (Room, bool, error) {
+	r, ok, err := s.roomRaw(id)
+	if err != nil || !ok {
+		return Room{}, false, err
+	}
+	filtered, _ := r.filterExpiredNodes(time.Now())
+	return filtered, true, nil
+}
+
 // errRoomIDTaken asks CreateRoom to pick another random id.
 var errRoomIDTaken = errors.New("room id taken")
 
 // writeRoom runs a room mutation in the Redis store: under WATCH on watch, it
-// loads roomID, resolves lookupKey's owner in the key index, lets fn change the
-// room, and commits the room and fn's delta in one MULTI/EXEC (which advances
-// the revision and publishes room.changed). lookupKey is "" for operations that
-// do not touch the key index. A changed:false delta commits nothing.
+// loads roomID, prunes expired nodes, resolves lookupKey's owner in the key
+// index, lets fn change the room, merges deltas safely, and commits the room
+// and merged delta in one MULTI/EXEC (which advances the revision and publishes
+// room.changed). lookupKey is "" for operations that do not touch the key
+// index. A changed:false merged delta commits nothing.
 func writeRoom[T any](s *Redis, ctx context.Context, roomID, lookupKey string, fn func(r *Room, keyOwner string) (T, roomDelta, error), watch ...string) (T, error) {
+	return writeRoomWithPrune(s, ctx, roomID, lookupKey, func(r *Room, keyOwner string, _ []Node) (T, roomDelta, error) {
+		return fn(r, keyOwner)
+	}, watch...)
+}
+
+func writeRoomWithPrune[T any](s *Redis, ctx context.Context, roomID, lookupKey string, fn func(r *Room, keyOwner string, pruned []Node) (T, roomDelta, error), watch ...string) (T, error) {
 	var out, zero T
 	err := s.txn(ctx, func(tx *redis.Tx) error {
 		r, err := getRoom(ctx, tx, roomID)
@@ -416,10 +441,15 @@ func writeRoom[T any](s *Redis, ctx context.Context, roomID, lookupKey string, f
 				return err
 			}
 		}
-		var delta roomDelta
-		if out, delta, err = fn(r, keyOwner); err != nil {
+		pruned, pruneDelta := r.pruneExpiredNodes(time.Now())
+		if lookupKey != "" && slices.Contains(pruneDelta.release, lookupKey) {
+			keyOwner = ""
+		}
+		var fnDelta roomDelta
+		if out, fnDelta, err = fn(r, keyOwner, pruned); err != nil {
 			return err
 		}
+		delta := mergeRoomDeltas(pruneDelta, fnDelta)
 		if !delta.changed {
 			return nil
 		}
@@ -652,6 +682,17 @@ func (s *Redis) EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Enro
 	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }
 
+// PruneExpiredNodes physically removes expired nodes from roomID and releases
+// their non-device tunn:key:<pubkey> entries. It is idempotent and only
+// advances Room.Rev when at least one node is pruned.
+func (s *Redis) PruneExpiredNodes(roomID string) ([]Node, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return writeRoomWithPrune(s, ctx, roomID, "", func(_ *Room, _ string, pruned []Node) ([]Node, roomDelta, error) {
+		return pruned, roomDelta{}, nil
+	}, redisRoomKey(roomID))
+}
+
 // EnsureOIDCRule idempotently ensures rule exists in roomID's OIDC trust rules.
 // If an identical rule (same Issuer and Claims) is already present, it commits
 // nothing and does not advance Room.Rev.
@@ -667,6 +708,30 @@ func (s *Redis) EnsureOIDCRule(roomID string, rule OIDCRule) error {
 		return struct{}{}, delta, err
 	}, redisRoomKey(roomID))
 	return err
+}
+
+// AddOIDCRule strictly adds rule to roomID's OIDC trust rules, validating Name
+// and Issuer and rejecting duplicate rule names with ErrNameTaken.
+func (s *Redis) AddOIDCRule(roomID string, rule OIDCRule) (OIDCRule, error) {
+	in, err := prepareAddOIDCRule(rule, time.Now().UTC())
+	if err != nil {
+		return OIDCRule{}, err
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return writeRoom(s, ctx, roomID, "", func(r *Room, _ string) (OIDCRule, roomDelta, error) {
+		return r.addOIDCRule(in)
+	}, redisRoomKey(roomID))
+}
+
+// RemoveOIDCRule removes the OIDC trust rule named name from roomID, returning
+// ErrNoMember if absent.
+func (s *Redis) RemoveOIDCRule(roomID, name string) (OIDCRule, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return writeRoom(s, ctx, roomID, "", func(r *Room, _ string) (OIDCRule, roomDelta, error) {
+		return r.removeOIDCRule(name)
+	}, redisRoomKey(roomID))
 }
 
 // ClaimOIDCJTI atomically claims jti across edges via SET NX PX for ttl.
