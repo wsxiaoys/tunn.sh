@@ -86,6 +86,10 @@ TunnSshConnectRequest buildSshConnectRequest(
       : 'tunn.sh';
   final relayHostKey = relayTarget?.hostKey.trim() ?? '';
   final hostKey = host.hostKey.trim();
+  final hostRoom = host.roomId.trim();
+  final room = hostRoom.isNotEmpty
+      ? hostRoom
+      : (relayTarget?.roomId.trim() ?? '');
   final trimmedTab = initialTabId?.trim() ?? '';
   return TunnSshConnectRequest(
     mode: mode,
@@ -95,7 +99,7 @@ TunnSshConnectRequest buildSshConnectRequest(
     keySpec: host.libtunnKeySpec,
     relayHostKey: relayHostKey,
     hostKeys: hostKey.isEmpty ? const <String>[] : <String>[hostKey],
-    room: host.roomId.trim(),
+    room: room,
     timeoutMs: host.connectionTimeoutSeconds * 1000,
     cols: cols,
     rows: rows,

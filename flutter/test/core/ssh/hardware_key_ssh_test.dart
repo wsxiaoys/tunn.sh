@@ -101,5 +101,35 @@ void main() {
       expect(wire['initial_tab'], 'tab-2');
       expect(wire['keep_size'], isTrue);
     });
+
+    test('buildSshConnectRequest falls back to relay roomId when host roomId is blank', () {
+      const relay = RoomTarget(
+        id: '__room_relay__',
+        name: 'tunn.sh',
+        host: 'relay.example.com',
+        port: 22,
+        hostKey: testEd25519PublicKeyOpenSsh,
+        roomId: 'fallback-room-99',
+      );
+      const node = RoomTarget(
+        id: 'room-node:workstation-b',
+        name: 'workstation-b',
+        host: 'workstation-b.tunn',
+        port: 22,
+        hardwareKeyId: 'tunn-device-hw1',
+        hardwarePublicKeyOpenSsh: testP256PublicKeyOpenSsh,
+        bastionHostId: '__room_relay__',
+        hostKey: testEd25519PublicKeyOpenSsh,
+        roomId: '   ',
+      );
+
+      final req = buildSshConnectRequest(
+        node,
+        mode: 'terminal',
+        resolveRelayHost: (id) => id == relay.id ? relay : null,
+      );
+      expect(req.room, 'fallback-room-99');
+      expect(req.toJson()['room'], 'fallback-room-99');
+    });
   });
 }

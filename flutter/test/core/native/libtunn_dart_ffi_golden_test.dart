@@ -430,7 +430,7 @@ void main() {
         publicKeyOpenSsh: 'ssh-ed25519 AAAA',
         fingerprintSha256: 'SHA256:test',
       );
-      const relay = RelayConfig(host: 'tunn.sh', port: 22);
+      const relay = RelayConfig(host: 'tunn.sh');
       for (final row in _rows(doc, 'room_watch_start')) {
         final name = row['name']! as String;
         final expectOk = row['expect_ok']! as bool;

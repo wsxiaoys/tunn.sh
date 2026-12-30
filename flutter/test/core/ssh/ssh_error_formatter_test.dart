@@ -110,7 +110,7 @@ void main() {
         'outer',
         AppFailure(
           'middle',
-          const TunnSshException(code: 'auth_failed', message: 'denied'),
+          TunnSshException(code: 'auth_failed', message: 'denied'),
         ),
       );
       expect(
