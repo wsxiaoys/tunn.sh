@@ -38,9 +38,14 @@ type Proxy struct {
 	closeErr  error
 
 	watchMu         sync.Mutex
+	watchClosed     bool
 	stopWatch       func() bool
 	stopClientWatch func() bool
 }
+
+// beforeProxyWatchHook is an unexported test seam invoked in ListenProxy
+// between registering p in c.proxies and acquiring p.watchMu.
+var beforeProxyWatchHook func(*Proxy)
 
 // clientNodeDialer delegates node dials to the parent Client's current
 // nodeDialer under Client.mu so TOFU host-key pin updates take effect on live
@@ -193,26 +198,39 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	c.proxies[p] = struct{}{}
 	c.mu.Unlock()
 
-	p.watchMu.Lock()
-	if ctx != nil {
-		p.stopWatch = context.AfterFunc(ctx, func() {
-			_ = p.Close()
-		})
+	if hook := beforeProxyWatchHook; hook != nil {
+		hook(p)
 	}
-	if pairCtx != nil {
-		p.stopClientWatch = context.AfterFunc(pairCtx, func() {
-			_ = p.Close()
-		})
-	} else {
-		p.stopClientWatch = context.AfterFunc(c.ctx, func() {
-			_ = p.Close()
-		})
+
+	p.watchMu.Lock()
+	alreadyClosed := p.watchClosed
+	if !alreadyClosed && c.ctx.Err() == nil && (pairCtx == nil || pairCtx.Err() == nil) && (ctx == nil || ctx.Err() == nil) {
+		if ctx != nil {
+			p.stopWatch = context.AfterFunc(ctx, func() {
+				_ = p.Close()
+			})
+		}
+		if pairCtx != nil {
+			p.stopClientWatch = context.AfterFunc(pairCtx, func() {
+				_ = p.Close()
+			})
+		} else {
+			p.stopClientWatch = context.AfterFunc(c.ctx, func() {
+				_ = p.Close()
+			})
+		}
 	}
 	p.watchMu.Unlock()
 
-	if c.ctx.Err() != nil {
+	if alreadyClosed || c.ctx.Err() != nil || (pairCtx != nil && pairCtx.Err() != nil) || (ctx != nil && ctx.Err() != nil) {
 		_ = p.Close()
-		return nil, ErrClosed
+		if c.ctx.Err() != nil {
+			return nil, ErrClosed
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrNotPaired
 	}
 	return p, nil
 }
@@ -410,8 +428,11 @@ func (p *Proxy) Close() error {
 			p.client.mu.Unlock()
 		}
 		p.watchMu.Lock()
+		p.watchClosed = true
 		stop := p.stopWatch
 		stopClient := p.stopClientWatch
+		p.stopWatch = nil
+		p.stopClientWatch = nil
 		p.watchMu.Unlock()
 		if stop != nil {
 			stop()

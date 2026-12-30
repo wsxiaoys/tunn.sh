@@ -1341,3 +1341,311 @@ func TestProxyDialTunnErrorMapping(t *testing.T) {
 		}
 	}
 }
+
+func assertProxyWatchesClosed(t *testing.T, p *Proxy) {
+	t.Helper()
+	if p == nil {
+		t.Fatal("expected non-nil Proxy to inspect watch state")
+	}
+	select {
+	case <-p.serveDone:
+	default:
+		t.Fatalf("proxy serveDone is still open after close")
+	}
+	p.watchMu.Lock()
+	closed := p.watchClosed
+	stopWatch := p.stopWatch
+	stopClientWatch := p.stopClientWatch
+	p.watchMu.Unlock()
+	if !closed {
+		t.Fatalf("proxy watchClosed = false, want true")
+	}
+	if stopWatch != nil {
+		t.Fatalf("proxy stopWatch != nil after Close (AfterFunc leak)")
+	}
+	if stopClientWatch != nil {
+		t.Fatalf("proxy stopClientWatch != nil after Close (AfterFunc leak)")
+	}
+}
+
+// Not parallel: installs package-level beforeProxyWatchHook test seam.
+func TestListenProxyWatchRegistrationRaceDeterministic(t *testing.T) {
+	t.Cleanup(func() { beforeProxyWatchHook = nil })
+
+	newClient := func(t *testing.T) *Client {
+		t.Helper()
+		signer, _ := newEd25519Signer(t)
+		c, err := Open(context.Background(), Config{
+			Signer: signer,
+			Logf:   func(string, ...any) {},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+
+	assertNoClientProxies := func(t *testing.T, c *Client) {
+		t.Helper()
+		c.mu.RLock()
+		n := len(c.proxies)
+		c.mu.RUnlock()
+		if n != 0 {
+			t.Fatalf("len(c.proxies) = %d, want 0", n)
+		}
+	}
+
+	t.Run("logout_wins_before_watch_registration", func(t *testing.T) {
+		c := newClient(t)
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+
+		var raced *Proxy
+		beforeProxyWatchHook = func(p *Proxy) {
+			raced = p
+			if err := c.Logout(context.Background()); err != nil {
+				t.Errorf("Logout: %v", err)
+			}
+		}
+		defer func() { beforeProxyWatchHook = nil }()
+
+		p, err := c.ListenProxy(callerCtx, "")
+		if p != nil || !errors.Is(err, ErrNotPaired) {
+			t.Fatalf("ListenProxy = (%v, %v), want (nil, ErrNotPaired)", p, err)
+		}
+		assertProxyWatchesClosed(t, raced)
+		assertNoClientProxies(t, c)
+	})
+
+	t.Run("close_wins_before_watch_registration", func(t *testing.T) {
+		c := newClient(t)
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+
+		var raced *Proxy
+		beforeProxyWatchHook = func(p *Proxy) {
+			raced = p
+			if err := c.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}
+		defer func() { beforeProxyWatchHook = nil }()
+
+		p, err := c.ListenProxy(callerCtx, "")
+		if p != nil || !errors.Is(err, ErrClosed) {
+			t.Fatalf("ListenProxy = (%v, %v), want (nil, ErrClosed)", p, err)
+		}
+		assertProxyWatchesClosed(t, raced)
+		assertNoClientProxies(t, c)
+	})
+
+	t.Run("direct_proxy_close_before_watch_registration", func(t *testing.T) {
+		c := newClient(t)
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+
+		var raced *Proxy
+		beforeProxyWatchHook = func(p *Proxy) {
+			raced = p
+			if err := p.Close(); err != nil {
+				t.Errorf("Proxy.Close: %v", err)
+			}
+		}
+		defer func() { beforeProxyWatchHook = nil }()
+
+		p, err := c.ListenProxy(callerCtx, "")
+		if p != nil || !errors.Is(err, ErrNotPaired) {
+			t.Fatalf("ListenProxy = (%v, %v), want (nil, ErrNotPaired)", p, err)
+		}
+		assertProxyWatchesClosed(t, raced)
+		assertNoClientProxies(t, c)
+	})
+
+	t.Run("pair_ctx_canceled_before_watch_registration", func(t *testing.T) {
+		c := newClient(t)
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+
+		var raced *Proxy
+		beforeProxyWatchHook = func(p *Proxy) {
+			raced = p
+			c.mu.RLock()
+			cancel := c.pairCancel
+			c.mu.RUnlock()
+			if cancel == nil {
+				t.Errorf("expected non-nil pairCancel")
+				return
+			}
+			cancel()
+		}
+		defer func() { beforeProxyWatchHook = nil }()
+
+		p, err := c.ListenProxy(callerCtx, "")
+		if p != nil || !errors.Is(err, ErrNotPaired) {
+			t.Fatalf("ListenProxy = (%v, %v), want (nil, ErrNotPaired)", p, err)
+		}
+		assertProxyWatchesClosed(t, raced)
+		assertNoClientProxies(t, c)
+	})
+
+	t.Run("caller_ctx_canceled_before_watch_registration", func(t *testing.T) {
+		c := newClient(t)
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+
+		var raced *Proxy
+		beforeProxyWatchHook = func(p *Proxy) {
+			raced = p
+			callerCancel()
+		}
+		defer func() { beforeProxyWatchHook = nil }()
+
+		p, err := c.ListenProxy(callerCtx, "")
+		if p != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("ListenProxy = (%v, %v), want (nil, context.Canceled)", p, err)
+		}
+		assertProxyWatchesClosed(t, raced)
+		assertNoClientProxies(t, c)
+	})
+
+	t.Run("close_priority_over_caller_ctx_cancel", func(t *testing.T) {
+		c := newClient(t)
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+
+		var raced *Proxy
+		beforeProxyWatchHook = func(p *Proxy) {
+			raced = p
+			callerCancel()
+			if err := c.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}
+		defer func() { beforeProxyWatchHook = nil }()
+
+		p, err := c.ListenProxy(callerCtx, "")
+		if p != nil || !errors.Is(err, ErrClosed) {
+			t.Fatalf("ListenProxy = (%v, %v), want (nil, ErrClosed)", p, err)
+		}
+		assertProxyWatchesClosed(t, raced)
+		assertNoClientProxies(t, c)
+	})
+
+	t.Run("normal_close_clears_watch_hooks", func(t *testing.T) {
+		c := newClient(t)
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+
+		p, err := c.ListenProxy(callerCtx, "")
+		if err != nil {
+			t.Fatalf("ListenProxy: %v", err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatalf("Proxy.Close: %v", err)
+		}
+		assertProxyWatchesClosed(t, p)
+		assertNoClientProxies(t, c)
+	})
+}
+
+func TestListenProxyConcurrentCloseAndLogoutRace(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		wantErr  error
+		teardown func(c *Client) error
+	}{
+		{
+			name:    "vs_logout",
+			wantErr: ErrNotPaired,
+			teardown: func(c *Client) error {
+				return c.Logout(context.Background())
+			},
+		},
+		{
+			name:    "vs_close",
+			wantErr: ErrClosed,
+			teardown: func(c *Client) error {
+				return c.Close()
+			},
+		},
+	}
+
+	const iterations = 25
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			signer, _ := newEd25519Signer(t)
+			for i := 0; i < iterations; i++ {
+				c, err := Open(context.Background(), Config{
+					Signer: signer,
+					Logf:   func(string, ...any) {},
+				})
+				if err != nil {
+					t.Fatalf("iter %d Open: %v", i, err)
+				}
+				callerCtx, callerCancel := context.WithCancel(context.Background())
+
+				ready := make(chan struct{})
+				var (
+					p     *Proxy
+					lpErr error
+					tdErr error
+					wg    sync.WaitGroup
+				)
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					<-ready
+					p, lpErr = c.ListenProxy(callerCtx, "")
+				}()
+				go func() {
+					defer wg.Done()
+					<-ready
+					tdErr = tc.teardown(c)
+				}()
+				close(ready)
+				wg.Wait()
+
+				if tdErr != nil {
+					callerCancel()
+					_ = c.Close()
+					t.Fatalf("iter %d teardown: %v", i, tdErr)
+				}
+				if lpErr != nil {
+					if p != nil {
+						callerCancel()
+						_ = c.Close()
+						t.Fatalf("iter %d ListenProxy returned non-nil proxy with err %v", i, lpErr)
+					}
+					if !errors.Is(lpErr, tc.wantErr) {
+						callerCancel()
+						_ = c.Close()
+						t.Fatalf("iter %d ListenProxy err = %v, want %v", i, lpErr, tc.wantErr)
+					}
+				} else {
+					if p == nil {
+						callerCancel()
+						_ = c.Close()
+						t.Fatalf("iter %d ListenProxy returned (nil, nil)", i)
+					}
+					// If ListenProxy succeeded before teardown, teardown must have
+					// already closed the proxy and cleared its AfterFunc hooks.
+					assertProxyWatchesClosed(t, p)
+				}
+
+				c.mu.RLock()
+				remaining := len(c.proxies)
+				c.mu.RUnlock()
+				if remaining != 0 {
+					callerCancel()
+					_ = c.Close()
+					t.Fatalf("iter %d len(c.proxies) = %d, want 0", i, remaining)
+				}
+
+				callerCancel()
+				_ = c.Close()
+			}
+		})
+	}
+}
