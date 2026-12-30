@@ -1143,22 +1143,9 @@ func (d *daemonSupervisor) syncSignalMux() {
 				d.sigMu.Unlock()
 				return
 			}
-			cancel := d.sigCancel
-			done := d.sigDone
-			d.sigRunning = false
-			d.sigCancel = nil
-			d.sigDone = nil
-			d.sigWake = nil
+			cancel, done := d.takeSignalLocked()
 			d.sigMu.Unlock()
-			if cancel != nil {
-				cancel()
-			}
-			if done != nil {
-				select {
-				case <-done:
-				case <-time.After(upShutdownWait):
-				}
-			}
+			waitSignalStopped(cancel, done)
 			continue
 		}
 
@@ -1179,22 +1166,9 @@ func (d *daemonSupervisor) syncSignalMux() {
 
 		// Stop old instance before re-evaluating desired state.
 		if d.sigRunning {
-			oldCancel := d.sigCancel
-			oldDone := d.sigDone
-			d.sigRunning = false
-			d.sigCancel = nil
-			d.sigDone = nil
-			d.sigWake = nil
+			oldCancel, oldDone := d.takeSignalLocked()
 			d.sigMu.Unlock()
-			if oldCancel != nil {
-				oldCancel()
-			}
-			if oldDone != nil {
-				select {
-				case <-oldDone:
-				case <-time.After(upShutdownWait):
-				}
-			}
+			waitSignalStopped(oldCancel, oldDone)
 			continue
 		}
 
@@ -1222,10 +1196,7 @@ func (d *daemonSupervisor) syncSignalMux() {
 			})
 			d.sigMu.Lock()
 			if d.sigDone == sigDone {
-				d.sigRunning = false
-				d.sigCancel = nil
-				d.sigDone = nil
-				d.sigWake = nil
+				_, _ = d.takeSignalLocked()
 			}
 			d.sigMu.Unlock()
 		}()
@@ -1233,20 +1204,17 @@ func (d *daemonSupervisor) syncSignalMux() {
 	}
 }
 
-func (d *daemonSupervisor) stopSignalMux() {
-	d.sigOpMu.Lock()
-	defer d.sigOpMu.Unlock()
-
-	d.sigMu.Lock()
-	d.sigClosed = true
+func (d *daemonSupervisor) takeSignalLocked() (context.CancelFunc, <-chan struct{}) {
 	cancel := d.sigCancel
 	done := d.sigDone
 	d.sigRunning = false
 	d.sigCancel = nil
 	d.sigDone = nil
 	d.sigWake = nil
-	d.sigMu.Unlock()
+	return cancel, done
+}
 
+func waitSignalStopped(cancel context.CancelFunc, done <-chan struct{}) {
 	if cancel != nil {
 		cancel()
 	}
@@ -1256,6 +1224,18 @@ func (d *daemonSupervisor) stopSignalMux() {
 		case <-time.After(upShutdownWait):
 		}
 	}
+}
+
+func (d *daemonSupervisor) stopSignalMux() {
+	d.sigOpMu.Lock()
+	defer d.sigOpMu.Unlock()
+
+	d.sigMu.Lock()
+	d.sigClosed = true
+	cancel, done := d.takeSignalLocked()
+	d.sigMu.Unlock()
+
+	waitSignalStopped(cancel, done)
 }
 
 // ── Control Plane HTTP Handlers ─────────────────────────────────────────────
@@ -1428,27 +1408,29 @@ func (d *daemonSupervisor) handlePing(w http.ResponseWriter, r *http.Request) {
 	d.pingRT.handlePing(w, r)
 }
 
-func (d *daemonSupervisor) persistPrefs(mutate func(*prefs.Prefs)) error {
+func (d *daemonSupervisor) updatePrefs(mutate func(*prefs.Prefs) error) error {
 	d.prefsMu.Lock()
 	defer d.prefsMu.Unlock()
-	_, err := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+	_, err := prefs.Update(env.DataDir(), mutate)
+	return err
+}
+
+func (d *daemonSupervisor) persistPrefs(mutate func(*prefs.Prefs)) error {
+	return d.updatePrefs(func(p *prefs.Prefs) error {
 		mutate(p)
 		return nil
 	})
-	return err
 }
 
 // backfillLegacyNodePrefs persists Node.Enabled=true (and any legacy CLI node
 // flags) into prefs.json when a persistent unified daemon starts via the
 // pre-unified fallback (neither Node, Device, nor Expose enabled in prefs yet).
 func (d *daemonSupervisor) backfillLegacyNodePrefs() {
-	dataDir := env.DataDir()
-	if dataDir == "" {
+	if env.DataDir() == "" {
 		return
 	}
 	errNoChange := errors.New("no change")
-	d.prefsMu.Lock()
-	_, err := prefs.Update(dataDir, func(p *prefs.Prefs) error {
+	err := d.updatePrefs(func(p *prefs.Prefs) error {
 		if p.Node.Enabled || p.Device.Enabled || len(p.Expose) > 0 {
 			return errNoChange
 		}
@@ -1470,7 +1452,6 @@ func (d *daemonSupervisor) backfillLegacyNodePrefs() {
 		}
 		return nil
 	})
-	d.prefsMu.Unlock()
 	if err != nil && !errors.Is(err, errNoChange) {
 		fmt.Fprintf(d.nodeLog, "backfill node prefs failed: %v\n", err)
 	}
@@ -1596,13 +1577,9 @@ func (d *daemonSupervisor) handleExposeRevoked(name string) {
 	if _, active := d.exposeSup.ruleByName(normName); active {
 		return
 	}
-	d.prefsMu.Lock()
-	_, perr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+	if perr := d.persistPrefs(func(p *prefs.Prefs) {
 		p.Expose, _ = prefs.RemoveExposeRule(p.Expose, normName)
-		return nil
-	})
-	d.prefsMu.Unlock()
-	if perr != nil {
+	}); perr != nil {
 		fmt.Fprintf(d.exposeLog, "remove revoked rule %q from prefs failed: %v\n", normName, perr)
 		return
 	}
@@ -1643,9 +1620,7 @@ func (d *daemonSupervisor) handleExposeList(w http.ResponseWriter, r *http.Reque
 // rollbackExposePref restores or removes an expose rule in prefs.json.
 // Callers must hold d.exposeOpMu so lock ordering stays exposeOpMu -> prefsMu.
 func (d *daemonSupervisor) rollbackExposePref(name string, hadPrev bool, prev prefs.ExposeRule) {
-	d.prefsMu.Lock()
-	defer d.prefsMu.Unlock()
-	_, _ = prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+	_ = d.updatePrefs(func(p *prefs.Prefs) error {
 		if hadPrev {
 			updated, _, uerr := prefs.UpsertExposeRule(p.Expose, prev)
 			if uerr != nil {
@@ -1704,8 +1679,7 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 	}
 	var prevPrefRule prefs.ExposeRule
 	var hadPrevPref bool
-	d.prefsMu.Lock()
-	_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+	persistErr := d.updatePrefs(func(p *prefs.Prefs) error {
 		for _, existing := range p.Expose {
 			if strings.EqualFold(existing.Name, rule.Name) {
 				prevPrefRule = existing
@@ -1720,7 +1694,6 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 		p.Expose = updated
 		return nil
 	})
-	d.prefsMu.Unlock()
 	if persistErr != nil {
 		if hadPrevWorker {
 			d.exposeSup.Upsert(prevWorkerRule)
@@ -1800,14 +1773,11 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 	var removed int
 	if req.All {
 		d.exposeOpMu.Lock()
-		d.prefsMu.Lock()
 		var had int
-		_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+		persistErr := d.persistPrefs(func(p *prefs.Prefs) {
 			had = len(p.Expose)
 			p.Expose = nil
-			return nil
 		})
-		d.prefsMu.Unlock()
 		if persistErr != nil {
 			d.exposeOpMu.Unlock()
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", persistErr))
@@ -1824,12 +1794,9 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 		}
 		var removedPref bool
 		d.exposeOpMu.Lock()
-		d.prefsMu.Lock()
-		_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+		persistErr := d.persistPrefs(func(p *prefs.Prefs) {
 			p.Expose, removedPref = prefs.RemoveExposeRule(p.Expose, normName)
-			return nil
 		})
-		d.prefsMu.Unlock()
 		if persistErr != nil {
 			d.exposeOpMu.Unlock()
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", persistErr))
