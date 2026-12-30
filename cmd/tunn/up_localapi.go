@@ -50,8 +50,7 @@ func newWebUIHandler(sub fs.FS) http.Handler {
 	fileSrv := http.FileServer(http.FS(sub))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeMethodNotAllowed(w, "GET, HEAD")
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -139,9 +138,7 @@ type webToggleResp struct {
 }
 
 func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req webToggleReq
@@ -210,10 +207,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(rt.logw, "tunn up: tunn web disabled\n")
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(&resp)
+	writeJSON(w, http.StatusOK, &resp)
 }
 
 type webRewriteReq struct {
@@ -228,9 +222,7 @@ type webRewriteResp struct {
 }
 
 func (rt *upRuntime) handleWebRewrite(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req webRewriteReq
@@ -300,16 +292,11 @@ func (rt *upRuntime) handleWebRewrite(w http.ResponseWriter, r *http.Request) {
 	if out == nil {
 		out = map[string]bool{}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(webRewriteResp{Rewrite: out})
+	writeJSON(w, http.StatusOK, webRewriteResp{Rewrite: out})
 }
 
 func (rt *upRuntime) handleWebRewritePrompt(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
@@ -330,10 +317,7 @@ func (rt *upRuntime) handleWebRewritePrompt(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusNotFound, "prompt not found or expired")
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(p)
+	writeJSON(w, http.StatusOK, p)
 }
 
 type exitUpdateReq struct {
@@ -347,11 +331,7 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 		refresh := r.URL.Query().Get("refresh")
 		force := refresh == "1" || strings.EqualFold(refresh, "true")
 		rt.refreshExitNodes(r.Context(), force)
-		snap := rt.exitStatusSnapshot()
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(snap)
+		writeJSON(w, http.StatusOK, rt.exitStatusSnapshot())
 		return
 
 	case http.MethodPost:
@@ -385,11 +365,7 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 			rt.exitMu.Unlock()
 			fmt.Fprintf(rt.logw, "tunn up: exit disabled\n")
 
-			snap := rt.exitStatusSnapshot()
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(snap)
+			writeJSON(w, http.StatusOK, rt.exitStatusSnapshot())
 			return
 		}
 
@@ -458,23 +434,16 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(rt.logw, "tunn up: exit selected %s (status=%s)\n", target.Name, st)
 		}
 
-		snap := rt.exitStatusSnapshot()
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(snap)
+		writeJSON(w, http.StatusOK, rt.exitStatusSnapshot())
 		return
 
 	default:
-		w.Header().Set("Allow", "GET, POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		writeMethodNotAllowed(w, "GET, POST")
 	}
 }
 
 func serveLogRing(w http.ResponseWriter, r *http.Request, ring *logRing, shutdownCh <-chan struct{}) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	n := upDefaultLogLines
@@ -537,19 +506,44 @@ func serveLogRing(w http.ResponseWriter, r *http.Request, ring *logRing, shutdow
 	}
 
 	lines := ring.SnapshotSource(n, source)
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(struct {
+	writeJSON(w, http.StatusOK, struct {
 		Lines []string `json:"lines"`
 	}{Lines: lines})
 }
 
-func writeJSONError(w http.ResponseWriter, code int, msg string) {
+func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func writeMethodNotAllowed(w http.ResponseWriter, allow string) {
+	w.Header().Set("Allow", allow)
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+}
+
+func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method != method {
+		writeMethodNotAllowed(w, method)
+		return false
+	}
+	return true
+}
+
+func requireUnixPost(w http.ResponseWriter, r *http.Request, scope string) bool {
+	if !requireMethod(w, r, http.MethodPost) {
+		return false
+	}
+	if !isUnixSocketRequest(r.Context()) {
+		writeJSONError(w, http.StatusForbidden, "forbidden: "+scope+" is only allowed over daemon.sock")
+		return false
+	}
+	return true
 }
 
 func (rt *upRuntime) deviceStatus() deviceStatus {
@@ -687,10 +681,7 @@ func (rt *upRuntime) handlePing(w http.ResponseWriter, r *http.Request) {
 		maps.Copy(results, rt.pingResults)
 		rt.pingMu.Unlock()
 
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(struct {
+		writeJSON(w, http.StatusOK, struct {
 			Results map[string]ping.PingResult `json:"results"`
 		}{Results: results})
 		return
@@ -777,14 +768,10 @@ func (rt *upRuntime) handlePing(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadGateway, call.err.Error())
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(call.res)
+		writeJSON(w, http.StatusOK, call.res)
 		return
 
 	default:
-		w.Header().Set("Allow", "GET, POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		writeMethodNotAllowed(w, "GET, POST")
 	}
 }
