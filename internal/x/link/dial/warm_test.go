@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1048,6 +1049,100 @@ func TestDialWarmWAN0RTTRejectedRecovers1RTT(t *testing.T) {
 	}
 }
 
+// gateReadPacketConn wraps a net.PacketConn and holds delivered inbound packets
+// until gate closes, while honoring Close, ctx cancellation, and Set(Read)Deadline.
+type gateReadPacketConn struct {
+	net.PacketConn
+	gate      <-chan struct{}
+	ctx       context.Context
+	mu        sync.Mutex
+	deadline  time.Time
+	ddl       chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newGateReadPacketConn(ctx context.Context, pc net.PacketConn, gate <-chan struct{}) *gateReadPacketConn {
+	return &gateReadPacketConn{
+		PacketConn: pc,
+		gate:       gate,
+		ctx:        ctx,
+		ddl:        make(chan struct{}),
+		closed:     make(chan struct{}),
+	}
+}
+
+func (g *gateReadPacketConn) updateDeadline(t time.Time) {
+	g.mu.Lock()
+	g.deadline = t
+	close(g.ddl)
+	g.ddl = make(chan struct{})
+	g.mu.Unlock()
+}
+
+func (g *gateReadPacketConn) SetReadDeadline(t time.Time) error {
+	err := g.PacketConn.SetReadDeadline(t)
+	g.updateDeadline(t)
+	return err
+}
+
+func (g *gateReadPacketConn) SetDeadline(t time.Time) error {
+	err := g.PacketConn.SetDeadline(t)
+	g.updateDeadline(t)
+	return err
+}
+
+func (g *gateReadPacketConn) Close() error {
+	g.closeOnce.Do(func() { close(g.closed) })
+	return g.PacketConn.Close()
+}
+
+func (g *gateReadPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := g.PacketConn.ReadFrom(p)
+	if err != nil {
+		return n, addr, err
+	}
+	for {
+		g.mu.Lock()
+		dl := g.deadline
+		ddl := g.ddl
+		g.mu.Unlock()
+		var timer *time.Timer
+		var timeout <-chan time.Time
+		if !dl.IsZero() {
+			d := time.Until(dl)
+			if d <= 0 {
+				return 0, nil, os.ErrDeadlineExceeded
+			}
+			timer = time.NewTimer(d)
+			timeout = timer.C
+		}
+		select {
+		case <-g.gate:
+			if timer != nil {
+				timer.Stop()
+			}
+			return n, addr, nil
+		case <-g.closed:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, nil, net.ErrClosed
+		case <-g.ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, nil, g.ctx.Err()
+		case <-ddl:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-timeout:
+			return 0, nil, os.ErrDeadlineExceeded
+		}
+	}
+}
+
 // TestFastRedialWarmWANNoHeadStart verifies that detached-resume fastRedial
 // with only WAN cached candidates warms WAN without delaying the central-relay
 // dial: when WAN answers faster it wins as "direct-wan", and when WAN is
@@ -1077,12 +1172,15 @@ func TestFastRedialWarmWANNoHeadStart(t *testing.T) {
 		sim.tokenConns.Store(0)
 
 		relayStarted := make(chan time.Time, 1)
+		relayEntered := make(chan struct{})
+		var relayOnce sync.Once
 		tr := &stubRelayTransport{
 			DialRelayFn: func(ctx context.Context) (duplex, error) {
 				select {
 				case relayStarted <- time.Now():
 				default:
 				}
+				relayOnce.Do(func() { close(relayEntered) })
 				<-ctx.Done()
 				return nil, ctx.Err()
 			},
@@ -1091,11 +1189,17 @@ func TestFastRedialWarmWANNoHeadStart(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
+		// Hold the warm WAN response until DialRelayFn has entered so a fast
+		// warm handshake (or slow netiface.List before spawning dialCentralRelay)
+		// cannot cancel relayCtx before DialRelayFn records relayStarted. If a
+		// regression mistakenly waits HeadStart before starting the relay,
+		// relayEntered stays closed past lanDialTimeout and the test fails.
 		newSock := func() (net.PacketConn, error) {
 			ep := w.Add("caller-pub", natlab.Public)
 			ep.SetImpairment(natlab.Impairment{Latency: 10 * time.Millisecond})
-			t.Cleanup(func() { _ = ep.Close() })
-			return ep, nil
+			gp := newGateReadPacketConn(ctx, ep, relayEntered)
+			t.Cleanup(func() { _ = gp.Close() })
+			return gp, nil
 		}
 		r := &runner{
 			cfg: Config{
