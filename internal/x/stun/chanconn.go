@@ -85,9 +85,12 @@ func (c *ChanConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 
 		select {
-		case d := <-c.ch:
+		case d, ok := <-c.ch:
 			if timer != nil {
 				timer.Stop()
+			}
+			if !ok {
+				return 0, nil, net.ErrClosed
 			}
 			n := copy(p, d.Data)
 			return n, d.Addr, nil
