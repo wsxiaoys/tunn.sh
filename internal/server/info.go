@@ -247,6 +247,9 @@ type infoNode struct {
 	// Omitted when the node reported none (an old node or offline), so a
 	// legacy node's info line is unchanged.
 	Since *time.Time `json:"since,omitempty"`
+	// ExpiresAt is the UTC timestamp when a time-bounded node (such as an
+	// external OIDC CI node) automatically expires. Omitted for persistent nodes.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	// Blob is the online node's sealed agent snapshot, trimmed to the caller's
 	// single key entry. Omitted when the node is offline, has no blob, or has
 	// no entry for this caller.
@@ -353,11 +356,17 @@ func marshalInfoJSONWithState(room store.Room, me store.LookupResult, online []m
 		out.Devices = &devs
 	}
 	for _, m := range nodes {
+		var expiresAt *time.Time
+		if m.ExpiresAt != nil {
+			t := m.ExpiresAt.UTC()
+			expiresAt = &t
+		}
 		n := infoNode{
 			Name:       m.Name,
 			Status:     nodeStatusOffline,
 			Restricted: m.Restricted,
 			HostKey:    m.HostKey,
+			ExpiresAt:  expiresAt,
 		}
 		if node, ok := on[m.Key]; ok {
 			n.Status = nodeStatusOnline

@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,15 +31,17 @@ import (
 )
 
 const (
-	oidcClockSkew       = 30 * time.Second
-	oidcDefaultJWKSTTL  = 1 * time.Hour
-	oidcMinJWKSTTL      = 1 * time.Minute
-	oidcMaxJWKSTTL      = 24 * time.Hour
-	oidcRefreshCooldown = 30 * time.Second
-	oidcMaxJWKSBytes    = 256 << 10
-	oidcMaxTokenBytes   = 16 << 10
-	oidcMaxJTILen       = 512
-	oidcFetchTimeout    = 10 * time.Second
+	oidcClockSkew          = 30 * time.Second
+	oidcDefaultJWKSTTL     = 1 * time.Hour
+	oidcMinJWKSTTL         = 1 * time.Minute
+	oidcMaxJWKSTTL         = 24 * time.Hour
+	oidcRefreshCooldown    = 30 * time.Second
+	oidcMaxJWKSBytes       = 256 << 10
+	oidcMaxTokenBytes      = 16 << 10
+	oidcMaxJTILen          = 512
+	oidcFetchTimeout       = 10 * time.Second
+	oidcDefaultExternalTTL = 4 * time.Hour
+	oidcMaxExternalTTL     = 24 * time.Hour
 )
 
 var (
@@ -52,10 +55,21 @@ var (
 	errOIDCJWKSUnavailable = errors.New("OIDC signing keys unavailable")
 )
 
+// ExternalOIDCIssuerSpec configures an operator-allowlisted external OIDC
+// issuer (e.g. GitHub Actions) for room-scoped workload enrollment.
+type ExternalOIDCIssuerSpec struct {
+	JWKSURI        string   `json:"jwks_uri"`
+	RequiredClaims []string `json:"required_claims,omitempty"`
+	TTL            string   `json:"ttl,omitempty"` // default "4h", must be > 0 and <= 24h
+}
+
 type oidcIssuer struct {
-	issuer   string
-	jwksURL  string
-	upstream string
+	issuer         string
+	jwksURL        string
+	upstream       string
+	external       bool
+	requiredClaims []string
+	ttl            time.Duration
 }
 
 type oidcVerifiedToken struct {
@@ -93,6 +107,174 @@ func ValidateOIDCIssuer(raw string) (string, error) {
 	u.Path = strings.TrimRight(u.Path, "/")
 	u.RawPath = ""
 	return u.String(), nil
+}
+
+func validateOIDCJWKSURI(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("jwks_uri is empty")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid jwks_uri URL %q: %w", raw, err)
+	}
+	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return "", fmt.Errorf("invalid jwks_uri URL %q", raw)
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !isLoopbackHost(u.Hostname()) {
+			return "", fmt.Errorf("invalid jwks_uri URL %q: http is only allowed for loopback hosts", raw)
+		}
+	default:
+		return "", fmt.Errorf("invalid jwks_uri URL %q: scheme must be https", raw)
+	}
+	return u.String(), nil
+}
+
+func isReservedOIDCClaim(k string) bool {
+	switch k {
+	case "iss", "aud", "exp", "nbf", "iat", "jti":
+		return true
+	default:
+		return false
+	}
+}
+
+func formatOIDCTTL(d time.Duration) string {
+	if d > 0 {
+		if d%time.Hour == 0 {
+			return fmt.Sprintf("%dh", d/time.Hour)
+		}
+		if d%time.Minute == 0 {
+			return fmt.Sprintf("%dm", d/time.Minute)
+		}
+	}
+	return d.String()
+}
+
+func parseExternalOIDCIssuer(rawIssuer string, spec ExternalOIDCIssuerSpec) (oidcIssuer, error) {
+	canon, err := ValidateOIDCIssuer(rawIssuer)
+	if err != nil {
+		return oidcIssuer{}, err
+	}
+	jwksURL, err := validateOIDCJWKSURI(spec.JWKSURI)
+	if err != nil {
+		return oidcIssuer{}, fmt.Errorf("issuer %q: %w", canon, err)
+	}
+	var reqClaims []string
+	if len(spec.RequiredClaims) > 0 {
+		seen := make(map[string]bool, len(spec.RequiredClaims))
+		reqClaims = make([]string, 0, len(spec.RequiredClaims))
+		for _, raw := range spec.RequiredClaims {
+			c := strings.TrimSpace(raw)
+			if c == "" {
+				return oidcIssuer{}, fmt.Errorf("issuer %q: required_claims contains an empty claim", canon)
+			}
+			if strings.ContainsAny(c, " \t\r\n") {
+				return oidcIssuer{}, fmt.Errorf("issuer %q: required_claims %q must not contain whitespace", canon, c)
+			}
+			if isReservedOIDCClaim(c) {
+				return oidcIssuer{}, fmt.Errorf("issuer %q: required_claims cannot include reserved JWT claim %q", canon, c)
+			}
+			if seen[c] {
+				return oidcIssuer{}, fmt.Errorf("issuer %q: duplicate required_claims entry %q", canon, c)
+			}
+			seen[c] = true
+			reqClaims = append(reqClaims, c)
+		}
+	}
+	ttl := oidcDefaultExternalTTL
+	if rawTTL := strings.TrimSpace(spec.TTL); rawTTL != "" {
+		d, err := time.ParseDuration(rawTTL)
+		if err != nil {
+			return oidcIssuer{}, fmt.Errorf("issuer %q: invalid ttl %q: %w", canon, rawTTL, err)
+		}
+		if d <= 0 || d > oidcMaxExternalTTL {
+			return oidcIssuer{}, fmt.Errorf("issuer %q: ttl %s must be > 0 and <= %s", canon, d, oidcMaxExternalTTL)
+		}
+		ttl = d
+	}
+	return oidcIssuer{
+		issuer:         canon,
+		jwksURL:        jwksURL,
+		external:       true,
+		requiredClaims: reqClaims,
+		ttl:            ttl,
+	}, nil
+}
+
+// ValidateExternalOIDCIssuer validates an external OIDC issuer URL and spec,
+// returning the canonical issuer URL and normalized spec (with default TTL
+// populated).
+func ValidateExternalOIDCIssuer(rawIssuer string, spec ExternalOIDCIssuerSpec) (string, ExternalOIDCIssuerSpec, error) {
+	parsed, err := parseExternalOIDCIssuer(rawIssuer, spec)
+	if err != nil {
+		return "", ExternalOIDCIssuerSpec{}, err
+	}
+	return parsed.issuer, ExternalOIDCIssuerSpec{
+		JWKSURI:        parsed.jwksURL,
+		RequiredClaims: parsed.requiredClaims,
+		TTL:            formatOIDCTTL(parsed.ttl),
+	}, nil
+}
+
+func parseExternalOIDCIssuers(raw map[string]ExternalOIDCIssuerSpec, existing map[string]oidcIssuer) (map[string]oidcIssuer, error) {
+	if len(raw) == 0 {
+		return existing, nil
+	}
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := existing
+	if out == nil {
+		out = make(map[string]oidcIssuer, len(raw))
+	}
+	seenExternal := make(map[string]bool, len(raw))
+	for _, rawIssuer := range keys {
+		parsed, err := parseExternalOIDCIssuer(rawIssuer, raw[rawIssuer])
+		if err != nil {
+			return nil, fmt.Errorf("bad external OIDC issuer %q: %w", rawIssuer, err)
+		}
+		if seenExternal[parsed.issuer] {
+			return nil, fmt.Errorf("bad external OIDC issuer %q: duplicate canonical issuer %q", rawIssuer, parsed.issuer)
+		}
+		if prev, dup := out[parsed.issuer]; dup {
+			return nil, fmt.Errorf("bad external OIDC issuer %q: issuer %q collides with exec upstream %q", rawIssuer, parsed.issuer, prev.upstream)
+		}
+		seenExternal[parsed.issuer] = true
+		out[parsed.issuer] = parsed
+	}
+	return out, nil
+}
+
+func (s *Server) externalOIDCIssuers() []oidcIssuer {
+	var out []oidcIssuer
+	for _, iss := range s.oidcIssuers {
+		if iss.external {
+			out = append(out, iss)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].issuer < out[j].issuer })
+	return out
+}
+
+// ExternalOIDCIssuers returns the sorted canonical URLs of configured
+// external OIDC issuers.
+func (s *Server) ExternalOIDCIssuers() []string {
+	ext := s.externalOIDCIssuers()
+	if len(ext) == 0 {
+		return nil
+	}
+	out := make([]string, len(ext))
+	for i, iss := range ext {
+		out[i] = iss.issuer
+	}
+	return out
 }
 
 func isLoopbackHost(host string) bool {
@@ -601,9 +783,35 @@ func extractOIDCRoomID(aud any, host string) (string, bool) {
 	return roomID, roomID != ""
 }
 
-func matchOIDCRule(rules []store.OIDCRule, issuer string, claims map[string]any) (store.OIDCRule, bool) {
+func ruleMeetsIssuerPolicy(rule store.OIDCRule, iss oidcIssuer) error {
+	if !iss.external {
+		return nil
+	}
+	if len(rule.Claims) == 0 {
+		return fmt.Errorf("external OIDC issuer %s requires at least one claim", iss.issuer)
+	}
+	for k, v := range rule.Claims {
+		if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+			return fmt.Errorf("OIDC rule claim %q must have a non-empty key and value", k)
+		}
+		if isReservedOIDCClaim(k) {
+			return fmt.Errorf("claim %q is reserved and cannot be used in an OIDC rule", k)
+		}
+	}
+	for _, req := range iss.requiredClaims {
+		if val, ok := rule.Claims[req]; !ok || strings.TrimSpace(val) == "" {
+			return fmt.Errorf("issuer %s requires claim %q", iss.issuer, req)
+		}
+	}
+	return nil
+}
+
+func matchOIDCRule(rules []store.OIDCRule, iss oidcIssuer, claims map[string]any) (store.OIDCRule, bool) {
 	for _, rule := range rules {
-		if rule.Issuer != issuer {
+		if rule.Issuer != iss.issuer {
+			continue
+		}
+		if ruleMeetsIssuerPolicy(rule, iss) != nil {
 			continue
 		}
 		matched := true
