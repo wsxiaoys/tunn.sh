@@ -5,14 +5,22 @@ import (
 	"time"
 
 	"tunn.sh/cmd/libtunn/internal/tunsession"
+	"tunn.sh/internal/tun"
 )
 
 func TestIOSTUNProfile(t *testing.T) {
 	t.Parallel()
 	p := iosTUNProfile()
+	if p.MTU != 4064 || p.effectiveMTU() != 4064 {
+		t.Fatalf("iosTUNProfile MTU = %d / effective = %d, want 4064", p.MTU, p.effectiveMTU())
+	}
+
 	var cfg tunsession.Config
 	p.apply(&cfg)
 
+	if cfg.MTU != 4064 {
+		t.Errorf("MTU = %d, want 4064", cfg.MTU)
+	}
 	if cfg.TCPCopyBufferSize != 16<<10 {
 		t.Errorf("TCPCopyBufferSize = %d, want %d", cfg.TCPCopyBufferSize, 16<<10)
 	}
@@ -40,6 +48,26 @@ func TestIOSTUNProfile(t *testing.T) {
 	if cfg.IdleMemoryReleaseThreshold != 8<<20 {
 		t.Errorf("IdleMemoryReleaseThreshold = %d, want %d", cfg.IdleMemoryReleaseThreshold, uint64(8<<20))
 	}
+
+	// Explicit positive MTU on cfg is preserved.
+	custom := tunsession.Config{MTU: 1500}
+	p.apply(&custom)
+	if custom.MTU != 1500 {
+		t.Errorf("apply overwrote explicit MTU: got %d, want 1500", custom.MTU)
+	}
+}
+
+func TestDefaultTUNProfile(t *testing.T) {
+	t.Parallel()
+	p := defaultTUNProfile()
+	if p.MTU != tun.DefaultMTU || p.effectiveMTU() != tun.DefaultMTU {
+		t.Fatalf("defaultTUNProfile MTU = %d / effective = %d, want %d", p.MTU, p.effectiveMTU(), tun.DefaultMTU)
+	}
+	var cfg tunsession.Config
+	p.apply(&cfg)
+	if cfg.MTU != tun.DefaultMTU {
+		t.Errorf("cfg.MTU = %d, want %d", cfg.MTU, tun.DefaultMTU)
+	}
 }
 
 func TestZeroTUNProfileLeavesDefaults(t *testing.T) {
@@ -47,7 +75,8 @@ func TestZeroTUNProfileLeavesDefaults(t *testing.T) {
 	var cfg tunsession.Config
 	(tunProfile{}).apply(&cfg)
 
-	if cfg.TCPCopyBufferSize != 0 ||
+	if cfg.MTU != 0 ||
+		cfg.TCPCopyBufferSize != 0 ||
 		cfg.TCPReceiveBufferSize != 0 ||
 		cfg.TCPReceiveBufferMaxSize != 0 ||
 		cfg.TCPSendBufferSize != 0 ||
@@ -57,5 +86,8 @@ func TestZeroTUNProfileLeavesDefaults(t *testing.T) {
 		cfg.UDPIdleTimeout != 0 ||
 		cfg.IdleMemoryReleaseThreshold != 0 {
 		t.Fatalf("zero tunProfile mutated Config: %+v", cfg)
+	}
+	if got := (tunProfile{}).effectiveMTU(); got != tun.DefaultMTU {
+		t.Fatalf("zero tunProfile effectiveMTU = %d, want %d", got, tun.DefaultMTU)
 	}
 }

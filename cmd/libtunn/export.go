@@ -165,7 +165,7 @@ func tunn_socks_set_rewrite_hosts(cAddr, cOriginsJSON *C.char) *C.char {
 // used for outbound public traffic on the proxy whose address tunn_socks_start
 // returned. It is BLOCKING (up to 15s while dialing the exit node's QUIC
 // transport), so callers must run it off their UI thread. It returns
-// {"ok":true,"node":"<name>","status":"<status>"} or {"error":"..."}. The
+// {"ok":true,"node":"<name>","status":"<status>","policy":"<policy>"} or {"error":"..."}. The
 // caller owns the returned string and frees it with tunn_dial_free.
 //
 //export tunn_socks_set_exit
@@ -721,12 +721,43 @@ func tunn_tun_set_status_callback(fn C.tunn_tun_status_fn) {
 	})
 }
 
+// tunn_tun_network_config returns the authoritative platform TUN interface
+// parameters (build-tagged MTU, local/DNS IPv4 addresses, subnet mask,
+// excluded IPv4 CIDRs, and exact included IPv4 CIDR complement) as JSON:
+//
+//	{"ok":true,"mtu":...,"local_address":"198.18.0.2","prefix_length":15,"subnet_mask":"255.254.0.0","dns_address":"198.18.0.1","excluded_ipv4_cidrs":[...],"included_ipv4_cidrs":[...]}
+//
+// Pure and stateless: safe to call before OS tunnel settings are applied.
+// The caller owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_tun_network_config
+func tunn_tun_network_config() *C.char {
+	return C.CString(tunNetworkConfig())
+}
+
+// tunn_tun_start_json atomically starts a pure-Go L3/L4 TUN engine on an
+// existing OS TUN file descriptor using a JSON config object while keeping
+// private key material (keyPEM) in a separate parameter (never inside
+// configJSON). Returns:
+//
+//	{"ok":true,"id":"tun-1","node":"<exitNode>","status":"<status>","policy":"<policy>"}   on success
+//	{"error":"..."}                                                                        on failure
+//
+// Ownership of fd (> 0) transfers unconditionally to tunn_tun_start_json: Go
+// closes fd on every error path as well as when tunn_tun_stop is called.
+// The caller owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_tun_start_json
+func tunn_tun_start_json(fd C.int, keyPEM, configJSON *C.char) *C.char {
+	return C.CString(tunStartJSON(int(fd), cGoString(keyPEM), cGoString(configJSON)))
+}
+
 // tunn_tun_start starts a pure-Go L3/L4 TUN engine on an existing OS TUN file
 // descriptor (e.g. from iOS NEPacketTunnelProvider or Android VpnService) and
 // returns:
 //
-//	{"id":"tun-1","node":"<exitNode>","status":"<status>"}   on success
-//	{"error":"..."}                                          on failure
+//	{"ok":true,"id":"tun-1","node":"<exitNode>","status":"<status>","policy":"<policy>"}   on success
+//	{"error":"..."}                                                                        on failure
 //
 // Ownership of fd (> 0) transfers unconditionally to tunn_tun_start: Go closes
 // fd on every error path as well as when tunn_tun_stop is called, so native

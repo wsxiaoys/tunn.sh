@@ -256,6 +256,8 @@ typedef TunnSshSftpTransferDart =
     );
 typedef TunnSshWriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
 typedef TunnSshWriteDart = int Function(int, Pointer<Uint8>, int);
+typedef TunnTunNetworkConfigNative = Pointer<Utf8> Function();
+typedef TunnTunNetworkConfigDart = Pointer<Utf8> Function();
 typedef TunnTunNotifyNetworkChangeNative =
     Pointer<Utf8> Function(
       Pointer<Utf8>,
@@ -338,6 +340,18 @@ typedef TunnTunStartDart =
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnTunStartJsonNative =
+    Pointer<Utf8> Function(
+      Int,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnTunStartJsonDart =
+    Pointer<Utf8> Function(
+      int,
       Pointer<Utf8>,
       Pointer<Utf8>,
     );
@@ -551,6 +565,11 @@ class TunnFfiBindings {
 
   TunnSshWriteDart? tryLookupTunnSshWrite() => _tryLookup(lookupTunnSshWrite);
 
+  TunnTunNetworkConfigDart lookupTunnTunNetworkConfig() =>
+      _lib.lookupFunction<TunnTunNetworkConfigNative, TunnTunNetworkConfigDart>('tunn_tun_network_config');
+
+  TunnTunNetworkConfigDart? tryLookupTunnTunNetworkConfig() => _tryLookup(lookupTunnTunNetworkConfig);
+
   TunnTunNotifyNetworkChangeDart lookupTunnTunNotifyNetworkChange() =>
       _lib.lookupFunction<TunnTunNotifyNetworkChangeNative, TunnTunNotifyNetworkChangeDart>('tunn_tun_notify_network_change');
 
@@ -590,6 +609,11 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnTunStartNative, TunnTunStartDart>('tunn_tun_start');
 
   TunnTunStartDart? tryLookupTunnTunStart() => _tryLookup(lookupTunnTunStart);
+
+  TunnTunStartJsonDart lookupTunnTunStartJson() =>
+      _lib.lookupFunction<TunnTunStartJsonNative, TunnTunStartJsonDart>('tunn_tun_start_json');
+
+  TunnTunStartJsonDart? tryLookupTunnTunStartJson() => _tryLookup(lookupTunnTunStartJson);
 
   TunnTunStatusDart lookupTunnTunStatus() =>
       _lib.lookupFunction<TunnTunStatusNative, TunnTunStatusDart>('tunn_tun_status');
