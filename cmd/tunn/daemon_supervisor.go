@@ -303,7 +303,6 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 
 	d.pingRT = &upRuntime{
 		relay:        d.effectiveRelay(),
-		ring:         ring,
 		logw:         d.panelLog,
 		deps:         d.deps,
 		pingResults:  make(map[string]ping.PingResult),
@@ -947,9 +946,6 @@ func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
 	initialPrefs, _ := prefs.Load(env.DataDir())
 	relay := d.effectiveRelay()
 	actualPort := d.panelPort
-	if actualPort == 0 {
-		actualPort = d.effectivePanelPort()
-	}
 	actualAddr := d.panelAddr
 	if actualAddr == "" {
 		actualAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(actualPort))
@@ -968,12 +964,10 @@ func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
 
 	rt := newUpRuntime(
 		actualAddr,
-		actualPort,
 		exitClient,
 		relay,
 		d.logPath,
 		d.cfg.Mode == daemonModeForegroundDevice,
-		d.ring,
 		d.deviceLog,
 		initialPrefs.Web.Enabled,
 		d.deps,
@@ -1354,16 +1348,7 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 	st.Relay = relay
 	var dev deviceStatus
 	if rt := d.activeDeviceRuntime(); rt != nil {
-		dev = rt.deviceStatus()
-		dev.Installed = st.Mode != "none" && st.Mode != "detached"
-		if dev.Installed {
-			dev.Mode = st.Mode
-		} else if d.cfg.Mode == daemonModeForegroundDevice {
-			dev.Mode = "foreground"
-		} else {
-			dev.Mode = st.Mode
-		}
-		dev.UnitPath = st.UnitPath
+		dev = rt.deviceStatus(st)
 		dev.LogPath = d.logPath
 	} else {
 		dev = stoppedDeviceStatus(d.panelAddr, d.panelPort, relay, d.logPath, st)

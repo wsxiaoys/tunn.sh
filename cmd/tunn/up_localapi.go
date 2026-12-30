@@ -546,7 +546,7 @@ func requireUnixPost(w http.ResponseWriter, r *http.Request, scope string) bool 
 	return true
 }
 
-func (rt *upRuntime) deviceStatus() deviceStatus {
+func (rt *upRuntime) deviceStatus(st node.DaemonStatus) deviceStatus {
 	ds := deviceStatus{
 		Running:  true,
 		Mode:     "none",
@@ -557,7 +557,6 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 		PACState: "off",
 		Exit:     rt.exitStatusSnapshot(),
 	}
-	st := node.Status(statusConfig())
 	installed := st.Mode != "none" && st.Mode != "detached"
 	ds.Installed = installed
 	ds.UnitPath = st.UnitPath

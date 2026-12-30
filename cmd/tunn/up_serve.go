@@ -110,14 +110,12 @@ type rewritePrompt struct {
 
 type upRuntime struct {
 	addr       string
-	port       int
 	exitAddr   string
 	exitClient *exit.Client
 	exitSrv    *exit.MixedServer
 	relay      string
 	foreground bool
 	logPath    string
-	ring       *logRing
 	logw       io.Writer
 	proxy      *webproxy.Handler
 	shutdownCh chan struct{}
@@ -145,24 +143,20 @@ type upRuntime struct {
 
 func newUpRuntime(
 	addr string,
-	port int,
 	exitClient *exit.Client,
 	relay string,
 	logPath string,
 	foreground bool,
-	ring *logRing,
 	logw io.Writer,
 	webEnabled bool,
 	deps daemonDeps,
 ) *upRuntime {
 	rt := &upRuntime{
 		addr:         addr,
-		port:         port,
 		exitClient:   exitClient,
 		relay:        relay,
 		foreground:   foreground,
 		logPath:      logPath,
-		ring:         ring,
 		logw:         logw,
 		webEnabled:   webEnabled,
 		deps:         deps.resolve(),
