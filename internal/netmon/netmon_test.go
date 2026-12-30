@@ -1236,3 +1236,78 @@ func TestFingerprintWindowsVirtualSwitchChurnAndHyperVVMDefaultRoute(t *testing.
 		t.Fatalf("IP change on default-route vEthernet (External) kept identical fingerprint %q", vmFPA)
 	}
 }
+
+type blockingCloseOSMon struct {
+	ch      chan struct{}
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (b *blockingCloseOSMon) Events() <-chan struct{} { return b.ch }
+func (b *blockingCloseOSMon) Close() error {
+	close(b.started)
+	<-b.unblock
+	return nil
+}
+
+// TestSubscribeDoesNotHoldLockDuringStop verifies that releasing the last
+// subscriber releases sharedMu before calling sharedWatcher.Stop(), so a
+// concurrent Subscribe does not block behind a slow teardown.
+func TestSubscribeDoesNotHoldLockDuringStop(t *testing.T) {
+	mon := &blockingCloseOSMon{
+		ch:      make(chan struct{}),
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	var calls atomic.Int32
+	swapSharedNew(t, func() *Watcher {
+		w := newWatcher(Config{Interval: time.Hour}, nil, func() string { return "a" })
+		if calls.Add(1) == 1 {
+			w.osMonFn = func() (osMonitor, error) { return mon, nil }
+		}
+		return w
+	})
+
+	_, unsub1 := Subscribe(context.Background())
+
+	// Wait until w.loop has opened the blocking OS monitor before releasing.
+	// Poll briefly via a second subscribe? No, start unsub1 and wait for Close().
+	releaseDone := make(chan struct{})
+	go func() {
+		defer close(releaseDone)
+		unsub1()
+	}()
+
+	select {
+	case <-mon.started:
+	case <-time.After(2 * time.Second):
+		// If w.loop exited before opening osMonFn (scheduler race), unblock and skip check.
+		close(mon.unblock)
+		<-releaseDone
+		t.Fatal("timed out waiting for first shared watcher Close() to start")
+	}
+
+	// While w1.Stop() is blocked in mon.Close(), a new Subscribe must proceed
+	// without blocking on sharedMu.
+	sub2Done := make(chan func(), 1)
+	go func() {
+		_, unsub2 := Subscribe(context.Background())
+		sub2Done <- unsub2
+	}()
+
+	var unsub2 func()
+	select {
+	case unsub2 = <-sub2Done:
+	case <-time.After(2 * time.Second):
+		close(mon.unblock)
+		t.Fatal("Subscribe blocked on sharedMu while previous watcher Stop() was in progress")
+	}
+
+	close(mon.unblock)
+	select {
+	case <-releaseDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first release did not finish after unblocking Close()")
+	}
+	unsub2()
+}

@@ -234,36 +234,33 @@ func Subscribe(ctx context.Context) (<-chan Change, func()) {
 	sharedMu.Unlock()
 
 	ch, unsub := w.Subscribe()
-	done := make(chan struct{})
 	var once sync.Once
-	release := func() {
+	doRelease := func() {
 		once.Do(func() {
-			close(done)
 			unsub()
+			var stopW *Watcher
+			var stopCancel context.CancelFunc
 			sharedMu.Lock()
 			sharedRefs--
 			if sharedRefs <= 0 {
 				sharedRefs = 0
-				if sharedStop != nil {
-					sharedStop()
-					sharedStop = nil
-				}
-				if sharedWatcher != nil {
-					sharedWatcher.Stop()
-					sharedWatcher = nil
-				}
+				stopW, stopCancel = sharedWatcher, sharedStop
+				sharedWatcher, sharedStop = nil, nil
 			}
 			sharedMu.Unlock()
+			if stopCancel != nil {
+				stopCancel()
+			}
+			if stopW != nil {
+				stopW.Stop()
+			}
 		})
 	}
-	go func() {
-		select {
-		case <-ctx.Done():
-			release()
-		case <-done:
-		}
-	}()
-	return ch, release
+	stopAfter := context.AfterFunc(ctx, doRelease)
+	return ch, func() {
+		stopAfter()
+		doRelease()
+	}
 }
 
 // Start begins polling until ctx is cancelled or Stop is called. It is a no-op
