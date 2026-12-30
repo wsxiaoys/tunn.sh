@@ -11,7 +11,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.ArgumentCaptor
 import org.mockito.Mockito.`when`
+import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
+import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 
 class TunnNetworkPathMonitorTest {
@@ -377,6 +380,163 @@ class TunnNetworkPathMonitorTest {
 
         assertEquals("cancelled interfaces sink must not receive stale event", 2, ifaceEvents1.size)
         assertEquals("new interfaces sink must receive only its own event", 1, ifaceEvents2.size)
+
+        monitor.detach()
+    }
+
+    @Test
+    fun activeNetworkFailureAfterRegisterPreservesCallbackAndUnregistersCleanly() {
+        val scheduler = VirtualScheduler()
+        val context = mock(Context::class.java)
+        val cm = mock(ConnectivityManager::class.java)
+        val network = mock(Network::class.java)
+        `when`(context.applicationContext).thenReturn(context)
+        `when`(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(cm)
+        `when`(cm.activeNetwork).thenThrow(RuntimeException("transient binder failure"))
+        `when`(cm.allNetworks).thenReturn(emptyArray())
+        `when`(network.networkHandle).thenReturn(77L)
+
+        val monitor = TunnNetworkPathMonitor(
+            context = context,
+            scheduler = scheduler,
+            isMainThread = { true },
+            postMain = { it() },
+        )
+
+        val (pathSink1, pathEvents1) = recordingSink<BridgeNetworkPathSnapshot>()
+        monitor.onListen(null, pathSink1)
+
+        val callbackCaptor = ArgumentCaptor.forClass(ConnectivityManager.NetworkCallback::class.java)
+        verify(cm, times(1)).registerDefaultNetworkCallback(callbackCaptor.capture())
+        val cb1 = callbackCaptor.value
+
+        // Throwing activeNetwork must not emit a false offline snapshot or drop callback.
+        assertTrue("must not emit offline on activeNetwork error", pathEvents1.isEmpty())
+
+        // Callback remains active and delivers subsequent network updates.
+        cb1.onAvailable(network)
+        scheduler.advanceBy(75L)
+        assertEquals(1, pathEvents1.size)
+
+        // onCancel must cleanly unregister the preserved callback rather than leaking it.
+        monitor.onCancel(null)
+        verify(cm, times(1)).unregisterNetworkCallback(cb1)
+
+        // Re-listen + detach also unregisters cleanly when activeNetwork throws.
+        val (pathSink2, pathEvents2) = recordingSink<BridgeNetworkPathSnapshot>()
+        monitor.onListen(null, pathSink2)
+        val callbackCaptor2 = ArgumentCaptor.forClass(ConnectivityManager.NetworkCallback::class.java)
+        verify(cm, times(2)).registerDefaultNetworkCallback(callbackCaptor2.capture())
+        val cb2 = callbackCaptor2.allValues.last()
+        assertTrue("must not emit offline on second listen activeNetwork error", pathEvents2.isEmpty())
+
+        monitor.detach()
+        verify(cm, times(1)).unregisterNetworkCallback(cb2)
+    }
+
+    @Test
+    fun pathEmissionsSkipInterfaceSnapshotIpcWhenOnlyInterfacesStreamAttached() {
+        val scheduler = VirtualScheduler()
+        val mainQueue = ArrayDeque<() -> Unit>()
+
+        val context = mock(Context::class.java)
+        val cm = mock(ConnectivityManager::class.java)
+        val network = mock(Network::class.java)
+        `when`(context.applicationContext).thenReturn(context)
+        `when`(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(cm)
+        `when`(cm.activeNetwork).thenReturn(network)
+        `when`(cm.allNetworks).thenReturn(emptyArray())
+        `when`(network.networkHandle).thenReturn(88L)
+
+        val monitor = TunnNetworkPathMonitor(
+            context = context,
+            scheduler = scheduler,
+            isMainThread = { false },
+            postMain = { block -> mainQueue.addLast(block) },
+        )
+
+        val (ifaceSink, ifaceEvents) = recordingSink<BridgeNetworkInterfacesSnapshot>()
+        monitor.interfacesStreamHandler.onListen(null, ifaceSink)
+
+        val callbackCaptor = ArgumentCaptor.forClass(ConnectivityManager.NetworkCallback::class.java)
+        verify(cm).registerDefaultNetworkCallback(callbackCaptor.capture())
+        val cb = callbackCaptor.value
+
+        while (mainQueue.isNotEmpty()) {
+            mainQueue.removeFirst().invoke()
+        }
+        assertEquals(1, ifaceEvents.size)
+
+        clearInvocations(cm)
+
+        // Path debounce emission with eventSink == null must skip attachInterfacesSnapshot() and postMain.
+        cb.onAvailable(network)
+        scheduler.advanceBy(75L)
+        assertTrue("no main-thread delivery should be queued when eventSink is null", mainQueue.isEmpty())
+        verify(cm, never()).activeNetwork
+        verify(cm, never()).allNetworks
+
+        // Immediate onLost emission with eventSink == null queues only the interfaces snapshot,
+        // and skips attachInterfacesSnapshot() off-main.
+        cb.onLost(network)
+        assertEquals(1, mainQueue.size)
+        verify(cm, never()).activeNetwork
+        verify(cm, never()).allNetworks
+
+        monitor.detach()
+    }
+
+    @Test
+    fun cancelAndReListenDropsQueuedOffMainOnLostWithoutBuildingInterfacesSnapshot() {
+        val scheduler = VirtualScheduler()
+        val mainQueue = ArrayDeque<() -> Unit>()
+
+        val context = mock(Context::class.java)
+        val cm = mock(ConnectivityManager::class.java)
+        val network = mock(Network::class.java)
+        `when`(context.applicationContext).thenReturn(context)
+        `when`(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(cm)
+        `when`(cm.activeNetwork).thenReturn(network)
+        `when`(cm.allNetworks).thenReturn(emptyArray())
+        `when`(network.networkHandle).thenReturn(99L)
+
+        val monitor = TunnNetworkPathMonitor(
+            context = context,
+            scheduler = scheduler,
+            isMainThread = { false },
+            postMain = { block -> mainQueue.addLast(block) },
+        )
+
+        val (pathSink1, pathEvents1) = recordingSink<BridgeNetworkPathSnapshot>()
+        monitor.onListen(null, pathSink1)
+
+        val callbackCaptor = ArgumentCaptor.forClass(ConnectivityManager.NetworkCallback::class.java)
+        verify(cm).registerDefaultNetworkCallback(callbackCaptor.capture())
+        val cb = callbackCaptor.value
+
+        clearInvocations(cm)
+
+        // Off-main onLost must queue path delivery without eagerly scanning ConnectivityManager.
+        cb.onLost(network)
+        assertEquals(1, mainQueue.size)
+        verify(cm, never()).activeNetwork
+        verify(cm, never()).allNetworks
+
+        // Cancel and re-listen before mainQueue drains; then clear registration IPCs so we observe
+        // only what draining the stale queued event triggers.
+        monitor.onCancel(null)
+        val (pathSink2, pathEvents2) = recordingSink<BridgeNetworkPathSnapshot>()
+        monitor.onListen(null, pathSink2)
+        clearInvocations(cm)
+
+        while (mainQueue.isNotEmpty()) {
+            mainQueue.removeFirst().invoke()
+        }
+
+        assertTrue("cancelled sink must not receive stale queued onLost", pathEvents1.isEmpty())
+        assertTrue("new sink must not receive stale queued onLost", pathEvents2.isEmpty())
+        verify(cm, never()).activeNetwork
+        verify(cm, never()).allNetworks
 
         monitor.detach()
     }
