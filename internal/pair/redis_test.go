@@ -534,3 +534,111 @@ func TestRedisClaimScopedRoomWatcherIgnoresOtherRooms(t *testing.T) {
 		t.Fatalf("watchRoom close count = %d, want 1", closed.Load())
 	}
 }
+
+func TestRedisExpiredClaimedLinkDoneAfterLeaseRelease(t *testing.T) {
+	t.Parallel()
+
+	t.Run("lease_released_before_expiry_then_clock_expires", func(t *testing.T) {
+		t.Parallel()
+		_, a, b := redisEdges(t)
+		clk := newFakeClock(time.Now())
+		a.now = clk.Now
+		b.now = clk.Now
+
+		lA := a.Create("room-1", KindNode)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		got := claimAsync(ctx, b, lA.Secret, Claim{Kind: KindNode, Key: "nk-exp-done"})
+		waitPending(t, lA)
+		lB, err := b.Get("room-1", lA.Secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		inAdd := make(chan struct{})
+		releaseAdd := make(chan struct{})
+		approveErr := make(chan error, 1)
+		go func() {
+			approveErr <- lA.Approve(func(Claim) (string, error) {
+				close(inAdd)
+				<-releaseAdd
+				return "", store.ErrNameTaken
+			})
+		}()
+		<-inAdd
+
+		// Claimer cancels while the approval lease is held, so finish() is ignored.
+		cancel()
+		if res := recvClaim(t, got); !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("canceled claimer got %+v, want context.Canceled", res)
+		}
+
+		// Recoverable error releases the lease before Expires: Result remains nil, Claim != nil.
+		close(releaseAdd)
+		if err := <-approveErr; !errors.Is(err, store.ErrNameTaken) {
+			t.Fatalf("Approve err = %v, want ErrNameTaken", err)
+		}
+		if lA.Done() || lB.Done() {
+			t.Fatal("unexpired claimed link reported Done after lease release")
+		}
+
+		// Advance clock past Expires while the key still exists in Redis (no Result yet).
+		clk.Advance(NodeTTL + time.Second)
+		if !lA.Done() || !lB.Done() {
+			t.Fatalf("expired claimed Redis link Done = (A:%v, B:%v), want (true, true)", lA.Done(), lB.Done())
+		}
+		if st, _, hasClaim, _ := lA.State(); st != StateExpired || hasClaim {
+			t.Fatalf("State = (%q, hasClaim=%v), want (%q, false)", st, hasClaim, StateExpired)
+		}
+		if _, ok := lA.Pending(); ok {
+			t.Fatal("expired claimed Redis link still reported Pending")
+		}
+	})
+
+	t.Run("lease_released_after_expiry_marks_done_and_wakes_claimer", func(t *testing.T) {
+		t.Parallel()
+		_, a, b := redisEdges(t)
+		clk := newFakeClock(time.Now())
+		a.now = clk.Now
+		b.now = clk.Now
+
+		lA := a.Create("room-1", KindNode)
+		got := claimAsync(context.Background(), b, lA.Secret, Claim{Kind: KindNode, Key: "nk-exp-rb"})
+		waitPending(t, lA)
+
+		// Advance close to Expires so the approval lease outlives Expires.
+		clk.Advance(NodeTTL - time.Second)
+
+		inAdd := make(chan struct{})
+		releaseAdd := make(chan struct{})
+		approveErr := make(chan error, 1)
+		go func() {
+			approveErr <- lA.Approve(func(Claim) (string, error) {
+				close(inAdd)
+				<-releaseAdd
+				return "", store.ErrNameTaken
+			})
+		}()
+		<-inAdd
+
+		// Cross Expires while lease is still active: Done() stays false.
+		clk.Advance(2 * time.Second)
+		if lA.Done() {
+			t.Fatal("link reported Done while approval lease was still active")
+		}
+
+		close(releaseAdd)
+		if err := <-approveErr; !errors.Is(err, store.ErrNameTaken) {
+			t.Fatalf("Approve err = %v, want ErrNameTaken", err)
+		}
+		if !lA.Done() {
+			t.Fatal("expired claimed Redis link not Done after post-expiry lease release")
+		}
+		if st, _, _, _ := lA.State(); st != StateExpired {
+			t.Fatalf("State = %q, want %q", st, StateExpired)
+		}
+		if res := recvClaim(t, got); !errors.Is(res.err, ErrInvalid) || res.name != "" {
+			t.Fatalf("waiting claimer got %+v, want ErrInvalid", res)
+		}
+	})
+}
