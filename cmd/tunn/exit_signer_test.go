@@ -69,7 +69,24 @@ func (c *trackingConn) Close() error {
 	return c.Conn.Close()
 }
 
-func newFakeAgentPipe(t *testing.T, keys ...ed25519.PrivateKey) (*trackingConn, func()) {
+func serveTestAgentPipe(t *testing.T, ag agent.Agent) *trackingConn {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = agent.ServeAgent(ag, serverConn)
+		_ = serverConn.Close()
+	}()
+	t.Cleanup(func() {
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+		<-done
+	})
+	return &trackingConn{Conn: clientConn}
+}
+
+func newFakeAgentPipe(t *testing.T, keys ...ed25519.PrivateKey) *trackingConn {
 	t.Helper()
 	kr := agent.NewKeyring()
 	for _, k := range keys {
@@ -77,26 +94,21 @@ func newFakeAgentPipe(t *testing.T, keys ...ed25519.PrivateKey) (*trackingConn, 
 			t.Fatalf("keyring Add: %v", err)
 		}
 	}
-	clientConn, serverConn := net.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = agent.ServeAgent(kr, serverConn)
-		_ = serverConn.Close()
-	}()
-	tc := &trackingConn{Conn: clientConn}
-	return tc, func() {
-		_ = serverConn.Close()
-		_ = clientConn.Close()
-		<-done
-	}
+	return serveTestAgentPipe(t, kr)
 }
 
 type mockExitAgent struct {
-	signers []ssh.Signer
+	signers   []ssh.Signer
+	stallList bool
+	stallSign bool
+	unblock   chan struct{}
 }
 
 func (m *mockExitAgent) List() ([]*agent.Key, error) {
+	if m.stallList {
+		<-m.unblock
+		return nil, errors.New("aborted")
+	}
 	out := make([]*agent.Key, 0, len(m.signers))
 	for _, s := range m.signers {
 		pub := s.PublicKey()
@@ -108,6 +120,10 @@ func (m *mockExitAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, er
 	return m.SignWithFlags(key, data, 0)
 }
 func (m *mockExitAgent) SignWithFlags(key ssh.PublicKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
+	if m.stallSign {
+		<-m.unblock
+		return nil, errors.New("aborted")
+	}
 	want := key.Marshal()
 	for _, s := range m.signers {
 		if bytes.Equal(s.PublicKey().Marshal(), want) {
@@ -166,22 +182,9 @@ func (s *fakeSKEdSigner) Sign(_ io.Reader, data []byte) (*ssh.Signature, error) 
 	}, nil
 }
 
-func newFakeSignerAgentPipe(t *testing.T, signers ...ssh.Signer) (*trackingConn, func()) {
+func newFakeSignerAgentPipe(t *testing.T, signers ...ssh.Signer) *trackingConn {
 	t.Helper()
-	ag := &mockExitAgent{signers: signers}
-	clientConn, serverConn := net.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = agent.ServeAgent(ag, serverConn)
-		_ = serverConn.Close()
-	}()
-	tc := &trackingConn{Conn: clientConn}
-	return tc, func() {
-		_ = serverConn.Close()
-		_ = clientConn.Close()
-		<-done
-	}
+	return serveTestAgentPipe(t, &mockExitAgent{signers: signers})
 }
 
 func TestDesktopExitSignerSourceAgentFirstAndCleanup(t *testing.T) {
@@ -193,8 +196,7 @@ func TestDesktopExitSignerSourceAgentFirstAndCleanup(t *testing.T) {
 	writeTestOpenSSHKey(t, filepath.Join(home, ".ssh", "id_ed25519"), filePriv, nil)
 	writeTestOpenSSHKey(t, filepath.Join(home, ".ssh", "id_encrypted"), encPriv, []byte("secret-pass"))
 
-	fakeConn, stopAgent := newFakeAgentPipe(t, agentPriv)
-	defer stopAgent()
+	fakeConn := newFakeAgentPipe(t, agentPriv)
 
 	var dialedAddr string
 	src := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
@@ -288,8 +290,7 @@ func TestDesktopExitSignerSourceSSHAuthSockAndTildeExpansion(t *testing.T) {
 	agentPriv, _ := generateTestEd25519Key(t)
 
 	t.Run("SSH_AUTH_SOCK keyword", func(t *testing.T) {
-		fakeConn, stopAgent := newFakeAgentPipe(t, agentPriv)
-		defer stopAgent()
+		fakeConn := newFakeAgentPipe(t, agentPriv)
 
 		var dialed string
 		signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
@@ -318,8 +319,7 @@ func TestDesktopExitSignerSourceSSHAuthSockAndTildeExpansion(t *testing.T) {
 	})
 
 	t.Run("tilde agent path", func(t *testing.T) {
-		fakeConn, stopAgent := newFakeAgentPipe(t, agentPriv)
-		defer stopAgent()
+		fakeConn := newFakeAgentPipe(t, agentPriv)
 
 		var dialed string
 		signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
@@ -350,8 +350,7 @@ func TestDesktopExitSignerSourceEmptyAgentClosesImmediately(t *testing.T) {
 	writeTestOpenSSHKey(t, filepath.Join(home, ".ssh", "id_ed25519"), filePriv, nil)
 
 	// Agent has 0 keys.
-	fakeConn, stopAgent := newFakeAgentPipe(t)
-	defer stopAgent()
+	fakeConn := newFakeAgentPipe(t)
 
 	signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
 		UserHome: func() (string, error) { return home, nil },
@@ -417,8 +416,7 @@ func TestDesktopExitSignerSourceIdentitiesOnlyAndSKOrder(t *testing.T) {
 	// 1. Normal mode: non-matched sk-* key in agent is placed LAST even though
 	//    it appears first in the agent list.
 	{
-		fakeConn, stopAgent := newFakeSignerAgentPipe(t, skSigner, softSigner)
-		defer stopAgent()
+		fakeConn := newFakeSignerAgentPipe(t, skSigner, softSigner)
 
 		signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
 			UserHome: func() (string, error) { return home, nil },
@@ -457,8 +455,7 @@ func TestDesktopExitSignerSourceIdentitiesOnlyAndSKOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	{
-		fakeConn, stopAgent := newFakeSignerAgentPipe(t, softSigner, skSigner)
-		defer stopAgent()
+		fakeConn := newFakeSignerAgentPipe(t, softSigner, skSigner)
 
 		signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
 			UserHome: func() (string, error) { return home, nil },
@@ -535,8 +532,7 @@ func TestDesktopExitSignerSourceUsesHostTunnNotRelay(t *testing.T) {
 	writeTestOpenSSHKey(t, hostKeyPath, hostPriv, nil)
 
 	touchPriv, _ := generateTestEd25519Key(t)
-	fakeConn, stopAgent := newFakeAgentPipe(t, touchPriv)
-	defer stopAgent()
+	fakeConn := newFakeAgentPipe(t, touchPriv)
 
 	var queriedHost string
 	agentDialed := false
@@ -572,67 +568,17 @@ func TestDesktopExitSignerSourceUsesHostTunnNotRelay(t *testing.T) {
 	}
 }
 
-type wedgedExitAgent struct {
-	signers   []ssh.Signer
-	stallList bool
-	stallSign bool
-	unblock   chan struct{}
-}
-
-func (a *wedgedExitAgent) List() ([]*agent.Key, error) {
-	if a.stallList {
-		<-a.unblock
-		return nil, errors.New("aborted")
-	}
-	out := make([]*agent.Key, 0, len(a.signers))
-	for _, s := range a.signers {
-		pub := s.PublicKey()
-		out = append(out, &agent.Key{Format: pub.Type(), Blob: pub.Marshal()})
-	}
-	return out, nil
-}
-func (a *wedgedExitAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
-	return a.SignWithFlags(key, data, 0)
-}
-func (a *wedgedExitAgent) SignWithFlags(key ssh.PublicKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
-	if a.stallSign {
-		<-a.unblock
-		return nil, errors.New("aborted")
-	}
-	for _, s := range a.signers {
-		if bytes.Equal(s.PublicKey().Marshal(), key.Marshal()) {
-			return s.Sign(rand.Reader, data)
-		}
-	}
-	return nil, errors.New("not found")
-}
-func (a *wedgedExitAgent) Add(agent.AddedKey) error       { return errors.New("unsupported") }
-func (a *wedgedExitAgent) Remove(ssh.PublicKey) error     { return errors.New("unsupported") }
-func (a *wedgedExitAgent) RemoveAll() error               { return errors.New("unsupported") }
-func (a *wedgedExitAgent) Lock([]byte) error              { return errors.New("unsupported") }
-func (a *wedgedExitAgent) Unlock([]byte) error            { return errors.New("unsupported") }
-func (a *wedgedExitAgent) Signers() ([]ssh.Signer, error) { return a.signers, nil }
-
-func newWedgedExitAgentPipe(t *testing.T, ag *wedgedExitAgent) *trackingConn {
+func newWedgedExitAgentPipe(t *testing.T, ag *mockExitAgent) *trackingConn {
 	t.Helper()
-	clientConn, serverConn := net.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = agent.ServeAgent(ag, serverConn)
-		_ = serverConn.Close()
-	}()
+	conn := serveTestAgentPipe(t, ag)
 	t.Cleanup(func() {
 		select {
 		case <-ag.unblock:
 		default:
 			close(ag.unblock)
 		}
-		_ = serverConn.Close()
-		_ = clientConn.Close()
-		<-done
 	})
-	return &trackingConn{Conn: clientConn}
+	return conn
 }
 
 func TestDesktopExitSignerSourceWedgedAgentListAndSign(t *testing.T) {
@@ -641,7 +587,7 @@ func TestDesktopExitSignerSourceWedgedAgentListAndSign(t *testing.T) {
 		filePriv, filePub := generateTestEd25519Key(t)
 		writeTestOpenSSHKey(t, filepath.Join(home, ".ssh", "id_ed25519"), filePriv, nil)
 
-		ag := &wedgedExitAgent{stallList: true, unblock: make(chan struct{})}
+		ag := &mockExitAgent{stallList: true, unblock: make(chan struct{})}
 		fakeConn := newWedgedExitAgentPipe(t, ag)
 
 		src := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
@@ -680,7 +626,7 @@ func TestDesktopExitSignerSourceWedgedAgentListAndSign(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ag := &wedgedExitAgent{signers: []ssh.Signer{signer}, stallSign: true, unblock: make(chan struct{})}
+		ag := &mockExitAgent{signers: []ssh.Signer{signer}, stallSign: true, unblock: make(chan struct{})}
 		fakeConn := newWedgedExitAgentPipe(t, ag)
 
 		src := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
