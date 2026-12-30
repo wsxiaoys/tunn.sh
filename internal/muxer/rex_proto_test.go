@@ -1081,3 +1081,112 @@ func TestRexStreamReplaySynchronizedOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestRexAPCStripperState3Bounded(t *testing.T) {
+	t.Parallel()
+	const nonce uint64 = 42
+
+	t.Run("repeated_esc_in_state3", func(t *testing.T) {
+		t.Parallel()
+		s := newRexAPCStripper(nonce)
+		in := make([]byte, 0, 2+rexAPCMaxBytes+128)
+		in = append(in, 0x1b, '_')
+		in = append(in, bytes.Repeat([]byte{0x1b}, rexAPCMaxBytes+128)...)
+
+		var got []byte
+		const chunk = 4096
+		for off := 0; off < len(in); off += chunk {
+			end := min(off+chunk, len(in))
+			got = append(got, s.Feed(in[off:end])...)
+			if len(s.buf) > rexAPCMaxBytes {
+				t.Fatalf("after off=%d: len(s.buf)=%d > rexAPCMaxBytes (%d)", end, len(s.buf), rexAPCMaxBytes)
+			}
+		}
+		if s.state == 2 || s.state == 3 {
+			t.Fatalf("expected overflow flush out of APC state, still in state=%d len(buf)=%d", s.state, len(s.buf))
+		}
+		// Flush any trailing normal-mode ESC if state==1 by feeding a benign byte.
+		got = append(got, s.Feed([]byte{'X'})...)
+		want := append(append([]byte(nil), in...), 'X')
+		if !bytes.Equal(got, want) {
+			t.Fatalf("byte mismatch after state-3 ESC overflow: got len=%d want len=%d", len(got), len(want))
+		}
+	})
+
+	t.Run("esc_plus_non_backslash_at_limit", func(t *testing.T) {
+		t.Parallel()
+		s := newRexAPCStripper(nonce)
+		in := make([]byte, 0, 2+rexAPCMaxBytes+3)
+		in = append(in, 0x1b, '_')
+		in = append(in, bytes.Repeat([]byte{'a'}, rexAPCMaxBytes)...)
+		in = append(in, 0x1b, 'Z')
+
+		got := s.Feed(in)
+		if len(s.buf) > rexAPCMaxBytes {
+			t.Fatalf("len(s.buf)=%d > rexAPCMaxBytes (%d)", len(s.buf), rexAPCMaxBytes)
+		}
+		if s.state != 0 {
+			t.Fatalf("state=%d, want 0 after overflow flush", s.state)
+		}
+		if !bytes.Equal(got, in) {
+			t.Fatalf("byte mismatch after state-3 non-ST overflow: got len=%d want len=%d", len(got), len(in))
+		}
+	})
+}
+
+func TestRexSplitWriteChunksInvalidUTF8Bounded(t *testing.T) {
+	t.Parallel()
+	inputs := []string{
+		string(bytes.Repeat([]byte{0xff}, 4096)),
+		string(bytes.Repeat([]byte{0x80, 0xfe, 0xc0, 0xaf}, 1024)),
+		"ok" + string([]byte{0xff, 0xfe}) + "<>&\x00\u2028" + string(bytes.Repeat([]byte{0xed, 0xa0, 0x80}, 100)),
+	}
+	for _, maxEncoded := range []int{8, 16, 64, 1024, rexWriteMaxEncodedBytes} {
+		for idx, in := range inputs {
+			chunks := rexSplitWriteChunks(in, maxEncoded)
+			var reassembled strings.Builder
+			for ci, ch := range chunks {
+				if len(ch) == 0 {
+					t.Fatalf("input[%d] max=%d chunk[%d] is empty", idx, maxEncoded, ci)
+				}
+				enc, err := json.Marshal(ch)
+				if err != nil {
+					t.Fatalf("input[%d] max=%d chunk[%d] json.Marshal: %v", idx, maxEncoded, ci, err)
+				}
+				if len(enc) > maxEncoded {
+					t.Fatalf("input[%d] max=%d chunk[%d] len(json.Marshal)=%d > %d", idx, maxEncoded, ci, len(enc), maxEncoded)
+				}
+				reassembled.WriteString(ch)
+			}
+			if reassembled.String() != in {
+				t.Fatalf("input[%d] max=%d reassembly mismatch", idx, maxEncoded)
+			}
+		}
+	}
+}
+
+func TestSyncOutputStripperMaxPendingBoundaryInvariance(t *testing.T) {
+	t.Parallel()
+	// 3 bytes ("\x1b[?") + (syncOutputMaxPending-8) zeros + ";2026" (5 bytes) + "h" = 65 bytes.
+	in := append([]byte("\x1b[?"), bytes.Repeat([]byte{'0'}, syncOutputMaxPending-8)...)
+	in = append(in, []byte(";2026h")...)
+
+	var sOne syncOutputStripper
+	want := append(sOne.Feed(in), sOne.Flush()...)
+
+	for _, split := range []int{1, 3, syncOutputMaxPending - 1, syncOutputMaxPending} {
+		var s syncOutputStripper
+		var got []byte
+		for off := 0; off < len(in); off += split {
+			end := min(off+split, len(in))
+			got = append(got, s.Feed(in[off:end])...)
+			if len(s.pending) > syncOutputMaxPending {
+				t.Fatalf("split=%d: len(pending)=%d > %d", split, len(s.pending), syncOutputMaxPending)
+			}
+		}
+		got = append(got, s.Flush()...)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("split=%d chunk mismatch:\n got=%q\nwant=%q", split, got, want)
+		}
+	}
+}

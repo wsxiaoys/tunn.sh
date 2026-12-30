@@ -126,6 +126,9 @@ func csiReportLen(p []byte) int {
 // jsonEscapedRuneLen returns the byte length of r when JSON-encoded by
 // encoding/json inside a string literal.
 func jsonEscapedRuneLen(r rune, size int) int {
+	if r == utf8.RuneError && size == 1 {
+		return 6 // encoding/json replaces each invalid UTF-8 byte with \ufffd
+	}
 	switch r {
 	case '"', '\\':
 		return 2
@@ -133,14 +136,14 @@ func jsonEscapedRuneLen(r rune, size int) int {
 		return 6 // encoding/json escapes HTML chars and line/paragraph separators as \uXXXX
 	}
 	if r < 0x20 {
-		return 6 // \u00XX (worst-case upper bound; \n/\r/\t are 2, still <= 6)
+		return 6 // \u00XX (worst-case upper bound; \b/\f/\n/\r/\t are 2, still <= 6)
 	}
 	return size
 }
 
 // rexSplitWriteChunks splits s into non-empty substrings whose JSON-encoded
-// length each fits within maxEncoded bytes, without splitting multi-byte UTF-8
-// runes.
+// length (including surrounding quotes) each fits within maxEncoded bytes,
+// without splitting multi-byte UTF-8 runes.
 func rexSplitWriteChunks(s string, maxEncoded int) []string {
 	if len(s) == 0 {
 		return nil
@@ -150,14 +153,14 @@ func rexSplitWriteChunks(s string, maxEncoded int) []string {
 	}
 	var chunks []string
 	start := 0
-	encLen := 0
+	encLen := 2 // surrounding JSON quotes
 	for i := 0; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		rl := jsonEscapedRuneLen(r, size)
-		if encLen > 0 && encLen+rl > maxEncoded {
+		if encLen > 2 && encLen+rl > maxEncoded {
 			chunks = append(chunks, s[start:i])
 			start = i
-			encLen = 0
+			encLen = 2
 		}
 		encLen += rl
 		i += size
