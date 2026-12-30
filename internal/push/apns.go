@@ -189,10 +189,6 @@ func NewAPNs(cfg Config) (*APNs, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	ttl := cfg.JWTTTL
-	if ttl <= 0 {
-		ttl = defaultJWTTTL
-	}
 	return &APNs{
 		keyID:    cfg.KeyID,
 		teamID:   cfg.TeamID,
@@ -201,8 +197,22 @@ func NewAPNs(cfg Config) (*APNs, error) {
 		baseURL:  strings.TrimRight(cfg.BaseURL, "/"),
 		client:   client,
 		now:      nowFn,
-		jwtTTL:   ttl,
+		jwtTTL:   defaultPositive(cfg.JWTTTL, defaultJWTTTL),
 	}, nil
+}
+
+// decodeCompactBase64 strips ASCII whitespace and decodes standard or raw base64.
+func decodeCompactBase64(raw string) ([]byte, error) {
+	compact := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, raw)
+	if dec, err := base64.StdEncoding.DecodeString(compact); err == nil {
+		return dec, nil
+	}
+	return base64.RawStdEncoding.DecodeString(compact)
 }
 
 // parseP8Key accepts either raw PEM PKCS#8 content or base64-encoded PEM.
@@ -210,21 +220,10 @@ func parseP8Key(raw string) (*ecdsa.PrivateKey, error) {
 	raw = strings.TrimSpace(raw)
 	pemBytes := []byte(raw)
 	if !strings.HasPrefix(raw, "-----BEGIN") {
-		// Strip embedded whitespace/newlines before base64 decoding.
-		compact := strings.Map(func(r rune) rune {
-			if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
-				return -1
-			}
-			return r
-		}, raw)
-		dec, err := base64.StdEncoding.DecodeString(compact)
-		if err != nil {
-			dec, err = base64.RawStdEncoding.DecodeString(compact)
-			if err != nil {
-				return nil, fmt.Errorf("push: decode APNs p8 key: %w", err)
-			}
+		var err error
+		if pemBytes, err = decodeCompactBase64(raw); err != nil {
+			return nil, fmt.Errorf("push: decode APNs p8 key: %w", err)
 		}
-		pemBytes = dec
 	}
 	block, _ := pem.Decode(pemBytes)
 	if block == nil {
@@ -323,21 +322,53 @@ type apnsLiveContent struct {
 	Done    int `json:"done"`
 }
 
-// Push sends one sealed alert envelope to ep via APNs. The caller must have
-// already trimmed env.Keys to contain only ep.FP.
-func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error {
+func validateAlertPush(ep Endpoint, env *proto.AlertEnvelope) (string, error) {
 	if env == nil {
-		return errors.New("push: nil alert envelope")
+		return "", errors.New("push: nil alert envelope")
+	}
+	if ep.FP == "" || ep.Token == "" {
+		return "", errors.New("push: endpoint missing fingerprint or token")
+	}
+	if len(env.Keys) != 1 {
+		return "", fmt.Errorf("push: envelope must carry exactly 1 recipient key, got %d", len(env.Keys))
+	}
+	wrappedKey, ok := env.Keys[ep.FP]
+	if !ok || wrappedKey == "" {
+		return "", errors.New("push: envelope key does not match endpoint fingerprint")
+	}
+	return wrappedKey, nil
+}
+
+func validateDismissPush(ep Endpoint, d *proto.AlertDismiss) error {
+	if !proto.AlertDismissWithinCap(d) {
+		return errors.New("push: invalid alert dismiss")
 	}
 	if ep.FP == "" || ep.Token == "" {
 		return errors.New("push: endpoint missing fingerprint or token")
 	}
-	if len(env.Keys) != 1 {
-		return fmt.Errorf("push: envelope must carry exactly 1 recipient key, got %d", len(env.Keys))
+	return nil
+}
+
+func validateLivePush(ep Endpoint, summary LiveSummary, now func() time.Time) (time.Time, error) {
+	if ep.FP == "" || ep.Token == "" {
+		return time.Time{}, errors.New("push: endpoint missing fingerprint or token")
 	}
-	wrappedKey, ok := env.Keys[ep.FP]
-	if !ok || wrappedKey == "" {
-		return errors.New("push: envelope key does not match endpoint fingerprint")
+	if !validLiveEvent(summary.Event) {
+		return time.Time{}, fmt.Errorf("push: unsupported live event %q", summary.Event)
+	}
+	ts := summary.Timestamp
+	if ts.IsZero() {
+		ts = now()
+	}
+	return ts.UTC(), nil
+}
+
+// Push sends one sealed alert envelope to ep via APNs. The caller must have
+// already trimmed env.Keys to contain only ep.FP.
+func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error {
+	wrappedKey, err := validateAlertPush(ep, env)
+	if err != nil {
+		return err
 	}
 
 	body, err := json.Marshal(apnsPayload{
@@ -369,11 +400,8 @@ func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) 
 // Dismiss sends a silent background APNs push instructing the paired app to
 // withdraw any delivered notification matching d.ID.
 func (a *APNs) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error {
-	if !proto.AlertDismissWithinCap(d) {
-		return errors.New("push: invalid alert dismiss")
-	}
-	if ep.FP == "" || ep.Token == "" {
-		return errors.New("push: endpoint missing fingerprint or token")
+	if err := validateDismissPush(ep, d); err != nil {
+		return err
 	}
 
 	collapseID := "dismiss:" + d.ID
@@ -402,17 +430,10 @@ func (a *APNs) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) 
 // PushLive sends a desensitized Live Activity start, update, or end push to ep
 // via APNs HTTP/2 using the `.push-type.liveactivity` topic.
 func (a *APNs) PushLive(ctx context.Context, ep Endpoint, summary LiveSummary) error {
-	if ep.FP == "" || ep.Token == "" {
-		return errors.New("push: endpoint missing fingerprint or token")
+	ts, err := validateLivePush(ep, summary, a.now)
+	if err != nil {
+		return err
 	}
-	if !validLiveEvent(summary.Event) {
-		return fmt.Errorf("push: unsupported live event %q", summary.Event)
-	}
-	ts := summary.Timestamp
-	if ts.IsZero() {
-		ts = a.now()
-	}
-	ts = ts.UTC()
 
 	aps := apsLiveBody{
 		Timestamp: ts.Unix(),

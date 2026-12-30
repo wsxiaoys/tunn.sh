@@ -132,11 +132,6 @@ func NewFCM(cfg FCMConfig) (*FCM, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	margin := cfg.TokenMargin
-	if margin <= 0 {
-		margin = defaultFCMTokenMargin
-	}
-
 	return &FCM{
 		projectID:   projectID,
 		clientEmail: clientEmail,
@@ -145,7 +140,7 @@ func NewFCM(cfg FCMConfig) (*FCM, error) {
 		tokenURL:    tokenURL,
 		client:      client,
 		now:         nowFn,
-		tokenMargin: margin,
+		tokenMargin: defaultPositive(cfg.TokenMargin, defaultFCMTokenMargin),
 	}, nil
 }
 
@@ -157,20 +152,10 @@ func parseFCMServiceAccount(raw string) (fcmServiceAccount, error) {
 	}
 	jsonBytes := []byte(raw)
 	if !strings.HasPrefix(raw, "{") {
-		compact := strings.Map(func(r rune) rune {
-			if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
-				return -1
-			}
-			return r
-		}, raw)
-		dec, err := base64.StdEncoding.DecodeString(compact)
-		if err != nil {
-			dec, err = base64.RawStdEncoding.DecodeString(compact)
-			if err != nil {
-				return fcmServiceAccount{}, fmt.Errorf("push: decode FCM service account JSON: %w", err)
-			}
+		var err error
+		if jsonBytes, err = decodeCompactBase64(raw); err != nil {
+			return fcmServiceAccount{}, fmt.Errorf("push: decode FCM service account JSON: %w", err)
 		}
-		jsonBytes = dec
 	}
 	var sa fcmServiceAccount
 	if err := json.Unmarshal(jsonBytes, &sa); err != nil {
@@ -267,18 +252,9 @@ type fcmErrorResp struct {
 // Push sends one sealed data-only alert envelope to ep via FCM HTTP v1.
 // The caller must have already trimmed env.Keys to contain only ep.FP.
 func (f *FCM) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error {
-	if env == nil {
-		return errors.New("push: nil alert envelope")
-	}
-	if ep.FP == "" || ep.Token == "" {
-		return errors.New("push: endpoint missing fingerprint or token")
-	}
-	if len(env.Keys) != 1 {
-		return fmt.Errorf("push: envelope must carry exactly 1 recipient key, got %d", len(env.Keys))
-	}
-	wrappedKey, ok := env.Keys[ep.FP]
-	if !ok || wrappedKey == "" {
-		return errors.New("push: envelope key does not match endpoint fingerprint")
+	wrappedKey, err := validateAlertPush(ep, env)
+	if err != nil {
+		return err
 	}
 
 	body, err := json.Marshal(fcmRequest{
@@ -307,11 +283,8 @@ func (f *FCM) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) e
 // Dismiss sends a data-only FCM HTTP v1 message instructing the paired Android
 // app to withdraw any delivered notification matching d.ID.
 func (f *FCM) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error {
-	if !proto.AlertDismissWithinCap(d) {
-		return errors.New("push: invalid alert dismiss")
-	}
-	if ep.FP == "" || ep.Token == "" {
-		return errors.New("push: endpoint missing fingerprint or token")
+	if err := validateDismissPush(ep, d); err != nil {
+		return err
 	}
 
 	body, err := json.Marshal(fcmRequest{
@@ -340,17 +313,10 @@ func (f *FCM) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) e
 // HTTP v1 so the paired Android app can render or clear its ongoing status
 // notification.
 func (f *FCM) PushLive(ctx context.Context, ep Endpoint, summary LiveSummary) error {
-	if ep.FP == "" || ep.Token == "" {
-		return errors.New("push: endpoint missing fingerprint or token")
+	ts, err := validateLivePush(ep, summary, f.now)
+	if err != nil {
+		return err
 	}
-	if !validLiveEvent(summary.Event) {
-		return fmt.Errorf("push: unsupported live event %q", summary.Event)
-	}
-	ts := summary.Timestamp
-	if ts.IsZero() {
-		ts = f.now()
-	}
-	ts = ts.UTC()
 
 	priority := "normal"
 	if summary.HighPriority || summary.Event == LiveEventEnd {
