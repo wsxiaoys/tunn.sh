@@ -319,30 +319,6 @@ typedef TunnTunSetStatusCallbackDart =
     void Function(
       Pointer<NativeFunction<Void Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>>,
     );
-typedef TunnTunStartNative =
-    Pointer<Utf8> Function(
-      Int,
-      Int,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-    );
-typedef TunnTunStartDart =
-    Pointer<Utf8> Function(
-      int,
-      int,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-    );
 typedef TunnTunStartJsonNative =
     Pointer<Utf8> Function(
       Int,
@@ -604,11 +580,6 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnTunSetStatusCallbackNative, TunnTunSetStatusCallbackDart>('tunn_tun_set_status_callback');
 
   TunnTunSetStatusCallbackDart? tryLookupTunnTunSetStatusCallback() => _tryLookup(lookupTunnTunSetStatusCallback);
-
-  TunnTunStartDart lookupTunnTunStart() =>
-      _lib.lookupFunction<TunnTunStartNative, TunnTunStartDart>('tunn_tun_start');
-
-  TunnTunStartDart? tryLookupTunnTunStart() => _tryLookup(lookupTunnTunStart);
 
   TunnTunStartJsonDart lookupTunnTunStartJson() =>
       _lib.lookupFunction<TunnTunStartJsonNative, TunnTunStartJsonDart>('tunn_tun_start_json');

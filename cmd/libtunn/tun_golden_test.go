@@ -135,7 +135,7 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 		NodesJSON: []tunFFINodesJSONContract{
 			{
 				Name:        "multiple_nodes",
-				Description: "tunn_tun_start and tunn_tun_update_nodes nodesJSON input array",
+				Description: "tunn_tun_update_nodes nodesJSON input array",
 				Nodes: []exitdial.NodeEntry{
 					{Name: "tokyo", HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestTokyoHostKey"},
 					{Name: "london", HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestLondonHostKey"},
@@ -155,7 +155,7 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 		Start: []tunFFIContractRow{
 			{
 				Name:        "connected_direct_wan",
-				Description: "tunn_tun_start / tunn_tun_start_json succeeded with exit node over direct-wan",
+				Description: "tunn_tun_start_json succeeded with exit node over direct-wan",
 				ExpectOK:    true,
 				Wire: mustRawJSON(t, tunStartReply{
 					OK:     true,
@@ -167,7 +167,7 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 			},
 			{
 				Name:        "idle_without_exit",
-				Description: "tunn_tun_start / tunn_tun_start_json succeeded with no exit node selected yet",
+				Description: "tunn_tun_start_json succeeded with no exit node selected yet",
 				ExpectOK:    true,
 				Wire: mustRawJSON(t, tunStartReply{
 					OK:     true,
@@ -179,7 +179,7 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 			},
 			{
 				Name:        "error_dial_failed",
-				Description: "tunn_tun_start / tunn_tun_start_json returned an error envelope",
+				Description: "tunn_tun_start_json returned an error envelope",
 				ExpectOK:    false,
 				Wire:        mustRawJSON(t, errorReply{Error: "dial failed"}),
 			},

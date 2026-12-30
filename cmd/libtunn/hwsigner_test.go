@@ -715,7 +715,7 @@ func TestHardwareSignerAllLibtunnSurfaces(t *testing.T) {
 		}
 	})
 
-	// 7. tun (tunStart) passes P-256 hardware signer into tunsession / tnet.Config.
+	// 7. tun (tunStartJSON) passes P-256 hardware signer into tunsession / tnet.Config.
 	t.Run("tun", func(t *testing.T) {
 		origOpenTUN := openTUNFromFD
 		origCloseFD := closeOwnedTUNFD
@@ -737,27 +737,27 @@ func TestHardwareSignerAllLibtunnSurfaces(t *testing.T) {
 			return &fakeTunClient{}, nil
 		}
 
-		nodes := `[{"name":"tokyo","host_key":"` + hostKeyLine + `"}]`
-		reply := decodeReply(t, tunStart(42, 1360, "tunn.sh:22", hw1.spec, hostKeyLine, nodes, "", "", ""))
+		cfgJSON := `{"mtu":1360,"relay":"tunn.sh:22","host_key":"` + hostKeyLine + `","nodes":[{"name":"tokyo","host_key":"` + hostKeyLine + `"}]}`
+		reply := decodeReply(t, tunStartJSON(42, hw1.spec, cfgJSON))
 		id, _ := reply["id"].(string)
 		if id == "" {
-			t.Fatalf("tunStart(hw1) = %v, want id", reply)
+			t.Fatalf("tunStartJSON(hw1) = %v, want id", reply)
 		}
 		t.Cleanup(func() { _ = tunStop(id) })
 		if capturedCfg.Signer == nil || ssh.FingerprintSHA256(capturedCfg.Signer.PublicKey()) != ssh.FingerprintSHA256(hw1.pub) {
-			t.Fatalf("tunStart tnet.Config.Signer mismatch: %v", capturedCfg.Signer)
+			t.Fatalf("tunStartJSON tnet.Config.Signer mismatch: %v", capturedCfg.Signer)
 		}
 		sig, err := capturedCfg.Signer.Sign(rand.Reader, []byte("tun-auth"))
 		if err != nil || hw1.pub.Verify([]byte("tun-auth"), sig) != nil {
-			t.Fatalf("tunStart signer Sign/Verify failed: %v", err)
+			t.Fatalf("tunStartJSON signer Sign/Verify failed: %v", err)
 		}
 
 		// Fail-closed when hardware callback is unset, and owned fd MUST be closed!
 		setHardwareSignerCallback(nil)
 		closedFDs = nil
-		errReply := decodeReply(t, tunStart(99, 1360, "tunn.sh:22", hw1.spec, hostKeyLine, nodes, "", "", ""))
+		errReply := decodeReply(t, tunStartJSON(99, hw1.spec, cfgJSON))
 		if errReply["error"] == nil {
-			t.Fatalf("tunStart without callback = %v, want error", errReply)
+			t.Fatalf("tunStartJSON without callback = %v, want error", errReply)
 		}
 		if len(closedFDs) != 1 || closedFDs[0] != 99 {
 			t.Fatalf("closedFDs = %v, want [99] (owned fd must be closed on error)", closedFDs)

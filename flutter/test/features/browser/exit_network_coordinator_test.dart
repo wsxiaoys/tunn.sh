@@ -7,6 +7,7 @@ import 'package:tunn_app/features/browser/presentation/browser_library_state.dar
 import 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
 import 'package:tunn_app/features/browser/presentation/browser_tab_state.dart';
 import 'package:tunn_app/features/browser/presentation/exit_network_coordinator.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 import '../../support/vpn_doubles.dart';
 import 'browser_test_support.dart';
@@ -563,6 +564,394 @@ void main() {
 
           coordinator.dispose();
           unawaited(vpn.close());
+          async.flushMicrotasks();
+        });
+      },
+    );
+  });
+
+  group('ExitNetworkCoordinator VPN updateNodes deduplication', () {
+    test(
+      'skips redundant updateNodes IPC on unchanged refreshes and sends on diff, restart, or retry after error',
+      () {
+        fakeAsync((async) {
+          final h = _createHarness(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+              exitNodeName: 'tokyo',
+              exitStatus: 'direct-wan',
+            ),
+          );
+          async.flushMicrotasks();
+
+          const initialNodes = <RoomNode>[
+            RoomNode(
+              name: 'tokyo',
+              status: NodeStatus.online,
+              relay: true,
+              hostKey: 'ssh-ed25519 TOKYO-1',
+            ),
+            RoomNode(
+              name: 'london',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 LONDON-1',
+            ),
+          ];
+
+          // Hydrated running VPN receives initial node sync once.
+          h.coordinator.onNodesUpdated(initialNodes);
+          async.flushMicrotasks();
+          expect(h.vpn.updateNodesCalls, hasLength(1));
+
+          // Identical refresh (and non-wire field change like NodeStatus/relay)
+          // must NOT wake up PacketTunnel / Android VPN via updateNodes.
+          h.coordinator.onNodesUpdated(initialNodes);
+          h.coordinator.onNodesUpdated(const <RoomNode>[
+            RoomNode(
+              name: 'tokyo',
+              status: NodeStatus.offline,
+              hostKey: 'ssh-ed25519 TOKYO-1',
+            ),
+            RoomNode(
+              name: 'london',
+              status: NodeStatus.online,
+              relay: true,
+              hostKey: 'ssh-ed25519 LONDON-1',
+            ),
+          ]);
+          async.flushMicrotasks();
+          expect(h.vpn.updateNodesCalls, hasLength(1));
+
+          // Host-key rotation or membership change pushes exactly one update.
+          const rotatedNodes = <RoomNode>[
+            RoomNode(
+              name: 'tokyo',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 TOKYO-2',
+            ),
+            RoomNode(
+              name: 'london',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 LONDON-1',
+            ),
+          ];
+          h.coordinator.onNodesUpdated(rotatedNodes);
+          async.flushMicrotasks();
+          expect(h.vpn.updateNodesCalls, hasLength(2));
+          expect(h.vpn.updateNodesCalls.last, [
+            {'name': 'tokyo', 'host_key': 'ssh-ed25519 TOKYO-2'},
+            {'name': 'london', 'host_key': 'ssh-ed25519 LONDON-1'},
+          ]);
+
+          // Failed updateNodes resets dedup cache so the next refresh retries.
+          h.vpn.onUpdateNodes = (_) =>
+              Future<void>.error(StateError('ipc err'));
+          const addedNodes = <RoomNode>[
+            RoomNode(
+              name: 'tokyo',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 TOKYO-2',
+            ),
+            RoomNode(
+              name: 'london',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 LONDON-1',
+            ),
+            RoomNode(
+              name: 'gpu',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 GPU-1',
+            ),
+          ];
+          h.coordinator.onNodesUpdated(addedNodes);
+          async.flushMicrotasks();
+          expect(h.vpn.updateNodesCalls, hasLength(3));
+
+          h.vpn.onUpdateNodes = null;
+          h.coordinator.onNodesUpdated(addedNodes);
+          async.flushMicrotasks();
+          expect(h.vpn.updateNodesCalls, hasLength(4));
+
+          // Subsequent identical refresh after retry succeeds is suppressed.
+          h.coordinator.onNodesUpdated(addedNodes);
+          async.flushMicrotasks();
+          expect(h.vpn.updateNodesCalls, hasLength(4));
+
+          // OS disconnect + reconnect clears dedup cache so nodes re-sync once.
+          h.vpn.emit(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.disconnected,
+              profileInstalled: true,
+            ),
+          );
+          async.flushMicrotasks();
+          h.vpn.emit(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+            ),
+          );
+          async.flushMicrotasks();
+
+          h.coordinator.onNodesUpdated(addedNodes);
+          async.flushMicrotasks();
+          expect(h.vpn.updateNodesCalls, hasLength(5));
+
+          h.coordinator.dispose();
+          unawaited(h.vpn.close());
+          async.flushMicrotasks();
+        });
+      },
+    );
+
+    test(
+      'VPN start seeds synced node baseline so unchanged refresh right after start is skipped',
+      () {
+        fakeAsync((async) {
+          final vpn = FakeSystemVpnService(
+            currentState: const SystemVpnSnapshot(
+              status: SystemVpnStatus.disconnected,
+              profileInstalled: true,
+            ),
+          );
+          final proxyState = BrowserProxyState();
+          final coordinator = ExitNetworkCoordinator(
+            proxyState: proxyState,
+            tabState: BrowserTabState(),
+            libraryState: BrowserLibraryState(),
+            systemVpn: vpn,
+            buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+              relay: 'tunn.sh',
+              keyPem: 'KEY',
+              relayHostKey: 'HK',
+              nodes: const [
+                {'name': 'tokyo', 'host_key': 'ssh-ed25519 TOKYO-1'},
+              ],
+              exitNode: exitNode,
+            ),
+          );
+          async.flushMicrotasks();
+
+          unawaited(coordinator.toggleVpnMode(true));
+          async.flushMicrotasks();
+          expect(vpn.startCalls, hasLength(1));
+          expect(vpn.updateNodesCalls, isEmpty);
+
+          // Same nodes already passed to start(): no redundant updateNodes IPC.
+          coordinator.onNodesUpdated(const <RoomNode>[
+            RoomNode(
+              name: 'tokyo',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 TOKYO-1',
+            ),
+          ]);
+          async.flushMicrotasks();
+          expect(vpn.updateNodesCalls, isEmpty);
+
+          // Stopping and restarting with the same nodes still skips unchanged,
+          // while a real change pushes once.
+          coordinator.onNodesUpdated(const <RoomNode>[
+            RoomNode(
+              name: 'tokyo',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 TOKYO-1',
+            ),
+            RoomNode(
+              name: 'gpu',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 GPU-1',
+            ),
+          ]);
+          async.flushMicrotasks();
+          expect(vpn.updateNodesCalls, hasLength(1));
+
+          coordinator.dispose();
+          unawaited(vpn.close());
+          async.flushMicrotasks();
+        });
+      },
+    );
+  });
+
+  group('ExitNetworkCoordinator VPN connected side-effect rollback', () {
+    test(
+      'OS disconnect during in-flight setRoutePolicy rolls back on both success and error without restarting VPN',
+      () {
+        fakeAsync((async) {
+          // Case 1: RPC succeeds after OS disconnect with existing vpnLastError.
+          final h1 = _createHarness(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+              exitNodeName: 'tokyo',
+              exitStatus: 'direct-wan',
+            ),
+          );
+          async.flushMicrotasks();
+
+          final policyCompleter1 = Completer<void>();
+          h1.vpn.onSetRoutePolicy = (_) => policyCompleter1.future;
+          h1.coordinator.setExitRoute('bypass:86');
+          async.flushMicrotasks();
+          expect(h1.vpn.setRoutePolicyCalls, ['bypass:86']);
+
+          h1.vpn.emit(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.disconnected,
+              profileInstalled: true,
+              lastError: 'os revoked tunnel',
+            ),
+          );
+          async.flushMicrotasks();
+          policyCompleter1.complete();
+          async.flushMicrotasks();
+
+          expect(h1.proxyState.vpnModeEnabled, isFalse);
+          expect(h1.proxyState.exitNodeName, isNull);
+          expect(h1.proxyState.observed.vpnLastError, 'os revoked tunnel');
+          expect(h1.vpn.startCalls, isEmpty);
+
+          h1.coordinator.dispose();
+          unawaited(h1.vpn.close());
+          async.flushMicrotasks();
+
+          // Case 2: RPC rejects after OS disconnect with no snapshot lastError ->
+          // falls back to formatted RPC error and rolls back without restarting.
+          final h2 = _createHarness(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+              exitNodeName: 'tokyo',
+              exitStatus: 'direct-wan',
+            ),
+          );
+          async.flushMicrotasks();
+
+          final policyCompleter2 = Completer<void>();
+          h2.vpn.onSetRoutePolicy = (_) => policyCompleter2.future;
+          h2.coordinator.setExitRoute('only:86');
+          async.flushMicrotasks();
+
+          h2.vpn.emit(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.disconnected,
+              profileInstalled: true,
+            ),
+          );
+          async.flushMicrotasks();
+          policyCompleter2.completeError(StateError('policy ipc broken'));
+          async.flushMicrotasks();
+
+          expect(h2.proxyState.vpnModeEnabled, isFalse);
+          expect(h2.proxyState.exitNodeName, isNull);
+          expect(
+            h2.proxyState.observed.vpnLastError,
+            contains('policy ipc broken'),
+          );
+          expect(h2.vpn.startCalls, isEmpty);
+
+          h2.coordinator.dispose();
+          unawaited(h2.vpn.close());
+          async.flushMicrotasks();
+        });
+      },
+    );
+
+    test(
+      'OS disconnect during in-flight setRewriteHosts rolls back on both success and error, while running error keeps VPN enabled',
+      () {
+        fakeAsync((async) {
+          // Case 1: OS disconnects while setRewriteHosts is in flight, then RPC resolves.
+          final h1 = _createHarness(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+              exitNodeName: 'tokyo',
+              exitStatus: 'direct-wan',
+            ),
+          );
+          final rewriteCompleter1 = Completer<void>();
+          h1.vpn.onSetRewriteHosts = (_) => rewriteCompleter1.future;
+          async.flushMicrotasks();
+          expect(h1.vpn.setRewriteHostsCalls, hasLength(1));
+
+          h1.vpn.emit(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.disconnected,
+              profileInstalled: true,
+              lastError: 'tunnel crashed',
+            ),
+          );
+          async.flushMicrotasks();
+          rewriteCompleter1.complete();
+          async.flushMicrotasks();
+
+          expect(h1.proxyState.vpnModeEnabled, isFalse);
+          expect(h1.proxyState.exitNodeName, isNull);
+          expect(h1.proxyState.observed.vpnLastError, 'tunnel crashed');
+          expect(h1.proxyState.observed.rewriteHostsSyncedForVpn, isFalse);
+          expect(h1.vpn.startCalls, isEmpty);
+
+          h1.coordinator.dispose();
+          unawaited(h1.vpn.close());
+          async.flushMicrotasks();
+
+          // Case 2: OS disconnects while setRewriteHosts is in flight, then RPC rejects.
+          final h2 = _createHarness(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+              exitNodeName: 'tokyo',
+              exitStatus: 'direct-wan',
+            ),
+          );
+          final rewriteCompleter2 = Completer<void>();
+          h2.vpn.onSetRewriteHosts = (_) => rewriteCompleter2.future;
+          async.flushMicrotasks();
+          expect(h2.vpn.setRewriteHostsCalls, hasLength(1));
+
+          h2.vpn.emit(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.disconnected,
+              profileInstalled: true,
+            ),
+          );
+          async.flushMicrotasks();
+          rewriteCompleter2.completeError(StateError('rewrite ipc broken'));
+          async.flushMicrotasks();
+
+          expect(h2.proxyState.vpnModeEnabled, isFalse);
+          expect(
+            h2.proxyState.observed.vpnLastError,
+            contains('rewrite ipc broken'),
+          );
+          expect(h2.vpn.startCalls, isEmpty);
+
+          h2.coordinator.dispose();
+          unawaited(h2.vpn.close());
+          async.flushMicrotasks();
+
+          // Case 3: setRewriteHosts rejects while VPN remains running ->
+          // keeps VPN enabled (no disconnect rollback).
+          final h3 = _createHarness(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+              exitNodeName: 'tokyo',
+              exitStatus: 'direct-wan',
+            ),
+          );
+          h3.vpn.onSetRewriteHosts = (_) =>
+              Future<void>.error(StateError('transient rewrite err'));
+          async.flushMicrotasks();
+
+          expect(h3.proxyState.vpnModeEnabled, isTrue);
+          expect(h3.proxyState.observed.isVpnRunning, isTrue);
+          expect(h3.proxyState.observed.rewriteHostsSyncedForVpn, isFalse);
+
+          h3.coordinator.dispose();
+          unawaited(h3.vpn.close());
           async.flushMicrotasks();
         });
       },

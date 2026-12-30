@@ -102,11 +102,6 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
-		"tunn_tun_start": func() string {
-			p := tunn_tun_start(0, 0, nil, nil, nil, nil, nil, nil, nil)
-			defer tunn_dial_free(p)
-			return cGoString(p)
-		},
 		"tunn_tun_stop": func() string {
 			p := tunn_tun_stop(nil)
 			defer tunn_dial_free(p)

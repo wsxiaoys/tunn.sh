@@ -109,16 +109,6 @@ typedef void (*tunn_tun_set_protect_callback_fn)(tunn_protect_fd_fn fn);
 typedef char *(*tunn_tun_set_rewrite_hosts_fn)(const char *id, const char *originsJSON);
 typedef char *(*tunn_tun_set_route_policy_fn)(const char *id, const char *policy);
 typedef void (*tunn_tun_set_status_callback_fn)(tunn_tun_status_cb_fn fn);
-typedef char *(*tunn_tun_start_fn)(
-    int fd,
-    int mtu,
-    const char *relay,
-    const char *keyPEM,
-    const char *hostKeyLine,
-    const char *nodesJSON,
-    const char *exitNode,
-    const char *routePolicy,
-    const char *upstreamDNS);
 typedef char *(*tunn_tun_start_json_fn)(int fd, const char *keyPEM, const char *configJSON);
 typedef char *(*tunn_tun_status_fn)(const char *id);
 typedef char *(*tunn_tun_stop_fn)(const char *id);
@@ -171,7 +161,6 @@ typedef struct {
     tunn_tun_set_rewrite_hosts_fn tunn_tun_set_rewrite_hosts;
     tunn_tun_set_route_policy_fn tunn_tun_set_route_policy;
     tunn_tun_set_status_callback_fn tunn_tun_set_status_callback;
-    tunn_tun_start_fn tunn_tun_start;
     tunn_tun_start_json_fn tunn_tun_start_json;
     tunn_tun_status_fn tunn_tun_status;
     tunn_tun_stop_fn tunn_tun_stop;
@@ -228,7 +217,6 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
     out->tunn_tun_set_rewrite_hosts = (tunn_tun_set_rewrite_hosts_fn)dlsym(handle, "tunn_tun_set_rewrite_hosts");
     out->tunn_tun_set_route_policy = (tunn_tun_set_route_policy_fn)dlsym(handle, "tunn_tun_set_route_policy");
     out->tunn_tun_set_status_callback = (tunn_tun_set_status_callback_fn)dlsym(handle, "tunn_tun_set_status_callback");
-    out->tunn_tun_start = (tunn_tun_start_fn)dlsym(handle, "tunn_tun_start");
     out->tunn_tun_start_json = (tunn_tun_start_json_fn)dlsym(handle, "tunn_tun_start_json");
     out->tunn_tun_status = (tunn_tun_status_fn)dlsym(handle, "tunn_tun_status");
     out->tunn_tun_stop = (tunn_tun_stop_fn)dlsym(handle, "tunn_tun_stop");
@@ -280,7 +268,6 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
         out->tunn_tun_set_rewrite_hosts != NULL &&
         out->tunn_tun_set_route_policy != NULL &&
         out->tunn_tun_set_status_callback != NULL &&
-        out->tunn_tun_start != NULL &&
         out->tunn_tun_start_json != NULL &&
         out->tunn_tun_status != NULL &&
         out->tunn_tun_stop != NULL &&
@@ -299,7 +286,6 @@ typedef struct {
     tunn_tun_set_rewrite_hosts_fn tunn_tun_set_rewrite_hosts;
     tunn_tun_set_route_policy_fn tunn_tun_set_route_policy;
     tunn_tun_set_status_callback_fn tunn_tun_set_status_callback;
-    tunn_tun_start_fn tunn_tun_start;
     tunn_tun_start_json_fn tunn_tun_start_json;
     tunn_tun_status_fn tunn_tun_status;
     tunn_tun_stop_fn tunn_tun_stop;
@@ -321,7 +307,6 @@ static inline bool tunn_ffi_resolve_tun(void *handle, tunn_tun_ffi_bindings_t *o
     out->tunn_tun_set_rewrite_hosts = (tunn_tun_set_rewrite_hosts_fn)dlsym(handle, "tunn_tun_set_rewrite_hosts");
     out->tunn_tun_set_route_policy = (tunn_tun_set_route_policy_fn)dlsym(handle, "tunn_tun_set_route_policy");
     out->tunn_tun_set_status_callback = (tunn_tun_set_status_callback_fn)dlsym(handle, "tunn_tun_set_status_callback");
-    out->tunn_tun_start = (tunn_tun_start_fn)dlsym(handle, "tunn_tun_start");
     out->tunn_tun_start_json = (tunn_tun_start_json_fn)dlsym(handle, "tunn_tun_start_json");
     out->tunn_tun_status = (tunn_tun_status_fn)dlsym(handle, "tunn_tun_status");
     out->tunn_tun_stop = (tunn_tun_stop_fn)dlsym(handle, "tunn_tun_stop");
@@ -338,7 +323,6 @@ static inline bool tunn_ffi_resolve_tun(void *handle, tunn_tun_ffi_bindings_t *o
         out->tunn_tun_set_rewrite_hosts != NULL &&
         out->tunn_tun_set_route_policy != NULL &&
         out->tunn_tun_set_status_callback != NULL &&
-        out->tunn_tun_start != NULL &&
         out->tunn_tun_start_json != NULL &&
         out->tunn_tun_status != NULL &&
         out->tunn_tun_stop != NULL &&

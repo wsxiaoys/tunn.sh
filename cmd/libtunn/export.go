@@ -752,31 +752,6 @@ func tunn_tun_start_json(fd C.int, keyPEM, configJSON *C.char) *C.char {
 	return C.CString(tunStartJSON(int(fd), cGoString(keyPEM), cGoString(configJSON)))
 }
 
-// tunn_tun_start starts a pure-Go L3/L4 TUN engine on an existing OS TUN file
-// descriptor (e.g. from iOS NEPacketTunnelProvider or Android VpnService) and
-// returns:
-//
-//	{"ok":true,"id":"tun-1","node":"<exitNode>","status":"<status>","policy":"<policy>"}   on success
-//	{"error":"..."}                                                                        on failure
-//
-// Ownership of fd (> 0) transfers unconditionally to tunn_tun_start: Go closes
-// fd on every error path as well as when tunn_tun_stop is called, so native
-// callers (e.g. dup(utunFd) on iOS or detachFd() on Android) must NOT close fd
-// after invoking tunn_tun_start.
-//
-// When exitNode is non-empty, the exit node is selected before returning
-// (blocking up to 15s while dialing its QUIC transport). The caller owns the
-// returned string and frees it with tunn_dial_free.
-//
-//export tunn_tun_start
-func tunn_tun_start(fd C.int, mtu C.int, relay, keyPEM, hostKeyLine, nodesJSON, exitNode, routePolicy, upstreamDNS *C.char) *C.char {
-	return C.CString(tunStart(
-		int(fd), int(mtu),
-		cGoString(relay), cGoString(keyPEM), cGoString(hostKeyLine),
-		cGoString(nodesJSON), cGoString(exitNode), cGoString(routePolicy), cGoString(upstreamDNS),
-	))
-}
-
 // tunn_tun_stop idempotently stops and removes the TUN engine identified by id,
 // closing its gVisor stack, TUN device, exit client, and node dialer. Returns
 // {"ok":true}. The caller owns the returned string and frees it with
