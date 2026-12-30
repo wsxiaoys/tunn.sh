@@ -182,6 +182,8 @@ func TestTUNFakeIPActionExitEagerPipeliningAndRST(t *testing.T) {
 
 	dialStarted := make(chan struct{}, 4)
 	releaseDial := make(chan struct{})
+	refusedDialStarted := make(chan struct{}, 4)
+	releaseRefusedDial := make(chan struct{})
 	var failDial atomic.Bool
 
 	srv := &exit.Server{
@@ -190,6 +192,15 @@ func TestTUNFakeIPActionExitEagerPipeliningAndRST(t *testing.T) {
 		},
 		DialTCP: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
 			if failDial.Load() {
+				select {
+				case refusedDialStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseRefusedDial:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 				return nil, errors.New("outbound refused")
 			}
 			select {
@@ -264,7 +275,21 @@ func TestTUNFakeIPActionExitEagerPipeliningAndRST(t *testing.T) {
 		t.Fatalf("eager dialTCP(refused): %v", err)
 	}
 	defer conn2.Close()
-	_, _ = conn2.Write([]byte("GET / HTTP/1.1\r\n\r\n"))
+
+	select {
+	case <-refusedDialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("exit server never received refused pipelined TCPRequest")
+	}
+
+	// Pipeline the initial request before StatusErrDialFailed fires so the
+	// Write cannot race with the incoming TCP RST and consume gVisor's
+	// one-shot Endpoint.hardError (which would leave the subsequent Read
+	// observing io.EOF instead of ECONNRESET).
+	if _, err := conn2.Write([]byte("GET / HTTP/1.1\r\n\r\n")); err != nil {
+		t.Fatalf("Write pipelined payload before StatusErrDialFailed: %v", err)
+	}
+	close(releaseRefusedDial)
 
 	_ = conn2.SetReadDeadline(time.Now().Add(3 * time.Second))
 	var buf [64]byte
