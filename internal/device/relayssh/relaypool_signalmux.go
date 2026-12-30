@@ -615,7 +615,9 @@ func (m *relaySignalMux) stall(err error) {
 	}
 }
 
-// close tears down the session once.
+// close tears down the session once asynchronously so callers (stall,
+// relayConn.close, RelayPool.Reset/Close) never block on SSH_MSG_CHANNEL_CLOSE
+// over a blackholed socket before rc.client.Close() or pool.retire(rc) runs.
 func (m *relaySignalMux) close() {
 	m.closeOne.Do(func() {
 		// Close the SSH session channel directly instead of calling
@@ -624,7 +626,8 @@ func (m *relaySignalMux) close() {
 		// writeMu here could deadlock if a write is stalled on SSH flow control
 		// (remoteWin only unblocks once rc.client.Close() runs after m.close()).
 		if m.sess != nil {
-			_ = m.sess.Close()
+			sess := m.sess
+			go func() { _ = sess.Close() }()
 		}
 	})
 }
