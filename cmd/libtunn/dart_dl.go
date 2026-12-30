@@ -273,6 +273,44 @@ func dialStartDart(relay, target, port, keyPEM, hostKeyLine, room string, dartPo
 	)
 }
 
+// sshConnectDart is the testable Go implementation behind tunn_ssh_connect.
+func sshConnectDart(reqJSON string, dartPort int64, dartAPI unsafe.Pointer) string {
+	if dartPort == 0 {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh: invalid port"))
+	}
+	if dartAPI != nil {
+		if err := initDartAPI(dartAPI); err != nil {
+			return sshErrorJSON(sshErrInvalidRequest, err)
+		}
+	} else if !dartAPIReady() {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh: dart api not initialized"))
+	}
+	return sshConnect(
+		reqJSON,
+		func(chunk []byte) bool { return postDartBytes(dartPort, chunk) },
+		func(msg string) bool { return postDartString(dartPort, msg) },
+	)
+}
+
+// sshCtrlOpenDart is the testable Go implementation behind tunn_ssh_ctrl_open.
+func sshCtrlOpenDart(id uint64, dartPort int64, dartAPI unsafe.Pointer) string {
+	if dartPort == 0 {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh ctrl: invalid port"))
+	}
+	if dartAPI != nil {
+		if err := initDartAPI(dartAPI); err != nil {
+			return sshErrorJSON(sshErrInvalidRequest, err)
+		}
+	} else if !dartAPIReady() {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh ctrl: dart api not initialized"))
+	}
+	return sshCtrlOpen(
+		id,
+		func(chunk []byte) bool { return postDartBytes(dartPort, chunk) },
+		func(msg string) bool { return postDartString(dartPort, msg) },
+	)
+}
+
 // postDartString posts msg as a Dart_CObject string to the given Dart SendPort.
 // Dart_PostCObject copies the string synchronously before returning.
 func postDartString(port int64, msg string) bool {

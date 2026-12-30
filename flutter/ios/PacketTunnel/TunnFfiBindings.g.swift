@@ -155,6 +155,55 @@ func c_tunn_socks_update_nodes(
   _ cNodesJSON: UnsafePointer<CChar>?
 ) -> UnsafeMutablePointer<CChar>?
 
+@_silgen_name("tunn_ssh_close")
+func c_tunn_ssh_close(_ cID: UInt64)
+
+@_silgen_name("tunn_ssh_connect")
+func c_tunn_ssh_connect(
+  _ cReqJSON: UnsafePointer<CChar>?,
+  _ cPortID: Int64,
+  _ cDartAPI: UnsafeMutableRawPointer?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_ctrl_close")
+func c_tunn_ssh_ctrl_close(_ cCtrlID: UInt64)
+
+@_silgen_name("tunn_ssh_ctrl_open")
+func c_tunn_ssh_ctrl_open(
+  _ cID: UInt64,
+  _ cPortID: Int64,
+  _ cDartAPI: UnsafeMutableRawPointer?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_ctrl_write")
+func c_tunn_ssh_ctrl_write(
+  _ cCtrlID: UInt64,
+  _ cData: UnsafePointer<UInt8>?,
+  _ cLen: Int32
+) -> Int32
+
+@_silgen_name("tunn_ssh_exec")
+func c_tunn_ssh_exec(
+  _ cID: UInt64,
+  _ cCmd: UnsafePointer<CChar>?,
+  _ cTimeoutMs: Int32
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_probe")
+func c_tunn_ssh_probe(_ cID: UInt64)
+
+@_silgen_name("tunn_ssh_resize")
+func c_tunn_ssh_resize(
+  _ cID: UInt64,
+  _ cCols: Int32,
+  _ cRows: Int32,
+  _ cPxW: Int32,
+  _ cPxH: Int32
+) -> Int32
+
+@_silgen_name("tunn_ssh_write")
+func c_tunn_ssh_write(_ cID: UInt64, _ cData: UnsafePointer<UInt8>?, _ cLen: Int32) -> Int32
+
 @_silgen_name("tunn_tun_notify_network_change")
 func c_tunn_tun_notify_network_change(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 

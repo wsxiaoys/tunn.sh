@@ -217,6 +217,51 @@ typedef TunnSocksUpdateNodesDart =
       Pointer<Utf8>,
       Pointer<Utf8>,
     );
+typedef TunnSshCloseNative = Void Function(Uint64);
+typedef TunnSshCloseDart = void Function(int);
+typedef TunnSshConnectNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Int64,
+      Pointer<Void>,
+    );
+typedef TunnSshConnectDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      int,
+      Pointer<Void>,
+    );
+typedef TunnSshCtrlCloseNative = Void Function(Uint64);
+typedef TunnSshCtrlCloseDart = void Function(int);
+typedef TunnSshCtrlOpenNative =
+    Pointer<Utf8> Function(
+      Uint64,
+      Int64,
+      Pointer<Void>,
+    );
+typedef TunnSshCtrlOpenDart = Pointer<Utf8> Function(int, int, Pointer<Void>);
+typedef TunnSshCtrlWriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
+typedef TunnSshCtrlWriteDart = int Function(int, Pointer<Uint8>, int);
+typedef TunnSshExecNative =
+    Pointer<Utf8> Function(
+      Uint64,
+      Pointer<Utf8>,
+      Int32,
+    );
+typedef TunnSshExecDart = Pointer<Utf8> Function(int, Pointer<Utf8>, int);
+typedef TunnSshProbeNative = Void Function(Uint64);
+typedef TunnSshProbeDart = void Function(int);
+typedef TunnSshResizeNative =
+    Int32 Function(
+      Uint64,
+      Int32,
+      Int32,
+      Int32,
+      Int32,
+    );
+typedef TunnSshResizeDart = int Function(int, int, int, int, int);
+typedef TunnSshWriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
+typedef TunnSshWriteDart = int Function(int, Pointer<Uint8>, int);
 typedef TunnTunNotifyNetworkChangeNative =
     Pointer<Utf8> Function(
       Pointer<Utf8>,
@@ -461,6 +506,51 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnSocksUpdateNodesNative, TunnSocksUpdateNodesDart>('tunn_socks_update_nodes');
 
   TunnSocksUpdateNodesDart? tryLookupTunnSocksUpdateNodes() => _tryLookup(lookupTunnSocksUpdateNodes);
+
+  TunnSshCloseDart lookupTunnSshClose() =>
+      _lib.lookupFunction<TunnSshCloseNative, TunnSshCloseDart>('tunn_ssh_close');
+
+  TunnSshCloseDart? tryLookupTunnSshClose() => _tryLookup(lookupTunnSshClose);
+
+  TunnSshConnectDart lookupTunnSshConnect() =>
+      _lib.lookupFunction<TunnSshConnectNative, TunnSshConnectDart>('tunn_ssh_connect');
+
+  TunnSshConnectDart? tryLookupTunnSshConnect() => _tryLookup(lookupTunnSshConnect);
+
+  TunnSshCtrlCloseDart lookupTunnSshCtrlClose() =>
+      _lib.lookupFunction<TunnSshCtrlCloseNative, TunnSshCtrlCloseDart>('tunn_ssh_ctrl_close');
+
+  TunnSshCtrlCloseDart? tryLookupTunnSshCtrlClose() => _tryLookup(lookupTunnSshCtrlClose);
+
+  TunnSshCtrlOpenDart lookupTunnSshCtrlOpen() =>
+      _lib.lookupFunction<TunnSshCtrlOpenNative, TunnSshCtrlOpenDart>('tunn_ssh_ctrl_open');
+
+  TunnSshCtrlOpenDart? tryLookupTunnSshCtrlOpen() => _tryLookup(lookupTunnSshCtrlOpen);
+
+  TunnSshCtrlWriteDart lookupTunnSshCtrlWrite() =>
+      _lib.lookupFunction<TunnSshCtrlWriteNative, TunnSshCtrlWriteDart>('tunn_ssh_ctrl_write');
+
+  TunnSshCtrlWriteDart? tryLookupTunnSshCtrlWrite() => _tryLookup(lookupTunnSshCtrlWrite);
+
+  TunnSshExecDart lookupTunnSshExec() =>
+      _lib.lookupFunction<TunnSshExecNative, TunnSshExecDart>('tunn_ssh_exec');
+
+  TunnSshExecDart? tryLookupTunnSshExec() => _tryLookup(lookupTunnSshExec);
+
+  TunnSshProbeDart lookupTunnSshProbe() =>
+      _lib.lookupFunction<TunnSshProbeNative, TunnSshProbeDart>('tunn_ssh_probe');
+
+  TunnSshProbeDart? tryLookupTunnSshProbe() => _tryLookup(lookupTunnSshProbe);
+
+  TunnSshResizeDart lookupTunnSshResize() =>
+      _lib.lookupFunction<TunnSshResizeNative, TunnSshResizeDart>('tunn_ssh_resize');
+
+  TunnSshResizeDart? tryLookupTunnSshResize() => _tryLookup(lookupTunnSshResize);
+
+  TunnSshWriteDart lookupTunnSshWrite() =>
+      _lib.lookupFunction<TunnSshWriteNative, TunnSshWriteDart>('tunn_ssh_write');
+
+  TunnSshWriteDart? tryLookupTunnSshWrite() => _tryLookup(lookupTunnSshWrite);
 
   TunnTunNotifyNetworkChangeDart lookupTunnTunNotifyNetworkChange() =>
       _lib.lookupFunction<TunnTunNotifyNetworkChangeNative, TunnTunNotifyNetworkChangeDart>('tunn_tun_notify_network_change');
