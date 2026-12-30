@@ -519,23 +519,6 @@ if [ "$mode" = "fallback443" ]; then
   echo "ssh: connect to host tunn.sh port 22: Connection timed out" >&2
   exit 255
 fi
-if [ "$mode" = "fallback443_reject_hostkey" ]; then
-  for a in "$@"; do
-    case "$a" in
-      ProxyCommand=*_ssh443*host_ed25519*)
-        echo "tunn.sh: ssh443: ssh443: relay rejected the credential" >&2
-        echo "kex_exchange_identification: Connection closed by remote host" >&2
-        exit 255
-        ;;
-      ProxyCommand=*_ssh443*)
-        echo '{"name":"macbook","room":"amber-fox-42","restricted":true}'
-        exit 0
-        ;;
-    esac
-  done
-  echo "ssh: connect to host tunn.sh port 22: Connection timed out" >&2
-  exit 255
-fi
 echo '{"name":"macbook","room":"amber-fox-42","restricted":true}'
 `)
 
@@ -602,7 +585,7 @@ echo '{"name":"macbook","room":"amber-fox-42","restricted":true}'
 		SSH:     []string{fakeSSH},
 		DataDir: dataDir,
 	}, EnrollOptions{
-		Ticket: "tk.abc123",
+		Code:   "ABCD-EFGH",
 		Stderr: &errOut,
 	})
 	if err != nil {
@@ -611,41 +594,55 @@ echo '{"name":"macbook","room":"amber-fox-42","restricted":true}'
 	if !res.Restricted || res.Name != "macbook" {
 		t.Fatalf("Enroll(:443 fallback) res = %+v", res)
 	}
+}
 
-	// 4. First-time --enroll-ticket over :443 when host_ed25519 is rejected by
-	// _ssh443 ("tunn.sh: ssh443: ssh443: relay rejected the credential") must NOT
-	// be misclassified as a server answer; Enroll must retry with fallback WS
-	// identities, succeed, keep outer ssh pinned to host_ed25519, and avoid
-	// leaking transient _ssh443 rejection noise onto opts.Stderr.
-	t.Setenv("FAKE_SSH_MODE", "fallback443_reject_hostkey")
-	t.Setenv(ssh443Env, "auto")
-	t.Setenv(ssh443URLEnv, "")
-	errOut.Reset()
-	res, err = Enroll(context.Background(), Config{
+func TestEnrollOIDCArgsAndValidation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh fake ssh script")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "ssh-args.txt")
+	fakeSSH := writeFakeSSHScript(t, dir, "fake-ssh-oidc.sh", `#!/bin/sh
+printf '%s\n' "$@" > `+shQuote(argsFile)+`
+echo '{"name":"sb-1","room":"amber-fox-42","restricted":true}'
+`)
+	dataDir := filepath.Join(dir, "data")
+	t.Setenv(ssh443Env, "off")
+
+	const jwt = "eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJodHRwczovL25vdy50dW5uLnNoIn0.sig_123-abc"
+	res, err := Enroll(context.Background(), Config{
 		Server:  "tunn.sh",
 		SSH:     []string{fakeSSH},
 		DataDir: dataDir,
 	}, EnrollOptions{
-		Ticket: "tk.first443",
-		Stderr: &errOut,
+		OIDC: jwt,
+		Name: "sb-1",
 	})
 	if err != nil {
-		t.Fatalf("Enroll(:443 fallback after host_ed25519 WS rejection): %v", err)
+		t.Fatalf("Enroll(--oidc): %v", err)
 	}
-	if !res.Restricted || res.Name != "macbook" {
-		t.Fatalf("Enroll(:443 fallback after host_ed25519 WS rejection) res = %+v", res)
+	if res.Name != "sb-1" || res.Room != "amber-fox-42" || !res.Restricted {
+		t.Fatalf("Enroll(--oidc) res = %+v", res)
 	}
-	if strings.Contains(errOut.String(), "relay rejected the credential") {
-		t.Errorf("transient _ssh443 rejection leaked to stderr: %q", errOut.String())
-	}
-	rawArgs, err = os.ReadFile(argsFile)
+	rawArgs, err := os.ReadFile(argsFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotArgs = strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
-	for _, want := range []string{"-i", hostKeyPath, "IdentitiesOnly=yes", "IdentityAgent=none"} {
+	gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	hostKeyPath := HostKeyPath(dataDir)
+	for _, want := range []string{"-i", hostKeyPath, "IdentitiesOnly=yes", "IdentityAgent=none", "connect", "--enroll-only", "--oidc", jwt, "--name", "sb-1"} {
 		if !slices.Contains(gotArgs, want) {
-			t.Errorf("fallback :443 outer ssh args missing %q: %#v", want, gotArgs)
+			t.Errorf("enroll ssh args missing %q: %#v", want, gotArgs)
+		}
+	}
+
+	// Mutual exclusion check.
+	for _, bad := range []EnrollOptions{
+		{},
+		{OIDC: jwt, Code: "ABCD-EFGH"},
+	} {
+		if _, err := Enroll(context.Background(), Config{Server: "tunn.sh", SSH: []string{fakeSSH}, DataDir: dataDir}, bad); err == nil {
+			t.Errorf("Enroll(%+v) unexpectedly succeeded", bad)
 		}
 	}
 }
@@ -662,7 +659,7 @@ func TestEnrollServerAnsweredIgnoresSSH443ProxyDiagnostics(t *testing.T) {
 		{"tunn.sh: ssh443: dial tcp 1.2.3.4:443: i/o timeout\n", false},
 		{"tunn.sh: invitation denied\n", true},
 		{"tunn.sh: waiting for approval in room amber-fox-42 (key SHA256:abc)...\n", true},
-		{"tunn.sh: ssh443: warning\ntunn.sh: invalid enrollment ticket\n", true},
+		{"tunn.sh: ssh443: warning\ntunn.sh: this OIDC token is invalid\n", true},
 	}
 	for _, tc := range cases {
 		if got := enrollServerAnswered(tc.stderr); got != tc.want {
@@ -1395,5 +1392,228 @@ func TestLocalDeviceKeyMatchesAuthorizedKeysViaDiscoverCallerPublicKeys(t *testi
 	// 4. Matches combined node=... device=... entries.
 	if !localDeviceKeyMatchesAuthorizedKeys(cfg, []string{devKeyStr + " node=box&device=laptop"}, env.hostPub) {
 		t.Fatal("expected match for combined node=... device=... entry")
+	}
+}
+
+func TestSelfEnrollUnix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh fake ssh script")
+	}
+
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(dir, "calls.log")
+	stdinFile := filepath.Join(dir, "stdin.pub")
+	writeFakeSSHScript(t, binDir, "ssh", `#!/bin/sh
+printf '%s\n' "CALL:$*" >> `+shQuote(logFile)+`
+mode="${FAKE_SSH_MODE:-ok}"
+is_info=0
+is_node_add=0
+is_443=0
+for a in "$@"; do
+  case "$a" in
+    info) is_info=1 ;;
+    node) is_node_add=1 ;;
+    ProxyCommand=*_ssh443*) is_443=1 ;;
+  esac
+done
+if [ "$is_info" = 1 ]; then
+  if [ "$mode" = "already_enrolled" ]; then
+    echo '{"room":"amber-fox-42"}'
+    exit 0
+  fi
+  if [ "$mode" = "already_enrolled_443" ]; then
+    if [ "$is_443" = 1 ]; then
+      echo '{"room":"amber-fox-42"}'
+      exit 0
+    fi
+    echo "ssh: connect to host tunn.sh port 22: Connection timed out" >&2
+    exit 255
+  fi
+  echo "tunn.sh: permission denied (this key is not in a room)" >&2
+  exit 1
+fi
+if [ "$is_node_add" = 1 ]; then
+  cat > `+shQuote(stdinFile)+`
+  if [ "$mode" = "refuse_node_add" ]; then
+    echo "tunn.sh: this key is node box, not a device; only a device key may manage nodes" >&2
+    exit 1
+  fi
+  if [ "$mode" = "node_add_443" ] && [ "$is_443" = 0 ]; then
+    echo "ssh: connect to host tunn.sh port 22: Connection timed out" >&2
+    exit 255
+  fi
+  echo '{"name":"macbook","room":"amber-fox-42","restricted":false}'
+  exit 0
+fi
+exit 1
+`)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(ssh443Env, "off")
+	t.Setenv(ssh443URLEnv, "")
+
+	resetLogs := func() {
+		_ = os.Remove(logFile)
+		_ = os.Remove(stdinFile)
+	}
+
+	// 1. Key absent -> skips info probe, creates host_ed25519, runs `node add --restricted=false --name macbook --json` with pubkey on stdin.
+	dataDir := filepath.Join(dir, "data with spaces")
+	resetLogs()
+	t.Setenv("FAKE_SSH_MODE", "ok")
+	res, enrolled, err := SelfEnroll(context.Background(), Config{
+		Server:  "tunn.sh",
+		SSH:     []string{"ssh"},
+		DataDir: dataDir,
+	}, SelfEnrollOptions{Name: "macbook"})
+	if err != nil || !enrolled || res.Name != "macbook" || res.Room != "amber-fox-42" || res.Restricted {
+		t.Fatalf("SelfEnroll(absent) = (%+v, %v, %v)", res, enrolled, err)
+	}
+	callsBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := string(callsBytes)
+	if strings.Contains(calls, "info --json") {
+		t.Fatalf("absent key should skip info probe, got calls:\n%s", calls)
+	}
+	if !strings.Contains(calls, "node add --restricted=false --name macbook --json") {
+		t.Fatalf("missing node add call:\n%s", calls)
+	}
+	if strings.Contains(calls, "IdentityAgent=none") {
+		t.Fatalf("node add must use caller cfg.SSH, not isolated IdentityAgent=none:\n%s", calls)
+	}
+	stdinBytes, err := os.ReadFile(stdinFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, hostPub, err := EnsureHostKey(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostPub))) + "\n"
+	if string(stdinBytes) != wantPub {
+		t.Fatalf("node add stdin = %q, want %q", string(stdinBytes), wantPub)
+	}
+
+	// 2. Key present + empty name + probe exit 0 -> skips node add without touching caller SSH.
+	resetLogs()
+	t.Setenv("FAKE_SSH_MODE", "already_enrolled")
+	res, enrolled, err = SelfEnroll(context.Background(), Config{
+		Server:  "tunn.sh",
+		SSH:     []string{"ssh"},
+		DataDir: dataDir,
+	}, SelfEnrollOptions{})
+	if err != nil || enrolled {
+		t.Fatalf("SelfEnroll(already enrolled) = (%+v, %v, %v), want enrolled=false, err=nil", res, enrolled, err)
+	}
+	callsBytes, _ = os.ReadFile(logFile)
+	calls = string(callsBytes)
+	if !strings.Contains(calls, "BatchMode=yes") || !strings.Contains(calls, "IdentityAgent=none") || !strings.Contains(calls, "info --json") {
+		t.Fatalf("probe missing isolated BatchMode info --json:\n%s", calls)
+	}
+	if strings.Contains(calls, "node add") {
+		t.Fatalf("already enrolled must skip node add:\n%s", calls)
+	}
+
+	// 3. Key present + empty name + probe returns not in a room -> falls through to node add.
+	resetLogs()
+	t.Setenv("FAKE_SSH_MODE", "not_in_room")
+	res, enrolled, err = SelfEnroll(context.Background(), Config{
+		Server:  "tunn.sh",
+		SSH:     []string{"ssh"},
+		DataDir: dataDir,
+	}, SelfEnrollOptions{})
+	if err != nil || !enrolled || res.Name != "macbook" {
+		t.Fatalf("SelfEnroll(not in room) = (%+v, %v, %v)", res, enrolled, err)
+	}
+	callsBytes, _ = os.ReadFile(logFile)
+	calls = string(callsBytes)
+	if !strings.Contains(calls, "info --json") || !strings.Contains(calls, "node add --restricted=false --json") {
+		t.Fatalf("expected probe then node add:\n%s", calls)
+	}
+
+	// 4. Key present + --name set -> skips probe and calls node add directly.
+	resetLogs()
+	t.Setenv("FAKE_SSH_MODE", "already_enrolled")
+	res, enrolled, err = SelfEnroll(context.Background(), Config{
+		Server:  "tunn.sh",
+		SSH:     []string{"ssh"},
+		DataDir: dataDir,
+	}, SelfEnrollOptions{Name: "renamed"})
+	if err != nil || !enrolled {
+		t.Fatalf("SelfEnroll(explicit name) = (%+v, %v, %v)", res, enrolled, err)
+	}
+	callsBytes, _ = os.ReadFile(logFile)
+	calls = string(callsBytes)
+	if strings.Contains(calls, "info --json") || !strings.Contains(calls, "node add --restricted=false --name renamed --json") {
+		t.Fatalf("explicit --name should skip probe and run node add:\n%s", calls)
+	}
+
+	// 5. :443 fallback for both probe and node add.
+	t.Setenv(ssh443Env, "auto")
+	resetLogs()
+	t.Setenv("FAKE_SSH_MODE", "already_enrolled_443")
+	_, enrolled, err = SelfEnroll(context.Background(), Config{
+		Server:  "tunn.sh",
+		SSH:     []string{"ssh"},
+		DataDir: dataDir,
+	}, SelfEnrollOptions{})
+	if err != nil || enrolled {
+		t.Fatalf("SelfEnroll(probe 443) = (%v, %v)", enrolled, err)
+	}
+	callsBytes, _ = os.ReadFile(logFile)
+	if !strings.Contains(string(callsBytes), "_ssh443") || strings.Contains(string(callsBytes), "node add") {
+		t.Fatalf("probe 443 calls unexpected:\n%s", string(callsBytes))
+	}
+
+	resetLogs()
+	t.Setenv("FAKE_SSH_MODE", "node_add_443")
+	res, enrolled, err = SelfEnroll(context.Background(), Config{
+		Server:  "tunn.sh",
+		SSH:     []string{"ssh"},
+		DataDir: dataDir,
+	}, SelfEnrollOptions{Name: "macbook"})
+	if err != nil || !enrolled || res.Name != "macbook" {
+		t.Fatalf("SelfEnroll(node add 443) = (%+v, %v, %v)", res, enrolled, err)
+	}
+	callsBytes, _ = os.ReadFile(logFile)
+	if !strings.Contains(string(callsBytes), "_ssh443") || strings.Contains(string(callsBytes), "host_ed25519") {
+		t.Fatalf("node add 443 must use caller normal cfg.SSH without host_ed25519:\n%s", string(callsBytes))
+	}
+
+	// 6. Server refusal on node add returns AlreadyReported without retrying :443.
+	resetLogs()
+	t.Setenv("FAKE_SSH_MODE", "refuse_node_add")
+	var errOut bytes.Buffer
+	_, enrolled, err = SelfEnroll(context.Background(), Config{
+		Server:  "tunn.sh",
+		SSH:     []string{"ssh"},
+		DataDir: dataDir,
+	}, SelfEnrollOptions{Name: "macbook", Stderr: &errOut})
+	var eerr *EnrollError
+	if enrolled || !errors.As(err, &eerr) || !eerr.AlreadyReported {
+		t.Fatalf("refused SelfEnroll = (enrolled=%v, err=%v), want AlreadyReported EnrollError", enrolled, err)
+	}
+	callsBytes, _ = os.ReadFile(logFile)
+	if strings.Contains(string(callsBytes), "_ssh443") {
+		t.Fatalf("server refusal must not retry :443:\n%s", string(callsBytes))
+	}
+
+	// 7. Custom TUNN_SSH (!UseHostKeyActive) skips self-enrollment cleanly.
+	resetLogs()
+	_, enrolled, err = SelfEnroll(context.Background(), Config{
+		Server:  "tunn.sh",
+		SSH:     []string{"ssh", "-i", "/custom/key"},
+		DataDir: dataDir,
+	}, SelfEnrollOptions{Name: "custom"})
+	if err != nil || enrolled {
+		t.Fatalf("SelfEnroll(custom SSH) = (%v, %v), want (false, nil)", enrolled, err)
+	}
+	if _, statErr := os.Stat(logFile); !os.IsNotExist(statErr) {
+		t.Fatalf("custom SSH should not invoke ssh at all")
 	}
 }

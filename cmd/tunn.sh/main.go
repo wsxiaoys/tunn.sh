@@ -46,7 +46,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 
 		webAddr          = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
 		appURL           = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
-		execUpstreamsRaw = fs.String("exec-upstreams", getenv("TUNN_EXEC_UPSTREAMS"), `JSON map of SSH username to upstream origin string (shorthand: ticket=true, caps=["touch"]) or object {"url":"...","ticket":bool,"caps":[...]}, e.g. {"ops":"http://127.0.0.1:8090","amp":{"url":"http://127.0.0.1:8091","ticket":false,"caps":["amp"]}} (env: TUNN_EXEC_UPSTREAMS; "" = off)`)
+		execUpstreamsRaw = fs.String("exec-upstreams", getenv("TUNN_EXEC_UPSTREAMS"), `JSON map of SSH username to upstream origin string (shorthand: caps=["oidc","touch"]) or object {"url":"...","caps":[...],"issuer":"..."}, e.g. {"ops":"http://127.0.0.1:8090","amp":{"url":"http://127.0.0.1:8091","caps":["amp"]}} (env: TUNN_EXEC_UPSTREAMS; "" = off)`)
 		relayURL         = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
 		webOrigins       = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
 		webIP            = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
@@ -359,15 +359,14 @@ func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) 
 				return nil, fmt.Errorf("--exec-upstreams: %q: url is required", user)
 			}
 			out[user] = server.ExecUpstreamSpec{
-				URL:    u,
-				Ticket: true,
-				Caps:   []string{server.ExecCapTouch},
+				URL:  u,
+				Caps: []string{server.ExecCapOIDC, server.ExecCapTouch},
 			}
 		case '{':
 			var obj struct {
 				URL    string   `json:"url"`
-				Ticket bool     `json:"ticket"`
 				Caps   []string `json:"caps"`
+				Issuer string   `json:"issuer"`
 			}
 			dec := json.NewDecoder(bytes.NewReader(val))
 			dec.DisallowUnknownFields()
@@ -380,13 +379,14 @@ func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) 
 			if obj.URL == "" {
 				return nil, fmt.Errorf("--exec-upstreams: %q: url is required", user)
 			}
+			var seen map[string]bool
 			if len(obj.Caps) == 0 {
 				obj.Caps = nil
 			} else {
-				seen := make(map[string]bool, len(obj.Caps))
+				seen = make(map[string]bool, len(obj.Caps))
 				for _, c := range obj.Caps {
 					switch c {
-					case server.ExecCapTouch, server.ExecCapAmp:
+					case server.ExecCapTouch, server.ExecCapAmp, server.ExecCapOIDC:
 					default:
 						return nil, fmt.Errorf("--exec-upstreams: %q: unknown cap %q", user, c)
 					}
@@ -395,14 +395,25 @@ func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) 
 					}
 					seen[c] = true
 				}
-				if !obj.Ticket && (len(seen) > 1 || !seen[server.ExecCapAmp]) {
-					return nil, fmt.Errorf("--exec-upstreams: %q: caps require ticket: true", user)
+				if seen[server.ExecCapTouch] && !seen[server.ExecCapOIDC] {
+					return nil, fmt.Errorf("--exec-upstreams: %q: cap %q requires cap %q", user, server.ExecCapTouch, server.ExecCapOIDC)
+				}
+			}
+			var issuer string
+			if strings.TrimSpace(obj.Issuer) != "" {
+				if !seen[server.ExecCapOIDC] {
+					return nil, fmt.Errorf("--exec-upstreams: %q: issuer requires cap %q", user, server.ExecCapOIDC)
+				}
+				var err error
+				issuer, err = server.ValidateOIDCIssuer(obj.Issuer)
+				if err != nil {
+					return nil, fmt.Errorf("--exec-upstreams: %q: %w", user, err)
 				}
 			}
 			out[user] = server.ExecUpstreamSpec{
 				URL:    obj.URL,
-				Ticket: obj.Ticket,
 				Caps:   obj.Caps,
+				Issuer: issuer,
 			}
 		default:
 			return nil, fmt.Errorf("--exec-upstreams: %q: expected URL string or object", user)

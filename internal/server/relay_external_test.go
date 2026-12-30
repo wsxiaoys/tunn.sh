@@ -35,7 +35,7 @@ func newAmpRelayFixture(t *testing.T, upstreams map[string]string, targetUpstrea
 	t.Helper()
 	specs := make(map[string]ExecUpstreamSpec, len(upstreams))
 	for user, u := range upstreams {
-		specs[user] = ExecUpstreamSpec{URL: u, Ticket: false, Caps: []string{ExecCapAmp}}
+		specs[user] = ExecUpstreamSpec{URL: u, Caps: []string{ExecCapAmp}}
 	}
 	return newExternalRelayFixtureSpecsWithIP(t, specs, targetUpstream, "", targetHello, withInRoomRelay)
 }
@@ -133,7 +133,7 @@ func TestRelayAmpRequestContractAndOffer(t *testing.T) {
 		{Type: "srflx", Host: "198.51.100.20", Port: 40002},
 	}
 	f, _ := newExternalRelayFixtureSpecsWithIP(t, map[string]ExecUpstreamSpec{
-		"amp": {URL: upstream.URL, Ticket: false, Caps: []string{ExecCapAmp}},
+		"amp": {URL: upstream.URL, Caps: []string{ExecCapAmp}},
 	}, "rig", "5.6.7.8", hello, false)
 	hostPub := sshHostEd25519PublicKey(t, f.s)
 
@@ -237,10 +237,10 @@ func TestRelayAmpFanOutAndDedupe(t *testing.T) {
 	noCap := makeSrv(&noCapHits, `{"relays":[{"name":"should-not-call-2","host":"203.0.113.98","port":41641}]}`)
 
 	f, _ := newExternalRelayFixtureSpecs(t, map[string]ExecUpstreamSpec{
-		"amp-a": {URL: amp1.URL, Ticket: false, Caps: []string{ExecCapAmp}},
-		"amp-b": {URL: amp2.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapAmp}},
-		"rig":   {URL: touchOnly.URL, Ticket: true, Caps: []string{ExecCapTouch}},
-		"plain": {URL: noCap.URL, Ticket: false},
+		"amp-a": {URL: amp1.URL, Caps: []string{ExecCapAmp}},
+		"amp-b": {URL: amp2.URL, Caps: []string{ExecCapOIDC, ExecCapTouch, ExecCapAmp}},
+		"rig":   {URL: touchOnly.URL, Caps: []string{ExecCapOIDC, ExecCapTouch}},
+		"plain": {URL: noCap.URL},
 	}, "", relayHello(40001), false)
 
 	resp, err := f.s.relaySignalCollect(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
@@ -545,9 +545,9 @@ func TestRelayExitAllowsInRoomAndAmp(t *testing.T) {
 				}))
 				t.Cleanup(upstream.Close)
 				if tc.withAmpCap {
-					specs = map[string]ExecUpstreamSpec{"amp": {URL: upstream.URL, Ticket: false, Caps: []string{ExecCapAmp}}}
+					specs = map[string]ExecUpstreamSpec{"amp": {URL: upstream.URL, Caps: []string{ExecCapAmp}}}
 				} else {
-					specs = map[string]ExecUpstreamSpec{"rig": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}}}
+					specs = map[string]ExecUpstreamSpec{"rig": {URL: upstream.URL, Caps: []string{ExecCapOIDC, ExecCapTouch}}}
 					targetUpstream = "rig"
 				}
 			}
@@ -721,7 +721,7 @@ func TestRelayExcludeAndSamePublicIP(t *testing.T) {
 		t.Cleanup(upstream.Close)
 
 		f, _ := newExternalRelayFixtureSpecsWithIP(t, map[string]ExecUpstreamSpec{
-			"amp": {URL: upstream.URL, Ticket: false, Caps: []string{ExecCapAmp}},
+			"amp": {URL: upstream.URL, Caps: []string{ExecCapAmp}},
 		}, "", "198.51.100.55", relayHello(40001), false)
 
 		for _, callerIP := range []string{"198.51.100.55", "::ffff:198.51.100.55"} {

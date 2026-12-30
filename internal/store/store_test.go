@@ -988,7 +988,7 @@ func TestLocalEnrollNodeNamed(t *testing.T) {
 	}
 }
 
-func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
+func TestLocalEnrollDoorSuffixAndUpstream(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	s, err := Open(dir)
@@ -1009,13 +1009,13 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 		SuffixOnClash: true,
 	})
 	if err != nil {
-		t.Fatalf("first ticket enroll: %v", err)
+		t.Fatalf("first enroll: %v", err)
 	}
 	if n1.Node.Name != "sb-a1b2" || !n1.Node.Restricted || n1.Node.Upstream != "now/sb-a1b2" {
 		t.Fatalf("n1 = %+v, want name=sb-a1b2 restricted=true upstream=now/sb-a1b2", n1)
 	}
 
-	// Ticket door suffixes on name clash with another key, preserving the
+	// Enroll door suffixes on name clash with another key, preserving the
 	// pre-suffix requested name in Upstream.
 	k2 := newKey(t)
 	n2, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{
@@ -1025,7 +1025,7 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 		SuffixOnClash: true,
 	})
 	if err != nil {
-		t.Fatalf("second ticket enroll: %v", err)
+		t.Fatalf("second enroll: %v", err)
 	}
 	if n2.Node.Name != "sb-a1b2-1" || !n2.Node.Restricted || n2.Node.Upstream != "now/sb-a1b2" {
 		t.Fatalf("n2 = %+v, want name=sb-a1b2-1 restricted=true upstream=now/sb-a1b2", n2)
@@ -1071,7 +1071,7 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 		t.Fatalf("re-enroll k1 = %+v, want preserved name=sb-a1b2 upstream=now/sb-a1b2", n1Again)
 	}
 
-	// Non-ticket door (SuffixOnClash=false) still rejects a taken name with ErrNameTaken.
+	// Strict door (SuffixOnClash=false) still rejects a taken name with ErrNameTaken.
 	if _, err := s.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "sb-a1b2"}); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("EnrollNode(taken) = %v, want ErrNameTaken", err)
 	}

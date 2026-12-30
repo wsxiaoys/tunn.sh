@@ -31,14 +31,12 @@ const (
 	execTimestampHdr   = "X-Tunn-Timestamp"
 	execSignatureHdr   = "X-Tunn-Signature"
 	execExitCodeHeader = "X-Exit-Code"
-	execTicketTTL      = 5 * time.Minute
 	execMaxErrorBody   = 4 << 10
 )
 
 type execRequest struct {
 	User   string   `json:"user"`
 	RoomID string   `json:"room_id"`
-	Ticket string   `json:"ticket,omitempty"`
 	Args   []string `json:"args"`
 }
 
@@ -123,23 +121,33 @@ func (s *Server) cmdExec(sess ssh.Session, user string, upstream *ExecUpstream, 
 		return 1
 	}
 
+	if upstream.hasCap(ExecCapOIDC) && upstream.Issuer != "" {
+		hasRule := false
+		for _, r := range res.Room.OIDC {
+			if r.Issuer == upstream.Issuer && len(r.Claims) == 0 {
+				hasRule = true
+				break
+			}
+		}
+		if !hasRule {
+			if err := s.Mesh.EnsureOIDCRule(res.Room.ID, store.OIDCRule{
+				Name:   user,
+				Issuer: upstream.Issuer,
+				Added:  time.Now().UTC(),
+			}); err != nil {
+				slog.Warn("exec oidc auto-bind failed", "user", user, "room", res.Room.ID, "issuer", upstream.Issuer, "err", err)
+				fmt.Fprintf(sess.Stderr(), "tunn.sh: failed to bind %s OIDC trust rule\n", user)
+				return 1
+			}
+		}
+	}
+
 	if args == nil {
 		args = []string{}
-	}
-	var ticket string
-	if upstream.Ticket {
-		var err error
-		ticket, err = s.mintTicket(res.Room.ID, res.Room.Rev, user, execTicketTTL)
-		if err != nil {
-			slog.Warn("exec ticket mint failed", "user", user, "room", res.Room.ID, "err", err)
-			fmt.Fprintln(sess.Stderr(), "tunn.sh: failed to mint enrollment ticket")
-			return 1
-		}
 	}
 	payload := execRequest{
 		User:   user,
 		RoomID: res.Room.ID,
-		Ticket: ticket,
 		Args:   args,
 	}
 	req, err := s.buildExecRequest(sess.Context(), upstream.URL, execPath, payload, clientIP(sess.RemoteAddr()))

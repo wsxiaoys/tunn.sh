@@ -3,6 +3,9 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,11 +20,26 @@ import (
 	"time"
 )
 
+func signTestOIDCJWT(t *testing.T, priv ed25519.PrivateKey, kid string, claims map[string]any) string {
+	t.Helper()
+	headerJSON, err := json.Marshal(map[string]any{"alg": "EdDSA", "typ": "JWT", "kid": kid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimsJSON, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
+	sig := ed25519.Sign(priv, []byte(signingInput))
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
 // TestWakeOfflineNodeE2E exercises the full transparent-wake path with real
 // binaries and stock OpenSSH:
-//  1. `ssh now@tunnsrv new` mints an enrollment ticket carrying `u: "now"`.
-//  2. A fresh node enrolls with `connect --ticket <tk> --name sb-wake` (so
-//     `Node.Upstream` is stored as `"now/sb-wake"`), staying offline.
+//  1. `ssh now@tunnsrv new` auto-binds Room.OIDC and mints a signed OIDC JWT.
+//  2. A fresh node enrolls with `connect --enroll-only --oidc <jwt> --name sb-wake`
+//     (so `Node.Upstream` is stored as `"now/sb-wake"`), staying offline.
 //  3. `ssh -J tunnsrv sb-wake echo woke-ok` triggers a signed POST /v1/exec
 //     with args `["touch", "sb-wake"]`, the test upstream starts the node
 //     daemon and returns 200 OK, and the caller's command succeeds transparently.
@@ -31,17 +49,38 @@ func TestWakeOfflineNodeE2E(t *testing.T) {
 	type execReq struct {
 		User   string   `json:"user"`
 		RoomID string   `json:"room_id"`
-		Ticket string   `json:"ticket"`
 		Args   []string `json:"args"`
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kid = "now-e2e-k1"
+	jwkPayload, err := json.Marshal(map[string]any{
+		"keys": []map[string]any{{
+			"kty": "OKP",
+			"crv": "Ed25519",
+			"kid": kid,
+			"x":   base64.RawURLEncoding.EncodeToString(pub),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	var (
 		mu         sync.Mutex
-		mintedTk   string
+		mintedJWT  string
 		touchCalls atomic.Int32
 		wakeCh     = make(chan string, 1)
 	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/oidc/now/jwks.json" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(jwkPayload)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		var req execReq
 		if err := json.Unmarshal(body, &req); err != nil {
@@ -49,8 +88,15 @@ func TestWakeOfflineNodeE2E(t *testing.T) {
 			return
 		}
 		if len(req.Args) > 0 && req.Args[0] == "new" {
+			jwt := signTestOIDCJWT(t, priv, kid, map[string]any{
+				"iss": "https://now.tunn.sh",
+				"aud": "https://tunn.sh/rooms/" + req.RoomID,
+				"sub": "sb-wake",
+				"jti": "e2e-wake-jti-1",
+				"exp": time.Now().Add(5 * time.Minute).Unix(),
+			})
 			mu.Lock()
-			mintedTk = req.Ticket
+			mintedJWT = jwt
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, "created\n")
@@ -72,29 +118,31 @@ func TestWakeOfflineNodeE2E(t *testing.T) {
 	m := newMeshOpts(t, func(ms []member) []member { return ms }, false,
 		"--exec-upstreams", fmt.Sprintf(`{"now":%q}`, upstream.URL))
 
-	// 1. Mint a ticket via the exec upstream (`now@tunnsrv new`).
+	// 1. Auto-bind Room.OIDC and mint an OIDC JWT via the exec upstream (`now@tunnsrv new`).
 	res := m.run("admin", "ssh", "", "now@"+host, "new")
 	if res.code != 0 || strings.TrimSpace(res.stdout) != "created" {
 		t.Fatalf("now@tunnsrv new = (code=%d, stdout=%q, stderr=%q), want (0, %q)", res.code, res.stdout, res.stderr, "created")
 	}
 	mu.Lock()
-	tk := mintedTk
+	jwt := mintedJWT
 	mu.Unlock()
-	if !strings.HasPrefix(tk, "tk_") {
-		t.Fatalf("minted ticket = %q, want tk_ prefix", tk)
+	if jwt == "" {
+		t.Fatal("upstream did not mint OIDC JWT")
 	}
 
-	// 2. Enroll `joiner` with that ticket (do not start the daemon yet so it
-	//    starts offline with Upstream="now").
-	res = m.run("joiner", "ssh", "", host, "connect", "--ticket", tk, "--name", "sb-wake")
+	// 2. Enroll `joiner` with that OIDC JWT (do not start the daemon yet so it
+	//    starts offline with Upstream="now/sb-wake").
+	res = m.run("joiner", "ssh", "", host, "connect", "--enroll-only", "--oidc", jwt, "--name", "sb-wake")
 	if res.code != 0 {
-		t.Fatalf("connect --ticket = (code=%d, stdout=%q, stderr=%q)", res.code, res.stdout, res.stderr)
+		t.Fatalf("connect --enroll-only --oidc = (code=%d, stdout=%q, stderr=%q)", res.code, res.stdout, res.stderr)
 	}
-	if !strings.Contains(res.stdout, "# node name: sb-wake\n") {
-		t.Fatalf("connect --ticket output missing node name comment:\n%s", res.stdout)
+	var enrolled struct {
+		Name       string `json:"name"`
+		Room       string `json:"room"`
+		Restricted bool   `json:"restricted"`
 	}
-	if !strings.Contains(res.stdout, `exec "$bin" connect --relay`) {
-		t.Fatalf("connect --ticket output missing bootstrapper exec:\n%s", res.stdout)
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.stdout)), &enrolled); err != nil || enrolled.Name != "sb-wake" || !enrolled.Restricted {
+		t.Fatalf("enroll JSON = (%+v, %v, raw=%q)", enrolled, err, res.stdout)
 	}
 
 	// 3. Dial the offline node via `ssh -J` in a background goroutine (without
@@ -150,9 +198,10 @@ func TestWakeOfflineNodeE2E(t *testing.T) {
 		t.Fatalf("ssh -J sb-wake echo woke-ok: %v (stderr=%q)", outcome.err, outcome.stderr)
 	}
 	if outcome.code != 0 || strings.TrimSpace(outcome.stdout) != "woke-ok" {
-		t.Fatalf("ssh -J sb-wake echo woke-ok = (code=%d, stdout=%q, stderr=%q), want (0, %q)", outcome.code, outcome.stdout, outcome.stderr, "woke-ok")
+		t.Fatalf("ssh -J sb-wake echo woke-ok = (code=%d, stdout=%q, stderr=%q), want (0, %q)",
+			outcome.code, outcome.stdout, outcome.stderr, "woke-ok")
 	}
-	if c := touchCalls.Load(); c != 1 {
-		t.Fatalf("touch POST count = %d, want 1", c)
+	if got := touchCalls.Load(); got != 1 {
+		t.Fatalf("touch calls = %d, want 1", got)
 	}
 }

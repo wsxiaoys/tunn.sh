@@ -61,11 +61,9 @@ all—`tunn connect` creates `~/.local/share/tunn.sh/host_ed25519` automatically
 **Making your own Device a node too (Device self-enrollment):** on any computer
 already authorized as a **Device** (such as your MacBook or desktop), no invite
 code is needed—just run `ssh tunn.sh connect | sh`. You authenticate once with
-your Device key; the relay mints a short-lived, single-use enrollment ticket
-and `tunn connect` enrolls that machine's dedicated, unattended
-`~/.local/share/tunn.sh/host_ed25519` key as a **Restricted** node by default
-(so an unattended key on disk cannot laterally SSH into other nodes in the
-room; you can toggle `Restricted` off in **[1] nodes → e** if desired).
+your Device key; `tunn connect` probes `~/.local/share/tunn.sh/host_ed25519`
+and self-enrolls it via `ssh tunn.sh node add --restricted=false` (passing the
+public key on stdin) as an unrestricted node when not already enrolled.
 
 Because the background `tunn` daemon connects to `tunn.sh` using isolated SSH
 flags (`-i ~/.local/share/tunn.sh/host_ed25519 -o IdentitiesOnly=yes -o IdentityAgent=none`)
@@ -77,8 +75,8 @@ use Secretive (Touch ID), YubiKey, 1Password, or a passphrase-protected key in
 passphrase prompts.
 
 Other machines join with an invite code (**[1] nodes → i**), a non-interactive
-enrollment `--ticket` (for containers and automation), or the non-interactive
-`ssh tunn.sh node add` CLI. Existing managed daemons previously enrolled with a
+OIDC token (`--oidc <jwt>`, for containers and automation), or the
+non-interactive `ssh tunn.sh node add` CLI. Existing managed daemons previously enrolled with a
 `~/.ssh/id_*` key automatically migrate their node identity in place to
 `~/.local/share/tunn.sh/host_ed25519` on update with zero downtime, preserving
 their node name and `known_hosts` host key.
@@ -148,8 +146,8 @@ Connect a Windows machine as a target node:
 # Interactive invite code (approve the fingerprint in your room TUI):
 ssh tunn.sh connect --code <code> --ps1 | Out-String | iex
 
-# Non-interactive enrollment with a room ticket:
-ssh tunn.sh connect --name <name> --ticket <ticket> --ps1 | Out-String | iex
+# Non-interactive enrollment with an OIDC token:
+ssh tunn.sh connect --name <name> --oidc <jwt> --ps1 | Out-String | iex
 
 # Already enrolled (or on the same Windows machine that created the room):
 ssh tunn.sh connect --ps1 | Out-String | iex
@@ -383,10 +381,10 @@ variables to wire `tunn` cleanly into a container image or startup hook:
   ssh tunn.sh connect --foreground --name <name> --shell bash | sh
   ```
 
-  With a stateless enrollment ticket, pass `--ticket <t>` alongside `--name`:
+  With an OIDC enrollment token, pass `--oidc <jwt>` alongside `--name`:
 
   ```sh
-  ssh tunn.sh connect --name <name> --ticket <t> | sh
+  ssh tunn.sh connect --name <name> --oidc <jwt> | sh
   ```
 
 - **Detached mode caveat:** without `systemd --user` or `launchd`, `connect`
@@ -471,8 +469,8 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
   identity and cannot manage the room. Add a node via **[1] nodes → i** (invite
   code) or by running `ssh tunn.sh connect | sh` on an existing Device; press
   **e** on a node in **[1] nodes** to rename it or toggle **Restricted**:
-  - **Restricted (default for all new nodes — `--code` invites, Device
-    self-enrollment, `--ticket`, and `node add`):** accepts inbound connections
+  - **Restricted (default for `--code` invites, `--oidc` enrollment, and
+    `node add`):** accepts inbound connections
     only and cannot reach other nodes in the room (zero lateral movement).
     `connect` omits `IdentityFile` from both `Host tunn.sh` and `Host *.tunn` in
     `~/.ssh/config.d/tunn.conf`, leaving your `~/.ssh/config` Device key (such

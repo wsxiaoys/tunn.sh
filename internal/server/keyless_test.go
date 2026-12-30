@@ -310,7 +310,7 @@ func TestKeylessConnectAndInstallScripts(t *testing.T) {
 	for _, tc := range []struct{ cmd, wantRemote string }{
 		{"connect", "connect"},
 		{"connect --code k7qw2-9xm4t", "connect --code K7QW2-9XM4T"},
-		{"connect --ticket tok.abc_123 --name my-box --foreground --shell tmux new -As main", "connect --foreground --ticket tok.abc_123 --name my-box --shell 'tmux new -As main'"},
+		{"connect --oidc eyJ.abc.sig --name my-box --foreground --shell tmux new -As main", "connect --foreground --oidc eyJ.abc.sig --name my-box --shell 'tmux new -As main'"},
 		{"install", "install"},
 		{"install --dial=false", "install --dial=false"},
 	} {
@@ -346,7 +346,7 @@ func TestKeylessConnectAndInstallScripts(t *testing.T) {
 
 	for _, bad := range []string{
 		"connect --unknown", "connect --name BAD_NAME", "connect --name 'a;id'",
-		"connect --code K7QW2-9XM4T --ticket tok", "connect --system --session",
+		"connect --code K7QW2-9XM4T --oidc eyJ.a.b", "connect --ticket tok", "connect --system --session",
 		"connect --shell", "connect --ps1 --unknown", "install --bogus", "install extra",
 	} {
 		if out, stderr, code := runSSH(t, kc, bad); code != 2 || strings.Contains(out, "TUNN_KEYGEN_RETRY") {
@@ -367,7 +367,7 @@ func TestKeylessCommandInjectionSafety(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "pwned")
 	for _, tc := range []struct{ name, raw string }{
 		{"shell-injection", "connect --shell " + shq(fmt.Sprintf("$(touch %s); `touch %s`; 'foo' \"bar\"", marker, marker))},
-		{"ticket-injection", fmt.Sprintf("connect --ticket \"'; touch %s; '\"", marker)},
+		{"oidc-injection", fmt.Sprintf("connect --oidc \"'; touch %s; '\"", marker)},
 		{"code-injection", fmt.Sprintf("connect --code \"';touch %s;'\"", marker)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

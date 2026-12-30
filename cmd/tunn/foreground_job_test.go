@@ -49,6 +49,9 @@ func TestForegroundCommandsBindJobObject(t *testing.T) {
 		deps := withAppDeps(t)
 		var bound atomic.Int32
 		deps.BindForegroundJob = func() { bound.Add(1) }
+		deps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+			return node.EnrollResult{}, false, nil
+		}
 		deps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 		deps.Daemon.RunNode = func(_ context.Context, _ node.Config) error {
 			return io.EOF

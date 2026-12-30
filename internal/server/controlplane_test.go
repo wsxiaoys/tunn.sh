@@ -541,7 +541,7 @@ func TestNodeAddEditRevokeAndAuthGates(t *testing.T) {
 
 	k1 := testKey(t)
 	added := mustRunSSHJSON[nodeJSON](t, c, "node add --key "+k1+" --name gpu1 --restricted --json")
-	if added.Name != "gpu1" || !added.Restricted || added.Fingerprint == "" || !mustNode("gpu1").Restricted {
+	if added.Name != "gpu1" || added.Room != room.ID || !added.Restricted || added.Fingerprint == "" || !mustNode("gpu1").Restricted || mustNode("gpu1").HostKey != k1 {
 		t.Fatalf("node add = %+v", added)
 	}
 

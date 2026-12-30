@@ -153,13 +153,14 @@ type Server struct {
 	proxyProtocol     bool
 	sshLimiter        *sshConnLimiter
 	roomCreateLimiter *roomCreateLimiter
-	ticketLimiter     *roomCreateLimiter
+	oidcLimiter       *roomCreateLimiter
 	metrics           *metrics.Metrics
 
 	execUpstreams map[string]*ExecUpstream
+	oidcIssuers   map[string]oidcIssuer
+	jwksCache     *jwksCache
 	execSigner    ed25519.PrivateKey
 	execClient    *http.Client
-	ticketKey     []byte
 	exposeHostKey []byte
 
 	wakeGroup   singleflight.Group
@@ -176,7 +177,8 @@ func New(cfg Config) (*Server, error) {
 		cfg.AppURL = DefaultAppURL
 	}
 	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
-	execUpstreams, err := parseExecUpstreams(cfg.ExecUpstreams)
+	pub := ParsePublic(cfg.Public)
+	execUpstreams, oidcIssuers, err := parseExecUpstreams(cfg.ExecUpstreams, pub)
 	if err != nil {
 		return nil, err
 	}
@@ -184,9 +186,13 @@ func New(cfg Config) (*Server, error) {
 	if len(execUpstreams) > 0 {
 		execClient = newExecHTTPClient()
 	}
+	var jwks *jwksCache
+	if len(oidcIssuers) > 0 {
+		jwks = newJWKSCache(execClient)
+	}
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	s := &Server{
-		Public:            ParsePublic(cfg.Public),
+		Public:            pub,
 		AppURL:            cfg.AppURL,
 		ExposeDomain:      normalizeExposeDomain(cfg.ExposeDomain),
 		relayURL:          cfg.RelayURL,
@@ -195,9 +201,11 @@ func New(cfg Config) (*Server, error) {
 		proxyProtocol:     cfg.SSHProxyProtocol,
 		sshLimiter:        defaultSSHConnLimiter(),
 		roomCreateLimiter: defaultRoomCreateLimiter(),
-		ticketLimiter:     defaultTicketLimiter(),
+		oidcLimiter:       defaultOIDCLimiter(),
 		metrics:           m,
 		execUpstreams:     execUpstreams,
+		oidcIssuers:       oidcIssuers,
+		jwksCache:         jwks,
 		execClient:        execClient,
 	}
 	var lv live
@@ -413,7 +421,6 @@ func (s *Server) initSSH(cfg Config) error {
 	if len(s.execUpstreams) > 0 && len(keyMat.execSigner) != ed25519.PrivateKeySize {
 		return errors.New("config: --exec-upstreams requires an Ed25519 SSH host key")
 	}
-	s.ticketKey = keyMat.ticketKey
 	s.exposeHostKey = keyMat.exposeHostKey
 	s.execSigner = keyMat.execSigner
 	// Presence for the TUI's devices tab: attach only after the client proves
@@ -529,29 +536,30 @@ func validExecUser(user string) bool {
 const (
 	ExecCapTouch = "touch"
 	ExecCapAmp   = "amp"
+	ExecCapOIDC  = "oidc"
 )
 
 // ExecUpstreamSpec is the configuration form of an exec upstream entry.
 type ExecUpstreamSpec struct {
 	URL    string
-	Ticket bool
 	Caps   []string
+	Issuer string
 }
 
 // ExecUpstream is the validated runtime representation of an exec upstream.
 type ExecUpstream struct {
 	URL    *url.URL
-	Ticket bool
 	Caps   map[string]bool
+	Issuer string
 }
 
 func (u *ExecUpstream) hasCap(cap string) bool {
 	return u != nil && u.Caps[cap]
 }
 
-func parseExecUpstreams(raw map[string]ExecUpstreamSpec) (map[string]*ExecUpstream, error) {
+func parseExecUpstreams(raw map[string]ExecUpstreamSpec, pub Public) (map[string]*ExecUpstream, map[string]oidcIssuer, error) {
 	if len(raw) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	users := make([]string, 0, len(raw))
 	for user := range raw {
@@ -560,18 +568,20 @@ func parseExecUpstreams(raw map[string]ExecUpstreamSpec) (map[string]*ExecUpstre
 	sort.Strings(users)
 
 	out := make(map[string]*ExecUpstream, len(raw))
+	var issuers map[string]oidcIssuer
+	host := publicHost(pub)
 	for _, user := range users {
 		if !validExecUser(user) {
-			return nil, fmt.Errorf("bad exec upstream user %q: must match ^[a-z0-9][a-z0-9_-]*$", user)
+			return nil, nil, fmt.Errorf("bad exec upstream user %q: must match ^[a-z0-9][a-z0-9_-]*$", user)
 		}
 		if user == skillsUser || user == exposeUser {
-			return nil, fmt.Errorf("bad exec upstream user %q: reserved username", user)
+			return nil, nil, fmt.Errorf("bad exec upstream user %q: reserved username", user)
 		}
 		spec := raw[user]
 		rawURL := spec.URL
 		u, err := url.Parse(rawURL)
 		if rawURL == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
-			return nil, fmt.Errorf("bad exec upstream for %q: %q", user, rawURL)
+			return nil, nil, fmt.Errorf("bad exec upstream for %q: %q", user, rawURL)
 		}
 		u.Path = ""
 		u.RawPath = ""
@@ -581,27 +591,55 @@ func parseExecUpstreams(raw map[string]ExecUpstreamSpec) (map[string]*ExecUpstre
 			caps = make(map[string]bool, len(spec.Caps))
 			for _, c := range spec.Caps {
 				switch c {
-				case ExecCapTouch, ExecCapAmp:
+				case ExecCapTouch, ExecCapAmp, ExecCapOIDC:
 				default:
-					return nil, fmt.Errorf("bad exec upstream for %q: unknown cap %q", user, c)
+					return nil, nil, fmt.Errorf("bad exec upstream for %q: unknown cap %q", user, c)
 				}
 				if caps[c] {
-					return nil, fmt.Errorf("bad exec upstream for %q: duplicate cap %q", user, c)
+					return nil, nil, fmt.Errorf("bad exec upstream for %q: duplicate cap %q", user, c)
 				}
 				caps[c] = true
 			}
-			if !spec.Ticket && (len(caps) > 1 || !caps[ExecCapAmp]) {
-				return nil, fmt.Errorf("bad exec upstream for %q: caps require ticket: true", user)
+			if caps[ExecCapTouch] && !caps[ExecCapOIDC] {
+				return nil, nil, fmt.Errorf("bad exec upstream for %q: cap %q requires cap %q", user, ExecCapTouch, ExecCapOIDC)
+			}
+		}
+
+		var issuer string
+		if strings.TrimSpace(spec.Issuer) != "" {
+			if !caps[ExecCapOIDC] {
+				return nil, nil, fmt.Errorf("bad exec upstream for %q: issuer requires cap %q", user, ExecCapOIDC)
+			}
+			var err error
+			issuer, err = ValidateOIDCIssuer(spec.Issuer)
+			if err != nil {
+				return nil, nil, fmt.Errorf("bad exec upstream for %q: %w", user, err)
+			}
+		} else if caps[ExecCapOIDC] {
+			issuer = "https://" + user + "." + host
+		}
+
+		if caps[ExecCapOIDC] {
+			if issuers == nil {
+				issuers = make(map[string]oidcIssuer)
+			}
+			if prev, dup := issuers[issuer]; dup {
+				return nil, nil, fmt.Errorf("bad exec upstream for %q: duplicate OIDC issuer %q (already used by %q)", user, issuer, prev.upstream)
+			}
+			issuers[issuer] = oidcIssuer{
+				issuer:   issuer,
+				jwksURL:  u.String() + "/v1/oidc/" + user + "/jwks.json",
+				upstream: user,
 			}
 		}
 
 		out[user] = &ExecUpstream{
 			URL:    u,
-			Ticket: spec.Ticket,
 			Caps:   caps,
+			Issuer: issuer,
 		}
 	}
-	return out, nil
+	return out, issuers, nil
 }
 
 // initSTUN starts the optional STUN server for the direct (rung 2) path. It
