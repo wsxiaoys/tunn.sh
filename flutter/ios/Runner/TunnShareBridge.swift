@@ -76,33 +76,19 @@ final class TunnShareBridge: IncomingSharesStreamHandler, TunnShareHostApi {
     let fm = FileManager.default
     var attachments: [BridgeSharedAttachment] = []
     for item in manifest.attachments {
-      // Prevent path traversal from manifest relative paths.
-      guard !item.relativePath.isEmpty,
-        !item.relativePath.contains("/"),
-        !item.relativePath.contains("\\"),
-        item.relativePath != ".",
-        item.relativePath != ".."
-      else {
+      guard let resolved = ShareStaging.resolveStagedAttachmentURL(
+        relativePath: item.relativePath,
+        in: batchDir,
+        fileManager: fm
+      ) else {
         continue
-      }
-      let fileURL = batchDir.appendingPathComponent(item.relativePath)
-      guard fm.fileExists(atPath: fileURL.path) else {
-        continue
-      }
-      let actualSize: Int64
-      if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
-        let fileSize = attrs[.size] as? NSNumber
-      {
-        actualSize = fileSize.int64Value
-      } else {
-        actualSize = item.sizeBytes
       }
       attachments.append(
         BridgeSharedAttachment(
           id: item.id,
           fileName: item.fileName,
-          localPath: fileURL.path,
-          sizeBytes: actualSize,
+          localPath: resolved.url.path,
+          sizeBytes: resolved.sizeBytes,
           mimeType: item.mimeType,
           isImage: item.isImage
         )
