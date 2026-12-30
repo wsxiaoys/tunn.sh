@@ -898,3 +898,118 @@ func TestResolveCallerSignersConfigHostSeparatesTargetFromRelay(t *testing.T) {
 		t.Fatalf("touchKey SignCount = %d, want 0", got)
 	}
 }
+
+func TestCheckIdentityWithOptionsConfigHostAndLazySSHG(t *testing.T) {
+	home := t.TempDir()
+	_, encPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encSigner, err := ssh.NewSignerFromKey(encPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encKeyPath := filepath.Join(home, ".ssh", "id_enc")
+	writeTestOpenSSHKeyAt(t, encKeyPath, encPriv, []byte("passphrase"))
+
+	_, plainPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainKeyPath := filepath.Join(home, ".ssh", "id_plain")
+	writeTestOpenSSHKeyAt(t, plainKeyPath, plainPriv, nil)
+
+	skSigner := newSyntheticSKEd25519Signer(t, 0x01, 1)
+	skStubPath := filepath.Join(home, ".ssh", "id_ed25519_sk")
+	writeSKStubPair(t, skStubPath, skSigner.PublicKey())
+
+	sock := startMockSignerAgent(t, encSigner)
+
+	for _, tc := range []struct {
+		name       string
+		relay      string
+		configHost string
+		wantHost   string
+	}{
+		{
+			name:       "forwards ConfigHost over Relay",
+			relay:      "tunn.sh",
+			configHost: "gpu.tunn",
+			wantHost:   "gpu.tunn",
+		},
+		{
+			name:     "falls back to Relay when ConfigHost empty",
+			relay:    "relay.example",
+			wantHost: "relay.example",
+		},
+		{
+			name:     "falls back to tunn.sh when both empty",
+			wantHost: "tunn.sh",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var queriedHost string
+			var sshgCalls int
+			err := CheckIdentityWithOptions(context.Background(), encKeyPath, CallerSignerOptions{
+				Relay:      tc.relay,
+				ConfigHost: tc.configHost,
+				UserHome:   func() (string, error) { return home, nil },
+				Getenv:     func(string) string { return "" },
+				RunSSHG: func(_ context.Context, _ []string, host string) ([]byte, error) {
+					sshgCalls++
+					queriedHost = host
+					if host == tc.wantHost {
+						return []byte("identityagent " + sock + "\n"), nil
+					}
+					return []byte("identityagent none\n"), nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("CheckIdentityWithOptions = %v, want nil", err)
+			}
+			if sshgCalls != 1 {
+				t.Fatalf("RunSSHG calls = %d, want 1", sshgCalls)
+			}
+			if queriedHost != tc.wantHost {
+				t.Fatalf("RunSSHG queried %q, want %q", queriedHost, tc.wantHost)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "empty path", path: ""},
+		{name: "missing file", path: filepath.Join(home, ".ssh", "does_not_exist")},
+		{name: "unencrypted key", path: plainKeyPath},
+		{name: "sk stub key", path: skStubPath},
+	} {
+		t.Run("lazy ssh -G skipped for "+tc.name, func(t *testing.T) {
+			var sshgCalls, dialCalls int
+			err := CheckIdentityWithOptions(context.Background(), tc.path, CallerSignerOptions{
+				Relay:      "tunn.sh",
+				ConfigHost: "gpu.tunn",
+				UserHome:   func() (string, error) { return home, nil },
+				Getenv:     func(string) string { return sock },
+				RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+					sshgCalls++
+					return []byte("identityagent " + sock + "\n"), nil
+				},
+				DialAgent: func(ctx context.Context, addr string) (io.ReadWriteCloser, error) {
+					dialCalls++
+					return dialSSHAgent(ctx, addr)
+				},
+			})
+			if err != nil {
+				t.Fatalf("CheckIdentityWithOptions(%s) = %v, want nil", tc.name, err)
+			}
+			if sshgCalls != 0 {
+				t.Fatalf("RunSSHG calls = %d, want 0", sshgCalls)
+			}
+			if dialCalls != 0 {
+				t.Fatalf("DialAgent calls = %d, want 0", dialCalls)
+			}
+		})
+	}
+}
