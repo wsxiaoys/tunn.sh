@@ -184,21 +184,10 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   /// or `nil` for plain browser tabs that are torn down on `deinit`.
   private let tabId: String?
 
-  /// Main-thread-only lifecycle flags boxed into a reference type so `deinit`
-  /// (which may run off the main thread) can hand the box to its main-queue
-  /// cleanup block without racing `markReleased()` or `detachForHandoff()`.
-  private final class ViewLifetime {
-    /// Set by `TunnBrowserViewPool.releaseView` / `releaseAllViews` if an
-    /// explicit destroy arrives before `deinit`, so `deinit` tears down instead
-    /// of parking.
-    var isReleased = false
-
-    /// Set when a replacement `TunnBrowserPlatformView` for the same `tabId`
-    /// adopts `webView` directly before this view's `deinit` runs.
-    var handedOff = false
-  }
-
-  private let lifetime = ViewLifetime()
+  /// Main-thread-only lifecycle flags shared with `TunnBrowserViewPool` and
+  /// handed to `deinit`'s main-queue cleanup block without racing
+  /// `markReleased()` or `detachForHandoff()`.
+  let lifetime = PooledBrowserViewLifetime()
 
   /// The data store the web view was built with. WebKit reads
   /// `proxyConfigurations` from it when a load starts, so re-pointing it here
@@ -213,9 +202,9 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   /// the URL that failed.
   var lastRequestedURL = ""
 
-  /// Bumped on every new navigation, so a favicon probe that resolves against a
-  /// page the view has since navigated away from is dropped instead of
-  /// reporting a stale icon.
+  /// Bumped on every new navigation and on handoff, so a favicon probe that
+  /// resolves against a page the view has since navigated away from or handed
+  /// off is dropped instead of reporting a stale icon.
   var navigationGeneration = 0
 
   /// Emits `onChromeCollapsed` when the page's scroll direction commits. Watches
@@ -248,6 +237,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       return nil
     }
     lifetime.handedOff = true
+    navigationGeneration += 1
     TunnBrowserHostApiSetup.setUp(
       binaryMessenger: messenger,
       api: nil,

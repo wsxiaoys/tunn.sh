@@ -2,10 +2,30 @@ import Flutter
 import UIKit
 import WebKit
 
+/// Main-thread-only lifecycle flags shared between an active
+/// `PooledBrowserViewOwner`, its `deinit` main-queue cleanup block, and
+/// `TunnBrowserViewPool.activeViews`.
+///
+/// Deliberately stores only plain value flags — zero references to any view,
+/// `WKWebView`, or pool — so `TunnBrowserViewPool` can mark an owner released
+/// even after Swift ARC zeroes the weak owner reference during off-main
+/// `deinit`, without creating a retain cycle.
+final class PooledBrowserViewLifetime {
+  /// Set by `TunnBrowserViewPool.releaseView` / `releaseAllViews` (or when a
+  /// newer owner supersedes `tabId` in `registerActive`) so `deinit` performs
+  /// full teardown instead of re-parking.
+  var isReleased = false
+
+  /// Set when a replacement `TunnBrowserPlatformView` for the same `tabId`
+  /// adopts `webView` directly before the outgoing view's `deinit` runs.
+  var handedOff = false
+}
+
 /// Minimal interface `TunnBrowserViewPool` needs from an active platform view
 /// owner so the pool can signal explicit release or request a live handoff
 /// without coupling to `TunnBrowserPlatformView`'s Flutter/UIKit host setup.
 protocol PooledBrowserViewOwner: AnyObject {
+  var lifetime: PooledBrowserViewLifetime { get }
   func markReleased()
   func detachForHandoff() -> (
     webView: WKWebView,
@@ -14,14 +34,19 @@ protocol PooledBrowserViewOwner: AnyObject {
   )?
 }
 
-/// Minimal `WKNavigationDelegate` installed on a parked `WKWebView` solely so
-/// iOS WebContent process termination is still observed while no
-/// `TunnBrowserPlatformView` is attached.
+/// Minimal `WKNavigationDelegate` installed on a parked `WKWebView` so iOS
+/// WebContent process termination is still observed and URL scheme policy is
+/// still enforced while no `TunnBrowserPlatformView` is attached.
 ///
 /// A parked view must NEVER auto-reload on termination (the
 /// `maxConsecutiveTerminationReloads` recovery belongs to the visible path
 /// only); instead it marks the pool entry dead and signals Dart via
 /// `TunnBrowserViewPoolFlutterApi.onViewDead(tabId:)`.
+///
+/// While parked (hidden), external-app schemes (`mailto:`, `tel:`, `sms:`) and
+/// blocked schemes are cancelled without ever invoking
+/// `UIApplication.shared.open`, so a hidden background tab cannot hijack the
+/// foreground or navigate to disallowed schemes.
 private final class ParkedWebViewLivenessDelegate: NSObject, WKNavigationDelegate {
   let tabId: String
   weak var pool: TunnBrowserViewPool?
@@ -30,6 +55,14 @@ private final class ParkedWebViewLivenessDelegate: NSObject, WKNavigationDelegat
     self.tabId = tabId
     self.pool = pool
     super.init()
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    decidePolicyFor navigationAction: WKNavigationAction,
+    decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+  ) {
+    decisionHandler(TunnBrowserViewPool.parkedNavigationPolicy(for: navigationAction.request.url))
   }
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -85,12 +118,18 @@ final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
     }
   }
 
-  private struct WeakPlatformView {
+  private struct ActiveEntry {
     weak var view: PooledBrowserViewOwner?
+    let lifetime: PooledBrowserViewLifetime
+
+    func markReleased() {
+      lifetime.isReleased = true
+      view?.markReleased()
+    }
   }
 
   private var parked: [String: ParkedEntry] = [:]
-  private var activeViews: [String: WeakPlatformView] = [:]
+  private var activeViews: [String: ActiveEntry] = [:]
   private var flutterApi: TunnBrowserViewPoolFlutterApi?
   private let onViewDeadOverride: ((String) -> Void)?
 
@@ -126,14 +165,21 @@ final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
     // Flutter can mount a replacement `UiKitView` for the same `tabId` before
     // the outgoing `TunnBrowserPlatformView` finishes `deinit`; hand off the
     // live `WKWebView` directly so neither view reloads or tears it down.
-    if let existing = activeViews.removeValue(forKey: tabId)?.view,
-      let handoff = existing.detachForHandoff()
-    {
-      return .reused(
-        webView: handoff.webView,
-        dataStore: handoff.dataStore,
-        lastURL: handoff.lastURL
-      )
+    if let entry = activeViews.removeValue(forKey: tabId) {
+      if let existing = entry.view {
+        if let handoff = existing.detachForHandoff() {
+          return .reused(
+            webView: handoff.webView,
+            dataStore: handoff.dataStore,
+            lastURL: handoff.lastURL
+          )
+        }
+      } else {
+        // The previous owner already began off-main `deinit` (weak ref is nil)
+        // and cannot hand off its WebView. Mark its lifetime released so its
+        // queued main-thread cleanup tears down instead of re-parking later.
+        entry.lifetime.isReleased = true
+      }
     }
 
     return .miss
@@ -141,9 +187,13 @@ final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
 
   /// Tracks the currently visible `TunnBrowserPlatformView` for `tabId` so an
   /// explicit `releaseView` / `releaseAllViews` that arrives before `deinit`
-  /// prevents the closing view from re-parking itself.
+  /// (or while off-main `deinit` is queued for main-thread cleanup) prevents
+  /// the closing view from re-parking itself.
   func registerActive(_ view: PooledBrowserViewOwner, for tabId: String) {
-    activeViews[tabId] = WeakPlatformView(view: view)
+    if let previous = activeViews[tabId], previous.view !== view {
+      previous.markReleased()
+    }
+    activeViews[tabId] = ActiveEntry(view: view, lifetime: view.lifetime)
   }
 
   /// Detaches `webView` from its superview, saves its `interactionState`,
@@ -208,6 +258,23 @@ final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
     }
   }
 
+  /// Enforces `BrowserNavigationPolicy` for navigations initiated by a parked
+  /// (hidden) `WKWebView`. Unlike a visible view, `.openExternally` schemes
+  /// (`mailto:`, `tel:`, `sms:`) are cancelled rather than passed to
+  /// `UIApplication.shared.open`, so a hidden background tab can never hijack
+  /// the foreground into another app.
+  static func parkedNavigationPolicy(for url: URL?) -> WKNavigationActionPolicy {
+    guard let url = url else {
+      return .allow
+    }
+    switch BrowserNavigationPolicy.schemeDecision(forScheme: url.scheme) {
+    case .allowInWebView:
+      return .allow
+    case .openExternally, .block:
+      return .cancel
+    }
+  }
+
   /// Full teardown of a `WKWebView` on explicit release or non-pooled `deinit`.
   static func teardown(webView: WKWebView) {
     webView.navigationDelegate = nil
@@ -224,7 +291,7 @@ final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
     if let entry = parked.removeValue(forKey: tabId) {
       Self.teardown(webView: entry.webView)
     }
-    if let active = activeViews.removeValue(forKey: tabId)?.view {
+    if let active = activeViews.removeValue(forKey: tabId) {
       active.markReleased()
     }
   }
@@ -236,7 +303,7 @@ final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
     for entry in entries {
       Self.teardown(webView: entry.webView)
     }
-    let actives = activeViews.values.compactMap { $0.view }
+    let actives = Array(activeViews.values)
     activeViews.removeAll()
     for active in actives {
       active.markReleased()
