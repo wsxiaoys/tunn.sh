@@ -352,16 +352,19 @@ func sshClosedEventJSON(err error) string {
 }
 
 type sshSession struct {
-	id         uint64
-	mode       string
-	ctx        context.Context
-	cancel     context.CancelFunc
-	probeCh    chan struct{}
-	stdin      *sshByteQueue
+	id      uint64
+	mode    string
+	ctx     context.Context
+	cancel  context.CancelFunc
+	probeCh chan struct{}
+	stdin   *sshByteQueue
+	// postBytes synchronously consumes the passed slice without retaining it
+	// after returning (callers reuse their read buffer on the next iteration).
 	postBytes  func([]byte) bool
 	postString func(string) bool
 
-	stopped atomic.Bool
+	stopped        atomic.Bool
+	consumerClosed atomic.Bool
 
 	mu       sync.Mutex
 	closed   bool
@@ -440,10 +443,12 @@ func (s *sshSession) probe() {
 }
 
 type sshCtrlChannel struct {
-	id         uint64
-	sessID     uint64
-	conn       net.Conn
-	writeQ     *sshByteQueue
+	id     uint64
+	sessID uint64
+	conn   net.Conn
+	writeQ *sshByteQueue
+	// postBytes synchronously consumes the passed slice without retaining it
+	// after returning (the read loop reuses its buffer on the next read).
 	postBytes  func([]byte) bool
 	postString func(string) bool
 	unregister func()
@@ -502,6 +507,8 @@ func lookupLiveSSHSession(id uint64) (*sshSession, *ssh.Client, error) {
 // sshConnect validates reqJSON synchronously, registers a non-zero numeric
 // session handle, starts the background dial + SSH + PTY/SFTP/probe goroutine,
 // and immediately returns {"id":N} (or {"error":"...","code":"invalid_request"}).
+// postBytes must synchronously consume/copy the slice without retaining it
+// after returning.
 func sshConnect(
 	reqJSON string,
 	postBytes func([]byte) bool,
@@ -638,6 +645,29 @@ func (s *sshSession) run(p sshRunParams) {
 		curReconnect link.ReconnectStatus
 	)
 
+	emitStatus := func(update func() bool) {
+		statusMu.Lock()
+		if statusClosed || s.stopped.Load() || s.consumerClosed.Load() {
+			statusMu.Unlock()
+			return
+		}
+		if !update() || s.postString == nil {
+			statusMu.Unlock()
+			return
+		}
+		ev := sshStatusEventJSON(curRoute, hasRoute, curLink, hasLink, curReconnect)
+		// Keep statusMu held across postString so status events stay ordered and
+		// never race past statusClosed/closed, while canceling after unlock.
+		ok := s.postString(ev)
+		if !ok {
+			s.consumerClosed.Store(true)
+		}
+		statusMu.Unlock()
+		if !ok {
+			s.cancel()
+		}
+	}
+
 	device.QuietStdLog()
 	dcfg := dial.Config{
 		Relay:          p.relayCfg.Relay,
@@ -648,42 +678,27 @@ func (s *sshSession) run(p sshRunParams) {
 		Log:            appDebugLog.writerFor(p.target),
 		RelayTransport: p.relayFn(p.tnetClient, p.target, p.port),
 		OnRoute: func(rt link.Route) {
-			statusMu.Lock()
-			defer statusMu.Unlock()
-			if statusClosed || s.stopped.Load() {
-				return
-			}
-			curRoute = rt
-			hasRoute = true
-			if s.postString != nil {
-				s.postString(sshStatusEventJSON(curRoute, hasRoute, curLink, hasLink, curReconnect))
-			}
+			emitStatus(func() bool {
+				curRoute = rt
+				hasRoute = true
+				return true
+			})
 		},
 		OnLink: func(up bool) {
-			statusMu.Lock()
-			defer statusMu.Unlock()
-			if statusClosed || s.stopped.Load() {
-				return
-			}
-			curLink = up
-			hasLink = true
-			if up {
-				curReconnect = link.ReconnectStatus{}
-			}
-			if s.postString != nil {
-				s.postString(sshStatusEventJSON(curRoute, hasRoute, curLink, hasLink, curReconnect))
-			}
+			emitStatus(func() bool {
+				curLink = up
+				hasLink = true
+				if up {
+					curReconnect = link.ReconnectStatus{}
+				}
+				return true
+			})
 		},
 		OnReconnect: func(st link.ReconnectStatus) {
-			statusMu.Lock()
-			defer statusMu.Unlock()
-			if statusClosed || s.stopped.Load() {
-				return
-			}
-			curReconnect = st
-			if s.postString != nil && hasLink && !curLink {
-				s.postString(sshStatusEventJSON(curRoute, hasRoute, curLink, hasLink, curReconnect))
-			}
+			emitStatus(func() bool {
+				curReconnect = st
+				return hasLink && !curLink
+			})
 		},
 		Probe: s.probeCh,
 	}
@@ -711,10 +726,10 @@ func (s *sshSession) run(p sshRunParams) {
 	s.cancel()
 
 	// Emit `closed` at most once, strictly after the last stdout/stderr push
-	// and never after local tunn_ssh_close.
+	// and never after local tunn_ssh_close or a dead consumer port.
 	statusMu.Lock()
 	statusClosed = true
-	if s.postString != nil && !s.stopped.Load() && !errors.Is(finalErr, errSSHConsumerClosed) {
+	if s.postString != nil && !s.stopped.Load() && !s.consumerClosed.Load() && !errors.Is(finalErr, errSSHConsumerClosed) {
 		s.postString(sshClosedEventJSON(finalErr))
 	}
 	statusMu.Unlock()
@@ -745,6 +760,7 @@ func (s *sshSession) runLifecycle(dcfg dial.Config, p sshRunParams) error {
 		}
 		if s.postString != nil && !s.stopped.Load() {
 			if !s.postString(sshReadyEventJSON(sshModeProbe, false, 0)) {
+				s.consumerClosed.Store(true)
 				s.cancel()
 				return errSSHConsumerClosed
 			}
@@ -836,6 +852,7 @@ func (s *sshSession) runSFTP(
 
 	if s.postString != nil && !s.stopped.Load() {
 		if !s.postString(sshReadyEventJSON(sshModeSFTP, false, sftpID)) {
+			s.consumerClosed.Store(true)
 			s.cancel()
 			return errSSHConsumerClosed
 		}
@@ -940,6 +957,7 @@ func (s *sshSession) runTerminal(
 
 	if s.postString != nil && !s.stopped.Load() {
 		if !s.postString(sshReadyEventJSON(sshModeTerminal, initialTabAccepted, 0)) {
+			s.consumerClosed.Store(true)
 			s.cancel()
 			return errSSHConsumerClosed
 		}
@@ -959,7 +977,6 @@ func (s *sshSession) runTerminal(
 		_ = stdinPipe.Close()
 	}()
 
-	var consumerClosed atomic.Bool
 	stdoutDone := make(chan struct{})
 	go func() {
 		defer close(stdoutDone)
@@ -967,10 +984,8 @@ func (s *sshSession) runTerminal(
 		for {
 			n, rerr := stdoutPipe.Read(buf)
 			if n > 0 && !s.stopped.Load() && s.postBytes != nil {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				if !s.postBytes(chunk) {
-					consumerClosed.Store(true)
+				if !s.postBytes(buf[:n]) {
+					s.consumerClosed.Store(true)
 					s.cancel()
 					return
 				}
@@ -989,7 +1004,7 @@ func (s *sshSession) runTerminal(
 			n, rerr := stderrPipe.Read(buf)
 			if n > 0 && !s.stopped.Load() && s.postString != nil {
 				if !s.postString(sshStderrEventJSON(buf[:n])) {
-					consumerClosed.Store(true)
+					s.consumerClosed.Store(true)
 					s.cancel()
 					return
 				}
@@ -1008,7 +1023,7 @@ func (s *sshSession) runTerminal(
 	<-stdinDone
 	<-resizeDone
 
-	if consumerClosed.Load() {
+	if s.consumerClosed.Load() {
 		return errSSHConsumerClosed
 	}
 	if s.stopped.Load() {
@@ -1319,6 +1334,8 @@ func sshExec(id uint64, cmd string, timeoutMs int) string {
 // identified by id, registers a numeric ctrl_id scoped to id (auto-closed when
 // id closes), streams incoming bytes via postBytes and {"event":"closed"} via
 // postString, and returns {"ctrl_id":C} or {"error":"...","code":"..."}.
+// postBytes must synchronously consume/copy the slice without retaining it
+// after returning.
 func sshCtrlOpen(
 	id uint64,
 	postBytes func([]byte) bool,
@@ -1432,9 +1449,7 @@ func (c *sshCtrlChannel) run() {
 	for {
 		n, err := c.conn.Read(buf)
 		if n > 0 && !c.stopped.Load() && c.postBytes != nil {
-			chunk := make([]byte, n)
-			copy(chunk, buf[:n])
-			if !c.postBytes(chunk) {
+			if !c.postBytes(buf[:n]) {
 				consumerClosed.Store(true)
 				break
 			}
@@ -1560,24 +1575,34 @@ func (q *sshByteQueue) Write(p []byte) error {
 func (q *sshByteQueue) Read(p []byte) (int, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if len(p) == 0 {
+		if q.closed {
+			return 0, io.EOF
+		}
+		return 0, nil
+	}
 	for len(q.chunks) == 0 && !q.closed {
 		q.cond.Wait()
 	}
 	if q.closed || len(q.chunks) == 0 {
 		return 0, io.EOF
 	}
-	n := copy(p, q.chunks[0])
-	if n == len(q.chunks[0]) {
-		q.chunks[0] = nil
-		q.chunks = q.chunks[1:]
-		if len(q.chunks) == 0 {
-			q.chunks = nil
+	total := 0
+	for total < len(p) && len(q.chunks) > 0 {
+		n := copy(p[total:], q.chunks[0])
+		total += n
+		if n == len(q.chunks[0]) {
+			q.chunks[0] = nil
+			q.chunks = q.chunks[1:]
+		} else {
+			q.chunks[0] = q.chunks[0][n:]
 		}
-	} else {
-		q.chunks[0] = q.chunks[0][n:]
 	}
-	q.size -= n
-	return n, nil
+	if len(q.chunks) == 0 {
+		q.chunks = nil
+	}
+	q.size -= total
+	return total, nil
 }
 
 func (q *sshByteQueue) Close() error {

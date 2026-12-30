@@ -1497,3 +1497,272 @@ func TestSSHAbandonedChannelOpenClosedOnTimeout(t *testing.T) {
 		t.Fatal("post-timeout ctrl channel did not close")
 	}
 }
+
+// TestSSHProbeCanceledOnDeadPortStatusCallbacks verifies that when postString
+// returns false during OnRoute, OnLink, or OnReconnect, a live mode="probe"
+// session (and an in-flight dial) is canceled cleanly, unregisters itself, and
+// does not emit a trailing "closed" event.
+func TestSSHProbeCanceledOnDeadPortStatusCallbacks(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+	keyPEM, _ := testKeyPEM(t)
+
+	waitSessionRemoved := func(t *testing.T, id uint64) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sshMu.Lock()
+			_, exists := sshSessions[id]
+			sshMu.Unlock()
+			if !exists {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("session %d remained registered in sshSessions after dead-port callback", id)
+	}
+
+	assertNoClosedEvent := func(t *testing.T, posted []string) {
+		t.Helper()
+		for _, msg := range posted {
+			var m map[string]any
+			if json.Unmarshal([]byte(msg), &m) == nil && m["event"] == "closed" {
+				t.Fatalf("unexpected trailing closed event after dead port: %s", msg)
+			}
+		}
+	}
+
+	liveCases := []struct {
+		name    string
+		prepare func(cfg dial.Config)
+		trigger func(cfg dial.Config)
+	}{
+		{
+			name: "OnRoute",
+			trigger: func(cfg dial.Config) {
+				cfg.OnRoute(link.Route{Kind: "direct", RTT: 12 * time.Millisecond})
+			},
+		},
+		{
+			name: "OnLink",
+			trigger: func(cfg dial.Config) {
+				cfg.OnLink(false)
+			},
+		},
+		{
+			name: "OnReconnect",
+			prepare: func(cfg dial.Config) {
+				// OnReconnect only posts status when hasLink && !curLink.
+				cfg.OnLink(false)
+			},
+			trigger: func(cfg dial.Config) {
+				cfg.OnReconnect(link.ReconnectStatus{Phase: "dial", Attempt: 2})
+			},
+		},
+	}
+
+	for _, tc := range liveCases {
+		t.Run(tc.name, func(t *testing.T) {
+			origDial := sshDialTransport
+			t.Cleanup(func() { sshDialTransport = origDial })
+
+			cfgCh := make(chan dial.Config, 1)
+			peerClosed := make(chan struct{})
+			var peerConn net.Conn
+			sshDialTransport = func(_ context.Context, cfg dial.Config) (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				peerConn = c2
+				cfgCh <- cfg
+				go func() {
+					defer close(peerClosed)
+					buf := make([]byte, 16)
+					_, _ = c2.Read(buf)
+				}()
+				return c1, nil
+			}
+			t.Cleanup(func() {
+				if peerConn != nil {
+					_ = peerConn.Close()
+				}
+			})
+
+			ev := newSSHEventCollector()
+			var portDead atomic.Bool
+			var postedMu sync.Mutex
+			var allPosted []string
+			postString := func(s string) bool {
+				postedMu.Lock()
+				allPosted = append(allPosted, s)
+				postedMu.Unlock()
+				if portDead.Load() {
+					return false
+				}
+				return ev.postString(s)
+			}
+
+			id := decodeSSHID(t, decodeReply(t, sshConnect(mustSSHConnectReq(t, sshConnectRequest{
+				Mode:    sshModeProbe,
+				Relay:   "127.0.0.1:2222",
+				Target:  "gpu.tunn",
+				KeySpec: keyPEM,
+			}), ev.postBytes, postString)))
+			t.Cleanup(func() { sshClose(id) })
+
+			ev.waitForEventName(t, "ready", 2*time.Second)
+
+			var cfg dial.Config
+			select {
+			case cfg = <-cfgCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for dial.Config")
+			}
+
+			if tc.prepare != nil {
+				tc.prepare(cfg)
+			}
+			portDead.Store(true)
+			tc.trigger(cfg)
+
+			select {
+			case <-peerClosed:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: probe transport was not closed after dead-port status callback", tc.name)
+			}
+			waitSessionRemoved(t, id)
+
+			postedMu.Lock()
+			posted := append([]string(nil), allPosted...)
+			postedMu.Unlock()
+			assertNoClosedEvent(t, posted)
+		})
+	}
+
+	t.Run("OnRouteDuringDial", func(t *testing.T) {
+		origDial := sshDialTransport
+		t.Cleanup(func() { sshDialTransport = origDial })
+
+		dialCanceled := make(chan error, 1)
+		sshDialTransport = func(ctx context.Context, cfg dial.Config) (net.Conn, error) {
+			cfg.OnRoute(link.Route{Kind: "relay", RTT: 40 * time.Millisecond})
+			<-ctx.Done()
+			dialCanceled <- ctx.Err()
+			return nil, ctx.Err()
+		}
+
+		var postedMu sync.Mutex
+		var allPosted []string
+		postString := func(s string) bool {
+			postedMu.Lock()
+			allPosted = append(allPosted, s)
+			postedMu.Unlock()
+			return false
+		}
+
+		id := decodeSSHID(t, decodeReply(t, sshConnect(mustSSHConnectReq(t, sshConnectRequest{
+			Mode:      sshModeProbe,
+			Relay:     "127.0.0.1:2222",
+			Target:    "gpu.tunn",
+			KeySpec:   keyPEM,
+			TimeoutMs: 5000,
+		}), nil, postString)))
+		t.Cleanup(func() { sshClose(id) })
+
+		select {
+		case err := <-dialCanceled:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("dial ctx err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("dial context was not canceled after dead-port OnRoute")
+		}
+		waitSessionRemoved(t, id)
+
+		postedMu.Lock()
+		posted := append([]string(nil), allPosted...)
+		postedMu.Unlock()
+		assertNoClosedEvent(t, posted)
+	})
+}
+
+// TestSSHByteQueueCoalesceRead verifies that sshByteQueue.Read coalesces
+// multiple small queued writes into a single Read call, handles partial tail
+// reads across chunk boundaries with accurate size accounting, and preserves
+// queued data on len(p) == 0 without blocking.
+func TestSSHByteQueueCoalesceRead(t *testing.T) {
+	t.Parallel()
+
+	// 1. Coalesce multiple small writes into a single Read call.
+	q := newSSHByteQueue(32)
+	for _, chunk := range []string{"a", "bc", "def", "ghij"} {
+		if err := q.Write([]byte(chunk)); err != nil {
+			t.Fatalf("Write(%q) = %v, want nil", chunk, err)
+		}
+	}
+	buf := make([]byte, 32)
+	n, err := q.Read(buf)
+	if err != nil || n != 10 || string(buf[:n]) != "abcdefghij" {
+		t.Fatalf("coalesced Read = (%d, %q, %v), want (10, %q, nil)", n, string(buf[:n]), err, "abcdefghij")
+	}
+
+	// 2. Partial tail reads across chunk boundaries and accurate capacity tracking.
+	q2 := newSSHByteQueue(10)
+	for _, chunk := range []string{"ab", "cde", "fghij"} {
+		if err := q2.Write([]byte(chunk)); err != nil {
+			t.Fatalf("Write(%q) = %v, want nil", chunk, err)
+		}
+	}
+	if err := q2.Write([]byte("x")); !errors.Is(err, errSSHWriteBufferFull) {
+		t.Fatalf("Write(overflow) = %v, want errSSHWriteBufferFull", err)
+	}
+
+	small := make([]byte, 4)
+	n, err = q2.Read(small)
+	if err != nil || n != 4 || string(small[:n]) != "abcd" {
+		t.Fatalf("partial Read #1 = (%d, %q, %v), want (4, %q, nil)", n, string(small[:n]), err, "abcd")
+	}
+	if err := q2.Write([]byte("12345")); !errors.Is(err, errSSHWriteBufferFull) {
+		t.Fatalf("Write(5 with 4 free) = %v, want errSSHWriteBufferFull", err)
+	}
+	if err := q2.Write([]byte("1234")); err != nil {
+		t.Fatalf("Write(4 with 4 free) = %v, want nil", err)
+	}
+
+	n, err = q2.Read(small)
+	if err != nil || n != 4 || string(small[:n]) != "efgh" {
+		t.Fatalf("partial Read #2 = (%d, %q, %v), want (4, %q, nil)", n, string(small[:n]), err, "efgh")
+	}
+	rem := make([]byte, 16)
+	n, err = q2.Read(rem)
+	if err != nil || n != 6 || string(rem[:n]) != "ij1234" {
+		t.Fatalf("partial Read #3 = (%d, %q, %v), want (6, %q, nil)", n, string(rem[:n]), err, "ij1234")
+	}
+
+	// 3. len(p) == 0 does not block on empty queue and does not drop queued data.
+	q3 := newSSHByteQueue(16)
+	if n, err := q3.Read(nil); n != 0 || err != nil {
+		t.Fatalf("Read(nil) on empty queue = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := q3.Read([]byte{}); n != 0 || err != nil {
+		t.Fatalf("Read(empty) on empty queue = (%d, %v), want (0, nil)", n, err)
+	}
+	if err := q3.Write([]byte("hi")); err != nil {
+		t.Fatalf("Write(hi) = %v", err)
+	}
+	if err := q3.Write([]byte("!")); err != nil {
+		t.Fatalf("Write(!) = %v", err)
+	}
+	if n, err := q3.Read(nil); n != 0 || err != nil {
+		t.Fatalf("Read(nil) on non-empty queue = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := q3.Read([]byte{}); n != 0 || err != nil {
+		t.Fatalf("Read(empty) on non-empty queue = (%d, %v), want (0, nil)", n, err)
+	}
+	out := make([]byte, 8)
+	n, err = q3.Read(out)
+	if err != nil || n != 3 || string(out[:n]) != "hi!" {
+		t.Fatalf("Read after len(p)==0 = (%d, %q, %v), want (3, %q, nil)", n, string(out[:n]), err, "hi!")
+	}
+	_ = q3.Close()
+	if n, err := q3.Read(nil); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("Read(nil) after Close = (%d, %v), want (0, io.EOF)", n, err)
+	}
+}
