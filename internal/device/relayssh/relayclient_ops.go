@@ -127,20 +127,26 @@ func (c *RelayClient) DialDiag(ctx context.Context) (diag.Stream, error) {
 		if err != nil {
 			return nil, err
 		}
-		stdin, err := setup(c, ctx, rc, sess.StdinPipe)
+		stdin, err := sess.StdinPipe()
 		if err != nil {
-			_ = sess.Close()
+			go func() { _ = sess.Close() }()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			return nil, err
 		}
-		stdout, err := setup(c, ctx, rc, sess.StdoutPipe)
+		stdout, err := sess.StdoutPipe()
 		if err != nil {
-			_ = sess.Close()
+			go func() { _ = sess.Close() }()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			return nil, err
 		}
 		errb := &syncBuffer{}
 		sess.Stderr = errb
 		if err := c.setupStep(ctx, rc, func() error { return sess.Start("diag " + c.cfg.Target) }); err != nil {
-			_ = sess.Close()
+			go func() { _ = sess.Close() }()
 			return nil, err
 		}
 		ok = true
@@ -162,12 +168,15 @@ func (d *sessionDiag) Read(b []byte) (int, error)  { return d.stdout.Read(b) }
 func (d *sessionDiag) Write(b []byte) (int, error) { return d.stdin.Write(b) }
 func (d *sessionDiag) CloseWrite() error           { return d.stdin.Close() }
 func (d *sessionDiag) Close() error {
-	err := d.sess.Close()
 	d.closeOnce.Do(func() {
+		if d.sess != nil {
+			sess := d.sess
+			go func() { _ = sess.Close() }()
+		}
 		if d.onClose != nil {
 			d.onClose()
 		}
 	})
-	return err
+	return nil
 }
 func (d *sessionDiag) Reason() string { return strings.TrimSpace(d.errb.String()) }
