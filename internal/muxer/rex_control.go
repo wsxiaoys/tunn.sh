@@ -202,8 +202,13 @@ func rexEnsureSocketResolved(ctx context.Context) (rexResolvedSocket, bool, erro
 	return res, true, err
 }
 
-func isRexConnRefused(err error) bool {
-	return errors.Is(err, syscall.ECONNREFUSED)
+// isRexStaleSocketErr reports whether a dial to an auto-discovered rex Unix
+// socket failed in a way that means the socket we resolved is gone: either a
+// dead socket left behind (ECONNREFUSED) or a socket another goroutine/process
+// already cleaned up or replaced (ENOENT). Both are recoverable by re-resolving
+// the candidates under rexStartMu and, when allowed, starting the server once.
+func isRexStaleSocketErr(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT)
 }
 
 // rexRecoverStaleSocket handles ECONNREFUSED on an auto-discovered Unix socket
@@ -290,7 +295,7 @@ func rexWithSocket(ctx context.Context, allowStart bool, fn func(sockPath string
 	maxRecoveries := len(rexSocketCandidates()) + 2
 	for attempt := 0; ; attempt++ {
 		err = fn(res.path)
-		if err == nil || started || res.explicit || !isRexConnRefused(err) || attempt >= maxRecoveries {
+		if err == nil || started || res.explicit || !isRexStaleSocketErr(err) || attempt >= maxRecoveries {
 			return err
 		}
 		if skip == nil {
