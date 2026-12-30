@@ -6,6 +6,12 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import io.flutter.plugin.common.BinaryMessenger
+import java.nio.ByteBuffer
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -22,6 +28,12 @@ import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when` as whenever
 
 class TunnBrowserViewPoolTest {
+
+    @After
+    fun tearDown() {
+        TunnBrowserViewPool.detach()
+        TunnBrowserViewPool.mainDispatcher = Dispatchers.Main
+    }
 
     private class FakeOwner : PooledViewOwner {
         var handoffCount = 0
@@ -232,5 +244,219 @@ class TunnBrowserViewPoolTest {
 
         TunnBrowserViewPool.detach()
         assertNull(TunnBrowserViewPool.flutterApi)
+    }
+
+    @Test
+    fun detachDestroysOwnerlessParkedWebViewsAndEmptiesPool() {
+        val context = mock(Context::class.java)
+        val wv1 = fakeWebView("http://localhost:3000/parked-1")
+        val wv2 = fakeWebView("http://localhost:3000/parked-2")
+        val owner1 = FakeOwner()
+        val owner2 = FakeOwner()
+
+        val first = TunnBrowserViewPool.acquire(
+            tabId = "tab-detach-parked-1",
+            context = context,
+            owner = owner1,
+            initialUrl = "http://localhost:3000/parked-1",
+            createWebView = { wv1 },
+        )
+        first.entry.hasLoadedOnce = true
+        TunnBrowserViewPool.park(first.entry, owner1)
+
+        val second = TunnBrowserViewPool.acquire(
+            tabId = "tab-detach-parked-2",
+            context = context,
+            owner = owner2,
+            initialUrl = "http://localhost:3000/parked-2",
+            createWebView = { wv2 },
+        )
+        second.entry.hasLoadedOnce = true
+        TunnBrowserViewPool.park(second.entry, owner2)
+
+        TunnBrowserViewPool.detach()
+
+        assertTrue(first.entry.released)
+        assertTrue(second.entry.released)
+        verify(wv1).stopLoading()
+        verify(wv1).destroy()
+        verify(wv2).stopLoading()
+        verify(wv2).destroy()
+
+        // Pool is empty: reacquiring the same tabId constructs a brand-new WebView.
+        val freshWv = fakeWebView(null)
+        val owner3 = FakeOwner()
+        val reacquired = TunnBrowserViewPool.acquire(
+            tabId = "tab-detach-parked-1",
+            context = context,
+            owner = owner3,
+            initialUrl = "http://localhost:3000/parked-1",
+            createWebView = { freshWv },
+        )
+        assertFalse(reacquired.reused)
+        assertNotSame(first.entry, reacquired.entry)
+        assertSame(freshWv, reacquired.entry.webView)
+    }
+
+    @Test
+    fun detachMarksStillOwnedEntriesReleasedWithoutDestroyingThem() {
+        val context = mock(Context::class.java)
+        val ownedWv = fakeWebView("http://localhost:3000/active")
+        val parkedWv = fakeWebView("http://localhost:3000/parked")
+        val activeOwner = FakeOwner()
+        val parkedOwner = FakeOwner()
+
+        val owned = TunnBrowserViewPool.acquire(
+            tabId = "tab-detach-owned",
+            context = context,
+            owner = activeOwner,
+            initialUrl = "http://localhost:3000/active",
+            createWebView = { ownedWv },
+        )
+        val parked = TunnBrowserViewPool.acquire(
+            tabId = "tab-detach-parked-sibling",
+            context = context,
+            owner = parkedOwner,
+            initialUrl = "http://localhost:3000/parked",
+            createWebView = { parkedWv },
+        )
+        parked.entry.hasLoadedOnce = true
+        TunnBrowserViewPool.park(parked.entry, parkedOwner)
+
+        TunnBrowserViewPool.detach()
+
+        // Still-owned entry is flagged released (so subsequent platform-view dispose()
+        // tears it down instead of re-parking) without double-destroying it immediately.
+        assertTrue(owned.entry.released)
+        assertSame(activeOwner, owned.entry.owner)
+        verify(ownedWv, never()).stopLoading()
+        verify(ownedWv, never()).destroy()
+
+        // Sibling ownerless parked entry is torn down immediately.
+        assertTrue(parked.entry.released)
+        verify(parkedWv).stopLoading()
+        verify(parkedWv).destroy()
+
+        // Pool no longer tracks the old owned entry, so a fresh acquire does not hand off
+        // from activeOwner and a stale forget(owned.entry) does not drop the new entry.
+        val replacementWv = fakeWebView(null)
+        val newOwner = FakeOwner()
+        val reacquired = TunnBrowserViewPool.acquire(
+            tabId = "tab-detach-owned",
+            context = context,
+            owner = newOwner,
+            initialUrl = "http://localhost:3000/active",
+            createWebView = { replacementWv },
+        )
+        assertEquals(0, activeOwner.handoffCount)
+        assertFalse(reacquired.reused)
+        assertNotSame(owned.entry, reacquired.entry)
+        assertSame(replacementWv, reacquired.entry.webView)
+
+        TunnBrowserViewPool.forget(owned.entry)
+        reacquired.entry.hasLoadedOnce = true
+        TunnBrowserViewPool.park(reacquired.entry, newOwner)
+        val thirdOwner = FakeOwner()
+        val stillPresent = TunnBrowserViewPool.acquire(
+            tabId = "tab-detach-owned",
+            context = context,
+            owner = thirdOwner,
+            initialUrl = null,
+            createWebView = { throw AssertionError("new entry must not be evicted by stale forget") },
+        )
+        assertSame(reacquired.entry, stillPresent.entry)
+    }
+
+    @Test
+    fun detachCancelsActivePoolScopeAndSubsequentAttachRecreatesScopeForOnViewDead() {
+        val launchedJobs = mutableListOf<Job>()
+        TunnBrowserViewPool.mainDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                val job = context[Job]
+                if (job != null && job !in launchedJobs) {
+                    launchedJobs.add(job)
+                }
+                block.run()
+            }
+        }
+
+        val onViewDeadChannel = "dev.flutter.pigeon.tunn_app.TunnBrowserViewPoolFlutterApi.onViewDead"
+        fun recordingMessenger(received: MutableList<Pair<String, Any?>>): BinaryMessenger =
+            mock(BinaryMessenger::class.java) { invocation ->
+                if (invocation.method.name == "send" && invocation.arguments.size >= 2) {
+                    val channel = invocation.arguments[0] as? String
+                    val payload = (invocation.arguments[1] as? ByteBuffer)?.let { buf ->
+                        val dup = buf.duplicate()
+                        dup.rewind()
+                        TunnBrowserViewPoolFlutterApi.codec.decodeMessage(dup)
+                    }
+                    if (channel != null) {
+                        received.add(channel to payload)
+                    }
+                }
+                null
+            }
+
+        val context = mock(Context::class.java)
+        val firstMessages = mutableListOf<Pair<String, Any?>>()
+        TunnBrowserViewPool.attach(recordingMessenger(firstMessages))
+
+        val wv1 = fakeWebView("http://localhost:3000/one")
+        val owner1 = FakeOwner()
+        val first = TunnBrowserViewPool.acquire(
+            tabId = "tab-before-detach",
+            context = context,
+            owner = owner1,
+            initialUrl = "http://localhost:3000/one",
+            createWebView = { wv1 },
+        )
+        first.entry.hasLoadedOnce = true
+        TunnBrowserViewPool.park(first.entry, owner1)
+
+        val captor1 = ArgumentCaptor.forClass(WebViewClient::class.java)
+        verify(wv1).setWebViewClient(captor1.capture())
+        assertTrue(
+            captor1.value.onRenderProcessGone(wv1, mock(RenderProcessGoneDetail::class.java)),
+        )
+
+        assertEquals(1, launchedJobs.size)
+        val firstJob = launchedJobs[0]
+        assertTrue(firstJob.isActive)
+        assertFalse(firstJob.isCancelled)
+        assertEquals(listOf(onViewDeadChannel to listOf("tab-before-detach")), firstMessages)
+
+        // Detach must cancel the active poolScope and clear it so a later attach gets a fresh scope.
+        TunnBrowserViewPool.detach()
+        assertTrue(firstJob.isCancelled)
+        assertFalse(firstJob.isActive)
+
+        val secondMessages = mutableListOf<Pair<String, Any?>>()
+        TunnBrowserViewPool.attach(recordingMessenger(secondMessages))
+
+        val wv2 = fakeWebView("http://localhost:3000/two")
+        val owner2 = FakeOwner()
+        val second = TunnBrowserViewPool.acquire(
+            tabId = "tab-after-reattach",
+            context = context,
+            owner = owner2,
+            initialUrl = "http://localhost:3000/two",
+            createWebView = { wv2 },
+        )
+        second.entry.hasLoadedOnce = true
+        TunnBrowserViewPool.park(second.entry, owner2)
+
+        val captor2 = ArgumentCaptor.forClass(WebViewClient::class.java)
+        verify(wv2).setWebViewClient(captor2.capture())
+        assertTrue(
+            captor2.value.onRenderProcessGone(wv2, mock(RenderProcessGoneDetail::class.java)),
+        )
+
+        assertEquals(2, launchedJobs.size)
+        val secondJob = launchedJobs[1]
+        assertNotSame(firstJob, secondJob)
+        assertTrue(secondJob.isActive)
+        assertFalse(secondJob.isCancelled)
+        assertEquals(listOf(onViewDeadChannel to listOf("tab-after-reattach")), secondMessages)
+        assertEquals(1, firstMessages.size)
     }
 }

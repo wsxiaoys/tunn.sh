@@ -8,9 +8,11 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import io.flutter.plugin.common.BinaryMessenger
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
@@ -60,8 +62,10 @@ internal class PooledAcquire(
 internal object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
     private val entries = LinkedHashMap<String, PooledEntry>()
     internal var flutterApi: TunnBrowserViewPoolFlutterApi? = null
-    // Lazy so plain JVM unit tests that never hit the dead-notification path do not construct Dispatchers.Main.
-    private val poolScope: CoroutineScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main) }
+    internal var mainDispatcher: CoroutineDispatcher = Dispatchers.Main
+    // Lazily allocated on first dead-view notification and cancelled+cleared in detach()
+    // so plain JVM unit tests never touch Dispatchers.Main and subsequent attach() cycles work.
+    private var poolScope: CoroutineScope? = null
 
     fun attach(messenger: BinaryMessenger) {
         flutterApi = TunnBrowserViewPoolFlutterApi(binaryMessenger = messenger)
@@ -69,6 +73,9 @@ internal object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
 
     fun detach() {
         flutterApi = null
+        poolScope?.cancel()
+        poolScope = null
+        releaseAllEntries(reason = "detach")
     }
 
     /**
@@ -210,7 +217,9 @@ internal object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
                     poolLog("dead tabId=${entry.tabId} parkedRendererGone=true")
                     val api = flutterApi
                     if (api != null) {
-                        poolScope.launch {
+                        val scope = poolScope
+                            ?: CoroutineScope(SupervisorJob() + mainDispatcher).also { poolScope = it }
+                        scope.launch {
                             runCatching { api.onViewDead(entry.tabId) }
                         }
                     }
@@ -239,9 +248,13 @@ internal object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
     }
 
     override suspend fun releaseAllViews() {
+        releaseAllEntries(reason = "releaseAll")
+    }
+
+    private fun releaseAllEntries(reason: String) {
         val snapshot = entries.values.toList()
         entries.clear()
-        poolLog("releaseAll count=${snapshot.size}")
+        poolLog("$reason count=${snapshot.size}")
         for (entry in snapshot) {
             entry.released = true
             if (entry.owner == null) {
