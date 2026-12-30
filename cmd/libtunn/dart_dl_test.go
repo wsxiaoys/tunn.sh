@@ -201,3 +201,32 @@ func TestDartAPIConcurrentPostAndInit(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+// TestSSHConnectAndCtrlOpenDartRejectBadPortAndUninitializedAPI verifies that
+// tunn_ssh_connect and tunn_ssh_ctrl_open reject port == 0 and an uninitialized
+// Dart Native API synchronously with {"error":...,"code":"invalid_request"}.
+func TestSSHConnectAndCtrlOpenDartRejectBadPortAndUninitializedAPI(t *testing.T) {
+	origInit := dartAPIInit.Swap(false)
+	t.Cleanup(func() {
+		dartAPIInit.Store(origInit)
+	})
+
+	got := decodeReply(t, sshConnectDart(`{"mode":"probe","target":"gpu.tunn"}`, 42, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshConnectDart(uninitialized) = %v, want invalid_request", got)
+	}
+	got = decodeReply(t, sshCtrlOpenDart(1, 42, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshCtrlOpenDart(uninitialized) = %v, want invalid_request", got)
+	}
+
+	dartAPIInit.Store(true)
+	got = decodeReply(t, sshConnectDart(`{"mode":"probe","target":"gpu.tunn"}`, 0, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshConnectDart(port==0) = %v, want invalid_request", got)
+	}
+	got = decodeReply(t, sshCtrlOpenDart(1, 0, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshCtrlOpenDart(port==0) = %v, want invalid_request", got)
+	}
+}

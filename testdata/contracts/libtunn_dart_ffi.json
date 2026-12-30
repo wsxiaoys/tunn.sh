@@ -558,5 +558,168 @@
         "ok": false
       }
     }
+  ],
+  "ssh_connect_request": {
+    "mode": "terminal",
+    "relay": "tunn.sh",
+    "target": "workstation-a.tunn",
+    "port": "22",
+    "key_spec": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACAprLrhQbzK8LJeGrTTTgvHN45SbQ/+EsiXlLyTJppt1wAAAJA0M2M0NDM0\nNAAAAAtzc2gtZWQyNTUxOQAAACAprLrhQbzK8LJeGrTTTgvHN45SbQ/+EsiXlLyTJppt1w\nAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACprLrhQbzK8LJeGrTTTgvH\nN45SbQ/+EsiXlLyTJppt1wAAAAh0dW5uLWlvcwECAwQF\n-----END OPENSSH PRIVATE KEY-----\n",
+    "relay_host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X",
+    "host_keys": [
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "room": "calm-otter-42",
+    "timeout_ms": 25000,
+    "cols": 80,
+    "rows": 24,
+    "initial_tab": "tab-1",
+    "keep_size": true
+  },
+  "ssh_connect": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_connect validated request and returned positive session handle",
+      "expect_ok": true,
+      "wire": {
+        "id": 1
+      }
+    },
+    {
+      "name": "error_invalid_request",
+      "description": "tunn_ssh_connect rejected missing host_keys with invalid_request code",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: invalid request: host_keys must be non-empty",
+        "code": "invalid_request"
+      }
+    }
+  ],
+  "ssh_events": [
+    {
+      "name": "status_ready_direct",
+      "description": "Direct route established with RTT and link up",
+      "expect_ok": true,
+      "wire": {
+        "event": "status",
+        "link": "up",
+        "route": "direct",
+        "rtt_ms": 12,
+        "state": "ready"
+      }
+    },
+    {
+      "name": "ready_terminal",
+      "description": "Terminal PTY session ready with initial_tab_accepted flag",
+      "expect_ok": true,
+      "wire": {
+        "event": "ready",
+        "initial_tab_accepted": true
+      }
+    },
+    {
+      "name": "ready_sftp",
+      "description": "SFTP carrier session ready with initial sftp_id handle",
+      "expect_ok": true,
+      "wire": {
+        "event": "ready",
+        "sftp_id": 7
+      }
+    },
+    {
+      "name": "ready_probe",
+      "description": "Probe session ready without SSH handshake",
+      "expect_ok": true,
+      "wire": {
+        "event": "ready"
+      }
+    },
+    {
+      "name": "stderr_chunk",
+      "description": "PTY stderr chunk encoded as base64",
+      "expect_ok": true,
+      "wire": {
+        "data_b64": "d2FybmluZwo=",
+        "event": "stderr"
+      }
+    },
+    {
+      "name": "closed_clean",
+      "description": "Clean session close omits error and code",
+      "expect_ok": true,
+      "wire": {
+        "event": "closed"
+      }
+    },
+    {
+      "name": "closed_host_key_mismatch",
+      "description": "Host key mismatch emits structured host_key_mismatch code",
+      "expect_ok": false,
+      "wire": {
+        "code": "host_key_mismatch",
+        "error": "ssh: host key mismatch (got ssh-ed25519 SHA256:test)",
+        "event": "closed"
+      }
+    },
+    {
+      "name": "closed_timeout",
+      "description": "Connect timeout emits structured timeout code",
+      "expect_ok": false,
+      "wire": {
+        "code": "timeout",
+        "error": "context deadline exceeded",
+        "event": "closed"
+      }
+    }
+  ],
+  "ssh_exec": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_exec returned split stdout, stderr, and exit_code",
+      "expect_ok": true,
+      "wire": {
+        "stdout": "ok\n",
+        "stderr": "",
+        "exit_code": 0
+      }
+    },
+    {
+      "name": "timeout",
+      "description": "tunn_ssh_exec returned exit_code -1 on timeout",
+      "expect_ok": true,
+      "wire": {
+        "stdout": "partial",
+        "stderr": "",
+        "exit_code": -1
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_exec returned session_closed error envelope for unknown session",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_ctrl_open": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_ctrl_open returned numeric ctrl_id handle",
+      "expect_ok": true,
+      "wire": {
+        "ctrl_id": 3
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_ctrl_open rejected unknown session with session_closed code",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
   ]
 }
