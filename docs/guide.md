@@ -434,7 +434,9 @@ TUNN_OIDC_ISSUERS='{"https://token.actions.githubusercontent.com":{"jwks_uri":"h
    ssh tunn.sh oidc help
 
    # Trust GitHub Actions tokens minted for a specific repository (repeatable --claim)
-   ssh tunn.sh oidc add gh-ci      --issuer https://token.actions.githubusercontent.com      --claim repository=myorg/myrepo
+   ssh tunn.sh oidc add gh-ci \
+     --issuer https://token.actions.githubusercontent.com \
+     --claim repository=myorg/myrepo
 
    # Remove a rule when no longer needed
    ssh tunn.sh oidc rm gh-ci
@@ -453,8 +455,11 @@ TUNN_OIDC_ISSUERS='{"https://token.actions.githubusercontent.com":{"jwks_uri":"h
        if: failure() && vars.TUNN_DEBUG_ROOM != ''
        timeout-minutes: 30
        run: |
-         JWT=$(curl -fsSL -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://tunn.sh/rooms/${{ vars.TUNN_DEBUG_ROOM }}"            | jq -r .value)
-         ssh -o StrictHostKeyChecking=accept-new tunn.sh connect            --oidc "$JWT" --foreground --name "ci-${{ github.run_id }}" | sh
+         JWT=$(curl -fsSL -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+           "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://tunn.sh/rooms/${{ vars.TUNN_DEBUG_ROOM }}" \
+           | jq -r .value)
+         ssh -o StrictHostKeyChecking=accept-new tunn.sh connect \
+           --oidc "$JWT" --foreground --name "ci-${{ github.run_id }}" | sh
    ```
 
 3. **Connect and clean up early:** the CI runner joins as a **Restricted** node
