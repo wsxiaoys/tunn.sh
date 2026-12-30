@@ -19,10 +19,6 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/edgehttp"
-	"tunn.sh/internal/mesh"
-	"tunn.sh/internal/store"
 )
 
 func shrinkMLKEMProbeTimeout(t *testing.T, d time.Duration) {
@@ -34,16 +30,7 @@ func shrinkMLKEMProbeTimeout(t *testing.T, d time.Duration) {
 
 func startRelayTLSObserving(t *testing.T, admin ssh.Signer, dnsNames ...string) (addr string, hostKey ssh.PublicKey, roots *x509.CertPool, states func() []tls.ConnectionState) {
 	t.Helper()
-	handleSSH, hostKey := startSSHD(t)
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := mesh.New(st)
-	if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-	baseHdl := edgehttp.New(edgehttp.Config{Mesh: m, HandleSSH: handleSSH}).Handler()
+	baseHdl, hostKey := newRelayHandler(t, admin)
 
 	var (
 		mu  sync.Mutex
