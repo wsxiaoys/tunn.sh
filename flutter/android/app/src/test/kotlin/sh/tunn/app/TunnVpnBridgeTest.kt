@@ -11,6 +11,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import org.mockito.Mockito.any
+import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
@@ -712,6 +714,136 @@ class TunnVpnBridgeTest {
         assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
         assertEquals("", snapshots.last().routePolicy)
     }
+
+    @Test
+    fun queuedNotificationUpdatesSuppressedAfterStopRevokeOrDestroy() {
+        // 1. onServiceStart queues startNetworkMonitor + updateNotification, then requestStop runs before main drains.
+        withVpnRuntimeHarness(queued = true) {
+            TunnVpnRuntime.requestStart(context, defaultParams(exitNode = "tokyo")) {}
+            TunnVpnRuntime.onServiceStart(service)
+            synchronized(workerQueue) { workerQueue.removeFirst() }.run()
+            assertEquals(TunnVpnStatus.CONNECTED, TunnVpnRuntime.currentSnapshot(true).status)
+
+            TunnVpnRuntime.requestStop(context) {}
+            drain()
+
+            verify(service, never()).startNetworkMonitor(any())
+            verify(service, never()).updateNotification(any())
+        }
+
+        // 2. onTunStatusChanged queues updateNotification, then onServiceRevoked runs before main drains.
+        withVpnRuntimeHarness(queued = true) {
+            TunnVpnRuntime.requestStart(context, defaultParams(exitNode = "tokyo")) {}
+            TunnVpnRuntime.onServiceStart(service)
+            drain()
+            verify(service).updateNotification("tokyo")
+
+            nativeApi.registeredStatusCallback!!.onStatusChanged("tun-1", "london", "direct-wan")
+            TunnVpnRuntime.onServiceRevoked(service)
+            drain()
+
+            verify(service, never()).updateNotification("london")
+        }
+
+        // 3. setExit queues updateNotification, then onServiceDestroyed runs before main drains.
+        withVpnRuntimeHarness(queued = true) {
+            nativeApi.onSetExit = { _, _ -> """{"ok":true,"node":"paris","status":"direct-wan"}""" }
+            TunnVpnRuntime.requestStart(context, defaultParams(exitNode = "tokyo")) {}
+            TunnVpnRuntime.onServiceStart(service)
+            drain()
+            verify(service).updateNotification("tokyo")
+
+            TunnVpnRuntime.setExit("paris", profileInstalled = true) {}
+            synchronized(workerQueue) { workerQueue.removeFirst() }.run()
+            TunnVpnRuntime.onServiceDestroyed(service)
+            drain()
+
+            verify(service, never()).updateNotification("paris")
+        }
+    }
+
+    @Test
+    fun sameGenerationNotificationUpdatesUseLatestExitNodeInsteadOfStaleLabel() =
+        withVpnRuntimeHarness(queued = true) {
+            TunnVpnRuntime.requestStart(context, defaultParams(exitNode = "tokyo")) {}
+            TunnVpnRuntime.onServiceStart(service)
+            drain()
+
+            val observedNotifications = mutableListOf<String?>()
+            doAnswer { inv ->
+                observedNotifications.add(inv.getArgument(0))
+                Unit
+            }.`when`(service).updateNotification(any())
+
+            // Queue notification updates from queryState ("osaka") and onTunStatusChanged ("singapore")
+            // without draining main, then advance exitNode to "london" via setExit on the same generation.
+            nativeApi.onStatus = { """{"ok":true,"node":"osaka","status":"direct-wan","policy":""}""" }
+            TunnVpnRuntime.queryState(profileInstalled = true) {}
+            synchronized(workerQueue) { workerQueue.removeFirst() }.run()
+
+            nativeApi.registeredStatusCallback!!.onStatusChanged("tun-1", "singapore", "peer-relay")
+
+            nativeApi.onSetExit = { _, _ -> """{"ok":true,"node":"london","status":"direct-wan"}""" }
+            TunnVpnRuntime.setExit("london", profileInstalled = true) {}
+            synchronized(workerQueue) { workerQueue.removeFirst() }.run()
+
+            drain()
+
+            assertEquals("london", TunnVpnRuntime.currentSnapshot(true).exitNode)
+            assertEquals(3, observedNotifications.size)
+            assertTrue(
+                "expected all queued notifications to reflect latest exitNode, got $observedNotifications",
+                observedNotifications.all { it == "london" },
+            )
+        }
+
+    @Test
+    fun startForegroundServiceThrowingWhileEarlierStartConnectingStillClearsNativeCallbacks() =
+        withVpnRuntimeHarness(queued = true) {
+            val startEntered = CountDownLatch(1)
+            val releaseStart = CountDownLatch(1)
+            var fgStartCalls = 0
+            TunnVpnRuntime.startForegroundServiceOverride = { _, _ ->
+                fgStartCalls += 1
+                if (fgStartCalls > 1) {
+                    throw IllegalStateException("ForegroundServiceStartNotAllowedException")
+                }
+            }
+            nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+                startEntered.countDown()
+                releaseStart.await(5, TimeUnit.SECONDS)
+                """{"id":"tun-gen1","node":"tokyo","status":"direct-wan"}"""
+            }
+
+            // 1. Start gen 1 and block inside nativeApi.start() after registerProtect/registerStatusCallback
+            //    so activeService != null while activeTunId == null.
+            var start1Outcome: Result<TunnVpnSnapshot>? = null
+            TunnVpnRuntime.requestStart(context, defaultParams(exitNode = "tokyo")) { start1Outcome = it }
+            TunnVpnRuntime.onServiceStart(service)
+            val start1Worker = synchronized(workerQueue) { workerQueue.removeFirst() }
+            val workerThread = Thread(start1Worker)
+            workerThread.start()
+            assertTrue(startEntered.await(5, TimeUnit.SECONDS))
+
+            // 2. Gen 2 throws in startForegroundService while gen 1 is still CONNECTING.
+            var start2Outcome: Result<TunnVpnSnapshot>? = null
+            TunnVpnRuntime.requestStart(context, defaultParams(exitNode = "london")) { start2Outcome = it }
+
+            // 3. Release gen 1 and drain queued cleanup/main tasks.
+            releaseStart.countDown()
+            workerThread.join(5_000)
+            drain()
+
+            assertTrue(start1Outcome?.isFailure == true)
+            assertTrue(start2Outcome?.isFailure == true)
+            synchronized(nativeApi.stoppedIds) {
+                assertEquals(listOf("tun-gen1"), nativeApi.stoppedIds)
+            }
+            assertEquals(1, nativeApi.clearStatusCalls)
+            assertEquals(1, nativeApi.clearProtectCalls)
+            verify(service).stopForegroundAndSelf()
+            assertEquals(TunnVpnStatus.DISCONNECTED, TunnVpnRuntime.currentSnapshot(true).status)
+        }
 
     @Test
     fun tunFfiGoldenContractMatchesKotlinParsers() {
