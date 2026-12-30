@@ -6,9 +6,8 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
+import 'package:tunn_app/features/room/data/native_dial_probe.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -208,20 +207,24 @@ void main() {
         );
         expect(unpinnedCtrl.isHostKeyMismatch, isFalse);
 
-        final backend = FakeTunnDialBackend('{"id":301}');
-        final socket = await NativeTunnDial(backend, dartApi: nullptr).connect(
-          const TunnDialTarget(
-            relay: 'tunn.sh',
-            relayPort: 22,
-            target: 'gpu.tunn',
-            relayHostKey: pinnedRelayKey,
-          ),
+        final sshBackend = FakeTunnSshBackend(connectReply: '{"id":301}');
+        final probeSession = await NativeDialProbe(
+          sshBackend,
+          dartApi: nullptr,
+        ).connect(
+          relayHost: 'tunn.sh',
+          relayPort: 22,
+          targetNode: 'gpu.tunn',
           keyPem: 'TEST-KEY-PEM',
+          relayHostKey: pinnedRelayKey,
           timeout: const Duration(seconds: 5),
         );
-        await socket.close();
-        expect(backend.starts.single['relayHostKey'], pinnedRelayKey);
-        expect(backend.stops, [301]);
+        await probeSession.close();
+        expect(
+          sshBackend.connectCalls.single.request['relay_host_key'],
+          pinnedRelayKey,
+        );
+        expect(sshBackend.closes, [301]);
       },
     );
   });

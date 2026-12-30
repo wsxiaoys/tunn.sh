@@ -31,18 +31,6 @@ typedef int (*tunn_hardware_ecdh_fn)(
 typedef char *(*tunn_debug_log_clear_fn)(void);
 typedef char *(*tunn_debug_log_configure_fn)(const char *dir, int32_t enabled);
 typedef void (*tunn_dial_free_fn)(char *c);
-typedef void (*tunn_dial_probe_fn)(uint64_t cID);
-typedef char *(*tunn_dial_start_fn)(
-    const char *cRelay,
-    const char *cTarget,
-    const char *cPort,
-    const char *cKey,
-    const char *cHostKey,
-    const char *cRoom,
-    int64_t cPortID,
-    void *cDartAPI);
-typedef void (*tunn_dial_stop_fn)(uint64_t cID);
-typedef int32_t (*tunn_dial_write_fn)(uint64_t cID, const uint8_t *cData, int32_t cLen);
 typedef char *(*tunn_ed25519_generate_fn)(const char *cRequest);
 typedef char *(*tunn_netcheck_fn)(const char *cRelay);
 typedef char *(*tunn_netiface_set_fn)(const char *cJSON);
@@ -90,6 +78,29 @@ typedef char *(*tunn_socks_start_fn)(
     const char *cNodesJSON);
 typedef void (*tunn_socks_stop_fn)(const char *cAddr);
 typedef char *(*tunn_socks_update_nodes_fn)(const char *cAddr, const char *cNodesJSON);
+typedef void (*tunn_ssh_close_fn)(uint64_t cID);
+typedef char *(*tunn_ssh_connect_fn)(const char *cReqJSON, int64_t cPortID, void *cDartAPI);
+typedef void (*tunn_ssh_ctrl_close_fn)(uint64_t cCtrlID);
+typedef char *(*tunn_ssh_ctrl_open_fn)(uint64_t cID, int64_t cPortID, void *cDartAPI);
+typedef int32_t (*tunn_ssh_ctrl_write_fn)(uint64_t cCtrlID, const uint8_t *cData, int32_t cLen);
+typedef char *(*tunn_ssh_exec_fn)(uint64_t cID, const char *cCmd, int32_t cTimeoutMs);
+typedef void (*tunn_ssh_probe_fn)(uint64_t cID);
+typedef int32_t (*tunn_ssh_resize_fn)(
+    uint64_t cID,
+    int32_t cCols,
+    int32_t cRows,
+    int32_t cPxW,
+    int32_t cPxH);
+typedef void (*tunn_ssh_sftp_cancel_fn)(uint64_t cTransferID);
+typedef void (*tunn_ssh_sftp_close_fn)(uint64_t cSftpID);
+typedef char *(*tunn_ssh_sftp_op_fn)(uint64_t cSftpID, const char *cOpJSON);
+typedef char *(*tunn_ssh_sftp_open_fn)(uint64_t cSessID);
+typedef char *(*tunn_ssh_sftp_transfer_fn)(
+    uint64_t cSftpID,
+    const char *cReqJSON,
+    int64_t cPortID,
+    void *cDartAPI);
+typedef int32_t (*tunn_ssh_write_fn)(uint64_t cID, const uint8_t *cData, int32_t cLen);
 typedef char *(*tunn_tun_notify_network_change_fn)(const char *id);
 typedef char *(*tunn_tun_set_default_interface_fn)(const char *id, unsigned int ifIndex);
 typedef char *(*tunn_tun_set_exit_fn)(const char *id, const char *nodeName);
@@ -115,10 +126,6 @@ typedef struct {
     tunn_debug_log_clear_fn tunn_debug_log_clear;
     tunn_debug_log_configure_fn tunn_debug_log_configure;
     tunn_dial_free_fn tunn_dial_free;
-    tunn_dial_probe_fn tunn_dial_probe;
-    tunn_dial_start_fn tunn_dial_start;
-    tunn_dial_stop_fn tunn_dial_stop;
-    tunn_dial_write_fn tunn_dial_write;
     tunn_ed25519_generate_fn tunn_ed25519_generate;
     tunn_netcheck_fn tunn_netcheck;
     tunn_netiface_set_fn tunn_netiface_set;
@@ -140,6 +147,20 @@ typedef struct {
     tunn_socks_start_fn tunn_socks_start;
     tunn_socks_stop_fn tunn_socks_stop;
     tunn_socks_update_nodes_fn tunn_socks_update_nodes;
+    tunn_ssh_close_fn tunn_ssh_close;
+    tunn_ssh_connect_fn tunn_ssh_connect;
+    tunn_ssh_ctrl_close_fn tunn_ssh_ctrl_close;
+    tunn_ssh_ctrl_open_fn tunn_ssh_ctrl_open;
+    tunn_ssh_ctrl_write_fn tunn_ssh_ctrl_write;
+    tunn_ssh_exec_fn tunn_ssh_exec;
+    tunn_ssh_probe_fn tunn_ssh_probe;
+    tunn_ssh_resize_fn tunn_ssh_resize;
+    tunn_ssh_sftp_cancel_fn tunn_ssh_sftp_cancel;
+    tunn_ssh_sftp_close_fn tunn_ssh_sftp_close;
+    tunn_ssh_sftp_op_fn tunn_ssh_sftp_op;
+    tunn_ssh_sftp_open_fn tunn_ssh_sftp_open;
+    tunn_ssh_sftp_transfer_fn tunn_ssh_sftp_transfer;
+    tunn_ssh_write_fn tunn_ssh_write;
     tunn_tun_notify_network_change_fn tunn_tun_notify_network_change;
     tunn_tun_set_default_interface_fn tunn_tun_set_default_interface;
     tunn_tun_set_exit_fn tunn_tun_set_exit;
@@ -160,10 +181,6 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
     out->tunn_debug_log_clear = (tunn_debug_log_clear_fn)dlsym(handle, "tunn_debug_log_clear");
     out->tunn_debug_log_configure = (tunn_debug_log_configure_fn)dlsym(handle, "tunn_debug_log_configure");
     out->tunn_dial_free = (tunn_dial_free_fn)dlsym(handle, "tunn_dial_free");
-    out->tunn_dial_probe = (tunn_dial_probe_fn)dlsym(handle, "tunn_dial_probe");
-    out->tunn_dial_start = (tunn_dial_start_fn)dlsym(handle, "tunn_dial_start");
-    out->tunn_dial_stop = (tunn_dial_stop_fn)dlsym(handle, "tunn_dial_stop");
-    out->tunn_dial_write = (tunn_dial_write_fn)dlsym(handle, "tunn_dial_write");
     out->tunn_ed25519_generate = (tunn_ed25519_generate_fn)dlsym(handle, "tunn_ed25519_generate");
     out->tunn_netcheck = (tunn_netcheck_fn)dlsym(handle, "tunn_netcheck");
     out->tunn_netiface_set = (tunn_netiface_set_fn)dlsym(handle, "tunn_netiface_set");
@@ -185,6 +202,20 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
     out->tunn_socks_start = (tunn_socks_start_fn)dlsym(handle, "tunn_socks_start");
     out->tunn_socks_stop = (tunn_socks_stop_fn)dlsym(handle, "tunn_socks_stop");
     out->tunn_socks_update_nodes = (tunn_socks_update_nodes_fn)dlsym(handle, "tunn_socks_update_nodes");
+    out->tunn_ssh_close = (tunn_ssh_close_fn)dlsym(handle, "tunn_ssh_close");
+    out->tunn_ssh_connect = (tunn_ssh_connect_fn)dlsym(handle, "tunn_ssh_connect");
+    out->tunn_ssh_ctrl_close = (tunn_ssh_ctrl_close_fn)dlsym(handle, "tunn_ssh_ctrl_close");
+    out->tunn_ssh_ctrl_open = (tunn_ssh_ctrl_open_fn)dlsym(handle, "tunn_ssh_ctrl_open");
+    out->tunn_ssh_ctrl_write = (tunn_ssh_ctrl_write_fn)dlsym(handle, "tunn_ssh_ctrl_write");
+    out->tunn_ssh_exec = (tunn_ssh_exec_fn)dlsym(handle, "tunn_ssh_exec");
+    out->tunn_ssh_probe = (tunn_ssh_probe_fn)dlsym(handle, "tunn_ssh_probe");
+    out->tunn_ssh_resize = (tunn_ssh_resize_fn)dlsym(handle, "tunn_ssh_resize");
+    out->tunn_ssh_sftp_cancel = (tunn_ssh_sftp_cancel_fn)dlsym(handle, "tunn_ssh_sftp_cancel");
+    out->tunn_ssh_sftp_close = (tunn_ssh_sftp_close_fn)dlsym(handle, "tunn_ssh_sftp_close");
+    out->tunn_ssh_sftp_op = (tunn_ssh_sftp_op_fn)dlsym(handle, "tunn_ssh_sftp_op");
+    out->tunn_ssh_sftp_open = (tunn_ssh_sftp_open_fn)dlsym(handle, "tunn_ssh_sftp_open");
+    out->tunn_ssh_sftp_transfer = (tunn_ssh_sftp_transfer_fn)dlsym(handle, "tunn_ssh_sftp_transfer");
+    out->tunn_ssh_write = (tunn_ssh_write_fn)dlsym(handle, "tunn_ssh_write");
     out->tunn_tun_notify_network_change = (tunn_tun_notify_network_change_fn)dlsym(handle, "tunn_tun_notify_network_change");
     out->tunn_tun_set_default_interface = (tunn_tun_set_default_interface_fn)dlsym(handle, "tunn_tun_set_default_interface");
     out->tunn_tun_set_exit = (tunn_tun_set_exit_fn)dlsym(handle, "tunn_tun_set_exit");
@@ -200,10 +231,6 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
         out->tunn_debug_log_clear != NULL &&
         out->tunn_debug_log_configure != NULL &&
         out->tunn_dial_free != NULL &&
-        out->tunn_dial_probe != NULL &&
-        out->tunn_dial_start != NULL &&
-        out->tunn_dial_stop != NULL &&
-        out->tunn_dial_write != NULL &&
         out->tunn_ed25519_generate != NULL &&
         out->tunn_netcheck != NULL &&
         out->tunn_netiface_set != NULL &&
@@ -225,6 +252,20 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
         out->tunn_socks_start != NULL &&
         out->tunn_socks_stop != NULL &&
         out->tunn_socks_update_nodes != NULL &&
+        out->tunn_ssh_close != NULL &&
+        out->tunn_ssh_connect != NULL &&
+        out->tunn_ssh_ctrl_close != NULL &&
+        out->tunn_ssh_ctrl_open != NULL &&
+        out->tunn_ssh_ctrl_write != NULL &&
+        out->tunn_ssh_exec != NULL &&
+        out->tunn_ssh_probe != NULL &&
+        out->tunn_ssh_resize != NULL &&
+        out->tunn_ssh_sftp_cancel != NULL &&
+        out->tunn_ssh_sftp_close != NULL &&
+        out->tunn_ssh_sftp_op != NULL &&
+        out->tunn_ssh_sftp_open != NULL &&
+        out->tunn_ssh_sftp_transfer != NULL &&
+        out->tunn_ssh_write != NULL &&
         out->tunn_tun_notify_network_change != NULL &&
         out->tunn_tun_set_default_interface != NULL &&
         out->tunn_tun_set_exit != NULL &&

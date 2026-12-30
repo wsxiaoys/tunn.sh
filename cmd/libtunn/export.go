@@ -75,69 +75,6 @@ func cGoString(p *C.char) string {
 	return C.GoString(p)
 }
 
-// tunn_dial_start starts an in-process dial session for one tunn.sh target and
-// streams its SSH bytes (`Uint8List`) and JSON control events (`status`,
-// `closed`) to the Dart SendPort identified by cPortID (via Dart_PostCObject
-// after one-time Dart_InitializeApiDL with cDartAPI). Returns:
-//
-//	{"id":1}          on success
-//	{"error":"..."}   on failure
-//
-// The caller owns the returned string and frees it with tunn_dial_free. keyPEM
-// is the caller's OpenSSH/PEM Ed25519 private key (from the app's Keychain);
-// relayHostKey is the relay's public key in authorized_keys form (the pin), or
-// "" to accept any (not for production). cRoom is the room ID used for passive
-// LAN mDNS discovery, or "" when unknown.
-//
-//export tunn_dial_start
-func tunn_dial_start(cRelay, cTarget, cPort, cKey, cHostKey, cRoom *C.char, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
-	return C.CString(dialStartDart(
-		cGoString(cRelay), cGoString(cTarget), cGoString(cPort),
-		cGoString(cKey), cGoString(cHostKey),
-		cGoString(cRoom),
-		int64(cPortID), cDartAPI,
-	))
-}
-
-// tunn_dial_write enqueues outbound bytes for the live dial session identified
-// by cID without blocking. Returns:
-//
-//	 0  on success (including cLen == 0 when the session exists)
-//	-1  if cID is unknown, the session is closed, or cLen/cData are invalid
-//	-2  if the session's bounded write buffer is full
-//
-//export tunn_dial_write
-func tunn_dial_write(cID C.uint64_t, cData *C.uint8_t, cLen C.int32_t) C.int32_t {
-	if cLen < 0 {
-		return -1
-	}
-	var data []byte
-	if cLen > 0 {
-		if cData == nil {
-			return -1
-		}
-		data = unsafe.Slice((*byte)(unsafe.Pointer(cData)), int(cLen))
-	}
-	return C.int32_t(dialWrite(uint64(cID), data))
-}
-
-// tunn_dial_stop closes the dial session whose numeric handle tunn_dial_start
-// returned and drops it from the registry. It is idempotent.
-//
-//export tunn_dial_stop
-func tunn_dial_stop(cID C.uint64_t) {
-	dialStop(uint64(cID))
-}
-
-// tunn_dial_probe triggers an immediate liveness probe of the live resume
-// transport for the session identified by cID, or for every live dial session
-// when cID is 0. Strictly non-blocking.
-//
-//export tunn_dial_probe
-func tunn_dial_probe(cID C.uint64_t) {
-	dialProbe(uint64(cID))
-}
-
 // tunn_netcheck runs `tunn netcheck` for the given relay ("" => tunn.sh) and
 // returns its Result marshalled as JSON. It is BLOCKING, up to ~10s: the check
 // gathers the local NAT mapping over STUN and probes the relay edge, so the
@@ -271,10 +208,172 @@ func tunn_socks_stop(cAddr *C.char) {
 	socksStop(cGoString(cAddr))
 }
 
-// tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck,
+// tunn_ssh_connect starts an async Go inner-SSH (terminal PTY or SFTP carrier)
+// or dial-only probe session and returns immediately with:
+//
+//	{"id":1}                           on valid request
+//	{"error":"...","code":"..."}       on validation failure
+//
+// Incoming PTY stdout bytes are pushed as Uint8List and control events
+// (status, ready, stderr, closed) as JSON strings to cPortID via
+// Dart_PostCObject. The caller owns the returned string and frees it with
+// tunn_dial_free.
+//
+//export tunn_ssh_connect
+func tunn_ssh_connect(cReqJSON *C.char, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
+	return C.CString(sshConnectDart(cGoString(cReqJSON), int64(cPortID), cDartAPI))
+}
+
+// tunn_ssh_write enqueues PTY stdin bytes into the session's bounded
+// non-blocking queue (4 MiB). Returns:
+//
+//	 0  on success (including cLen == 0 when the terminal session is open)
+//	-1  if cID is unknown, closed, not a terminal session, or cLen/cData invalid
+//	-2  if the bounded write buffer is full
+//
+//export tunn_ssh_write
+func tunn_ssh_write(cID C.uint64_t, cData *C.uint8_t, cLen C.int32_t) C.int32_t {
+	if cLen < 0 {
+		return -1
+	}
+	var data []byte
+	if cLen > 0 {
+		if cData == nil {
+			return -1
+		}
+		data = unsafe.Slice((*byte)(unsafe.Pointer(cData)), int(cLen))
+	}
+	return C.int32_t(sshWrite(uint64(cID), data))
+}
+
+// tunn_ssh_resize coalesces PTY resize bursts (latest cols/rows wins) and
+// schedules WindowChange asynchronously. Strictly non-blocking. Returns 0 on
+// success or -1 if cID is unknown/closed/non-terminal or dimensions invalid.
+//
+//export tunn_ssh_resize
+func tunn_ssh_resize(cID C.uint64_t, cCols C.int32_t, cRows C.int32_t, cPxW C.int32_t, cPxH C.int32_t) C.int32_t {
+	return C.int32_t(sshResize(uint64(cID), int(cCols), int(cRows), int(cPxW), int(cPxH)))
+}
+
+// tunn_ssh_probe triggers an immediate liveness probe on cID, or on every live
+// SSH/probe session when cID is 0. Strictly non-blocking.
+//
+//export tunn_ssh_probe
+func tunn_ssh_probe(cID C.uint64_t) {
+	sshProbe(uint64(cID))
+}
+
+// tunn_ssh_close unregisters cID, cancels in-flight connect/exec/ctrl/sftp
+// contexts, and closes the underlying SSH client and transport asynchronously.
+// Strictly non-blocking and idempotent.
+//
+//export tunn_ssh_close
+func tunn_ssh_close(cID C.uint64_t) {
+	sshClose(uint64(cID))
+}
+
+// tunn_ssh_exec runs a single command on a new ssh.Session over the live
+// *ssh.Client identified by cID, capturing stdout and stderr within cTimeoutMs
+// (default 8000ms). Blocking: callers must run it off the UI thread. Returns
+// {"stdout":"...","stderr":"...","exit_code":N} (exit_code: -1 on timeout) or
+// {"error":"...","code":"..."}. Free with tunn_dial_free.
+//
+//export tunn_ssh_exec
+func tunn_ssh_exec(cID C.uint64_t, cCmd *C.char, cTimeoutMs C.int32_t) *C.char {
+	return C.CString(sshExec(uint64(cID), cGoString(cCmd), int(cTimeoutMs)))
+}
+
+// tunn_ssh_ctrl_open opens a direct-tcpip stream to tunn.ctrl:0 on the live
+// session identified by cID, registers a numeric ctrl_id scoped to cID, and
+// streams incoming bytes (Uint8List) and {"event":"closed"} to cPortID.
+// Blocking during channel open: callers must run it off the UI thread. Returns
+// {"ctrl_id":C} or {"error":"...","code":"..."}. Free with tunn_dial_free.
+//
+//export tunn_ssh_ctrl_open
+func tunn_ssh_ctrl_open(cID C.uint64_t, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
+	return C.CString(sshCtrlOpenDart(uint64(cID), int64(cPortID), cDartAPI))
+}
+
+// tunn_ssh_ctrl_write enqueues outbound bytes for the live tunn.ctrl:0 stream
+// identified by cCtrlID without blocking. Returns 0 on success or -1 if
+// cCtrlID is unknown, closed, full, or cLen/cData are invalid.
+//
+//export tunn_ssh_ctrl_write
+func tunn_ssh_ctrl_write(cCtrlID C.uint64_t, cData *C.uint8_t, cLen C.int32_t) C.int32_t {
+	if cLen < 0 {
+		return -1
+	}
+	var data []byte
+	if cLen > 0 {
+		if cData == nil {
+			return -1
+		}
+		data = unsafe.Slice((*byte)(unsafe.Pointer(cData)), int(cLen))
+	}
+	return C.int32_t(sshCtrlWrite(uint64(cCtrlID), data))
+}
+
+// tunn_ssh_ctrl_close unregisters and asynchronously closes the tunn.ctrl:0
+// stream identified by cCtrlID. Strictly non-blocking and idempotent.
+//
+//export tunn_ssh_ctrl_close
+func tunn_ssh_ctrl_close(cCtrlID C.uint64_t) {
+	sshCtrlClose(uint64(cCtrlID))
+}
+
+// tunn_ssh_sftp_open opens a fresh independent *sftp.Client channel on the
+// live SSH session identified by cSessID and returns {"sftp_id":K} or
+// {"error":"...","code":"..."}. Blocking during channel open: callers must
+// run it off the UI thread. Free with tunn_dial_free.
+//
+//export tunn_ssh_sftp_open
+func tunn_ssh_sftp_open(cSessID C.uint64_t) *C.char {
+	return C.CString(sshSftpOpen(uint64(cSessID)))
+}
+
+// tunn_ssh_sftp_close unregisters cSftpID, cancels all in-flight transfers
+// belonging to cSftpID, and closes only that *sftp.Client asynchronously
+// (leaving the parent SSH session and sibling sftp_id handles untouched).
+// Strictly non-blocking and idempotent.
+//
+//export tunn_ssh_sftp_close
+func tunn_ssh_sftp_close(cSftpID C.uint64_t) {
+	sshSftpClose(uint64(cSftpID))
+}
+
+// tunn_ssh_sftp_op executes a synchronous metadata or small-file operation
+// (list, stat, resolve, read, mkdir, rename, delete) on cSftpID. Blocking:
+// callers must run it off the UI thread. Free with tunn_dial_free.
+//
+//export tunn_ssh_sftp_op
+func tunn_ssh_sftp_op(cSftpID C.uint64_t, cOpJSON *C.char) *C.char {
+	return C.CString(sshSftpOp(uint64(cSftpID), cGoString(cOpJSON)))
+}
+
+// tunn_ssh_sftp_transfer starts a non-blocking async disk-streaming
+// download_to_file or upload_from_file transfer on cSftpID and returns
+// immediately with {"transfer_id":M} or {"error":"...","code":"..."}.
+// Progress, done, and error JSON events are pushed to cPortID via
+// Dart_PostCObject. Free with tunn_dial_free.
+//
+//export tunn_ssh_sftp_transfer
+func tunn_ssh_sftp_transfer(cSftpID C.uint64_t, cReqJSON *C.char, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
+	return C.CString(sshSftpTransferDart(uint64(cSftpID), cGoString(cReqJSON), int64(cPortID), cDartAPI))
+}
+
+// tunn_ssh_sftp_cancel cancels the in-flight transfer identified by
+// cTransferID and closes its active file handles asynchronously to unblock
+// I/O promptly. Strictly non-blocking and idempotent.
+//
+//export tunn_ssh_sftp_cancel
+func tunn_ssh_sftp_cancel(cTransferID C.uint64_t) {
+	sshSftpCancel(uint64(cTransferID))
+}
+
+// tunn_dial_free releases a string returned by tunn_ssh_connect, tunn_netcheck,
 // tunn_ping, tunn_room_info, tunn_room_watch_start, tunn_pair_start,
 // tunn_relay_exec, tunn_relay_reset, tunn_open_room_agents_blob,
-// tunn_ed25519_generate, any tunn_socks_* call, or any tunn_tun_* call.
+// tunn_ed25519_generate, any tunn_ssh_* call, any tunn_socks_* call, or any tunn_tun_* call.
 //
 //export tunn_dial_free
 func tunn_dial_free(c *C.char) {
@@ -287,7 +386,7 @@ func tunn_dial_free(c *C.char) {
 //	{"output":"<raw room json>","relay_host_key":"ssh-ed25519 ..."}   on success
 //	{"error":"..."}                                                   on failure
 //
-// It warms the pool on the first call, so a later tunn_dial_start (a terminal
+// It warms the pool on the first call, so a later tunn_ssh_connect (a terminal
 // open) and the next room refresh reuse the same warm relay connection instead
 // of a fresh TCP + SSH handshake. keyPEM is the caller's OpenSSH/PEM Ed25519
 // private key; relayHostKey is the relay's public key in authorized_keys form

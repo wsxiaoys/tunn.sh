@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
@@ -11,7 +10,8 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 export 'package:tunn_app/features/room/domain/room_agents_decoder.dart'
     show RoomAgentsDecoder, RoomInfoAgentsDecoding, parseEd25519HostKey;
 
-/// Concrete [RoomAgentsDecoder] backed by `dartssh2` (seed extraction) and
+/// Concrete [RoomAgentsDecoder] backed by pure-Dart OpenSSH Ed25519 seed
+/// extraction and
 /// `cmd/libtunn` (`tunn_open_room_agents_blob` -> `internal/proto.OpenAgentsBlob`).
 class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
   const CryptoRoomAgentsDecoder({
@@ -109,20 +109,124 @@ class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
 /// cannot be parsed as an Ed25519 key.
 Uint8List? identitySeed32(RoomIdentity identity) => _identitySeed32(identity);
 
+const String _openSshBeginMarker = '-----BEGIN OPENSSH PRIVATE KEY-----';
+const String _openSshEndMarker = '-----END OPENSSH PRIVATE KEY-----';
+const List<int> _openSshAuthMagic = <int>[
+  0x6f, 0x70, 0x65, 0x6e, 0x73, 0x73, 0x68, 0x2d,
+  0x6b, 0x65, 0x79, 0x2d, 0x76, 0x31, 0x00, // "openssh-key-v1\0"
+];
+
 Uint8List? _identitySeed32(RoomIdentity identity) {
   if (identity.isHardwareBacked || identity.privateKeyPem.trim().isEmpty) {
     return null;
   }
+  return parseOpenSshEd25519Seed32(identity.privateKeyPem);
+}
+
+/// Parses an unencrypted OpenSSH Ed25519 private key PEM
+/// (`-----BEGIN OPENSSH PRIVATE KEY-----`, `openssh-key-v1\0`, cipher `none`,
+/// kdf `none`) and returns its 32-byte Ed25519 seed, or null on any format,
+/// encryption, padding, or key-type mismatch.
+Uint8List? parseOpenSshEd25519Seed32(String pem) {
+  final beginIdx = pem.indexOf(_openSshBeginMarker);
+  if (beginIdx < 0) return null;
+  final bodyStart = beginIdx + _openSshBeginMarker.length;
+  final endIdx = pem.indexOf(_openSshEndMarker, bodyStart);
+  if (endIdx < 0) return null;
+  final b64 = pem.substring(bodyStart, endIdx).replaceAll(RegExp(r'\s+'), '');
+  if (b64.isEmpty) return null;
+
+  final Uint8List raw;
   try {
-    final pairs = SSHKeyPair.fromPem(identity.privateKeyPem);
-    if (pairs.isEmpty) return null;
-    final first = pairs.first;
-    if (first is! OpenSSHEd25519KeyPair) return null;
-    final priv = first.privateKey;
-    if (priv.length < 32) return null;
-    return Uint8List.fromList(priv.sublist(0, 32));
-  } catch (_) {
+    raw = base64Decode(b64);
+  } on FormatException {
     return null;
+  }
+  if (raw.length < _openSshAuthMagic.length) return null;
+  for (var i = 0; i < _openSshAuthMagic.length; i++) {
+    if (raw[i] != _openSshAuthMagic[i]) return null;
+  }
+
+  final r = _SshWireReader(raw, _openSshAuthMagic.length);
+  final cipher = r.readAsciiString();
+  final kdf = r.readAsciiString();
+  final kdfOpts = r.readBytes();
+  final numKeys = r.readUint32();
+  if (cipher != 'none' || kdf != 'none' || kdfOpts == null || kdfOpts.isNotEmpty) {
+    return null;
+  }
+  if (numKeys != 1) return null;
+  final pubBlob = r.readBytes();
+  final privSection = r.readBytes();
+  if (pubBlob == null || privSection == null) return null;
+
+  final pr = _SshWireReader(privSection, 0);
+  final check1 = pr.readUint32();
+  final check2 = pr.readUint32();
+  if (check1 == null || check2 == null || check1 != check2) return null;
+  final keyType = pr.readAsciiString();
+  final pubKey = pr.readBytes();
+  final privKey = pr.readBytes();
+  final comment = pr.readBytes();
+  if (keyType != 'ssh-ed25519' ||
+      pubKey == null ||
+      pubKey.length != 32 ||
+      privKey == null ||
+      privKey.length != 64 ||
+      comment == null) {
+    return null;
+  }
+  for (var i = 0; i < 32; i++) {
+    if (privKey[32 + i] != pubKey[i]) return null;
+  }
+  // Verify standard deterministic OpenSSH padding bytes (1, 2, 3, ...).
+  var expectedPad = 1;
+  while (pr.remaining > 0) {
+    final b = pr.readByte();
+    if (b != expectedPad) return null;
+    expectedPad++;
+  }
+  return Uint8List.fromList(privKey.sublist(0, 32));
+}
+
+class _SshWireReader {
+  _SshWireReader(this._data, this._offset)
+    : _view = ByteData.sublistView(_data);
+
+  final Uint8List _data;
+  final ByteData _view;
+  int _offset;
+
+  int get remaining => _data.length - _offset;
+
+  int? readByte() {
+    if (_offset >= _data.length) return null;
+    return _data[_offset++];
+  }
+
+  int? readUint32() {
+    if (_offset + 4 > _data.length) return null;
+    final v = _view.getUint32(_offset);
+    _offset += 4;
+    return v;
+  }
+
+  Uint8List? readBytes() {
+    final len = readUint32();
+    if (len == null || len > remaining) return null;
+    final slice = Uint8List.sublistView(_data, _offset, _offset + len);
+    _offset += len;
+    return slice;
+  }
+
+  String? readAsciiString() {
+    final bytes = readBytes();
+    if (bytes == null) return null;
+    try {
+      return ascii.decode(bytes);
+    } on FormatException {
+      return null;
+    }
   }
 }
 

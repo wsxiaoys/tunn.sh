@@ -13,8 +13,33 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 		t.Fatalf("cGoString(nil) = %q, want empty string", got)
 	}
 	for name, call := range map[string]func() string{
-		"tunn_dial_start": func() string {
-			p := tunn_dial_start(nil, nil, nil, nil, nil, nil, 0, nil)
+		"tunn_ssh_connect": func() string {
+			p := tunn_ssh_connect(nil, 0, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_ssh_exec": func() string {
+			p := tunn_ssh_exec(0, nil, 0)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_ssh_ctrl_open": func() string {
+			p := tunn_ssh_ctrl_open(0, 0, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_ssh_sftp_open": func() string {
+			p := tunn_ssh_sftp_open(0)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_ssh_sftp_op": func() string {
+			p := tunn_ssh_sftp_op(0, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_ssh_sftp_transfer": func() string {
+			p := tunn_ssh_sftp_transfer(0, nil, 0, nil)
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
@@ -117,11 +142,35 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			t.Errorf("%s returned empty JSON reply", name)
 		}
 	}
-	if rc := tunn_dial_write(0, nil, 0); rc != -1 {
-		t.Fatalf("tunn_dial_write(0, nil, 0) = %d, want -1", rc)
+	if rc := tunn_ssh_write(0, nil, 0); rc != -1 {
+		t.Fatalf("tunn_ssh_write(0, nil, 0) = %d, want -1", rc)
 	}
-	tunn_dial_stop(0)
-	tunn_dial_probe(0)
+	if rc := tunn_ssh_write(1, nil, -1); rc != -1 {
+		t.Fatalf("tunn_ssh_write(1, nil, -1) = %d, want -1", rc)
+	}
+	if rc := tunn_ssh_write(1, nil, 4); rc != -1 {
+		t.Fatalf("tunn_ssh_write(1, nil, 4) = %d, want -1", rc)
+	}
+	if rc := tunn_ssh_resize(0, 80, 24, 0, 0); rc != -1 {
+		t.Fatalf("tunn_ssh_resize(0, 80, 24, 0, 0) = %d, want -1", rc)
+	}
+	if rc := tunn_ssh_resize(1, -1, 24, 0, 0); rc != -1 {
+		t.Fatalf("tunn_ssh_resize(1, -1, 24, 0, 0) = %d, want -1", rc)
+	}
+	if rc := tunn_ssh_ctrl_write(0, nil, 0); rc != -1 {
+		t.Fatalf("tunn_ssh_ctrl_write(0, nil, 0) = %d, want -1", rc)
+	}
+	if rc := tunn_ssh_ctrl_write(1, nil, -1); rc != -1 {
+		t.Fatalf("tunn_ssh_ctrl_write(1, nil, -1) = %d, want -1", rc)
+	}
+	if rc := tunn_ssh_ctrl_write(1, nil, 4); rc != -1 {
+		t.Fatalf("tunn_ssh_ctrl_write(1, nil, 4) = %d, want -1", rc)
+	}
+	tunn_ssh_probe(0)
+	tunn_ssh_close(0)
+	tunn_ssh_ctrl_close(0)
+	tunn_ssh_sftp_close(0)
+	tunn_ssh_sftp_cancel(0)
 	tunn_socks_stop(nil)
 	tunn_room_watch_stop(nil)
 	tunn_pair_stop(nil)

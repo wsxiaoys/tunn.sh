@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/native/tunn_ffi_isolate_ops.dart';
+import 'package:tunn_app/core/native/tunn_ssh_backend.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -30,7 +31,7 @@ bool isBackgroundedLifecycleState(AppLifecycleState state) =>
 /// Coordinates app background/foreground transitions and foreground network
 /// changes across the app root and `AppShell` with a single lifecycle observer
 /// and strict phase ordering (sole owner of `NetworkConnectivity.onNetworkChanged`,
-/// so one OS network-change event triggers exactly one `dial.probe(0)` across
+/// so one OS network-change event triggers exactly one `ssh.probe(0)` across
 /// all active sessions):
 ///
 /// - Transient `inactive -> resumed` transitions resize terminals but do NOT
@@ -41,7 +42,7 @@ bool isBackgroundedLifecycleState(AppLifecycleState state) =>
 ///      (`tunn_socks_reset`) in parallel to the browser network owner so
 ///      browser-only teardown never delays terminal reconnect, room refresh,
 ///      or watch restart.
-///   2. Probe all active Eternal Terminal dial sessions (`tunn_dial_probe(0)`),
+///   2. Probe all active Eternal Terminal dial sessions (`tunn_ssh_probe(0)`),
 ///      refresh the room, reconnect dropped terminal sessions, and restart the
 ///      room watch over the fresh relay connection.
 class AppResumeCoordinator with WidgetsBindingObserver {
@@ -50,6 +51,7 @@ class AppResumeCoordinator with WidgetsBindingObserver {
     required this.workspaceController,
     this.resetSocksProxy,
     this.dialLibrary,
+    this.sshLibrary,
     this.resetRelay,
     this.pushController,
     this.liveActivityController,
@@ -69,6 +71,7 @@ class AppResumeCoordinator with WidgetsBindingObserver {
   TerminalWorkspaceController workspaceController;
   SocksProxyResetter? resetSocksProxy;
   TunnDialBackend? dialLibrary;
+  TunnSshBackend? sshLibrary;
   Future<void> Function()? resetRelay;
   PushController? pushController;
   LiveActivityController? liveActivityController;
@@ -126,6 +129,7 @@ class AppResumeCoordinator with WidgetsBindingObserver {
     required TerminalWorkspaceController workspaceController,
     SocksProxyResetter? resetSocksProxy,
     TunnDialBackend? dialLibrary,
+    TunnSshBackend? sshLibrary,
     Future<void> Function()? resetRelay,
     PushController? pushController,
     LiveActivityController? liveActivityController,
@@ -136,6 +140,7 @@ class AppResumeCoordinator with WidgetsBindingObserver {
     this.workspaceController = workspaceController;
     this.resetSocksProxy = resetSocksProxy;
     this.dialLibrary = dialLibrary;
+    this.sshLibrary = sshLibrary;
     this.resetRelay = resetRelay;
     this.pushController = pushController;
     this.liveActivityController = liveActivityController;
@@ -243,9 +248,10 @@ class AppResumeCoordinator with WidgetsBindingObserver {
       return;
     }
 
-    if (dial != null) {
+    final ssh = sshLibrary;
+    if (ssh != null) {
       try {
-        dial.probe(0);
+        ssh.probe(0);
       } catch (_) {
         // Non-fatal: a probe failure must not block room refresh or watch restart.
       }
@@ -358,9 +364,10 @@ class AppResumeCoordinator with WidgetsBindingObserver {
     // Probe every live Eternal Terminal session immediately after the relay
     // pool has been refreshed so silently blackholed mobile transports detach
     // within ProbeTimeout (~2s) instead of waiting out DeadTimeout (15s).
-    if (dial != null) {
+    final ssh = sshLibrary;
+    if (ssh != null) {
       try {
-        dial.probe(0);
+        ssh.probe(0);
       } catch (_) {
         // Non-fatal: a probe failure must not block foreground resume.
       }

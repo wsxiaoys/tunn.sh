@@ -11,7 +11,8 @@ import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/native/tunn_relay_exec.dart';
 import 'package:tunn_app/core/platform/network_bridge.g.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/core/ssh/ssh_error_formatter.dart';
+import 'package:tunn_app/core/ssh/tunn_ssh_protocol.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
 import 'package:tunn_app/features/room/data/native_room_watch.dart';
@@ -22,6 +23,8 @@ import 'package:tunn_app/features/room/domain/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/pairing_link.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/sftp/data/native_ssh_sftp_repository.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/terminal/data/native_network_connectivity.dart';
 
 import '../../support/core_doubles.dart';
@@ -89,8 +92,29 @@ void main() {
       expect(doc['contract'], 'libtunn_dart_ffi');
     });
 
-    test('dial_start replies match parseTunnDialStart', () {
-      final rows = _rows(doc, 'dial_start');
+    test('ssh_connect_request matches TunnSshConnectRequest wire schema', () {
+      final want = (doc['ssh_connect_request']! as Map<Object?, Object?>)
+          .cast<String, Object?>();
+      final req = TunnSshConnectRequest(
+        mode: want['mode']! as String,
+        relay: want['relay']! as String,
+        target: want['target']! as String,
+        port: want['port']! as String,
+        keySpec: want['key_spec']! as String,
+        relayHostKey: want['relay_host_key']! as String,
+        hostKeys: (want['host_keys']! as List<Object?>).cast<String>(),
+        room: want['room']! as String,
+        timeoutMs: want['timeout_ms']! as int,
+        cols: want['cols']! as int,
+        rows: want['rows']! as int,
+        initialTab: want['initial_tab']! as String,
+        keepSize: want['keep_size']! as bool,
+      );
+      expect(req.toJson(), want);
+    });
+
+    test('ssh_connect replies match parseTunnSshConnect', () {
+      final rows = _rows(doc, 'ssh_connect');
       expect(rows.length, greaterThanOrEqualTo(2));
       for (final row in rows) {
         final name = row['name']! as String;
@@ -98,67 +122,178 @@ void main() {
         final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
         final raw = jsonEncode(wire);
         if (expectOk) {
-          expect(parseTunnDialStart(raw), wire['id'], reason: 'dial_start/$name');
+          expect(parseTunnSshConnect(raw), wire['id'], reason: 'ssh_connect/$name');
         } else {
           expect(
-            () => parseTunnDialStart(raw),
+            () => parseTunnSshConnect(raw),
             throwsA(
-              isA<AppFailure>().having(
-                (e) => e.cause,
-                'cause',
-                wire['error'],
-              ),
+              isA<TunnSshException>()
+                  .having((e) => e.code, 'code', wire['code'])
+                  .having((e) => e.message, 'message', wire['error']),
             ),
-            reason: 'dial_start/$name',
+            reason: 'ssh_connect/$name',
           );
         }
       }
     });
 
-    test('dial_events match parseTunnDialEvent', () {
-      final rows = _rows(doc, 'dial_events');
-      expect(rows.length, greaterThanOrEqualTo(7));
+    test('ssh_events match parseTunnSshEvent', () {
+      final rows = _rows(doc, 'ssh_events');
+      expect(rows.length, greaterThanOrEqualTo(8));
       for (final row in rows) {
         final name = row['name']! as String;
         final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final ev = parseTunnDialEvent(jsonEncode(wire));
-        expect(ev, isNotNull, reason: 'dial_events/$name');
-
+        final ev = parseTunnSshEvent(jsonEncode(wire));
+        expect(ev, isNotNull, reason: 'ssh_events/$name');
         switch (name) {
-          case 'status_pending_link_up':
-            expect(ev, isA<TunnDialStatusEvent>());
-            expect((ev! as TunnDialStatusEvent).route, isNull);
           case 'status_ready_direct':
-            final route = (ev! as TunnDialStatusEvent).route!;
+            final route = (ev! as TunnSshStatusEvent).route!;
             expect(route.kind, 'direct');
             expect(route.rtt, const Duration(milliseconds: 12));
-            expect(route.amp, isFalse);
             expect(route.link, TunnelLink.up);
-            expect(route.reconnect, isNull);
-          case 'status_ready_peer_relay_amp':
-            final route = (ev! as TunnDialStatusEvent).route!;
-            expect(route.kind, 'peer-relay');
-            expect(route.rtt, const Duration(milliseconds: 42));
-            expect(route.amp, isTrue);
-            expect(route.link, TunnelLink.up);
-          case 'status_link_down_reconnecting':
-            final route = (ev! as TunnDialStatusEvent).route!;
-            expect(route.kind, 'direct-wan');
-            expect(route.rtt, const Duration(milliseconds: 35));
-            expect(route.link, TunnelLink.down);
-            expect(route.reconnect, isNotNull);
-            expect(route.reconnect!.phase, 'dialing');
-            expect(route.reconnect!.attempt, 2);
-            expect(route.reconnect!.lastError, 'i/o timeout');
+          case 'ready_terminal':
+            final r = ev! as TunnSshReadyEvent;
+            expect(r.initialTabAccepted, isTrue);
+            expect(r.sftpId, isNull);
+          case 'ready_sftp':
+            final r = ev! as TunnSshReadyEvent;
+            expect(r.sftpId, 7);
+          case 'ready_probe':
+            expect(ev, isA<TunnSshReadyEvent>());
+          case 'stderr_chunk':
+            expect(
+              utf8.decode((ev! as TunnSshStderrEvent).bytes),
+              'warning\n',
+            );
           case 'closed_clean':
-          case 'closed_canceled':
-            expect(ev, isA<TunnDialClosedEvent>());
-            expect((ev! as TunnDialClosedEvent).error, isNull);
-          case 'closed_error':
-            expect(ev, isA<TunnDialClosedEvent>());
-            expect((ev! as TunnDialClosedEvent).error, 'session reset');
+            final c = ev! as TunnSshClosedEvent;
+            expect(c.error, isNull);
+            expect(c.code, isNull);
+          case 'closed_host_key_mismatch':
+            final c = ev! as TunnSshClosedEvent;
+            expect(c.code, 'host_key_mismatch');
+            expect(c.error, wire['error']);
+          case 'closed_timeout':
+            final c = ev! as TunnSshClosedEvent;
+            expect(c.code, 'timeout');
+            expect(c.error, wire['error']);
           default:
-            fail('unhandled dial_events case: $name');
+            fail('unhandled ssh_events case: $name');
+        }
+      }
+    });
+
+    test('ssh_exec, ssh_ctrl_open, ssh_sftp_open, ssh_sftp_op_replies, and ssh_sftp_transfer match parsers', () {
+      for (final row in _rows(doc, 'ssh_exec')) {
+        final expectOk = row['expect_ok']! as bool;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final raw = jsonEncode(wire);
+        if (expectOk) {
+          final parsed = parseTunnSshExec(raw);
+          expect(parsed.stdout, wire['stdout']);
+          expect(parsed.stderr, wire['stderr']);
+          expect(parsed.exitCode, wire['exit_code']);
+        } else {
+          expect(
+            () => parseTunnSshExec(raw),
+            throwsA(isA<TunnSshException>().having((e) => e.code, 'code', wire['code'])),
+          );
+        }
+      }
+
+      for (final row in _rows(doc, 'ssh_ctrl_open')) {
+        final expectOk = row['expect_ok']! as bool;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final raw = jsonEncode(wire);
+        if (expectOk) {
+          expect(parseTunnSshCtrlOpen(raw), wire['ctrl_id']);
+        } else {
+          expect(
+            () => parseTunnSshCtrlOpen(raw),
+            throwsA(isA<TunnSshException>().having((e) => e.code, 'code', wire['code'])),
+          );
+        }
+      }
+
+      for (final row in _rows(doc, 'ssh_sftp_open')) {
+        final expectOk = row['expect_ok']! as bool;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final raw = jsonEncode(wire);
+        if (expectOk) {
+          expect(parseTunnSshSftpOpen(raw), wire['sftp_id']);
+        } else {
+          expect(
+            () => parseTunnSshSftpOpen(raw),
+            throwsA(isA<TunnSshException>().having((e) => e.code, 'code', wire['code'])),
+          );
+        }
+      }
+
+      for (final row in _rows(doc, 'ssh_sftp_op_replies')) {
+        final name = row['name']! as String;
+        final expectOk = row['expect_ok']! as bool;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final raw = jsonEncode(wire);
+        if (expectOk) {
+          final parsed = parseTunnSshSftpOp(raw);
+          if (name == 'list_ok') {
+            final entries = (parsed['entries']! as List<Object?>)
+                .map((e) => NativeSshSftpSession.parseSftpEntry(e! as Map))
+                .toList();
+            expect(entries, hasLength(2));
+            expect(entries[0].kind, SftpEntryKind.directory);
+            expect(entries[0].permissions, 0x1ed); // 0755
+            expect(entries[1].kind, SftpEntryKind.file);
+            expect(entries[1].permissions, 0x1a4); // 0644
+          } else if (name == 'stat_ok') {
+            final entry = NativeSshSftpSession.parseSftpEntry(parsed['entry']! as Map);
+            expect(entry.name, 'notes.md');
+            expect(entry.size, 12);
+          }
+        } else {
+          expect(
+            () => parseTunnSshSftpOp(raw),
+            throwsA(
+              isA<TunnSshException>()
+                  .having((e) => e.code, 'code', wire['code'])
+                  .having((e) => e.bytesRead, 'bytesRead', wire['bytes_read'])
+                  .having((e) => e.maxBytes, 'maxBytes', wire['max_bytes']),
+            ),
+            reason: 'ssh_sftp_op_replies/$name',
+          );
+        }
+      }
+
+      for (final row in _rows(doc, 'ssh_sftp_transfer_start')) {
+        final expectOk = row['expect_ok']! as bool;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final raw = jsonEncode(wire);
+        if (expectOk) {
+          expect(parseTunnSshSftpTransferStart(raw), wire['transfer_id']);
+        } else {
+          expect(
+            () => parseTunnSshSftpTransferStart(raw),
+            throwsA(isA<TunnSshException>().having((e) => e.code, 'code', wire['code'])),
+          );
+        }
+      }
+
+      for (final row in _rows(doc, 'ssh_sftp_transfer_events')) {
+        final name = row['name']! as String;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final ev = parseTunnSshSftpTransferEvent(jsonEncode(wire));
+        expect(ev, isNotNull, reason: 'ssh_sftp_transfer_events/$name');
+        if (name == 'progress') {
+          final p = ev! as TunnSshSftpTransferProgressEvent;
+          expect(p.bytes, wire['bytes']);
+          expect(p.total, wire['total']);
+        } else if (name == 'done') {
+          expect((ev! as TunnSshSftpTransferDoneEvent).bytes, wire['bytes']);
+        } else {
+          final e = ev! as TunnSshSftpTransferErrorEvent;
+          expect(e.code, wire['code']);
+          expect(e.bytesRead, wire['bytes_read']);
+          expect(e.maxBytes, wire['max_bytes']);
         }
       }
     });
@@ -295,7 +430,7 @@ void main() {
         publicKeyOpenSsh: 'ssh-ed25519 AAAA',
         fingerprintSha256: 'SHA256:test',
       );
-      const relay = RelayConfig(host: 'tunn.sh', port: 22);
+      const relay = RelayConfig(host: 'tunn.sh');
       for (final row in _rows(doc, 'room_watch_start')) {
         final name = row['name']! as String;
         final expectOk = row['expect_ok']! as bool;

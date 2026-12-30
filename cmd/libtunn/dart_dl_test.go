@@ -9,7 +9,6 @@ import (
 	"testing"
 	"unsafe"
 
-	"tunn.sh/internal/device/bridge"
 	"tunn.sh/internal/tnet"
 )
 
@@ -102,43 +101,6 @@ func TestPairStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 	}
 }
 
-// TestDialStartDartRejectsBadPortAndUninitializedAPI verifies that
-// tunn_dial_start rejects dartPort == 0 and an uninitialized Dart Native API
-// synchronously with {"error":...} before starting any session.
-func TestDialStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
-	key, _ := testKeyPEM(t)
-
-	origStart := dialStartSession
-	t.Cleanup(func() { dialStartSession = origStart })
-	var started atomic.Int32
-	dialStartSession = func(bridge.Config) (dialSession, error) {
-		started.Add(1)
-		return nil, nil
-	}
-
-	origInit := dartAPIInit.Swap(false)
-	t.Cleanup(func() {
-		dartAPIInit.Store(origInit)
-	})
-
-	// Uninitialized Dart API with a non-zero port must fail synchronously.
-	got := decodeReply(t, dialStartDart("127.0.0.1:22", "gpu.tunn", "22", key, "", "", 42, nil))
-	if got["error"] == nil {
-		t.Fatalf("uninitialized dartAPI = %v, want synchronous error", got)
-	}
-
-	// port == 0 must fail synchronously even if the Dart API is initialized.
-	dartAPIInit.Store(true)
-	got = decodeReply(t, dialStartDart("127.0.0.1:22", "gpu.tunn", "22", key, "", "", 0, nil))
-	if got["error"] == nil {
-		t.Fatalf("port == 0 = %v, want synchronous error", got)
-	}
-
-	if started.Load() != 0 {
-		t.Fatalf("dialStartSession was invoked %d times, want 0", started.Load())
-	}
-}
-
 // TestDartCObjectLayout verifies tunn_dart_cobject_t sizes and as_typed_data
 // field offsets match the Dart SDK's dart_native_api.h ABI on 64-bit targets.
 func TestDartCObjectLayout(t *testing.T) {
@@ -200,4 +162,42 @@ func TestDartAPIConcurrentPostAndInit(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+// TestSSHConnectAndCtrlOpenDartRejectBadPortAndUninitializedAPI verifies that
+// tunn_ssh_connect and tunn_ssh_ctrl_open reject port == 0 and an uninitialized
+// Dart Native API synchronously with {"error":...,"code":"invalid_request"}.
+func TestSSHConnectAndCtrlOpenDartRejectBadPortAndUninitializedAPI(t *testing.T) {
+	origInit := dartAPIInit.Swap(false)
+	t.Cleanup(func() {
+		dartAPIInit.Store(origInit)
+	})
+
+	got := decodeReply(t, sshConnectDart(`{"mode":"probe","target":"gpu.tunn"}`, 42, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshConnectDart(uninitialized) = %v, want invalid_request", got)
+	}
+	got = decodeReply(t, sshCtrlOpenDart(1, 42, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshCtrlOpenDart(uninitialized) = %v, want invalid_request", got)
+	}
+
+	dartAPIInit.Store(true)
+	got = decodeReply(t, sshConnectDart(`{"mode":"probe","target":"gpu.tunn"}`, 0, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshConnectDart(port==0) = %v, want invalid_request", got)
+	}
+	got = decodeReply(t, sshCtrlOpenDart(1, 0, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshCtrlOpenDart(port==0) = %v, want invalid_request", got)
+	}
+	got = decodeReply(t, sshSftpTransferDart(1, `{"op":"download_to_file","remote_path":"/a","local_path":"/b"}`, 0, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshSftpTransferDart(port==0) = %v, want invalid_request", got)
+	}
+	dartAPIInit.Store(false)
+	got = decodeReply(t, sshSftpTransferDart(1, `{"op":"download_to_file","remote_path":"/a","local_path":"/b"}`, 42, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshSftpTransferDart(uninitialized) = %v, want invalid_request", got)
+	}
 }

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ffi';
 import 'dart:math';
 
 import 'package:flutter/widgets.dart';
@@ -7,8 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/app/room_watch_coordinator.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -64,9 +61,7 @@ class _ProbingRoamingSession extends FakeRoamingTerminalSession {
   }
 }
 
-class _PbtDialBackend extends FakeTunnDialBackend {
-  _PbtDialBackend() : super('{"id":1}');
-
+class _PbtSshBackend extends FakeTunnSshBackend {
   bool throwOnProbe = false;
   void Function(int handle)? onProbeCalled;
 
@@ -297,22 +292,8 @@ void main() {
       'restarts RoomWatchCoordinator, probes dial library once, and reconnects disconnected sessions on foreground roam',
       () async {
         final room = await makeRoom(init: true);
-        final dialBackend = FakeTunnDialBackend('{"id":301}');
-        final dial = NativeTunnDial(dialBackend, dartApi: nullptr);
-        final socket =
-            await dial.connect(
-                  const TunnDialTarget(
-                    relay: 'tunn.sh',
-                    relayPort: 22,
-                    target: 'node-2.tunn',
-                  ),
-                  keyPem: 'KEY',
-                  timeout: const Duration(seconds: 5),
-                )
-                as TunnDialSocket;
-        addTearDown(socket.close);
-
-        final roamingSession = _ProbingRoamingSession(socket.probe);
+        final sshBackend = FakeTunnSshBackend(connectReply: '{"id":301}');
+        final roamingSession = _ProbingRoamingSession(() => sshBackend.probe(301));
         var disconnectedAttempts = 0;
         final workspace = _CountingWorkspaceController(
           FakeTerminalRepository.callback((host, _, _) async {
@@ -343,7 +324,7 @@ void main() {
         final coordinator = AppResumeCoordinator(
           roomController: room.controller,
           workspaceController: workspace,
-          dialLibrary: dialBackend,
+          sshLibrary: sshBackend,
           resetRelay: () async {},
           connectivity: connectivity,
           initialState: AppLifecycleState.resumed,
@@ -361,7 +342,7 @@ void main() {
 
         expect(watchSource.handles, hasLength(2));
         expect(watchSource.handles.first.stopped, isTrue);
-        expect(dialBackend.probes, [0]);
+        expect(sshBackend.probes, [0]);
         expect(roamingSession.rehomeCount, 0);
         expect(workspace.handleAppResumedCount, 1);
         expect(disconnectedSession.isConnected, isTrue);
@@ -510,7 +491,7 @@ void main() {
                 final workspace = _CountingWorkspaceController(
                   FakeTerminalRepository.noNetwork(),
                 );
-                final dialBackend = _PbtDialBackend();
+                final sshBackend = _PbtSshBackend();
                 final latencyTracker = ResumeLatencyTracker();
 
                 final pendingRelay = <Completer<void>>[];
@@ -550,7 +531,7 @@ void main() {
                   }
                 }
 
-                dialBackend.onProbeCalled = (_) {
+                sshBackend.onProbeCalled = (_) {
                   probeCount += 1;
                   checkNotDisposed('dial.probe');
                   expect(totalRelayCompleted, greaterThan(0));
@@ -604,7 +585,7 @@ void main() {
                   roomController: roomController,
                   workspaceController: workspace,
                   resetSocksProxy: resetSocks,
-                  dialLibrary: dialBackend,
+                  sshLibrary: sshBackend,
                   resetRelay: resetRelay,
                   latencyTracker: latencyTracker,
                   connectivity: activeConn,
@@ -712,7 +693,7 @@ void main() {
                         await _pumpMicrotasks(2);
                       }
                     case 7:
-                      dialBackend.throwOnProbe = rng.nextBool();
+                      sshBackend.throwOnProbe = rng.nextBool();
                     case 8:
                       final oldConn = activeConn;
                       final newConn = _FakeConnectivity();
@@ -722,7 +703,7 @@ void main() {
                         roomController: roomController,
                         workspaceController: workspace,
                         resetSocksProxy: resetSocks,
-                        dialLibrary: dialBackend,
+                        sshLibrary: sshBackend,
                         resetRelay: resetRelay,
                         latencyTracker: latencyTracker,
                         connectivity: newConn,
@@ -762,7 +743,7 @@ void main() {
                 }
                 await _pumpMicrotasks();
 
-                dialBackend.throwOnProbe = false;
+                sshBackend.throwOnProbe = false;
                 if (!shellAttached) {
                   coordinator.attachShell(
                     onBackground: onBg,
@@ -823,7 +804,7 @@ void main() {
                         roomController: roomController,
                         workspaceController: workspace,
                         resetSocksProxy: resetSocks,
-                        dialLibrary: dialBackend,
+                        sshLibrary: sshBackend,
                         resetRelay: resetRelay,
                         connectivity: activeConn,
                       );

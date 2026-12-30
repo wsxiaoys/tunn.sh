@@ -795,7 +795,7 @@ done
 # The shape of the bug: the binary exports no tunn_* symbol but one, so the
 # release must refuse it and name what is missing.
 printf '0x100004000  __mh_execute_header\n' > "$exports_short"
-printf '0x100004000  _tunn_dial_start\n' >> "$exports_short"
+printf '0x100004000  _tunn_ssh_connect\n' >> "$exports_short"
 
 run_gate() {
 	# release-ios.sh runs every Xcode step with /usr/bin ahead on PATH — a
@@ -842,8 +842,8 @@ else
 	ok "a release whose binary does not export the engine exits non-zero"
 fi
 missing_line=$(grep 'missing:' "$work/gate-bad.out" || true)
-if printf '%s\n' "$missing_line" | grep -q 'tunn_dial_stop' && \
-	! printf '%s\n' "$missing_line" | grep -q 'tunn_dial_start'; then
+if printf '%s\n' "$missing_line" | grep -q 'tunn_ssh_close' && \
+	! printf '%s\n' "$missing_line" | grep -q 'tunn_ssh_connect'; then
 	ok "the engine failure names the missing symbol(s) without listing present ones"
 else
 	bad "the engine failure did not name the expected missing symbol(s): $missing_line"

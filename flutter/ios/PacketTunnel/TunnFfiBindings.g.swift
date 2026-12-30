@@ -29,27 +29,6 @@ func c_tunn_debug_log_configure(
 @_silgen_name("tunn_dial_free")
 func c_tunn_dial_free(_ c: UnsafeMutablePointer<CChar>?)
 
-@_silgen_name("tunn_dial_probe")
-func c_tunn_dial_probe(_ cID: UInt64)
-
-@_silgen_name("tunn_dial_start")
-func c_tunn_dial_start(
-  _ cRelay: UnsafePointer<CChar>?,
-  _ cTarget: UnsafePointer<CChar>?,
-  _ cPort: UnsafePointer<CChar>?,
-  _ cKey: UnsafePointer<CChar>?,
-  _ cHostKey: UnsafePointer<CChar>?,
-  _ cRoom: UnsafePointer<CChar>?,
-  _ cPortID: Int64,
-  _ cDartAPI: UnsafeMutableRawPointer?
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_dial_stop")
-func c_tunn_dial_stop(_ cID: UInt64)
-
-@_silgen_name("tunn_dial_write")
-func c_tunn_dial_write(_ cID: UInt64, _ cData: UnsafePointer<UInt8>?, _ cLen: Int32) -> Int32
-
 @_silgen_name("tunn_ed25519_generate")
 func c_tunn_ed25519_generate(_ cRequest: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 
@@ -154,6 +133,78 @@ func c_tunn_socks_update_nodes(
   _ cAddr: UnsafePointer<CChar>?,
   _ cNodesJSON: UnsafePointer<CChar>?
 ) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_close")
+func c_tunn_ssh_close(_ cID: UInt64)
+
+@_silgen_name("tunn_ssh_connect")
+func c_tunn_ssh_connect(
+  _ cReqJSON: UnsafePointer<CChar>?,
+  _ cPortID: Int64,
+  _ cDartAPI: UnsafeMutableRawPointer?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_ctrl_close")
+func c_tunn_ssh_ctrl_close(_ cCtrlID: UInt64)
+
+@_silgen_name("tunn_ssh_ctrl_open")
+func c_tunn_ssh_ctrl_open(
+  _ cID: UInt64,
+  _ cPortID: Int64,
+  _ cDartAPI: UnsafeMutableRawPointer?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_ctrl_write")
+func c_tunn_ssh_ctrl_write(
+  _ cCtrlID: UInt64,
+  _ cData: UnsafePointer<UInt8>?,
+  _ cLen: Int32
+) -> Int32
+
+@_silgen_name("tunn_ssh_exec")
+func c_tunn_ssh_exec(
+  _ cID: UInt64,
+  _ cCmd: UnsafePointer<CChar>?,
+  _ cTimeoutMs: Int32
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_probe")
+func c_tunn_ssh_probe(_ cID: UInt64)
+
+@_silgen_name("tunn_ssh_resize")
+func c_tunn_ssh_resize(
+  _ cID: UInt64,
+  _ cCols: Int32,
+  _ cRows: Int32,
+  _ cPxW: Int32,
+  _ cPxH: Int32
+) -> Int32
+
+@_silgen_name("tunn_ssh_sftp_cancel")
+func c_tunn_ssh_sftp_cancel(_ cTransferID: UInt64)
+
+@_silgen_name("tunn_ssh_sftp_close")
+func c_tunn_ssh_sftp_close(_ cSftpID: UInt64)
+
+@_silgen_name("tunn_ssh_sftp_op")
+func c_tunn_ssh_sftp_op(
+  _ cSftpID: UInt64,
+  _ cOpJSON: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_sftp_open")
+func c_tunn_ssh_sftp_open(_ cSessID: UInt64) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_sftp_transfer")
+func c_tunn_ssh_sftp_transfer(
+  _ cSftpID: UInt64,
+  _ cReqJSON: UnsafePointer<CChar>?,
+  _ cPortID: Int64,
+  _ cDartAPI: UnsafeMutableRawPointer?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_write")
+func c_tunn_ssh_write(_ cID: UInt64, _ cData: UnsafePointer<UInt8>?, _ cLen: Int32) -> Int32
 
 @_silgen_name("tunn_tun_notify_network_change")
 func c_tunn_tun_notify_network_change(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?

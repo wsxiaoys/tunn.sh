@@ -254,23 +254,60 @@ func pairStartDart(rawLink, keyPEM, label string, port int64, dartAPI unsafe.Poi
 	})
 }
 
-// dialStartDart is the testable Go implementation behind tunn_dial_start.
-func dialStartDart(relay, target, port, keyPEM, hostKeyLine, room string, dartPort int64, dartAPI unsafe.Pointer) string {
+// sshConnectDart is the testable Go implementation behind tunn_ssh_connect.
+func sshConnectDart(reqJSON string, dartPort int64, dartAPI unsafe.Pointer) string {
 	if dartPort == 0 {
-		return errorJSON(errors.New("dial: invalid port"))
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh: invalid port"))
 	}
 	if dartAPI != nil {
 		if err := initDartAPI(dartAPI); err != nil {
-			return errorJSON(err)
+			return sshErrorJSON(sshErrInvalidRequest, err)
 		}
 	} else if !dartAPIReady() {
-		return errorJSON(errors.New("dial: dart api not initialized"))
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh: dart api not initialized"))
 	}
-	return dialStart(
-		relay, target, port, keyPEM, hostKeyLine, room,
+	return sshConnect(
+		reqJSON,
 		func(chunk []byte) bool { return postDartBytes(dartPort, chunk) },
 		func(msg string) bool { return postDartString(dartPort, msg) },
 	)
+}
+
+// sshCtrlOpenDart is the testable Go implementation behind tunn_ssh_ctrl_open.
+func sshCtrlOpenDart(id uint64, dartPort int64, dartAPI unsafe.Pointer) string {
+	if dartPort == 0 {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh ctrl: invalid port"))
+	}
+	if dartAPI != nil {
+		if err := initDartAPI(dartAPI); err != nil {
+			return sshErrorJSON(sshErrInvalidRequest, err)
+		}
+	} else if !dartAPIReady() {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh ctrl: dart api not initialized"))
+	}
+	return sshCtrlOpen(
+		id,
+		func(chunk []byte) bool { return postDartBytes(dartPort, chunk) },
+		func(msg string) bool { return postDartString(dartPort, msg) },
+	)
+}
+
+// sshSftpTransferDart is the testable Go implementation behind
+// tunn_ssh_sftp_transfer.
+func sshSftpTransferDart(sftpID uint64, reqJSON string, dartPort int64, dartAPI unsafe.Pointer) string {
+	if dartPort == 0 {
+		return sshSftpErrorJSON(sshErrInvalidRequest, errors.New("sftp transfer: invalid port"))
+	}
+	if dartAPI != nil {
+		if err := initDartAPI(dartAPI); err != nil {
+			return sshSftpErrorJSON(sshErrInvalidRequest, err)
+		}
+	} else if !dartAPIReady() {
+		return sshSftpErrorJSON(sshErrInvalidRequest, errors.New("sftp transfer: dart api not initialized"))
+	}
+	return sshSftpTransfer(sftpID, reqJSON, func(msg string) bool {
+		return postDartString(dartPort, msg)
+	})
 }
 
 // postDartString posts msg as a Dart_CObject string to the given Dart SendPort.

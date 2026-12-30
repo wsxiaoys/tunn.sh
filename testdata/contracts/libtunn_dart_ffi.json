@@ -1,101 +1,6 @@
 {
   "version": 1,
   "contract": "libtunn_dart_ffi",
-  "dial_start": [
-    {
-      "name": "ok",
-      "description": "tunn_dial_start succeeded and returned positive session handle",
-      "expect_ok": true,
-      "wire": {
-        "id": 1
-      }
-    },
-    {
-      "name": "error_invalid_key",
-      "description": "tunn_dial_start failed with error envelope",
-      "expect_ok": false,
-      "wire": {
-        "error": "ssh: no key found"
-      }
-    }
-  ],
-  "dial_events": [
-    {
-      "name": "status_pending_link_up",
-      "description": "Initial link-up status before route selection completes",
-      "expect_ok": true,
-      "wire": {
-        "event": "status",
-        "link": "up",
-        "state": "pending"
-      }
-    },
-    {
-      "name": "status_ready_direct",
-      "description": "Direct route established with RTT and link up",
-      "expect_ok": true,
-      "wire": {
-        "event": "status",
-        "link": "up",
-        "route": "direct",
-        "rtt_ms": 12,
-        "state": "ready"
-      }
-    },
-    {
-      "name": "status_ready_peer_relay_amp",
-      "description": "AMP-accelerated peer-relay route established with amp=true",
-      "expect_ok": true,
-      "wire": {
-        "amp": true,
-        "event": "status",
-        "link": "up",
-        "route": "peer-relay",
-        "rtt_ms": 42,
-        "state": "ready"
-      }
-    },
-    {
-      "name": "status_link_down_reconnecting",
-      "description": "Route degraded with link down and structured reconnect status",
-      "expect_ok": true,
-      "wire": {
-        "event": "status",
-        "link": "down",
-        "reconnect_attempt": 2,
-        "reconnect_error": "i/o timeout",
-        "reconnect_phase": "dialing",
-        "route": "direct-wan",
-        "rtt_ms": 35,
-        "state": "ready"
-      }
-    },
-    {
-      "name": "closed_clean",
-      "description": "Clean session close omits error field",
-      "expect_ok": true,
-      "wire": {
-        "event": "closed"
-      }
-    },
-    {
-      "name": "closed_canceled",
-      "description": "Context cancellation renders as clean close without error",
-      "expect_ok": true,
-      "wire": {
-        "event": "closed"
-      }
-    },
-    {
-      "name": "closed_error",
-      "description": "Non-cancellation failure carries error message",
-      "expect_ok": false,
-      "wire": {
-        "error": "session reset",
-        "event": "closed"
-      }
-    }
-  ],
   "socks_inputs": {
     "nodes": [
       {
@@ -556,6 +461,474 @@
       "expect_ok": false,
       "wire": {
         "ok": false
+      }
+    }
+  ],
+  "ssh_connect_request": {
+    "mode": "terminal",
+    "relay": "tunn.sh",
+    "target": "workstation-a.tunn",
+    "port": "22",
+    "key_spec": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACAprLrhQbzK8LJeGrTTTgvHN45SbQ/+EsiXlLyTJppt1wAAAJA0M2M0NDM0\nNAAAAAtzc2gtZWQyNTUxOQAAACAprLrhQbzK8LJeGrTTTgvHN45SbQ/+EsiXlLyTJppt1w\nAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACprLrhQbzK8LJeGrTTTgvH\nN45SbQ/+EsiXlLyTJppt1wAAAAh0dW5uLWlvcwECAwQF\n-----END OPENSSH PRIVATE KEY-----\n",
+    "relay_host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X",
+    "host_keys": [
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "room": "calm-otter-42",
+    "timeout_ms": 25000,
+    "cols": 80,
+    "rows": 24,
+    "initial_tab": "tab-1",
+    "keep_size": true
+  },
+  "ssh_connect": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_connect validated request and returned positive session handle",
+      "expect_ok": true,
+      "wire": {
+        "id": 1
+      }
+    },
+    {
+      "name": "error_invalid_request",
+      "description": "tunn_ssh_connect rejected missing host_keys with invalid_request code",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: invalid request: host_keys must be non-empty",
+        "code": "invalid_request"
+      }
+    }
+  ],
+  "ssh_events": [
+    {
+      "name": "status_ready_direct",
+      "description": "Direct route established with RTT and link up",
+      "expect_ok": true,
+      "wire": {
+        "event": "status",
+        "link": "up",
+        "route": "direct",
+        "rtt_ms": 12,
+        "state": "ready"
+      }
+    },
+    {
+      "name": "ready_terminal",
+      "description": "Terminal PTY session ready with initial_tab_accepted flag",
+      "expect_ok": true,
+      "wire": {
+        "event": "ready",
+        "initial_tab_accepted": true
+      }
+    },
+    {
+      "name": "ready_sftp",
+      "description": "SFTP carrier session ready with initial sftp_id handle",
+      "expect_ok": true,
+      "wire": {
+        "event": "ready",
+        "sftp_id": 7
+      }
+    },
+    {
+      "name": "ready_probe",
+      "description": "Probe session ready without SSH handshake",
+      "expect_ok": true,
+      "wire": {
+        "event": "ready"
+      }
+    },
+    {
+      "name": "stderr_chunk",
+      "description": "PTY stderr chunk encoded as base64",
+      "expect_ok": true,
+      "wire": {
+        "data_b64": "d2FybmluZwo=",
+        "event": "stderr"
+      }
+    },
+    {
+      "name": "closed_clean",
+      "description": "Clean session close omits error and code",
+      "expect_ok": true,
+      "wire": {
+        "event": "closed"
+      }
+    },
+    {
+      "name": "closed_host_key_mismatch",
+      "description": "Host key mismatch emits structured host_key_mismatch code",
+      "expect_ok": false,
+      "wire": {
+        "code": "host_key_mismatch",
+        "error": "ssh: host key mismatch (got ssh-ed25519 SHA256:test)",
+        "event": "closed"
+      }
+    },
+    {
+      "name": "closed_timeout",
+      "description": "Connect timeout emits structured timeout code",
+      "expect_ok": false,
+      "wire": {
+        "code": "timeout",
+        "error": "context deadline exceeded",
+        "event": "closed"
+      }
+    }
+  ],
+  "ssh_exec": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_exec returned split stdout, stderr, and exit_code",
+      "expect_ok": true,
+      "wire": {
+        "stdout": "ok\n",
+        "stderr": "",
+        "exit_code": 0
+      }
+    },
+    {
+      "name": "timeout",
+      "description": "tunn_ssh_exec returned exit_code -1 on timeout",
+      "expect_ok": true,
+      "wire": {
+        "stdout": "partial",
+        "stderr": "",
+        "exit_code": -1
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_exec returned session_closed error envelope for unknown session",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_ctrl_open": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_ctrl_open returned numeric ctrl_id handle",
+      "expect_ok": true,
+      "wire": {
+        "ctrl_id": 3
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_ctrl_open rejected unknown session with session_closed code",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_sftp_open": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_sftp_open returned independent numeric sftp_id handle",
+      "expect_ok": true,
+      "wire": {
+        "sftp_id": 5
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_sftp_open rejected unknown session with session_closed code",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_sftp_op_requests": [
+    {
+      "name": "list",
+      "description": "tunn_ssh_sftp_op list directory request",
+      "expect_ok": true,
+      "wire": {
+        "op": "list",
+        "path": "/home/dev"
+      }
+    },
+    {
+      "name": "stat",
+      "description": "tunn_ssh_sftp_op stat path request",
+      "expect_ok": true,
+      "wire": {
+        "op": "stat",
+        "path": "/home/dev/notes.md"
+      }
+    },
+    {
+      "name": "resolve",
+      "description": "tunn_ssh_sftp_op resolve path request",
+      "expect_ok": true,
+      "wire": {
+        "op": "resolve",
+        "path": "."
+      }
+    },
+    {
+      "name": "read",
+      "description": "tunn_ssh_sftp_op small-file read request with max_bytes guard",
+      "expect_ok": true,
+      "wire": {
+        "op": "read",
+        "path": "/home/dev/notes.md",
+        "max_bytes": 1048576
+      }
+    },
+    {
+      "name": "mkdir",
+      "description": "tunn_ssh_sftp_op mkdir request",
+      "expect_ok": true,
+      "wire": {
+        "op": "mkdir",
+        "path": "/home/dev/tmp"
+      }
+    },
+    {
+      "name": "rename",
+      "description": "tunn_ssh_sftp_op rename request",
+      "expect_ok": true,
+      "wire": {
+        "op": "rename",
+        "from": "/home/dev/a.txt",
+        "to": "/home/dev/b.txt"
+      }
+    },
+    {
+      "name": "delete_dir",
+      "description": "tunn_ssh_sftp_op delete directory request",
+      "expect_ok": true,
+      "wire": {
+        "op": "delete",
+        "path": "/home/dev/tmp",
+        "is_dir": true
+      }
+    }
+  ],
+  "ssh_sftp_op_replies": [
+    {
+      "name": "list_ok",
+      "description": "tunn_ssh_sftp_op list returned sorted entries without dot entries",
+      "expect_ok": true,
+      "wire": {
+        "entries": [
+          {
+            "name": "src",
+            "path": "/home/dev/src",
+            "kind": "directory",
+            "size": 4096,
+            "modified_ms": 1700000000000,
+            "permissions": 493
+          },
+          {
+            "name": "notes.md",
+            "path": "/home/dev/notes.md",
+            "kind": "file",
+            "size": 12,
+            "modified_ms": 1700000000000,
+            "permissions": 420
+          }
+        ]
+      }
+    },
+    {
+      "name": "stat_ok",
+      "description": "tunn_ssh_sftp_op stat returned single entry metadata",
+      "expect_ok": true,
+      "wire": {
+        "entry": {
+          "name": "notes.md",
+          "path": "/home/dev/notes.md",
+          "kind": "file",
+          "size": 12,
+          "modified_ms": 1700000000000,
+          "permissions": 420
+        }
+      }
+    },
+    {
+      "name": "stat_no_such_file",
+      "description": "tunn_ssh_sftp_op stat missing path maps to no_such_file",
+      "expect_ok": false,
+      "wire": {
+        "error": "no such file",
+        "code": "no_such_file"
+      }
+    },
+    {
+      "name": "stat_permission_denied",
+      "description": "tunn_ssh_sftp_op stat forbidden path maps to permission_denied",
+      "expect_ok": false,
+      "wire": {
+        "error": "permission denied",
+        "code": "permission_denied"
+      }
+    },
+    {
+      "name": "stat_sftp_failure",
+      "description": "tunn_ssh_sftp_op stat generic SFTP status failure maps to sftp_failure",
+      "expect_ok": false,
+      "wire": {
+        "error": "failure",
+        "code": "sftp_failure"
+      }
+    },
+    {
+      "name": "resolve_ok",
+      "description": "tunn_ssh_sftp_op resolve returned canonical path",
+      "expect_ok": true,
+      "wire": {
+        "path": "/home/dev"
+      }
+    },
+    {
+      "name": "read_ok",
+      "description": "tunn_ssh_sftp_op read returned base64 payload",
+      "expect_ok": true,
+      "wire": {
+        "data_b64": "aGVsbG8K"
+      }
+    },
+    {
+      "name": "read_too_large",
+      "description": "tunn_ssh_sftp_op read exceeded max_bytes guard",
+      "expect_ok": false,
+      "wire": {
+        "error": "sftp: file exceeds max_bytes (2048 \u003e 1024)",
+        "code": "too_large",
+        "bytes_read": 2048,
+        "max_bytes": 1024
+      }
+    },
+    {
+      "name": "mutation_ok",
+      "description": "tunn_ssh_sftp_op mkdir/rename/delete succeeded",
+      "expect_ok": true,
+      "wire": {
+        "ok": true
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_sftp_op rejected unknown sftp_id with session_closed",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_sftp_transfer_request": [
+    {
+      "name": "download_to_file",
+      "description": "tunn_ssh_sftp_transfer download_to_file request with max_bytes",
+      "expect_ok": true,
+      "wire": {
+        "op": "download_to_file",
+        "remote_path": "/home/dev/report.pdf",
+        "local_path": "/tmp/cache/report.pdf",
+        "max_bytes": 10485760
+      }
+    },
+    {
+      "name": "upload_from_file",
+      "description": "tunn_ssh_sftp_transfer upload_from_file request",
+      "expect_ok": true,
+      "wire": {
+        "op": "upload_from_file",
+        "remote_path": "/home/dev/upload.png",
+        "local_path": "/tmp/upload.png"
+      }
+    }
+  ],
+  "ssh_sftp_transfer_start": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_sftp_transfer returned transfer_id immediately",
+      "expect_ok": true,
+      "wire": {
+        "transfer_id": 9
+      }
+    },
+    {
+      "name": "error_invalid_request",
+      "description": "tunn_ssh_sftp_transfer rejected unsupported op with invalid_request",
+      "expect_ok": false,
+      "wire": {
+        "error": "sftp transfer: unsupported op \"unknown\"",
+        "code": "invalid_request"
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_sftp_transfer rejected unknown sftp_id with session_closed",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_sftp_transfer_events": [
+    {
+      "name": "progress",
+      "description": "Streaming transfer progress event with bytes and total",
+      "expect_ok": true,
+      "wire": {
+        "event": "progress",
+        "bytes": 65536,
+        "total": 204800
+      }
+    },
+    {
+      "name": "done",
+      "description": "Streaming transfer terminal done event with total bytes",
+      "expect_ok": true,
+      "wire": {
+        "event": "done",
+        "bytes": 204800
+      }
+    },
+    {
+      "name": "error_cancelled",
+      "description": "Streaming transfer cancelled via tunn_ssh_sftp_cancel",
+      "expect_ok": false,
+      "wire": {
+        "event": "error",
+        "code": "cancelled",
+        "error": "context canceled",
+        "bytes_read": 65536
+      }
+    },
+    {
+      "name": "error_too_large",
+      "description": "Download exceeded max_bytes guard with bytes_read and max_bytes",
+      "expect_ok": false,
+      "wire": {
+        "event": "error",
+        "code": "too_large",
+        "error": "sftp: file exceeds max_bytes (204800 \u003e 102400)",
+        "bytes_read": 204800,
+        "max_bytes": 102400
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "Transfer aborted when SFTP handle or SSH session closed",
+      "expect_ok": false,
+      "wire": {
+        "event": "error",
+        "code": "session_closed",
+        "error": "ssh: session closed"
       }
     }
   ]

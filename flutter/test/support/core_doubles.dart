@@ -1,17 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
-import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:tunn_app/core/app_failure.dart';
-import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/native/tunn_socks_backend.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/core/native/tunn_ssh_backend.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
@@ -177,10 +173,7 @@ class FakeSocksBackend implements TunnSocksBackend {
 
 class FakeTunnDialBackend implements TunnDialBackend {
   FakeTunnDialBackend(
-    this.reply, {
-    this.writeResult = 0,
-    this.onWrite,
-    this.onProbe,
+    this.unusedLegacyReply, {
     this.onResetRelay,
     this.netcheckReply = '{}',
     this.pingReply = '{}',
@@ -193,10 +186,20 @@ class FakeTunnDialBackend implements TunnDialBackend {
     this.onOpenRoomAgentsBlob,
   });
 
-  final String reply;
-  int writeResult;
-  final int Function(int id, Uint8List data)? onWrite;
-  final void Function(int id)? onProbe;
+  FakeTunnDialBackend.named({
+    this.onResetRelay,
+    this.netcheckReply = '{}',
+    this.pingReply = '{}',
+    this.roomInfoReply = '{"output":"{\\"room\\":\\"r\\"}"}',
+    this.relayExecReply = '{"ok":true,"stdout":""}',
+    this.roomWatchStartReply = '{"id":"w1"}',
+    this.pairStartReply = '{"id":"p1"}',
+    this.onPairStart,
+    this.openRoomAgentsBlobReply = '{"ok":false}',
+    this.onOpenRoomAgentsBlob,
+  }) : unusedLegacyReply = '{}';
+
+  final String unusedLegacyReply;
   final void Function()? onResetRelay;
   final String netcheckReply;
   String pingReply;
@@ -220,10 +223,6 @@ class FakeTunnDialBackend implements TunnDialBackend {
     required String recipientSeedB64,
   })?
   onOpenRoomAgentsBlob;
-  final starts = <Map<String, Object?>>[];
-  final writes = <({int id, Uint8List data})>[];
-  final stops = <int>[];
-  final probes = <int>[];
   final netchecks = <String>[];
   final roomInfos = <Map<String, String>>[];
   final relayExecs = <Map<String, String>>[];
@@ -234,48 +233,6 @@ class FakeTunnDialBackend implements TunnDialBackend {
   final pairStarts = <Map<String, Object?>>[];
   final pairStops = <String>[];
   final openRoomAgentsBlobCalls = <Map<String, String>>[];
-
-  @override
-  String start({
-    required String relay,
-    required String target,
-    required String port,
-    required String keyPem,
-    required String relayHostKey,
-    String room = '',
-    required int dartPort,
-    required Pointer<Void> dartApi,
-  }) {
-    starts.add({
-      'relay': relay,
-      'target': target,
-      'port': port,
-      'keyPem': keyPem,
-      'relayHostKey': relayHostKey,
-      'room': room,
-      'dartPort': dartPort,
-      'dartApi': dartApi,
-    });
-    return reply;
-  }
-
-  @override
-  int write(int id, Uint8List data) {
-    writes.add((id: id, data: Uint8List.fromList(data)));
-    if (onWrite != null) {
-      return onWrite!(id, data);
-    }
-    return writeResult;
-  }
-
-  @override
-  void stop(int id) => stops.add(id);
-
-  @override
-  void probe(int id) {
-    probes.add(id);
-    onProbe?.call(id);
-  }
 
   @override
   String netcheck(String relay) {
@@ -331,7 +288,7 @@ class FakeTunnDialBackend implements TunnDialBackend {
 
   @override
   String resetRelay() {
-    resets.add(resets.length);
+    resets.add(resets.length + 1);
     onResetRelay?.call();
     return '{"ok":true}';
   }
@@ -374,9 +331,9 @@ class FakeTunnDialBackend implements TunnDialBackend {
       'port': port,
       'dartApi': dartApi,
     });
-    final handler = onPairStart;
-    if (handler != null) {
-      return handler(
+    final custom = onPairStart;
+    if (custom != null) {
+      return custom(
         link: link,
         keyPem: keyPem,
         label: label,
@@ -405,9 +362,9 @@ class FakeTunnDialBackend implements TunnDialBackend {
       'hostKey': hostKey,
       'recipientSeedB64': recipientSeedB64,
     });
-    final handler = onOpenRoomAgentsBlob;
-    if (handler != null) {
-      return handler(
+    final custom = onOpenRoomAgentsBlob;
+    if (custom != null) {
+      return custom(
         blobJson: blobJson,
         roomId: roomId,
         hostKey: hostKey,
@@ -415,6 +372,236 @@ class FakeTunnDialBackend implements TunnDialBackend {
       );
     }
     return openRoomAgentsBlobReply;
+  }
+}
+
+/// Injectable [TunnSshBackend] test double recording every `tunn_ssh_*` FFI
+/// call without loading `libtunn`.
+class FakeTunnSshBackend implements TunnSshBackend {
+  FakeTunnSshBackend({
+    this.connectReply = '{"id":1}',
+    this.writeResult = 0,
+    this.resizeResult = 0,
+    this.execReply = '{"stdout":"","stderr":"","exit_code":0}',
+    this.ctrlOpenReply = '{"ctrl_id":1}',
+    this.ctrlWriteResult = 0,
+    this.sftpOpenReply = '{"sftp_id":1}',
+    this.sftpOpReply = '{"ok":true}',
+    this.sftpTransferReply = '{"transfer_id":1}',
+    this.onConnect,
+    this.onWrite,
+    this.onResize,
+    this.onProbe,
+    this.onClose,
+    this.onExec,
+    this.onCtrlOpen,
+    this.onCtrlWrite,
+    this.onCtrlClose,
+    this.onSftpOpen,
+    this.onSftpClose,
+    this.onSftpOp,
+    this.onSftpTransfer,
+    this.onSftpCancel,
+  });
+
+  String connectReply;
+  int writeResult;
+  int resizeResult;
+  String execReply;
+  String ctrlOpenReply;
+  int ctrlWriteResult;
+  String sftpOpenReply;
+  String sftpOpReply;
+  String sftpTransferReply;
+
+  String Function(
+    Map<String, Object?> request,
+    int dartPort,
+    Pointer<Void> dartApi,
+  )?
+  onConnect;
+  int Function(int sessionId, Uint8List data)? onWrite;
+  int Function(int sessionId, int cols, int rows, int pxW, int pxH)? onResize;
+  void Function(int sessionId)? onProbe;
+  void Function(int sessionId)? onClose;
+  String Function(int sessionId, String command, int timeoutMs)? onExec;
+  String Function(int sessionId, int dartPort, Pointer<Void> dartApi)?
+  onCtrlOpen;
+  int Function(int ctrlId, Uint8List data)? onCtrlWrite;
+  void Function(int ctrlId)? onCtrlClose;
+  String Function(int sessionId)? onSftpOpen;
+  void Function(int sftpId)? onSftpClose;
+  String Function(int sftpId, Map<String, Object?> op)? onSftpOp;
+  String Function(
+    int sftpId,
+    Map<String, Object?> request,
+    int progressPort,
+    Pointer<Void> dartApi,
+  )?
+  onSftpTransfer;
+  void Function(int transferId)? onSftpCancel;
+
+  final List<({Map<String, Object?> request, int dartPort, Pointer<Void> dartApi})>
+  connectCalls = [];
+  final List<({int sessionId, Uint8List data})> writes = [];
+  final List<({int sessionId, int cols, int rows, int pxW, int pxH})> resizes =
+      [];
+  final List<int> probes = [];
+  final List<int> closes = [];
+  final List<({int sessionId, String command, int timeoutMs})> execCalls = [];
+  final List<({int sessionId, int dartPort, Pointer<Void> dartApi})> ctrlOpens =
+      [];
+  final List<({int ctrlId, Uint8List data})> ctrlWrites = [];
+  final List<int> ctrlCloses = [];
+  final List<int> sftpOpens = [];
+  final List<int> sftpCloses = [];
+  final List<({int sftpId, Map<String, Object?> op})> sftpOps = [];
+  final List<
+    ({
+      int sftpId,
+      Map<String, Object?> request,
+      int progressPort,
+      Pointer<Void> dartApi,
+    })
+  >
+  sftpTransfers = [];
+  final List<int> sftpCancels = [];
+
+  @override
+  String connect({
+    required String requestJson,
+    required int dartPort,
+    required Pointer<Void> dartApi,
+  }) {
+    final req = (jsonDecode(requestJson) as Map).cast<String, Object?>();
+    connectCalls.add((request: req, dartPort: dartPort, dartApi: dartApi));
+    final cb = onConnect;
+    if (cb != null) return cb(req, dartPort, dartApi);
+    return connectReply;
+  }
+
+  @override
+  int write(int sessionId, Uint8List data) {
+    final copy = Uint8List.fromList(data);
+    writes.add((sessionId: sessionId, data: copy));
+    final cb = onWrite;
+    if (cb != null) return cb(sessionId, copy);
+    return writeResult;
+  }
+
+  @override
+  int resize(
+    int sessionId,
+    int cols,
+    int rows,
+    int pixelWidth,
+    int pixelHeight,
+  ) {
+    resizes.add((
+      sessionId: sessionId,
+      cols: cols,
+      rows: rows,
+      pxW: pixelWidth,
+      pxH: pixelHeight,
+    ));
+    final cb = onResize;
+    if (cb != null) return cb(sessionId, cols, rows, pixelWidth, pixelHeight);
+    return resizeResult;
+  }
+
+  @override
+  void probe(int sessionId) {
+    probes.add(sessionId);
+    onProbe?.call(sessionId);
+  }
+
+  @override
+  void close(int sessionId) {
+    closes.add(sessionId);
+    onClose?.call(sessionId);
+  }
+
+  @override
+  String exec(int sessionId, String command, int timeoutMs) {
+    execCalls.add((sessionId: sessionId, command: command, timeoutMs: timeoutMs));
+    final cb = onExec;
+    if (cb != null) return cb(sessionId, command, timeoutMs);
+    return execReply;
+  }
+
+  @override
+  String ctrlOpen({
+    required int sessionId,
+    required int dartPort,
+    required Pointer<Void> dartApi,
+  }) {
+    ctrlOpens.add((sessionId: sessionId, dartPort: dartPort, dartApi: dartApi));
+    final cb = onCtrlOpen;
+    if (cb != null) return cb(sessionId, dartPort, dartApi);
+    return ctrlOpenReply;
+  }
+
+  @override
+  int ctrlWrite(int ctrlId, Uint8List data) {
+    final copy = Uint8List.fromList(data);
+    ctrlWrites.add((ctrlId: ctrlId, data: copy));
+    final cb = onCtrlWrite;
+    if (cb != null) return cb(ctrlId, copy);
+    return ctrlWriteResult;
+  }
+
+  @override
+  void ctrlClose(int ctrlId) {
+    ctrlCloses.add(ctrlId);
+    onCtrlClose?.call(ctrlId);
+  }
+
+  @override
+  String sftpOpen(int sessionId) {
+    sftpOpens.add(sessionId);
+    final cb = onSftpOpen;
+    if (cb != null) return cb(sessionId);
+    return sftpOpenReply;
+  }
+
+  @override
+  void sftpClose(int sftpId) {
+    sftpCloses.add(sftpId);
+    onSftpClose?.call(sftpId);
+  }
+
+  @override
+  String sftpOp(int sftpId, String opJson) {
+    final op = (jsonDecode(opJson) as Map).cast<String, Object?>();
+    sftpOps.add((sftpId: sftpId, op: op));
+    final cb = onSftpOp;
+    if (cb != null) return cb(sftpId, op);
+    return sftpOpReply;
+  }
+
+  @override
+  String sftpTransfer({
+    required int sftpId,
+    required String requestJson,
+    required int progressPort,
+    required Pointer<Void> dartApi,
+  }) {
+    final req = (jsonDecode(requestJson) as Map).cast<String, Object?>();
+    sftpTransfers.add((
+      sftpId: sftpId,
+      request: req,
+      progressPort: progressPort,
+      dartApi: dartApi,
+    ));
+    final cb = onSftpTransfer;
+    if (cb != null) return cb(sftpId, req, progressPort, dartApi);
+    return sftpTransferReply;
+  }
+
+  @override
+  void sftpCancel(int transferId) {
+    sftpCancels.add(transferId);
+    onSftpCancel?.call(transferId);
   }
 }
 
@@ -432,131 +619,4 @@ VoidCallback installNoopWakelock() {
   final previous = WakelockPlusPlatformInterface.instance;
   WakelockPlusPlatformInterface.instance = NoopWakelock();
   return () => WakelockPlusPlatformInterface.instance = previous;
-}
-
-/// In-memory [SSHSocket] double supporting traffic recording, simulated reads,
-/// and optional stuck-close behavior.
-class FakeSshSocket implements SSHSocket {
-  FakeSshSocket() {
-    _sink.stream.listen(written.add);
-  }
-
-  final _incoming = StreamController<Uint8List>.broadcast(sync: true);
-  final _sink = StreamController<List<int>>.broadcast(sync: true);
-  final _done = Completer<void>();
-  final List<List<int>> written = <List<int>>[];
-
-  bool closed = false;
-  bool destroyed = false;
-  bool completeClose = true;
-
-  void receive(List<int> bytes) => _incoming.add(Uint8List.fromList(bytes));
-
-  @override
-  Stream<Uint8List> get stream => _incoming.stream;
-
-  @override
-  StreamSink<List<int>> get sink => _sink.sink;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  Future<void> close() async {
-    closed = true;
-    if (!completeClose) {
-      return Completer<void>().future;
-    }
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-    await _incoming.close();
-    await _sink.close();
-  }
-
-  @override
-  void destroy() {
-    destroyed = true;
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-  }
-}
-
-/// Recorded [TunnDialSocket] session created by [FakeTunnDial.sessions].
-class FakeTunnDialSession {
-  FakeTunnDialSession({
-    required this.target,
-    required this.socket,
-    required this.routeNotifier,
-    required this.receivePort,
-  });
-
-  final TunnDialTarget target;
-  final TunnDialSocket socket;
-  final ValueNotifier<TunnelRoute?> routeNotifier;
-  final ReceivePort receivePort;
-  bool stopped = false;
-  bool closed = false;
-}
-
-/// Configurable [TunnDial] double.
-///
-/// By default returns [socket] (a [FakeSshSocket]), or throws [AppFailure]
-/// when [fail] is `true`. Use [FakeTunnDial.withSessions] to vend real
-/// [TunnDialSocket] instances backed by a [ValueNotifier] route handle.
-class FakeTunnDial implements TunnDial {
-  FakeTunnDial({this.fail = false})
-    : _useSessions = false,
-      onSessionConnect = null;
-
-  FakeTunnDial.withSessions({this.onSessionConnect})
-    : fail = false,
-      _useSessions = true;
-
-  final bool fail;
-  final bool _useSessions;
-  final void Function(FakeTunnDialSession session)? onSessionConnect;
-
-  final List<TunnDialTarget> targets = <TunnDialTarget>[];
-  TunnDialTarget? get lastTarget => targets.isEmpty ? null : targets.last;
-  String? lastKeyPem;
-
-  final FakeSshSocket socket = FakeSshSocket();
-  final List<FakeTunnDialSession> sessions = <FakeTunnDialSession>[];
-
-  @override
-  Future<SSHSocket> connect(
-    TunnDialTarget target, {
-    required String keyPem,
-    required Duration timeout,
-  }) async {
-    targets.add(target);
-    lastKeyPem = keyPem;
-    if (fail) {
-      throw const AppFailure('no direct link');
-    }
-    if (_useSessions) {
-      final receivePort = ReceivePort();
-      final routeNotifier = ValueNotifier<TunnelRoute?>(null);
-      late final FakeTunnDialSession record;
-      final dialSocket = TunnDialSocket(
-        receivePort: receivePort,
-        write: (bytes) => bytes.length,
-        stop: () => record.stopped = true,
-        route: routeNotifier,
-        onClose: () => record.closed = true,
-      );
-      record = FakeTunnDialSession(
-        target: target,
-        socket: dialSocket,
-        routeNotifier: routeNotifier,
-        receivePort: receivePort,
-      );
-      sessions.add(record);
-      onSessionConnect?.call(record);
-      return dialSocket;
-    }
-    return socket;
-  }
 }

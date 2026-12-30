@@ -17,34 +17,6 @@ typedef TunnDebugLogConfigureNative =
 typedef TunnDebugLogConfigureDart = Pointer<Utf8> Function(Pointer<Utf8>, int);
 typedef TunnDialFreeNative = Void Function(Pointer<Utf8>);
 typedef TunnDialFreeDart = void Function(Pointer<Utf8>);
-typedef TunnDialProbeNative = Void Function(Uint64);
-typedef TunnDialProbeDart = void Function(int);
-typedef TunnDialStartNative =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Int64,
-      Pointer<Void>,
-    );
-typedef TunnDialStartDart =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      int,
-      Pointer<Void>,
-    );
-typedef TunnDialStopNative = Void Function(Uint64);
-typedef TunnDialStopDart = void Function(int);
-typedef TunnDialWriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
-typedef TunnDialWriteDart = int Function(int, Pointer<Uint8>, int);
 typedef TunnEd25519GenerateNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnEd25519GenerateDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnNetcheckNative = Pointer<Utf8> Function(Pointer<Utf8>);
@@ -217,6 +189,73 @@ typedef TunnSocksUpdateNodesDart =
       Pointer<Utf8>,
       Pointer<Utf8>,
     );
+typedef TunnSshCloseNative = Void Function(Uint64);
+typedef TunnSshCloseDart = void Function(int);
+typedef TunnSshConnectNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Int64,
+      Pointer<Void>,
+    );
+typedef TunnSshConnectDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      int,
+      Pointer<Void>,
+    );
+typedef TunnSshCtrlCloseNative = Void Function(Uint64);
+typedef TunnSshCtrlCloseDart = void Function(int);
+typedef TunnSshCtrlOpenNative =
+    Pointer<Utf8> Function(
+      Uint64,
+      Int64,
+      Pointer<Void>,
+    );
+typedef TunnSshCtrlOpenDart = Pointer<Utf8> Function(int, int, Pointer<Void>);
+typedef TunnSshCtrlWriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
+typedef TunnSshCtrlWriteDart = int Function(int, Pointer<Uint8>, int);
+typedef TunnSshExecNative =
+    Pointer<Utf8> Function(
+      Uint64,
+      Pointer<Utf8>,
+      Int32,
+    );
+typedef TunnSshExecDart = Pointer<Utf8> Function(int, Pointer<Utf8>, int);
+typedef TunnSshProbeNative = Void Function(Uint64);
+typedef TunnSshProbeDart = void Function(int);
+typedef TunnSshResizeNative =
+    Int32 Function(
+      Uint64,
+      Int32,
+      Int32,
+      Int32,
+      Int32,
+    );
+typedef TunnSshResizeDart = int Function(int, int, int, int, int);
+typedef TunnSshSftpCancelNative = Void Function(Uint64);
+typedef TunnSshSftpCancelDart = void Function(int);
+typedef TunnSshSftpCloseNative = Void Function(Uint64);
+typedef TunnSshSftpCloseDart = void Function(int);
+typedef TunnSshSftpOpNative = Pointer<Utf8> Function(Uint64, Pointer<Utf8>);
+typedef TunnSshSftpOpDart = Pointer<Utf8> Function(int, Pointer<Utf8>);
+typedef TunnSshSftpOpenNative = Pointer<Utf8> Function(Uint64);
+typedef TunnSshSftpOpenDart = Pointer<Utf8> Function(int);
+typedef TunnSshSftpTransferNative =
+    Pointer<Utf8> Function(
+      Uint64,
+      Pointer<Utf8>,
+      Int64,
+      Pointer<Void>,
+    );
+typedef TunnSshSftpTransferDart =
+    Pointer<Utf8> Function(
+      int,
+      Pointer<Utf8>,
+      int,
+      Pointer<Void>,
+    );
+typedef TunnSshWriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
+typedef TunnSshWriteDart = int Function(int, Pointer<Uint8>, int);
 typedef TunnTunNotifyNetworkChangeNative =
     Pointer<Utf8> Function(
       Pointer<Utf8>,
@@ -337,26 +376,6 @@ class TunnFfiBindings {
 
   TunnDialFreeDart? tryLookupTunnDialFree() => _tryLookup(lookupTunnDialFree);
 
-  TunnDialProbeDart lookupTunnDialProbe() =>
-      _lib.lookupFunction<TunnDialProbeNative, TunnDialProbeDart>('tunn_dial_probe');
-
-  TunnDialProbeDart? tryLookupTunnDialProbe() => _tryLookup(lookupTunnDialProbe);
-
-  TunnDialStartDart lookupTunnDialStart() =>
-      _lib.lookupFunction<TunnDialStartNative, TunnDialStartDart>('tunn_dial_start');
-
-  TunnDialStartDart? tryLookupTunnDialStart() => _tryLookup(lookupTunnDialStart);
-
-  TunnDialStopDart lookupTunnDialStop() =>
-      _lib.lookupFunction<TunnDialStopNative, TunnDialStopDart>('tunn_dial_stop');
-
-  TunnDialStopDart? tryLookupTunnDialStop() => _tryLookup(lookupTunnDialStop);
-
-  TunnDialWriteDart lookupTunnDialWrite() =>
-      _lib.lookupFunction<TunnDialWriteNative, TunnDialWriteDart>('tunn_dial_write');
-
-  TunnDialWriteDart? tryLookupTunnDialWrite() => _tryLookup(lookupTunnDialWrite);
-
   TunnEd25519GenerateDart lookupTunnEd25519Generate() =>
       _lib.lookupFunction<TunnEd25519GenerateNative, TunnEd25519GenerateDart>('tunn_ed25519_generate');
 
@@ -461,6 +480,76 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnSocksUpdateNodesNative, TunnSocksUpdateNodesDart>('tunn_socks_update_nodes');
 
   TunnSocksUpdateNodesDart? tryLookupTunnSocksUpdateNodes() => _tryLookup(lookupTunnSocksUpdateNodes);
+
+  TunnSshCloseDart lookupTunnSshClose() =>
+      _lib.lookupFunction<TunnSshCloseNative, TunnSshCloseDart>('tunn_ssh_close');
+
+  TunnSshCloseDart? tryLookupTunnSshClose() => _tryLookup(lookupTunnSshClose);
+
+  TunnSshConnectDart lookupTunnSshConnect() =>
+      _lib.lookupFunction<TunnSshConnectNative, TunnSshConnectDart>('tunn_ssh_connect');
+
+  TunnSshConnectDart? tryLookupTunnSshConnect() => _tryLookup(lookupTunnSshConnect);
+
+  TunnSshCtrlCloseDart lookupTunnSshCtrlClose() =>
+      _lib.lookupFunction<TunnSshCtrlCloseNative, TunnSshCtrlCloseDart>('tunn_ssh_ctrl_close');
+
+  TunnSshCtrlCloseDart? tryLookupTunnSshCtrlClose() => _tryLookup(lookupTunnSshCtrlClose);
+
+  TunnSshCtrlOpenDart lookupTunnSshCtrlOpen() =>
+      _lib.lookupFunction<TunnSshCtrlOpenNative, TunnSshCtrlOpenDart>('tunn_ssh_ctrl_open');
+
+  TunnSshCtrlOpenDart? tryLookupTunnSshCtrlOpen() => _tryLookup(lookupTunnSshCtrlOpen);
+
+  TunnSshCtrlWriteDart lookupTunnSshCtrlWrite() =>
+      _lib.lookupFunction<TunnSshCtrlWriteNative, TunnSshCtrlWriteDart>('tunn_ssh_ctrl_write');
+
+  TunnSshCtrlWriteDart? tryLookupTunnSshCtrlWrite() => _tryLookup(lookupTunnSshCtrlWrite);
+
+  TunnSshExecDart lookupTunnSshExec() =>
+      _lib.lookupFunction<TunnSshExecNative, TunnSshExecDart>('tunn_ssh_exec');
+
+  TunnSshExecDart? tryLookupTunnSshExec() => _tryLookup(lookupTunnSshExec);
+
+  TunnSshProbeDart lookupTunnSshProbe() =>
+      _lib.lookupFunction<TunnSshProbeNative, TunnSshProbeDart>('tunn_ssh_probe');
+
+  TunnSshProbeDart? tryLookupTunnSshProbe() => _tryLookup(lookupTunnSshProbe);
+
+  TunnSshResizeDart lookupTunnSshResize() =>
+      _lib.lookupFunction<TunnSshResizeNative, TunnSshResizeDart>('tunn_ssh_resize');
+
+  TunnSshResizeDart? tryLookupTunnSshResize() => _tryLookup(lookupTunnSshResize);
+
+  TunnSshSftpCancelDart lookupTunnSshSftpCancel() =>
+      _lib.lookupFunction<TunnSshSftpCancelNative, TunnSshSftpCancelDart>('tunn_ssh_sftp_cancel');
+
+  TunnSshSftpCancelDart? tryLookupTunnSshSftpCancel() => _tryLookup(lookupTunnSshSftpCancel);
+
+  TunnSshSftpCloseDart lookupTunnSshSftpClose() =>
+      _lib.lookupFunction<TunnSshSftpCloseNative, TunnSshSftpCloseDart>('tunn_ssh_sftp_close');
+
+  TunnSshSftpCloseDart? tryLookupTunnSshSftpClose() => _tryLookup(lookupTunnSshSftpClose);
+
+  TunnSshSftpOpDart lookupTunnSshSftpOp() =>
+      _lib.lookupFunction<TunnSshSftpOpNative, TunnSshSftpOpDart>('tunn_ssh_sftp_op');
+
+  TunnSshSftpOpDart? tryLookupTunnSshSftpOp() => _tryLookup(lookupTunnSshSftpOp);
+
+  TunnSshSftpOpenDart lookupTunnSshSftpOpen() =>
+      _lib.lookupFunction<TunnSshSftpOpenNative, TunnSshSftpOpenDart>('tunn_ssh_sftp_open');
+
+  TunnSshSftpOpenDart? tryLookupTunnSshSftpOpen() => _tryLookup(lookupTunnSshSftpOpen);
+
+  TunnSshSftpTransferDart lookupTunnSshSftpTransfer() =>
+      _lib.lookupFunction<TunnSshSftpTransferNative, TunnSshSftpTransferDart>('tunn_ssh_sftp_transfer');
+
+  TunnSshSftpTransferDart? tryLookupTunnSshSftpTransfer() => _tryLookup(lookupTunnSshSftpTransfer);
+
+  TunnSshWriteDart lookupTunnSshWrite() =>
+      _lib.lookupFunction<TunnSshWriteNative, TunnSshWriteDart>('tunn_ssh_write');
+
+  TunnSshWriteDart? tryLookupTunnSshWrite() => _tryLookup(lookupTunnSshWrite);
 
   TunnTunNotifyNetworkChangeDart lookupTunnTunNotifyNetworkChange() =>
       _lib.lookupFunction<TunnTunNotifyNetworkChangeNative, TunnTunNotifyNetworkChangeDart>('tunn_tun_notify_network_change');

@@ -25,7 +25,7 @@ const roomInfoTimeout = 20 * time.Second
 var roomInfoRunner = relayssh.RoomInfoWithHostKey
 
 // relayConfig parses the caller identity and relay pin the room-info path
-// shares with tunn_dial_start / tunn_socks_start / tunn_tun_start.
+// shares with tunn_ssh_connect / tunn_socks_start / tunn_tun_start.
 func relayConfig(relay, keyPEM, hostKeyLine string) (relayssh.RelayClientConfig, error) {
 	signer, err := parseSigner(keyPEM)
 	if err != nil {
@@ -50,7 +50,7 @@ func relayConfig(relay, keyPEM, hostKeyLine string) (relayssh.RelayClientConfig,
 //	{"output":"<raw room json>","relay_host_key":"ssh-ed25519 ..."}   on success
 //	{"error":"..."}                                                   on failure
 //
-// It warms the shared tnet client's relay pool, so a later tunn_dial_start (a
+// It warms the shared tnet client's relay pool, so a later tunn_ssh_connect (a
 // terminal open), ping, or node dial reuses the same warm relay *ssh.Client
 // instead of a fresh TCP + SSH handshake. keyPEM is the caller's OpenSSH/PEM
 // Ed25519 private key; hostKeyLine is the relay's public key in authorized_keys

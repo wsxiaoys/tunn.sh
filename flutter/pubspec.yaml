@@ -13,10 +13,6 @@ dependencies:
 
   crypto: ^3.0.7
   ffi: ^2.2.0
-  dartssh2:
-    git:
-      url: https://github.com/gwitko/dartssh2_conduit.git
-      ref: b7f257ba8d51fe3528620f08ca7baed559c538e9
   vt:
     path: packages/vt
   flutter_secure_storage: ^10.3.1

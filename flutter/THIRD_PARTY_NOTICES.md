@@ -9,7 +9,6 @@ This file lists third-party components and assets included in or fetched for `./
 | Component | Source | License |
 | --- | --- | --- |
 | Upstream client base | [`gwitko/Conduit`](https://github.com/gwitko/Conduit) | Apache-2.0 |
-| `dartssh2_conduit` (build-time Git dependency) | [`github.com/gwitko/dartssh2_conduit`](https://github.com/gwitko/dartssh2_conduit) | See the upstream repository's license |
 
 ## Bundled assets
 

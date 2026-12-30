@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/push/domain/push_keychain_material.dart';
@@ -11,6 +10,7 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
 import '../../support/core_doubles.dart';
+import '../../support/test_ssh_key.dart';
 
 Uint8List _hexDecode(String hex) {
   final out = Uint8List(hex.length ~/ 2);
@@ -24,12 +24,8 @@ RoomIdentity _buildIdentityFromFixture(Map<String, Object?> map) {
   final seed = _hexDecode(map['seed']! as String);
   final sshPub = map['ssh_pub']! as String;
   final pub = parseEd25519HostKey(sshPub)!;
-  final secret64 = Uint8List(64)
-    ..setRange(0, 32, seed)
-    ..setRange(32, 64, pub);
-  final keyPair = OpenSSHEd25519KeyPair(pub, secret64, '');
   return RoomIdentity(
-    privateKeyPem: keyPair.toPem(),
+    privateKeyPem: encodeOpenSshEd25519Pem(seed, pub),
     publicKeyOpenSsh: sshPub,
     fingerprintSha256: map['fingerprint']! as String,
   );
@@ -137,8 +133,7 @@ void main() {
 
   group('CryptoRoomAgentsDecoder FFI wiring', () {
     test('forwards arguments to TunnDialBackend and decodes full agent list', () {
-      final backend = FakeTunnDialBackend(
-        '{}',
+      final backend = FakeTunnDialBackend.named(
         openRoomAgentsBlobReply: jsonEncode({
           'ok': true,
           'agents': [
@@ -215,8 +210,7 @@ void main() {
     });
 
     test('distinguishes verified empty list from fail-closed null', () {
-      final backend = FakeTunnDialBackend(
-        '{}',
+      final backend = FakeTunnDialBackend.named(
         openRoomAgentsBlobReply: '{"ok":true,"agents":[]}',
       );
       final decoder = CryptoRoomAgentsDecoder(backend: backend);
@@ -249,8 +243,7 @@ void main() {
     });
 
     test('fails closed without calling backend on invalid preconditions', () {
-      final backend = FakeTunnDialBackend(
-        '{}',
+      final backend = FakeTunnDialBackend.named(
         openRoomAgentsBlobReply: '{"ok":true,"agents":[]}',
       );
       final decoder = CryptoRoomAgentsDecoder(backend: backend);
@@ -366,8 +359,7 @@ void main() {
 
     test('RoomInfo.withDecodedAgents extracts seed and ignores legacy plaintext agents', () {
       final identity = _buildIdentityFromFixture(recipientIdentityMap);
-      final backend = FakeTunnDialBackend(
-        '{}',
+      final backend = FakeTunnDialBackend.named(
         openRoomAgentsBlobReply: jsonEncode({
           'ok': true,
           'agents': [
@@ -412,8 +404,7 @@ void main() {
 
     test('parses multiline snippet preserving newlines, stripping controls, and enforcing bounds', () {
       final longCjk = List.filled(120, '中').join(); // 360 UTF-8 bytes > 300
-      final backend = FakeTunnDialBackend(
-        '{}',
+      final backend = FakeTunnDialBackend.named(
         openRoomAgentsBlobReply: jsonEncode({
           'ok': true,
           'agents': [
@@ -456,6 +447,56 @@ void main() {
       expect(got[1].snippet, List.filled(100, '中').join());
       expect(got[2].snippet, isEmpty);
       expect(got[3].snippet, isEmpty);
+    });
+  });
+
+  group('parseOpenSshEd25519Seed32', () {
+    test('extracts exact 32-byte seed from valid PEM and rejects malformed/encrypted/non-ed25519 PEMs', () {
+      final pub = parseEd25519HostKey(recipientIdentityMap['ssh_pub']! as String)!;
+      final pem = encodeOpenSshEd25519Pem(recipientSeed, pub, comment: 'dev@box');
+      expect(parseOpenSshEd25519Seed32(pem), recipientSeed);
+
+      // Missing headers / invalid base64 / wrong magic
+      expect(parseOpenSshEd25519Seed32(''), isNull);
+      expect(parseOpenSshEd25519Seed32('not a pem'), isNull);
+      expect(
+        parseOpenSshEd25519Seed32(
+          '-----BEGIN OPENSSH PRIVATE KEY-----\n!!!not-b64!!!\n-----END OPENSSH PRIVATE KEY-----\n',
+        ),
+        isNull,
+      );
+      expect(
+        parseOpenSshEd25519Seed32(
+          '-----BEGIN OPENSSH PRIVATE KEY-----\n${base64Encode(utf8.encode('wrong-magic'))}\n-----END OPENSSH PRIVATE KEY-----\n',
+        ),
+        isNull,
+      );
+
+      // Corrupt checkint / cipher / padding fails closed
+      final rawBody = base64Decode(
+        pem
+            .replaceAll('-----BEGIN OPENSSH PRIVATE KEY-----', '')
+            .replaceAll('-----END OPENSSH PRIVATE KEY-----', '')
+            .replaceAll(RegExp(r'\s+'), ''),
+      );
+      final badCipher = Uint8List.fromList(rawBody);
+      // Flip first byte of "none" cipher (offset 15 + 4 = 19)
+      badCipher[19] ^= 0x01;
+      expect(
+        parseOpenSshEd25519Seed32(
+          '-----BEGIN OPENSSH PRIVATE KEY-----\n${base64Encode(badCipher)}\n-----END OPENSSH PRIVATE KEY-----\n',
+        ),
+        isNull,
+      );
+
+      final badEnd = Uint8List.fromList(rawBody);
+      badEnd[badEnd.length - 1] ^= 0xFF;
+      expect(
+        parseOpenSshEd25519Seed32(
+          '-----BEGIN OPENSSH PRIVATE KEY-----\n${base64Encode(badEnd)}\n-----END OPENSSH PRIVATE KEY-----\n',
+        ),
+        isNull,
+      );
     });
   });
 }

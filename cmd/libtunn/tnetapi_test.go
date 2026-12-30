@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/device/bridge"
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/dial"
 )
 
 type noopDialSession struct{}
@@ -89,14 +89,14 @@ func TestLibtunnClientSharedAcrossEntrypoints(t *testing.T) {
 	origRoomInfo := roomInfoRunner
 	origRoomWatch := roomWatchRunner
 	origPing := pingRunner
-	origDialStart := dialStartSession
-	origDialTransport := dialRelayTransport
+	origSSHDial := sshDialTransport
+	origSSHTransport := sshRelayTransport
 	t.Cleanup(func() {
 		roomInfoRunner = origRoomInfo
 		roomWatchRunner = origRoomWatch
 		pingRunner = origPing
-		dialStartSession = origDialStart
-		dialRelayTransport = origDialTransport
+		sshDialTransport = origSSHDial
+		sshRelayTransport = origSSHTransport
 	})
 
 	keyPEM, hostKey := testKeyPEM(t)
@@ -177,32 +177,58 @@ func TestLibtunnClientSharedAcrossEntrypoints(t *testing.T) {
 		t.Fatalf("pingNode Relay = %q, want %q", pingCfg.Relay, "tunn.sh:22")
 	}
 
-	// 5. dialStart with empty relay must reuse the same client.
-	var dialCfg bridge.Config
-	var dialClient *tnet.Client
-	dialRelayTransport = func(c *tnet.Client, target, port string) link.RelayTransport {
-		dialClient = c
+	// 5. sshConnect with empty relay must reuse the same client.
+	dialCfgCh := make(chan dial.Config, 1)
+	sshClientCh := make(chan *tnet.Client, 1)
+	sshRelayTransport = func(c *tnet.Client, target, port string) link.RelayTransport {
+		select {
+		case sshClientCh <- c:
+		default:
+		}
 		return &stubRelayTransport{}
 	}
-	dialStartSession = func(cfg bridge.Config) (dialSession, error) {
-		dialCfg = cfg
-		return noopDialSession{}, nil
+	sshDialTransport = func(ctx context.Context, cfg dial.Config) (net.Conn, error) {
+		select {
+		case dialCfgCh <- cfg:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
-	dialReply := decodeReply(t, dialStart("", "laptop.tunn", "22", keyPEM, hostKey, "r1", nil, nil))
+	sshReq := jsonString(sshConnectRequest{
+		Mode:         sshModeProbe,
+		Relay:        "",
+		Target:       "laptop.tunn",
+		Port:         "22",
+		KeySpec:      keyPEM,
+		RelayHostKey: hostKey,
+		Room:         "r1",
+	})
+	dialReply := decodeReply(t, sshConnect(sshReq, nil, nil))
 	if dialReply["error"] != nil {
-		t.Fatalf("dialStart reply = %v, want success", dialReply)
+		t.Fatalf("sshConnect reply = %v, want success", dialReply)
 	}
 	if idFloat, ok := dialReply["id"].(float64); ok {
-		dialStop(uint64(idFloat))
+		defer sshClose(uint64(idFloat))
+	}
+	select {
+	case gotClient := <-sshClientCh:
+		if gotClient != client {
+			t.Fatalf("sshConnect passed client %p to sshRelayTransport, want %p", gotClient, client)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sshConnect did not invoke sshRelayTransport")
+	}
+	select {
+	case gotCfg := <-dialCfgCh:
+		if gotCfg.Relay != "tunn.sh:22" {
+			t.Fatalf("sshConnect dial.Config.Relay = %q, want %q", gotCfg.Relay, "tunn.sh:22")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sshConnect did not invoke sshDialTransport")
 	}
 	if libtunnCurrentClient() != client {
-		t.Fatalf("dialStart replaced client: got %p, want %p", libtunnCurrentClient(), client)
-	}
-	if dialClient != client {
-		t.Fatalf("dialStart passed client %p to dialRelayTransport, want %p", dialClient, client)
-	}
-	if dialCfg.Relay != "tunn.sh:22" {
-		t.Fatalf("dialStart bridge.Config.Relay = %q, want %q", dialCfg.Relay, "tunn.sh:22")
+		t.Fatalf("sshConnect replaced client: got %p, want %p", libtunnCurrentClient(), client)
 	}
 
 	// 6. The live SOCKS proxy started in step 1 must still be alive and usable
@@ -432,4 +458,8 @@ func TestSocksStartRaceWithClientReplacementAndReset(t *testing.T) {
 		}
 		socksStop(addr)
 	}
+}
+
+type stubRelayTransport struct {
+	link.RelayTransport
 }
