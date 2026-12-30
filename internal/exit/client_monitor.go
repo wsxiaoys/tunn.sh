@@ -9,6 +9,13 @@ import (
 	"tunn.sh/internal/x/link/pathscore"
 )
 
+// minHandshakeLossDegraded matches dial.minHandshakeLossDegraded: a single
+// dropped Initial packet (HandshakeLost == 1) can occur under transient loss,
+// pre-pairing Geneve bind races, or ML-KEM768 multi-packet ClientHello
+// fragmentation and is not treated as fatal candidate degradation, whereas
+// >= 2 lost packets indicates sustained handshake loss.
+const minHandshakeLossDegraded = 2
+
 var (
 	errSessionClosed     = errors.New("exit: transport closed")
 	errSessionBlackholed = errors.New("exit: transport blackholed")
@@ -282,9 +289,9 @@ func (c *Client) sessionMonitorLoop(
 		candSnap := pathscore.Snapshot{
 			Kind:    string(candStatus),
 			RTT:     out.res.RTT,
-			LossDeg: out.res.HandshakeLost > 0,
+			LossDeg: out.res.HandshakeLost >= minHandshakeLossDegraded,
 		}
-		if kindOK && out.res.RTT > 0 && out.res.HandshakeLost == 0 && pathscore.ShouldSwitch(curSnap, candSnap, out.opts) {
+		if kindOK && out.res.RTT > 0 && out.res.HandshakeLost < minHandshakeLossDegraded && pathscore.ShouldSwitch(curSnap, candSnap, out.opts) {
 			cancelActiveProbe()
 			candRemoteIP := resolveDialRemoteIP(out.res)
 			c.swapSessionWithClose(myGen, curMS, out.res.Session, candStatus, candRelay, candRemoteIP, out.res.RTT, curSnap.RTT, forceCloseOld)

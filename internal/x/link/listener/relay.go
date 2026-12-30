@@ -295,18 +295,6 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 			return true
 		}
 		slot.mu.Lock()
-		// Prune expired pending challenges and replace any existing one for
-		// the same (addr, side).
-		kept := slot.pending[:0]
-		for _, pc := range slot.pending {
-			if now.After(pc.expiresAt) || (pc.addr == fromAP && pc.side == side) {
-				continue
-			}
-			kept = append(kept, pc)
-		}
-		if len(kept) >= relayMaxPendingChallenges {
-			kept = kept[1:]
-		}
 		var bindSeq, dataSeq uint64
 		if side == sideA {
 			bindSeq = slot.bindSeqA
@@ -314,6 +302,26 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 		} else {
 			bindSeq = slot.bindSeqB
 			dataSeq = slot.dataSeqB.Load()
+		}
+		// Prune expired pending challenges and replace any existing one for
+		// the same (addr, side), reusing its nonce when (bindSeq, dataSeq) is
+		// unchanged so BindReq retries on RTT > bindInitialBackoff do not
+		// invalidate an in-flight BindAnswer and drop pipelined QUIC Initials.
+		kept := slot.pending[:0]
+		for _, pc := range slot.pending {
+			if now.After(pc.expiresAt) {
+				continue
+			}
+			if pc.addr == fromAP && pc.side == side {
+				if pc.sideBindSeq == bindSeq && pc.sideDataSeq == dataSeq {
+					nonce = pc.nonce
+				}
+				continue
+			}
+			kept = append(kept, pc)
+		}
+		if len(kept) >= relayMaxPendingChallenges {
+			kept = kept[1:]
 		}
 		slot.pending = append(kept, pendingChallenge{
 			addr:        fromAP,
