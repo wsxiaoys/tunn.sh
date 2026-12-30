@@ -48,19 +48,6 @@ func buildStatusReport(dev deviceStatus) statusReport {
 	if st.Relay == "" {
 		st.Relay = p.EffectiveRelay()
 	}
-	var exp []exposeStatus
-	if len(p.Expose) > 0 {
-		exp = make([]exposeStatus, 0, len(p.Expose))
-		for _, r := range p.Expose {
-			exp = append(exp, exposeStatus{
-				Name:         r.Name,
-				Target:       r.Target,
-				State:        exposeStateStopped,
-				PreserveHost: r.PreserveHost,
-				HasAuth:      r.Auth != "",
-			})
-		}
-	}
 	return statusReport{
 		DaemonStatus:  st,
 		PanelPort:     p.EffectivePanelPort(),
@@ -68,7 +55,7 @@ func buildStatusReport(dev deviceStatus) statusReport {
 		DeviceEnabled: p.Device.Enabled || dev.Running,
 		NotesPath:     notesPath,
 		Device:        dev,
-		Expose:        exp,
+		Expose:        stoppedExposeStatuses(p.Expose),
 	}
 }
 

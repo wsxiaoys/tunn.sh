@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1015,5 +1016,170 @@ func TestExposeSupervisorRevokedStopsReconnectAndFiresCallback(t *testing.T) {
 	}
 	if sup.Count() != 0 {
 		t.Fatalf("sup.Count() = %d after revoke, want 0", sup.Count())
+	}
+}
+
+func TestBuildExposeSSHArgsExactOrder(t *testing.T) {
+	t.Parallel()
+
+	rule := prefs.ExposeRule{
+		Name:         "api",
+		Target:       "127.0.0.1:8080",
+		PreserveHost: true,
+		Auth:         "alice:secret",
+	}
+	spec := buildExposeSSHSpec(rule, "relay.example.com:2222", []string{"ssh", "-i", "/tmp/id_ed25519"}, false, nil, nil)
+	wantSpecArgs := []string{
+		"-i", "/tmp/id_ed25519",
+		"-T",
+		"-o", "BatchMode=yes",
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=3",
+		"-o", "ProxyCommand=none",
+		"-p", "2222",
+		"-R", "api:80:127.0.0.1:8080",
+		"expose@relay.example.com",
+		"--", "--preserve-host", "--auth", "alice:secret",
+	}
+	if !slices.Equal(spec.Args, wantSpecArgs) {
+		t.Fatalf("buildExposeSSHSpec args = %q, want %q", spec.Args, wantSpecArgs)
+	}
+
+	bin, listArgs := buildExposeListSSHArgs("relay.example.com:2222", []string{"/usr/bin/ssh", "-i", "/tmp/id_ed25519"}, false, nil, nil)
+	if bin != "/usr/bin/ssh" {
+		t.Fatalf("buildExposeListSSHArgs bin = %q, want /usr/bin/ssh", bin)
+	}
+	wantListArgs := []string{
+		"-i", "/tmp/id_ed25519",
+		"-T",
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=3",
+		"-o", "ProxyCommand=none",
+		"-p", "2222",
+		"expose@relay.example.com",
+		"ls", "--json",
+	}
+	if !slices.Equal(listArgs, wantListArgs) {
+		t.Fatalf("buildExposeListSSHArgs direct args = %q, want %q", listArgs, wantListArgs)
+	}
+
+	urlFn := func(string) (string, bool) { return "wss://tunn.sh:443", true }
+	exeFn := func() (string, error) { return "/usr/local/bin/tunn", nil }
+	fbBin, fbArgs := buildExposeListSSHArgs("", nil, true, urlFn, exeFn)
+	if fbBin != "ssh" {
+		t.Fatalf("buildExposeListSSHArgs fallback bin = %q, want ssh", fbBin)
+	}
+	wantFBArgs := []string{
+		"-T",
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=3",
+		"-o", "ProxyCommand=" + exposeSSH443ProxyCommand(nil, "", urlFn, exeFn),
+		"expose@" + prefs.DefaultRelay,
+		"ls", "--json",
+	}
+	if !slices.Equal(fbArgs, wantFBArgs) {
+		t.Fatalf("buildExposeListSSHArgs fallback args = %q, want %q", fbArgs, wantFBArgs)
+	}
+}
+
+func TestStoppedExposeStatuses(t *testing.T) {
+	t.Parallel()
+
+	if got := stoppedExposeStatuses(nil); got != nil {
+		t.Fatalf("stoppedExposeStatuses(nil) = %#v, want nil", got)
+	}
+	if got := stoppedExposeStatuses([]prefs.ExposeRule{}); got != nil {
+		t.Fatalf("stoppedExposeStatuses(empty) = %#v, want nil", got)
+	}
+	raw, err := json.Marshal(statusReport{Expose: stoppedExposeStatuses(nil)})
+	if err != nil {
+		t.Fatalf("marshal statusReport: %v", err)
+	}
+	if strings.Contains(string(raw), `"expose"`) {
+		t.Fatalf("empty statusReport should omit expose field, got %s", raw)
+	}
+
+	got := stoppedExposeStatuses([]prefs.ExposeRule{
+		{Name: "web", Target: "127.0.0.1:3000", PreserveHost: true, Auth: "alice:secret"},
+	})
+	if len(got) != 1 || got[0].Name != "web" || got[0].Target != "127.0.0.1:3000" ||
+		got[0].State != exposeStateStopped || !got[0].PreserveHost || !got[0].HasAuth {
+		t.Fatalf("stoppedExposeStatuses = %+v", got)
+	}
+}
+
+func TestExposeSupervisorConcurrentUpsertNoWorkerLeak(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var procs []*fakeExposeProc
+	sup := newTestExposeSupervisor(t, exposeSupervisorConfig{
+		StopWait: 2 * time.Second,
+		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+			p := newFakeExposeProc()
+			mu.Lock()
+			procs = append(procs, p)
+			mu.Unlock()
+			go func() {
+				<-ctx.Done()
+				// Small delay widens the stopWorkers window for concurrent Upserts.
+				time.Sleep(5 * time.Millisecond)
+				p.finish(ctx.Err())
+			}()
+			return p, nil
+		},
+	})
+
+	const callers = 6
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	workers := make([]*exposeWorker, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			workers[idx] = sup.Upsert(prefs.ExposeRule{
+				Name:   "web",
+				Target: fmt.Sprintf("127.0.0.1:%d", 3000+idx),
+			})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if got := sup.Count(); got != 1 {
+		t.Fatalf("sup.Count() = %d, want 1", got)
+	}
+	// Every worker other than the single surviving current worker must terminate.
+	survivors := 0
+	for _, w := range workers {
+		if w == nil {
+			t.Fatal("Upsert returned nil worker")
+		}
+		if sup.isCurrentWorker("web", w) {
+			survivors++
+			continue
+		}
+		select {
+		case <-w.done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("replaced worker for target %s leaked (never stopped)", w.rule.Target)
+		}
+	}
+	if survivors != 1 {
+		t.Fatalf("surviving workers = %d, want 1", survivors)
+	}
+
+	sup.StopAll()
+	mu.Lock()
+	allProcs := append([]*fakeExposeProc(nil), procs...)
+	mu.Unlock()
+	for i, proc := range allProcs {
+		select {
+		case <-proc.done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("process %d did not exit after StopAll", i)
+		}
 	}
 }

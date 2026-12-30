@@ -286,16 +286,7 @@ func runExposeList(args []string, stdout, stderr io.Writer) int {
 			return exitErr
 		}
 	} else {
-		resp.Rules = make([]exposeStatus, 0, len(p.Expose))
-		for _, r := range p.Expose {
-			resp.Rules = append(resp.Rules, exposeStatus{
-				Name:         r.Name,
-				Target:       r.Target,
-				State:        exposeStateStopped,
-				PreserveHost: r.PreserveHost,
-				HasAuth:      r.Auth != "",
-			})
-		}
+		resp.Rules = stoppedExposeStatuses(p.Expose)
 	}
 	if resp.Rules == nil {
 		resp.Rules = []exposeStatus{}
