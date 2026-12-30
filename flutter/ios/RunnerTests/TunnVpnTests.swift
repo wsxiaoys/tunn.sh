@@ -365,35 +365,126 @@ final class TunnVpnTests: XCTestCase {
     XCTAssertEqual(state.lastExitStatus, "")
   }
 
-  // MARK: - System upstream DNS formatting
+  // MARK: - TUN network config & start_json payload encoding
 
-  func testFormatUpstreamDNSFiltersLoopAndPreservesDualStackOrder() {
-    let formatted = TunnPacketTunnelController.formatUpstreamDNS([
-      "198.18.0.1:53",          // TUN virtual DNS -> skip
-      "198.18.0.2",             // TUN local IP -> skip
-      "198.19.10.20:53",        // Fake-IP subnet -> skip
-      "::ffff:198.18.0.1",      // v4-mapped TUN DNS -> skip
-      "127.0.0.1:53",           // loopback -> skip
-      "::1",                    // IPv6 loopback -> skip
-      "0.0.0.0:53",             // unspecified -> skip
-      "::",                     // unspecified -> skip
-      "fe80::1%en0",            // link-local -> skip
-      "169.254.1.1",            // IPv4 link-local -> skip
-      "224.0.0.251:53",         // multicast -> skip
-      "192.168.1.1",            // keep #1
-      "2606:4700:4700::1111",   // keep #2
-      "[2001:4860:4860::8888]:5353", // keep #3 with custom port
-      "192.168.1.1:53",         // duplicate -> skip
-      "not-an-ip",              // invalid -> skip
+  func testDecodeNetworkConfigAndBuildNetworkSettingsFromGoJSON() throws {
+    let raw = #"{"ok":true,"mtu":4064,"local_address":"198.18.0.2","prefix_length":15,"subnet_mask":"255.254.0.0","dns_address":"198.18.0.1","excluded_ipv4_cidrs":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","127.0.0.0/8","169.254.0.0/16"]}"#
+    let cfg = try XCTUnwrap(TunnPacketTunnelController.decodeNetworkConfig(raw))
+    XCTAssertEqual(cfg.mtu, 4064)
+    XCTAssertEqual(cfg.localAddress, "198.18.0.2")
+    XCTAssertEqual(cfg.prefixLength, 15)
+    XCTAssertEqual(cfg.subnetMask, "255.254.0.0")
+    XCTAssertEqual(cfg.dnsAddress, "198.18.0.1")
+    XCTAssertEqual(cfg.excludedIPv4Routes, [
+      .init(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
+      .init(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
+      .init(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+      .init(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
+      .init(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
     ])
+
+    let settings = TunnPacketTunnelController.buildNetworkSettings(from: cfg)
+    XCTAssertEqual(settings.tunnelRemoteAddress, "127.0.0.1")
+    XCTAssertEqual(settings.mtu, NSNumber(value: Int32(4064)))
+    XCTAssertEqual(settings.ipv4Settings?.addresses, ["198.18.0.2"])
+    XCTAssertEqual(settings.ipv4Settings?.subnetMasks, ["255.254.0.0"])
+    XCTAssertEqual(settings.ipv4Settings?.includedRoutes?.count, 1)
     XCTAssertEqual(
-      formatted,
-      "192.168.1.1:53,[2606:4700:4700::1111]:53,[2001:4860:4860::8888]:5353,default"
+      settings.ipv4Settings?.excludedRoutes?.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" },
+      [
+        "10.0.0.0/255.0.0.0",
+        "172.16.0.0/255.240.0.0",
+        "192.168.0.0/255.255.0.0",
+        "127.0.0.0/255.0.0.0",
+        "169.254.0.0/255.255.0.0",
+      ]
     )
-    XCTAssertEqual(
-      TunnPacketTunnelController.formatUpstreamDNS(["198.18.0.1", "127.0.0.1", "fe80::1"]),
-      ""
+    XCTAssertEqual(settings.dnsSettings?.servers, ["198.18.0.1"])
+    XCTAssertEqual(settings.dnsSettings?.matchDomains, [""])
+
+    // Malformed, error, non-ok, non-positive MTU, and bad CIDR payloads fail closed.
+    for bad in [
+      "",
+      "{bad",
+      #"{"error":"boom"}"#,
+      #"{"ok":false,"mtu":4064,"local_address":"198.18.0.2","prefix_length":15,"subnet_mask":"255.254.0.0","dns_address":"198.18.0.1","excluded_ipv4_cidrs":[]}"#,
+      #"{"ok":true,"mtu":0,"local_address":"198.18.0.2","prefix_length":15,"subnet_mask":"255.254.0.0","dns_address":"198.18.0.1","excluded_ipv4_cidrs":[]}"#,
+      #"{"ok":true,"mtu":4064,"local_address":"","prefix_length":15,"subnet_mask":"255.254.0.0","dns_address":"198.18.0.1","excluded_ipv4_cidrs":[]}"#,
+      #"{"ok":true,"mtu":4064,"local_address":"198.18.0.2","prefix_length":15,"subnet_mask":"255.254.0.0","dns_address":"198.18.0.1","excluded_ipv4_cidrs":["10.0.0.0/33"]}"#,
+      #"{"ok":true,"mtu":4064,"local_address":"198.18.0.2","prefix_length":15,"subnet_mask":"255.254.0.0","dns_address":"198.18.0.1","excluded_ipv4_cidrs":["not-a-cidr"]}"#,
+    ] {
+      XCTAssertNil(TunnPacketTunnelController.decodeNetworkConfig(bad), "must fail closed for \(bad)")
+    }
+  }
+
+  func testEncodeStartConfigJSONOmitsSecretsAndHandlesEmptyOrMalformedNodes() throws {
+    let config = TunnVpnStartConfig(
+      launchID: "launch-1",
+      relay: "tunn.sh",
+      hostKeyLine: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA",
+      nodesJSON: #"[{"name":"tokyo","host_key":"ssh-ed25519 AAAA"}]"#,
+      exitNode: "  tokyo ",
+      routePolicy: "bypass:86",
+      rewriteHosts: ["laptop.tunn:22879"]
     )
-    XCTAssertEqual(TunnPacketTunnelController.formatUpstreamDNS([]), "")
+    let encoded = try XCTUnwrap(
+      TunnPacketTunnelController.encodeStartConfigJSON(
+        config: config,
+        mtu: 4064,
+        upstreamDNS: "192.168.1.1:53,[2606:4700:4700::1111]:53",
+        initialInterfaceIndex: 7
+      )
+    )
+    XCTAssertFalse(encoded.contains("keyPEM"))
+    XCTAssertFalse(encoded.contains("PRIVATE KEY"))
+
+    let dict = try XCTUnwrap(TunnPacketTunnelController.parseJSONDict(encoded))
+    XCTAssertEqual(dict["mtu"] as? Int, 4064)
+    XCTAssertEqual(dict["relay"] as? String, "tunn.sh")
+    XCTAssertEqual(dict["host_key"] as? String, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA")
+    XCTAssertEqual(dict["exit_node"] as? String, "tokyo")
+    XCTAssertEqual(dict["route_policy"] as? String, "bypass:86")
+    XCTAssertEqual(dict["upstream_dns"] as? String, "192.168.1.1:53,[2606:4700:4700::1111]:53")
+    XCTAssertEqual(dict["initial_if_index"] as? Int, 7)
+    XCTAssertEqual(dict["rewrite_hosts"] as? [String], ["laptop.tunn:22879"])
+    let nodes = try XCTUnwrap(dict["nodes"] as? [[String: String]])
+    XCTAssertEqual(nodes, [["name": "tokyo", "host_key": "ssh-ed25519 AAAA"]])
+
+    // Empty nodesJSON defaults to [] and nil initialInterfaceIndex encodes as 0.
+    let emptyNodesConfig = TunnVpnStartConfig(
+      relay: "tunn.sh",
+      hostKeyLine: "",
+      nodesJSON: "",
+      exitNode: "",
+      routePolicy: "all"
+    )
+    let emptyEncoded = try XCTUnwrap(
+      TunnPacketTunnelController.encodeStartConfigJSON(
+        config: emptyNodesConfig,
+        mtu: 4064,
+        upstreamDNS: "",
+        initialInterfaceIndex: nil
+      )
+    )
+    let emptyDict = try XCTUnwrap(TunnPacketTunnelController.parseJSONDict(emptyEncoded))
+    XCTAssertEqual((emptyDict["nodes"] as? [Any])?.count, 0)
+    XCTAssertEqual(emptyDict["initial_if_index"] as? Int, 0)
+
+    // Invalid nodesJSON fails closed.
+    let badNodesConfig = TunnVpnStartConfig(
+      relay: "tunn.sh",
+      hostKeyLine: "",
+      nodesJSON: "{not-an-array}",
+      exitNode: "",
+      routePolicy: "all"
+    )
+    XCTAssertNil(
+      TunnPacketTunnelController.encodeStartConfigJSON(
+        config: badNodesConfig,
+        mtu: 4064,
+        upstreamDNS: "",
+        initialInterfaceIndex: nil
+      )
+    )
   }
 }

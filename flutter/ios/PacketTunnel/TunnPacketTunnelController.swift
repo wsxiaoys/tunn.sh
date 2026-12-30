@@ -1,10 +1,14 @@
 import Darwin
 import Foundation
+import NetworkExtension
 
 /// Abstraction over the C FFI `tunn_tun_*` / `tunn_debug_log_*` runtime calls
-/// used by `PacketTunnelProvider` so IPC message dispatch and interface-roam
-/// deduplication can be unit-tested without linking NetworkExtension or utun fds.
+/// used by `PacketTunnelProvider` so startup ordering, network-config parsing,
+/// IPC message dispatch, and interface-roam deduplication can be unit-tested
+/// without linking NetworkExtension or utun fds.
 protocol TunnPacketTunnelEngine {
+  func networkConfig() -> String
+  func startJSON(fd: Int32, keyPEM: String, configJSON: String) -> String
   func setExit(tunID: String, nodeName: String) -> String
   func setRoutePolicy(tunID: String, policy: String) -> String
   func setRewriteHosts(tunID: String, originsJSON: String) -> String
@@ -15,11 +19,53 @@ protocol TunnPacketTunnelEngine {
   func clearDebugLog() -> String
 }
 
-/// Manages active tunnel state, IPC message dispatch (`handleAppMessage`),
-/// debug log configuration, and default-interface binding deduplication for
-/// `PacketTunnelProvider`. All methods are expected to be called on the
-/// provider's serialized work queue.
+/// Authoritative L3 TUN parameters decoded from Go `tunn_tun_network_config()`.
+struct TunnNetworkConfig: Equatable {
+  struct IPv4Route: Equatable {
+    let destinationAddress: String
+    let subnetMask: String
+  }
+
+  let mtu: Int32
+  let localAddress: String
+  let prefixLength: Int
+  let subnetMask: String
+  let dnsAddress: String
+  let excludedIPv4CIDRs: [String]
+  let excludedIPv4Routes: [IPv4Route]
+}
+
+/// Unified decoded response for `tunn_tun_*` C FFI JSON replies
+/// (`tunn_tun_start_json`, `set_exit`, `set_route_policy`, `status`, etc.).
+struct TunnEngineResponse: Equatable {
+  var ok: Bool
+  var id: String? = nil
+  var node: String? = nil
+  var status: String? = nil
+  var policy: String? = nil
+  var error: String? = nil
+
+  var ipcResponse: TunnVpnIpcResponse {
+    TunnVpnIpcResponse(ok: ok, node: node, status: status, policy: policy, error: error)
+  }
+}
+
+/// Manages active tunnel state, startup orchestration, IPC message dispatch
+/// (`handleAppMessage`), debug log configuration, and default-interface binding
+/// deduplication for `PacketTunnelProvider`. All methods are expected to be
+/// called on the provider's serialized work queue.
 final class TunnPacketTunnelController {
+  private struct RawNetworkConfig: Decodable {
+    let ok: Bool?
+    let error: String?
+    let mtu: Int32?
+    let localAddress: String?
+    let prefixLength: Int?
+    let subnetMask: String?
+    let dnsAddress: String?
+    let excludedIpv4Cidrs: [String]?
+  }
+
   private let engine: TunnPacketTunnelEngine
 
   private(set) var tunID: String?
@@ -27,19 +73,49 @@ final class TunnPacketTunnelController {
   private(set) var debugLogEnabled: Bool = false
 
   var onDebugLogStateChanged: ((Bool) -> Void)?
+  var onRegisterLiveStatusCallback: (() -> Void)?
+  var onClearLiveStatusCallback: (() -> Void)?
 
   init(engine: TunnPacketTunnelEngine) {
     self.engine = engine
   }
 
+  /// Queries Go's pure stateless `tunn_tun_network_config()` and decodes the
+  /// authoritative iOS TUN L3 parameters (MTU, addresses, DNS, excluded routes).
+  func networkConfig() -> TunnNetworkConfig? {
+    Self.decodeNetworkConfig(engine.networkConfig())
+  }
+
+  /// Registers the live status callback BEFORE invoking atomic
+  /// `tunn_tun_start_json` (which flushes initial exit status events before
+  /// returning), decodes the reply via `decodeEngineResponse`, activates the
+  /// tunnel on success, and clears the live status callback on any error.
+  func startJSON(
+    fd: Int32,
+    keyPEM: String,
+    configJSON: String,
+    initialInterfaceIndex: UInt32? = nil
+  ) -> TunnEngineResponse {
+    onRegisterLiveStatusCallback?()
+    let rawReply = engine.startJSON(fd: fd, keyPEM: keyPEM, configJSON: configJSON)
+    let response = Self.decodeEngineResponse(rawReply)
+    guard response.ok, let id = response.id, !id.isEmpty else {
+      onClearLiveStatusCallback?()
+      return response.ok
+        ? TunnEngineResponse(ok: false, error: "tunn_tun_start_json returned no tunnel id.")
+        : response
+    }
+    activateTunnel(id: id, initialInterfaceIndex: initialInterfaceIndex)
+    return response
+  }
+
+  /// Records the active tunnel ID and initial bound physical interface index
+  /// without re-invoking `setDefaultInterface` (already bound inside
+  /// `tunsession.Start` via `initial_if_index`), preventing a redundant FFI
+  /// call on `NWPathMonitor`'s first event.
   func activateTunnel(id: String, initialInterfaceIndex: UInt32?) {
     tunID = id
-    if let ifIndex = initialInterfaceIndex, ifIndex > 0 {
-      lastBoundInterfaceIndex = ifIndex
-      _ = engine.setDefaultInterface(tunID: id, ifIndex: ifIndex)
-    } else {
-      lastBoundInterfaceIndex = 0
-    }
+    lastBoundInterfaceIndex = initialInterfaceIndex ?? 0
     onDebugLogStateChanged?(debugLogEnabled)
   }
 
@@ -60,10 +136,7 @@ final class TunnPacketTunnelController {
   /// Returns `true` if `setDefaultInterface` was invoked on the engine.
   @discardableResult
   func handleInterfaceChange(_ ifIndex: UInt32?) -> Bool {
-    guard let id = tunID, let ifIndex = ifIndex, ifIndex > 0 else {
-      return false
-    }
-    if ifIndex == lastBoundInterfaceIndex {
+    guard let id = tunID, let ifIndex = ifIndex, ifIndex > 0, ifIndex != lastBoundInterfaceIndex else {
       return false
     }
     lastBoundInterfaceIndex = ifIndex
@@ -117,30 +190,25 @@ final class TunnPacketTunnelController {
       return TunnVpnIpcResponse(ok: true)
     }
 
-    return Self.decodeEngineResponse(rawJSON)
+    return Self.decodeEngineResponse(rawJSON).ipcResponse
   }
 
   /// Decodes a JSON response from `tunn_tun_*` FFI calls, failing closed
   /// (`ok: false`) whenever the payload is empty, malformed, not a JSON object,
   /// carries a non-empty `error`, or omits explicit `ok == true`.
-  static func decodeEngineResponse(_ raw: String) -> TunnVpnIpcResponse {
+  static func decodeEngineResponse(_ raw: String) -> TunnEngineResponse {
     guard let dict = parseJSONDict(raw) else {
-      return TunnVpnIpcResponse(
-        ok: false,
-        error: "Invalid JSON response from tunnel engine."
-      )
+      return TunnEngineResponse(ok: false, error: "Invalid JSON response from tunnel engine.")
     }
     if let errMsg = dict["error"] as? String, !errMsg.isEmpty {
-      return TunnVpnIpcResponse(ok: false, error: errMsg)
+      return TunnEngineResponse(ok: false, error: errMsg)
     }
     guard let ok = dict["ok"] as? Bool, ok else {
-      return TunnVpnIpcResponse(
-        ok: false,
-        error: "Tunnel engine did not confirm success."
-      )
+      return TunnEngineResponse(ok: false, error: "Tunnel engine did not confirm success.")
     }
-    return TunnVpnIpcResponse(
+    return TunnEngineResponse(
       ok: true,
+      id: dict["id"] as? String,
       node: dict["node"] as? String,
       status: dict["status"] as? String,
       policy: dict["policy"] as? String
@@ -158,179 +226,115 @@ final class TunnPacketTunnelController {
     return obj
   }
 
-  /// Normalizes and filters OS-reported physical DNS servers for `tunn_tun_start`.
-  /// Skips the TUN interface's own virtual DNS IP (`198.18.0.1`), Fake-IP subnet
-  /// (`198.18.0.0/15`), loopback, unspecified, link-local, and multicast addresses,
-  /// deduplicates while preserving order, and appends `"default"` so Go's
-  /// dual-stack policy defaults remain available as fallbacks across roams.
-  static func formatUpstreamDNS(
-    _ rawServers: [String],
-    tunnelDNSIP: String = "198.18.0.1"
-  ) -> String {
-    let trimmedTunnelDNS = tunnelDNSIP.trimmingCharacters(in: .whitespacesAndNewlines)
-    var seen = Set<String>()
-    var out: [String] = []
-    out.reserveCapacity(rawServers.count + 1)
-
-    for raw in rawServers {
-      guard let normalized = normalizeUpstreamDNSEntry(raw, tunnelDNSIP: trimmedTunnelDNS) else {
-        continue
-      }
-      if seen.insert(normalized).inserted {
-        out.append(normalized)
-      }
-    }
-    if out.isEmpty {
-      return ""
-    }
-    out.append("default")
-    return out.joined(separator: ",")
-  }
-
-  private static func normalizeUpstreamDNSEntry(_ raw: String, tunnelDNSIP: String) -> String? {
+  static func decodeNetworkConfig(_ raw: String) -> TunnNetworkConfig? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    guard !trimmed.isEmpty,
+          let data = trimmed.data(using: .utf8),
+          let decoded = try? decoder.decode(RawNetworkConfig.self, from: data),
+          (decoded.error ?? "").isEmpty,
+          decoded.ok == true,
+          let mtu = decoded.mtu, mtu > 0,
+          let localAddress = decoded.localAddress, !localAddress.isEmpty,
+          let prefixLength = decoded.prefixLength, (0...32).contains(prefixLength),
+          let subnetMask = decoded.subnetMask, !subnetMask.isEmpty,
+          let dnsAddress = decoded.dnsAddress, !dnsAddress.isEmpty,
+          let excludedCIDRs = decoded.excludedIpv4Cidrs
+    else {
       return nil
     }
+    var routes: [TunnNetworkConfig.IPv4Route] = []
+    routes.reserveCapacity(excludedCIDRs.count)
+    for cidr in excludedCIDRs {
+      guard let route = parseIPv4CIDR(cidr) else { return nil }
+      routes.append(route)
+    }
+    return TunnNetworkConfig(
+      mtu: mtu,
+      localAddress: localAddress,
+      prefixLength: prefixLength,
+      subnetMask: subnetMask,
+      dnsAddress: dnsAddress,
+      excludedIPv4CIDRs: excludedCIDRs,
+      excludedIPv4Routes: routes
+    )
+  }
 
-    var host = trimmed
-    var port: UInt16 = 53
+  static func parseIPv4CIDR(_ cidr: String) -> TunnNetworkConfig.IPv4Route? {
+    let parts = cidr.split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count == 2, let prefixLen = Int(parts[1]), (0...32).contains(prefixLen) else {
+      return nil
+    }
+    let ip = String(parts[0])
+    var addr = in_addr()
+    guard ip.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else {
+      return nil
+    }
+    let mask: UInt32 = prefixLen == 0 ? 0 : (~UInt32(0) << UInt32(32 - prefixLen))
+    let maskStr = "\((mask >> 24) & 0xff).\((mask >> 16) & 0xff).\((mask >> 8) & 0xff).\(mask & 0xff)"
+    return TunnNetworkConfig.IPv4Route(destinationAddress: ip, subnetMask: maskStr)
+  }
 
-    if host.hasPrefix("[") {
-      guard let closeIdx = host.firstIndex(of: "]") else {
-        return nil
-      }
-      let inner = String(host[host.index(after: host.startIndex)..<closeIdx])
-      let rest = String(host[host.index(after: closeIdx)...])
-      if !rest.isEmpty {
-        guard rest.hasPrefix(":"), let parsedPort = UInt16(rest.dropFirst()), parsedPort > 0 else {
-          return nil
-        }
-        port = parsedPort
-      }
-      host = inner
+  /// Builds `NEPacketTunnelNetworkSettings` purely from Go's `TunnNetworkConfig`.
+  /// Routing stays on `NEIPv4Route.default()` minus Go's excluded CIDRs, keeping
+  /// `includeAllNetworks` disabled on `NETunnelProviderProtocol` (on iOS
+  /// `NEPacketTunnelNetworkSettings.includeAllNetworks` is API_UNAVAILABLE).
+  static func buildNetworkSettings(from config: TunnNetworkConfig) -> NEPacketTunnelNetworkSettings {
+    let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+
+    let ipv4 = NEIPv4Settings(addresses: [config.localAddress], subnetMasks: [config.subnetMask])
+    ipv4.includedRoutes = [NEIPv4Route.default()]
+    ipv4.excludedRoutes = config.excludedIPv4Routes.map {
+      NEIPv4Route(destinationAddress: $0.destinationAddress, subnetMask: $0.subnetMask)
+    }
+    settings.ipv4Settings = ipv4
+
+    let dns = NEDNSSettings(servers: [config.dnsAddress])
+    dns.matchDomains = [""]
+    settings.dnsSettings = dns
+
+    settings.mtu = NSNumber(value: config.mtu)
+    return settings
+  }
+
+  /// Encodes the non-secret `configJSON` payload for `tunn_tun_start_json`.
+  /// `keyPEM` is strictly passed as a separate FFI argument from Keychain and
+  /// MUST NEVER be placed into this JSON object.
+  static func encodeStartConfigJSON(
+    config: TunnVpnStartConfig,
+    mtu: Int32,
+    upstreamDNS: String,
+    initialInterfaceIndex: UInt32?
+  ) -> String? {
+    let nodes: [Any]
+    let trimmedNodes = config.nodesJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmedNodes.isEmpty {
+      nodes = []
+    } else if let data = trimmedNodes.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) as? [Any]
+    {
+      nodes = parsed
     } else {
-      let colonCount = host.filter { $0 == ":" }.count
-      if colonCount == 1, let colonIdx = host.lastIndex(of: ":") {
-        let portPart = String(host[host.index(after: colonIdx)...])
-        guard let parsedPort = UInt16(portPart), parsedPort > 0 else {
-          return nil
-        }
-        host = String(host[..<colonIdx])
-        port = parsedPort
-      }
-    }
-
-    if let pctIdx = host.firstIndex(of: "%") {
-      host = String(host[..<pctIdx])
-    }
-    guard !host.isEmpty else {
       return nil
     }
 
-    // Try IPv4 first.
-    var addr4 = in_addr()
-    if host.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
-      let bytes: (UInt8, UInt8, UInt8, UInt8) = withUnsafeBytes(of: &addr4) { rawBytes in
-        (rawBytes[0], rawBytes[1], rawBytes[2], rawBytes[3])
-      }
-      guard isUsableUpstreamIPv4(bytes) else {
-        return nil
-      }
-      var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-      let formatted: String? = withUnsafePointer(to: &addr4) { ptr in
-        guard inet_ntop(AF_INET, ptr, &buf, socklen_t(buf.count)) != nil else {
-          return nil
-        }
-        return String(cString: buf)
-      }
-      guard let ip = formatted, !ip.isEmpty, ip != tunnelDNSIP else {
-        return nil
-      }
-      return "\(ip):\(port)"
+    let payload: [String: Any] = [
+      "mtu": Int(mtu),
+      "relay": config.relay,
+      "host_key": config.hostKeyLine,
+      "nodes": nodes,
+      "exit_node": config.exitNode.trimmingCharacters(in: .whitespacesAndNewlines),
+      "route_policy": config.routePolicy,
+      "upstream_dns": upstreamDNS,
+      "initial_if_index": Int(initialInterfaceIndex ?? 0),
+      "rewrite_hosts": config.rewriteHosts,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload),
+          let json = String(data: data, encoding: .utf8)
+    else {
+      return nil
     }
-
-    // Try IPv6.
-    var addr6 = in6_addr()
-    if host.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
-      let bytes: [UInt8] = withUnsafeBytes(of: &addr6) { Array($0) }
-      guard bytes.count == 16 else {
-        return nil
-      }
-      // Unmap IPv4-mapped IPv6 (::ffff:a.b.c.d) and apply IPv4 rules.
-      let isV4Mapped =
-        bytes[0...9].allSatisfy { $0 == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
-      if isV4Mapped {
-        let v4 = (bytes[12], bytes[13], bytes[14], bytes[15])
-        guard isUsableUpstreamIPv4(v4) else {
-          return nil
-        }
-        let ip = "\(v4.0).\(v4.1).\(v4.2).\(v4.3)"
-        guard ip != tunnelDNSIP else {
-          return nil
-        }
-        return "\(ip):\(port)"
-      }
-      guard isUsableUpstreamIPv6(bytes) else {
-        return nil
-      }
-      var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-      let formatted: String? = withUnsafePointer(to: &addr6) { ptr in
-        guard inet_ntop(AF_INET6, ptr, &buf, socklen_t(buf.count)) != nil else {
-          return nil
-        }
-        return String(cString: buf)
-      }
-      guard let ip = formatted, !ip.isEmpty, ip != tunnelDNSIP else {
-        return nil
-      }
-      return "[\(ip)]:\(port)"
-    }
-
-    return nil
-  }
-
-  private static func isUsableUpstreamIPv4(_ b: (UInt8, UInt8, UInt8, UInt8)) -> Bool {
-    // Unspecified 0.0.0.0/8
-    if b.0 == 0 {
-      return false
-    }
-    // Loopback 127.0.0.0/8
-    if b.0 == 127 {
-      return false
-    }
-    // Link-local 169.254.0.0/16
-    if b.0 == 169 && b.1 == 254 {
-      return false
-    }
-    // TUN Fake-IP & virtual DNS range 198.18.0.0/15
-    if b.0 == 198 && (b.1 & 0xfe) == 18 {
-      return false
-    }
-    // Multicast & reserved 224.0.0.0/3
-    if b.0 >= 224 {
-      return false
-    }
-    return true
-  }
-
-  private static func isUsableUpstreamIPv6(_ b: [UInt8]) -> Bool {
-    // Unspecified ::
-    if b.allSatisfy({ $0 == 0 }) {
-      return false
-    }
-    // Loopback ::1
-    if b[0...14].allSatisfy({ $0 == 0 }) && b[15] == 1 {
-      return false
-    }
-    // Link-local fe80::/10
-    if b[0] == 0xfe && (b[1] & 0xc0) == 0x80 {
-      return false
-    }
-    // Multicast ff00::/8
-    if b[0] == 0xff {
-      return false
-    }
-    return true
+    return json
   }
 }
