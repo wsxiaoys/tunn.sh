@@ -62,11 +62,8 @@ var (
 func (d *clientNodeDialer) current() (exitdial.NodeDialer, error) {
 	d.c.mu.RLock()
 	defer d.c.mu.RUnlock()
-	if d.c.closed || d.c.ctx.Err() != nil {
-		return nil, ErrClosed
-	}
-	if !d.c.paired {
-		return nil, ErrNotPaired
+	if err := d.c.checkPairedLocked(); err != nil {
+		return nil, err
 	}
 	return d.c.nodeDialer, nil
 }
@@ -111,13 +108,9 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 
 	c.mu.RLock()
-	if c.closed || c.ctx.Err() != nil {
+	if err := c.checkPairedLocked(); err != nil {
 		c.mu.RUnlock()
-		return nil, ErrClosed
-	}
-	if !c.paired {
-		c.mu.RUnlock()
-		return nil, ErrNotPaired
+		return nil, err
 	}
 	gen := c.authGen
 	pairCtx := c.pairCtx
@@ -182,15 +175,14 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}()
 
 	c.mu.Lock()
-	if c.closed || c.ctx.Err() != nil {
-		c.mu.Unlock()
-		_ = p.closeResources()
-		return nil, ErrClosed
+	err = c.checkPairedLocked()
+	if err == nil && c.authGen != gen {
+		err = ErrNotPaired
 	}
-	if !c.paired || c.authGen != gen {
+	if err != nil {
 		c.mu.Unlock()
 		_ = p.closeResources()
-		return nil, ErrNotPaired
+		return nil, err
 	}
 	for ip := range c.bypassIPs {
 		p.addBypassIP(ip)
