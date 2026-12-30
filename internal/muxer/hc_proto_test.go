@@ -336,8 +336,9 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 	dirA, dirB, dirC := t.TempDir(), t.TempDir(), t.TempDir()
 	pid := uint32(4242)
 
+	sp := map[string]string{"herdr.space": "sp1"}
 	srv := startFakeHCServer(t, muxertest.HCTerminal{
-		Address: "t1", Argv: []string{"/bin/sh"}, Cwd: dirA, State: "live", PID: &pid, Cols: 80, Rows: 24,
+		Address: "t1", Argv: []string{"/bin/sh"}, Cwd: dirA, State: "live", Labels: sp, PID: &pid, Cols: 80, Rows: 24,
 	})
 	hub := hcHubFor(srv.SockPath)
 	ctx := context.Background()
@@ -365,7 +366,7 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 	writeEV(3, "foreground", "t1", map[string]any{"pid": 999, "name": "claude", "argv": []string{"claude"}, "cwd": dirB})
 	writeEV(4, "turn", "t1", map[string]any{"turn": 3})
 	writeEV(5, "size", "t1", map[string]any{"cols": 120, "rows": 40})
-	writeEV(6, "labels", "t1", map[string]any{"labels": map[string]string{"role": "ci"}})
+	writeEV(6, "labels", "t1", map[string]any{"labels": map[string]string{"herdr.space": "sp1", "role": "ci"}})
 	writeEV(7, "keep", "t1", map[string]any{"keep": true})
 	batch.WriteString(`{"jsonrpc":"2.0","method":"heartbeat","params":{}}` + "\n")
 	srv.BroadcastLine(batch.Bytes())
@@ -392,8 +393,8 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 	}
 	hub.mu.Unlock()
 
-	srv.BroadcastEvent(9, "created", "t2", muxertest.HCTerminal{Address: "t2", Name: "worker", Cwd: dirC, State: "live"})
-	srv.BroadcastEvent(10, "restarted", "t1", muxertest.HCTerminal{Address: "t1", Name: "primary", Cwd: dirA, State: "live"})
+	srv.BroadcastEvent(9, "created", "t2", muxertest.HCTerminal{Address: "t2", Name: "worker", Cwd: dirC, State: "live", Labels: sp})
+	srv.BroadcastEvent(10, "restarted", "t1", muxertest.HCTerminal{Address: "t1", Name: "primary", Cwd: dirA, State: "live", Labels: sp})
 	eventually(t, 2*time.Second, "created and restarted events", func() bool {
 		tabs, _, _ = hub.Tabs(ctx, Query{})
 		return len(tabs) == 2 && tabs[0].Title == "primary" && tabs[1].Title == "worker"
@@ -406,7 +407,7 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 	})
 	srv.BroadcastEvent(12, "removed", "t2", map[string]any{})
 
-	srv.BroadcastMissed(50, []muxertest.HCTerminal{{Address: "t9", Name: "fresh", Cwd: dirC, State: "live"}})
+	srv.BroadcastMissed(50, []muxertest.HCTerminal{{Address: "t9", Name: "fresh", Cwd: dirC, State: "live", Labels: sp}})
 	srv.BroadcastEvent(40, "title", "t9", map[string]any{"title": "stale-title"})
 	srv.BroadcastEvent(51, "status", "t9", map[string]any{"status": map[string]any{"state": "done", "msg": "finished task"}, "reported": true})
 	eventually(t, 2*time.Second, "missed snapshot and seq 51 status", func() bool {

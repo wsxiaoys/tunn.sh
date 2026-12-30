@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 )
 
 func (h *hcHub) fullRefresh(ctx context.Context, client *hcConn) error {
@@ -22,7 +23,69 @@ func (h *hcHub) fullRefresh(ctx context.Context, client *hcConn) error {
 	h.mu.Lock()
 	h.replaceSnapshotLocked(h.seq, resp.Terminals)
 	h.mu.Unlock()
+	h.refreshHerdrDoc(ctx, client)
 	return nil
+}
+
+// refreshHerdrDoc performs a best-effort read-only doc.get for "herdr-app" to
+// refresh cached Herdr.app space names and ordering. It never holds h.mu during
+// the RPC and never calls doc.set.
+func (h *hcHub) refreshHerdrDoc(ctx context.Context, client *hcConn) {
+	raw, err := client.Call(ctx, "doc.get", map[string]any{"name": hcHerdrAppDocName})
+	if err != nil {
+		return
+	}
+	var resp struct {
+		Version uint64          `json:"version"`
+		Value   json.RawMessage `json:"value"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return
+	}
+	order, spaces := parseHerdrAppDoc(resp.Value)
+	h.mu.Lock()
+	h.herdrDocVersion = resp.Version
+	h.herdrSpaceOrder = order
+	h.herdrSpaces = spaces
+	h.mu.Unlock()
+}
+
+func parseHerdrAppDoc(raw json.RawMessage) ([]string, map[string]hcHerdrSpace) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var doc struct {
+		Spaces []struct {
+			ID     string `json:"id"`
+			Name   string `json:"name"`
+			Folder string `json:"folder"`
+		} `json:"spaces"`
+	}
+	if json.Unmarshal(trimmed, &doc) != nil || len(doc.Spaces) == 0 {
+		return nil, nil
+	}
+	order := make([]string, 0, len(doc.Spaces))
+	spaces := make(map[string]hcHerdrSpace, len(doc.Spaces))
+	for _, sp := range doc.Spaces {
+		id := hcValidWorkspace(sp.ID)
+		if id == "" {
+			continue
+		}
+		if _, dup := spaces[id]; dup {
+			continue
+		}
+		order = append(order, id)
+		spaces[id] = hcHerdrSpace{
+			ID:     id,
+			Name:   strings.TrimSpace(sp.Name),
+			Folder: strings.TrimSpace(sp.Folder),
+		}
+	}
+	if len(order) == 0 {
+		return nil, nil
+	}
+	return order, spaces
 }
 
 func (h *hcHub) replaceSnapshot(seq uint64, terminals []hcTerminal) {
@@ -68,10 +131,12 @@ func (h *hcHub) removeTerminalLocked(address string) {
 	h.order = slices.DeleteFunc(h.order, func(a string) bool { return a == address })
 }
 
-func (h *hcHub) applyNotification(note hcNotification) {
+// applyNotification applies one framed event notification and reports whether
+// the caller should asynchronously refresh the cached "herdr-app" document.
+func (h *hcHub) applyNotification(note hcNotification) bool {
 	switch note.method {
 	case "heartbeat":
-		return
+		return false
 
 	case "missed":
 		var p struct {
@@ -79,9 +144,10 @@ func (h *hcHub) applyNotification(note hcNotification) {
 			Terminals []hcTerminal `json:"terminals"`
 		}
 		if json.Unmarshal(note.params, &p) != nil {
-			return
+			return false
 		}
 		h.replaceSnapshot(p.Seq, p.Terminals)
+		return true
 
 	case "event":
 		var ev struct {
@@ -91,26 +157,37 @@ func (h *hcHub) applyNotification(note hcNotification) {
 			Data     json.RawMessage `json:"data"`
 		}
 		if json.Unmarshal(note.params, &ev) != nil {
-			return
+			return false
 		}
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if ev.Seq > 0 {
 			if ev.Seq <= h.seq {
-				return
+				return false
 			}
 			h.seq = ev.Seq
 		}
-		h.applyEventLocked(ev.Type, ev.Terminal, ev.Data)
+		return h.applyEventLocked(ev.Type, ev.Terminal, ev.Data)
 	}
+	return false
 }
 
-func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) {
+func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) bool {
 	switch evType {
+	case "doc":
+		var p struct {
+			Name    string `json:"name"`
+			Version uint64 `json:"version"`
+		}
+		if json.Unmarshal(data, &p) != nil {
+			return false
+		}
+		return p.Name == hcHerdrAppDocName
+
 	case "created", "restarted":
 		var t hcTerminal
 		if json.Unmarshal(data, &t) != nil {
-			return
+			return false
 		}
 		if t.Address == "" {
 			t.Address = terminal
@@ -120,7 +197,7 @@ func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) 
 	case "lost":
 		t, ok := h.terms[terminal]
 		if !ok {
-			return
+			return false
 		}
 		var p struct {
 			Reason   string `json:"reason"`
@@ -128,7 +205,7 @@ func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) 
 			Signal   *int32 `json:"signal"`
 		}
 		if json.Unmarshal(data, &p) != nil {
-			return
+			return false
 		}
 		t.Reason = p.Reason
 		t.ExitCode = p.ExitCode
@@ -139,7 +216,7 @@ func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) 
 	case "keep":
 		t, ok := h.terms[terminal]
 		if !ok {
-			return
+			return false
 		}
 		var p struct {
 			Keep bool `json:"keep"`
@@ -151,7 +228,7 @@ func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) 
 	case "finished":
 		t, ok := h.terms[terminal]
 		if !ok {
-			return
+			return false
 		}
 		var p struct {
 			Reason   string `json:"reason"`
@@ -174,7 +251,7 @@ func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) 
 	case "status":
 		t, ok := h.terms[terminal]
 		if !ok {
-			return
+			return false
 		}
 		var p struct {
 			Status   *hcStatus           `json:"status"`
@@ -183,7 +260,7 @@ func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) 
 			StatusMs *uint64             `json:"status_ms"`
 		}
 		if json.Unmarshal(data, &p) != nil {
-			return
+			return false
 		}
 		t.Status = p.Status
 		t.Records = p.Records
@@ -193,7 +270,7 @@ func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) 
 	case "turn":
 		t, ok := h.terms[terminal]
 		if !ok {
-			return
+			return false
 		}
 		var p struct {
 			Turn uint64 `json:"turn"`
@@ -205,7 +282,7 @@ func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) 
 	case "title":
 		t, ok := h.terms[terminal]
 		if !ok {
-			return
+			return false
 		}
 		var p struct {
 			Title string `json:"title"`
@@ -217,14 +294,14 @@ func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) 
 	case "labels":
 		t, ok := h.terms[terminal]
 		if !ok {
-			return
+			return false
 		}
 		var wrapped struct {
 			Labels map[string]string `json:"labels"`
 		}
 		if json.Unmarshal(data, &wrapped) == nil && wrapped.Labels != nil {
 			t.Labels = wrapped.Labels
-			return
+			return false
 		}
 		var raw map[string]string
 		if json.Unmarshal(data, &raw) == nil {
@@ -234,7 +311,7 @@ func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) 
 	case "size":
 		t, ok := h.terms[terminal]
 		if !ok {
-			return
+			return false
 		}
 		var p struct {
 			Cols uint16 `json:"cols"`
@@ -248,43 +325,43 @@ func (h *hcHub) applyEventLocked(evType, terminal string, data json.RawMessage) 
 	case "foreground":
 		t, ok := h.terms[terminal]
 		if !ok {
-			return
+			return false
 		}
 		trimmed := bytes.TrimSpace(data)
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 			t.Foreground = nil
-			return
+			return false
 		}
 		// Support both direct Foreground object (observed in hc 0.1.23) and
 		// {"foreground": ...} wrapper without false-matching argv strings.
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(trimmed, &fields) != nil {
-			return
+			return false
 		}
 		if rawFG, hasKey := fields["foreground"]; hasKey {
 			if len(bytes.TrimSpace(rawFG)) == 0 || bytes.Equal(bytes.TrimSpace(rawFG), []byte("null")) {
 				t.Foreground = nil
-				return
+				return false
 			}
 			var fg hcForeground
 			if json.Unmarshal(rawFG, &fg) == nil {
 				t.Foreground = &fg
 			}
-			return
+			return false
 		}
 		var fg hcForeground
 		if json.Unmarshal(trimmed, &fg) == nil {
 			t.Foreground = &fg
 		}
 	}
+	return false
 }
 
-func (h *hcHub) liveIDsLocked() []string {
-	ids := make([]string, 0, len(h.order))
-	for _, addr := range h.order {
-		if t := h.terms[addr]; hcTerminalLive(t) {
-			ids = append(ids, t.Address)
-		}
+func (h *hcHub) visibleIDsLocked() []string {
+	visible := h.orderedVisibleTermsLocked()
+	ids := make([]string, 0, len(visible))
+	for _, t := range visible {
+		ids = append(ids, t.Address)
 	}
 	return ids
 }

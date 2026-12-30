@@ -172,8 +172,8 @@ func TestHCHubDefaultAttachIDPreservesLastUnit(t *testing.T) {
 	defer cancel()
 
 	srv := startFakeHCServer(t,
-		muxertest.HCTerminal{Address: "t1", State: "live"},
-		muxertest.HCTerminal{Address: "t2", State: "live"},
+		muxertest.HCTerminal{Address: "t1", State: "live", Labels: map[string]string{"herdr.space": "sp1"}},
+		muxertest.HCTerminal{Address: "t2", State: "live", Labels: map[string]string{"herdr.space": "sp1"}},
 	)
 	hub := hcHubFor(srv.SockPath)
 	t.Cleanup(func() { closeHCHub(srv.SockPath) })

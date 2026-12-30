@@ -274,7 +274,7 @@ func TestRexLiveCloseTabKeepsSessionAlive(t *testing.T) {
 
 func hcLiveRunTerminalCLI(t *testing.T, hcBin string, hcEnv []string, cwd string, argv []string) string {
 	t.Helper()
-	args := []string{"run", "--json", "--cwd", cwd}
+	args := []string{"run", "--bg", "--json", "--cwd", cwd, "--label", "herdr.space=sp00000000000000000000000000000001"}
 	if len(argv) > 0 {
 		args = append(args, "--")
 		args = append(args, argv...)

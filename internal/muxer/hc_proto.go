@@ -37,8 +37,9 @@ const (
 	hcLiveBufMaxBytes    = 4 * 1024 * 1024
 	hcEarlyFrameCap      = 256
 
-	hcRPCTimeout   = 10 * time.Second
-	hcCloseTimeout = 500 * time.Millisecond
+	hcRPCTimeout    = 10 * time.Second
+	hcDocRPCTimeout = 2 * time.Second
+	hcCloseTimeout  = 500 * time.Millisecond
 
 	hcInitSyncQuietGap = 40 * time.Millisecond
 	hcInitSyncHardCap  = 400 * time.Millisecond
