@@ -138,7 +138,7 @@ func pooledWatchSetup[T any](ctx context.Context, pool *RelayPool, rc *relayConn
 	select {
 	case o := <-ch:
 		if err := ctx.Err(); err != nil {
-			closeIfCloser(o.v)
+			go closeIfCloser(o.v)
 			return zero, err
 		}
 		if o.err != nil {
@@ -211,7 +211,7 @@ func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string
 
 		select {
 		case res := <-done:
-			_ = sess.Close()
+			go func() { _ = sess.Close() }()
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return pool, rc, nil, "", ctxErr
 			}
