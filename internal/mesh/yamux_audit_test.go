@@ -39,6 +39,47 @@ func (c *recordingConn) snapshot() []byte {
 	return bytes.Clone(c.buf.Bytes())
 }
 
+func newAuditYamuxPair(t *testing.T, cliConn, srvConn net.Conn, cfg *yamux.Config) (*yamux.Session, *yamux.Session) {
+	t.Helper()
+	if cliConn == nil && srvConn == nil {
+		cliConn, srvConn = net.Pipe()
+	}
+	if cfg == nil {
+		cfg = yamuxcfg.Config()
+		cfg.EnableKeepAlive = false
+	}
+	cli, err := yamux.Client(cliConn, cfg)
+	if err != nil {
+		t.Fatalf("yamux.Client: %v", err)
+	}
+	srv, err := yamux.Server(srvConn, cfg)
+	if err != nil {
+		_ = cli.Close()
+		t.Fatalf("yamux.Server: %v", err)
+	}
+	t.Cleanup(func() {
+		// Unblock any stalled write transport before closing sessions.
+		for _, c := range []net.Conn{cliConn, srvConn} {
+			if s, ok := c.(*stallWriteConn); ok {
+				s.unblock()
+			}
+		}
+		_ = cli.Close()
+		_ = srv.Close()
+	})
+	return cli, srv
+}
+
+func acceptStreamAsync(srv *yamux.Session) <-chan *yamux.Stream {
+	ch := make(chan *yamux.Stream, 1)
+	go func() {
+		if st, err := srv.AcceptStream(); err == nil {
+			ch <- st
+		}
+	}()
+	return ch
+}
+
 // TestYamux184_HalfClosePayloadAudit verifies tunn.sh's real Go<->Go yamux call
 // paths against hashicorp/yamux#184 (where Stream.readData processes flagFIN
 // before copying the data body into recvBuf, causing premature 0, io.EOF when
@@ -57,18 +98,7 @@ func TestYamux184_HalfClosePayloadAudit(t *testing.T) {
 		t.Parallel()
 		c1, c2 := net.Pipe()
 		rec := &recordingConn{Conn: c1}
-		cfg := yamuxcfg.Config()
-		cfg.EnableKeepAlive = false
-		cli, err := yamux.Client(rec, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Client: %v", err)
-		}
-		defer cli.Close()
-		srv, err := yamux.Server(c2, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Server: %v", err)
-		}
-		defer srv.Close()
+		cli, srv := newAuditYamuxPair(t, rec, c2, nil)
 
 		want := []byte("short-preface-before-half-close\n")
 		readDone := make(chan []byte, 1)
@@ -132,30 +162,12 @@ func TestYamux184_HalfClosePayloadAudit(t *testing.T) {
 
 	t.Run("go_yamux_write_close_concurrent_read", func(t *testing.T) {
 		t.Parallel()
-		c1, c2 := net.Pipe()
-		cfg := yamuxcfg.Config()
-		cfg.EnableKeepAlive = false
-		cli, err := yamux.Client(c1, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Client: %v", err)
-		}
-		defer cli.Close()
-		srv, err := yamux.Server(c2, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Server: %v", err)
-		}
-		defer srv.Close()
+		cli, srv := newAuditYamuxPair(t, nil, nil, nil)
 
 		const iterations = 64
 		want := []byte("short-preface-payload-before-fin\n")
 		for i := 0; i < iterations; i++ {
-			accepted := make(chan *yamux.Stream, 1)
-			go func() {
-				st, err := srv.AcceptStream()
-				if err == nil {
-					accepted <- st
-				}
-			}()
+			accepted := acceptStreamAsync(srv)
 
 			st, err := cli.OpenStream()
 			if err != nil {
@@ -189,19 +201,7 @@ func TestYamux184_HalfClosePayloadAudit(t *testing.T) {
 
 	t.Run("mesh_relay_half_close_preserves_short_payload", func(t *testing.T) {
 		t.Parallel()
-		c1, c2 := net.Pipe()
-		cfg := yamuxcfg.Config()
-		cfg.EnableKeepAlive = false
-		cli, err := yamux.Client(c1, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Client: %v", err)
-		}
-		defer cli.Close()
-		srv, err := yamux.Server(c2, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Server: %v", err)
-		}
-		defer srv.Close()
+		cli, srv := newAuditYamuxPair(t, nil, nil, nil)
 
 		const iterations = 32
 		wantReq := []byte("req-before-fin\n")
@@ -232,24 +232,7 @@ func TestYamux184_HalfClosePayloadAudit(t *testing.T) {
 			if err != nil {
 				t.Fatalf("iter %d OpenStream: %v", i, err)
 			}
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("iter %d Listen: %v", i, err)
-			}
-			nearCh := make(chan *net.TCPConn, 1)
-			go func() {
-				c, err := ln.Accept()
-				_ = ln.Close()
-				if err == nil {
-					nearCh <- c.(*net.TCPConn)
-				}
-			}()
-			farRaw, err := net.Dial("tcp", ln.Addr().String())
-			if err != nil {
-				t.Fatalf("iter %d Dial: %v", i, err)
-			}
-			callerFar := farRaw.(*net.TCPConn)
-			callerNear := <-nearCh
+			callerFar, callerNear := tcpPair(t)
 
 			relayDone := make(chan struct{})
 			go func() {
@@ -284,8 +267,20 @@ type stallWriteConn struct {
 	mu       sync.Mutex
 	block    bool
 	release  chan struct{}
+	relOnce  sync.Once
 	writeHit chan struct{}
 	hitOnce  sync.Once
+}
+
+func newStallWriteConn(t *testing.T, inner net.Conn) *stallWriteConn {
+	t.Helper()
+	c := &stallWriteConn{Conn: inner, release: make(chan struct{}), writeHit: make(chan struct{})}
+	t.Cleanup(c.unblock)
+	return c
+}
+
+func (c *stallWriteConn) unblock() {
+	c.relOnce.Do(func() { close(c.release) })
 }
 
 func (c *stallWriteConn) startStalling() {
@@ -319,28 +314,12 @@ func TestYamux192_WriteDeadlineAndAbort(t *testing.T) {
 
 	t.Run("window_zero_honors_write_deadline", func(t *testing.T) {
 		t.Parallel()
-		c1, c2 := net.Pipe()
 		cfg := yamuxcfg.Config()
 		cfg.MaxStreamWindowSize = 256 * 1024
 		cfg.EnableKeepAlive = false
-		cli, err := yamux.Client(c1, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Client: %v", err)
-		}
-		defer cli.Close()
-		srv, err := yamux.Server(c2, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Server: %v", err)
-		}
-		defer srv.Close()
+		cli, srv := newAuditYamuxPair(t, nil, nil, cfg)
 
-		accepted := make(chan *yamux.Stream, 1)
-		go func() {
-			st, err := srv.AcceptStream()
-			if err == nil {
-				accepted <- st
-			}
-		}()
+		accepted := acceptStreamAsync(srv)
 		st, err := cli.OpenStream()
 		if err != nil {
 			t.Fatalf("OpenStream: %v", err)
@@ -369,31 +348,8 @@ func TestYamux192_WriteDeadlineAndAbort(t *testing.T) {
 	t.Run("openNode_stalled_transport_honors_ctx_deadline", func(t *testing.T) {
 		t.Parallel()
 		c1, c2 := net.Pipe()
-		release := make(chan struct{})
-		var relOnce sync.Once
-		unblock := func() { relOnce.Do(func() { close(release) }) }
-
-		stalled := &stallWriteConn{
-			Conn:     c1,
-			release:  release,
-			writeHit: make(chan struct{}),
-		}
-
-		cfg := yamuxcfg.Config()
-		cfg.EnableKeepAlive = false
-		srvSess, err := yamux.Server(stalled, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Server: %v", err)
-		}
-		cliSess, err := yamux.Client(c2, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Client: %v", err)
-		}
-		defer func() {
-			unblock()
-			_ = cliSess.Close()
-			_ = srvSess.Close()
-		}()
+		stalled := newStallWriteConn(t, c1)
+		_, srvSess := newAuditYamuxPair(t, c2, stalled, nil)
 
 		st, err := store.Open("")
 		if err != nil {
@@ -439,38 +395,10 @@ func TestYamux192_WriteDeadlineAndAbort(t *testing.T) {
 	t.Run("abort_wakes_read_even_when_write_stalled", func(t *testing.T) {
 		t.Parallel()
 		c1, c2 := net.Pipe()
-		release := make(chan struct{})
-		var relOnce sync.Once
-		unblock := func() { relOnce.Do(func() { close(release) }) }
+		stalled := newStallWriteConn(t, c1)
+		cliSess, srvSess := newAuditYamuxPair(t, stalled, c2, nil)
 
-		stalled := &stallWriteConn{
-			Conn:     c1,
-			release:  release,
-			writeHit: make(chan struct{}),
-		}
-		cfg := yamuxcfg.Config()
-		cfg.EnableKeepAlive = false
-		cliSess, err := yamux.Client(stalled, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Client: %v", err)
-		}
-		srvSess, err := yamux.Server(c2, cfg)
-		if err != nil {
-			t.Fatalf("yamux.Server: %v", err)
-		}
-		defer func() {
-			unblock()
-			_ = srvSess.Close()
-			_ = cliSess.Close()
-		}()
-
-		accepted := make(chan *yamux.Stream, 1)
-		go func() {
-			st, err := srvSess.AcceptStream()
-			if err == nil {
-				accepted <- st
-			}
-		}()
+		accepted := acceptStreamAsync(srvSess)
 		st, err := cliSess.OpenStream()
 		if err != nil {
 			t.Fatalf("OpenStream: %v", err)

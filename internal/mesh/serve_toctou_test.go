@@ -44,6 +44,24 @@ func (s *lookupHookStore) Lookup(key string) (store.LookupResult, bool, error) {
 	return res, ok, err
 }
 
+func newTOCTOUFixture(t *testing.T) (m *Mesh, hs *lookupHookStore, roomID, nodeKey string) {
+	t.Helper()
+	base, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := base.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeKey = newKey(t)
+	if _, err := base.AddNode(room.ID, nodeKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	hs = &lookupHookStore{Store: base}
+	return New(hs), hs, room.ID, nodeKey
+}
+
 func TestMeshServeLookupToRegisterTOCTOU(t *testing.T) {
 	t.Parallel()
 
@@ -74,26 +92,13 @@ func TestMeshServeLookupToRegisterTOCTOU(t *testing.T) {
 
 	t.Run("caller_revoked_between_lookup_and_register", func(t *testing.T) {
 		t.Parallel()
-		base, err := store.Open("")
-		if err != nil {
+		m, hs, roomID, nodeKey := newTOCTOUFixture(t)
+		devBKey := newKey(t)
+		if _, err := hs.AddDevice(roomID, devBKey, "dev-b"); err != nil {
 			t.Fatal(err)
 		}
-		ownerKey, devBKey, nodeKey := newKey(t), newKey(t), newKey(t)
-		room, err := base.CreateRoom(ownerKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := base.AddDevice(room.ID, devBKey, "dev-b"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := base.AddNode(room.ID, nodeKey, "gpu"); err != nil {
-			t.Fatal(err)
-		}
-
-		hs := &lookupHookStore{Store: base}
-		m := New(hs)
 		hs.setOnce(nodeKey, func() {
-			if err := m.RemoveDevice(room.ID, "dev-b"); err != nil {
+			if err := m.RemoveDevice(roomID, "dev-b"); err != nil {
 				t.Errorf("RemoveDevice: %v", err)
 			}
 		})
@@ -123,23 +128,9 @@ func TestMeshServeLookupToRegisterTOCTOU(t *testing.T) {
 
 	t.Run("node_deleted_between_lookup_and_register", func(t *testing.T) {
 		t.Parallel()
-		base, err := store.Open("")
-		if err != nil {
-			t.Fatal(err)
-		}
-		ownerKey, nodeKey := newKey(t), newKey(t)
-		room, err := base.CreateRoom(ownerKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := base.AddNode(room.ID, nodeKey, "gpu"); err != nil {
-			t.Fatal(err)
-		}
-
-		hs := &lookupHookStore{Store: base}
-		m := New(hs)
+		m, hs, roomID, nodeKey := newTOCTOUFixture(t)
 		hs.setOnce(nodeKey, func() {
-			if err := m.RemoveNode(room.ID, "gpu"); err != nil {
+			if err := m.RemoveNode(roomID, "gpu"); err != nil {
 				t.Errorf("RemoveNode: %v", err)
 			}
 		})
@@ -148,7 +139,7 @@ func TestMeshServeLookupToRegisterTOCTOU(t *testing.T) {
 		_ = st.SetReadDeadline(time.Now().Add(2 * time.Second))
 		msg, err := ctrl.Recv()
 		if err == nil && msg.Type == proto.TypeWelcome {
-			t.Fatalf("deleted node received TypeWelcome and became a zombie (HoldsNode=%v)", m.HoldsNode(room.ID, nodeKey))
+			t.Fatalf("deleted node received TypeWelcome and became a zombie (HoldsNode=%v)", m.HoldsNode(roomID, nodeKey))
 		}
 		if err == nil && msg.Type != proto.TypeError {
 			t.Fatalf("deleted node received unexpected msg %+v", msg)
@@ -159,32 +150,18 @@ func TestMeshServeLookupToRegisterTOCTOU(t *testing.T) {
 				t.Fatalf("Serve err = %v, want ErrMemberRevoke", serr)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatalf("Serve did not terminate for deleted node (HoldsNode=%v)", m.HoldsNode(room.ID, nodeKey))
+			t.Fatalf("Serve did not terminate for deleted node (HoldsNode=%v)", m.HoldsNode(roomID, nodeKey))
 		}
-		if m.HoldsNode(room.ID, nodeKey) {
+		if m.HoldsNode(roomID, nodeKey) {
 			t.Fatal("deleted node still held in mesh")
 		}
 	})
 
 	t.Run("room_closed_between_lookup_and_register", func(t *testing.T) {
 		t.Parallel()
-		base, err := store.Open("")
-		if err != nil {
-			t.Fatal(err)
-		}
-		ownerKey, nodeKey := newKey(t), newKey(t)
-		room, err := base.CreateRoom(ownerKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := base.AddNode(room.ID, nodeKey, "gpu"); err != nil {
-			t.Fatal(err)
-		}
-
-		hs := &lookupHookStore{Store: base}
-		m := New(hs)
+		m, hs, roomID, nodeKey := newTOCTOUFixture(t)
 		hs.setOnce(nodeKey, func() {
-			if err := m.CloseRoom(room.ID); err != nil {
+			if err := m.CloseRoom(roomID); err != nil {
 				t.Errorf("CloseRoom: %v", err)
 			}
 		})
@@ -203,31 +180,17 @@ func TestMeshServeLookupToRegisterTOCTOU(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("Serve did not terminate for closed room")
 		}
-		if m.HoldsNode(room.ID, nodeKey) {
+		if m.HoldsNode(roomID, nodeKey) {
 			t.Fatal("node in closed room still held in mesh")
 		}
 	})
 
 	t.Run("node_restricted_between_lookup_and_register", func(t *testing.T) {
 		t.Parallel()
-		base, err := store.Open("")
-		if err != nil {
-			t.Fatal(err)
-		}
-		ownerKey, nodeKey := newKey(t), newKey(t)
-		room, err := base.CreateRoom(ownerKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := base.AddNode(room.ID, nodeKey, "gpu"); err != nil {
-			t.Fatal(err)
-		}
-
-		hs := &lookupHookStore{Store: base}
-		m := New(hs)
+		m, hs, roomID, nodeKey := newTOCTOUFixture(t)
 		m.SetSignalHandler(func(_ context.Context, _, _ string, _ io.ReadWriteCloser) {})
 		hs.setOnce(nodeKey, func() {
-			if _, err := m.SetNodeRestricted(room.ID, "gpu", true); err != nil {
+			if _, err := m.SetNodeRestricted(roomID, "gpu", true); err != nil {
 				t.Errorf("SetNodeRestricted: %v", err)
 			}
 		})
