@@ -127,8 +127,10 @@ func writeExecFile(path string, data []byte) error {
 }
 
 // startServer runs the server binary with args (and any extra env), capturing
-// its log, and waits until it accepts connections on port. It is stopped with
-// the test.
+// its log, and waits until its full startup log line is flushed into log and
+// it accepts connections on port. Waiting for the log line closes the race
+// where the TCP listener accepts before os/exec's stdout/stderr copy goroutine
+// has written the startup banner into syncBuf. It is stopped with the test.
 func startServer(t *testing.T, log *syncBuf, port int, env []string, args ...string) *exec.Cmd {
 	t.Helper()
 	srv := exec.Command(serverBin, args...)
@@ -146,7 +148,14 @@ func startServer(t *testing.T, log *syncBuf, port int, env []string, args ...str
 			t.Logf("server log:\n%s", log)
 		}
 	})
-	tryDial := func() bool {
+	ready := func() bool {
+		if log != nil {
+			s := log.String()
+			i := strings.Index(s, `msg="tunn.sh listening"`)
+			if i < 0 || strings.IndexByte(s[i:], '\n') < 0 {
+				return false
+			}
+		}
 		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err == nil {
 			c.Close()
@@ -154,7 +163,7 @@ func startServer(t *testing.T, log *syncBuf, port int, env []string, args ...str
 		}
 		return false
 	}
-	if tryDial() {
+	if ready() {
 		return srv
 	}
 	ticker := time.NewTicker(20 * time.Millisecond)
@@ -164,11 +173,11 @@ func startServer(t *testing.T, log *syncBuf, port int, env []string, args ...str
 	for {
 		select {
 		case <-ticker.C:
-			if tryDial() {
+			if ready() {
 				return srv
 			}
 		case <-timer.C:
-			if tryDial() {
+			if ready() {
 				return srv
 			}
 			t.Fatalf("server did not start:\n%s", log)
