@@ -21,10 +21,13 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
+        val data = message.data
+        if (data.isEmpty()) return
 
+        val store = PushKeyStore(applicationContext)
         if (handleLiveSummaryMessage(
-                data = message.data,
-                store = PushKeyStore(applicationContext),
+                data = data,
+                store = store,
                 show = { summary ->
                     TunnNotificationHelper.showLiveSummaryNotification(
                         context = applicationContext,
@@ -43,29 +46,18 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
             return
         }
 
-        val dismiss = PushAlertDismiss.fromFcmData(message.data)
-        if (dismiss != null) {
-            val store = PushKeyStore(applicationContext)
-            val keychain = store.readKeychain() ?: return
-            if (!verifyAlertDismiss(dismiss, keychain)) return
-
-            // Atomically record the tombstone and remove any queued inbox entry
-            // so a concurrent alert delivery cannot race between steps.
-            val record = DismissedPushAlert.from(dismiss)
-            store.recordDismissAndRemoveAlert(record)
-            TunnNotificationHelper.removeDeliveredNotificationsForDismiss(
-                applicationContext,
-                dismiss,
+        if (handleDismissMessage(
+                data = data,
+                store = store,
+                isAppForeground = TunnPushBridge.isAppForeground,
+                removeDeliveredNotifications = { TunnNotificationHelper.removeDeliveredNotificationsForDismiss(applicationContext, it) },
+                onDismissInForeground = TunnPushBridge::emitAlertDismiss,
             )
-            if (TunnPushBridge.isAppForeground) {
-                TunnPushBridge.emitAlertDismiss(record)
-            }
-            return
-        }
+        ) return
 
         handleAlertMessage(
-            data = message.data,
-            store = PushKeyStore(applicationContext),
+            data = data,
+            store = store,
             isAppForeground = TunnPushBridge.isAppForeground,
             onDeliveredInForeground = { TunnPushBridge.emitDeliveredAlert() },
             showNotification = { envelope, presentation ->
@@ -104,6 +96,24 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
             return true
         }
 
+        /** Processes a host-signed alert dismissal; returns `true` for any parsed dismiss payload. */
+        internal fun handleDismissMessage(
+            data: Map<String, String>,
+            store: PushKeyStore,
+            isAppForeground: Boolean,
+            removeDeliveredNotifications: (PushAlertDismiss) -> Unit,
+            onDismissInForeground: (DismissedPushAlert) -> Unit,
+        ): Boolean {
+            val dismiss = PushAlertDismiss.fromFcmData(data) ?: return false
+            val keychain = store.readKeychain() ?: return true
+            if (!verifyAlertDismiss(dismiss, keychain)) return true
+            val record = DismissedPushAlert.from(dismiss)
+            store.recordDismissAndRemoveAlert(record)
+            removeDeliveredNotifications(dismiss)
+            if (isAppForeground) onDismissInForeground(record)
+            return true
+        }
+
         /**
          * Processes an incoming FCM data map as an encrypted alert envelope
          * using [store] (supporting both hardware-backed P-256 `hwKeyId` and
@@ -134,13 +144,12 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
                     agent = presentation.agent,
                     snippet = presentation.snippet ?: "",
                 )
-                if (!store.enqueueAlertIfNotDismissed(delivered)) {
-                    return true
-                }
-                if (isAppForeground) {
-                    onDeliveredInForeground()
-                } else {
-                    showNotification(envelope, presentation)
+                when (store.enqueueAlertIfNotDismissed(delivered)) {
+                    EnqueueAlertResult.ALREADY_DISMISSED -> return true
+                    EnqueueAlertResult.ENQUEUED ->
+                        if (isAppForeground) onDeliveredInForeground() else showNotification(envelope, presentation)
+                    EnqueueAlertResult.PERSIST_FAILED ->
+                        if (!isAppForeground) showNotification(envelope, presentation)
                 }
             } else {
                 if (!store.containsDismissed(

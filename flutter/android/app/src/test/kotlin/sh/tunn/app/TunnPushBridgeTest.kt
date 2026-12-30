@@ -120,7 +120,7 @@ class TunnPushBridgeTest {
         val store = inMemoryPushKeyStore()
         store.writeKeychainData("secret".toByteArray(Charsets.UTF_8))
         store.setLiveActivityEnabled(true)
-        store.enqueueAlert(
+        store.enqueueAlertIfNotDismissed(
             DeliveredPushAlert(
                 id = "a1",
                 room = "room-1",
