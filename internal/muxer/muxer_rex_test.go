@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -1599,4 +1601,266 @@ func TestRexStreamReportWriteDoesNotClaimOwnership(t *testing.T) {
 		t.Fatalf("input Write: %v", err)
 	}
 	assertRexCallOrder(t, fs.RecordedCalls(), "own_take", "com.superlogical.terminal.write")
+}
+
+func TestRexHubRefreshSessionConcurrentBlockEventsRace(t *testing.T) {
+	fs := newFakeRexServer(t)
+	fs.AddSession(&muxertest.FakeRexSession{
+		SessionID: "session:race",
+		Label:     "race",
+		Revision:  1,
+		Blocks: []*muxertest.FakeRexBlock{
+			{BlockID: "block:1", Label: "shell-1", CreatorName: rexTerminalCreator},
+			{BlockID: "block:2", Label: "shell-2", CreatorName: rexTerminalCreator},
+		},
+	})
+
+	ctx := context.Background()
+	hub := rexHubFor(fs.SockPath)
+	hc, err := hub.ensureConnected(ctx)
+	if err != nil {
+		t.Fatalf("ensureConnected: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Tight storm of all block_event mutations on existing blocks in the session.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			bid := "block:1"
+			if i%2 == 1 {
+				bid = "block:2"
+			}
+			recID := fmt.Sprintf("rec-%d", i%8)
+			hc.handleBlockEvent(bid, "program_status_changed", json.RawMessage(fmt.Sprintf(
+				`{"id":%q,"record":{"state":"working","msg":"iter %d","progress":%d}}`,
+				recID, i, i%101,
+			)))
+			hc.handleBlockEvent(bid, "title_changed", json.RawMessage(fmt.Sprintf(
+				`{"title":"title-%d","owner":{"kind":"program"}}`, i,
+			)))
+			hc.handleBlockEvent(bid, "process_changed", json.RawMessage(fmt.Sprintf(
+				`{"foreground":{"name":"proc-%d","cwd":"/tmp"}}`, i,
+			)))
+			hc.handleBlockEvent(bid, "pwd_changed", json.RawMessage(fmt.Sprintf(
+				`{"pwd":"file://host/tmp/dir-%d"}`, i,
+			)))
+			hc.handleBlockEvent(bid, "program_status_removed", json.RawMessage(fmt.Sprintf(
+				`{"ids":[%q]}`, fmt.Sprintf("rec-%d", (i+4)%8),
+			)))
+		}
+	}()
+
+	const refreshes = 30
+	for i := 0; i < refreshes; i++ {
+		if err := hub.refreshSession(ctx, hc.ctrl, "session:race", ""); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("refreshSession #%d: %v", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	tabs, _, err := hub.Tabs(ctx, Query{})
+	if err != nil {
+		t.Fatalf("Tabs: %v", err)
+	}
+	if len(tabs) != 2 {
+		t.Fatalf("len(tabs) = %d, want 2", len(tabs))
+	}
+}
+
+func TestRexHubRefreshSessionMidRPCPreservationAndRevisionGuard(t *testing.T) {
+	fs := newFakeRexServer(t)
+	fs.AddSession(&muxertest.FakeRexSession{
+		SessionID: "session:1",
+		Label:     "main",
+		Revision:  2,
+		Blocks: []*muxertest.FakeRexBlock{
+			{BlockID: "block:keep", Label: "shell-old", WindowLabel: "win-old", CreatorName: rexTerminalCreator},
+			{BlockID: "block:gone", Label: "ephemeral", WindowLabel: "win-gone", CreatorName: rexTerminalCreator},
+		},
+	})
+
+	ctx := context.Background()
+	hub := rexHubFor(fs.SockPath)
+	hc, err := hub.ensureConnected(ctx)
+	if err != nil {
+		t.Fatalf("ensureConnected: %v", err)
+	}
+	fs.ClearCalls()
+
+	inViewRPC := make(chan struct{})
+	releaseViewRPC := make(chan struct{})
+	fs.SetRPCHook(func(_, method string, payload map[string]any) (bool, any, any) {
+		switch method {
+		case "session.view":
+			close(inViewRPC)
+			<-releaseViewRPC
+			return true, map[string]any{
+				"revision":   3,
+				"session_id": "session:1",
+				"label":      "main-renamed",
+				"windows": []any{
+					map[string]any{
+						"window_id": "window:1",
+						"label":     "win-new",
+						"layers": []any{map[string]any{
+							"blocks": []any{
+								map[string]any{"block_id": "block:keep", "label": "shell-new", "creator_name": rexTerminalCreator},
+								map[string]any{"block_id": "block:gone", "label": "ephemeral", "creator_name": rexTerminalCreator},
+								map[string]any{"block_id": "block:fresh", "label": "fresh", "creator_name": rexTerminalCreator},
+							},
+						}},
+					},
+				},
+			}, nil
+		case "com.superlogical.terminal.title":
+			if payload["block_id"] == "block:fresh" {
+				return true, map[string]any{"title": "fresh-title"}, nil
+			}
+		case "com.superlogical.terminal.process":
+			if payload["block_id"] == "block:fresh" {
+				return true, map[string]any{}, nil
+			}
+		case "com.superlogical.terminal.program_status":
+			if payload["block_id"] == "block:fresh" {
+				return true, map[string]any{"records": []any{}}, nil
+			}
+		}
+		return false, nil, nil
+	})
+
+	refreshErr := make(chan error, 1)
+	go func() {
+		refreshErr <- hub.refreshSession(ctx, hc.ctrl, "session:1", "")
+	}()
+
+	select {
+	case <-inViewRPC:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for session.view RPC")
+	}
+
+	// Mutate block:keep and remove block:gone while session.view is in flight.
+	hc.handleBlockEvent("block:keep", "title_changed", json.RawMessage(`{"title":"mid-rpc-title"}`))
+	hc.handleBlockEvent("block:keep", "program_status_changed", json.RawMessage(
+		`{"id":"agent","record":{"state":"working","msg":"building"}}`,
+	))
+	hub.removeBlock("block:gone")
+
+	close(releaseViewRPC)
+	if err := <-refreshErr; err != nil {
+		t.Fatalf("refreshSession: %v", err)
+	}
+
+	// Known blocks must NOT re-fetch metadata; only block:fresh should.
+	for _, c := range fs.RecordedCalls() {
+		if c.Method == "com.superlogical.terminal.title" ||
+			c.Method == "com.superlogical.terminal.process" ||
+			c.Method == "com.superlogical.terminal.program_status" {
+			if bid, _ := c.Payload["block_id"].(string); bid != "block:fresh" {
+				t.Errorf("unexpected metadata RPC %s for known block %q", c.Method, bid)
+			}
+		}
+	}
+
+	hub.mu.Lock()
+	hs := hub.sessionMap["session:1"]
+	keep := hub.blocks["block:keep"]
+	_, goneExists := hub.blocks["block:gone"]
+	fresh := hub.blocks["block:fresh"]
+	var keepTitle, keepLabel, keepWinLabel, keepStatusState, keepStatusMsg, freshTitle, sessLabel string
+	var sessRev int64
+	var blockCount int
+	if hs != nil {
+		sessLabel = hs.label
+		sessRev = hs.revision
+		blockCount = len(hs.blocks)
+	}
+	if keep != nil {
+		keepTitle = keep.title
+		keepLabel = keep.label
+		keepWinLabel = keep.windowLabel
+		if rec, ok := keep.records["agent"]; ok {
+			keepStatusState = rec.State
+			keepStatusMsg = rec.Msg
+		}
+	}
+	if fresh != nil {
+		freshTitle = fresh.title
+	}
+	hub.mu.Unlock()
+
+	if goneExists {
+		t.Fatal("removed block:gone was resurrected by in-flight refreshSession")
+	}
+	if blockCount != 2 {
+		t.Fatalf("session block count = %d, want 2 (block:keep + block:fresh)", blockCount)
+	}
+	if sessLabel != "main-renamed" || sessRev != 3 {
+		t.Errorf("session = (label=%q, rev=%d), want (main-renamed, 3)", sessLabel, sessRev)
+	}
+	if keepTitle != "mid-rpc-title" {
+		t.Errorf("block:keep title = %q, want mid-rpc-title", keepTitle)
+	}
+	if keepStatusState != "working" || keepStatusMsg != "building" {
+		t.Errorf("block:keep status = (%q, %q), want (working, building)", keepStatusState, keepStatusMsg)
+	}
+	if keepLabel != "shell-new" || keepWinLabel != "win-new" {
+		t.Errorf("block:keep labels = (%q, %q), want (shell-new, win-new)", keepLabel, keepWinLabel)
+	}
+	if freshTitle != "fresh-title" {
+		t.Errorf("block:fresh title = %q, want fresh-title", freshTitle)
+	}
+
+	// A stale older revision from refreshSession must not overwrite revision 3.
+	fs.SetRPCHook(func(_, method string, _ map[string]any) (bool, any, any) {
+		if method == "session.view" {
+			return true, map[string]any{
+				"revision":   2,
+				"session_id": "session:1",
+				"label":      "stale-label",
+				"windows": []any{
+					map[string]any{
+						"window_id": "window:1",
+						"label":     "win-stale",
+						"layers": []any{map[string]any{
+							"blocks": []any{
+								map[string]any{"block_id": "block:keep", "label": "shell-stale", "creator_name": rexTerminalCreator},
+							},
+						}},
+					},
+				},
+			}, nil
+		}
+		return false, nil, nil
+	})
+
+	if err := hub.refreshSession(ctx, hc.ctrl, "session:1", ""); err != nil {
+		t.Fatalf("stale refreshSession: %v", err)
+	}
+
+	hub.mu.Lock()
+	hs = hub.sessionMap["session:1"]
+	keep = hub.blocks["block:keep"]
+	gotRev := hs.revision
+	gotSessLabel := hs.label
+	gotKeepLabel := keep.label
+	gotBlockCount := len(hs.blocks)
+	hub.mu.Unlock()
+
+	if gotRev != 3 || gotSessLabel != "main-renamed" || gotKeepLabel != "shell-new" || gotBlockCount != 2 {
+		t.Errorf("stale revision overwrote state: rev=%d label=%q keepLabel=%q blocks=%d",
+			gotRev, gotSessLabel, gotKeepLabel, gotBlockCount)
+	}
 }

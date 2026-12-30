@@ -73,18 +73,21 @@ func (h *rexHub) fullRefreshWithSessions(ctx context.Context, ctrl *rexControl, 
 
 func (h *rexHub) refreshSession(ctx context.Context, ctrl *rexControl, sessionID, label string) error {
 	h.mu.Lock()
-	existing := make(map[string]*rexHubBlock)
+	var known map[string]struct{}
 	if cur, ok := h.sessionMap[sessionID]; ok {
 		if label == "" {
 			label = cur.label
 		}
-		for _, b := range cur.blocks {
-			existing[b.blockID] = b
+		if len(cur.blocks) > 0 {
+			known = make(map[string]struct{}, len(cur.blocks))
+			for _, b := range cur.blocks {
+				known[b.blockID] = struct{}{}
+			}
 		}
 	}
 	h.mu.Unlock()
 
-	hs, err := h.fetchSession(ctx, ctrl, sessionID, label, existing)
+	hs, err := h.fetchSession(ctx, ctrl, sessionID, label, known)
 	if err != nil {
 		if isRexBadRequest(err) {
 			h.removeSession(sessionID)
@@ -94,7 +97,29 @@ func (h *rexHub) refreshSession(ctx context.Context, ctrl *rexControl, sessionID
 	}
 
 	h.mu.Lock()
-	if old, ok := h.sessionMap[sessionID]; ok {
+	old, hadOld := h.sessionMap[sessionID]
+	if hadOld && hs.revision > 0 && old.revision > hs.revision {
+		h.mu.Unlock()
+		return nil
+	}
+
+	kept := hs.blocks[:0]
+	for _, b := range hs.blocks {
+		if live, ok := h.blocks[b.blockID]; ok && live.sessionID == sessionID {
+			live.label = b.label
+			live.windowLabel = b.windowLabel
+			live.creatorName = b.creatorName
+			kept = append(kept, live)
+			continue
+		}
+		if _, wasKnown := known[b.blockID]; wasKnown {
+			continue
+		}
+		kept = append(kept, b)
+	}
+	hs.blocks = kept
+
+	if hadOld {
 		for _, b := range old.blocks {
 			delete(h.blocks, b.blockID)
 		}
@@ -109,7 +134,7 @@ func (h *rexHub) refreshSession(ctx context.Context, ctrl *rexControl, sessionID
 	return nil
 }
 
-func (h *rexHub) fetchSession(ctx context.Context, ctrl *rexControl, sessionID, fallbackLabel string, existing map[string]*rexHubBlock) (*rexHubSession, error) {
+func (h *rexHub) fetchSession(ctx context.Context, ctrl *rexControl, sessionID, fallbackLabel string, known map[string]struct{}) (*rexHubSession, error) {
 	raw, err := ctrl.Call(ctx, "session.view", map[string]any{"session_id": sessionID})
 	if err != nil {
 		return nil, err
@@ -131,14 +156,6 @@ func (h *rexHub) fetchSession(ctx context.Context, ctrl *rexControl, sessionID, 
 				if b.BlockID == "" {
 					continue
 				}
-				if prev, ok := existing[b.BlockID]; ok {
-					cp := cloneRexHubBlock(prev)
-					cp.label = b.Label
-					cp.windowLabel = w.Label
-					cp.creatorName = b.CreatorName
-					hs.blocks = append(hs.blocks, cp)
-					continue
-				}
 				hb := &rexHubBlock{
 					sessionID:   sessionID,
 					blockID:     b.BlockID,
@@ -147,7 +164,7 @@ func (h *rexHub) fetchSession(ctx context.Context, ctrl *rexControl, sessionID, 
 					creatorName: b.CreatorName,
 				}
 				hs.blocks = append(hs.blocks, hb)
-				if b.CreatorName == "" || b.CreatorName == rexTerminalCreator {
+				if _, ok := known[b.BlockID]; !ok && (b.CreatorName == "" || b.CreatorName == rexTerminalCreator) {
 					toFetch = append(toFetch, hb)
 				}
 			}
@@ -232,30 +249,6 @@ func (h *rexHub) fetchBlockMetadata(ctx context.Context, ctrl *rexControl, b *re
 		}
 	}()
 	wg.Wait()
-}
-
-func cloneRexHubBlock(b *rexHubBlock) *rexHubBlock {
-	cp := *b
-	if b.titleOwner != nil {
-		ow := *b.titleOwner
-		cp.titleOwner = &ow
-	}
-	if b.foreground != nil {
-		fg := *b.foreground
-		cp.foreground = &fg
-	}
-	if b.child != nil {
-		ch := *b.child
-		cp.child = &ch
-	}
-	if len(b.records) > 0 {
-		cp.records = make(map[string]rexProgramStatusRecord, len(b.records))
-		for k, v := range b.records {
-			v.Progress = CloneUint8(v.Progress)
-			cp.records[k] = v
-		}
-	}
-	return &cp
 }
 
 func (h *rexHub) removeSession(sessionID string) {
