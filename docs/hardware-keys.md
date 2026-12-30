@@ -19,16 +19,33 @@ Create a key in Secretive **without** checking *Require Authentication*:
   (`ssh <peer>.tunn`), `tunn up`, `tunn expose`, and local AI agents all work
   without prompt fatigue.
 
+Export the public key once to `~/.ssh/tunn_secretive.pub` (if Secretive holds
+multiple keys, keep only the desired key's line in `~/.ssh/tunn_secretive.pub`,
+or copy that key's public key from Secretive):
+
+```sh
+SSH_AUTH_SOCK=~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh \
+  ssh-add -L > ~/.ssh/tunn_secretive.pub
+```
+
+Point `~/.ssh/config` at the exported `.pub` file and Secretive's agent socket:
+
 ```sshconfig
 Host tunn.sh *.tunn
   IdentityAgent ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
-  IdentityFile ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/PublicKeys/<key-id>.pub
+  IdentityFile ~/.ssh/tunn_secretive.pub
   IdentitiesOnly yes
 ```
 
-If Secretive holds multiple keys (for example, both a silent key and a Touch ID
-key), always pin the `.pub` file with `IdentityFile` and `IdentitiesOnly yes`
-so agent key ordering never unexpectedly triggers the Touch ID key.
+Exporting the `.pub` file outside `~/Library/Containers/` avoids macOS App
+Container TCC blocking terminals (such as Ghostty), IDE terminals, or
+background tools like `tunn` from reading
+`~/Library/Containers/.../PublicKeys/*.pub` (`Operation not permitted`), while
+the exported `~/.ssh/tunn_secretive.pub` and Secretive's `IdentityAgent` socket
+work across all terminals without TCC errors. If Secretive holds multiple keys
+(for example, both a silent key and a Touch ID key), pinning that single `.pub`
+file with `IdentityFile` and `IdentitiesOnly yes` also ensures agent key
+ordering never unexpectedly triggers the Touch ID key.
 
 > **What about Touch ID-gated keys?** Using a Touch ID key in Secretive is
 > possible, but avoiding prompt fatigue across `ssh tunn.sh info`,
@@ -42,7 +59,7 @@ so agent key ordering never unexpectedly triggers the Touch ID key.
 > ```sshconfig
 > Host tunn.sh *.tunn
 >   IdentityAgent ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
->   IdentityFile ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/PublicKeys/<key-id>.pub
+>   IdentityFile ~/.ssh/tunn_secretive.pub
 >   IdentitiesOnly yes
 >   ControlMaster auto
 >   ControlPath ~/.ssh/cm-%C
