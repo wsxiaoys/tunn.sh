@@ -346,4 +346,337 @@ final class ShareStagingTests: XCTestCase {
       )
     }
   }
+
+  func testDeduplicateFileNameReservesManifestJSON() {
+    var emptyUsed: Set<String> = []
+    XCTAssertEqual(
+      ShareStaging.deduplicateFileName("manifest.json", usedNames: &emptyUsed),
+      "manifest_2.json"
+    )
+    XCTAssertEqual(
+      ShareStaging.deduplicateFileName("manifest.json", usedNames: &emptyUsed),
+      "manifest_3.json"
+    )
+
+    var upperUsed: Set<String> = []
+    XCTAssertEqual(
+      ShareStaging.deduplicateFileName("MANIFEST.JSON", usedNames: &upperUsed),
+      "MANIFEST_2.JSON"
+    )
+
+    var preCollidingUsed: Set<String> = ["manifest_2.json"]
+    XCTAssertEqual(
+      ShareStaging.deduplicateFileName("manifest.json", usedNames: &preCollidingUsed),
+      "manifest_3.json"
+    )
+  }
+
+  private func makeTempDirectory() throws -> URL {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent(
+      "tunn-share-staging-tests-\(UUID().uuidString)",
+      isDirectory: true
+    )
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    addTeardownBlock {
+      try? FileManager.default.removeItem(at: dir)
+    }
+    return dir
+  }
+
+  func testCopyRegularFileToTempCopiesRegularFileAndDereferencesSymlink() throws {
+    let fm = FileManager.default
+    let rootDir = try makeTempDirectory()
+    let sourceDir = rootDir.appendingPathComponent("source", isDirectory: true)
+    let batchDir = rootDir.appendingPathComponent("batch", isDirectory: true)
+    try fm.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
+
+    let payload = Data("hello share staging".utf8)
+    let regularFile = sourceDir.appendingPathComponent("note.txt")
+    try payload.write(to: regularFile)
+
+    // Regular file at exact boundary succeeds.
+    let regularResult = ShareStaging.copyRegularFileToTemp(
+      from: regularFile,
+      into: batchDir,
+      maxBytes: Int64(payload.count)
+    )
+    guard case .copied(let regularTempURL, let regularSize) = regularResult else {
+      return XCTFail("expected .copied for regular file, got \(regularResult)")
+    }
+    XCTAssertEqual(regularSize, Int64(payload.count))
+    XCTAssertEqual(try Data(contentsOf: regularTempURL), payload)
+    let regularAttrs = try fm.attributesOfItem(atPath: regularTempURL.path)
+    XCTAssertEqual(regularAttrs[.type] as? FileAttributeType, .typeRegular)
+
+    // Valid symlink to regular file dereferences and copies regular file bytes (not a symlink).
+    let linkToRegular = sourceDir.appendingPathComponent("alias.txt")
+    try fm.createSymbolicLink(at: linkToRegular, withDestinationURL: regularFile)
+    let symlinkResult = ShareStaging.copyRegularFileToTemp(
+      from: linkToRegular,
+      into: batchDir,
+      maxBytes: Int64(payload.count)
+    )
+    guard case .copied(let symlinkTempURL, let symlinkSize) = symlinkResult else {
+      return XCTFail("expected .copied for valid symlink to regular file, got \(symlinkResult)")
+    }
+    XCTAssertEqual(symlinkSize, Int64(payload.count))
+    XCTAssertEqual(try Data(contentsOf: symlinkTempURL), payload)
+    let copiedLinkAttrs = try fm.attributesOfItem(atPath: symlinkTempURL.path)
+    XCTAssertEqual(
+      copiedLinkAttrs[.type] as? FileAttributeType,
+      .typeRegular,
+      "copied temp file must be a regular file, never a symlink"
+    )
+  }
+
+  func testCopyRegularFileToTempRejectsUnsafeOrOversizedAndMarksMissingUnavailable() throws {
+    let fm = FileManager.default
+    let rootDir = try makeTempDirectory()
+    let sourceDir = rootDir.appendingPathComponent("source", isDirectory: true)
+    let batchDir = rootDir.appendingPathComponent("batch", isDirectory: true)
+    try fm.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
+
+    let maxCap: Int64 = 16
+    let oversizedFile = sourceDir.appendingPathComponent("big.bin")
+    try Data(repeating: 0xAB, count: 17).write(to: oversizedFile)
+    XCTAssertEqual(
+      ShareStaging.copyRegularFileToTemp(from: oversizedFile, into: batchDir, maxBytes: maxCap),
+      .rejected
+    )
+
+    let linkToOversized = sourceDir.appendingPathComponent("big-link.bin")
+    try fm.createSymbolicLink(at: linkToOversized, withDestinationURL: oversizedFile)
+    XCTAssertEqual(
+      ShareStaging.copyRegularFileToTemp(from: linkToOversized, into: batchDir, maxBytes: maxCap),
+      .rejected
+    )
+
+    let subDir = sourceDir.appendingPathComponent("folder", isDirectory: true)
+    try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+    XCTAssertEqual(
+      ShareStaging.copyRegularFileToTemp(from: subDir, into: batchDir, maxBytes: maxCap),
+      .rejected
+    )
+
+    let linkToDir = sourceDir.appendingPathComponent("folder-link")
+    try fm.createSymbolicLink(at: linkToDir, withDestinationURL: subDir)
+    XCTAssertEqual(
+      ShareStaging.copyRegularFileToTemp(from: linkToDir, into: batchDir, maxBytes: maxCap),
+      .rejected
+    )
+
+    let brokenLink = sourceDir.appendingPathComponent("broken-link")
+    try fm.createSymbolicLink(
+      atPath: brokenLink.path,
+      withDestinationPath: sourceDir.appendingPathComponent("nonexistent.txt").path
+    )
+    XCTAssertEqual(
+      ShareStaging.copyRegularFileToTemp(from: brokenLink, into: batchDir, maxBytes: maxCap),
+      .rejected
+    )
+
+    let loopA = sourceDir.appendingPathComponent("loop-a")
+    let loopB = sourceDir.appendingPathComponent("loop-b")
+    try fm.createSymbolicLink(atPath: loopA.path, withDestinationPath: loopB.path)
+    try fm.createSymbolicLink(atPath: loopB.path, withDestinationPath: loopA.path)
+    XCTAssertEqual(
+      ShareStaging.copyRegularFileToTemp(from: loopA, into: batchDir, maxBytes: maxCap),
+      .rejected
+    )
+
+    let missingFile = sourceDir.appendingPathComponent("missing.txt")
+    XCTAssertEqual(
+      ShareStaging.copyRegularFileToTemp(from: missingFile, into: batchDir, maxBytes: maxCap),
+      .unavailable
+    )
+
+    let remaining = try fm.contentsOfDirectory(atPath: batchDir.path)
+    XCTAssertTrue(remaining.isEmpty, "rejected/unavailable copies must not leave temp files: \(remaining)")
+  }
+
+  func testFinalizeStagedFileMovesComputesMetadataAndCleansUpOnMoveFailure() throws {
+    let fm = FileManager.default
+    let batchDir = try makeTempDirectory()
+    var usedNames: Set<String> = []
+
+    let tempImage = batchDir.appendingPathComponent(".tmp_image")
+    let imageBytes = Data([0x89, 0x50, 0x4E, 0x47])
+    try imageBytes.write(to: tempImage)
+
+    let imageAttachment = try XCTUnwrap(
+      ShareStaging.finalizeStagedFile(
+        tempURL: tempImage,
+        rawName: "photo.png",
+        sizeBytes: Int64(imageBytes.count),
+        batchDir: batchDir,
+        index: 0,
+        preferredType: nil,
+        forceImage: false,
+        usedNames: &usedNames
+      )
+    )
+    XCTAssertEqual(imageAttachment.fileName, "photo.png")
+    XCTAssertEqual(imageAttachment.relativePath, "photo.png")
+    XCTAssertEqual(imageAttachment.sizeBytes, Int64(imageBytes.count))
+    XCTAssertEqual(imageAttachment.mimeType, "image/png")
+    XCTAssertTrue(imageAttachment.isImage)
+    XCTAssertFalse(fm.fileExists(atPath: tempImage.path))
+    XCTAssertTrue(fm.fileExists(atPath: batchDir.appendingPathComponent("photo.png").path))
+
+    // Sharing manifest.json is deduplicated to manifest_2.json and never overwrites manifest.json.
+    let tempManifest = batchDir.appendingPathComponent(".tmp_manifest")
+    try Data("{}".utf8).write(to: tempManifest)
+    let manifestAttachment = try XCTUnwrap(
+      ShareStaging.finalizeStagedFile(
+        tempURL: tempManifest,
+        rawName: "manifest.json",
+        sizeBytes: 2,
+        batchDir: batchDir,
+        index: 1,
+        preferredType: .json,
+        forceImage: false,
+        usedNames: &usedNames
+      )
+    )
+    XCTAssertEqual(manifestAttachment.fileName, "manifest_2.json")
+    XCTAssertEqual(manifestAttachment.relativePath, "manifest_2.json")
+    XCTAssertEqual(manifestAttachment.mimeType, "application/json")
+    XCTAssertFalse(manifestAttachment.isImage)
+
+    // forceImage marks non-image extension as image.
+    let tempForced = batchDir.appendingPathComponent(".tmp_forced")
+    try Data([0x01, 0x02]).write(to: tempForced)
+    let forcedAttachment = try XCTUnwrap(
+      ShareStaging.finalizeStagedFile(
+        tempURL: tempForced,
+        rawName: "raw.bin",
+        sizeBytes: 2,
+        batchDir: batchDir,
+        index: 2,
+        preferredType: nil,
+        forceImage: true,
+        usedNames: &usedNames
+      )
+    )
+    XCTAssertTrue(forcedAttachment.isImage)
+
+    // Move failure (destination already exists on disk without being in usedNames) must clean up tempURL.
+    let existingDest = batchDir.appendingPathComponent("collision.txt")
+    try Data("existing".utf8).write(to: existingDest)
+    let tempCollision = batchDir.appendingPathComponent(".tmp_collision")
+    try Data("incoming".utf8).write(to: tempCollision)
+    var freshUsed: Set<String> = []
+    XCTAssertNil(
+      ShareStaging.finalizeStagedFile(
+        tempURL: tempCollision,
+        rawName: "collision.txt",
+        sizeBytes: 8,
+        batchDir: batchDir,
+        index: 0,
+        preferredType: .plainText,
+        forceImage: false,
+        usedNames: &freshUsed
+      )
+    )
+    XCTAssertFalse(
+      fm.fileExists(atPath: tempCollision.path),
+      "finalizeStagedFile must remove tempURL on moveItem failure"
+    )
+  }
+
+  func testResolveStagedAttachmentURLValidatesRegularFilesAndBlocksAttacks() throws {
+    let fm = FileManager.default
+    let rootDir = try makeTempDirectory()
+    let realBatchDir = rootDir.appendingPathComponent("batch", isDirectory: true)
+    let outsideDir = rootDir.appendingPathComponent("outside", isDirectory: true)
+    try fm.createDirectory(at: realBatchDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+
+    let regularBytes = Data("safe attachment".utf8)
+    let regularFile = realBatchDir.appendingPathComponent("doc.txt")
+    try regularBytes.write(to: regularFile)
+
+    // Direct batchDir succeeds.
+    let resolved = try XCTUnwrap(
+      ShareStaging.resolveStagedAttachmentURL(
+        relativePath: "doc.txt",
+        in: realBatchDir,
+        maxBytes: Int64(regularBytes.count)
+      )
+    )
+    XCTAssertEqual(resolved.sizeBytes, Int64(regularBytes.count))
+    XCTAssertEqual(
+      resolved.url.resolvingSymlinksInPath().standardizedFileURL,
+      regularFile.resolvingSymlinksInPath().standardizedFileURL
+    )
+
+    // Accessing through a symlinked parent directory (like /tmp -> /private/tmp) succeeds.
+    let symlinkBatchDir = rootDir.appendingPathComponent("batch-link", isDirectory: true)
+    try fm.createSymbolicLink(at: symlinkBatchDir, withDestinationURL: realBatchDir)
+    let resolvedViaSymlinkParent = try XCTUnwrap(
+      ShareStaging.resolveStagedAttachmentURL(
+        relativePath: "doc.txt",
+        in: symlinkBatchDir,
+        maxBytes: Int64(regularBytes.count)
+      )
+    )
+    XCTAssertEqual(resolvedViaSymlinkParent.sizeBytes, Int64(regularBytes.count))
+    XCTAssertEqual(
+      resolvedViaSymlinkParent.url.resolvingSymlinksInPath().standardizedFileURL,
+      regularFile.resolvingSymlinksInPath().standardizedFileURL
+    )
+
+    // Rejects manifest.json (case-insensitively) even when it exists on disk.
+    try Data("{}".utf8).write(to: realBatchDir.appendingPathComponent("manifest.json"))
+    XCTAssertNil(ShareStaging.resolveStagedAttachmentURL(relativePath: "manifest.json", in: realBatchDir))
+    XCTAssertNil(ShareStaging.resolveStagedAttachmentURL(relativePath: "MANIFEST.JSON", in: realBatchDir))
+
+    // Rejects traversal, separators, dot segments, empty string, and NUL bytes.
+    let outsideSecret = outsideDir.appendingPathComponent("secret.txt")
+    try Data("secret".utf8).write(to: outsideSecret)
+    for badPath in ["", ".", "..", "../outside/secret.txt", "a/b.txt", "a\\b.txt", "doc\0.txt"] {
+      XCTAssertNil(
+        ShareStaging.resolveStagedAttachmentURL(relativePath: badPath, in: realBatchDir),
+        "must reject unsafe relativePath: \(badPath)"
+      )
+    }
+
+    // Rejects leaf symlink inside batchDir pointing outside batchDir.
+    let escapingLink = realBatchDir.appendingPathComponent("escape.txt")
+    try fm.createSymbolicLink(at: escapingLink, withDestinationURL: outsideSecret)
+    XCTAssertNil(ShareStaging.resolveStagedAttachmentURL(relativePath: "escape.txt", in: realBatchDir))
+
+    // Rejects leaf symlink inside batchDir even when pointing to a regular file inside batchDir.
+    let internalLink = realBatchDir.appendingPathComponent("internal-link.txt")
+    try fm.createSymbolicLink(at: internalLink, withDestinationURL: regularFile)
+    XCTAssertNil(ShareStaging.resolveStagedAttachmentURL(relativePath: "internal-link.txt", in: realBatchDir))
+
+    // Rejects broken leaf symlink and missing files inside batchDir.
+    let brokenLeafLink = realBatchDir.appendingPathComponent("broken-leaf.txt")
+    try fm.createSymbolicLink(
+      atPath: brokenLeafLink.path,
+      withDestinationPath: realBatchDir.appendingPathComponent("missing-target.txt").path
+    )
+    XCTAssertNil(ShareStaging.resolveStagedAttachmentURL(relativePath: "broken-leaf.txt", in: realBatchDir))
+    XCTAssertNil(ShareStaging.resolveStagedAttachmentURL(relativePath: "does-not-exist.txt", in: realBatchDir))
+
+    // Rejects subdirectory inside batchDir.
+    let nestedDir = realBatchDir.appendingPathComponent("subdir", isDirectory: true)
+    try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+    XCTAssertNil(ShareStaging.resolveStagedAttachmentURL(relativePath: "subdir", in: realBatchDir))
+
+    // Rejects oversized file inside batchDir.
+    let oversizedFile = realBatchDir.appendingPathComponent("huge.bin")
+    try Data(repeating: 0x01, count: 32).write(to: oversizedFile)
+    XCTAssertNil(
+      ShareStaging.resolveStagedAttachmentURL(
+        relativePath: "huge.bin",
+        in: realBatchDir,
+        maxBytes: 16
+      )
+    )
+  }
 }
