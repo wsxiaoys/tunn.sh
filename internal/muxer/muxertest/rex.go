@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -95,9 +96,10 @@ func (c *fakeRexClient) pushEvent(ev map[string]any) error {
 // FakeRexServer is an in-process Rex Unix socket WebSocket server for
 // integration tests.
 type FakeRexServer struct {
-	SockPath string
-	ln       net.Listener
-	srv      *http.Server
+	SockPath      string
+	ln            net.Listener
+	srv           *http.Server
+	acceptedConns atomic.Int64
 
 	mu           sync.Mutex
 	nextClient   int
@@ -150,7 +152,14 @@ func NewFakeRexServerAt(t *testing.T, sockPath string) *FakeRexServer {
 	mux := http.NewServeMux()
 	mux.HandleFunc(rexControlRoute, fs.handleControl)
 	mux.HandleFunc(rexDataRoute, fs.handleData)
-	fs.srv = &http.Server{Handler: mux}
+	fs.srv = &http.Server{
+		Handler: mux,
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				fs.acceptedConns.Add(1)
+			}
+		},
+	}
 	go func() { _ = fs.srv.Serve(ln) }()
 
 	t.Cleanup(func() {
@@ -159,6 +168,12 @@ func NewFakeRexServerAt(t *testing.T, sockPath string) *FakeRexServer {
 		_ = ln.Close()
 	})
 	return fs
+}
+
+// AcceptedConns returns the total number of raw Unix socket connections
+// accepted by the fake server (including any non-WebSocket probe dials).
+func (fs *FakeRexServer) AcceptedConns() int64 {
+	return fs.acceptedConns.Load()
 }
 
 // CloseAllClients closes all connected control clients.

@@ -38,11 +38,9 @@ func (rexMuxer) AttachCmd() string { return "rex attach" }
 // unfocused window via session.new_window so an interactive proto attach has a
 // block to open. Always returns "" because rex attaches in-process.
 func (rexMuxer) ensureAttachUnit(ctx context.Context, q Query) (string, error) {
-	sock, err := rexEnsureSocket(ctx)
-	if err != nil {
-		return "", nil
-	}
-	_ = rexHubFor(sock).EnsureAttachUnit(ctx, q)
+	_ = rexWithSocket(ctx, true, func(sock string) error {
+		return rexHubFor(sock).EnsureAttachUnit(ctx, q)
+	})
 	return "", nil
 }
 
@@ -229,38 +227,50 @@ func rexBlockCwd(row rexSnapshotBlock) string {
 // sessions exist or the session has a custom name. Because rex's own focus is deliberately
 // dropped, Active simply follows the session's remembered pick (q.Unit).
 func (rexMuxer) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
-	sock, err := rexSocketPath()
+	var (
+		tabs []Tab
+		cwd  string
+	)
+	err := rexWithSocket(ctx, false, func(sock string) error {
+		var err error
+		tabs, cwd, err = rexHubFor(sock).Tabs(ctx, q)
+		return err
+	})
 	if err != nil {
 		return nil, "", err
 	}
-	return rexHubFor(sock).Tabs(ctx, q)
+	return tabs, cwd, nil
 }
 
 // source opens an in-process terminal stream for unit id (or $REX_BLOCK, or
 // the first block in the target session) over rex's local Unix socket.
 func (rexMuxer) Source(ctx context.Context, q Query, id string) (ProtoStream, error) {
-	sock, err := rexSocketPath()
-	if err != nil {
-		return nil, err
-	}
-	hub := rexHubFor(sock)
-	wantBlock := firstNonEmpty(id, q.Unit, envLookup("REX_BLOCK"))
-	wantSession := rexSessionFlag(q.Shell)
-	usedDefault := false
-	if wantBlock == "" {
-		if def := hub.DefaultAttachID(ctx, wantSession); def != "" {
-			wantBlock = def
-			usedDefault = true
+	var stream *rexStream
+	err := rexWithSocket(ctx, false, func(sock string) error {
+		hub := rexHubFor(sock)
+		wantBlock := firstNonEmpty(id, q.Unit, envLookup("REX_BLOCK"))
+		wantSession := rexSessionFlag(q.Shell)
+		usedDefault := false
+		if wantBlock == "" {
+			if def := hub.DefaultAttachID(ctx, wantSession); def != "" {
+				wantBlock = def
+				usedDefault = true
+			}
 		}
-	}
-	stream, err := openRexTarget(ctx, sock, wantSession, wantBlock)
-	if err != nil && usedDefault {
-		stream, err = openRexTarget(ctx, sock, wantSession, "")
-	}
+		s, err := openRexTarget(ctx, sock, wantSession, wantBlock)
+		if err != nil && usedDefault {
+			s, err = openRexTarget(ctx, sock, wantSession, "")
+		}
+		if err != nil {
+			return err
+		}
+		hub.NoteActive(s.blockID)
+		stream = s
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	hub.NoteActive(stream.blockID)
 	return stream, nil
 }
 
@@ -308,11 +318,19 @@ func (rexMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, e
 	if _, err := harnessCommand(opts.Harness, opts.Prompt); err != nil {
 		return q.Unit, err
 	}
-	sock, err := rexEnsureSocket(ctx)
+	next := q.Unit
+	err := rexWithSocket(ctx, true, func(sock string) error {
+		id, err := rexHubFor(sock).NewTab(ctx, q, opts)
+		if err != nil {
+			return err
+		}
+		next = id
+		return nil
+	})
 	if err != nil {
 		return q.Unit, err
 	}
-	return rexHubFor(sock).NewTab(ctx, q, opts)
+	return next, nil
 }
 
 // rexCreatedBlockID extracts the first created block ID from the JSON output
@@ -348,11 +366,16 @@ func rexCreatedBlockID(out []byte) string {
 // non-active block preserves q.Unit; closing the active block returns the
 // surviving neighbour block ID (or "" when no other block remains).
 func (rexMuxer) CloseTab(ctx context.Context, q Query, id string) (string, error) {
-	sock, err := rexSocketPath()
+	next := q.Unit
+	err := rexWithSocket(ctx, false, func(sock string) error {
+		var err error
+		next, err = rexHubFor(sock).CloseTab(ctx, q, id)
+		return err
+	})
 	if err != nil {
 		return q.Unit, err
 	}
-	return rexHubFor(sock).CloseTab(ctx, q, id)
+	return next, nil
 }
 
 // fallbackUnit implements unitFallbacker: when the currently attached rex
@@ -360,19 +383,28 @@ func (rexMuxer) CloseTab(ctx context.Context, q Query, id string) (string, error
 // return a surviving block so runProto stays attached instead of dropping the
 // SSH session.
 func (rexMuxer) FallbackUnit(ctx context.Context, q Query, closedUnit string) string {
-	sock, err := rexSocketPath()
-	if err != nil {
+	var next string
+	if err := rexWithSocket(ctx, false, func(sock string) error {
+		var err error
+		next, err = rexHubFor(sock).fallbackUnit(ctx, q, closedUnit)
+		return err
+	}); err != nil {
 		return ""
 	}
-	return rexHubFor(sock).FallbackUnit(ctx, q, closedUnit)
+	return next
 }
 
 // CaptureScreen implements ScreenCapturer via rexHub's persistent control
 // WebSocket (`com.superlogical.terminal.format` with text/trim/unwrap).
 func (rexMuxer) CaptureScreen(ctx context.Context, q Query, id string) (string, error) {
-	sock, err := rexSocketPath()
+	var text string
+	err := rexWithSocket(ctx, false, func(sock string) error {
+		var err error
+		text, err = rexHubFor(sock).CaptureScreen(ctx, q, id)
+		return err
+	})
 	if err != nil {
 		return "", err
 	}
-	return rexHubFor(sock).CaptureScreen(ctx, q, id)
+	return text, nil
 }

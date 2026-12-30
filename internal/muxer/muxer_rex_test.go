@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1538,6 +1541,369 @@ func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
 		fs := assertStarted()
 		if findRexCall(fs, "session.create") == nil {
 			t.Errorf("expected session.create via rexHub; calls=%v", fs.RecordedCalls())
+		}
+	})
+}
+
+// createStaleUnixSocket binds a real Unix domain socket at sockPath and closes
+// the listener without unlinking, leaving a genuine stale socket inode on disk
+// that returns ECONNREFUSED on dial.
+func createStaleUnixSocket(t *testing.T, sockPath string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", filepath.Dir(sockPath), err)
+	}
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen(unix, %s): %v", sockPath, err)
+	}
+	if uln, ok := ln.(*net.UnixListener); ok {
+		uln.SetUnlinkOnClose(false)
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close unix listener %s: %v", sockPath, err)
+	}
+	info, err := os.Lstat(sockPath)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("expected stale socket inode at %s, got info=%v err=%v", sockPath, info, err)
+	}
+}
+
+func TestRexStaleSocketRecovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("rex Unix domain socket server requires Unix")
+	}
+
+	t.Run("EnsureAttachUnit recovers from stale auto-discovered socket", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		createStaleUnixSocket(t, sockPath)
+
+		var (
+			fs   *muxertest.FakeRexServer
+			cmds [][]string
+		)
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			if _, err := os.Lstat(sockPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stale socket %s still present before rex server start (err=%v)", sockPath, err)
+			}
+			fs = newFakeRexServerAt(t, sockPath)
+			return nil, nil
+		})
+
+		got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), Query{Shell: "rex attach"})
+		if err != nil || got != "" {
+			t.Fatalf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		if !reflect.DeepEqual(cmds, [][]string{{"rex", "server", "start"}}) {
+			t.Fatalf("commands = %#v, want [[rex server start]]", cmds)
+		}
+		if fs == nil || findRexCall(fs, "session.create") == nil {
+			t.Fatalf("expected session.create on recovered server; fs=%v", fs)
+		}
+	})
+
+	t.Run("NewTab recovers from stale auto-discovered socket", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		createStaleUnixSocket(t, sockPath)
+		workDir := t.TempDir()
+
+		var (
+			fs   *muxertest.FakeRexServer
+			cmds [][]string
+		)
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			if _, err := os.Lstat(sockPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stale socket %s still present before rex server start (err=%v)", sockPath, err)
+			}
+			fs = newFakeRexServerAt(t, sockPath)
+			fs.SetNewBlockIDs("block:recovered-1")
+			return nil, nil
+		})
+
+		got, err := (rexMuxer{}).NewTab(context.Background(), Query{Shell: "rex attach"}, NewTabOpts{
+			Cwd: workDir,
+		})
+		if err != nil || got != "block:recovered-1" {
+			t.Fatalf("NewTab = (%q, %v), want (block:recovered-1, nil)", got, err)
+		}
+		if !reflect.DeepEqual(cmds, [][]string{{"rex", "server", "start"}}) {
+			t.Fatalf("commands = %#v, want [[rex server start]]", cmds)
+		}
+		if fs == nil || findRexCall(fs, "session.create") == nil {
+			t.Fatalf("expected session.create on recovered server; fs=%v", fs)
+		}
+	})
+
+	t.Run("stale earlier candidate falls through to live later candidate without autostart", func(t *testing.T) {
+		xdgDir, staleSock := newColdRexEnv(t)
+		liveSock := filepath.Join(xdgDir, "state", "rex", "server.sock")
+		fs := newFakeRexServerAt(t, liveSock)
+		fs.AddSession(&muxertest.FakeRexSession{
+			SessionID: "session:live",
+			Label:     "default",
+			Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:live-1", Label: "shell"}},
+		})
+		fs.SetNewBlockIDs("block:live-2")
+
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command when later candidate is live: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		// Tabs removes stale candidate #1 and connects to live candidate #2.
+		createStaleUnixSocket(t, staleSock)
+		tabs, _, err := (rexMuxer{}).Tabs(context.Background(), Query{Shell: "rex attach"})
+		if err != nil {
+			t.Fatalf("Tabs: %v", err)
+		}
+		if len(tabs) != 1 || tabs[0].ID != "block:live-1" {
+			t.Fatalf("Tabs = %+v, want [block:live-1]", tabs)
+		}
+		if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected stale candidate %s to be removed, err=%v", staleSock, err)
+		}
+
+		// NewTab also falls through stale candidate #1 to live candidate #2 without autostart.
+		createStaleUnixSocket(t, staleSock)
+		got, err := (rexMuxer{}).NewTab(context.Background(), Query{Shell: "rex attach"}, NewTabOpts{})
+		if err != nil || got != "block:live-2" {
+			t.Fatalf("NewTab = (%q, %v), want (block:live-2, nil)", got, err)
+		}
+		if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected stale candidate %s to be removed, err=%v", staleSock, err)
+		}
+
+		// Source also falls through stale candidate #1 to live candidate #2.
+		createStaleUnixSocket(t, staleSock)
+		stream, err := (rexMuxer{}).Source(context.Background(), Query{Shell: "rex attach"}, "block:live-1")
+		if err != nil {
+			t.Fatalf("Source: %v", err)
+		}
+		_ = stream.Close()
+		if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected stale candidate %s to be removed, err=%v", staleSock, err)
+		}
+	})
+
+	t.Run("multiple stale candidates cleaned before single rex server start", func(t *testing.T) {
+		xdgDir, firstSock := newColdRexEnv(t)
+		secondSock := filepath.Join(xdgDir, "state", "rex", "server.sock")
+		createStaleUnixSocket(t, firstSock)
+		createStaleUnixSocket(t, secondSock)
+
+		var cmds [][]string
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			if _, err := os.Lstat(firstSock); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("first stale socket %s still present before start (err=%v)", firstSock, err)
+			}
+			if _, err := os.Lstat(secondSock); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("second stale socket %s still present before start (err=%v)", secondSock, err)
+			}
+			fs := newFakeRexServerAt(t, firstSock)
+			fs.SetNewBlockIDs("block:fresh-1")
+			return nil, nil
+		})
+
+		got, err := (rexMuxer{}).NewTab(context.Background(), Query{Shell: "rex attach"}, NewTabOpts{})
+		if err != nil || got != "block:fresh-1" {
+			t.Fatalf("NewTab = (%q, %v), want (block:fresh-1, nil)", got, err)
+		}
+		if !reflect.DeepEqual(cmds, [][]string{{"rex", "server", "start"}}) {
+			t.Fatalf("commands = %#v, want [[rex server start]]", cmds)
+		}
+	})
+
+	t.Run("explicit REX_SERVER stale socket is never unlinked or autostarted", func(t *testing.T) {
+		xdgDir, _ := newColdRexEnv(t)
+		deadSock := filepath.Join(xdgDir, "explicit.sock")
+		createStaleUnixSocket(t, deadSock)
+
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command with explicit REX_SERVER: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		for _, envVal := range []string{"unix://" + deadSock, deadSock} {
+			withEnviron(t, []string{"REX_SERVER=" + envVal})
+
+			if _, err := (rexMuxer{}).NewTab(context.Background(), Query{Shell: "rex attach"}, NewTabOpts{}); !errors.Is(err, syscall.ECONNREFUSED) {
+				t.Fatalf("NewTab(REX_SERVER=%q) err = %v, want ECONNREFUSED", envVal, err)
+			}
+			if _, _, err := (rexMuxer{}).Tabs(context.Background(), Query{Shell: "rex attach"}); !errors.Is(err, syscall.ECONNREFUSED) {
+				t.Fatalf("Tabs(REX_SERVER=%q) err = %v, want ECONNREFUSED", envVal, err)
+			}
+			if got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), Query{Shell: "rex attach"}); err != nil || got != "" {
+				t.Fatalf("ensureAttachUnit(REX_SERVER=%q) = (%q, %v), want (\"\", nil)", envVal, got, err)
+			}
+			info, err := os.Lstat(deadSock)
+			if err != nil || info.Mode()&os.ModeSocket == 0 {
+				t.Fatalf("explicit REX_SERVER socket %s was modified/removed: info=%v err=%v", deadSock, info, err)
+			}
+		}
+	})
+
+	t.Run("symlink to stale socket is never unlinked", func(t *testing.T) {
+		xdgDir, linkPath := newColdRexEnv(t)
+		targetSock := filepath.Join(xdgDir, "elsewhere", "dead.sock")
+		createStaleUnixSocket(t, targetSock)
+		if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.Symlink(targetSock, linkPath); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command for Tabs: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		if _, _, err := (rexMuxer{}).Tabs(context.Background(), Query{Shell: "rex attach"}); !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("Tabs(symlink) err = %v, want ECONNREFUSED", err)
+		}
+		if linfo, err := os.Lstat(linkPath); err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink %s was modified/removed: info=%v err=%v", linkPath, linfo, err)
+		}
+		if tinfo, err := os.Lstat(targetSock); err != nil || tinfo.Mode()&os.ModeSocket == 0 {
+			t.Fatalf("symlink target %s was modified/removed: info=%v err=%v", targetSock, tinfo, err)
+		}
+	})
+
+	t.Run("no infinite loop when rex server start still leaves refusing socket", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		createStaleUnixSocket(t, sockPath)
+
+		var starts atomic.Int32
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			starts.Add(1)
+			// Simulate rex server start succeeding yet leaving another dead socket.
+			createStaleUnixSocket(t, sockPath)
+			return nil, nil
+		})
+
+		_, err := (rexMuxer{}).NewTab(context.Background(), Query{Shell: "rex attach"}, NewTabOpts{})
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("NewTab err = %v, want ECONNREFUSED", err)
+		}
+		if got := starts.Load(); got != 1 {
+			t.Fatalf("rex server start count = %d, want 1", got)
+		}
+	})
+
+	t.Run("no infinite loop when rex server start fails", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		createStaleUnixSocket(t, sockPath)
+
+		var starts atomic.Int32
+		startErr := errors.New("rex start failed")
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			starts.Add(1)
+			return nil, startErr
+		})
+
+		_, err := (rexMuxer{}).NewTab(context.Background(), Query{Shell: "rex attach"}, NewTabOpts{})
+		if !errors.Is(err, startErr) {
+			t.Fatalf("NewTab err = %v, want %v", err, startErr)
+		}
+		if got := starts.Load(); got != 1 {
+			t.Fatalf("rex server start count = %d, want 1", got)
+		}
+	})
+
+	t.Run("concurrent stale socket recovery serializes single start", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		createStaleUnixSocket(t, sockPath)
+
+		var starts atomic.Int32
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			starts.Add(1)
+			_ = newFakeRexServerAt(t, sockPath)
+			return nil, nil
+		})
+
+		const workers = 6
+		errs := make(chan error, workers)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				id, err := (rexMuxer{}).NewTab(context.Background(), Query{Shell: "rex attach"}, NewTabOpts{})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if id == "" {
+					errs <- errors.New("empty block id")
+					return
+				}
+				errs <- nil
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent NewTab failed: %v", err)
+			}
+		}
+		if got := starts.Load(); got != 1 {
+			t.Fatalf("rex server start count = %d, want 1", got)
+		}
+	})
+
+	t.Run("steady-state live server performs no extra probe dials", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		fs := newFakeRexServerAt(t, sockPath)
+		fs.AddSession(&muxertest.FakeRexSession{
+			SessionID: "session:steady",
+			Label:     "default",
+			Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:steady-1", Label: "shell"}},
+		})
+		fs.SetNewBlockIDs("block:steady-2")
+
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command on live server: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		if got, err := rexEnsureSocket(context.Background()); err != nil || got != sockPath {
+			t.Fatalf("rexEnsureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
+		}
+		if n := fs.AcceptedConns(); n != 0 {
+			t.Fatalf("AcceptedConns after rexEnsureSocket = %d, want 0 (no probe dial)", n)
+		}
+
+		for i := range 5 {
+			tabs, _, err := (rexMuxer{}).Tabs(context.Background(), Query{Shell: "rex attach"})
+			if err != nil || len(tabs) != 1 {
+				t.Fatalf("Tabs[%d] = (%v, %v), want 1 tab", i, tabs, err)
+			}
+		}
+		if n := fs.AcceptedConns(); n != 1 {
+			t.Fatalf("AcceptedConns after 5 Tabs calls = %d, want 1 (single persistent hub, zero probe dials)", n)
+		}
+
+		if got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), Query{Shell: "rex attach"}); err != nil || got != "" {
+			t.Fatalf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		if got, err := (rexMuxer{}).NewTab(context.Background(), Query{Shell: "rex attach"}, NewTabOpts{}); err != nil || got != "block:steady-2" {
+			t.Fatalf("NewTab = (%q, %v), want (block:steady-2, nil)", got, err)
+		}
+		if n := fs.AcceptedConns(); n != 1 {
+			t.Fatalf("AcceptedConns after EnsureAttachUnit+NewTab = %d, want 1", n)
+		}
+
+		stream, err := (rexMuxer{}).Source(context.Background(), Query{Shell: "rex attach"}, "block:steady-1")
+		if err != nil {
+			t.Fatalf("Source: %v", err)
+		}
+		_ = stream.Close()
+		if n := fs.AcceptedConns(); n != 3 {
+			t.Fatalf("AcceptedConns after Source = %d, want 3 (1 hub + 1 control + 1 data, zero probe dials)", n)
 		}
 	})
 }
