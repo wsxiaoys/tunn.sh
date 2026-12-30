@@ -866,11 +866,13 @@ func TestRexTabsCwdAndSingleSession(t *testing.T) {
 	if len(tabs) != 2 {
 		t.Fatalf("len(tabs) = %d, want 2", len(tabs))
 	}
-	if tabs[0].Title != "Antigravity" || tabs[0].Workspace != "" || tabs[0].WorkspaceLabel != "" || tabs[0].Cwd != dirA || tabs[0].CwdLabel != "alpha" || tabs[0].Active {
-		t.Errorf("tab[0] = %+v, want title=Antigravity empty workspace cwd=%q cwdLabel=alpha active=false", tabs[0], dirA)
+	home := homeDir()
+	wantCwdA, wantCwdB := tildePath(dirA, home), tildePath(dirB, home)
+	if tabs[0].Title != "Antigravity" || tabs[0].Workspace != "" || tabs[0].WorkspaceLabel != "" || tabs[0].Cwd != wantCwdA || tabs[0].CwdLabel != "alpha" || tabs[0].Active {
+		t.Errorf("tab[0] = %+v, want title=Antigravity empty workspace cwd=%q cwdLabel=alpha active=false", tabs[0], wantCwdA)
 	}
-	if tabs[1].Title != "editor" || tabs[1].Workspace != "" || tabs[1].WorkspaceLabel != "" || tabs[1].Cwd != dirB || tabs[1].CwdLabel != "beta" || !tabs[1].Active {
-		t.Errorf("tab[1] = %+v, want title=editor empty workspace cwd=%q cwdLabel=beta active=true", tabs[1], dirB)
+	if tabs[1].Title != "editor" || tabs[1].Workspace != "" || tabs[1].WorkspaceLabel != "" || tabs[1].Cwd != wantCwdB || tabs[1].CwdLabel != "beta" || !tabs[1].Active {
+		t.Errorf("tab[1] = %+v, want title=editor empty workspace cwd=%q cwdLabel=beta active=true", tabs[1], wantCwdB)
 	}
 }
 

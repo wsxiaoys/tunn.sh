@@ -188,8 +188,12 @@ func (m *directMesh) writeClients(t *testing.T) string {
 // startEdge starts one in-process edge and returns it with its SSH port.
 func (m *directMesh) startEdge(t *testing.T, cfg server.Config) (*server.Server, int) {
 	t.Helper()
-	port := freePort(t)
-	cfg.Addr = fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	cfg.Addr = ln.Addr().String()
 	cfg.HostKeyPath = filepath.Join(m.dir, fmt.Sprintf("host_%d", port))
 	cfg.ClientsDir = m.clients
 	if cfg.Public == "" {
@@ -197,11 +201,19 @@ func (m *directMesh) startEdge(t *testing.T, cfg server.Config) (*server.Server,
 	}
 	srv, err := server.New(cfg)
 	if err != nil {
+		_ = ln.Close()
 		t.Fatal(err)
 	}
-	go func() { _ = srv.SSH.ListenAndServe() }()
-	t.Cleanup(func() { _ = srv.SSH.Close() })
-	waitDial(t, "127.0.0.1", port)
+	wrapped := srv.WrapSSHListener(ln)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.SSH.Serve(wrapped)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-serveDone
+	})
 	return srv, port
 }
 
@@ -389,7 +401,7 @@ Host *.tunn
 		m.t.Fatal(err)
 	}
 	wrapper := "#!/bin/sh\nexec " + real + " -F '" + cfgPath + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(wrapper), 0o755); err != nil {
+	if err := writeExecFile(filepath.Join(home, "bin", "ssh"), []byte(wrapper)); err != nil {
 		m.t.Fatal(err)
 	}
 	return home
@@ -702,39 +714,5 @@ func (m *directMesh) assertRelayIdle(stderr string) {
 	}
 	if !seen {
 		m.t.Fatal("node not found in the mesh; cannot read the relay counters")
-	}
-}
-
-func waitDial(t *testing.T, host string, port int) {
-	t.Helper()
-	var lastErr error
-	tryDial := func() bool {
-		c, err := net.Dial("tcp", net.JoinHostPort(host, fmt.Sprint(port)))
-		if err == nil {
-			_ = c.Close()
-			return true
-		}
-		lastErr = err
-		return false
-	}
-	if tryDial() {
-		return
-	}
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-	timer := time.NewTimer(10 * time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			if tryDial() {
-				return
-			}
-		case <-timer.C:
-			if !tryDial() {
-				t.Fatalf("relay did not start: %v", lastErr)
-			}
-			return
-		}
 	}
 }

@@ -893,6 +893,7 @@ func (r *runner) runPeerRelayDowngradeUnlocked(sessCtx, rctx context.Context, in
 		}
 	}
 	run := pr.newRace()
+	run.callerSrflx = pr.srflx
 	run.skipPeerRelays = r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow())
 	run.allowBlindPeerRelaySRFLX = true
 	run.acceptDirect = func(w *winner) bool {

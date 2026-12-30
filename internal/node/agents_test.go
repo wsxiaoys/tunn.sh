@@ -737,6 +737,7 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 func TestSampleMuxerTabsWorkspaceAndCwd(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
+	wantA, wantB := tildeCollapsed(dirA), tildeCollapsed(dirB)
 	_, hostPriv, _, _ := testEd25519Pair(t)
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	withTabStatusClock(t, func() time.Time { return now })
@@ -758,11 +759,11 @@ func TestSampleMuxerTabsWorkspaceAndCwd(t *testing.T) {
 		if len(snap) != 2 {
 			t.Fatalf("len(snap) = %d, want 2: %+v", len(snap), snap)
 		}
-		if snap[0].Workspace != "" || snap[0].WorkspaceLabel != "" || snap[0].Cwd != dirA || snap[0].CwdLabel != filepath.Base(dirA) {
-			t.Errorf("snap[0] = %+v, want empty workspace and cwd=(%q, %q)", snap[0], dirA, filepath.Base(dirA))
+		if snap[0].Workspace != "" || snap[0].WorkspaceLabel != "" || snap[0].Cwd != wantA || snap[0].CwdLabel != filepath.Base(dirA) {
+			t.Errorf("snap[0] = %+v, want empty workspace and cwd=(%q, %q)", snap[0], wantA, filepath.Base(dirA))
 		}
-		if snap[1].Workspace != "" || snap[1].WorkspaceLabel != "" || snap[1].Cwd != dirB || snap[1].CwdLabel != filepath.Base(dirB) {
-			t.Errorf("snap[1] = %+v, want empty workspace and cwd=(%q, %q)", snap[1], dirB, filepath.Base(dirB))
+		if snap[1].Workspace != "" || snap[1].WorkspaceLabel != "" || snap[1].Cwd != wantB || snap[1].CwdLabel != filepath.Base(dirB) {
+			t.Errorf("snap[1] = %+v, want empty workspace and cwd=(%q, %q)", snap[1], wantB, filepath.Base(dirB))
 		}
 	})
 
@@ -783,8 +784,8 @@ func TestSampleMuxerTabsWorkspaceAndCwd(t *testing.T) {
 		if len(snap) != 1 {
 			t.Fatalf("len(snap) = %d, want 1: %+v", len(snap), snap)
 		}
-		if snap[0].Workspace != "" || snap[0].WorkspaceLabel != "" || snap[0].Cwd != dirA || snap[0].CwdLabel != filepath.Base(dirA) {
-			t.Errorf("snap[0] = %+v, want empty workspace and cwd=(%q, %q)", snap[0], dirA, filepath.Base(dirA))
+		if snap[0].Workspace != "" || snap[0].WorkspaceLabel != "" || snap[0].Cwd != wantA || snap[0].CwdLabel != filepath.Base(dirA) {
+			t.Errorf("snap[0] = %+v, want empty workspace and cwd=(%q, %q)", snap[0], wantA, filepath.Base(dirA))
 		}
 	})
 
@@ -822,11 +823,11 @@ func TestSampleMuxerTabsWorkspaceAndCwd(t *testing.T) {
 		if len(snap) != 2 {
 			t.Fatalf("len(snap) = %d, want 2: %+v", len(snap), snap)
 		}
-		if snap[0].Workspace != "session:main" || snap[0].WorkspaceLabel != "main" || snap[0].Cwd != dirA || snap[0].CwdLabel != filepath.Base(dirA) {
-			t.Errorf("snap[0] = %+v", snap[0])
+		if snap[0].Workspace != "session:main" || snap[0].WorkspaceLabel != "main" || snap[0].Cwd != wantA || snap[0].CwdLabel != filepath.Base(dirA) {
+			t.Errorf("snap[0] = %+v, want workspace=(session:main, main) and cwd=(%q, %q)", snap[0], wantA, filepath.Base(dirA))
 		}
-		if snap[1].Workspace != "session:ci" || snap[1].WorkspaceLabel != "ci-jobs" || snap[1].Cwd != dirB || snap[1].CwdLabel != filepath.Base(dirB) {
-			t.Errorf("snap[1] = %+v", snap[1])
+		if snap[1].Workspace != "session:ci" || snap[1].WorkspaceLabel != "ci-jobs" || snap[1].Cwd != wantB || snap[1].CwdLabel != filepath.Base(dirB) {
+			t.Errorf("snap[1] = %+v, want workspace=(session:ci, ci-jobs) and cwd=(%q, %q)", snap[1], wantB, filepath.Base(dirB))
 		}
 	})
 

@@ -29,6 +29,9 @@ const (
 	// after the ssh child exits, as defense-in-depth alongside Job Object /
 	// process-group teardown.
 	execWaitDelay = 2 * time.Second
+	// maxBindRetries bounds how many fresh ephemeral loopback ports pool.start
+	// tries when a port is claimed between freeLoopbackPort and child bind.
+	maxBindRetries = 5
 )
 
 // process is a spawned dynamic-forward backend: a real `ssh -N -D` child in
@@ -278,66 +281,102 @@ func (p *pool) release(b *nodeBackend) {
 	b.mu.Unlock()
 }
 
-// start spawns the backend for b and waits until its listener accepts (or the
-// child exits early). It closes b.ready exactly once when it settles.
-func (p *pool) start(b *nodeBackend) {
+// isStopping reports whether the pool is shutting down or b has already been
+// evicted/killed.
+func (p *pool) isStopping(b *nodeBackend) bool {
 	p.mu.Lock()
 	closing := p.closing
 	p.mu.Unlock()
 	if closing {
-		p.failStart(b, errors.New("proxy is shutting down"), "")
-		return
+		return true
 	}
 	b.mu.Lock()
 	dead := b.dead
 	b.mu.Unlock()
-	if dead {
-		p.failStart(b, errors.New("proxy is shutting down"), "")
-		return
-	}
+	return dead
+}
 
-	port, err := freeLoopbackPort()
-	if err != nil {
-		p.failStart(b, err, "")
-		return
-	}
-	b.socksPort = port
-	proc, err := p.spawn(b.node, port)
-	if err != nil {
-		p.failStart(b, err, "")
-		return
-	}
-	b.mu.Lock()
-	if b.dead {
-		b.mu.Unlock()
-		_ = proc.Kill()
-		_ = proc.Wait()
-		p.failStart(b, errors.New("proxy is shutting down"), "")
-		return
-	}
-	b.proc = proc
-	b.mu.Unlock()
-	exit := make(chan error, 1)
-	go func() { exit <- proc.Wait() }()
+// start spawns the backend for b and waits until its listener accepts (or the
+// child exits early). Transient loopback port bind collisions (TOCTOU between
+// freeLoopbackPort and child bind) are retried up to maxBindRetries times on
+// fresh ports. It closes b.ready exactly once when it settles.
+func (p *pool) start(b *nodeBackend) {
+	for attempt := 0; attempt < maxBindRetries; attempt++ {
+		if p.isStopping(b) {
+			p.failStart(b, errors.New("proxy is shutting down"), "")
+			return
+		}
 
-	if err := waitForAccept(port, exit); err != nil {
-		_ = proc.Kill()
-		p.failStart(b, err, proc.Stderr())
-		return
-	}
-	b.mu.Lock()
-	if b.dead {
+		port, err := freeLoopbackPort()
+		if err != nil {
+			p.failStart(b, err, "")
+			return
+		}
+		b.socksPort = port
+		proc, err := p.spawn(b.node, port)
+		if err != nil {
+			if p.isStopping(b) {
+				p.failStart(b, errors.New("proxy is shutting down"), "")
+				return
+			}
+			if isAddrInUse(err, "") && attempt+1 < maxBindRetries {
+				p.logf("webproxy: node %s bind collision on port %d (%v); retrying", b.node, port, err)
+				continue
+			}
+			p.failStart(b, err, "")
+			return
+		}
+		b.mu.Lock()
+		if b.dead {
+			b.mu.Unlock()
+			_ = proc.Kill()
+			_ = proc.Wait()
+			p.failStart(b, errors.New("proxy is shutting down"), "")
+			return
+		}
+		b.proc = proc
 		b.mu.Unlock()
-		_ = proc.Kill()
-		<-exit
-		p.failStart(b, errors.New("proxy is shutting down"), "")
+		exit := make(chan error, 1)
+		go func() { exit <- proc.Wait() }()
+
+		exited, err := waitForAccept(port, exit)
+		if err != nil {
+			_ = proc.Kill()
+			if !exited {
+				<-exit
+			}
+			stderr := proc.Stderr()
+			b.mu.Lock()
+			if b.proc == proc {
+				b.proc = nil
+			}
+			b.mu.Unlock()
+			if p.isStopping(b) {
+				p.failStart(b, errors.New("proxy is shutting down"), stderr)
+				return
+			}
+			if exited && isAddrInUse(err, stderr) && attempt+1 < maxBindRetries {
+				p.logf("webproxy: node %s bind collision on port %d (%v); retrying", b.node, port, err)
+				continue
+			}
+			p.failStart(b, err, stderr)
+			return
+		}
+		b.mu.Lock()
+		if b.dead {
+			b.mu.Unlock()
+			_ = proc.Kill()
+			<-exit
+			p.failStart(b, errors.New("proxy is shutting down"), "")
+			return
+		}
+		b.lastUsed = time.Now()
+		b.stderr = proc.Stderr()
+		b.mu.Unlock()
+		close(b.ready)
+		go p.monitor(b, exit)
 		return
 	}
-	b.lastUsed = time.Now()
-	b.stderr = proc.Stderr()
-	b.mu.Unlock()
-	close(b.ready)
-	go p.monitor(b, exit)
 }
 
 // failStart records a start failure, removes the backend from the pool so the
@@ -600,28 +639,50 @@ func freeLoopbackPort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
+// isAddrInUse reports whether err or child stderr indicates a loopback port
+// bind collision (EADDRINUSE / WSAEADDRINUSE).
+func isAddrInUse(err error, stderr string) bool {
+	if isAddrInUseErr(err) {
+		return true
+	}
+	if err != nil && containsAddrInUse(err.Error()) {
+		return true
+	}
+	return containsAddrInUse(stderr)
+}
+
+func containsAddrInUse(s string) bool {
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "address already in use") ||
+		strings.Contains(lower, "only one usage of each socket address")
+}
+
 // waitForAccept polls 127.0.0.1:port until it accepts a connection, the child
-// exits early, or coldStartTimeout elapses.
-func waitForAccept(port int, exit <-chan error) error {
+// exits early, or coldStartTimeout elapses. The boolean reports whether the
+// child's exit channel was consumed.
+func waitForAccept(port int, exit <-chan error) (bool, error) {
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	deadline := time.Now().Add(coldStartTimeout)
 	for {
 		select {
 		case err := <-exit:
-			return fmt.Errorf("ssh exited before its forward was ready: %v", err)
+			return true, fmt.Errorf("ssh exited before its forward was ready: %v", err)
 		default:
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for ssh dynamic forward on %s", addr)
+			return false, fmt.Errorf("timed out waiting for ssh dynamic forward on %s", addr)
 		}
 		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
 		if err == nil {
 			_ = c.Close()
-			return nil
+			return false, nil
 		}
 		select {
 		case err := <-exit:
-			return fmt.Errorf("ssh exited before its forward was ready: %v", err)
+			return true, fmt.Errorf("ssh exited before its forward was ready: %v", err)
 		case <-time.After(readyPollInterval):
 		}
 	}

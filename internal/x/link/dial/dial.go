@@ -408,7 +408,7 @@ func Dial(ctx context.Context, cfg Config) (net.Conn, error) {
 //     downgrades).
 //   - Leaf locks (never nested with each other, never call back into runner or
 //     resume.Client): logMu, udpTransport.udpMu, waiter.mu, health.mu,
-//     upgradeProbeMu, activeMigrateMu, redialMu, stunMu, pathCtrl.mu.
+//     upgradeProbeMu, activeMigrateMu, carryoverMu, redialMu, stunMu, pathCtrl.mu.
 //   - Per-race lock: raceRun.mu (independent per-race state).
 //   - Lock-free atomics: activeDirect, activePeerRelayPipe, portHops,
 //     detachAt, curRun, no0RTT, noHairpin.
@@ -498,6 +498,13 @@ type runner struct {
 	activeMigrateSeq    uint64
 	activeMigrateCancel context.CancelFunc
 	activeMigrateDone   chan struct{}
+
+	// carryoverMu guards the active Relay-First carryover directTracker's
+	// cancel func (leaf lock) so a foreground redial can abort obsolete
+	// background carryover tracks immediately without blocking.
+	carryoverMu     sync.Mutex
+	carryoverSeq    uint64
+	carryoverCancel context.CancelFunc
 
 	// redialMu guards the active redialWithReason's cancel func (leaf lock) so
 	// a new non-empty roamEpoch can abort a stale redial immediately instead
@@ -774,6 +781,10 @@ type raceRun struct {
 	// allowBlindPeerRelaySRFLX permits dialing peer-relay/AMP srflx candidates
 	// even when the caller skipped STUN (e.g. PeerRelayOnly / skipLearn).
 	allowBlindPeerRelaySRFLX bool
+	// callerSrflx is an immutable snapshot of runner.srflx taken when the race
+	// starts so background carryover tracks (e.g. Relay-First Track C) never
+	// read runner.srflx concurrently with a later redial's learnPeerOpts.
+	callerSrflx *link.Candidate
 	// carryBundle holds the UDP bundle used by a Relay-First race's in-flight
 	// carryover tracks. Detached from runner.udpTransport when relay/peer-relay
 	// wins so a subsequent redialWithReason cannot disturb or be retained by a
@@ -869,9 +880,40 @@ func (run *raceRun) excludedPeerRelays() []string {
 	return out
 }
 
+func (r *runner) setCarryoverCancel(cancel context.CancelFunc) uint64 {
+	r.carryoverMu.Lock()
+	r.carryoverSeq++
+	seq := r.carryoverSeq
+	prev := r.carryoverCancel
+	r.carryoverCancel = cancel
+	r.carryoverMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	return seq
+}
+
+func (r *runner) clearCarryoverCancel(seq uint64) {
+	r.carryoverMu.Lock()
+	if r.carryoverSeq == seq {
+		r.carryoverCancel = nil
+	}
+	r.carryoverMu.Unlock()
+}
+
+func (r *runner) cancelCarryover() {
+	r.carryoverMu.Lock()
+	cancel := r.carryoverCancel
+	r.carryoverCancel = nil
+	r.carryoverMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // newRace installs a fresh raceRun as the runner's active run and returns it.
 func (r *runner) newRace() *raceRun {
-	run := &raceRun{}
+	run := &raceRun{callerSrflx: r.srflx}
 	r.curRun.Store(run)
 	return run
 }

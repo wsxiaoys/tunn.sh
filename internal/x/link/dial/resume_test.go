@@ -2076,6 +2076,152 @@ func TestFastRedialBoundsBlackholedRelay(t *testing.T) {
 	})
 }
 
+// TestRedialBoundsBlackholedLearn verifies that a silently blackholed learn()
+// during redialWithReason (e.g. after a transient fastRedial relay error) is
+// bounded by redialLearnTimeout rather than wedging until session/grace expiry:
+// with empty lastPeer it returns context.DeadlineExceeded to resume.Client, and
+// with cached lastPeer it falls through to cached candidates / raceRedial.
+func TestRedialBoundsBlackholedLearn(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty_lastPeer_returns_deadline_exceeded", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var dialCalls atomic.Int32
+			var learnCalls atomic.Int32
+			tr := &stubRelayTransport{
+				DialRelayFn: func(context.Context) (duplex, error) {
+					dialCalls.Add(1)
+					return nil, errors.New("transient relay error")
+				},
+			}
+			r := &runner{
+				cfg: Config{
+					Target: "blackhole-learn-empty.tunn",
+					Log:    io.Discard,
+					learnPeer: func(lctx context.Context) (peer, error) {
+						learnCalls.Add(1)
+						<-lctx.Done()
+						return peer{}, lctx.Err()
+					},
+				},
+				transport: tr,
+				udpTransport: udpTransport{
+					newSocket: func() (net.PacketConn, error) {
+						return nil, errors.New("no udp in synctest")
+					},
+				},
+				upgradeKick: make(chan struct{}, 1),
+				resumeMode:  true,
+			}
+
+			start := time.Now()
+			conn, err := r.redialWithReason(ctx, errors.New("transport drop"))
+			elapsed := time.Since(start)
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatalf("expected nil conn, got %v", conn)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("redialWithReason err = %v, want context.DeadlineExceeded", err)
+			}
+			if dialCalls.Load() != 1 {
+				t.Fatalf("DialRelay calls = %d, want 1", dialCalls.Load())
+			}
+			if learnCalls.Load() != 1 {
+				t.Fatalf("learnPeer calls = %d, want 1", learnCalls.Load())
+			}
+			if elapsed < redialLearnTimeout || elapsed > redialLearnTimeout+time.Second {
+				t.Fatalf("redialWithReason elapsed = %s, want ~%s", elapsed, redialLearnTimeout)
+			}
+		})
+	})
+
+	t.Run("cached_lastPeer_falls_through_to_raceRedial", func(t *testing.T) {
+		t.Parallel()
+		pub := testHostKey(t).Public().(ed25519.PublicKey)
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			c1, c2 := net.Pipe()
+			defer c2.Close()
+
+			var dialCalls atomic.Int32
+			var learnCalls atomic.Int32
+			var directCalls atomic.Int32
+			var dialedAddr atomic.Value
+			tr := &stubRelayTransport{
+				DialRelayFn: func(context.Context) (duplex, error) {
+					if dialCalls.Add(1) == 1 {
+						return nil, errors.New("transient relay error")
+					}
+					return pipeDuplex{c1}, nil
+				},
+			}
+			r := &runner{
+				cfg: Config{
+					Target:    "blackhole-learn-cached.tunn",
+					Log:       io.Discard,
+					HeadStart: 10 * time.Millisecond,
+					learnPeer: func(lctx context.Context) (peer, error) {
+						learnCalls.Add(1)
+						<-lctx.Done()
+						return peer{}, lctx.Err()
+					},
+				},
+				transport: tr,
+				udpTransport: udpTransport{
+					newSocket: func() (net.PacketConn, error) {
+						return nil, errors.New("no udp in synctest")
+					},
+				},
+				dialFn: func(_ context.Context, addr net.Addr, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+					directCalls.Add(1)
+					dialedAddr.Store(addr.String())
+					return nil, errors.New("direct unreachable")
+				},
+				upgradeKick: make(chan struct{}, 1),
+				resumeMode:  true,
+				lastPeer: peer{
+					hostPub: pub,
+					resume:  true,
+					cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9999}},
+				},
+			}
+
+			start := time.Now()
+			conn, err := r.redialWithReason(ctx, errors.New("transport drop"))
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("redialWithReason err = %v, want fallback recovery via raceRedial", err)
+			}
+			if conn == nil {
+				t.Fatal("redialWithReason returned nil conn")
+			}
+			_ = conn.Close()
+			if learnCalls.Load() != 1 {
+				t.Fatalf("learnPeer calls = %d, want 1", learnCalls.Load())
+			}
+			if directCalls.Load() != 1 {
+				t.Fatalf("cached direct dialFn calls = %d, want 1", directCalls.Load())
+			}
+			if got, _ := dialedAddr.Load().(string); got != "127.0.0.1:9999" {
+				t.Fatalf("cached direct dialed addr = %q, want %q", got, "127.0.0.1:9999")
+			}
+			if dialCalls.Load() != 2 {
+				t.Fatalf("DialRelay calls = %d, want 2 (fastRedial + raceRedial)", dialCalls.Load())
+			}
+			if elapsed < redialLearnTimeout || elapsed > redialLearnTimeout+time.Second {
+				t.Fatalf("redialWithReason elapsed = %s, want ~%s", elapsed, redialLearnTimeout)
+			}
+		})
+	})
+}
+
 func TestOfflineRelayRedialAgainstRealListener(t *testing.T) {
 	t.Parallel()
 

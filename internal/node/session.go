@@ -250,6 +250,17 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 	}
 	// The caller closed the channel: hang up whatever is still running.
 	s.hangup()
+	s.mu.Lock()
+	isSubsystem := s.kind == "subsystem"
+	s.mu.Unlock()
+	if isSubsystem {
+		// Subsystem sessions (sftp) run in-process: close the channel so
+		// Serve sees EOF and wait for the goroutine to finish before
+		// serve returns. Do not wait on shell/exec child processes, which
+		// may ignore SIGHUP.
+		_ = s.ch.Close()
+		<-s.done
+	}
 }
 
 func (s *session) isStarted() bool {

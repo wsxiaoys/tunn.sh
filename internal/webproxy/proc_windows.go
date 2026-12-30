@@ -3,6 +3,7 @@
 package webproxy
 
 import (
+	"errors"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -81,4 +82,8 @@ func (c *procController) Finish() {
 	if job != nil {
 		_ = job.Close()
 	}
+}
+
+func isAddrInUseErr(err error) bool {
+	return errors.Is(err, windows.WSAEADDRINUSE)
 }

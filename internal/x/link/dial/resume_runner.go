@@ -122,6 +122,7 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	defer cleanup()
 	r.cancelUpgradeProbe()
 	r.cancelActiveMigrate()
+	r.cancelCarryover()
 	if dropErr != nil {
 		r.dbg("resume: transport dropped (%v); reconnecting", dropErr)
 	} else {
@@ -155,7 +156,9 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 		return conn, err
 	}
 
-	p, err := r.learn(dctx)
+	learnCtx, learnCancel := context.WithTimeout(dctx, redialLearnTimeout)
+	p, err := r.learn(learnCtx)
+	learnCancel()
 	usedCachedPeer := false
 	if err != nil {
 		if dctx.Err() != nil {
@@ -261,6 +264,12 @@ const (
 	// connection in the same redial (while a truly blackholed TCP SYN still
 	// times out at 5s inside dialRelayClient).
 	fastRedialRelayTimeout = 8 * time.Second
+	// redialLearnTimeout bounds re-punch learn() during resume redial so
+	// blackholed signaling cannot wedge recovery past fastRedial/raceRedial.
+	// Must stay strictly greater than relayssh.relaySetupTimeout (5s) and
+	// cli.controlMasterProbeTimeout (5s) so dead pooled relay conns retire
+	// cleanly inside setup() before learnCtx fires.
+	redialLearnTimeout = 8 * time.Second
 	// raceRedialTimeout bounds one fallback raceRedial attempt so a blackholed
 	// relay + direct outage returns cleanly to resume.Client for retry.
 	raceRedialTimeout = 8 * time.Second

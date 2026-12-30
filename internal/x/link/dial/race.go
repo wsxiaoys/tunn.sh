@@ -233,17 +233,19 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	defer cancelRace()
 
 	// Snapshot the per-race material once, so a reconnect's later mutation of
-	// r.token / r.tlsx cannot race a probe goroutine still winding down from
-	// this race.
+	// r.token / r.tlsx / r.srflx / r.srflx6 cannot race a probe or carryover
+	// goroutine still winding down from this race.
 	token := r.token
 	tlsx := r.tlsx
+	srflx := r.srflx
+	srflx6 := r.srflx6
 
 	skipAddrs := buildSkipAddrSet(opts.skipDirectAddr, opts.skipDirectAddrs)
 	skipIPs := buildSkipIPSet(opts.skipDirectIPs)
 
 	var dc directCandidates
 	if !opts.peerRelayOnly {
-		dc = r.prepareDirectCandidates(ctx, p.cands, r.srflx, r.noHairpin.Load())
+		dc = r.prepareDirectCandidates(ctx, p.cands, srflx, r.noHairpin.Load())
 		if len(skipAddrs) > 0 {
 			dc.LAN = filterSkipDirectAddrs(dc.LAN, skipAddrs)
 			dc.WANDirect = filterSkipDirectAddrs(dc.WANDirect, skipAddrs)
@@ -279,7 +281,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	wanPunch := dc.WANPunch
 	wanUsable := !opts.peerRelayOnly && p.wan && len(wanPunch) > 0
 	wantWan := !opts.peerRelayOnly && (wanUsable || len(wanDirect) > 0)
-	wantReversePunch := !opts.peerRelayOnly && (r.srflx != nil || r.srflx6 != nil) && punchCh != nil && tlsx != nil
+	wantReversePunch := !opts.peerRelayOnly && (srflx != nil || srflx6 != nil) && punchCh != nil && tlsx != nil
 	peerRelay := opts.allowPeerRelay && r.peerRelayEnabled()
 	wantDirectCarry := wantWan || wantReversePunch
 	wantCarry := wantDirectCarry || peerRelay
@@ -305,6 +307,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	ch := make(chan *winner, 8)
 	cnt := newCounter()
 	run := r.newRace()
+	run.callerSrflx = srflx
 	if opts.relayFirst {
 		run.carryBundle = r.currentBundle()
 	}
@@ -473,7 +476,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 		prResignal func(context.Context) *peerRelayStream
 	)
 	if peerRelay {
-		prCands := r.callerCandidates(r.srflx, r.srflx6)
+		prCands := r.callerCandidates(srflx, srflx6)
 		prExclude := run.excludedPeerRelays()
 		streamCtx := raceCtx
 		if opts.relayFirst && prCtx != nil {
@@ -583,11 +586,15 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 				}
 				if b != nil {
 					b.retain()
-					dt.setOnDone(func() {
+				}
+				seq := r.setCarryoverCancel(dt.cancel)
+				dt.setOnDone(func() {
+					r.clearCarryoverCancel(seq)
+					if b != nil {
 						r.detachBundleIf(b).close()
 						b.close()
-					})
-				}
+					}
+				})
 				handoff = true
 				return w, dt.carry, nil
 			}
@@ -884,6 +891,7 @@ func (r *runner) startRelayTransport(ch chan<- *winner, cnt *counter, run *raceR
 		}
 		return
 	}
+	resumeMode := r.resumeMode
 	go func() {
 		if cnt != nil {
 			defer cnt.finish()
@@ -892,7 +900,7 @@ func (r *runner) startRelayTransport(ch chan<- *winner, cnt *counter, run *raceR
 		// so tell a banner-gating transport to offer its stream without waiting
 		// for the node's sshd banner (else the node falls through to legacy).
 		if rt, ok := r.transport.(link.ResumeFallbackTransport); ok {
-			rt.SetResumeFallback(r.resumeMode)
+			rt.SetResumeFallback(resumeMode)
 		}
 		rw, err := r.transport.DialRelay(dctx)
 		if err != nil {
