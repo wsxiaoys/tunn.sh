@@ -140,18 +140,18 @@ func readMagic(r io.Reader) error {
 // whether this stream is for us. b may be shorter than the full prefix, in which
 // case it is compared only up to len(b).
 func IsMagic(b []byte) bool {
-	if len(b) == 0 {
+	n := len(b)
+	if n == 0 {
 		return false
 	}
-	prefix := make([]byte, 0, magicLen)
-	prefix = append(prefix, Magic[:]...)
-	prefix = append(prefix, Version)
-	n := len(b)
-	if n > len(prefix) {
-		n = len(prefix)
+	if n >= len(Magic) {
+		if [8]byte(b[:8]) != Magic {
+			return false
+		}
+		return n < magicLen || b[8] == Version
 	}
 	for i := 0; i < n; i++ {
-		if b[i] != prefix[i] {
+		if b[i] != Magic[i] {
 			return false
 		}
 	}
@@ -225,6 +225,37 @@ func readFrame(r io.Reader) (typ byte, payload []byte, err error) {
 		if _, err = io.ReadFull(r, payload); err != nil {
 			return 0, nil, err
 		}
+	}
+	return typ, payload, nil
+}
+
+// readFrameInto reads one framed message, reusing buf for the 5-byte header
+// and for payloads that fit within len(buf)-frameHeaderLen. The returned
+// payload may alias buf and is only valid until the next call with the same
+// buf. Oversized payloads (larger than len(buf)-frameHeaderLen, up to
+// maxFramePayload) are read into a one-off allocation without growing buf.
+func readFrameInto(r io.Reader, buf []byte) (typ byte, payload []byte, err error) {
+	if len(buf) < frameHeaderLen {
+		buf = make([]byte, frameHeaderLen+maxDataChunk)
+	}
+	if _, err = io.ReadFull(r, buf[:frameHeaderLen]); err != nil {
+		return 0, nil, err
+	}
+	typ = buf[0]
+	n := binary.BigEndian.Uint32(buf[1:frameHeaderLen])
+	if n > maxFramePayload {
+		return 0, nil, errFrameSize
+	}
+	if n == 0 {
+		return typ, nil, nil
+	}
+	if int(n) <= len(buf)-frameHeaderLen {
+		payload = buf[frameHeaderLen : frameHeaderLen+int(n)]
+	} else {
+		payload = make([]byte, n)
+	}
+	if _, err = io.ReadFull(r, payload); err != nil {
+		return 0, nil, err
 	}
 	return typ, payload, nil
 }
