@@ -247,10 +247,15 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
   @override
   Future<Uint8List> read(
     String path, {
+    int? maxBytes,
     void Function(int bytesRead, int? total)? onProgress,
   }) async {
     try {
-      final reply = await _runOp({'op': 'read', 'path': path});
+      final reply = await _runOp(<String, Object?>{
+        'op': 'read',
+        'path': path,
+        'max_bytes': ?maxBytes,
+      });
       final b64 = reply['data_b64'];
       if (b64 is! String) {
         throw const AppFailure('SFTP read returned malformed payload.');
@@ -262,7 +267,7 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
       if (error.code == 'too_large') {
         throw SftpFileTooLargeException(
           bytesRead: error.bytesRead ?? 0,
-          maxBytes: error.maxBytes ?? 0,
+          maxBytes: error.maxBytes ?? maxBytes ?? 0,
         );
       }
       rethrow;

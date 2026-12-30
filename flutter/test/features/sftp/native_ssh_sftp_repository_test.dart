@@ -224,6 +224,72 @@ void main() {
       );
     });
 
+    test('read sends max_bytes only when non-null and maps too_large to SftpFileTooLargeException', () async {
+      final backend = FakeTunnSshBackend(
+        onSftpOp: (sftpId, op) {
+          if (op['op'] == 'read') {
+            switch (op['path']) {
+              case '/too-large.bin':
+                return '{"error":"file exceeds max_bytes","code":"too_large","bytes_read":2048,"max_bytes":1024}';
+              case '/too-large-no-max.bin':
+                return '{"error":"file exceeds max_bytes","code":"too_large","bytes_read":512}';
+              default:
+                return jsonEncode({'data_b64': base64Encode(utf8.encode('ok'))});
+            }
+          }
+          return '{"ok":true}';
+        },
+      );
+      final session = NativeSshSftpSession(
+        backend: backend,
+        sftpId: 16,
+        dartApi: nullptr,
+      );
+      addTearDown(session.close);
+
+      // Omitted maxBytes -> no max_bytes key in payload.
+      expect(utf8.decode(await session.read('/unbounded.txt')), 'ok');
+      final unboundedOp = backend.sftpOps.last.op;
+      expect(unboundedOp, {'op': 'read', 'path': '/unbounded.txt'});
+      expect(unboundedOp.containsKey('max_bytes'), isFalse);
+
+      // Non-null maxBytes -> max_bytes included in payload.
+      expect(
+        utf8.decode(await session.read('/bounded.txt', maxBytes: 1024)),
+        'ok',
+      );
+      expect(backend.sftpOps.last.op, {
+        'op': 'read',
+        'path': '/bounded.txt',
+        'max_bytes': 1024,
+      });
+
+      // too_large error -> SftpFileTooLargeException with bytesRead & maxBytes.
+      await expectLater(
+        session.read('/too-large.bin', maxBytes: 1024),
+        throwsA(
+          isA<SftpFileTooLargeException>()
+              .having((e) => e.bytesRead, 'bytesRead', 2048)
+              .having((e) => e.maxBytes, 'maxBytes', 1024),
+        ),
+      );
+      expect(backend.sftpOps.last.op, {
+        'op': 'read',
+        'path': '/too-large.bin',
+        'max_bytes': 1024,
+      });
+
+      // Fallback to caller maxBytes when error reply omits max_bytes.
+      await expectLater(
+        session.read('/too-large-no-max.bin', maxBytes: 256),
+        throwsA(
+          isA<SftpFileTooLargeException>()
+              .having((e) => e.bytesRead, 'bytesRead', 512)
+              .having((e) => e.maxBytes, 'maxBytes', 256),
+        ),
+      );
+    });
+
     test('readToFile streams progress, handles too_large and cancellation', () async {
       late ReceivePort progressPort;
       var nextTransfer = 0;

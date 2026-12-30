@@ -749,6 +749,20 @@ void main() {
   });
 
   group('SftpSession.readToFile', () {
+    test('DemoSftpSession.read enforces maxBytes', () async {
+      final session = DemoSftpSession();
+      final bytes = await session.read('/README', maxBytes: demoReadme.length);
+      expect(bytes.length, demoReadme.length);
+      await expectLater(
+        session.read('/README', maxBytes: 4),
+        throwsA(
+          isA<SftpFileTooLargeException>()
+              .having((e) => e.bytesRead, 'bytesRead', demoReadme.length)
+              .having((e) => e.maxBytes, 'maxBytes', 4),
+        ),
+      );
+    });
+
     test('DemoSftpSession.readToFile enforces maxBytes and cancellation', () async {
       final session = DemoSftpSession();
       final tempDir = await Directory.systemTemp.createTemp('sftp_read_test_');

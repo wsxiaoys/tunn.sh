@@ -466,18 +466,26 @@ void main() {
     Future<FakeSftpSession> openViewer(
       WidgetTester tester,
       String name, {
-      int size = 8,
+      int? size = 8,
       Uint8List? bytes,
       String? text,
+      Map<String, List<SftpEntry>>? tree,
       Future<SftpEntry?> Function(String)? onStat,
+      Future<Uint8List> Function(
+        String path, {
+        int? maxBytes,
+        void Function(int bytesRead, int? total)? onProgress,
+      })?
+      onRead,
     }) async {
       final path = '/f/$name';
       final sftp = FakeSftpSession(
         throwOnMissingFile: true,
         home: '/f',
-        tree: {'/f': [sftpFile(path, name, size: size)]},
+        tree: tree ?? {'/f': [sftpFile(path, name, size: size)]},
         files: {path: ?bytes, if (text != null) path: Uint8List.fromList(utf8.encode(text))},
         onStat: onStat,
+        onRead: onRead,
       );
       await pumpTerminalApp(
         tester,
@@ -537,6 +545,49 @@ void main() {
         expect(find.text('File too large to preview'), findsOneWidget);
         expect(throwingStat.statCalls, ['/f/big2.bin']);
         expect(throwingStat.listed, ['/f']);
+      },
+    );
+
+    testWidgets(
+      'passes maxBytes: previewMaxBytes to sftp.read and shows large notice on SftpFileTooLargeException when stat returns null',
+      (tester) async {
+        final sftp = await openViewer(
+          tester,
+          'mystery.log',
+          size: null,
+          tree: const {},
+          onStat: (_) async => null,
+          onRead: (path, {maxBytes, onProgress}) async {
+            throw SftpFileTooLargeException(
+              bytesRead: previewMaxBytes + 1,
+              maxBytes: maxBytes ?? 0,
+            );
+          },
+        );
+        expect(sftp.readCalls, [(path: '/f/mystery.log', maxBytes: previewMaxBytes)]);
+        expect(find.text('File too large to preview'), findsOneWidget);
+        expect(find.text('17 MB'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'passes maxBytes: previewMaxBytes and transitions to large notice when file grows after stat',
+      (tester) async {
+        const grownSize = previewMaxBytes + 4096;
+        final sftp = await openViewer(
+          tester,
+          'growing.log',
+          size: 128,
+          onRead: (path, {maxBytes, onProgress}) async {
+            throw SftpFileTooLargeException(
+              bytesRead: grownSize,
+              maxBytes: maxBytes ?? 0,
+            );
+          },
+        );
+        expect(sftp.readCalls, [(path: '/f/growing.log', maxBytes: previewMaxBytes)]);
+        expect(find.text('File too large to preview'), findsOneWidget);
+        expect(find.text('17 MB'), findsOneWidget);
       },
     );
 
