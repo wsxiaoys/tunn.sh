@@ -381,16 +381,16 @@ func (h *rexHub) EnsureAttachUnit(ctx context.Context, q Query) error {
 	return err
 }
 
-// FallbackUnit picks a surviving neighbour block ID after closedUnit exits.
-func (h *rexHub) FallbackUnit(ctx context.Context, q Query, closedUnit string) string {
+// fallbackUnit picks a surviving neighbour block ID after closedUnit exits.
+func (h *rexHub) fallbackUnit(ctx context.Context, q Query, closedUnit string) (string, error) {
 	hc, err := h.ensureConnected(ctx)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	hc.syncEvents(ctx)
 	scopeSess := h.resolveSessionID(ctx, hc, rexSessionFlag(q.Shell))
 	if scopeSess != "" {
-		return neighbourUnit(h.listBlockIDs(scopeSess), closedUnit)
+		return neighbourUnit(h.listBlockIDs(scopeSess), closedUnit), nil
 	}
 	sess := h.findBlockSession(ctx, hc, closedUnit)
 	if sess == "" {
@@ -402,10 +402,10 @@ func (h *rexHub) FallbackUnit(ctx context.Context, q Query, closedUnit string) s
 	}
 	if sess != "" {
 		if next := neighbourUnit(h.listBlockIDs(sess), closedUnit); next != "" {
-			return next
+			return next, nil
 		}
 	}
-	return neighbourUnit(h.listBlockIDs(""), closedUnit)
+	return neighbourUnit(h.listBlockIDs(""), closedUnit), nil
 }
 
 // CaptureScreen reads a bounded, read-only plain-text tail of block id via
