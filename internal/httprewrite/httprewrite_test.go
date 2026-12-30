@@ -721,3 +721,215 @@ func TestSpliceStreamsPooledAllocsAndSemantics(t *testing.T) {
 		}
 	})
 }
+
+type spliceWriterToRWC struct {
+	spliceMemRWC
+	writeToCalls atomic.Int32
+}
+
+func (c *spliceWriterToRWC) WriteTo(w io.Writer) (int64, error) {
+	c.writeToCalls.Add(1)
+	if c.readOff >= len(c.readData) {
+		return 0, nil
+	}
+	n, err := w.Write(c.readData[c.readOff:])
+	c.readOff += n
+	return int64(n), err
+}
+
+type spliceReaderFromRWC struct {
+	spliceMemRWC
+	readFromCalls atomic.Int32
+	readFromBuf   [1024]byte
+}
+
+func (c *spliceReaderFromRWC) ReadFrom(r io.Reader) (int64, error) {
+	c.readFromCalls.Add(1)
+	var total int64
+	for {
+		n, err := r.Read(c.readFromBuf[:])
+		if n > 0 {
+			wn, werr := c.Write(c.readFromBuf[:n])
+			total += int64(wn)
+			if werr != nil {
+				return total, werr
+			}
+		}
+		if err == io.EOF {
+			return total, nil
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+}
+
+type spliceBothFastPathRWC struct {
+	spliceMemRWC
+	writeToCalls  atomic.Int32
+	readFromCalls atomic.Int32
+	readFromBuf   [1024]byte
+}
+
+func (c *spliceBothFastPathRWC) WriteTo(w io.Writer) (int64, error) {
+	c.writeToCalls.Add(1)
+	if c.readOff >= len(c.readData) {
+		return 0, nil
+	}
+	n, err := w.Write(c.readData[c.readOff:])
+	c.readOff += n
+	return int64(n), err
+}
+
+func (c *spliceBothFastPathRWC) ReadFrom(r io.Reader) (int64, error) {
+	c.readFromCalls.Add(1)
+	var total int64
+	for {
+		n, err := r.Read(c.readFromBuf[:])
+		if n > 0 {
+			wn, werr := c.Write(c.readFromBuf[:n])
+			total += int64(wn)
+			if werr != nil {
+				return total, werr
+			}
+		}
+		if err == io.EOF {
+			return total, nil
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+}
+
+// Not parallel: flushes sync.Pool via runtime.GC and reads runtime.MemStats.
+func TestSpliceStreamsFastPathSkipsPool(t *testing.T) {
+	const payloadLen = 4096
+	clientPayload := make([]byte, payloadLen)
+	remotePayload := make([]byte, payloadLen)
+	for i := range clientPayload {
+		clientPayload[i] = byte(i*17 + 5)
+		remotePayload[i] = byte(i*31 + 11)
+	}
+
+	flushPool := func() {
+		// Two GCs clear both active and victim caches in sync.Pool so any
+		// spliceCopyBufPool.Get() call would allocate a fresh 32 KiB buffer.
+		runtime.GC()
+		runtime.GC()
+	}
+
+	t.Run("WriterTo", func(t *testing.T) {
+		client := &spliceWriterToRWC{
+			spliceMemRWC: spliceMemRWC{
+				readData: clientPayload,
+				written:  make([]byte, 0, payloadLen),
+				record:   true,
+			},
+		}
+		remote := &spliceWriterToRWC{
+			spliceMemRWC: spliceMemRWC{
+				readData: remotePayload,
+				written:  make([]byte, 0, payloadLen),
+				record:   true,
+			},
+		}
+
+		flushPool()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		SpliceStreams(client, nil, remote, nil, 0, true)
+		runtime.ReadMemStats(&after)
+
+		if !bytes.Equal(remote.written, clientPayload) {
+			t.Fatalf("client->remote mismatch: got %d bytes, want %d", len(remote.written), len(clientPayload))
+		}
+		if !bytes.Equal(client.written, remotePayload) {
+			t.Fatalf("remote->client mismatch: got %d bytes, want %d", len(client.written), len(remotePayload))
+		}
+		if client.writeToCalls.Load() != 1 || remote.writeToCalls.Load() != 1 {
+			t.Fatalf("WriteTo calls = (client=%d, remote=%d), want (1, 1)", client.writeToCalls.Load(), remote.writeToCalls.Load())
+		}
+		if !raceDetectorEnabled() {
+			if delta := after.TotalAlloc - before.TotalAlloc; delta >= spliceCopyBufSize {
+				t.Fatalf("WriterTo fast path allocated %d bytes (want < %d; must not borrow 32 KiB pool buffer)", delta, spliceCopyBufSize)
+			}
+		}
+	})
+
+	t.Run("ReaderFrom", func(t *testing.T) {
+		client := &spliceReaderFromRWC{
+			spliceMemRWC: spliceMemRWC{
+				readData: clientPayload,
+				written:  make([]byte, 0, payloadLen),
+				record:   true,
+			},
+		}
+		remote := &spliceReaderFromRWC{
+			spliceMemRWC: spliceMemRWC{
+				readData: remotePayload,
+				written:  make([]byte, 0, payloadLen),
+				record:   true,
+			},
+		}
+
+		flushPool()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		SpliceStreams(client, nil, remote, nil, 0, true)
+		runtime.ReadMemStats(&after)
+
+		if !bytes.Equal(remote.written, clientPayload) {
+			t.Fatalf("client->remote mismatch: got %d bytes, want %d", len(remote.written), len(clientPayload))
+		}
+		if !bytes.Equal(client.written, remotePayload) {
+			t.Fatalf("remote->client mismatch: got %d bytes, want %d", len(client.written), len(remotePayload))
+		}
+		if client.readFromCalls.Load() != 1 || remote.readFromCalls.Load() != 1 {
+			t.Fatalf("ReadFrom calls = (client=%d, remote=%d), want (1, 1)", client.readFromCalls.Load(), remote.readFromCalls.Load())
+		}
+		if !raceDetectorEnabled() {
+			if delta := after.TotalAlloc - before.TotalAlloc; delta >= spliceCopyBufSize {
+				t.Fatalf("ReaderFrom fast path allocated %d bytes (want < %d; must not borrow 32 KiB pool buffer)", delta, spliceCopyBufSize)
+			}
+		}
+	})
+
+	t.Run("WriterToPrecedenceOverReaderFrom", func(t *testing.T) {
+		client := &spliceBothFastPathRWC{
+			spliceMemRWC: spliceMemRWC{
+				readData: clientPayload,
+				written:  make([]byte, 0, payloadLen),
+				record:   true,
+			},
+		}
+		remote := &spliceBothFastPathRWC{
+			spliceMemRWC: spliceMemRWC{
+				readData: remotePayload,
+				written:  make([]byte, 0, payloadLen),
+				record:   true,
+			},
+		}
+
+		flushPool()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		SpliceStreams(client, nil, remote, nil, 0, true)
+		runtime.ReadMemStats(&after)
+
+		if !bytes.Equal(remote.written, clientPayload) || !bytes.Equal(client.written, remotePayload) {
+			t.Fatal("bidirectional payload mismatch")
+		}
+		if client.writeToCalls.Load() != 1 || remote.writeToCalls.Load() != 1 {
+			t.Fatalf("WriteTo calls = (client=%d, remote=%d), want (1, 1)", client.writeToCalls.Load(), remote.writeToCalls.Load())
+		}
+		if client.readFromCalls.Load() != 0 || remote.readFromCalls.Load() != 0 {
+			t.Fatalf("ReadFrom calls = (client=%d, remote=%d), want (0, 0) when WriterTo is implemented", client.readFromCalls.Load(), remote.readFromCalls.Load())
+		}
+		if !raceDetectorEnabled() {
+			if delta := after.TotalAlloc - before.TotalAlloc; delta >= spliceCopyBufSize {
+				t.Fatalf("WriterTo/ReaderFrom fast path allocated %d bytes (want < %d; must not borrow 32 KiB pool buffer)", delta, spliceCopyBufSize)
+			}
+		}
+	})
+}

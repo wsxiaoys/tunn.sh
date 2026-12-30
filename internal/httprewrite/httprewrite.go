@@ -202,6 +202,14 @@ var spliceCopyBufPool = sync.Pool{
 }
 
 func copyWithPooledBuf(dst io.Writer, src io.Reader) {
+	if wt, ok := src.(io.WriterTo); ok {
+		_, _ = wt.WriteTo(dst)
+		return
+	}
+	if rt, ok := dst.(io.ReaderFrom); ok {
+		_, _ = rt.ReadFrom(src)
+		return
+	}
 	bp := spliceCopyBufPool.Get().(*[]byte)
 	defer spliceCopyBufPool.Put(bp)
 	_, _ = io.CopyBuffer(dst, src, *bp)
