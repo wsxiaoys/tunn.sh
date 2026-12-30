@@ -147,6 +147,23 @@ func ServeWithObserver(ctx context.Context, pc PacketConn, onPacket func(result 
 	return serve(ctx, pc, cfg)
 }
 
+// armCancelDeadline arranges for ctx cancellation to unblock a parked ReadFrom
+// on pc by setting a past read deadline, and returns a cleanup function that
+// waits for any in-flight nudge to finish before clearing the read deadline.
+func armCancelDeadline(ctx context.Context, pc PacketConn) func() {
+	nudgeDone := make(chan struct{})
+	stopNudge := context.AfterFunc(ctx, func() {
+		defer close(nudgeDone)
+		_ = pc.SetReadDeadline(time.Now())
+	})
+	return func() {
+		if !stopNudge() {
+			<-nudgeDone
+		}
+		_ = pc.SetReadDeadline(time.Time{})
+	}
+}
+
 func serve(ctx context.Context, pc PacketConn, cfg serveConfig) error {
 	nowFn := cfg.now
 	if nowFn == nil {
@@ -158,18 +175,9 @@ func serve(ctx context.Context, pc PacketConn, cfg serveConfig) error {
 		}
 	}
 
-	// A blocking ReadFrom does not observe ctx, so a watcher nudges the
-	// deadline to unblock it on cancellation. stop ends the watcher when Serve
-	// returns for another reason (a socket error) so it does not linger.
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = pc.SetReadDeadline(time.Now())
-		case <-stop:
-		}
-	}()
+	// A blocking ReadFrom does not observe ctx, so arm a cancel nudge and
+	// wait for any in-flight nudge before clearing the read deadline on exit.
+	defer armCancelDeadline(ctx, pc)()
 
 	limiter := newTokenBucket(cfg.rate, cfg.burst, nowFn())
 	buf := make([]byte, maxDatagram)
@@ -299,21 +307,9 @@ func (c client) bindRTT(ctx context.Context, pc PacketConn, server *net.UDPAddr)
 		}
 	}
 	// Clear whatever deadline we set on the way out, so a later read on this
-	// socket (a second Bind, or QUIC after the punch) is not cut short.
-	// Registered before the context.AfterFunc defer so LIFO waits for any
-	// in-flight cancel nudge to finish before clearing the deadline.
-	defer func() { _ = pc.SetReadDeadline(time.Time{}) }()
-
-	nudgeDone := make(chan struct{})
-	stopNudge := context.AfterFunc(ctx, func() {
-		defer close(nudgeDone)
-		_ = pc.SetReadDeadline(time.Now())
-	})
-	defer func() {
-		if !stopNudge() {
-			<-nudgeDone
-		}
-	}()
+	// socket (a second Bind, or QUIC after the punch) is not cut short, after
+	// waiting for any in-flight cancel nudge to finish.
+	defer armCancelDeadline(ctx, pc)()
 
 	txID, err := NewTransactionID()
 	if err != nil {
