@@ -80,12 +80,16 @@ type tokenLimiterLRU struct {
 	lru     *list.List // front = most recently used, back = least recently used
 }
 
-func newTokenLimiterLRU(capacity int) *tokenLimiterLRU {
-	if capacity <= 0 {
-		capacity = limiterSweepThreshold
+func defaultPositive[T ~int | ~int64 | ~float64](v, fallback T) T {
+	if v <= 0 {
+		return fallback
 	}
+	return v
+}
+
+func newTokenLimiterLRU(capacity int) *tokenLimiterLRU {
 	return &tokenLimiterLRU{
-		cap:     capacity,
+		cap:     defaultPositive(capacity, limiterSweepThreshold),
 		entries: make(map[string]*list.Element),
 		lru:     list.New(),
 	}
@@ -159,42 +163,6 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 	if provider == nil {
 		return nil
 	}
-	qSize := opts.QueueSize
-	if qSize <= 0 {
-		qSize = DefaultQueueSize
-	}
-	workers := opts.Workers
-	if workers <= 0 {
-		workers = DefaultWorkers
-	}
-	rLim := opts.Rate
-	if rLim <= 0 {
-		rLim = rate.Every(DefaultTokenInterval)
-	}
-	burst := opts.Burst
-	if burst <= 0 {
-		burst = DefaultTokenBurst
-	}
-	dLim := opts.DismissRate
-	if dLim <= 0 {
-		dLim = rate.Every(DefaultDismissTokenInterval)
-	}
-	dBurst := opts.DismissBurst
-	if dBurst <= 0 {
-		dBurst = DefaultDismissTokenBurst
-	}
-	lLim := opts.LiveRate
-	if lLim <= 0 {
-		lLim = rate.Every(DefaultLiveTokenInterval)
-	}
-	lBurst := opts.LiveBurst
-	if lBurst <= 0 {
-		lBurst = DefaultLiveTokenBurst
-	}
-	timeout := opts.PushTimeout
-	if timeout <= 0 {
-		timeout = DefaultPushTimeout
-	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -204,16 +172,16 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 	s := &Sender{
 		provider:         provider,
 		registry:         reg,
-		rateLimit:        rLim,
-		burst:            burst,
-		dismissRateLimit: dLim,
-		dismissBurst:     dBurst,
-		liveRateLimit:    lLim,
-		liveBurst:        lBurst,
-		pushTimeout:      timeout,
+		rateLimit:        defaultPositive(opts.Rate, rate.Every(DefaultTokenInterval)),
+		burst:            defaultPositive(opts.Burst, DefaultTokenBurst),
+		dismissRateLimit: defaultPositive(opts.DismissRate, rate.Every(DefaultDismissTokenInterval)),
+		dismissBurst:     defaultPositive(opts.DismissBurst, DefaultDismissTokenBurst),
+		liveRateLimit:    defaultPositive(opts.LiveRate, rate.Every(DefaultLiveTokenInterval)),
+		liveBurst:        defaultPositive(opts.LiveBurst, DefaultLiveTokenBurst),
+		pushTimeout:      defaultPositive(opts.PushTimeout, DefaultPushTimeout),
 		now:              nowFn,
 		onEvent:          opts.OnEvent,
-		queue:            make(chan sendJob, qSize),
+		queue:            make(chan sendJob, defaultPositive(opts.QueueSize, DefaultQueueSize)),
 		ctx:              ctx,
 		cancel:           cancel,
 		limiters:         newTokenLimiterLRU(limiterSweepThreshold),
@@ -221,7 +189,7 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 		liveLimiters:     newTokenLimiterLRU(limiterSweepThreshold),
 		logLim:           rate.NewLimiter(rate.Every(10*time.Second), 1),
 	}
-	for range workers {
+	for range defaultPositive(opts.Workers, DefaultWorkers) {
 		s.wg.Add(1)
 		go s.worker()
 	}
@@ -232,24 +200,7 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 // (and returns false) if s is nil or closed, the device token's rate bucket is
 // exhausted, or the bounded queue is full.
 func (s *Sender) Enqueue(ep Endpoint, env *proto.AlertEnvelope) bool {
-	if s == nil || s.ctx.Err() != nil || ep.Token == "" {
-		return false
-	}
-	if !s.allowToken(ep.Token) {
-		s.rateDropped.Add(1)
-		s.emit(ep.Platform, "alert", "rate_dropped")
-		s.logDrops()
-		return false
-	}
-	select {
-	case s.queue <- sendJob{ep: ep, env: env}:
-		return true
-	default:
-		s.queueDropped.Add(1)
-		s.emit(ep.Platform, "alert", "queue_dropped")
-		s.logDrops()
-		return false
-	}
+	return s.enqueue("alert", s.allowToken, sendJob{ep: ep, env: env})
 }
 
 // EnqueueDismiss schedules one silent background dismiss delivery without
@@ -257,46 +208,38 @@ func (s *Sender) Enqueue(ep Endpoint, env *proto.AlertEnvelope) bool {
 // d is invalid, the device token's dismiss rate bucket is exhausted, or the
 // bounded queue is full.
 func (s *Sender) EnqueueDismiss(ep Endpoint, d *proto.AlertDismiss) bool {
-	if s == nil || s.ctx.Err() != nil || ep.Token == "" || !proto.AlertDismissWithinCap(d) {
+	if !proto.AlertDismissWithinCap(d) {
 		return false
 	}
-	if !s.allowDismissToken(ep.Token) {
-		s.rateDropped.Add(1)
-		s.emit(ep.Platform, "dismiss", "rate_dropped")
-		s.logDrops()
-		return false
-	}
-	select {
-	case s.queue <- sendJob{ep: ep, dismiss: d}:
-		return true
-	default:
-		s.queueDropped.Add(1)
-		s.emit(ep.Platform, "dismiss", "queue_dropped")
-		s.logDrops()
-		return false
-	}
+	return s.enqueue("dismiss", s.allowDismissToken, sendJob{ep: ep, dismiss: d})
 }
 
 // EnqueueLive schedules one desensitized live summary delivery without
 // blocking. It uses its own per-token rate bucket so live updates never starve
 // alerts or dismissals.
 func (s *Sender) EnqueueLive(ep Endpoint, summary LiveSummary) bool {
-	if s == nil || s.ctx.Err() != nil || ep.Token == "" || !validLiveEvent(summary.Event) {
+	if !validLiveEvent(summary.Event) {
 		return false
 	}
-	if !s.allowLiveToken(ep.Token) {
+	return s.enqueue("live", s.allowLiveToken, sendJob{ep: ep, live: &summary})
+}
+
+func (s *Sender) enqueue(kind string, allow func(string) bool, job sendJob) bool {
+	if s == nil || s.ctx.Err() != nil || job.ep.Token == "" {
+		return false
+	}
+	if !allow(job.ep.Token) {
 		s.rateDropped.Add(1)
-		s.emit(ep.Platform, "live", "rate_dropped")
+		s.emit(job.ep.Platform, kind, "rate_dropped")
 		s.logDrops()
 		return false
 	}
-	cp := summary
 	select {
-	case s.queue <- sendJob{ep: ep, live: &cp}:
+	case s.queue <- job:
 		return true
 	default:
 		s.queueDropped.Add(1)
-		s.emit(ep.Platform, "live", "queue_dropped")
+		s.emit(job.ep.Platform, kind, "queue_dropped")
 		s.logDrops()
 		return false
 	}
