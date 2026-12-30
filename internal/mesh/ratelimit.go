@@ -70,17 +70,6 @@ func (r *RateLimiter) WithMetrics(m *metrics.Metrics) *RateLimiter {
 	return &cp
 }
 
-// WrapReadWriteCloser wraps rwc so its reads and writes share r's token bucket.
-// Cancelling ctx or calling Close on the returned stream cancels any in-flight
-// rate-limiter waits for this stream without disturbing sibling streams sharing
-// r. Returns rwc unchanged when r is nil (or disabled) or rwc is nil.
-func (r *RateLimiter) WrapReadWriteCloser(ctx context.Context, rwc io.ReadWriteCloser) io.ReadWriteCloser {
-	if r == nil || r.lim == nil || rwc == nil {
-		return rwc
-	}
-	return r.wrapStream(ctx, rwc)
-}
-
 // WrapConn wraps conn so its reads and writes share r's token bucket while
 // preserving net.Conn address and deadline methods. Cancelling ctx or calling
 // Close on the returned connection cancels any in-flight rate-limiter waits for

@@ -360,7 +360,3 @@ func upDur(d time.Duration) string {
 func (m Model) noMatch() string {
 	return m.theme.Bold.Render(fmt.Sprintf("No matches for %q", m.query)) + " " + m.theme.Muted.Render("(esc to clear)")
 }
-
-// noteDisplay renders the note as a single form row. The value is edited in
-// the full-width note dialog (enter on this field), so the row never wraps and
-// the form layout is fixed.

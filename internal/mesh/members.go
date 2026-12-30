@@ -201,9 +201,13 @@ func (m *Mesh) rotateNodeKey(roomID, oldKey, newKey, note string) (store.Node, b
 		_, isDevice = room.DeviceByKey(normOld)
 	}
 	if normOld != nd.Key {
-		if note != "" {
-			m.nodes.setLastNote(nd.Key, note)
+		liveNote := note
+		if liveNote == "" {
+			if oldNode := m.node(roomID, normOld); oldNode != nil {
+				liveNote = oldNode.Note()
+			}
 		}
+		m.nodes.moveLastNote(normOld, nd.Key, liveNote)
 		if !isDevice {
 			m.dropSeen(normOld)
 		}
@@ -268,6 +272,30 @@ func (m *Mesh) HasLiveSubscriber(roomID string) bool {
 	return m.hasLiveSubscriberInRoom(room)
 }
 
+// loadPushEndpoints fetches push endpoints for fps, issuing a single batched
+// GetPushEndpoints call when reg implements store.PushBatchReader and falling
+// back to per-FP GetPushEndpoint calls otherwise.
+func loadPushEndpoints(reg store.PushRegistry, fps []string) map[string]store.PushEndpoint {
+	if len(fps) == 0 {
+		return nil
+	}
+	if batch, ok := reg.(store.PushBatchReader); ok {
+		eps, err := batch.GetPushEndpoints(fps)
+		if err != nil {
+			return nil
+		}
+		return eps
+	}
+	eps := make(map[string]store.PushEndpoint, len(fps))
+	for _, fp := range fps {
+		ep, found, err := reg.GetPushEndpoint(fp)
+		if err == nil && found {
+			eps[fp] = ep
+		}
+	}
+	return eps
+}
+
 func (m *Mesh) hasLiveSubscriberInRoom(room store.Room) bool {
 	reg, ok := m.Store.(store.PushRegistry)
 	if !ok || len(room.Devices) == 0 {
@@ -279,24 +307,8 @@ func (m *Mesh) hasLiveSubscriberInRoom(room store.Room) bool {
 			fps = append(fps, fp)
 		}
 	}
-	if len(fps) == 0 {
-		return false
-	}
-	if batch, ok := reg.(store.PushBatchReader); ok {
-		eps, err := batch.GetPushEndpoints(fps)
-		if err != nil {
-			return false
-		}
-		for _, ep := range eps {
-			if ep.LiveEnabled {
-				return true
-			}
-		}
-		return false
-	}
-	for _, fp := range fps {
-		ep, found, err := reg.GetPushEndpoint(fp)
-		if err == nil && found && ep.LiveEnabled {
+	for _, ep := range loadPushEndpoints(reg, fps) {
+		if ep.LiveEnabled {
 			return true
 		}
 	}

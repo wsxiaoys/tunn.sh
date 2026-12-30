@@ -81,41 +81,8 @@ func ProxyCommand(exe, url string, identities []string) string {
 	return proxyCommandFor(runtime.GOOS, exe, url, identities)
 }
 
-// ProxyCommandWithRelay renders the ssh ProxyCommand value that tunnels an ssh
-// connection directly through the :443 endpoint with an explicit relay target:
-// `<exe> _ssh443 --relay <relay> [-i <id>]… <url>`. Passing --relay lets
-// `_ssh443` resolve `ssh -G <relay>` (IdentityAgent, IdentityFile,
-// and IdentitiesOnly) without locking into strict
-// `-i` mode for non-explicit identities.
-func ProxyCommandWithRelay(exe, relay, url string, identities []string) string {
-	return proxyCommandWithRelayFor(runtime.GOOS, exe, "", "", relay, "", url, identities)
-}
-
-// ProxyCommandWithRelayForHost is like ProxyCommandWithRelay with an explicit
-// --ssh-host for `ssh -G` identity discovery (e.g. "gpu.tunn" or "probe.tunn")
-// so `Host *.tunn` callers never fall back to `Host <relay>`.
-func ProxyCommandWithRelayForHost(exe, relay, configHost, url string, identities []string) string {
-	return proxyCommandWithRelayFor(runtime.GOOS, exe, "", "", relay, configHost, url, identities)
-}
-
 func proxyCommandFor(goos, exe, url string, identities []string) string {
 	return proxyCommandWithRelayFor(goos, exe, "", "", "", "", url, identities)
-}
-
-// AutoProxyCommand renders the ssh ProxyCommand value for CLI auto Happy
-// Eyeballs mode: `<exe> _ssh443 --tcp-host %h --tcp-port %p --relay <relay> [-i <id>]… <url>`.
-// OpenSSH expands %h and %p to the resolved relay host and port so `_ssh443`
-// can race direct TCP against the :443 WebSocket concurrently with zero
-// throwaway TCP probes and zero `ssh -G` overhead on the direct :22 fast path.
-func AutoProxyCommand(exe, relay, url string, identities []string) string {
-	return autoProxyCommandFor(runtime.GOOS, exe, relay, "", url, identities)
-}
-
-// AutoProxyCommandForHost is like AutoProxyCommand with an explicit --ssh-host
-// for `ssh -G` identity discovery (e.g. "gpu.tunn" or "probe.tunn") so
-// `Host *.tunn` callers never fall back to `Host <relay>`.
-func AutoProxyCommandForHost(exe, relay, configHost, url string, identities []string) string {
-	return autoProxyCommandFor(runtime.GOOS, exe, relay, configHost, url, identities)
 }
 
 func autoProxyCommandFor(goos, exe, relay, configHost, url string, identities []string) string {
@@ -221,12 +188,6 @@ type ProxyCommandOptions struct {
 	URLFn func(relay string) (string, bool)
 	ExeFn func() (string, error)
 	GOOS  string
-}
-
-// DefaultExecutable resolves the tunn binary path via exeFn (or os.Executable
-// when nil), falling back to "tunn.exe" on Windows or "tunn" elsewhere.
-func DefaultExecutable(exeFn func() (string, error)) string {
-	return defaultExecutableFor(runtime.GOOS, exeFn)
 }
 
 func defaultExecutableFor(goos string, exeFn func() (string, error)) string {

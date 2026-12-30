@@ -151,7 +151,6 @@ type Model struct {
 	online   map[string]mesh.NodeInfo
 	notes    map[string]string // cached notes for offline/sleeping nodes
 	wakeable func(store.Node) bool
-	gen      uint64
 }
 
 // WithWakeable configures a predicate reporting whether an offline node is
@@ -222,7 +221,6 @@ func (m *Model) setTheme(isDark bool) {
 // stays, its nodes read offline, and an error says why.
 
 func (m *Model) refresh() {
-	m.gen = m.mesh.Generation()
 	room, ok, err := m.mesh.Store.Room(m.roomID)
 	if err != nil {
 		m.online = map[string]mesh.NodeInfo{}

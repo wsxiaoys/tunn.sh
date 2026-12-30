@@ -336,24 +336,15 @@ func TestRateLimiterOffAndNilSafety(t *testing.T) {
 	if got := nilLim.WrapConn(context.Background(), a); got != a {
 		t.Fatalf("nil RateLimiter.WrapConn = %T; want original conn", got)
 	}
-	if got := nilLim.WrapReadWriteCloser(context.Background(), a); got != io.ReadWriteCloser(a) {
-		t.Fatalf("nil RateLimiter.WrapReadWriteCloser = %T; want original rwc", got)
-	}
 
 	zeroLim := &RateLimiter{}
 	if got := zeroLim.WrapConn(context.Background(), a); got != a {
 		t.Fatalf("zero RateLimiter.WrapConn = %T; want original conn", got)
 	}
-	if got := zeroLim.WrapReadWriteCloser(context.Background(), a); got != io.ReadWriteCloser(a) {
-		t.Fatalf("zero RateLimiter.WrapReadWriteCloser = %T; want original rwc", got)
-	}
 
 	active := NewRateLimiter(100_000, 10_000)
 	if active.WrapConn(context.Background(), nil) != nil {
 		t.Fatal("WrapConn(nil) != nil")
-	}
-	if active.WrapReadWriteCloser(context.Background(), nil) != nil {
-		t.Fatal("WrapReadWriteCloser(nil) != nil")
 	}
 	// Nil context is normalized to context.Background() without panicking.
 	wrapped := active.WrapConn(nil, a) //nolint:staticcheck // intentionally testing nil ctx fallback
@@ -454,7 +445,7 @@ func TestRateLimiterWrapConnSharedBucketAndNetConnMethods(t *testing.T) {
 	})
 }
 
-func TestRateLimiterWrapReadWriteCloserAndReadFrom(t *testing.T) {
+func TestRateLimiterWrapConnReadFrom(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const bytesPerSec, burst = 100_000, 10_000
@@ -464,11 +455,11 @@ func TestRateLimiterWrapReadWriteCloserAndReadFrom(t *testing.T) {
 		t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 		drainInBackground(t, b)
 
-		s := lim.WrapReadWriteCloser(context.Background(), a)
+		s := lim.WrapConn(context.Background(), a)
 		defer s.Close()
 
 		if _, ok := s.(io.ReaderFrom); !ok {
-			t.Fatalf("wrapped io.ReadWriteCloser (%T) does not implement io.ReaderFrom", s)
+			t.Fatalf("wrapped net.Conn (%T) does not implement io.ReaderFrom", s)
 		}
 
 		// Copy burst + 20 KB through io.Copy (exercises ReadFrom): 20 KB past burst ≈ 200ms.

@@ -2,7 +2,9 @@ package mesh
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,13 +55,15 @@ func (f *fakePushProvider) PushLive(context.Context, push.Endpoint, push.LiveSum
 	return nil
 }
 
+var alertFenceSeq atomic.Uint64
+
 // fenceAlertPush drains the node control loop and single-worker FIFO push.Sender.
 func fenceAlertPush(t *testing.T, m *Mesh, fn *fakeNode, prov *fakePushProvider) {
 	t.Helper()
 	w := m.Watch()
 	if err := fn.ctrl.Send(proto.Msg{
 		Type: proto.TypeAgents,
-		Seq:  1,
+		Seq:  alertFenceSeq.Add(1),
 		Blob: testBlob("fence-ct", "fence-sig"),
 	}); err != nil {
 		t.Fatalf("send control loop fence: %v", err)
@@ -353,4 +357,209 @@ func TestAlertDismissFanOut(t *testing.T) {
 		andRec.dismiss.ID != "alert-42" || andRec.dismiss.Sig != "c2ln" {
 		t.Fatalf("unexpected android dismiss: %+v", andRec)
 	}
+}
+
+type serialOnlyPushStore struct {
+	store.Store
+	store.PushRegistry
+	getCalls atomic.Int64
+}
+
+func (s *serialOnlyPushStore) GetPushEndpoint(fp string) (store.PushEndpoint, bool, error) {
+	s.getCalls.Add(1)
+	return s.PushRegistry.GetPushEndpoint(fp)
+}
+
+type batchCountingPushStore struct {
+	*serialOnlyPushStore
+	batch      store.PushBatchReader
+	batchCalls atomic.Int64
+	batchErr   atomic.Pointer[error]
+}
+
+func (s *batchCountingPushStore) GetPushEndpoints(fps []string) (map[string]store.PushEndpoint, error) {
+	s.batchCalls.Add(1)
+	if ep := s.batchErr.Load(); ep != nil && *ep != nil {
+		return nil, *ep
+	}
+	return s.batch.GetPushEndpoints(fps)
+}
+
+func TestAlertAndDismissUseBatchPushReaderAndFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("batch_reader_single_call_and_error_skip", func(t *testing.T) {
+		t.Parallel()
+		r := newAlertPushRig(t)
+		baseStore := r.m.Store
+		baseReg := baseStore.(store.PushRegistry)
+		baseBatch := baseStore.(store.PushBatchReader)
+		cs := &batchCountingPushStore{
+			serialOnlyPushStore: &serialOnlyPushStore{Store: baseStore, PushRegistry: baseReg},
+			batch:               baseBatch,
+		}
+		r.m.Store = cs
+
+		fn := r.connectGPU(t)
+		// Reset counters after connectGPU (which invokes hasLiveSubscriberInRoom).
+		cs.getCalls.Store(0)
+		cs.batchCalls.Store(0)
+
+		env := &proto.AlertEnvelope{
+			ID:  "alert-batch-1",
+			CT:  "ct-batch",
+			Sig: "sig-batch",
+			Keys: map[string]string{
+				r.app1.Fingerprint():       "dek-1",
+				r.app2.Fingerprint():       "dek-2",
+				r.androidApp.Fingerprint(): "dek-3",
+			},
+		}
+		if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAlert, Alert: env}); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			select {
+			case <-r.iosProv.ch:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for iOS batch alert")
+			}
+		}
+		select {
+		case <-r.androidProv.ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Android batch alert")
+		}
+		fenceAlertPush(t, r.m, fn, r.iosProv)
+		if gotGet, gotBatch := cs.getCalls.Load(), cs.batchCalls.Load(); gotGet != 0 || gotBatch != 1 {
+			t.Fatalf("handleAlert lookups: GetPushEndpoint=%d GetPushEndpoints=%d, want 0 and 1", gotGet, gotBatch)
+		}
+
+		cs.getCalls.Store(0)
+		cs.batchCalls.Store(0)
+		if err := fn.ctrl.Send(proto.Msg{
+			Type:    proto.TypeAlertDismiss,
+			Dismiss: &proto.AlertDismiss{ID: "alert-batch-1", Sig: "sig-dismiss"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			select {
+			case <-r.iosProv.dismissCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for iOS batch dismiss")
+			}
+		}
+		select {
+		case <-r.androidProv.dismissCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Android batch dismiss")
+		}
+		fenceAlertPush(t, r.m, fn, r.iosProv)
+		if gotGet, gotBatch := cs.getCalls.Load(), cs.batchCalls.Load(); gotGet != 0 || gotBatch != 1 {
+			t.Fatalf("handleAlertDismiss lookups: GetPushEndpoint=%d GetPushEndpoints=%d, want 0 and 1", gotGet, gotBatch)
+		}
+
+		// Batch error skips cleanly without enqueuing pushes or wedging the control loop.
+		boom := errors.New("redis mget boom")
+		cs.batchErr.Store(&boom)
+		cs.getCalls.Store(0)
+		cs.batchCalls.Store(0)
+		if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAlert, Alert: env}); err != nil {
+			t.Fatal(err)
+		}
+		if err := fn.ctrl.Send(proto.Msg{
+			Type:    proto.TypeAlertDismiss,
+			Dismiss: &proto.AlertDismiss{ID: "alert-batch-1", Sig: "sig-dismiss"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fenceAlertPush(t, r.m, fn, r.iosProv)
+		if gotGet, gotBatch := cs.getCalls.Load(), cs.batchCalls.Load(); gotGet != 0 || gotBatch != 2 {
+			t.Fatalf("error-path lookups: GetPushEndpoint=%d GetPushEndpoints=%d, want 0 and 2", gotGet, gotBatch)
+		}
+		select {
+		case extra := <-r.iosProv.ch:
+			t.Fatalf("unexpected iOS alert on batch error: %+v", extra)
+		case extra := <-r.androidProv.ch:
+			t.Fatalf("unexpected Android alert on batch error: %+v", extra)
+		case extra := <-r.iosProv.dismissCh:
+			t.Fatalf("unexpected iOS dismiss on batch error: %+v", extra)
+		case extra := <-r.androidProv.dismissCh:
+			t.Fatalf("unexpected Android dismiss on batch error: %+v", extra)
+		default:
+		}
+	})
+
+	t.Run("serial_fallback_when_store_omits_batch_reader", func(t *testing.T) {
+		t.Parallel()
+		r := newAlertPushRig(t)
+		baseStore := r.m.Store
+		baseReg := baseStore.(store.PushRegistry)
+		ss := &serialOnlyPushStore{Store: baseStore, PushRegistry: baseReg}
+		if _, ok := any(ss).(store.PushBatchReader); ok {
+			t.Fatal("serialOnlyPushStore unexpectedly implements PushBatchReader")
+		}
+		r.m.Store = ss
+
+		fn := r.connectGPU(t)
+		ss.getCalls.Store(0)
+
+		env := &proto.AlertEnvelope{
+			ID:  "alert-serial-1",
+			CT:  "ct-serial",
+			Sig: "sig-serial",
+			Keys: map[string]string{
+				r.app1.Fingerprint():       "dek-1",
+				r.androidApp.Fingerprint(): "dek-3",
+			},
+		}
+		if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAlert, Alert: env}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case rec := <-r.iosProv.ch:
+			if rec.ep.FP != r.app1.Fingerprint() || len(rec.env.Keys) != 1 || rec.env.Keys[r.app1.Fingerprint()] != "dek-1" {
+				t.Fatalf("unexpected serial iOS alert: %+v", rec)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for serial iOS alert")
+		}
+		select {
+		case rec := <-r.androidProv.ch:
+			if rec.ep.FP != r.androidApp.Fingerprint() || len(rec.env.Keys) != 1 || rec.env.Keys[r.androidApp.Fingerprint()] != "dek-3" {
+				t.Fatalf("unexpected serial Android alert: %+v", rec)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for serial Android alert")
+		}
+		fenceAlertPush(t, r.m, fn, r.iosProv)
+		if got := ss.getCalls.Load(); got != 2 {
+			t.Fatalf("serial handleAlert GetPushEndpoint calls = %d, want 2", got)
+		}
+
+		ss.getCalls.Store(0)
+		if err := fn.ctrl.Send(proto.Msg{
+			Type:    proto.TypeAlertDismiss,
+			Dismiss: &proto.AlertDismiss{ID: "alert-serial-1", Sig: "sig-dismiss"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			select {
+			case <-r.iosProv.dismissCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for serial iOS dismiss")
+			}
+		}
+		select {
+		case <-r.androidProv.dismissCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for serial Android dismiss")
+		}
+		fenceAlertPush(t, r.m, fn, r.iosProv)
+		if got := ss.getCalls.Load(); got < 4 {
+			t.Fatalf("serial handleAlertDismiss GetPushEndpoint calls = %d, want >= 4", got)
+		}
+	})
 }
