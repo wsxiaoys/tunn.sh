@@ -167,44 +167,7 @@ func TestRedisDerivedNames(t *testing.T)   { _, s := newRedis(t); testDerivedNam
 func TestRedisDevices(t *testing.T) {
 	t.Parallel()
 	mr, s := newRedis(t)
-	room, _ := s.CreateRoom(newKey(t))
-	dk := newKey(t)
-	d, err := s.EnrollDevice(room.ID, dk, "Chrome macOS")
-	if err != nil || d.Name != "chrome-macos" || d.Label() != "device" {
-		t.Fatalf("enroll device: %+v %v", d, err)
-	}
-	if again, err := s.EnrollDevice(room.ID, dk, "x"); err != nil || again.Name != "chrome-macos" {
-		t.Fatalf("re-enroll: %+v %v", again, err)
-	}
-	if d2, _ := s.EnrollDevice(room.ID, newKey(t), "chrome-macos"); d2.Name != "chrome-macos-1" {
-		t.Fatalf("second device: %+v", d2)
-	}
-	if d, _ := s.EnrollDevice(room.ID, newKey(t), "!!"); d.Name != "device" {
-		t.Fatalf("unnamed device: %+v", d)
-	}
-	// A key of another room is taken; re-enrolling an existing device of this
-	// room is idempotent; explicit AddDevice on an existing device is ErrKeyTaken.
-	other, _ := s.CreateRoom(newKey(t))
-	if _, err := s.EnrollDevice(other.ID, dk, "x"); !errors.Is(err, ErrKeyTaken) {
-		t.Fatalf("device of another room: %v", err)
-	}
-	if _, err := s.AddDevice(room.ID, room.Devices[0].Key, "x"); !errors.Is(err, ErrKeyTaken) {
-		t.Fatalf("existing device key via AddDevice: %v", err)
-	}
-	if d, err := s.RenameDevice(room.ID, "chrome-macos", "laptop-chrome"); err != nil || d.Name != "laptop-chrome" {
-		t.Fatalf("rename: %+v %v", d, err)
-	}
-	r, _, _ := s.Room(room.ID)
-	if len(r.Devices) != 4 || len(r.Nodes) != 0 {
-		t.Fatalf("room: %+v", r)
-	}
-	s2 := openRedis(t, mr)
-	if len(s2.Warnings()) != 0 {
-		t.Fatalf("warnings: %v", s2.Warnings())
-	}
-	if res, ok, _ := s2.Lookup(dk); !ok || !res.IsDevice() || res.Name() != "laptop-chrome" {
-		t.Fatalf("reloaded: %+v", res)
-	}
+	testDevices(t, s, func() Store { return openRedis(t, mr) })
 }
 
 // Redis down: Lookup and Room report ErrUnavailable, never "not found".
@@ -414,42 +377,16 @@ func TestRedisRenameDevicePushEndpointPreserved(t *testing.T) {
 func TestRedisDualPresenceKeyIndex(t *testing.T) {
 	t.Parallel()
 	mr, s := newRedis(t)
-	admin, dual := newKey(t), newKey(t)
-	room, err := s.CreateRoom(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.AddDevice(room.ID, dual, "workstation"); err != nil {
-		t.Fatalf("AddDevice: %v", err)
-	}
-	if _, err := s.AddNode(room.ID, dual, ""); err != nil {
-		t.Fatalf("AddNode: %v", err)
-	}
-	res, ok, err := s.Lookup(dual)
-	if err != nil || !ok || !res.IsDevice() || !res.IsNode() {
-		t.Fatalf("Lookup(dual) = (%+v, %v, %v)", res, ok, err)
-	}
-
-	if _, err := s.RemoveDevice(room.ID, "workstation"); err != nil {
-		t.Fatalf("RemoveDevice: %v", err)
-	}
-	res, ok, err = s.Lookup(dual)
-	if err != nil || !ok || res.IsDevice() || !res.IsNode() {
-		t.Fatalf("Lookup after RemoveDevice = (%+v, %v, %v)", res, ok, err)
-	}
-	if id, err := mr.Get(redisKeyKey(dual)); err != nil || id != room.ID {
-		t.Fatalf("tunn:key after RemoveDevice = (%q, %v), want %q", id, err, room.ID)
-	}
-
-	if _, err := s.RemoveNode(room.ID, "workstation"); err != nil {
-		t.Fatalf("RemoveNode: %v", err)
-	}
-	if _, ok, err := s.Lookup(dual); err != nil || ok {
-		t.Fatalf("Lookup after RemoveNode = (%v, %v), want (false, nil)", ok, err)
-	}
-	if mr.Exists(redisKeyKey(dual)) {
-		t.Fatal("tunn:key still exists after removal from both lists")
-	}
+	testDualPresenceKeyIndex(t, s, func(key string) (string, bool) {
+		if !mr.Exists(redisKeyKey(key)) {
+			return "", false
+		}
+		id, err := mr.Get(redisKeyKey(key))
+		if err != nil {
+			t.Fatalf("mr.Get(%s): %v", redisKeyKey(key), err)
+		}
+		return id, true
+	})
 }
 
 func TestRedisCloseRoomTombstoneAndReload(t *testing.T) {
@@ -508,86 +445,26 @@ func TestRedisCreateRoomBoundedRetries(t *testing.T) {
 	t.Parallel()
 	_, s := newRedis(t)
 	rs := s.(*Redis)
-	existing, err := s.CreateRoom(newKey(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Exhausted against an active room ID.
-	attempts := 0
-	rs.roomIDGen = func() string {
-		attempts++
-		return existing.ID
-	}
-	if _, err := s.CreateRoom(newKey(t)); err == nil {
-		t.Fatal("CreateRoom succeeded despite always colliding with active room")
-	}
-	if attempts != maxRoomIDAttempts {
-		t.Fatalf("attempts = %d, want %d", attempts, maxRoomIDAttempts)
-	}
-
-	// Exhausted against a tombstoned room ID.
-	if _, err := s.CloseRoom(existing.ID); err != nil {
-		t.Fatal(err)
-	}
-	attempts = 0
-	if _, err := s.CreateRoom(newKey(t)); err == nil {
-		t.Fatal("CreateRoom succeeded despite always colliding with closed room")
-	}
-	if attempts != maxRoomIDAttempts {
-		t.Fatalf("attempts = %d, want %d", attempts, maxRoomIDAttempts)
-	}
+	testCreateRoomBoundedRetries(t, s, func(fn func() string) { rs.roomIDGen = fn })
 }
 
 func TestRedisEnrollNodeAtRev(t *testing.T) {
 	t.Parallel()
 	_, s := newRedis(t)
-	room, err := s.CreateRoom(newKey(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if room.Rev == 0 {
-		t.Fatalf("new room Rev = 0, want > 0")
-	}
+	roomID := testEnrollNodeAtRev(t, s)
 
-	k1 := newKey(t)
-	if _, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{ExpectedRev: room.Rev}); err != nil {
-		t.Fatalf("EnrollNode(matching rev %d): %v", room.Rev, err)
-	}
-
-	// Replaying the same expectedRev must fail with ErrRevMismatch.
-	k2 := newKey(t)
-	if _, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{ExpectedRev: room.Rev}); !errors.Is(err, ErrRevMismatch) {
-		t.Fatalf("EnrollNode(replayed rev %d) = %v, want ErrRevMismatch", room.Rev, err)
-	}
-	if _, ok, err := s.Lookup(k2); err != nil || ok {
-		t.Fatalf("replayed key Lookup = (ok=%v, err=%v), want not enrolled", ok, err)
-	}
-
-	// expectedRev == 0 allows multiple enrollments regardless of current Rev.
-	if _, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{}); err != nil {
-		t.Fatalf("EnrollNode(rev=0, k2): %v", err)
-	}
-	k3 := newKey(t)
-	if _, err := s.EnrollNode(room.ID, k3, EnrollNodeOptions{}); err != nil {
-		t.Fatalf("EnrollNode(rev=0, k3): %v", err)
-	}
-	r, ok, err := s.Room(room.ID)
+	// Also verify Cache embeds and updates on EnrollNode.
+	r, ok, err := s.Room(roomID)
 	if err != nil || !ok {
 		t.Fatalf("Room: ok=%v err=%v", ok, err)
 	}
-	if len(r.Nodes) != 3 {
-		t.Fatalf("room nodes = %d, want 3", len(r.Nodes))
-	}
-
-	// Also verify Cache embeds and updates on EnrollNode.
 	cache := NewCache(s.(*Redis))
 	cache.Resync()
 	k4 := newKey(t)
-	if _, err := cache.EnrollNode(room.ID, k4, EnrollNodeOptions{ExpectedRev: r.Rev}); err != nil {
+	if _, err := cache.EnrollNode(roomID, k4, EnrollNodeOptions{ExpectedRev: r.Rev}); err != nil {
 		t.Fatalf("Cache.EnrollNode(rev %d): %v", r.Rev, err)
 	}
-	if _, err := cache.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{ExpectedRev: r.Rev}); !errors.Is(err, ErrRevMismatch) {
+	if _, err := cache.EnrollNode(roomID, newKey(t), EnrollNodeOptions{ExpectedRev: r.Rev}); !errors.Is(err, ErrRevMismatch) {
 		t.Fatalf("Cache.EnrollNode(replayed rev %d) = %v, want ErrRevMismatch", r.Rev, err)
 	}
 	if res, ok, err := cache.Lookup(k4); err != nil || !ok || !res.IsNode() {
@@ -598,19 +475,19 @@ func TestRedisEnrollNodeAtRev(t *testing.T) {
 	}
 
 	// Verify named EnrollNode through Cache.
-	r, _, err = cache.Room(room.ID)
+	r, _, err = cache.Room(roomID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	k5 := newKey(t)
-	n5, err := cache.EnrollNode(room.ID, k5, EnrollNodeOptions{ExpectedRev: r.Rev, Name: "rig-redis"})
+	n5, err := cache.EnrollNode(roomID, k5, EnrollNodeOptions{ExpectedRev: r.Rev, Name: "rig-redis"})
 	if err != nil || n5.Node.Name != "rig-redis" {
 		t.Fatalf("Cache.EnrollNode(named) = (%+v, %v), want rig-redis", n5, err)
 	}
-	if _, err := cache.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "rig-redis"}); !errors.Is(err, ErrNameTaken) {
+	if _, err := cache.EnrollNode(roomID, newKey(t), EnrollNodeOptions{Name: "rig-redis"}); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("Cache.EnrollNode(taken) = %v, want ErrNameTaken", err)
 	}
-	if _, err := cache.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "BadName"}); !errors.Is(err, ErrBadName) {
+	if _, err := cache.EnrollNode(roomID, newKey(t), EnrollNodeOptions{Name: "BadName"}); !errors.Is(err, ErrBadName) {
 		t.Fatalf("Cache.EnrollNode(bad) = %v, want ErrBadName", err)
 	}
 }
@@ -618,66 +495,14 @@ func TestRedisEnrollNodeAtRev(t *testing.T) {
 func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 	t.Parallel()
 	_, s := newRedis(t)
-	room, err := s.CreateRoom(newKey(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Newly enrolled restricted node has Restricted=true.
-	kRestricted := newKey(t)
-	nd, err := s.EnrollNode(room.ID, kRestricted, EnrollNodeOptions{ExpectedRev: room.Rev, Restricted: true})
-	if err != nil {
-		t.Fatalf("EnrollNode(restricted=true): %v", err)
-	}
-	if !nd.Node.Restricted {
-		t.Fatalf("returned node Restricted = false, want true")
-	}
-	if res, ok, err := s.Lookup(kRestricted); err != nil || !ok || !res.IsNode() || !res.Node.Restricted {
-		t.Fatalf("Lookup(kRestricted) = (%+v, ok=%v, err=%v), want Restricted=true", res, ok, err)
-	}
-
-	// Idempotent re-enroll with restricted=false preserves prior Restricted=true and does not advance Rev.
-	rBefore, _, _ := s.Room(room.ID)
-	nd2, err := s.EnrollNode(room.ID, kRestricted, EnrollNodeOptions{})
-	if err != nil {
-		t.Fatalf("re-enroll kRestricted(false): %v", err)
-	}
-	if !nd2.Node.Restricted {
-		t.Fatalf("re-enroll kRestricted(false) changed Restricted to false, want preserved true")
-	}
-	rAfter, _, _ := s.Room(room.ID)
-	if rAfter.Rev != rBefore.Rev {
-		t.Fatalf("idempotent re-enroll advanced Rev %d -> %d", rBefore.Rev, rAfter.Rev)
-	}
-
-	// Default EnrollNode creates an unrestricted node; re-enrolling with restricted=true preserves false.
-	kUnrestricted := newKey(t)
-	un, err := s.EnrollNode(room.ID, kUnrestricted, EnrollNodeOptions{})
-	if err != nil {
-		t.Fatalf("EnrollNode: %v", err)
-	}
-	if un.Node.Restricted {
-		t.Fatalf("EnrollNode Restricted = true, want false")
-	}
-	rBefore, _, _ = s.Room(room.ID)
-	un2, err := s.EnrollNode(room.ID, kUnrestricted, EnrollNodeOptions{Restricted: true})
-	if err != nil {
-		t.Fatalf("re-enroll kUnrestricted(true): %v", err)
-	}
-	if un2.Node.Restricted {
-		t.Fatalf("re-enroll kUnrestricted(true) changed Restricted to true, want preserved false")
-	}
-	rAfter, _, _ = s.Room(room.ID)
-	if rAfter.Rev != rBefore.Rev {
-		t.Fatalf("idempotent re-enroll advanced Rev %d -> %d", rBefore.Rev, rAfter.Rev)
-	}
+	roomID := testEnrollNodeAtRevRestricted(t, s)
 
 	// Cache embeds and persists Restricted=true on EnrollNode.
 	cache := NewCache(s.(*Redis))
 	cache.Resync()
 	kCached := newKey(t)
-	rNow, _, _ := cache.Room(room.ID)
-	cnd, err := cache.EnrollNode(room.ID, kCached, EnrollNodeOptions{ExpectedRev: rNow.Rev, Restricted: true})
+	rNow, _, _ := cache.Room(roomID)
+	cnd, err := cache.EnrollNode(roomID, kCached, EnrollNodeOptions{ExpectedRev: rNow.Rev, Restricted: true})
 	if err != nil {
 		t.Fatalf("Cache.EnrollNode(restricted=true): %v", err)
 	}
@@ -691,65 +516,8 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 
 func TestRedisEnrollDoorSuffixAndUpstream(t *testing.T) {
 	t.Parallel()
-	mr := miniredis.RunT(t)
-	s, err := OpenRedis("redis://" + mr.Addr())
-	if err != nil {
-		t.Fatal(err)
-	}
-	room, err := s.CreateRoom(newKey(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	k1 := newKey(t)
-	n1, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{
-		ExpectedRev:   room.Rev,
-		Name:          "sb-a1b2",
-		Restricted:    true,
-		Upstream:      "now",
-		SuffixOnClash: true,
-	})
-	if err != nil || n1.Node.Name != "sb-a1b2" || !n1.Node.Restricted || n1.Node.Upstream != "now/sb-a1b2" {
-		t.Fatalf("n1 = (%+v, %v), want name=sb-a1b2 restricted=true upstream=now/sb-a1b2", n1, err)
-	}
-
-	k2 := newKey(t)
-	n2, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{
-		Name:          "sb-a1b2",
-		Restricted:    true,
-		Upstream:      "now",
-		SuffixOnClash: true,
-	})
-	if err != nil || n2.Node.Name != "sb-a1b2-1" || !n2.Node.Restricted || n2.Node.Upstream != "now/sb-a1b2" {
-		t.Fatalf("n2 = (%+v, %v), want name=sb-a1b2-1 restricted=true upstream=now/sb-a1b2", n2, err)
-	}
-
-	// Reconnect keeps original name & upstream.
-	n1Again, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{
-		Name:          "sb-a1b2",
-		Restricted:    true,
-		SuffixOnClash: true,
-	})
-	if err != nil || n1Again.Node.Name != "sb-a1b2" || n1Again.Node.Upstream != "now/sb-a1b2" {
-		t.Fatalf("re-enroll k1 = (%+v, %v), want preserved name=sb-a1b2 upstream=now/sb-a1b2", n1Again, err)
-	}
-
-	// Strict door still rejects with ErrNameTaken.
-	if _, err := s.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "sb-a1b2"}); !errors.Is(err, ErrNameTaken) {
-		t.Fatalf("EnrollNode(taken) = %v, want ErrNameTaken", err)
-	}
-
-	// Renaming via UpdateNode preserves Upstream unchanged.
-	renamed, err := s.UpdateNode(room.ID, "sb-a1b2", "my-box")
-	if err != nil || renamed.Name != "my-box" || renamed.Upstream != "now/sb-a1b2" {
-		t.Fatalf("UpdateNode = (%+v, %v), want name=my-box upstream=now/sb-a1b2", renamed, err)
-	}
-
-	// Persisted in Redis.
-	res, ok, err := s.Lookup(k1)
-	if err != nil || !ok || !res.IsNode() || res.Node.Name != "my-box" || res.Node.Upstream != "now/sb-a1b2" {
-		t.Fatalf("Lookup(k1) = (%+v, ok=%v, err=%v), want name=my-box upstream=now/sb-a1b2", res, ok, err)
-	}
+	mr, s := newRedis(t)
+	testEnrollDoorSuffixAndUpstream(t, s, func() Store { return openRedis(t, mr) })
 }
 
 func TestRedisRotateNodeKeyAndIndex(t *testing.T) {
