@@ -412,7 +412,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         });
         return;
       }
-      final data = await sftp.read(path);
+      final data = await sftp.read(path, maxBytes: previewMaxBytes);
       if (!mounted ||
           generation != _loadGeneration ||
           widget.file.path != path) {
@@ -466,6 +466,19 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       if (silent || _pendingScrollOffset != null) {
         _syncScrollPostFrame();
       }
+    } on SftpFileTooLargeException catch (error) {
+      if (!mounted ||
+          generation != _loadGeneration ||
+          widget.file.path != path) {
+        return;
+      }
+      setState(() {
+        _phase = _ViewerPhase.large;
+        _text = null;
+        _imageBytes = null;
+        _truncated = false;
+        _size = error.bytesRead > 0 ? error.bytesRead : error.maxBytes;
+      });
     } catch (error) {
       if (!mounted ||
           generation != _loadGeneration ||

@@ -92,12 +92,19 @@ class DemoSftpSession implements SftpSession {
   @override
   Future<Uint8List> read(
     String path, {
+    int? maxBytes,
     void Function(int bytesRead, int? total)? onProgress,
   }) async {
     final target = _normalize(path);
     final bytes = _nodes[target]?.bytes;
     if (bytes == null) {
       throw AppFailure('The demo has no file at $path.');
+    }
+    if (maxBytes != null && bytes.length > maxBytes) {
+      throw SftpFileTooLargeException(
+        bytesRead: bytes.length,
+        maxBytes: maxBytes,
+      );
     }
     onProgress?.call(bytes.length, bytes.length);
     return Uint8List.fromList(bytes);

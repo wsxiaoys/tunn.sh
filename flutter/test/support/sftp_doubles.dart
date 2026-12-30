@@ -55,6 +55,7 @@ class FakeSftpSession implements SftpSession {
     Map<String, List<SftpEntry>>? tree,
     this.files = const {},
     this.onStat,
+    this.onRead,
     this.onReadToFile,
     this.writeError,
     this.failWriteAtIndex,
@@ -76,6 +77,12 @@ class FakeSftpSession implements SftpSession {
   final Map<String, List<SftpEntry>> tree;
   final Map<String, Uint8List> files;
   final Future<SftpEntry?> Function(String path)? onStat;
+  final Future<Uint8List> Function(
+    String path, {
+    int? maxBytes,
+    void Function(int bytesRead, int? total)? onProgress,
+  })?
+  onRead;
   final Future<int> Function(
     String path,
     String localPath, {
@@ -97,6 +104,7 @@ class FakeSftpSession implements SftpSession {
   final List<String> listed = [];
   final Map<String, int> listCalls = {};
   final List<String> statCalls = [];
+  final List<({String path, int? maxBytes})> readCalls = [];
   final List<String> deletedPaths = [];
   int closeCount = 0;
 
@@ -164,8 +172,14 @@ class FakeSftpSession implements SftpSession {
   @override
   Future<Uint8List> read(
     String path, {
+    int? maxBytes,
     void Function(int bytesRead, int? total)? onProgress,
   }) async {
+    readCalls.add((path: path, maxBytes: maxBytes));
+    final custom = onRead;
+    if (custom != null) {
+      return custom(path, maxBytes: maxBytes, onProgress: onProgress);
+    }
     final gate = readGate;
     if (gate != null) {
       readGate = null;
@@ -180,8 +194,20 @@ class FakeSftpSession implements SftpSession {
         throw StateError('No such file: $path');
       }
       final fallback = Uint8List.fromList([1, 2, 3]);
+      if (maxBytes != null && fallback.length > maxBytes) {
+        throw SftpFileTooLargeException(
+          bytesRead: fallback.length,
+          maxBytes: maxBytes,
+        );
+      }
       onProgress?.call(fallback.length, fallback.length);
       return fallback;
+    }
+    if (maxBytes != null && bytes.length > maxBytes) {
+      throw SftpFileTooLargeException(
+        bytesRead: bytes.length,
+        maxBytes: maxBytes,
+      );
     }
     onProgress?.call(bytes.length, bytes.length);
     return bytes;

@@ -11,7 +11,8 @@ class SftpDownloadCancelledException implements Exception {
   String toString() => 'Download cancelled';
 }
 
-/// Thrown by [SftpSession.readToFile] when the remote file exceeds `maxBytes`.
+/// Thrown by [SftpSession.read] or [SftpSession.readToFile] when the remote
+/// file exceeds `maxBytes`.
 class SftpFileTooLargeException implements Exception {
   const SftpFileTooLargeException({
     required this.bytesRead,
@@ -34,8 +35,13 @@ abstract class SftpSession {
 
   Future<String> resolve(String path);
 
+  /// Reads the remote file at [path] into memory.
+  ///
+  /// Throws [SftpFileTooLargeException] when [maxBytes] is set and the remote
+  /// file exceeds it.
   Future<Uint8List> read(
     String path, {
+    int? maxBytes,
     void Function(int bytesRead, int? total)? onProgress,
   });
 
