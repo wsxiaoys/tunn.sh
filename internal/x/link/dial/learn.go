@@ -8,6 +8,8 @@ import (
 	"net"
 	"time"
 
+	"github.com/quic-go/quic-go"
+
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
@@ -125,7 +127,11 @@ func (r *runner) acquire(ctx context.Context) (*winner, <-chan *winner, error) {
 		}
 		if r.awaitEarly0RTT(ctx, w) {
 			if w.rttPending && !w.dialStart.IsZero() {
-				w.rtt = clampRTT(time.Since(w.dialStart))
+				var qconn *quic.Conn
+				if qp, ok := w.rw.(*quicPipe); ok {
+					qconn = qp.activeConn()
+				}
+				w.rtt = quicHandshakeRTT(qconn, time.Since(w.dialStart))
 				w.rttPending = false
 			}
 			r.dbg("%s link (early punch)", w.kind)
