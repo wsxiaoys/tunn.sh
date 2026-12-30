@@ -611,7 +611,7 @@ func TestHandleUDPPacketAllocsAndPoolLifecycle(t *testing.T) {
 		payload[i] = byte(i*17 + 3)
 	}
 
-	t.Run("ExitSteadyState_Max1Alloc", func(t *testing.T) {
+	t.Run("ExitSteadyState_ZeroAllocs", func(t *testing.T) {
 		sinkDev := newBenchSinkTUN(DefaultMTU)
 		eng, err := Start(Config{
 			Device: sinkDev,
@@ -675,8 +675,8 @@ func TestHandleUDPPacketAllocsAndPoolLifecycle(t *testing.T) {
 			p := <-sess.sendCh
 			p.release()
 		})
-		if !raceDetectorEnabled() && allocs > 1 {
-			t.Fatalf("handleUDPPacket steady-state allocs/run = %.2f, want <= 1", allocs)
+		if !raceDetectorEnabled() && allocs != 0 {
+			t.Fatalf("handleUDPPacket steady-state allocs/run = %.2f, want 0", allocs)
 		}
 	})
 

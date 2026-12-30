@@ -728,7 +728,7 @@ func (s *MixedServer) IsBypassIP(ip netip.Addr) bool {
 // ShouldRouteDirect reports whether host bypasses the exit tunnel.
 func (s *MixedServer) ShouldRouteDirect(host string) bool {
 	h := proxyutil.NormalizeHost(host)
-	if ip, err := netip.ParseAddr(h); err == nil && ip.Zone() == "" {
+	if ip, ok := proxyutil.ParseAddrFast(h); ok && ip.Zone() == "" {
 		if s.IsBypassIP(ip) {
 			return true
 		}

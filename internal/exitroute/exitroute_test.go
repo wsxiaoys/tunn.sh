@@ -660,3 +660,25 @@ func TestSTUNAndCustomDirectHostsAlwaysDirect(t *testing.T) {
 		t.Fatalf("after clearing SetDirectHosts: Match = %v, want ActionExit", got)
 	}
 }
+
+// Not parallel: calls testing.AllocsPerRun.
+func TestRouterMatchDomainZeroAllocs(t *testing.T) {
+	r := New(Policy{Mode: ModeAll})
+	r.SetDirectHosts([]string{"relay.example.com"})
+
+	// Warmup
+	if got := r.Match("api.example.com"); got != ActionExit {
+		t.Fatalf(`warmup Match("api.example.com") = %v, want ActionExit`, got)
+	}
+
+	var sink Action
+	allocs := testing.AllocsPerRun(200, func() {
+		sink = r.Match("api.example.com")
+	})
+	if sink != ActionExit {
+		t.Fatalf(`Match("api.example.com") = %v, want ActionExit`, sink)
+	}
+	if allocs != 0 {
+		t.Fatalf(`Router.Match("api.example.com") allocs/run = %.2f, want 0`, allocs)
+	}
+}

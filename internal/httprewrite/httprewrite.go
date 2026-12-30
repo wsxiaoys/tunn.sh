@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"tunn.sh/internal/naming"
@@ -191,6 +192,29 @@ func HasHTTP1MethodPrefix(br *bufio.Reader, prefixes []string) bool {
 	return false
 }
 
+const spliceCopyBufSize = 32 << 10
+
+var spliceCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, spliceCopyBufSize)
+		return &b
+	},
+}
+
+func copyWithPooledBuf(dst io.Writer, src io.Reader) {
+	if wt, ok := src.(io.WriterTo); ok {
+		_, _ = wt.WriteTo(dst)
+		return
+	}
+	if rt, ok := dst.(io.ReaderFrom); ok {
+		_, _ = rt.ReadFrom(src)
+		return
+	}
+	bp := spliceCopyBufPool.Get().(*[]byte)
+	defer spliceCopyBufPool.Put(bp)
+	_, _ = io.CopyBuffer(dst, src, *bp)
+}
+
 // SpliceStreams copies bytes both ways between client and remote using optional
 // pre-buffered readers (nil reads directly from the corresponding endpoint),
 // half-closing each direction as its source ends so request/response protocols
@@ -211,10 +235,10 @@ func SpliceStreams(client io.ReadWriteCloser, clientReader io.Reader, remote io.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = io.Copy(remote, clientReader)
+		copyWithPooledBuf(remote, clientReader)
 		closeWrite(remote)
 	}()
-	_, _ = io.Copy(client, remoteReader)
+	copyWithPooledBuf(client, remoteReader)
 	closeWrite(client)
 	if clientIdle > 0 {
 		if rd, ok := client.(interface{ SetReadDeadline(time.Time) error }); ok {
