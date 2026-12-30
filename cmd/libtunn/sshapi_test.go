@@ -139,19 +139,22 @@ type fakeSSHServer struct {
 	rejectCtrl       bool
 	blockResizeCh    chan struct{} // if non-nil, first window-change waits on this
 
-	mu            sync.Mutex
-	allowedKeys   map[string]bool
-	ptyTerm       string
-	ptyCols       int
-	ptyRows       int
-	acceptedEnvs  map[string]string
-	windowChanges []recordedWindowChange
-	resizeNotif   chan struct{}
-	ctrlClosed    chan struct{}
-	shellExitCh   chan int // send exit code to finish active PTY shell
-	shellStarted  chan struct{}
-	shellStderr   []byte
-	shellBanner   []byte
+	mu              sync.Mutex
+	allowedKeys     map[string]bool
+	ptyTerm         string
+	ptyCols         int
+	ptyRows         int
+	acceptedEnvs    map[string]string
+	windowChanges   []recordedWindowChange
+	resizeNotif     chan struct{}
+	ctrlClosed      chan struct{}
+	sessionClosed   chan struct{}
+	sessionOpenHook func() bool // optional: blocks before Accept; return false to reject
+	ctrlOpenHook    func() bool // optional: blocks before Accept; return false to reject
+	shellExitCh     chan int    // send exit code to finish active PTY shell
+	shellStarted    chan struct{}
+	shellStderr     []byte
+	shellBanner     []byte
 
 	activeConns sync.WaitGroup
 }
@@ -176,7 +179,8 @@ func newFakeSSHServer(t *testing.T, allowedPubKeys ...ssh.PublicKey) *fakeSSHSer
 		allowedKeys:      allowed,
 		acceptedEnvs:     map[string]string{},
 		resizeNotif:      make(chan struct{}, 32),
-		ctrlClosed:       make(chan struct{}, 4),
+		ctrlClosed:       make(chan struct{}, 32),
+		sessionClosed:    make(chan struct{}, 32),
 		shellExitCh:      make(chan int, 1),
 		shellStarted:     make(chan struct{}, 4),
 	}
@@ -230,6 +234,13 @@ func (s *fakeSSHServer) serveConn(conn net.Conn) {
 	for newCh := range chans {
 		switch newCh.ChannelType() {
 		case "session":
+			s.mu.Lock()
+			hook := s.sessionOpenHook
+			s.mu.Unlock()
+			if hook != nil && !hook() {
+				_ = newCh.Reject(ssh.Prohibited, "session rejected")
+				continue
+			}
 			ch, chReqs, err := newCh.Accept()
 			if err != nil {
 				continue
@@ -248,6 +259,13 @@ func (s *fakeSSHServer) serveConn(conn net.Conn) {
 			}
 			if d.Host != "tunn.ctrl" || d.Port != 0 || s.rejectCtrl {
 				_ = newCh.Reject(ssh.Prohibited, "ctrl rejected")
+				continue
+			}
+			s.mu.Lock()
+			hook := s.ctrlOpenHook
+			s.mu.Unlock()
+			if hook != nil && !hook() {
+				_ = newCh.Reject(ssh.Prohibited, "ctrl rejected late")
 				continue
 			}
 			ch, chReqs, err := newCh.Accept()
@@ -285,7 +303,13 @@ func (s *fakeSSHServer) handleCtrl(ch ssh.Channel) {
 }
 
 func (s *fakeSSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
-	defer func() { _ = ch.Close() }()
+	defer func() {
+		_ = ch.Close()
+		select {
+		case s.sessionClosed <- struct{}{}:
+		default:
+		}
+	}()
 	firstResize := true
 	for req := range reqs {
 		switch req.Type {
@@ -1283,5 +1307,193 @@ func TestSSHWriteBufferFull(t *testing.T) {
 	_ = q.Close()
 	if err := q.Write([]byte("z")); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("Write(after close) = %v, want io.ErrClosedPipe", err)
+	}
+}
+
+// TestSSHAbandonedChannelOpenClosedOnTimeout verifies that when sshExec
+// (client.NewSession) or sshCtrlOpen (client.Dial("tcp", "tunn.ctrl:0"))
+// times out before the server accepts or rejects the SSH channel open, any
+// late-opened channel is deterministically closed by the client (no leaked
+// SSH channels from a buffered result channel) and late errors do not block
+// or leak goroutines.
+func TestSSHAbandonedChannelOpenClosedOnTimeout(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+	keyPEM, _ := testKeyPEM(t)
+	srv := newFakeSSHServer(t, parsePublicKeyFromPEM(t, keyPEM))
+
+	origDial := sshDialTransport
+	origCtrlTimeout := sshCtrlOpenTimeout
+	t.Cleanup(func() {
+		sshDialTransport = origDial
+		sshCtrlOpenTimeout = origCtrlTimeout
+	})
+	sshDialTransport = func(_ context.Context, _ dial.Config) (net.Conn, error) {
+		return srv.dialPair(), nil
+	}
+	sshCtrlOpenTimeout = 30 * time.Millisecond
+
+	ev := newSSHEventCollector()
+	id := decodeSSHID(t, decodeReply(t, sshConnect(mustSSHConnectReq(t, sshConnectRequest{
+		Mode:      sshModeTerminal,
+		Relay:     "127.0.0.1:2222",
+		Target:    "gpu.tunn",
+		KeySpec:   keyPEM,
+		HostKeys:  []string{srv.hostKeyLine},
+		TimeoutMs: 5000,
+	}), ev.postBytes, ev.postString)))
+	defer sshClose(id)
+	ev.waitForEventName(t, "ready", 3*time.Second)
+
+	const iterations = 10
+
+	// 1. sshExec: delay NewSession Accept past timeout; every late-opened
+	// session must be deterministically closed by the client.
+	for i := 0; i < iterations; i++ {
+		seen := make(chan struct{}, 1)
+		release := make(chan struct{})
+		srv.mu.Lock()
+		srv.sessionOpenHook = func() bool {
+			select {
+			case seen <- struct{}{}:
+			default:
+			}
+			<-release
+			return true
+		}
+		srv.mu.Unlock()
+
+		res := decodeReply(t, sshExec(id, "split", 30))
+		if res["exit_code"] != float64(-1) {
+			close(release)
+			t.Fatalf("iter %d: sshExec timeout = %v, want exit_code=-1", i, res)
+		}
+		select {
+		case <-seen:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatalf("iter %d: server never observed session channel open", i)
+		}
+		close(release)
+		select {
+		case <-srv.sessionClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iter %d: late-opened exec session was leaked (not closed after timeout)", i)
+		}
+	}
+
+	// 2. sshExec late error (server rejects after timeout): goroutine must exit
+	// cleanly without blocking on openCh, and parent session stays usable.
+	{
+		seen := make(chan struct{}, 1)
+		release := make(chan struct{})
+		srv.mu.Lock()
+		srv.sessionOpenHook = func() bool {
+			select {
+			case seen <- struct{}{}:
+			default:
+			}
+			<-release
+			return false
+		}
+		srv.mu.Unlock()
+
+		res := decodeReply(t, sshExec(id, "split", 30))
+		if res["exit_code"] != float64(-1) {
+			close(release)
+			t.Fatalf("late-reject sshExec = %v, want exit_code=-1", res)
+		}
+		<-seen
+		close(release)
+	}
+
+	// Clear hook and verify a normal sshExec still succeeds on the parent session.
+	srv.mu.Lock()
+	srv.sessionOpenHook = nil
+	srv.mu.Unlock()
+	okExec := decodeReply(t, sshExec(id, "split", 3000))
+	if okExec["exit_code"] != float64(0) || okExec["stdout"] != "hello stdout\n" {
+		t.Fatalf("post-timeout sshExec = %v, want exit_code=0", okExec)
+	}
+	select {
+	case <-srv.sessionClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("post-timeout exec session did not close")
+	}
+
+	// 3. sshCtrlOpen: delay direct-tcpip Accept past timeout; every late-opened
+	// ctrl channel must be deterministically closed by the client.
+	for i := 0; i < iterations; i++ {
+		seen := make(chan struct{}, 1)
+		release := make(chan struct{})
+		srv.mu.Lock()
+		srv.ctrlOpenHook = func() bool {
+			select {
+			case seen <- struct{}{}:
+			default:
+			}
+			<-release
+			return true
+		}
+		srv.mu.Unlock()
+
+		res := decodeReply(t, sshCtrlOpen(id, nil, nil))
+		if res["code"] != sshErrTimeout {
+			close(release)
+			t.Fatalf("iter %d: sshCtrlOpen timeout = %v, want code=%s", i, res, sshErrTimeout)
+		}
+		select {
+		case <-seen:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatalf("iter %d: server never observed tunn.ctrl:0 channel open", i)
+		}
+		close(release)
+		select {
+		case <-srv.ctrlClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iter %d: late-opened ctrl channel was leaked (not closed after timeout)", i)
+		}
+	}
+
+	// 4. sshCtrlOpen late error (server rejects after timeout): goroutine exits
+	// cleanly and a subsequent normal sshCtrlOpen succeeds.
+	{
+		seen := make(chan struct{}, 1)
+		release := make(chan struct{})
+		srv.mu.Lock()
+		srv.ctrlOpenHook = func() bool {
+			select {
+			case seen <- struct{}{}:
+			default:
+			}
+			<-release
+			return false
+		}
+		srv.mu.Unlock()
+
+		res := decodeReply(t, sshCtrlOpen(id, nil, nil))
+		if res["code"] != sshErrTimeout {
+			close(release)
+			t.Fatalf("late-reject sshCtrlOpen = %v, want code=%s", res, sshErrTimeout)
+		}
+		<-seen
+		close(release)
+	}
+
+	srv.mu.Lock()
+	srv.ctrlOpenHook = nil
+	srv.mu.Unlock()
+	sshCtrlOpenTimeout = 3 * time.Second
+	ctrlEv := newSSHEventCollector()
+	openOK := decodeReply(t, sshCtrlOpen(id, ctrlEv.postBytes, ctrlEv.postString))
+	ctrlID, ok := openOK["ctrl_id"].(float64)
+	if !ok || ctrlID == 0 {
+		t.Fatalf("post-timeout sshCtrlOpen = %v, want valid ctrl_id", openOK)
+	}
+	sshCtrlClose(uint64(ctrlID))
+	select {
+	case <-srv.ctrlClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("post-timeout ctrl channel did not close")
 	}
 }

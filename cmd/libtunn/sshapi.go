@@ -104,6 +104,10 @@ var sshDialTransport = func(ctx context.Context, cfg dial.Config) (net.Conn, err
 	return dial.Dial(ctx, cfg)
 }
 
+// sshCtrlOpenTimeout bounds direct-tcpip channel open to tunn.ctrl:0; tests
+// can shorten it to exercise timeout/abandonment paths deterministically.
+var sshCtrlOpenTimeout = sshDefaultCtrlTimeout
+
 // sshRelayTransport builds the link.RelayTransport for one session; kept
 // independent of dialapi.go so dialapi.go can be deleted cleanly in T-322.
 var sshRelayTransport = func(c *tnet.Client, target, port string) link.RelayTransport {
@@ -1230,12 +1234,15 @@ func sshExec(id uint64, cmd string, timeoutMs int) string {
 		s   *ssh.Session
 		err error
 	}
-	openCh := make(chan openRes, 1)
+	openCh := make(chan openRes)
 	openAbandoned := make(chan struct{})
 	go func() {
 		s, oerr := client.NewSession()
 		if oerr != nil {
-			openCh <- openRes{err: oerr}
+			select {
+			case openCh <- openRes{err: oerr}:
+			case <-openAbandoned:
+			}
 			return
 		}
 		select {
@@ -1325,19 +1332,26 @@ func sshCtrlOpen(
 		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh ctrl: probe session does not support ctrl channels"))
 	}
 
-	dialCtx, dialCancel := context.WithTimeout(sess.ctx, sshDefaultCtrlTimeout)
+	dialTimeout := sshCtrlOpenTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = sshDefaultCtrlTimeout
+	}
+	dialCtx, dialCancel := context.WithTimeout(sess.ctx, dialTimeout)
 	defer dialCancel()
 
 	type dialRes struct {
 		conn net.Conn
 		err  error
 	}
-	dialCh := make(chan dialRes, 1)
+	dialCh := make(chan dialRes)
 	dialAbandoned := make(chan struct{})
 	go func() {
 		c, derr := client.Dial("tcp", "tunn.ctrl:0")
 		if derr != nil {
-			dialCh <- dialRes{err: derr}
+			select {
+			case dialCh <- dialRes{err: derr}:
+			case <-dialAbandoned:
+			}
 			return
 		}
 		select {
