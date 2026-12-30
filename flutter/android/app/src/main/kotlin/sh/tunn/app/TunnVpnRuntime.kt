@@ -95,7 +95,7 @@ internal object TunnVpnRuntime {
             return
         }
         runOnWorker {
-            val parsed = runCatching { TunnVpnJson.parseStatus(nativeApi.status(tunId)) }.getOrNull()
+            val parsed = runCatching { TunnVpnJson.parseReply(nativeApi.status(tunId)) }.getOrNull()
             var serviceToNotify: TunnVpnService? = null
             var notifyGen = 0L
             val snap = synchronized(lock) {
@@ -246,7 +246,7 @@ internal object TunnVpnRuntime {
                 postMain { callback(Result.failure(err)) }
                 return@runOnWorker
             }
-            val parsed = TunnVpnJson.parseSetExit(raw)
+            val parsed = TunnVpnJson.parseReply(raw)
             if (!parsed.ok) {
                 reconcileAfterSetExitFailure(
                     tunId = tunId,
@@ -266,6 +266,7 @@ internal object TunnVpnRuntime {
                 } else {
                     exitNode = parsed.node ?: nodeName.takeIf { it.isNotEmpty() }
                     exitStatus = parsed.status
+                    if (parsed.policy != null) routePolicy = parsed.policy
                     lastError = null
                     serviceToNotify = activeService
                     notifyGen = generation
@@ -352,6 +353,18 @@ internal object TunnVpnRuntime {
                     Log.w(TAG, "Failed to register Android hardware key callbacks with libtunn")
                 }
 
+                val netConfig = TunnVpnJson.parseNetworkConfig(nativeApi.networkConfig()).getOrElse { err ->
+                    if (isCurrentGeneration(pending.generation)) {
+                        clearNativeCallbacks()
+                    }
+                    failPendingStart(
+                        service,
+                        pending,
+                        err.message ?: "Failed to load native VPN network config.",
+                    )
+                    return@runOnWorker
+                }
+
                 // Capture physical-network handle and DNS servers BEFORE establishing
                 // the VPN interface so we read Wi-Fi/Cellular resolvers (including
                 // IPv6 DNS64) and seed the roam baseline before our VPN comes up.
@@ -365,7 +378,7 @@ internal object TunnVpnRuntime {
                 }.getOrDefault("")
 
                 val pfd = try {
-                    service.establishTun()
+                    service.establishTun(netConfig)
                 } catch (e: Exception) {
                     Log.e(TAG, "VpnService.Builder.establish() threw", e)
                     null
@@ -379,22 +392,21 @@ internal object TunnVpnRuntime {
                 }
                 pfdToClose = pfd
 
-                // Ownership of detached fd transfers unconditionally to tunn_tun_start;
+                val configJSON = params.encodeConfigJson(
+                    mtu = netConfig.mtu,
+                    upstreamDNS = upstreamDNS,
+                )
+
+                // Ownership of detached fd transfers unconditionally to tunn_tun_start_json;
                 // Go closes it on both error and stop — NEVER close it here.
                 val fd = pfd.detachFd()
                 pfdToClose = null
-                val rawResult = nativeApi.start(
+                val rawResult = nativeApi.startJson(
                     fd = fd,
-                    mtu = TunnVpnService.VPN_MTU,
-                    relay = params.relay,
                     keyPEM = params.keyPEM,
-                    hostKeyLine = params.hostKeyLine,
-                    nodesJSON = params.nodesJSON,
-                    exitNode = params.exitNode,
-                    routePolicy = params.routePolicy,
-                    upstreamDNS = upstreamDNS,
+                    configJSON = configJSON,
                 )
-                TunnVpnJson.parseStart(rawResult) to initialPhysicalHandle
+                TunnVpnJson.parseReply(rawResult) to initialPhysicalHandle
             } catch (t: Throwable) {
                 Log.e(TAG, "Unexpected error while starting Android VPN", t)
                 pfdToClose?.let { runCatching { it.close() } }
@@ -408,12 +420,13 @@ internal object TunnVpnRuntime {
                 if (isCurrentGeneration(pending.generation)) {
                     clearNativeCallbacks()
                 }
-                failPendingStart(service, pending, parsed.error ?: "System VPN failed to start.")
+                failPendingStart(
+                    service,
+                    pending,
+                    parsed.error
+                        ?: if (parsed.ok) "Missing tunnel handle from native VPN start." else "System VPN failed to start.",
+                )
                 return@runOnWorker
-            }
-
-            if (params.rewriteHostsJSON.isNotEmpty() && params.rewriteHostsJSON != "[]") {
-                runCatching { nativeApi.setRewriteHosts(parsed.id, params.rewriteHostsJSON) }
             }
 
             var superseded = false
@@ -426,7 +439,7 @@ internal object TunnVpnRuntime {
                     status = TunnVpnStatus.CONNECTED
                     exitNode = parsed.node ?: params.exitNode.takeIf { it.isNotEmpty() }
                     exitStatus = parsed.status
-                    routePolicy = params.routePolicy
+                    routePolicy = parsed.policy ?: params.routePolicy
                     lastError = null
                     snap = snapshotLocked(profileInstalled = true)
                 }
@@ -505,7 +518,7 @@ internal object TunnVpnRuntime {
         profileInstalled: Boolean,
         fallbackClearToDirect: Boolean,
     ) {
-        val statusParsed = runCatching { TunnVpnJson.parseStatus(nativeApi.status(tunId)) }.getOrNull()
+        val statusParsed = runCatching { TunnVpnJson.parseReply(nativeApi.status(tunId)) }.getOrNull()
         var serviceToNotify: TunnVpnService? = null
         var notifyGen = 0L
         val snap: TunnVpnSnapshot? = synchronized(lock) {
@@ -645,7 +658,7 @@ internal object TunnVpnRuntime {
                 postMain { callback(Result.failure(err)) }
                 return@runOnWorker
             }
-            val parsed = TunnVpnJson.parseOk(raw)
+            val parsed = TunnVpnJson.parseReply(raw)
             if (!parsed.ok) {
                 postMain {
                     callback(Result.failure(IllegalStateException(parsed.error ?: defaultError)))

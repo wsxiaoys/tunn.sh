@@ -5,6 +5,7 @@ import android.content.Intent
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -181,44 +182,68 @@ class TunnVpnBridgeTest {
 
     @Test
     fun jsonParsersHandleSuccessAndErrors() {
-        val startOk = TunnVpnJson.parseStart("""{"id":"tun-1","node":"tokyo","status":"direct-wan"}""")
+        val startOk = TunnVpnJson.parseReply(
+            """{"ok":true,"id":"tun-1","node":"tokyo","status":"direct-wan","policy":"bypass:86"}""",
+        )
         assertTrue(startOk.ok)
         assertEquals("tun-1", startOk.id)
         assertEquals("tokyo", startOk.node)
         assertEquals("direct-wan", startOk.status)
+        assertEquals("bypass:86", startOk.policy)
 
-        val startErr = TunnVpnJson.parseStart("""{"error":"dial failed"}""")
+        val startErr = TunnVpnJson.parseReply("""{"error":"dial failed"}""")
         assertFalse(startErr.ok)
         assertEquals("dial failed", startErr.error)
 
-        val exitOk = TunnVpnJson.parseSetExit("""{"ok":true,"node":"london","status":"peer-relay"}""")
+        val exitOk = TunnVpnJson.parseReply("""{"ok":true,"node":"london","status":"peer-relay"}""")
         assertTrue(exitOk.ok)
         assertEquals("london", exitOk.node)
         assertEquals("peer-relay", exitOk.status)
+        assertNull(exitOk.policy)
 
-        val statusOk = TunnVpnJson.parseStatus("""{"ok":true,"node":"london","status":"peer-relay","policy":"bypass:86"}""")
-        assertTrue(statusOk.ok)
-        assertEquals("london", statusOk.node)
-        assertEquals("bypass:86", statusOk.policy)
-
-        val statusOmittedPolicy = TunnVpnJson.parseStatus("""{"ok":true,"node":"london","status":"peer-relay"}""")
+        val statusOmittedPolicy = TunnVpnJson.parseReply("""{"ok":true,"node":"london","status":"peer-relay"}""")
         assertTrue(statusOmittedPolicy.ok)
         assertNull(statusOmittedPolicy.policy)
 
-        val statusNullPolicy = TunnVpnJson.parseStatus("""{"ok":true,"node":"london","status":"peer-relay","policy":null}""")
+        val statusNullPolicy = TunnVpnJson.parseReply("""{"ok":true,"node":"london","status":"peer-relay","policy":null}""")
         assertTrue(statusNullPolicy.ok)
         assertNull(statusNullPolicy.policy)
 
-        val statusEmptyPolicy = TunnVpnJson.parseStatus("""{"ok":true,"node":"london","status":"peer-relay","policy":""}""")
+        val statusEmptyPolicy = TunnVpnJson.parseReply("""{"ok":true,"node":"london","status":"peer-relay","policy":""}""")
         assertTrue(statusEmptyPolicy.ok)
         assertEquals("", statusEmptyPolicy.policy)
 
-        val statusMissingOk = TunnVpnJson.parseStatus("""{"node":"london","status":"peer-relay"}""")
-        assertFalse(statusMissingOk.ok)
+        val missingOk = TunnVpnJson.parseReply("""{"id":"tun-1","node":"london","status":"peer-relay"}""")
+        assertFalse(missingOk.ok)
 
-        val badJson = TunnVpnJson.parseOk("not-json")
+        val badJson = TunnVpnJson.parseReply("not-json")
         assertFalse(badJson.ok)
         assertTrue(badJson.error!!.isNotEmpty())
+
+        val netOk = TunnVpnJson.parseNetworkConfig(DEFAULT_TEST_NETWORK_CONFIG_JSON)
+        assertTrue(netOk.isSuccess)
+        assertEquals(1360, netOk.getOrThrow().mtu)
+        assertEquals("198.18.0.2", netOk.getOrThrow().localAddress)
+        assertEquals(15, netOk.getOrThrow().prefixLength)
+        assertEquals("198.18.0.1", netOk.getOrThrow().dnsAddress)
+        assertEquals(5, netOk.getOrThrow().excludedIpv4Cidrs.size)
+        assertEquals(3, netOk.getOrThrow().includedIpv4Cidrs.size)
+
+        assertTrue(TunnVpnJson.parseNetworkConfig("not-json").isFailure)
+        assertEquals(
+            "libtunn.so unavailable",
+            TunnVpnJson.parseNetworkConfig("""{"error":"libtunn.so unavailable"}""").exceptionOrNull()?.message,
+        )
+        assertTrue(
+            TunnVpnJson.parseNetworkConfig(
+                """{"ok":true,"mtu":1360,"local_address":"198.18.0.2","prefix_length":15,"dns_address":"198.18.0.1","excluded_ipv4_cidrs":["bad-cidr"],"included_ipv4_cidrs":["0.0.0.0/5"]}""",
+            ).isFailure,
+        )
+        assertTrue(
+            TunnVpnJson.parseNetworkConfig(
+                """{"ok":true,"mtu":1360,"local_address":"198.18.0.2","prefix_length":15,"dns_address":"198.18.0.1","excluded_ipv4_cidrs":[],"included_ipv4_cidrs":[]}""",
+            ).isFailure,
+        )
     }
 
     @Test
@@ -395,10 +420,10 @@ class TunnVpnBridgeTest {
         withVpnRuntimeHarness(queued = true) {
             val startEntered = CountDownLatch(1)
             val releaseStart = CountDownLatch(1)
-            nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+            nativeApi.onStartJson = { _, _, _ ->
                 startEntered.countDown()
                 releaseStart.await(5, TimeUnit.SECONDS)
-                """{"id":"tun-stale","node":"tokyo","status":"direct-wan"}"""
+                """{"ok":true,"id":"tun-stale","node":"tokyo","status":"direct-wan","policy":""}"""
             }
 
             val params = defaultParams()
@@ -450,8 +475,8 @@ class TunnVpnBridgeTest {
 
     @Test
     fun queryStateClearsStaleExitNodeAndStatusWhenTunnelIsDirect() = withVpnRuntimeHarness {
-        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
-            """{"id":"tun-direct","node":"tokyo","status":"direct-wan"}"""
+        nativeApi.onStartJson = { _, _, _ ->
+            """{"ok":true,"id":"tun-direct","node":"tokyo","status":"direct-wan","policy":""}"""
         }
         nativeApi.onStatus = { """{"ok":true,"node":"","status":"","policy":""}""" }
 
@@ -475,8 +500,8 @@ class TunnVpnBridgeTest {
 
     @Test
     fun onTunStatusChangedUpdatesAndEmitsOnlyWhenMatchingAndChanged() = withVpnRuntimeHarness {
-        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
-            """{"id":"tun-live","node":"tokyo","status":"direct-wan"}"""
+        nativeApi.onStartJson = { _, _, _ ->
+            """{"ok":true,"id":"tun-live","node":"tokyo","status":"direct-wan","policy":""}"""
         }
         nativeApi.onStatus = { """{"ok":true,"node":"tokyo","status":"direct-wan","policy":""}""" }
 
@@ -528,8 +553,8 @@ class TunnVpnBridgeTest {
     @Test
     fun setRoutePolicyDoesNotMutateCacheBeforeSuccessOrWhenInactive() = withVpnRuntimeHarness {
         var policyReply: () -> String = { """{"ok":true,"policy":"bypass:86"}""" }
-        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
-            """{"id":"tun-policy","node":"tokyo","status":"direct-wan"}"""
+        nativeApi.onStartJson = { _, _, _ ->
+            """{"ok":true,"id":"tun-policy","node":"tokyo","status":"direct-wan","policy":"initial:1"}"""
         }
         nativeApi.onSetRoutePolicy = { _, _ -> policyReply() }
 
@@ -614,8 +639,8 @@ class TunnVpnBridgeTest {
     @Test
     fun queryStatePreservesRoutePolicyWhenOmittedAndClearsWhenExplicitlyEmpty() = withVpnRuntimeHarness {
         var statusReply: () -> String = { """{"ok":true,"node":"tokyo","status":"direct-wan"}""" }
-        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
-            """{"id":"tun-qpol","node":"tokyo","status":"direct-wan"}"""
+        nativeApi.onStartJson = { _, _, _ ->
+            """{"ok":true,"id":"tun-qpol","node":"tokyo","status":"direct-wan","policy":"bypass:86"}"""
         }
         nativeApi.onStatus = { statusReply() }
 
@@ -641,8 +666,8 @@ class TunnVpnBridgeTest {
     fun setExitFailureReconcilesExitNodeNotificationAndSnapshot() = withVpnRuntimeHarness {
         var setExitReply: () -> String = { """{"error":"dial failed"}""" }
         var statusReply: () -> String = { """{"ok":true,"node":"","status":"idle","policy":"bypass:86"}""" }
-        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
-            """{"id":"tun-exit-err","node":"tokyo","status":"direct-wan"}"""
+        nativeApi.onStartJson = { _, _, _ ->
+            """{"ok":true,"id":"tun-exit-err","node":"tokyo","status":"direct-wan","policy":"bypass:86"}"""
         }
         nativeApi.onSetExit = { _, _ -> setExitReply() }
         nativeApi.onStatus = { statusReply() }
@@ -687,7 +712,7 @@ class TunnVpnBridgeTest {
     @Test
     fun startFailuresResetRoutePolicyCleanly() = withVpnRuntimeHarness {
         var startFgThrows = true
-        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ -> """{"error":"native start failed"}""" }
+        nativeApi.onStartJson = { _, _, _ -> """{"error":"native start failed"}""" }
         TunnVpnRuntime.startForegroundServiceOverride = { _, _ ->
             if (startFgThrows) throw IllegalStateException("fg start rejected")
         }
@@ -809,10 +834,10 @@ class TunnVpnBridgeTest {
                     throw IllegalStateException("ForegroundServiceStartNotAllowedException")
                 }
             }
-            nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+            nativeApi.onStartJson = { _, _, _ ->
                 startEntered.countDown()
                 releaseStart.await(5, TimeUnit.SECONDS)
-                """{"id":"tun-gen1","node":"tokyo","status":"direct-wan"}"""
+                """{"ok":true,"id":"tun-gen1","node":"tokyo","status":"direct-wan","policy":""}"""
             }
 
             // 1. Start gen 1 and block inside nativeApi.start() after registerProtect/registerStatusCallback
@@ -858,19 +883,80 @@ class TunnVpnBridgeTest {
         assertTrue(validStatuses.contains("idle"))
         assertTrue(validStatuses.contains("UDP blocked"))
 
+        val netCfgRows = doc.getJSONArray("network_config")
+        assertTrue(netCfgRows.length() >= 2)
+        for (i in 0 until netCfgRows.length()) {
+            val row = netCfgRows.getJSONObject(i)
+            val wire = row.getJSONObject("wire")
+            val expectOk = row.getBoolean("expect_ok")
+            val parsed = TunnVpnJson.parseNetworkConfig(wire.toString())
+            assertEquals("network_config/${row.getString("name")}", expectOk, parsed.isSuccess)
+            if (expectOk) {
+                val cfg = parsed.getOrThrow()
+                assertEquals(wire.getInt("mtu"), cfg.mtu)
+                assertEquals(wire.getString("local_address"), cfg.localAddress)
+                assertEquals(wire.getInt("prefix_length"), cfg.prefixLength)
+                assertEquals(wire.getString("dns_address"), cfg.dnsAddress)
+                assertEquals(wire.getJSONArray("excluded_ipv4_cidrs").length(), cfg.excludedIpv4Cidrs.size)
+                assertEquals(wire.getJSONArray("included_ipv4_cidrs").length(), cfg.includedIpv4Cidrs.size)
+            }
+        }
+
+        val startConfigRows = doc.getJSONArray("start_config_json")
+        assertTrue(startConfigRows.length() >= 1)
+        for (i in 0 until startConfigRows.length()) {
+            val row = startConfigRows.getJSONObject(i)
+            val cfg = row.getJSONObject("config")
+            val wire = row.getJSONObject("wire")
+            val rawNodes = cfg.getJSONArray("nodes")
+            val bridgeNodes = (0 until rawNodes.length()).map { idx ->
+                val item = rawNodes.getJSONObject(idx)
+                BridgeVpnNode(name = item.getString("name"), hostKey = item.getString("host_key"))
+            }
+            val rawRewrites = cfg.getJSONArray("rewrite_hosts")
+            val rewriteList = (0 until rawRewrites.length()).map { idx -> rawRewrites.getString(idx) }
+            val params = TunnVpnStartParams.fromBridge(
+                BridgeVpnStartConfig(
+                    relay = cfg.getString("relay"),
+                    keyPem = "SECRET-KEY-NEVER-IN-JSON",
+                    hostKeyLine = cfg.getString("host_key"),
+                    nodes = bridgeNodes,
+                    exitNode = cfg.getString("exit_node"),
+                    routePolicy = cfg.getString("route_policy"),
+                    rewriteHosts = rewriteList,
+                ),
+            )
+            val encoded = JSONObject(
+                params.encodeConfigJson(
+                    mtu = cfg.getInt("mtu"),
+                    upstreamDNS = cfg.getString("upstream_dns"),
+                ),
+            )
+            assertFalse("keyPEM must never be embedded in configJSON", encoded.toString().contains("SECRET-KEY-NEVER-IN-JSON"))
+            assertEquals(wire.getInt("mtu"), encoded.getInt("mtu"))
+            assertEquals(wire.getString("relay"), encoded.getString("relay"))
+            assertEquals(wire.getString("host_key"), encoded.getString("host_key"))
+            assertEquals(wire.getString("exit_node"), encoded.getString("exit_node"))
+            assertEquals(wire.getString("route_policy"), encoded.getString("route_policy"))
+            assertEquals(wire.getString("upstream_dns"), encoded.getString("upstream_dns"))
+            assertEquals(wire.getJSONArray("nodes").length(), encoded.getJSONArray("nodes").length())
+            assertEquals(wire.getJSONArray("rewrite_hosts").length(), encoded.getJSONArray("rewrite_hosts").length())
+        }
+
         val startRows = doc.getJSONArray("start")
         assertTrue(startRows.length() >= 3)
         for (i in 0 until startRows.length()) {
             val row = startRows.getJSONObject(i)
             val wire = row.getJSONObject("wire")
             val expectOk = row.getBoolean("expect_ok")
-            val parsed = TunnVpnJson.parseStart(wire.toString())
+            val parsed = TunnVpnJson.parseReply(wire.toString())
             assertEquals("start/${row.getString("name")}", expectOk, parsed.ok)
             if (expectOk) {
                 assertEquals(wire.getString("id"), parsed.id)
                 val wantNode = wire.getString("node").takeIf { it.isNotEmpty() }
                 assertEquals(wantNode, parsed.node)
                 assertEquals(wire.getString("status"), parsed.status)
+                assertEquals(wire.getString("policy"), parsed.policy)
                 assertTrue("status ${parsed.status} not in valid_exit_statuses", validStatuses.contains(parsed.status))
                 assertNull(parsed.error)
             } else {
@@ -884,12 +970,13 @@ class TunnVpnBridgeTest {
             val row = setExitRows.getJSONObject(i)
             val wire = row.getJSONObject("wire")
             val expectOk = row.getBoolean("expect_ok")
-            val parsed = TunnVpnJson.parseSetExit(wire.toString())
+            val parsed = TunnVpnJson.parseReply(wire.toString())
             assertEquals("set_exit/${row.getString("name")}", expectOk, parsed.ok)
             if (expectOk) {
                 val wantNode = wire.getString("node").takeIf { it.isNotEmpty() }
                 assertEquals(wantNode, parsed.node)
                 assertEquals(wire.getString("status"), parsed.status)
+                assertEquals(wire.getString("policy"), parsed.policy)
                 assertTrue("status ${parsed.status} not in valid_exit_statuses", validStatuses.contains(parsed.status))
                 assertNull(parsed.error)
             } else {
@@ -903,7 +990,7 @@ class TunnVpnBridgeTest {
             val row = policyRows.getJSONObject(i)
             val wire = row.getJSONObject("wire")
             val expectOk = row.getBoolean("expect_ok")
-            val parsed = TunnVpnJson.parseOk(wire.toString())
+            val parsed = TunnVpnJson.parseReply(wire.toString())
             assertEquals("set_route_policy/${row.getString("name")}", expectOk, parsed.ok)
             if (expectOk) {
                 assertEquals(wire.getString("policy"), parsed.policy)
@@ -919,7 +1006,7 @@ class TunnVpnBridgeTest {
             val row = statusRows.getJSONObject(i)
             val wire = row.getJSONObject("wire")
             val expectOk = row.getBoolean("expect_ok")
-            val parsed = TunnVpnJson.parseStatus(wire.toString())
+            val parsed = TunnVpnJson.parseReply(wire.toString())
             assertEquals("status/${row.getString("name")}", expectOk, parsed.ok)
             if (expectOk) {
                 val wantNode = wire.getString("node").takeIf { it.isNotEmpty() }
@@ -965,7 +1052,7 @@ class TunnVpnBridgeTest {
             val row = okRows.getJSONObject(i)
             val wire = row.getJSONObject("wire")
             val expectOk = row.getBoolean("expect_ok")
-            val parsed = TunnVpnJson.parseOk(wire.toString())
+            val parsed = TunnVpnJson.parseReply(wire.toString())
             assertEquals("ok/${row.getString("name")}", expectOk, parsed.ok)
             if (expectOk) {
                 assertNull(parsed.error)
@@ -973,5 +1060,92 @@ class TunnVpnBridgeTest {
                 assertEquals(wire.getString("error"), parsed.error)
             }
         }
+    }
+
+    @Test
+    fun runtimeStartsAtomicallyWithRewriteHostsAndSeedsCanonicalPolicy() = withVpnRuntimeHarness(queued = true) {
+        var capturedKeyPem: String? = null
+        var capturedConfigJson: JSONObject? = null
+        nativeApi.onStartJson = { fd, keyPEM, configJSON ->
+            assertEquals(42, fd)
+            capturedKeyPem = keyPEM
+            capturedConfigJson = JSONObject(configJSON)
+            // Go canonicalizes "all" to "" (or returns canonical policy) in start reply.
+            """{"ok":true,"id":"tun-atomic","node":"tokyo","status":"direct-wan","policy":""}"""
+        }
+
+        val params = defaultParams(
+            exitNode = "tokyo",
+            routePolicy = "all",
+            keyPEM = "PRIVATE-PEM-OUT-OF-BAND",
+            nodesJSON = """[{"name":"tokyo","host_key":"ssh-ed25519 BBBB"}]""",
+            rewriteHostsJSON = """["laptop.tunn:22879","mac.tunn:5173"]""",
+        )
+        TunnVpnRuntime.detectUpstreamDnsOverride = { "192.168.1.1,2606:4700:4700::1111" }
+
+        var startOutcome: Result<TunnVpnSnapshot>? = null
+        TunnVpnRuntime.requestStart(context, params) { startOutcome = it }
+        TunnVpnRuntime.onServiceStart(service)
+        drain()
+
+        assertTrue(startOutcome?.isSuccess == true)
+        val snap = startOutcome!!.getOrThrow()
+        assertEquals(TunnVpnStatus.CONNECTED, snap.status)
+        assertEquals("tokyo", snap.exitNode)
+        assertEquals("direct-wan", snap.exitStatus)
+        assertEquals("", snap.routePolicy)
+        assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+
+        assertEquals("PRIVATE-PEM-OUT-OF-BAND", capturedKeyPem)
+        val cfg = capturedConfigJson!!
+        assertFalse(cfg.toString().contains("PRIVATE-PEM-OUT-OF-BAND"))
+        assertEquals(1360, cfg.getInt("mtu"))
+        assertEquals("tunn.sh:22", cfg.getString("relay"))
+        assertEquals("ssh-ed25519 AAAA", cfg.getString("host_key"))
+        assertEquals("tokyo", cfg.getString("exit_node"))
+        assertEquals("all", cfg.getString("route_policy"))
+        assertEquals("192.168.1.1,2606:4700:4700::1111", cfg.getString("upstream_dns"))
+        assertEquals(1, cfg.getJSONArray("nodes").length())
+        assertEquals("tokyo", cfg.getJSONArray("nodes").getJSONObject(0).getString("name"))
+        val rewrites = cfg.getJSONArray("rewrite_hosts")
+        assertEquals(2, rewrites.length())
+        assertEquals("laptop.tunn:22879", rewrites.getString(0))
+        assertEquals("mac.tunn:5173", rewrites.getString(1))
+        assertTrue(
+            "setRewriteHosts must not be called post-start once passed atomically in startJson",
+            nativeApi.setRewriteHostsCalls.isEmpty(),
+        )
+    }
+
+    @Test
+    fun runtimeFailsCleanlyWhenNetworkConfigFailsBeforeEstablishTun() = withVpnRuntimeHarness(queued = true) {
+        var establishCalls = 0
+        var startJsonCalls = 0
+        val svc = makeService { _ ->
+            establishCalls += 1
+            null
+        }
+        nativeApi.onNetworkConfig = { """{"error":"libtunn.so unavailable"}""" }
+        nativeApi.onStartJson = { _, _, _ ->
+            startJsonCalls += 1
+            """{"ok":true,"id":"tun-never","node":"","status":"idle","policy":""}"""
+        }
+
+        var outcome: Result<TunnVpnSnapshot>? = null
+        TunnVpnRuntime.requestStart(context, defaultParams(routePolicy = "bypass:86")) { outcome = it }
+        TunnVpnRuntime.onServiceStart(svc)
+        drain()
+
+        assertTrue(outcome?.isFailure == true)
+        assertEquals("libtunn.so unavailable", outcome?.exceptionOrNull()?.message)
+        assertEquals(0, establishCalls)
+        assertEquals(0, startJsonCalls)
+        assertEquals(1, nativeApi.clearProtectCalls)
+        assertEquals(1, nativeApi.clearStatusCalls)
+        verify(svc).stopForegroundAndSelf()
+        val snap = TunnVpnRuntime.currentSnapshot(true)
+        assertEquals(TunnVpnStatus.DISCONNECTED, snap.status)
+        assertEquals("", snap.routePolicy)
+        assertEquals("libtunn.so unavailable", snap.lastError)
     }
 }

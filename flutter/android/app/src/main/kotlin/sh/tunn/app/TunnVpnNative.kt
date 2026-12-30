@@ -42,18 +42,8 @@ internal interface TunnVpnNativeApi {
     fun clearStatusCallback()
     fun registerHardwareCallbacks(callback: TunnHardwareKeyCallback): Boolean = true
     fun clearHardwareCallbacks() {}
-    fun start(
-        fd: Int,
-        mtu: Int,
-        relay: String,
-        keyPEM: String,
-        hostKeyLine: String,
-        nodesJSON: String,
-        exitNode: String,
-        routePolicy: String,
-        upstreamDNS: String = "",
-    ): String
-
+    fun networkConfig(): String
+    fun startJson(fd: Int, keyPEM: String, configJSON: String): String
     fun stop(id: String): String
     fun updateNodes(id: String, nodesJSON: String): String
     fun setExit(id: String, nodeName: String): String
@@ -122,34 +112,19 @@ object TunnVpnNative : TunnVpnNativeApi {
         nativeClearHardwareCallbacks()
     }
 
-    override fun start(
-        fd: Int,
-        mtu: Int,
-        relay: String,
-        keyPEM: String,
-        hostKeyLine: String,
-        nodesJSON: String,
-        exitNode: String,
-        routePolicy: String,
-        upstreamDNS: String,
-    ): String {
+    override fun networkConfig(): String {
+        if (!ensureLoaded()) return """{"error":"native VPN libraries unavailable"}"""
+        return nativeNetworkConfig()
+    }
+
+    override fun startJson(fd: Int, keyPEM: String, configJSON: String): String {
         if (!ensureLoaded()) {
             if (fd >= 0) {
                 runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
             }
             return """{"error":"native VPN libraries unavailable"}"""
         }
-        return nativeStart(
-            fd = fd,
-            mtu = mtu,
-            relay = relay,
-            keyPEM = keyPEM,
-            hostKeyLine = hostKeyLine,
-            nodesJSON = nodesJSON,
-            exitNode = exitNode,
-            routePolicy = routePolicy,
-            upstreamDNS = upstreamDNS,
-        )
+        return nativeStartJson(fd = fd, keyPEM = keyPEM, configJSON = configJSON)
     }
 
     override fun stop(id: String): String {
@@ -193,18 +168,8 @@ object TunnVpnNative : TunnVpnNativeApi {
     private external fun nativeClearStatusCallback()
     private external fun nativeRegisterHardwareCallbacks(callback: TunnHardwareKeyCallback): Boolean
     private external fun nativeClearHardwareCallbacks()
-    private external fun nativeStart(
-        fd: Int,
-        mtu: Int,
-        relay: String,
-        keyPEM: String,
-        hostKeyLine: String,
-        nodesJSON: String,
-        exitNode: String,
-        routePolicy: String,
-        upstreamDNS: String,
-    ): String
-
+    private external fun nativeNetworkConfig(): String
+    private external fun nativeStartJson(fd: Int, keyPEM: String, configJSON: String): String
     private external fun nativeStop(id: String): String
     private external fun nativeUpdateNodes(id: String, nodesJSON: String): String
     private external fun nativeSetExit(id: String, nodeName: String): String
