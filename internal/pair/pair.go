@@ -286,7 +286,7 @@ func (r *Registry) Get(roomID, secret string) (*Link, error) {
 func (l *Link) Pending() (Claim, bool) { return l.reg.links.pending(l) }
 
 // Done reports whether the link can no longer be used (decided, canceled,
-// claimer gone, or expired without a claim).
+// claimer gone, or expired).
 func (l *Link) Done() bool { return l.reg.links.done(l) }
 
 // State returns the link's current status: one of StateWaiting, StatePending,
