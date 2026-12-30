@@ -203,3 +203,130 @@ func TestChanConnBindRTTCancelWakesImmediately(t *testing.T) {
 		}
 	})
 }
+
+// Closing the datagram channel ch (even when closed == nil) must make ReadFrom
+// return net.ErrClosed rather than (0, nil, nil) forever, stopping any active
+// read timer and preventing caller loops such as Serve from spinning.
+func TestChanConnClosedDataChannel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pre_closed", func(t *testing.T) {
+		t.Parallel()
+		ch := make(chan Datagram, 1)
+		from := testAddr("203.0.113.10:3478")
+		ch <- Datagram{Data: []byte("last"), Addr: from}
+		close(ch)
+		c, _, _ := newTestChanConn(ch, nil)
+
+		// Buffered datagram is still delivered before EOF.
+		buf := make([]byte, 8)
+		n, addr, err := c.ReadFrom(buf)
+		if err != nil || n != 4 || addr != from || string(buf[:n]) != "last" {
+			t.Fatalf("buffered ReadFrom = %d, %v, %v, %q; want 4, %v, nil, %q", n, addr, err, buf[:n], from, "last")
+		}
+
+		// Subsequent reads on the drained closed channel return net.ErrClosed.
+		for i := 0; i < 2; i++ {
+			if i == 1 {
+				if err := c.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatalf("SetReadDeadline: %v", err)
+				}
+			}
+			n, addr, err = c.ReadFrom(buf)
+			if !errors.Is(err, net.ErrClosed) || n != 0 || addr != nil {
+				t.Fatalf("iter %d ReadFrom on closed ch = %d, %v, %v; want 0, nil, net.ErrClosed", i, n, addr, err)
+			}
+		}
+	})
+
+	t.Run("parked_without_deadline", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ch := make(chan Datagram)
+			c, _, _ := newTestChanConn(ch, nil)
+
+			type readRes struct {
+				n    int
+				addr net.Addr
+				err  error
+			}
+			done := make(chan readRes, 1)
+			go func() {
+				n, addr, err := c.ReadFrom(make([]byte, 8))
+				done <- readRes{n, addr, err}
+			}()
+
+			synctest.Wait()
+			close(ch)
+			select {
+			case res := <-done:
+				if !errors.Is(res.err, net.ErrClosed) || res.n != 0 || res.addr != nil {
+					t.Fatalf("ReadFrom = %d, %v, %v; want 0, nil, net.ErrClosed", res.n, res.addr, res.err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("ReadFrom did not unblock on close(ch)")
+			}
+		})
+	})
+
+	t.Run("parked_with_deadline", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ch := make(chan Datagram)
+			c, _, _ := newTestChanConn(ch, nil)
+			if err := c.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+
+			type readRes struct {
+				n    int
+				addr net.Addr
+				err  error
+			}
+			done := make(chan readRes, 1)
+			go func() {
+				n, addr, err := c.ReadFrom(make([]byte, 8))
+				done <- readRes{n, addr, err}
+			}()
+
+			synctest.Wait()
+			start := time.Now()
+			close(ch)
+			select {
+			case res := <-done:
+				if !errors.Is(res.err, net.ErrClosed) || res.n != 0 || res.addr != nil {
+					t.Fatalf("ReadFrom = %d, %v, %v; want 0, nil, net.ErrClosed", res.n, res.addr, res.err)
+				}
+				if elapsed := time.Since(start); elapsed > 20*time.Millisecond {
+					t.Fatalf("ReadFrom took %v to wake on close(ch), want <20ms", elapsed)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("ReadFrom did not unblock on close(ch) with active deadline")
+			}
+		})
+	})
+
+	t.Run("serve_exits_without_spin", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ch := make(chan Datagram)
+			c, _, _ := newTestChanConn(ch, nil)
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- Serve(context.Background(), c)
+			}()
+
+			synctest.Wait()
+			close(ch)
+			select {
+			case err := <-errCh:
+				if err != nil {
+					t.Fatalf("Serve err = %v, want nil on closed ch", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Serve did not exit on closed ch")
+			}
+		})
+	})
+}

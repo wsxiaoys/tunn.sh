@@ -1603,6 +1603,139 @@ func TestBindRTTCancelUnblocksAndClearsDeadline(t *testing.T) {
 	}
 }
 
+func TestServeCancelUnblocksAndClearsDeadline(t *testing.T) {
+	t.Parallel()
+	pc := &cancelDeadlineConn{
+		deadlineWake: make(chan struct{}, 1),
+		reading:      make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Serve(ctx, pc)
+	}()
+
+	<-pc.reading
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Serve err = %v, want nil on cancel", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("Serve did not unblock promptly on context cancel")
+	}
+
+	// The final SetReadDeadline call MUST be the zero time so a reused socket is
+	// never poisoned by the cancel nudge.
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if len(pc.deadlines) < 2 || pc.deadlines[0].IsZero() || !pc.deadlines[len(pc.deadlines)-1].IsZero() {
+		t.Fatalf("SetReadDeadline history = %v, want [non-zero, ..., zero]", pc.deadlines)
+	}
+}
+
+type blockingNudgeConn struct {
+	mu           sync.Mutex
+	deadlines    []time.Time
+	reading      chan struct{}
+	readOnce     sync.Once
+	unblockRead  chan struct{}
+	nudgeEntered chan struct{}
+	nudgeOnce    sync.Once
+	releaseNudge chan struct{}
+}
+
+func (c *blockingNudgeConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+
+func (c *blockingNudgeConn) SetReadDeadline(t time.Time) error {
+	if !t.IsZero() && !t.After(time.Now()) {
+		c.nudgeOnce.Do(func() { close(c.nudgeEntered) })
+		<-c.releaseNudge
+	}
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *blockingNudgeConn) ReadFrom(_ []byte) (int, net.Addr, error) {
+	c.readOnce.Do(func() { close(c.reading) })
+	<-c.unblockRead
+	return 0, nil, &timeoutErr{}
+}
+
+// TestCancelDeadlineJoinsNudgeBeforeClearing proves both Serve and bindRTT wait
+// for an in-flight cancel SetReadDeadline nudge to finish before clearing the
+// read deadline to zero and returning.
+func TestCancelDeadlineJoinsNudgeBeforeClearing(t *testing.T) {
+	t.Parallel()
+
+	runCase := func(t *testing.T, run func(ctx context.Context, pc PacketConn) error, wantErr error) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			pc := &blockingNudgeConn{
+				reading:      make(chan struct{}),
+				unblockRead:  make(chan struct{}),
+				nudgeEntered: make(chan struct{}),
+				releaseNudge: make(chan struct{}),
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- run(ctx, pc)
+			}()
+
+			<-pc.reading
+			cancel()
+			<-pc.nudgeEntered
+
+			// Unblock ReadFrom while the cancel nudge is still inside SetReadDeadline.
+			close(pc.unblockRead)
+			synctest.Wait()
+
+			select {
+			case err := <-errCh:
+				t.Fatalf("returned early (%v) before cancel nudge finished", err)
+			default:
+			}
+
+			// Release the nudge: it must finish before the zero-deadline clear runs.
+			close(pc.releaseNudge)
+			err := <-errCh
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("err = %v, want %v", err, wantErr)
+			}
+
+			pc.mu.Lock()
+			defer pc.mu.Unlock()
+			n := len(pc.deadlines)
+			if n < 2 || pc.deadlines[n-2].IsZero() || !pc.deadlines[n-1].IsZero() {
+				t.Fatalf("SetReadDeadline history = %v, want [..., non-zero nudge, zero clear]", pc.deadlines)
+			}
+		})
+	}
+
+	t.Run("Serve", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, func(ctx context.Context, pc PacketConn) error {
+			return Serve(ctx, pc)
+		}, nil)
+	})
+
+	t.Run("bindRTT", func(t *testing.T) {
+		t.Parallel()
+		cl := client{timeout: 30 * time.Second, retries: 1}
+		runCase(t, func(ctx context.Context, pc PacketConn) error {
+			_, _, err := cl.bindRTT(ctx, pc, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3478})
+			return err
+		}, context.Canceled)
+	})
+}
+
 // TestDetectNATDualConsensusEarlyExitDeadThirdLeg verifies that DetectNATDual
 // returns NATCone immediately (~20-50ms) when 2 of 3 IPv4 legs answer
 // identically while the 3rd leg drops packets, never waiting 500-1500ms.
