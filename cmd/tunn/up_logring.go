@@ -45,7 +45,6 @@ type logRing struct {
 	mu      sync.Mutex
 	cap     int
 	entries []logEntry
-	partial string
 	subs    map[*logSub]struct{}
 }
 
@@ -58,25 +57,6 @@ func newLogRing(capacity int) *logRing {
 		entries: make([]logEntry, 0, capacity),
 		subs:    make(map[*logSub]struct{}),
 	}
-}
-
-// Write appends untagged lines (defaulting to source "device" for standalone
-// foreground `tunn up -f`).
-func (r *logRing) Write(p []byte) (int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.partial + string(p)
-	for {
-		idx := strings.IndexByte(s, '\n')
-		if idx < 0 {
-			r.partial = s
-			break
-		}
-		line := strings.TrimSuffix(s[:idx], "\r")
-		s = s[idx+1:]
-		r.appendLocked(logEntry{source: logSourceDevice, line: line})
-	}
-	return len(p), nil
 }
 
 // Append records one tagged log line and fans it out to matching subscribers.
@@ -121,18 +101,10 @@ func (r *logRing) snapshotLocked(n int, source string) []string {
 	return matched
 }
 
-func (r *logRing) Snapshot(n int) []string {
-	return r.SnapshotSource(n, logSourceAll)
-}
-
 func (r *logRing) SnapshotSource(n int, source string) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.snapshotLocked(n, source)
-}
-
-func (r *logRing) Subscribe(n int) ([]string, <-chan string, func()) {
-	return r.SubscribeSource(n, logSourceAll)
 }
 
 func (r *logRing) SubscribeSource(n int, source string) ([]string, <-chan string, func()) {

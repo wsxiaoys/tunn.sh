@@ -132,22 +132,30 @@ func (d *redisDirectory) forget(key string, upTo epoch) bool {
 	return changed
 }
 
+// recordResyncForgetLocked records a forget or local takeover up to epoch upTo
+// while a presence resync is in flight so applyPresence will not install an
+// older remote lease. Caller holds d.mu.
+func (d *redisDirectory) recordResyncForgetLocked(key string, upTo epoch) {
+	if d.resyncActive <= 0 {
+		return
+	}
+	if d.resyncForget == nil {
+		d.resyncForget = map[string]epoch{}
+	}
+	if prev, ok := d.resyncForget[key]; !ok || upTo > prev {
+		d.resyncForget[key] = upTo
+	}
+	if ol, ok := d.resyncOnline[key]; ok && ol.Epoch <= upTo {
+		delete(d.resyncOnline, key)
+	}
+}
+
 // forgetRoom is forget, also returning the room ID of the removed entry (if
 // any) so a peer's node.offline without a room field still scopes its wakeup.
 func (d *redisDirectory) forgetRoom(key string, upTo epoch) (room string, changed bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.resyncActive > 0 {
-		if d.resyncForget == nil {
-			d.resyncForget = map[string]epoch{}
-		}
-		if prev, ok := d.resyncForget[key]; !ok || upTo > prev {
-			d.resyncForget[key] = upTo
-		}
-		if ol, ok := d.resyncOnline[key]; ok && ol.Epoch <= upTo {
-			delete(d.resyncOnline, key)
-		}
-	}
+	d.recordResyncForgetLocked(key, upTo)
 	if cur, ok := d.presence[key]; ok && cur.Epoch <= upTo {
 		room = cur.Room
 		delete(d.presence, key)
@@ -169,13 +177,7 @@ func (d *redisDirectory) clearPresence() {
 	d.mu.Unlock()
 }
 
-// resyncPresence rebuilds the view from the live edge node sets: SCAN
-// tunn:edge:*:nodes (skipping 30d :note and 24h :seen keys), pipelined SMEMBERS,
-// and chunked MGET of tunn:node:<key>, once per (re)subscribe. A failure clears it.
-func (d *redisDirectory) resyncPresence() {
-	if d.edgeAddr == "" {
-		return
-	}
+func (d *redisDirectory) fetchPresenceForResync() (map[string]nodeLease, uint64, error) {
 	d.mu.Lock()
 	startClearGen := d.clearGen
 	d.resyncActive++
@@ -184,6 +186,20 @@ func (d *redisDirectory) resyncPresence() {
 	view, err := d.readPresence()
 	if err != nil {
 		d.endResync()
+		return nil, 0, err
+	}
+	return view, startClearGen, nil
+}
+
+// resyncPresence rebuilds the view from the live edge node sets: SCAN
+// tunn:edge:*:nodes (skipping 30d :note and 24h :seen keys), pipelined SMEMBERS,
+// and chunked MGET of tunn:node:<key>, once per (re)subscribe. A failure clears it.
+func (d *redisDirectory) resyncPresence() {
+	if d.edgeAddr == "" {
+		return
+	}
+	view, startClearGen, err := d.fetchPresenceForResync()
+	if err != nil {
 		// The subscribe-time resync fails closed: from a lost subscription
 		// until a rebuild succeeds, the other edges' nodes read offline here.
 		slog.Warn("mesh redis presence resync failed", "mode", "subscribe", "err", err)
@@ -219,28 +235,26 @@ func (d *redisDirectory) periodicResyncPresence() {
 	if d.edgeAddr == "" {
 		return
 	}
-	d.mu.Lock()
-	startClearGen := d.clearGen
-	d.resyncActive++
-	d.mu.Unlock()
-
-	view, err := d.readPresence()
+	view, startClearGen, err := d.fetchPresenceForResync()
 	if err != nil {
-		d.endResync()
 		slog.Warn("mesh redis presence resync failed", "mode", "periodic", "err", err)
 		return
 	}
 	d.applyPresence(view, false, startClearGen)
 }
 
-func (d *redisDirectory) endResync() {
-	d.mu.Lock()
+func (d *redisDirectory) finishResyncLocked() {
 	d.resyncActive--
 	if d.resyncActive <= 0 {
 		d.resyncActive = 0
 		clear(d.resyncOnline)
 		clear(d.resyncForget)
 	}
+}
+
+func (d *redisDirectory) endResync() {
+	d.mu.Lock()
+	d.finishResyncLocked()
 	d.mu.Unlock()
 }
 
@@ -251,14 +265,7 @@ func (d *redisDirectory) endResync() {
 func (d *redisDirectory) applyPresence(view map[string]nodeLease, live bool, startClearGen uint64) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	defer func() {
-		d.resyncActive--
-		if d.resyncActive <= 0 {
-			d.resyncActive = 0
-			clear(d.resyncOnline)
-			clear(d.resyncForget)
-		}
-	}()
+	defer d.finishResyncLocked()
 	if d.clearGen != startClearGen {
 		return 0
 	}
@@ -366,12 +373,12 @@ func (d *redisDirectory) readPresence() (map[string]nodeLease, error) {
 			return nil, err
 		}
 		for i, v := range vals {
-			raw, ok := v.(string)
+			raw, ok := mgetValueBytes(v)
 			if !ok {
 				continue // expired between SMEMBERS and MGET
 			}
 			var l nodeLease
-			if err := json.Unmarshal([]byte(raw), &l); err != nil || !d.shows(l) {
+			if err := json.Unmarshal(raw, &l); err != nil || !d.shows(l) {
 				continue
 			}
 			view[chunk[i]] = l

@@ -5,24 +5,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
-	"net"
 	"strings"
 	"testing"
-	"time"
 )
-
-// fuzzNopConn is a zero-goroutine net.Conn sink for fuzzing Conn.Read without
-// calling newConn (which would spawn a keepaliveLoop goroutine per iteration).
-type fuzzNopConn struct{}
-
-func (fuzzNopConn) Read([]byte) (int, error)         { return 0, io.EOF }
-func (fuzzNopConn) Write(p []byte) (int, error)      { return len(p), nil }
-func (fuzzNopConn) Close() error                     { return nil }
-func (fuzzNopConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
-func (fuzzNopConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
-func (fuzzNopConn) SetDeadline(time.Time) error      { return nil }
-func (fuzzNopConn) SetReadDeadline(time.Time) error  { return nil }
-func (fuzzNopConn) SetWriteDeadline(time.Time) error { return nil }
 
 func fuzzEncodeWSFrame(opcode byte, fin, masked bool, mask [4]byte, payload []byte) []byte {
 	b0 := opcode & 0x0f
@@ -97,7 +82,7 @@ func FuzzSSH443ConnRead(f *testing.F) {
 		}
 
 		// 1. Parse untrusted wire bytes directly without spawning keepaliveLoop.
-		c := &Conn{Conn: fuzzNopConn{}, br: bufio.NewReader(bytes.NewReader(data))}
+		c := &Conn{Conn: stubNetConn{}, br: bufio.NewReader(bytes.NewReader(data))}
 		var buf [1024]byte
 		total := 0
 		maxReads := len(data) + 32
@@ -117,7 +102,7 @@ func FuzzSSH443ConnRead(f *testing.F) {
 			return
 		}
 		unmaskedWire := fuzzEncodeWSFrame(opBinary, true, false, [4]byte{}, data)
-		cUnmasked := &Conn{Conn: fuzzNopConn{}, br: bufio.NewReader(bytes.NewReader(unmaskedWire))}
+		cUnmasked := &Conn{Conn: stubNetConn{}, br: bufio.NewReader(bytes.NewReader(unmaskedWire))}
 		got := make([]byte, len(data))
 		if _, err := io.ReadFull(cUnmasked, got); err != nil {
 			t.Fatalf("unmasked round-trip ReadFull: %v", err)
@@ -131,7 +116,7 @@ func FuzzSSH443ConnRead(f *testing.F) {
 			m[i] = data[i] ^ byte(i*37+11)
 		}
 		maskedWire := fuzzEncodeWSFrame(opBinary, true, true, m, data)
-		cMasked := &Conn{Conn: fuzzNopConn{}, br: bufio.NewReader(bytes.NewReader(maskedWire))}
+		cMasked := &Conn{Conn: stubNetConn{}, br: bufio.NewReader(bytes.NewReader(maskedWire))}
 		gotMasked := make([]byte, len(data))
 		if _, err := io.ReadFull(cMasked, gotMasked); err != nil {
 			t.Fatalf("masked round-trip ReadFull: %v", err)
@@ -145,7 +130,7 @@ func FuzzSSH443ConnRead(f *testing.F) {
 			frag := fuzzEncodeWSFrame(opBinary, false, false, [4]byte{}, data[:mid])
 			frag = append(frag, fuzzEncodeWSFrame(opPing, true, false, [4]byte{}, []byte("ok"))...)
 			frag = append(frag, fuzzEncodeWSFrame(opContinuation, true, false, [4]byte{}, data[mid:])...)
-			cFrag := &Conn{Conn: fuzzNopConn{}, br: bufio.NewReader(bytes.NewReader(frag))}
+			cFrag := &Conn{Conn: stubNetConn{}, br: bufio.NewReader(bytes.NewReader(frag))}
 			gotFrag := make([]byte, len(data))
 			if _, err := io.ReadFull(cFrag, gotFrag); err != nil {
 				t.Fatalf("fragmented round-trip ReadFull: %v", err)

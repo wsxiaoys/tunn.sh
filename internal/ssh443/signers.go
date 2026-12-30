@@ -521,13 +521,16 @@ func ResolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]ssh.
 	return extractSigners(items), cleanup, nil
 }
 
-func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]resolvedSigner, func(), error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, func() {}, err
-	}
+type callerEnv struct {
+	getenv    func(string) string
+	dialAgent func(ctx context.Context, addr string) (io.ReadWriteCloser, error)
+	runSSHG   SSHGRunner
+	sshCmd    []string
+	sshgHost  string
+	home      string
+}
+
+func newCallerEnv(opts CallerSignerOptions) callerEnv {
 	getenv := opts.Getenv
 	if getenv == nil {
 		getenv = os.Getenv
@@ -560,87 +563,121 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
-
 	home, _ := userHome()
 
-	var cfg SSHGConfig
-	sshgOK := false
-	if runSSHG != nil {
-		if out, err := runSSHG(ctx, sshCmd, sshgHost); err == nil && len(out) > 0 {
-			cfg = ParseSSHGOutput(string(out))
-			sshgOK = true
-		}
+	return callerEnv{
+		getenv:    getenv,
+		dialAgent: dialAgent,
+		runSSHG:   runSSHG,
+		sshCmd:    sshCmd,
+		sshgHost:  sshgHost,
+		home:      home,
 	}
+}
 
-	agentPath := resolveIdentityAgentPath(cfg, home, getenv)
-	ag := &agentPool{
-		ctx:  ctx,
-		addr: agentPath,
-		dial: dialAgent,
+func (e callerEnv) loadSSHG(ctx context.Context) (SSHGConfig, bool) {
+	if e.runSSHG == nil {
+		return SSHGConfig{}, false
 	}
+	out, err := e.runSSHG(ctx, e.sshCmd, e.sshgHost)
+	if err != nil || len(out) == 0 {
+		return SSHGConfig{}, false
+	}
+	return ParseSSHGOutput(string(out)), true
+}
+
+func (e callerEnv) newAgentPool(ctx context.Context, addr string) *agentPool {
+	return &agentPool{
+		ctx:  ctx,
+		addr: addr,
+		dial: e.dialAgent,
+	}
+}
+
+func expandUniquePaths(raws []string, home string) []string {
+	seen := make(map[string]struct{}, len(raws))
+	out := make([]string, 0, len(raws))
+	for _, raw := range raws {
+		p := ExpandSSHPath(strings.TrimSpace(raw), home)
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+func resolveStrictIdentityPaths(ctx context.Context, paths []string, ag *agentPool) (kept []resolvedSigner, firstPassErr, firstErr error) {
+	seenPub := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		res, err := resolveIdentityFile(p, ag)
+		if err != nil {
+			var pe *PassphraseProtectedError
+			if errors.As(err, &pe) && firstPassErr == nil {
+				firstPassErr = err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		keyBlob := string(res.signer.PublicKey().Marshal())
+		if _, dup := seenPub[keyBlob]; dup {
+			continue
+		}
+		seenPub[keyBlob] = struct{}{}
+		kept = append(kept, res)
+	}
+	if ctx.Err() != nil {
+		return nil, nil, nil
+	}
+	return orderNonSKBeforeSK(kept), firstPassErr, firstErr
+}
+
+func finalizeResolvedSigners(ctx context.Context, ag *agentPool, items []resolvedSigner, emptyErr error) ([]resolvedSigner, func(), error) {
+	if err := ctx.Err(); err != nil {
+		ag.closeNow()
+		return nil, func() {}, err
+	}
+	if len(items) == 0 {
+		ag.closeNow()
+		return nil, func() {}, emptyErr
+	}
+	return items, ag.finalizeCleanup(items), nil
+}
+
+func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]resolvedSigner, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, func() {}, err
+	}
+	env := newCallerEnv(opts)
+	cfg, sshgOK := env.loadSSHG(ctx)
+	ag := env.newAgentPool(ctx, resolveIdentityAgentPath(cfg, env.home, env.getenv))
 
 	// Determine explicit -i identities (opts.Identities or -i flags in TUNN_SSH).
 	explicitIDs := opts.Identities
 	if len(explicitIDs) == 0 {
-		explicitIDs = IdentityFlags(sshCmd)
+		explicitIDs = IdentityFlags(env.sshCmd)
 	}
 
 	// Mode 1: Explicit -i identity paths (strictly return ONLY matching signers).
 	if len(explicitIDs) > 0 {
-		var (
-			kept      []resolvedSigner
-			seenPub   = make(map[string]struct{}, len(explicitIDs))
-			seenPath  = make(map[string]struct{}, len(explicitIDs))
-			firstErr  error
-			passError error
-		)
-		for _, raw := range explicitIDs {
-			p := ExpandSSHPath(strings.TrimSpace(raw), home)
-			if p == "" {
-				continue
-			}
-			if _, dup := seenPath[p]; dup {
-				continue
-			}
-			seenPath[p] = struct{}{}
-
-			res, err := resolveIdentityFile(p, ag)
-			if err != nil {
-				var pe *PassphraseProtectedError
-				if errors.As(err, &pe) && passError == nil {
-					passError = err
-				}
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
-			keyBlob := string(res.signer.PublicKey().Marshal())
-			if _, dup := seenPub[keyBlob]; dup {
-				continue
-			}
-			seenPub[keyBlob] = struct{}{}
-			kept = append(kept, res)
+		kept, firstPassErr, firstErr := resolveStrictIdentityPaths(ctx, expandUniquePaths(explicitIDs, env.home), ag)
+		emptyErr := firstPassErr
+		if emptyErr == nil {
+			emptyErr = firstErr
 		}
-		if err := ctx.Err(); err != nil {
-			ag.closeNow()
-			return nil, func() {}, err
+		if emptyErr == nil && len(kept) == 0 {
+			emptyErr = errors.New("ssh443: no matching SSH identity found")
 		}
-		if len(kept) == 0 {
-			ag.closeNow()
-			if passError != nil {
-				return nil, func() {}, passError
-			}
-			if firstErr != nil {
-				return nil, func() {}, firstErr
-			}
-			return nil, func() {}, errors.New("ssh443: no matching SSH identity found")
-		}
-		if len(kept) > 1 {
-			kept = orderNonSKBeforeSK(kept)
-		}
-		cleanup := ag.finalizeCleanup(kept)
-		return kept, cleanup, nil
+		return finalizeResolvedSigners(ctx, ag, kept, emptyErr)
 	}
 
 	// Build candidate IdentityFile list.
@@ -651,51 +688,13 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 		rawIdentityFiles = append(rawIdentityFiles, defaultFallbackIdentityFiles...)
 	}
 	rawIdentityFiles = append(rawIdentityFiles, opts.HintIdentities...)
-
-	seenPaths := make(map[string]struct{}, len(rawIdentityFiles))
-	var identityPaths []string
-	for _, raw := range rawIdentityFiles {
-		p := ExpandSSHPath(strings.TrimSpace(raw), home)
-		if p == "" {
-			continue
-		}
-		if _, dup := seenPaths[p]; dup {
-			continue
-		}
-		seenPaths[p] = struct{}{}
-		identityPaths = append(identityPaths, p)
-	}
+	identityPaths := expandUniquePaths(rawIdentityFiles, env.home)
 
 	// Mode 2: IdentitiesOnly yes (strictly return ONLY signers matching
 	// configured IdentityFiles — never leak unrelated agent keys).
 	if cfg.IdentitiesOnly {
-		var (
-			kept    []resolvedSigner
-			seenPub = make(map[string]struct{}, len(identityPaths))
-		)
-		for _, p := range identityPaths {
-			res, err := resolveIdentityFile(p, ag)
-			if err != nil {
-				continue
-			}
-			keyBlob := string(res.signer.PublicKey().Marshal())
-			if _, dup := seenPub[keyBlob]; dup {
-				continue
-			}
-			seenPub[keyBlob] = struct{}{}
-			kept = append(kept, res)
-		}
-		if err := ctx.Err(); err != nil {
-			ag.closeNow()
-			return nil, func() {}, err
-		}
-		if len(kept) == 0 {
-			ag.closeNow()
-			return nil, func() {}, errors.New("ssh443: no SSH identity matching IdentitiesOnly configuration")
-		}
-		kept = orderNonSKBeforeSK(kept)
-		cleanup := ag.finalizeCleanup(kept)
-		return kept, cleanup, nil
+		kept, _, _ := resolveStrictIdentityPaths(ctx, identityPaths, ag)
+		return finalizeResolvedSigners(ctx, ag, kept, errors.New("ssh443: no SSH identity matching IdentitiesOnly configuration"))
 	}
 
 	// Mode 3: Normal discovery with tiered ordering:
@@ -710,6 +709,19 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 		tier3Files   []resolvedSigner
 		tier4SKAgent []resolvedSigner
 	)
+	addTier2Agent := func(as ssh.Signer) {
+		keyBlob := string(as.PublicKey().Marshal())
+		if _, dup := seenPub[keyBlob]; dup {
+			return
+		}
+		seenPub[keyBlob] = struct{}{}
+		item := resolvedSigner{signer: as, fromAgent: true}
+		if isSKKey(as.PublicKey()) {
+			tier2SK = append(tier2SK, item)
+		} else {
+			tier2NonSK = append(tier2NonSK, item)
+		}
+	}
 
 	// Collect IdentityFile .pub -> agent matches (Tier 2) and unencrypted
 	// disk keys (Tier 3 files).
@@ -728,16 +740,7 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 		}
 		if pub != nil {
 			if as, ok := ag.match(pub); ok {
-				keyBlob := string(as.PublicKey().Marshal())
-				if _, dup := seenPub[keyBlob]; !dup {
-					seenPub[keyBlob] = struct{}{}
-					item := resolvedSigner{signer: as, fromAgent: true}
-					if isSKKey(as.PublicKey()) {
-						tier2SK = append(tier2SK, item)
-					} else {
-						tier2NonSK = append(tier2NonSK, item)
-					}
-				}
+				addTier2Agent(as)
 				continue
 			}
 		}
@@ -754,13 +757,7 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 			keyBlob := string(s.PublicKey().Marshal())
 			if _, dup := seenPub[keyBlob]; !dup {
 				if as, ok := ag.match(s.PublicKey()); ok {
-					seenPub[keyBlob] = struct{}{}
-					item := resolvedSigner{signer: as, fromAgent: true}
-					if isSKKey(as.PublicKey()) {
-						tier2SK = append(tier2SK, item)
-					} else {
-						tier2NonSK = append(tier2NonSK, item)
-					}
+					addTier2Agent(as)
 				} else {
 					seenPub[keyBlob] = struct{}{}
 					tier3Files = append(tier3Files, resolvedSigner{signer: s, fromAgent: false})
@@ -771,16 +768,7 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 		var passErr *ssh.PassphraseMissingError
 		if errors.As(perr, &passErr) && passErr.PublicKey != nil {
 			if as, ok := ag.match(passErr.PublicKey); ok {
-				keyBlob := string(as.PublicKey().Marshal())
-				if _, dup := seenPub[keyBlob]; !dup {
-					seenPub[keyBlob] = struct{}{}
-					item := resolvedSigner{signer: as, fromAgent: true}
-					if isSKKey(as.PublicKey()) {
-						tier2SK = append(tier2SK, item)
-					} else {
-						tier2NonSK = append(tier2NonSK, item)
-					}
-				}
+				addTier2Agent(as)
 			}
 		}
 	}
@@ -808,17 +796,7 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 	combined = append(combined, tier3Files...)
 	combined = append(combined, tier4SKAgent...)
 
-	if err := ctx.Err(); err != nil {
-		ag.closeNow()
-		return nil, func() {}, err
-	}
-	if len(combined) == 0 {
-		ag.closeNow()
-		return nil, func() {}, errors.New("ssh443: no SSH identity (ssh-agent, -i, or ~/.ssh/id_ed25519)")
-	}
-
-	cleanup := ag.finalizeCleanup(combined)
-	return combined, cleanup, nil
+	return finalizeResolvedSigners(ctx, ag, combined, errors.New("ssh443: no SSH identity (ssh-agent, -i, or ~/.ssh/id_ed25519)"))
 }
 
 // CheckIdentity reports whether identity can be used unattended by stock ssh.
@@ -831,7 +809,7 @@ func CheckIdentity(identity string) error {
 }
 
 // CheckIdentityWithOptions is CheckIdentity with explicit relay/ssh options so
-// `ssh -G` IdentityAgent resolution matches the target relay.
+// `ssh -G` IdentityAgent resolution matches the target host/relay.
 func CheckIdentityWithOptions(ctx context.Context, identity string, opts CallerSignerOptions) error {
 	if identity == "" {
 		return nil
@@ -839,72 +817,34 @@ func CheckIdentityWithOptions(ctx context.Context, identity string, opts CallerS
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	getenv := opts.Getenv
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	userHome := opts.UserHome
-	if userHome == nil {
-		userHome = os.UserHomeDir
-	}
-	dialAgent := opts.DialAgent
-	if dialAgent == nil {
-		dialAgent = dialSSHAgent
-	}
-	runSSHG := opts.RunSSHG
-	if runSSHG == nil {
-		runSSHG = getDefaultSSHG()
-	}
-
-	home, _ := userHome()
-	path := ExpandSSHPath(identity, home)
+	env := newCallerEnv(opts)
+	path := ExpandSSHPath(identity, env.home)
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
-	if _, err := ssh.ParsePrivateKey(b); err == nil {
+	_, err = ssh.ParsePrivateKey(b)
+	if err == nil {
 		return nil
-	} else {
-		var perr *ssh.PassphraseMissingError
-		if !errors.As(err, &perr) {
-			return nil
-		}
-		pub := perr.PublicKey
-		if pub == nil {
-			pub = readAuthorizedPublicKey(path + ".pub")
-		}
-		if pub == nil {
-			return &PassphraseProtectedError{Path: identity}
-		}
-
-		relay := strings.TrimSpace(opts.Relay)
-		if relay == "" {
-			relay = "tunn.sh"
-		}
-		sshCmd := opts.SSH
-		if len(sshCmd) == 0 {
-			sshCmd = strings.Fields(getenv("TUNN_SSH"))
-		}
-		if len(sshCmd) == 0 {
-			sshCmd = []string{"ssh"}
-		}
-		var cfg SSHGConfig
-		if runSSHG != nil {
-			if out, serr := runSSHG(ctx, sshCmd, relay); serr == nil && len(out) > 0 {
-				cfg = ParseSSHGOutput(string(out))
-			}
-		}
-		ag := &agentPool{
-			ctx:  ctx,
-			addr: resolveIdentityAgentPath(cfg, home, getenv),
-			dial: dialAgent,
-		}
-		defer ag.closeNow()
-		if _, ok := ag.match(pub); ok {
-			return nil
-		}
+	}
+	var perr *ssh.PassphraseMissingError
+	if !errors.As(err, &perr) {
+		return nil
+	}
+	pub := perr.PublicKey
+	if pub == nil {
+		pub = readAuthorizedPublicKey(path + ".pub")
+	}
+	if pub == nil {
 		return &PassphraseProtectedError{Path: identity}
 	}
+	cfg, _ := env.loadSSHG(ctx)
+	ag := env.newAgentPool(ctx, resolveIdentityAgentPath(cfg, env.home, env.getenv))
+	defer ag.closeNow()
+	if _, ok := ag.match(pub); ok {
+		return nil
+	}
+	return &PassphraseProtectedError{Path: identity}
 }
 
 func publicKeyFromIdentityFile(path string) ssh.PublicKey {
@@ -945,47 +885,8 @@ func DiscoverCallerPublicKeys(ctx context.Context, opts CallerSignerOptions) ([]
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	getenv := opts.Getenv
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	userHome := opts.UserHome
-	if userHome == nil {
-		userHome = os.UserHomeDir
-	}
-	dialAgent := opts.DialAgent
-	if dialAgent == nil {
-		dialAgent = dialSSHAgent
-	}
-	runSSHG := opts.RunSSHG
-	if runSSHG == nil {
-		runSSHG = getDefaultSSHG()
-	}
-
-	relay := strings.TrimSpace(opts.Relay)
-	if relay == "" {
-		relay = "tunn.sh"
-	}
-	sshgHost := strings.TrimSpace(opts.ConfigHost)
-	if sshgHost == "" {
-		sshgHost = relay
-	}
-	sshCmd := opts.SSH
-	if len(sshCmd) == 0 {
-		sshCmd = strings.Fields(getenv("TUNN_SSH"))
-	}
-	if len(sshCmd) == 0 {
-		sshCmd = []string{"ssh"}
-	}
-
-	home, _ := userHome()
-
-	var cfg SSHGConfig
-	if runSSHG != nil {
-		if out, err := runSSHG(ctx, sshCmd, sshgHost); err == nil && len(out) > 0 {
-			cfg = ParseSSHGOutput(string(out))
-		}
-	}
+	env := newCallerEnv(opts)
+	cfg, _ := env.loadSSHG(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1008,17 +909,13 @@ func DiscoverCallerPublicKeys(ctx context.Context, opts CallerSignerOptions) ([]
 
 	rawPaths := make([]string, 0, len(opts.Identities)+len(cfg.IdentityFiles)+len(opts.HintIdentities)+len(defaultFallbackIdentityFiles))
 	rawPaths = append(rawPaths, opts.Identities...)
-	rawPaths = append(rawPaths, IdentityFlags(sshCmd)...)
+	rawPaths = append(rawPaths, IdentityFlags(env.sshCmd)...)
 	rawPaths = append(rawPaths, cfg.IdentityFiles...)
 	rawPaths = append(rawPaths, opts.HintIdentities...)
 	rawPaths = append(rawPaths, defaultFallbackIdentityFiles...)
 
 	seenPaths := make(map[string]struct{}, len(rawPaths))
-	for _, raw := range rawPaths {
-		p := ExpandSSHPath(strings.TrimSpace(raw), home)
-		if p == "" {
-			continue
-		}
+	for _, p := range expandUniquePaths(rawPaths, env.home) {
 		clean := filepath.Clean(p)
 		if _, dup := seenPaths[clean]; dup {
 			continue
@@ -1040,19 +937,15 @@ func DiscoverCallerPublicKeys(ctx context.Context, opts CallerSignerOptions) ([]
 		}
 		agentAddrs = append(agentAddrs, addr)
 	}
-	addAgent(resolveIdentityAgentPath(cfg, home, getenv))
-	addAgent(getenv("SSH_AUTH_SOCK"))
+	addAgent(resolveIdentityAgentPath(cfg, env.home, env.getenv))
+	addAgent(env.getenv("SSH_AUTH_SOCK"))
 	addAgent(defaultSSHAgentAddr())
 
 	for _, addr := range agentAddrs {
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		ag := &agentPool{
-			ctx:  ctx,
-			addr: addr,
-			dial: dialAgent,
-		}
+		ag := env.newAgentPool(ctx, addr)
 		for _, sg := range ag.load() {
 			addPub(sg.PublicKey())
 		}

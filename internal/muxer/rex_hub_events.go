@@ -1,7 +1,6 @@
 package muxer
 
 import (
-	"context"
 	"encoding/json"
 	"net/url"
 	"strings"
@@ -18,9 +17,7 @@ func (hc *rexHubConn) handleEvent(ev rexControlEvent) {
 
 	switch outer.Type {
 	case "event_dropped", "client_script_events_dropped":
-		rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
-		_ = hc.hub.fullRefresh(rctx, hc.ctrl)
-		cancel()
+		hc.refreshAll()
 
 	case "session_created":
 		var p struct {
@@ -42,9 +39,7 @@ func (hc *rexHubConn) handleEvent(ev rexControlEvent) {
 		if sid == "" {
 			return
 		}
-		rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
-		_ = hc.hub.refreshSession(rctx, hc.ctrl, sid, label)
-		cancel()
+		hc.refreshSession(sid, label)
 
 	case "session_destroyed":
 		var p struct {
@@ -91,15 +86,11 @@ func (hc *rexHubConn) handleSessionEvent(sessionID, evType string, payload json.
 		stale := !exists || p.Revision == 0 || p.Revision > cur.revision
 		hc.hub.mu.Unlock()
 		if stale {
-			rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
-			_ = hc.hub.refreshSession(rctx, hc.ctrl, sessionID, "")
-			cancel()
+			hc.refreshSession(sessionID, "")
 		}
 
 	case "block_created":
-		rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
-		_ = hc.hub.refreshSession(rctx, hc.ctrl, sessionID, "")
-		cancel()
+		hc.refreshSession(sessionID, "")
 
 	case "block_closed":
 		var p struct {
@@ -122,9 +113,7 @@ func (hc *rexHubConn) handleSessionEvent(sessionID, evType string, payload json.
 		hc.handleBlockEvent(be.BlockID, be.Name, be.Payload)
 
 	case "event_dropped":
-		rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
-		_ = hc.hub.fullRefresh(rctx, hc.ctrl)
-		cancel()
+		hc.refreshAll()
 	}
 }
 

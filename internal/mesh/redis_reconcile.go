@@ -104,10 +104,3 @@ func (r *roomReconciler) drain(ctx context.Context) {
 		r.m.notifyRoomChanged(roomID)
 	}
 }
-
-// pending reports whether roomID is queued for reconciliation (tests).
-func (r *roomReconciler) pending(roomID string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.todo[roomID]
-}

@@ -105,17 +105,25 @@ func (hc *rexHubConn) enqueueEvent(ev rexControlEvent) {
 	hc.enqueue(ev)
 }
 
+func (hc *rexHubConn) refreshAll() {
+	rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
+	defer cancel()
+	_ = hc.hub.fullRefresh(rctx, hc.ctrl)
+}
+
+func (hc *rexHubConn) refreshSession(sessionID, label string) {
+	rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
+	defer cancel()
+	_ = hc.hub.refreshSession(rctx, hc.ctrl, sessionID, label)
+}
+
 func (hc *rexHubConn) run() {
 	hc.hubEventLoop.run(
 		hc.ctrl.Done(),
 		nil,
 		nil,
 		hc.handleEvent,
-		func() {
-			rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
-			_ = hc.hub.fullRefresh(rctx, hc.ctrl)
-			cancel()
-		},
+		hc.refreshAll,
 		func() {
 			hc.hub.clear(hc)
 		},

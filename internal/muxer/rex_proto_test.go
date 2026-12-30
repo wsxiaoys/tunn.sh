@@ -508,6 +508,185 @@ func TestRexReplayBlock(t *testing.T) {
 	})
 }
 
+func TestRexCaptureBlockText(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single_chunk_over_maxBytes_trims_leading_line", func(t *testing.T) {
+		full := "old-prefix-line\nkeep-line-1\nkeep-line-2\n"
+		maxBytes := len("line\nkeep-line-1\nkeep-line-2\n")
+		ctrl := dialFakeRexControl(t, func(method string, payload map[string]any) (any, any) {
+			if method != "com.superlogical.terminal.format" {
+				t.Errorf("unexpected method %q", method)
+			}
+			args, _ := payload["args"].(map[string]any)
+			if args["format"] != "text" || args["trim"] != true || args["unwrap"] != true || args["max_bytes"] != float64(maxBytes) {
+				t.Errorf("unexpected format args: %+v", args)
+			}
+			return map[string]any{"content": full, "eof": true, "total": len(full)}, nil
+		})
+		got, err := rexCaptureBlockText(context.Background(), ctrl, "session:1", "block:1", maxBytes)
+		if err != nil {
+			t.Fatalf("rexCaptureBlockText: %v", err)
+		}
+		if want := "keep-line-1\nkeep-line-2\n"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("multi_chunk_within_budget", func(t *testing.T) {
+		full := "line-1\nline-2\nline-3\n"
+		ctrl := dialFakeRexControl(t, func(method string, payload map[string]any) (any, any) {
+			args, _ := payload["args"].(map[string]any)
+			switch method {
+			case "com.superlogical.terminal.format":
+				return map[string]any{"content": full[:7], "id": 9, "total": len(full)}, nil
+			case "com.superlogical.terminal.blob_read":
+				off := int(args["offset"].(float64))
+				return map[string]any{"id": 9, "data": full[off:], "total": len(full), "eof": true}, nil
+			default:
+				return nil, map[string]any{"code": "unknown"}
+			}
+		})
+		got, err := rexCaptureBlockText(context.Background(), ctrl, "session:1", "block:1", 4096)
+		if err != nil || got != full {
+			t.Fatalf("rexCaptureBlockText = (%q, %v), want (%q, nil)", got, err, full)
+		}
+	})
+
+	t.Run("multi_chunk_unknown_total_trims_overflow", func(t *testing.T) {
+		full := "first-line\nsecond-line\nthird-line\n"
+		maxBytes := len("ond-line\nthird-line\n")
+		ctrl := dialFakeRexControl(t, func(method string, payload map[string]any) (any, any) {
+			args, _ := payload["args"].(map[string]any)
+			switch method {
+			case "com.superlogical.terminal.format":
+				return map[string]any{"content": full[:11], "id": 11, "total": 0}, nil
+			case "com.superlogical.terminal.blob_read":
+				off := int(args["offset"].(float64))
+				return map[string]any{"id": 11, "data": full[off:], "eof": true}, nil
+			default:
+				return nil, map[string]any{"code": "unknown"}
+			}
+		})
+		got, err := rexCaptureBlockText(context.Background(), ctrl, "session:1", "block:1", maxBytes)
+		if err != nil {
+			t.Fatalf("rexCaptureBlockText: %v", err)
+		}
+		if want := "third-line\n"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+}
+
+func TestRexStreamBoundContext(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+
+	t.Run("nil_both", func(t *testing.T) {
+		s := &rexStream{}
+		got, cancel := s.boundContext(nil)
+		defer cancel()
+		if got == nil || got.Err() != nil {
+			t.Fatalf("boundContext(nil) = (%v, err=%v), want non-nil live ctx", got, got.Err())
+		}
+	})
+
+	t.Run("nil_caller_returns_stream_ctx", func(t *testing.T) {
+		sCtx, sCancel := context.WithCancel(context.Background())
+		defer sCancel()
+		s := &rexStream{ctx: sCtx}
+		got, cancel := s.boundContext(nil)
+		defer cancel()
+		sCancel()
+		if !errors.Is(got.Err(), context.Canceled) {
+			t.Fatalf("got.Err() = %v, want context.Canceled", got.Err())
+		}
+	})
+
+	t.Run("nil_stream_ctx_preserves_caller", func(t *testing.T) {
+		wantDeadline := time.Now().Add(time.Minute)
+		caller, cCancel := context.WithDeadline(context.WithValue(context.Background(), ctxKey{}, "v"), wantDeadline)
+		defer cCancel()
+		s := &rexStream{}
+		got, cancel := s.boundContext(caller)
+		defer cancel()
+		dl, ok := got.Deadline()
+		if !ok || !dl.Equal(wantDeadline) || got.Value(ctxKey{}) != "v" {
+			t.Fatalf("deadline=(%v,%v) val=%v, want (%v,true) and v", dl, ok, got.Value(ctxKey{}), wantDeadline)
+		}
+	})
+
+	t.Run("preserves_caller_deadline_and_value", func(t *testing.T) {
+		sCtx, sCancel := context.WithCancel(context.Background())
+		defer sCancel()
+		wantDeadline := time.Now().Add(time.Minute)
+		caller, cCancel := context.WithDeadline(context.WithValue(context.Background(), ctxKey{}, "caller-val"), wantDeadline)
+		defer cCancel()
+		s := &rexStream{ctx: sCtx}
+		got, cancel := s.boundContext(caller)
+		defer cancel()
+		dl, ok := got.Deadline()
+		if !ok || !dl.Equal(wantDeadline) {
+			t.Fatalf("got.Deadline() = (%v, %v), want (%v, true)", dl, ok, wantDeadline)
+		}
+		if got.Value(ctxKey{}) != "caller-val" {
+			t.Fatalf("got.Value = %v, want caller-val", got.Value(ctxKey{}))
+		}
+		if got.Err() != nil {
+			t.Fatalf("unexpected early err: %v", got.Err())
+		}
+	})
+
+	t.Run("already_canceled_stream_ctx_cancels_synchronously", func(t *testing.T) {
+		sCtx, sCancel := context.WithCancel(context.Background())
+		sCancel()
+		s := &rexStream{ctx: sCtx}
+		// Repeat to catch any async AfterFunc race.
+		for range 64 {
+			got, cancel := s.boundContext(context.Background())
+			err := got.Err()
+			cancel()
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("boundContext with pre-canceled s.ctx: immediate Err() = %v, want context.Canceled", err)
+			}
+		}
+	})
+
+	t.Run("stream_cancel_propagates", func(t *testing.T) {
+		sCtx, sCancel := context.WithCancel(context.Background())
+		s := &rexStream{ctx: sCtx}
+		got, cancel := s.boundContext(context.Background())
+		defer cancel()
+		sCancel()
+		select {
+		case <-got.Done():
+		case <-time.After(time.Second):
+			t.Fatal("merged ctx did not cancel when s.ctx canceled")
+		}
+		if !errors.Is(got.Err(), context.Canceled) {
+			t.Fatalf("got.Err() = %v, want context.Canceled", got.Err())
+		}
+	})
+
+	t.Run("caller_deadline_exceeded_preserved", func(t *testing.T) {
+		sCtx, sCancel := context.WithCancel(context.Background())
+		defer sCancel()
+		caller, cCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		defer cCancel()
+		s := &rexStream{ctx: sCtx}
+		got, cancel := s.boundContext(caller)
+		defer cancel()
+		select {
+		case <-got.Done():
+		case <-time.After(time.Second):
+			t.Fatal("merged ctx did not expire with caller deadline")
+		}
+		if !errors.Is(got.Err(), context.DeadlineExceeded) {
+			t.Fatalf("got.Err() = %v, want context.DeadlineExceeded", got.Err())
+		}
+	})
+}
+
 func TestRexControlLargeResponseConcurrentAndPing(t *testing.T) {
 	t.Parallel()
 	largeBody := strings.Repeat("X", 200*1024)
@@ -778,6 +957,14 @@ func TestRexHasVisibleText(t *testing.T) {
 		{"osc_and_apc_only", "\x1b]0;shell\x07\x1b_GHOSTSNP\x1b\\\x1b(B", false},
 		{"prompt_after_csi", "\x1b[0m\x1b[1;1H$ ", true},
 		{"plain_text", "hello", true},
+		{"c1_csi_and_osc_only", "\xc2\x9b?25h\xc2\x9b0m\xc2\x9d0;title\xc2\x9c\r\n", false},
+		{"c1_osc_and_c1_st_only", "\xc2\x9d0;a\x07\xc2\x9d0;b\x1b\\\x1b]0;c\xc2\x9c", false},
+		{"c1_csi_before_text", "\xc2\x9b31m$ \xc2\x9b0m", true},
+		{"non_c1_0xc2_utf8_visible", "\xc2\x9b0m·", true},
+		{"lone_trailing_esc", "\x1b[0m \x1b", false},
+		{"double_esc_before_csi", "\x1b\x1b[0m\r\n", false},
+		{"malformed_csi_followed_by_text", "\x1b[1\nX", true},
+		{"malformed_csi_non_ascii_visible", "\x1b[1·", true},
 	} {
 		if got := rexHasVisibleText([]byte(tc.in)); got != tc.want {
 			t.Errorf("%s: rexHasVisibleText(%q) = %v, want %v", tc.name, tc.in, got, tc.want)

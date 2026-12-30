@@ -162,31 +162,30 @@ func newTestECDSASigner(t *testing.T) (*ecdsa.PrivateKey, ssh.Signer) {
 	return priv, s
 }
 
-// mockSignerAgent serves arbitrary ssh.Signers (including synthetic SK signers
-// not supported by agent.NewKeyring) over the ssh-agent protocol.
-type mockSignerAgent struct {
-	signers []ssh.Signer
+type unsupportedAgentOps struct{}
+
+func (unsupportedAgentOps) Add(agent.AddedKey) error       { return errors.New("unsupported") }
+func (unsupportedAgentOps) Remove(ssh.PublicKey) error     { return errors.New("unsupported") }
+func (unsupportedAgentOps) RemoveAll() error               { return errors.New("unsupported") }
+func (unsupportedAgentOps) Lock([]byte) error              { return errors.New("unsupported") }
+func (unsupportedAgentOps) Unlock([]byte) error            { return errors.New("unsupported") }
+func (unsupportedAgentOps) Signers() ([]ssh.Signer, error) { return nil, errors.New("unsupported") }
+func (unsupportedAgentOps) Extension(string, []byte) ([]byte, error) {
+	return nil, agent.ErrExtensionUnsupported
 }
 
-func (m *mockSignerAgent) List() ([]*agent.Key, error) {
-	keys := make([]*agent.Key, 0, len(m.signers))
-	for _, s := range m.signers {
+func listAgentSigners(signers []ssh.Signer) []*agent.Key {
+	keys := make([]*agent.Key, 0, len(signers))
+	for _, s := range signers {
 		pub := s.PublicKey()
-		keys = append(keys, &agent.Key{
-			Format: pub.Type(),
-			Blob:   pub.Marshal(),
-		})
+		keys = append(keys, &agent.Key{Format: pub.Type(), Blob: pub.Marshal()})
 	}
-	return keys, nil
+	return keys
 }
 
-func (m *mockSignerAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
-	return m.SignWithFlags(key, data, 0)
-}
-
-func (m *mockSignerAgent) SignWithFlags(key ssh.PublicKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
+func signWithAgentSigners(signers []ssh.Signer, key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 	want := key.Marshal()
-	for _, s := range m.signers {
+	for _, s := range signers {
 		if bytes.Equal(s.PublicKey().Marshal(), want) {
 			return s.Sign(rand.Reader, data)
 		}
@@ -194,40 +193,26 @@ func (m *mockSignerAgent) SignWithFlags(key ssh.PublicKey, data []byte, _ agent.
 	return nil, errors.New("key not found in mock agent")
 }
 
-func (m *mockSignerAgent) Add(agent.AddedKey) error       { return errors.New("unsupported") }
-func (m *mockSignerAgent) Remove(ssh.PublicKey) error     { return errors.New("unsupported") }
-func (m *mockSignerAgent) RemoveAll() error               { return errors.New("unsupported") }
-func (m *mockSignerAgent) Lock([]byte) error              { return errors.New("unsupported") }
-func (m *mockSignerAgent) Unlock([]byte) error            { return errors.New("unsupported") }
-func (m *mockSignerAgent) Signers() ([]ssh.Signer, error) { return m.signers, nil }
+// mockSignerAgent serves arbitrary ssh.Signers (including synthetic SK signers
+// not supported by agent.NewKeyring) over the ssh-agent protocol.
+type mockSignerAgent struct {
+	unsupportedAgentOps
+	signers []ssh.Signer
+}
+
+func (m *mockSignerAgent) List() ([]*agent.Key, error) { return listAgentSigners(m.signers), nil }
+
+func (m *mockSignerAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	return m.SignWithFlags(key, data, 0)
+}
+
+func (m *mockSignerAgent) SignWithFlags(key ssh.PublicKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
+	return signWithAgentSigners(m.signers, key, data)
+}
 
 func startMockSignerAgent(t *testing.T, signers ...ssh.Signer) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "tsock")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "a.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	ag := &mockSignerAgent{signers: signers}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_ = agent.ServeAgent(ag, c)
-			}(c)
-		}
-	}()
-	return sock
+	return serveUnixAgent(t, &mockSignerAgent{signers: signers}, nil)
 }
 
 func writeTestOpenSSHKeyAt(t *testing.T, path string, priv any, passphrase []byte) {
@@ -633,30 +618,7 @@ func startCountingMockAgent(t *testing.T, signers ...ssh.Signer) (string, *count
 		mockSignerAgent: mockSignerAgent{signers: signers},
 		counts:          counts,
 	}
-	dir, err := os.MkdirTemp("", "tunn-cag-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "a.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_ = agent.ServeAgent(ag, c)
-			}(c)
-		}
-	}()
-	return sock, ag
+	return serveUnixAgent(t, ag, nil), ag
 }
 
 func (a *countingMockAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
@@ -896,5 +858,120 @@ func TestResolveCallerSignersConfigHostSeparatesTargetFromRelay(t *testing.T) {
 	}
 	if got := ag.SignCount(touchKey); got != 0 {
 		t.Fatalf("touchKey SignCount = %d, want 0", got)
+	}
+}
+
+func TestCheckIdentityWithOptionsConfigHostAndLazySSHG(t *testing.T) {
+	home := t.TempDir()
+	_, encPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encSigner, err := ssh.NewSignerFromKey(encPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encKeyPath := filepath.Join(home, ".ssh", "id_enc")
+	writeTestOpenSSHKeyAt(t, encKeyPath, encPriv, []byte("passphrase"))
+
+	_, plainPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainKeyPath := filepath.Join(home, ".ssh", "id_plain")
+	writeTestOpenSSHKeyAt(t, plainKeyPath, plainPriv, nil)
+
+	skSigner := newSyntheticSKEd25519Signer(t, 0x01, 1)
+	skStubPath := filepath.Join(home, ".ssh", "id_ed25519_sk")
+	writeSKStubPair(t, skStubPath, skSigner.PublicKey())
+
+	sock := startMockSignerAgent(t, encSigner)
+
+	for _, tc := range []struct {
+		name       string
+		relay      string
+		configHost string
+		wantHost   string
+	}{
+		{
+			name:       "forwards ConfigHost over Relay",
+			relay:      "tunn.sh",
+			configHost: "gpu.tunn",
+			wantHost:   "gpu.tunn",
+		},
+		{
+			name:     "falls back to Relay when ConfigHost empty",
+			relay:    "relay.example",
+			wantHost: "relay.example",
+		},
+		{
+			name:     "falls back to tunn.sh when both empty",
+			wantHost: "tunn.sh",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var queriedHost string
+			var sshgCalls int
+			err := CheckIdentityWithOptions(context.Background(), encKeyPath, CallerSignerOptions{
+				Relay:      tc.relay,
+				ConfigHost: tc.configHost,
+				UserHome:   func() (string, error) { return home, nil },
+				Getenv:     func(string) string { return "" },
+				RunSSHG: func(_ context.Context, _ []string, host string) ([]byte, error) {
+					sshgCalls++
+					queriedHost = host
+					if host == tc.wantHost {
+						return []byte("identityagent " + sock + "\n"), nil
+					}
+					return []byte("identityagent none\n"), nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("CheckIdentityWithOptions = %v, want nil", err)
+			}
+			if sshgCalls != 1 {
+				t.Fatalf("RunSSHG calls = %d, want 1", sshgCalls)
+			}
+			if queriedHost != tc.wantHost {
+				t.Fatalf("RunSSHG queried %q, want %q", queriedHost, tc.wantHost)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "empty path", path: ""},
+		{name: "missing file", path: filepath.Join(home, ".ssh", "does_not_exist")},
+		{name: "unencrypted key", path: plainKeyPath},
+		{name: "sk stub key", path: skStubPath},
+	} {
+		t.Run("lazy ssh -G skipped for "+tc.name, func(t *testing.T) {
+			var sshgCalls, dialCalls int
+			err := CheckIdentityWithOptions(context.Background(), tc.path, CallerSignerOptions{
+				Relay:      "tunn.sh",
+				ConfigHost: "gpu.tunn",
+				UserHome:   func() (string, error) { return home, nil },
+				Getenv:     func(string) string { return sock },
+				RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+					sshgCalls++
+					return []byte("identityagent " + sock + "\n"), nil
+				},
+				DialAgent: func(ctx context.Context, addr string) (io.ReadWriteCloser, error) {
+					dialCalls++
+					return dialSSHAgent(ctx, addr)
+				},
+			})
+			if err != nil {
+				t.Fatalf("CheckIdentityWithOptions(%s) = %v, want nil", tc.name, err)
+			}
+			if sshgCalls != 0 {
+				t.Fatalf("RunSSHG calls = %d, want 0", sshgCalls)
+			}
+			if dialCalls != 0 {
+				t.Fatalf("DialAgent calls = %d, want 0", dialCalls)
+			}
+		})
 	}
 }

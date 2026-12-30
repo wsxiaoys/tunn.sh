@@ -71,6 +71,25 @@ type exposeStatus struct {
 	Restarts      int        `json:"restarts"`
 }
 
+// stoppedExposeStatuses maps persisted expose rules to stopped exposeStatus
+// entries. Returns nil when rules is empty so omitempty fields stay omitted.
+func stoppedExposeStatuses(rules []prefs.ExposeRule) []exposeStatus {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make([]exposeStatus, 0, len(rules))
+	for _, r := range rules {
+		out = append(out, exposeStatus{
+			Name:         r.Name,
+			Target:       r.Target,
+			State:        exposeStateStopped,
+			PreserveHost: r.PreserveHost,
+			HasAuth:      r.Auth != "",
+		})
+	}
+	return out
+}
+
 // exposeRoomRoute is one active expose route reported by `ssh expose@tunn.sh ls --json`.
 type exposeRoomRoute struct {
 	Name      string `json:"name"`
@@ -307,7 +326,7 @@ func (s *exposeSupervisor) Sync(rules []prefs.ExposeRule) {
 	}
 	for name, w := range s.workers {
 		want, ok := desired[name]
-		if !ok || w.rule != want || w.activeRelay() != curRelay {
+		if !ok || !w.matches(want, curRelay) {
 			delete(s.workers, name)
 			toStop = append(toStop, w)
 		}
@@ -330,58 +349,32 @@ func (s *exposeSupervisor) Upsert(rule prefs.ExposeRule) *exposeWorker {
 		return nil
 	}
 
-	curRelay := strings.TrimSpace(s.cfg.Relay())
-	var old *exposeWorker
-	s.mu.Lock()
-	if s.closed || s.ctx.Err() != nil {
-		s.mu.Unlock()
-		return nil
-	}
-	if existing, ok := s.workers[norm.Name]; ok {
-		st := existing.snapshot()
-		if existing.rule == norm && existing.activeRelay() == curRelay && (st.State == exposeStateConnected || st.State == exposeStateStarting) {
-			s.mu.Unlock()
-			return existing
-		}
-		old = existing
-		delete(s.workers, norm.Name)
-	}
-	s.mu.Unlock()
-
-	if old != nil {
-		s.stopWorkers([]*exposeWorker{old})
-	}
-
-	curRelay = strings.TrimSpace(s.cfg.Relay())
-	s.mu.Lock()
-	if s.closed || s.ctx.Err() != nil {
-		s.mu.Unlock()
-		return nil
-	}
-	s.ensureNetmonLocked()
-	// Re-check in case another goroutine upserted the same name while stopping old.
-	if existing, ok := s.workers[norm.Name]; ok {
-		if existing.rule == norm && existing.activeRelay() == curRelay {
-			s.mu.Unlock()
-			return existing
-		}
-		old = existing
-		delete(s.workers, norm.Name)
-		s.mu.Unlock()
-		s.stopWorkers([]*exposeWorker{old})
-		curRelay = strings.TrimSpace(s.cfg.Relay())
+	for {
+		curRelay := strings.TrimSpace(s.cfg.Relay())
 		s.mu.Lock()
 		if s.closed || s.ctx.Err() != nil {
 			s.mu.Unlock()
 			return nil
 		}
-	}
-	w := newExposeWorker(s, s.ctx, norm, curRelay, s.cfg)
-	s.workers[norm.Name] = w
-	s.mu.Unlock()
+		if existing, ok := s.workers[norm.Name]; ok {
+			st := existing.snapshot()
+			if existing.matches(norm, curRelay) && (st.State == exposeStateConnected || st.State == exposeStateStarting) {
+				s.mu.Unlock()
+				return existing
+			}
+			delete(s.workers, norm.Name)
+			s.mu.Unlock()
+			s.stopWorkers([]*exposeWorker{existing})
+			continue
+		}
+		s.ensureNetmonLocked()
+		w := newExposeWorker(s, s.ctx, norm, curRelay, s.cfg)
+		s.workers[norm.Name] = w
+		s.mu.Unlock()
 
-	go w.run()
-	return w
+		go w.run()
+		return w
+	}
 }
 
 // Remove stops and removes the worker for name (trimmed, lowercased), waiting
@@ -607,6 +600,10 @@ func (w *exposeWorker) activeRelay() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.relay
+}
+
+func (w *exposeWorker) matches(rule prefs.ExposeRule, relay string) bool {
+	return w.rule == rule && w.activeRelay() == relay
 }
 
 func (w *exposeWorker) label() string {
@@ -984,17 +981,17 @@ func (w *exposeWorker) runAttempt(spec exposeRunSpec) exposeAttemptResult {
 	}
 }
 
-// buildExposeSSHSpec builds the stock OpenSSH invocation for one ExposeRule.
-func buildExposeSSHSpec(
-	rule prefs.ExposeRule,
+// buildExposeBaseSSHArgs builds the shared OpenSSH prefix for expose@ relay
+// invocations, placing extraOpts immediately after BatchMode=yes.
+func buildExposeBaseSSHArgs(
 	relay string,
 	sshCmd []string,
 	fallback bool,
 	ssh443URLFn func(string) (string, bool),
 	exeFn func() (string, error),
-) exposeRunSpec {
-	sshBin := "ssh"
-	var args []string
+	extraOpts ...string,
+) (sshBin, host string, args []string) {
+	sshBin = "ssh"
 	if len(sshCmd) > 0 {
 		sshBin = sshCmd[0]
 		if len(sshCmd) > 1 {
@@ -1005,13 +1002,8 @@ func buildExposeSSHSpec(
 	if host == "" {
 		host = prefs.DefaultRelay
 	}
-
-	args = append(args,
-		"-T",
-		"-o", "BatchMode=yes",
-		"-o", "ServerAliveInterval=15",
-		"-o", "ServerAliveCountMax=3",
-	)
+	args = append(args, "-T", "-o", "BatchMode=yes")
+	args = append(args, extraOpts...)
 	if fallback {
 		args = append(args, "-o", "ProxyCommand="+exposeSSH443ProxyCommand(sshCmd, relay, ssh443URLFn, exeFn))
 	} else {
@@ -1020,10 +1012,24 @@ func buildExposeSSHSpec(
 	if port != "" {
 		args = append(args, "-p", port)
 	}
+	return sshBin, host, args
+}
 
-	fwdSpec := rule.Name + ":80:" + rule.Target
-	args = append(args, "-R", fwdSpec)
-	args = append(args, "expose@"+host)
+// buildExposeSSHSpec builds the stock OpenSSH invocation for one ExposeRule.
+func buildExposeSSHSpec(
+	rule prefs.ExposeRule,
+	relay string,
+	sshCmd []string,
+	fallback bool,
+	ssh443URLFn func(string) (string, bool),
+	exeFn func() (string, error),
+) exposeRunSpec {
+	sshBin, host, args := buildExposeBaseSSHArgs(
+		relay, sshCmd, fallback, ssh443URLFn, exeFn,
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=3",
+	)
+	args = append(args, "-R", rule.Name+":80:"+rule.Target, "expose@"+host)
 
 	if rule.PreserveHost || rule.Auth != "" {
 		args = append(args, "--")
@@ -1202,30 +1208,10 @@ func buildExposeListSSHArgs(
 	ssh443URLFn func(string) (string, bool),
 	exeFn func() (string, error),
 ) (sshBin string, args []string) {
-	sshBin = "ssh"
-	if len(sshCmd) > 0 {
-		sshBin = sshCmd[0]
-		if len(sshCmd) > 1 {
-			args = append(args, sshCmd[1:]...)
-		}
-	}
-	host, port := ssh443.SplitRelay(relay)
-	if host == "" {
-		host = prefs.DefaultRelay
-	}
-	args = append(args,
-		"-T",
-		"-o", "BatchMode=yes",
+	sshBin, host, args := buildExposeBaseSSHArgs(
+		relay, sshCmd, fallback, ssh443URLFn, exeFn,
 		"-o", "ConnectTimeout=3",
 	)
-	if fallback {
-		args = append(args, "-o", "ProxyCommand="+exposeSSH443ProxyCommand(sshCmd, relay, ssh443URLFn, exeFn))
-	} else {
-		args = append(args, "-o", "ProxyCommand=none")
-	}
-	if port != "" {
-		args = append(args, "-p", port)
-	}
 	args = append(args, "expose@"+host, "ls", "--json")
 	return sshBin, args
 }

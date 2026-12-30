@@ -23,7 +23,7 @@ func (s *rexStream) Replay(ctx context.Context) ([]byte, error) {
 		}
 		return nil, errors.New("rex: control connection not initialized")
 	}
-	callCtx, cancel := s.replayContext(ctx)
+	callCtx, cancel := s.boundContext(ctx)
 	defer cancel()
 
 	if s.initDone != nil {
@@ -60,24 +60,56 @@ func (s *rexStream) Replay(ctx context.Context) ([]byte, error) {
 	return wrapSynchronizedOutput(out), nil
 }
 
-// replayContext derives a context cancelled when either ctx or s.ctx ends,
-// returning a cleanup function the caller must defer.
-func (s *rexStream) replayContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if s.ctx == nil {
-		if ctx != nil {
-			return ctx, func() {}
+// rexFormatBlock queries com.superlogical.terminal.format with formatArgs and
+// paginates or tail-jumps via com.superlogical.terminal.blob_read to return at
+// most the trailing maxBytes bytes, the initial chunk content, and whether
+// leading bytes were trimmed.
+func rexFormatBlock(ctx context.Context, ctrl *rexControl, sessionID, blockID string, formatArgs map[string]any, maxBytes int) (data []byte, firstContent string, truncated bool, err error) {
+	raw, err := ctrl.Call(ctx, "com.superlogical.terminal.format", map[string]any{
+		"session_id": sessionID,
+		"block_id":   blockID,
+		"args":       formatArgs,
+	})
+	if err != nil {
+		return nil, "", false, err
+	}
+	var first struct {
+		Content string `json:"content"`
+		EOF     *bool  `json:"eof"`
+		ID      uint64 `json:"id"`
+		Total   int    `json:"total"`
+	}
+	if err := json.Unmarshal(raw, &first); err != nil {
+		return nil, "", false, fmt.Errorf("rex: decode format response: %w", err)
+	}
+	chunkBytes, _ := formatArgs["max_bytes"].(int)
+	if chunkBytes <= 0 {
+		chunkBytes = maxBytes
+	}
+	done := first.ID == 0 || (first.EOF != nil && *first.EOF)
+	switch {
+	case done:
+		data = []byte(first.Content)
+	case first.Total > maxBytes:
+		data, err = rexReadBlobRange(ctx, ctrl, sessionID, blockID, first.ID, first.Total-maxBytes, first.Total, chunkBytes)
+		if err != nil {
+			return nil, "", false, err
 		}
-		return context.Background(), func() {}
+		truncated = true
+	default:
+		rest, err := rexReadBlobRange(ctx, ctrl, sessionID, blockID, first.ID, len(first.Content), first.Total, chunkBytes)
+		if err != nil {
+			return nil, "", false, err
+		}
+		data = make([]byte, 0, len(first.Content)+len(rest))
+		data = append(data, first.Content...)
+		data = append(data, rest...)
 	}
-	if ctx == nil {
-		return s.ctx, func() {}
+	if len(data) > maxBytes {
+		data = data[len(data)-maxBytes:]
+		truncated = true
 	}
-	merged, cancel := context.WithCancel(s.ctx)
-	stop := context.AfterFunc(ctx, cancel)
-	return merged, func() {
-		stop()
-		cancel()
-	}
+	return data, first.Content, truncated, nil
 }
 
 func rexReplayBlock(ctx context.Context, ctrl *rexControl, sessionID, blockID string, chunkBytes, maxBytes int) ([]byte, error) {
@@ -87,64 +119,21 @@ func rexReplayBlock(ctx context.Context, ctrl *rexControl, sessionID, blockID st
 	if maxBytes <= 0 {
 		maxBytes = rexReplayMaxBytes
 	}
-	raw, err := ctrl.Call(ctx, "com.superlogical.terminal.format", map[string]any{
-		"session_id": sessionID,
-		"block_id":   blockID,
-		"args": map[string]any{
-			"format":                 "vt",
-			"extra_cursor":           true,
-			"extra_modes":            true,
-			"extra_style":            true,
-			"extra_scrolling_region": true,
-			"max_bytes":              chunkBytes,
-		},
-	})
+	data, firstContent, truncated, err := rexFormatBlock(ctx, ctrl, sessionID, blockID, map[string]any{
+		"format":                 "vt",
+		"extra_cursor":           true,
+		"extra_modes":            true,
+		"extra_style":            true,
+		"extra_scrolling_region": true,
+		"max_bytes":              chunkBytes,
+	}, maxBytes)
 	if err != nil {
 		return nil, err
 	}
-	var first struct {
-		Content string `json:"content"`
-		EOF     *bool  `json:"eof"`
-		ID      uint64 `json:"id"`
-		Total   int    `json:"total"`
+	if truncated {
+		return rexJoinTrimmedReplay(rexLeadingModePrefix(firstContent), data), nil
 	}
-	if err := json.Unmarshal(raw, &first); err != nil {
-		return nil, fmt.Errorf("rex: decode format response: %w", err)
-	}
-	done := first.ID == 0 || (first.EOF != nil && *first.EOF)
-	if done {
-		if len(first.Content) > maxBytes {
-			prefix := rexLeadingModePrefix(first.Content)
-			tail := []byte(first.Content[len(first.Content)-maxBytes:])
-			return rexJoinTrimmedReplay(prefix, tail), nil
-		}
-		return []byte(first.Content), nil
-	}
-
-	// Huge scrollback: keep leading terminal mode toggles from the start of
-	// the formatted stream and jump straight to the trailing maxBytes window.
-	if first.Total > maxBytes {
-		prefix := rexLeadingModePrefix(first.Content)
-		tail, err := rexReadBlobRange(ctx, ctrl, sessionID, blockID, first.ID, first.Total-maxBytes, first.Total, chunkBytes)
-		if err != nil {
-			return nil, err
-		}
-		return rexJoinTrimmedReplay(prefix, tail), nil
-	}
-
-	// Multi-chunk replay within budget: read the remainder sequentially.
-	rest, err := rexReadBlobRange(ctx, ctrl, sessionID, blockID, first.ID, len(first.Content), first.Total, chunkBytes)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]byte, 0, len(first.Content)+len(rest))
-	out = append(out, first.Content...)
-	out = append(out, rest...)
-	if len(out) > maxBytes {
-		prefix := rexLeadingModePrefix(first.Content)
-		return rexJoinTrimmedReplay(prefix, out[len(out)-maxBytes:]), nil
-	}
-	return out, nil
+	return data, nil
 }
 
 // rexCaptureBlockText fetches a read-only, unwrapped plain-text tail of block
@@ -155,55 +144,19 @@ func rexCaptureBlockText(ctx context.Context, ctrl *rexControl, sessionID, block
 	if maxBytes <= 0 {
 		maxBytes = rexCaptureMaxBytes
 	}
-	raw, err := ctrl.Call(ctx, "com.superlogical.terminal.format", map[string]any{
-		"session_id": sessionID,
-		"block_id":   blockID,
-		"args": map[string]any{
-			"format":    "text",
-			"trim":      true,
-			"unwrap":    true,
-			"max_bytes": maxBytes,
-		},
-	})
+	data, _, truncated, err := rexFormatBlock(ctx, ctrl, sessionID, blockID, map[string]any{
+		"format":    "text",
+		"trim":      true,
+		"unwrap":    true,
+		"max_bytes": maxBytes,
+	}, maxBytes)
 	if err != nil {
 		return "", err
 	}
-	var first struct {
-		Content string `json:"content"`
-		EOF     *bool  `json:"eof"`
-		ID      uint64 `json:"id"`
-		Total   int    `json:"total"`
+	if truncated {
+		return rexTrimPartialLeadingLine(string(data)), nil
 	}
-	if err := json.Unmarshal(raw, &first); err != nil {
-		return "", fmt.Errorf("rex: decode format text response: %w", err)
-	}
-	done := first.ID == 0 || (first.EOF != nil && *first.EOF)
-	if done {
-		if len(first.Content) > maxBytes {
-			return rexTrimPartialLeadingLine(first.Content[len(first.Content)-maxBytes:]), nil
-		}
-		return first.Content, nil
-	}
-
-	if first.Total > maxBytes {
-		tail, err := rexReadBlobRange(ctx, ctrl, sessionID, blockID, first.ID, first.Total-maxBytes, first.Total, maxBytes)
-		if err != nil {
-			return "", err
-		}
-		return rexTrimPartialLeadingLine(string(tail)), nil
-	}
-
-	rest, err := rexReadBlobRange(ctx, ctrl, sessionID, blockID, first.ID, len(first.Content), first.Total, maxBytes)
-	if err != nil {
-		return "", err
-	}
-	out := make([]byte, 0, len(first.Content)+len(rest))
-	out = append(out, first.Content...)
-	out = append(out, rest...)
-	if len(out) > maxBytes {
-		return rexTrimPartialLeadingLine(string(out[len(out)-maxBytes:])), nil
-	}
-	return string(out), nil
+	return string(data), nil
 }
 
 // rexTrimPartialLeadingLine drops a truncated leading line after byte-slicing
@@ -264,58 +217,17 @@ func rexReadBlobRange(ctx context.Context, ctrl *rexControl, sessionID, blockID 
 }
 
 // rexHasVisibleText reports whether b contains at least one non-whitespace
-// printable byte outside ANSI/VT escape sequences (CSI, OSC, APC/DCS/PM/SOS,
-// and 2-byte ESC sequences). Used by Replay to distinguish a genuinely blank
-// freshly spawned terminal (whose format output may still contain mode/cursor
-// escape sequences) from a populated screen.
+// printable byte outside ANSI/VT escape sequences (7-bit ESC CSI/OSC/DCS/SOS/
+// PM/APC/short ESC and UTF-8 C1 CSI/OSC). Used by Replay to distinguish a
+// genuinely blank freshly spawned terminal (whose format output may still
+// contain mode/cursor escape sequences) from a populated screen.
 func rexHasVisibleText(b []byte) bool {
 	for i := 0; i < len(b); {
-		c := b[i]
-		if c == 0x1b {
-			if i+1 >= len(b) {
-				break
-			}
-			next := b[i+1]
-			switch next {
-			case '[': // CSI: ESC [ params intermediates final(0x40..0x7e)
-				i += 2
-				for i < len(b) && (b[i] < 0x40 || b[i] > 0x7e) {
-					i++
-				}
-				if i < len(b) {
-					i++
-				}
-			case ']': // OSC: terminated by BEL (0x07) or ST (ESC \)
-				i += 2
-				for i < len(b) {
-					if b[i] == 0x07 {
-						i++
-						break
-					}
-					if b[i] == 0x1b && i+1 < len(b) && b[i+1] == '\\' {
-						i += 2
-						break
-					}
-					i++
-				}
-			case '_', 'P', '^', 'X': // APC, DCS, PM, SOS: terminated by ST (ESC \)
-				i += 2
-				for i < len(b) {
-					if b[i] == 0x1b && i+1 < len(b) && b[i+1] == '\\' {
-						i += 2
-						break
-					}
-					i++
-				}
-			default: // 2-byte ESC sequence (or 3-byte charset designator)
-				i += 2
-				if (next == '(' || next == ')' || next == '*' || next == '+') && i < len(b) {
-					i++
-				}
-			}
+		if skip := ansiEscapeLen(b, i); skip > 0 {
+			i += skip
 			continue
 		}
-		if c > 0x20 && c != 0x7f {
+		if b[i] > 0x20 && b[i] != 0x7f {
 			return true
 		}
 		i++

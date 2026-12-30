@@ -31,6 +31,7 @@ func (c *trackingPipeConn) Close() error {
 // stallingAgent stalls forever in List() and/or Sign() until the underlying
 // connection is closed.
 type stallingAgent struct {
+	unsupportedAgentOps
 	signers   []ssh.Signer
 	stallList bool
 	stallSign bool
@@ -42,34 +43,20 @@ func (a *stallingAgent) List() ([]*agent.Key, error) {
 		<-a.unblock
 		return nil, errors.New("aborted")
 	}
-	out := make([]*agent.Key, 0, len(a.signers))
-	for _, s := range a.signers {
-		pub := s.PublicKey()
-		out = append(out, &agent.Key{Format: pub.Type(), Blob: pub.Marshal()})
-	}
-	return out, nil
+	return listAgentSigners(a.signers), nil
 }
+
 func (a *stallingAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 	return a.SignWithFlags(key, data, 0)
 }
+
 func (a *stallingAgent) SignWithFlags(key ssh.PublicKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
 	if a.stallSign {
 		<-a.unblock
 		return nil, errors.New("aborted")
 	}
-	for _, s := range a.signers {
-		if bytes.Equal(s.PublicKey().Marshal(), key.Marshal()) {
-			return s.Sign(rand.Reader, data)
-		}
-	}
-	return nil, errors.New("not found")
+	return signWithAgentSigners(a.signers, key, data)
 }
-func (a *stallingAgent) Add(agent.AddedKey) error       { return errors.New("unsupported") }
-func (a *stallingAgent) Remove(ssh.PublicKey) error     { return errors.New("unsupported") }
-func (a *stallingAgent) RemoveAll() error               { return errors.New("unsupported") }
-func (a *stallingAgent) Lock([]byte) error              { return errors.New("unsupported") }
-func (a *stallingAgent) Unlock([]byte) error            { return errors.New("unsupported") }
-func (a *stallingAgent) Signers() ([]ssh.Signer, error) { return a.signers, nil }
 
 func newStallingAgentConn(t *testing.T, ag *stallingAgent) *trackingPipeConn {
 	t.Helper()

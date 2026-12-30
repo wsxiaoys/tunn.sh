@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -304,7 +303,6 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 
 	d.pingRT = &upRuntime{
 		relay:        d.effectiveRelay(),
-		ring:         ring,
 		logw:         d.panelLog,
 		deps:         d.deps,
 		pingResults:  make(map[string]ping.PingResult),
@@ -948,9 +946,6 @@ func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
 	initialPrefs, _ := prefs.Load(env.DataDir())
 	relay := d.effectiveRelay()
 	actualPort := d.panelPort
-	if actualPort == 0 {
-		actualPort = d.effectivePanelPort()
-	}
 	actualAddr := d.panelAddr
 	if actualAddr == "" {
 		actualAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(actualPort))
@@ -969,12 +964,10 @@ func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
 
 	rt := newUpRuntime(
 		actualAddr,
-		actualPort,
 		exitClient,
 		relay,
 		d.logPath,
 		d.cfg.Mode == daemonModeForegroundDevice,
-		d.ring,
 		d.deviceLog,
 		initialPrefs.Web.Enabled,
 		d.deps,
@@ -1150,22 +1143,9 @@ func (d *daemonSupervisor) syncSignalMux() {
 				d.sigMu.Unlock()
 				return
 			}
-			cancel := d.sigCancel
-			done := d.sigDone
-			d.sigRunning = false
-			d.sigCancel = nil
-			d.sigDone = nil
-			d.sigWake = nil
+			cancel, done := d.takeSignalLocked()
 			d.sigMu.Unlock()
-			if cancel != nil {
-				cancel()
-			}
-			if done != nil {
-				select {
-				case <-done:
-				case <-time.After(upShutdownWait):
-				}
-			}
+			waitSignalStopped(cancel, done)
 			continue
 		}
 
@@ -1186,22 +1166,9 @@ func (d *daemonSupervisor) syncSignalMux() {
 
 		// Stop old instance before re-evaluating desired state.
 		if d.sigRunning {
-			oldCancel := d.sigCancel
-			oldDone := d.sigDone
-			d.sigRunning = false
-			d.sigCancel = nil
-			d.sigDone = nil
-			d.sigWake = nil
+			oldCancel, oldDone := d.takeSignalLocked()
 			d.sigMu.Unlock()
-			if oldCancel != nil {
-				oldCancel()
-			}
-			if oldDone != nil {
-				select {
-				case <-oldDone:
-				case <-time.After(upShutdownWait):
-				}
-			}
+			waitSignalStopped(oldCancel, oldDone)
 			continue
 		}
 
@@ -1229,10 +1196,7 @@ func (d *daemonSupervisor) syncSignalMux() {
 			})
 			d.sigMu.Lock()
 			if d.sigDone == sigDone {
-				d.sigRunning = false
-				d.sigCancel = nil
-				d.sigDone = nil
-				d.sigWake = nil
+				_, _ = d.takeSignalLocked()
 			}
 			d.sigMu.Unlock()
 		}()
@@ -1240,20 +1204,17 @@ func (d *daemonSupervisor) syncSignalMux() {
 	}
 }
 
-func (d *daemonSupervisor) stopSignalMux() {
-	d.sigOpMu.Lock()
-	defer d.sigOpMu.Unlock()
-
-	d.sigMu.Lock()
-	d.sigClosed = true
+func (d *daemonSupervisor) takeSignalLocked() (context.CancelFunc, <-chan struct{}) {
 	cancel := d.sigCancel
 	done := d.sigDone
 	d.sigRunning = false
 	d.sigCancel = nil
 	d.sigDone = nil
 	d.sigWake = nil
-	d.sigMu.Unlock()
+	return cancel, done
+}
 
+func waitSignalStopped(cancel context.CancelFunc, done <-chan struct{}) {
 	if cancel != nil {
 		cancel()
 	}
@@ -1265,15 +1226,27 @@ func (d *daemonSupervisor) stopSignalMux() {
 	}
 }
 
+func (d *daemonSupervisor) stopSignalMux() {
+	d.sigOpMu.Lock()
+	defer d.sigOpMu.Unlock()
+
+	d.sigMu.Lock()
+	d.sigClosed = true
+	cancel, done := d.takeSignalLocked()
+	d.sigMu.Unlock()
+
+	waitSignalStopped(cancel, done)
+}
+
 // ── Control Plane HTTP Handlers ─────────────────────────────────────────────
 
 func (d *daemonSupervisor) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/status", d.handleStatus)
 	mux.HandleFunc("/v1/logs", d.handleLogs)
-	mux.HandleFunc("/v1/web", d.handleDeviceWeb)
-	mux.HandleFunc("/v1/web/rewrite", d.handleDeviceWebRewrite)
-	mux.HandleFunc("/v1/web/rewrite-prompt", d.handleDeviceWebRewritePrompt)
+	mux.HandleFunc("/v1/web", d.withActiveDevice((*upRuntime).handleWeb))
+	mux.HandleFunc("/v1/web/rewrite", d.withActiveDevice((*upRuntime).handleWebRewrite))
+	mux.HandleFunc("/v1/web/rewrite-prompt", d.withActiveDevice((*upRuntime).handleWebRewritePrompt))
 	mux.HandleFunc("/v1/exit", d.handleDeviceExit)
 	mux.HandleFunc("/v1/ping", d.handlePing)
 	mux.HandleFunc("/v1/node/start", d.handleNodeStart)
@@ -1355,16 +1328,7 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 	st.Relay = relay
 	var dev deviceStatus
 	if rt := d.activeDeviceRuntime(); rt != nil {
-		dev = rt.deviceStatus()
-		dev.Installed = st.Mode != "none" && st.Mode != "detached"
-		if dev.Installed {
-			dev.Mode = st.Mode
-		} else if d.cfg.Mode == daemonModeForegroundDevice {
-			dev.Mode = "foreground"
-		} else {
-			dev.Mode = st.Mode
-		}
-		dev.UnitPath = st.UnitPath
+		dev = rt.deviceStatus(st)
 		dev.LogPath = d.logPath
 	} else {
 		dev = stoppedDeviceStatus(d.panelAddr, d.panelPort, relay, d.logPath, st)
@@ -1388,49 +1352,26 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 }
 
 func (d *daemonSupervisor) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	rep := d.buildStatusReport()
-	var buf bytes.Buffer
-	_ = json.NewEncoder(&buf).Encode(&rep)
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	writeJSON(w, http.StatusOK, &rep)
 }
 
 func (d *daemonSupervisor) handleLogs(w http.ResponseWriter, r *http.Request) {
 	serveLogRing(w, r, d.ring, d.shutdownCh)
 }
 
-func (d *daemonSupervisor) handleDeviceWeb(w http.ResponseWriter, r *http.Request) {
-	rt := d.activeDeviceRuntime()
-	if rt == nil {
-		writeJSONError(w, http.StatusConflict, "device subsystem is stopped")
-		return
+func (d *daemonSupervisor) withActiveDevice(fn func(*upRuntime, http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rt := d.activeDeviceRuntime()
+		if rt == nil {
+			writeJSONError(w, http.StatusConflict, "device subsystem is stopped")
+			return
+		}
+		fn(rt, w, r)
 	}
-	rt.handleWeb(w, r)
-}
-
-func (d *daemonSupervisor) handleDeviceWebRewrite(w http.ResponseWriter, r *http.Request) {
-	rt := d.activeDeviceRuntime()
-	if rt == nil {
-		writeJSONError(w, http.StatusConflict, "device subsystem is stopped")
-		return
-	}
-	rt.handleWebRewrite(w, r)
-}
-
-func (d *daemonSupervisor) handleDeviceWebRewritePrompt(w http.ResponseWriter, r *http.Request) {
-	rt := d.activeDeviceRuntime()
-	if rt == nil {
-		writeJSONError(w, http.StatusConflict, "device subsystem is stopped")
-		return
-	}
-	rt.handleWebRewritePrompt(w, r)
 }
 
 func (d *daemonSupervisor) handleDeviceExit(w http.ResponseWriter, r *http.Request) {
@@ -1441,10 +1382,7 @@ func (d *daemonSupervisor) handleDeviceExit(w http.ResponseWriter, r *http.Reque
 			refresh := r.URL.Query().Get("refresh")
 			force := refresh == "1" || strings.EqualFold(refresh, "true")
 			nodes, nodesErr := d.roomCache.refreshNodes(r.Context(), d.effectiveRelay(), force)
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(exitStatus{
+			writeJSON(w, http.StatusOK, exitStatus{
 				Enabled:         false,
 				Status:          "idle",
 				Nodes:           nodes,
@@ -1455,8 +1393,7 @@ func (d *daemonSupervisor) handleDeviceExit(w http.ResponseWriter, r *http.Reque
 			writeJSONError(w, http.StatusConflict, "device subsystem is stopped")
 			return
 		default:
-			w.Header().Set("Allow", "GET, POST")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeMethodNotAllowed(w, "GET, POST")
 			return
 		}
 	}
@@ -1471,27 +1408,29 @@ func (d *daemonSupervisor) handlePing(w http.ResponseWriter, r *http.Request) {
 	d.pingRT.handlePing(w, r)
 }
 
-func (d *daemonSupervisor) persistPrefs(mutate func(*prefs.Prefs)) error {
+func (d *daemonSupervisor) updatePrefs(mutate func(*prefs.Prefs) error) error {
 	d.prefsMu.Lock()
 	defer d.prefsMu.Unlock()
-	_, err := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+	_, err := prefs.Update(env.DataDir(), mutate)
+	return err
+}
+
+func (d *daemonSupervisor) persistPrefs(mutate func(*prefs.Prefs)) error {
+	return d.updatePrefs(func(p *prefs.Prefs) error {
 		mutate(p)
 		return nil
 	})
-	return err
 }
 
 // backfillLegacyNodePrefs persists Node.Enabled=true (and any legacy CLI node
 // flags) into prefs.json when a persistent unified daemon starts via the
 // pre-unified fallback (neither Node, Device, nor Expose enabled in prefs yet).
 func (d *daemonSupervisor) backfillLegacyNodePrefs() {
-	dataDir := env.DataDir()
-	if dataDir == "" {
+	if env.DataDir() == "" {
 		return
 	}
 	errNoChange := errors.New("no change")
-	d.prefsMu.Lock()
-	_, err := prefs.Update(dataDir, func(p *prefs.Prefs) error {
+	err := d.updatePrefs(func(p *prefs.Prefs) error {
 		if p.Node.Enabled || p.Device.Enabled || len(p.Expose) > 0 {
 			return errNoChange
 		}
@@ -1513,20 +1452,13 @@ func (d *daemonSupervisor) backfillLegacyNodePrefs() {
 		}
 		return nil
 	})
-	d.prefsMu.Unlock()
 	if err != nil && !errors.Is(err, errNoChange) {
 		fmt.Fprintf(d.nodeLog, "backfill node prefs failed: %v\n", err)
 	}
 }
 
 func (d *daemonSupervisor) handleNodeStart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !isUnixSocketRequest(r.Context()) {
-		writeJSONError(w, http.StatusForbidden, "forbidden: node lifecycle is only allowed over daemon.sock")
+	if !requireUnixPost(w, r, "node lifecycle") {
 		return
 	}
 	d.nodeOpMu.Lock()
@@ -1535,20 +1467,11 @@ func (d *daemonSupervisor) handleNodeStart(w http.ResponseWriter, r *http.Reques
 	}
 	d.startNodeLocked(false)
 	d.nodeOpMu.Unlock()
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]bool{"running": true})
+	writeJSON(w, http.StatusOK, map[string]bool{"running": true})
 }
 
 func (d *daemonSupervisor) handleNodeStop(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !isUnixSocketRequest(r.Context()) {
-		writeJSONError(w, http.StatusForbidden, "forbidden: node lifecycle is only allowed over daemon.sock")
+	if !requireUnixPost(w, r, "node lifecycle") {
 		return
 	}
 	d.nodeOpMu.Lock()
@@ -1557,40 +1480,22 @@ func (d *daemonSupervisor) handleNodeStop(w http.ResponseWriter, r *http.Request
 	}
 	d.stopNodeLocked()
 	d.nodeOpMu.Unlock()
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(nodeStopResp{
+	writeJSON(w, http.StatusOK, nodeStopResp{
 		Running:          false,
 		subsystemSummary: d.subsystemSummary(),
 	})
 }
 
 func (d *daemonSupervisor) handleNodeReload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !isUnixSocketRequest(r.Context()) {
-		writeJSONError(w, http.StatusForbidden, "forbidden: node lifecycle is only allowed over daemon.sock")
+	if !requireUnixPost(w, r, "node lifecycle") {
 		return
 	}
 	d.reloadNode()
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]bool{"running": true})
+	writeJSON(w, http.StatusOK, map[string]bool{"running": true})
 }
 
 func (d *daemonSupervisor) handleDeviceStart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !isUnixSocketRequest(r.Context()) {
-		writeJSONError(w, http.StatusForbidden, "forbidden: device lifecycle is only allowed over daemon.sock")
+	if !requireUnixPost(w, r, "device lifecycle") {
 		return
 	}
 	exitAddr, err := d.startDevice(true)
@@ -1602,10 +1507,7 @@ func (d *daemonSupervisor) handleDeviceStart(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, code, err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(deviceStartResp{
+	writeJSON(w, http.StatusOK, deviceStartResp{
 		Running:    true,
 		Listen:     d.panelAddr,
 		ExitListen: exitAddr,
@@ -1613,13 +1515,7 @@ func (d *daemonSupervisor) handleDeviceStart(w http.ResponseWriter, r *http.Requ
 }
 
 func (d *daemonSupervisor) handleDeviceStop(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !isUnixSocketRequest(r.Context()) {
-		writeJSONError(w, http.StatusForbidden, "forbidden: device lifecycle is only allowed over daemon.sock")
+	if !requireUnixPost(w, r, "device lifecycle") {
 		return
 	}
 	restored, skipped, err := d.stopDevice(true, true)
@@ -1627,10 +1523,7 @@ func (d *daemonSupervisor) handleDeviceStop(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(deviceStopResp{
+	writeJSON(w, http.StatusOK, deviceStopResp{
 		Running:          false,
 		Restored:         restored,
 		Skipped:          skipped,
@@ -1639,19 +1532,10 @@ func (d *daemonSupervisor) handleDeviceStop(w http.ResponseWriter, r *http.Reque
 }
 
 func (d *daemonSupervisor) handleDaemonShutdown(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireUnixPost(w, r, "daemon shutdown") {
 		return
 	}
-	if !isUnixSocketRequest(r.Context()) {
-		writeJSONError(w, http.StatusForbidden, "forbidden: daemon shutdown is only allowed over daemon.sock")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]bool{"shutting_down": true})
+	writeJSON(w, http.StatusOK, map[string]bool{"shutting_down": true})
 	go d.cancel()
 }
 
@@ -1693,13 +1577,9 @@ func (d *daemonSupervisor) handleExposeRevoked(name string) {
 	if _, active := d.exposeSup.ruleByName(normName); active {
 		return
 	}
-	d.prefsMu.Lock()
-	_, perr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+	if perr := d.persistPrefs(func(p *prefs.Prefs) {
 		p.Expose, _ = prefs.RemoveExposeRule(p.Expose, normName)
-		return nil
-	})
-	d.prefsMu.Unlock()
-	if perr != nil {
+	}); perr != nil {
 		fmt.Fprintf(d.exposeLog, "remove revoked rule %q from prefs failed: %v\n", normName, perr)
 		return
 	}
@@ -1727,29 +1607,35 @@ type exposeRemoveResp struct {
 }
 
 func (d *daemonSupervisor) handleExposeList(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	rules := d.exposeList()
 	if rules == nil {
 		rules = []exposeStatus{}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(exposeListResp{Rules: rules})
+	writeJSON(w, http.StatusOK, exposeListResp{Rules: rules})
+}
+
+// rollbackExposePref restores or removes an expose rule in prefs.json.
+// Callers must hold d.exposeOpMu so lock ordering stays exposeOpMu -> prefsMu.
+func (d *daemonSupervisor) rollbackExposePref(name string, hadPrev bool, prev prefs.ExposeRule) {
+	_ = d.updatePrefs(func(p *prefs.Prefs) error {
+		if hadPrev {
+			updated, _, uerr := prefs.UpsertExposeRule(p.Expose, prev)
+			if uerr != nil {
+				return uerr
+			}
+			p.Expose = updated
+			return nil
+		}
+		p.Expose, _ = prefs.RemoveExposeRule(p.Expose, name)
+		return nil
+	})
 }
 
 func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !isUnixSocketRequest(r.Context()) {
-		writeJSONError(w, http.StatusForbidden, "forbidden: expose lifecycle is only allowed over daemon.sock")
+	if !requireUnixPost(w, r, "expose lifecycle") {
 		return
 	}
 	if d.exposeSup == nil {
@@ -1793,8 +1679,7 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 	}
 	var prevPrefRule prefs.ExposeRule
 	var hadPrevPref bool
-	d.prefsMu.Lock()
-	_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+	persistErr := d.updatePrefs(func(p *prefs.Prefs) error {
 		for _, existing := range p.Expose {
 			if strings.EqualFold(existing.Name, rule.Name) {
 				prevPrefRule = existing
@@ -1809,7 +1694,6 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 		p.Expose = updated
 		return nil
 	})
-	d.prefsMu.Unlock()
 	if persistErr != nil {
 		if hadPrevWorker {
 			d.exposeSup.Upsert(prevWorkerRule)
@@ -1821,20 +1705,7 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if d.ctx.Err() != nil || d.exposeSup.isClosed() {
-		d.prefsMu.Lock()
-		_, _ = prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
-			if hadPrevPref {
-				updated, _, uerr := prefs.UpsertExposeRule(p.Expose, prevPrefRule)
-				if uerr != nil {
-					return uerr
-				}
-				p.Expose = updated
-				return nil
-			}
-			p.Expose, _ = prefs.RemoveExposeRule(p.Expose, rule.Name)
-			return nil
-		})
-		d.prefsMu.Unlock()
+		d.rollbackExposePref(rule.Name, hadPrevPref, prevPrefRule)
 		d.exposeSup.Remove(rule.Name)
 		d.exposeOpMu.Unlock()
 		writeJSONError(w, http.StatusServiceUnavailable, "daemon is shutting down")
@@ -1873,20 +1744,7 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 	if st.State == exposeStateError && isDeterministicExposeError(st.ErrorCode) {
 		d.exposeOpMu.Lock()
 		if d.ctx.Err() == nil && !d.exposeSup.isClosed() && d.exposeSup.isCurrentWorker(rule.Name, wkr) {
-			d.prefsMu.Lock()
-			_, _ = prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
-				if rollbackHadPrev {
-					updated, _, uerr := prefs.UpsertExposeRule(p.Expose, rollbackPrevPref)
-					if uerr != nil {
-						return uerr
-					}
-					p.Expose = updated
-					return nil
-				}
-				p.Expose, _ = prefs.RemoveExposeRule(p.Expose, rule.Name)
-				return nil
-			})
-			d.prefsMu.Unlock()
+			d.rollbackExposePref(rule.Name, rollbackHadPrev, rollbackPrevPref)
 			if rollbackHadWorker {
 				d.exposeSup.Upsert(rollbackPrevWorker)
 			} else {
@@ -1895,20 +1753,11 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 		}
 		d.exposeOpMu.Unlock()
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(st)
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !isUnixSocketRequest(r.Context()) {
-		writeJSONError(w, http.StatusForbidden, "forbidden: expose lifecycle is only allowed over daemon.sock")
+	if !requireUnixPost(w, r, "expose lifecycle") {
 		return
 	}
 	if d.exposeSup == nil {
@@ -1924,14 +1773,11 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 	var removed int
 	if req.All {
 		d.exposeOpMu.Lock()
-		d.prefsMu.Lock()
 		var had int
-		_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+		persistErr := d.persistPrefs(func(p *prefs.Prefs) {
 			had = len(p.Expose)
 			p.Expose = nil
-			return nil
 		})
-		d.prefsMu.Unlock()
 		if persistErr != nil {
 			d.exposeOpMu.Unlock()
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", persistErr))
@@ -1948,12 +1794,9 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 		}
 		var removedPref bool
 		d.exposeOpMu.Lock()
-		d.prefsMu.Lock()
-		_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+		persistErr := d.persistPrefs(func(p *prefs.Prefs) {
 			p.Expose, removedPref = prefs.RemoveExposeRule(p.Expose, normName)
-			return nil
 		})
-		d.prefsMu.Unlock()
 		if persistErr != nil {
 			d.exposeOpMu.Unlock()
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", persistErr))
@@ -1966,10 +1809,7 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(exposeRemoveResp{
+	writeJSON(w, http.StatusOK, exposeRemoveResp{
 		Removed:          removed,
 		subsystemSummary: d.subsystemSummary(),
 	})

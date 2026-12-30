@@ -7,7 +7,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
-	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -20,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
 
@@ -230,14 +228,11 @@ func TestAutoProxyCommandForOS(t *testing.T) {
 	}
 }
 
-func startTestAgent(t *testing.T, keys ...any) string {
+// serveUnixAgent serves ag on a short-path Unix socket for the duration of t.
+// If onClose is non-nil, it is invoked right after each accepted connection is
+// closed.
+func serveUnixAgent(t *testing.T, ag agent.Agent, onClose func()) string {
 	t.Helper()
-	kr := agent.NewKeyring()
-	for _, k := range keys {
-		if err := kr.Add(agent.AddedKey{PrivateKey: k}); err != nil {
-			t.Fatal(err)
-		}
-	}
 	// Keep the socket path short: t.TempDir() embeds the test name, and a unix
 	// socket path is capped at 104 bytes on macOS / 108 on Windows, so the
 	// expanded path makes net.Listen fail with EINVAL on those runners.
@@ -259,32 +254,39 @@ func startTestAgent(t *testing.T, keys ...any) string {
 				return
 			}
 			go func(c net.Conn) {
-				defer c.Close()
-				_ = agent.ServeAgent(kr, c)
+				defer func() {
+					_ = c.Close()
+					if onClose != nil {
+						onClose()
+					}
+				}()
+				_ = agent.ServeAgent(ag, c)
 			}(c)
 		}
 	}()
 	return sock
 }
 
+func newTestKeyring(t *testing.T, keys ...any) agent.Agent {
+	t.Helper()
+	kr := agent.NewKeyring()
+	for _, k := range keys {
+		if err := kr.Add(agent.AddedKey{PrivateKey: k}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return kr
+}
+
+func startTestAgent(t *testing.T, keys ...any) string {
+	t.Helper()
+	return serveUnixAgent(t, newTestKeyring(t, keys...), nil)
+}
+
 func writeTestKey(t *testing.T, priv ed25519.PrivateKey, passphrase []byte) string {
 	t.Helper()
-	var (
-		block *pem.Block
-		err   error
-	)
-	if len(passphrase) > 0 {
-		block, err = ssh.MarshalPrivateKeyWithPassphrase(priv, "", passphrase)
-	} else {
-		block, err = ssh.MarshalPrivateKey(priv, "")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
 	path := filepath.Join(t.TempDir(), "id_ed25519")
-	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestOpenSSHKeyAt(t, path, priv, passphrase)
 	return path
 }
 
@@ -395,39 +397,10 @@ func TestAgentSocketClosedAfterCheckIdentityAndDial(t *testing.T) {
 
 	startTrackedAgent := func(t *testing.T, keys ...any) (string, <-chan struct{}) {
 		t.Helper()
-		kr := agent.NewKeyring()
-		for _, k := range keys {
-			if err := kr.Add(agent.AddedKey{PrivateKey: k}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		dir, err := os.MkdirTemp("", "tsock")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(dir) })
-		sock := filepath.Join(dir, "a.sock")
-		ln, err := net.Listen("unix", sock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = ln.Close() })
 		closedCh := make(chan struct{}, 8)
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go func(c net.Conn) {
-					defer func() {
-						_ = c.Close()
-						closedCh <- struct{}{}
-					}()
-					_ = agent.ServeAgent(kr, c)
-				}(c)
-			}
-		}()
+		sock := serveUnixAgent(t, newTestKeyring(t, keys...), func() {
+			closedCh <- struct{}{}
+		})
 		return sock, closedCh
 	}
 
