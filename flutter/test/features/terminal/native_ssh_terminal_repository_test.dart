@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/features/room/data/native_dial_probe.dart';
 import 'package:tunn_app/features/sftp/data/native_ssh_sftp_repository.dart';
 import 'package:tunn_app/features/terminal/data/native_ssh_terminal_repository.dart';
@@ -156,6 +157,47 @@ void main() {
       await session.close();
       expect(session.isAlive, isFalse);
       expect(backend.closes, [101]);
+    });
+
+    test('invokes onStatusRoute before ready completes on pre-ready route transitions', () async {
+      late ReceivePort sessionPort;
+      final observed = <String>[];
+
+      final backend = FakeTunnSshBackend(
+        onConnect: (req, dartPort, dartApi) {
+          scheduleMicrotask(() {
+            sessionPort.sendPort.send(
+              '{"event":"status","state":"ready","route":"relay","rtt_ms":240,"link":"up"}',
+            );
+            sessionPort.sendPort.send(
+              '{"event":"status","state":"ready","route":"direct-wan","rtt_ms":120,"link":"up"}',
+            );
+            sessionPort.sendPort.send(
+              '{"event":"ready","initial_tab_accepted":true}',
+            );
+          });
+          return '{"id":102}';
+        },
+      );
+
+      final termRepo = NativeSshTerminalRepository(
+        backend,
+        resolveRelayHost: (id) => id == relayTarget.id ? relayTarget : null,
+        dartApi: nullptr,
+        createReceivePort: () {
+          sessionPort = ReceivePort();
+          return sessionPort;
+        },
+        onStatusRoute: (route) => observed.add(route.kind),
+      );
+
+      final session =
+          await termRepo.connect(nodeTarget, columns: 80, rows: 24)
+              as NativeSshTerminalSession;
+
+      expect(observed, [TunnelRouteKind.relay, TunnelRouteKind.directWan]);
+      expect(session.tunnelRoute.value?.kind, TunnelRouteKind.directWan);
+      await session.close();
     });
 
     test('fails closed when backend is null, key is empty, or remote closes with host_key_mismatch', () async {

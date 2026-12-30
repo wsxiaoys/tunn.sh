@@ -1455,7 +1455,7 @@ func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
 	scancel()
 
 	directKey := testHostKey(t)
-	directNode := startTestNode(t, directKey, "", func(c net.Conn) { _ = mgr.Serve(c) })
+	directNode := startSimV3(t, directKey, "", true, 250*time.Millisecond, 5*time.Second, func(c net.Conn) { _ = mgr.Serve(c) }, nil)
 	prNode := startTestNode(t, testHostKey(t), "tok-pr", func(c net.Conn) { _ = mgr.Serve(c) })
 
 	directSettled := make(chan struct{})
@@ -1510,11 +1510,6 @@ func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
 	r.dialFn = func(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 		if _, isUDP := addr.(*net.UDPAddr); isUDP {
 			directDials.Add(1)
-			select {
-			case <-time.After(250 * time.Millisecond):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
 			conn, err := r.udpTransport.dialQUIC(ctx, addr, tlsx, qc, false)
 			if err == nil {
 				directOnce.Do(func() { close(directSettled) })

@@ -742,6 +742,7 @@ void main() {
         final baseProfile = qaBaseNetProfile(env.netProfile);
         final wanDelayMs = baseProfile == 'slow' ? 60 : 0;
         late int flowsBefore;
+        final observedRoutes = <String>[];
         var wanUnblocked = false;
         Future<void>? wanUnblockFuture;
         Future<void> unblockWanUdp() async {
@@ -789,10 +790,13 @@ void main() {
             flowsBefore = qaUdpTotalFlows(udpBefore);
             return wanNodeName;
           },
-          onEvent: (event) {
-            if (!wanUnblocked &&
-                event.kind == 'link' &&
-                event.fields['route'] == TunnelRouteKind.relay) {
+          // Unblock WAN UDP as soon as Go's dial engine emits OnRoute("relay")
+          // (before SSH KEX/auth finishes), so Track B settles well inside
+          // DefaultCarryoverTimeout (2s) even on slow networks where SSH
+          // handshake + PTY startup exceeds 2s.
+          onStatusRoute: (route) {
+            observedRoutes.add(route.kind);
+            if (!wanUnblocked && route.kind == TunnelRouteKind.relay) {
               wanUnblocked = true;
               wanUnblockFuture = unblockWanUdp().catchError((_) {});
             }
@@ -806,10 +810,14 @@ void main() {
           body: (harness) async {
             final session = harness.session;
             final log = harness.log;
-            final linkRoutes = log.events
-                .where((e) => e.kind == 'link' && e.fields['route'] is String)
-                .map((e) => e.fields['route'] as String)
-                .toList();
+            final linkRoutes = observedRoutes.isNotEmpty
+                ? observedRoutes
+                : log.events
+                      .where(
+                        (e) => e.kind == 'link' && e.fields['route'] is String,
+                      )
+                      .map((e) => e.fields['route'] as String)
+                      .toList();
             expect(
               linkRoutes.isNotEmpty && linkRoutes.first == TunnelRouteKind.relay,
               isTrue,

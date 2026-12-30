@@ -472,6 +472,7 @@ class QaSessionHarness {
     int maxAutoReconnectAttempts = 0,
     Duration statePollInterval = const Duration(milliseconds: 500),
     void Function(TerminalEvent event)? onEvent,
+    void Function(TunnelRoute route)? onStatusRoute,
   }) async {
     final targetNodeName = nodeName ?? env.nodeName;
     var resolvedNodeHostKey = nodeHostKey?.trim() ?? '';
@@ -536,6 +537,7 @@ class QaSessionHarness {
       resolveRelayHost: resolve,
       openSharedSftp: sftpRepository.openShared,
       eventSink: log.recordTerminalEvent,
+      onStatusRoute: onStatusRoute,
     );
     final session = TerminalSessionController(
       host: nodeHost,
@@ -730,6 +732,7 @@ Future<void> qaRunScenario(
   Future<String?> Function()? beforeOpen,
   Future<void> Function()? afterCleanup,
   void Function(TerminalEvent event)? onEvent,
+  void Function(TunnelRoute route)? onStatusRoute,
   required Future<void> Function(QaSessionHarness harness) body,
 }) async {
   final baseProfile = qaBaseNetProfile(env.netProfile);
@@ -757,6 +760,7 @@ Future<void> qaRunScenario(
       maxAutoReconnectAttempts: maxAutoReconnectAttempts,
       statePollInterval: statePollInterval,
       onEvent: onEvent,
+      onStatusRoute: onStatusRoute,
     );
     await body(harness);
   } on Object catch (err) {

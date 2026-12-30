@@ -234,9 +234,12 @@ func (r *runner) dialWinner(ctx context.Context, c link.Candidate, kind, token s
 		}
 	}
 	// Rung 3: the node already authenticated the token during the TLS
-	// handshake, so there is no preface to write. Open the stream (local,
-	// 0-RTT) and return it; rtt is the bare handshake.
-	rtt := clampRTT(time.Since(dialStart))
+	// handshake, so there is no preface to write. Extract the true 1-RTT sample
+	// from quic-go connection stats (excluding pre-pinhole Initial PTO
+	// retransmission waits), falling back to wall-clock elapsed only if stats
+	// have not populated yet.
+	dialElapsed := time.Since(dialStart)
+	rtt := quicHandshakeRTT(qconn, dialElapsed)
 	peerIP := peerIPFromAddr(addr)
 	if r.exitMode {
 		var hsLost uint64
@@ -264,6 +267,7 @@ func (r *runner) dialWinner(ctx context.Context, c link.Candidate, kind, token s
 			w.earlySettled = pipe.early.settledCh()
 		}
 	} else if qconn != nil {
+		w.rtt = quicHandshakeRTT(qconn, time.Since(dialStart))
 		w.handshakeLost = qconn.ConnectionStats().PacketsLost
 	}
 	return w, nil
@@ -295,7 +299,7 @@ func (r *runner) bind0RTTRouteReport(w *winner, qp *quicPipe) {
 			if r.currentDirectPipe() != qp || qp.activeConn() != qconn {
 				return
 			}
-			if p := r.pathCtrl.reportOrParkIfTier(&winner{kind: kind, rtt: clampRTT(time.Since(dialStart))}, pathDirect); p != nil {
+			if p := r.pathCtrl.reportOrParkIfTier(&winner{kind: kind, rtt: quicHandshakeRTT(qconn, time.Since(dialStart))}, pathDirect); p != nil {
 				r.emitRoute(p)
 			}
 		case <-qconn.Context().Done():
@@ -335,6 +339,25 @@ func openDirectRung3(ctx context.Context, qconn *quic.Conn, early bool) (*quic.C
 		pipe.early = newEarlyLink(st, qconn)
 	}
 	return qconn, pipe, nil
+}
+
+// quicHandshakeRTT extracts the end-to-end 1-RTT sample for a completed QUIC
+// handshake from quic-go connection stats (excluding pre-pinhole / pre-pairing
+// Initial PTO retransmission waits and Geneve bind latency), falling back to
+// dialElapsed only when stats have not populated yet.
+func quicHandshakeRTT(qconn *quic.Conn, dialElapsed time.Duration) time.Duration {
+	if qconn != nil {
+		st := qconn.ConnectionStats()
+		switch {
+		case st.MinRTT > 0:
+			return st.MinRTT
+		case st.LatestRTT > 0:
+			return st.LatestRTT
+		case st.SmoothedRTT > 0:
+			return st.SmoothedRTT
+		}
+	}
+	return clampRTT(dialElapsed)
 }
 
 // clampRTT ensures a completed round-trip measurement is strictly positive even
