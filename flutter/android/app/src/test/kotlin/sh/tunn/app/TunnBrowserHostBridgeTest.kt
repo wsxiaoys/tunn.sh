@@ -28,6 +28,8 @@ class TunnBrowserHostBridgeTest {
         var reloadRequests: Int = 0
         val requestedUrls = mutableListOf<String>()
         val updatedProxies = mutableListOf<BridgeBrowserProxyConfig>()
+        var nextProxyError: Throwable? = null
+        var nextProxySyncThrow: Throwable? = null
 
         override fun requestLoadUrl(url: String) {
             requestedUrls.add(url)
@@ -39,9 +41,18 @@ class TunnBrowserHostBridgeTest {
 
         override fun stopRefreshing() = Unit
         override fun applyPageZoom(zoom: Double) = Unit
-        override fun updateProxyConfig(proxy: BridgeBrowserProxyConfig, onDone: () -> Unit) {
+        override fun updateProxyConfig(
+            proxy: BridgeBrowserProxyConfig,
+            onComplete: (Throwable?) -> Unit,
+        ) {
             updatedProxies.add(proxy)
-            onDone()
+            nextProxySyncThrow?.let {
+                nextProxySyncThrow = null
+                throw it
+            }
+            val err = nextProxyError
+            nextProxyError = null
+            onComplete(err)
         }
     }
 
@@ -197,6 +208,47 @@ class TunnBrowserHostBridgeTest {
             ),
             target.updatedProxies,
         )
+    }
+
+    @Test
+    fun updateProxyMapsCallbackAndSyncFailuresToBadProxyError() = runBlocking {
+        val target = FakeBridgeTarget()
+        val bridge = TunnBrowserHostBridge(
+            messenger = mock(BinaryMessenger::class.java),
+            viewId = 6,
+            mainHandler = mock(Handler::class.java),
+            target = target,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        target.nextProxyError = IllegalStateException("WebView PROXY_OVERRIDE unsupported")
+        try {
+            bridge.updateProxy(BridgeBrowserProxyConfig(host = "::1", port = 65535L))
+            fail("expected BrowserBridgeError(bad-proxy)")
+        } catch (e: BrowserBridgeError) {
+            assertEquals("bad-proxy", e.code)
+            assertEquals("WebView PROXY_OVERRIDE unsupported", e.message)
+        }
+
+        // Null-message Throwable falls back to default message.
+        target.nextProxyError = RuntimeException()
+        try {
+            bridge.updateProxy(BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L))
+            fail("expected BrowserBridgeError(bad-proxy)")
+        } catch (e: BrowserBridgeError) {
+            assertEquals("bad-proxy", e.code)
+            assertEquals("Failed to apply WebView proxy", e.message)
+        }
+
+        // Synchronous exception from target.updateProxyConfig is also mapped cleanly.
+        target.nextProxySyncThrow = IllegalArgumentException("Malformed proxy rule")
+        try {
+            bridge.updateProxy(BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L))
+            fail("expected BrowserBridgeError(bad-proxy)")
+        } catch (e: BrowserBridgeError) {
+            assertEquals("bad-proxy", e.code)
+            assertEquals("Malformed proxy rule", e.message)
+        }
     }
 
     @Test

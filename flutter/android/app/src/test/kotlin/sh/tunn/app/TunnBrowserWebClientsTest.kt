@@ -16,8 +16,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.anyLong
+import org.mockito.Mockito.doThrow
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
+import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when` as whenever
 
@@ -271,5 +273,155 @@ class TunnBrowserWebClientsTest {
         verify(idlePopup, never()).destroy()
         runnableCaptor.value.run()
         verify(idlePopup).destroy()
+    }
+
+    @Test
+    fun webChromeClientCapsPendingPopupsAtMaxAndFreesSlotOnCleanup() {
+        val host = FakeChromeHost()
+        val context = mock(Context::class.java)
+        val handler = mock(Handler::class.java)
+        val dialogs = TunnBrowserDialogs(
+            context = context,
+            isDisposed = { host.isDisposed },
+            onOpenNewTab = host::onOpenNewTab,
+        )
+        val wv = mock(WebView::class.java)
+        whenever(wv.context).thenReturn(context)
+
+        val createdPopups = mutableListOf<WebView>()
+        val client = TunnBrowserWebChromeClient(host, dialogs, handler) {
+            mock(WebView::class.java).also { createdPopups.add(it) }
+        }
+
+        val messages = List(TunnBrowserWebChromeClient.MAX_PENDING_POPUPS + 1) {
+            mock(Message::class.java).apply {
+                obj = mock(WebView.WebViewTransport::class.java)
+            }
+        }
+
+        repeat(TunnBrowserWebChromeClient.MAX_PENDING_POPUPS) { idx ->
+            assertTrue(
+                client.onCreateWindow(
+                    wv,
+                    isDialog = false,
+                    isUserGesture = true,
+                    resultMsg = messages[idx],
+                ),
+            )
+        }
+        assertEquals(TunnBrowserWebChromeClient.MAX_PENDING_POPUPS, createdPopups.size)
+
+        // 5th concurrent popup must be rejected without creating a WebView or sending the message.
+        val fifthMsg = messages[TunnBrowserWebChromeClient.MAX_PENDING_POPUPS]
+        assertFalse(
+            client.onCreateWindow(wv, isDialog = false, isUserGesture = true, resultMsg = fifthMsg),
+        )
+        assertEquals(TunnBrowserWebChromeClient.MAX_PENDING_POPUPS, createdPopups.size)
+        verify(fifthMsg, never()).sendToTarget()
+
+        // Firing the first popup's timeout frees a slot so a new popup is accepted again.
+        val runnableCaptor = ArgumentCaptor.forClass(Runnable::class.java)
+        verify(handler, times(TunnBrowserWebChromeClient.MAX_PENDING_POPUPS))
+            .postDelayed(runnableCaptor.capture(), anyLong())
+        runnableCaptor.allValues.first().run()
+        verify(createdPopups.first(), times(1)).destroy()
+
+        val afterCleanupMsg = mock(Message::class.java).apply {
+            obj = mock(WebView.WebViewTransport::class.java)
+        }
+        assertTrue(
+            client.onCreateWindow(
+                wv,
+                isDialog = false,
+                isUserGesture = true,
+                resultMsg = afterCleanupMsg,
+            ),
+        )
+        assertEquals(TunnBrowserWebChromeClient.MAX_PENDING_POPUPS + 1, createdPopups.size)
+        verify(afterCleanupMsg, times(1)).sendToTarget()
+    }
+
+    @Test
+    fun webChromeClientCancelPendingPopupsTearsDownAllAndRemovesCallbacksWithoutCme() {
+        val host = FakeChromeHost()
+        val context = mock(Context::class.java)
+        val handler = mock(Handler::class.java)
+        val dialogs = TunnBrowserDialogs(
+            context = context,
+            isDisposed = { host.isDisposed },
+            onOpenNewTab = host::onOpenNewTab,
+        )
+        val wv = mock(WebView::class.java)
+        whenever(wv.context).thenReturn(context)
+
+        val popups = mutableListOf<WebView>()
+        val client = TunnBrowserWebChromeClient(host, dialogs, handler) {
+            mock(WebView::class.java).also { popups.add(it) }
+        }
+
+        repeat(3) {
+            val msg = mock(Message::class.java).apply {
+                obj = mock(WebView.WebViewTransport::class.java)
+            }
+            assertTrue(client.onCreateWindow(wv, isDialog = false, isUserGesture = true, resultMsg = msg))
+        }
+
+        val runnableCaptor = ArgumentCaptor.forClass(Runnable::class.java)
+        verify(handler, times(3)).postDelayed(runnableCaptor.capture(), anyLong())
+        val timeouts = runnableCaptor.allValues
+
+        client.cancelPendingPopups()
+
+        popups.forEach { popup ->
+            verify(popup, times(1)).destroy()
+        }
+        timeouts.forEach { timeout ->
+            verify(handler, times(1)).removeCallbacks(timeout)
+        }
+
+        // Idempotent: re-cancelling or late timeout execution must not destroy popups a second time.
+        client.cancelPendingPopups()
+        timeouts.forEach { it.run() }
+        popups.forEach { popup ->
+            verify(popup, times(1)).destroy()
+        }
+    }
+
+    @Test
+    fun webChromeClientCleansUpPopupAndReturnsFalseWhenSendToTargetThrows() {
+        val host = FakeChromeHost()
+        val context = mock(Context::class.java)
+        val handler = mock(Handler::class.java)
+        val dialogs = TunnBrowserDialogs(
+            context = context,
+            isDisposed = { host.isDisposed },
+            onOpenNewTab = host::onOpenNewTab,
+        )
+        val wv = mock(WebView::class.java)
+        whenever(wv.context).thenReturn(context)
+
+        val failedPopup = mock(WebView::class.java)
+        val client = TunnBrowserWebChromeClient(host, dialogs, handler) { failedPopup }
+
+        val failingMsg = mock(Message::class.java).apply {
+            obj = mock(WebView.WebViewTransport::class.java)
+        }
+        doThrow(RuntimeException("Target handler dead")).`when`(failingMsg).sendToTarget()
+
+        assertFalse(
+            client.onCreateWindow(wv, isDialog = false, isUserGesture = true, resultMsg = failingMsg),
+        )
+        val runnableCaptor = ArgumentCaptor.forClass(Runnable::class.java)
+        verify(handler, times(1)).postDelayed(runnableCaptor.capture(), anyLong())
+        verify(handler, times(1)).removeCallbacks(runnableCaptor.value)
+        verify(failedPopup, times(1)).destroy()
+
+        // Failed creation must not leak a pending popup slot.
+        repeat(TunnBrowserWebChromeClient.MAX_PENDING_POPUPS) {
+            val okMsg = mock(Message::class.java).apply {
+                obj = mock(WebView.WebViewTransport::class.java)
+            }
+            assertTrue(client.onCreateWindow(wv, isDialog = false, isUserGesture = true, resultMsg = okMsg))
+        }
     }
 }

@@ -36,7 +36,6 @@ class HardwareKeyStoreTest {
     @After
     fun tearDown() {
         HardwareKeyStore.resetForTesting()
-        TunnHardwareLibtunnCallbacks.resetHandlersForTesting()
     }
 
     private fun loadP256Vectors(): JSONObject =
@@ -77,6 +76,21 @@ class HardwareKeyStoreTest {
         val entries = LinkedHashMap<String, Entry>()
         var strongBoxAttempts = 0
         var teeAttempts = 0
+        var loadPublicKeyCalls = 0
+        var signCryptoExecutions = 0
+        var ecdhCryptoExecutions = 0
+        var signError: Throwable? = null
+        var ecdhError: Throwable? = null
+        var ecdhSharedSecretOverride: ByteArray? = null
+
+        fun putStoredKey(alias: String, securityLevel: Int): ByteArray {
+            val kpg = KeyPairGenerator.getInstance("EC")
+            kpg.initialize(ECGenParameterSpec("secp256r1"))
+            val kp = kpg.generateKeyPair()
+            val pub65 = HardwareKeyStore.ecPointToUncompressed65((kp.public as ECPublicKey).w)
+            entries[alias] = Entry(kp, pub65, securityLevel)
+            return pub65
+        }
 
         override fun apiLevel(): Int = apiLevelValue
 
@@ -90,17 +104,13 @@ class HardwareKeyStoreTest {
             } else {
                 teeAttempts += 1
             }
-            val kpg = KeyPairGenerator.getInstance("EC")
-            kpg.initialize(ECGenParameterSpec("secp256r1"))
-            val kp = kpg.generateKeyPair()
-            val ecPub = kp.public as ECPublicKey
-            val pub65 = HardwareKeyStore.ecPointToUncompressed65(ecPub.w)
             val secLevel = if (strongBox) strongBoxSecurityLevel else teeSecurityLevel
-            entries[alias] = Entry(kp, pub65, secLevel)
+            val pub65 = putStoredKey(alias, secLevel)
             return HardwareKeyStoreBackend.GeneratedKey(pub65, secLevel)
         }
 
         override fun loadPublicKey(alias: String): HardwareKeyStoreBackend.StoredPublicKey? {
+            loadPublicKeyCalls += 1
             val entry = entries[alias] ?: return null
             return HardwareKeyStoreBackend.StoredPublicKey(
                 publicKeyUncompressed = entry.uncompressedPub65.copyOf(),
@@ -108,16 +118,31 @@ class HardwareKeyStoreTest {
             )
         }
 
-        override fun signSha256Ecdsa(alias: String, payload: ByteArray): ByteArray? {
+        override fun signSha256Ecdsa(
+            alias: String,
+            payload: ByteArray,
+            validateSecurityLevel: (Int) -> Unit,
+        ): ByteArray? {
+            signError?.let { throw it }
             val entry = entries[alias] ?: return null
+            validateSecurityLevel(entry.securityLevel)
+            signCryptoExecutions += 1
             val sig = Signature.getInstance("SHA256withECDSA")
             sig.initSign(entry.keyPair.private)
             sig.update(payload)
             return sig.sign()
         }
 
-        override fun agreeEcdh(alias: String, peerPublicKey: ECPublicKey): ByteArray? {
+        override fun agreeEcdh(
+            alias: String,
+            peerPublicKey: ECPublicKey,
+            validateSecurityLevel: (Int) -> Unit,
+        ): ByteArray? {
+            ecdhError?.let { throw it }
             val entry = entries[alias] ?: return null
+            validateSecurityLevel(entry.securityLevel)
+            ecdhCryptoExecutions += 1
+            ecdhSharedSecretOverride?.let { return it.copyOf() }
             val ka = KeyAgreement.getInstance("ECDH")
             ka.init(entry.keyPair.private)
             ka.doPhase(peerPublicKey, true)
@@ -346,6 +371,122 @@ class HardwareKeyStoreTest {
             assertEquals(HardwareKeyStoreException.CODE_UNSUPPORTED, e.code)
         }
         assertTrue("software-only key must be deleted immediately", fake.entries.isEmpty())
+    }
+
+    @Test
+    fun storedSoftwareOnlyKeyFailsClosedForPublicKeySignAndEcdh() {
+        val fake = FakeHardwareKeyStoreBackend(apiLevelValue = 34)
+        HardwareKeyStore.backend = fake
+
+        val peerKpg = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }
+        val peerPub65 = HardwareKeyStore.ecPointToUncompressed65(
+            (peerKpg.generateKeyPair().public as ECPublicKey).w,
+        )
+        val payload = "reject-software-key".toByteArray(Charsets.UTF_8)
+
+        for ((keyId, level) in listOf("soft-stored" to 0, "unknown-level" to 99)) {
+            fake.putStoredKey(HardwareKeyStore.keystoreAlias(keyId), securityLevel = level)
+
+            try {
+                HardwareKeyStore.getHardwarePublicKey(keyId)
+                fail("Expected hardware_unsupported on getHardwarePublicKey for level=$level")
+            } catch (e: HardwareKeyStoreException) {
+                assertEquals(HardwareKeyStoreException.CODE_UNSUPPORTED, e.code)
+            }
+
+            fake.loadPublicKeyCalls = 0
+            try {
+                HardwareKeyStore.signHardwareKey(keyId, payload)
+                fail("Expected hardware_unsupported on signHardwareKey for level=$level")
+            } catch (e: HardwareKeyStoreException) {
+                assertEquals(HardwareKeyStoreException.CODE_UNSUPPORTED, e.code)
+            }
+            assertEquals("sign must not call loadPublicKey", 0, fake.loadPublicKeyCalls)
+            assertEquals("sign must not execute crypto on software-only key", 0, fake.signCryptoExecutions)
+
+            try {
+                HardwareKeyStore.ecdhHardwareKey(keyId, peerPub65)
+                fail("Expected hardware_unsupported on ecdhHardwareKey for level=$level")
+            } catch (e: HardwareKeyStoreException) {
+                assertEquals(HardwareKeyStoreException.CODE_UNSUPPORTED, e.code)
+            }
+            assertEquals("ecdh must not call loadPublicKey", 0, fake.loadPublicKeyCalls)
+            assertEquals("ecdh must not execute crypto on software-only key", 0, fake.ecdhCryptoExecutions)
+
+            assertNull(TunnHardwareLibtunnCallbacks.callback.sign(keyId, payload))
+            assertNull(TunnHardwareLibtunnCallbacks.callback.ecdh(keyId, peerPub65))
+            assertEquals(0, fake.signCryptoExecutions)
+            assertEquals(0, fake.ecdhCryptoExecutions)
+        }
+    }
+
+    @Test
+    fun signAndEcdhUseSingleLoadAndPreserveErrorCodes() {
+        val fake = FakeHardwareKeyStoreBackend(apiLevelValue = 34)
+        HardwareKeyStore.backend = fake
+        HardwareKeyStore.generateHardwareKey("single-load")
+
+        val peerKpg = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }
+        val peerPub65 = HardwareKeyStore.ecPointToUncompressed65(
+            (peerKpg.generateKeyPair().public as ECPublicKey).w,
+        )
+        val payload = "single-load-payload".toByteArray(Charsets.UTF_8)
+
+        fake.loadPublicKeyCalls = 0
+        HardwareKeyStore.signHardwareKey("single-load", payload)
+        HardwareKeyStore.ecdhHardwareKey("single-load", peerPub65)
+        assertEquals("sign and ecdh must not call loadPublicKey", 0, fake.loadPublicKeyCalls)
+        assertEquals(1, fake.signCryptoExecutions)
+        assertEquals(1, fake.ecdhCryptoExecutions)
+
+        // Keystore failures during loadVerifiedPrivateKey stay CODE_KEYSTORE_ERROR; crypto failures map to CODE_CRYPTO_ERROR.
+        fake.signError = HardwareKeyStoreException.keystoreError("Simulated keystore inspection failure")
+        try {
+            HardwareKeyStore.signHardwareKey("single-load", payload)
+            fail("Expected keystore_error")
+        } catch (e: HardwareKeyStoreException) {
+            assertEquals(HardwareKeyStoreException.CODE_KEYSTORE_ERROR, e.code)
+        }
+        fake.signError = RuntimeException("Simulated JCA signer failure")
+        try {
+            HardwareKeyStore.signHardwareKey("single-load", payload)
+            fail("Expected crypto_error")
+        } catch (e: HardwareKeyStoreException) {
+            assertEquals(HardwareKeyStoreException.CODE_CRYPTO_ERROR, e.code)
+        }
+        fake.signError = null
+
+        fake.ecdhError = HardwareKeyStoreException.keystoreError("Simulated keystore inspection failure")
+        try {
+            HardwareKeyStore.ecdhHardwareKey("single-load", peerPub65)
+            fail("Expected keystore_error")
+        } catch (e: HardwareKeyStoreException) {
+            assertEquals(HardwareKeyStoreException.CODE_KEYSTORE_ERROR, e.code)
+        }
+        fake.ecdhError = RuntimeException("Simulated JCA ECDH failure")
+        try {
+            HardwareKeyStore.ecdhHardwareKey("single-load", peerPub65)
+            fail("Expected crypto_error")
+        } catch (e: HardwareKeyStoreException) {
+            assertEquals(HardwareKeyStoreException.CODE_CRYPTO_ERROR, e.code)
+        }
+        fake.ecdhError = null
+
+        // All-zero ECDH shared secret is rejected fail-closed in both HardwareKeyStore and JNI callback.
+        fake.ecdhSharedSecretOverride = ByteArray(HardwareKeyStore.P256_SHARED_SECRET_BYTE_LENGTH)
+        assertTrue(HardwareKeyStore.isAllZeroBytes(ByteArray(32)))
+        assertFalse(HardwareKeyStore.isAllZeroBytes(ByteArray(32).apply { this[31] = 1 }))
+        try {
+            HardwareKeyStore.ecdhHardwareKey("single-load", peerPub65)
+            fail("Expected crypto_error for all-zero shared secret")
+        } catch (e: HardwareKeyStoreException) {
+            assertEquals(HardwareKeyStoreException.CODE_CRYPTO_ERROR, e.code)
+        }
+        assertNull(TunnHardwareLibtunnCallbacks.callback.ecdh("single-load", peerPub65))
     }
 
     // MARK: - Pigeon TunnKeyBridge

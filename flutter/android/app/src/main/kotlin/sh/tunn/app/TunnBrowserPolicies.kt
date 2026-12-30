@@ -263,6 +263,40 @@ internal object TunnBrowserPolicies {
         return BridgeBrowserProxyConfig(host = trimmedHost, port = proxy.port)
     }
 
+    /**
+     * Formats a validated proxy host/port pair into a Chromium `ProxyConfig`
+     * HTTP proxy rule URL (e.g. `"http://127.0.0.1:8080"` or `"http://[::1]:8080"`).
+     *
+     * Returns `null` for the explicit clear-proxy sentinel `("", 0)` and for any
+     * invalid host/port configuration. Unbracketed IPv6 literals (hosts containing
+     * `:` not already wrapped in `[...]`) are bracketed once so Chromium's
+     * `ProxyController.setProxyOverride` accepts them without double-bracketing.
+     */
+    fun formatProxyRuleUrl(host: String, port: Int): String? {
+        val validated = validateProxyConfig(
+            BridgeBrowserProxyConfig(host = host, port = port.toLong()),
+        ) ?: return null
+        if (validated.host.isEmpty() && validated.port == 0L) {
+            return null
+        }
+        val rawHost = validated.host
+        val formattedHost = when {
+            rawHost.contains('[') || rawHost.contains(']') -> {
+                if (!rawHost.startsWith('[') || !rawHost.endsWith(']') || rawHost.length <= 2) {
+                    return null
+                }
+                val inner = rawHost.substring(1, rawHost.length - 1)
+                if (inner.contains('[') || inner.contains(']') || !inner.contains(':')) {
+                    return null
+                }
+                rawHost
+            }
+            rawHost.contains(':') -> "[$rawHost]"
+            else -> rawHost
+        }
+        return "http://$formattedHost:${validated.port}"
+    }
+
     fun evaluateRenderProcessReload(
         nowElapsedMs: Long,
         lastReloadElapsedMs: Long,

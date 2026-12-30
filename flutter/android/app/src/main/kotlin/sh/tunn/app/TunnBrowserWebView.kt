@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -76,6 +77,32 @@ object TunnBrowserWebView {
         openExternal = openExternal,
     )
 
+    internal fun parseInitialProxyParams(params: Map<String, Any?>): BridgeBrowserProxyConfig? {
+        val host = when (val rawHost = params["proxyHost"]) {
+            null -> ""
+            is String -> rawHost
+            else -> return null
+        }
+        val port = when (val rawPort = params["proxyPort"]) {
+            null -> 0L
+            is Int -> rawPort.toLong()
+            is Long -> rawPort
+            is Short -> rawPort.toLong()
+            is Byte -> rawPort.toLong()
+            else -> return null
+        }
+        val validated = TunnBrowserPolicies.validateProxyConfig(
+            BridgeBrowserProxyConfig(host = host, port = port),
+        ) ?: return null
+        if (
+            validated.host.isNotEmpty() &&
+            TunnBrowserPolicies.formatProxyRuleUrl(validated.host, validated.port.toInt()) == null
+        ) {
+            return null
+        }
+        return validated
+    }
+
     fun register(flutterEngine: FlutterEngine) {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         TunnBrowserViewPool.attach(messenger)
@@ -84,6 +111,132 @@ object TunnBrowserWebView {
             VIEW_TYPE,
             TunnBrowserViewFactory(messenger),
         )
+    }
+}
+
+private const val PROXY_LOG_TAG = "TunnBrowserProxy"
+
+/**
+ * Coordinates fail-closed WebView proxy application and queued URL loads.
+ *
+ * When a non-empty or invalid proxy configuration cannot be applied (invalid
+ * initial params, unsupported `PROXY_OVERRIDE`, or a `ProxyController` error),
+ * [isProxyReady] stays `false` and [pendingLoadUrl] is never flushed unproxied.
+ * Clearing the proxy (`host = ""`, `port = 0`, used in System VPN mode) succeeds
+ * cleanly even when `PROXY_OVERRIDE` is unsupported.
+ */
+internal class TunnBrowserProxyController(
+    initialProxy: BridgeBrowserProxyConfig?,
+    private val isDisposed: () -> Boolean,
+    private val onIssueLoad: (String) -> Unit,
+    private val isProxyOverrideSupported: () -> Boolean = {
+        WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+    },
+    private val setProxyOverride: (ruleUrl: String, onApplied: () -> Unit) -> Unit,
+    private val clearProxyOverride: (onApplied: () -> Unit) -> Unit,
+    private val logWarning: (String, Throwable?) -> Unit = { message, error ->
+        if (error != null) Log.w(PROXY_LOG_TAG, message, error) else Log.w(PROXY_LOG_TAG, message)
+    },
+) {
+    private var proxyConfig: BridgeBrowserProxyConfig? = initialProxy
+    private var proxyGeneration: Int = 0
+
+    var isProxyReady: Boolean = false
+        private set
+
+    var pendingLoadUrl: String? = null
+
+    fun requestLoadOrQueue(url: String) {
+        if (!isProxyReady) {
+            pendingLoadUrl = url
+        } else {
+            onIssueLoad(url)
+        }
+    }
+
+    fun clearPendingLoad() {
+        pendingLoadUrl = null
+    }
+
+    fun updateProxy(proxy: BridgeBrowserProxyConfig, onComplete: (Throwable?) -> Unit) {
+        proxyConfig = TunnBrowserPolicies.validateProxyConfig(proxy)
+        isProxyReady = false
+        applyProxy(onComplete)
+    }
+
+    fun reapplyForRecovery(lastUrl: String) {
+        isProxyReady = false
+        pendingLoadUrl = lastUrl
+        applyProxy()
+    }
+
+    fun applyProxy(onComplete: ((Throwable?) -> Unit)? = null) {
+        val generation = ++proxyGeneration
+        val complete = {
+            if (generation == proxyGeneration) {
+                isProxyReady = true
+                val queuedUrl = pendingLoadUrl
+                if (!isDisposed() && !queuedUrl.isNullOrEmpty()) {
+                    pendingLoadUrl = null
+                    onIssueLoad(queuedUrl)
+                }
+            }
+            onComplete?.invoke(null)
+        }
+
+        val current = proxyConfig
+        val isClear = current != null && current.host.isEmpty() && current.port == 0L
+        val ruleUrl = if (current != null && !isClear) {
+            TunnBrowserPolicies.formatProxyRuleUrl(current.host, current.port.toInt())
+        } else {
+            null
+        }
+
+        if (!isClear && ruleUrl == null) {
+            isProxyReady = false
+            logWarning("Invalid WebView proxy config; keeping WebView fail-closed.", null)
+            onComplete?.invoke(IllegalArgumentException("Invalid proxy config"))
+            return
+        }
+
+        val proxyOverrideSupported = try {
+            isProxyOverrideSupported()
+        } catch (t: Throwable) {
+            isProxyReady = false
+            logWarning("Failed to check WebView PROXY_OVERRIDE support; keeping WebView fail-closed.", t)
+            onComplete?.invoke(t)
+            return
+        }
+
+        if (!proxyOverrideSupported) {
+            if (isClear) {
+                complete()
+            } else {
+                isProxyReady = false
+                logWarning("WebView PROXY_OVERRIDE unsupported; keeping WebView fail-closed.", null)
+                onComplete?.invoke(IllegalStateException("WebView PROXY_OVERRIDE unsupported"))
+            }
+            return
+        }
+
+        if (isClear) {
+            try {
+                clearProxyOverride { complete() }
+            } catch (t: Throwable) {
+                isProxyReady = false
+                logWarning("Failed to clear WebView proxy override.", t)
+                onComplete?.invoke(t)
+            }
+            return
+        }
+
+        try {
+            setProxyOverride(ruleUrl!!) { complete() }
+        } catch (t: Throwable) {
+            isProxyReady = false
+            logWarning("Failed to apply WebView proxy override; keeping WebView fail-closed.", t)
+            onComplete?.invoke(t)
+        }
     }
 }
 
@@ -114,8 +267,28 @@ private class TunnBrowserPlatformView(
 
     private val tabId: String? = (params["tabId"] as? String)?.takeIf { it.isNotEmpty() }
 
-    private var proxyHost: String = (params["proxyHost"] as? String).orEmpty().trim()
-    private var proxyPort: Int = (params["proxyPort"] as? Number)?.toInt() ?: 0
+    private val proxyController = TunnBrowserProxyController(
+        initialProxy = TunnBrowserWebView.parseInitialProxyParams(params),
+        isDisposed = { disposed },
+        onIssueLoad = ::issueLoad,
+        setProxyOverride = { ruleUrl, onApplied ->
+            val config = ProxyConfig.Builder()
+                .addProxyRule(ruleUrl)
+                .removeImplicitRules()
+                .build()
+            ProxyController.getInstance().setProxyOverride(
+                config,
+                mainExecutor,
+                Runnable { onApplied() },
+            )
+        },
+        clearProxyOverride = { onApplied ->
+            ProxyController.getInstance().clearProxyOverride(
+                mainExecutor,
+                Runnable { onApplied() },
+            )
+        },
+    )
 
     private val scrollChromeTracker = BrowserScrollChromeTracker(
         density = context.resources?.displayMetrics?.density ?: 1f,
@@ -129,9 +302,6 @@ private class TunnBrowserPlatformView(
     private var pageZoom: Double = 1.0
     private var disposed: Boolean = false
 
-    private var proxyReady: Boolean = false
-    private var proxyGeneration: Int = 0
-    private var pendingLoadUrl: String? = null
     private var lastRequestedUrl: String? = null
 
     private var consecutiveRenderReloads: Int = 0
@@ -139,6 +309,7 @@ private class TunnBrowserPlatformView(
 
     private var poolEntry: PooledEntry? = null
     private lateinit var webView: WebView
+    private var webChromeClient: TunnBrowserWebChromeClient? = null
 
     private val swipeRefreshLayout: SwipeRefreshLayout = SwipeRefreshLayout(context)
     private val bridge = TunnBrowserHostBridge(
@@ -165,7 +336,7 @@ private class TunnBrowserPlatformView(
         if (tabId == null) {
             webView = createWebView()
             installClients(webView)
-            pendingLoadUrl = initialUrl
+            proxyController.pendingLoadUrl = initialUrl
             reused = false
         } else {
             val acquired = TunnBrowserViewPool.acquire(
@@ -180,7 +351,7 @@ private class TunnBrowserPlatformView(
             installClients(webView)
             reused = acquired.reused
             if (reused) {
-                pendingLoadUrl = null
+                proxyController.clearPendingLoad()
                 lastRequestedUrl = webView.url?.takeIf { it.isNotEmpty() } ?: poolEntry?.lastUrl
                 scrollChromeTracker.reset(scrollY = webView.scrollY, collapsed = false)
                 pageZoom = TunnBrowserPolicies.textZoomToPageZoom(webView.settings.textZoom)
@@ -188,13 +359,13 @@ private class TunnBrowserPlatformView(
                 currentProgress = TunnBrowserPolicies.normalizeProgress(progress)
                 isLoadingPage = progress in 1..99
             } else {
-                pendingLoadUrl = acquired.loadUrl
+                proxyController.pendingLoadUrl = acquired.loadUrl
                 lastRequestedUrl = acquired.loadUrl
             }
         }
 
         if (tabId == null) {
-            lastRequestedUrl = pendingLoadUrl
+            lastRequestedUrl = proxyController.pendingLoadUrl
         }
 
         swipeRefreshLayout.apply {
@@ -215,7 +386,7 @@ private class TunnBrowserPlatformView(
         }
 
         bridge.bind()
-        applyProxy()
+        proxyController.applyProxy()
         if (reused) {
             // A reused web view fires no page callback, so Dart's navigation
             // state (url/title/back-forward/progress) has to be pushed up
@@ -242,8 +413,10 @@ private class TunnBrowserPlatformView(
         if (disposed) return
         disposed = true
         poolLog("detachForHandoff tabId=${poolEntry?.tabId}")
-        pendingLoadUrl = null
+        proxyController.clearPendingLoad()
         dialogs.dismissActive()
+        webChromeClient?.cancelPendingPopups()
+        webChromeClient = null
         bridge.shutdown()
         TunnBrowserViewPool.clearListeners(webView)
         swipeRefreshLayout.removeView(webView)
@@ -265,13 +438,16 @@ private class TunnBrowserPlatformView(
     }
 
     private fun installClients(target: WebView) {
+        this@TunnBrowserPlatformView.webChromeClient?.cancelPendingPopups()
+        val chromeClient = TunnBrowserWebChromeClient(
+            host = this@TunnBrowserPlatformView,
+            dialogs = dialogs,
+            mainHandler = mainHandler,
+        )
+        this@TunnBrowserPlatformView.webChromeClient = chromeClient
+        target.webChromeClient = chromeClient
         target.apply {
             webViewClient = TunnBrowserWebViewClient(this@TunnBrowserPlatformView)
-            webChromeClient = TunnBrowserWebChromeClient(
-                host = this@TunnBrowserPlatformView,
-                dialogs = dialogs,
-                mainHandler = mainHandler,
-            )
 
             setOnLongClickListener { view ->
                 val wv = view as? WebView ?: return@setOnLongClickListener false
@@ -413,11 +589,7 @@ private class TunnBrowserPlatformView(
         if (uri != null && TunnBrowserPolicies.schemeDecision(uri.scheme) == BrowserSchemeDecision.ALLOW_IN_WEBVIEW) {
             recordLastUrl(url)
         }
-        if (!proxyReady) {
-            pendingLoadUrl = url
-        } else {
-            issueLoad(url)
-        }
+        proxyController.requestLoadOrQueue(url)
     }
 
     override fun requestReload() {
@@ -447,11 +619,11 @@ private class TunnBrowserPlatformView(
         webView.settings.textZoom = TunnBrowserPolicies.pageZoomToTextZoom(pageZoom)
     }
 
-    override fun updateProxyConfig(proxy: BridgeBrowserProxyConfig, onDone: () -> Unit) {
-        proxyHost = proxy.host
-        proxyPort = proxy.port.toInt()
-        proxyReady = false
-        applyProxy(onDone)
+    override fun updateProxyConfig(
+        proxy: BridgeBrowserProxyConfig,
+        onComplete: (Throwable?) -> Unit,
+    ) {
+        proxyController.updateProxy(proxy, onComplete)
     }
 
     // MARK: - Recovery & proxy
@@ -480,6 +652,8 @@ private class TunnBrowserPlatformView(
         swipeRefreshLayout.isRefreshing = false
         isLoadingPage = false
         dialogs.dismissActive()
+        webChromeClient?.cancelPendingPopups()
+        webChromeClient = null
         bridge.resetInteractiveState()
         scrollChromeTracker.reset(scrollY = 0, collapsed = false)
         mainFrameLoadFailed = false
@@ -514,9 +688,7 @@ private class TunnBrowserPlatformView(
             consecutiveRenderReloads = decision.nextConsecutiveReloads
             lastRenderReloadElapsedMs = decision.nextLastReloadElapsedMs
             if (decision.shouldReload) {
-                proxyReady = false
-                pendingLoadUrl = lastUrl
-                applyProxy()
+                proxyController.reapplyForRecovery(lastUrl)
             }
         }
         bridge.pushNavigationState()
@@ -550,41 +722,6 @@ private class TunnBrowserPlatformView(
         )
     }
 
-    private fun applyProxy(onDone: (() -> Unit)? = null) {
-        val generation = ++proxyGeneration
-        val complete = {
-            if (generation == proxyGeneration) {
-                proxyReady = true
-                val queuedUrl = pendingLoadUrl
-                if (!disposed && !queuedUrl.isNullOrEmpty()) {
-                    pendingLoadUrl = null
-                    issueLoad(queuedUrl)
-                }
-            }
-            onDone?.invoke()
-        }
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            complete()
-            return
-        }
-        if (proxyHost.isEmpty() || proxyPort !in 1..65535) {
-            ProxyController.getInstance().clearProxyOverride(
-                mainExecutor,
-                Runnable { complete() },
-            )
-            return
-        }
-        val config = ProxyConfig.Builder()
-            .addProxyRule("http://$proxyHost:$proxyPort")
-            .removeImplicitRules()
-            .build()
-        ProxyController.getInstance().setProxyOverride(
-            config,
-            mainExecutor,
-            Runnable { complete() },
-        )
-    }
-
     override fun getView(): View = swipeRefreshLayout
 
     override fun dispose() {
@@ -592,8 +729,10 @@ private class TunnBrowserPlatformView(
         // unbound, and Flutter calls this at most once per view id.
         if (disposed) return
         disposed = true
-        pendingLoadUrl = null
+        proxyController.clearPendingLoad()
         dialogs.dismissActive()
+        webChromeClient?.cancelPendingPopups()
+        webChromeClient = null
         bridge.shutdown()
 
         val entry = poolEntry

@@ -172,6 +172,39 @@ class TunnBrowserPoliciesTest {
     }
 
     @Test
+    fun formatProxyRuleUrlFormatsIpv4HostnamesAndIpv6WithoutDoubleBracketing() {
+        // IPv4 and hostnames (including surrounding whitespace trimming).
+        assertEquals("http://127.0.0.1:8080", TunnBrowserPolicies.formatProxyRuleUrl("127.0.0.1", 8080))
+        assertEquals("http://127.0.0.1:1080", TunnBrowserPolicies.formatProxyRuleUrl("  127.0.0.1  ", 1080))
+        assertEquals("http://proxy.local:3128", TunnBrowserPolicies.formatProxyRuleUrl("proxy.local", 3128))
+
+        // Unbracketed IPv6 literals are wrapped in brackets once.
+        assertEquals("http://[::1]:65535", TunnBrowserPolicies.formatProxyRuleUrl("::1", 65535))
+        assertEquals("http://[fe80::1]:8080", TunnBrowserPolicies.formatProxyRuleUrl("fe80::1", 8080))
+        assertEquals("http://[2001:db8::1]:443", TunnBrowserPolicies.formatProxyRuleUrl("  2001:db8::1  ", 443))
+
+        // Already-bracketed IPv6 literals must NOT be double-bracketed.
+        assertEquals("http://[::1]:65535", TunnBrowserPolicies.formatProxyRuleUrl("[::1]", 65535))
+        assertEquals("http://[fe80::1]:8080", TunnBrowserPolicies.formatProxyRuleUrl("  [fe80::1]  ", 8080))
+
+        // Clear sentinel returns null.
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("", 0))
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("   ", 0))
+
+        // Invalid host/port and malformed brackets return null.
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("", 8080))
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("127.0.0.1", 0))
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("127.0.0.1", -1))
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("127.0.0.1", 65536))
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("bad host", 8080))
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("[::1", 8080))
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("::1]", 8080))
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("[]", 8080))
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("[[::1]]", 8080))
+        assertNull(TunnBrowserPolicies.formatProxyRuleUrl("[127.0.0.1]", 8080))
+    }
+
+    @Test
     fun pageZoomClampingAndTextZoomConversion() {
         assertEquals(0.5, TunnBrowserPolicies.clampPageZoom(0.1), 0.0)
         assertEquals(3.0, TunnBrowserPolicies.clampPageZoom(5.0), 0.0)

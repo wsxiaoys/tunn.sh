@@ -116,7 +116,7 @@ class TunnVpnBridge internal constructor(
     private var binaryMessenger: BinaryMessenger? = null
     private var flutterApi: TunnVpnFlutterApi? = null
     private var bridgeScope: CoroutineScope? = null
-    private var pendingInstallCallback: ((Result<BridgeVpnInstallResult>) -> Unit)? = null
+    private var pendingInstallCallback: ((BridgeVpnInstallResult) -> Unit)? = null
 
     private val stateListener: (TunnVpnSnapshot) -> Unit = { snapshot ->
         pushSnapshot(snapshot.toBridge())
@@ -150,7 +150,7 @@ class TunnVpnBridge internal constructor(
         flutterApi = null
         pendingInstallCallback?.let { pending ->
             pendingInstallCallback = null
-            postMain { pending(Result.success(BridgeVpnInstallResult.DENIED)) }
+            postMain { pending(BridgeVpnInstallResult.DENIED) }
         }
     }
 
@@ -162,9 +162,9 @@ class TunnVpnBridge internal constructor(
         postMain {
             if (granted) {
                 emitCurrentState(profileInstalled = true)
-                pending(Result.success(BridgeVpnInstallResult.INSTALLED))
+                pending(BridgeVpnInstallResult.INSTALLED)
             } else {
-                pending(Result.success(BridgeVpnInstallResult.DENIED))
+                pending(BridgeVpnInstallResult.DENIED)
             }
         }
         return true
@@ -197,15 +197,10 @@ class TunnVpnBridge internal constructor(
             // Cancel any superseded permission prompt cleanly.
             pendingInstallCallback?.let { prev ->
                 pendingInstallCallback = null
-                postMain { prev(Result.success(BridgeVpnInstallResult.DENIED)) }
+                postMain { prev(BridgeVpnInstallResult.DENIED) }
             }
-            val callback: (Result<BridgeVpnInstallResult>) -> Unit = { outcome ->
-                if (cont.isActive) {
-                    outcome.fold(
-                        onSuccess = { cont.resume(it) },
-                        onFailure = { cont.resumeWithException(it) },
-                    )
-                }
+            val callback: (BridgeVpnInstallResult) -> Unit = { result ->
+                if (cont.isActive) cont.resume(result)
             }
             pendingInstallCallback = callback
             cont.invokeOnCancellation {
@@ -240,23 +235,8 @@ class TunnVpnBridge internal constructor(
             throw VpnBridgeError("not_installed", "VPN permission has not been granted.")
         }
         val params = TunnVpnStartParams.fromBridge(config)
-        return suspendCancellableCoroutine { cont ->
-            controller.start(params) { outcome ->
-                postMain {
-                    if (!cont.isActive) return@postMain
-                    outcome.fold(
-                        onSuccess = { snapshot -> cont.resume(snapshot.toBridge()) },
-                        onFailure = { err ->
-                            cont.resumeWithException(
-                                VpnBridgeError(
-                                    "start_failed",
-                                    err.message ?: "System VPN failed to start.",
-                                ),
-                            )
-                        },
-                    )
-                }
-            }
+        return awaitControllerResult("start_failed", "System VPN failed to start.", TunnVpnSnapshot::toBridge) {
+            controller.start(params, it)
         }
     }
 
@@ -272,87 +252,26 @@ class TunnVpnBridge internal constructor(
 
     override suspend fun updateNodes(nodes: List<BridgeVpnNode>) {
         val nodesJSON = TunnVpnStartParams.encodeNodesJson(nodes)
-        suspendCancellableCoroutine { cont ->
-            controller.updateNodes(nodesJSON) { outcome ->
-                postMain {
-                    if (!cont.isActive) return@postMain
-                    outcome.fold(
-                        onSuccess = { cont.resume(Unit) },
-                        onFailure = { err ->
-                            cont.resumeWithException(
-                                VpnBridgeError(
-                                    "update_nodes_failed",
-                                    err.message ?: "Failed to update tunnel nodes.",
-                                ),
-                            )
-                        },
-                    )
-                }
-            }
+        awaitControllerResult("update_nodes_failed", "Failed to update tunnel nodes.", {}) {
+            controller.updateNodes(nodesJSON, it)
         }
     }
 
-    override suspend fun setExit(nodeName: String): BridgeVpnSnapshot {
-        return suspendCancellableCoroutine { cont ->
-            controller.setExit(nodeName, isProfileInstalled()) { outcome ->
-                postMain {
-                    if (!cont.isActive) return@postMain
-                    outcome.fold(
-                        onSuccess = { snapshot -> cont.resume(snapshot.toBridge()) },
-                        onFailure = { err ->
-                            cont.resumeWithException(
-                                VpnBridgeError(
-                                    "set_exit_failed",
-                                    err.message ?: "Failed to switch exit node.",
-                                ),
-                            )
-                        },
-                    )
-                }
-            }
+    override suspend fun setExit(nodeName: String): BridgeVpnSnapshot =
+        awaitControllerResult("set_exit_failed", "Failed to switch exit node.", TunnVpnSnapshot::toBridge) {
+            controller.setExit(nodeName, isProfileInstalled(), it)
         }
-    }
 
     override suspend fun setRoutePolicy(policy: String) {
-        suspendCancellableCoroutine { cont ->
-            controller.setRoutePolicy(policy) { outcome ->
-                postMain {
-                    if (!cont.isActive) return@postMain
-                    outcome.fold(
-                        onSuccess = { cont.resume(Unit) },
-                        onFailure = { err ->
-                            cont.resumeWithException(
-                                VpnBridgeError(
-                                    "set_route_policy_failed",
-                                    err.message ?: "Failed to update route policy.",
-                                ),
-                            )
-                        },
-                    )
-                }
-            }
+        awaitControllerResult("set_route_policy_failed", "Failed to update route policy.", {}) {
+            controller.setRoutePolicy(policy, it)
         }
     }
 
     override suspend fun setRewriteHosts(origins: List<String>) {
         val originsJSON = TunnVpnStartParams.encodeStringListJson(origins)
-        suspendCancellableCoroutine { cont ->
-            controller.setRewriteHosts(originsJSON) { outcome ->
-                postMain {
-                    if (!cont.isActive) return@postMain
-                    outcome.fold(
-                        onSuccess = { cont.resume(Unit) },
-                        onFailure = { err ->
-                            cont.resumeWithException(
-                                VpnBridgeError(
-                                    "set_rewrite_hosts_failed",
-                                    err.message ?: "Failed to update rewrite hosts.",
-                                ),
-                            )
-                        },
-                    )
-                }
-            }
+        awaitControllerResult("set_rewrite_hosts_failed", "Failed to update rewrite hosts.", {}) {
+            controller.setRewriteHosts(originsJSON, it)
         }
     }
 
@@ -364,6 +283,27 @@ class TunnVpnBridge internal constructor(
 
     override suspend fun clearDebugLog() {
         // Shared with main process debug logger; nothing extra to clear.
+    }
+
+    private suspend fun <T, R> awaitControllerResult(
+        errorCode: String,
+        defaultErrorMessage: String,
+        transform: (T) -> R,
+        invoke: ((Result<T>) -> Unit) -> Unit,
+    ): R = suspendCancellableCoroutine { cont ->
+        invoke { outcome ->
+            postMain {
+                if (!cont.isActive) return@postMain
+                outcome.fold(
+                    onSuccess = { cont.resume(transform(it)) },
+                    onFailure = { err ->
+                        cont.resumeWithException(
+                            VpnBridgeError(errorCode, err.message ?: defaultErrorMessage),
+                        )
+                    },
+                )
+            }
+        }
     }
 
     private fun isProfileInstalled(): Boolean =

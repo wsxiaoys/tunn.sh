@@ -381,6 +381,106 @@ class PushAlertTest {
     }
 
     @Test
+    fun testOpenAlertSkipsP256ProviderForLegacyX25519OnlyEnvelope() {
+        val vectors = loadVectors()
+        val mixedKeychain = makeKeychain(vectors).copy(hwKeyId = "device-p256")
+        val first = vectors.getJSONObject("alert_envelope").getJSONArray("valid").getJSONObject(0)
+        val keysObj = first.getJSONObject("keys")
+        val keyValues = ArrayList<String>()
+        val iter = keysObj.keys()
+        while (iter.hasNext()) {
+            keyValues.add(keysObj.getString(iter.next()))
+        }
+
+        val envelope = PushAlertEnvelope(
+            room = first.getString("room_id"),
+            node = first.getString("node_name"),
+            id = first.getString("id"),
+            ct = first.getString("ct"),
+            sig = first.getString("sig"),
+            keys = keyValues,
+        )
+
+        var providerCalls = 0
+        val presentation = openAlert(
+            envelope = envelope,
+            keychain = mixedKeychain,
+            p256DecryptorProvider = {
+                providerCalls += 1
+                null
+            },
+        )
+        assertNotNull("legacy X25519 envelope should open on mixed keychain", presentation)
+        assertEquals(
+            "p256DecryptorProvider must not be invoked for X25519-only envelope",
+            0,
+            providerCalls,
+        )
+        val expectedPres = first.getJSONObject("expected_presentation")
+        assertEquals(expectedPres.getString("title"), presentation!!.title)
+        assertEquals(expectedPres.getString("subtitle"), presentation.subtitle)
+        assertEquals(expectedPres.getString("body"), presentation.body)
+
+        // Envelope with only a non-matching wrapped DEK length also skips P-256 provider.
+        val truncatedKeyEnvelope = envelope.copy(keys = listOf("AAAAAAAAAAAAAAAAAAAAAA=="))
+        assertNull(
+            openAlert(
+                envelope = truncatedKeyEnvelope,
+                keychain = mixedKeychain,
+                p256DecryptorProvider = {
+                    providerCalls += 1
+                    null
+                },
+            ),
+        )
+        assertEquals(0, providerCalls)
+    }
+
+    @Test
+    fun testDismissFromFcmDataValidatesOuterVersionBeforeTunn() {
+        val vectors = loadVectors()
+        val first = vectors.getJSONObject("alert_dismiss").getJSONArray("valid").getJSONObject(0)
+        val expected = PushAlertDismiss(
+            v = 1,
+            action = "dismiss",
+            id = first.getString("id"),
+            room = first.getString("room_id"),
+            node = first.getString("node_name"),
+            sig = first.getString("sig"),
+        )
+        val validDismissObj = JSONObject()
+            .put("v", 1)
+            .put("action", "dismiss")
+            .put("id", expected.id)
+            .put("room", expected.room)
+            .put("node", expected.node)
+            .put("sig", expected.sig)
+        val validDismissJson = validDismissObj.toString()
+
+        assertNull(
+            "outer v=2 must reject even when tunn carries valid v1 dismiss JSON",
+            PushAlertDismiss.fromFcmData(mapOf("v" to "2", "tunn" to validDismissJson)),
+        )
+        assertEquals(
+            expected,
+            PushAlertDismiss.fromFcmData(mapOf("v" to "1", "tunn" to validDismissJson)),
+        )
+        assertEquals(
+            expected,
+            PushAlertDismiss.fromFcmData(mapOf("tunn" to validDismissJson)),
+        )
+
+        // Verify shared isOptionalV1 edge cases on fromJsonObject.
+        assertEquals(expected, PushAlertDismiss.fromJsonObject(JSONObject(validDismissJson).put("v", "1")))
+        assertEquals(expected, PushAlertDismiss.fromJsonObject(JSONObject(validDismissJson).apply { remove("v") }))
+        assertEquals(expected, PushAlertDismiss.fromJsonObject(JSONObject(validDismissJson).put("v", JSONObject.NULL)))
+        assertNull(PushAlertDismiss.fromJsonObject(JSONObject(validDismissJson).put("v", 2)))
+        assertNull(PushAlertDismiss.fromJsonObject(JSONObject(validDismissJson).put("v", 1.5)))
+        assertNull(PushAlertDismiss.fromJsonObject(JSONObject(validDismissJson).put("v", "2")))
+        assertNull(PushAlertDismiss.fromJsonObject(JSONObject(validDismissJson).put("v", true)))
+    }
+
+    @Test
     fun testDismissedPushAlertJsonRoundTrip() {
         val dismiss = PushAlertDismiss(
             action = "dismiss",

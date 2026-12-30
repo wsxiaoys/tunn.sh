@@ -229,8 +229,9 @@ internal class TunnVpnNetworkRoamTracker(
 /**
  * Android [VpnService] hosting the in-process Go `libtunn` L3/L4 TUN engine.
  */
-class TunnVpnService : VpnService() {
+open class TunnVpnService : VpnService() {
     private val monitorLock = Any()
+    @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val roamTracker = TunnVpnNetworkRoamTracker {
         TunnVpnRuntime.onPhysicalNetworkChanged()
@@ -557,20 +558,23 @@ class TunnVpnService : VpnService() {
         return builder.establish()
     }
 
+    internal open fun buildPhysicalNetworkRequest(): NetworkRequest =
+        NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+
     internal fun startNetworkMonitor(initialPhysicalHandle: Long?) {
         stopNetworkMonitor()
         val cm = runCatching {
             getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         }.getOrNull() ?: return
 
-        roamTracker.seedBaseline(initialPhysicalHandle)
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
+        val request = buildPhysicalNetworkRequest()
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                if (networkCallback !== this) return
                 val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
                 val isVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
                 val hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ?: true
@@ -586,6 +590,7 @@ class TunnVpnService : VpnService() {
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
             ) {
+                if (networkCallback !== this) return
                 val isVpn = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 roamTracker.onCapabilitiesChanged(
@@ -600,6 +605,7 @@ class TunnVpnService : VpnService() {
                 network: Network,
                 linkProperties: LinkProperties,
             ) {
+                if (networkCallback !== this) return
                 val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
                 val isVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
                 roamTracker.onLinkPropertiesChanged(
@@ -610,14 +616,16 @@ class TunnVpnService : VpnService() {
             }
 
             override fun onLost(network: Network) {
+                if (networkCallback !== this) return
                 roamTracker.onLost(network.networkHandle)
             }
         }
 
         synchronized(monitorLock) {
+            roamTracker.seedBaseline(initialPhysicalHandle)
+            networkCallback = cb
             try {
                 cm.registerNetworkCallback(request, cb)
-                networkCallback = cb
             } catch (_: SecurityException) {
                 networkCallback = null
                 roamTracker.reset()
@@ -632,9 +640,9 @@ class TunnVpnService : VpnService() {
         val cb = synchronized(monitorLock) {
             val existing = networkCallback
             networkCallback = null
+            roamTracker.reset()
             existing
         }
-        roamTracker.reset()
         if (cb != null) {
             val cm = runCatching {
                 getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

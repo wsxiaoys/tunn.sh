@@ -16,6 +16,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal interface TunnBrowserNavigationHost {
     val currentWebView: WebView
@@ -96,6 +97,14 @@ internal class TunnBrowserWebChromeClient(
     private val createPopupWebView: (Context) -> WebView = { ctx -> WebView(ctx) },
 ) : WebChromeClient() {
 
+    private val pendingPopupCleanups = LinkedHashSet<() -> Unit>()
+
+    fun cancelPendingPopups() {
+        val snapshot = pendingPopupCleanups.toList()
+        pendingPopupCleanups.clear()
+        snapshot.forEach { it() }
+    }
+
     override fun onProgressChanged(view: WebView?, newProgress: Int) {
         host.onProgressChanged(newProgress)
     }
@@ -124,6 +133,7 @@ internal class TunnBrowserWebChromeClient(
         resultMsg: Message?,
     ): Boolean {
         if (host.isDisposed) return false
+        if (pendingPopupCleanups.size >= MAX_PENDING_POPUPS) return false
         val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
         val context = view?.context ?: return false
 
@@ -133,15 +143,18 @@ internal class TunnBrowserWebChromeClient(
             allowContentAccess = false
         }
 
-        var cleanedUp = false
+        val cleanedUp = AtomicBoolean(false)
         var timeoutRunnable: Runnable? = null
-        fun cleanupPopup() {
-            if (cleanedUp) return
-            cleanedUp = true
-            timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-            timeoutRunnable = null
-            TunnBrowserViewPool.teardownWebView(popup)
+        lateinit var cleanupPopup: () -> Unit
+        cleanupPopup = {
+            if (cleanedUp.compareAndSet(false, true)) {
+                pendingPopupCleanups.remove(cleanupPopup)
+                timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                timeoutRunnable = null
+                TunnBrowserViewPool.teardownWebView(popup)
+            }
         }
+        pendingPopupCleanups.add(cleanupPopup)
 
         val timeout = Runnable { cleanupPopup() }
         timeoutRunnable = timeout
@@ -152,7 +165,7 @@ internal class TunnBrowserWebChromeClient(
                 view: WebView?,
                 request: WebResourceRequest?,
             ): Boolean {
-                if (cleanedUp) return true
+                if (cleanedUp.get()) return true
                 val uri = request?.url
                 val urlString = uri?.toString()?.takeIf { it.isNotEmpty() }
                 try {
@@ -178,13 +191,19 @@ internal class TunnBrowserWebChromeClient(
             }
         }
 
-        transport.webView = popup
-        resultMsg.sendToTarget()
-        return true
+        return try {
+            transport.webView = popup
+            resultMsg.sendToTarget()
+            true
+        } catch (_: RuntimeException) {
+            cleanupPopup()
+            false
+        }
     }
 
-    private companion object {
+    companion object {
         private const val POPUP_CLEANUP_TIMEOUT_MS = 10_000L
+        internal const val MAX_PENDING_POPUPS = 4
     }
 
     override fun onJsAlert(

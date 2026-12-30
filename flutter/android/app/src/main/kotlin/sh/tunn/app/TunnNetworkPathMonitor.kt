@@ -280,9 +280,11 @@ class TunnNetworkPathMonitor internal constructor(
 
     private val appContext = context.applicationContext
     private var eventChannel: NetworkPathEventsEventChannel? = null
+    @Volatile
     private var eventSink: PigeonEventSink<BridgeNetworkPathSnapshot>? = null
     private val eventSinkGeneration = AtomicLong(0L)
     private var interfacesChannel: NetworkInterfacesEventsEventChannel? = null
+    @Volatile
     private var interfacesSink: PigeonEventSink<BridgeNetworkInterfacesSnapshot>? = null
     private val interfacesSinkGeneration = AtomicLong(0L)
     @Volatile
@@ -311,16 +313,18 @@ class TunnNetworkPathMonitor internal constructor(
         maxWaitMs = NetworkPathTracker.DEFAULT_MAX_WAIT_MS,
         scheduler = scheduler,
         onEmit = { snapshot ->
-            val enriched = attachInterfacesSnapshot(snapshot)
             val expectedGen = eventSinkGeneration.get()
+            if (eventSink == null) return@NetworkPathTracker
             if (isMainThread()) {
                 if (eventSinkGeneration.get() == expectedGen) {
-                    eventSink?.success(enriched)
+                    val sink = eventSink ?: return@NetworkPathTracker
+                    sink.success(attachInterfacesSnapshot(snapshot))
                 }
             } else {
                 postMain {
                     if (eventSinkGeneration.get() == expectedGen) {
-                        eventSink?.success(enriched)
+                        val sink = eventSink ?: return@postMain
+                        sink.success(attachInterfacesSnapshot(snapshot))
                     }
                 }
             }
@@ -429,14 +433,23 @@ class TunnNetworkPathMonitor internal constructor(
         try {
             callback = cb
             cm.registerDefaultNetworkCallback(cb)
+        } catch (_: SecurityException) {
+            // Missing ACCESS_NETWORK_STATE; keep stream silent rather than crashing.
+            callback = null
+            return
+        } catch (_: RuntimeException) {
+            callback = null
+            return
+        }
+
+        try {
             if (cm.activeNetwork == null) {
                 tracker.markInitiallyOffline()
             }
         } catch (_: SecurityException) {
-            // Missing ACCESS_NETWORK_STATE; keep stream silent rather than crashing.
-            callback = null
+            // Callback is already registered; keep monitoring live rather than leaking it.
         } catch (_: RuntimeException) {
-            callback = null
+            // Callback is already registered; keep monitoring live rather than leaking it.
         }
     }
 
@@ -462,6 +475,7 @@ class TunnNetworkPathMonitor internal constructor(
 
     private fun emitInterfacesSnapshot() {
         val expectedGen = interfacesSinkGeneration.get()
+        if (interfacesSink == null) return
         postMain {
             if (interfacesSinkGeneration.get() != expectedGen) return@postMain
             val sink = interfacesSink ?: return@postMain

@@ -31,7 +31,7 @@ internal interface TunnBrowserBridgeTarget {
     fun requestReload()
     fun stopRefreshing()
     fun applyPageZoom(zoom: Double)
-    fun updateProxyConfig(proxy: BridgeBrowserProxyConfig, onDone: () -> Unit)
+    fun updateProxyConfig(proxy: BridgeBrowserProxyConfig, onComplete: (Throwable?) -> Unit)
 }
 
 /**
@@ -253,10 +253,28 @@ internal class TunnBrowserHostBridge(
                 details = null,
             )
         suspendCancellableCoroutine { continuation ->
-            target.updateProxyConfig(validated) {
-                if (continuation.isActive) {
-                    continuation.resume(Unit)
+            val resumed = AtomicBoolean(false)
+            val finish: (Throwable?) -> Unit = { error ->
+                if (resumed.compareAndSet(false, true) && continuation.isActive) {
+                    if (error == null) {
+                        continuation.resume(Unit)
+                    } else {
+                        continuation.resumeWith(
+                            Result.failure(
+                                BrowserBridgeError(
+                                    code = "bad-proxy",
+                                    message = error.message ?: "Failed to apply WebView proxy",
+                                    details = null,
+                                ),
+                            ),
+                        )
+                    }
                 }
+            }
+            try {
+                target.updateProxyConfig(validated, finish)
+            } catch (t: Throwable) {
+                finish(t)
             }
         }
     }

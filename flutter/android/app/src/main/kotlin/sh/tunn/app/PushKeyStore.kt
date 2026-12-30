@@ -39,6 +39,9 @@ internal sealed class DecryptResult {
     object TransientFailure : DecryptResult()
 }
 
+/** Outcome of attempting to atomically enqueue a delivered push alert. */
+enum class EnqueueAlertResult { ENQUEUED, ALREADY_DISMISSED, PERSIST_FAILED }
+
 /** Encryption surface: AES-256-GCM under the Android Keystore key in production. */
 internal interface PushStoreCipher {
     fun encrypt(plaintext: ByteArray): String?
@@ -136,20 +139,6 @@ internal class AndroidKeystoreCipher : PushStoreCipher {
         }
     }
 
-    private fun isPermanentKeyInvalidation(error: Throwable): Boolean {
-        var cur: Throwable? = error
-        while (cur != null) {
-            if (cur is KeyPermanentlyInvalidatedException ||
-                cur is UnrecoverableKeyException ||
-                cur is InvalidKeyException
-            ) {
-                return true
-            }
-            cur = cur.cause
-        }
-        return false
-    }
-
     private fun encryptWithKey(key: SecretKey, plaintext: ByteArray): String {
         val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
@@ -200,20 +189,26 @@ internal class AndroidKeystoreCipher : PushStoreCipher {
         private const val GCM_TAG_BITS = 128
         private const val GCM_TAG_BYTES = 16
 
-        internal fun classifyDecryptError(error: Throwable): DecryptResult {
+        private fun hasCause(error: Throwable, predicate: (Throwable) -> Boolean): Boolean {
             var cur: Throwable? = error
             while (cur != null) {
-                if (cur is AEADBadTagException ||
-                    cur is KeyPermanentlyInvalidatedException ||
-                    cur is UnrecoverableKeyException ||
-                    cur is InvalidKeyException
-                ) {
-                    return DecryptResult.PermanentFailure
-                }
+                if (predicate(cur)) return true
                 cur = cur.cause
             }
-            return DecryptResult.TransientFailure
+            return false
         }
+
+        internal fun isPermanentKeyInvalidation(error: Throwable): Boolean =
+            hasCause(error) {
+                it is KeyPermanentlyInvalidatedException ||
+                    it is UnrecoverableKeyException ||
+                    it is InvalidKeyException
+            }
+
+        internal fun classifyDecryptError(error: Throwable): DecryptResult =
+            if (isPermanentKeyInvalidation(error) || hasCause(error) { it is AEADBadTagException }) {
+                DecryptResult.PermanentFailure
+            } else DecryptResult.TransientFailure
     }
 }
 
@@ -294,12 +289,6 @@ class PushKeyStore internal constructor(
         return SharedPushKeychain.decode(data)
     }
 
-    fun clearKeychain(): Boolean {
-        synchronized(lock) {
-            return store.remove(listOf(KEY_KEYCHAIN))
-        }
-    }
-
     fun isLiveActivityEnabled(): Boolean {
         synchronized(lock) {
             return store.getBoolean(KEY_LIVE_ACTIVITY_ENABLED, false)
@@ -352,32 +341,22 @@ class PushKeyStore internal constructor(
         }
     }
 
-    fun enqueueAlert(
-        alert: DeliveredPushAlert,
-        maxItems: Int = DEFAULT_MAX_ITEMS,
-    ): Boolean {
-        if (alert.id.isEmpty()) return false
-        synchronized(lock) {
-            return inboxQueue.enqueueLocked(alert, maxItems)
-        }
-    }
-
     /**
      * Atomically checks for a matching dismissed tombstone and enqueues [alert]
      * under a single lock acquisition so a concurrent dismiss cannot race
-     * between the check and the write. Returns `false` if already dismissed or
-     * if persisting the alert failed.
+     * between the check and the write.
      */
     fun enqueueAlertIfNotDismissed(
         alert: DeliveredPushAlert,
         maxItems: Int = DEFAULT_MAX_ITEMS,
-    ): Boolean {
-        if (alert.id.isEmpty()) return false
+    ): EnqueueAlertResult {
+        if (alert.id.isEmpty()) return EnqueueAlertResult.PERSIST_FAILED
         synchronized(lock) {
             if (dismissedQueue.containsLocked(id = alert.id, node = alert.node, room = alert.room)) {
-                return false
+                return EnqueueAlertResult.ALREADY_DISMISSED
             }
-            return inboxQueue.enqueueLocked(alert, maxItems)
+            return if (inboxQueue.enqueueLocked(alert, maxItems)) EnqueueAlertResult.ENQUEUED
+            else EnqueueAlertResult.PERSIST_FAILED
         }
     }
 
@@ -388,27 +367,6 @@ class PushKeyStore internal constructor(
     fun drainAll(): List<DeliveredPushAlert> {
         synchronized(lock) {
             return inboxQueue.drainAllLocked()
-        }
-    }
-
-    fun removeAlert(
-        id: String,
-        node: String? = null,
-        room: String? = null,
-    ): Boolean {
-        if (id.isEmpty()) return false
-        synchronized(lock) {
-            return inboxQueue.removeLocked(id = id, node = node, room = room)
-        }
-    }
-
-    fun enqueueDismissed(
-        record: DismissedPushAlert,
-        maxItems: Int = DEFAULT_MAX_ITEMS,
-    ): Boolean {
-        if (record.id.isEmpty()) return false
-        synchronized(lock) {
-            return dismissedQueue.enqueueLocked(record, maxItems)
         }
     }
 
@@ -470,21 +428,6 @@ class PushKeyStore internal constructor(
         synchronized(lock) {
             val keysToRemove = ArrayList<String>()
             keysToRemove.add(KEY_KEYCHAIN)
-            keysToRemove.add(KEY_LAST_LIVE_SUMMARY_TS)
-            for (key in store.allKeys()) {
-                if (key.startsWith(INBOX_PREFIX) || key.startsWith(DISMISSED_PREFIX)) {
-                    keysToRemove.add(key)
-                }
-            }
-            return store.remove(keysToRemove)
-        }
-    }
-
-    fun clearAll(): Boolean {
-        synchronized(lock) {
-            val keysToRemove = ArrayList<String>()
-            keysToRemove.add(KEY_KEYCHAIN)
-            keysToRemove.add(KEY_LIVE_ACTIVITY_ENABLED)
             keysToRemove.add(KEY_LAST_LIVE_SUMMARY_TS)
             for (key in store.allKeys()) {
                 if (key.startsWith(INBOX_PREFIX) || key.startsWith(DISMISSED_PREFIX)) {
