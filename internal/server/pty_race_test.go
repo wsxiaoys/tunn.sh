@@ -2,6 +2,7 @@ package server
 
 import (
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -188,6 +189,10 @@ func TestPtyWindowChangeRace_ShellAndCommands(t *testing.T) {
 
 		// SFTP subsystem with PTY + immediate window-change (unauthorized key
 		// hits handleSFTP -> checkSkillsAccess -> sessionNewline -> sess.Pty()).
+		// Note: x/crypto/ssh RequestSubsystem does not mark the session started,
+		// so sess.Wait() returns "ssh: session not started" immediately without
+		// waiting for handleSFTP. Draining StderrPipe to EOF waits for handleSFTP
+		// to pop the PTY snapshot, write the rejection, and call sess.Exit(1).
 		for i := 0; i < 10; i++ {
 			sess, err := cc.NewSession()
 			if err != nil {
@@ -197,12 +202,25 @@ func TestPtyWindowChangeRace_ShellAndCommands(t *testing.T) {
 				_ = sess.Close()
 				t.Fatalf("sftp RequestPty: %v", err)
 			}
+			stderr, err := sess.StderrPipe()
+			if err != nil {
+				_ = sess.Close()
+				t.Fatalf("sftp StderrPipe: %v", err)
+			}
 			if err := sess.RequestSubsystem("sftp"); err != nil {
 				_ = sess.Close()
 				t.Fatalf("RequestSubsystem(sftp): %v", err)
 			}
 			_ = sess.WindowChange(35+i, 90+i)
-			_ = sess.Wait()
+			out, err := io.ReadAll(stderr)
+			if err != nil {
+				_ = sess.Close()
+				t.Fatalf("sftp stderr read: %v", err)
+			}
+			if !strings.Contains(string(out), "permission denied") || !strings.HasSuffix(string(out), "\r\n") {
+				_ = sess.Close()
+				t.Fatalf("sftp stderr = %q, want permission denied with CRLF", out)
+			}
 			_ = sess.Close()
 		}
 

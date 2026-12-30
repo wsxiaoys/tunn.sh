@@ -853,7 +853,8 @@ func TestMarshalInfoJSONPersistedHostKey(t *testing.T) {
 func TestInfoJSONExpiresAt(t *testing.T) {
 	t.Parallel()
 	admin := store.Device{Name: "admin", Key: "a"}
-	exp := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	exp := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+	wantRFC3339 := exp.Format(time.RFC3339)
 	room := store.Room{
 		ID:      "calm-otter-42",
 		Devices: []store.Device{admin},
@@ -887,8 +888,8 @@ func TestInfoJSONExpiresAt(t *testing.T) {
 				t.Errorf("persistent node unexpectedly serialized expires_at: %v", n)
 			}
 		case "ci-123":
-			if got, ok := n["expires_at"].(string); !ok || got != "2026-12-30T12:00:00Z" {
-				t.Errorf("ci-123 expires_at = %#v, want 2026-12-30T12:00:00Z", n["expires_at"])
+			if got, ok := n["expires_at"].(string); !ok || got != wantRFC3339 {
+				t.Errorf("ci-123 expires_at = %#v, want %s", n["expires_at"], wantRFC3339)
 			}
 		}
 	}
