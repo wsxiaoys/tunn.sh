@@ -15,17 +15,12 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/edgehttp"
-	"tunn.sh/internal/mesh"
-	"tunn.sh/internal/store"
 )
 
 // selfSignedCert generates a self-signed TLS certificate valid for dnsNames
@@ -69,21 +64,8 @@ func selfSignedCert(t *testing.T, dnsNames ...string) (tls.Certificate, *x509.Ce
 // valid for dnsNames, wired to a real SSH server.
 func startRelayTLS(t *testing.T, admin ssh.Signer, dnsNames ...string) (addr string, hostKey ssh.PublicKey, roots *x509.CertPool) {
 	t.Helper()
-	handleSSH, hostKey := startSSHD(t)
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := mesh.New(st)
-	if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-	cert, roots := selfSignedCert(t, dnsNames...)
-	srv := httptest.NewUnstartedServer(edgehttp.New(edgehttp.Config{Mesh: m, HandleSSH: handleSSH}).Handler())
-	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-	return strings.TrimPrefix(srv.URL, "https://"), hostKey, roots
+	addr, hostKey, roots, _ = startRelayTLSObserving(t, admin, dnsNames...)
+	return addr, hostKey, roots
 }
 
 type connectProxyRecord struct {
@@ -596,38 +578,7 @@ func TestExcludeProxyEnvAndDialSkipsExcludedProxy(t *testing.T) {
 func TestDialTLSSessionResumptionAndALPN(t *testing.T) {
 	clearProxyEnv(t)
 	key := testSigner(t)
-	handleSSH, hostKey := startSSHD(t)
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := mesh.New(st)
-	if _, err := st.CreateRoom(store.KeyString(key.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-
-	var (
-		mu      sync.Mutex
-		states  []tls.ConnectionState
-		baseHdl = edgehttp.New(edgehttp.Config{Mesh: m, HandleSSH: handleSSH}).Handler()
-	)
-	cert, roots := selfSignedCert(t, "resume.test")
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS != nil {
-			mu.Lock()
-			states = append(states, *r.TLS)
-			mu.Unlock()
-		}
-		baseHdl.ServeHTTP(w, r)
-	}))
-	srv.TLS = &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{"http/1.1"},
-	}
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-
-	addr := strings.TrimPrefix(srv.URL, "https://")
+	addr, hostKey, roots, recordedStates := startRelayTLSObserving(t, key, "resume.test")
 	callerCfg := &tls.Config{
 		ServerName: "resume.test",
 		RootCAs:    roots,
@@ -655,8 +606,7 @@ func TestDialTLSSessionResumptionAndALPN(t *testing.T) {
 	assertSSHExec(t, c2, addr, key, hostKey)
 	_ = c2.Close()
 
-	mu.Lock()
-	defer mu.Unlock()
+	states := recordedStates()
 	if len(states) != 2 {
 		t.Fatalf("recorded %d TLS states, want 2", len(states))
 	}
