@@ -26,9 +26,20 @@ func resetHCHubs() {
 	hcHubs.reset()
 }
 
+const hcHerdrAppDocName = "herdr-app"
+
+// hcHerdrSpace caches the read-only space metadata from herdr-core's
+// "herdr-app" document (owned by Herdr.app; never written by tunn.sh).
+type hcHerdrSpace struct {
+	ID     string
+	Name   string
+	Folder string
+}
+
 // hcHub maintains a single persistent, auto-reconnecting framed hcConn to one
 // local herdr-core socket, caching live terminal metadata incrementally from
-// `events.subscribe` notifications and recovering cleanly on `missed` or drop.
+// `events.subscribe` notifications and read-only "herdr-app" space metadata
+// from `doc.get`, recovering cleanly on `missed` or drop.
 type hcHub struct {
 	sockPath string
 	hubConnSlot[hcHubConn]
@@ -37,20 +48,26 @@ type hcHub struct {
 	order    []string
 	terms    map[string]*hcTerminal
 	lastUnit string
+
+	herdrDocVersion uint64
+	herdrSpaceOrder []string
+	herdrSpaces     map[string]hcHerdrSpace
 }
 
 type hcHubConn struct {
 	hub       *hcHub
 	client    *hcConn
 	eventChan uint32
-	creditCh  chan struct{}
+	extraCh   chan struct{}
 	hubEventLoop[hcNotification]
 
 	// lineBuf is touched only from the hcConn channel callback (serialized per
 	// channel by hcChannelEntry.mu). pendingCredit accumulates bytes consumed on
-	// eventChan so run() sends CREDIT frames off the readLoop goroutine.
-	lineBuf       []byte
-	pendingCredit atomic.Uint32
+	// eventChan so run() sends CREDIT frames off the readLoop goroutine;
+	// docRefreshPending coalesces live "herdr-app" doc refreshes on run().
+	lineBuf           []byte
+	pendingCredit     atomic.Uint32
+	docRefreshPending atomic.Bool
 }
 
 func newHCHub(sockPath string) *hcHub {
@@ -101,10 +118,7 @@ func (hc *hcHubConn) handleEventChannelFrame(kind uint8, payload []byte) {
 			hc.lineBuf = hc.lineBuf[:0]
 		}
 		if hc.pendingCredit.Add(uint32(len(payload))) >= hcCreditBatchBytes {
-			select {
-			case hc.creditCh <- struct{}{}:
-			default:
-			}
+			hc.signalExtra()
 		}
 
 	case hcFrameClose:
@@ -113,17 +127,43 @@ func (hc *hcHubConn) handleEventChannelFrame(kind uint8, payload []byte) {
 	}
 }
 
+func (hc *hcHubConn) signalExtra() {
+	select {
+	case hc.extraCh <- struct{}{}:
+	default:
+	}
+}
+
+func (hc *hcHubConn) scheduleDocRefresh() {
+	hc.docRefreshPending.Store(true)
+	hc.signalExtra()
+}
+
+func (hc *hcHubConn) flushExtra() {
+	if n := hc.pendingCredit.Swap(0); n > 0 && hc.eventChan > 0 {
+		_ = hc.client.SendCredit(hc.eventChan, n)
+	}
+	if hc.docRefreshPending.Swap(false) {
+		rctx, cancel := context.WithTimeout(hc.client.context(), hcDocRPCTimeout)
+		hc.hub.refreshHerdrDoc(rctx, hc.client)
+		cancel()
+	}
+}
+
+func (hc *hcHubConn) handleNotification(note hcNotification) {
+	if hc.hub.applyNotification(note) {
+		hc.scheduleDocRefresh()
+	}
+}
+
 func (hc *hcHubConn) run() {
 	hc.hubEventLoop.run(
 		hc.client.Done(),
-		hc.creditCh,
+		hc.extraCh,
+		hc.flushExtra,
+		hc.handleNotification,
 		func() {
-			if n := hc.pendingCredit.Swap(0); n > 0 && hc.eventChan > 0 {
-				_ = hc.client.SendCredit(hc.eventChan, n)
-			}
-		},
-		hc.hub.applyNotification,
-		func() {
+			hc.docRefreshPending.Store(false)
 			rctx, cancel := context.WithTimeout(hc.client.context(), hcRPCTimeout)
 			_ = hc.hub.fullRefresh(rctx, hc.client)
 			cancel()
@@ -140,7 +180,7 @@ func (h *hcHub) ensureConnected(ctx context.Context) (*hcHubConn, error) {
 		func() (*hcHubConn, error) {
 			hc := &hcHubConn{
 				hub:          h,
-				creditCh:     make(chan struct{}, 1),
+				extraCh:      make(chan struct{}, 1),
 				hubEventLoop: newHubEventLoop[hcNotification](),
 			}
 			client, err := hcConnect(ctx, h.sockPath, hc.enqueueNotification)
@@ -149,6 +189,8 @@ func (h *hcHub) ensureConnected(ctx context.Context) (*hcHubConn, error) {
 			}
 			hc.client = client
 
+			// Subscribe with empty params so herdr-core streams both terminal
+			// events and document events (passing "docs" drops terminal events).
 			raw, err := client.Call(ctx, "events.subscribe", map[string]any{})
 			if err != nil {
 				_ = client.Close()
@@ -172,6 +214,10 @@ func (h *hcHub) ensureConnected(ctx context.Context) (*hcHubConn, error) {
 					onFrame: hc.handleEventChannelFrame,
 				})
 			}
+
+			docCtx, docCancel := context.WithTimeout(ctx, hcDocRPCTimeout)
+			h.refreshHerdrDoc(docCtx, client)
+			docCancel()
 			return hc, nil
 		},
 		func(hc *hcHubConn) { go hc.run() },

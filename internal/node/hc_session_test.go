@@ -25,8 +25,8 @@ import (
 // preservation, and spontaneous exit fallback via UnitFallbacker.
 func TestHCRunProtoRetargetAndFallback(t *testing.T) {
 	srv := muxertest.StartFakeHCServer(t,
-		muxertest.HCTerminal{Address: "t1", Argv: []string{"sh"}, State: "live"},
-		muxertest.HCTerminal{Address: "t2", Argv: []string{"sh"}, State: "live"},
+		muxertest.HCTerminal{Address: "t1", Argv: []string{"sh"}, State: "live", Labels: map[string]string{"herdr.space": "sp1"}},
+		muxertest.HCTerminal{Address: "t2", Argv: []string{"sh"}, State: "live", Labels: map[string]string{"herdr.space": "sp1"}},
 	)
 	t.Cleanup(muxer.Close)
 	withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})

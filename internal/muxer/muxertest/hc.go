@@ -113,10 +113,22 @@ type FakeHCServer struct {
 	runReqs        []map[string]any
 	killReqs       []string
 	readReqs       []HCReadReq
+	subReqs        []map[string]any
+	docs           map[string]fakeHCDoc
+	docGetReqs     []string
+	docSetReqs     []map[string]any
 	screens        map[string]string
 	receivedFrames []HCRecvFrame
 	conns          []net.Conn
 	closed         bool
+}
+
+type fakeHCDoc struct {
+	version uint64
+	value   any
+	raw     json.RawMessage
+	hasRaw  bool
+	err     error
 }
 
 type fakeHCClient struct {
@@ -440,7 +452,10 @@ func (s *FakeHCServer) handleRPC(cl *fakeHCClient, payload []byte) {
 
 	switch req.Method {
 	case "events.subscribe":
+		var subParams map[string]any
+		_ = json.Unmarshal(req.Params, &subParams)
 		s.mu.Lock()
+		s.subReqs = append(s.subReqs, subParams)
 		evCh := cl.nextCh
 		cl.nextCh++
 		cl.evChan = evCh
@@ -453,6 +468,43 @@ func (s *FakeHCServer) handleRPC(cl *fakeHCClient, payload []byte) {
 			"seq":       seq,
 			"terminals": terms,
 		})
+
+	case "doc.get":
+		var p struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		s.mu.Lock()
+		s.docGetReqs = append(s.docGetReqs, p.Name)
+		doc, ok := s.docs[p.Name]
+		s.mu.Unlock()
+		if ok && doc.err != nil {
+			s.sendRPCError(cl, req.ID, -32000, doc.err.Error())
+			return
+		}
+		if !ok {
+			s.sendRPCResult(cl, req.ID, map[string]any{
+				"version": uint64(0),
+				"value":   nil,
+			})
+			return
+		}
+		if doc.hasRaw {
+			s.sendRPCResult(cl, req.ID, doc.raw)
+			return
+		}
+		s.sendRPCResult(cl, req.ID, map[string]any{
+			"version": doc.version,
+			"value":   doc.value,
+		})
+
+	case "doc.set":
+		var params map[string]any
+		_ = json.Unmarshal(req.Params, &params)
+		s.mu.Lock()
+		s.docSetReqs = append(s.docSetReqs, params)
+		s.mu.Unlock()
+		s.sendRPCError(cl, req.ID, -32000, "doc.set is forbidden")
 
 	case "terminal.list":
 		s.mu.Lock()
@@ -491,11 +543,13 @@ func (s *FakeHCServer) handleRPC(cl *fakeHCClient, payload []byte) {
 				}
 			}
 		}
+		keep, _ := params["keep"].(bool)
 		term := &HCTerminal{
 			Address: addr,
 			Argv:    argv,
 			Cwd:     cwd,
 			State:   "live",
+			Keep:    keep,
 			Labels:  labels,
 			Cols:    80,
 			Rows:    24,
@@ -675,6 +729,74 @@ func (s *FakeHCServer) BroadcastMissed(seq uint64, terms []HCTerminal) {
 		},
 	})
 	s.BroadcastLine(append(raw, '\n'))
+}
+
+// BroadcastDocEvent pushes a JSON-RPC "doc" event notification to all subscribed clients.
+func (s *FakeHCServer) BroadcastDocEvent(seq uint64, name string, version uint64) {
+	raw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "event",
+		"params": map[string]any{
+			"seq":  seq,
+			"type": "doc",
+			"data": map[string]any{
+				"name":    name,
+				"version": version,
+			},
+		},
+	})
+	s.BroadcastLine(append(raw, '\n'))
+}
+
+// SetDoc configures the doc.get response for name.
+func (s *FakeHCServer) SetDoc(name string, version uint64, value any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.docs == nil {
+		s.docs = map[string]fakeHCDoc{}
+	}
+	s.docs[name] = fakeHCDoc{version: version, value: value}
+}
+
+// SetDocError configures doc.get for name to return an RPC error.
+func (s *FakeHCServer) SetDocError(name string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.docs == nil {
+		s.docs = map[string]fakeHCDoc{}
+	}
+	s.docs[name] = fakeHCDoc{err: err}
+}
+
+// SetDocRaw configures doc.get for name to return raw JSON as the RPC result.
+func (s *FakeHCServer) SetDocRaw(name string, raw json.RawMessage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.docs == nil {
+		s.docs = map[string]fakeHCDoc{}
+	}
+	s.docs[name] = fakeHCDoc{raw: append(json.RawMessage(nil), raw...), hasRaw: true}
+}
+
+// DocGetReqs returns a snapshot of document names requested via doc.get.
+func (s *FakeHCServer) DocGetReqs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.docGetReqs...)
+}
+
+// DocSetCalls returns the number of doc.set RPC calls received.
+func (s *FakeHCServer) DocSetCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.docSetReqs)
+}
+
+// SubscribeReqs returns a snapshot of recorded events.subscribe params.
+func (s *FakeHCServer) SubscribeReqs() []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]map[string]any(nil), s.subReqs...)
 }
 
 // SetScreen sets the terminal.read response text for a terminal address.

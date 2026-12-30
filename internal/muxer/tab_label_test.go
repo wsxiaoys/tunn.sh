@@ -493,14 +493,15 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 	})
 
 	t.Run("hc", func(t *testing.T) {
+		sp := map[string]string{"herdr.space": "sp1"}
 		srv := startFakeHCServer(t,
-			muxertest.HCTerminal{Address: "t1", State: "live", Title: "dev@workstation-a: ~", Agent: "agy", Cwd: home, Status: &muxertest.HCStatus{State: "working"}},
-			muxertest.HCTerminal{Address: "t2", State: "live", Agent: "agy", Cwd: home, Status: &muxertest.HCStatus{State: "working"}},
-			muxertest.HCTerminal{Address: "t3", State: "live", Title: "dev@workstation-a: ~/projects/tunn.sh", Agent: "bash", Cwd: repo},
-			muxertest.HCTerminal{Address: "t4", State: "live", Title: "Fix auth | tunn.sh", Agent: "codex", Cwd: repo, Status: &muxertest.HCStatus{State: "working"}},
-			muxertest.HCTerminal{Address: "t5", State: "live", Title: "⠐ Fix login", Agent: "claude", Cwd: repo, Status: &muxertest.HCStatus{State: "working"}},
-			muxertest.HCTerminal{Address: "t6", State: "live", Title: "π - tunn.sh", Agent: "pi", Cwd: repo, Status: &muxertest.HCStatus{State: "working"}},
-			muxertest.HCTerminal{Address: "t7", State: "live", Name: "deploy", Title: "dev@workstation-a: ~/projects/tunn.sh", Agent: "bash", Cwd: repo},
+			muxertest.HCTerminal{Address: "t1", State: "live", Title: "dev@workstation-a: ~", Agent: "agy", Cwd: home, Labels: sp, Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t2", State: "live", Agent: "agy", Cwd: home, Labels: sp, Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t3", State: "live", Title: "dev@workstation-a: ~/projects/tunn.sh", Agent: "bash", Cwd: repo, Labels: sp},
+			muxertest.HCTerminal{Address: "t4", State: "live", Title: "Fix auth | tunn.sh", Agent: "codex", Cwd: repo, Labels: sp, Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t5", State: "live", Title: "⠐ Fix login", Agent: "claude", Cwd: repo, Labels: sp, Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t6", State: "live", Title: "π - tunn.sh", Agent: "pi", Cwd: repo, Labels: sp, Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t7", State: "live", Name: "deploy", Title: "dev@workstation-a: ~/projects/tunn.sh", Agent: "bash", Cwd: repo, Labels: sp},
 		)
 		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
 
@@ -508,14 +509,16 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("hc Tabs: %v", err)
 		}
+		// Unnamed Herdr.app space takes its label from its first live terminal's
+		// cwd ("~"); CwdLabel is populated when a tab's folder differs from "~".
 		check(t, "hc", tabs, []wantTab{
-			{wsLabel: "", cwdLabel: "~", app: "antigravity", title: "Antigravity"},
-			{wsLabel: "", cwdLabel: "~", app: "antigravity", title: "Antigravity"},
-			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "bash"},
-			{wsLabel: "", cwdLabel: "tunn.sh", app: "codex", title: "Fix auth"},
-			{wsLabel: "", cwdLabel: "tunn.sh", app: "claude", title: "Fix login"},
-			{wsLabel: "", cwdLabel: "tunn.sh", app: "pi", title: "Pi"},
-			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "deploy"},
+			{wsLabel: "~", cwdLabel: "", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "~", cwdLabel: "", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "~", cwdLabel: "tunn.sh", app: "", title: "bash"},
+			{wsLabel: "~", cwdLabel: "tunn.sh", app: "codex", title: "Fix auth"},
+			{wsLabel: "~", cwdLabel: "tunn.sh", app: "claude", title: "Fix login"},
+			{wsLabel: "~", cwdLabel: "tunn.sh", app: "pi", title: "Pi"},
+			{wsLabel: "~", cwdLabel: "tunn.sh", app: "", title: "deploy"},
 		})
 	})
 

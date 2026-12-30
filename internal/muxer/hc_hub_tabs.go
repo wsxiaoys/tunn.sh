@@ -2,6 +2,8 @@ package muxer
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -9,8 +11,11 @@ import (
 )
 
 const (
-	hcWorkspaceLabelKey = "workspace"
-	hcDefaultWorkspace  = "main"
+	hcWorkspaceLabelKey  = "workspace"
+	hcHerdrSpaceLabelKey = "herdr.space"
+	hcHerdrTabLabelKey   = "herdr.tab"
+	hcWhereLabelKey      = "where"
+	hcDefaultWorkspace   = "main"
 )
 
 // hcValidWorkspace returns a trimmed non-empty native workspace identifier
@@ -24,42 +29,143 @@ func hcValidWorkspace(raw string) string {
 	return ws
 }
 
-// hcTerminalWorkspace returns t's sanitized labels["workspace"] value, or "".
-func hcTerminalWorkspace(t *hcTerminal) string {
+// hcTerminalResolvedSpace returns t's sanitized space/workspace identifier and
+// whether it came from labels["herdr.space"] (true) rather than
+// labels["workspace"] (false). Unlabeled terminals return ("", false) and stay
+// hidden as background workers.
+func hcTerminalResolvedSpace(t *hcTerminal) (id string, isHerdrSpace bool) {
 	if t == nil || len(t.Labels) == 0 {
+		return "", false
+	}
+	if sp := hcValidWorkspace(t.Labels[hcHerdrSpaceLabelKey]); sp != "" {
+		return sp, true
+	}
+	if ws := hcValidWorkspace(t.Labels[hcWorkspaceLabelKey]); ws != "" {
+		return ws, false
+	}
+	return "", false
+}
+
+// hcTerminalVisible reports whether t is a live local terminal opted into a
+// space or workspace (labels["herdr.space"] or labels["workspace"]).
+func hcTerminalVisible(t *hcTerminal) bool {
+	if !hcTerminalLive(t) {
+		return false
+	}
+	wsID, _ := hcTerminalResolvedSpace(t)
+	return wsID != ""
+}
+
+func hcWhereSpacePrefix(raw string) string {
+	before, _, ok := strings.Cut(raw, " / ")
+	if !ok {
 		return ""
 	}
-	return hcValidWorkspace(t.Labels[hcWorkspaceLabelKey])
+	return strings.TrimSpace(before)
 }
 
-func hcResolvedWorkspace(t *hcTerminal) string {
-	if ws := hcTerminalWorkspace(t); ws != "" {
-		return ws
-	}
-	return hcDefaultWorkspace
+func newHerdrID(prefix string) string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return prefix + hex.EncodeToString(b[:])
 }
 
-func (h *hcHub) hasWorkspaceLocked() bool {
+func newHerdrSpaceID() string { return newHerdrID("sp") }
+func newHerdrTabID() string   { return newHerdrID("tb") }
+
+func (h *hcHub) orderedVisibleTermsLocked() []*hcTerminal {
+	visible := make([]*hcTerminal, 0, len(h.order))
 	for _, addr := range h.order {
-		if t := h.terms[addr]; hcTerminalLive(t) && hcTerminalWorkspace(t) != "" {
-			return true
+		if t := h.terms[addr]; hcTerminalVisible(t) {
+			visible = append(visible, t)
 		}
 	}
-	return false
+	if len(visible) == 0 || len(h.herdrSpaceOrder) == 0 {
+		return visible
+	}
+	byDocSpace := make(map[string][]*hcTerminal, len(h.herdrSpaceOrder))
+	inDoc := make(map[string]bool, len(h.herdrSpaceOrder))
+	for _, sp := range h.herdrSpaceOrder {
+		inDoc[sp] = true
+	}
+	var rest []*hcTerminal
+	hasDocTerm := false
+	for _, t := range visible {
+		if sp, isHerdr := hcTerminalResolvedSpace(t); isHerdr && inDoc[sp] {
+			byDocSpace[sp] = append(byDocSpace[sp], t)
+			hasDocTerm = true
+		} else {
+			rest = append(rest, t)
+		}
+	}
+	if !hasDocTerm {
+		return visible
+	}
+	ordered := make([]*hcTerminal, 0, len(visible))
+	for _, sp := range h.herdrSpaceOrder {
+		ordered = append(ordered, byDocSpace[sp]...)
+	}
+	ordered = append(ordered, rest...)
+	return ordered
+}
+
+func (h *hcHub) resolveHerdrSpaceLabelLocked(spaceID, firstCwd, firstWhere, home string) string {
+	if sp, ok := h.herdrSpaces[spaceID]; ok && sp.Name != "" {
+		return sp.Name
+	}
+	if lbl := workspaceLabelForDir(firstCwd, home); lbl != "" {
+		return lbl
+	}
+	if sp, ok := h.herdrSpaces[spaceID]; ok {
+		if lbl := workspaceLabelForDir(sp.Folder, home); lbl != "" {
+			return lbl
+		}
+	}
+	if firstWhere != "" {
+		return firstWhere
+	}
+	return spaceID
+}
+
+func (h *hcHub) knownHerdrSpaceIDsLocked() []string {
+	var ids []string
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		id := hcValidWorkspace(raw)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	for _, id := range h.herdrSpaceOrder {
+		add(id)
+	}
+	for _, addr := range h.order {
+		t := h.terms[addr]
+		if !hcTerminalLive(t) {
+			continue
+		}
+		if sp, isHerdr := hcTerminalResolvedSpace(t); isHerdr {
+			add(sp)
+		}
+	}
+	return ids
 }
 
 func (h *hcHub) neighbourUnitLocked(id string) string {
-	if h.hasWorkspaceLocked() {
-		if t := h.terms[id]; t != nil {
-			targetWS := hcResolvedWorkspace(t)
+	if t := h.terms[id]; t != nil && hcTerminalLocal(t.Address) {
+		if targetWS, _ := hcTerminalResolvedSpace(t); targetWS != "" {
 			sameWS := make([]string, 0, len(h.order))
 			for _, addr := range h.order {
 				if addr == id {
 					sameWS = append(sameWS, addr)
 					continue
 				}
-				if other := h.terms[addr]; hcTerminalLive(other) && hcResolvedWorkspace(other) == targetWS {
-					sameWS = append(sameWS, other.Address)
+				if other := h.terms[addr]; hcTerminalVisible(other) {
+					if otherWS, _ := hcTerminalResolvedSpace(other); otherWS == targetWS {
+						sameWS = append(sameWS, other.Address)
+					}
 				}
 			}
 			if next := neighbourUnit(sameWS, id); next != "" {
@@ -67,13 +173,15 @@ func (h *hcHub) neighbourUnitLocked(id string) string {
 			}
 		}
 	}
-	return neighbourUnit(h.liveIDsLocked(), id)
+	return neighbourUnit(h.visibleIDsLocked(), id)
 }
 
-// Tabs returns the cached live hc terminals as Tab units, synced with any
-// queued server events. When any live terminal carries a valid
-// labels["workspace"] value, Workspace and WorkspaceLabel are populated
-// (defaulting unlabeled terminals to "main"); otherwise both remain empty.
+// Tabs returns the cached visible live local hc terminals (those carrying a
+// valid labels["herdr.space"] or labels["workspace"] label) as Tab units,
+// synced with any queued server events. Unlabeled background workers and
+// remote-machine mirror addresses are excluded. Herdr.app space labels resolve
+// from the read-only cached "herdr-app" doc, first live cwd, doc folder,
+// "where" label prefix, or raw space ID.
 func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 	hc, err := h.ensureConnected(ctx)
 	if err != nil {
@@ -84,29 +192,54 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	var tabs []Tab
-	cwd := ""
-	activeUnit := firstNonEmpty(q.Unit, h.lastUnit)
-	hasWorkspace := h.hasWorkspaceLocked()
-	for _, addr := range h.order {
-		t := h.terms[addr]
-		if !hcTerminalLive(t) {
+	visibleTerms := h.orderedVisibleTermsLocked()
+	if len(visibleTerms) == 0 {
+		return nil, "", nil
+	}
+
+	var firstCwdBySpace map[string]string
+	var firstWhereBySpace map[string]string
+	for _, t := range visibleTerms {
+		ws, isHerdr := hcTerminalResolvedSpace(t)
+		if !isHerdr {
 			continue
 		}
+		if firstCwdBySpace == nil {
+			firstCwdBySpace = make(map[string]string)
+			firstWhereBySpace = make(map[string]string)
+		}
+		if _, ok := firstCwdBySpace[ws]; !ok {
+			if c := hcTerminalCwd(t); c != "" {
+				firstCwdBySpace[ws] = c
+			}
+		}
+		if _, ok := firstWhereBySpace[ws]; !ok {
+			if w := hcWhereSpacePrefix(t.Labels[hcWhereLabelKey]); w != "" {
+				firstWhereBySpace[ws] = w
+			}
+		}
+	}
+
+	home := homeDir()
+	tabs := make([]Tab, 0, len(visibleTerms))
+	cwd := ""
+	activeUnit := firstNonEmpty(q.Unit, h.lastUnit)
+	for _, t := range visibleTerms {
 		active := activeUnit != "" && t.Address == activeUnit
 		paneCwd := hcTerminalCwd(t)
 		status, statusTitle, statusApp := hcTerminalStatusDetails(t)
 		labelIn := hcTerminalLabelInput(t, statusTitle, statusApp)
-		ws := ""
-		if hasWorkspace {
-			ws = hcResolvedWorkspace(t)
+		ws, isHerdr := hcTerminalResolvedSpace(t)
+		wsLabel := ws
+		if isHerdr {
+			wsLabel = h.resolveHerdrSpaceLabelLocked(ws, firstCwdBySpace[ws], firstWhereBySpace[ws], home)
 		}
 		tabs = append(tabs, Tab{
 			ID:             t.Address,
 			Title:          resolveTabTitle(labelIn),
 			App:            resolveTabApp(labelIn),
 			Workspace:      ws,
-			WorkspaceLabel: ws,
+			WorkspaceLabel: wsLabel,
 			Active:         active,
 			Status:         status,
 			paneCwd:        paneCwd,
@@ -114,9 +247,6 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 		if q.NeedCwd && active {
 			cwd = paneCwd
 		}
-	}
-	if len(tabs) == 0 {
-		return nil, "", nil
 	}
 	return tabs, cwd, nil
 }
@@ -151,8 +281,9 @@ func (h *hcHub) TerminalSize(ctx context.Context, id string) (uint16, uint16) {
 	return 0, 0
 }
 
-// DefaultAttachID returns the last active terminal address if it is still live
-// in the hub cache, falling back to the first live terminal address (or "").
+// DefaultAttachID returns the last active terminal address if it is still
+// visible and live in the hub cache, falling back to the first visible live
+// terminal address (or "").
 func (h *hcHub) DefaultAttachID(ctx context.Context) (string, error) {
 	hc, err := h.ensureConnected(ctx)
 	if err != nil {
@@ -161,7 +292,7 @@ func (h *hcHub) DefaultAttachID(ctx context.Context) (string, error) {
 	hc.syncEvents(ctx)
 
 	h.mu.Lock()
-	ids := h.liveIDsLocked()
+	ids := h.visibleIDsLocked()
 	last := h.lastUnit
 	h.mu.Unlock()
 	if last != "" && slices.Contains(ids, last) {
@@ -173,7 +304,7 @@ func (h *hcHub) DefaultAttachID(ctx context.Context) (string, error) {
 	return "", nil
 }
 
-// FirstLiveID returns the first live terminal address from the hub cache.
+// FirstLiveID returns the first visible live terminal address from the hub cache.
 func (h *hcHub) FirstLiveID(ctx context.Context) (string, error) {
 	hc, err := h.ensureConnected(ctx)
 	if err != nil {
@@ -182,7 +313,7 @@ func (h *hcHub) FirstLiveID(ctx context.Context) (string, error) {
 	hc.syncEvents(ctx)
 
 	h.mu.Lock()
-	ids := h.liveIDsLocked()
+	ids := h.visibleIDsLocked()
 	h.mu.Unlock()
 	if len(ids) > 0 {
 		return ids[0], nil
@@ -191,7 +322,11 @@ func (h *hcHub) FirstLiveID(ctx context.Context) (string, error) {
 }
 
 // NewTab starts a new terminal via `terminal.run` RPC and returns its address.
-// A valid non-"main" opts.Workspace is forwarded as labels["workspace"].
+// Known Herdr.app spaces and default/empty/"main" workspace targets always
+// launch with keep=true and labels["herdr.space"] + labels["herdr.tab"] (joining
+// q.Unit's space, an existing known space, or minting a fresh space ID). Non-
+// Herdr.app custom workspaces (e.g. "fct-jobs") are forwarded as
+// labels["workspace"].
 func (h *hcHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, error) {
 	argv, err := harnessCommand(opts.Harness, opts.Prompt)
 	if err != nil {
@@ -201,6 +336,7 @@ func (h *hcHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, e
 	if err != nil {
 		return q.Unit, err
 	}
+	hc.syncEvents(ctx)
 
 	params := map[string]any{}
 	if d := dir(strings.TrimSpace(opts.Cwd)); d != "" {
@@ -211,8 +347,39 @@ func (h *hcHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, e
 	if len(argv) > 0 {
 		params["argv"] = argv
 	}
-	if ws := hcValidWorkspace(opts.Workspace); ws != "" && ws != hcDefaultWorkspace {
+
+	ws := hcValidWorkspace(opts.Workspace)
+	h.mu.Lock()
+	knownHerdr := h.knownHerdrSpaceIDsLocked()
+	activeHerdrSpace := ""
+	if q.Unit != "" {
+		if t := h.terms[q.Unit]; hcTerminalLive(t) {
+			if sp, isHerdr := hcTerminalResolvedSpace(t); isHerdr {
+				activeHerdrSpace = sp
+			}
+		}
+	}
+	h.mu.Unlock()
+
+	if ws != "" && ws != hcDefaultWorkspace && !slices.Contains(knownHerdr, ws) {
 		params["labels"] = map[string]string{hcWorkspaceLabelKey: ws}
+	} else {
+		spaceID := ""
+		switch {
+		case ws != "" && ws != hcDefaultWorkspace:
+			spaceID = ws
+		case activeHerdrSpace != "":
+			spaceID = activeHerdrSpace
+		case len(knownHerdr) > 0:
+			spaceID = knownHerdr[0]
+		default:
+			spaceID = newHerdrSpaceID()
+		}
+		params["keep"] = true
+		params["labels"] = map[string]string{
+			hcHerdrSpaceLabelKey: spaceID,
+			hcHerdrTabLabelKey:   newHerdrTabID(),
+		}
 	}
 
 	raw, err := hc.client.Call(ctx, "terminal.run", params)
@@ -234,8 +401,8 @@ func (h *hcHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, e
 }
 
 // CloseTab kills terminal id via `terminal.kill` RPC, preserving q.Unit when
-// closing a non-active terminal or returning the surviving neighbour (preferring
-// the same workspace when workspace grouping is active) when closing the active
+// closing a non-active terminal or returning the surviving visible neighbour
+// (preferring the same resolved space/workspace) when closing the active
 // terminal.
 func (h *hcHub) CloseTab(ctx context.Context, q Query, id string) (string, error) {
 	hc, err := h.ensureConnected(ctx)
@@ -279,8 +446,10 @@ func (h *hcHub) CloseTab(ctx context.Context, q Query, id string) (string, error
 	return nextUnit, nil
 }
 
-// EnsureAttachUnit ensures at least one live terminal exists before an
-// interactive proto attach, creating one via `terminal.run` when empty.
+// EnsureAttachUnit ensures at least one visible live local terminal exists
+// before an interactive proto attach, creating one via `terminal.run` with
+// keep=true and labels["herdr.space"] + labels["herdr.tab"] when none exist
+// (ignoring unlabeled background workers).
 func (h *hcHub) EnsureAttachUnit(ctx context.Context, _ Query) error {
 	hc, err := h.ensureConnected(ctx)
 	if err != nil {
@@ -289,13 +458,28 @@ func (h *hcHub) EnsureAttachUnit(ctx context.Context, _ Query) error {
 	hc.syncEvents(ctx)
 
 	h.mu.Lock()
-	hasLive := len(h.liveIDsLocked()) > 0
+	hasVisible := len(h.visibleIDsLocked()) > 0
+	spaceID := ""
+	if !hasVisible {
+		if known := h.knownHerdrSpaceIDsLocked(); len(known) > 0 {
+			spaceID = known[0]
+		}
+	}
 	h.mu.Unlock()
-	if hasLive {
+	if hasVisible {
 		return nil
 	}
+	if spaceID == "" {
+		spaceID = newHerdrSpaceID()
+	}
 
-	params := map[string]any{}
+	params := map[string]any{
+		"keep": true,
+		"labels": map[string]string{
+			hcHerdrSpaceLabelKey: spaceID,
+			hcHerdrTabLabelKey:   newHerdrTabID(),
+		},
+	}
 	if home := homeDir(); home != "" {
 		params["cwd"] = home
 	}
@@ -316,8 +500,8 @@ func (h *hcHub) EnsureAttachUnit(ctx context.Context, _ Query) error {
 	return nil
 }
 
-// FallbackUnit picks a surviving neighbour terminal address (preferring the
-// same workspace when workspace grouping is active) after closedUnit exits.
+// FallbackUnit picks a surviving visible neighbour terminal address (preferring
+// the same resolved space/workspace) after closedUnit exits.
 func (h *hcHub) FallbackUnit(ctx context.Context, _ Query, closedUnit string) string {
 	hc, err := h.ensureConnected(ctx)
 	if err != nil {

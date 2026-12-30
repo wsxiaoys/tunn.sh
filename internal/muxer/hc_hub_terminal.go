@@ -110,8 +110,14 @@ func cloneHCTerminal(t *hcTerminal) *hcTerminal {
 	return &cp
 }
 
+// hcTerminalLocal reports whether address refers to a local terminal rather
+// than a slash-qualified remote-machine mirror (e.g. "workstation-a/t67").
+func hcTerminalLocal(address string) bool {
+	return address != "" && !strings.Contains(address, "/")
+}
+
 func hcTerminalLive(t *hcTerminal) bool {
-	return t != nil && t.Address != "" && (t.State == "" || t.State == "live")
+	return t != nil && hcTerminalLocal(t.Address) && (t.State == "" || t.State == "live")
 }
 
 func hcTerminalLabelInput(t *hcTerminal, statusTitle, statusApp string) tabLabelInput {

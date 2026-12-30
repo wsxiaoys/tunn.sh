@@ -742,10 +742,11 @@ func TestSampleMuxerTabsWorkspaceAndCwd(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	withTabStatusClock(t, func() time.Time { return now })
 
-	t.Run("hc keeps workspace empty and propagates cwd to proto.Agent", func(t *testing.T) {
+	t.Run("hc propagates space workspace and cwd to proto.Agent and hides unlabeled workers", func(t *testing.T) {
 		srv := muxertest.StartFakeHCServer(t,
-			muxertest.HCTerminal{Address: "t1", Name: "api", Cwd: dirA, State: "live", Status: &muxertest.HCStatus{State: "working"}},
-			muxertest.HCTerminal{Address: "t2", Name: "web", Cwd: dirB, State: "live", Status: &muxertest.HCStatus{State: "done"}},
+			muxertest.HCTerminal{Address: "t1", Name: "api", Cwd: dirA, State: "live", Labels: map[string]string{"herdr.space": "sp1"}, Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t2", Name: "web", Cwd: dirB, State: "live", Labels: map[string]string{"herdr.space": "sp1"}, Status: &muxertest.HCStatus{State: "done"}},
+			muxertest.HCTerminal{Address: "t-bg", Name: "bg-worker", Cwd: dirB, State: "live", Status: &muxertest.HCStatus{State: "working"}},
 		)
 		t.Cleanup(muxer.Close)
 		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
@@ -757,13 +758,14 @@ func TestSampleMuxerTabsWorkspaceAndCwd(t *testing.T) {
 		obs.now = func() time.Time { return now }
 		snap := obs.buildSnapshot(tabs)
 		if len(snap) != 2 {
-			t.Fatalf("len(snap) = %d, want 2: %+v", len(snap), snap)
+			t.Fatalf("len(snap) = %d, want 2 (unlabeled worker hidden): %+v", len(snap), snap)
 		}
-		if snap[0].Workspace != "" || snap[0].WorkspaceLabel != "" || snap[0].Cwd != wantA || snap[0].CwdLabel != filepath.Base(dirA) {
-			t.Errorf("snap[0] = %+v, want empty workspace and cwd=(%q, %q)", snap[0], wantA, filepath.Base(dirA))
+		wantWSLabel := filepath.Base(dirA)
+		if snap[0].Workspace != "sp1" || snap[0].WorkspaceLabel != wantWSLabel || snap[0].Cwd != wantA || snap[0].CwdLabel != "" {
+			t.Errorf("snap[0] = %+v, want workspace=(sp1, %q) and cwd=(%q, \"\")", snap[0], wantWSLabel, wantA)
 		}
-		if snap[1].Workspace != "" || snap[1].WorkspaceLabel != "" || snap[1].Cwd != wantB || snap[1].CwdLabel != filepath.Base(dirB) {
-			t.Errorf("snap[1] = %+v, want empty workspace and cwd=(%q, %q)", snap[1], wantB, filepath.Base(dirB))
+		if snap[1].Workspace != "sp1" || snap[1].WorkspaceLabel != wantWSLabel || snap[1].Cwd != wantB || snap[1].CwdLabel != filepath.Base(dirB) {
+			t.Errorf("snap[1] = %+v, want workspace=(sp1, %q) and cwd=(%q, %q)", snap[1], wantWSLabel, wantB, filepath.Base(dirB))
 		}
 	})
 
