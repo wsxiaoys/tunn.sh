@@ -28,6 +28,73 @@ type roomDelta struct {
 	changed  bool
 }
 
+func timePtrEqual(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
+}
+
+// mergeRoomDeltas combines a pre-mutation expiry prune delta with the
+// mutation's own delta. Any key claimed by fnDelta is removed from release so
+// same-room re-enrollment of an expired key never deletes its index entry.
+func mergeRoomDeltas(pruneDelta, fnDelta roomDelta) roomDelta {
+	if !pruneDelta.changed {
+		return fnDelta
+	}
+	merged := roomDelta{
+		claim:    slices.Clone(fnDelta.claim),
+		dropPush: slices.Clone(fnDelta.dropPush),
+		changed:  pruneDelta.changed || fnDelta.changed,
+	}
+	var release []string
+	for _, k := range pruneDelta.release {
+		if !slices.Contains(fnDelta.claim, k) {
+			release = append(release, k)
+		}
+	}
+	for _, k := range fnDelta.release {
+		if !slices.Contains(fnDelta.claim, k) && !slices.Contains(release, k) {
+			release = append(release, k)
+		}
+	}
+	merged.release = release
+	return merged
+}
+
+// pruneExpiredNodes removes all nodes with n.Expired(now) from r.Nodes and
+// returns the pruned nodes plus a delta releasing each removed node's key when
+// it is not also a Device in r.
+func (r *Room) pruneExpiredNodes(now time.Time) ([]Node, roomDelta) {
+	hasExpired := false
+	for _, n := range r.Nodes {
+		if n.Expired(now) {
+			hasExpired = true
+			break
+		}
+	}
+	if !hasExpired {
+		return nil, roomDelta{}
+	}
+	pruned := make([]Node, 0, len(r.Nodes))
+	kept := make([]Node, 0, len(r.Nodes))
+	for _, n := range r.Nodes {
+		if n.Expired(now) {
+			pruned = append(pruned, n.clone())
+		} else {
+			kept = append(kept, n)
+		}
+	}
+	r.Nodes = kept
+	var release []string
+	for _, n := range pruned {
+		if !r.HasKey(n.Key) {
+			release = append(release, n.Key)
+		}
+	}
+	return pruned, roomDelta{release: release, changed: true}
+}
+
 func sortDevices(ds []Device) {
 	sort.Slice(ds, func(i, j int) bool { return ds[i].Name < ds[j].Name })
 }
@@ -86,6 +153,54 @@ func (r *Room) ensureOIDCRule(rule OIDCRule) (roomDelta, error) {
 	r.OIDC = append(r.OIDC, added)
 	sortOIDCRules(r.OIDC)
 	return roomDelta{changed: true}, nil
+}
+
+func prepareAddOIDCRule(rule OIDCRule, now time.Time) (OIDCRule, error) {
+	if err := validateName(rule.Name); err != nil {
+		return OIDCRule{}, err
+	}
+	rule.Issuer = strings.TrimSpace(rule.Issuer)
+	if rule.Issuer == "" {
+		return OIDCRule{}, errors.New("store: oidc rule issuer is required")
+	}
+	if len(rule.Claims) == 0 {
+		rule.Claims = nil
+	} else {
+		rule.Claims = maps.Clone(rule.Claims)
+	}
+	if rule.Added.IsZero() {
+		rule.Added = now
+	}
+	return rule, nil
+}
+
+func (r *Room) addOIDCRule(rule OIDCRule) (OIDCRule, roomDelta, error) {
+	for _, existing := range r.OIDC {
+		if existing.Name == rule.Name {
+			return OIDCRule{}, roomDelta{}, ErrNameTaken
+		}
+	}
+	added := rule
+	added.Claims = maps.Clone(rule.Claims)
+	r.OIDC = append(r.OIDC, added)
+	sortOIDCRules(r.OIDC)
+	ret := added
+	ret.Claims = maps.Clone(added.Claims)
+	return ret, roomDelta{changed: true}, nil
+}
+
+func (r *Room) removeOIDCRule(name string) (OIDCRule, roomDelta, error) {
+	idx := slices.IndexFunc(r.OIDC, func(rule OIDCRule) bool { return rule.Name == name })
+	if idx < 0 {
+		return OIDCRule{}, roomDelta{}, ErrNoMember
+	}
+	removed := r.OIDC[idx]
+	removed.Claims = maps.Clone(removed.Claims)
+	r.OIDC = slices.Delete(r.OIDC, idx, idx+1)
+	if len(r.OIDC) == 0 {
+		r.OIDC = nil
+	}
+	return removed, roomDelta{changed: true}, nil
 }
 
 func validateName(name string) error {
@@ -263,6 +378,7 @@ type addNodeInput struct {
 	upstream              string
 	suffixOnClash         bool
 	rotateMatchingHostKey bool
+	expiresAt             *time.Time
 }
 
 // prepareAddNode normalizes keyLine and validates name when given.
@@ -304,6 +420,10 @@ func prepareEnrollNode(keyLine string, opts EnrollNodeOptions) (addNodeInput, er
 	in.upstream = opts.Upstream
 	in.suffixOnClash = opts.SuffixOnClash
 	in.rotateMatchingHostKey = opts.RotateMatchingHostKey
+	if opts.ExpiresAt != nil {
+		t := opts.ExpiresAt.UTC()
+		in.expiresAt = &t
+	}
 	return in, nil
 }
 
@@ -353,7 +473,7 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 		upstream = upstream + "/" + upstreamName
 	}
 
-	n := Node{Name: name, Key: in.key, HostKey: in.hostKey, Restricted: in.restricted, Upstream: upstream, Added: now}
+	n := Node{Name: name, Key: in.key, HostKey: in.hostKey, Restricted: in.restricted, Upstream: upstream, Added: now, ExpiresAt: cloneTimePtr(in.expiresAt)}
 	r.Nodes = append(r.Nodes, n)
 	sortNodes(r.Nodes)
 
@@ -361,7 +481,7 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 	if keyOwner == "" {
 		claim = []string{in.key}
 	}
-	return n, roomDelta{claim: claim, changed: true}, nil
+	return n.clone(), roomDelta{claim: claim, changed: true}, nil
 }
 
 // enrollNode enrolls in's key as a node of r: idempotent no-op if already a
@@ -378,12 +498,20 @@ func (r *Room) enrollNode(in addNodeInput, keyOwner string, now time.Time) (Enro
 	if keyOwner == r.ID {
 		if idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Key == in.key }); idx >= 0 {
 			n := r.Nodes[idx]
+			changed := false
 			if n.HostKey == "" && in.hostKey != "" {
 				n.HostKey = in.hostKey
-				r.Nodes[idx] = n
-				return EnrollNodeResult{Node: n}, roomDelta{changed: true}, nil
+				changed = true
 			}
-			return EnrollNodeResult{Node: n}, roomDelta{}, nil
+			if !timePtrEqual(n.ExpiresAt, in.expiresAt) {
+				n.ExpiresAt = cloneTimePtr(in.expiresAt)
+				changed = true
+			}
+			if changed {
+				r.Nodes[idx] = n
+				return EnrollNodeResult{Node: n.clone()}, roomDelta{changed: true}, nil
+			}
+			return EnrollNodeResult{Node: n.clone()}, roomDelta{}, nil
 		}
 	}
 	if in.rotateMatchingHostKey && in.hostKey != "" && in.hostKey == in.key {
@@ -428,6 +556,10 @@ func (r *Room) rotateMatchedHostKeyNode(idx int, in addNodeInput, newKeyOwner st
 		n.HostKey = in.key
 		r.Nodes[idx] = n
 	}
+	if !timePtrEqual(n.ExpiresAt, in.expiresAt) {
+		n.ExpiresAt = cloneTimePtr(in.expiresAt)
+		r.Nodes[idx] = n
+	}
 	if renamed {
 		n.Name = in.name
 		r.Nodes[idx] = n
@@ -437,7 +569,7 @@ func (r *Room) rotateMatchedHostKeyNode(idx int, in addNodeInput, newKeyOwner st
 			sortDevices(r.Devices)
 		}
 	}
-	return EnrollNodeResult{Node: n, RotatedFrom: oldNode.Key}, delta, nil
+	return EnrollNodeResult{Node: n.clone(), RotatedFrom: oldNode.Key}, delta, nil
 }
 
 // enrollNodeAtRev enforces expectedRev (when > 0) before enrolling in's key.

@@ -900,3 +900,112 @@ func TestRedisEnrollNodeRotateMatchingHostKeyAndIndex(t *testing.T) {
 		t.Fatalf("Cache.Lookup(hostKeyB) = (%+v, %v, %v), want workstation-b-renamed", lr, ok, err)
 	}
 }
+
+func TestRedisNodeExpiryFilterReEnrollAndPrune(t *testing.T) {
+	t.Parallel()
+	mr, s := newRedis(t)
+
+	admin := newKey(t)
+	dualKey := newKey(t)
+	ephKey := newKey(t)
+
+	room, err := s.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddDevice(room.ID, dualKey, "laptop"); err != nil {
+		t.Fatal(err)
+	}
+
+	past := time.Now().UTC().Add(-time.Minute)
+	future := time.Now().UTC().Add(time.Hour)
+
+	if _, err := s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
+		Name:      "ci-1",
+		ExpiresAt: &past,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-time filtering hides expired node even while key index still exists.
+	if !mr.Exists(redisKeyKey(ephKey)) {
+		t.Fatal("expected tunn:key:<ephKey> to exist before prune")
+	}
+	if res, ok, err := s.Lookup(ephKey); err != nil || ok {
+		t.Fatalf("Redis.Lookup(expired) = (%+v, %v, %v), want miss", res, ok, err)
+	}
+	rSnap, ok, err := s.Room(room.ID)
+	if err != nil || !ok {
+		t.Fatalf("Redis.Room: (%v, %v)", ok, err)
+	}
+	if _, found := rSnap.Node("ci-1"); found {
+		t.Fatalf("Redis.Room exposed expired node: %+v", rSnap.Nodes)
+	}
+
+	// Same-room re-enroll of expired ephKey must NOT delete tunn:key:<ephKey>.
+	reRes, err := s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
+		Name:      "ci-1",
+		ExpiresAt: &future,
+	})
+	if err != nil {
+		t.Fatalf("Redis same-room re-enroll expired key: %v", err)
+	}
+	if reRes.Node.ExpiresAt == nil || !reRes.Node.ExpiresAt.Equal(future) {
+		t.Fatalf("re-enrolled ExpiresAt = %v, want %v", reRes.Node.ExpiresAt, future)
+	}
+	if got, err := mr.Get(redisKeyKey(ephKey)); err != nil || got != room.ID {
+		t.Fatalf("tunn:key:<ephKey> after re-enroll = (%q, %v), want %q", got, err, room.ID)
+	}
+	if res, ok, err := s.Lookup(ephKey); err != nil || !ok || !res.IsNode() || res.Node.Name != "ci-1" {
+		t.Fatalf("Redis.Lookup(re-enrolled) = (%+v, %v, %v)", res, ok, err)
+	}
+
+	// PruneExpiredNodes releases non-device expired key, preserves dual-role device key,
+	// and is idempotent.
+	shortTTL := time.Now().UTC().Add(40 * time.Millisecond)
+	if _, err := s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
+		Name:      "ci-1",
+		ExpiresAt: &shortTTL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnrollNode(room.ID, dualKey, EnrollNodeOptions{
+		Name:      "laptop",
+		ExpiresAt: &shortTTL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	// Dual-role key returns Device with Node == nil before prune.
+	dualRes, dualOK, err := s.Lookup(dualKey)
+	if err != nil || !dualOK || !dualRes.IsDevice() || dualRes.IsNode() {
+		t.Fatalf("Redis.Lookup(dual expired) = (%+v, %v, %v), want Device-only", dualRes, dualOK, err)
+	}
+
+	rPre, _, _ := s.Room(room.ID)
+	pruned, err := s.PruneExpiredNodes(room.ID)
+	if err != nil || len(pruned) != 2 {
+		t.Fatalf("Redis.PruneExpiredNodes = (%+v, %v), want 2", pruned, err)
+	}
+	if mr.Exists(redisKeyKey(ephKey)) {
+		t.Fatal("tunn:key:<ephKey> still exists after prune")
+	}
+	if got, err := mr.Get(redisKeyKey(dualKey)); err != nil || got != room.ID {
+		t.Fatalf("tunn:key:<dualKey> after prune = (%q, %v), want %q", got, err, room.ID)
+	}
+	rPost, _, _ := s.Room(room.ID)
+	if rPost.Rev != rPre.Rev+1 {
+		t.Fatalf("Rev after prune = %d, want %d", rPost.Rev, rPre.Rev+1)
+	}
+
+	// Second prune is a no-op and does not bump Rev.
+	pruned2, err := s.PruneExpiredNodes(room.ID)
+	if err != nil || len(pruned2) != 0 {
+		t.Fatalf("second Redis.PruneExpiredNodes = (%+v, %v), want empty", pruned2, err)
+	}
+	rPost2, _, _ := s.Room(room.ID)
+	if rPost2.Rev != rPost.Rev {
+		t.Fatalf("second prune bumped Rev from %d to %d", rPost.Rev, rPost2.Rev)
+	}
+}

@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/alicebob/miniredis/v2"
 )
 
 func TestLocalOIDCRuleCloneSortAndEnsure(t *testing.T) {
@@ -307,5 +309,176 @@ func TestRedisAndCacheOIDC(t *testing.T) {
 	ok, err = cache.ClaimOIDCJTI("jti-cross-edge", 30*time.Second)
 	if err != nil || !ok {
 		t.Fatalf("ClaimOIDCJTI after TTL expiry = (%v, %v), want (true, nil)", ok, err)
+	}
+}
+
+func TestLocalAddAndRemoveOIDCRule(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid names must fail with ErrBadName.
+	for _, bad := range []string{"", "Bad Name", "-leading", "trailing-", "UPPER", " spaced "} {
+		if _, err := s.AddOIDCRule(room.ID, OIDCRule{Name: bad, Issuer: "https://issuer.example"}); !errors.Is(err, ErrBadName) {
+			t.Errorf("AddOIDCRule(name=%q) = %v, want ErrBadName", bad, err)
+		}
+	}
+	if _, err := s.AddOIDCRule(room.ID, OIDCRule{Name: "ci", Issuer: "   "}); err == nil {
+		t.Fatal("empty issuer accepted by AddOIDCRule")
+	}
+	if _, err := s.AddOIDCRule("no-such-room", OIDCRule{Name: "ci", Issuer: "https://issuer.example"}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("AddOIDCRule(missing room) = %v, want ErrNoRoom", err)
+	}
+	if _, err := s.RemoveOIDCRule("no-such-room", "ci"); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("RemoveOIDCRule(missing room) = %v, want ErrNoRoom", err)
+	}
+	if _, err := s.RemoveOIDCRule(room.ID, "missing"); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("RemoveOIDCRule(missing rule) = %v, want ErrNoMember", err)
+	}
+
+	// Pre-seed an auto-bound rule via EnsureOIDCRule ("rig" and "now").
+	if err := s.EnsureOIDCRule(room.ID, OIDCRule{Name: "rig", Issuer: "https://rig.example"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureOIDCRule(room.ID, OIDCRule{Name: "now", Issuer: "https://now.example"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// AddOIDCRule must never silently overwrite "rig", "now", or any existing rule.
+	for _, dup := range []string{"rig", "now"} {
+		if _, err := s.AddOIDCRule(room.ID, OIDCRule{Name: dup, Issuer: "https://other.example"}); !errors.Is(err, ErrNameTaken) {
+			t.Fatalf("AddOIDCRule(dup %q) = %v, want ErrNameTaken", dup, err)
+		}
+	}
+
+	// Adding a rule with a different name but identical Issuer+Claims MUST succeed
+	// (never silently no-op like EnsureOIDCRule).
+	claims := map[string]string{"repository": "org/app"}
+	added1, err := s.AddOIDCRule(room.ID, OIDCRule{
+		Name:   "zeta-ci",
+		Issuer: "https://token.actions.githubusercontent.com",
+		Claims: claims,
+	})
+	if err != nil {
+		t.Fatalf("AddOIDCRule(zeta-ci): %v", err)
+	}
+	claims["repository"] = "mutated-input"
+	added1.Claims["repository"] = "mutated-output"
+
+	added2, err := s.AddOIDCRule(room.ID, OIDCRule{
+		Name:   "alpha-ci",
+		Issuer: "https://token.actions.githubusercontent.com",
+		Claims: map[string]string{"repository": "org/app"},
+	})
+	if err != nil {
+		t.Fatalf("AddOIDCRule(alpha-ci): %v", err)
+	}
+	if added2.Name != "alpha-ci" || added2.Added.IsZero() {
+		t.Fatalf("added2 = %+v", added2)
+	}
+
+	// Duplicate name with identical Issuer+Claims still returns ErrNameTaken.
+	if _, err := s.AddOIDCRule(room.ID, OIDCRule{
+		Name:   "alpha-ci",
+		Issuer: "https://token.actions.githubusercontent.com",
+		Claims: map[string]string{"repository": "org/app"},
+	}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("AddOIDCRule(duplicate alpha-ci) = %v, want ErrNameTaken", err)
+	}
+
+	r, ok, err := s.Room(room.ID)
+	if err != nil || !ok {
+		t.Fatalf("Room: (%v, %v)", ok, err)
+	}
+	// Sorted by Name: alpha-ci, now, rig, zeta-ci.
+	if len(r.OIDC) != 4 || r.OIDC[0].Name != "alpha-ci" || r.OIDC[1].Name != "now" || r.OIDC[2].Name != "rig" || r.OIDC[3].Name != "zeta-ci" {
+		t.Fatalf("OIDC not sorted: %+v", r.OIDC)
+	}
+	if r.OIDC[3].Claims["repository"] != "org/app" {
+		t.Fatalf("zeta-ci claims aliased: %+v", r.OIDC[3].Claims)
+	}
+
+	// RemoveOIDCRule removes by name, bumps Rev, and returns ErrNoMember on repeat.
+	revBefore := r.Rev
+	removed, err := s.RemoveOIDCRule(room.ID, "zeta-ci")
+	if err != nil {
+		t.Fatalf("RemoveOIDCRule: %v", err)
+	}
+	if removed.Name != "zeta-ci" || removed.Claims["repository"] != "org/app" {
+		t.Fatalf("removed = %+v", removed)
+	}
+	rAfter, _, _ := s.Room(room.ID)
+	if rAfter.Rev != revBefore+1 || len(rAfter.OIDC) != 3 {
+		t.Fatalf("after RemoveOIDCRule: rev=%d (want %d) oidc=%+v", rAfter.Rev, revBefore+1, rAfter.OIDC)
+	}
+	if _, err := s.RemoveOIDCRule(room.ID, "zeta-ci"); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("second RemoveOIDCRule = %v, want ErrNoMember", err)
+	}
+}
+
+func TestRedisAndCacheAddRemoveOIDCRule(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
+
+	room, err := a.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.deliver(t)
+
+	if err := a.EnsureOIDCRule(room.ID, OIDCRule{Name: "now", Issuer: "https://now.tunn.sh"}); err != nil {
+		t.Fatal(err)
+	}
+	b.deliver(t)
+
+	// Duplicate name ("now") fails with ErrNameTaken and publishes no event.
+	if _, err := a.AddOIDCRule(room.ID, OIDCRule{Name: "now", Issuer: "https://other.example"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("AddOIDCRule(dup now) = %v, want ErrNameTaken", err)
+	}
+
+	added, err := a.AddOIDCRule(room.ID, OIDCRule{
+		Name:   "github-ci",
+		Issuer: "https://token.actions.githubusercontent.com",
+		Claims: map[string]string{"repository": "org/repo"},
+	})
+	if err != nil {
+		t.Fatalf("AddOIDCRule: %v", err)
+	}
+	if added.Name != "github-ci" {
+		t.Fatalf("added = %+v", added)
+	}
+	evAdd := b.deliver(t)
+	if evAdd.Room != room.ID || evAdd.Rev != 3 {
+		t.Fatalf("AddOIDCRule event = %+v, want room=%s rev=3", evAdd, room.ID)
+	}
+	br, ok, err := b.Room(room.ID)
+	if err != nil || !ok || len(br.OIDC) != 2 || br.OIDC[0].Name != "github-ci" || br.OIDC[1].Name != "now" {
+		t.Fatalf("edge B Room after AddOIDCRule = (%+v, %v, %v)", br.OIDC, ok, err)
+	}
+
+	removed, err := a.RemoveOIDCRule(room.ID, "github-ci")
+	if err != nil {
+		t.Fatalf("RemoveOIDCRule: %v", err)
+	}
+	if removed.Name != "github-ci" {
+		t.Fatalf("removed = %+v", removed)
+	}
+	evRem := b.deliver(t)
+	if evRem.Room != room.ID || evRem.Rev != 4 {
+		t.Fatalf("RemoveOIDCRule event = %+v, want room=%s rev=4", evRem, room.ID)
+	}
+	br2, ok, err := b.Room(room.ID)
+	if err != nil || !ok || len(br2.OIDC) != 1 || br2.OIDC[0].Name != "now" {
+		t.Fatalf("edge B Room after RemoveOIDCRule = (%+v, %v, %v)", br2.OIDC, ok, err)
+	}
+	if _, err := a.RemoveOIDCRule(room.ID, "github-ci"); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("second RemoveOIDCRule = %v, want ErrNoMember", err)
 	}
 }

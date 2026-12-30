@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -89,11 +90,13 @@ func (c *Cache) Room(id string) (Room, bool, error) {
 	}
 	seq := c.seq
 	c.mu.Unlock()
-	r, ok, err := c.Redis.Room(id)
-	if ok {
-		c.warm(r, seq)
+	raw, ok, err := c.Redis.roomRaw(id)
+	if err != nil || !ok {
+		return Room{}, false, err
 	}
-	return r, ok, err
+	c.warm(raw, seq)
+	filtered, _ := raw.filterExpiredNodes(time.Now())
+	return filtered, true, nil
 }
 
 // Lookup finds the room and membership for key from RAM while the cache is live,
@@ -101,24 +104,35 @@ func (c *Cache) Room(id string) (Room, bool, error) {
 // index) or any call when the cache is not live reads through to Redis, so
 // it fails closed with store.ErrUnavailable while Redis is down.
 func (c *Cache) Lookup(key string) (LookupResult, bool, error) {
+	now := time.Now()
 	c.mu.Lock()
 	if c.live {
 		if id, ok := c.keys[key]; ok {
-			if cached, hit := c.get(id); hit {
-				if res, ok := lookupInRoom(cached, key); ok {
+			if e, hit := c.rooms[id]; hit {
+				raw := e.Value.(*Room)
+				cached, _ := c.getAt(id, now)
+				if res, ok := lookupInRoom(cached, key, now); ok {
 					c.mu.Unlock()
 					return res, true, nil
+				}
+				if nd, found := raw.NodeByKey(key); found && nd.Expired(now) {
+					c.mu.Unlock()
+					return LookupResult{}, false, nil
 				}
 			}
 		}
 	}
 	seq := c.seq
 	c.mu.Unlock()
-	res, ok, err := c.Redis.Lookup(key)
-	if ok {
-		c.warm(res.Room, seq)
+	raw, err := c.Redis.lookupRoomRaw(key)
+	if err != nil || raw == nil {
+		return LookupResult{}, false, err
 	}
-	return res, ok, err
+	res, ok := lookupInRoom(*raw, key, time.Now())
+	if ok || raw.HasKey(key) {
+		c.warm(*raw, seq)
+	}
+	return res, ok, nil
 }
 
 // LookupAuthoritative reads key directly from Redis, bypassing the RAM cache
@@ -289,14 +303,20 @@ func (c *Cache) warm(r Room, seq uint64) {
 	}
 }
 
-// get returns a copy of cached room id and marks it recently used.
+// get returns a copy of cached room id with expired nodes filtered out and
+// marks it recently used.
 func (c *Cache) get(id string) (Room, bool) {
+	return c.getAt(id, time.Now())
+}
+
+func (c *Cache) getAt(id string, now time.Time) (Room, bool) {
 	e, ok := c.rooms[id]
 	if !ok {
 		return Room{}, false
 	}
 	c.lru.MoveToFront(e)
-	return e.Value.(*Room).clone(), true
+	r, _ := e.Value.(*Room).clone().filterExpiredNodes(now)
+	return r, true
 }
 
 // cachedRev is cached room id's revision, 0 if it is not cached.

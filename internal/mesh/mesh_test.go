@@ -1945,3 +1945,240 @@ func TestEnrollNodeRotateMatchingHostKey(t *testing.T) {
 		}
 	})
 }
+
+type staticExpiredAuthStore struct {
+	store.Store
+	room store.Room
+	node store.Node
+}
+
+func (s *staticExpiredAuthStore) LookupAuthoritative(key string) (store.LookupResult, bool, error) {
+	if key == s.node.Key {
+		n := s.node
+		return store.LookupResult{Room: s.room, Node: &n}, true, nil
+	}
+	return s.Store.Lookup(key)
+}
+
+func TestMeshNodeExpiryServeTimerAndPrune(t *testing.T) {
+	t.Parallel()
+
+	t.Run("already_expired_at_authoritative_check_returns_ErrNodeExpired", func(t *testing.T) {
+		t.Parallel()
+		st, err := store.Open("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		admin, nodeKey := newKey(t), newKey(t)
+		room, err := st.CreateRoom(admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().UTC().Add(time.Minute)
+		enr, err := st.EnrollNode(room.ID, nodeKey, store.EnrollNodeOptions{
+			Name:      "ci-past",
+			ExpiresAt: &future,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate clock crossing ExpiresAt right as lookupAuthoritative returns.
+		past := time.Now().UTC().Add(-time.Second)
+		expNode := enr.Node
+		expNode.ExpiresAt = &past
+		rSnap, _, _ := st.Room(room.ID)
+		wrap := &staticExpiredAuthStore{Store: st, room: rSnap, node: expNode}
+		m := New(wrap)
+
+		a, b := net.Pipe()
+		done := make(chan error, 1)
+		go func() { done <- m.Serve(a, nodeKey, "") }()
+		cfg := yamux.DefaultConfig()
+		cfg.LogOutput = io.Discard
+		sess, err := yamux.Client(b, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sess.Close() })
+		stream, err := sess.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctrl := proto.NewConn(stream)
+		if err := ctrl.Send(proto.Msg{
+			Type: proto.TypeHello, Version: proto.Version,
+			Platform: "linux/amd64", Streams: []string{proto.StreamSSH},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		msg, err := ctrl.Recv()
+		if err != nil || msg.Type != proto.TypeError || msg.Error != ErrNodeExpired.Error() {
+			t.Fatalf("ctrl.Recv = (%+v, %v), want TypeError(%q)", msg, err, ErrNodeExpired.Error())
+		}
+		select {
+		case serr := <-done:
+			if !errors.Is(serr, ErrNodeExpired) {
+				t.Fatalf("Serve err = %v, want ErrNodeExpired", serr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not return")
+		}
+	})
+
+	t.Run("live_expiry_timer_kicks_and_prunes_with_syncKeys_and_changed", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		peer := connectNode(t, f.m, f.gpu)
+
+		roomChanges := make(chan string, 16)
+		f.m.OnRoomChanged(func(roomID string) {
+			select {
+			case roomChanges <- roomID:
+			default:
+			}
+		})
+
+		ephKey := newKey(t)
+		exp := time.Now().UTC().Add(150 * time.Millisecond)
+		if _, err := f.m.EnrollNode(f.room, ephKey, store.EnrollNodeOptions{
+			Name:      "ci-job",
+			ExpiresAt: &exp,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Drain peer's TypeKeys + roomChanged from EnrollNode.
+		kPre := recvUntilType(t, peer.ctrl, proto.TypeKeys)
+		if !sameKeys(kPre.AuthorizedKeys, f.admin, f.mac, f.cpu, ephKey) {
+			t.Fatalf("peer pre-expiry AuthorizedKeys = %v, want ephKey included", kPre.AuthorizedKeys)
+		}
+		for len(roomChanges) > 0 {
+			<-roomChanges
+		}
+
+		detach := f.m.AttachSSH(ephKey)
+		detach()
+		ephSess := connectHello(t, f.m, ephKey, proto.Msg{
+			Type: proto.TypeHello, Platform: "linux/amd64", Shell: "herdr",
+			Note:    "ephemeral ci box",
+			Streams: []string{proto.StreamSSH},
+		})
+		if ephSess.w.Type != proto.TypeWelcome {
+			t.Fatalf("eph welcome = %+v", ephSess.w)
+		}
+
+		// Wait for expiry timer to kick ephSess with ErrNodeExpired.
+		kickMsg := recvUntilType(t, ephSess.ctrl, proto.TypeError)
+		if kickMsg.Error != ErrNodeExpired.Error() {
+			t.Fatalf("kick error = %q, want %q", kickMsg.Error, ErrNodeExpired.Error())
+		}
+		select {
+		case <-ephSess.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expired node Serve did not exit")
+		}
+
+		// Peer receives refreshed TypeKeys excluding ephKey.
+		kPost := recvUntilType(t, peer.ctrl, proto.TypeKeys)
+		if !sameKeys(kPost.AuthorizedKeys, f.admin, f.mac, f.cpu) {
+			t.Fatalf("peer post-expiry AuthorizedKeys = %v, want [admin, mac, cpu]", kPost.AuthorizedKeys)
+		}
+
+		// OnRoomChanged fired from PruneExpiredNodes.
+		select {
+		case id := <-roomChanges:
+			if id != f.room {
+				t.Fatalf("roomChanged = %q, want %q", id, f.room)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("OnRoomChanged did not fire after expiry prune")
+		}
+
+		// Cached note and SSHSeen cleared for non-device expired node.
+		waitFor(t, "note and seen dropped", func() bool {
+			_, last := f.m.SSHSeen(ephKey)
+			return f.m.LastNotes([]string{ephKey})[ephKey] == "" && last.IsZero()
+		})
+		if _, err := f.m.Resolve(f.admin, "ci-job"); !errors.Is(err, ErrUnknownNode) {
+			t.Fatalf("Resolve(expired ci-job) = %v, want ErrUnknownNode", err)
+		}
+	})
+
+	t.Run("read_time_resolve_callerkeys_reachable_and_dual_prune", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		past := time.Now().UTC().Add(-time.Second)
+
+		// CallerKeys and Reachable ignore expired nodes even on a raw Room value.
+		expNode := store.Node{Name: "old-ci", Key: newKey(t), ExpiresAt: &past}
+		rRaw := store.Room{
+			ID:      f.room,
+			Devices: []store.Device{{Name: "admin", Key: f.admin}},
+			Nodes:   []store.Node{{Name: "gpu", Key: f.gpu}, expNode},
+		}
+		if keys := CallerKeys(rRaw, store.Node{Name: "gpu", Key: f.gpu}); !sameKeys(keys, f.admin) {
+			t.Fatalf("CallerKeys included expired node: %v", keys)
+		}
+		if reach := Reachable(rRaw, store.LookupResult{Device: &rRaw.Devices[0]}); len(reach) != 1 || reach[0].Name != "gpu" {
+			t.Fatalf("Reachable included expired node: %+v", reach)
+		}
+
+		// Dual-role device+expired-node preserves SSHSeen on Mesh.PruneExpiredNodes.
+		detach := f.m.AttachSSH(f.admin)
+		detach()
+		shortTTL := time.Now().UTC().Add(30 * time.Millisecond)
+		if _, err := f.m.EnrollNode(f.room, f.admin, store.EnrollNodeOptions{
+			Name:      "admin-node",
+			ExpiresAt: &shortTTL,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if _, err := f.m.Resolve(f.admin, "admin-node"); !errors.Is(err, ErrUnknownNode) {
+			t.Fatalf("Resolve(expired admin-node) = %v, want ErrUnknownNode", err)
+		}
+		pruned, err := f.m.PruneExpiredNodes(f.room)
+		if err != nil || len(pruned) != 1 || pruned[0].Key != f.admin {
+			t.Fatalf("Mesh.PruneExpiredNodes = (%+v, %v)", pruned, err)
+		}
+		if _, last := f.m.SSHSeen(f.admin); last.IsZero() {
+			t.Fatal("dual-role device SSHSeen was dropped by PruneExpiredNodes")
+		}
+	})
+}
+
+func TestMeshAddRemoveOIDCRuleNotifiesWatchers(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	changes := make(chan string, 8)
+	f.m.OnRoomChanged(func(roomID string) { changes <- roomID })
+
+	added, err := f.m.AddOIDCRule(f.room, store.OIDCRule{
+		Name:   "gh-actions",
+		Issuer: "https://token.actions.githubusercontent.com",
+		Claims: map[string]string{"repository": "org/repo"},
+	})
+	if err != nil || added.Name != "gh-actions" {
+		t.Fatalf("Mesh.AddOIDCRule = (%+v, %v)", added, err)
+	}
+	select {
+	case id := <-changes:
+		if id != f.room {
+			t.Fatalf("changed room = %q, want %q", id, f.room)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("AddOIDCRule did not trigger OnRoomChanged")
+	}
+
+	removed, err := f.m.RemoveOIDCRule(f.room, "gh-actions")
+	if err != nil || removed.Name != "gh-actions" {
+		t.Fatalf("Mesh.RemoveOIDCRule = (%+v, %v)", removed, err)
+	}
+	select {
+	case id := <-changes:
+		if id != f.room {
+			t.Fatalf("changed room = %q, want %q", id, f.room)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RemoveOIDCRule did not trigger OnRoomChanged")
+	}
+}
