@@ -1389,7 +1389,6 @@ func TestUpRewritePromptAndOpenRedirectValidation(t *testing.T) {
 
 	rt := &upRuntime{
 		addr:    "127.0.0.1:22879",
-		port:    22879,
 		prompts: make(map[string]rewritePrompt),
 	}
 
@@ -1889,7 +1888,7 @@ func TestHandlePingGetPostAndDedupe(t *testing.T) {
 		}, nil
 	}
 
-	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{PingRun: pingFn})
+	rt := newUpRuntime("127.0.0.1:22879", nil, "tunn.sh", "", false, io.Discard, false, daemonDeps{PingRun: pingFn})
 	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildMux()
 
 	// Initial GET returns empty results map.
@@ -1978,7 +1977,7 @@ func TestHandlePingValidationAndErrors(t *testing.T) {
 		return ping.PingResult{}, errors.New("target offline")
 	}
 
-	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{PingRun: pingFn})
+	rt := newUpRuntime("127.0.0.1:22879", nil, "tunn.sh", "", false, io.Discard, false, daemonDeps{PingRun: pingFn})
 	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildMux()
 
 	badBodies := []string{
@@ -2021,8 +2020,8 @@ func TestStatusReportIncludesNotesPathAndSessions(t *testing.T) {
 	tracker.EnsureWritten()
 	defer tracker.Close()
 
-	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{})
-	rep := buildStatusReport(rt.deviceStatus())
+	rt := newUpRuntime("127.0.0.1:22879", nil, "tunn.sh", "", false, io.Discard, false, daemonDeps{})
+	rep := buildStatusReport(rt.deviceStatus(node.DaemonStatus{}))
 
 	wantNotes := filepath.Join(cfgDir, "NOTES.md")
 	if rep.NotesPath != wantNotes {
