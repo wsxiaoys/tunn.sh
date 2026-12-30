@@ -415,7 +415,11 @@ type inProcResumePunch struct {
 }
 
 func (p *inProcResumePunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
-	p.dl.HandlePunch(p.ctx, req)
+	// Register only the one-time token: this loopback-only spliceStdio test
+	// advertises 127.0.0.1 exclusively, so omit caller NIC candidates to avoid
+	// spraying competing prflx QUIC handshakes whose canceled losers pile up
+	// in the listener's 64-slot unauthenticated handshake cap during 70 rapid iters.
+	p.dl.HandlePunch(p.ctx, link.PunchReq{Token: req.Token})
 	return link.PunchResp{
 		OK:         true,
 		HostKey:    p.hostKey,
@@ -425,6 +429,23 @@ func (p *inProcResumePunch) Exchange(req link.PunchReq) (link.PunchResp, error) 
 }
 
 func (p *inProcResumePunch) Close() error { return nil }
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // TestSpliceStdioResumeEndToEndSequentialStdinEOF drives real dial.Dial +
 // spliceStdio against a real listener.Listener (ServerDefaults MaxSessions=64,
@@ -471,13 +492,15 @@ func TestSpliceStdioResumeEndToEndSequentialStdinEOF(t *testing.T) {
 
 	const totalConns = 70
 	for i := range totalConns {
+		var dialLog syncLogBuffer
 		dialCtx, dialCancel := context.WithTimeout(context.Background(), 20*time.Second)
 		conn, err := dial.Dial(dialCtx, dial.Config{
 			Relay:          "relay",
 			Target:         "tinybox.tunn",
 			Port:           "22",
 			StunPrimary:    "off",
-			Log:            io.Discard,
+			Debug:          true,
+			Log:            &dialLog,
 			HeadStart:      8 * time.Second,
 			LANDialTimeout: 10 * time.Second,
 			RelayTransport: relay,
@@ -487,7 +510,8 @@ func TestSpliceStdioResumeEndToEndSequentialStdinEOF(t *testing.T) {
 		})
 		dialCancel()
 		if err != nil {
-			t.Fatalf("iter %d/%d: dial.Dial failed (ResumeSessionCount=%d): %v", i+1, totalConns, dl.ResumeSessionCount(), err)
+			t.Fatalf("iter %d/%d: dial.Dial failed (ResumeSessionCount=%d): %v\ndial log:\n%s",
+				i+1, totalConns, dl.ResumeSessionCount(), err, dialLog.String())
 		}
 		if !dial.IsResumeConn(conn) {
 			_ = conn.Close()
