@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -831,23 +832,11 @@ func TestCleanCandidatesCaps(t *testing.T) {
 	t.Parallel()
 	var in []link.Candidate
 	for i := 0; i < maxCandidates+8; i++ {
-		in = append(in, link.Candidate{Type: "host", Host: "10.1." + itoa(i/256) + "." + itoa(i%256), Port: 2222})
+		in = append(in, link.Candidate{Type: "host", Host: "10.1." + strconv.Itoa(i/256) + "." + strconv.Itoa(i%256), Port: 2222})
 	}
 	if got := cleanCandidates(in); len(got) != maxCandidates {
 		t.Fatalf("cleanCandidates kept %d, want the cap %d", len(got), maxCandidates)
 	}
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	return string(b)
 }
 
 // A resolving caller reads the node's sanitized candidates off the live Node.
