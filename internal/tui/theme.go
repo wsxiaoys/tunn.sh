@@ -15,9 +15,6 @@ type Palette struct {
 	Shine                color.Color // logo shimmer
 	Text, Muted, Subtle  color.Color
 	Good, Warn, Bad      color.Color
-	Down, Up             color.Color
-	DownFrom, DownTo     color.Color
-	UpFrom, UpTo         color.Color
 }
 
 func newPalette(isDark bool) Palette {
@@ -35,12 +32,6 @@ func newPalette(isDark bool) Palette {
 		Good:      ld(c("#00A86B"), c("#04D98B")),
 		Warn:      ld(c("#C98A00"), c("#F5C542")),
 		Bad:       ld(c("#E0245E"), c("#FF5F87")),
-		Down:      ld(c("#0099CC"), c("#00D7FF")),
-		Up:        ld(c("#D6339A"), c("#FF7AC6")),
-		DownFrom:  ld(c("#00A3D9"), c("#00D7FF")),
-		DownTo:    c("#7D56F4"),
-		UpFrom:    ld(c("#F08A24"), c("#FFB86C")),
-		UpTo:      ld(c("#D6339A"), c("#FF5FD2")),
 	}
 }
 
@@ -55,14 +46,11 @@ type Theme struct {
 	Border  lipgloss.Style
 	Text    lipgloss.Style
 	Bold    lipgloss.Style
-	Big     lipgloss.Style
 	Muted   lipgloss.Style
 	Subtle  lipgloss.Style
 	Good    lipgloss.Style
 	Warn    lipgloss.Style
 	Bad     lipgloss.Style
-	Down    lipgloss.Style
-	Up      lipgloss.Style
 	Accent  lipgloss.Style
 	TableHd lipgloss.Style
 }
@@ -78,14 +66,11 @@ func NewTheme(isDark bool) Theme {
 		Border:  s().Foreground(p.Subtle),
 		Text:    s().Foreground(p.Text),
 		Bold:    s().Foreground(p.Text).Bold(true),
-		Big:     s().Foreground(p.Text).Bold(true),
 		Muted:   s().Foreground(p.Muted),
 		Subtle:  s().Foreground(p.Subtle),
 		Good:    s().Foreground(p.Good),
 		Warn:    s().Foreground(p.Warn),
 		Bad:     s().Foreground(p.Bad),
-		Down:    s().Foreground(p.Down).Bold(true),
-		Up:      s().Foreground(p.Up).Bold(true),
 		Accent:  s().Foreground(p.BrandHi).Bold(true),
 		TableHd: s().Foreground(p.Muted).Bold(true),
 	}

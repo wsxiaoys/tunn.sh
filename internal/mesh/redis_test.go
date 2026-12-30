@@ -1518,3 +1518,105 @@ func TestRedisEnrollNodeRotateMatchingHostKeyMultiEdge(t *testing.T) {
 		t.Fatalf("b.LastNotes(hostKey) = %q, want %q", got, "edge-b workstation note")
 	}
 }
+
+func TestRedisRotateNodeKeyMigratesNoteMultiEdge(t *testing.T) {
+	t.Parallel()
+
+	t.Run("offline_rotate_migrates_note_and_deletes_old_key", func(t *testing.T) {
+		t.Parallel()
+		f := newRedisFleet(t)
+		a, b := f.edge(t, "a"), f.edge(t, "b")
+
+		oldKey := f.addNode(t, a, "workstation-a")
+		newKey := newKey(t)
+
+		sess := connectHello(t, b, oldKey, proto.Msg{
+			Type:     proto.TypeHello,
+			Platform: "linux/amd64",
+			Shell:    "herdr",
+			Note:     "edge-b offline cached note",
+			Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		})
+		waitFor(t, "lease registered on b", func() bool {
+			l, ok := leaseOf(t, b, oldKey)
+			return ok && l.EdgeID == "b"
+		})
+		_ = sess.sess.Close()
+		<-sess.done
+
+		if got, err := f.mr.Get(redisNodeNoteKey(oldKey)); err != nil || got != "edge-b offline cached note" {
+			t.Fatalf("pre-rotate redis note = (%q, %v), want %q", got, err, "edge-b offline cached note")
+		}
+
+		nd, err := a.RotateNodeKey(f.room, oldKey, newKey)
+		if err != nil || nd.Key != newKey {
+			t.Fatalf("a.RotateNodeKey = (%+v, %v), want key=%q", nd, err, newKey)
+		}
+
+		if got, err := f.mr.Get(redisNodeNoteKey(newKey)); err != nil || got != "edge-b offline cached note" {
+			t.Fatalf("redis note for newKey = (%q, %v), want %q", got, err, "edge-b offline cached note")
+		}
+		if f.mr.Exists(redisNodeNoteKey(oldKey)) {
+			t.Fatalf("redis note for oldKey still exists")
+		}
+		notes := b.LastNotes([]string{oldKey, newKey})
+		if notes[newKey] != "edge-b offline cached note" || notes[oldKey] != "" {
+			t.Fatalf("b.LastNotes = %+v, want newKey=%q oldKey=\"\"", notes, "edge-b offline cached note")
+		}
+	})
+
+	t.Run("online_type_rotate_key_migrates_note_and_deletes_old_key", func(t *testing.T) {
+		t.Parallel()
+		f := newRedisFleet(t)
+		a, b := f.edge(t, "a"), f.edge(t, "b")
+
+		oldKey := f.addNode(t, a, "workstation-b")
+		newSigner, newKey := newSignerAndKey(t)
+
+		sess := connectHello(t, a, oldKey, proto.Msg{
+			Type:     proto.TypeHello,
+			Platform: "linux/amd64",
+			Shell:    "herdr",
+			Note:     "edge-a online rotated note",
+			Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		})
+		waitFor(t, "lease registered on a", func() bool {
+			l, ok := leaseOf(t, a, oldKey)
+			return ok && l.EdgeID == "a"
+		})
+
+		sig := signRotateKey(t, newSigner, f.room, sess.w.NodeKey, newKey, sess.w.RotateChallenge)
+		if err := sess.ctrl.Send(proto.Msg{
+			Type:      proto.TypeRotateKey,
+			NewKey:    newKey,
+			Challenge: sess.w.RotateChallenge,
+			Sig:       sig,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ack := recvUntilType(t, sess.ctrl, proto.TypeRotateKeyAck)
+		if !ack.OK {
+			t.Fatalf("RotateKeyAck = %+v, want OK=true", ack)
+		}
+
+		if got, err := f.mr.Get(redisNodeNoteKey(newKey)); err != nil || got != "edge-a online rotated note" {
+			t.Fatalf("redis note for newKey = (%q, %v), want %q", got, err, "edge-a online rotated note")
+		}
+		if f.mr.Exists(redisNodeNoteKey(oldKey)) {
+			t.Fatalf("redis note for oldKey still exists")
+		}
+		notes := b.LastNotes([]string{oldKey, newKey})
+		if notes[newKey] != "edge-a online rotated note" || notes[oldKey] != "" {
+			t.Fatalf("b.LastNotes = %+v, want newKey=%q oldKey=\"\"", notes, "edge-a online rotated note")
+		}
+
+		_ = sess.sess.Close()
+		<-sess.done
+		if f.mr.Exists(redisNodeNoteKey(oldKey)) {
+			t.Fatalf("redis note for oldKey reappeared after session close")
+		}
+		if got := b.LastNotes([]string{newKey})[newKey]; got != "edge-a online rotated note" {
+			t.Fatalf("b.LastNotes(newKey) after close = %q, want %q", got, "edge-a online rotated note")
+		}
+	})
+}

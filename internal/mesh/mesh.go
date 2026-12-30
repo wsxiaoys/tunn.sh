@@ -734,24 +734,28 @@ func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
 	if !ok {
 		return
 	}
+	fps := make([]string, 0, len(room.Devices))
 	for _, dev := range room.Devices {
 		fp := dev.Fingerprint()
-		if fp == "" {
+		if fp == "" || env.Keys[fp] == "" {
 			continue
 		}
-		wrappedDEK, ok := env.Keys[fp]
-		if !ok || wrappedDEK == "" {
-			continue
-		}
-		ep, found, err := reg.GetPushEndpoint(fp)
-		if err != nil || !found || ep.Token == "" {
+		fps = append(fps, fp)
+	}
+	if len(fps) == 0 {
+		return
+	}
+	eps := loadPushEndpoints(reg, fps)
+	for _, fp := range fps {
+		ep, found := eps[fp]
+		if !found || ep.Token == "" {
 			continue
 		}
 		trimmed := &proto.AlertEnvelope{
 			ID:   env.ID,
 			CT:   env.CT,
 			Sig:  env.Sig,
-			Keys: map[string]string{fp: wrappedDEK},
+			Keys: map[string]string{fp: env.Keys[fp]},
 		}
 		m.Push.Enqueue(push.Endpoint{
 			FP:       ep.FP,
@@ -782,6 +786,7 @@ func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
 	if !ok {
 		return
 	}
+	fps := make([]string, 0, len(room.Devices))
 	for i := range room.Devices {
 		dev := &room.Devices[i]
 		if !Allowed(dev, nil, targetNode) {
@@ -791,8 +796,15 @@ func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
 		if fp == "" {
 			continue
 		}
-		ep, found, err := reg.GetPushEndpoint(fp)
-		if err != nil || !found || ep.Token == "" {
+		fps = append(fps, fp)
+	}
+	if len(fps) == 0 {
+		return
+	}
+	eps := loadPushEndpoints(reg, fps)
+	for _, fp := range fps {
+		ep, found := eps[fp]
+		if !found || ep.Token == "" {
 			continue
 		}
 		m.Push.EnqueueDismiss(push.Endpoint{

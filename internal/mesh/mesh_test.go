@@ -1934,3 +1934,98 @@ func TestEnrollNodeRotateMatchingHostKey(t *testing.T) {
 		}
 	})
 }
+
+func TestRotateNodeKeyNoteMigration(t *testing.T) {
+	t.Parallel()
+
+	t.Run("offline_rotate_migrates_cached_note_and_deletes_old", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		newKey := newKey(t)
+
+		sess := connectHello(t, f.m, f.mac, proto.Msg{
+			Type:     proto.TypeHello,
+			Platform: "linux/amd64",
+			Shell:    "herdr",
+			Note:     "offline rotate cached note",
+			Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		})
+		_ = sess.sess.Close()
+		<-sess.done
+
+		if got := f.m.LastNotes([]string{f.mac})[f.mac]; got != "offline rotate cached note" {
+			t.Fatalf("pre-rotate LastNotes = %q, want %q", got, "offline rotate cached note")
+		}
+
+		nd, err := f.m.RotateNodeKey(f.room, f.mac, newKey)
+		if err != nil || nd.Key != newKey {
+			t.Fatalf("RotateNodeKey = (%+v, %v), want key=%q", nd, err, newKey)
+		}
+		notes := f.m.LastNotes([]string{f.mac, newKey})
+		if notes[newKey] != "offline rotate cached note" || notes[f.mac] != "" {
+			t.Fatalf("post-rotate LastNotes = %+v, want newKey=%q oldKey=\"\"", notes, "offline rotate cached note")
+		}
+	})
+
+	t.Run("online_api_rotate_falls_back_to_live_node_note", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		newKey := newKey(t)
+
+		_ = connectHello(t, f.m, f.mac, proto.Msg{
+			Type:     proto.TypeHello,
+			Platform: "linux/amd64",
+			Shell:    "herdr",
+			Note:     "live api rotate note",
+			Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		})
+
+		nd, err := f.m.RotateNodeKey(f.room, f.mac, newKey)
+		if err != nil || nd.Key != newKey {
+			t.Fatalf("RotateNodeKey = (%+v, %v), want key=%q", nd, err, newKey)
+		}
+		notes := f.m.LastNotes([]string{f.mac, newKey})
+		if notes[newKey] != "live api rotate note" || notes[f.mac] != "" {
+			t.Fatalf("post-rotate LastNotes = %+v, want newKey=%q oldKey=\"\"", notes, "live api rotate note")
+		}
+	})
+
+	t.Run("online_type_rotate_key_migrates_live_note_and_deletes_old", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		newSigner, newKey := newSignerAndKey(t)
+
+		mac := connectHello(t, f.m, f.mac, proto.Msg{
+			Type:     proto.TypeHello,
+			Platform: "linux/amd64",
+			Shell:    "herdr",
+			Note:     "online protocol rotate note",
+			Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		})
+		sig := signRotateKey(t, newSigner, f.room, mac.w.NodeKey, newKey, mac.w.RotateChallenge)
+		if err := mac.ctrl.Send(proto.Msg{
+			Type:      proto.TypeRotateKey,
+			NewKey:    newKey,
+			Challenge: mac.w.RotateChallenge,
+			Sig:       sig,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ack := recvUntilType(t, mac.ctrl, proto.TypeRotateKeyAck)
+		if !ack.OK {
+			t.Fatalf("RotateKeyAck = %+v, want OK=true", ack)
+		}
+
+		notes := f.m.LastNotes([]string{f.mac, newKey})
+		if notes[newKey] != "online protocol rotate note" || notes[f.mac] != "" {
+			t.Fatalf("post-rotate LastNotes = %+v, want newKey=%q oldKey=\"\"", notes, "online protocol rotate note")
+		}
+
+		_ = mac.sess.Close()
+		<-mac.done
+		notesAfterClose := f.m.LastNotes([]string{f.mac, newKey})
+		if notesAfterClose[newKey] != "online protocol rotate note" || notesAfterClose[f.mac] != "" {
+			t.Fatalf("post-close LastNotes = %+v, want newKey=%q oldKey=\"\"", notesAfterClose, "online protocol rotate note")
+		}
+	})
+}
