@@ -115,6 +115,37 @@ func normalizeDomain(d string) string {
 	return strings.ToLower(d)
 }
 
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r'
+}
+
+func normalizeDNSName(n dnsmessage.Name) string {
+	s := n.Data[:n.Length]
+	for len(s) > 0 && isASCIIWhitespace(s[0]) {
+		s = s[1:]
+	}
+	for len(s) > 0 && isASCIIWhitespace(s[len(s)-1]) {
+		s = s[:len(s)-1]
+	}
+	for len(s) > 0 && s[len(s)-1] == '.' {
+		s = s[:len(s)-1]
+	}
+	if len(s) == 0 {
+		return ""
+	}
+	var buf [255]byte
+	for i, b := range s {
+		if b >= 0x80 {
+			return normalizeDomain(string(n.Data[:n.Length]))
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		buf[i] = b
+	}
+	return string(buf[:len(s)])
+}
+
 func u32ToAddr4(v uint32) netip.Addr {
 	var b [4]byte
 	binary.BigEndian.PutUint32(b[:], v)
@@ -332,7 +363,7 @@ func (h *dnsHandler) handleLocal(raw []byte) (resp []byte, direct *parsedDNSQuer
 		return resp, nil, true, berr
 	}
 
-	qname := normalizeDomain(q.Name.String())
+	qname := normalizeDNSName(q.Name)
 	action := h.router.Match(qname)
 	if action == exitroute.ActionExit && h.exitActive != nil && !h.exitActive() {
 		action = exitroute.ActionDirect
@@ -1099,7 +1130,9 @@ func writeDNSMessageTCP(w io.Writer, msg []byte) error {
 }
 
 func buildAResponse(reqHdr dnsmessage.Header, q dnsmessage.Question, ip [4]byte, ttl uint32) ([]byte, error) {
-	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+	// Exact wire capacity: 12B header + question name (<= Length+1) + 4B QTYPE/QCLASS + 16B compressed A RR.
+	buf := make([]byte, 0, 12+int(q.Name.Length)+1+4+16)
+	b := dnsmessage.NewBuilder(buf, dnsmessage.Header{
 		ID:                 reqHdr.ID,
 		Response:           true,
 		OpCode:             reqHdr.OpCode,
@@ -1108,29 +1141,40 @@ func buildAResponse(reqHdr dnsmessage.Header, q dnsmessage.Question, ip [4]byte,
 		RecursionAvailable: true,
 		RCode:              dnsmessage.RCodeSuccess,
 	})
-	b.EnableCompression()
 	if err := b.StartQuestions(); err != nil {
 		return nil, err
 	}
 	if err := b.Question(q); err != nil {
 		return nil, err
 	}
-	if err := b.StartAnswers(); err != nil {
+	buf, err := b.Finish()
+	if err != nil {
 		return nil, err
 	}
-	if err := b.AResource(dnsmessage.ResourceHeader{
-		Name:  q.Name,
-		Type:  dnsmessage.TypeA,
-		Class: dnsmessage.ClassINET,
-		TTL:   ttl,
-	}, dnsmessage.AResource{A: ip}); err != nil {
-		return nil, err
+	// Set ANCOUNT = 1 and append the A answer RR matching dnsmessage.Builder + EnableCompression().
+	buf[6], buf[7] = 0, 1
+	if q.Name.Length == 1 && q.Name.Data[0] == '.' {
+		buf = append(buf, 0x00)
+	} else {
+		buf = append(buf, 0xc0, 0x0c)
 	}
-	return b.Finish()
+	buf = append(buf,
+		0x00, 0x01, // TypeA
+		0x00, 0x01, // ClassINET
+		byte(ttl>>24), byte(ttl>>16), byte(ttl>>8), byte(ttl),
+		0x00, 0x04, // RDLEN
+		ip[0], ip[1], ip[2], ip[3],
+	)
+	return buf, nil
 }
 
 func buildEmptyDNSResponse(reqHdr dnsmessage.Header, q dnsmessage.Question, hasQuestion bool, rcode dnsmessage.RCode) ([]byte, error) {
-	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+	capNeed := 12
+	if hasQuestion {
+		capNeed += int(q.Name.Length) + 1 + 4
+	}
+	buf := make([]byte, 0, capNeed)
+	b := dnsmessage.NewBuilder(buf, dnsmessage.Header{
 		ID:                 reqHdr.ID,
 		Response:           true,
 		OpCode:             reqHdr.OpCode,
@@ -1139,7 +1183,6 @@ func buildEmptyDNSResponse(reqHdr dnsmessage.Header, q dnsmessage.Question, hasQ
 		RecursionAvailable: true,
 		RCode:              rcode,
 	})
-	b.EnableCompression()
 	if hasQuestion {
 		if err := b.StartQuestions(); err != nil {
 			return nil, err

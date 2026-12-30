@@ -63,7 +63,28 @@ const (
 
 	// maxReassembledPacketBytes caps the reassembled payload size of one UDP packet.
 	maxReassembledPacketBytes = 65535
+
+	// udpSendPoolBufSize bounds pooled outbound QUIC datagram assembly buffers
+	// for iOS PacketTunnel memory limits (covers all standard MTU / probe sizes).
+	udpSendPoolBufSize = 2048
 )
+
+// udpSendBufPool holds bounded 2 KiB QUIC datagram assembly buffers shared
+// across concurrent datagramSender.Send calls. Production *quic.Conn.SendDatagram
+// copies its input slice synchronously before queuing, so reusing a pooled buffer
+// across SendDatagram calls is race-free and aliasing-safe.
+var udpSendBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, udpSendPoolBufSize)
+		return &b
+	},
+}
+
+func putUDPSendBuf(bp *[]byte) {
+	if bp != nil && cap(*bp) == udpSendPoolBufSize {
+		udpSendBufPool.Put(bp)
+	}
+}
 
 var (
 	// ErrDatagramTooLarge is returned when a UDP payload cannot fit within
@@ -121,41 +142,50 @@ func TargetAddrFromUDPAddr(ua *net.UDPAddr) (TargetAddr, error) {
 	return targetAddrFromAddrPort(netip.AddrPortFrom(ip, uint16(ua.Port))), nil
 }
 
-// encodeTargetAddr encodes [ATYP 1B][Addr var][Port 2B].
-func encodeTargetAddr(t TargetAddr) ([]byte, error) {
+// appendTargetAddr appends [ATYP 1B][Addr var][Port 2B] directly onto dst.
+func appendTargetAddr(dst []byte, t TargetAddr) ([]byte, error) {
 	switch t.ATYP {
 	case AtypIPv4:
 		if !t.IP.IsValid() || !t.IP.Is4() {
 			return nil, ErrInvalidUDPFrame
 		}
 		a4 := t.IP.As4()
-		buf := make([]byte, 0, 1+4+2)
-		buf = append(buf, AtypIPv4)
-		buf = append(buf, a4[:]...)
-		buf = binary.BigEndian.AppendUint16(buf, t.Port)
-		return buf, nil
+		dst = append(dst, AtypIPv4)
+		dst = append(dst, a4[:]...)
+		dst = binary.BigEndian.AppendUint16(dst, t.Port)
+		return dst, nil
 	case AtypIPv6:
 		if !t.IP.IsValid() || !t.IP.Is6() {
 			return nil, ErrInvalidUDPFrame
 		}
 		a16 := t.IP.As16()
-		buf := make([]byte, 0, 1+16+2)
-		buf = append(buf, AtypIPv6)
-		buf = append(buf, a16[:]...)
-		buf = binary.BigEndian.AppendUint16(buf, t.Port)
-		return buf, nil
+		dst = append(dst, AtypIPv6)
+		dst = append(dst, a16[:]...)
+		dst = binary.BigEndian.AppendUint16(dst, t.Port)
+		return dst, nil
 	case AtypDomain:
 		if len(t.Domain) == 0 || len(t.Domain) > maxDomainLen {
 			return nil, fmt.Errorf("exit: invalid domain length %d", len(t.Domain))
 		}
-		buf := make([]byte, 0, 1+1+len(t.Domain)+2)
-		buf = append(buf, AtypDomain, byte(len(t.Domain)))
-		buf = append(buf, t.Domain...)
-		buf = binary.BigEndian.AppendUint16(buf, t.Port)
-		return buf, nil
+		dst = append(dst, AtypDomain, byte(len(t.Domain)))
+		dst = append(dst, t.Domain...)
+		dst = binary.BigEndian.AppendUint16(dst, t.Port)
+		return dst, nil
 	default:
 		return nil, ErrUnsupported
 	}
+}
+
+// encodeTargetAddr encodes [ATYP 1B][Addr var][Port 2B].
+func encodeTargetAddr(t TargetAddr) ([]byte, error) {
+	var arr [maxUDPHeaderLen]byte
+	enc, err := appendTargetAddr(arr[:0], t)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(enc))
+	copy(out, enc)
+	return out, nil
 }
 
 // decodeTargetAddr decodes [ATYP 1B][Addr var][Port 2B] from b and returns the
@@ -219,7 +249,8 @@ type UDPFrame struct {
 // ([SessionID][PacketID][FragTotal][FragID][ATYP][Addr][Port]) followed by its
 // contiguous slice of payload.
 func FragmentUDP(sessionID, packetID uint16, target TargetAddr, payload []byte, maxDatagramSize int) ([][]byte, error) {
-	addrBytes, err := encodeTargetAddr(target)
+	var addrArr [maxUDPHeaderLen]byte
+	addrBytes, err := appendTargetAddr(addrArr[:0], target)
 	if err != nil {
 		return nil, err
 	}
@@ -387,6 +418,29 @@ func targetAddrEncodedLen(t TargetAddr) int {
 	}
 }
 
+func asDatagramTooLarge(err error) (*quic.DatagramTooLargeError, bool) {
+	var tooLarge *quic.DatagramTooLargeError
+	if errors.As(err, &tooLarge) {
+		return tooLarge, true
+	}
+	return nil, false
+}
+
+func udpFragmentPlan(headerLen, payloadLen, maxDatagramSize int) (maxChunk, fragTotal int, err error) {
+	maxChunk = maxDatagramSize - headerLen
+	if maxChunk <= 0 {
+		return 0, 0, ErrDatagramTooLarge
+	}
+	if payloadLen <= maxChunk {
+		return maxChunk, 1, nil
+	}
+	fragTotal = (payloadLen + maxChunk - 1) / maxChunk
+	if fragTotal > MaxUDPFragments {
+		return 0, 0, ErrDatagramTooLarge
+	}
+	return maxChunk, fragTotal, nil
+}
+
 // Send fragments and transmits one UDP packet. When a packet exceeds the
 // current maxSize and upward probing is permitted (cooldown elapsed), it
 // attempts up to min(singleFrameLen, probeCeiling) to exploit DPLPMTUD growth
@@ -397,7 +451,13 @@ func targetAddrEncodedLen(t TargetAddr) int {
 //   - Otherwise adapts maxSize to err.MaxDatagramPayloadSize, backs off future
 //     upward probes, re-fragments once, and retries at most once (no loop).
 func (s *datagramSender) Send(sessionID uint16, nextPacketID func() uint16, target TargetAddr, payload []byte) error {
-	singleFrameLen := udpFramePrefixLen + targetAddrEncodedLen(target) + len(payload)
+	var addrArr [maxUDPHeaderLen]byte
+	addrBytes, err := appendTargetAddr(addrArr[:0], target)
+	if err != nil {
+		return err
+	}
+	headerLen := udpFramePrefixLen + len(addrBytes)
+	singleFrameLen := headerLen + len(payload)
 
 	s.mu.Lock()
 	if s.unsupported {
@@ -419,20 +479,64 @@ func (s *datagramSender) Send(sessionID uint16, nextPacketID func() uint16, targ
 	}
 	s.mu.Unlock()
 
-	pktID := nextPacketID()
-	frags, err := FragmentUDP(sessionID, pktID, target, payload, curMax)
+	maxChunk, fragTotal, err := udpFragmentPlan(headerLen, len(payload), curMax)
 	if err != nil {
 		return err
 	}
 
+	frameCap := headerLen + len(payload)
+	if len(payload) > maxChunk {
+		frameCap = headerLen + maxChunk
+	}
+	var buf []byte
+	if frameCap <= udpSendPoolBufSize {
+		bp := udpSendBufPool.Get().(*[]byte)
+		defer putUDPSendBuf(bp)
+		buf = *bp
+	} else {
+		buf = make([]byte, frameCap)
+	}
+
+	pktID := nextPacketID()
+
 	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			maxChunk, fragTotal, err = udpFragmentPlan(headerLen, len(payload), curMax)
+			if err != nil {
+				return err
+			}
+			frameCap = headerLen + len(payload)
+			if len(payload) > maxChunk {
+				frameCap = headerLen + maxChunk
+			}
+			if frameCap > cap(buf) {
+				buf = make([]byte, frameCap)
+			}
+		}
+
 		var (
 			tooLarge  *quic.DatagramTooLargeError
 			failedIdx int
 		)
-		for i, frag := range frags {
-			if err := s.conn.SendDatagram(frag); err != nil {
-				if errors.As(err, &tooLarge) {
+		for i := 0; i < fragTotal; i++ {
+			start := i * maxChunk
+			end := start + maxChunk
+			if end > len(payload) {
+				end = len(payload)
+			}
+			chunk := payload[start:end]
+			frameLen := headerLen + len(chunk)
+			frame := buf[:frameLen]
+			binary.BigEndian.PutUint16(frame[0:2], sessionID)
+			binary.BigEndian.PutUint16(frame[2:4], pktID)
+			frame[4] = uint8(fragTotal)
+			frame[5] = uint8(i)
+			copy(frame[udpFramePrefixLen:], addrBytes)
+			copy(frame[headerLen:], chunk)
+
+			if err := s.conn.SendDatagram(frame); err != nil {
+				if tl, ok := asDatagramTooLarge(err); ok {
+					tooLarge = tl
 					failedIdx = i
 					break
 				}
@@ -498,10 +602,6 @@ func (s *datagramSender) Send(sessionID uint16, nextPacketID func() uint16, targ
 		if failedIdx > 0 {
 			pktID = nextPacketID()
 		}
-		frags, err = FragmentUDP(sessionID, pktID, target, payload, curMax)
-		if err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -513,7 +613,7 @@ type reassemblyEntry struct {
 	received   int
 	totalBytes int
 	target     TargetAddr
-	frags      [][]byte
+	frags      [MaxUDPFragments][]byte
 }
 
 // udpReassembler is a bounded per-session all-or-nothing fragment reassembler.
@@ -580,7 +680,6 @@ func (r *udpReassembler) Push(frame UDPFrame) (TargetAddr, []byte, bool) {
 			seq:       r.nextSeq,
 			fragTotal: frame.FragTotal,
 			target:    frame.Target,
-			frags:     make([][]byte, frame.FragTotal),
 		}
 		r.entries[frame.PacketID] = entry
 	}
@@ -610,8 +709,8 @@ func (r *udpReassembler) Push(frame UDPFrame) (TargetAddr, []byte, bool) {
 
 	r.deleteEntry(frame.PacketID)
 	out := make([]byte, 0, entry.totalBytes)
-	for _, f := range entry.frags {
-		out = append(out, f...)
+	for i := 0; i < int(entry.fragTotal); i++ {
+		out = append(out, entry.frags[i]...)
 	}
 	return entry.target, out, true
 }

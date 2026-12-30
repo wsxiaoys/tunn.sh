@@ -23,6 +23,11 @@ const tunPacketOffset = 16
 
 const defaultWriteBufCap = tunPacketOffset + 4096 + 64
 
+// maxRetainedWriteScratchCap bounds the slice capacity retained on
+// tunLinkEndpoint between WritePackets calls so a traffic burst never pins
+// iOS PacketTunnel RSS.
+const maxRetainedWriteScratchCap = 64
+
 var writeBufPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, defaultWriteBufCap)
@@ -59,8 +64,10 @@ type tunLinkEndpoint struct {
 	onCloseAction func()
 	linkAddr      tcpip.LinkAddress
 
-	writeMu sync.Mutex
-	closed  atomic.Bool
+	writeMu     sync.Mutex
+	writeBufs   [][]byte
+	writePooled []*[]byte
+	closed      atomic.Bool
 
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -175,6 +182,26 @@ func (e *tunLinkEndpoint) readLoop() {
 	}
 }
 
+func (e *tunLinkEndpoint) resetWriteScratchLocked() {
+	for _, bp := range e.writePooled {
+		if bp != nil {
+			writeBufPool.Put(bp)
+		}
+	}
+	clear(e.writeBufs)
+	clear(e.writePooled)
+	if cap(e.writeBufs) > maxRetainedWriteScratchCap {
+		e.writeBufs = nil
+	} else {
+		e.writeBufs = e.writeBufs[:0]
+	}
+	if cap(e.writePooled) > maxRetainedWriteScratchCap {
+		e.writePooled = nil
+	} else {
+		e.writePooled = e.writePooled[:0]
+	}
+}
+
 func (e *tunLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
 	if e.closed.Load() {
 		return 0, &tcpip.ErrClosedForSend{}
@@ -184,24 +211,14 @@ func (e *tunLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.
 		return 0, nil
 	}
 
-	var singleBuf [1][]byte
-	var singlePool [1]*[]byte
-	var bufs [][]byte
-	var pooled []*[]byte
-	if count == 1 {
-		bufs = singleBuf[:0]
-		pooled = singlePool[:0]
-	} else {
-		bufs = make([][]byte, 0, count)
-		pooled = make([]*[]byte, 0, count)
+	e.writeMu.Lock()
+	if e.closed.Load() {
+		e.writeMu.Unlock()
+		return 0, &tcpip.ErrClosedForSend{}
 	}
-	defer func() {
-		for _, bp := range pooled {
-			if bp != nil {
-				writeBufPool.Put(bp)
-			}
-		}
-	}()
+
+	e.writeBufs = e.writeBufs[:0]
+	e.writePooled = e.writePooled[:0]
 
 	for _, pkt := range pkts.AsSlice() {
 		sz := pkt.Size()
@@ -213,36 +230,51 @@ func (e *tunLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.
 		if need <= defaultWriteBufCap {
 			bp := writeBufPool.Get().(*[]byte)
 			buf = (*bp)[:need]
-			pooled = append(pooled, bp)
+			e.writePooled = append(e.writePooled, bp)
 		} else {
 			buf = make([]byte, need)
 		}
 		off := tunPacketOffset
-		for _, s := range pkt.AsSlices() {
+		vl, skip := pkt.AsViewList()
+		rem := sz
+		for v := vl.Front(); v != nil && rem > 0; v = v.Next() {
+			s := v.AsSlice()
+			if skip >= len(s) {
+				skip -= len(s)
+				continue
+			}
+			if skip > 0 {
+				s = s[skip:]
+				skip = 0
+			}
+			if len(s) > rem {
+				s = s[:rem]
+			}
 			off += copy(buf[off:], s)
+			rem -= len(s)
 		}
 		if off > tunPacketOffset {
-			bufs = append(bufs, buf[:off])
+			e.writeBufs = append(e.writeBufs, buf[:off])
 		}
 	}
-	if len(bufs) == 0 {
+	if len(e.writeBufs) == 0 {
+		e.resetWriteScratchLocked()
+		e.writeMu.Unlock()
 		return count, nil
 	}
 
-	e.writeMu.Lock()
-	if e.closed.Load() {
-		e.writeMu.Unlock()
-		return 0, &tcpip.ErrClosedForSend{}
-	}
-	written, err := e.writeWithENOBUFSRetry(bufs)
-	e.writeMu.Unlock()
+	written, err := e.writeWithENOBUFSRetry(e.writeBufs)
+	var writtenBytes uint64
 	if e.txBytes != nil && written > 0 {
-		var writtenBytes uint64
-		for i := 0; i < written && i < len(bufs); i++ {
-			if n := len(bufs[i]) - tunPacketOffset; n > 0 {
+		for i := 0; i < written && i < len(e.writeBufs); i++ {
+			if n := len(e.writeBufs[i]) - tunPacketOffset; n > 0 {
 				writtenBytes += uint64(n)
 			}
 		}
+	}
+	e.resetWriteScratchLocked()
+	e.writeMu.Unlock()
+	if e.txBytes != nil && writtenBytes > 0 {
 		e.txBytes.Add(writtenBytes)
 	}
 	if err != nil {
