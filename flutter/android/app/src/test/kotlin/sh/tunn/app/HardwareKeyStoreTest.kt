@@ -811,9 +811,10 @@ class HardwareKeyStoreTest {
     fun vpnRuntimeRegistersHardwareCallbacksBeforeStartAndKeepsThemAliveOnStop() {
         withVpnRuntimeHarness {
             var hwRegisteredAtStart = false
-            nativeApi.onStart = { _, _, _, _, _, _, exitNode, _, _ ->
+            nativeApi.onStartJson = { _, _, configJSON ->
                 hwRegisteredAtStart = nativeApi.registeredHardwareCallback != null
-                """{"id":"tun-hw-1","node":"$exitNode","status":"direct-wan"}"""
+                val exitNode = org.json.JSONObject(configJSON).optString("exit_node", "")
+                """{"ok":true,"id":"tun-hw-1","node":"$exitNode","status":"direct-wan","policy":""}"""
             }
 
             var startResult: Result<TunnVpnSnapshot>? = null

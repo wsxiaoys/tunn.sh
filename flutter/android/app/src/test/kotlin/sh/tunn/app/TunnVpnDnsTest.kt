@@ -9,8 +9,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -27,60 +27,67 @@ import org.mockito.Mockito.`when`
 import java.net.InetAddress
 
 class TunnVpnDnsTest {
-    @Test
-    fun formatUpstreamDnsFiltersLoopAndPreservesDualStackOrder() {
-        val raw = listOf(
-            InetAddress.getByName("198.18.0.1"),       // TUN virtual DNS -> skip
-            InetAddress.getByName("198.18.0.2"),       // TUN local IP -> skip
-            InetAddress.getByName("198.19.42.10"),     // Fake-IP subnet -> skip
-            InetAddress.getByName("127.0.0.1"),        // loopback -> skip
-            InetAddress.getByName("::1"),              // IPv6 loopback -> skip
-            InetAddress.getByName("0.0.0.0"),          // unspecified -> skip
-            InetAddress.getByName("::"),               // unspecified -> skip
-            InetAddress.getByName("fe80::1"),          // link-local -> skip
-            InetAddress.getByName("169.254.1.1"),      // IPv4 link-local -> skip
-            InetAddress.getByName("224.0.0.251"),      // multicast -> skip
-            InetAddress.getByName("192.168.1.1"),      // keep #1
-            InetAddress.getByName("2606:4700:4700::1111"), // keep #2
-            InetAddress.getByName("192.168.1.1"),      // duplicate -> skip
-        )
-
-        val formatted = TunnVpnService.formatUpstreamDNS(raw)
-        assertEquals("192.168.1.1:53,[2606:4700:4700:0:0:0:0:1111]:53,default", formatted)
+    private fun loadDefaultNetworkConfigFromGolden(): TunnVpnNetworkConfig {
+        val doc = loadTestFixture("testdata/contracts/tun_ffi.json")
+        val rows = doc.getJSONArray("network_config")
+        for (i in 0 until rows.length()) {
+            val row = rows.getJSONObject(i)
+            if (row.getString("name") == "default") {
+                return TunnVpnJson.parseNetworkConfig(row.getJSONObject("wire").toString()).getOrThrow()
+            }
+        }
+        throw AssertionError("default network_config row not found in tun_ffi.json")
     }
 
     @Test
-    fun formatUpstreamDnsReturnsEmptyWhenOnlyLoopOrUnusable() {
-        val raw = listOf(
-            InetAddress.getByName("198.18.0.1"),
-            InetAddress.getByName("127.0.0.1"),
-            InetAddress.getByName("::1"),
-            InetAddress.getByName("fe80::1"),
+    fun detectSystemUpstreamDnsPassesRawPhysicalResolversCommaJoinedToGo() {
+        val ctx = mock(Context::class.java)
+        val cm = mock(ConnectivityManager::class.java)
+        val wifiNet = mock(Network::class.java)
+        val wifiCaps = mockWifiCapabilities()
+        val lp = mock(LinkProperties::class.java)
+        `when`(ctx.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(cm)
+        `when`(cm.activeNetwork).thenReturn(wifiNet)
+        `when`(cm.getNetworkCapabilities(wifiNet)).thenReturn(wifiCaps)
+        `when`(cm.getLinkProperties(wifiNet)).thenReturn(lp)
+        `when`(lp.dnsServers).thenReturn(
+            listOf(
+                InetAddress.getByName("198.18.0.1"),
+                InetAddress.getByName("192.168.1.1"),
+                InetAddress.getByName("2606:4700:4700::1111"),
+            ),
         )
-        assertEquals("", TunnVpnService.formatUpstreamDNS(raw))
-        assertEquals("", TunnVpnService.formatUpstreamDNS(emptyList()))
+
+        val rawCsv = TunnVpnService.detectSystemUpstreamDNS(ctx)
+        assertEquals("198.18.0.1,192.168.1.1,2606:4700:4700:0:0:0:0:1111", rawCsv)
     }
 
     @Test
-    fun runtimePassesSystemUpstreamDnsCapturedBeforeEstablishTun() = withVpnRuntimeHarness(queued = true) {
+    fun runtimeFetchesNetworkConfigAndSystemUpstreamDnsBeforeEstablishTun() = withVpnRuntimeHarness(queued = true) {
         val events = mutableListOf<String>()
-        var capturedUpstreamDns: String? = null
+        var establishedConfig: TunnVpnNetworkConfig? = null
+        var capturedConfigJson: JSONObject? = null
 
         val pfd = mock(android.os.ParcelFileDescriptor::class.java)
         `when`(pfd.detachFd()).thenReturn(42)
-        val svc = makeService {
+        val svc = makeService { netConfig ->
             events.add("establishTun")
+            establishedConfig = netConfig
             pfd
         }
 
+        nativeApi.onNetworkConfig = {
+            events.add("networkConfig")
+            DEFAULT_TEST_NETWORK_CONFIG_JSON
+        }
         TunnVpnRuntime.detectUpstreamDnsOverride = {
             events.add("detectDns")
-            "192.168.1.1:53,[2001:4860:4860::8888]:53,default"
+            "192.168.1.1,2001:4860:4860::8888"
         }
-        nativeApi.onStart = { _, _, _, _, _, _, _, _, upstreamDNS ->
-            events.add("nativeStart")
-            capturedUpstreamDns = upstreamDNS
-            """{"id":"tun-dns","node":"","status":"idle"}"""
+        nativeApi.onStartJson = { _, _, configJSON ->
+            events.add("nativeStartJson")
+            capturedConfigJson = JSONObject(configJSON)
+            """{"ok":true,"id":"tun-dns","node":"","status":"idle","policy":"all"}"""
         }
 
         var startResult: Result<TunnVpnSnapshot>? = null
@@ -91,78 +98,26 @@ class TunnVpnDnsTest {
         drain()
 
         assertTrue(startResult?.isSuccess == true)
-        assertEquals("192.168.1.1:53,[2001:4860:4860::8888]:53,default", capturedUpstreamDns)
-        assertEquals(listOf("detectDns", "establishTun", "nativeStart"), events)
-    }
-
-    @Test
-    fun computeIncludedIpv4RoutesExcludesPrivateSubnetsAndCoversFullSpaceExactly() {
-        val excluded = TunnVpnService.EXCLUDED_IPV4_ROUTES
-        val included = TunnVpnService.computeIncludedIpv4Routes(excluded)
-        assertTrue(included.isNotEmpty())
-
-        fun contains(cidrs: List<Ipv4Cidr>, ip: String): Boolean {
-            val addr = TunnVpnService.ipv4ToLong(ip)
-            return cidrs.any { cidr ->
-                val base = TunnVpnService.ipv4ToLong(cidr.address)
-                val size = 1L shl (32 - cidr.prefixLength)
-                addr in base until (base + size)
-            }
-        }
-
-        // All 5 iOS-matching excluded ranges must be excluded.
-        for (ip in listOf(
-            "10.0.0.0", "10.0.0.1", "10.255.255.255",
-            "127.0.0.0", "127.0.0.1", "127.255.255.255",
-            "169.254.0.0", "169.254.1.1", "169.254.255.255",
-            "172.16.0.0", "172.20.1.5", "172.31.255.255",
-            "192.168.0.0", "192.168.1.1", "192.168.255.255",
-        )) {
-            assertFalse("expected $ip to be excluded", contains(included, ip))
-        }
-
-        // Adjacent public IPs, Fake-IP/DNS (198.18.0.0/15), and internet IPs must be included.
-        for (ip in listOf(
-            "0.0.0.0", "1.1.1.1", "8.8.8.8",
-            "9.255.255.255", "11.0.0.0",
-            "126.255.255.255", "128.0.0.0",
-            "169.253.255.255", "169.255.0.0",
-            "172.15.255.255", "172.32.0.0",
-            "192.167.255.255", "192.169.0.0",
-            "198.18.0.1", "198.18.0.2", "198.19.255.254",
-            "255.255.255.255",
-        )) {
-            assertTrue("expected $ip to be included", contains(included, ip))
-        }
-
-        // Union of included + excluded must partition 0..0xFFFFFFFF with zero overlap or gap.
-        val allRanges = (included + excluded).map { cidr ->
-            val base = TunnVpnService.ipv4ToLong(cidr.address)
-            val size = 1L shl (32 - cidr.prefixLength)
-            assertEquals("CIDR ${cidr.address}/${cidr.prefixLength} must be aligned", 0L, base % size)
-            base to (base + size - 1L)
-        }.sortedBy { it.first }
-        var expectedStart = 0L
-        for ((start, end) in allRanges) {
-            assertEquals("no gap or overlap at $expectedStart", expectedStart, start)
-            expectedStart = end + 1L
-        }
-        assertEquals(0x1_0000_0000L, expectedStart)
+        assertEquals(DEFAULT_TEST_NETWORK_CONFIG, establishedConfig)
+        assertEquals(DEFAULT_TEST_NETWORK_CONFIG.mtu, capturedConfigJson?.getInt("mtu"))
+        assertEquals("192.168.1.1,2001:4860:4860::8888", capturedConfigJson?.getString("upstream_dns"))
+        assertEquals(listOf("networkConfig", "detectDns", "establishTun", "nativeStartJson"), events)
     }
 
     @Test
     fun configureRoutesUsesExcludeRouteOnApi33PlusAndSplitRoutesBelowApi33() {
+        val config = loadDefaultNetworkConfigFromGolden()
+
         val builder33 = mock(VpnService.Builder::class.java)
-        TunnVpnService.configureRoutes(builder33, sdkInt = Build.VERSION_CODES.TIRAMISU)
+        TunnVpnService.configureRoutes(builder33, config, sdkInt = Build.VERSION_CODES.TIRAMISU)
         verify(builder33).addRoute("0.0.0.0", 0)
-        verify(builder33, times(TunnVpnService.EXCLUDED_IPV4_ROUTES.size))
+        verify(builder33, times(config.excludedIpv4Cidrs.size))
             .excludeRoute(any(IpPrefix::class.java))
 
         val builder32 = mock(VpnService.Builder::class.java)
-        TunnVpnService.configureRoutes(builder32, sdkInt = Build.VERSION_CODES.TIRAMISU - 1)
-        val expectedSplit = TunnVpnService.computeIncludedIpv4Routes()
+        TunnVpnService.configureRoutes(builder32, config, sdkInt = Build.VERSION_CODES.TIRAMISU - 1)
         verify(builder32, never()).addRoute("0.0.0.0", 0)
-        verify(builder32, times(expectedSplit.size)).addRoute(anyString(), anyInt())
+        verify(builder32, times(config.includedIpv4Cidrs.size)).addRoute(anyString(), anyInt())
         verify(builder32, never()).excludeRoute(any(IpPrefix::class.java))
     }
 
@@ -183,15 +138,24 @@ class TunnVpnDnsTest {
     }
 
     @Test
-    fun configureTunBuilderConfiguresMeteredAndPreservesAppRoutingInvariants() {
+    fun configureTunBuilderAppliesGoNetworkConfigAndPreservesAppRoutingInvariants() {
+        val customConfig = TunnVpnNetworkConfig(
+            mtu = 1420,
+            localAddress = "198.18.0.10",
+            prefixLength = 16,
+            dnsAddress = "198.18.0.53",
+            excludedIpv4Cidrs = listOf(Ipv4Cidr("10.0.0.0", 8), Ipv4Cidr("192.168.0.0", 16)),
+            includedIpv4Cidrs = listOf(Ipv4Cidr("1.0.0.0", 8), Ipv4Cidr("8.0.0.0", 8), Ipv4Cidr("198.18.0.0", 15)),
+        )
+
         for (sdkInt in listOf(Build.VERSION_CODES.Q, Build.VERSION_CODES.TIRAMISU, 35)) {
             val builder = mock(VpnService.Builder::class.java)
-            TunnVpnService.configureTunBuilder(builder, sdkInt = sdkInt)
+            TunnVpnService.configureTunBuilder(builder, customConfig, sdkInt = sdkInt)
 
             verify(builder).setSession("tunn.sh")
-            verify(builder).setMtu(TunnVpnService.VPN_MTU)
-            verify(builder).addAddress(TunnVpnService.VPN_ADDRESS, TunnVpnService.VPN_PREFIX_LENGTH)
-            verify(builder).addDnsServer(TunnVpnService.VPN_DNS)
+            verify(builder).setMtu(1420)
+            verify(builder).addAddress("198.18.0.10", 16)
+            verify(builder).addDnsServer("198.18.0.53")
             verify(builder).setBlocking(false)
             verify(builder, times(1)).setMetered(false)
             verify(builder, never()).setMetered(true)
@@ -201,12 +165,12 @@ class TunnVpnDnsTest {
 
         for (sdkInt in listOf(Build.VERSION_CODES.N, Build.VERSION_CODES.P)) {
             val builder = mock(VpnService.Builder::class.java)
-            TunnVpnService.configureTunBuilder(builder, sdkInt = sdkInt)
+            TunnVpnService.configureTunBuilder(builder, customConfig, sdkInt = sdkInt)
 
             verify(builder).setSession("tunn.sh")
-            verify(builder).setMtu(TunnVpnService.VPN_MTU)
-            verify(builder).addAddress(TunnVpnService.VPN_ADDRESS, TunnVpnService.VPN_PREFIX_LENGTH)
-            verify(builder).addDnsServer(TunnVpnService.VPN_DNS)
+            verify(builder).setMtu(1420)
+            verify(builder).addAddress("198.18.0.10", 16)
+            verify(builder).addDnsServer("198.18.0.53")
             verify(builder).setBlocking(false)
             verify(builder, never()).setMetered(anyBoolean())
             verify(builder, never()).addDisallowedApplication(anyString())
@@ -267,8 +231,8 @@ class TunnVpnDnsTest {
         val svc = makeService(fd = 77)
         TunnVpnRuntime.detectPhysicalNetworkHandleOverride = { 1234L }
         TunnVpnRuntime.detectUpstreamDnsOverride = { "" }
-        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
-            """{"id":"tun-roam","node":"tokyo","status":"direct-wan"}"""
+        nativeApi.onStartJson = { _, _, _ ->
+            """{"ok":true,"id":"tun-roam","node":"tokyo","status":"direct-wan","policy":"all"}"""
         }
 
         // Disconnected: roam callback must be a no-op.
@@ -317,8 +281,8 @@ class TunnVpnDnsTest {
         val runtimeSvc = makeService(fd = 77)
         TunnVpnRuntime.detectPhysicalNetworkHandleOverride = { 10L }
         TunnVpnRuntime.detectUpstreamDnsOverride = { "" }
-        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
-            """{"id":"tun-roam","node":"tokyo","status":"direct-wan"}"""
+        nativeApi.onStartJson = { _, _, _ ->
+            """{"ok":true,"id":"tun-roam","node":"tokyo","status":"direct-wan","policy":"all"}"""
         }
         TunnVpnRuntime.requestStart(context, defaultParams(exitNode = "tokyo", routePolicy = "all", keyPEM = "TEST-KEY")) {}
         TunnVpnRuntime.onServiceStart(runtimeSvc)
@@ -360,8 +324,8 @@ class TunnVpnDnsTest {
         val runtimeSvc = makeService(fd = 77)
         TunnVpnRuntime.detectPhysicalNetworkHandleOverride = { 10L }
         TunnVpnRuntime.detectUpstreamDnsOverride = { "" }
-        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
-            """{"id":"tun-roam","node":"tokyo","status":"direct-wan"}"""
+        nativeApi.onStartJson = { _, _, _ ->
+            """{"ok":true,"id":"tun-roam","node":"tokyo","status":"direct-wan","policy":"all"}"""
         }
         TunnVpnRuntime.requestStart(context, defaultParams(exitNode = "tokyo", routePolicy = "all", keyPEM = "TEST-KEY")) {}
         TunnVpnRuntime.onServiceStart(runtimeSvc)
