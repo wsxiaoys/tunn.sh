@@ -1815,3 +1815,45 @@ func TestInstallAndEnsureSplitWithBackupUTF16AndBOM(t *testing.T) {
 		}
 	})
 }
+
+func TestInstallOverwritesCorruptIncludeAndRemoveSkipsBackup(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, ".ssh", "config")
+	inc := IncludePath(cfg)
+	if err := os.MkdirAll(filepath.Dir(inc), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg, []byte("Host foo\n  HostName 10.0.0.1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Truncated UTF-16LE in tunn.conf: Install must overwrite it cleanly rather than failing closed.
+	if err := os.WriteFile(inc, []byte{0xFF, 0xFE, 'H'}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	targetID := IsolatedIdentity("/tmp/host_ed25519")
+	changed, err := InstallSplitWithBackup(cfg, "tunn.sh", "22", HostIdentity{}, targetID, true, "")
+	if err != nil || !changed {
+		t.Fatalf("InstallSplitWithBackup on corrupt tunn.conf: changed=%v err=%v", changed, err)
+	}
+	gotInc, err := os.ReadFile(inc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasBOM(gotInc) || !strings.Contains(string(gotInc), BlockStart) {
+		t.Fatalf("InstallSplitWithBackup did not overwrite corrupt tunn.conf cleanly: %q", gotInc)
+	}
+
+	// Remove must not create a .tunn.bak backup.
+	if err := os.Remove(cfg + ".tunn.bak"); err != nil {
+		t.Fatalf("cleanup backup before Remove: %v", err)
+	}
+	removed, err := Remove(cfg)
+	if err != nil || !removed {
+		t.Fatalf("Remove: removed=%v err=%v", removed, err)
+	}
+	if _, err := os.Stat(cfg + ".tunn.bak"); !os.IsNotExist(err) {
+		t.Fatalf("Remove unexpectedly created .tunn.bak: err=%v", err)
+	}
+}
