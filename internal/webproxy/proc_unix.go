@@ -3,6 +3,7 @@
 package webproxy
 
 import (
+	"errors"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -62,4 +63,8 @@ func killProcessGroup(cmd *exec.Cmd) error {
 		return nil
 	}
 	return cmd.Process.Kill()
+}
+
+func isAddrInUseErr(err error) bool {
+	return errors.Is(err, syscall.EADDRINUSE)
 }

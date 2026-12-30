@@ -45,12 +45,13 @@ type fakeSpawner struct {
 
 func (f *fakeSpawner) spawn(node string, socksPort int) (process, error) {
 	f.mu.Lock()
-	f.spawns++
-	n := f.spawns
 	opts := f.opts
 	f.mu.Unlock()
 
 	if opts.spawnError != nil {
+		f.mu.Lock()
+		f.spawns++
+		f.mu.Unlock()
 		return nil, opts.spawnError
 	}
 	if opts.delay > 0 {
@@ -59,7 +60,7 @@ func (f *fakeSpawner) spawn(node string, socksPort int) (process, error) {
 	p := &fakeProcess{stderr: opts.stderr, exit: make(chan struct{})}
 	if opts.dieEarly {
 		p.exitNow(errors.New("exit status 255"), false)
-		f.add(p)
+		f.record(p)
 		return p, nil
 	}
 	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)))
@@ -67,6 +68,7 @@ func (f *fakeSpawner) spawn(node string, socksPort int) (process, error) {
 		return nil, err
 	}
 	p.ln = ln
+	n := f.record(p)
 	handler := serveSocksConn
 	if opts.closeFirst && n == 1 {
 		handler = func(c net.Conn) { _ = c.Close() }
@@ -85,14 +87,15 @@ func (f *fakeSpawner) spawn(node string, socksPort int) (process, error) {
 			go handler(c)
 		}
 	}()
-	f.add(p)
 	return p, nil
 }
 
-func (f *fakeSpawner) add(p *fakeProcess) {
+func (f *fakeSpawner) record(p *fakeProcess) int {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.spawns++
 	f.procs = append(f.procs, p)
-	f.mu.Unlock()
+	return f.spawns
 }
 
 func (f *fakeSpawner) count() int {
@@ -1371,5 +1374,242 @@ func TestSocks5HandshakeTimeoutNotExtendedByLongerCtx(t *testing.T) {
 			t.Fatalf("spawns = %d, want 2 (wedged backend evicted, retried once)", n)
 		}
 		waitFor(t, 5*time.Second, func() bool { return sp.first().Killed() })
+	})
+}
+
+func TestPoolStartRetriesAddrInUse(t *testing.T) {
+	t.Parallel()
+
+	// Create a real OS bind collision error (EADDRINUSE / WSAEADDRINUSE) so the
+	// test exercises typed syscall matching as well as string matching.
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen occupied: %v", err)
+	}
+	t.Cleanup(func() { _ = occupied.Close() })
+	_, bindErr := net.Listen("tcp", occupied.Addr().String())
+	if bindErr == nil {
+		t.Fatal("expected second listen on occupied port to fail")
+	}
+
+	t.Run("isAddrInUse_matching", func(t *testing.T) {
+		t.Parallel()
+		if !isAddrInUse(bindErr, "") {
+			t.Errorf("isAddrInUse(%v, %q) = false, want true", bindErr, "")
+		}
+		if !isAddrInUse(nil, "bind [127.0.0.1]:33777: Address already in use\r\n") {
+			t.Error("isAddrInUse(nil, unix ssh stderr) = false, want true")
+		}
+		if !isAddrInUse(nil, "bind: Only one usage of each socket address (protocol/network address/port) is normally permitted.") {
+			t.Error("isAddrInUse(nil, windows stderr) = false, want true")
+		}
+		if isAddrInUse(errors.New("permission denied"), "Host key verification failed.") {
+			t.Error("isAddrInUse matched unrelated error")
+		}
+		if isAddrInUse(nil, "") {
+			t.Errorf("isAddrInUse(nil, %q) = true, want false", "")
+		}
+	})
+
+	t.Run("direct_spawn_error", func(t *testing.T) {
+		t.Parallel()
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer backend.Close()
+		backendPort := portOf(t, backend.URL)
+
+		fs := &fakeSpawner{}
+		var (
+			mu       sync.Mutex
+			attempts int
+		)
+		h, err := NewHandler(Config{
+			Addr:        "127.0.0.1:0",
+			IdleTimeout: time.Minute,
+			spawn: func(node string, socksPort int) (process, error) {
+				mu.Lock()
+				attempts++
+				n := attempts
+				mu.Unlock()
+				if n == 1 {
+					return nil, bindErr
+				}
+				return fs.spawn(node, socksPort)
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+
+		c, err := h.DialNode(context.Background(), "laptop", backendPort)
+		if err != nil {
+			t.Fatalf("DialNode failed after transient spawn EADDRINUSE: %v", err)
+		}
+		_ = c.Close()
+
+		mu.Lock()
+		gotAttempts := attempts
+		mu.Unlock()
+		if gotAttempts < 2 {
+			t.Errorf("spawn attempts = %d, want >= 2", gotAttempts)
+		}
+		if got := fs.count(); got != 1 {
+			t.Errorf("fakeSpawner successful spawns = %d, want 1", got)
+		}
+	})
+
+	t.Run("early_exit_stderr_addr_in_use", func(t *testing.T) {
+		t.Parallel()
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer backend.Close()
+		backendPort := portOf(t, backend.URL)
+
+		fs := &fakeSpawner{}
+		var (
+			mu       sync.Mutex
+			attempts int
+		)
+		h, err := NewHandler(Config{
+			Addr:        "127.0.0.1:0",
+			IdleTimeout: time.Minute,
+			spawn: func(node string, socksPort int) (process, error) {
+				mu.Lock()
+				attempts++
+				n := attempts
+				mu.Unlock()
+				if n == 1 {
+					fp := &fakeProcess{
+						stderr: "bind: address already in use\r\n",
+						exit:   make(chan struct{}),
+					}
+					fp.exitNow(errors.New("exit status 255"), false)
+					return fp, nil
+				}
+				return fs.spawn(node, socksPort)
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+
+		c, err := h.DialNode(context.Background(), "laptop", backendPort)
+		if err != nil {
+			t.Fatalf("DialNode failed after early-exit stderr EADDRINUSE: %v", err)
+		}
+		_ = c.Close()
+
+		mu.Lock()
+		gotAttempts := attempts
+		mu.Unlock()
+		if gotAttempts < 2 {
+			t.Errorf("spawn attempts = %d, want >= 2", gotAttempts)
+		}
+		if got := fs.count(); got != 1 {
+			t.Errorf("fakeSpawner successful spawns = %d, want 1", got)
+		}
+	})
+
+	t.Run("exhausts_max_retries", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu       sync.Mutex
+			attempts int
+		)
+		h, err := NewHandler(Config{
+			Addr:        "127.0.0.1:0",
+			IdleTimeout: time.Minute,
+			spawn: func(node string, socksPort int) (process, error) {
+				mu.Lock()
+				attempts++
+				mu.Unlock()
+				return nil, bindErr
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+
+		c, err := h.DialNode(context.Background(), "laptop", 8080)
+		if c != nil {
+			_ = c.Close()
+		}
+		if err == nil {
+			t.Fatal("DialNode succeeded when every bind collided, want error")
+		}
+		mu.Lock()
+		gotAttempts := attempts
+		mu.Unlock()
+		if gotAttempts != maxBindRetries {
+			t.Errorf("spawn attempts = %d, want %d", gotAttempts, maxBindRetries)
+		}
+	})
+
+	t.Run("aborts_retry_when_pool_closing", func(t *testing.T) {
+		t.Parallel()
+		spawnEntered := make(chan struct{})
+		releaseSpawn := make(chan struct{})
+		var (
+			mu       sync.Mutex
+			attempts int
+		)
+		h, err := NewHandler(Config{
+			Addr:        "127.0.0.1:0",
+			IdleTimeout: time.Minute,
+			spawn: func(node string, socksPort int) (process, error) {
+				mu.Lock()
+				attempts++
+				n := attempts
+				mu.Unlock()
+				if n == 1 {
+					close(spawnEntered)
+					<-releaseSpawn
+				}
+				return nil, bindErr
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+
+		dialErr := make(chan error, 1)
+		go func() {
+			c, err := h.DialNode(context.Background(), "laptop", 8080)
+			if c != nil {
+				_ = c.Close()
+			}
+			dialErr <- err
+		}()
+
+		select {
+		case <-spawnEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first spawn attempt")
+		}
+
+		_ = h.Close()
+		close(releaseSpawn)
+
+		select {
+		case err := <-dialErr:
+			if err == nil {
+				t.Fatal("DialNode succeeded on closing pool, want error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DialNode hung while aborting bind retry on closing pool")
+		}
+
+		mu.Lock()
+		gotAttempts := attempts
+		mu.Unlock()
+		if gotAttempts != 1 {
+			t.Errorf("spawn attempts = %d, want 1 (must not retry after pool close)", gotAttempts)
+		}
 	})
 }
