@@ -492,6 +492,36 @@ func (c *rexControl) Call(ctx context.Context, method string, payload any) (json
 	}
 }
 
+// resolveTarget calls target.resolve for a single (kind, query), optionally
+// scoped to scopeSession. It returns resolved=true only when the response
+// decodes cleanly with a single "resolved" result.
+func (c *rexControl) resolveTarget(ctx context.Context, kind, query, scopeSession string) (sessionID, blockID string, resolved bool, err error) {
+	payload := map[string]any{
+		"kinds":   []string{kind},
+		"queries": []string{query},
+	}
+	if scopeSession != "" {
+		payload["scope"] = map[string]any{"session": scopeSession}
+	}
+	raw, err := c.Call(ctx, "target.resolve", payload)
+	if err != nil {
+		return "", "", false, err
+	}
+	var resp struct {
+		Results []struct {
+			Status string `json:"status"`
+			Target struct {
+				SessionID string `json:"session_id"`
+				BlockID   string `json:"block_id"`
+			} `json:"target"`
+		} `json:"results"`
+	}
+	if json.Unmarshal(raw, &resp) != nil || len(resp.Results) != 1 || resp.Results[0].Status != "resolved" {
+		return "", "", false, nil
+	}
+	return resp.Results[0].Target.SessionID, resp.Results[0].Target.BlockID, true, nil
+}
+
 func (c *rexControl) Close() error {
 	var closeErr error
 	c.closeOnce.Do(func() {

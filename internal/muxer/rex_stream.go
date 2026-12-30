@@ -124,55 +124,24 @@ func openRexTarget(ctx context.Context, sockPath, wantSession, wantBlock string)
 func rexResolveTarget(ctx context.Context, ctrl *rexControl, wantSession, wantBlock string) (string, string, error) {
 	var scopeSession string
 	if wantSession != "" {
-		raw, err := ctrl.Call(ctx, "target.resolve", map[string]any{
-			"kinds":   []string{"session"},
-			"queries": []string{wantSession},
-		})
+		sid, _, ok, err := ctrl.resolveTarget(ctx, "session", wantSession, "")
 		if err != nil {
 			return "", "", err
 		}
-		var resp struct {
-			Results []struct {
-				Status string `json:"status"`
-				Reason string `json:"reason"`
-				Target struct {
-					SessionID string `json:"session_id"`
-				} `json:"target"`
-			} `json:"results"`
-		}
-		if err := json.Unmarshal(raw, &resp); err != nil || len(resp.Results) != 1 || resp.Results[0].Status != "resolved" || resp.Results[0].Target.SessionID == "" {
+		if !ok || sid == "" {
 			return "", "", fmt.Errorf("rex: session %q not resolved", wantSession)
 		}
-		scopeSession = resp.Results[0].Target.SessionID
+		scopeSession = sid
 	}
 
 	if wantBlock != "" {
-		payload := map[string]any{
-			"kinds":   []string{"block"},
-			"queries": []string{wantBlock},
-		}
-		if scopeSession != "" {
-			payload["scope"] = map[string]any{"session": scopeSession}
-		}
-		raw, err := ctrl.Call(ctx, "target.resolve", payload)
+		sid, bid, ok, err := ctrl.resolveTarget(ctx, "block", wantBlock, scopeSession)
 		if err != nil {
 			return "", "", err
 		}
-		var resp struct {
-			Results []struct {
-				Status string `json:"status"`
-				Reason string `json:"reason"`
-				Target struct {
-					SessionID string `json:"session_id"`
-					BlockID   string `json:"block_id"`
-				} `json:"target"`
-			} `json:"results"`
-		}
-		if err := json.Unmarshal(raw, &resp); err != nil || len(resp.Results) != 1 || resp.Results[0].Status != "resolved" {
+		if !ok {
 			return "", "", fmt.Errorf("rex: block %q not resolved", wantBlock)
 		}
-		sid := resp.Results[0].Target.SessionID
-		bid := resp.Results[0].Target.BlockID
 		if sid == "" || bid == "" {
 			return "", "", fmt.Errorf("rex: block %q missing session/block id", wantBlock)
 		}
