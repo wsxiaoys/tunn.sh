@@ -413,21 +413,29 @@ struct DeliveredPushAlert: Codable, Equatable {
     )
   }
 
-  static func formatTimestamp(_ date: Date) -> String {
+  private static let timestampLock = NSLock()
+  private static let fractionalTimestampFormatter: ISO8601DateFormatter = {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     formatter.timeZone = TimeZone(secondsFromGMT: 0)
-    return formatter.string(from: date)
+    return formatter
+  }()
+  private static let plainTimestampFormatter: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime]
+    return formatter
+  }()
+
+  static func formatTimestamp(_ date: Date) -> String {
+    timestampLock.lock()
+    defer { timestampLock.unlock() }
+    return fractionalTimestampFormatter.string(from: date)
   }
 
   static func parseTimestamp(_ value: String) -> Date? {
-    let withFrac = ISO8601DateFormatter()
-    withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = withFrac.date(from: value) {
-      return date
-    }
-    let plain = ISO8601DateFormatter()
-    plain.formatOptions = [.withInternetDateTime]
-    return plain.date(from: value)
+    timestampLock.lock()
+    defer { timestampLock.unlock() }
+    return fractionalTimestampFormatter.date(from: value)
+      ?? plainTimestampFormatter.date(from: value)
   }
 }
