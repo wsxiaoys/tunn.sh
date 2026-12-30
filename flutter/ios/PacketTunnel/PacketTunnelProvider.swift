@@ -172,6 +172,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler(nil)
         return
       }
+      let startGen = self.controller.beginStart()
       self.activeLaunchID = nil
       TunnVpnShared.clearLastError()
       TunnVpnShared.removeLiveStatus()
@@ -209,6 +210,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           return
         }
         self.workQueue.async {
+          guard self.controller.isStartGenerationCurrent(startGen) else {
+            TunnVpnShared.appendDebugLog("startTunnel cancelled while applying network settings")
+            completionHandler(self.makeError(code: 1008, message: "Tunnel start was cancelled."))
+            return
+          }
           if let settingsError = settingsError {
             self.failStart(settingsError, completionHandler: completionHandler)
             return
@@ -293,11 +299,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let exitReply = self.engine.setExit(tunID: id, nodeName: trimmedExit)
             let exitResp = TunnPacketTunnelController.decodeEngineResponse(exitReply)
             if !exitResp.ok {
-              self.clearLiveStatusCallback()
-              self.stopMemLogTimer()
-              self.stopPathMonitor()
-              _ = consumeCString(c_tunn_tun_stop(id))
-              self.controller.deactivateTunnel()
+              self.teardownActiveTunnel()
               if let launchID = self.activeLaunchID {
                 TunnVpnShared.clearLiveStatus(matchingLaunchID: launchID)
               }
@@ -329,18 +331,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       TunnVpnShared.appendDebugLog(
         "stopTunnel reason=\(Self.describeStopReason(reason)) (\(reason.rawValue)) \(Self.formatMemorySummary())"
       )
-      self.clearLiveStatusCallback()
-      self.stopMemLogTimer()
-      self.stopPathMonitor()
-      if let id = self.controller.deactivateTunnel() {
-        _ = consumeCString(c_tunn_tun_stop(id))
-      }
+      self.teardownActiveTunnel()
       if reason != .superceded, let launchID = self.activeLaunchID {
         TunnVpnShared.clearStartState(matchingLaunchID: launchID)
         TunnVpnShared.clearLiveStatus(matchingLaunchID: launchID)
       }
       self.activeLaunchID = nil
       completionHandler()
+    }
+  }
+
+  private func teardownActiveTunnel() {
+    clearLiveStatusCallback()
+    stopMemLogTimer()
+    stopPathMonitor()
+    if let id = controller.deactivateTunnel() {
+      _ = consumeCString(c_tunn_tun_stop(id))
     }
   }
 
@@ -532,7 +538,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private func stopPathMonitor() {
     pathMonitor?.cancel()
     pathMonitor = nil
-    controller.resetInterfaceBinding()
   }
 
   private func handlePathUpdate(_ path: Network.NWPath) {
