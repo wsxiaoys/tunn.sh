@@ -150,6 +150,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -322,7 +323,8 @@ func postDartString(port int64, msg string) bool {
 }
 
 // postDartBytes posts data as a Dart_CObject Uint8List to the given Dart
-// SendPort. Dart_PostCObject copies the buffer synchronously before returning.
+// SendPort. Dart_PostCObject copies the buffer synchronously before returning,
+// so the caller's slice is not retained and does not need a C heap copy.
 func postDartBytes(port int64, data []byte) bool {
 	if len(data) == 0 {
 		return true
@@ -330,7 +332,7 @@ func postDartBytes(port int64, data []byte) bool {
 	if !dartAPIInit.Load() || port == 0 {
 		return false
 	}
-	cData := C.CBytes(data)
-	defer C.free(cData)
-	return bool(C.tunn_dart_post_bytes(C.int64_t(port), (*C.uint8_t)(cData), C.intptr_t(len(data))))
+	ok := bool(C.tunn_dart_post_bytes(C.int64_t(port), (*C.uint8_t)(unsafe.Pointer(&data[0])), C.intptr_t(len(data))))
+	runtime.KeepAlive(data)
+	return ok
 }
