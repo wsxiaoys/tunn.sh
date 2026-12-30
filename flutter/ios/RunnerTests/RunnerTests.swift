@@ -1,4 +1,5 @@
 import Network
+import UIKit
 import XCTest
 
 class RunnerTests: XCTestCase {
@@ -230,5 +231,193 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(extractAlertID(from: precedenceInfo), "from-tunn")
     XCTAssertEqual(extractAlertRoom(from: precedenceInfo), "target-room")
     XCTAssertEqual(extractAlertNode(from: precedenceInfo), "tunn-node")
+  }
+
+  func testBackgroundGraceTaskBeginAndEndStopsOnce() {
+    let queue = DispatchQueue(label: "test.backgroundGrace.normal")
+    let task = BackgroundGraceTask(name: "test.normal", duration: 60, timerQueue: queue)
+    let id = UIBackgroundTaskIdentifier(rawValue: 101)
+    var startedNames: [String] = []
+    var stoppedIDs: [UIBackgroundTaskIdentifier] = []
+
+    task.begin(
+      start: { name, _ in
+        startedNames.append(name)
+        return id
+      },
+      stop: { stoppedIDs.append($0) }
+    )
+    XCTAssertEqual(startedNames, ["test.normal"])
+    XCTAssertTrue(stoppedIDs.isEmpty)
+
+    task.end()
+    task.end()
+    task.end(matching: id)
+    XCTAssertEqual(stoppedIDs, [id])
+  }
+
+  func testBackgroundGraceTaskDeinitEndsActiveTaskOnce() {
+    let queue = DispatchQueue(label: "test.backgroundGrace.deinit")
+    let id = UIBackgroundTaskIdentifier(rawValue: 202)
+    var stoppedIDs: [UIBackgroundTaskIdentifier] = []
+    var retainedExpiration: (() -> Void)?
+
+    var task: BackgroundGraceTask? = BackgroundGraceTask(
+      name: "test.deinit",
+      duration: 60,
+      timerQueue: queue
+    )
+    task?.begin(
+      start: { _, expire in
+        retainedExpiration = expire
+        return id
+      },
+      stop: { stoppedIDs.append($0) }
+    )
+    XCTAssertTrue(stoppedIDs.isEmpty)
+
+    task = nil
+    XCTAssertEqual(stoppedIDs, [id])
+
+    retainedExpiration?()
+    XCTAssertEqual(stoppedIDs, [id])
+  }
+
+  func testBackgroundGraceTaskSynchronousExpirationEndsNewTaskWithoutClobberingPrior() {
+    let queue = DispatchQueue(label: "test.backgroundGrace.syncExpire")
+    let task = BackgroundGraceTask(name: "test.syncExpire", duration: 60, timerQueue: queue)
+    let priorID = UIBackgroundTaskIdentifier(rawValue: 301)
+    let earlyID = UIBackgroundTaskIdentifier(rawValue: 302)
+    var priorStopped: [UIBackgroundTaskIdentifier] = []
+    var earlyStopped: [UIBackgroundTaskIdentifier] = []
+    var earlyExpiration: (() -> Void)?
+
+    task.begin(start: { _, _ in priorID }, stop: { priorStopped.append($0) })
+    task.begin(
+      start: { _, expire in
+        earlyExpiration = expire
+        expire()
+        return earlyID
+      },
+      stop: { earlyStopped.append($0) }
+    )
+
+    XCTAssertEqual(earlyStopped, [earlyID])
+    XCTAssertTrue(priorStopped.isEmpty)
+
+    earlyExpiration?()
+    XCTAssertEqual(earlyStopped, [earlyID])
+    XCTAssertTrue(priorStopped.isEmpty)
+
+    task.end()
+    XCTAssertEqual(priorStopped, [priorID])
+    XCTAssertEqual(earlyStopped, [earlyID])
+  }
+
+  func testBackgroundGraceTaskOffMainExpirationDoesNotDeadlockMainThread() {
+    XCTAssertTrue(Thread.isMainThread)
+    let queue = DispatchQueue(label: "test.backgroundGrace.offMain")
+    let task = BackgroundGraceTask(name: "test.offMain", duration: 60, timerQueue: queue)
+    let id = UIBackgroundTaskIdentifier(rawValue: 401)
+    let stoppedSemaphore = DispatchSemaphore(value: 0)
+    let stateLock = NSLock()
+    var stoppedIDs: [UIBackgroundTaskIdentifier] = []
+    var stoppedOnMainThread: Bool?
+    var expirationHandler: (() -> Void)?
+
+    task.begin(
+      start: { _, expire in
+        expirationHandler = expire
+        return id
+      },
+      stop: { endedID in
+        stateLock.lock()
+        stoppedIDs.append(endedID)
+        stoppedOnMainThread = Thread.isMainThread
+        stateLock.unlock()
+        stoppedSemaphore.signal()
+      }
+    )
+
+    DispatchQueue.global(qos: .userInitiated).async {
+      expirationHandler?()
+    }
+
+    let waitResult = stoppedSemaphore.wait(timeout: .now() + 2)
+    XCTAssertEqual(waitResult, .success)
+
+    task.end()
+    stateLock.lock()
+    let recordedIDs = stoppedIDs
+    let ranOnMain = stoppedOnMainThread
+    stateLock.unlock()
+    XCTAssertEqual(recordedIDs, [id])
+    XCTAssertEqual(ranOnMain, false)
+  }
+
+  func testBackgroundGraceTaskRearmAndInvalidStartPreserveInvariants() {
+    let queue = DispatchQueue(label: "test.backgroundGrace.rearm")
+    let task = BackgroundGraceTask(name: "test.rearm", duration: 60, timerQueue: queue)
+    let firstID = UIBackgroundTaskIdentifier(rawValue: 501)
+    let secondID = UIBackgroundTaskIdentifier(rawValue: 502)
+    var firstStopped: [UIBackgroundTaskIdentifier] = []
+    var secondStopped: [UIBackgroundTaskIdentifier] = []
+    var invalidStopped: [UIBackgroundTaskIdentifier] = []
+    var firstExpiration: (() -> Void)?
+
+    task.begin(
+      start: { _, expire in
+        firstExpiration = expire
+        return firstID
+      },
+      stop: { firstStopped.append($0) }
+    )
+    task.begin(start: { _, _ in secondID }, stop: { secondStopped.append($0) })
+
+    XCTAssertEqual(firstStopped, [firstID])
+    XCTAssertTrue(secondStopped.isEmpty)
+
+    firstExpiration?()
+    task.end(matching: firstID)
+    XCTAssertEqual(firstStopped, [firstID])
+    XCTAssertTrue(secondStopped.isEmpty)
+
+    task.begin(start: { _, _ in .invalid }, stop: { invalidStopped.append($0) })
+    XCTAssertTrue(invalidStopped.isEmpty)
+    XCTAssertTrue(secondStopped.isEmpty)
+
+    task.end(matching: secondID)
+    XCTAssertEqual(secondStopped, [secondID])
+  }
+
+  func testBackgroundGraceTaskTimeoutOnCustomQueueEndsTaskOnce() {
+    let queue = DispatchQueue(label: "test.backgroundGrace.timeout")
+    let task = BackgroundGraceTask(name: "test.timeout", duration: 0.02, timerQueue: queue)
+    let id = UIBackgroundTaskIdentifier(rawValue: 601)
+    let timeoutExpectation = expectation(description: "background grace timeout")
+    let stateLock = NSLock()
+    var stoppedIDs: [UIBackgroundTaskIdentifier] = []
+
+    task.begin(
+      start: { _, _ in id },
+      stop: { endedID in
+        stateLock.lock()
+        stoppedIDs.append(endedID)
+        let count = stoppedIDs.count
+        stateLock.unlock()
+        if count == 1 {
+          timeoutExpectation.fulfill()
+        }
+      }
+    )
+
+    wait(for: [timeoutExpectation], timeout: 2.0)
+    task.end()
+    queue.sync {}
+
+    stateLock.lock()
+    let recordedIDs = stoppedIDs
+    stateLock.unlock()
+    XCTAssertEqual(recordedIDs, [id])
   }
 }
