@@ -2,6 +2,7 @@ import Foundation
 import UserNotifications
 
 final class NotificationService: UNNotificationServiceExtension {
+  private let stateLock = NSLock()
   private var contentHandler: ((UNNotificationContent) -> Void)?
   private var originalContent: UNNotificationContent?
 
@@ -9,8 +10,10 @@ final class NotificationService: UNNotificationServiceExtension {
     _ request: UNNotificationRequest,
     withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
   ) {
+    stateLock.lock()
     self.contentHandler = contentHandler
     self.originalContent = request.content
+    stateLock.unlock()
 
     guard let bestAttempt = request.content.mutableCopy() as? UNMutableNotificationContent,
           let envelope = PushAlertEnvelope.from(userInfo: request.content.userInfo),
@@ -49,14 +52,19 @@ final class NotificationService: UNNotificationServiceExtension {
   }
 
   override func serviceExtensionTimeWillExpire() {
-    if let originalContent = originalContent {
-      finish(with: originalContent)
-    }
+    finish(with: nil)
   }
 
-  private func finish(with content: UNNotificationContent) {
-    guard let handler = contentHandler else { return }
+  private func finish(with content: UNNotificationContent?) {
+    stateLock.lock()
+    let handler = contentHandler
+    let resolvedContent = content ?? originalContent
     contentHandler = nil
-    handler(content)
+    originalContent = nil
+    stateLock.unlock()
+
+    if let handler = handler, let resolvedContent = resolvedContent {
+      handler(resolvedContent)
+    }
   }
 }

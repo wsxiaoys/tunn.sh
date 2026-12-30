@@ -166,18 +166,7 @@ struct PushAlertEnvelope: Codable, Equatable {
   }
 
   static func from(userInfo: [AnyHashable: Any]) -> PushAlertEnvelope? {
-    guard let raw = userInfo["tunn"] else { return nil }
-    if let data = raw as? Data {
-      return try? JSONDecoder().decode(PushAlertEnvelope.self, from: data)
-    }
-    if let str = raw as? String, let data = str.data(using: .utf8) {
-      return try? JSONDecoder().decode(PushAlertEnvelope.self, from: data)
-    }
-    if JSONSerialization.isValidJSONObject(raw),
-       let data = try? JSONSerialization.data(withJSONObject: raw) {
-      return try? JSONDecoder().decode(PushAlertEnvelope.self, from: data)
-    }
-    return nil
+    decodeTunnPayload(PushAlertEnvelope.self, from: userInfo)
   }
 }
 
@@ -207,23 +196,31 @@ struct PushAlertDismiss: Codable, Equatable {
   }
 
   static func from(userInfo: [AnyHashable: Any]) -> PushAlertDismiss? {
-    guard let raw = userInfo["tunn"] else { return nil }
-    let decoded: PushAlertDismiss?
-    if let data = raw as? Data {
-      decoded = try? JSONDecoder().decode(PushAlertDismiss.self, from: data)
-    } else if let str = raw as? String, let data = str.data(using: .utf8) {
-      decoded = try? JSONDecoder().decode(PushAlertDismiss.self, from: data)
-    } else if JSONSerialization.isValidJSONObject(raw),
-              let data = try? JSONSerialization.data(withJSONObject: raw) {
-      decoded = try? JSONDecoder().decode(PushAlertDismiss.self, from: data)
-    } else {
-      decoded = nil
-    }
-    guard let dismiss = decoded, dismiss.action == "dismiss" else {
+    guard let dismiss = decodeTunnPayload(PushAlertDismiss.self, from: userInfo),
+          dismiss.action == "dismiss"
+    else {
       return nil
     }
     return dismiss
   }
+}
+
+private func decodeTunnPayload<T: Decodable>(
+  _ type: T.Type,
+  from userInfo: [AnyHashable: Any]
+) -> T? {
+  guard let raw = userInfo["tunn"] else { return nil }
+  if let data = raw as? Data {
+    return try? JSONDecoder().decode(type, from: data)
+  }
+  if let str = raw as? String, let data = str.data(using: .utf8) {
+    return try? JSONDecoder().decode(type, from: data)
+  }
+  if JSONSerialization.isValidJSONObject(raw),
+     let data = try? JSONSerialization.data(withJSONObject: raw) {
+    return try? JSONDecoder().decode(type, from: data)
+  }
+  return nil
 }
 
 /// Verified alert dismissal persisted in the shared Keychain dismissed queue

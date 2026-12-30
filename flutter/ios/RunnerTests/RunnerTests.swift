@@ -120,4 +120,115 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(payload?.room, "room-fallback")
     XCTAssertEqual(payload?.id, "alert-1")
   }
+
+  func testPushBridgeExtractTapPayloadDecodesJSONStringTunnFallback() {
+    let userInfo: [AnyHashable: Any] = [
+      "tunn": #"{"room":"room-str","node":"workstation-a","id":"alert-str"}"#
+    ]
+    let payload = TunnPushBridge.extractTapPayload(from: userInfo)
+    XCTAssertNotNil(payload)
+    XCTAssertEqual(payload?.room, "room-str")
+    XCTAssertEqual(payload?.node, "workstation-a")
+    XCTAssertEqual(payload?.id, "alert-str")
+    XCTAssertNil(payload?.tab)
+    XCTAssertNil(payload?.state)
+    XCTAssertNil(payload?.since)
+    XCTAssertNil(payload?.snippet)
+  }
+
+  func testPushBridgeExtractTapPayloadDecodesJSONDataTunnFallback() {
+    let data = Data(#"{"room":"room-data","node":"workstation-b","id":"alert-data"}"#.utf8)
+    let userInfo: [AnyHashable: Any] = ["tunn": data]
+    let payload = TunnPushBridge.extractTapPayload(from: userInfo)
+    XCTAssertNotNil(payload)
+    XCTAssertEqual(payload?.room, "room-data")
+    XCTAssertEqual(payload?.node, "workstation-b")
+    XCTAssertEqual(payload?.id, "alert-data")
+    XCTAssertNil(payload?.tab)
+    XCTAssertNil(payload?.state)
+    XCTAssertNil(payload?.since)
+    XCTAssertNil(payload?.snippet)
+  }
+
+  func testPushBridgeExtractTapPayloadRejectsMalformedOrNonDictionaryTunn() {
+    let invalidPayloads: [Any] = [
+      "{not-valid-json",
+      #"["room-1","workstation-a"]"#,
+      "42",
+      "{}",
+      Data("{bad".utf8),
+      Data("[1,2,3]".utf8),
+      123,
+    ]
+    for raw in invalidPayloads {
+      XCTAssertNil(TunnPushBridge.extractTapPayload(from: ["tunn": raw]))
+    }
+  }
+
+  func testPushPayloadDecodingAndAlertFieldExtractionAcrossDictStringAndData() {
+    let envelopeDict: [String: Any] = [
+      "v": 1,
+      "room": "room-1",
+      "node": "workstation-a",
+      "id": "alert-1",
+      "ct": "Y3Q=",
+      "sig": "c2ln",
+      "key": "a2V5",
+    ]
+    let envelopeJSON = #"{"v":1,"room":"room-1","node":"workstation-a","id":"alert-1","ct":"Y3Q=","sig":"c2ln","key":"a2V5"}"#
+    let envelopeData = Data(envelopeJSON.utf8)
+
+    for raw in [envelopeDict as Any, envelopeJSON, envelopeData] {
+      let envelope = PushAlertEnvelope.from(userInfo: ["tunn": raw])
+      XCTAssertEqual(envelope?.v, 1)
+      XCTAssertEqual(envelope?.room, "room-1")
+      XCTAssertEqual(envelope?.node, "workstation-a")
+      XCTAssertEqual(envelope?.id, "alert-1")
+      XCTAssertEqual(envelope?.keys, ["": "a2V5"])
+      XCTAssertNil(PushAlertDismiss.from(userInfo: ["tunn": raw]))
+      XCTAssertEqual(extractAlertID(from: ["tunn": raw]), "alert-1")
+      XCTAssertEqual(extractAlertRoom(from: ["tunn": raw]), "room-1")
+      XCTAssertEqual(extractAlertNode(from: ["tunn": raw]), "workstation-a")
+    }
+
+    let dismissDict: [String: Any] = [
+      "v": 1,
+      "action": "dismiss",
+      "room": "room-2",
+      "node": "workstation-b",
+      "id": "alert-2",
+      "sig": "c2ln",
+    ]
+    let dismissJSON = #"{"v":1,"action":"dismiss","room":"room-2","node":"workstation-b","id":"alert-2","sig":"c2ln"}"#
+    let dismissData = Data(dismissJSON.utf8)
+
+    for raw in [dismissDict as Any, dismissJSON, dismissData] {
+      let dismiss = PushAlertDismiss.from(userInfo: ["tunn": raw])
+      XCTAssertEqual(dismiss?.v, 1)
+      XCTAssertEqual(dismiss?.action, "dismiss")
+      XCTAssertEqual(dismiss?.room, "room-2")
+      XCTAssertEqual(dismiss?.node, "workstation-b")
+      XCTAssertEqual(dismiss?.id, "alert-2")
+      XCTAssertNil(PushAlertEnvelope.from(userInfo: ["tunn": raw]))
+    }
+
+    // Wrong action must be rejected by PushAlertDismiss.
+    let nonDismissJSON = #"{"v":1,"action":"noop","room":"room-2","node":"workstation-b","id":"alert-2","sig":"c2ln"}"#
+    XCTAssertNil(PushAlertDismiss.from(userInfo: ["tunn": nonDismissJSON]))
+    XCTAssertNil(PushAlertEnvelope.from(userInfo: ["tunn": "{invalid"]))
+    XCTAssertNil(PushAlertDismiss.from(userInfo: ["tunn": Data("{invalid".utf8)]))
+
+    // Verify "tunn" takes precedence over "tunn_target", with empty/missing falling back.
+    let precedenceInfo: [AnyHashable: Any] = [
+      "tunn": #"{"id":"from-tunn","room":"","node":"tunn-node"}"#,
+      "tunn_target": [
+        "id": "from-target",
+        "room": "target-room",
+        "node": "target-node",
+      ],
+    ]
+    XCTAssertEqual(extractAlertID(from: precedenceInfo), "from-tunn")
+    XCTAssertEqual(extractAlertRoom(from: precedenceInfo), "target-room")
+    XCTAssertEqual(extractAlertNode(from: precedenceInfo), "tunn-node")
+  }
 }
