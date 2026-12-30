@@ -685,3 +685,40 @@ func (s *stubRecvUDPSession) Receive(context.Context) (TargetAddr, []byte, error
 	s.idx++
 	return s.src, p, nil
 }
+
+// Not parallel: calls testing.AllocsPerRun.
+func TestMixedServerShouldRouteDirectDomainZeroAllocs(t *testing.T) {
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:             "127.0.0.1:0",
+		DirectWhenNoExit: true,
+		DirectHosts:      []string{"relay.example.com"},
+		ResolveDirect: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	if srv.seedDone != nil {
+		<-srv.seedDone
+	}
+	srv.AddBypassIP(netip.MustParseAddr("203.0.113.10"))
+
+	for _, host := range []string{"api.example.com", "workstation-a.tunn"} {
+		// Warmup
+		if got := srv.ShouldRouteDirect(host); got {
+			t.Fatalf("warmup ShouldRouteDirect(%q) = true, want false", host)
+		}
+		var sink bool
+		allocs := testing.AllocsPerRun(200, func() {
+			sink = srv.ShouldRouteDirect(host)
+		})
+		if sink {
+			t.Fatalf("ShouldRouteDirect(%q) = true, want false", host)
+		}
+		if allocs != 0 {
+			t.Fatalf("MixedServer.ShouldRouteDirect(%q) allocs/run = %.2f, want 0", host, allocs)
+		}
+	}
+}

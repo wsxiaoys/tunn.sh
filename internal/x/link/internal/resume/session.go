@@ -28,8 +28,6 @@ var (
 	// table is full (codeFull). Unlike transient busy rejections, the client
 	// fails fast instead of retrying.
 	ErrSessionTableFull = errors.New("resume: server session table full")
-	// errStaleGen is internal: a writer's transport was superseded by a reattach.
-	errStaleGen = errors.New("resume: stale transport generation")
 )
 
 // Config tunes one side of the engine. Both sides use the same struct; the

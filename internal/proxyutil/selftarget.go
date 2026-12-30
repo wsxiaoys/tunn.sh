@@ -5,7 +5,6 @@ package proxyutil
 
 import (
 	"net"
-	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -32,8 +31,8 @@ func IsLoopbackHost(host string) bool {
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
-	ip, err := netip.ParseAddr(h)
-	if err != nil || ip.Zone() != "" {
+	ip, ok := ParseAddrFast(h)
+	if !ok || ip.Zone() != "" {
 		return false
 	}
 	return ip.Unmap().IsLoopback()
@@ -55,15 +54,15 @@ func IsSelfTarget(targetHost string, targetPort int, boundHost string, boundPort
 	if IsLoopbackHost(h) || (bh != "" && h == bh) {
 		return true
 	}
-	ip, err := netip.ParseAddr(h)
-	if err != nil {
+	ip, ok := ParseAddrFast(h)
+	if !ok {
 		return false
 	}
 	if ip.Unmap().IsLoopback() {
 		return true
 	}
 	if bh != "" {
-		if bip, err := netip.ParseAddr(bh); err == nil && ip.Unmap() == bip.Unmap() {
+		if bip, ok := ParseAddrFast(bh); ok && ip.Unmap() == bip.Unmap() {
 			return true
 		}
 	}

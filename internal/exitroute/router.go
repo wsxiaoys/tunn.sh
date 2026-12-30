@@ -2,11 +2,11 @@ package exitroute
 
 import (
 	"net"
-	"net/netip"
 	"strings"
 	"sync/atomic"
 
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/proxyutil"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
@@ -163,7 +163,7 @@ func (r *Router) Match(host string) Action {
 		}
 	}
 
-	if ip, err := netip.ParseAddr(h); err == nil {
+	if ip, ok := proxyutil.ParseAddrFast(h); ok {
 		if !netiface.IsAllowedExitIP(ip) {
 			return ActionDirect
 		}

@@ -2,10 +2,14 @@ package httprewrite
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"net"
 	"net/http"
+	"runtime"
+	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -510,4 +514,210 @@ func TestSpliceOrRewriteHTTPUnsupportedRemoteDeadline(t *testing.T) {
 		t.Fatalf("resp body=%q hdr=%q", string(body), resp.Header.Get("X-Tunn-Rewrite-Host"))
 	}
 	<-done
+}
+
+func raceDetectorEnabled() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, s := range info.Settings {
+		if s.Key == "-race" && s.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
+
+// spliceMemRWC is a reusable zero-allocation io.ReadWriteCloser that omits
+// io.ReaderFrom and io.WriterTo so SpliceStreams exercises its pooled buffer
+// copy loop.
+type spliceMemRWC struct {
+	readData    []byte
+	readOff     int
+	written     []byte
+	record      bool
+	closeWrites atomic.Int32
+	closes      atomic.Int32
+	deadlines   atomic.Int32
+}
+
+func (c *spliceMemRWC) Reset() {
+	c.readOff = 0
+	c.written = c.written[:0]
+	c.closeWrites.Store(0)
+	c.closes.Store(0)
+	c.deadlines.Store(0)
+}
+
+func (c *spliceMemRWC) Read(p []byte) (int, error) {
+	if c.readOff >= len(c.readData) {
+		return 0, io.EOF
+	}
+	n := copy(p, c.readData[c.readOff:])
+	c.readOff += n
+	return n, nil
+}
+
+func (c *spliceMemRWC) Write(p []byte) (int, error) {
+	if c.record {
+		c.written = append(c.written, p...)
+	}
+	return len(p), nil
+}
+
+func (c *spliceMemRWC) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+func (c *spliceMemRWC) CloseWrite() error {
+	c.closeWrites.Add(1)
+	return nil
+}
+
+func (c *spliceMemRWC) SetReadDeadline(time.Time) error {
+	c.deadlines.Add(1)
+	return nil
+}
+
+type idleHalfCloseClient struct {
+	writeBuf     bytes.Buffer
+	closeWriteCh chan struct{}
+	deadlineCh   chan time.Time
+	closed       atomic.Bool
+}
+
+func (c *idleHalfCloseClient) Read(p []byte) (int, error) {
+	dl := <-c.deadlineCh
+	if d := time.Until(dl); d > 0 {
+		time.Sleep(d)
+	}
+	return 0, io.EOF
+}
+
+func (c *idleHalfCloseClient) Write(p []byte) (int, error) {
+	return c.writeBuf.Write(p)
+}
+
+func (c *idleHalfCloseClient) CloseWrite() error {
+	select {
+	case <-c.closeWriteCh:
+	default:
+		close(c.closeWriteCh)
+	}
+	return nil
+}
+
+func (c *idleHalfCloseClient) SetReadDeadline(t time.Time) error {
+	select {
+	case c.deadlineCh <- t:
+	default:
+	}
+	return nil
+}
+
+func (c *idleHalfCloseClient) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+// Not parallel: calls testing.AllocsPerRun and runtime.ReadMemStats.
+func TestSpliceStreamsPooledAllocsAndSemantics(t *testing.T) {
+	const halfBytes = 32 << 10 // 64 KiB total bidirectional transfer
+	clientPayload := make([]byte, halfBytes)
+	remotePayload := make([]byte, halfBytes)
+	for i := range clientPayload {
+		clientPayload[i] = byte(i*13 + 7)
+		remotePayload[i] = byte(i*29 + 3)
+	}
+
+	t.Run("BidirectionalExactBytes", func(t *testing.T) {
+		client := &spliceMemRWC{readData: clientPayload, record: true}
+		remote := &spliceMemRWC{readData: remotePayload, record: true}
+
+		SpliceStreams(client, nil, remote, nil, 0, true)
+
+		if !bytes.Equal(remote.written, clientPayload) {
+			t.Fatalf("client->remote bytes mismatch: got %d bytes, want %d", len(remote.written), len(clientPayload))
+		}
+		if !bytes.Equal(client.written, remotePayload) {
+			t.Fatalf("remote->client bytes mismatch: got %d bytes, want %d", len(client.written), len(remotePayload))
+		}
+		if client.closeWrites.Load() != 1 || remote.closeWrites.Load() != 1 {
+			t.Fatalf("CloseWrite counts = (client=%d, remote=%d), want (1, 1)", client.closeWrites.Load(), remote.closeWrites.Load())
+		}
+		if client.closes.Load() != 1 || remote.closes.Load() != 1 {
+			t.Fatalf("Close counts = (client=%d, remote=%d), want (1, 1)", client.closes.Load(), remote.closes.Load())
+		}
+	})
+
+	t.Run("ClientIdleHalfClose", func(t *testing.T) {
+		client := &idleHalfCloseClient{
+			closeWriteCh: make(chan struct{}),
+			deadlineCh:   make(chan time.Time, 1),
+		}
+		remote := &spliceMemRWC{readData: []byte("server-response")}
+
+		const idle = 25 * time.Millisecond
+		start := time.Now()
+		SpliceStreams(client, nil, remote, nil, idle, false)
+		elapsed := time.Since(start)
+
+		if client.writeBuf.String() != "server-response" {
+			t.Fatalf("client received %q, want %q", client.writeBuf.String(), "server-response")
+		}
+		select {
+		case <-client.closeWriteCh:
+		default:
+			t.Fatal("expected client.CloseWrite to be called after remote->client EOF")
+		}
+		if client.closed.Load() {
+			t.Fatal("expected client.Close NOT to be called when closeClient=false")
+		}
+		if remote.closes.Load() != 1 {
+			t.Fatalf("remote.Close count = %d, want 1", remote.closes.Load())
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("SpliceStreams with clientIdle=%v took %v", idle, elapsed)
+		}
+	})
+
+	t.Run("SteadyStatePooledAllocs", func(t *testing.T) {
+		client := &spliceMemRWC{readData: clientPayload}
+		remote := &spliceMemRWC{readData: remotePayload}
+
+		// Warm both pooled 32 KiB buffers.
+		for i := 0; i < 4; i++ {
+			client.Reset()
+			remote.Reset()
+			SpliceStreams(client, nil, remote, nil, 0, false)
+		}
+
+		const iters = 50
+		allocs := testing.AllocsPerRun(iters, func() {
+			client.Reset()
+			remote.Reset()
+			SpliceStreams(client, nil, remote, nil, 0, false)
+		})
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := 0; i < iters; i++ {
+			client.Reset()
+			remote.Reset()
+			SpliceStreams(client, nil, remote, nil, 0, false)
+		}
+		runtime.ReadMemStats(&after)
+		bytesPerOp := (after.TotalAlloc - before.TotalAlloc) / iters
+
+		if !raceDetectorEnabled() {
+			if bytesPerOp >= 2048 {
+				t.Fatalf("SpliceStreams(64 KiB) allocated %d B/op, want < 2048 B/op (pooled 32 KiB buffers)", bytesPerOp)
+			}
+			if allocs > 6 {
+				t.Fatalf("SpliceStreams(64 KiB) allocs/run = %.2f, want <= 6", allocs)
+			}
+		}
+	})
 }

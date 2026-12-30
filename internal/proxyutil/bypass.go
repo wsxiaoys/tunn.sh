@@ -11,6 +11,36 @@ import (
 
 const defaultSeedResolveTimeout = 3 * time.Second
 
+// maybeIPLiteral quickly rejects obvious hostnames without calling
+// netip.ParseAddr (which allocates a parseAddrError on failure).
+// Every valid IPv4 literal has 7 <= len <= 15, starts/ends with an ASCII digit,
+// and contains '.'; every valid IPv6 literal (including zoned addresses) has
+// len >= 2 and contains ':'.
+func maybeIPLiteral(s string) bool {
+	n := len(s)
+	if n < 2 {
+		return false
+	}
+	if n >= 7 && n <= 15 && s[0] >= '0' && s[0] <= '9' && s[n-1] >= '0' && s[n-1] <= '9' && strings.IndexByte(s, '.') >= 0 {
+		return true
+	}
+	return strings.IndexByte(s, ':') >= 0
+}
+
+// ParseAddrFast parses s as an IPv4 or IPv6 literal (including zoned IPv6),
+// matching netip.ParseAddr(s) while avoiding heap-allocated parseAddrError
+// values on obvious hostnames.
+func ParseAddrFast(s string) (netip.Addr, bool) {
+	if !maybeIPLiteral(s) {
+		return netip.Addr{}, false
+	}
+	ip, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return ip, true
+}
+
 // NormalizeDirectHost strips an optional port, surrounding IPv6 brackets,
 // whitespace, and trailing root dots, and lowercases raw.
 func NormalizeDirectHost(raw string) string {
@@ -88,7 +118,7 @@ func (b *BypassIPSet) AddHost(raw string) string {
 	if h == "" {
 		return ""
 	}
-	if ip, err := netip.ParseAddr(h); err == nil {
+	if ip, ok := ParseAddrFast(h); ok {
 		b.AddIP(ip)
 		return h
 	}
@@ -135,7 +165,7 @@ func (b *BypassIPSet) ContainsHost(host string) bool {
 	if h == "" {
 		return false
 	}
-	if ip, err := netip.ParseAddr(h); err == nil {
+	if ip, ok := ParseAddrFast(h); ok {
 		return b.Contains(ip)
 	}
 	b.mu.RLock()
@@ -162,7 +192,7 @@ func (b *BypassIPSet) SeedHosts(ctx context.Context, hosts []string) <-chan stru
 		if h == "" {
 			continue
 		}
-		if _, err := netip.ParseAddr(h); err == nil {
+		if _, ok := ParseAddrFast(h); ok {
 			continue
 		}
 		if _, err := netip.ParsePrefix(h); err == nil {

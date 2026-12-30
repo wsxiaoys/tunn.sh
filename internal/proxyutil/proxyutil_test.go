@@ -233,3 +233,104 @@ func TestIsLoopbackHost(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAddrFastParity(t *testing.T) {
+	t.Parallel()
+
+	cases := []string{
+		// Valid IPv4
+		"0.0.0.0",
+		"127.0.0.1",
+		"255.255.255.255",
+		"10.0.0.1",
+		// Valid IPv6 (including v4-mapped and zoned)
+		"::",
+		"::1",
+		"::ffff:1.2.3.4",
+		"fe80::1%eth0",
+		"2001:db8::1",
+		// Invalid IPs
+		"1.2.3",
+		"999.1.1.1",
+		"1.2.3.4.5",
+		"[::1]",
+		"1.2.3.4%eth0",
+		"01.2.3.4",
+		"1.2.3.4:80",
+		":",
+		":::",
+		"fe80::1%",
+		// Numeric hostnames
+		"123.example.com",
+		"1.2.3.com",
+		"1234567",
+		"1234567890123456",
+		// Normal domains & edge strings
+		"api.example.com",
+		"localhost",
+		"",
+		"a",
+		"1",
+	}
+
+	for _, in := range cases {
+		want, err := netip.ParseAddr(in)
+		wantOK := err == nil
+		got, gotOK := ParseAddrFast(in)
+		if gotOK != wantOK || got != want {
+			t.Errorf("ParseAddrFast(%q) = (%v, %v), want (%v, %v)", in, got, gotOK, want, wantOK)
+		}
+	}
+
+	for _, host := range []string{
+		"api.example.com",
+		"localhost",
+		"",
+		"123.example.com",
+		"1.2.3.com",
+		"1234567",
+		"1234567890123456",
+	} {
+		if maybeIPLiteral(host) {
+			t.Errorf("maybeIPLiteral(%q) = true, want false", host)
+		}
+	}
+}
+
+// Not parallel: calls testing.AllocsPerRun.
+func TestParseAddrFastAndBypassZeroAllocs(t *testing.T) {
+	set := NewBypassIPSet(nil)
+	set.AddHost("relay.example.com")
+	set.AddHost("203.0.113.10")
+	set.AddHost("203.0.113.0/24")
+
+	// Warmup
+	_, _ = ParseAddrFast("api.example.com")
+	_, _ = ParseAddrFast("123.example.com")
+	_, _ = ParseAddrFast("1234567")
+	_ = set.ContainsHost("api.example.com")
+
+	for _, host := range []string{"api.example.com", "123.example.com", "1234567"} {
+		var sinkOK bool
+		allocs := testing.AllocsPerRun(200, func() {
+			_, sinkOK = ParseAddrFast(host)
+		})
+		if sinkOK {
+			t.Fatalf("ParseAddrFast(%q) = true, want false", host)
+		}
+		if allocs != 0 {
+			t.Fatalf("ParseAddrFast(%q) allocs/run = %.2f, want 0", host, allocs)
+		}
+	}
+
+	var containsSink bool
+	allocs := testing.AllocsPerRun(200, func() {
+		containsSink = set.ContainsHost("api.example.com")
+	})
+	if containsSink {
+		t.Fatal(`ContainsHost("api.example.com") = true, want false`)
+	}
+	if allocs != 0 {
+		t.Fatalf(`BypassIPSet.ContainsHost("api.example.com") allocs/run = %.2f, want 0`, allocs)
+	}
+}
