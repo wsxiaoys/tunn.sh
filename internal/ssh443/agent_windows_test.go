@@ -207,6 +207,96 @@ func TestDialSSHAgentWindowsPipeBusyRespectsCtxCancel(t *testing.T) {
 	}
 }
 
+// expiredDeadlineNoErrContext reports an already-elapsed deadline while Err()
+// is still nil, deterministically exercising the race window where
+// time.Until(deadline) <= 0 before Go's context timer goroutine marks ctx.Err().
+type expiredDeadlineNoErrContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c expiredDeadlineNoErrContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+// TestDialSSHAgentWindowsPipeBusyDeadlineRace verifies that when the retry
+// deadline is bounded by ctx.Deadline(), reaching that deadline returns
+// context.DeadlineExceeded even if ctx.Err() has not been populated yet, while
+// an unbounded or looser ctx still reports ERROR_PIPE_BUSY after windowsPipeBusyTimeout.
+func TestDialSSHAgentWindowsPipeBusyDeadlineRace(t *testing.T) {
+	pipeName := testWindowsPipeName(t, "busy-deadline-race")
+	h := createTestNamedPipe(t, pipeName, 1)
+
+	connected := make(chan error, 1)
+	go func() {
+		connected <- connectTestNamedPipe(h, 5000)
+	}()
+	c1, err := dialSSHAgent(context.Background(), pipeName)
+	if err != nil {
+		_ = windows.CancelIoEx(h, nil)
+		_ = windows.CloseHandle(h)
+		t.Fatalf("client #1 dial: %v", err)
+	}
+	defer func() {
+		_ = c1.Close()
+		_ = windows.DisconnectNamedPipe(h)
+		_ = windows.CloseHandle(h)
+	}()
+	if err := <-connected; err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+
+	t.Run("ctx_deadline_elapsed_before_ctx_err", func(t *testing.T) {
+		ctx := expiredDeadlineNoErrContext{
+			Context:  context.Background(),
+			deadline: time.Now().Add(-time.Millisecond),
+		}
+		c2, err := dialSSHAgent(ctx, pipeName)
+		if c2 != nil {
+			_ = c2.Close()
+			t.Fatal("unexpectedly connected to busy single-instance pipe")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("unbounded_ctx_returns_pipe_busy", func(t *testing.T) {
+		orig := windowsPipeBusyTimeout
+		windowsPipeBusyTimeout = 30 * time.Millisecond
+		defer func() { windowsPipeBusyTimeout = orig }()
+
+		c2, err := dialSSHAgent(context.Background(), pipeName)
+		if c2 != nil {
+			_ = c2.Close()
+			t.Fatal("unexpectedly connected to busy single-instance pipe")
+		}
+		if !errors.Is(err, windows.ERROR_PIPE_BUSY) {
+			t.Fatalf("err = %v, want ERROR_PIPE_BUSY", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, should not be context.DeadlineExceeded for unbounded ctx", err)
+		}
+	})
+
+	t.Run("longer_ctx_deadline_returns_pipe_busy", func(t *testing.T) {
+		orig := windowsPipeBusyTimeout
+		windowsPipeBusyTimeout = 30 * time.Millisecond
+		defer func() { windowsPipeBusyTimeout = orig }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c2, err := dialSSHAgent(ctx, pipeName)
+		if c2 != nil {
+			_ = c2.Close()
+			t.Fatal("unexpectedly connected to busy single-instance pipe")
+		}
+		if !errors.Is(err, windows.ERROR_PIPE_BUSY) {
+			t.Fatalf("err = %v, want ERROR_PIPE_BUSY", err)
+		}
+	})
+}
+
 // TestResolveCallerSignersWindowsNamedPipeWedgedAgentCancel verifies that real
 // overlapped Windows named pipe *os.File handles unblock cleanly on ctx
 // cancellation during both List() and Sign() without deadlocking CloseHandle.
