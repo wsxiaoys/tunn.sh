@@ -390,13 +390,8 @@ gotWelcome:
 	c.hostKeyLine = newHostKeyLine
 
 	c.degradedRelays.Clear()
-	d := c.newDialer(newRelay, signer, newHostKey, newHostKeyPin)
-	c.dialer = d
-	c.nodeDialer = d
-	c.dialExitFn = d.DialExit
-	c.dialExitPeerRelayFn = d.DialExitPeerRelay
-	c.dialExitDirectFn = d.DialExitDirect
-	oldNodePool := c.nodePool
+	c.rebuildDialerLocked()
+	td := c.takeSessionTeardownLocked(c.pool)
 	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: &clientNodeDialer{c: c}})
 	c.nodes = nil
 	c.status = Status{
@@ -409,24 +404,13 @@ gotWelcome:
 	if c.activePair == op {
 		c.activePair = nil
 	}
-	oldPairCancel := c.pairCancel
 	c.pairCtx, c.pairCancel = context.WithCancel(c.ctx)
-	oldProxies := c.takeProxiesLocked()
 	st := c.status
 	c.mu.Unlock()
 
 	c.storeMu.Unlock()
 
-	if oldPairCancel != nil {
-		oldPairCancel()
-	}
-	for _, p := range oldProxies {
-		_ = p.Close()
-	}
-	c.pool.Reset()
-	if oldNodePool != nil {
-		oldNodePool.Close()
-	}
+	td.run()
 	return st, nil
 }
 
@@ -478,46 +462,19 @@ func (c *Client) Logout(ctx context.Context) error {
 		c.hostKeyLine = ""
 	}
 	c.degradedRelays.Clear()
-	d := c.newDialer(c.relay, nil, c.hostKey, c.hostKeyPin)
-	c.dialer = d
-	c.nodeDialer = d
-	c.dialExitFn = d.DialExit
-	c.dialExitPeerRelayFn = d.DialExitPeerRelay
-	c.dialExitDirectFn = d.DialExitDirect
-	oldNodePool := c.nodePool
+	c.rebuildDialerLocked()
+	td := c.takeSessionTeardownLocked(c.pool)
+	td.activePairCancel = c.takeActivePairCancelLocked()
 	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: &clientNodeDialer{c: c}})
 	c.paired = false
 	c.authGen++
-	var oldActivePairCancel context.CancelFunc
-	if c.activePair != nil {
-		oldActivePairCancel = c.activePair.cancel
-		c.activePair = nil
-	}
-	oldPairCancel := c.pairCancel
-	c.pairCancel = nil
-	c.pairCtx = nil
-	oldProxies := c.takeProxiesLocked()
 	c.nodes = nil
-	c.status = Status{
-		Relay: c.relay,
-	}
+	c.status = Status{Relay: c.relay}
 	c.mu.Unlock()
 
 	c.storeMu.Unlock()
 
-	if oldActivePairCancel != nil {
-		oldActivePairCancel()
-	}
-	if oldPairCancel != nil {
-		oldPairCancel()
-	}
-	for _, p := range oldProxies {
-		_ = p.Close()
-	}
-	c.pool.Reset()
-	if oldNodePool != nil {
-		oldNodePool.Close()
-	}
+	td.run()
 	return nil
 }
 
