@@ -126,14 +126,30 @@ private final class FakePacketTunnelEngine: TunnPacketTunnelEngine {
   }
 
   var calls: [Call] = []
+  var networkConfigReply = #"{"ok":true,"mtu":4064,"local_address":"198.18.0.2","prefix_length":15,"subnet_mask":"255.254.0.0","dns_address":"198.18.0.1","excluded_ipv4_cidrs":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","127.0.0.0/8","169.254.0.0/16"]}"#
+  var startJSONReply = #"{"ok":true,"id":"tun-1","node":"tokyo","status":"direct-wan","policy":"bypass:86"}"#
   var setExitReply = #"{"ok":true,"node":"london","status":"peer-relay"}"#
   var setRoutePolicyReply = #"{"ok":true,"policy":"bypass:86"}"#
   var setRewriteHostsReply = #"{"ok":true}"#
   var updateNodesReply = #"{"ok":true}"#
   var statusReply = #"{"ok":true,"node":"tokyo","status":"direct-wan","policy":"all"}"#
+  var startJSONHistory: [(fd: Int32, keyPEM: String, configJSON: String)] = []
+  var onStartJSON: (() -> Void)?
   var defaultInterfaceHistory: [(String, UInt32)] = []
   var debugLogConfigHistory: [(String, Bool)] = []
   var clearDebugLogCount: Int = 0
+
+  func networkConfig() -> String {
+    calls.append(Call(method: "networkConfig", tunID: "", arg: ""))
+    return networkConfigReply
+  }
+
+  func startJSON(fd: Int32, keyPEM: String, configJSON: String) -> String {
+    onStartJSON?()
+    startJSONHistory.append((fd: fd, keyPEM: keyPEM, configJSON: configJSON))
+    calls.append(Call(method: "startJSON", tunID: "", arg: configJSON))
+    return startJSONReply
+  }
 
   func setExit(tunID: String, nodeName: String) -> String {
     calls.append(Call(method: "setExit", tunID: tunID, arg: nodeName))
@@ -758,26 +774,28 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertFalse(controller.handleInterfaceChange(5))
     XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
 
-    // Activate with initial interface index 5 (notifies debug-log state observer).
+    // Activate with initial interface index 5: records lastBoundInterfaceIndex
+    // without re-invoking setDefaultInterface (already bound via initial_if_index
+    // inside tunn_tun_start_json) and notifies debug-log state observer.
     controller.activateTunnel(id: "tun-42", initialInterfaceIndex: 5)
     XCTAssertEqual(controller.tunID, "tun-42")
     XCTAssertEqual(controller.lastBoundInterfaceIndex, 5)
     XCTAssertEqual(debugCallbacks, [false])
-    XCTAssertEqual(engine.defaultInterfaceHistory.count, 1)
-    XCTAssertEqual(engine.defaultInterfaceHistory[0].0, "tun-42")
-    XCTAssertEqual(engine.defaultInterfaceHistory[0].1, 5)
+    XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
 
-    // Duplicate index, nil, and 0 are ignored.
+    // Duplicate index (e.g. NWPathMonitor first event), nil, and 0 are ignored.
     XCTAssertFalse(controller.handleInterfaceChange(5))
     XCTAssertFalse(controller.handleInterfaceChange(nil))
     XCTAssertFalse(controller.handleInterfaceChange(0))
-    XCTAssertEqual(engine.defaultInterfaceHistory.count, 1)
+    XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
 
     // New physical interface index 9 triggers FFI update.
     XCTAssertTrue(controller.handleInterfaceChange(9))
     XCTAssertEqual(controller.lastBoundInterfaceIndex, 9)
-    XCTAssertEqual(engine.defaultInterfaceHistory.count, 2)
-    XCTAssertEqual(engine.defaultInterfaceHistory[1].1, 9)
+    XCTAssertEqual(engine.defaultInterfaceHistory.count, 1)
+    XCTAssertEqual(engine.defaultInterfaceHistory[0].0, "tun-42")
+    XCTAssertEqual(engine.defaultInterfaceHistory[0].1, 9)
+
 
     // Dispatch all active tunnel IPC commands.
     let statusResp = controller.handleAppMessageData(
@@ -846,13 +864,14 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertGreaterThan(controller.startGeneration, gen1)
 
     // Active-tunnel deactivation invalidates the generation and resets lastBoundInterfaceIndex,
-    // while initial activation preserves interface dedup until deactivation.
+    // while initial activation preserves interface dedup without a redundant FFI call until deactivation.
     let gen2 = controller.beginStart()
     XCTAssertTrue(controller.isStartGenerationCurrent(gen2))
     controller.activateTunnel(id: "tun-100", initialInterfaceIndex: 7)
     XCTAssertTrue(controller.isStartGenerationCurrent(gen2))
+    XCTAssertEqual(controller.lastBoundInterfaceIndex, 7)
     XCTAssertFalse(controller.handleInterfaceChange(7))
-    XCTAssertEqual(engine.defaultInterfaceHistory.count, 1)
+    XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
     XCTAssertEqual(controller.deactivateTunnel(), "tun-100")
     XCTAssertFalse(controller.isStartGenerationCurrent(gen2))
     XCTAssertEqual(controller.lastBoundInterfaceIndex, 0)
@@ -864,6 +883,75 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertNotEqual(gen3, gen4)
     XCTAssertFalse(controller.isStartGenerationCurrent(gen3))
     XCTAssertTrue(controller.isStartGenerationCurrent(gen4))
+  }
+
+  func testPacketTunnelControllerStartJSONRegistersLiveStatusBeforeStartAndClearsOnError() throws {
+    let engine = FakePacketTunnelEngine()
+    let controller = TunnPacketTunnelController(engine: engine)
+    var events: [String] = []
+    controller.onRegisterLiveStatusCallback = { events.append("registerLiveStatus") }
+    controller.onClearLiveStatusCallback = { events.append("clearLiveStatus") }
+    engine.onStartJSON = { events.append("startJSON") }
+
+    // 1. Success path: registerLiveStatus MUST precede startJSON, clearLiveStatus is NOT called,
+    // and lastBoundInterfaceIndex is recorded without a redundant setDefaultInterface FFI call.
+    let keyPEM = "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n-----END OPENSSH PRIVATE KEY-----\n"
+    let cfgJSON = #"{"mtu":4064,"relay":"tunn.sh","initial_if_index":7}"#
+    let okResp = controller.startJSON(
+      fd: 12,
+      keyPEM: keyPEM,
+      configJSON: cfgJSON,
+      initialInterfaceIndex: 7
+    )
+    XCTAssertTrue(okResp.ok)
+    XCTAssertEqual(okResp.id, "tun-1")
+    XCTAssertEqual(okResp.node, "tokyo")
+    XCTAssertEqual(okResp.status, "direct-wan")
+    XCTAssertEqual(okResp.policy, "bypass:86")
+    XCTAssertEqual(events, ["registerLiveStatus", "startJSON"])
+    XCTAssertEqual(controller.tunID, "tun-1")
+    XCTAssertEqual(controller.lastBoundInterfaceIndex, 7)
+    XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
+    XCTAssertEqual(engine.startJSONHistory.count, 1)
+    XCTAssertEqual(engine.startJSONHistory[0].fd, 12)
+    XCTAssertEqual(engine.startJSONHistory[0].keyPEM, keyPEM)
+    XCTAssertEqual(engine.startJSONHistory[0].configJSON, cfgJSON)
+    XCTAssertFalse(controller.handleInterfaceChange(7))
+    XCTAssertTrue(controller.handleInterfaceChange(11))
+    XCTAssertEqual(engine.defaultInterfaceHistory.count, 1)
+    XCTAssertEqual(engine.defaultInterfaceHistory[0].1, 11)
+
+    _ = controller.deactivateTunnel()
+
+    // 2. Engine error path: clearLiveStatus MUST run after failed startJSON.
+    events.removeAll()
+    engine.startJSONReply = #"{"error":"exit: UDP blocked"}"#
+    let errResp = controller.startJSON(
+      fd: 13,
+      keyPEM: keyPEM,
+      configJSON: cfgJSON,
+      initialInterfaceIndex: 7
+    )
+    XCTAssertFalse(errResp.ok)
+    XCTAssertEqual(errResp.error, "exit: UDP blocked")
+    XCTAssertEqual(events, ["registerLiveStatus", "startJSON", "clearLiveStatus"])
+    XCTAssertNil(controller.tunID)
+    XCTAssertEqual(controller.lastBoundInterfaceIndex, 0)
+
+    // 3. Missing/empty id and malformed replies also clear live status and fail closed.
+    for badReply in [#"{"ok":true}"#, #"{"ok":true,"id":""}"#, "{bad"] {
+      events.removeAll()
+      engine.startJSONReply = badReply
+      let resp = controller.startJSON(fd: 14, keyPEM: keyPEM, configJSON: cfgJSON)
+      XCTAssertFalse(resp.ok, "must fail closed for \(badReply)")
+      XCTAssertFalse((resp.error ?? "").isEmpty)
+      XCTAssertEqual(
+        events,
+        ["registerLiveStatus", "startJSON", "clearLiveStatus"],
+        "must clear live status callback on error for \(badReply)"
+      )
+      XCTAssertNil(controller.tunID)
+    }
   }
 
   // MARK: - Live status Darwin notification & cold-connect read
@@ -1562,9 +1650,105 @@ final class TunnVpnBridgeTests: XCTestCase {
       return (wireStr, wireObj)
     }
 
-    // Note: `start` replies are parsed inline inside PacketTunnelProvider (not linked into
-    // RunnerTests); parseJSONDict itself is covered above and `start` golden rows are parsed
-    // by Android (TunnVpnJson.parseStart) and Go contract tests.
+    // 0a. network_config golden replies (decoded by TunnPacketTunnelController.decodeNetworkConfig)
+    let netCfgRows = try XCTUnwrap(doc["network_config"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(netCfgRows.count, 2)
+    for row in netCfgRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      let parsed = TunnPacketTunnelController.decodeNetworkConfig(wireStr)
+      if expectOK {
+        let cfg = try XCTUnwrap(parsed, "network_config/\(name)")
+        XCTAssertEqual(Int(cfg.mtu), wireObj["mtu"] as? Int, "network_config/\(name) mtu")
+        XCTAssertEqual(cfg.localAddress, wireObj["local_address"] as? String, "network_config/\(name)")
+        XCTAssertEqual(cfg.prefixLength, wireObj["prefix_length"] as? Int, "network_config/\(name)")
+        XCTAssertEqual(cfg.subnetMask, wireObj["subnet_mask"] as? String, "network_config/\(name)")
+        XCTAssertEqual(cfg.dnsAddress, wireObj["dns_address"] as? String, "network_config/\(name)")
+        XCTAssertEqual(
+          cfg.excludedIPv4CIDRs,
+          wireObj["excluded_ipv4_cidrs"] as? [String],
+          "network_config/\(name) excluded_ipv4_cidrs"
+        )
+        let settings = TunnPacketTunnelController.buildNetworkSettings(from: cfg)
+        XCTAssertEqual(settings.mtu?.intValue, wireObj["mtu"] as? Int, "network_config/\(name) settings.mtu")
+        XCTAssertEqual(settings.ipv4Settings?.addresses, [cfg.localAddress])
+        XCTAssertEqual(settings.ipv4Settings?.subnetMasks, [cfg.subnetMask])
+        XCTAssertEqual(settings.dnsSettings?.servers, [cfg.dnsAddress])
+        XCTAssertEqual(settings.ipv4Settings?.excludedRoutes?.count, cfg.excludedIPv4CIDRs.count)
+      } else {
+        XCTAssertNil(parsed, "network_config/\(name)")
+      }
+    }
+
+    // 0b. start_config_json golden input contract (encoded by TunnPacketTunnelController.encodeStartConfigJSON)
+    let startCfgRows = try XCTUnwrap(doc["start_config_json"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(startCfgRows.count, 1)
+    for row in startCfgRows {
+      let name = row["name"] as? String ?? ""
+      let inputObj = try XCTUnwrap(row["config"] as? [String: Any], "start_config_json/\(name)")
+      let expectedWire = try XCTUnwrap(row["wire"] as? [String: Any], "start_config_json/\(name)")
+      let rawNodes = try XCTUnwrap(inputObj["nodes"] as? [[String: String]], "start_config_json/\(name)")
+      let nodesData = try JSONSerialization.data(withJSONObject: rawNodes)
+      let nodesJSON = try XCTUnwrap(String(data: nodesData, encoding: .utf8))
+      let startCfg = TunnVpnStartConfig(
+        relay: inputObj["relay"] as? String ?? "",
+        hostKeyLine: inputObj["host_key"] as? String ?? "",
+        nodesJSON: nodesJSON,
+        exitNode: inputObj["exit_node"] as? String ?? "",
+        routePolicy: inputObj["route_policy"] as? String ?? "",
+        rewriteHosts: inputObj["rewrite_hosts"] as? [String] ?? []
+      )
+      let mtu = Int32(try XCTUnwrap(inputObj["mtu"] as? Int))
+      let ifIdx = UInt32(try XCTUnwrap(inputObj["initial_if_index"] as? Int))
+      let encoded = try XCTUnwrap(
+        TunnPacketTunnelController.encodeStartConfigJSON(
+          config: startCfg,
+          mtu: mtu,
+          upstreamDNS: inputObj["upstream_dns"] as? String ?? "",
+          initialInterfaceIndex: ifIdx
+        ),
+        "start_config_json/\(name)"
+      )
+      let gotObj = try XCTUnwrap(TunnPacketTunnelController.parseJSONDict(encoded))
+      XCTAssertEqual(Set(gotObj.keys), Set(expectedWire.keys), "start_config_json/\(name) keys")
+      XCTAssertEqual(gotObj["mtu"] as? Int, expectedWire["mtu"] as? Int)
+      XCTAssertEqual(gotObj["relay"] as? String, expectedWire["relay"] as? String)
+      XCTAssertEqual(gotObj["host_key"] as? String, expectedWire["host_key"] as? String)
+      XCTAssertEqual(gotObj["nodes"] as? [[String: String]], expectedWire["nodes"] as? [[String: String]])
+      XCTAssertEqual(gotObj["exit_node"] as? String, expectedWire["exit_node"] as? String)
+      XCTAssertEqual(gotObj["route_policy"] as? String, expectedWire["route_policy"] as? String)
+      XCTAssertEqual(gotObj["upstream_dns"] as? String, expectedWire["upstream_dns"] as? String)
+      XCTAssertEqual(gotObj["initial_if_index"] as? Int, expectedWire["initial_if_index"] as? Int)
+      XCTAssertEqual(gotObj["rewrite_hosts"] as? [String], expectedWire["rewrite_hosts"] as? [String])
+    }
+
+    // 0c. start replies (decoded via unified decodeEngineResponse inside controller.startJSON)
+    let startRows = try XCTUnwrap(doc["start"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(startRows.count, 3)
+    for row in startRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      let startEngine = FakePacketTunnelEngine()
+      startEngine.startJSONReply = wireStr
+      let startController = TunnPacketTunnelController(engine: startEngine)
+      let resp = startController.startJSON(fd: 9, keyPEM: "k", configJSON: "{}")
+      XCTAssertEqual(resp.ok, expectOK, "start/\(name)")
+      if expectOK {
+        XCTAssertEqual(resp.id, wireObj["id"] as? String, "start/\(name) id")
+        XCTAssertEqual(startController.tunID, wireObj["id"] as? String, "start/\(name) tunID")
+        XCTAssertEqual(resp.node, wireObj["node"] as? String, "start/\(name) node")
+        let status = try XCTUnwrap(resp.status, "start/\(name) status")
+        XCTAssertEqual(status, wireObj["status"] as? String, "start/\(name) status")
+        XCTAssertTrue(validStatuses.contains(status), "start/\(name) status \(status)")
+        XCTAssertEqual(resp.policy, wireObj["policy"] as? String, "start/\(name) policy")
+        XCTAssertNil(resp.error, "start/\(name)")
+      } else {
+        XCTAssertEqual(resp.error, wireObj["error"] as? String, "start/\(name) error")
+        XCTAssertNil(startController.tunID, "start/\(name) tunID must stay nil")
+      }
+    }
 
     // 1. nodes_json input contract (encoded by TunnVpnBridgeState.encodeNodesJSON)
     let nodesRows = try XCTUnwrap(doc["nodes_json"] as? [[String: Any]])
