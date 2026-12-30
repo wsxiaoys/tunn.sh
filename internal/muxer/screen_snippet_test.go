@@ -478,3 +478,33 @@ func TestCleanScreenSnippetPreservesErrorWithTokensAndLongCommandChoices(t *test
 		}
 	}
 }
+
+func TestStripANSI(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain_text", "hello world", "hello world"},
+		{"ecma48_csi_params_and_intermediates", "\x1b[38;5;208mhi\x1b[1;2 q\x1b[0m", "hi"},
+		{"malformed_csi_stops_before_control_and_non_ascii", "\x1b[1\nhello\x1b[\x00world\x1b[1·ok", "\nhello\x00world·ok"},
+		{"truncated_csi_at_eof", "ok\x1b[31", "ok"},
+		{"short_esc_2byte_and_3byte_charset", "\x1bM\x1b=\x1b(Bhello\x1b)0\x1b7world\x1b8", "helloworld"},
+		{"short_esc_followed_by_control", "\x1b\nline\x1b(\nnext", "\nline\nnext"},
+		{"lone_trailing_esc", "hello\x1b", "hello"},
+		{"double_esc_before_csi", "\x1b\x1b[31mred\x1b[0m\x1b\x1b", "red"},
+		{"c1_csi_and_c1_osc", "\xc2\x9b31mred\xc2\x9b0m\xc2\x9d0;title\xc2\x9c!\xc2\x9d2;t2\x07?\xc2\x9d2;t3\x1b\\.", "red!?."},
+		{"osc_bel_st_and_c1_st", "\x1b]0;bel\x07A\x1b]0;st\x1b\\B\x1b]0;c1st\xc2\x9cC", "ABC"},
+		{"dcs_sos_pm_apc_terminators", "\x1bPdcs\x1b\\A\x1bXsos\x07B\x1b^pm\xc2\x9cC\x1b_apc\x1b\\D", "ABCD"},
+		{"unterminated_string_at_eof", "keep\x1b]0;unterminated", "keep"},
+		{"non_c1_0xc2_utf8_preserved", "a·b\u00a0c©d", "a·b\u00a0c©d"},
+		{"lone_trailing_0xc2", "ok\xc2", "ok\xc2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripANSI(tc.in); got != tc.want {
+				t.Errorf("stripANSI(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

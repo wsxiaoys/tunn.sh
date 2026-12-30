@@ -217,58 +217,17 @@ func rexReadBlobRange(ctx context.Context, ctrl *rexControl, sessionID, blockID 
 }
 
 // rexHasVisibleText reports whether b contains at least one non-whitespace
-// printable byte outside ANSI/VT escape sequences (CSI, OSC, APC/DCS/PM/SOS,
-// and 2-byte ESC sequences). Used by Replay to distinguish a genuinely blank
-// freshly spawned terminal (whose format output may still contain mode/cursor
-// escape sequences) from a populated screen.
+// printable byte outside ANSI/VT escape sequences (7-bit ESC CSI/OSC/DCS/SOS/
+// PM/APC/short ESC and UTF-8 C1 CSI/OSC). Used by Replay to distinguish a
+// genuinely blank freshly spawned terminal (whose format output may still
+// contain mode/cursor escape sequences) from a populated screen.
 func rexHasVisibleText(b []byte) bool {
 	for i := 0; i < len(b); {
-		c := b[i]
-		if c == 0x1b {
-			if i+1 >= len(b) {
-				break
-			}
-			next := b[i+1]
-			switch next {
-			case '[': // CSI: ESC [ params intermediates final(0x40..0x7e)
-				i += 2
-				for i < len(b) && (b[i] < 0x40 || b[i] > 0x7e) {
-					i++
-				}
-				if i < len(b) {
-					i++
-				}
-			case ']': // OSC: terminated by BEL (0x07) or ST (ESC \)
-				i += 2
-				for i < len(b) {
-					if b[i] == 0x07 {
-						i++
-						break
-					}
-					if b[i] == 0x1b && i+1 < len(b) && b[i+1] == '\\' {
-						i += 2
-						break
-					}
-					i++
-				}
-			case '_', 'P', '^', 'X': // APC, DCS, PM, SOS: terminated by ST (ESC \)
-				i += 2
-				for i < len(b) {
-					if b[i] == 0x1b && i+1 < len(b) && b[i+1] == '\\' {
-						i += 2
-						break
-					}
-					i++
-				}
-			default: // 2-byte ESC sequence (or 3-byte charset designator)
-				i += 2
-				if (next == '(' || next == ')' || next == '*' || next == '+') && i < len(b) {
-					i++
-				}
-			}
+		if skip := ansiEscapeLen(b, i); skip > 0 {
+			i += skip
 			continue
 		}
-		if c > 0x20 && c != 0x7f {
+		if b[i] > 0x20 && b[i] != 0x7f {
 			return true
 		}
 		i++
