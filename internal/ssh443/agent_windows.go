@@ -58,8 +58,10 @@ func dialWindowsNamedPipe(ctx context.Context, addr string) (io.ReadWriteCloser,
 	}
 
 	deadline := time.Now().Add(windowsPipeBusyTimeout)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+	ctxBounded := false
+	if dl, ok := ctx.Deadline(); ok && !dl.After(deadline) {
 		deadline = dl
+		ctxBounded = true
 	}
 
 	for {
@@ -86,6 +88,11 @@ func dialWindowsNamedPipe(ctx context.Context, addr string) (io.ReadWriteCloser,
 		if rem <= 0 {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			// time.Until(deadline) can reach <= 0 slightly before Go's
+			// context timer goroutine populates ctx.Err().
+			if ctxBounded {
+				return nil, context.DeadlineExceeded
 			}
 			return nil, &os.PathError{Op: "open", Path: pipePath, Err: windows.ERROR_PIPE_BUSY}
 		}
