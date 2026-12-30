@@ -201,6 +201,29 @@ func c_tunn_ssh_resize(
   _ cPxH: Int32
 ) -> Int32
 
+@_silgen_name("tunn_ssh_sftp_cancel")
+func c_tunn_ssh_sftp_cancel(_ cTransferID: UInt64)
+
+@_silgen_name("tunn_ssh_sftp_close")
+func c_tunn_ssh_sftp_close(_ cSftpID: UInt64)
+
+@_silgen_name("tunn_ssh_sftp_op")
+func c_tunn_ssh_sftp_op(
+  _ cSftpID: UInt64,
+  _ cOpJSON: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_sftp_open")
+func c_tunn_ssh_sftp_open(_ cSessID: UInt64) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_ssh_sftp_transfer")
+func c_tunn_ssh_sftp_transfer(
+  _ cSftpID: UInt64,
+  _ cReqJSON: UnsafePointer<CChar>?,
+  _ cPortID: Int64,
+  _ cDartAPI: UnsafeMutableRawPointer?
+) -> UnsafeMutablePointer<CChar>?
+
 @_silgen_name("tunn_ssh_write")
 func c_tunn_ssh_write(_ cID: UInt64, _ cData: UnsafePointer<UInt8>?, _ cLen: Int32) -> Int32
 

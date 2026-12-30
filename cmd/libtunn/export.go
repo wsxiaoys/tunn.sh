@@ -384,6 +384,55 @@ func tunn_ssh_ctrl_close(cCtrlID C.uint64_t) {
 	sshCtrlClose(uint64(cCtrlID))
 }
 
+// tunn_ssh_sftp_open opens a fresh independent *sftp.Client channel on the
+// live SSH session identified by cSessID and returns {"sftp_id":K} or
+// {"error":"...","code":"..."}. Blocking during channel open: callers must
+// run it off the UI thread. Free with tunn_dial_free.
+//
+//export tunn_ssh_sftp_open
+func tunn_ssh_sftp_open(cSessID C.uint64_t) *C.char {
+	return C.CString(sshSftpOpen(uint64(cSessID)))
+}
+
+// tunn_ssh_sftp_close unregisters cSftpID, cancels all in-flight transfers
+// belonging to cSftpID, and closes only that *sftp.Client asynchronously
+// (leaving the parent SSH session and sibling sftp_id handles untouched).
+// Strictly non-blocking and idempotent.
+//
+//export tunn_ssh_sftp_close
+func tunn_ssh_sftp_close(cSftpID C.uint64_t) {
+	sshSftpClose(uint64(cSftpID))
+}
+
+// tunn_ssh_sftp_op executes a synchronous metadata or small-file operation
+// (list, stat, resolve, read, mkdir, rename, delete) on cSftpID. Blocking:
+// callers must run it off the UI thread. Free with tunn_dial_free.
+//
+//export tunn_ssh_sftp_op
+func tunn_ssh_sftp_op(cSftpID C.uint64_t, cOpJSON *C.char) *C.char {
+	return C.CString(sshSftpOp(uint64(cSftpID), cGoString(cOpJSON)))
+}
+
+// tunn_ssh_sftp_transfer starts a non-blocking async disk-streaming
+// download_to_file or upload_from_file transfer on cSftpID and returns
+// immediately with {"transfer_id":M} or {"error":"...","code":"..."}.
+// Progress, done, and error JSON events are pushed to cPortID via
+// Dart_PostCObject. Free with tunn_dial_free.
+//
+//export tunn_ssh_sftp_transfer
+func tunn_ssh_sftp_transfer(cSftpID C.uint64_t, cReqJSON *C.char, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
+	return C.CString(sshSftpTransferDart(uint64(cSftpID), cGoString(cReqJSON), int64(cPortID), cDartAPI))
+}
+
+// tunn_ssh_sftp_cancel cancels the in-flight transfer identified by
+// cTransferID and closes its active file handles asynchronously to unblock
+// I/O promptly. Strictly non-blocking and idempotent.
+//
+//export tunn_ssh_sftp_cancel
+func tunn_ssh_sftp_cancel(cTransferID C.uint64_t) {
+	sshSftpCancel(uint64(cTransferID))
+}
+
 // tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck,
 // tunn_ping, tunn_room_info, tunn_room_watch_start, tunn_pair_start,
 // tunn_relay_exec, tunn_relay_reset, tunn_open_room_agents_blob,
