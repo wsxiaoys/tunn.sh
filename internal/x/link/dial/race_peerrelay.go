@@ -457,25 +457,39 @@ type peerRelayUnbindTarget struct {
 	addr   *net.UDPAddr
 }
 
-// peerRelayUnbindGuard coordinates GeneveUnbind across parallel candidate dials
-// belonging to one RelayOffer (one shared VNI/Token on one relay). Because all
-// candidates target the same VNI slot on the relay, an individual candidate
-// that fails, times out, or is canceled when a sibling wins must not emit
-// GeneveUnbind while any sibling attempt is still in flight or any winning
-// connection for the offer is still open. GeneveUnbind is emitted once when
-// both inFlight == 0 and owners == 0.
+// peerRelayBindFallbackDelay bounds how long sibling candidates of the same
+// RelayOffer (same relay R and VNI slot) wait before attempting a fallback
+// Geneve bind when the first bound candidate stalls in QUIC. Keeping only one
+// candidate actively binding/handshaking per (R, VNI) prevents a sibling
+// candidate on another local interface/IP family from issuing a fresh BindReq
+// and overwriting R's single addrA forwarding slot mid-handshake or post-win.
+const peerRelayBindFallbackDelay = 300 * time.Millisecond
+
+// peerRelayUnbindGuard coordinates GeneveUnbind and active Geneve bind
+// ownership across parallel candidate dials belonging to one RelayOffer (one
+// shared VNI/Token on one relay). Because all candidates target the same VNI
+// slot on the relay, an individual candidate that fails, times out, or is
+// canceled when a sibling wins must not emit GeneveUnbind while any sibling
+// attempt is still in flight or any winning connection for the offer is still
+// open. GeneveUnbind is emitted once when both inFlight == 0 and owners == 0.
 type peerRelayUnbindGuard struct {
 	r         *runner
 	vni       uint32
 	bindToken string
 	sendFn    func(target peerRelayUnbindTarget, vni uint32, token string) // optional override for tests
 
-	mu       sync.Mutex
-	inFlight int
-	owners   int
-	targets  []peerRelayUnbindTarget
-	seen     map[netip.AddrPort]struct{}
-	unbound  bool
+	mu          sync.Mutex
+	inFlight    int
+	owners      int
+	targets     []peerRelayUnbindTarget
+	seen        map[netip.AddrPort]struct{}
+	unbound     bool
+	won         bool
+	active      bool
+	activeDone  chan struct{}
+	activeSeq   uint64
+	nextBindID  uint64
+	bindCancels map[uint64]context.CancelFunc
 }
 
 func newPeerRelayUnbindGuard(r *runner, vni uint32, bindToken string) *peerRelayUnbindGuard {
@@ -496,9 +510,8 @@ func (g *peerRelayUnbindGuard) addAttempt() {
 	g.mu.Unlock()
 }
 
-func (g *peerRelayUnbindGuard) recordBound(bundle *udpBundle, addr *net.UDPAddr, ap netip.AddrPort) {
+func (g *peerRelayUnbindGuard) recordBoundLocked(bundle *udpBundle, addr *net.UDPAddr, ap netip.AddrPort) {
 	key := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	g.mu.Lock()
 	if g.seen == nil {
 		g.seen = make(map[netip.AddrPort]struct{}, 2)
 	}
@@ -506,13 +519,124 @@ func (g *peerRelayUnbindGuard) recordBound(bundle *udpBundle, addr *net.UDPAddr,
 		g.seen[key] = struct{}{}
 		g.targets = append(g.targets, peerRelayUnbindTarget{bundle: bundle, addr: addr})
 	}
+}
+
+func (g *peerRelayUnbindGuard) recordBound(bundle *udpBundle, addr *net.UDPAddr, ap netip.AddrPort) {
+	g.mu.Lock()
+	g.recordBoundLocked(bundle, addr, ap)
 	g.mu.Unlock()
+}
+
+func (g *peerRelayUnbindGuard) registerBind(cancel context.CancelFunc) (id uint64, ok bool, waitCh <-chan struct{}, seq uint64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.won {
+		return 0, false, nil, 0
+	}
+	if g.active {
+		return 0, false, g.activeDone, g.activeSeq
+	}
+	g.nextBindID++
+	id = g.nextBindID
+	if g.bindCancels == nil {
+		g.bindCancels = make(map[uint64]context.CancelFunc, 4)
+	}
+	g.bindCancels[id] = cancel
+	return id, true, nil, 0
+}
+
+func (g *peerRelayUnbindGuard) unregisterBind(id uint64) {
+	g.mu.Lock()
+	delete(g.bindCancels, id)
+	g.mu.Unlock()
+}
+
+func (g *peerRelayUnbindGuard) drainBindCancelsLocked() []context.CancelFunc {
+	if len(g.bindCancels) == 0 {
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(g.bindCancels))
+	for id, fn := range g.bindCancels {
+		cancels = append(cancels, fn)
+		delete(g.bindCancels, id)
+	}
+	return cancels
+}
+
+func (g *peerRelayUnbindGuard) claimActive(id uint64, bundle *udpBundle, addr *net.UDPAddr, ap netip.AddrPort) (release func(), ok bool, waitCh <-chan struct{}, seq uint64) {
+	g.mu.Lock()
+	delete(g.bindCancels, id)
+	if g.won {
+		g.mu.Unlock()
+		return nil, false, nil, 0
+	}
+	if g.active {
+		ch, s := g.activeDone, g.activeSeq
+		g.mu.Unlock()
+		return nil, false, ch, s
+	}
+	g.active = true
+	g.activeSeq++
+	mySeq := g.activeSeq
+	ch := make(chan struct{})
+	g.activeDone = ch
+	g.recordBoundLocked(bundle, addr, ap)
+	cancels := g.drainBindCancelsLocked()
+	g.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			g.releaseActiveIf(mySeq)
+		})
+	}
+	return release, true, nil, mySeq
+}
+
+func (g *peerRelayUnbindGuard) releaseActiveIf(seq uint64) {
+	g.mu.Lock()
+	if !g.won && g.active && g.activeSeq == seq {
+		g.active = false
+		close(g.activeDone)
+		g.activeDone = nil
+	}
+	g.mu.Unlock()
+}
+
+func (g *peerRelayUnbindGuard) waitFallback(ctx context.Context, waitCh <-chan struct{}, seq uint64) error {
+	if waitCh == nil {
+		return context.Canceled
+	}
+	timer := time.NewTimer(peerRelayBindFallbackDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-waitCh:
+		return nil
+	case <-timer.C:
+		g.releaseActiveIf(seq)
+		return nil
+	}
 }
 
 func (g *peerRelayUnbindGuard) acquireOwner() func() {
 	g.mu.Lock()
 	g.owners++
+	g.won = true
+	if g.active && g.activeDone != nil {
+		g.active = false
+		close(g.activeDone)
+		g.activeDone = nil
+	}
+	cancels := g.drainBindCancelsLocked()
 	g.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -641,18 +765,57 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 		unbind func()
 	)
 	if r.dialFn == nil {
-		bundle := r.currentBundle()
-		cancelBind, err := r.bindGeneve(ctx, addr, vni, bindToken)
-		if err != nil {
-			return nil, err
-		}
-		defer cancelBind()
-		stopBindCancel := context.AfterFunc(ctx, cancelBind)
-		defer stopBindCancel()
-		bound = true
+		var (
+			bundle        *udpBundle
+			cancelBind    func()
+			releaseActive func()
+		)
 		if guard != nil {
-			guard.recordBound(bundle, addr, ap)
+			for {
+				bindCtx, cancelBindCtx := context.WithCancel(ctx)
+				bindID, ok, waitCh, seq := guard.registerBind(cancelBindCtx)
+				if !ok {
+					cancelBindCtx()
+					if err := guard.waitFallback(ctx, waitCh, seq); err != nil {
+						return nil, err
+					}
+					continue
+				}
+				bundle = r.currentBundle()
+				cb, berr := r.bindGeneve(bindCtx, addr, vni, bindToken)
+				cancelBindCtx()
+				if berr != nil {
+					guard.unregisterBind(bindID)
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					// If a sibling canceled our bindCtx upon winning bind,
+					// loop and wait on guard instead of failing immediately.
+					if errors.Is(berr, context.Canceled) {
+						continue
+					}
+					return nil, berr
+				}
+				rel, claimed, waitCh, seq := guard.claimActive(bindID, bundle, addr, ap)
+				if !claimed {
+					cb()
+					if err := guard.waitFallback(ctx, waitCh, seq); err != nil {
+						return nil, err
+					}
+					continue
+				}
+				cancelBind = cb
+				releaseActive = rel
+				break
+			}
+			defer releaseActive()
 		} else {
+			bundle = r.currentBundle()
+			var berr error
+			cancelBind, berr = r.bindGeneve(ctx, addr, vni, bindToken)
+			if berr != nil {
+				return nil, berr
+			}
 			var unbindOnce sync.Once
 			unbind = func() {
 				unbindOnce.Do(func() {
@@ -664,6 +827,10 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 				})
 			}
 		}
+		defer cancelBind()
+		stopBindCancel := context.AfterFunc(ctx, cancelBind)
+		defer stopBindCancel()
+		bound = true
 	}
 	gaddr := geneve.NewAddr(ap, vni)
 	dialStart := time.Now()

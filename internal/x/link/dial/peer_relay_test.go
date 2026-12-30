@@ -1132,6 +1132,180 @@ func TestPeerRelayMultiCandidateSharedVNIDoesNotSelfUnbind(t *testing.T) {
 	})
 }
 
+// TestPeerRelayMultiCandidateSharedVNIDoesNotHijackActiveBind verifies that
+// when a single RelayOffer has multiple reachable candidates targeting the same
+// relay R / VNI slot, once the first candidate binds and claims active QUIC
+// ownership, slower sibling candidates are canceled out of Phase-1 BindReq
+// retries and held in fallback until the active candidate fails or stalls —
+// preventing a late sibling BindReq/BindAnswer from overwriting R's single
+// addrA forwarding slot mid-handshake or post-win.
+func TestPeerRelayMultiCandidateSharedVNIDoesNotHijackActiveBind(t *testing.T) {
+	t.Parallel()
+
+	t.Run("guard_cancels_sibling_bind_and_releases_on_error", func(t *testing.T) {
+		t.Parallel()
+		g := newPeerRelayUnbindGuard(nil, 0x445566, "tok-excl")
+		g.addAttempt()
+		g.addAttempt()
+		g.doneAttempt()
+
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		defer cancel2()
+
+		id1, ok1, _, _ := g.registerBind(cancel1)
+		id2, ok2, _, _ := g.registerBind(cancel2)
+		if !ok1 || !ok2 {
+			t.Fatalf("initial registerBind = (%v, %v), want (true, true)", ok1, ok2)
+		}
+
+		ap1 := netip.MustParseAddrPort("127.0.0.1:42001")
+		rel1, claimed, _, _ := g.claimActive(id1, nil, net.UDPAddrFromAddrPort(ap1), ap1)
+		if !claimed || rel1 == nil {
+			t.Fatalf("cand1 claimActive = (%v, %v), want (true, non-nil)", claimed, rel1 != nil)
+		}
+		if ctx2.Err() == nil {
+			t.Fatal("cand2 bindCtx was not canceled when cand1 claimed active")
+		}
+		if ctx1.Err() != nil {
+			t.Fatalf("cand1 bindCtx was unexpectedly canceled: %v", ctx1.Err())
+		}
+
+		// A third candidate arriving while cand1 is active must wait, not bind.
+		_, cancel3 := context.WithCancel(t.Context())
+		defer cancel3()
+		_, ok3, waitCh, seq := g.registerBind(cancel3)
+		if ok3 || waitCh == nil || seq == 0 {
+			t.Fatalf("cand3 registerBind while active = (ok=%v, waitCh=%v, seq=%d), want (false, non-nil, >0)", ok3, waitCh != nil, seq)
+		}
+		g.unregisterBind(id2)
+
+		// Releasing cand1 (QUIC failure) immediately wakes waiting siblings.
+		rel1()
+		select {
+		case <-waitCh:
+		default:
+			t.Fatal("waitCh did not close immediately on active release")
+		}
+
+		// cand3 can now register and win; once acquireOwner runs, no further
+		// sibling may register.
+		id3, ok3, _, _ := g.registerBind(cancel3)
+		if !ok3 {
+			t.Fatal("cand3 registerBind after release = false, want true")
+		}
+		ap3 := netip.MustParseAddrPort("127.0.0.1:42003")
+		rel3, claimed3, _, _ := g.claimActive(id3, nil, net.UDPAddrFromAddrPort(ap3), ap3)
+		if !claimed3 || rel3 == nil {
+			t.Fatal("cand3 claimActive failed")
+		}
+		releaseOwner := g.acquireOwner()
+		rel3() // must be a no-op once won
+
+		_, cancel4 := context.WithCancel(t.Context())
+		defer cancel4()
+		if _, ok4, waitCh4, _ := g.registerBind(cancel4); ok4 || waitCh4 != nil {
+			t.Fatalf("registerBind after acquireOwner = (ok=%v, waitCh=%v), want (false, nil)", ok4, waitCh4 != nil)
+		}
+		g.doneAttempt()
+		g.doneAttempt()
+		releaseOwner()
+	})
+
+	t.Run("delayed_sibling_cannot_rebind_while_fast_candidate_handshakes", func(t *testing.T) {
+		t.Parallel()
+		const vni = uint32(0x556677)
+		const bindTok = "tok-no-hijack"
+
+		key := testHostKey(t)
+		node := startTestNode(t, key, "punch-no-hijack", echoBackend)
+
+		candFast := startMockGeneveRelayCand(t, vni, node.Port)
+
+		// candSlow simulates a second local interface/IP family of the same
+		// relay R whose BindChallenge is delayed by 40ms. Without per-offer
+		// bind exclusivity, candSlow completes BindAnswer after candFast has
+		// already bound and started QUIC, hijacking R's single addrA slot.
+		slowPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = slowPC.Close() })
+		var slowAnswers atomic.Int32
+		go func() {
+			buf := make([]byte, 4096)
+			var nonce [link.GeneveNonceLen]byte
+			copy(nonce[:], []byte("fedcba9876543210"))
+			for {
+				n, from, err := slowPC.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				proto, pktVNI, ok := link.ParseGeneveHeader(buf[:n])
+				if !ok || pktVNI != vni || proto != link.GeneveProtoControl || n <= link.GeneveHeaderLen {
+					continue
+				}
+				switch buf[link.GeneveHeaderLen] {
+				case link.GeneveBindReq:
+					dst := *from
+					time.AfterFunc(40*time.Millisecond, func() {
+						if chal := link.EncodeGeneveBindChallenge(vni, nonce); chal != nil {
+							_, _ = slowPC.WriteToUDP(chal, &dst)
+						}
+					})
+				case link.GeneveBindAnswer:
+					slowAnswers.Add(1)
+				}
+			}
+		}()
+
+		tr := newPRTransport(link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "relay-dual",
+				VNI:           vni,
+				Token:         bindTok,
+				TargetHostKey: node.HostKeyLine,
+				PunchToken:    "punch-no-hijack",
+				Candidates: []link.Candidate{
+					{Type: "host", Host: "127.0.0.1", Port: candFast.port},
+					{Type: "host", Host: "127.0.0.1", Port: slowPC.LocalAddr().(*net.UDPAddr).Port},
+				},
+			}},
+		}, 0)
+		r := newPeerRelayRunner(t, Config{Target: "x"}, tr)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		w, _, err := r.runRace(ctx, peer{}, raceOpts{
+			allowRelay:     false,
+			allowPeerRelay: true,
+			eagerPeerRelay: true,
+			peerRelayOnly:  true,
+		})
+		if err != nil || w == nil {
+			t.Fatalf("runRace: w=%+v err=%v", w, err)
+		}
+		defer w.rw.Close()
+
+		// Wait past candSlow's 40ms delayed challenge and verify candSlow never
+		// sent a BindAnswer that could hijack R's single addrA slot.
+		time.Sleep(100 * time.Millisecond)
+		if got := slowAnswers.Load(); got != 0 {
+			t.Fatalf("delayed sibling candidate sent %d BindAnswer(s) after fast candidate bound, want 0", got)
+		}
+
+		if _, err := w.rw.Write([]byte("ok")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		reply := make([]byte, 2)
+		if _, err := io.ReadFull(w.rw, reply); err != nil || string(reply) != "ok" {
+			t.Fatalf("read = (%q, %v), want (ok, nil)", string(reply), err)
+		}
+	})
+}
+
 func TestPeerRelayInRaceRTTGatingAndRejectionCooldown(t *testing.T) {
 	t.Parallel()
 

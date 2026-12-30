@@ -214,7 +214,7 @@ func (s *Server) relaySignalStream(ctx context.Context, caller, ip, arg string, 
 		wg.Add(1)
 		go func(p mesh.RelayPeer) {
 			defer wg.Done()
-			offer, ok := s.setupRelay(ctx, streamCtx, caller, hostB, t, p, req.Candidates, sigTimeout)
+			offer, ok := s.setupRelay(context.WithoutCancel(ctx), streamCtx, caller, hostB, t, p, req.Candidates, sigTimeout)
 			if !ok || streamCtx.Err() != nil {
 				return
 			}
@@ -288,7 +288,7 @@ func (s *Server) relaySignalStream(ctx context.Context, caller, ip, arg string, 
 						if len(accepted) == 0 || streamCtx.Err() != nil {
 							return
 						}
-						offers := s.setupExternalRelays(ctx, caller, hostB, t, accepted, sigTimeout)
+						offers := s.setupExternalRelays(context.WithoutCancel(ctx), caller, hostB, t, accepted, sigTimeout)
 						emitOffers(offers)
 					}(name, upstream)
 				}
@@ -484,8 +484,10 @@ func (s *Server) setupRelay(bCtx, rCtx context.Context, caller, hostB string, tB
 	// (openRelay closes the stream on its timer) and closes its own stream, so
 	// it never leaks whether or not R confirms; a B that fails or is torn down
 	// leaves R's slot unused and the caller simply never uses that token.
+	bArmCtx, bArmCancel := context.WithCancel(bCtx)
 	go func() {
-		stB, err := s.openRelay(bCtx, caller, hostB, tB, link.RelayControl{
+		defer bArmCancel()
+		stB, err := s.openRelay(bArmCtx, caller, hostB, tB, link.RelayControl{
 			Role:           "target",
 			VNI:            vni,
 			RelayCands:     tR.Candidates(),
@@ -511,8 +513,8 @@ func (s *Server) setupRelay(bCtx, rCtx context.Context, caller, hostB string, tB
 		SteadyStateLifetimeMs: relaySteadyStateLifetimeMs,
 	}, timeout)
 	if err != nil {
-		// R is the forwarding authority, so without it the B leg is moot; B's
-		// goroutine terminates on its own bound and closes its stream.
+		// R is the forwarding authority, so without it the B leg is moot.
+		bArmCancel()
 		return link.RelayOffer{}, false
 	}
 	// The relay control stream carries only the arm/ack; the forwarding slot

@@ -279,6 +279,11 @@ func TestPeerRelayFailoverToRelay(t *testing.T) {
 		"TUNN_DEBUG=1",
 		"TUNN_RELAY_FIRST=0",
 	})
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("ssh stdout:\n%s\nssh stderr:\n%s", run.out.String(), run.errb.String())
+		}
+	})
 	// Confirm the session opened over the in-room relay (no central relay leg)
 	// and its first marker arrived before the relay is killed.
 	waitCond(t, 15*time.Second, "session to open over the peer relay", func() bool {

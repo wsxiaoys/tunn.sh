@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -722,4 +724,161 @@ func newAmpServer(t *testing.T, body string) *httptest.Server {
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// TestSignalOpRelayTargetArmSurvivesReqCancel is a regression test for the
+// ServeSignalStream per-request defer reqCancel() race: when relay R (or an
+// external AMP upstream) confirms and relaySignalStream returns its terminal
+// frame before target B finishes reading RelayControl and writing
+// RelayControlResp, ServeSignalStream's defer reqCancel() must NOT close B's
+// background StreamRelay (which caused target B's serveRelay to fail
+// WriteRelayLine and cancel bindRelayCtx).
+func TestSignalOpRelayTargetArmSurvivesReqCancel(t *testing.T) {
+	t.Parallel()
+
+	runCase := func(t *testing.T, s *Server, sessB *yamux.Session, adminKey string) {
+		t.Helper()
+		targetGotCtrl := make(chan link.RelayControl, 1)
+		releaseTarget := make(chan struct{})
+		targetWriteErr := make(chan error, 1)
+		targetClosedEarly := make(chan error, 1)
+		go func() {
+			st, err := sessB.AcceptStream()
+			if err != nil {
+				return
+			}
+			defer st.Close()
+			h, err := proto.ReadStreamHeader(st)
+			if err != nil || h.Kind != proto.StreamRelay {
+				return
+			}
+			var ctrl link.RelayControl
+			if err := proto.ReadRelayLine(st, &ctrl); err != nil {
+				return
+			}
+			targetGotCtrl <- ctrl
+			go func() {
+				var b [1]byte
+				_, rerr := st.Read(b[:])
+				select {
+				case targetClosedEarly <- rerr:
+				default:
+				}
+			}()
+			<-releaseTarget
+			targetWriteErr <- proto.WriteRelayLine(st, link.RelayControlResp{OK: true})
+		}()
+
+		clientConn, srvConn := net.Pipe()
+		t.Cleanup(func() {
+			_ = clientConn.Close()
+			_ = srvConn.Close()
+		})
+		sigDone := make(chan struct{})
+		go func() {
+			defer close(sigDone)
+			s.ServeSignalStream(t.Context(), adminKey, "198.51.100.5", srvConn)
+		}()
+
+		payload, err := json.Marshal(coneCallerReq())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := proto.WriteSignalReq(clientConn, proto.SignalReq{
+			ID:      1,
+			Op:      proto.SignalOpRelay,
+			Target:  "gpu",
+			Payload: payload,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		br := bufio.NewReader(clientConn)
+		var gotOffer, gotTerm bool
+		for !gotTerm {
+			var resp proto.SignalResp
+			if err := proto.ReadSignalResp(br, &resp); err != nil {
+				t.Fatalf("ReadSignalResp: %v", err)
+			}
+			if !resp.OK {
+				t.Fatalf("SignalOpRelay failed: %+v", resp)
+			}
+			if resp.More {
+				gotOffer = true
+			} else {
+				gotTerm = true
+			}
+		}
+		if !gotOffer {
+			t.Fatal("expected streamed RelayOffer before terminal frame")
+		}
+
+		// Issue a follow-up ping on the same signal stream to ensure the
+		// SignalOpRelay handler goroutine has returned and run defer reqCancel().
+		if err := proto.WriteSignalReq(clientConn, proto.SignalReq{ID: 2, Op: proto.SignalOpPing}); err != nil {
+			t.Fatal(err)
+		}
+		var pong proto.SignalResp
+		if err := proto.ReadSignalResp(br, &pong); err != nil || !pong.OK || pong.ID != 2 {
+			t.Fatalf("ping after SignalOpRelay = (%+v, %v)", pong, err)
+		}
+
+		// Wait for target B to receive Role:"target", and confirm the server
+		// did not close B's StreamRelay when SignalOpRelay's reqCtx finished.
+		select {
+		case ctrl := <-targetGotCtrl:
+			if ctrl.Role != "target" || ctrl.VNI == 0 || ctrl.Token == "" || ctrl.PunchToken == "" {
+				t.Fatalf("unexpected target RelayControl: %+v", ctrl)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for target B to receive Role:target")
+		}
+
+		select {
+		case rerr := <-targetClosedEarly:
+			close(releaseTarget)
+			t.Fatalf("server closed target B's StreamRelay before B wrote RelayControlResp (reqCancel aborted target arming): %v", rerr)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		close(releaseTarget)
+		select {
+		case werr := <-targetWriteErr:
+			if werr != nil {
+				t.Fatalf("target B WriteRelayLine(OK) failed: %v", werr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for target B WriteRelayLine")
+		}
+
+		_ = clientConn.Close()
+		<-sigDone
+	}
+
+	t.Run("inroom_peer_relay", func(t *testing.T) {
+		t.Parallel()
+		s, room, _, adminKey := newLocalMeshServer(t)
+		targetKey, relayKey := testKey(t), testKey(t)
+		mustAddNode(t, s, room, targetKey, "gpu")
+		mustAddNode(t, s, room, relayKey, "relay-fast")
+		sessB, _ := connectNodeTunnel(t, s, targetKey, relayHello(40001))
+		sessR, _ := connectNodeTunnel(t, s, relayKey, relayHello(40002))
+		serveRelayNode(sessR, nil)
+		waitFor(t, "nodes online", func() bool { return len(s.Mesh.Online(room)) == 2 })
+		runCase(t, s, sessB, adminKey)
+	})
+
+	t.Run("amp_external_relay", func(t *testing.T) {
+		t.Parallel()
+		upstream := newAmpServer(t, `{"relays":[{"name":"amp-relay-fast","host":"203.0.113.50","port":41641}]}`)
+		s := newSSHTestServer(t, Config{
+			ExecUpstreams: map[string]ExecUpstreamSpec{"amp": {URL: upstream.URL, Caps: []string{ExecCapAmp}}},
+		})
+		adminKey, targetKey := testKey(t), testKey(t)
+		room := mustCreateRoom(t, s, adminKey)
+		mustAddNode(t, s, room.ID, targetKey, "gpu")
+		sessB, _ := connectNodeTunnel(t, s, targetKey, noRelayHello(40001))
+		waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room.ID)) == 1 })
+		runCase(t, s, sessB, adminKey)
+	})
 }
