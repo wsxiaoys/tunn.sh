@@ -3,6 +3,8 @@ package listener
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -840,5 +842,163 @@ func TestBindRelayCtxMultiCandidateDoesNotSelfUnbind(t *testing.T) {
 	case tok := <-unbinds:
 		t.Fatalf("bindRelayCtx emitted unexpected GeneveUnbind(%q) for sibling candidate", tok)
 	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+// TestTargetUnbindIgnoresUnauthenticatedAndLosingConn proves that on target B,
+// an unauthenticated or losing sibling QUIC connection sharing the same
+// (relay, vni) does NOT send GeneveUnbind when it closes and destroy the live
+// authenticated connection's forwarding slot; GeneveUnbind is emitted only when
+// the authenticated connection itself closes.
+func TestTargetUnbindIgnoresUnauthenticatedAndLosingConn(t *testing.T) {
+	t.Parallel()
+
+	const (
+		vni      = uint32(0x7788aa)
+		tokA     = "caller-bind-tok"
+		tokB     = "target-bind-tok"
+		punchTok = "one-time-punch-tok"
+	)
+
+	bPriv := hostKey(t)
+	bPub := bPriv.Public().(ed25519.PublicKey)
+
+	dlB := startListenerCfg(t, Config{
+		HostKey: bPriv,
+		Stun:    StunConfig{Primary: "off"},
+		OnDiagStream: func(_ context.Context, c net.Conn) {
+			defer c.Close()
+			_, _ = io.Copy(c, c)
+		},
+	})
+
+	// Minimal relay forwarding GeneveProtoQUIC between A and B while recording
+	// every GeneveUnbind received from B.
+	relayPC := loopbackPacketConn(t)
+	t.Cleanup(func() { _ = relayPC.Close() })
+	relayAddr := relayPC.LocalAddr().(*net.UDPAddr)
+
+	unbinds := make(chan string, 8)
+	tt := newRelayTable(10*time.Second, 10*time.Second, 8)
+	t.Cleanup(tt.Close)
+	if _, ok := tt.install(vni, tokA, tokB, nil, nil, 0, 0); !ok {
+		t.Fatal("install relay slot")
+	}
+	go func() {
+		buf := make([]byte, 4096)
+		writeTo := func(b []byte, dst net.Addr) (int, error) {
+			return relayPC.WriteTo(b, dst)
+		}
+		for {
+			n, from, err := relayPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			raw := buf[:n]
+			et, pktVNI, ok := link.ParseGeneveHeader(raw)
+			if !ok || pktVNI != vni {
+				continue
+			}
+			switch et {
+			case link.GeneveProtoControl:
+				payload := raw[link.GeneveHeaderLen:]
+				if len(payload) > 0 && payload[0] == link.GeneveUnbind {
+					if tok, ok := link.DecodeGeneveUnbind(payload); ok && tok == tokB {
+						select {
+						case unbinds <- tok:
+						default:
+						}
+					}
+				}
+				tt.handleControl(pktVNI, from, payload, writeTo)
+			case link.GeneveProtoQUIC:
+				tt.forward(pktVNI, from, raw, writeTo)
+			}
+		}
+	}()
+
+	dlB.tokens.add(punchTok)
+	dlB.bindRelay(link.RelayControl{
+		Role:           "target",
+		VNI:            vni,
+		Token:          tokB,
+		PunchToken:     punchTok,
+		BindLifetimeMs: 10000,
+		RelayCands: []link.Candidate{
+			{Type: "host", Host: "127.0.0.1", Port: relayAddr.Port},
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	callerPC := loopbackPacketConn(t)
+	t.Cleanup(func() { _ = callerPC.Close() })
+	cl, clCleanup := newGeneveTestClient(t, ctx, callerPC)
+	defer clCleanup()
+
+	if err := cl.binder.Bind(ctx, relayAddr, vni, tokA, true); err != nil {
+		t.Fatalf("caller Bind: %v", err)
+	}
+
+	rAP, _ := geneve.UDPAddrPort(relayAddr)
+	gaddr := geneve.NewAddr(rAP, vni)
+
+	// 1. Complete TLS handshakes for the winner and two losing sibling candidates
+	// concurrently before any stream consumes the one-time punchTok (matching
+	// multi-candidate peer-relay dialing over the same VNI).
+	winner, err := cl.relayTr.Dial(ctx, gaddr, directClientTLS3(bPub, punchTok, link.DirectFlagDiag, nil), relayQUICListenerConfig())
+	if err != nil {
+		t.Fatalf("dial winner: %v", err)
+	}
+	defer winner.CloseWithError(0, "")
+	loserNoStream, err := cl.relayTr.Dial(ctx, gaddr, directClientTLS3(bPub, punchTok, link.DirectFlagDiag, nil), relayQUICListenerConfig())
+	if err != nil {
+		t.Fatalf("dial loserNoStream: %v", err)
+	}
+	loserDupTok, err := cl.relayTr.Dial(ctx, gaddr, directClientTLS3(bPub, punchTok, link.DirectFlagDiag, nil), relayQUICListenerConfig())
+	if err != nil {
+		t.Fatalf("dial loserDupTok: %v", err)
+	}
+
+	// Authenticate the winning connection (opens stream and consumes punchTok).
+	stWin, err := winner.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open winner stream: %v", err)
+	}
+	if err := echoPing(stWin, []byte("hello")); err != nil {
+		t.Fatalf("winner initial echoPing: %v", err)
+	}
+
+	// 2. Close loserNoStream without opening a stream (AcceptStream error on B).
+	_ = loserNoStream.CloseWithError(0, "aborted")
+
+	// 3. Open a stream on loserDupTok after punchTok is already consumed (fails tokens.use on B).
+	if stLose, err := loserDupTok.OpenStreamSync(ctx); err == nil {
+		_, _ = stLose.Write([]byte("x"))
+		var b [1]byte
+		_, _ = stLose.Read(b[:])
+	}
+	_ = loserDupTok.CloseWithError(0, "done")
+
+	// Neither losing sibling may have emitted GeneveUnbind, and winner must stay live.
+	select {
+	case tok := <-unbinds:
+		t.Fatalf("unauthenticated/losing sibling emitted premature GeneveUnbind(%q)", tok)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := echoPing(stWin, []byte("still-alive")); err != nil {
+		t.Fatalf("winner broke after losing siblings closed: %v", err)
+	}
+
+	// 4. Closing the authenticated winner MUST emit GeneveUnbind(tokB).
+	_ = stWin.Close()
+	_ = winner.CloseWithError(0, "")
+	select {
+	case tok := <-unbinds:
+		if tok != tokB {
+			t.Fatalf("GeneveUnbind token = %q, want %q", tok, tokB)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for GeneveUnbind after authenticated winner closed")
 	}
 }

@@ -451,14 +451,17 @@ func (l *Listener) acceptQUICListener(ctx context.Context, ln *quic.EarlyListene
 // would let a half-open or losing candidate burn the token and reject every
 // working candidate.
 func (l *Listener) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind string) {
+	var authenticated bool
 	defer func() {
 		releaseUnauthSlot(conn.Context())
 		_ = conn.CloseWithError(0, "")
-		l.unbindTargetConn(conn.RemoteAddr())
+		if authenticated {
+			l.unbindTargetConn(conn.RemoteAddr())
+		}
 	}()
 	state := conn.ConnectionState()
 	if state.TLS.NegotiatedProtocol == link.DirectALPNExit {
-		l.handleExitQUIC(ctx, conn, state, pathKind)
+		l.handleExitQUIC(ctx, conn, state, pathKind, &authenticated)
 		return
 	}
 	tok, flags, ok := link.ParseDirectSNI(state.TLS.ServerName)
@@ -493,8 +496,9 @@ func (l *Listener) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind str
 			return
 		}
 	}
-	// Authentication succeeded: release the unauthenticated handshake slot
-	// before serving the live session.
+	// Authentication succeeded: claim target-role GeneveUnbind ownership and
+	// release the unauthenticated handshake slot before serving the live session.
+	authenticated = true
 	releaseUnauthSlot(conn.Context())
 	_ = stream.SetDeadline(time.Time{})
 
@@ -547,7 +551,7 @@ func (l *Listener) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind str
 // accepts ONLY Stream 0 (client-writes-first hello), validates and consumes the
 // punch token, keeps unauthSlot held until Stream 0 authentication succeeds,
 // and dispatches to the injected ExitHandler.
-func (l *Listener) handleExitQUIC(ctx context.Context, conn *quic.Conn, state quic.ConnectionState, pathKind string) {
+func (l *Listener) handleExitQUIC(ctx context.Context, conn *quic.Conn, state quic.ConnectionState, pathKind string, authenticated *bool) {
 	if !l.exitEnabled {
 		return
 	}
@@ -574,6 +578,7 @@ func (l *Listener) handleExitQUIC(ctx context.Context, conn *quic.Conn, state qu
 		_ = stream0.Close()
 		return
 	}
+	*authenticated = true
 	l.exitHandler.ServeExit(ctx, conn, stream0, pathKind, func() {
 		releaseUnauthSlot(conn.Context())
 	})

@@ -7,11 +7,50 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
+
+type retrySleepTracker struct {
+	mu    sync.Mutex
+	calls int
+	total time.Duration
+}
+
+// trackRetrySleeps hooks the package-level sleepFn seam (forwarding to the
+// original sleepFn) so tests verify exact retry sleep counts without relying on
+// flaky wall-clock thresholds under Windows CI NTFS/AV I/O stalls. Callers must
+// not call t.Parallel() (matching TestRetryWithBackoffBoundedAndFastFail).
+func trackRetrySleeps(t *testing.T) *retrySleepTracker {
+	t.Helper()
+	tr := &retrySleepTracker{}
+	orig := sleepFn
+	sleepFn = func(d time.Duration) {
+		tr.mu.Lock()
+		tr.calls++
+		tr.total += d
+		tr.mu.Unlock()
+		orig(d)
+	}
+	t.Cleanup(func() { sleepFn = orig })
+	return tr
+}
+
+func (tr *retrySleepTracker) reset() {
+	tr.mu.Lock()
+	tr.calls = 0
+	tr.total = 0
+	tr.mu.Unlock()
+}
+
+func (tr *retrySleepTracker) stats() (int, time.Duration) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.calls, tr.total
+}
 
 func openExclusiveWin(t *testing.T, path string) windows.Handle {
 	t.Helper()
@@ -69,7 +108,8 @@ func TestWriteRetriesTransientOpenReaderWindows(t *testing.T) {
 }
 
 func TestWriteBoundedWhenLockPersistsWindows(t *testing.T) {
-	t.Parallel()
+	// Not parallel: hooks package-level sleepFn.
+	sleeps := trackRetrySleeps(t)
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "locked.json")
 	if err := os.WriteFile(dst, []byte("old"), 0o600); err != nil {
@@ -81,19 +121,21 @@ func TestWriteBoundedWhenLockPersistsWindows(t *testing.T) {
 	}
 	defer f.Close()
 
-	start := time.Now()
+	sleeps.reset()
 	err = Write(dst, "locked.*.tmp", []byte("new"), 0o600)
-	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("Write succeeded while reader held dst open without FILE_SHARE_DELETE")
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("Write took %v, expected bounded retry <= ~400ms", elapsed)
+	calls, slept := sleeps.stats()
+	if calls > len(retryBackoff) || slept > maxRetryElapsed {
+		t.Fatalf("Write slept %d times totaling %v, expected bounded retry <= %d calls and <= %v",
+			calls, slept, len(retryBackoff), maxRetryElapsed)
 	}
 }
 
 func TestWriteRefusesReadOnlyFastAndWriteManagedClearsItWindows(t *testing.T) {
-	t.Parallel()
+	// Not parallel: hooks package-level sleepFn.
+	sleeps := trackRetrySleeps(t)
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "ro.json")
 	if err := os.WriteFile(dst, []byte("orig"), 0o600); err != nil {
@@ -113,14 +155,13 @@ func TestWriteRefusesReadOnlyFastAndWriteManagedClearsItWindows(t *testing.T) {
 	t.Cleanup(func() { _ = windows.SetFileAttributes(p, attrs&^windows.FILE_ATTRIBUTE_READONLY) })
 
 	// Generic Write must fail fast without clearing read-only or sleeping.
-	start := time.Now()
+	sleeps.reset()
 	err = Write(dst, "ro.*.tmp", []byte("should-fail"), 0o600)
-	elapsed := time.Since(start)
 	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		t.Fatalf("generic Write over read-only err = %v, want ERROR_ACCESS_DENIED", err)
 	}
-	if elapsed > 200*time.Millisecond {
-		t.Fatalf("generic Write over read-only retried instead of failing fast (%v)", elapsed)
+	if calls, slept := sleeps.stats(); calls != 0 {
+		t.Fatalf("generic Write over read-only slept %d times (%v), want 0 (fail fast)", calls, slept)
 	}
 	if got, _ := os.ReadFile(dst); string(got) != "orig" {
 		t.Fatalf("generic Write modified read-only file: %q", got)
@@ -136,7 +177,8 @@ func TestWriteRefusesReadOnlyFastAndWriteManagedClearsItWindows(t *testing.T) {
 }
 
 func TestWriteManagedSkipsSymlinksAndJunctionsWindows(t *testing.T) {
-	t.Parallel()
+	// Not parallel: hooks package-level sleepFn.
+	sleeps := trackRetrySleeps(t)
 	dir := t.TempDir()
 
 	// 1. Directory junction (reparse point): WriteManaged must refuse/fail fast
@@ -149,13 +191,13 @@ func TestWriteManagedSkipsSymlinksAndJunctionsWindows(t *testing.T) {
 	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junc, targetDir).CombinedOutput(); err != nil {
 		t.Fatalf("mklink /J failed: %v (%s)", err, out)
 	}
-	start := time.Now()
+	sleeps.reset()
 	err := WriteManaged(junc, "junc.*.tmp", []byte("nope"), 0o600)
 	if err == nil {
 		t.Fatal("WriteManaged over directory junction succeeded, want error")
 	}
-	if time.Since(start) > 200*time.Millisecond {
-		t.Fatalf("WriteManaged over directory junction did not fail fast")
+	if calls, slept := sleeps.stats(); calls != 0 {
+		t.Fatalf("WriteManaged over directory junction slept %d times (%v), want 0 (fail fast)", calls, slept)
 	}
 
 	// 2. File symlink pointing to a read-only target: WriteManaged must NEVER
@@ -195,13 +237,13 @@ func TestWriteManagedSkipsSymlinksAndJunctionsWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = windows.SetFileAttributes(lp, lAttrs&^windows.FILE_ATTRIBUTE_READONLY) })
-	start = time.Now()
+	sleeps.reset()
 	err = WriteManaged(linkFile, "link.*.tmp", []byte("replaced"), 0o600)
 	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		t.Fatalf("WriteManaged over read-only symlink err = %v, want ERROR_ACCESS_DENIED", err)
 	}
-	if time.Since(start) > 200*time.Millisecond {
-		t.Fatalf("WriteManaged over read-only symlink did not fail fast")
+	if calls, slept := sleeps.stats(); calls != 0 {
+		t.Fatalf("WriteManaged over read-only symlink slept %d times (%v), want 0 (fail fast)", calls, slept)
 	}
 
 	// Verify target file is still read-only and untouched.
@@ -218,7 +260,8 @@ func TestWriteManagedSkipsSymlinksAndJunctionsWindows(t *testing.T) {
 }
 
 func TestReadFileRetriesTransientSharingViolationWindows(t *testing.T) {
-	t.Parallel()
+	// Not parallel: hooks package-level sleepFn.
+	sleeps := trackRetrySleeps(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cache.json")
 	if err := os.WriteFile(path, []byte(`{"ok":true}`), 0o600); err != nil {
@@ -243,12 +286,12 @@ func TestReadFileRetriesTransientSharingViolationWindows(t *testing.T) {
 	}
 
 	// Non-existent file fails fast without sleeping.
-	start := time.Now()
+	sleeps.reset()
 	_, err = ReadFile(filepath.Join(dir, "missing.json"))
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("ReadFile missing err = %v, want ErrNotExist", err)
 	}
-	if time.Since(start) > 200*time.Millisecond {
-		t.Fatalf("ReadFile missing did not fail fast")
+	if calls, slept := sleeps.stats(); calls != 0 {
+		t.Fatalf("ReadFile missing slept %d times (%v), want 0 (fail fast)", calls, slept)
 	}
 }
