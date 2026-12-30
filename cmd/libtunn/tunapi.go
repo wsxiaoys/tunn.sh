@@ -95,19 +95,6 @@ type tunStatusReply struct {
 	Stats  tunStatsReply `json:"stats"`
 }
 
-type tunStartParams struct {
-	MTU                   int
-	Relay                 string
-	KeyPEM                string
-	HostKeyLine           string
-	Nodes                 []exitdial.NodeEntry
-	ExitNode              string
-	RoutePolicy           string
-	UpstreamDNS           string
-	InitialInterfaceIndex uint32
-	RewriteHosts          []string
-}
-
 func tunNetworkConfigForMTU(mtu int) tunNetworkConfigReply {
 	cfg := tun.DefaultNetworkConfig(mtu)
 	excluded := make([]string, len(cfg.ExcludedIPv4CIDRs))
@@ -260,7 +247,7 @@ func isUsableOSUpstreamDNS(addr netip.Addr) bool {
 // Package var so unit tests can substitute an in-memory mock tun.Device.
 var openTUNFromFD = tun.OpenTUNFromFD
 
-// closeOwnedTUNFD closes an OS TUN file descriptor owned by tunStart when
+// closeOwnedTUNFD closes an OS TUN file descriptor owned by tunStartJSON when
 // validation fails before openTUNFromFD takes ownership. Package var so unit
 // tests using synthetic fd numbers can stub it.
 var closeOwnedTUNFD = func(fd int) {
@@ -331,40 +318,6 @@ func tunLogf(w io.Writer, format string, args ...any) {
 	_, _ = fmt.Fprintf(w, format+"\n", args...)
 }
 
-// tunStart starts a pure-Go L3/L4 TUN engine on fd and returns:
-//
-//	{"ok":true,"id":"tun-1","node":"<exitNode>","status":"<status>","policy":"<policy>"}   on success
-//	{"error":"..."}                                                                        on failure
-//
-// Ownership of fd (> 0) transfers unconditionally to tunStart: on any error
-// path (including argument validation before openTUNFromFD), fd is closed so
-// native callers never leak or double-close the descriptor.
-func tunStart(fd, mtu int, relay, keyPEM, hostKeyLine, nodesJSON, exitNode, routePolicy, upstreamDNS string) string {
-	fdOwned := true
-	defer func() {
-		if fdOwned && fd > 0 {
-			closeOwnedTUNFD(fd)
-		}
-	}()
-
-	nodes, err := parseNodes(nodesJSON)
-	if err != nil {
-		return errorJSON(err)
-	}
-
-	fdOwned = false
-	return tunStartWithParams(fd, tunStartParams{
-		MTU:         mtu,
-		Relay:       relay,
-		KeyPEM:      keyPEM,
-		HostKeyLine: hostKeyLine,
-		Nodes:       nodes,
-		ExitNode:    exitNode,
-		RoutePolicy: routePolicy,
-		UpstreamDNS: upstreamDNS,
-	})
-}
-
 // tunStartJSON atomically starts a pure-Go L3/L4 TUN engine from a JSON
 // configuration payload with keyPEM passed separately (never embedded in
 // configJSON). It sanitizes upstream_dns via sanitizeOSUpstreamDNS, binds
@@ -397,39 +350,16 @@ func tunStartJSON(fd int, keyPEM, configJSON string) string {
 		mtu = platformTUNProfile().effectiveMTU()
 	}
 
-	fdOwned = false
-	return tunStartWithParams(fd, tunStartParams{
-		MTU:                   mtu,
-		Relay:                 req.Relay,
-		KeyPEM:                keyPEM,
-		HostKeyLine:           req.HostKey,
-		Nodes:                 req.Nodes,
-		ExitNode:              req.ExitNode,
-		RoutePolicy:           req.RoutePolicy,
-		UpstreamDNS:           sanitizeOSUpstreamDNS(req.UpstreamDNS),
-		InitialInterfaceIndex: uint32(req.InitialInterfaceIndex),
-		RewriteHosts:          req.RewriteHosts,
-	})
-}
-
-func tunStartWithParams(fd int, params tunStartParams) string {
-	fdOwned := true
-	defer func() {
-		if fdOwned && fd > 0 {
-			closeOwnedTUNFD(fd)
-		}
-	}()
-
-	cfg, err := relayConfig(params.Relay, params.KeyPEM, params.HostKeyLine)
+	cfg, err := relayConfig(req.Relay, keyPEM, req.HostKey)
 	if err != nil {
 		return errorJSON(err)
 	}
-	policy, err := exitroute.ParsePolicy(params.RoutePolicy)
+	policy, err := exitroute.ParsePolicy(req.RoutePolicy)
 	if err != nil {
 		return errorJSON(err)
 	}
 	fdOwned = false
-	dev, err := openTUNFromFD(fd, params.MTU)
+	dev, err := openTUNFromFD(fd, mtu)
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -463,16 +393,16 @@ func tunStartWithParams(fd int, params tunStartParams) string {
 
 	sessCfg := tunsession.Config{
 		Device:                dev,
-		MTU:                   params.MTU,
+		MTU:                   mtu,
 		Relay:                 cfg.Relay,
 		Signer:                cfg.Signer,
-		HostKeyPin:            params.HostKeyLine,
-		Nodes:                 params.Nodes,
-		ExitNode:              params.ExitNode,
+		HostKeyPin:            req.HostKey,
+		Nodes:                 req.Nodes,
+		ExitNode:              req.ExitNode,
 		RoutePolicy:           policy,
-		UpstreamDNS:           params.UpstreamDNS,
-		InitialInterfaceIndex: params.InitialInterfaceIndex,
-		RewriteHosts:          params.RewriteHosts,
+		UpstreamDNS:           sanitizeOSUpstreamDNS(req.UpstreamDNS),
+		InitialInterfaceIndex: uint32(req.InitialInterfaceIndex),
+		RewriteHosts:          req.RewriteHosts,
 		Cache:                 cache,
 		SetExitTimeout:        tunSetExitTimeout,
 		Log:                   logw,

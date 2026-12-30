@@ -242,19 +242,6 @@ func c_tunn_tun_set_route_policy(
 @_silgen_name("tunn_tun_set_status_callback")
 func c_tunn_tun_set_status_callback(_ fn: TunnTunStatusCallback?)
 
-@_silgen_name("tunn_tun_start")
-func c_tunn_tun_start(
-  _ fd: Int32,
-  _ mtu: Int32,
-  _ relay: UnsafePointer<CChar>?,
-  _ keyPEM: UnsafePointer<CChar>?,
-  _ hostKeyLine: UnsafePointer<CChar>?,
-  _ nodesJSON: UnsafePointer<CChar>?,
-  _ exitNode: UnsafePointer<CChar>?,
-  _ routePolicy: UnsafePointer<CChar>?,
-  _ upstreamDNS: UnsafePointer<CChar>?
-) -> UnsafeMutablePointer<CChar>?
-
 @_silgen_name("tunn_tun_start_json")
 func c_tunn_tun_start_json(
   _ fd: Int32,

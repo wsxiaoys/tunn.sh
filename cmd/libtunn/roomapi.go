@@ -25,7 +25,7 @@ const roomInfoTimeout = 20 * time.Second
 var roomInfoRunner = relayssh.RoomInfoWithHostKey
 
 // relayConfig parses the caller identity and relay pin the room-info path
-// shares with tunn_ssh_connect / tunn_socks_start / tunn_tun_start.
+// shares with tunn_ssh_connect / tunn_socks_start / tunn_tun_start_json.
 func relayConfig(relay, keyPEM, hostKeyLine string) (relayssh.RelayClientConfig, error) {
 	signer, err := parseSigner(keyPEM)
 	if err != nil {
