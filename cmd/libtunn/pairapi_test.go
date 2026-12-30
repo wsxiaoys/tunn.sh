@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -247,8 +246,12 @@ func TestPairStopCancelsAndIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestPairStartEndToEndAgainstEdgeHTTP(t *testing.T) {
-	t.Parallel()
+// runPairStartE2E runs a full /v1/pair WebSocket pairing flow against an
+// in-process edgehttp server. If non-nil, onPending is invoked on the caller's
+// test goroutine after the pending event arrives and before the pairing link is
+// approved.
+func runPairStartE2E(t *testing.T, jump, keySpec, label string, onPending func(fp string)) (roomID string, welcome map[string]any) {
+	t.Helper()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -271,7 +274,7 @@ func TestPairStartEndToEndAgainstEdgeHTTP(t *testing.T) {
 		Mesh:    m,
 		Pair:    reg,
 		Origins: []string{"https://app.tunn.sh"},
-		Jump:    "jump.example:2222",
+		Jump:    jump,
 	}).Handler())
 	t.Cleanup(srv.Close)
 
@@ -279,18 +282,11 @@ func TestPairStartEndToEndAgainstEdgeHTTP(t *testing.T) {
 	link := reg.Create(room.ID, pair.KindDevice)
 	rawLink := "https://app.tunn.sh/#t=" + url.QueryEscape(link.Secret) + "&relay=" + url.QueryEscape(wsURL)
 
-	keyPEM, _ := testKeyPEM(t)
-
-	var mu sync.Mutex
-	var events []map[string]any
 	pendingCh := make(chan string, 1)
 	welcomeCh := make(chan map[string]any, 1)
 
-	reply := decodeReply(t, pairStart(rawLink, keyPEM, "My iPhone", func(msg string) bool {
+	reply := decodeReply(t, pairStart(rawLink, keySpec, label, func(msg string) bool {
 		ev := decodeReply(t, msg)
-		mu.Lock()
-		events = append(events, ev)
-		mu.Unlock()
 		switch ev["type"] {
 		case "pending":
 			fp, _ := ev["fingerprint"].(string)
@@ -310,8 +306,8 @@ func TestPairStartEndToEndAgainstEdgeHTTP(t *testing.T) {
 
 	select {
 	case fp := <-pendingCh:
-		if !strings.HasPrefix(fp, "SHA256:") {
-			t.Fatalf("pending fingerprint = %q, want SHA256:...", fp)
+		if onPending != nil {
+			onPending(fp)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for pending event")
@@ -325,100 +321,43 @@ func TestPairStartEndToEndAgainstEdgeHTTP(t *testing.T) {
 	}
 
 	select {
-	case welcome := <-welcomeCh:
-		want := map[string]any{
-			"type": "welcome",
-			"room": room.ID,
-			"name": "my-iphone",
-			"jump": "jump.example:2222",
-		}
-		if !sameReply(welcome, want) {
-			t.Fatalf("welcome = %v, want %v", welcome, want)
-		}
+	case welcome = <-welcomeCh:
+		return room.ID, welcome
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for welcome event")
+		return "", nil
+	}
+}
+
+func TestPairStartEndToEndAgainstEdgeHTTP(t *testing.T) {
+	t.Parallel()
+	keyPEM, _ := testKeyPEM(t)
+	roomID, welcome := runPairStartE2E(t, "jump.example:2222", keyPEM, "My iPhone", func(fp string) {
+		if !strings.HasPrefix(fp, "SHA256:") {
+			t.Fatalf("pending fingerprint = %q, want SHA256:...", fp)
+		}
+	})
+	want := map[string]any{
+		"type": "welcome",
+		"room": roomID,
+		"name": "my-iphone",
+		"jump": "jump.example:2222",
+	}
+	if !sameReply(welcome, want) {
+		t.Fatalf("welcome = %v, want %v", welcome, want)
 	}
 }
 
 func TestPairStartEndToEndOmitsJumpWhenRelayOmitsJump(t *testing.T) {
 	t.Parallel()
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := mesh.New(st)
-	_, adminPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminSigner, err := ssh.NewSignerFromKey(adminPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	room, err := st.CreateRoom(store.KeyString(adminSigner.PublicKey()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	reg := pair.New()
-	srv := httptest.NewServer(edgehttp.New(edgehttp.Config{
-		Mesh:    m,
-		Pair:    reg,
-		Origins: []string{"https://app.tunn.sh"},
-		Jump:    "",
-	}).Handler())
-	t.Cleanup(srv.Close)
-
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-	link := reg.Create(room.ID, pair.KindDevice)
-	rawLink := "https://app.tunn.sh/#t=" + url.QueryEscape(link.Secret) + "&relay=" + url.QueryEscape(wsURL)
-
 	keyPEM, _ := testKeyPEM(t)
-	pendingCh := make(chan string, 1)
-	welcomeCh := make(chan map[string]any, 1)
-
-	reply := decodeReply(t, pairStart(rawLink, keyPEM, "My iPhone", func(msg string) bool {
-		ev := decodeReply(t, msg)
-		switch ev["type"] {
-		case "pending":
-			fp, _ := ev["fingerprint"].(string)
-			pendingCh <- fp
-		case "welcome":
-			welcomeCh <- ev
-		case "error":
-			t.Errorf("unexpected error event: %v", ev)
-		}
-		return true
-	}))
-	id, _ := reply["id"].(string)
-	if id == "" {
-		t.Fatalf("pairStart reply = %v, want id", reply)
+	roomID, welcome := runPairStartE2E(t, "", keyPEM, "My iPhone", nil)
+	want := map[string]any{
+		"type": "welcome",
+		"room": roomID,
+		"name": "my-iphone",
 	}
-	t.Cleanup(func() { pairStop(id) })
-
-	select {
-	case <-pendingCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for pending event")
-	}
-
-	if err := link.Approve(func(cl pair.Claim) (string, error) {
-		dev, err := m.EnrollDevice(room.ID, cl.Key, cl.Label)
-		return dev.Name, err
-	}); err != nil {
-		t.Fatalf("Approve: %v", err)
-	}
-
-	select {
-	case welcome := <-welcomeCh:
-		want := map[string]any{
-			"type": "welcome",
-			"room": room.ID,
-			"name": "my-iphone",
-		}
-		if !sameReply(welcome, want) {
-			t.Fatalf("welcome = %v, want %v (jump must be omitted when relay omits jump)", welcome, want)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for welcome event")
+	if !sameReply(welcome, want) {
+		t.Fatalf("welcome = %v, want %v (jump must be omitted when relay omits jump)", welcome, want)
 	}
 }

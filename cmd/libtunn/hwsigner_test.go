@@ -17,8 +17,6 @@ import (
 	"fmt"
 	"math/big"
 	"net"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -32,11 +30,7 @@ import (
 
 	"tunn.sh/cmd/libtunn/internal/tunsession"
 	"tunn.sh/internal/device/ping"
-	"tunn.sh/internal/edgehttp"
-	"tunn.sh/internal/mesh"
-	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/x/link/dial"
 )
@@ -360,80 +354,6 @@ func TestHardwareSignerVerifyAndDEREdgeCases(t *testing.T) {
 	}
 }
 
-func startTestSSHAuthExecServer(
-	t *testing.T,
-	hostSigner ssh.Signer,
-	wantClientPub ssh.PublicKey,
-	onExec func(cmd string, ch ssh.Channel, req *ssh.Request) bool,
-) string {
-	t.Helper()
-	wantWire := wantClientPub.Marshal()
-	srvCfg := &ssh.ServerConfig{
-		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			if conn.User() != "tunn" {
-				return nil, fmt.Errorf("unexpected user %q", conn.User())
-			}
-			if key.Type() != wantClientPub.Type() || !bytes.Equal(key.Marshal(), wantWire) {
-				return nil, fmt.Errorf("unexpected client key %s", ssh.FingerprintSHA256(key))
-			}
-			return &ssh.Permissions{}, nil
-		},
-	}
-	srvCfg.AddHostKey(hostSigner)
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-
-	go func() {
-		for {
-			rawConn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer func() { _ = c.Close() }()
-				sconn, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer func() { _ = sconn.Close() }()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					if nc.ChannelType() != "session" {
-						_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
-						continue
-					}
-					ch, chReqs, err := nc.Accept()
-					if err != nil {
-						return
-					}
-					go func(ch ssh.Channel, chReqs <-chan *ssh.Request) {
-						defer func() { _ = ch.Close() }()
-						for r := range chReqs {
-							if r.Type != "exec" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							var payload struct{ Cmd string }
-							if err := ssh.Unmarshal(r.Payload, &payload); err != nil {
-								_ = r.Reply(false, nil)
-								return
-							}
-							if !onExec(payload.Cmd, ch, r) {
-								return
-							}
-						}
-					}(ch, chReqs)
-				}
-			}(rawConn)
-		}
-	}()
-	return ln.Addr().String()
-}
-
 func TestHardwareSignerAllLibtunnSurfaces(t *testing.T) {
 	t.Cleanup(resetLibtunnClient)
 
@@ -493,7 +413,7 @@ func TestHardwareSignerAllLibtunnSurfaces(t *testing.T) {
 		signCalls.Store(0)
 
 		const wantRoomJSON = `{"room":"calm-otter-42","self":"iphone","nodes":[]}`
-		addr := startTestSSHAuthExecServer(t, hostSigner, hw1.pub, func(cmd string, ch ssh.Channel, r *ssh.Request) bool {
+		addr := startTestSSHExecServer(t, hostSigner, hw1.pub, func(cmd string, ch ssh.Channel, r *ssh.Request) bool {
 			_ = r.Reply(true, nil)
 			switch cmd {
 			case "info --json":
@@ -504,7 +424,7 @@ func TestHardwareSignerAllLibtunnSurfaces(t *testing.T) {
 				_, _ = ch.Write([]byte("unexpected cmd: " + cmd))
 			}
 			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-			return false
+			return true
 		})
 
 		infoReply := decodeReply(t, roomInfo(addr, hw1.spec, hostKeyLine))
@@ -628,90 +548,23 @@ func TestHardwareSignerAllLibtunnSurfaces(t *testing.T) {
 	// 6. pair (pairStart) end-to-end `/v1/pair` WebSocket pairing with P-256 hardware signer!
 	t.Run("pair_e2e", func(t *testing.T) {
 		signCalls.Store(0)
-		st, err := store.Open("")
-		if err != nil {
-			t.Fatal(err)
-		}
-		m := mesh.New(st)
-		_, adminPriv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		adminSigner, err := ssh.NewSignerFromKey(adminPriv)
-		if err != nil {
-			t.Fatal(err)
-		}
-		room, err := st.CreateRoom(store.KeyString(adminSigner.PublicKey()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		reg := pair.New()
-		srv := httptest.NewServer(edgehttp.New(edgehttp.Config{
-			Mesh:    m,
-			Pair:    reg,
-			Origins: []string{"https://app.tunn.sh"},
-			Jump:    "jump.example:2222",
-		}).Handler())
-		t.Cleanup(srv.Close)
-
-		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-		link := reg.Create(room.ID, pair.KindDevice)
-		rawLink := "https://app.tunn.sh/#t=" + url.QueryEscape(link.Secret) + "&relay=" + url.QueryEscape(wsURL)
-
-		pendingCh := make(chan string, 1)
-		welcomeCh := make(chan map[string]any, 1)
-		reply := decodeReply(t, pairStart(rawLink, hw1.spec, "Hardware iPhone", func(msg string) bool {
-			ev := decodeReply(t, msg)
-			switch ev["type"] {
-			case "pending":
-				fp, _ := ev["fingerprint"].(string)
-				pendingCh <- fp
-			case "welcome":
-				welcomeCh <- ev
-			case "error":
-				t.Errorf("unexpected pair error event: %v", ev)
-			}
-			return true
-		}))
-		id, _ := reply["id"].(string)
-		if id == "" {
-			t.Fatalf("pairStart(hw1) = %v, want id", reply)
-		}
-		t.Cleanup(func() { pairStop(id) })
-
 		wantFP := ssh.FingerprintSHA256(hw1.pub)
-		select {
-		case fp := <-pendingCh:
+		roomID, welcome := runPairStartE2E(t, "jump.example:2222", hw1.spec, "Hardware iPhone", func(fp string) {
 			if fp != wantFP {
 				t.Fatalf("pending fingerprint = %q, want %q", fp, wantFP)
 			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for pending event")
-		}
-		if signCalls.Load() == 0 {
-			t.Fatal("expected hardware signer callback to be invoked for pairing challenge")
-		}
-
-		if err := link.Approve(func(cl pair.Claim) (string, error) {
-			dev, err := m.EnrollDevice(room.ID, cl.Key, cl.Label)
-			return dev.Name, err
-		}); err != nil {
-			t.Fatalf("Approve: %v", err)
-		}
-
-		select {
-		case welcome := <-welcomeCh:
-			want := map[string]any{
-				"type": "welcome",
-				"room": room.ID,
-				"name": "hardware-iphone",
-				"jump": "jump.example:2222",
+			if signCalls.Load() == 0 {
+				t.Fatal("expected hardware signer callback to be invoked for pairing challenge")
 			}
-			if !sameReply(welcome, want) {
-				t.Fatalf("welcome = %v, want %v", welcome, want)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for welcome event")
+		})
+		want := map[string]any{
+			"type": "welcome",
+			"room": roomID,
+			"name": "hardware-iphone",
+			"jump": "jump.example:2222",
+		}
+		if !sameReply(welcome, want) {
+			t.Fatalf("welcome = %v, want %v", welcome, want)
 		}
 	})
 
