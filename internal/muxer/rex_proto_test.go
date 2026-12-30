@@ -957,6 +957,14 @@ func TestRexHasVisibleText(t *testing.T) {
 		{"osc_and_apc_only", "\x1b]0;shell\x07\x1b_GHOSTSNP\x1b\\\x1b(B", false},
 		{"prompt_after_csi", "\x1b[0m\x1b[1;1H$ ", true},
 		{"plain_text", "hello", true},
+		{"c1_csi_and_osc_only", "\xc2\x9b?25h\xc2\x9b0m\xc2\x9d0;title\xc2\x9c\r\n", false},
+		{"c1_osc_and_c1_st_only", "\xc2\x9d0;a\x07\xc2\x9d0;b\x1b\\\x1b]0;c\xc2\x9c", false},
+		{"c1_csi_before_text", "\xc2\x9b31m$ \xc2\x9b0m", true},
+		{"non_c1_0xc2_utf8_visible", "\xc2\x9b0m·", true},
+		{"lone_trailing_esc", "\x1b[0m \x1b", false},
+		{"double_esc_before_csi", "\x1b\x1b[0m\r\n", false},
+		{"malformed_csi_followed_by_text", "\x1b[1\nX", true},
+		{"malformed_csi_non_ascii_visible", "\x1b[1·", true},
 	} {
 		if got := rexHasVisibleText([]byte(tc.in)); got != tc.want {
 			t.Errorf("%s: rexHasVisibleText(%q) = %v, want %v", tc.name, tc.in, got, tc.want)
