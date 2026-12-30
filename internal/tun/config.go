@@ -1,10 +1,14 @@
 package tun
 
 import (
+	"cmp"
 	"context"
+	"encoding/binary"
 	"io"
+	"math/bits"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,7 +37,144 @@ var (
 	DefaultDNSAddr      = netip.MustParseAddr("198.18.0.1")
 	DefaultLocalAddr    = netip.MustParseAddr("198.18.0.2")
 	DefaultFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
+	defaultExcludedIPv4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+	}
 )
+
+// NetworkConfig describes the authoritative L3 interface parameters and IPv4
+// route table for a TUN VPN interface.
+type NetworkConfig struct {
+	MTU               int
+	LocalAddress      netip.Addr
+	PrefixLength      int
+	SubnetMask        netip.Addr
+	DNSAddress        netip.Addr
+	ExcludedIPv4CIDRs []netip.Prefix
+	IncludedIPv4CIDRs []netip.Prefix
+}
+
+// DefaultExcludedIPv4CIDRs returns a copy of the local/private IPv4 subnets
+// excluded from the TUN interface.
+func DefaultExcludedIPv4CIDRs() []netip.Prefix {
+	return slices.Clone(defaultExcludedIPv4Prefixes)
+}
+
+// IPv4SubnetMask returns the IPv4 subnet mask address for prefixLen (clamped
+// to [0, 32]).
+func IPv4SubnetMask(prefixLen int) netip.Addr {
+	if prefixLen <= 0 {
+		return netip.AddrFrom4([4]byte{})
+	}
+	if prefixLen >= 32 {
+		return netip.AddrFrom4([4]byte{255, 255, 255, 255})
+	}
+	mask := ^uint32(0) << uint(32-prefixLen)
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], mask)
+	return netip.AddrFrom4(b)
+}
+
+// ComputeIncludedIPv4CIDRs computes the minimal, sorted, non-overlapping list
+// of canonical IPv4 CIDRs covering 0.0.0.0/0 minus excluded.
+func ComputeIncludedIPv4CIDRs(excluded []netip.Prefix) []netip.Prefix {
+	const maxAddr uint64 = 0xFFFFFFFF
+	type ipv4Interval struct {
+		start uint64
+		end   uint64
+	}
+
+	intervals := make([]ipv4Interval, 0, len(excluded))
+	for _, p := range excluded {
+		if !p.IsValid() || !p.Addr().Is4() {
+			continue
+		}
+		p = p.Masked()
+		b := p.Addr().As4()
+		start := uint64(binary.BigEndian.Uint32(b[:]))
+		size := uint64(1) << uint(32-p.Bits())
+		intervals = append(intervals, ipv4Interval{
+			start: start,
+			end:   start + size - 1,
+		})
+	}
+	slices.SortFunc(intervals, func(a, b ipv4Interval) int {
+		if c := cmp.Compare(a.start, b.start); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.end, b.end)
+	})
+
+	merged := make([]ipv4Interval, 0, len(intervals))
+	for _, iv := range intervals {
+		if len(merged) == 0 || iv.start > merged[len(merged)-1].end+1 {
+			merged = append(merged, iv)
+		} else if iv.end > merged[len(merged)-1].end {
+			merged[len(merged)-1].end = iv.end
+		}
+	}
+
+	included := make([]netip.Prefix, 0)
+	var cursor uint64
+	for _, ex := range merged {
+		if cursor < ex.start {
+			included = appendIPv4RangeAsCIDRs(included, cursor, ex.start-1)
+		}
+		cursor = ex.end + 1
+	}
+	if cursor <= maxAddr {
+		included = appendIPv4RangeAsCIDRs(included, cursor, maxAddr)
+	}
+	return included
+}
+
+func appendIPv4RangeAsCIDRs(out []netip.Prefix, rangeStart, rangeEnd uint64) []netip.Prefix {
+	cur := rangeStart
+	for cur <= rangeEnd {
+		remaining := rangeEnd - cur + 1
+		var maxAligned uint64
+		if cur == 0 {
+			maxAligned = uint64(1) << 32
+		} else {
+			maxAligned = cur & -cur
+		}
+		blockSize := maxAligned
+		for blockSize > remaining {
+			blockSize >>= 1
+		}
+		prefixLen := 32 - bits.TrailingZeros64(blockSize)
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(cur))
+		out = append(out, netip.PrefixFrom(netip.AddrFrom4(b), prefixLen))
+		cur += blockSize
+	}
+	return out
+}
+
+// DefaultNetworkConfig returns the authoritative TUN L3 interface parameters
+// and IPv4 route table for mtu (defaulting to DefaultMTU when mtu <= 0).
+// It is pure and stateless.
+func DefaultNetworkConfig(mtu int) NetworkConfig {
+	if mtu <= 0 {
+		mtu = DefaultMTU
+	}
+	excluded := DefaultExcludedIPv4CIDRs()
+	prefixLen := DefaultFakeIPPrefix.Bits()
+	return NetworkConfig{
+		MTU:               mtu,
+		LocalAddress:      DefaultLocalAddr,
+		PrefixLength:      prefixLen,
+		SubnetMask:        IPv4SubnetMask(prefixLen),
+		DNSAddress:        DefaultDNSAddr,
+		ExcludedIPv4CIDRs: excluded,
+		IncludedIPv4CIDRs: ComputeIncludedIPv4CIDRs(excluded),
+	}
+}
 
 // ExitDialer is the minimal interface required from an exit client.
 // *exit.Client satisfies this interface directly.

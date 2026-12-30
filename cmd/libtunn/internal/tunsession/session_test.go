@@ -1010,3 +1010,78 @@ func TestSessionExitDegradedLedgerAndProtectOverrideWiring(t *testing.T) {
 		t.Fatalf("shared.Excluded after UpdateNodes(nil) = %v, want empty", got)
 	}
 }
+
+func TestSessionStartOrderingInitialInterfaceAndRewriteHosts(t *testing.T) {
+	t.Parallel()
+	logBuf := newSyncBuffer()
+	hk := testAuthorizedKey(t)
+
+	var (
+		openClientSawInitialIface bool
+		openClientResolverNil     bool
+		dialExitSawResolver       bool
+		dialExitSawRewriteHosts   bool
+		capturedCfg               tnet.Config
+	)
+
+	fc := &fakeClient{
+		dialExitFn: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+			dialExitSawResolver = capturedCfg.Resolver() != nil
+			dialExitSawRewriteHosts = strings.Contains(logBuf.String(), "tun: rewrite hosts count=2")
+			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+		},
+	}
+
+	sess, err := Start(Config{
+		Device:                newMockDevice(),
+		MTU:                   4064,
+		Nodes:                 []exitdial.NodeEntry{{Name: "tokyo-vps", HostKey: hk}},
+		ExitNode:              "tokyo-vps",
+		RoutePolicy:           exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86},
+		InitialInterfaceIndex: 9,
+		RewriteHosts:          []string{"laptop.tunn:22879", "mac.tunn:5173"},
+		MemLogInterval:        -1,
+		Log:                   logBuf,
+		OpenClient: func(cfg tnet.Config) (Client, error) {
+			capturedCfg = cfg
+			openClientSawInitialIface = strings.Contains(logBuf.String(), "tun: initial interface 9")
+			openClientResolverNil = cfg.Resolver() == nil
+			return fc, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	if !openClientSawInitialIface {
+		t.Fatalf("InitialInterfaceIndex was not bound before OpenClient; log:\n%s", logBuf.String())
+	}
+	if !openClientResolverNil {
+		t.Fatal("expected OpenClient to run before tun.Start stored engine")
+	}
+	if !dialExitSawResolver {
+		t.Fatal("expected tun.Start to complete before SetExit dialed exit node")
+	}
+	if !dialExitSawRewriteHosts {
+		t.Fatalf("RewriteHosts was not applied before SetExit; log:\n%s", logBuf.String())
+	}
+	if got := sess.InterfaceIndex(); got != 9 {
+		t.Fatalf("InterfaceIndex() = %d, want 9", got)
+	}
+	if got := sess.RoutePolicy(); got != "bypass:86" {
+		t.Fatalf("RoutePolicy() = %q, want bypass:86", got)
+	}
+
+	// Re-applying the same interface index (e.g. first NWPathMonitor delivery)
+	// must NOT trigger a spurious NotifyNetworkChange.
+	sess.SetDefaultInterface(9)
+	if got := fc.notifyCount.Load(); got != 0 {
+		t.Fatalf("after SetDefaultInterface(9): notifyCount = %d, want 0", got)
+	}
+	// Switching to a different physical interface triggers NotifyNetworkChange.
+	sess.SetDefaultInterface(12)
+	if got := fc.notifyCount.Load(); got != 1 {
+		t.Fatalf("after SetDefaultInterface(12): notifyCount = %d, want 1", got)
+	}
+}
