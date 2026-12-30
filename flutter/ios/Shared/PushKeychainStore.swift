@@ -1,6 +1,52 @@
 import Foundation
 import Security
 
+private func genericPasswordQuery(service: String, group: String) -> [String: Any] {
+  [
+    kSecClass as String: kSecClassGenericPassword,
+    kSecAttrService as String: service,
+    kSecAttrAccessGroup as String: group,
+  ]
+}
+
+private func genericPasswordItemQuery(
+  service: String,
+  account: String,
+  group: String
+) -> [String: Any] {
+  var query = genericPasswordQuery(service: service, group: group)
+  query[kSecAttrAccount as String] = account
+  return query
+}
+
+private func upsertGenericPassword(
+  query: [String: Any],
+  data: Data,
+  accessible: CFString
+) -> OSStatus {
+  let updateAttributes: [String: Any] = [
+    kSecValueData as String: data,
+    kSecAttrAccessible as String: accessible,
+  ]
+  let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
+  if updateStatus != errSecItemNotFound {
+    return updateStatus
+  }
+  var addQuery = query
+  addQuery[kSecValueData as String] = data
+  addQuery[kSecAttrAccessible as String] = accessible
+  return SecItemAdd(addQuery as CFDictionary, nil)
+}
+
+private func readGenericPassword(query: [String: Any]) -> (status: OSStatus, data: Data?) {
+  var readQuery = query
+  readQuery[kSecReturnData as String] = true
+  readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+  var result: AnyObject?
+  let status = SecItemCopyMatching(readQuery as CFDictionary, &result)
+  return (status, status == errSecSuccess ? result as? Data : nil)
+}
+
 /// Reads and writes the single shared-keychain item used to pass the push
 /// decryption key material from the main Runner app to the NotificationService
 /// extension.
@@ -28,35 +74,18 @@ enum PushKeychainStore {
     guard let query = baseQuery() else {
       return errSecMissingEntitlement
     }
-    let updateAttributes: [String: Any] = [
-      kSecValueData as String: data,
-      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-    ]
-    let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
-    if updateStatus == errSecSuccess {
-      return errSecSuccess
-    }
-    if updateStatus != errSecItemNotFound {
-      return updateStatus
-    }
-    var addQuery = query
-    addQuery[kSecValueData as String] = data
-    addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-    return SecItemAdd(addQuery as CFDictionary, nil)
+    return upsertGenericPassword(
+      query: query,
+      data: data,
+      accessible: kSecAttrAccessibleAfterFirstUnlock
+    )
   }
 
   static func readData() -> Data? {
-    guard var query = baseQuery() else {
+    guard let query = baseQuery() else {
       return nil
     }
-    query[kSecReturnData as String] = true
-    query[kSecMatchLimit as String] = kSecMatchLimitOne
-    var result: AnyObject?
-    let status = SecItemCopyMatching(query as CFDictionary, &result)
-    guard status == errSecSuccess, let data = result as? Data else {
-      return nil
-    }
-    return data
+    return readGenericPassword(query: query).data
   }
 
   @discardableResult
@@ -72,15 +101,9 @@ enum PushKeychainStore {
   /// `kSecAttrAccessGroup` — when the shared group cannot be resolved, so every
   /// caller fails closed instead of silently touching the process default group.
   private static func baseQuery() -> [String: Any]? {
-    guard let group = sharedAccessGroup() else {
-      return nil
+    sharedAccessGroup().map {
+      genericPasswordItemQuery(service: service, account: account, group: $0)
     }
-    return [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: account,
-      kSecAttrAccessGroup as String: group,
-    ]
   }
 
   /// Resolves the shared access group via `TunnSharedKeychain`.
@@ -138,23 +161,11 @@ enum PushQueueStore<Item: PushQueueItem> {
     guard !item.id.isEmpty, let data = try? JSONEncoder().encode(item) else {
       return errSecParam
     }
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: item.id,
-      kSecAttrAccessGroup as String: group,
-    ]
-    let updateAttributes: [String: Any] = [
-      kSecValueData as String: data,
-      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-    ]
-    var status = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
-    if status == errSecItemNotFound {
-      var addQuery = query
-      addQuery[kSecValueData as String] = data
-      addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-      status = SecItemAdd(addQuery as CFDictionary, nil)
-    }
+    let status = upsertGenericPassword(
+      query: genericPasswordItemQuery(service: service, account: item.id, group: group),
+      data: data,
+      accessible: kSecAttrAccessibleAfterFirstUnlock
+    )
     if status == errSecSuccess && maxItems > 0 {
       pruneExcess(service: service, group: group, maxItems: maxItems)
     }
@@ -170,32 +181,16 @@ enum PushQueueStore<Item: PushQueueItem> {
     guard !id.isEmpty, let group = PushKeychainStore.sharedAccessGroup() else {
       return false
     }
-    var query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: id,
-      kSecAttrAccessGroup as String: group,
-      kSecMatchLimit as String: kSecMatchLimitOne,
-    ]
+    var query = genericPasswordItemQuery(service: service, account: id, group: group)
     if node == nil && room == nil {
+      query[kSecMatchLimit as String] = kSecMatchLimitOne
       return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
     }
-    query[kSecReturnData as String] = true
-    var result: AnyObject?
-    let status = SecItemCopyMatching(query as CFDictionary, &result)
-    guard status == errSecSuccess,
-          let data = result as? Data,
-          let decoded = try? JSONDecoder().decode(Item.self, from: data)
-    else {
+    let (status, data) = readGenericPassword(query: query)
+    guard status == errSecSuccess, let data = data else {
       return false
     }
-    if let node = node, decoded.node != node {
-      return false
-    }
-    if let room = room, decoded.room != room {
-      return false
-    }
-    return true
+    return matchesScope(data: data, node: node, room: room)
   }
 
   @discardableResult
@@ -211,33 +206,16 @@ enum PushQueueStore<Item: PushQueueItem> {
     guard !id.isEmpty else {
       return errSecParam
     }
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: id,
-      kSecAttrAccessGroup as String: group,
-    ]
+    let query = genericPasswordItemQuery(service: service, account: id, group: group)
     if node != nil || room != nil {
-      var readQuery = query
-      readQuery[kSecReturnData as String] = true
-      readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
-      var result: AnyObject?
-      let readStatus = SecItemCopyMatching(readQuery as CFDictionary, &result)
+      let (readStatus, data) = readGenericPassword(query: query)
       if readStatus == errSecItemNotFound {
         return errSecSuccess
       }
       guard readStatus == errSecSuccess else {
         return readStatus
       }
-      guard let data = result as? Data,
-            let decoded = try? JSONDecoder().decode(Item.self, from: data)
-      else {
-        return errSecSuccess
-      }
-      if let node = node, decoded.node != node {
-        return errSecSuccess
-      }
-      if let room = room, decoded.room != room {
+      guard let data = data, matchesScope(data: data, node: node, room: room) else {
         return errSecSuccess
       }
     }
@@ -256,27 +234,20 @@ enum PushQueueStore<Item: PushQueueItem> {
     if items.isEmpty {
       return []
     }
-    var decodedItems: [Item] = []
-    var accountsToDelete: [String] = []
+    var decodedItems: [(item: Item, timestamp: Date)] = []
+    decodedItems.reserveCapacity(items.count)
     let decoder = JSONDecoder()
-    for item in items {
-      accountsToDelete.append(item.account)
-      if let decoded = try? decoder.decode(Item.self, from: item.data) {
-        decodedItems.append(decoded)
+    for raw in items {
+      deleteAccount(raw.account, service: service, group: group)
+      if let decoded = try? decoder.decode(Item.self, from: raw.data) {
+        let timestamp = DeliveredPushAlert.parseTimestamp(decoded.queueTimestamp) ?? .distantPast
+        decodedItems.append((decoded, timestamp))
       }
     }
-    for account in accountsToDelete {
-      deleteAccount(account, service: service, group: group)
+    decodedItems.sort {
+      $0.timestamp != $1.timestamp ? $0.timestamp < $1.timestamp : $0.item.id < $1.item.id
     }
-    decodedItems.sort { lhs, rhs in
-      let lDate = DeliveredPushAlert.parseTimestamp(lhs.queueTimestamp) ?? .distantPast
-      let rDate = DeliveredPushAlert.parseTimestamp(rhs.queueTimestamp) ?? .distantPast
-      if lDate != rDate {
-        return lDate < rDate
-      }
-      return lhs.id < rhs.id
-    }
-    return decodedItems
+    return decodedItems.map(\.item)
   }
 
   @discardableResult
@@ -284,24 +255,23 @@ enum PushQueueStore<Item: PushQueueItem> {
     guard let group = PushKeychainStore.sharedAccessGroup() else {
       return errSecMissingEntitlement
     }
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccessGroup as String: group,
-    ]
+    let query = genericPasswordQuery(service: service, group: group)
     let status = SecItemDelete(query as CFDictionary)
     return status == errSecItemNotFound ? errSecSuccess : status
   }
 
+  private static func matchesScope(data: Data, node: String?, room: String?) -> Bool {
+    guard let decoded = try? JSONDecoder().decode(Item.self, from: data) else {
+      return false
+    }
+    return (node == nil || decoded.node == node) && (room == nil || decoded.room == room)
+  }
+
   private static func readAllRaw(service: String, group: String) -> [PushQueueRawItem] {
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccessGroup as String: group,
-      kSecReturnAttributes as String: true,
-      kSecReturnData as String: true,
-      kSecMatchLimit as String: kSecMatchLimitAll,
-    ]
+    var query = genericPasswordQuery(service: service, group: group)
+    query[kSecReturnAttributes as String] = true
+    query[kSecReturnData as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitAll
     var result: AnyObject?
     let status = SecItemCopyMatching(query as CFDictionary, &result)
     guard status == errSecSuccess else {
@@ -331,30 +301,22 @@ enum PushQueueStore<Item: PushQueueItem> {
     let items = readAllRaw(service: service, group: group)
     guard items.count > maxItems else { return }
     let decoder = JSONDecoder()
-    let sorted = items.sorted { lhs, rhs in
-      let lDate = (try? decoder.decode(Item.self, from: lhs.data))
+    let sorted = items.map { raw -> (account: String, timestamp: Date) in
+      let timestamp = (try? decoder.decode(Item.self, from: raw.data))
         .flatMap { DeliveredPushAlert.parseTimestamp($0.queueTimestamp) } ?? .distantPast
-      let rDate = (try? decoder.decode(Item.self, from: rhs.data))
-        .flatMap { DeliveredPushAlert.parseTimestamp($0.queueTimestamp) } ?? .distantPast
-      if lDate != rDate {
-        return lDate < rDate
-      }
-      return lhs.account < rhs.account
+      return (raw.account, timestamp)
+    }.sorted {
+      $0.timestamp != $1.timestamp ? $0.timestamp < $1.timestamp : $0.account < $1.account
     }
-    let dropCount = items.count - maxItems
-    for item in sorted.prefix(dropCount) {
-      deleteAccount(item.account, service: service, group: group)
+    for entry in sorted.prefix(items.count - maxItems) {
+      deleteAccount(entry.account, service: service, group: group)
     }
   }
 
   private static func deleteAccount(_ account: String, service: String, group: String) {
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: account,
-      kSecAttrAccessGroup as String: group,
-    ]
-    SecItemDelete(query as CFDictionary)
+    SecItemDelete(
+      genericPasswordItemQuery(service: service, account: account, group: group) as CFDictionary
+    )
   }
 }
 
