@@ -122,7 +122,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       }
     case .miss:
       if let initialUrl = initialUrl,
-        let url = URL(string: initialUrl)
+        let url = BrowserNavigationPolicy.validLoadUrl(initialUrl)
       {
         lastRequestedURL = initialUrl
         webView.load(URLRequest(url: url))
@@ -327,10 +327,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     terminationReloadGuard.reset()
     if webView.url != nil {
       webView.reload()
-    } else if !lastRequestedURL.isEmpty,
-      BrowserNavigationPolicy.isValidLoadUrl(lastRequestedURL),
-      let url = URL(string: lastRequestedURL)
-    {
+    } else if let url = BrowserNavigationPolicy.validLoadUrl(lastRequestedURL) {
       webView.load(URLRequest(url: url))
     }
   }

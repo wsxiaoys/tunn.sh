@@ -104,15 +104,17 @@ extension TunnBrowserPlatformView {
   }
 
   func loadUrl(url urlString: String) throws {
-    guard BrowserNavigationPolicy.isValidLoadUrl(urlString),
-      let url = URL(string: urlString)
-    else {
+    guard let url = BrowserNavigationPolicy.validLoadUrl(urlString) else {
       throw BrowserBridgeError(
         code: "bad-url",
         message: "loadUrl needs a valid URL string.",
         details: nil
       )
     }
+    // An explicit navigation to a new URL starts with a fresh WebContent
+    // termination reload budget so an earlier crash loop on another page does
+    // not suppress automatic recovery here.
+    terminationReloadGuard.reset()
     lastRequestedURL = urlString
     webView.load(URLRequest(url: url))
   }

@@ -97,6 +97,51 @@ final class TunnBrowserPoliciesTests: XCTestCase {
     }
   }
 
+  func testRecreateDecisionReturnsNoneForInvalidInitialUrlWithoutFallingBackToSavedLastURL() {
+    let fakeState = Data([1, 2, 3])
+    let invalidURLs = ["   ", "http://", "https://example.com/a b", "no-scheme"]
+
+    for savedState in [nil as Any?, fakeState as Any?] {
+      for invalid in invalidURLs {
+        let decision = BrowserRecreateDecision.decide(
+          savedInteractionState: savedState,
+          savedLastURL: "https://dev.tunn.test/saved",
+          initialUrl: invalid
+        )
+        switch decision {
+        case .none:
+          break
+        default:
+          XCTFail(
+            "Expected .none for invalid initialUrl=\(invalid) without falling back to savedLastURL"
+          )
+        }
+      }
+    }
+  }
+
+  func testRecreateDecisionReturnsNoneWhenInitialUrlIsEmptyAndSavedLastUrlIsInvalid() {
+    let invalidURLs = ["   ", "http://", "https://example.com/a b", "no-scheme"]
+
+    for initialUrl in [nil, ""] {
+      for invalid in invalidURLs {
+        let decision = BrowserRecreateDecision.decide(
+          savedInteractionState: nil,
+          savedLastURL: invalid,
+          initialUrl: initialUrl
+        )
+        switch decision {
+        case .none:
+          break
+        default:
+          XCTFail(
+            "Expected .none when initialUrl=\(String(describing: initialUrl)) and savedLastURL=\(invalid)"
+          )
+        }
+      }
+    }
+  }
+
   // MARK: - BrowserTerminationReloadGuard
 
   func testTerminationReloadGuardAllowsTwoReloadsThenBlocksThird() {
@@ -155,6 +200,36 @@ final class TunnBrowserPoliciesTests: XCTestCase {
   }
 
   // MARK: - BrowserNavigationPolicy
+
+  func testValidLoadUrlReturnsParsedUrlOrNilForInvalidInputs() {
+    let validURLs = [
+      "http://dev.tunn.test:8080",
+      "https://example.com/path?a=1#frag",
+      "about:blank",
+      "data:text/html,hello",
+      "http://[::1]:8080/",
+    ]
+    for urlString in validURLs {
+      let parsed = BrowserNavigationPolicy.validLoadUrl(urlString)
+      XCTAssertNotNil(parsed, "Expected validLoadUrl to accept \(urlString)")
+      XCTAssertEqual(parsed?.absoluteString, urlString)
+    }
+
+    let invalidURLs = [
+      "",
+      "   ",
+      "http://",
+      "https://",
+      "https://example.com/a b",
+      "no-scheme",
+    ]
+    for urlString in invalidURLs {
+      XCTAssertNil(
+        BrowserNavigationPolicy.validLoadUrl(urlString),
+        "Expected validLoadUrl to reject \(urlString)"
+      )
+    }
+  }
 
   func testIsValidLoadUrlMatchesAndroidValidation() {
     XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("http://laptop.tunn:8080"))

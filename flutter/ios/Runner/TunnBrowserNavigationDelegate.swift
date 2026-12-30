@@ -45,7 +45,8 @@ enum BrowserRecreateDecision {
 
   /// A snapshot is only usable when the parked view had committed a URL, we
   /// know which one, and it is the one being opened now; otherwise load the
-  /// first non-empty of `initialUrl` or `savedLastURL` if it parses as a URL.
+  /// first non-empty of `initialUrl` or `savedLastURL` if it passes
+  /// `BrowserNavigationPolicy.validLoadUrl(_:)`.
   static func decide(
     savedInteractionState: Any?,
     savedLastURL: String,
@@ -60,7 +61,7 @@ enum BrowserRecreateDecision {
     }
     if let urlString = (initialUrl?.isEmpty == false ? initialUrl : nil)
       ?? (savedLastURL.isEmpty ? nil : savedLastURL),
-      let url = URL(string: urlString)
+      let url = BrowserNavigationPolicy.validLoadUrl(urlString)
     {
       return .loadURL(url: url, urlString: urlString)
     }
@@ -274,15 +275,7 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
     didFailProvisionalNavigation navigation: WKNavigation!,
     withError error: Error
   ) {
-    webView.scrollView.refreshControl?.endRefreshing()
-    emitLoadError(
-      url: BrowserNavigationHelpers.failingUrl(
-        for: error,
-        lastRequestedURL: lastRequestedURL,
-        webViewURL: webView.url
-      ),
-      error: error
-    )
+    handleNavigationFailure(webView, error: error)
   }
 
   func webView(
@@ -290,6 +283,10 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
     didFail navigation: WKNavigation!,
     withError error: Error
   ) {
+    handleNavigationFailure(webView, error: error)
+  }
+
+  private func handleNavigationFailure(_ webView: WKWebView, error: Error) {
     webView.scrollView.refreshControl?.endRefreshing()
     emitLoadError(
       url: BrowserNavigationHelpers.failingUrl(
