@@ -918,10 +918,25 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			elevBin := filepath.Join(elevCache, "tunn.exe")
 			copyFile(t, builtClientBin, elevBin)
 
-			elevEnv := append(os.Environ(),
+			// Exercise offline --system/--session Task Scheduler persistence
+			// against deadPort; set a custom TUNN_SSH override (matching
+			// nodeDaemonEnv) so bare `tunn connect` skips default-SSH
+			// host-key self-enrollment (!node.UseHostKeyActive).
+			var elevEnv []string
+			for _, kv := range os.Environ() {
+				if k, _, ok := strings.Cut(kv, "="); ok {
+					switch strings.ToUpper(k) {
+					case "TUNN_STATE", "TUNN_CACHE", "TUNN_DATA", "TUNN_SSH", "TUNN_SSH_443", "TUNN_SSH_443_URL":
+						continue
+					}
+				}
+				elevEnv = append(elevEnv, kv)
+			}
+			elevEnv = append(elevEnv,
 				"TUNN_STATE="+elevState,
 				"TUNN_CACHE="+elevCache,
 				"TUNN_DATA="+elevData,
+				fmt.Sprintf("TUNN_SSH=%s -F %s -i %s", sshExe, nodeSSHConfig, nodeKeyPath),
 				"TUNN_SSH_443=off",
 			)
 			runElev := func(args ...string) (string, error) {
