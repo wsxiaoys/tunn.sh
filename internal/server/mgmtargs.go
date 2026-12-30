@@ -21,6 +21,7 @@ const (
 	flagBool mgmtFlagKind = iota
 	flagString
 	flagSpan
+	flagRepeat
 )
 
 type mgmtSpec struct {
@@ -34,13 +35,15 @@ type mgmtParsed struct {
 	help   bool
 	pos    []string
 	values map[string]string
+	multi  map[string][]string
 	bools  map[string]bool
 	seen   map[string]bool
 }
 
-func (p mgmtParsed) has(flag string) bool   { return p.seen[flag] }
-func (p mgmtParsed) str(flag string) string { return p.values[flag] }
-func (p mgmtParsed) flag(flag string) bool  { return p.bools[flag] }
+func (p mgmtParsed) has(flag string) bool      { return p.seen[flag] }
+func (p mgmtParsed) str(flag string) string    { return p.values[flag] }
+func (p mgmtParsed) strs(flag string) []string { return p.multi[flag] }
+func (p mgmtParsed) flag(flag string) bool     { return p.bools[flag] }
 func (p mgmtParsed) arg(i int) string {
 	if i < len(p.pos) {
 		return p.pos[i]
@@ -136,6 +139,7 @@ func readMgmtKey(sess ssh.Session, opts mgmtParsed) (string, bool) {
 func parseMgmtArgs(raw string, skip int, spec mgmtSpec) (mgmtParsed, error) {
 	out := mgmtParsed{
 		values: map[string]string{},
+		multi:  map[string][]string{},
 		bools:  map[string]bool{},
 		seen:   map[string]bool{},
 	}
@@ -246,6 +250,26 @@ func parseMgmtArgs(raw string, skip int, spec mgmtSpec) (mgmtParsed, error) {
 					out.values[name] = v
 					out.seen[name] = true
 					i = j - 1
+
+				case flagRepeat:
+					var v string
+					if hasEq {
+						v = strings.TrimSpace(eqVal)
+						if v == "" {
+							return out, fmt.Errorf("%s requires a value", name)
+						}
+					} else {
+						if i+1 >= len(words) {
+							return out, fmt.Errorf("%s requires a value", name)
+						}
+						v = strings.TrimSpace(words[i+1].s)
+						if v == "" || strings.HasPrefix(v, "-") {
+							return out, fmt.Errorf("%s requires a value", name)
+						}
+						i++
+					}
+					out.multi[name] = append(out.multi[name], v)
+					out.seen[name] = true
 				}
 				continue
 			}

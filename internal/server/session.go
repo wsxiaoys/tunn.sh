@@ -101,6 +101,8 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdDevice(sess, args[1:], res, ok)
 	case "invite":
 		code = s.cmdInviteMgmt(sess, args[1:], res, ok)
+	case "oidc":
+		code = s.cmdOIDCMgmt(sess, args[1:], res, ok)
 	case "help", "--help", "-h":
 		s.writeHelp(sess)
 	default:

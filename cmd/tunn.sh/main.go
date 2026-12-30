@@ -47,6 +47,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		webAddr          = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
 		appURL           = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
 		execUpstreamsRaw = fs.String("exec-upstreams", getenv("TUNN_EXEC_UPSTREAMS"), `JSON map of SSH username to upstream origin string (shorthand: caps=["oidc","touch"]) or object {"url":"...","caps":[...],"issuer":"..."}, e.g. {"ops":"http://127.0.0.1:8090","amp":{"url":"http://127.0.0.1:8091","caps":["amp"]}} (env: TUNN_EXEC_UPSTREAMS; "" = off)`)
+		oidcIssuersRaw   = fs.String("oidc-issuers", getenv("TUNN_OIDC_ISSUERS"), `JSON map of canonical external OIDC issuer URL to {"jwks_uri":"...","required_claims":[...],"ttl":"4h"} (env: TUNN_OIDC_ISSUERS; "" = off)`)
 		relayURL         = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
 		webOrigins       = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
 		webIP            = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
@@ -130,6 +131,10 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 	if err != nil {
 		return server.Config{}, err
 	}
+	oidcIssuers, err := parseOIDCIssuers(*oidcIssuersRaw)
+	if err != nil {
+		return server.Config{}, err
+	}
 
 	return server.Config{
 		Addr:             *addr,
@@ -144,6 +149,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		WebAddr:          *webAddr,
 		AppURL:           *appURL,
 		ExecUpstreams:    execUpstreams,
+		OIDCIssuers:      oidcIssuers,
 		RelayURL:         *relayURL,
 		WebOrigins:       splitList(*webOrigins),
 		WebIPHeader:      *webIP,
@@ -289,6 +295,9 @@ func main() {
 	if srv.ExposeDomain != "" {
 		attrs = append(attrs, "expose_domain", srv.ExposeDomain)
 	}
+	if oidcIssuers := srv.ExternalOIDCIssuers(); len(oidcIssuers) > 0 {
+		attrs = append(attrs, "oidc_issuers", strings.Join(oidcIssuers, ","))
+	}
 	slog.Info("tunn.sh listening", attrs...)
 	if srv.Web != nil {
 		go func() {
@@ -418,6 +427,55 @@ func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) 
 		default:
 			return nil, fmt.Errorf("--exec-upstreams: %q: expected URL string or object", user)
 		}
+	}
+	return out, nil
+}
+
+func parseOIDCIssuers(raw string) (map[string]server.ExternalOIDCIssuerSpec, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil, fmt.Errorf("--oidc-issuers: invalid JSON: %w", err)
+	}
+	if m == nil {
+		return nil, errors.New("--oidc-issuers: expected JSON object")
+	}
+	if len(m) == 0 {
+		return nil, nil
+	}
+
+	issuers := make([]string, 0, len(m))
+	for iss := range m {
+		issuers = append(issuers, iss)
+	}
+	sort.Strings(issuers)
+
+	out := make(map[string]server.ExternalOIDCIssuerSpec, len(m))
+	for _, rawIssuer := range issuers {
+		val := bytes.TrimSpace(m[rawIssuer])
+		if len(val) == 0 || val[0] != '{' {
+			return nil, fmt.Errorf("--oidc-issuers: %q: expected JSON object", rawIssuer)
+		}
+		var spec server.ExternalOIDCIssuerSpec
+		dec := json.NewDecoder(bytes.NewReader(val))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&spec); err != nil {
+			return nil, fmt.Errorf("--oidc-issuers: %q: %w", rawIssuer, err)
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return nil, fmt.Errorf("--oidc-issuers: %q: unexpected trailing data", rawIssuer)
+		}
+		canon, normSpec, err := server.ValidateExternalOIDCIssuer(rawIssuer, spec)
+		if err != nil {
+			return nil, fmt.Errorf("--oidc-issuers: %q: %w", rawIssuer, err)
+		}
+		if _, dup := out[canon]; dup {
+			return nil, fmt.Errorf("--oidc-issuers: %q: duplicate canonical issuer %q", rawIssuer, canon)
+		}
+		out[canon] = normSpec
 	}
 	return out, nil
 }

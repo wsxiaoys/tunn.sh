@@ -195,6 +195,31 @@ flowchart LR
   4. `TypeRotateKeyAck` returns `OK`, `IsDevice`, `Restricted`, and `NodeName`
      so a rotating client can confirm server commit and update local state
      before reconnecting with the new key.
+- **External OIDC workload enrollment & hard node TTL (`--oidc-issuers` /
+  `TUNN_OIDC_ISSUERS`, `ssh tunn.sh oidc`):** Disabled by default (`""`). When
+  enabled by the operator, external issuers are configured as an explicit JSON
+  map from canonical HTTPS issuer URL to static `jwks_uri`, `required_claims`,
+  and node `ttl` (default `4h`, hard cap `24h`):
+  - **No dynamic discovery (zero SSRF):** the relay never fetches
+    `/.well-known/openid-configuration` from user-supplied URLs; outbound JWKS
+    fetches go exclusively to operator-pinned HTTPS `jwks_uri` endpoints.
+  - **Room-scoped claim rules enforced at add time and verify time:** every
+    external OIDC rule added via `ssh tunn.sh oidc add` (device keys only) must
+    include at least one non-reserved claim and every claim listed in the
+    issuer's `required_claims` (e.g., `repository` for GitHub Actions);
+    reserved JWT claims (`iss`, `aud`, `exp`, `nbf`, `iat`, `jti`) are
+    rejected. The same policy (`ruleMeetsIssuerPolicy`) is re-verified at
+    enrollment time (`cmdOIDC`), so tightening `required_claims` immediately
+    blocks stale rules already persisted in the store.
+  - **Single-use tokens, restricted isolation, and hard expiration:** each JWT
+    must target `aud = https://<public-host>/rooms/<room-id>`, pass signature
+    (`RS256`/`ES256`/`EdDSA`) and `exp`/`nbf` checks, and have its `jti`
+    atomically claimed across edges (`ClaimOIDCJTI`). Enrolled external nodes
+    are always `Restricted: true` (zero lateral movement), have `Upstream: ""`,
+    and carry a hard `Node.ExpiresAt = now + ttl` enforced on store reads,
+    live tunnel expiry eviction, and `PruneExpiredNodes`; operators or
+    developers can also terminate a session early via
+    `ssh tunn.sh node revoke <name>`.
 - **Immediate revocation:** When a key is removed from a room, the relay pushes
   the updated authorized-key set to online nodes (`setKeys`). Each node:
   1. Immediately closes all active inner SSH connections authenticated by the
@@ -624,3 +649,4 @@ We prefer to be explicit about where trust still exists today:
 | Self-update URL prefix pinning (`DefaultAllowedURLPrefix`, `ValidateDownloadURL`, SSH fallback refusal) | [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go) |
 | Locally rendered built-in `SKILL.md` & room ID validation (`ValidRoom`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |
 | Opt-in public web expose (`ssh -R` edge forwarding, HMAC hostname derivation, route leases & revocation, Host-isolated `edgehttp` proxy, `X-Tunn-*` stripping, `interedge` HTTP/WS/SSE forwarding) | [internal/expose/hostname.go](../internal/expose/hostname.go), [internal/expose/registry.go](../internal/expose/registry.go), [internal/server/hostkey.go](../internal/server/hostkey.go), [internal/server/expose.go](../internal/server/expose.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go), [internal/edgehttp/expose.go](../internal/edgehttp/expose.go), [internal/interedge/splice.go](../internal/interedge/splice.go) |
+| External OIDC allowlist (`--oidc-issuers`), verify-time claim policy, `ssh tunn.sh oidc` CLI, & hard node TTL (`Node.ExpiresAt`) | [cmd/tunn.sh/main.go](../cmd/tunn.sh/main.go), [internal/server/oidc.go](../internal/server/oidc.go), [internal/server/oidc_mgmt.go](../internal/server/oidc_mgmt.go), [internal/server/connect.go](../internal/server/connect.go), [internal/store/room_mutation.go](../internal/store/room_mutation.go), [internal/mesh/mesh.go](../internal/mesh/mesh.go) |

@@ -33,9 +33,10 @@ type connectOpts struct {
 
 // enrollResult is the JSON object written to stdout by `connect --enroll-only`.
 type enrollResult struct {
-	Name       string `json:"name"`
-	Room       string `json:"room"`
-	Restricted bool   `json:"restricted"`
+	Name       string     `json:"name"`
+	Room       string     `json:"room"`
+	Restricted bool       `json:"restricted"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 }
 
 // parseConnectArgs parses `connect …` from the raw SSH exec string. ssh
@@ -346,7 +347,7 @@ func (s *Server) cmdOIDC(sess ssh.Session, key string, opts connectOpts, existin
 		s.metrics.IncPairAttempt(oidcErrorResult(store.ErrNoRoom))
 		return fail(oidcReason(store.ErrNoRoom, ""))
 	}
-	if _, matched := matchOIDCRule(room.OIDC, verified.Issuer.issuer, verified.Claims); !matched {
+	if _, matched := matchOIDCRule(room.OIDC, verified.Issuer, verified.Claims); !matched {
 		s.metrics.IncPairAttempt(oidcErrorResult(errOIDCRuleMismatch))
 		return fail(oidcReason(errOIDCRuleMismatch, ""))
 	}
@@ -371,14 +372,20 @@ func (s *Server) cmdOIDC(sess ssh.Session, key string, opts connectOpts, existin
 	if isEd25519PublicKey(sess.PublicKey()) {
 		hostKey = key
 	}
-	nd, err := s.Mesh.EnrollNode(verified.RoomID, key, store.EnrollNodeOptions{
+	enrollOpts := store.EnrollNodeOptions{
 		Name:                  opts.name,
 		HostKey:               hostKey,
 		Restricted:            true,
 		Upstream:              verified.Issuer.upstream,
 		SuffixOnClash:         true,
 		RotateMatchingHostKey: hostKey != "",
-	})
+	}
+	if verified.Issuer.external {
+		enrollOpts.Upstream = ""
+		exp := now.Add(verified.Issuer.ttl).UTC()
+		enrollOpts.ExpiresAt = &exp
+	}
+	nd, err := s.Mesh.EnrollNode(verified.RoomID, key, enrollOpts)
 	if err != nil {
 		if isTransientOIDCEnrollError(err) {
 			if rerr := s.Mesh.ReleaseOIDCJTI(verified.JTI); rerr != nil {
@@ -402,6 +409,7 @@ func (s *Server) cmdOIDC(sess ssh.Session, key string, opts connectOpts, existin
 		Name:       nd.Name,
 		Room:       verified.RoomID,
 		Restricted: nd.Restricted,
+		ExpiresAt:  nd.ExpiresAt,
 	})
 }
 

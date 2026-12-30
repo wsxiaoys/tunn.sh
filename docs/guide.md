@@ -414,6 +414,59 @@ variables to wire `tunn` cleanly into a container image or startup hook:
   random ephemeral port). When set, a bind failure exits with an error rather
   than falling back to a random port.
 
+### Ephemeral CI debugging with external OIDC (GitHub Actions)
+
+When the server operator enables external OIDC issuers via `--oidc-issuers` /
+`TUNN_OIDC_ISSUERS` (disabled by default; static issuer-to-`jwks_uri` map with a
+default **4h** node TTL, max 24h), CI jobs such as GitHub Actions can enroll
+restricted, time-bounded debug nodes into your room with zero static secrets:
+
+```sh
+# Server operator configuration (example for GitHub Actions):
+TUNN_OIDC_ISSUERS='{"https://token.actions.githubusercontent.com":{"jwks_uri":"https://token.actions.githubusercontent.com/.well-known/jwks","required_claims":["repository"],"ttl":"4h"}}'
+```
+
+1. **Inspect configured issuers and add a room trust rule** (from a device key):
+
+   ```sh
+   # View the room's OIDC trust rules and the server's allowlisted external issuers
+   ssh tunn.sh oidc [--json]
+   ssh tunn.sh oidc help
+
+   # Trust GitHub Actions tokens minted for a specific repository (repeatable --claim)
+   ssh tunn.sh oidc add gh-ci      --issuer https://token.actions.githubusercontent.com      --claim repository=myorg/myrepo
+
+   # Remove a rule when no longer needed
+   ssh tunn.sh oidc rm gh-ci
+   ```
+
+2. **Add a failure-triggered debug step to your GitHub Actions workflow** (set a
+   repository variable `TUNN_DEBUG_ROOM` to your room ID, e.g. `calm-otter-42`):
+
+   ```yaml
+   permissions:
+     id-token: write
+     contents: read
+
+   steps:
+     - name: Join tunn.sh room for live debugging
+       if: failure() && vars.TUNN_DEBUG_ROOM != ''
+       timeout-minutes: 30
+       run: |
+         JWT=$(curl -fsSL -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://tunn.sh/rooms/${{ vars.TUNN_DEBUG_ROOM }}"            | jq -r .value)
+         ssh -o StrictHostKeyChecking=accept-new tunn.sh connect            --oidc "$JWT" --foreground --name "ci-${{ github.run_id }}" | sh
+   ```
+
+3. **Connect and clean up early:** the CI runner joins as a **Restricted** node
+   named `ci-<run_id>` with a hard expiration (`expires_at`, 4h by default,
+   reported in `ssh tunn.sh info --json`). Connect via `ssh ci-<run_id>.tunn`,
+   and when you are done debugging, revoke it to let the workflow step exit
+   immediately instead of waiting for `timeout-minutes`:
+
+   ```sh
+   ssh tunn.sh node revoke ci-<run_id>
+   ```
+
 ## 7. Use tunn.sh with coding agents
 
 `install` and `connect` offer to install the agent skill (and keep it synced),
@@ -510,6 +563,7 @@ flags):
 - `ssh tunn.sh node add|edit|revoke` — authorize, rename/restrict, or revoke a node
 - `ssh tunn.sh device add|edit|revoke` — authorize, rename, or revoke a device key
 - `ssh tunn.sh invite create|status|approve|deny|cancel` — create a node invite code or device pairing link, inspect its state, and approve, deny, or cancel it
+- `ssh tunn.sh oidc [--json] | add | rm | help` — view, add, or remove room OIDC trust rules for operator-allowlisted external issuers
 
 ## 9. Hardware & Biometric SSH Keys
 
