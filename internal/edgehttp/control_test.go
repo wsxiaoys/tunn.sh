@@ -550,3 +550,120 @@ func TestPairSignInECDSAP256AndInvalidKeys(t *testing.T) {
 	}
 	expectErrorCode(t, ctx, dialAndHelloWithSigner(t, ctx, f, p256Signer, p256Key, helloOpts{clientIP: "198.51.100.99"}, false), relayproto.CodeDenied)
 }
+
+func TestOriginWildcardRejectsEmptyOrigin(t *testing.T) {
+	t.Parallel()
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mesh.New(st)
+	admin := newTestDevice(t)
+	r, err := st.CreateRoom(admin.authKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := newTestDevice(t)
+	if _, err := m.EnrollDevice(r.ID, app.authKey, "phone"); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(Config{
+		Mesh:    m,
+		Pair:    pair.New(),
+		Origins: []string{"*"},
+		Jump:    "tunn.sh",
+	}).Handler())
+	t.Cleanup(srv.Close)
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx := testCtx(t)
+
+	// Wildcard Origins must still reject missing/empty Origin header with 403.
+	for _, tc := range []struct {
+		name string
+		hdr  http.Header
+	}{
+		{"missing_origin_header", http.Header{}},
+		{"empty_origin_header", http.Header{"Origin": {""}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, resp, err := websocket.Dial(ctx, wsURL+relayproto.PathPair, &websocket.DialOptions{HTTPHeader: tc.hdr})
+			if err == nil {
+				t.Fatalf("%s: expected 403, got upgraded WebSocket", tc.name)
+			}
+			if resp == nil || resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s: status = %v (err %v), want 403", tc.name, resp, err)
+			}
+		})
+	}
+
+	// Non-empty Origin succeeds when wildcard is configured.
+	f := &pairFixture{m: m, room: r.ID, url: wsURL, host: u.Host}
+	c := dialAndHello(t, ctx, f, app, helloOpts{origin: "https://any-client.example"})
+	w := readMsg(t, ctx, c)
+	if w.Type != relayproto.TypeWelcome || w.Room != r.ID || w.Name != "phone" {
+		t.Fatalf("wildcard non-empty origin welcome = %+v", w)
+	}
+	expectClosedNormal(t, ctx, c)
+}
+
+func TestPairPostApprovalRoomAndRoleGuard(t *testing.T) {
+	t.Parallel()
+	f := newPairFixture(t, "X-Real-IP")
+	ctx := testCtx(t)
+
+	// Create a second room to test cross-room enrollment mismatch during approval.
+	otherAdmin := newTestDevice(t)
+	otherRoom, err := f.m.Store.CreateRoom(otherAdmin.authKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("approved_into_wrong_room_rejected", func(t *testing.T) {
+		dev := newTestDevice(t)
+		link := f.reg.Create(f.room, pair.KindDevice)
+		c := dialAndHello(t, ctx, f, dev, helloOpts{
+			token:    link.Secret,
+			label:    "cross-room",
+			clientIP: "198.51.100.51",
+		})
+		pend := readMsg(t, ctx, c)
+		if pend.Type != relayproto.TypePending || pend.Fingerprint != dev.fp {
+			t.Fatalf("pending = %+v, want fp %q", pend, dev.fp)
+		}
+		if err := link.Approve(func(cl pair.Claim) (string, error) {
+			enrolled, err := f.m.EnrollDevice(otherRoom.ID, cl.Key, cl.Label)
+			return enrolled.Name, err
+		}); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		expectErrorCode(t, ctx, c, relayproto.CodePairing)
+		expectClosed(t, ctx, c)
+	})
+
+	t.Run("approved_as_node_not_device_rejected", func(t *testing.T) {
+		dev := newTestDevice(t)
+		link := f.reg.Create(f.room, pair.KindDevice)
+		c := dialAndHello(t, ctx, f, dev, helloOpts{
+			token:    link.Secret,
+			label:    "rogue-node",
+			clientIP: "198.51.100.52",
+		})
+		pend := readMsg(t, ctx, c)
+		if pend.Type != relayproto.TypePending || pend.Fingerprint != dev.fp {
+			t.Fatalf("pending = %+v, want fp %q", pend, dev.fp)
+		}
+		if err := link.Approve(func(cl pair.Claim) (string, error) {
+			n, err := f.m.AddNode(f.room, cl.Key, "rogue-node")
+			return n.Name, err
+		}); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		expectErrorCode(t, ctx, c, relayproto.CodePairing)
+		expectClosed(t, ctx, c)
+	})
+}
