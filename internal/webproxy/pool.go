@@ -80,11 +80,7 @@ type pool struct {
 	spawn spawnFunc
 	logf  func(format string, args ...any)
 
-	// watch reports userspace network changes (a Wi-Fi switch, a wake from
-	// sleep); each event flushes idle backends so the next request spawns a
-	// fresh `ssh -N -D` on the new network instead of reusing a half-open one.
 	// watchStop releases the shared netmon subscription when the pool closes.
-	watch     <-chan netmon.Change
 	watchStop func()
 
 	mu      sync.Mutex
@@ -139,8 +135,14 @@ func (b *nodeBackend) started() bool {
 
 func (b *nodeBackend) stderrSnapshot() string {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.stderr
+	proc, stderr := b.proc, b.stderr
+	b.mu.Unlock()
+	if proc != nil {
+		if live := proc.Stderr(); live != "" {
+			return live
+		}
+	}
+	return stderr
 }
 
 // dial opens a connection to localhost:port on the target node, routed through
@@ -415,54 +417,20 @@ func (p *pool) monitor(b *nodeBackend, exit <-chan error) {
 // flushes the idle backends so the next request respawns on the new network.
 func (p *pool) startNetWatch() {
 	changes, unsub := subscribeNetmon(context.Background())
-	p.watch = changes
 	p.watchStop = unsub
 	go func() {
 		for {
 			select {
 			case <-p.stop:
 				return
-			case <-p.watch:
-				p.flushIdleBackends()
+			case _, ok := <-changes:
+				if !ok {
+					return
+				}
+				p.evictIdle(0, "network change: dropping")
 			}
 		}
 	}()
-}
-
-// flushIdleBackends evicts and kills every idle (started, no active
-// connection) backend, leaving in-flight ones untouched. It runs on a
-// userspace network change or a wake from sleep, so a browser request right
-// after a Wi-Fi switch spawns a fresh `ssh -N -D` instead of reusing a
-// half-open child that would hang for the ssh dead window.
-func (p *pool) flushIdleBackends() {
-	var kill []*nodeBackend
-	p.mu.Lock()
-	for name, b := range p.nodes {
-		if !b.started() {
-			continue
-		}
-		b.mu.Lock()
-		idle := b.active == 0 && !b.dead
-		if idle {
-			b.dead = true
-		}
-		b.mu.Unlock()
-		if idle {
-			delete(p.nodes, name)
-			kill = append(kill, b)
-		}
-	}
-	p.mu.Unlock()
-
-	for _, b := range kill {
-		p.logf("webproxy: network change: dropping idle ssh backend for node %s", b.node)
-		b.mu.Lock()
-		proc := b.proc
-		b.mu.Unlock()
-		if proc != nil {
-			_ = proc.Kill()
-		}
-	}
 }
 
 // reapLoop periodically evicts idle node children.
@@ -481,13 +449,15 @@ func (p *pool) reapLoop() {
 		case <-p.stop:
 			return
 		case <-t.C:
-			p.reap()
+			p.evictIdle(p.idle, "reaping")
 		}
 	}
 }
 
-// reap kills node children that have had no active connections for IdleTimeout.
-func (p *pool) reap() {
+// evictIdle evicts and kills every started, idle backend whose idle age is at
+// least minIdle (0 evicts all idle backends immediately, used on network
+// changes), leaving in-flight backends untouched.
+func (p *pool) evictIdle(minIdle time.Duration, reason string) {
 	now := time.Now()
 	var kill []*nodeBackend
 	p.mu.Lock()
@@ -496,7 +466,7 @@ func (p *pool) reap() {
 			continue
 		}
 		b.mu.Lock()
-		idle := b.active == 0 && !b.dead && now.Sub(b.lastUsed) >= p.idle
+		idle := b.active == 0 && !b.dead && (minIdle <= 0 || now.Sub(b.lastUsed) >= minIdle)
 		if idle {
 			b.dead = true
 		}
@@ -509,7 +479,7 @@ func (p *pool) reap() {
 	p.mu.Unlock()
 
 	for _, b := range kill {
-		p.logf("webproxy: reaping idle ssh backend for node %s", b.node)
+		p.logf("webproxy: %s idle ssh backend for node %s", reason, b.node)
 		b.mu.Lock()
 		proc := b.proc
 		b.mu.Unlock()
@@ -582,9 +552,6 @@ type execProcess struct {
 
 func startExecProcess(cmd *exec.Cmd, errb *syncBuffer) (*execProcess, error) {
 	setProcGroup(cmd)
-	if cmd.WaitDelay == 0 {
-		cmd.WaitDelay = execWaitDelay
-	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}

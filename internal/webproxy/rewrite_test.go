@@ -17,7 +17,7 @@ func TestRecentOriginsLRU(t *testing.T) {
 	defer h.Close()
 
 	for i := 1; i <= 25; i++ {
-		h.recordRecentOrigin("node"+strconv.Itoa(i)+".tunn:3000", 200)
+		h.RecordRecentOrigin("node"+strconv.Itoa(i)+".tunn:3000", 200)
 	}
 	got := h.RecentOrigins()
 	if len(got) != maxRecentOrigins {
@@ -31,7 +31,7 @@ func TestRecentOriginsLRU(t *testing.T) {
 	}
 
 	// Re-visiting an existing origin promotes it to the front and updates status.
-	h.recordRecentOrigin("node10.tunn:3000", 403)
+	h.RecordRecentOrigin("node10.tunn:3000", 403)
 	got = h.RecentOrigins()
 	if got[0].Origin != "node10.tunn:3000" || got[0].LastStatus != 403 {
 		t.Fatalf("promoted entry = %+v, want node10.tunn:3000 status 403", got[0])
