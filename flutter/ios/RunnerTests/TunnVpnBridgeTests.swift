@@ -779,12 +779,6 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertEqual(engine.defaultInterfaceHistory.count, 2)
     XCTAssertEqual(engine.defaultInterfaceHistory[1].1, 9)
 
-    // resetInterfaceBinding clears dedup state so the same index re-binds.
-    controller.resetInterfaceBinding()
-    XCTAssertEqual(controller.lastBoundInterfaceIndex, 0)
-    XCTAssertTrue(controller.handleInterfaceChange(9))
-    XCTAssertEqual(engine.defaultInterfaceHistory.count, 3)
-
     // Dispatch all active tunnel IPC commands.
     let statusResp = controller.handleAppMessageData(
       try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .status))
@@ -835,6 +829,41 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertEqual(controller.lastBoundInterfaceIndex, 0)
     XCTAssertEqual(debugCallbacks, [false, false])
     XCTAssertFalse(controller.handleInterfaceChange(9))
+  }
+
+  func testPacketTunnelControllerStartGenerationInvalidatesOnDeactivateAndSupersede() {
+    let engine = FakePacketTunnelEngine()
+    let controller = TunnPacketTunnelController(engine: engine)
+
+    XCTAssertEqual(controller.startGeneration, 0)
+
+    // Pre-activation stopTunnel (tunID == nil) invalidates the in-flight start generation.
+    let gen1 = controller.beginStart()
+    XCTAssertEqual(gen1, 1)
+    XCTAssertTrue(controller.isStartGenerationCurrent(gen1))
+    XCTAssertNil(controller.deactivateTunnel())
+    XCTAssertFalse(controller.isStartGenerationCurrent(gen1))
+    XCTAssertGreaterThan(controller.startGeneration, gen1)
+
+    // Active-tunnel deactivation invalidates the generation and resets lastBoundInterfaceIndex,
+    // while initial activation preserves interface dedup until deactivation.
+    let gen2 = controller.beginStart()
+    XCTAssertTrue(controller.isStartGenerationCurrent(gen2))
+    controller.activateTunnel(id: "tun-100", initialInterfaceIndex: 7)
+    XCTAssertTrue(controller.isStartGenerationCurrent(gen2))
+    XCTAssertFalse(controller.handleInterfaceChange(7))
+    XCTAssertEqual(engine.defaultInterfaceHistory.count, 1)
+    XCTAssertEqual(controller.deactivateTunnel(), "tun-100")
+    XCTAssertFalse(controller.isStartGenerationCurrent(gen2))
+    XCTAssertEqual(controller.lastBoundInterfaceIndex, 0)
+
+    // A superseding beginStart() invalidates the prior generation while the new one stays current.
+    let gen3 = controller.beginStart()
+    XCTAssertTrue(controller.isStartGenerationCurrent(gen3))
+    let gen4 = controller.beginStart()
+    XCTAssertNotEqual(gen3, gen4)
+    XCTAssertFalse(controller.isStartGenerationCurrent(gen3))
+    XCTAssertTrue(controller.isStartGenerationCurrent(gen4))
   }
 
   // MARK: - Live status Darwin notification & cold-connect read
