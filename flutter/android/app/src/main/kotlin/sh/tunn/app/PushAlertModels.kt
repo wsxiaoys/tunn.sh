@@ -104,10 +104,7 @@ data class PushAlertEnvelope(
         fun fromFcmData(data: Map<String, String>): PushAlertEnvelope? {
             if (data.isEmpty()) return null
 
-            val version = data["v"]
-            if (!version.isNullOrEmpty() && version != "1") {
-                return null
-            }
+            if (!isOptionalV1(data["v"])) return null
 
             val tunnJson = data["tunn"]
             if (!tunnJson.isNullOrEmpty() && data["ct"].isNullOrEmpty()) {
@@ -146,15 +143,7 @@ data class PushAlertEnvelope(
         }
 
         fun fromJsonObject(obj: JSONObject): PushAlertEnvelope? {
-            if (obj.has("v") && !obj.isNull("v")) {
-                val rawV = obj.get("v")
-                val validV = when (rawV) {
-                    is Number -> rawV.toInt() == 1 && rawV.toDouble() == 1.0
-                    is String -> rawV == "1"
-                    else -> false
-                }
-                if (!validV) return null
-            }
+            if (!isOptionalV1(obj)) return null
 
             val room = obj.optNonNullString("room") ?: return null
             val node = obj.optNonNullString("node") ?: return null
@@ -246,6 +235,7 @@ data class PushAlertDismiss(
          */
         fun fromFcmData(data: Map<String, String>): PushAlertDismiss? {
             if (data.isEmpty()) return null
+            if (!isOptionalV1(data["v"])) return null
 
             val tunnJson = data["tunn"]
             if (!tunnJson.isNullOrEmpty() && data["action"].isNullOrEmpty()) {
@@ -254,11 +244,6 @@ data class PushAlertDismiss(
 
             val action = data["action"]
             if (action != "dismiss") return null
-
-            val version = data["v"]
-            if (!version.isNullOrEmpty() && version != "1") {
-                return null
-            }
 
             val id = data["id"]?.takeIf { it.isNotEmpty() } ?: return null
             val room = data["room"]?.takeIf { it.isNotEmpty() } ?: return null
@@ -285,15 +270,7 @@ data class PushAlertDismiss(
             val action = obj.optNonNullString("action") ?: return null
             if (action != "dismiss") return null
 
-            if (obj.has("v") && !obj.isNull("v")) {
-                val rawV = obj.get("v")
-                val validV = when (rawV) {
-                    is Number -> rawV.toInt() == 1 && rawV.toDouble() == 1.0
-                    is String -> rawV == "1"
-                    else -> false
-                }
-                if (!validV) return null
-            }
+            if (!isOptionalV1(obj)) return null
 
             val id = obj.optNonNullString("id") ?: return null
             val room = obj.optNonNullString("room") ?: return null
@@ -544,6 +521,18 @@ data class DeliveredPushAlert(
                 null
             }
         }
+    }
+}
+
+private fun isOptionalV1(version: String?): Boolean =
+    version.isNullOrEmpty() || version == "1"
+
+private fun isOptionalV1(obj: JSONObject): Boolean {
+    if (!obj.has("v") || obj.isNull("v")) return true
+    return when (val rawV = obj.get("v")) {
+        is Number -> rawV.toInt() == 1 && rawV.toDouble() == 1.0
+        is String -> rawV == "1"
+        else -> false
     }
 }
 
