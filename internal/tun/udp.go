@@ -23,6 +23,7 @@ import (
 
 const (
 	udpReadBufSize          = 64 << 10
+	udpOutboundPoolBufSize  = 2048
 	udpSessionSendQueueSize = 128
 	udpSessionMaxMapEntries = 256
 	defaultMaxInFlightDNS   = 64
@@ -47,6 +48,13 @@ var udpCopyBufPool = sync.Pool{
 	},
 }
 
+var udpOutboundPayloadPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, udpOutboundPoolBufSize)
+		return &b
+	},
+}
+
 type directUDPKey struct {
 	srcIP   netip.Addr
 	srcPort uint16
@@ -64,6 +72,59 @@ type udpOutboundPkt struct {
 	target   string
 	isFakeIP bool
 	payload  []byte
+	poolBuf  *[]byte
+}
+
+func (p *udpOutboundPkt) release() {
+	if p.poolBuf != nil && cap(*p.poolBuf) == udpOutboundPoolBufSize {
+		udpOutboundPayloadPool.Put(p.poolBuf)
+	}
+	p.poolBuf = nil
+	p.payload = nil
+}
+
+func drainUDPSendCh(ch chan udpOutboundPkt) {
+	for {
+		select {
+		case pkt := <-ch:
+			pkt.release()
+		default:
+			return
+		}
+	}
+}
+
+func copyPacketData(pkt *stack.PacketBuffer, dst []byte) int {
+	n := len(dst)
+	if n == 0 {
+		return 0
+	}
+	vl, skip := pkt.AsViewList()
+	if v := vl.Front(); v != nil && v.Next() == nil {
+		if pulled, ok := pkt.Data().PullUp(n); ok {
+			return copy(dst, pulled[:n])
+		}
+	}
+	skip += pkt.Size() - pkt.Data().Size()
+	off := 0
+	rem := n
+	for v := vl.Front(); v != nil && rem > 0; v = v.Next() {
+		s := v.AsSlice()
+		if skip >= len(s) {
+			skip -= len(s)
+			continue
+		}
+		if skip > 0 {
+			s = s[skip:]
+			skip = 0
+		}
+		if len(s) > rem {
+			s = s[:rem]
+		}
+		off += copy(dst[off:], s)
+		rem -= len(s)
+	}
+	return off
 }
 
 type directUDPSession struct {
@@ -258,14 +319,26 @@ func (e *Engine) handleUDPPacket(id stack.TransportEndpointID, pkt *stack.Packet
 	if dataSize < 0 || dataSize > udpMaxPayloadSize {
 		return true
 	}
-	netHdr := pkt.Network()
+	var netSrc, netDst netip.Addr
+	switch pkt.NetworkProtocolNumber {
+	case header.IPv4ProtocolNumber:
+		ip4 := header.IPv4(pkt.NetworkHeader().Slice())
+		netSrc = ip4.SourceAddress()
+		netDst = ip4.DestinationAddress()
+	case header.IPv6ProtocolNumber:
+		ip6 := header.IPv6(pkt.NetworkHeader().Slice())
+		netSrc = ip6.SourceAddress()
+		netDst = ip6.DestinationAddress()
+	default:
+		return true
+	}
 	lengthValid, csumValid := header.UDPValid(
 		hdr,
 		func() uint16 { return pkt.Data().Checksum() },
 		uint16(dataSize),
 		pkt.NetworkProtocolNumber,
-		netHdr.SourceAddress(),
-		netHdr.DestinationAddress(),
+		netSrc,
+		netDst,
 		pkt.RXChecksumValidated,
 	)
 	if !lengthValid || !csumValid {
@@ -276,21 +349,24 @@ func (e *Engine) handleUDPPacket(id stack.TransportEndpointID, pkt *stack.Packet
 		return true
 	}
 
-	var payload []byte
-	if payloadLen > 0 {
-		raw := pkt.Data().AsRange().ToSlice()
-		if len(raw) < payloadLen {
-			return true
-		}
-		payload = raw[:payloadLen]
-	}
-
 	// Intercept UDP/53 targeting the virtual DNS IP directly (exempt from udpSem
 	// and NAT session tables). Instant in-memory Fake-IP (ActionExit/ActionNode)
 	// responses never consume upstream dnsSem slots so stalled ActionDirect
 	// upstreams cannot starve local DNS.
 	if dstIP == e.cfg.DNSAddr && dstPort == 53 {
-		resp, direct, handled, err := e.dns.handleLocal(payload)
+		var dnsPayload []byte
+		if payloadLen > 0 {
+			if pulled, ok := pkt.Data().PullUp(payloadLen); ok {
+				dnsPayload = pulled[:payloadLen]
+			} else {
+				raw := pkt.Data().AsRange().ToSlice()
+				if len(raw) < payloadLen {
+					return true
+				}
+				dnsPayload = raw[:payloadLen]
+			}
+		}
+		resp, direct, handled, err := e.dns.handleLocal(dnsPayload)
 		if handled {
 			if err != nil || len(resp) == 0 {
 				return true
@@ -320,10 +396,11 @@ func (e *Engine) handleUDPPacket(id stack.TransportEndpointID, pkt *stack.Packet
 			<-e.dnsSem
 			return true
 		}
+		rawCopy := append([]byte(nil), dnsPayload...)
 		go func() {
 			defer e.wg.Done()
 			defer func() { <-e.dnsSem }()
-			resp, err := e.dns.handleDirect(e.ctx, direct, payload, false)
+			resp, err := e.dns.handleDirect(e.ctx, direct, rawCopy, false)
 			if err != nil || len(resp) == 0 {
 				return
 			}
@@ -354,23 +431,43 @@ func (e *Engine) handleUDPPacket(id stack.TransportEndpointID, pkt *stack.Packet
 	// (e.g. tunn.sh) routes TCP/HTTPS through the exit node via a Fake-IP.
 	isSTUN := dstPort == stunUDPPort
 	isFakeIP := e.fakeIPs.Contains(dstIP)
+	useExit := !isSTUN && action == exitroute.ActionExit && e.exitActive()
+	if !useExit && !isSTUN && isFakeIP {
+		// Never send directly to an unroutable Fake-IP (e.g. stale Fake-IP
+		// after a live SetRoutePolicy switch or exit node deselection); drop
+		// cleanly so client re-resolves.
+		return false
+	}
+
+	var payload []byte
+	var poolBuf *[]byte
+	if payloadLen > 0 {
+		if payloadLen <= udpOutboundPoolBufSize {
+			bp := udpOutboundPayloadPool.Get().(*[]byte)
+			payload = (*bp)[:payloadLen]
+			poolBuf = bp
+		} else {
+			payload = make([]byte, payloadLen)
+		}
+		if copyPacketData(pkt, payload) < payloadLen {
+			if poolBuf != nil {
+				udpOutboundPayloadPool.Put(poolBuf)
+			}
+			return true
+		}
+	}
+
 	outPkt := udpOutboundPkt{
 		dstIP:    dstIP,
 		dstPort:  dstPort,
 		target:   target,
 		isFakeIP: isFakeIP,
 		payload:  payload,
+		poolBuf:  poolBuf,
 	}
 
-	if !isSTUN && action == exitroute.ActionExit && e.exitActive() {
+	if useExit {
 		return e.dispatchUDPExit(srcIP, srcPort, outPkt)
-	}
-
-	if !isSTUN && isFakeIP {
-		// Never send directly to an unroutable Fake-IP (e.g. stale Fake-IP
-		// after a live SetRoutePolicy switch or exit node deselection); drop
-		// cleanly so client re-resolves.
-		return false
 	}
 
 	return e.dispatchUDPDirect(srcIP, srcPort, outPkt)
@@ -385,12 +482,17 @@ func (e *Engine) dispatchUDPDirect(srcIP netip.Addr, srcPort uint16, pkt udpOutb
 
 	e.udpMu.Lock()
 	if sess, ok := e.directUDPSessions[key]; ok {
+		dropped := false
 		select {
 		case sess.sendCh <- pkt:
 			sess.touch()
 		default:
+			dropped = true
 		}
 		e.udpMu.Unlock()
+		if dropped {
+			pkt.release()
+		}
 		return true
 	}
 
@@ -398,6 +500,7 @@ func (e *Engine) dispatchUDPDirect(srcIP netip.Addr, srcPort uint16, pkt udpOutb
 	case e.udpSem <- struct{}{}:
 	default:
 		e.udpMu.Unlock()
+		pkt.release()
 		e.logfRateLimited(&e.lastUDPLimitLogNS, limitLogInterval, "udp session limit (%d) reached; dropping %s:%d", e.cfg.MaxInFlightUDP, pkt.dstIP, pkt.dstPort)
 		// Return true to consume/drop the packet silently so gVisor does not
 		// synthesize an ICMP port-unreachable (which surfaces as ECONNREFUSED on
@@ -408,6 +511,7 @@ func (e *Engine) dispatchUDPDirect(srcIP netip.Addr, srcPort uint16, pkt udpOutb
 	if !e.tryAddWorker() {
 		<-e.udpSem
 		e.udpMu.Unlock()
+		pkt.release()
 		return false
 	}
 
@@ -443,6 +547,7 @@ func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
 	counted := false
 	defer func() {
 		e.removeDirectUDPSession(sess)
+		drainUDPSendCh(sess.sendCh)
 		<-e.udpSem
 		if counted {
 			e.activeUDP.Add(-1)
@@ -502,43 +607,7 @@ func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
 				}
 				timer.Reset(idleTimeout - elapsed)
 			case pkt := <-sess.sendCh:
-				sess.touch()
-				dstIP := pkt.dstIP
-				if pkt.isFakeIP {
-					sess.fakeMu.Lock()
-					resolved, cached := sess.fakeToReal[pkt.dstIP]
-					sess.fakeMu.Unlock()
-					if !cached {
-						ip, err := e.resolveDirectIP(sessCtx, pkt.target)
-						if err != nil || !ip.IsValid() || ip.Is6() != sess.key.isV6 {
-							continue
-						}
-						resolved = ip
-						sess.fakeMu.Lock()
-						setBoundedMap(sess.fakeToReal, pkt.dstIP, resolved, udpSessionMaxMapEntries)
-						setBoundedMap(sess.realToFake, netip.AddrPortFrom(resolved, pkt.dstPort), pkt.dstIP, udpSessionMaxMapEntries)
-						sess.fakeMu.Unlock()
-					} else {
-						sess.fakeMu.Lock()
-						setBoundedMap(sess.realToFake, netip.AddrPortFrom(resolved, pkt.dstPort), pkt.dstIP, udpSessionMaxMapEntries)
-						sess.fakeMu.Unlock()
-					}
-					dstIP = resolved
-				} else {
-					sess.fakeMu.Lock()
-					delete(sess.realToFake, netip.AddrPortFrom(dstIP, pkt.dstPort))
-					sess.fakeMu.Unlock()
-				}
-
-				dstUDP := net.UDPAddrFromAddrPort(netip.AddrPortFrom(dstIP, pkt.dstPort))
-				_ = pc.SetWriteDeadline(time.Now().Add(idleTimeout))
-				if _, err := pc.WriteTo(pkt.payload, dstUDP); err != nil {
-					// Oversized UDP datagrams (e.g. QUIC DPLPMTUD probes exceeding
-					// physical WAN MTU when local utun MTU is 4064) trigger
-					// EMSGSIZE; drop the probe without tearing down the session.
-					if errors.Is(err, syscall.EMSGSIZE) {
-						continue
-					}
+				if !e.sendDirectUDPPacket(sessCtx, sess, pc, idleTimeout, pkt) {
 					return
 				}
 			}
@@ -582,6 +651,50 @@ func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
 	wg.Wait()
 }
 
+func (e *Engine) sendDirectUDPPacket(sessCtx context.Context, sess *directUDPSession, pc net.PacketConn, idleTimeout time.Duration, pkt udpOutboundPkt) bool {
+	defer pkt.release()
+	sess.touch()
+	dstIP := pkt.dstIP
+	if pkt.isFakeIP {
+		sess.fakeMu.Lock()
+		resolved, cached := sess.fakeToReal[pkt.dstIP]
+		sess.fakeMu.Unlock()
+		if !cached {
+			ip, err := e.resolveDirectIP(sessCtx, pkt.target)
+			if err != nil || !ip.IsValid() || ip.Is6() != sess.key.isV6 {
+				return true
+			}
+			resolved = ip
+			sess.fakeMu.Lock()
+			setBoundedMap(sess.fakeToReal, pkt.dstIP, resolved, udpSessionMaxMapEntries)
+			setBoundedMap(sess.realToFake, netip.AddrPortFrom(resolved, pkt.dstPort), pkt.dstIP, udpSessionMaxMapEntries)
+			sess.fakeMu.Unlock()
+		} else {
+			sess.fakeMu.Lock()
+			setBoundedMap(sess.realToFake, netip.AddrPortFrom(resolved, pkt.dstPort), pkt.dstIP, udpSessionMaxMapEntries)
+			sess.fakeMu.Unlock()
+		}
+		dstIP = resolved
+	} else {
+		sess.fakeMu.Lock()
+		delete(sess.realToFake, netip.AddrPortFrom(dstIP, pkt.dstPort))
+		sess.fakeMu.Unlock()
+	}
+
+	dstUDP := net.UDPAddrFromAddrPort(netip.AddrPortFrom(dstIP, pkt.dstPort))
+	_ = pc.SetWriteDeadline(time.Now().Add(idleTimeout))
+	if _, err := pc.WriteTo(pkt.payload, dstUDP); err != nil {
+		// Oversized UDP datagrams (e.g. QUIC DPLPMTUD probes exceeding
+		// physical WAN MTU when local utun MTU is 4064) trigger
+		// EMSGSIZE; drop the probe without tearing down the session.
+		if errors.Is(err, syscall.EMSGSIZE) {
+			return true
+		}
+		return false
+	}
+	return true
+}
+
 func (e *Engine) dispatchUDPExit(srcIP netip.Addr, srcPort uint16, pkt udpOutboundPkt) bool {
 	key := exitUDPKey{
 		srcIP:   srcIP,
@@ -590,12 +703,17 @@ func (e *Engine) dispatchUDPExit(srcIP netip.Addr, srcPort uint16, pkt udpOutbou
 
 	e.udpMu.Lock()
 	if sess, ok := e.exitUDPSessions[key]; ok {
+		dropped := false
 		select {
 		case sess.sendCh <- pkt:
 			sess.touch()
 		default:
+			dropped = true
 		}
 		e.udpMu.Unlock()
+		if dropped {
+			pkt.release()
+		}
 		return true
 	}
 
@@ -603,6 +721,7 @@ func (e *Engine) dispatchUDPExit(srcIP netip.Addr, srcPort uint16, pkt udpOutbou
 	case e.udpSem <- struct{}{}:
 	default:
 		e.udpMu.Unlock()
+		pkt.release()
 		e.logfRateLimited(&e.lastUDPLimitLogNS, limitLogInterval, "udp session limit (%d) reached; dropping %s:%d", e.cfg.MaxInFlightUDP, pkt.dstIP, pkt.dstPort)
 		// Return true to consume/drop the packet silently so gVisor does not
 		// synthesize an ICMP port-unreachable (which surfaces as ECONNREFUSED on
@@ -613,6 +732,7 @@ func (e *Engine) dispatchUDPExit(srcIP netip.Addr, srcPort uint16, pkt udpOutbou
 	if !e.tryAddWorker() {
 		<-e.udpSem
 		e.udpMu.Unlock()
+		pkt.release()
 		return false
 	}
 
@@ -659,6 +779,7 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 	}
 	defer func() {
 		e.removeExitUDPSession(sess)
+		drainUDPSendCh(sess.sendCh)
 		releaseSem()
 		if counted {
 			e.activeUDP.Add(-1)
@@ -681,6 +802,8 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 				case pkt := <-sess.sendCh:
 					if !pkt.isFakeIP {
 						e.dispatchUDPDirect(sess.key.srcIP, sess.key.srcPort, pkt)
+					} else {
+						pkt.release()
 					}
 				default:
 					return
@@ -726,22 +849,7 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 				}
 				timer.Reset(idleTimeout - elapsed)
 			case pkt := <-sess.sendCh:
-				sess.touch()
-				targetAddr, err := exit.TargetAddrFromHostPort(pkt.target, pkt.dstPort)
-				if err != nil {
-					e.logf("udp exit invalid target %s:%d: %v", pkt.target, pkt.dstPort, err)
-					continue
-				}
-				sess.recordOutbound(pkt)
-
-				if err := udpSess.SendTarget(targetAddr, pkt.payload); err != nil {
-					// Drop oversized UDP datagrams (e.g. QUIC DPLPMTUD probes
-					// exceeding the exit path's fragmented datagram cap) without
-					// tearing down the exit UDP NAT session, matching
-					// runDirectUDPSession's EMSGSIZE handling.
-					if errors.Is(err, exit.ErrDatagramTooLarge) {
-						continue
-					}
+				if !e.sendExitUDPPacket(sess, udpSess, pkt) {
 					return
 				}
 			}
@@ -767,6 +875,29 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 	}()
 
 	wg.Wait()
+}
+
+func (e *Engine) sendExitUDPPacket(sess *exitUDPSession, udpSess exit.ExitUDPSession, pkt udpOutboundPkt) bool {
+	defer pkt.release()
+	sess.touch()
+	targetAddr, err := exit.TargetAddrFromHostPort(pkt.target, pkt.dstPort)
+	if err != nil {
+		e.logf("udp exit invalid target %s:%d: %v", pkt.target, pkt.dstPort, err)
+		return true
+	}
+	sess.recordOutbound(pkt)
+
+	if err := udpSess.SendTarget(targetAddr, pkt.payload); err != nil {
+		// Drop oversized UDP datagrams (e.g. QUIC DPLPMTUD probes
+		// exceeding the exit path's fragmented datagram cap) without
+		// tearing down the exit UDP NAT session, matching
+		// runDirectUDPSession's EMSGSIZE handling.
+		if errors.Is(err, exit.ErrDatagramTooLarge) {
+			return true
+		}
+		return false
+	}
+	return true
 }
 
 // writeUDPReply injects a raw IPv4 or IPv6 UDP datagram back toward the client
