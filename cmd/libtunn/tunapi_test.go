@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -781,7 +782,7 @@ func startDirectTCPIPSSHClient(t *testing.T) (*ssh.Client, func()) {
 			go ssh.DiscardRequests(chReqs)
 			go func(c ssh.Channel, h string, p uint32) {
 				defer c.Close()
-				_, _ = io.WriteString(c, "direct-tcpip:"+net.JoinHostPort(h, itoaUint32(p)))
+				_, _ = io.WriteString(c, "direct-tcpip:"+net.JoinHostPort(h, strconv.FormatUint(uint64(p), 10)))
 			}(ch, payload.Host, payload.Port)
 		}
 		_ = sc.Wait()
@@ -813,20 +814,6 @@ func startDirectTCPIPSSHClient(t *testing.T) (*ssh.Client, func()) {
 		<-srvDone
 	}
 	return cl, cleanup
-}
-
-func itoaUint32(v uint32) string {
-	if v == 0 {
-		return "0"
-	}
-	var buf [10]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return string(buf[i:])
 }
 
 // TestTunSessionDialNodePort22VsDirectTCPIP verifies that Session.DialNode
