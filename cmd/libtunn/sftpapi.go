@@ -81,10 +81,6 @@ var sftpNewClient = func(c *ssh.Client) (*sftp.Client, error) {
 	return sftp.NewClient(c)
 }
 
-func init() {
-	sshOnSftpModeReady = openSFTPHandleForSession
-}
-
 type sshSftpOpenReply struct {
 	SftpID uint64 `json:"sftp_id"`
 }
@@ -483,45 +479,18 @@ func openSFTPClientWithTimeout(parentCtx context.Context, timeout time.Duration,
 	openCtx, openCancel := context.WithTimeout(parentCtx, timeout)
 	defer openCancel()
 
-	// Unbuffered result channel + abandonment guard ensures a late sftp.NewClient
-	// return after timeout or session cancellation is always closed instead of
-	// leaking an orphaned SFTP subsystem channel.
-	type openRes struct {
-		sc  *sftp.Client
-		err error
-	}
-	openCh := make(chan openRes)
-	openAbandoned := make(chan struct{})
+	// Capture sftpNewClient before spawning so test swaps in t.Cleanup never race.
 	newClientFn := sftpNewClient
-	go func() {
-		sc, err := newClientFn(client)
-		if err != nil {
-			select {
-			case openCh <- openRes{err: err}:
-			case <-openAbandoned:
-			}
-			return
-		}
-		select {
-		case openCh <- openRes{sc: sc}:
-		case <-openAbandoned:
-			_ = sc.Close()
-		}
-	}()
-
-	select {
-	case res := <-openCh:
-		if res.err != nil {
-			return nil, res.err
-		}
-		return res.sc, nil
-	case <-openCtx.Done():
-		close(openAbandoned)
+	sc, err := openWithAbandon(openCtx, func() (*sftp.Client, error) {
+		return newClientFn(client)
+	})
+	if err != nil {
 		if parentCtx.Err() != nil {
 			return nil, errSSHSessionClosed
 		}
-		return nil, openCtx.Err()
+		return nil, err
 	}
+	return sc, nil
 }
 
 // openSFTPHandleForSession opens a fresh independent *sftp.Client channel on
@@ -997,6 +966,37 @@ func (tx *sshSftpTransferJob) run() {
 	}
 }
 
+type sftpProgressReporter struct {
+	postString func(string) bool
+	total      *int64
+	lastBytes  int64
+	lastAt     time.Time
+	emitted    bool
+}
+
+func (p *sftpProgressReporter) emit(written int64, now time.Time) error {
+	p.emitted, p.lastBytes, p.lastAt = true, written, now
+	if p.postString != nil && !p.postString(sshSftpProgressEventJSON(written, p.total)) {
+		return errSSHConsumerClosed
+	}
+	return nil
+}
+
+func (p *sftpProgressReporter) report(written int64) error {
+	now := time.Now()
+	if p.emitted && written-p.lastBytes < sftpProgressMinBytes && now.Sub(p.lastAt) < sftpProgressInterval {
+		return nil
+	}
+	return p.emit(written, now)
+}
+
+func (p *sftpProgressReporter) flush(written int64) error {
+	if p.emitted && p.lastBytes == written {
+		return nil
+	}
+	return p.emit(written, time.Now())
+}
+
 func (tx *sshSftpTransferJob) runDownload() (int64, error) {
 	if err := tx.ctx.Err(); err != nil {
 		return 0, err
@@ -1061,11 +1061,7 @@ func (tx *sshSftpTransferJob) runDownload() (int64, error) {
 	}
 
 	buf := make([]byte, sftpTransferChunkBytes)
-	var (
-		lastProgressBytes int64
-		lastProgressAt    time.Time
-		emittedProgress   bool
-	)
+	progress := sftpProgressReporter{postString: tx.postString, total: total}
 
 	for {
 		if err := tx.ctx.Err(); err != nil {
@@ -1090,16 +1086,8 @@ func (tx *sshSftpTransferJob) runDownload() (int64, error) {
 				return written, &sftpLocalIOError{err: werr}
 			}
 			written = nextWritten
-			now := time.Now()
-			if !emittedProgress ||
-				written-lastProgressBytes >= sftpProgressMinBytes ||
-				now.Sub(lastProgressAt) >= sftpProgressInterval {
-				emittedProgress = true
-				lastProgressBytes = written
-				lastProgressAt = now
-				if tx.postString != nil && !tx.postString(sshSftpProgressEventJSON(written, total)) {
-					return written, errSSHConsumerClosed
-				}
+			if err := progress.report(written); err != nil {
+				return written, err
 			}
 		}
 		if rerr != nil {
@@ -1130,12 +1118,7 @@ func (tx *sshSftpTransferJob) runDownload() (int64, error) {
 	}
 	completed = true
 
-	if !emittedProgress || lastProgressBytes != written {
-		if tx.postString != nil && !tx.postString(sshSftpProgressEventJSON(written, total)) {
-			return written, errSSHConsumerClosed
-		}
-	}
-	return written, nil
+	return written, progress.flush(written)
 }
 
 func (tx *sshSftpTransferJob) runUpload() (int64, error) {
@@ -1187,11 +1170,7 @@ func (tx *sshSftpTransferJob) runUpload() (int64, error) {
 	}
 
 	buf := make([]byte, sftpTransferChunkBytes)
-	var (
-		lastProgressBytes int64
-		lastProgressAt    time.Time
-		emittedProgress   bool
-	)
+	progress := sftpProgressReporter{postString: tx.postString, total: total}
 
 	for {
 		if err := tx.ctx.Err(); err != nil {
@@ -1212,16 +1191,8 @@ func (tx *sshSftpTransferJob) runUpload() (int64, error) {
 				}
 				return written, werr
 			}
-			now := time.Now()
-			if !emittedProgress ||
-				written-lastProgressBytes >= sftpProgressMinBytes ||
-				now.Sub(lastProgressAt) >= sftpProgressInterval {
-				emittedProgress = true
-				lastProgressBytes = written
-				lastProgressAt = now
-				if tx.postString != nil && !tx.postString(sshSftpProgressEventJSON(written, total)) {
-					return written, errSSHConsumerClosed
-				}
+			if err := progress.report(written); err != nil {
+				return written, err
 			}
 		}
 		if rerr != nil {
@@ -1251,10 +1222,5 @@ func (tx *sshSftpTransferJob) runUpload() (int64, error) {
 		return written, &sftpLocalIOError{err: err}
 	}
 
-	if !emittedProgress || lastProgressBytes != written {
-		if tx.postString != nil && !tx.postString(sshSftpProgressEventJSON(written, total)) {
-			return written, errSSHConsumerClosed
-		}
-	}
-	return written, nil
+	return written, progress.flush(written)
 }
