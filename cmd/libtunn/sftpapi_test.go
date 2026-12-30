@@ -444,7 +444,14 @@ func TestSFTPOpsFullMatrix(t *testing.T) {
 	if err != nil {
 		wantReal = rootDir
 	}
-	if resRep["path"] != wantReal {
+	// The server answers RealPath(".") with the session's working directory as
+	// handed to it, which can still carry the TMPDIR symlink (macOS /var ->
+	// /private/var), so resolve symlinks on the reply before comparing.
+	gotReal, _ := resRep["path"].(string)
+	if resolved, err := filepath.EvalSymlinks(gotReal); err == nil {
+		gotReal = resolved
+	}
+	if gotReal != wantReal {
 		t.Fatalf("resolve(.) = %v, want %q", resRep, wantReal)
 	}
 
