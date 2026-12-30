@@ -161,6 +161,7 @@ class _VtViewportRenderBox extends RenderBox {
     if (identical(_terminal, value)) return;
     _clearResizeHoldState();
     _clearSyncHoldState();
+    _synchronizedOutputActive = false;
     _syncHoldTimedOut = false;
     _terminal = value;
     _stickToBottom = true;

@@ -9,7 +9,7 @@ import 'package:tunn_app/core/theme/terminal_appearance.dart';
 
 /// Shared top header bar for [TerminalFileViewer] and [TerminalDiffView]:
 /// back button, title/subtitle, optional viewer-specific actions, optional
-/// float-window minimize button, and insert-path action.
+/// float-window minimize button, and optional insert-path action.
 class TerminalViewerHeader extends StatelessWidget {
   const TerminalViewerHeader({
     required this.name,
@@ -17,7 +17,7 @@ class TerminalViewerHeader extends StatelessWidget {
     required this.palette,
     required this.brightness,
     required this.onBack,
-    required this.onInsert,
+    this.onInsert,
     this.extraActions = const <Widget>[],
     this.minimizeButtonKey,
     this.onMinimize,
@@ -29,7 +29,7 @@ class TerminalViewerHeader extends StatelessWidget {
   final AppPalette palette;
   final Brightness brightness;
   final VoidCallback onBack;
-  final VoidCallback onInsert;
+  final VoidCallback? onInsert;
   final List<Widget> extraActions;
   final Key? minimizeButtonKey;
   final VoidCallback? onMinimize;
@@ -89,13 +89,14 @@ class TerminalViewerHeader extends StatelessWidget {
               icon: const Icon(Icons.picture_in_picture_alt_rounded),
               onPressed: onMinimize,
             ),
-          IconButton(
-            tooltip: 'Insert path',
-            color: foreground,
-            visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.input_rounded),
-            onPressed: onInsert,
-          ),
+          if (onInsert != null)
+            IconButton(
+              tooltip: 'Insert path',
+              color: foreground,
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.input_rounded),
+              onPressed: onInsert,
+            ),
         ],
       ),
     );

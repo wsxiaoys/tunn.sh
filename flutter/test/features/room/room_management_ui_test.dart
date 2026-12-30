@@ -762,6 +762,55 @@ void main() {
     );
 
     testWidgets(
+      'offline cancel without active invite clears error and pops computer and device sheets locally without RPC',
+      (tester) async {
+        final h = _ControlPlaneHarness();
+        await h.init();
+        addTearDown(h.dispose);
+        await tester.pumpWidget(_sheetLauncherHost(h.managementController));
+
+        for (final spec in const [
+          (
+            button: 'OpenComputer',
+            sheetType: AddComputerSheet,
+            errKey: 'add-computer-error',
+            cancelKey: 'add-computer-cancel',
+            closeAnywayKey: 'add-computer-close-anyway',
+          ),
+          (
+            button: 'OpenDevice',
+            sheetType: AddDeviceSheet,
+            errKey: 'add-device-pair-error',
+            cancelKey: 'add-device-cancel',
+            closeAnywayKey: 'add-device-close-anyway',
+          ),
+        ]) {
+          h.inviteCreateError = 'tunn.sh: relay offline';
+          h.cancelError = 'tunn.sh: relay offline';
+          final cancelsBefore = h.commands
+              .where((c) => c.startsWith('invite cancel '))
+              .length;
+
+          await tester.tap(find.text(spec.button));
+          await _pumpAnim(tester);
+          expect(h.managementController.activeInvite, isNull);
+          expect(find.byKey(ValueKey(spec.errKey)), findsOneWidget);
+
+          await tester.tap(find.byKey(ValueKey(spec.cancelKey)));
+          await _pumpAnim(tester);
+
+          expect(find.byType(spec.sheetType), findsNothing);
+          expect(find.byKey(ValueKey(spec.closeAnywayKey)), findsNothing);
+          expect(h.managementController.errorMessage, isNull);
+          expect(
+            h.commands.where((c) => c.startsWith('invite cancel ')).length,
+            cancelsBefore,
+          );
+        }
+      },
+    );
+
+    testWidgets(
       'countdown timer updates locally and cancels cleanly on expiry',
       (tester) async {
         var now = DateTime.utc(2026, 4, 1, 12);

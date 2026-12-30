@@ -30,6 +30,7 @@ class RoomManagementController extends ChangeNotifier {
   String? _errorMessage;
   bool _roomClosed = false;
   bool _disposed = false;
+  int _roomEpoch = 0;
 
   int _inviteViewCount = 0;
   Timer? _invitePollTimer;
@@ -78,24 +79,30 @@ class RoomManagementController extends ChangeNotifier {
     _syncInvitePolling();
   }
 
+  bool _isStale(int epoch) => _disposed || epoch != _roomEpoch;
+
   /// Restores any persisted unexpired invite and refreshes the member lists.
   Future<void> restore() async {
-    try {
-      _activeInvite = await _service.restoreActiveInvite();
-    } catch (_) {
-      _activeInvite = null;
-    }
     if (_disposed) return;
+    final epoch = _roomEpoch;
+    ActiveInvite? restored;
+    try {
+      restored = await _service.restoreActiveInvite();
+    } catch (_) {
+      restored = null;
+    }
+    if (_isStale(epoch)) return;
+    _activeInvite = restored;
     _syncInvitePolling();
     await refresh();
   }
 
   Future<void> refresh() async {
-    await _run(() async {
+    await _run((isStale) async {
       final nodes = await _service.listNodes();
-      if (_disposed) return;
+      if (isStale()) return;
       final devices = await _service.listDevices();
-      if (_disposed) return;
+      if (isStale()) return;
       _nodes = nodes;
       _devices = devices;
     });
@@ -105,10 +112,12 @@ class RoomManagementController extends ChangeNotifier {
   /// or [errorMessage], notifying listeners only when the lists changed.
   Future<void> syncMembers() async {
     if (_disposed) return;
+    final epoch = _roomEpoch;
     try {
       final nextNodes = await _service.listNodes();
+      if (_isStale(epoch)) return;
       final nextDevices = await _service.listDevices();
-      if (_disposed) return;
+      if (_isStale(epoch)) return;
       final nodesChanged = !_sameNodes(_nodes, nextNodes);
       final devicesChanged = !listEquals(_devices, nextDevices);
       if (!nodesChanged && !devicesChanged) return;
@@ -123,24 +132,27 @@ class RoomManagementController extends ChangeNotifier {
   /// Clears room-scoped state and stops invite polling (used when returning to
   /// onboarding after close-room or disconnect).
   void clearRoomState() {
+    _roomEpoch += 1;
     _stopInvitePolling();
     _nodes = const <RoomNode>[];
     _devices = const <RoomDevice>[];
     _activeInvite = null;
     _inviteNotice = null;
     _errorMessage = null;
+    _roomClosed = false;
     _notify();
   }
 
   Future<ActiveInvite?> startInvite(InviteKind kind) async {
+    if (_disposed) return null;
     // Clear any terminal notice left over from a previous invite before the
     // busy notification fires, so a notice that settled while no sheet was
     // mounted cannot pop the sheet that is starting this invite.
     _inviteNotice = null;
     ActiveInvite? started;
-    await _run(() async {
+    await _run((isStale) async {
       final invite = await _service.startInvite(kind);
-      if (_disposed) return;
+      if (isStale()) return;
       started = invite;
       _activeInvite = invite;
       _inviteNotice = null;
@@ -153,24 +165,24 @@ class RoomManagementController extends ChangeNotifier {
     required String name,
     bool restricted = true,
   }) async {
-    return _run(() async {
+    return _run((isStale) async {
       await _service.approveInvite(name: name, restricted: restricted);
-      if (_disposed) return;
+      if (isStale()) return;
       _activeInvite = null;
       _stopInvitePolling();
       final nodes = await _service.listNodes();
-      if (_disposed) return;
+      if (isStale()) return;
       final devices = await _service.listDevices();
-      if (_disposed) return;
+      if (isStale()) return;
       _nodes = nodes;
       _devices = devices;
     });
   }
 
   Future<bool> denyInvite() async {
-    return _run(() async {
+    return _run((isStale) async {
       await _service.denyInvite();
-      if (_disposed) return;
+      if (isStale()) return;
       _activeInvite = null;
       _stopInvitePolling();
       _inviteNotice = 'Connection request denied';
@@ -178,9 +190,9 @@ class RoomManagementController extends ChangeNotifier {
   }
 
   Future<bool> cancelInvite() async {
-    return _run(() async {
+    return _run((isStale) async {
       await _service.cancelInvite();
-      if (_disposed) return;
+      if (isStale()) return;
       _activeInvite = null;
       _stopInvitePolling();
       _inviteNotice = 'Invite cancelled';
@@ -191,11 +203,11 @@ class RoomManagementController extends ChangeNotifier {
     required String publicKey,
     required String name,
   }) async {
-    return _run(() async {
+    return _run((isStale) async {
       await _service.addSshKey(publicKey: publicKey, name: name);
-      if (_disposed) return;
+      if (isStale()) return;
       final devices = await _service.listDevices();
-      if (_disposed) return;
+      if (isStale()) return;
       _devices = devices;
     });
   }
@@ -204,31 +216,31 @@ class RoomManagementController extends ChangeNotifier {
     required String oldName,
     required String newName,
   }) async {
-    return _run(() async {
+    return _run((isStale) async {
       await _service.renameNode(oldName: oldName, newName: newName);
-      if (_disposed) return;
+      if (isStale()) return;
       final nodes = await _service.listNodes();
-      if (_disposed) return;
+      if (isStale()) return;
       _nodes = nodes;
     });
   }
 
   Future<bool> setNodeRestricted(String name, bool restricted) async {
-    return _run(() async {
+    return _run((isStale) async {
       await _service.setNodeRestricted(name, restricted);
-      if (_disposed) return;
+      if (isStale()) return;
       final nodes = await _service.listNodes();
-      if (_disposed) return;
+      if (isStale()) return;
       _nodes = nodes;
     });
   }
 
   Future<bool> revokeNode(String name) async {
-    return _run(() async {
+    return _run((isStale) async {
       await _service.revokeNode(name);
-      if (_disposed) return;
+      if (isStale()) return;
       final nodes = await _service.listNodes();
-      if (_disposed) return;
+      if (isStale()) return;
       _nodes = nodes;
     });
   }
@@ -237,29 +249,29 @@ class RoomManagementController extends ChangeNotifier {
     required String oldName,
     required String newName,
   }) async {
-    return _run(() async {
+    return _run((isStale) async {
       await _service.renameDevice(oldName: oldName, newName: newName);
-      if (_disposed) return;
+      if (isStale()) return;
       final devices = await _service.listDevices();
-      if (_disposed) return;
+      if (isStale()) return;
       _devices = devices;
     });
   }
 
   Future<bool> revokeDevice(String name) async {
-    return _run(() async {
+    return _run((isStale) async {
       await _service.revokeDevice(name);
-      if (_disposed) return;
+      if (isStale()) return;
       final devices = await _service.listDevices();
-      if (_disposed) return;
+      if (isStale()) return;
       _devices = devices;
     });
   }
 
   Future<bool> closeRoom({String? confirmRoomId}) async {
-    return _run(() async {
+    return _run((isStale) async {
       await _service.closeRoom(confirmRoomId ?? roomId);
-      if (_disposed) return;
+      if (isStale()) return;
       _roomClosed = true;
       _activeInvite = null;
       _stopInvitePolling();
@@ -271,6 +283,7 @@ class RoomManagementController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _roomEpoch += 1;
     _stopInvitePolling();
     super.dispose();
   }
@@ -304,10 +317,11 @@ class RoomManagementController extends ChangeNotifier {
       _syncInvitePolling();
       return;
     }
+    final epoch = _roomEpoch;
     _pollInFlight = true;
     try {
       final status = await _service.pollInviteStatus(invite.secret);
-      if (_disposed || _activeInvite?.secret != invite.secret) return;
+      if (_isStale(epoch) || _activeInvite?.secret != invite.secret) return;
       switch (status.state) {
         case InviteState.waiting:
           final nextExpires = status.expiresAt ?? invite.expiresAt;
@@ -346,14 +360,15 @@ class RoomManagementController extends ChangeNotifier {
                     : 'Computer added');
           try {
             final nodes = await _service.listNodes();
-            if (_disposed) return;
+            if (_isStale(epoch)) return;
             final devices = await _service.listDevices();
-            if (_disposed) return;
+            if (_isStale(epoch)) return;
             _nodes = nodes;
             _devices = devices;
           } catch (_) {
             // Keep existing lists if refresh fails.
           }
+          if (_isStale(epoch)) return;
           _notify();
         case InviteState.denied:
           _activeInvite = null;
@@ -375,7 +390,9 @@ class RoomManagementController extends ChangeNotifier {
       // Transient poll errors are swallowed; the next tick will retry.
     } finally {
       _pollInFlight = false;
-      _syncInvitePolling();
+      if (!_disposed) {
+        _syncInvitePolling();
+      }
     }
   }
 
@@ -385,8 +402,10 @@ class RoomManagementController extends ChangeNotifier {
     }
   }
 
-  Future<bool> _run(Future<void> Function() action) {
+  Future<bool> _run(Future<void> Function(bool Function() isStale) action) {
     if (_disposed) return Future<bool>.value(false);
+    final epoch = _roomEpoch;
+    bool isStale() => _isStale(epoch);
     _inFlightCount += 1;
     if (_inFlightCount == 1) {
       _errorMessage = null;
@@ -397,24 +416,18 @@ class RoomManagementController extends ChangeNotifier {
     final previous = _queue;
 
     Future<void> runNext() async {
-      try {
-        await previous;
-      } catch (_) {}
-      if (_disposed) {
-        if (_inFlightCount > 0) _inFlightCount -= 1;
-        if (!completer.isCompleted) {
-          completer.complete(false);
-        }
-        return;
-      }
-      _errorMessage = null;
-      _notify();
       var succeeded = false;
       try {
-        await action();
-        succeeded = !_disposed;
+        try {
+          await previous;
+        } catch (_) {}
+        if (isStale()) return;
+        _errorMessage = null;
+        _notify();
+        await action(isStale);
+        succeeded = !isStale();
       } catch (error) {
-        if (!_disposed) {
+        if (!isStale()) {
           _errorMessage = _formatError(error);
         }
       } finally {

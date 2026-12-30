@@ -339,7 +339,7 @@ extension _BrowserPageComments on _BrowserPageState {
       payload: payload,
       onSend: (items, summary) => callback(tab, items, summary: summary),
     );
-    if (sent) {
+    if (sent && !tab.isDisposed) {
       tab.setComments(const <TerminalInlineComment>[]);
     }
   }

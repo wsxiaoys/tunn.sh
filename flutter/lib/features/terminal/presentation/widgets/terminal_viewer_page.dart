@@ -2,16 +2,106 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
-import 'package:tunn_app/core/domain/inline_comment.dart';
-import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer_parts.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
+
+mixin _TerminalViewerSessionMixin<T extends StatefulWidget> on State<T> {
+  String? _home;
+  bool _wasConnected = false;
+  bool _wasLinkReconnecting = false;
+
+  TerminalSessionController get viewerSession;
+  ValueChanged<String>? get viewerOnInsertPath;
+  TerminalViewerSendCommentsCallback? get viewerOnSendComments;
+
+  void onViewerSessionRecovered();
+
+  @override
+  void initState() {
+    super.initState();
+    _attachViewerSession();
+  }
+
+  @override
+  void dispose() {
+    viewerSession.removeListener(_onSessionChanged);
+    super.dispose();
+  }
+
+  void _attachViewerSession() {
+    final session = viewerSession;
+    _home = session.filesCache.peekHome;
+    _wasConnected = session.isConnected;
+    _wasLinkReconnecting = session.linkReconnecting;
+    session.addListener(_onSessionChanged);
+  }
+
+  bool _syncViewerSession(TerminalSessionController oldSession) {
+    if (oldSession == viewerSession) {
+      return false;
+    }
+    oldSession.removeListener(_onSessionChanged);
+    _attachViewerSession();
+    return true;
+  }
+
+  void _onSessionChanged() {
+    final session = viewerSession;
+    final connected = session.isConnected;
+    final reconnected = connected && !_wasConnected;
+    final linkReconnecting = session.linkReconnecting;
+    final linkChanged = linkReconnecting != _wasLinkReconnecting;
+    final linkRecovered =
+        connected && _wasLinkReconnecting && !linkReconnecting;
+    _wasConnected = connected;
+    _wasLinkReconnecting = linkReconnecting;
+    if (linkChanged && mounted) {
+      setState(() {});
+    }
+    if (reconnected || linkRecovered) {
+      onViewerSessionRecovered();
+    }
+  }
+
+  void _pop({bool inserted = false}) {
+    Navigator.maybeOf(context)?.maybePop(inserted);
+  }
+
+  void _insertPath(String path) {
+    final quoted = shellQuote(path);
+    final onInsertPath = viewerOnInsertPath;
+    if (onInsertPath != null) {
+      onInsertPath(quoted);
+    } else {
+      viewerSession.sendText('$quoted ');
+    }
+    _pop(inserted: true);
+  }
+
+  Future<bool> _sendComments(String prompt, int commentCount) async {
+    final onSendComments = viewerOnSendComments;
+    final bool sent;
+    if (onSendComments != null) {
+      sent = await onSendComments(prompt, commentCount);
+    } else {
+      viewerSession.sendText(prompt);
+      sent = true;
+    }
+    if (sent && mounted) {
+      _pop(inserted: true);
+    }
+    return sent;
+  }
+}
 
 /// Opens [TerminalFileViewerPage] as a standalone full-screen route.
 ///
@@ -90,14 +180,20 @@ class TerminalFileViewerPage extends StatefulWidget {
   State<TerminalFileViewerPage> createState() => _TerminalFileViewerPageState();
 }
 
-class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
+class _TerminalFileViewerPageState extends State<TerminalFileViewerPage>
+    with _TerminalViewerSessionMixin<TerminalFileViewerPage> {
   SftpSession? _sftp;
-  String? _home;
   String? _fatalError;
   bool _initializing = false;
   bool _pendingReinit = false;
-  bool _wasConnected = false;
-  bool _wasLinkReconnecting = false;
+
+  @override
+  TerminalSessionController get viewerSession => widget.session;
+  @override
+  ValueChanged<String>? get viewerOnInsertPath => widget.onInsertPath;
+  @override
+  TerminalViewerSendCommentsCallback? get viewerOnSendComments =>
+      widget.onSendComments;
 
   bool get _hasCachedContent {
     final item = widget.initialFloatingItem;
@@ -106,56 +202,29 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
     }
     return item.cachedText != null ||
         item.cachedImageBytes != null ||
-        (item.cachedVideoPath != null && File(item.cachedVideoPath!).existsSync());
+        (item.cachedVideoPath != null &&
+            File(item.cachedVideoPath!).existsSync());
   }
 
   @override
   void initState() {
     super.initState();
     _sftp = widget.session.filesCache.peekSftp;
-    _home = widget.session.filesCache.peekHome;
-    _wasConnected = widget.session.isConnected;
-    _wasLinkReconnecting = widget.session.linkReconnecting;
-    widget.session.addListener(_onSessionChanged);
     unawaited(_init());
   }
 
   @override
   void didUpdateWidget(covariant TerminalFileViewerPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.session != widget.session) {
-      oldWidget.session.removeListener(_onSessionChanged);
+    if (_syncViewerSession(oldWidget.session)) {
       _sftp = widget.session.filesCache.peekSftp;
-      _home = widget.session.filesCache.peekHome;
       _fatalError = null;
-      _wasConnected = widget.session.isConnected;
-      _wasLinkReconnecting = widget.session.linkReconnecting;
-      widget.session.addListener(_onSessionChanged);
       unawaited(_init());
     }
   }
 
   @override
-  void dispose() {
-    widget.session.removeListener(_onSessionChanged);
-    super.dispose();
-  }
-
-  void _onSessionChanged() {
-    final connected = widget.session.isConnected;
-    final reconnected = connected && !_wasConnected;
-    final linkReconnecting = widget.session.linkReconnecting;
-    final linkChanged = linkReconnecting != _wasLinkReconnecting;
-    final linkRecovered =
-        connected && _wasLinkReconnecting && !linkReconnecting;
-    _wasConnected = connected;
-    _wasLinkReconnecting = linkReconnecting;
-    if (linkChanged && mounted) {
-      setState(() {});
-    }
-    if (!reconnected && !linkRecovered) {
-      return;
-    }
+  void onViewerSessionRecovered() {
     if (_fatalError != null && mounted) {
       setState(() => _fatalError = null);
     }
@@ -198,36 +267,6 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
     }
   }
 
-  void _pop({bool inserted = false}) {
-    Navigator.maybeOf(context)?.maybePop(inserted);
-  }
-
-  void _insertPath(String path) {
-    final quoted = shellQuote(path);
-    final onInsertPath = widget.onInsertPath;
-    if (onInsertPath != null) {
-      onInsertPath(quoted);
-    } else {
-      widget.session.sendText('$quoted ');
-    }
-    _pop(inserted: true);
-  }
-
-  Future<bool> _sendComments(String prompt, int commentCount) async {
-    final onSendComments = widget.onSendComments;
-    final bool sent;
-    if (onSendComments != null) {
-      sent = await onSendComments(prompt, commentCount);
-    } else {
-      widget.session.sendText(prompt);
-      sent = true;
-    }
-    if (sent && mounted) {
-      _pop(inserted: true);
-    }
-    return sent;
-  }
-
   void _floatFile(TerminalFileViewerSnapshot snapshot) {
     final onFloatItem = widget.onFloatItem;
     if (onFloatItem == null) {
@@ -260,56 +299,17 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
     final brightness = widget.brightness;
     final subtitle = tildePath(dirName(widget.path), _home ?? '');
     if (_fatalError != null && !_hasCachedContent) {
-      final foreground = palette.foregroundFor(brightness);
       return Material(
         color: palette.panelFor(brightness),
         child: SafeArea(
           child: Column(
             children: [
-              Container(
-                padding: const EdgeInsets.fromLTRB(4, 6, 4, 6),
-                decoration: BoxDecoration(
-                  border: Border(
-                    bottom: BorderSide(color: palette.hairlineFor(brightness)),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    IconButton(
-                      tooltip: 'Back',
-                      color: foreground,
-                      visualDensity: VisualDensity.compact,
-                      icon: const Icon(Icons.arrow_back_rounded),
-                      onPressed: _pop,
-                    ),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            baseName(widget.path),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: foreground,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 14,
-                            ),
-                          ),
-                          Text(
-                            subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: palette.mutedForegroundFor(brightness),
-                              fontSize: 11,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+              TerminalViewerHeader(
+                name: baseName(widget.path),
+                subtitle: subtitle,
+                palette: palette,
+                brightness: brightness,
+                onBack: _pop,
               ),
               Expanded(
                 child: TerminalFilesEmptyState(
@@ -463,21 +463,23 @@ class TerminalDiffViewerPage extends StatefulWidget {
   State<TerminalDiffViewerPage> createState() => _TerminalDiffViewerPageState();
 }
 
-class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage> {
-  String? _home;
+class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage>
+    with _TerminalViewerSessionMixin<TerminalDiffViewerPage> {
   String? _diffText;
   int _loadGeneration = 0;
-  bool _wasConnected = false;
-  bool _wasLinkReconnecting = false;
+
+  @override
+  TerminalSessionController get viewerSession => widget.session;
+  @override
+  ValueChanged<String>? get viewerOnInsertPath => widget.onInsertPath;
+  @override
+  TerminalViewerSendCommentsCallback? get viewerOnSendComments =>
+      widget.onSendComments;
 
   @override
   void initState() {
     super.initState();
-    _home = widget.session.filesCache.peekHome;
     _diffText = widget.initialFloatingItem?.cachedText;
-    _wasConnected = widget.session.isConnected;
-    _wasLinkReconnecting = widget.session.linkReconnecting;
-    widget.session.addListener(_onSessionChanged);
     unawaited(_resolveHome());
     unawaited(_loadDiff(silent: _diffText != null));
   }
@@ -485,38 +487,25 @@ class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage> {
   @override
   void didUpdateWidget(covariant TerminalDiffViewerPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.session != widget.session) {
-      oldWidget.session.removeListener(_onSessionChanged);
-      _home = widget.session.filesCache.peekHome;
-      _wasConnected = widget.session.isConnected;
-      _wasLinkReconnecting = widget.session.linkReconnecting;
-      widget.session.addListener(_onSessionChanged);
+    final sessionChanged = _syncViewerSession(oldWidget.session);
+    final targetChanged =
+        oldWidget.path != widget.path ||
+        oldWidget.repo != widget.repo ||
+        oldWidget.relativePath != widget.relativePath ||
+        oldWidget.staged != widget.staged;
+    if (targetChanged) {
+      _diffText = widget.initialFloatingItem?.cachedText;
+    }
+    if (sessionChanged) {
       unawaited(_resolveHome());
+    }
+    if (sessionChanged || targetChanged) {
       unawaited(_loadDiff(silent: _diffText != null));
     }
   }
 
   @override
-  void dispose() {
-    widget.session.removeListener(_onSessionChanged);
-    super.dispose();
-  }
-
-  void _onSessionChanged() {
-    final connected = widget.session.isConnected;
-    final reconnected = connected && !_wasConnected;
-    final linkReconnecting = widget.session.linkReconnecting;
-    final linkChanged = linkReconnecting != _wasLinkReconnecting;
-    final linkRecovered =
-        connected && _wasLinkReconnecting && !linkReconnecting;
-    _wasConnected = connected;
-    _wasLinkReconnecting = linkReconnecting;
-    if (linkChanged && mounted) {
-      setState(() {});
-    }
-    if (!reconnected && !linkRecovered) {
-      return;
-    }
+  void onViewerSessionRecovered() {
     unawaited(_resolveHome());
     unawaited(_loadDiff(silent: _diffText != null));
   }
@@ -567,36 +556,6 @@ class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage> {
     final dir = tildePath(dirName(widget.path), _home ?? '');
     final prefix = widget.staged ? 'Staged' : 'Diff';
     return dir.isEmpty ? prefix : '$prefix · $dir';
-  }
-
-  void _pop({bool inserted = false}) {
-    Navigator.maybeOf(context)?.maybePop(inserted);
-  }
-
-  void _insertPath(String path) {
-    final quoted = shellQuote(path);
-    final onInsertPath = widget.onInsertPath;
-    if (onInsertPath != null) {
-      onInsertPath(quoted);
-    } else {
-      widget.session.sendText('$quoted ');
-    }
-    _pop(inserted: true);
-  }
-
-  Future<bool> _sendComments(String prompt, int commentCount) async {
-    final onSendComments = widget.onSendComments;
-    final bool sent;
-    if (onSendComments != null) {
-      sent = await onSendComments(prompt, commentCount);
-    } else {
-      widget.session.sendText(prompt);
-      sent = true;
-    }
-    if (sent && mounted) {
-      _pop(inserted: true);
-    }
-    return sent;
   }
 
   void _floatDiff(TerminalDiffViewerSnapshot snapshot) {

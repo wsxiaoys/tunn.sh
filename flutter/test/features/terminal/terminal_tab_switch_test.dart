@@ -1403,6 +1403,56 @@ void main() {
         expect(h.readyReason, 'redraw');
       });
     });
+
+    test('onTerminalOutput and switch mutations after dispose do not arm timers or fire callbacks', () {
+      fakeAsync((async) {
+        var notifyCount = 0;
+        var clearedCount = 0;
+        final readyCalls = <String>[];
+        final tracker = TerminalTabSwitchTracker(
+          switchRedrawGrace: const Duration(milliseconds: 400),
+          onNotifyStatus: () => notifyCount++,
+          onTabSwitchReady: (tabId, reason, _) =>
+              readyCalls.add('$tabId:$reason'),
+          onCleared: () => clearedCount++,
+        );
+
+        tracker.startSelect('tab2', tabTitle: 'worker');
+        tracker.armPostSelectRedraw('tab2', expectSwitchReset: true);
+        expect(tracker.isSwitchingTab, isTrue);
+        expect(tracker.isAwaitingSwitchRedraw, isTrue);
+        expect(async.pendingTimers, hasLength(1));
+
+        tracker.dispose();
+        expect(tracker.isSwitchingTab, isFalse);
+        expect(tracker.switchingTabId, isNull);
+        expect(tracker.isAwaitingSwitchRedraw, isFalse);
+        expect(async.pendingTimers, isEmpty);
+        expect(notifyCount, 0);
+        expect(clearedCount, 0);
+        expect(readyCalls, isEmpty);
+
+        // Trailing reset marker and post-reset bytes after dispose must not
+        // re-arm a grace timer or fire status/readiness callbacks.
+        tracker.onTerminalOutput(terminalSwitchResetMarker);
+        expect(async.pendingTimers, isEmpty);
+        tracker.onTerminalOutput('post-reset-output\r\n');
+        expect(async.pendingTimers, isEmpty);
+
+        // Post-dispose mutations are no-ops.
+        expect(tracker.begin('tab3'), isFalse);
+        tracker.startSelect('tab3', tabTitle: 'other');
+        tracker.startNewTab('pending-1', tabTitle: 'new');
+        expect(tracker.isSwitchingTab, isFalse);
+        expect(tracker.switchingTabId, isNull);
+        expect(async.pendingTimers, isEmpty);
+
+        async.elapse(const Duration(seconds: 5));
+        expect(notifyCount, 0);
+        expect(clearedCount, 0);
+        expect(readyCalls, isEmpty);
+      });
+    });
   });
 
   group('TerminalSessionController synchronized output tab-switch scrim', () {

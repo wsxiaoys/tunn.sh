@@ -648,4 +648,99 @@ void main() {
       },
     );
   });
+
+  group('NativeBrowserController disposal guards', () {
+    test('dispose is idempotent and sets isDisposed', () {
+      final controller = NativeBrowserController();
+      expect(controller.isDisposed, isFalse);
+
+      controller.attach(7);
+      expect(controller.viewId, 7);
+
+      controller.dispose();
+      expect(controller.isDisposed, isTrue);
+      expect(controller.viewId, isNull);
+
+      // Second dispose must be a safe no-op.
+      expect(controller.dispose, returnsNormally);
+      expect(controller.isDisposed, isTrue);
+    });
+
+    test(
+      'post-dispose attach, loadUrl, clearError, and detach are no-ops and do not register Pigeon handlers',
+      () async {
+        final controller = NativeBrowserController();
+        final calls99 = <(String, List<Object?>?)>[];
+        registerHostRecorder(99, calls99);
+        addTearDown(() => clearHostRecorder(99));
+
+        controller.attach(7);
+        // Confirm a live attached view has a registered FlutterApi handler.
+        ByteData? liveReply;
+        await messenger.handlePlatformMessage(
+          flutterChannel(7, 'onFavicon'),
+          TunnBrowserFlutterApi.pigeonChannelCodec.encodeMessage([null]),
+          (ByteData? reply) => liveReply = reply,
+        );
+        expect(liveReply, isNotNull);
+
+        controller.dispose();
+        expect(controller.isDisposed, isTrue);
+        expect(controller.viewId, isNull);
+
+        // Post-dispose mutations must be safe no-ops.
+        controller.attach(99);
+        await controller.loadUrl('http://workstation-a.tunn:5173/after');
+        controller.clearError();
+        controller.detach();
+        controller.detachChannel(expectedViewId: 99);
+
+        expect(controller.viewId, isNull);
+        expect(controller.pendingLoadUrl, isNull);
+        expect(calls99, isEmpty);
+
+        // No TunnBrowserFlutterApi handler was registered for viewId 99.
+        for (final (method, args) in <(String, List<Object?>)>[
+          (
+            'onNavigationState',
+            [
+              BridgeBrowserNavigationState(
+                url: 'http://workstation-a.tunn:5173/late',
+                title: 'Late',
+                canGoBack: false,
+                canGoForward: false,
+                isLoading: false,
+                progress: 1.0,
+              ),
+            ],
+          ),
+          (
+            'onLoadError',
+            [
+              BridgeBrowserLoadError(
+                url: 'http://workstation-a.tunn:5173/late',
+                code: -1004,
+                message: 'Late error',
+              ),
+            ],
+          ),
+          ('onOpenNewTab', ['http://workstation-a.tunn:5173/popup']),
+          ('onChromeCollapsed', [true]),
+          ('onFavicon', ['data:image/png;base64,AAAA']),
+        ]) {
+          ByteData? reply = ByteData(1);
+          await messenger.handlePlatformMessage(
+            flutterChannel(99, method),
+            TunnBrowserFlutterApi.pigeonChannelCodec.encodeMessage(args),
+            (ByteData? response) => reply = response,
+          );
+          expect(
+            reply,
+            isNull,
+            reason: 'Expected no FlutterApi handler for $method on viewId 99',
+          );
+        }
+      },
+    );
+  });
 }

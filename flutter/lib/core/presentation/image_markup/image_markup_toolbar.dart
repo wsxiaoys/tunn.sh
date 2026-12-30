@@ -314,6 +314,53 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
   static const double _rowGap = 12;
   static const double _toolConfirmGap = 14;
 
+  static const _drawingTools =
+      <({ImageMarkupTool tool, IconData icon, String tooltip})>[
+        (tool: ImageMarkupTool.pen, icon: Icons.edit_rounded, tooltip: 'Pen'),
+        (
+          tool: ImageMarkupTool.arrow,
+          icon: Icons.north_east_rounded,
+          tooltip: 'Arrow',
+        ),
+        (
+          tool: ImageMarkupTool.rectangle,
+          icon: Icons.crop_square_rounded,
+          tooltip: 'Rectangle',
+        ),
+        (
+          tool: ImageMarkupTool.mosaic,
+          icon: Icons.grid_on_rounded,
+          tooltip: 'Mosaic',
+        ),
+      ];
+
+  static Widget _wrapToolButton(Widget child) => Flexible(
+    child: FittedBox(fit: BoxFit.scaleDown, child: child),
+  );
+
+  Widget _buildHistoryButton({
+    required Key key,
+    required String tooltip,
+    required IconData icon,
+    required bool enabled,
+    required VoidCallback onPressed,
+  }) {
+    final active = enabled && !saving;
+    return IconButton(
+      key: key,
+      tooltip: tooltip,
+      visualDensity: VisualDensity.compact,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+      onPressed: active ? onPressed : null,
+      icon: Icon(
+        icon,
+        size: 22,
+        color: active ? foregroundColor : mutedColor.withValues(alpha: 0.5),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return DecoratedBox(
@@ -400,41 +447,19 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
                           ),
                           color: Colors.white.withValues(alpha: 0.18),
                         ),
-                        IconButton(
+                        _buildHistoryButton(
                           key: const ValueKey('markup-undo'),
                           tooltip: 'Undo',
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                            minWidth: 36,
-                            minHeight: 36,
-                          ),
-                          onPressed: (canUndo && !saving) ? onUndo : null,
-                          icon: Icon(
-                            Icons.undo_rounded,
-                            size: 22,
-                            color: (canUndo && !saving)
-                                ? foregroundColor
-                                : mutedColor.withValues(alpha: 0.5),
-                          ),
+                          icon: Icons.undo_rounded,
+                          enabled: canUndo,
+                          onPressed: onUndo,
                         ),
-                        IconButton(
+                        _buildHistoryButton(
                           key: const ValueKey('markup-redo'),
                           tooltip: 'Redo',
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                            minWidth: 36,
-                            minHeight: 36,
-                          ),
-                          onPressed: (canRedo && !saving) ? onRedo : null,
-                          icon: Icon(
-                            Icons.redo_rounded,
-                            size: 22,
-                            color: (canRedo && !saving)
-                                ? foregroundColor
-                                : mutedColor.withValues(alpha: 0.5),
-                          ),
+                          icon: Icons.redo_rounded,
+                          enabled: canRedo,
+                          onPressed: onRedo,
                         ),
                       ],
                     ),
@@ -454,103 +479,34 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
                             child: Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
-                                Flexible(
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    child: _ToolButton(
-                                      buttonKey: const ValueKey(
-                                        'markup-tool-pen',
+                                for (final spec in _drawingTools)
+                                  _wrapToolButton(
+                                    _ToolButton(
+                                      buttonKey: ValueKey<String>(
+                                        'markup-tool-${spec.tool.name}',
                                       ),
-                                      icon: Icons.edit_rounded,
-                                      tooltip: 'Pen',
-                                      selected:
-                                          activeTool == ImageMarkupTool.pen,
+                                      icon: spec.icon,
+                                      tooltip: spec.tooltip,
+                                      selected: activeTool == spec.tool,
                                       accent: accentColor,
                                       onTap: saving
                                           ? null
-                                          : () => onSelectTool(
-                                              ImageMarkupTool.pen,
-                                            ),
+                                          : () => onSelectTool(spec.tool),
                                     ),
                                   ),
-                                ),
-                                Flexible(
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    child: _ToolButton(
-                                      buttonKey: const ValueKey(
-                                        'markup-tool-arrow',
-                                      ),
-                                      icon: Icons.north_east_rounded,
-                                      tooltip: 'Arrow',
-                                      selected:
-                                          activeTool == ImageMarkupTool.arrow,
-                                      accent: accentColor,
-                                      onTap: saving
-                                          ? null
-                                          : () => onSelectTool(
-                                              ImageMarkupTool.arrow,
-                                            ),
+                                _wrapToolButton(
+                                  _ToolButton(
+                                    buttonKey: const ValueKey(
+                                      'markup-tool-crop',
                                     ),
-                                  ),
-                                ),
-                                Flexible(
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    child: _ToolButton(
-                                      buttonKey: const ValueKey(
-                                        'markup-tool-rectangle',
-                                      ),
-                                      icon: Icons.crop_square_rounded,
-                                      tooltip: 'Rectangle',
-                                      selected:
-                                          activeTool ==
-                                          ImageMarkupTool.rectangle,
-                                      accent: accentColor,
-                                      onTap: saving
-                                          ? null
-                                          : () => onSelectTool(
-                                              ImageMarkupTool.rectangle,
-                                            ),
-                                    ),
-                                  ),
-                                ),
-                                Flexible(
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    child: _ToolButton(
-                                      buttonKey: const ValueKey(
-                                        'markup-tool-mosaic',
-                                      ),
-                                      icon: Icons.grid_on_rounded,
-                                      tooltip: 'Mosaic',
-                                      selected:
-                                          activeTool == ImageMarkupTool.mosaic,
-                                      accent: accentColor,
-                                      onTap: saving
-                                          ? null
-                                          : () => onSelectTool(
-                                              ImageMarkupTool.mosaic,
-                                            ),
-                                    ),
-                                  ),
-                                ),
-                                Flexible(
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    child: _ToolButton(
-                                      buttonKey: const ValueKey(
-                                        'markup-tool-crop',
-                                      ),
-                                      icon: Icons.crop_rounded,
-                                      tooltip: 'Crop',
-                                      selected: false,
-                                      showActiveDot: hasCropOrRotation,
-                                      accent: accentColor,
-                                      onTap: (canConfirm && !saving)
-                                          ? onEnterCrop
-                                          : null,
-                                    ),
+                                    icon: Icons.crop_rounded,
+                                    tooltip: 'Crop',
+                                    selected: false,
+                                    showActiveDot: hasCropOrRotation,
+                                    accent: accentColor,
+                                    onTap: (canConfirm && !saving)
+                                        ? onEnterCrop
+                                        : null,
                                   ),
                                 ),
                               ],

@@ -20,6 +20,7 @@ void main() {
       RoomController roomController,
       BrowserWorkspaceController workspace,
       FakeSocksProxy? proxy,
+      FakeBrowserDriverFactory drivers,
     })
   >
   createHarness({
@@ -38,19 +39,22 @@ void main() {
     addTearDown(roomController.dispose);
     await roomController.init();
 
+    final drivers = FakeBrowserDriverFactory();
+    addTearDown(drivers.disposeAll);
     final resolvedProxy = withProxy ? (proxy ?? FakeSocksProxy()) : null;
     final workspace = BrowserWorkspaceController(
       roomController: roomController,
       socksProxy: resolvedProxy,
       relayHostKey: relayHostKey,
       systemVpn: vpn,
-      createDriver: FakeBrowserWebViewDriver.new,
+      createDriver: drivers.call,
     );
     addTearDown(workspace.dispose);
     return (
       roomController: roomController,
       workspace: workspace,
       proxy: resolvedProxy,
+      drivers: drivers,
     );
   }
 
@@ -253,6 +257,122 @@ void main() {
       gate.complete(const TunnSocksEndpoint(addr: '127.0.0.1:49002'));
       await Future<void>.delayed(Duration.zero);
       expect(h.workspace.endpoint?.addr, '127.0.0.1:49002');
+    },
+  );
+
+  test(
+    'resetSocksProxyInBackground completing after stopSocksProxy or teardownRoom does not resurrect endpoint or update tabs',
+    () async {
+      var gate = Completer<TunnSocksEndpoint>();
+      final h = await createHarness(
+        proxy: FakeSocksProxy(onResetAsync: () => gate.future),
+      );
+
+      // Case 1: stopSocksProxy() while background reset is in flight.
+      await h.workspace.ensureProxy();
+      h.workspace.newTab(url: 'http://a.tunn:3000');
+      final tab1Driver = h.drivers.last;
+      expect(
+        h.workspace.resetSocksProxyInBackground(isStillCurrent: () => true),
+        isTrue,
+      );
+
+      h.workspace.stopSocksProxy();
+      expect(h.workspace.proxyState.endpoint, isNull);
+      expect(h.workspace.status, BrowserProxyStatus.idle);
+
+      gate.complete(const TunnSocksEndpoint(addr: '127.0.0.1:49011'));
+      await Future<void>.delayed(Duration.zero);
+      expect(h.workspace.proxyState.endpoint, isNull);
+      expect(h.workspace.endpoint, isNull);
+      expect(h.workspace.status, BrowserProxyStatus.idle);
+      expect(tab1Driver.proxyUpdates, isEmpty);
+
+      // Case 2: teardownRoom() while background reset is in flight.
+      gate = Completer<TunnSocksEndpoint>();
+      await h.workspace.ensureProxy();
+      h.workspace.newTab(url: 'http://b.tunn:3000');
+      final tab2Driver = h.drivers.last;
+      expect(
+        h.workspace.resetSocksProxyInBackground(isStillCurrent: () => true),
+        isTrue,
+      );
+
+      h.workspace.teardownRoom();
+      await Future<void>.delayed(Duration.zero);
+      expect(h.workspace.proxyState.endpoint, isNull);
+      expect(h.workspace.status, BrowserProxyStatus.idle);
+
+      gate.complete(const TunnSocksEndpoint(addr: '127.0.0.1:49012'));
+      await Future<void>.delayed(Duration.zero);
+      expect(h.workspace.proxyState.endpoint, isNull);
+      expect(h.workspace.endpoint, isNull);
+      expect(h.workspace.status, BrowserProxyStatus.idle);
+      expect(tab2Driver.proxyUpdates, isEmpty);
+    },
+  );
+
+  test(
+    'resetSocksProxyInBackground completing after syncRoom restart or proxy swap does not clobber live endpoint or tabs',
+    () async {
+      var gate = Completer<TunnSocksEndpoint>();
+      final h = await createHarness(
+        relay: const RelayConfig(host: 'relay-a.example'),
+        proxy: FakeSocksProxy(onResetAsync: () => gate.future),
+      );
+
+      await h.workspace.ensureProxy();
+      expect(h.workspace.endpoint?.addr, '127.0.0.1:41001');
+      h.workspace.newTab(url: 'http://a.tunn:3000');
+      final driver = h.drivers.last;
+
+      // Case 1: relay change triggers syncRoom() target-change restart while reset is in flight.
+      expect(
+        h.workspace.resetSocksProxyInBackground(isStillCurrent: () => true),
+        isTrue,
+      );
+      await h.roomController.setRelay(
+        const RelayConfig(host: 'relay-b.example', port: 2222),
+      );
+      h.workspace.syncRoom();
+      await Future<void>.delayed(Duration.zero);
+      expect(h.workspace.proxyState.endpoint?.addr, '127.0.0.1:41002');
+      expect(driver.proxyUpdates, [('127.0.0.1', 41002)]);
+
+      gate.complete(const TunnSocksEndpoint(addr: '127.0.0.1:49021'));
+      await Future<void>.delayed(Duration.zero);
+      expect(h.workspace.proxyState.endpoint?.addr, '127.0.0.1:41002');
+      expect(h.workspace.endpoint?.addr, '127.0.0.1:41002');
+      expect(driver.proxyUpdates, [('127.0.0.1', 41002)]);
+
+      // Case 2: updateNetworkConfig(updateSocksProxy: true) swaps proxy while reset is in flight.
+      gate = Completer<TunnSocksEndpoint>();
+      expect(
+        h.workspace.resetSocksProxyInBackground(isStillCurrent: () => true),
+        isTrue,
+      );
+      final replacement = FakeSocksProxy(
+        initialEndpoint: const TunnSocksEndpoint(addr: '127.0.0.1:42000'),
+      );
+      h.workspace.updateNetworkConfig(
+        socksProxy: replacement,
+        updateSocksProxy: true,
+      );
+      h.workspace.syncRoom();
+      await Future<void>.delayed(Duration.zero);
+      expect(h.workspace.proxyState.endpoint?.addr, '127.0.0.1:41001');
+      expect(driver.proxyUpdates, [
+        ('127.0.0.1', 41002),
+        ('127.0.0.1', 41001),
+      ]);
+
+      gate.complete(const TunnSocksEndpoint(addr: '127.0.0.1:49022'));
+      await Future<void>.delayed(Duration.zero);
+      expect(h.workspace.proxyState.endpoint?.addr, '127.0.0.1:41001');
+      expect(driver.proxyUpdates, [
+        ('127.0.0.1', 41002),
+        ('127.0.0.1', 41001),
+      ]);
     },
   );
 

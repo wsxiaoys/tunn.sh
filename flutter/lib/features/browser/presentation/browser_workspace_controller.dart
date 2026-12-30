@@ -264,7 +264,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// overrides once so they survive an app restart.
   Future<void> loadPersisted() async {
     final storage = _storage;
-    if (storage == null || _storageLoaded) {
+    if (_disposed || storage == null || _storageLoaded) {
       return;
     }
     _storageLoaded = true;
@@ -319,6 +319,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
     bool inNewTab = false,
     bool forceUnbound = false,
   }) async {
+    if (_disposed) {
+      return;
+    }
     final resolved = normalizeBrowserUrl(
       bookmark.url,
       knownNodes: libraryState.knownNodeNames,
@@ -345,12 +348,18 @@ class BrowserWorkspaceController extends ChangeNotifier {
         }
         tab.setStandalone(bookmark.standalone);
         await tab.navigate(resolved);
+        if (_disposed) {
+          return;
+        }
         root.persistTabsIfChanged();
         return;
       }
       final tab = root.newTab();
       tab.setStandalone(bookmark.standalone);
       await tab.navigate(resolved);
+      if (_disposed) {
+        return;
+      }
       root.persistTabsIfChanged();
       return;
     }
@@ -364,6 +373,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Resets [bookmark]'s live bound slot back to [bookmark.url], or opens the
   /// slot if not currently live.
   Future<void> resetBookmarkSlot(BrowserBookmark bookmark) async {
+    if (_disposed) {
+      return;
+    }
     final resolved = normalizeBrowserUrl(
       bookmark.url,
       knownNodes: libraryState.knownNodeNames,
@@ -378,6 +390,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
         existing.setStandalone(bookmark.standalone);
         root.switchTab(existing.id);
         await existing.navigate(resolved);
+        if (_disposed) {
+          return;
+        }
         root.persistTabsIfChanged();
         return;
       }
@@ -393,6 +408,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
   ///   Bookmark's slot with its `standalone` setting.
   /// - Else opens a new unbound temporary tab (`bookmarkUrl == null`).
   Future<void> openSmartUrl(String input) async {
+    if (_disposed) {
+      return;
+    }
     final resolved = normalizeBrowserUrl(
       input,
       knownNodes: libraryState.knownNodeNames,
@@ -419,6 +437,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
           final tab = root.newTab(bookmarkUrl: slotKey);
           tab.setStandalone(bookmark.standalone);
           await tab.navigate(resolved);
+          if (_disposed) {
+            return;
+          }
           root.persistTabsIfChanged();
           return;
         }
@@ -426,6 +447,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
       final tab = root.newTab();
       libraryState.remember(resolved);
       await tab.navigate(resolved);
+      if (_disposed) {
+        return;
+      }
       root.persistTabsIfChanged();
       return;
     }
@@ -440,6 +464,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
     String? iconDataUrl,
     BrowserTab? tab,
   }) async {
+    if (_disposed) {
+      return;
+    }
     final trimmed = url.trim();
     if (trimmed.isEmpty) {
       return;
@@ -453,6 +480,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
       title: title,
       iconDataUrl: iconDataUrl,
     );
+    if (_disposed) {
+      return;
+    }
     if (tabState case final BrowserTabState root) {
       final targetTab = tab ?? root.activeTab;
       final slotKey = normalizeBrowserSlotUrl(trimmed);
@@ -469,7 +499,13 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Removes [url] from bookmarks and demotes any live bound tab back to an
   /// unbound temporary tab in place without closing its WebView.
   Future<void> removeBookmark(String url) async {
+    if (_disposed) {
+      return;
+    }
     await libraryState.removeBookmark(url);
+    if (_disposed) {
+      return;
+    }
     if (tabState case final BrowserTabState root) {
       root.unbindBookmarkSlot(url);
     }
@@ -482,6 +518,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
     required String newUrl,
     required bool standalone,
   }) async {
+    if (_disposed) {
+      return;
+    }
     final resolvedNew = normalizeBrowserUrl(
       newUrl,
       knownNodes: libraryState.knownNodeNames,
@@ -492,6 +531,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
       newUrl: newUrl,
       standalone: standalone,
     );
+    if (_disposed) {
+      return;
+    }
     if (resolvedNew.isNotEmpty) {
       if (tabState case final BrowserTabState root) {
         root.rebindBookmarkSlot(url, resolvedNew);
@@ -517,6 +559,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// rewriting to ON unless an explicit user override exists), syncs the
   /// running SOCKS5 proxy, and returns the effective Host-rewrite boolean.
   bool registerDefaultRewriteOrigin(String url) {
+    if (_disposed) {
+      return false;
+    }
     final enabled = tabState.registerDefaultRewriteOrigin(url);
     _exitCoordinator.syncRewriteHostsToProxy();
     return enabled;
@@ -526,6 +571,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// running SOCKS5 proxy, persists overrides, and returns [enabled] (or
   /// `null` if [url] is not a supported `http://*.tunn` URL).
   bool? setRewriteHostForUrl(String url, bool enabled) {
+    if (_disposed) {
+      return null;
+    }
     final next = tabState.setRewriteHostForUrl(url, enabled);
     if (next != null) {
       _exitCoordinator.syncRewriteHostsToProxy();
@@ -541,6 +589,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// running SOCKS5 proxy, persists overrides, and returns the new boolean
   /// state.
   bool? toggleRewriteHostForActivePage() {
+    if (_disposed) {
+      return null;
+    }
     final next = tabState.toggleRewriteHostForActivePage();
     if (next != null) {
       _exitCoordinator.syncRewriteHostsToProxy();
@@ -595,6 +646,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Normalizes [input], navigates the active tab to it (or opens a new tab),
   /// and remembers the resolved URL.
   Future<void> openUrl(String input, {bool inNewTab = false}) async {
+    if (_disposed) {
+      return;
+    }
     final resolved = normalizeBrowserUrl(
       input,
       knownNodes: libraryState.knownNodeNames,
@@ -607,6 +661,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
         : (tabState.activeTab ?? tabState.newTab());
     libraryState.remember(resolved);
     await tab.navigate(resolved);
+    if (_disposed) {
+      return;
+    }
     if (tabState case final BrowserTabState root) {
       root.persistTabsIfChanged();
     }

@@ -1320,5 +1320,291 @@ void main() {
       expect(gatedPush.endedLiveActivities, [true]);
       expect(relayCmds, ['push live --enabled=false']);
     });
+
+    test(
+      'setEnabled(false) serializes after in-flight enable RPC and prevents stale _lastRelaySyncKey poisoning',
+      () async {
+        final events = <String>[];
+        var inFlight = 0;
+        var maxConcurrent = 0;
+        final firstEnableGate = Completer<void>();
+        Completer<void>? enableGate = firstEnableGate;
+        var failNextEnable = false;
+
+        final serialRelayClient = _relayClient(
+          onCmd: (cmd) async {
+            final isEnable = cmd.contains('--enabled=true');
+            final label = isEnable ? 'enable' : 'disable';
+            inFlight += 1;
+            if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+            events.add('$label:start');
+            try {
+              if (isEnable && enableGate != null) {
+                final gate = enableGate!;
+                enableGate = null;
+                await gate.future;
+              } else if (isEnable && failNextEnable) {
+                failNextEnable = false;
+                throw StateError('transient relay failure');
+              }
+            } finally {
+              events.add('$label:end');
+              inFlight -= 1;
+            }
+          },
+        );
+        final serialController = LiveActivityController(
+          pushService: pushService,
+          relayClient: serialRelayClient,
+          roomController: roomController,
+          preferences: KvLiveActivityPreferences(kvStore),
+        );
+        addTearDown(serialController.dispose);
+
+        await roomController.init();
+        await serialController.load();
+
+        final enableFuture = serialController.setEnabled(true);
+        await Future<void>.delayed(Duration.zero);
+        expect(events, ['enable:start']);
+        expect(inFlight, 1);
+
+        final disableFuture = serialController.setEnabled(false);
+        await Future<void>.delayed(Duration.zero);
+        expect(events, ['enable:start']);
+        expect(maxConcurrent, 1);
+
+        firstEnableGate.complete();
+        await Future.wait([enableFuture, disableFuture]);
+
+        expect(maxConcurrent, 1);
+        expect(events, [
+          'enable:start',
+          'enable:end',
+          'disable:start',
+          'disable:end',
+        ]);
+        expect(serialController.isEnabled, isFalse);
+        expect(serialController.isUpdating, isFalse);
+
+        // Fail the first forced re-enable to also verify tail resilience, then
+        // trigger a non-forced room refresh sync. If the stale enable above had
+        // poisoned _lastRelaySyncKey, the non-forced refresh would skip syncing.
+        events.clear();
+        failNextEnable = true;
+        await serialController.setEnabled(true);
+        expect(events, ['enable:start', 'enable:end']);
+        expect(serialController.isEnabled, isTrue);
+
+        events.clear();
+        await roomController.refresh();
+        await Future<void>.delayed(Duration.zero);
+        expect(events, ['enable:start', 'enable:end']);
+        expect(maxConcurrent, 1);
+      },
+    );
+
+    test(
+      'rapid setEnabled(false) -> setEnabled(true) while disable RPC is in flight keeps maxConcurrent == 1 and finishes enabled',
+      () async {
+        final events = <String>[];
+        var inFlight = 0;
+        var maxConcurrent = 0;
+        Completer<void>? disableGate;
+
+        final serialRelayClient = _relayClient(
+          onCmd: (cmd) async {
+            final isEnable = cmd.contains('--enabled=true');
+            final label = isEnable ? 'enable' : 'disable';
+            inFlight += 1;
+            if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+            events.add('$label:start');
+            try {
+              if (!isEnable && disableGate != null) {
+                final gate = disableGate!;
+                disableGate = null;
+                await gate.future;
+              }
+            } finally {
+              events.add('$label:end');
+              inFlight -= 1;
+            }
+          },
+        );
+        final serialController = LiveActivityController(
+          pushService: pushService,
+          relayClient: serialRelayClient,
+          roomController: roomController,
+          preferences: KvLiveActivityPreferences(kvStore),
+        );
+        addTearDown(serialController.dispose);
+
+        await roomController.init();
+        await serialController.load();
+        await serialController.setEnabled(true);
+        events.clear();
+
+        final gate = Completer<void>();
+        disableGate = gate;
+
+        final disableFuture = serialController.setEnabled(false);
+        await Future<void>.delayed(Duration.zero);
+        expect(events, ['disable:start']);
+        expect(inFlight, 1);
+
+        final reEnableFuture = serialController.setEnabled(true);
+        await Future<void>.delayed(Duration.zero);
+        expect(events, ['disable:start']);
+        expect(maxConcurrent, 1);
+
+        gate.complete();
+        await Future.wait([disableFuture, reEnableFuture]);
+
+        expect(maxConcurrent, 1);
+        expect(events, [
+          'disable:start',
+          'disable:end',
+          'enable:start',
+          'enable:end',
+        ]);
+        expect(serialController.isEnabled, isTrue);
+        expect(serialController.isUpdating, isFalse);
+      },
+    );
+
+    test(
+      'rapid setEnabled(false) -> setEnabled(true) while enable RPC is in flight skips superseded disable and finishes enabled',
+      () async {
+        final events = <String>[];
+        var inFlight = 0;
+        var maxConcurrent = 0;
+        final enableGate = Completer<void>();
+        var gatedOnce = false;
+
+        final serialRelayClient = _relayClient(
+          onCmd: (cmd) async {
+            final isEnable = cmd.contains('--enabled=true');
+            final label = isEnable ? 'enable' : 'disable';
+            inFlight += 1;
+            if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+            events.add('$label:start');
+            try {
+              if (isEnable && !gatedOnce) {
+                gatedOnce = true;
+                await enableGate.future;
+              }
+            } finally {
+              events.add('$label:end');
+              inFlight -= 1;
+            }
+          },
+        );
+        final serialController = LiveActivityController(
+          pushService: pushService,
+          relayClient: serialRelayClient,
+          roomController: roomController,
+          preferences: KvLiveActivityPreferences(kvStore),
+        );
+        addTearDown(serialController.dispose);
+
+        await roomController.init();
+        await serialController.load();
+
+        final enable1 = serialController.setEnabled(true);
+        await Future<void>.delayed(Duration.zero);
+        expect(events, ['enable:start']);
+
+        final disable = serialController.setEnabled(false);
+        final enable2 = serialController.setEnabled(true);
+        await Future<void>.delayed(Duration.zero);
+        expect(events, ['enable:start']);
+        expect(maxConcurrent, 1);
+
+        enableGate.complete();
+        await Future.wait([enable1, disable, enable2]);
+
+        expect(maxConcurrent, 1);
+        expect(events, [
+          'enable:start',
+          'enable:end',
+          'enable:start',
+          'enable:end',
+        ]);
+        expect(serialController.isEnabled, isTrue);
+        expect(serialController.isUpdating, isFalse);
+      },
+    );
+
+    test(
+      'handleClearIdentity strictly orders enabled:false after in-flight enable RPC even when enable throws',
+      () async {
+        for (final shouldFailEnable in [false, true]) {
+          final events = <String>[];
+          var inFlight = 0;
+          var maxConcurrent = 0;
+          final enableGate = Completer<void>();
+          var gatedOnce = false;
+
+          final serialRelayClient = _relayClient(
+            onCmd: (cmd) async {
+              final isEnable = cmd.contains('--enabled=true');
+              final label = isEnable ? 'enable' : 'disable';
+              inFlight += 1;
+              if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+              events.add('$label:start');
+              try {
+                if (isEnable && !gatedOnce) {
+                  gatedOnce = true;
+                  await enableGate.future;
+                }
+              } finally {
+                events.add('$label:end');
+                inFlight -= 1;
+              }
+            },
+          );
+          final localKv = MemoryKvStore();
+          final serialController = LiveActivityController(
+            pushService: pushService,
+            relayClient: serialRelayClient,
+            roomController: roomController,
+            preferences: KvLiveActivityPreferences(localKv),
+          );
+          addTearDown(serialController.dispose);
+
+          await roomController.init();
+          await serialController.load();
+
+          final enableFuture = serialController.setEnabled(true);
+          await Future<void>.delayed(Duration.zero);
+          expect(events, ['enable:start']);
+
+          final clearFuture = serialController.handleClearIdentity(
+            identity,
+            repo.relay,
+          );
+          await Future<void>.delayed(Duration.zero);
+          expect(events, ['enable:start']);
+          expect(maxConcurrent, 1);
+
+          if (shouldFailEnable) {
+            enableGate.completeError(StateError('enable failed'));
+          } else {
+            enableGate.complete();
+          }
+          await Future.wait([enableFuture, clearFuture]);
+
+          expect(maxConcurrent, 1);
+          expect(events, [
+            'enable:start',
+            'enable:end',
+            'disable:start',
+            'disable:end',
+          ]);
+          expect(serialController.isEnabled, isFalse);
+          expect(serialController.isUpdating, isFalse);
+        }
+      },
+    );
   });
 }

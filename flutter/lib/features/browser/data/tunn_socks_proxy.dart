@@ -123,6 +123,7 @@ class TunnSocksProxy implements BrowserSocksProxy {
   final SocksSetExitInvoker? setExitInvoker;
 
   TunnSocksEndpoint? _endpoint;
+  int _lifecycleGeneration = 0;
 
   @override
   TunnSocksEndpoint? get endpoint => _endpoint;
@@ -144,6 +145,7 @@ class TunnSocksProxy implements BrowserSocksProxy {
       nodesJson: encodeSocksNodes(nodes),
     );
     final endpoint = parseTunnSocksStart(reply);
+    _lifecycleGeneration += 1;
     _endpoint = endpoint;
     return endpoint;
   }
@@ -196,6 +198,7 @@ class TunnSocksProxy implements BrowserSocksProxy {
   @override
   Future<TunnSocksEndpoint> resetAsync() async {
     final endpoint = _requireEndpoint('reset');
+    final generation = _lifecycleGeneration;
     final String reply;
     final invoker = resetInvoker;
     if (invoker != null) {
@@ -206,6 +209,12 @@ class TunnSocksProxy implements BrowserSocksProxy {
       reply = _backend.reset(endpoint.addr);
     }
     final updated = parseTunnSocksReset(reply, endpoint);
+    if (_lifecycleGeneration != generation) {
+      if (updated.addr != endpoint.addr && updated.addr != _endpoint?.addr) {
+        _backend.stop(updated.addr);
+      }
+      return updated;
+    }
     if (identical(_endpoint, endpoint)) {
       _endpoint = updated;
     }
@@ -218,6 +227,7 @@ class TunnSocksProxy implements BrowserSocksProxy {
     if (endpoint == null) {
       return;
     }
+    _lifecycleGeneration += 1;
     _endpoint = null;
     _backend.stop(endpoint.addr);
   }

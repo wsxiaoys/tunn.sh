@@ -335,6 +335,124 @@ void main() {
       expect(proxy.endpoint, isNull);
     });
 
+    test(
+      'stop during a port-rebinding resetAsync stops the orphaned rebound listener',
+      () async {
+        final backend = FakeSocksBackend(startReply: _endpointReply);
+        final gate = Completer<String>();
+        final proxy = TunnSocksProxy(
+          backend,
+          resetInvoker: (_) => gate.future,
+        )..start(relay: 'tunn.sh', keyPem: 'K');
+
+        final pending = proxy.resetAsync();
+        proxy.stop();
+        expect(backend.stoppedAddrs, ['127.0.0.1:54321']);
+
+        gate.complete('{"ok":true,"addr":"127.0.0.1:61234"}');
+        await pending;
+        expect(proxy.isRunning, isFalse);
+        expect(proxy.endpoint, isNull);
+        expect(backend.stoppedAddrs, ['127.0.0.1:54321', '127.0.0.1:61234']);
+      },
+    );
+
+    test(
+      'stop during a same-address resetAsync does not double-stop the backend',
+      () async {
+        final backend = FakeSocksBackend(startReply: _endpointReply);
+        final gate = Completer<String>();
+        final proxy = TunnSocksProxy(
+          backend,
+          resetInvoker: (_) => gate.future,
+        )..start(relay: 'tunn.sh', keyPem: 'K');
+
+        final pending = proxy.resetAsync();
+        proxy.stop();
+        expect(backend.stoppedAddrs, ['127.0.0.1:54321']);
+
+        gate.complete('{"ok":true,"addr":"127.0.0.1:54321"}');
+        await pending;
+        expect(proxy.isRunning, isFalse);
+        expect(proxy.endpoint, isNull);
+        expect(backend.stoppedAddrs, ['127.0.0.1:54321']);
+      },
+    );
+
+    test(
+      'stop and start during resetAsync stops only a different leaked addr and preserves a reused live addr',
+      () async {
+        // Case 1: restarted proxy binds a different address than the rebound reset.
+        final backendDiff = FakeSocksBackend(startReply: _endpointReply);
+        final gateDiff = Completer<String>();
+        final proxyDiff = TunnSocksProxy(
+          backendDiff,
+          resetInvoker: (_) => gateDiff.future,
+        )..start(relay: 'tunn.sh', keyPem: 'K');
+
+        final pendingDiff = proxyDiff.resetAsync();
+        proxyDiff.stop();
+        backendDiff.startReply = '{"addr":"127.0.0.1:54322"}';
+        proxyDiff.start(relay: 'tunn.sh', keyPem: 'K');
+
+        gateDiff.complete('{"ok":true,"addr":"127.0.0.1:61234"}');
+        await pendingDiff;
+        expect(proxyDiff.isRunning, isTrue);
+        expect(proxyDiff.endpoint?.addr, '127.0.0.1:54322');
+        expect(backendDiff.stoppedAddrs, [
+          '127.0.0.1:54321',
+          '127.0.0.1:61234',
+        ]);
+
+        // Case 2: restarted proxy reuses the exact same address as the rebound reset.
+        final backendSame = FakeSocksBackend(startReply: _endpointReply);
+        final gateSame = Completer<String>();
+        final proxySame = TunnSocksProxy(
+          backendSame,
+          resetInvoker: (_) => gateSame.future,
+        )..start(relay: 'tunn.sh', keyPem: 'K');
+
+        final pendingSame = proxySame.resetAsync();
+        proxySame.stop();
+        backendSame.startReply = '{"addr":"127.0.0.1:61234"}';
+        proxySame.start(relay: 'tunn.sh', keyPem: 'K');
+
+        gateSame.complete('{"ok":true,"addr":"127.0.0.1:61234"}');
+        await pendingSame;
+        expect(proxySame.isRunning, isTrue);
+        expect(proxySame.endpoint?.addr, '127.0.0.1:61234');
+        expect(backendSame.stoppedAddrs, ['127.0.0.1:54321']);
+      },
+    );
+
+    test(
+      'overlapping resetAsync calls on the same live proxy never stop the backend',
+      () async {
+        final backend = FakeSocksBackend(startReply: _endpointReply);
+        final gates = [Completer<String>(), Completer<String>()];
+        var nextGate = 0;
+        final proxy = TunnSocksProxy(
+          backend,
+          resetInvoker: (_) => gates[nextGate++].future,
+        )..start(relay: 'tunn.sh', keyPem: 'K');
+
+        final first = proxy.resetAsync();
+        final second = proxy.resetAsync();
+
+        gates[0].complete('{"ok":true,"addr":"127.0.0.1:61234"}');
+        await first;
+        expect(proxy.isRunning, isTrue);
+        expect(proxy.endpoint?.addr, '127.0.0.1:61234');
+        expect(backend.stoppedAddrs, isEmpty);
+
+        gates[1].complete('{"ok":true,"addr":"127.0.0.1:61235"}');
+        await second;
+        expect(proxy.isRunning, isTrue);
+        expect(proxy.endpoint?.addr, '127.0.0.1:61234');
+        expect(backend.stoppedAddrs, isEmpty);
+      },
+    );
+
     test('resetAsync falls back to backend.reset for non-FFI backends', () async {
       final backend = FakeSocksBackend(
         startReply: _endpointReply,

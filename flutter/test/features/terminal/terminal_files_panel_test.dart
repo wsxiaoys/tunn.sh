@@ -575,6 +575,156 @@ void main() {
         await pumpTerminalApp(tester, const SizedBox.shrink(), scaffold: false);
       },
     );
+
+    testWidgets(
+      'file.path swap while sftp is null clears stale body/error, seeds new cachedText, and resets scroll',
+      (tester) async {
+        String longText(String prefix) =>
+            List.generate(80, (i) => '${prefix}_line_${i + 1}').join('\n');
+
+        ScrollController codeListController() =>
+            tester.widget<ListView>(
+              find.descendant(
+                of: find.byType(TerminalFileViewer),
+                matching: find.byType(ListView),
+              ),
+            ).controller!;
+
+        final failingSftp = FakeSftpSession(
+          throwOnMissingFile: true,
+          home: '/f',
+          tree: const {'/f': []},
+        );
+
+        final props = ValueNotifier<
+          ({
+            SftpSession? sftp,
+            TerminalFileViewerTarget file,
+            TerminalFileViewerSnapshot? snapshot,
+          })
+        >((
+          sftp: null,
+          file: const TerminalFileViewerTarget(
+            path: '/f/a.txt',
+            name: 'a.txt',
+            subtitle: '/f',
+          ),
+          snapshot: TerminalFileViewerSnapshot(
+            cachedText: longText('alpha'),
+            scrollOffset: 0,
+          ),
+        ));
+        addTearDown(props.dispose);
+
+        await pumpTerminalApp(
+          tester,
+          ValueListenableBuilder(
+            valueListenable: props,
+            builder: (context, p, _) => TerminalFileViewer(
+              sftp: p.sftp,
+              file: p.file,
+              initialSnapshot: p.snapshot,
+              palette: AppPalette.catppuccin,
+              brightness: Brightness.dark,
+              actions: TerminalFileViewerActions(onBack: () {}, onInsert: (_) {}),
+            ),
+          ),
+          boxSize: const Size(400, 400),
+        );
+        await pumpTransition(tester);
+
+        expect(find.text('a.txt'), findsOneWidget);
+        expect(find.text('alpha_line_1'), findsOneWidget);
+        codeListController().jumpTo(160);
+        await tester.pump();
+        expect(codeListController().offset, 160);
+
+        // Swap to File B with sftp == null and no snapshot: File A body must clear.
+        props.value = (
+          sftp: null,
+          file: const TerminalFileViewerTarget(
+            path: '/f/b.txt',
+            name: 'b.txt',
+            subtitle: '/f',
+          ),
+          snapshot: null,
+        );
+        await tester.pump();
+        expect(find.text('b.txt'), findsOneWidget);
+        expect(find.textContaining('alpha_line_'), findsNothing);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+        // Load a missing file to enter error phase, then swap with sftp == null:
+        // stale error must clear rather than render under File D header.
+        props.value = (
+          sftp: failingSftp,
+          file: const TerminalFileViewerTarget(
+            path: '/f/missing.txt',
+            name: 'missing.txt',
+            subtitle: '/f',
+          ),
+          snapshot: null,
+        );
+        await pumpTransition(tester);
+        expect(find.text('missing.txt'), findsOneWidget);
+        expect(find.textContaining('missing.txt'), findsWidgets);
+
+        props.value = (
+          sftp: null,
+          file: const TerminalFileViewerTarget(
+            path: '/f/d.txt',
+            name: 'd.txt',
+            subtitle: '/f',
+          ),
+          snapshot: null,
+        );
+        await tester.pump();
+        expect(find.text('d.txt'), findsOneWidget);
+        expect(find.textContaining('missing.txt'), findsNothing);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+        // Swap to File E with sftp == null and cachedText + scrollOffset: renders
+        // immediately and applies the snapshot scroll offset.
+        props.value = (
+          sftp: null,
+          file: const TerminalFileViewerTarget(
+            path: '/f/e.txt',
+            name: 'e.txt',
+            subtitle: '/f',
+          ),
+          snapshot: TerminalFileViewerSnapshot(
+            cachedText: longText('echo'),
+            scrollOffset: 90,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('e.txt'), findsOneWidget);
+        expect(find.textContaining('echo_line_'), findsWidgets);
+        expect(codeListController().offset, 90);
+
+        // Swap to File F with cachedText and scrollOffset 0: replaces File E and
+        // resets scroll back to 0.
+        props.value = (
+          sftp: null,
+          file: const TerminalFileViewerTarget(
+            path: '/f/f.txt',
+            name: 'f.txt',
+            subtitle: '/f',
+          ),
+          snapshot: TerminalFileViewerSnapshot(
+            cachedText: longText('foxtrot'),
+            scrollOffset: 0,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('f.txt'), findsOneWidget);
+        expect(find.text('foxtrot_line_1'), findsOneWidget);
+        expect(find.textContaining('echo_line_'), findsNothing);
+        expect(codeListController().offset, 0);
+      },
+    );
   });
 
   testWidgets('the header shows a Files button that opens the panel', (tester) async {
@@ -902,6 +1052,114 @@ void main() {
       expect(find.byType(TerminalFileViewer), findsOneWidget);
       expect(find.textContaining('recovered-file'), findsOneWidget);
     });
+
+    testWidgets(
+      'TerminalDiffViewerPage reloads when path, repo, relativePath, or staged changes on the same session',
+      (tester) async {
+        const repoA = '/home/dev/repo';
+        const repoB = '/home/dev/repo-b';
+        const changeA = GitChange(x: ' ', y: 'M', path: 'src/a.dart');
+        const changeB = GitChange(x: ' ', y: 'M', path: 'src/b.dart');
+        const changeBStaged = GitChange(x: 'M', y: ' ', path: 'src/b.dart');
+        final staleGate = Completer<ExecOutput>();
+
+        final env = _panelSession(
+          home: '/home/dev',
+          cwd: repoA,
+          pendingExec: {diffCmd(repoA, changeA, staged: false): staleGate.future},
+          execResults: {
+            diffCmd(repoA, changeB, staged: false): _execOut('@@ -1 +1 @@\n-old-b\n+fresh-unstaged-b\n'),
+            diffCmd(repoA, changeBStaged, staged: true): _execOut('@@ -1 +1 @@\n-old-b\n+fresh-staged-b\n'),
+            diffCmd(repoB, changeBStaged, staged: true): _execOut('@@ -1 +1 @@\n-old-repo-b\n+fresh-repo-b\n'),
+          },
+        );
+
+        Future<void> pumpDiff({
+          required String repo,
+          required String relativePath,
+          required bool staged,
+          bool settle = true,
+        }) async {
+          await pumpTerminalApp(
+            tester,
+            TerminalDiffViewerPage(
+              session: env.session,
+              palette: AppPalette.catppuccin,
+              brightness: Brightness.dark,
+              path: '$repo/$relativePath',
+              repo: repo,
+              relativePath: relativePath,
+              staged: staged,
+            ),
+            scaffold: false,
+          );
+          await (settle ? pumpTransition(tester) : tester.pump());
+        }
+
+        // Start loading diff A (kept pending to verify stale responses drop).
+        await pumpDiff(repo: repoA, relativePath: 'src/a.dart', staged: false, settle: false);
+        expect(find.byKey(const ValueKey('terminal-diff-loading')), findsOneWidget);
+
+        // Switch path/relativePath on the same session; fresh diff B loads.
+        await pumpDiff(repo: repoA, relativePath: 'src/b.dart', staged: false);
+        expect(find.text('b.dart'), findsOneWidget);
+        expect(find.textContaining('fresh-unstaged-b'), findsOneWidget);
+
+        // Late completion of diff A must not overwrite diff B.
+        staleGate.complete(_execOut('@@ -1 +1 @@\n-old-a\n+stale-a\n'));
+        await pumpTransition(tester);
+        expect(find.textContaining('stale-a'), findsNothing);
+        expect(find.textContaining('fresh-unstaged-b'), findsOneWidget);
+
+        // Toggle staged on the same session and file.
+        await pumpDiff(repo: repoA, relativePath: 'src/b.dart', staged: true);
+        expect(find.textContaining('Staged · ~/repo/src'), findsOneWidget);
+        expect(find.textContaining('fresh-staged-b'), findsOneWidget);
+        expect(find.textContaining('fresh-unstaged-b'), findsNothing);
+
+        // Switch repo on the same session.
+        await pumpDiff(repo: repoB, relativePath: 'src/b.dart', staged: true);
+        expect(find.textContaining('Staged · ~/repo-b/src'), findsOneWidget);
+        expect(find.textContaining('fresh-repo-b'), findsOneWidget);
+        expect(find.textContaining('fresh-staged-b'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'TerminalFileViewerPage fatal-error header shows Back, name, and subtitle without Insert-path and reloads on recovery',
+      (tester) async {
+        // Reconnect recovery from fatal error.
+        final reconnectEnv = docSession('a.txt', 'reconnected-body', connected: false, openSftpFailures: 1);
+        await _pumpViewerPage(tester, reconnectEnv.session, '/home/dev/docs/a.txt');
+        expect(find.textContaining(_kNotConnected), findsOneWidget);
+        expect(find.byTooltip('Back'), findsOneWidget);
+        expect(find.text('a.txt'), findsOneWidget);
+        expect(find.text('/home/dev/docs'), findsOneWidget);
+        expect(find.byTooltip('Insert path'), findsNothing);
+        expect(find.byTooltip('Float window'), findsNothing);
+
+        reconnectEnv.session.setConnected(true);
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('reconnected-body'), findsOneWidget);
+        expect(find.byTooltip('Insert path'), findsOneWidget);
+
+        // linkReconnecting recovery from fatal error.
+        final linkEnv = docSession('b.txt', 'link-recovered-body', linkReconnecting: true, openSftpFailures: 1);
+        await _pumpViewerPage(tester, linkEnv.session, '/home/dev/docs/b.txt');
+        expect(find.textContaining(_kNotConnected), findsOneWidget);
+        expect(find.byTooltip('Back'), findsOneWidget);
+        expect(find.text('b.txt'), findsOneWidget);
+        expect(find.text('/home/dev/docs'), findsOneWidget);
+        expect(find.byTooltip('Insert path'), findsNothing);
+
+        linkEnv.session.setLinkReconnecting(false);
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('link-recovered-body'), findsOneWidget);
+        expect(find.byTooltip('Insert path'), findsOneWidget);
+      },
+    );
   });
 }
 
