@@ -721,5 +721,310 @@
         "code": "session_closed"
       }
     }
+  ],
+  "ssh_sftp_open": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_sftp_open returned independent numeric sftp_id handle",
+      "expect_ok": true,
+      "wire": {
+        "sftp_id": 5
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_sftp_open rejected unknown session with session_closed code",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_sftp_op_requests": [
+    {
+      "name": "list",
+      "description": "tunn_ssh_sftp_op list directory request",
+      "expect_ok": true,
+      "wire": {
+        "op": "list",
+        "path": "/home/dev"
+      }
+    },
+    {
+      "name": "stat",
+      "description": "tunn_ssh_sftp_op stat path request",
+      "expect_ok": true,
+      "wire": {
+        "op": "stat",
+        "path": "/home/dev/notes.md"
+      }
+    },
+    {
+      "name": "resolve",
+      "description": "tunn_ssh_sftp_op resolve path request",
+      "expect_ok": true,
+      "wire": {
+        "op": "resolve",
+        "path": "."
+      }
+    },
+    {
+      "name": "read",
+      "description": "tunn_ssh_sftp_op small-file read request with max_bytes guard",
+      "expect_ok": true,
+      "wire": {
+        "op": "read",
+        "path": "/home/dev/notes.md",
+        "max_bytes": 1048576
+      }
+    },
+    {
+      "name": "mkdir",
+      "description": "tunn_ssh_sftp_op mkdir request",
+      "expect_ok": true,
+      "wire": {
+        "op": "mkdir",
+        "path": "/home/dev/tmp"
+      }
+    },
+    {
+      "name": "rename",
+      "description": "tunn_ssh_sftp_op rename request",
+      "expect_ok": true,
+      "wire": {
+        "op": "rename",
+        "from": "/home/dev/a.txt",
+        "to": "/home/dev/b.txt"
+      }
+    },
+    {
+      "name": "delete_dir",
+      "description": "tunn_ssh_sftp_op delete directory request",
+      "expect_ok": true,
+      "wire": {
+        "op": "delete",
+        "path": "/home/dev/tmp",
+        "is_dir": true
+      }
+    }
+  ],
+  "ssh_sftp_op_replies": [
+    {
+      "name": "list_ok",
+      "description": "tunn_ssh_sftp_op list returned sorted entries without dot entries",
+      "expect_ok": true,
+      "wire": {
+        "entries": [
+          {
+            "name": "src",
+            "path": "/home/dev/src",
+            "kind": "directory",
+            "size": 4096,
+            "modified_ms": 1700000000000,
+            "permissions": 493
+          },
+          {
+            "name": "notes.md",
+            "path": "/home/dev/notes.md",
+            "kind": "file",
+            "size": 12,
+            "modified_ms": 1700000000000,
+            "permissions": 420
+          }
+        ]
+      }
+    },
+    {
+      "name": "stat_ok",
+      "description": "tunn_ssh_sftp_op stat returned single entry metadata",
+      "expect_ok": true,
+      "wire": {
+        "entry": {
+          "name": "notes.md",
+          "path": "/home/dev/notes.md",
+          "kind": "file",
+          "size": 12,
+          "modified_ms": 1700000000000,
+          "permissions": 420
+        }
+      }
+    },
+    {
+      "name": "stat_no_such_file",
+      "description": "tunn_ssh_sftp_op stat missing path maps to no_such_file",
+      "expect_ok": false,
+      "wire": {
+        "error": "no such file",
+        "code": "no_such_file"
+      }
+    },
+    {
+      "name": "stat_permission_denied",
+      "description": "tunn_ssh_sftp_op stat forbidden path maps to permission_denied",
+      "expect_ok": false,
+      "wire": {
+        "error": "permission denied",
+        "code": "permission_denied"
+      }
+    },
+    {
+      "name": "stat_sftp_failure",
+      "description": "tunn_ssh_sftp_op stat generic SFTP status failure maps to sftp_failure",
+      "expect_ok": false,
+      "wire": {
+        "error": "failure",
+        "code": "sftp_failure"
+      }
+    },
+    {
+      "name": "resolve_ok",
+      "description": "tunn_ssh_sftp_op resolve returned canonical path",
+      "expect_ok": true,
+      "wire": {
+        "path": "/home/dev"
+      }
+    },
+    {
+      "name": "read_ok",
+      "description": "tunn_ssh_sftp_op read returned base64 payload",
+      "expect_ok": true,
+      "wire": {
+        "data_b64": "aGVsbG8K"
+      }
+    },
+    {
+      "name": "read_too_large",
+      "description": "tunn_ssh_sftp_op read exceeded max_bytes guard",
+      "expect_ok": false,
+      "wire": {
+        "error": "sftp: file exceeds max_bytes (2048 \u003e 1024)",
+        "code": "too_large",
+        "bytes_read": 2048,
+        "max_bytes": 1024
+      }
+    },
+    {
+      "name": "mutation_ok",
+      "description": "tunn_ssh_sftp_op mkdir/rename/delete succeeded",
+      "expect_ok": true,
+      "wire": {
+        "ok": true
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_sftp_op rejected unknown sftp_id with session_closed",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_sftp_transfer_request": [
+    {
+      "name": "download_to_file",
+      "description": "tunn_ssh_sftp_transfer download_to_file request with max_bytes",
+      "expect_ok": true,
+      "wire": {
+        "op": "download_to_file",
+        "remote_path": "/home/dev/report.pdf",
+        "local_path": "/tmp/cache/report.pdf",
+        "max_bytes": 10485760
+      }
+    },
+    {
+      "name": "upload_from_file",
+      "description": "tunn_ssh_sftp_transfer upload_from_file request",
+      "expect_ok": true,
+      "wire": {
+        "op": "upload_from_file",
+        "remote_path": "/home/dev/upload.png",
+        "local_path": "/tmp/upload.png"
+      }
+    }
+  ],
+  "ssh_sftp_transfer_start": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_sftp_transfer returned transfer_id immediately",
+      "expect_ok": true,
+      "wire": {
+        "transfer_id": 9
+      }
+    },
+    {
+      "name": "error_invalid_request",
+      "description": "tunn_ssh_sftp_transfer rejected unsupported op with invalid_request",
+      "expect_ok": false,
+      "wire": {
+        "error": "sftp transfer: unsupported op \"unknown\"",
+        "code": "invalid_request"
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_sftp_transfer rejected unknown sftp_id with session_closed",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_sftp_transfer_events": [
+    {
+      "name": "progress",
+      "description": "Streaming transfer progress event with bytes and total",
+      "expect_ok": true,
+      "wire": {
+        "event": "progress",
+        "bytes": 65536,
+        "total": 204800
+      }
+    },
+    {
+      "name": "done",
+      "description": "Streaming transfer terminal done event with total bytes",
+      "expect_ok": true,
+      "wire": {
+        "event": "done",
+        "bytes": 204800
+      }
+    },
+    {
+      "name": "error_cancelled",
+      "description": "Streaming transfer cancelled via tunn_ssh_sftp_cancel",
+      "expect_ok": false,
+      "wire": {
+        "event": "error",
+        "code": "cancelled",
+        "error": "context canceled",
+        "bytes_read": 65536
+      }
+    },
+    {
+      "name": "error_too_large",
+      "description": "Download exceeded max_bytes guard with bytes_read and max_bytes",
+      "expect_ok": false,
+      "wire": {
+        "event": "error",
+        "code": "too_large",
+        "error": "sftp: file exceeds max_bytes (204800 \u003e 102400)",
+        "bytes_read": 204800,
+        "max_bytes": 102400
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "Transfer aborted when SFTP handle or SSH session closed",
+      "expect_ok": false,
+      "wire": {
+        "event": "error",
+        "code": "session_closed",
+        "error": "ssh: session closed"
+      }
+    }
   ]
 }

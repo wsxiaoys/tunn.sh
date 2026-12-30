@@ -229,4 +229,13 @@ func TestSSHConnectAndCtrlOpenDartRejectBadPortAndUninitializedAPI(t *testing.T)
 	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
 		t.Fatalf("sshCtrlOpenDart(port==0) = %v, want invalid_request", got)
 	}
+	got = decodeReply(t, sshSftpTransferDart(1, `{"op":"download_to_file","remote_path":"/a","local_path":"/b"}`, 0, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshSftpTransferDart(port==0) = %v, want invalid_request", got)
+	}
+	dartAPIInit.Store(false)
+	got = decodeReply(t, sshSftpTransferDart(1, `{"op":"download_to_file","remote_path":"/a","local_path":"/b"}`, 42, nil))
+	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshSftpTransferDart(uninitialized) = %v, want invalid_request", got)
+	}
 }

@@ -260,6 +260,28 @@ typedef TunnSshResizeNative =
       Int32,
     );
 typedef TunnSshResizeDart = int Function(int, int, int, int, int);
+typedef TunnSshSftpCancelNative = Void Function(Uint64);
+typedef TunnSshSftpCancelDart = void Function(int);
+typedef TunnSshSftpCloseNative = Void Function(Uint64);
+typedef TunnSshSftpCloseDart = void Function(int);
+typedef TunnSshSftpOpNative = Pointer<Utf8> Function(Uint64, Pointer<Utf8>);
+typedef TunnSshSftpOpDart = Pointer<Utf8> Function(int, Pointer<Utf8>);
+typedef TunnSshSftpOpenNative = Pointer<Utf8> Function(Uint64);
+typedef TunnSshSftpOpenDart = Pointer<Utf8> Function(int);
+typedef TunnSshSftpTransferNative =
+    Pointer<Utf8> Function(
+      Uint64,
+      Pointer<Utf8>,
+      Int64,
+      Pointer<Void>,
+    );
+typedef TunnSshSftpTransferDart =
+    Pointer<Utf8> Function(
+      int,
+      Pointer<Utf8>,
+      int,
+      Pointer<Void>,
+    );
 typedef TunnSshWriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
 typedef TunnSshWriteDart = int Function(int, Pointer<Uint8>, int);
 typedef TunnTunNotifyNetworkChangeNative =
@@ -546,6 +568,31 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnSshResizeNative, TunnSshResizeDart>('tunn_ssh_resize');
 
   TunnSshResizeDart? tryLookupTunnSshResize() => _tryLookup(lookupTunnSshResize);
+
+  TunnSshSftpCancelDart lookupTunnSshSftpCancel() =>
+      _lib.lookupFunction<TunnSshSftpCancelNative, TunnSshSftpCancelDart>('tunn_ssh_sftp_cancel');
+
+  TunnSshSftpCancelDart? tryLookupTunnSshSftpCancel() => _tryLookup(lookupTunnSshSftpCancel);
+
+  TunnSshSftpCloseDart lookupTunnSshSftpClose() =>
+      _lib.lookupFunction<TunnSshSftpCloseNative, TunnSshSftpCloseDart>('tunn_ssh_sftp_close');
+
+  TunnSshSftpCloseDart? tryLookupTunnSshSftpClose() => _tryLookup(lookupTunnSshSftpClose);
+
+  TunnSshSftpOpDart lookupTunnSshSftpOp() =>
+      _lib.lookupFunction<TunnSshSftpOpNative, TunnSshSftpOpDart>('tunn_ssh_sftp_op');
+
+  TunnSshSftpOpDart? tryLookupTunnSshSftpOp() => _tryLookup(lookupTunnSshSftpOp);
+
+  TunnSshSftpOpenDart lookupTunnSshSftpOpen() =>
+      _lib.lookupFunction<TunnSshSftpOpenNative, TunnSshSftpOpenDart>('tunn_ssh_sftp_open');
+
+  TunnSshSftpOpenDart? tryLookupTunnSshSftpOpen() => _tryLookup(lookupTunnSshSftpOpen);
+
+  TunnSshSftpTransferDart lookupTunnSshSftpTransfer() =>
+      _lib.lookupFunction<TunnSshSftpTransferNative, TunnSshSftpTransferDart>('tunn_ssh_sftp_transfer');
+
+  TunnSshSftpTransferDart? tryLookupTunnSshSftpTransfer() => _tryLookup(lookupTunnSshSftpTransfer);
 
   TunnSshWriteDart lookupTunnSshWrite() =>
       _lib.lookupFunction<TunnSshWriteNative, TunnSshWriteDart>('tunn_ssh_write');

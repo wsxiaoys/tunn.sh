@@ -311,6 +311,24 @@ func sshCtrlOpenDart(id uint64, dartPort int64, dartAPI unsafe.Pointer) string {
 	)
 }
 
+// sshSftpTransferDart is the testable Go implementation behind
+// tunn_ssh_sftp_transfer.
+func sshSftpTransferDart(sftpID uint64, reqJSON string, dartPort int64, dartAPI unsafe.Pointer) string {
+	if dartPort == 0 {
+		return sshSftpErrorJSON(sshErrInvalidRequest, errors.New("sftp transfer: invalid port"))
+	}
+	if dartAPI != nil {
+		if err := initDartAPI(dartAPI); err != nil {
+			return sshSftpErrorJSON(sshErrInvalidRequest, err)
+		}
+	} else if !dartAPIReady() {
+		return sshSftpErrorJSON(sshErrInvalidRequest, errors.New("sftp transfer: dart api not initialized"))
+	}
+	return sshSftpTransfer(sftpID, reqJSON, func(msg string) bool {
+		return postDartString(dartPort, msg)
+	})
+}
+
 // postDartString posts msg as a Dart_CObject string to the given Dart SendPort.
 // Dart_PostCObject copies the string synchronously before returning.
 func postDartString(port int64, msg string) bool {
