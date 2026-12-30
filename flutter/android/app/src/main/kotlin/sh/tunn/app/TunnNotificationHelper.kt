@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -247,34 +248,34 @@ object TunnNotificationHelper {
         }
     }
 
+    private inline fun cancelDeliveredNotificationsMatching(
+        context: Context,
+        predicate: (StatusBarNotification) -> Boolean,
+    ) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        val active = runCatching { nm.activeNotifications }.getOrNull() ?: return
+        for (sbn in active) {
+            if (!isLiveSummaryNotification(sbn.tag, sbn.id) && predicate(sbn)) {
+                nm.cancel(sbn.tag, sbn.id)
+            }
+        }
+    }
+
     fun clearDeliveredNotifications(
         context: Context,
         node: String?,
         tab: String?,
     ) {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            ?: return
         val normalizedNode = node?.takeIf { it.isNotEmpty() }
         val normalizedTab = tab?.takeIf { it.isNotEmpty() }
-
-        if (normalizedNode == null && normalizedTab == null) {
-            val active = runCatching { nm.activeNotifications }.getOrNull() ?: return
-            for (sbn in active) {
-                if (isLiveSummaryNotification(sbn.tag, sbn.id)) continue
-                nm.cancel(sbn.tag, sbn.id)
-            }
-            return
-        }
-
-        val active = runCatching { nm.activeNotifications }.getOrNull() ?: return
-        for (sbn in active) {
-            if (isLiveSummaryNotification(sbn.tag, sbn.id)) continue
-            val extras = sbn.notification.extras
+        cancelDeliveredNotificationsMatching(context) { sbn ->
+            if (normalizedNode == null && normalizedTab == null) return@cancelDeliveredNotificationsMatching true
+            val extras = sbn.notification?.extras
             val targetNode = extras?.getString(NOTIF_EXTRA_NODE)
             val targetTab = extras?.getString(NOTIF_EXTRA_TAB)
             val tag = sbn.tag ?: ""
-
-            val matches = when {
+            when {
                 normalizedNode != null && normalizedTab != null ->
                     (targetNode == normalizedNode && targetTab == normalizedTab) ||
                         tag == "$normalizedNode:$normalizedTab"
@@ -282,13 +283,7 @@ object TunnNotificationHelper {
                     targetNode == normalizedNode ||
                         tag.startsWith("$normalizedNode:") ||
                         tag == "fallback:$normalizedNode"
-                normalizedTab != null ->
-                    targetTab == normalizedTab
-                else -> false
-            }
-
-            if (matches) {
-                nm.cancel(sbn.tag, sbn.id)
+                else -> targetTab == normalizedTab
             }
         }
     }
@@ -297,21 +292,14 @@ object TunnNotificationHelper {
         context: Context,
         dismiss: PushAlertDismiss,
     ) {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            ?: return
-        val active = runCatching { nm.activeNotifications }.getOrNull() ?: return
-        for (sbn in active) {
-            if (isLiveSummaryNotification(sbn.tag, sbn.id)) continue
-            val extras = sbn.notification.extras
-            if (deliveredNotificationMatchesDismiss(
-                    notifId = extras?.getString(NOTIF_EXTRA_ID),
-                    notifRoom = extras?.getString(NOTIF_EXTRA_ROOM),
-                    notifNode = extras?.getString(NOTIF_EXTRA_NODE),
-                    dismiss = dismiss,
-                )
-            ) {
-                nm.cancel(sbn.tag, sbn.id)
-            }
+        cancelDeliveredNotificationsMatching(context) { sbn ->
+            val extras = sbn.notification?.extras
+            deliveredNotificationMatchesDismiss(
+                notifId = extras?.getString(NOTIF_EXTRA_ID),
+                notifRoom = extras?.getString(NOTIF_EXTRA_ROOM),
+                notifNode = extras?.getString(NOTIF_EXTRA_NODE),
+                dismiss = dismiss,
+            )
         }
     }
 
@@ -322,23 +310,16 @@ object TunnNotificationHelper {
         activeAlertIds: Set<String>,
     ) {
         if (roomId.isEmpty() || onlineNodes.isEmpty()) return
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            ?: return
-        val active = runCatching { nm.activeNotifications }.getOrNull() ?: return
-        for (sbn in active) {
-            if (isLiveSummaryNotification(sbn.tag, sbn.id)) continue
-            val extras = sbn.notification.extras
-            if (deliveredNotificationShouldRemoveForRoomReconcile(
-                    notifId = extras?.getString(NOTIF_EXTRA_ID),
-                    notifRoom = extras?.getString(NOTIF_EXTRA_ROOM),
-                    notifNode = extras?.getString(NOTIF_EXTRA_NODE),
-                    roomId = roomId,
-                    onlineNodes = onlineNodes,
-                    activeAlertIds = activeAlertIds,
-                )
-            ) {
-                nm.cancel(sbn.tag, sbn.id)
-            }
+        cancelDeliveredNotificationsMatching(context) { sbn ->
+            val extras = sbn.notification?.extras
+            deliveredNotificationShouldRemoveForRoomReconcile(
+                notifId = extras?.getString(NOTIF_EXTRA_ID),
+                notifRoom = extras?.getString(NOTIF_EXTRA_ROOM),
+                notifNode = extras?.getString(NOTIF_EXTRA_NODE),
+                roomId = roomId,
+                onlineNodes = onlineNodes,
+                activeAlertIds = activeAlertIds,
+            )
         }
     }
 

@@ -45,17 +45,17 @@ class PushKeyStoreTest {
         val store = PushKeyStore(backend, FakePushStoreCipher())
 
         assertTrue(store.setLiveActivityEnabled(true))
-        assertTrue(store.enqueueAlert(makeAlert("a3", 3_000L)))
-        assertTrue(store.enqueueAlert(makeAlert("a2b", 2_000L)))
-        assertTrue(store.enqueueAlert(makeAlert("a1", 1_000L)))
-        assertTrue(store.enqueueAlert(makeAlert("a2a", 2_000L)))
+        assertEquals(EnqueueAlertResult.ENQUEUED, store.enqueueAlertIfNotDismissed(makeAlert("a3", 3_000L)))
+        assertEquals(EnqueueAlertResult.ENQUEUED, store.enqueueAlertIfNotDismissed(makeAlert("a2b", 2_000L)))
+        assertEquals(EnqueueAlertResult.ENQUEUED, store.enqueueAlertIfNotDismissed(makeAlert("a1", 1_000L)))
+        assertEquals(EnqueueAlertResult.ENQUEUED, store.enqueueAlertIfNotDismissed(makeAlert("a2a", 2_000L)))
 
         val drained = store.drainAll()
         assertEquals(listOf("a1", "a2a", "a2b", "a3"), drained.map { it.id })
         assertTrue(store.drainAll().isEmpty())
         assertTrue("drainAll must not delete unrelated keys", store.isLiveActivityEnabled())
 
-        assertTrue(store.enqueueAlertIfNotDismissed(makeAlert("a1", 4_000L)))
+        assertEquals(EnqueueAlertResult.ENQUEUED, store.enqueueAlertIfNotDismissed(makeAlert("a1", 4_000L)))
         assertEquals(listOf("a1"), store.drainAll().map { it.id })
     }
 
@@ -66,11 +66,12 @@ class PushKeyStoreTest {
         val maxItems = 5
 
         for (i in 0 until maxItems + 5) {
-            assertTrue(
-                store.enqueueAlert(
+            assertEquals(
+                EnqueueAlertResult.ENQUEUED,
+                store.enqueueAlertIfNotDismissed(
                     makeAlert("alert-$i", 1_000L * (i + 1)),
                     maxItems = maxItems,
-                )
+                ),
             )
         }
 
@@ -87,15 +88,18 @@ class PushKeyStoreTest {
         val backend = InMemoryPushStoreBackend()
         val store = PushKeyStore(backend, FakePushStoreCipher())
 
-        assertTrue(store.enqueueAlert(makeAlert("a1", 1_000L)))
+        assertEquals(EnqueueAlertResult.ENQUEUED, store.enqueueAlertIfNotDismissed(makeAlert("a1", 1_000L)))
         assertTrue(store.recordDismissAndRemoveAlert(makeDismissed("a1", 2_000L)))
 
         assertTrue(store.containsDismissed("a1", node = "workstation-a", room = "room-1"))
         assertFalse(store.containsDismissed("a1", node = "other-node", room = "room-1"))
-        assertFalse(store.enqueueAlertIfNotDismissed(makeAlert("a1", 3_000L)))
+        assertEquals(
+            EnqueueAlertResult.ALREADY_DISMISSED,
+            store.enqueueAlertIfNotDismissed(makeAlert("a1", 3_000L)),
+        )
         assertTrue(store.drainAll().isEmpty())
 
-        assertTrue(store.enqueueDismissed(makeDismissed("a2", 1_500L)))
+        assertTrue(store.recordDismissAndRemoveAlert(makeDismissed("a2", 1_500L)))
         assertTrue(store.removeDismissed("a1", node = "workstation-a", room = "room-1"))
         assertFalse(store.containsDismissed("a1"))
 
@@ -103,7 +107,7 @@ class PushKeyStoreTest {
         assertEquals(listOf("a2"), drainedDismissed.map { it.id })
         assertTrue(store.drainAllDismissed().isEmpty())
 
-        assertTrue(store.enqueueAlertIfNotDismissed(makeAlert("a1", 4_000L)))
+        assertEquals(EnqueueAlertResult.ENQUEUED, store.enqueueAlertIfNotDismissed(makeAlert("a1", 4_000L)))
         assertEquals(listOf("a1"), store.drainAll().map { it.id })
     }
 
@@ -112,11 +116,54 @@ class PushKeyStoreTest {
         val backend = InMemoryPushStoreBackend()
         val store = PushKeyStore(backend, FakePushStoreCipher())
 
-        assertFalse(store.enqueueAlert(makeAlert("", 1_000L)))
-        assertFalse(store.enqueueAlertIfNotDismissed(makeAlert("", 1_000L)))
-        assertFalse(store.enqueueDismissed(makeDismissed("", 1_000L)))
-        assertFalse(store.removeAlert(""))
+        assertEquals(
+            EnqueueAlertResult.PERSIST_FAILED,
+            store.enqueueAlertIfNotDismissed(makeAlert("", 1_000L)),
+        )
+        assertFalse(store.recordDismissAndRemoveAlert(makeDismissed("", 1_000L)))
+        assertFalse(store.containsDismissed(""))
+        assertFalse(store.removeDismissed(""))
         assertTrue(backend.allKeys().isEmpty())
+    }
+
+    @Test
+    fun enqueueAlertIfNotDismissedReturnsPersistFailedOnEncryptOrWriteError() {
+        val backend = InMemoryPushStoreBackend()
+        val failingEncryptCipher = object : PushStoreCipher {
+            private val delegate = FakePushStoreCipher()
+            var failEncrypt = false
+
+            override fun encrypt(plaintext: ByteArray): String? =
+                if (failEncrypt) null else delegate.encrypt(plaintext)
+
+            override fun decrypt(encoded: String): DecryptResult = delegate.decrypt(encoded)
+        }
+        val store = PushKeyStore(backend, failingEncryptCipher)
+
+        // Seed a tombstone while encryption works, then fail encryption.
+        assertTrue(store.recordDismissAndRemoveAlert(makeDismissed("dismissed-1", 1_000L)))
+        failingEncryptCipher.failEncrypt = true
+
+        assertEquals(
+            EnqueueAlertResult.ALREADY_DISMISSED,
+            store.enqueueAlertIfNotDismissed(makeAlert("dismissed-1", 2_000L)),
+        )
+        assertEquals(
+            EnqueueAlertResult.PERSIST_FAILED,
+            store.enqueueAlertIfNotDismissed(makeAlert("fresh-1", 2_000L)),
+        )
+        assertTrue(store.drainAll().isEmpty())
+
+        // Backend putString failure must also return PERSIST_FAILED.
+        val failingWriteBackend = object : PushStoreBackend by InMemoryPushStoreBackend() {
+            override fun putString(key: String, value: String): Boolean = false
+        }
+        val writeFailStore = PushKeyStore(failingWriteBackend, FakePushStoreCipher())
+        assertEquals(
+            EnqueueAlertResult.PERSIST_FAILED,
+            writeFailStore.enqueueAlertIfNotDismissed(makeAlert("fresh-2", 3_000L)),
+        )
+        assertTrue(writeFailStore.drainAll().isEmpty())
     }
 
     @Test
@@ -137,7 +184,7 @@ class PushKeyStoreTest {
         assertEquals(keychain, store.readKeychain())
 
         assertFalse(store.writeKeychainData(ByteArray(0)))
-        assertTrue(store.clearKeychain())
+        assertTrue(store.clearSharedPushData())
         assertNull(store.readKeychainData())
         assertNull(store.readKeychain())
     }
@@ -185,6 +232,16 @@ class PushKeyStoreTest {
             DecryptResult.PermanentFailure,
             AndroidKeystoreCipher.classifyDecryptError(RuntimeException("wrapped", AEADBadTagException("bad"))),
         )
+        assertTrue(
+            AndroidKeystoreCipher.isPermanentKeyInvalidation(
+                RuntimeException("wrapped", InvalidKeyException("invalid")),
+            ),
+        )
+        assertFalse(
+            AndroidKeystoreCipher.isPermanentKeyInvalidation(
+                RuntimeException("wrapped", AEADBadTagException("bad")),
+            ),
+        )
         assertSame(
             DecryptResult.TransientFailure,
             AndroidKeystoreCipher.classifyDecryptError(IllegalStateException("binder busy")),
@@ -202,31 +259,15 @@ class PushKeyStoreTest {
 
         assertTrue(store.writeKeychainData("secret".toByteArray(Charsets.UTF_8)))
         assertTrue(store.setLiveActivityEnabled(true))
-        assertTrue(store.enqueueAlert(makeAlert("a1", 1_000L)))
-        assertTrue(store.enqueueDismissed(makeDismissed("d1", 2_000L)))
+        assertTrue(store.acceptLiveSummaryTimestamp(1_700_000_000L))
+        assertEquals(EnqueueAlertResult.ENQUEUED, store.enqueueAlertIfNotDismissed(makeAlert("a1", 1_000L)))
+        assertTrue(store.recordDismissAndRemoveAlert(makeDismissed("d1", 2_000L)))
 
         assertTrue(store.clearSharedPushData())
         assertNull(store.readKeychainData())
+        assertNull(store.lastLiveSummaryTimestamp())
         assertTrue(store.drainAll().isEmpty())
         assertTrue(store.drainAllDismissed().isEmpty())
         assertTrue("clearSharedPushData must preserve liveActivityEnabled", store.isLiveActivityEnabled())
-    }
-
-    @Test
-    fun clearAllRemovesTheKeychainLiveActivityFlagAndBothQueues() {
-        val backend = InMemoryPushStoreBackend()
-        val store = PushKeyStore(backend, FakePushStoreCipher())
-
-        assertTrue(store.writeKeychainData("secret".toByteArray(Charsets.UTF_8)))
-        assertTrue(store.setLiveActivityEnabled(true))
-        assertTrue(store.enqueueAlert(makeAlert("a1", 1_000L)))
-        assertTrue(store.enqueueDismissed(makeDismissed("d1", 2_000L)))
-
-        assertTrue(store.clearAll())
-        assertNull(store.readKeychainData())
-        assertFalse(store.isLiveActivityEnabled())
-        assertTrue(store.drainAll().isEmpty())
-        assertTrue(store.drainAllDismissed().isEmpty())
-        assertTrue(backend.allKeys().isEmpty())
     }
 }
