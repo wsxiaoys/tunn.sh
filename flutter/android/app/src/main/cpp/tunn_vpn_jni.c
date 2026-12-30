@@ -519,10 +519,17 @@ Java_sh_tunn_app_TunnVpnNative_nativeClearHardwareCallbacks(JNIEnv *env, jobject
 }
 
 JNIEXPORT jstring JNICALL
-Java_sh_tunn_app_TunnVpnNative_nativeStart(
-    JNIEnv *env, jobject thiz, jint fd, jint mtu,
-    jstring j_relay, jstring j_key_pem, jstring j_host_key_line, jstring j_nodes_json,
-    jstring j_exit_node, jstring j_route_policy, jstring j_upstream_dns) {
+Java_sh_tunn_app_TunnVpnNative_nativeNetworkConfig(JNIEnv *env, jobject thiz) {
+    (void)thiz;
+    if (!ensure_libtunn()) {
+        return libtunn_unavailable_json(env);
+    }
+    return take_go_json(env, g_ffi.tunn_tun_network_config());
+}
+
+JNIEXPORT jstring JNICALL
+Java_sh_tunn_app_TunnVpnNative_nativeStartJson(
+    JNIEnv *env, jobject thiz, jint fd, jstring j_key_pem, jstring j_config_json) {
     (void)thiz;
     if (!ensure_libtunn()) {
         if (fd >= 0) {
@@ -531,28 +538,20 @@ Java_sh_tunn_app_TunnVpnNative_nativeStart(
         return libtunn_unavailable_json(env);
     }
 
-    jstring j_args[7] = {
-        j_relay, j_key_pem, j_host_key_line, j_nodes_json,
-        j_exit_node, j_route_policy, j_upstream_dns,
-    };
-    const char *c_args[7] = {NULL};
-    bool ok = true;
-    for (size_t i = 0; i < 7 && ok; i++) {
-        ok = borrow_utf(env, j_args[i], &c_args[i]);
-    }
+    const char *key_pem = NULL;
+    const char *config_json = NULL;
+    bool ok = borrow_utf(env, j_key_pem, &key_pem)
+        && borrow_utf(env, j_config_json, &config_json);
 
     char *raw = NULL;
     if (ok) {
-        raw = g_ffi.tunn_tun_start(
-            (int)fd, (int)mtu,
-            c_args[0], c_args[1], c_args[2], c_args[3], c_args[4], c_args[5], c_args[6]);
+        raw = g_ffi.tunn_tun_start_json((int)fd, key_pem, config_json);
     } else if (fd >= 0) {
         close((int)fd);
     }
 
-    for (size_t i = 0; i < 7; i++) {
-        release_utf(env, j_args[i], c_args[i]);
-    }
+    release_utf(env, j_key_pem, key_pem);
+    release_utf(env, j_config_json, config_json);
     return ok ? take_go_json(env, raw) : NULL;
 }
 

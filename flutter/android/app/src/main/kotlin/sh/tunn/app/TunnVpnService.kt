@@ -20,14 +20,6 @@ import androidx.core.app.NotificationCompat
 import java.net.InetAddress
 
 /**
- * An IPv4 CIDR block (`address/prefixLength`) used for VPN route configuration.
- */
-internal data class Ipv4Cidr(
-    val address: String,
-    val prefixLength: Int,
-)
-
-/**
  * Tracks underlying physical (non-VPN) Android networks and invokes [onRoam]
  * whenever the active physical network switches (e.g. Wi-Fi <-> Cellular),
  * recovers after losing all physical connectivity, or changes link addresses.
@@ -245,48 +237,27 @@ open class TunnVpnService : VpnService() {
         const val NOTIFICATION_CHANNEL_NAME = "System VPN"
         const val NOTIFICATION_ID = 0x54554E56
 
-        // Matches Go's internal/tun.DefaultMTU (1360) for safe compatibility across
-        // Android OEM kernels and mobile links. iOS PacketTunnelProvider overrides
-        // this to 4064 specifically to cut utun syscalls under iOS's strict 50 MiB
-        // NetworkExtension memory budget.
-        const val VPN_MTU = 1360
-        const val VPN_ADDRESS = "198.18.0.2"
-        const val VPN_PREFIX_LENGTH = 15
-        const val VPN_DNS = "198.18.0.1"
-
         /**
-         * Local/private IPv4 subnets excluded from the VPN tunnel, matching iOS
-         * `PacketTunnelProvider.buildNetworkSettings()`.
-         */
-        internal val EXCLUDED_IPV4_ROUTES: List<Ipv4Cidr> = listOf(
-            Ipv4Cidr("10.0.0.0", 8),
-            Ipv4Cidr("172.16.0.0", 12),
-            Ipv4Cidr("192.168.0.0", 16),
-            Ipv4Cidr("127.0.0.0", 8),
-            Ipv4Cidr("169.254.0.0", 16),
-        )
-
-        /**
-         * Configures IPv4 routes on [builder] so all public traffic (plus the
-         * `198.18.0.0/15` Fake-IP & virtual DNS range) enters the TUN while
-         * [EXCLUDED_IPV4_ROUTES] bypass it directly to the local LAN/loopback.
+         * Configures IPv4 routes on [builder] from Go's authoritative
+         * [TunnVpnNetworkConfig].
          *
          * Uses [VpnService.Builder.excludeRoute] on Android 13+ (API 33+) and
-         * the exact minimal split-route complement on Android 7-12 (API 24-32).
+         * Go's precomputed split-route complement on Android 7-12 (API 24-32).
          */
         internal fun configureRoutes(
             builder: Builder,
+            config: TunnVpnNetworkConfig,
             sdkInt: Int = Build.VERSION.SDK_INT,
         ) {
             if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
                 builder.addRoute("0.0.0.0", 0)
-                for (cidr in EXCLUDED_IPV4_ROUTES) {
+                for (cidr in config.excludedIpv4Cidrs) {
                     builder.excludeRoute(
                         IpPrefix(InetAddress.getByName(cidr.address), cidr.prefixLength),
                     )
                 }
             } else {
-                for (cidr in computeIncludedIpv4Routes(EXCLUDED_IPV4_ROUTES)) {
+                for (cidr in config.includedIpv4Cidrs) {
                     builder.addRoute(cidr.address, cidr.prefixLength)
                 }
             }
@@ -311,8 +282,8 @@ open class TunnVpnService : VpnService() {
         }
 
         /**
-         * Applies TUN interface parameters, routes, and meteredness settings to
-         * [builder] before [Builder.establish].
+         * Applies TUN interface parameters from Go's [config], routes, and
+         * meteredness settings to [builder] before [Builder.establish].
          *
          * Intentionally leaves `setUnderlyingNetworks` unset (default `null`)
          * so Android inherits meteredness from the active physical network, and
@@ -322,95 +293,17 @@ open class TunnVpnService : VpnService() {
          */
         internal fun configureTunBuilder(
             builder: Builder,
+            config: TunnVpnNetworkConfig,
             sdkInt: Int = Build.VERSION.SDK_INT,
         ): Builder {
             builder.setSession("tunn.sh")
-            builder.setMtu(VPN_MTU)
-            builder.addAddress(VPN_ADDRESS, VPN_PREFIX_LENGTH)
-            builder.addDnsServer(VPN_DNS)
+            builder.setMtu(config.mtu)
+            builder.addAddress(config.localAddress, config.prefixLength)
+            builder.addDnsServer(config.dnsAddress)
             builder.setBlocking(false)
-            configureRoutes(builder, sdkInt)
+            configureRoutes(builder, config, sdkInt)
             configureMetered(builder, sdkInt)
             return builder
-        }
-
-        /**
-         * Computes the minimal, sorted, non-overlapping list of IPv4 CIDRs
-         * covering `0.0.0.0/0` minus [excluded].
-         */
-        internal fun computeIncludedIpv4Routes(
-            excluded: List<Ipv4Cidr> = EXCLUDED_IPV4_ROUTES,
-        ): List<Ipv4Cidr> {
-            val maxAddr = 0xFFFFFFFFL
-            val intervals = excluded
-                .map { cidr ->
-                    val prefix = cidr.prefixLength.coerceIn(0, 32)
-                    val base = ipv4ToLong(cidr.address)
-                    val mask = if (prefix == 0) 0L else (maxAddr shl (32 - prefix)) and maxAddr
-                    val start = base and mask
-                    val size = 1L shl (32 - prefix)
-                    start to (start + size - 1L)
-                }
-                .sortedBy { it.first }
-
-            val merged = ArrayList<Pair<Long, Long>>(intervals.size)
-            for ((start, end) in intervals) {
-                if (merged.isEmpty() || start > merged.last().second + 1L) {
-                    merged.add(start to end)
-                } else {
-                    val prev = merged.removeAt(merged.lastIndex)
-                    merged.add(prev.first to maxOf(prev.second, end))
-                }
-            }
-
-            val included = ArrayList<Ipv4Cidr>()
-            var cursor = 0L
-            for ((exStart, exEnd) in merged) {
-                if (cursor < exStart) {
-                    appendRangeAsCidrs(included, cursor, exStart - 1L)
-                }
-                cursor = exEnd + 1L
-            }
-            if (cursor <= maxAddr) {
-                appendRangeAsCidrs(included, cursor, maxAddr)
-            }
-            return included
-        }
-
-        private fun appendRangeAsCidrs(out: MutableList<Ipv4Cidr>, rangeStart: Long, rangeEnd: Long) {
-            var cur = rangeStart
-            while (cur <= rangeEnd) {
-                val remaining = rangeEnd - cur + 1L
-                val maxAligned = if (cur == 0L) 1L shl 32 else cur and -cur
-                var blockSize = maxAligned
-                while (blockSize > remaining) {
-                    blockSize = blockSize ushr 1
-                }
-                val trailingZeros = java.lang.Long.numberOfTrailingZeros(blockSize)
-                val prefixLen = 32 - trailingZeros
-                out.add(Ipv4Cidr(longToIpv4(cur), prefixLen))
-                cur += blockSize
-            }
-        }
-
-        internal fun ipv4ToLong(address: String): Long {
-            val parts = address.split('.')
-            require(parts.size == 4) { "Invalid IPv4 address: $address" }
-            var value = 0L
-            for (part in parts) {
-                val octet = part.toInt()
-                require(octet in 0..255) { "Invalid IPv4 octet in: $address" }
-                value = (value shl 8) or octet.toLong()
-            }
-            return value
-        }
-
-        internal fun longToIpv4(value: Long): String {
-            val b0 = (value ushr 24) and 0xFF
-            val b1 = (value ushr 16) and 0xFF
-            val b2 = (value ushr 8) and 0xFF
-            val b3 = value and 0xFF
-            return "$b0.$b1.$b2.$b3"
         }
 
         /**
@@ -451,9 +344,13 @@ open class TunnVpnService : VpnService() {
         }
 
         /**
-         * Reads DNS resolvers from the active physical (non-VPN) Android network
-         * via [ConnectivityManager.getLinkProperties]. Call BEFORE [establishTun]
-         * so the VPN interface's own virtual DNS IP ([VPN_DNS]) is never selected.
+         * Reads raw DNS resolver literals from the active physical (non-VPN)
+         * Android network via [ConnectivityManager.getLinkProperties] and joins
+         * them with commas for Go's `tunn_tun_start_json` (`sanitizeOSUpstreamDNS`
+         * handles filtering, deduplication, formatting, and fallback).
+         *
+         * Call BEFORE [establishTun] so physical Wi-Fi/Cellular resolvers are
+         * captured before the VPN interface comes up.
          */
         @Suppress("DEPRECATION")
         internal fun detectSystemUpstreamDNS(context: Context): String {
@@ -483,50 +380,9 @@ open class TunnVpnService : VpnService() {
                         ?.let { servers.addAll(it) }
                 }
             }
-            return formatUpstreamDNS(servers, tunnelDNSIP = VPN_DNS)
-        }
-
-        /**
-         * Normalizes and filters physical-network DNS [InetAddress] entries for
-         * `tunn_tun_start`, skipping [tunnelDNSIP], Fake-IP (`198.18.0.0/15`),
-         * loopback, unspecified, link-local, and multicast addresses. Appends
-         * `"default"` when non-empty so Go's dual-stack policy defaults remain
-         * available as fallbacks across network roams.
-         */
-        internal fun formatUpstreamDNS(
-            rawServers: List<InetAddress>,
-            tunnelDNSIP: String = VPN_DNS,
-        ): String {
-            val trimmedTunnelDNS = tunnelDNSIP.trim()
-            val out = LinkedHashSet<String>()
-            for (addr in rawServers) {
-                if (addr.isAnyLocalAddress ||
-                    addr.isLoopbackAddress ||
-                    addr.isLinkLocalAddress ||
-                    addr.isMulticastAddress
-                ) {
-                    continue
-                }
-                val bytes = addr.address ?: continue
-                val host = addr.hostAddress?.substringBefore('%')?.trim() ?: continue
-                if (host.isEmpty() || host == trimmedTunnelDNS) continue
-                when (bytes.size) {
-                    4 -> {
-                        val b0 = bytes[0].toInt() and 0xff
-                        val b1 = bytes[1].toInt() and 0xff
-                        // Skip 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 198.18.0.0/15, >=224.0.0.0
-                        if (b0 == 0 || b0 == 127 || b0 >= 224) continue
-                        if (b0 == 169 && b1 == 254) continue
-                        if (b0 == 198 && (b1 and 0xfe) == 18) continue
-                        out.add("$host:53")
-                    }
-                    16 -> {
-                        out.add("[$host]:53")
-                    }
-                }
-            }
-            if (out.isEmpty()) return ""
-            return (out + "default").joinToString(",")
+            return servers
+                .mapNotNull { it.hostAddress?.trim()?.takeIf(String::isNotEmpty) }
+                .joinToString(",")
         }
     }
 
@@ -553,8 +409,8 @@ open class TunnVpnService : VpnService() {
         super.onDestroy()
     }
 
-    internal fun establishTun(): ParcelFileDescriptor? {
-        val builder = configureTunBuilder(Builder())
+    internal open fun establishTun(config: TunnVpnNetworkConfig): ParcelFileDescriptor? {
+        val builder = configureTunBuilder(Builder(), config)
         return builder.establish()
     }
 

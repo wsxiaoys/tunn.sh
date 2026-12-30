@@ -1,6 +1,7 @@
 package sh.tunn.app
 
 import android.os.ParcelFileDescriptor
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -83,6 +84,7 @@ class TunnVpnRuntimePbtTest {
         var nextStartThrows = false
         var nextStartForegroundThrows = false
         var nextProtectSucceeds = true
+        var nextNetworkConfigSucceeds = true
         var nextSetExitSucceeds = true
         var nextSetExitThrows = false
         var nextStatusThrows = false
@@ -91,7 +93,7 @@ class TunnVpnRuntimePbtTest {
         var activeServiceAlive = false
         var sawRequestStart = false
 
-        fun makeTrackedService(): TunnVpnService = makeService {
+        fun makeTrackedService(): TunnVpnService = makeService { _ ->
             if (nextEstablishReturnsNull) {
                 null
             } else {
@@ -108,16 +110,29 @@ class TunnVpnRuntimePbtTest {
         var currentService = makeTrackedService()
 
         nativeApi.onRegisterProtect = { nextProtectSucceeds }
-        nativeApi.onStart = { fd, _, _, _, _, _, exitNode, _, _ ->
+        nativeApi.onNetworkConfig = {
+            if (nextNetworkConfigSucceeds) DEFAULT_TEST_NETWORK_CONFIG_JSON
+            else """{"error":"networkConfig unavailable"}"""
+        }
+        nativeApi.onStartJson = { fd, _, configJSON ->
             consumedFds.add(fd)
             if (nextStartThrows) throw RuntimeException("JNI start boom")
             if (!nextStartSucceeds) {
                 """{"error":"dial failed"}"""
             } else {
+                val cfg = JSONObject(configJSON)
+                val exitNode = cfg.optString("exit_node", "")
+                val policy = cfg.optString("route_policy", "")
                 val id = "tun-$seed-${nextTunSeq.incrementAndGet()}"
                 liveTunIds.add(id)
                 val status = if (exitNode.isEmpty()) "" else "direct-wan"
-                """{"id":"$id","node":"$exitNode","status":"$status"}"""
+                JSONObject()
+                    .put("ok", true)
+                    .put("id", id)
+                    .put("node", exitNode)
+                    .put("status", status)
+                    .put("policy", policy)
+                    .toString()
             }
         }
         nativeApi.onStop = { id ->
@@ -181,6 +196,7 @@ class TunnVpnRuntimePbtTest {
                 1 -> {
                     nextEstablishReturnsNull = rng.nextInt(5) == 0
                     nextProtectSucceeds = rng.nextInt(6) != 0
+                    nextNetworkConfigSucceeds = rng.nextInt(8) != 0
                     nextStartSucceeds = rng.nextInt(4) != 0
                     nextStartThrows = rng.nextInt(6) == 0
                     if (!activeServiceAlive) {
@@ -278,6 +294,7 @@ class TunnVpnRuntimePbtTest {
             }
             nextEstablishReturnsNull = false
             nextProtectSucceeds = true
+            nextNetworkConfigSucceeds = true
             nextStartSucceeds = true
             nextStartThrows = false
             trace.add("drain: deliver pending onServiceStart")
@@ -373,9 +390,10 @@ class TunnVpnRuntimePbtTest {
             val stoppedTunIds = mutableSetOf<String>()
             var throwOnStartForeground = false
 
-            nativeApi.onStart = { _, _, _, _, _, _, exitNode, _, _ ->
+            nativeApi.onStartJson = { _, _, configJSON ->
+                val exitNode = JSONObject(configJSON).optString("exit_node", "")
                 liveTunIds.add("tun-1")
-                """{"id":"tun-1","node":"$exitNode","status":"direct-wan"}"""
+                """{"ok":true,"id":"tun-1","node":"$exitNode","status":"direct-wan","policy":"all"}"""
             }
             nativeApi.onStop = { id ->
                 assertFalse("double-stop of $id", stoppedTunIds.contains(id))
@@ -434,7 +452,7 @@ class TunnVpnRuntimePbtTest {
     fun nativeStartThrowingRuntimeExceptionFailsCallbackOnceAndCleansUp() =
         withVpnRuntimeHarness(queued = true) {
             val svc = makeService(fd = 99)
-            nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+            nativeApi.onStartJson = { _, _, _ ->
                 throw RuntimeException("JNI nativeStart failed")
             }
 
@@ -471,9 +489,10 @@ class TunnVpnRuntimePbtTest {
             val svc = makeService(fd = 77)
             val liveTunIds = linkedSetOf<String>()
 
-            nativeApi.onStart = { _, _, _, _, _, _, exitNode, _, _ ->
+            nativeApi.onStartJson = { _, _, configJSON ->
+                val exitNode = JSONObject(configJSON).optString("exit_node", "")
                 liveTunIds.add("tun-rpc")
-                """{"id":"tun-rpc","node":"$exitNode","status":"direct-wan"}"""
+                """{"ok":true,"id":"tun-rpc","node":"$exitNode","status":"direct-wan","policy":"all"}"""
             }
             nativeApi.onStop = { id ->
                 liveTunIds.remove(id)
