@@ -1315,6 +1315,131 @@ func TestRelayExecSetupTimeoutDropsStalledConnAndRetries(t *testing.T) {
 	}
 }
 
+type blackholeWriteConn struct {
+	net.Conn
+	block   atomic.Bool
+	blocked chan struct{}
+	once    sync.Once
+	release chan struct{}
+	relOnce sync.Once
+}
+
+func (c *blackholeWriteConn) Write(p []byte) (int, error) {
+	if c.block.Load() {
+		c.once.Do(func() { close(c.blocked) })
+		<-c.release
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blackholeWriteConn) Close() error {
+	c.relOnce.Do(func() { close(c.release) })
+	return c.Conn.Close()
+}
+
+// TestRelayExecStartTimeoutBlackholeWithActiveSiblingDoesNotStall proves that
+// when startPooledCmd hits watchSetupTimeout on a blackholed pooled connection
+// kept open by an active sibling stream (activeRefs > 0, ctx.Err() == nil),
+// relayExecWithHostKey closes sess asynchronously instead of stalling
+// synchronously on sess.Close(), retires the stalled connection without
+// dropping the sibling stream, and retries cleanly on a fresh connection.
+func TestRelayExecStartTimeoutBlackholeWithActiveSiblingDoesNotStall(t *testing.T) {
+	t.Parallel()
+
+	var conn1 atomic.Pointer[blackholeWriteConn]
+	var dialCount atomic.Int32
+	testDone := t.Context().Done()
+
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		echoDirectTCPIP: true,
+		onExec: func(n int32, _ string, ch ssh.Channel, r *ssh.Request) {
+			if n == 1 {
+				if bw := conn1.Load(); bw != nil {
+					bw.block.Store(true)
+				}
+				<-testDone
+				return
+			}
+			_ = r.Reply(true, nil)
+			_, _ = ch.Write([]byte(`{"ok":true}` + "\n"))
+			writeExitStatus0(ch)
+		},
+	})
+
+	pool := newTestPoolWith(t, func(p *RelayPool) { p.watchSetupTimeout = 100 * time.Millisecond })
+	cfg := srv.cfg(t, pool)
+	cfg.dialTCP = func(ctx context.Context, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		if dialCount.Add(1) == 1 {
+			bw := &blackholeWriteConn{
+				Conn:    c,
+				blocked: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			t.Cleanup(func() { bw.relOnce.Do(func() { close(bw.release) }) })
+			conn1.Store(bw)
+			return bw, nil
+		}
+		return c, nil
+	}
+	key := relayPoolKey(cfg)
+
+	stream, err := NewRelayClient(cfg).DialRelay(t.Context())
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	defer stream.Close()
+	assertStreamEcho(t, stream, "sibling-before\n")
+
+	initialRC := pool.cached(key)
+	if initialRC == nil || srv.connNum.Load() != 1 {
+		t.Fatalf("initial state = (rc=%p, conns=%d), want non-nil + 1", initialRC, srv.connNum.Load())
+	}
+
+	type execRes struct {
+		out []byte
+		err error
+	}
+	resCh := make(chan execRes, 1)
+	go func() {
+		out, _, err := RoomInfoWithHostKey(t.Context(), cfg)
+		resCh <- execRes{out: out, err: err}
+	}()
+
+	res := waitChan(t, resCh, 3*time.Second, "RoomInfoWithHostKey retry past blackholed sess.Close")
+	if res.err != nil || strings.TrimSpace(string(res.out)) != `{"ok":true}` {
+		t.Fatalf("RoomInfoWithHostKey = (%q, %v), want ok", res.out, res.err)
+	}
+	if got := srv.connNum.Load(); got != 2 {
+		t.Fatalf("connections = %d, want 2", got)
+	}
+	if afterRC := pool.cached(key); afterRC == nil || afterRC == initialRC {
+		t.Fatalf("pool.cached(key) = %p, want fresh connection != %p", afterRC, initialRC)
+	}
+
+	bw := conn1.Load()
+	if bw == nil {
+		t.Fatal("expected blackholeWriteConn on conn 1")
+	}
+	waitClosed(t, bw.blocked, 2*time.Second, "async sess.Close hitting blocked Write on conn 1")
+
+	retired, refs, closed := rcState(initialRC)
+	if !retired || refs != 1 || closed {
+		t.Fatalf("initialRC state = (retired=%v, activeRefs=%d, closed=%v), want (true, 1, false)", retired, refs, closed)
+	}
+
+	if err := stream.Close(); err != nil {
+		t.Fatalf("stream.Close: %v", err)
+	}
+	if _, refs, closed := rcState(initialRC); refs != 0 || !closed {
+		t.Fatalf("after stream.Close, initialRC state = (activeRefs=%d, closed=%v), want (0, true)", refs, closed)
+	}
+}
+
 // TestRelayExecSurvivesIdleReap verifies that an in-flight RelayExec pins its
 // pooled relay connection against both explicit and periodic reaper sweeps.
 func TestRelayExecSurvivesIdleReap(t *testing.T) {
