@@ -343,6 +343,13 @@ func TestSFTPSharedHandlesIndependentLifecycle(t *testing.T) {
 func TestSFTPOpsFullMatrix(t *testing.T) {
 	t.Cleanup(resetLibtunnClient)
 	rootDir := t.TempDir()
+	// Canonicalize rootDir before passing it to pkg/sftp.WithServerWorkingDirectory:
+	// pkg/sftp's SSH_FXP_REALPATH handler cleans lexical paths without resolving
+	// symlinks, so on macOS (/var -> /private/var) an uncanonicalized t.TempDir()
+	// would make resolve(".") return /var/... instead of /private/var/....
+	if resolved, err := filepath.EvalSymlinks(rootDir); err == nil {
+		rootDir = resolved
+	}
 
 	subDir := filepath.Join(rootDir, "dirA")
 	if err := os.Mkdir(subDir, 0o755); err != nil {
@@ -440,12 +447,8 @@ func TestSFTPOpsFullMatrix(t *testing.T) {
 
 	// 3. resolve
 	resRep := decodeReply(t, sshSftpOp(sftpID, mustSftpJSON(t, sshSftpOpRequest{Op: "resolve", Path: "."})))
-	wantReal, err := filepath.EvalSymlinks(rootDir)
-	if err != nil {
-		wantReal = rootDir
-	}
-	if resRep["path"] != wantReal {
-		t.Fatalf("resolve(.) = %v, want %q", resRep, wantReal)
+	if resRep["path"] != rootDir {
+		t.Fatalf("resolve(.) = %v, want %q", resRep, rootDir)
 	}
 
 	// 4. read with exact max_bytes and exceeded max_bytes
