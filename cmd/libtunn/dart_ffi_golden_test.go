@@ -42,6 +42,11 @@ type libtunnDartFFIContractDoc struct {
 	NetifaceInputs         json.RawMessage      `json:"netiface_inputs"`
 	NetifaceSet            []dartFFIContractRow `json:"netiface_set"`
 	OpenRoomAgentsBlob     []dartFFIContractRow `json:"open_room_agents_blob"`
+	SSHConnectRequest      json.RawMessage      `json:"ssh_connect_request"`
+	SSHConnect             []dartFFIContractRow `json:"ssh_connect"`
+	SSHEvents              []dartFFIContractRow `json:"ssh_events"`
+	SSHExec                []dartFFIContractRow `json:"ssh_exec"`
+	SSHCtrlOpen            []dartFFIContractRow `json:"ssh_ctrl_open"`
 }
 
 type socksInputContract struct {
@@ -512,6 +517,122 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 				Wire:        rawFromJSONString(t, openRoomAgentsBlob("{bad", "calm-otter-42", "", "")),
 			},
 		},
+		SSHConnectRequest: mustRawJSON(t, sshConnectRequest{
+			Mode:         sshModeTerminal,
+			Relay:        "tunn.sh",
+			Target:       "workstation-a.tunn",
+			Port:         "22",
+			KeySpec:      sampleEd25519PrivateKeyPEM,
+			RelayHostKey: sampleHostKey,
+			HostKeys:     []string{sampleHostKey},
+			Room:         "calm-otter-42",
+			TimeoutMs:    25000,
+			Cols:         80,
+			Rows:         24,
+			InitialTab:   "tab-1",
+			KeepSize:     true,
+		}),
+		SSHConnect: []dartFFIContractRow{
+			{
+				Name:        "ok",
+				Description: "tunn_ssh_connect validated request and returned positive session handle",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(map[string]uint64{"id": 1})),
+			},
+			{
+				Name:        "error_invalid_request",
+				Description: "tunn_ssh_connect rejected missing host_keys with invalid_request code",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshConnect(`{"mode":"terminal","target":"workstation-a.tunn"}`, nil, nil)),
+			},
+		},
+		SSHEvents: []dartFFIContractRow{
+			{
+				Name:        "status_ready_direct",
+				Description: "Direct route established with RTT and link up",
+				ExpectOK:    true,
+				Wire: rawFromJSONString(t, sshStatusEventJSON(
+					link.Route{Kind: "direct", RTT: 12 * time.Millisecond},
+					true, true, true, link.ReconnectStatus{},
+				)),
+			},
+			{
+				Name:        "ready_terminal",
+				Description: "Terminal PTY session ready with initial_tab_accepted flag",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, sshReadyEventJSON(sshModeTerminal, true, 0)),
+			},
+			{
+				Name:        "ready_sftp",
+				Description: "SFTP carrier session ready with initial sftp_id handle",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, sshReadyEventJSON(sshModeSFTP, false, 7)),
+			},
+			{
+				Name:        "ready_probe",
+				Description: "Probe session ready without SSH handshake",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, sshReadyEventJSON(sshModeProbe, false, 0)),
+			},
+			{
+				Name:        "stderr_chunk",
+				Description: "PTY stderr chunk encoded as base64",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, sshStderrEventJSON([]byte("warning\n"))),
+			},
+			{
+				Name:        "closed_clean",
+				Description: "Clean session close omits error and code",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, sshClosedEventJSON(nil)),
+			},
+			{
+				Name:        "closed_host_key_mismatch",
+				Description: "Host key mismatch emits structured host_key_mismatch code",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshClosedEventJSON(&sshHostKeyMismatchError{msg: "ssh: host key mismatch (got ssh-ed25519 SHA256:test)"})),
+			},
+			{
+				Name:        "closed_timeout",
+				Description: "Connect timeout emits structured timeout code",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshClosedEventJSON(context.DeadlineExceeded)),
+			},
+		},
+		SSHExec: []dartFFIContractRow{
+			{
+				Name:        "ok",
+				Description: "tunn_ssh_exec returned split stdout, stderr, and exit_code",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(sshExecReply{Stdout: "ok\n", Stderr: "", ExitCode: 0})),
+			},
+			{
+				Name:        "timeout",
+				Description: "tunn_ssh_exec returned exit_code -1 on timeout",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(sshExecReply{Stdout: "partial", Stderr: "", ExitCode: -1})),
+			},
+			{
+				Name:        "error_session_closed",
+				Description: "tunn_ssh_exec returned session_closed error envelope for unknown session",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshExec(999999, "pwd", 5000)),
+			},
+		},
+		SSHCtrlOpen: []dartFFIContractRow{
+			{
+				Name:        "ok",
+				Description: "tunn_ssh_ctrl_open returned numeric ctrl_id handle",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(sshCtrlOpenReply{CtrlID: 3})),
+			},
+			{
+				Name:        "error_session_closed",
+				Description: "tunn_ssh_ctrl_open rejected unknown session with session_closed code",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshCtrlOpen(999999, nil, nil)),
+			},
+		},
 	}
 }
 
@@ -596,5 +717,17 @@ func TestLibtunnDartFFIContractGolden(t *testing.T) {
 	}
 	if len(ifaces) != 1 || ifaces[0].Name != "wlan0" || !ifaces[0].IsDefault || !ifaces[0].IsUp || len(ifaces[0].Addrs) != 2 {
 		t.Fatalf("parseNetifaceSnapshot(contract) = %+v", ifaces)
+	}
+
+	// Verify ssh_connect_request unmarshals cleanly and host_keys parse cleanly.
+	var sshReq sshConnectRequest
+	if err := json.Unmarshal(doc.SSHConnectRequest, &sshReq); err != nil {
+		t.Fatalf("unmarshal ssh_connect_request: %v", err)
+	}
+	if sshReq.Mode != sshModeTerminal || sshReq.Target != "workstation-a.tunn" || sshReq.Cols != 80 || sshReq.Rows != 24 {
+		t.Fatalf("ssh_connect_request = %+v", sshReq)
+	}
+	if _, err := parseSSHHostKeys(sshReq.HostKeys); err != nil {
+		t.Fatalf("parseSSHHostKeys(contract): %v", err)
 	}
 }
