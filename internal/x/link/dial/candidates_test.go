@@ -267,9 +267,14 @@ func TestRaceSkipsUnreachableIPv6Candidates(t *testing.T) {
 				return nil, errors.New("probe done")
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			// Generous hang-safety timeout: runRace exits via cnt.done as soon
+			// as all probes finish (~20ms), avoiding premature ctx expiry under
+			// heavy CI load (e.g. slow Windows netiface.List calls).
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_, _, _ = r.runRace(ctx, peer{cands: cands}, raceOpts{allowRelay: false, allowPeerRelay: false, eagerPeerRelay: false})
+			if _, _, err := r.runRace(ctx, peer{cands: cands}, raceOpts{allowRelay: false, allowPeerRelay: false, eagerPeerRelay: false}); errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("runRace timed out before all probes completed: %v", err)
+			}
 
 			mu.Lock()
 			defer mu.Unlock()
