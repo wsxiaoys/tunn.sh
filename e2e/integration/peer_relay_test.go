@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -150,17 +151,83 @@ func waitCond(t *testing.T, d time.Duration, msg string, cond func() bool) {
 // case) reaches it through an in-room peer relay: the session succeeds, the
 // central relay's `ssh -W` leg is never opened, and the relay data plane carries
 // no session bytes.
+// startSubprocNode launches the real `tunn _daemon` binary (built without
+// -race in TestMain) as a subprocess authenticated as name using keyPath, and
+// waits until the edge sees it online. Running the target and relay nodes at
+// the same native speed as the `tunn dial` caller eliminates the 5-10x -race
+// slowdown asymmetry that otherwise starved target B's Geneve bind + QUIC
+// 1-RTT handshake past `tunn dial`'s fixed 600ms DefaultPeerRelayWindow when
+// `go test -race ./...` saturates a 4-vCPU CI runner across packages.
+func (m *directMesh) startSubprocNode(t *testing.T, name, keyPath string) (stop func()) {
+	t.Helper()
+	cfgPath := filepath.Join(m.dir, name+"-ssh-config")
+	cfg := "Host *\n  IdentityFile " + keyPath + "\n  IdentitiesOnly yes\n" +
+		"  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n  BatchMode yes\n  ConnectTimeout 10\n"
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	homeDir := filepath.Join(m.dir, "home-"+name)
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	log := &syncBuf{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := boundedCmd(ctx, clientBin, "_daemon", "--no-panel", "--mdns=false", "--relay", fmt.Sprintf("127.0.0.1:%d", m.holderPort))
+	cmd.Env = append(os.Environ(),
+		"HOME="+homeDir,
+		"TUNN_SSH=ssh -F "+cfgPath,
+		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+name),
+		"TUNN_STATE="+filepath.Join(m.dir, "state-"+name),
+		"TUNN_DATA="+filepath.Join(m.dir, "data-"+name),
+		"TUNN_CONFIG="+filepath.Join(homeDir, ".config", "tunn.sh"),
+		"TUNN_STUN=off",
+		"TUNN_STUN_SECONDARY=off",
+		"TUNN_SSH_443=off",
+	)
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatalf("start %s subprocess: %v", name, err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	var stopOnce sync.Once
+	stopProc := func() {
+		stopOnce.Do(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+			}
+		})
+	}
+	t.Cleanup(func() {
+		stopProc()
+		if t.Failed() {
+			t.Logf("%s subprocess log:\n%s", name, log.String())
+		}
+	})
+	m.waitNode(t, name, true)
+	return func() {
+		stopProc()
+		m.waitNode(t, name, false)
+	}
+}
+
 func TestPeerRelaySymmetricNAT(t *testing.T) {
 	// Keep serial: this drives the real `tunn dial` binary in sequential
 	// TUNN_RELAY_FIRST=0 mode against its fixed 600ms DefaultPeerRelayWindow.
-	// Running in parallel with 20+ other -race OpenSSH/QUIC integration tests
-	// on a 3-CPU macOS CI runner starves the target node's concurrent Geneve
-	// bind past QUIC's 200ms initial PTO and pushes the 2nd PTO to 600ms,
-	// causing runRace to fall back to the loopback central relay.
+	// Both the target ("gpu") and in-room relay ("relay1") run as real
+	// `tunn _daemon` subprocesses (same non-race binary as the caller) so
+	// -race instrumentation in the test process cannot starve their Geneve
+	// bind / QUIC handshake past the 600ms window under multi-package CI load.
 	m := newDirectMesh(t, server.Config{})
 	rn := m.addRoomNode(t, "relay1")
-	m.startNode()          // the target B ("gpu")
-	m.startRoomNode(t, rn) // the in-room relay R
+	m.startSubprocNode(t, "gpu", m.nodeKey) // the target B ("gpu")
+	m.startSubprocNode(t, rn.name, rn.key)  // the in-room relay R
 
 	// The caller's ProxyCommand stderr (captured below) carries the dial agent's
 	// TUNN_DEBUG diagnostics, so the test can prove the winning path.
@@ -196,13 +263,14 @@ func TestPeerRelaySymmetricNAT(t *testing.T) {
 // the SAME session over the central relay: the command runs to completion with
 // both markers and a clean exit, and a relay `ssh -W` leg was opened.
 func TestPeerRelayFailoverToRelay(t *testing.T) {
-	// Keep serial for the same reason as TestPeerRelaySymmetricNAT: initial
-	// session establishment relies on winning within the real binary's fixed
-	// 600ms DefaultPeerRelayWindow under TUNN_RELAY_FIRST=0.
+	// Keep serial and use real `tunn _daemon` subprocesses for the same reason
+	// as TestPeerRelaySymmetricNAT: initial session establishment relies on
+	// winning within the real binary's fixed 600ms DefaultPeerRelayWindow under
+	// TUNN_RELAY_FIRST=0.
 	m := newDirectMesh(t, server.Config{})
 	rn := m.addRoomNode(t, "relay1")
-	m.startNode()
-	m.startRoomNode(t, rn)
+	m.startSubprocNode(t, "gpu", m.nodeKey)
+	stopRelay := m.startSubprocNode(t, rn.name, rn.key)
 
 	pidFile := filepath.Join(t.TempDir(), "relay-pids")
 	home := m.resumeCallerHome(t, "", pidFile)
@@ -220,7 +288,7 @@ func TestPeerRelayFailoverToRelay(t *testing.T) {
 		t.Fatalf("expected no central relay leg before the kill, got %d ssh -W child(ren); dial stderr:\n%s", n, run.errb.String())
 	}
 
-	m.stopRoomNode(t, rn)
+	stopRelay()
 
 	// Send marker B over stdin now that the peer relay is stopped; writing
 	// triggers failover to the central relay and echoes B back once reattached.
