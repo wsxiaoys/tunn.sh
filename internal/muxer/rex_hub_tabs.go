@@ -128,23 +128,8 @@ func (h *rexHub) resolveSessionID(ctx context.Context, hc *rexHubConn, query str
 	}
 	h.mu.Unlock()
 
-	raw, err := hc.ctrl.Call(ctx, "target.resolve", map[string]any{
-		"kinds":   []string{"session"},
-		"queries": []string{query},
-	})
-	if err != nil {
-		return query
-	}
-	var resp struct {
-		Results []struct {
-			Status string `json:"status"`
-			Target struct {
-				SessionID string `json:"session_id"`
-			} `json:"target"`
-		} `json:"results"`
-	}
-	if json.Unmarshal(raw, &resp) == nil && len(resp.Results) == 1 && resp.Results[0].Status == "resolved" && resp.Results[0].Target.SessionID != "" {
-		return resp.Results[0].Target.SessionID
+	if sid, _, ok, err := hc.ctrl.resolveTarget(ctx, "session", query, ""); err == nil && ok && sid != "" {
+		return sid
 	}
 	return query
 }
@@ -165,22 +150,8 @@ func (h *rexHub) findBlockSession(ctx context.Context, hc *rexHubConn, blockID s
 	h.mu.Unlock()
 
 	if blockID != "" {
-		raw, err := hc.ctrl.Call(ctx, "target.resolve", map[string]any{
-			"kinds":   []string{"block"},
-			"queries": []string{blockID},
-		})
-		if err == nil {
-			var resp struct {
-				Results []struct {
-					Status string `json:"status"`
-					Target struct {
-						SessionID string `json:"session_id"`
-					} `json:"target"`
-				} `json:"results"`
-			}
-			if json.Unmarshal(raw, &resp) == nil && len(resp.Results) == 1 && resp.Results[0].Status == "resolved" && resp.Results[0].Target.SessionID != "" {
-				return resp.Results[0].Target.SessionID
-			}
+		if sid, _, ok, err := hc.ctrl.resolveTarget(ctx, "block", blockID, ""); err == nil && ok && sid != "" {
+			return sid
 		}
 	}
 	return ""
@@ -250,6 +221,45 @@ func (h *rexHub) DefaultAttachID(ctx context.Context, wantSession string) string
 	return ""
 }
 
+// openWindow opens an unfocused window in sessionID via session.new_window, or
+// creates a new session with that layout via session.create when sessionID is
+// empty, then refreshes the owning session in the hub cache.
+func (h *rexHub) openWindow(ctx context.Context, ctrl *rexControl, sessionID string, layout map[string]any) (json.RawMessage, error) {
+	var (
+		raw json.RawMessage
+		err error
+	)
+	if sessionID != "" {
+		raw, err = ctrl.Call(ctx, "session.new_window", map[string]any{
+			"session_id": sessionID,
+			"focus":      false,
+			"layout":     layout,
+		})
+	} else {
+		raw, err = ctrl.Call(ctx, "session.create", map[string]any{
+			"initial_windows": []any{
+				map[string]any{"layout": layout},
+			},
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	refreshSID := sessionID
+	if refreshSID == "" {
+		var created struct {
+			SessionID string `json:"session_id"`
+		}
+		if json.Unmarshal(raw, &created) == nil {
+			refreshSID = created.SessionID
+		}
+	}
+	if refreshSID != "" {
+		_ = h.refreshSession(ctx, ctrl, refreshSID, "")
+	}
+	return raw, nil
+}
+
 // NewTab creates a new unfocused terminal window via session.new_window (or a
 // new session via session.create when no session exists yet) and returns the
 // created block ID.
@@ -274,33 +284,10 @@ func (h *rexHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, 
 	if sess == "" {
 		sess = h.findBlockSession(ctx, hc, firstNonEmpty(q.Unit, envLookup("REX_BLOCK")))
 	}
-	layout := rexShellBlockLayout(opts.Cwd, argv)
 
-	var raw json.RawMessage
-	if sess != "" {
-		raw, err = hc.ctrl.Call(ctx, "session.new_window", map[string]any{
-			"session_id": sess,
-			"focus":      false,
-			"layout":     layout,
-		})
-	} else {
-		raw, err = hc.ctrl.Call(ctx, "session.create", map[string]any{
-			"initial_windows": []any{
-				map[string]any{"layout": layout},
-			},
-		})
-	}
+	raw, err := h.openWindow(ctx, hc.ctrl, sess, rexShellBlockLayout(opts.Cwd, argv))
 	if err != nil {
 		return q.Unit, err
-	}
-
-	var created struct {
-		SessionID string `json:"session_id"`
-	}
-	_ = json.Unmarshal(raw, &created)
-	refreshSID := firstNonEmpty(sess, created.SessionID)
-	if refreshSID != "" {
-		_ = h.refreshSession(ctx, hc.ctrl, refreshSID, "")
 	}
 	if id := rexCreatedBlockID(raw); id != "" {
 		h.NoteActive(id)
@@ -380,42 +367,18 @@ func (h *rexHub) EnsureAttachUnit(ctx context.Context, q Query) error {
 		h.mu.Unlock()
 	}
 
-	if sess == "" {
-		raw, err := hc.ctrl.Call(ctx, "session.create", map[string]any{
-			"initial_windows": []any{
-				map[string]any{"layout": rexShellBlockLayout("", nil)},
-			},
-		})
-		if err != nil {
-			return err
+	if sess != "" {
+		h.mu.Lock()
+		hs := h.sessionMap[sess]
+		hasBlocks := hs != nil && len(hs.blocks) > 0
+		h.mu.Unlock()
+		if hasBlocks {
+			return nil
 		}
-		var created struct {
-			SessionID string `json:"session_id"`
-		}
-		if json.Unmarshal(raw, &created) == nil && created.SessionID != "" {
-			_ = h.refreshSession(ctx, hc.ctrl, created.SessionID, "")
-		}
-		return nil
 	}
 
-	h.mu.Lock()
-	hs := h.sessionMap[sess]
-	hasBlocks := hs != nil && len(hs.blocks) > 0
-	h.mu.Unlock()
-	if hasBlocks {
-		return nil
-	}
-
-	_, err = hc.ctrl.Call(ctx, "session.new_window", map[string]any{
-		"session_id": sess,
-		"focus":      false,
-		"layout":     rexShellBlockLayout("", nil),
-	})
-	if err != nil {
-		return err
-	}
-	_ = h.refreshSession(ctx, hc.ctrl, sess, "")
-	return nil
+	_, err = h.openWindow(ctx, hc.ctrl, sess, rexShellBlockLayout("", nil))
+	return err
 }
 
 // FallbackUnit picks a surviving neighbour block ID after closedUnit exits.
