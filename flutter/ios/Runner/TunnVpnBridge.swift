@@ -459,34 +459,12 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
   func updateNodes(nodes: [BridgeVpnNode]) async throws {
     let nodesJSON = TunnVpnBridgeState.encodeNodesJSON(nodes)
     let session = try await activeSession()
-    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-      self.sendIpc(
-        session: session,
-        request: TunnVpnIpcRequest(cmd: .updateNodes, nodesJSON: nodesJSON)
-      ) { response in
-        guard let response = response else {
-          continuation.resume(
-            throwing: VpnBridgeError(
-              code: "update_nodes_failed",
-              message: "No response from PacketTunnel extension.",
-              details: nil
-            )
-          )
-          return
-        }
-        if !response.ok {
-          continuation.resume(
-            throwing: VpnBridgeError(
-              code: "update_nodes_failed",
-              message: response.error ?? "Failed to update tunnel nodes.",
-              details: nil
-            )
-          )
-          return
-        }
-        continuation.resume()
-      }
-    }
+    try await sendCheckedIpc(
+      session: session,
+      request: TunnVpnIpcRequest(cmd: .updateNodes, nodesJSON: nodesJSON),
+      errorCode: "update_nodes_failed",
+      fallbackMessage: "Failed to update tunnel nodes."
+    )
   }
 
   @MainActor
@@ -494,57 +472,21 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     let session = try await activeSession()
     let statusGen = state.statusGeneration
     let cmdGen = state.commandGeneration
-    return try await withCheckedThrowingContinuation { continuation in
-      self.sendIpc(
-        session: session,
-        request: TunnVpnIpcRequest(cmd: .setExit, node: nodeName)
-      ) { [weak self] response in
-        guard let self = self else {
-          continuation.resume(
-            throwing: VpnBridgeError(
-              code: "cancelled",
-              message: "VPN bridge was deallocated.",
-              details: nil
-            )
-          )
-          return
-        }
-        guard let response = response else {
-          continuation.resume(
-            throwing: VpnBridgeError(
-              code: "set_exit_failed",
-              message: "No response from PacketTunnel extension.",
-              details: nil
-            )
-          )
-          return
-        }
-        if !response.ok {
-          continuation.resume(
-            throwing: VpnBridgeError(
-              code: "set_exit_failed",
-              message: response.error ?? "Failed to switch exit node.",
-              details: nil
-            )
-          )
-          return
-        }
-        let currentStatus = self.activeManager?.session.status ?? .invalid
-        let profileInstalled = self.activeManager != nil
-        if self.state.statusGeneration == statusGen,
-           self.state.commandGeneration == cmdGen,
-           currentStatus == .connected
-        {
-          self.state.applySetExitResponse(response, requestedNode: nodeName)
-        }
-        continuation.resume(
-          returning: self.snapshot(
-            status: currentStatus,
-            profileInstalled: profileInstalled
-          )
-        )
-      }
+    let response = try await sendCheckedIpc(
+      session: session,
+      request: TunnVpnIpcRequest(cmd: .setExit, node: nodeName),
+      errorCode: "set_exit_failed",
+      fallbackMessage: "Failed to switch exit node."
+    )
+    let currentStatus = activeManager?.session.status ?? .invalid
+    let profileInstalled = activeManager != nil
+    if state.statusGeneration == statusGen,
+       state.commandGeneration == cmdGen,
+       currentStatus == .connected
+    {
+      state.applySetExitResponse(response, requestedNode: nodeName)
     }
+    return snapshot(status: currentStatus, profileInstalled: profileInstalled)
   }
 
   @MainActor
@@ -552,52 +494,16 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     let session = try await activeSession()
     let statusGen = state.statusGeneration
     let cmdGen = state.commandGeneration
-    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-      self.sendIpc(
-        session: session,
-        request: TunnVpnIpcRequest(cmd: .setRoutePolicy, policy: policy)
-      ) { [weak self] response in
-        guard let self = self else {
-          continuation.resume(
-            throwing: VpnBridgeError(
-              code: "cancelled",
-              message: "VPN bridge was deallocated.",
-              details: nil
-            )
-          )
-          return
-        }
-        guard let response = response else {
-          continuation.resume(
-            throwing: VpnBridgeError(
-              code: "set_route_policy_failed",
-              message: "No response from PacketTunnel extension.",
-              details: nil
-            )
-          )
-          return
-        }
-        if !response.ok {
-          continuation.resume(
-            throwing: VpnBridgeError(
-              code: "set_route_policy_failed",
-              message: response.error ?? "Failed to update route policy.",
-              details: nil
-            )
-          )
-          return
-        }
-        if self.state.statusGeneration == statusGen,
-           self.state.commandGeneration == cmdGen
-        {
-          if let responsePolicy = response.policy {
-            self.state.lastRoutePolicy = responsePolicy
-          } else {
-            self.state.lastRoutePolicy = policy
-          }
-        }
-        continuation.resume()
-      }
+    let response = try await sendCheckedIpc(
+      session: session,
+      request: TunnVpnIpcRequest(cmd: .setRoutePolicy, policy: policy),
+      errorCode: "set_route_policy_failed",
+      fallbackMessage: "Failed to update route policy."
+    )
+    if state.statusGeneration == statusGen,
+       state.commandGeneration == cmdGen
+    {
+      state.lastRoutePolicy = response.policy ?? policy
     }
   }
 
@@ -605,34 +511,12 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
   func setRewriteHosts(origins: [String]) async throws {
     let originsJSON = TunnVpnBridgeState.encodeStringArrayJSON(origins)
     let session = try await activeSession()
-    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-      self.sendIpc(
-        session: session,
-        request: TunnVpnIpcRequest(cmd: .setRewriteHosts, rewriteHostsJSON: originsJSON)
-      ) { response in
-        guard let response = response else {
-          continuation.resume(
-            throwing: VpnBridgeError(
-              code: "set_rewrite_hosts_failed",
-              message: "No response from PacketTunnel extension.",
-              details: nil
-            )
-          )
-          return
-        }
-        if !response.ok {
-          continuation.resume(
-            throwing: VpnBridgeError(
-              code: "set_rewrite_hosts_failed",
-              message: response.error ?? "Failed to update rewrite hosts.",
-              details: nil
-            )
-          )
-          return
-        }
-        continuation.resume()
-      }
-    }
+    try await sendCheckedIpc(
+      session: session,
+      request: TunnVpnIpcRequest(cmd: .setRewriteHosts, rewriteHostsJSON: originsJSON),
+      errorCode: "set_rewrite_hosts_failed",
+      fallbackMessage: "Failed to update rewrite hosts."
+    )
   }
 
   @MainActor
@@ -740,6 +624,30 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     }
   }
 
+  @MainActor
+  @discardableResult
+  private func sendCheckedIpc(
+    session: TunnVpnManagerSession,
+    request: TunnVpnIpcRequest,
+    errorCode: String,
+    fallbackMessage: String
+  ) async throws -> TunnVpnIpcResponse {
+    try await withCheckedThrowingContinuation { continuation in
+      sendIpc(session: session, request: request) { response in
+        guard let response = response, response.ok else {
+          let message = response == nil
+            ? "No response from PacketTunnel extension."
+            : (response?.error ?? fallbackMessage)
+          continuation.resume(
+            throwing: VpnBridgeError(code: errorCode, message: message, details: nil)
+          )
+          return
+        }
+        continuation.resume(returning: response)
+      }
+    }
+  }
+
   private func sendIpc(
     session: TunnVpnManagerSession,
     request: TunnVpnIpcRequest,
@@ -824,42 +732,16 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     let gen = state.nextStatusGeneration()
     state.startPending = false
     let status = session.status
-    if status == .connecting || status == .reasserting {
-      // Do not clear stopRequested here: a queued .connecting notification
-      // from before stop() must not erase an explicit stop request
-      // before the resulting .disconnected arrives.
-      state.lastError = nil
-      pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
-      return
+    let shouldFetchDisconnectError = state.reconcile(
+      status: status,
+      profileInstalled: profileInstalled
+    )
+    if profileInstalled && status == .connected,
+       let liveStatus = TunnVpnShared.readLiveStatus()
+    {
+      _ = state.applyLiveStatus(liveStatus)
     }
-    if status == .connected {
-      state.stopRequested = false
-      state.lastError = nil
-      TunnVpnShared.clearLastError()
-      if let liveStatus = TunnVpnShared.readLiveStatus() {
-        _ = state.applyLiveStatus(liveStatus)
-      }
-      pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
-      return
-    }
-    if status == .disconnected || status == .invalid {
-      state.lastExitNode = nil
-      state.lastExitStatus = ""
-      state.lastLiveLaunchID = nil
-      state.lastLiveSeq = 0
-      if state.stopRequested {
-        state.stopRequested = false
-        state.lastError = nil
-        TunnVpnShared.clearLastError()
-        pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
-        return
-      }
-      if let sharedErr = TunnVpnShared.readLastError() {
-        state.lastError = sharedErr
-        TunnVpnShared.clearLastError()
-        pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
-        return
-      }
+    if shouldFetchDisconnectError {
       session.fetchLastDisconnectError { [weak self] err in
         DispatchQueue.main.async {
           guard let self = self else { return }
