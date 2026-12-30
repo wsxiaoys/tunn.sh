@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/data/native_room_management_service.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -880,40 +881,51 @@ void main() {
         expect(find.text('Members'), findsOneWidget);
         expect(find.byKey(const ValueKey('room-info-tabs')), findsOneWidget);
         expect(find.text('DANGER ZONE'), findsNothing);
-        final restrictedIndicator = find.byKey(
-          const ValueKey('member-node-restricted:build-box'),
+        // Unrestricted node shows inline Full access pill with key icon and tooltip.
+        final fullAccessPill = find.byKey(
+          const ValueKey('member-node-full-access:workstation-a'),
         );
-        expect(restrictedIndicator, findsOneWidget);
+        expect(fullAccessPill, findsOneWidget);
+        final pillWidget = tester.widget<TunnStatusPill>(fullAccessPill);
+        expect(pillWidget.icon, Icons.key_rounded);
         expect(
-          tester.widget(restrictedIndicator),
-          isA<RoomNodeRestrictedIndicator>(),
+          find.descendant(
+            of: fullAccessPill,
+            matching: find.byIcon(Icons.key_rounded),
+          ),
+          findsOneWidget,
         );
         expect(
           find.descendant(
-            of: restrictedIndicator,
-            matching: find.byIcon(Icons.lock_outline_rounded),
+            of: fullAccessPill,
+            matching: find.text('Full access'),
           ),
           findsOneWidget,
         );
         expect(
           tester
               .widget<Tooltip>(
-                find.descendant(
-                  of: restrictedIndicator,
-                  matching: find.byType(Tooltip),
-                ),
+                find
+                    .ancestor(
+                      of: fullAccessPill,
+                      matching: find.byType(Tooltip),
+                    )
+                    .first,
               )
               .message,
-          RoomNodeRestrictedIndicator.tooltipMessage,
-        );
-        // No plain-text Restricted label in Members list rows.
-        expect(find.text('Restricted'), findsNothing);
-        expect(
-          find.byKey(const ValueKey('member-node-restricted:workstation-a')),
-          findsNothing,
+          RoomNodeFullAccessIndicator.tooltipMessage,
         );
 
-        // Edit node: rename + toggle Restricted ON, then toggle OFF.
+        // Restricted node renders silently: no pill, no lock icon, no Restricted text.
+        expect(
+          find.byKey(const ValueKey('member-node-full-access:build-box')),
+          findsNothing,
+        );
+        expect(find.byIcon(Icons.lock_outline_rounded), findsNothing);
+        expect(find.text('Restricted'), findsNothing);
+
+        // Edit node: rename + toggle Restricted ON (hides Full access pill),
+        // then toggle OFF (restores Full access pill).
         await tester.tap(
           find.byKey(const ValueKey('member-node-menu:workstation-a')),
         );
@@ -934,6 +946,13 @@ void main() {
           h.commands,
           contains('node edit workstation-prime --restricted=true --json'),
         );
+        expect(
+          find.byKey(
+            const ValueKey('member-node-full-access:workstation-prime'),
+          ),
+          findsNothing,
+        );
+        expect(find.byIcon(Icons.lock_outline_rounded), findsNothing);
 
         await tester.tap(
           find.byKey(const ValueKey('member-node-menu:workstation-prime')),
@@ -949,6 +968,12 @@ void main() {
         expect(
           h.commands,
           contains('node edit workstation-prime --restricted=false --json'),
+        );
+        expect(
+          find.byKey(
+            const ValueKey('member-node-full-access:workstation-prime'),
+          ),
+          findsOneWidget,
         );
 
         // Revoke node.
@@ -1075,7 +1100,7 @@ void main() {
     );
 
     testWidgets(
-      'long restricted node name ellipsizes cleanly without overflow at 360px and 1.3x text scale',
+      'long unrestricted node name ellipsizes cleanly beside Full access pill without overflow at 360px and 1.3x text scale',
       (tester) async {
         tester.view.physicalSize = const Size(360, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -1084,20 +1109,21 @@ void main() {
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
 
         const longName =
-            'very-long-restricted-member-node-hostname-that-must-ellipsize';
+            'very-long-unrestricted-member-node-hostname-that-must-ellipsize';
         final h = _ControlPlaneHarness(
           nodes: const [
             RoomNode(
               name: longName,
               status: NodeStatus.online,
               platform: 'linux/amd64',
-              note: 'primary restricted build worker',
-              restricted: true,
+              note: 'primary unrestricted gateway host',
             ),
             RoomNode(
-              name: 'workstation-a',
+              name: 'build-box',
               status: NodeStatus.online,
-              platform: 'linux/amd64',
+              platform: 'linux/arm64',
+              note: 'CI runner',
+              restricted: true,
             ),
           ],
         );
@@ -1118,11 +1144,34 @@ void main() {
         await tester.pump();
         expect(tester.takeException(), isNull);
 
-        final indicator = find.byKey(
-          const ValueKey('member-node-restricted:$longName'),
+        final pill = find.byKey(
+          const ValueKey('member-node-full-access:$longName'),
         );
-        expect(indicator, findsOneWidget);
-        expect(tester.getRect(indicator).right, lessThanOrEqualTo(360));
+        final menu = find.byKey(
+          const ValueKey('member-node-menu:$longName'),
+        );
+        final subtitle = find.text(
+          'linux/amd64 · primary unrestricted gateway host',
+        );
+        expect(pill, findsOneWidget);
+        expect(tester.widget<TunnStatusPill>(pill).icon, Icons.key_rounded);
+        expect(menu, findsOneWidget);
+        expect(subtitle, findsOneWidget);
+        expect(
+          tester.getRect(pill).right,
+          lessThanOrEqualTo(tester.getRect(menu).left),
+        );
+        expect(tester.getRect(menu).right, lessThanOrEqualTo(360));
+        // Pill sits inline with the title so the subtitle sits below it at full width.
+        expect(
+          tester.getRect(subtitle).top,
+          greaterThanOrEqualTo(tester.getRect(pill).bottom),
+        );
+        expect(
+          find.byKey(const ValueKey('member-node-full-access:build-box')),
+          findsNothing,
+        );
+        expect(find.byIcon(Icons.lock_outline_rounded), findsNothing);
         expect(find.text('Restricted'), findsNothing);
       },
     );

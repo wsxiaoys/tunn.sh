@@ -366,7 +366,7 @@ class TunnListRow extends StatelessWidget {
                                 style: titleStyle ?? titleStyleOf(context),
                               ),
                             ),
-                            const SizedBox(width: 5),
+                            const SizedBox(width: 6),
                             titleTrailing!,
                           ],
                         )
