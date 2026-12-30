@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tunn.sh/internal/exit"
@@ -1610,6 +1611,207 @@ func TestPoolStartRetriesAddrInUse(t *testing.T) {
 		mu.Unlock()
 		if gotAttempts != 1 {
 			t.Errorf("spawn attempts = %d, want 1 (must not retry after pool close)", gotAttempts)
+		}
+	})
+}
+
+// TestNetmonClosedWatchChannelExitsCleanly verifies that closing the netmon
+// watch channel causes startNetWatch to return cleanly without busy-spinning or
+// spuriously evicting idle backends.
+func TestNetmonClosedWatchChannelExitsCleanly(t *testing.T) {
+	prev := subscribeNetmon
+	t.Cleanup(func() { subscribeNetmon = prev })
+
+	synctest.Test(t, func(t *testing.T) {
+		ch := make(chan netmon.Change)
+		subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
+			return ch, func() {}
+		}
+
+		fp := &fakeProcess{exit: make(chan struct{})}
+		ready := make(chan struct{})
+		close(ready)
+		b := &nodeBackend{
+			node:     "laptop",
+			proc:     fp,
+			ready:    ready,
+			lastUsed: time.Now(),
+		}
+		p := &pool{
+			idle:  time.Minute,
+			nodes: map[string]*nodeBackend{"laptop": b},
+			stop:  make(chan struct{}),
+			logf:  func(string, ...any) {},
+		}
+		p.startNetWatch()
+		synctest.Wait()
+
+		close(ch)
+		synctest.Wait()
+
+		if fp.Killed() {
+			t.Fatal("closing watch channel evicted idle backend; want clean exit")
+		}
+		p.mu.Lock()
+		_, ok := p.nodes["laptop"]
+		p.mu.Unlock()
+		if !ok {
+			t.Fatal("idle backend removed from pool when watch channel closed")
+		}
+		// Leaving p.stop open proves startNetWatch exited on closed ch:
+		// synctest.Test fails if any bubble goroutine is still running on return.
+	})
+}
+
+// TestHandlerLogfConcurrentSafe verifies that concurrent log writes through
+// Handler.logf serialize safely onto a non-thread-safe Config.Log writer.
+func TestHandlerLogfConcurrentSafe(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	h, err := NewHandler(Config{
+		Addr:  "127.0.0.1:0",
+		Log:   &buf,
+		spawn: (&fakeSpawner{}).spawn,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	const workers = 8
+	const iters = 50
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for g := range workers {
+		go func() {
+			defer wg.Done()
+			for i := range iters {
+				h.logf("worker %d iter %d", g, i)
+				h.FormatDialError("laptop", 3000, errors.New("boom"))
+			}
+		}()
+	}
+	wg.Wait()
+
+	got := buf.String()
+	if lines := strings.Count(got, "\n"); lines < workers*iters*2 {
+		t.Fatalf("logged %d lines, want >= %d", lines, workers*iters*2)
+	}
+}
+
+type probeStderrProcess struct {
+	mu       sync.Mutex
+	stderr   string
+	onStderr func()
+}
+
+func (p *probeStderrProcess) Wait() error { return nil }
+func (p *probeStderrProcess) Kill() error { return nil }
+func (p *probeStderrProcess) Stderr() string {
+	if p.onStderr != nil {
+		p.onStderr()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stderr
+}
+
+// TestStderrSnapshotReturnsLivePostStartupStderr verifies that stderrSnapshot
+// reads live post-startup proc.Stderr() without holding b.mu, falls back to
+// startup b.stderr when live stderr is empty, and propagates post-startup
+// stderr through DialNode and FormatDialError.
+func TestStderrSnapshotReturnsLivePostStartupStderr(t *testing.T) {
+	t.Parallel()
+
+	t.Run("live_stderr_without_holding_backend_lock", func(t *testing.T) {
+		t.Parallel()
+		var b *nodeBackend
+		proc := &probeStderrProcess{
+			stderr: "post-startup ssh warning",
+			onStderr: func() {
+				if !b.mu.TryLock() {
+					t.Error("b.mu was held while calling proc.Stderr()")
+					return
+				}
+				b.mu.Unlock()
+			},
+		}
+		b = &nodeBackend{proc: proc, stderr: "startup stderr"}
+		if got := b.stderrSnapshot(); got != "post-startup ssh warning" {
+			t.Fatalf("stderrSnapshot() = %q, want %q", got, "post-startup ssh warning")
+		}
+
+		// Falls back to startup stderr when live proc.Stderr() is empty.
+		proc.mu.Lock()
+		proc.stderr = ""
+		proc.mu.Unlock()
+		if got := b.stderrSnapshot(); got != "startup stderr" {
+			t.Fatalf("stderrSnapshot() fallback = %q, want %q", got, "startup stderr")
+		}
+
+		// Falls back to startup stderr when proc is nil.
+		b.mu.Lock()
+		b.proc = nil
+		b.mu.Unlock()
+		if got := b.stderrSnapshot(); got != "startup stderr" {
+			t.Fatalf("stderrSnapshot() nil proc = %q, want %q", got, "startup stderr")
+		}
+	})
+
+	t.Run("propagates_post_startup_stderr_on_dial_failure", func(t *testing.T) {
+		t.Parallel()
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer backend.Close()
+		backendPort := portOf(t, backend.URL)
+		closedPort := testport.FreeTCPPort(t)
+
+		fs := &fakeSpawner{}
+		h, err := NewHandler(Config{
+			Addr:        "127.0.0.1:0",
+			IdleTimeout: time.Minute,
+			spawn:       fs.spawn,
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+
+		// Start the backend with empty startup stderr.
+		c, err := h.DialNode(context.Background(), "laptop", backendPort)
+		if err != nil {
+			t.Fatalf("initial DialNode: %v", err)
+		}
+		_ = c.Close()
+
+		// Append post-startup stderr on the running ssh child.
+		const liveMsg = "channel 3: open failed: administratively prohibited: open failed\n"
+		fp := fs.first()
+		fp.mu.Lock()
+		fp.stderr = liveMsg
+		fp.mu.Unlock()
+
+		// Next dial fails with SOCKS5 connection refused (non-retryable) and
+		// should surface the live post-startup stderr in DialError and 502 HTML.
+		c2, err := h.DialNode(context.Background(), "laptop", closedPort)
+		if c2 != nil {
+			_ = c2.Close()
+		}
+		if err == nil {
+			t.Fatal("DialNode to closed port succeeded, want error")
+		}
+		var de *DialError
+		if !errors.As(err, &de) {
+			t.Fatalf("err = %T (%v), want *DialError", err, err)
+		}
+		if !strings.Contains(de.Stderr, "channel 3: open failed") {
+			t.Fatalf("DialError.Stderr = %q, want substring %q", de.Stderr, "channel 3: open failed")
+		}
+		_, _, body := h.FormatDialError("laptop", closedPort, err)
+		if !strings.Contains(body, "channel 3: open failed") {
+			t.Fatalf("502 page missing post-startup stderr; body = %s", body)
 		}
 	})
 }

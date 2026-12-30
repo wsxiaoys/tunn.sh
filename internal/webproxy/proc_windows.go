@@ -26,11 +26,10 @@ func setProcGroup(cmd *exec.Cmd) {
 }
 
 type procController struct {
-	cmd    *exec.Cmd
-	mu     sync.Mutex
-	job    *winjob.Job
-	killed bool
-	done   bool
+	cmd  *exec.Cmd
+	mu   sync.Mutex
+	job  *winjob.Job
+	done bool
 }
 
 func attachProcController(cmd *exec.Cmd) *procController {
@@ -48,7 +47,6 @@ func (c *procController) Kill() error {
 		return nil
 	}
 	c.mu.Lock()
-	c.killed = true
 	job := c.job
 	c.job = nil
 	done := c.done

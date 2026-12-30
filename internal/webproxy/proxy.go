@@ -66,11 +66,12 @@ type Config struct {
 // (falling back to next for all other requests), tracks Host-header rewrite
 // rules and recent *.tunn origins, and formats dial errors into HTML 502 pages.
 type Handler struct {
-	cfg  Config
-	pool *pool
-	addr string
-	logw io.Writer
-	next http.Handler
+	cfg   Config
+	pool  *pool
+	addr  string
+	logMu sync.Mutex
+	logw  io.Writer
+	next  http.Handler
 
 	rewriteMu    sync.RWMutex
 	rewriteRules map[string]bool
@@ -264,11 +265,9 @@ func classifyFailure(node string, port int, err error) failure {
 // FormatDialError classifies a *.tunn dial/upstream error into an actionable
 // HTML 502 response for exit.MixedConfig.FormatTunnHTTPError.
 func (h *Handler) FormatDialError(node string, port int, err error) (status int, contentType string, body string) {
-	if _, ok := err.(*DialError); !ok {
-		var de *DialError
-		if !errors.As(err, &de) {
-			err = &DialError{Node: node, Err: err}
-		}
+	var de *DialError
+	if !errors.As(err, &de) {
+		err = &DialError{Node: node, Err: err}
 	}
 	f := classifyFailure(node, port, err)
 	h.logf("webproxy: %s%s:%d -> 502: %v", node, naming.TargetSuffix, port, err)
@@ -323,8 +322,10 @@ func badGatewayPage(f failure) string {
 
 // logf writes a timestamped diagnostic line.
 func (h *Handler) logf(format string, args ...any) {
-	if h.logw == nil {
+	if h.logw == nil || h.logw == io.Discard {
 		return
 	}
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
 	fmt.Fprintf(h.logw, time.Now().Format("2006-01-02T15:04:05Z07:00")+" "+format+"\n", args...)
 }

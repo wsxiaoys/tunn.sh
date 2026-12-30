@@ -97,11 +97,6 @@ func (h *Handler) HandleHostRejection(hr HostRejection) string {
 
 // RecordRecentOrigin inserts or moves origin to the front of the bounded LRU.
 func (h *Handler) RecordRecentOrigin(origin string, status int) {
-	h.recordRecentOrigin(origin, status)
-}
-
-// recordRecentOrigin inserts or moves origin to the front of the bounded LRU.
-func (h *Handler) recordRecentOrigin(origin string, status int) {
 	now := time.Now()
 	h.recentMu.Lock()
 	defer h.recentMu.Unlock()
