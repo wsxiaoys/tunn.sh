@@ -30,23 +30,6 @@ final class TunnVpnTests: XCTestCase {
     try super.tearDownWithError()
   }
 
-  // MARK: - Bundle & App Group resolution
-
-  func testHostBundleIdentifierStripsPacketTunnelSuffix() {
-    XCTAssertEqual(
-      TunnVpnShared.hostBundleIdentifier(forBundleIdentifier: "sh.tunn.app"),
-      "sh.tunn.app"
-    )
-    XCTAssertEqual(
-      TunnVpnShared.hostBundleIdentifier(forBundleIdentifier: "sh.tunn.app.PacketTunnel"),
-      "sh.tunn.app"
-    )
-    XCTAssertEqual(
-      TunnVpnShared.appGroupID(forBundleIdentifier: "sh.tunn.app.PacketTunnel"),
-      "group.sh.tunn.app"
-    )
-  }
-
   // MARK: - Start config (zero secrets on disk)
 
   func testStartConfigWriteReadRemoveContainsNoPrivateKeyAndPreservesRewriteHosts() throws {
@@ -108,6 +91,7 @@ final class TunnVpnTests: XCTestCase {
     )
     XCTAssertNil(TunnVpnKeychainStore.readKeyPEM(launchID: "launch-1"))
     XCTAssertEqual(TunnVpnKeychainStore.clear(launchID: "launch-1"), errSecMissingEntitlement)
+    XCTAssertEqual(TunnVpnKeychainStore.clear(launchID: ""), errSecMissingEntitlement)
     XCTAssertEqual(TunnVpnKeychainStore.clearAll(), errSecMissingEntitlement)
   }
 
@@ -185,17 +169,28 @@ final class TunnVpnTests: XCTestCase {
     TunnVpnShared.writeDebugLogEnabled(true)
     TunnVpnShared.extDebugLogMaxBytesForTesting = 64
 
+    let readLogs: () -> [String: String] = {
+      var result: [String: String] = [:]
+      for name in TunnVpnShared.tunnelDebugLogFileNames {
+        if let text = try? String(contentsOf: dirURL.appendingPathComponent(name), encoding: .utf8),
+           !text.isEmpty {
+          result[name] = text
+        }
+      }
+      return result
+    }
+
     TunnVpnShared.appendDebugLog("first extension lifecycle line")
     TunnVpnShared.appendDebugLog("second extension lifecycle line that triggers rotation")
 
-    let logs = TunnVpnShared.readDebugLogs()
+    let logs = readLogs()
     XCTAssertEqual(logs["debug.log"], "12:00:00.000 [tun] go line\n")
     XCTAssertTrue(logs[TunnVpnShared.extDebugLogRotatedFileName]?.contains("first extension lifecycle line") == true)
     XCTAssertTrue(logs[TunnVpnShared.extDebugLogFileName]?.contains("second extension lifecycle line") == true)
 
     // clearExtDebugLogs removes only ext*.log, leaving Go's debug.log intact.
     TunnVpnShared.clearExtDebugLogs()
-    let afterExtClear = TunnVpnShared.readDebugLogs()
+    let afterExtClear = readLogs()
     XCTAssertEqual(afterExtClear["debug.log"], "12:00:00.000 [tun] go line\n")
     XCTAssertNil(afterExtClear[TunnVpnShared.extDebugLogFileName])
     XCTAssertNil(afterExtClear[TunnVpnShared.extDebugLogRotatedFileName])
@@ -203,7 +198,7 @@ final class TunnVpnTests: XCTestCase {
     // removeAllDebugLogFiles clears both Go and Swift log files.
     TunnVpnShared.appendDebugLog("line before full clear")
     TunnVpnShared.removeAllDebugLogFiles()
-    XCTAssertTrue(TunnVpnShared.readDebugLogs().isEmpty)
+    XCTAssertTrue(readLogs().isEmpty)
   }
 
   // MARK: - TunnVpnBridge sticky lastError reconciliation

@@ -5,7 +5,6 @@ import Security
 /// compiled into both the host `Runner` app and the `PacketTunnel` extension.
 enum TunnVpnShared {
   static let packetTunnelSuffix = TunnAppIdentity.packetTunnelSuffix
-  static let defaultBundleIdentifier = TunnAppIdentity.defaultHostBundleIdentifier
   static let startConfigFileName = "vpn_start_config.json"
   static let lastErrorFileName = "vpn_last_error.txt"
   static let liveStatusFileName = "vpn_live_status.json"
@@ -45,17 +44,9 @@ enum TunnVpnShared {
     TunnAppIdentity.hostBundleIdentifier
   }
 
-  static func hostBundleIdentifier(forBundleIdentifier bundleID: String?) -> String {
-    TunnAppIdentity.hostBundleIdentifier(forBundleIdentifier: bundleID)
-  }
-
   /// Resolves the shared App Group identifier (`group.<hostBundleID>`).
   static var appGroupID: String {
     TunnAppIdentity.appGroupID
-  }
-
-  static func appGroupID(forBundleIdentifier bundleID: String?) -> String {
-    TunnAppIdentity.appGroupID(forBundleIdentifier: bundleID)
   }
 
   /// Resolves the `PacketTunnel` extension bundle identifier (`<hostBundleID>.PacketTunnel`).
@@ -106,26 +97,44 @@ enum TunnVpnShared {
     return formatter
   }()
 
+  private static func writeProtectedFile(_ data: Data, to url: URL) throws {
+    try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+  }
+
+  private static func readUTF8File(at url: URL?) -> String? {
+    guard let url, let data = try? Data(contentsOf: url) else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+
+  private static func readJSONFile<T: Decodable>(_ type: T.Type, at url: URL?) -> T? {
+    guard let url, let data = try? Data(contentsOf: url) else { return nil }
+    return try? JSONDecoder().decode(type, from: data)
+  }
+
+  private static func removeFile(at url: URL?) {
+    guard let url else { return }
+    try? FileManager.default.removeItem(at: url)
+  }
+
+  private static func removeDebugLogFiles(_ fileNames: [String]) {
+    guard let dirURL = debugLogDirURL else { return }
+    debugLogLock.lock()
+    defer { debugLogLock.unlock() }
+    for name in fileNames {
+      try? FileManager.default.removeItem(at: dirURL.appendingPathComponent(name))
+    }
+  }
+
   /// Persists whether tunnel debug logging is enabled in the App Group container.
   static func writeDebugLogEnabled(_ enabled: Bool) {
-    guard let url = debugLogEnabledFileURL,
-          let data = (enabled ? "true" : "false").data(using: .utf8)
-    else {
-      return
-    }
-    try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    guard let url = debugLogEnabledFileURL else { return }
+    try? writeProtectedFile(Data((enabled ? "true" : "false").utf8), to: url)
   }
 
   /// Reads whether tunnel debug logging is enabled from the App Group container.
   static func readDebugLogEnabled() -> Bool {
-    guard let url = debugLogEnabledFileURL,
-          let data = try? Data(contentsOf: url),
-          let raw = String(data: data, encoding: .utf8)
-    else {
-      return false
-    }
-    return raw.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+    readUTF8File(at: debugLogEnabledFileURL)?.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
   }
 
   /// Appends a timestamped `[tun-ext]` diagnostic line to `tun-logs/ext.log`
@@ -193,93 +202,38 @@ enum TunnVpnShared {
     try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
   }
 
-  /// Reads all present tunnel debug log files (Go's `debug*.log` and Swift's
-  /// `ext*.log`) from `tun-logs/`, keyed by file name.
-  static func readDebugLogs() -> [String: String] {
-    guard let dirURL = debugLogDirURL else {
-      return [:]
-    }
-    debugLogLock.lock()
-    defer { debugLogLock.unlock() }
-
-    var logs: [String: String] = [:]
-    for name in tunnelDebugLogFileNames {
-      let fileURL = dirURL.appendingPathComponent(name)
-      guard let data = try? Data(contentsOf: fileURL),
-            let text = String(data: data, encoding: .utf8),
-            !text.isEmpty
-      else {
-        continue
-      }
-      logs[name] = text
-    }
-    return logs
-  }
-
   /// Removes only Swift's extension log files (`ext.log`, `ext.1.log`) under
   /// `debugLogLock`. Used by `PacketTunnelProvider`'s `.clearDebugLog` IPC
   /// handler alongside `tunn_debug_log_clear()`.
   static func clearExtDebugLogs() {
-    guard let dirURL = debugLogDirURL else {
-      return
-    }
-    debugLogLock.lock()
-    defer { debugLogLock.unlock() }
-
-    let fm = FileManager.default
-    for name in [extDebugLogFileName, extDebugLogRotatedFileName] {
-      try? fm.removeItem(at: dirURL.appendingPathComponent(name))
-    }
+    removeDebugLogFiles([extDebugLogFileName, extDebugLogRotatedFileName])
   }
 
   /// Removes all tunnel debug log files (`debug*.log` and `ext*.log`) from
   /// `tun-logs/`.
   static func removeAllDebugLogFiles() {
-    guard let dirURL = debugLogDirURL else {
-      return
-    }
-    debugLogLock.lock()
-    defer { debugLogLock.unlock() }
-
-    let fm = FileManager.default
-    for name in tunnelDebugLogFileNames {
-      try? fm.removeItem(at: dirURL.appendingPathComponent(name))
-    }
+    removeDebugLogFiles(tunnelDebugLogFileNames)
   }
 
   /// Writes [message] as trimmed UTF-8 text to the shared App Group container
   /// with atomic write and mode `0600`.
   static func writeLastError(_ message: String) {
     let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty,
-          let url = lastErrorFileURL,
-          let data = trimmed.data(using: .utf8)
-    else {
-      return
-    }
-    try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    guard !trimmed.isEmpty, let url = lastErrorFileURL else { return }
+    try? writeProtectedFile(Data(trimmed.utf8), to: url)
   }
 
   /// Reads the last tunnel error from the shared App Group container, or `nil`
   /// if missing or empty.
   static func readLastError() -> String? {
-    guard let url = lastErrorFileURL,
-          let data = try? Data(contentsOf: url),
-          let raw = String(data: data, encoding: .utf8)
-    else {
-      return nil
-    }
+    guard let raw = readUTF8File(at: lastErrorFileURL) else { return nil }
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     return trimmed.isEmpty ? nil : trimmed
   }
 
   /// Removes any persisted last error file from the App Group container.
   static func clearLastError() {
-    guard let url = lastErrorFileURL else {
-      return
-    }
-    try? FileManager.default.removeItem(at: url)
+    removeFile(at: lastErrorFileURL)
   }
 
   /// Atomically writes [liveStatus] to the shared App Group container with
@@ -287,29 +241,19 @@ enum TunnVpnShared {
   static func writeLiveStatus(_ liveStatus: TunnVpnLiveStatus) {
     guard let url = liveStatusFileURL,
           let data = try? JSONEncoder().encode(liveStatus)
-    else {
-      return
-    }
-    try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    else { return }
+    try? writeProtectedFile(data, to: url)
   }
 
   /// Reads the latest live exit-status payload written by `PacketTunnel`, or `nil`
   /// if missing or unreadable.
   static func readLiveStatus() -> TunnVpnLiveStatus? {
-    guard let url = liveStatusFileURL,
-          let data = try? Data(contentsOf: url)
-    else {
-      return nil
-    }
-    return try? JSONDecoder().decode(TunnVpnLiveStatus.self, from: data)
+    readJSONFile(TunnVpnLiveStatus.self, at: liveStatusFileURL)
   }
 
   /// Removes `vpn_live_status.json` only if its `launchID` matches [launchID].
   static func clearLiveStatus(matchingLaunchID launchID: String) {
-    guard !launchID.isEmpty else {
-      return
-    }
+    guard !launchID.isEmpty else { return }
     if readLiveStatus()?.launchID == launchID {
       removeLiveStatus()
     }
@@ -317,10 +261,7 @@ enum TunnVpnShared {
 
   /// Removes any persisted live exit-status file from the App Group container.
   static func removeLiveStatus() {
-    guard let url = liveStatusFileURL else {
-      return
-    }
-    try? FileManager.default.removeItem(at: url)
+    removeFile(at: liveStatusFileURL)
   }
 
   /// Writes [config] to the shared App Group container with
@@ -333,27 +274,17 @@ enum TunnVpnShared {
         userInfo: [NSLocalizedDescriptionKey: "App Group container unavailable for \(appGroupID)"]
       )
     }
-    let data = try JSONEncoder().encode(config)
-    try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    try writeProtectedFile(try JSONEncoder().encode(config), to: url)
   }
 
   /// Reads the start configuration JSON file from the shared App Group container.
   static func readStartConfig() -> TunnVpnStartConfig? {
-    guard let url = startConfigFileURL,
-          let data = try? Data(contentsOf: url)
-    else {
-      return nil
-    }
-    return try? JSONDecoder().decode(TunnVpnStartConfig.self, from: data)
+    readJSONFile(TunnVpnStartConfig.self, at: startConfigFileURL)
   }
 
   /// Removes any persisted start configuration file from the App Group container.
   static func removeStartConfig() {
-    guard let url = startConfigFileURL else {
-      return
-    }
-    try? FileManager.default.removeItem(at: url)
+    removeFile(at: startConfigFileURL)
   }
 
   /// Removes the Keychain key for `launchID` and removes `vpn_start_config.json`
@@ -445,28 +376,15 @@ enum TunnVpnKeychainStore {
 
   @discardableResult
   static func clear(launchID: String) -> OSStatus {
-    guard let group = sharedAccessGroup() else {
-      return errSecMissingEntitlement
-    }
-    guard !launchID.isEmpty else {
-      return errSecParam
-    }
-    let status = SecItemDelete(itemQuery(group: group, launchID: launchID) as CFDictionary)
-    return status == errSecItemNotFound ? errSecSuccess : status
+    guard let group = sharedAccessGroup() else { return errSecMissingEntitlement }
+    guard !launchID.isEmpty else { return errSecParam }
+    return deleteItems(group: group, launchID: launchID)
   }
 
   @discardableResult
   static func clearAll() -> OSStatus {
-    guard let group = sharedAccessGroup() else {
-      return errSecMissingEntitlement
-    }
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccessGroup as String: group,
-    ]
-    let status = SecItemDelete(query as CFDictionary)
-    return status == errSecItemNotFound ? errSecSuccess : status
+    guard let group = sharedAccessGroup() else { return errSecMissingEntitlement }
+    return deleteItems(group: group)
   }
 
   /// Resolves the shared access group via `TunnSharedKeychain`.
@@ -485,13 +403,21 @@ enum TunnVpnKeychainStore {
     TunnSharedKeychain.defaultAccessGroupForTesting()
   }
 
-  private static func itemQuery(group: String, launchID: String) -> [String: Any] {
-    [
+  private static func deleteItems(group: String, launchID: String? = nil) -> OSStatus {
+    let status = SecItemDelete(itemQuery(group: group, launchID: launchID) as CFDictionary)
+    return status == errSecItemNotFound ? errSecSuccess : status
+  }
+
+  private static func itemQuery(group: String, launchID: String? = nil) -> [String: Any] {
+    var query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
-      kSecAttrAccount as String: launchID,
       kSecAttrAccessGroup as String: group,
     ]
+    if let launchID {
+      query[kSecAttrAccount as String] = launchID
+    }
+    return query
   }
 }
 
