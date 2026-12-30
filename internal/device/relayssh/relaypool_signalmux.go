@@ -35,7 +35,6 @@ type relaySignalMux struct {
 	sess              *ssh.Session
 	stdin             io.WriteCloser
 	stdout            *bufio.Reader
-	errb              *syncBuffer
 	pingThreshold     time.Duration
 	idlePingThreshold time.Duration
 	pingTimeout       time.Duration
@@ -152,8 +151,6 @@ func newRelaySignalMux(cl *ssh.Client, pool *RelayPool, onStall func(), onDead f
 		_ = sess.Close()
 		return nil, err
 	}
-	errb := &syncBuffer{}
-	sess.Stderr = errb
 	if err := sess.Start("signal"); err != nil {
 		_ = sess.Close()
 		return nil, err
@@ -166,7 +163,6 @@ func newRelaySignalMux(cl *ssh.Client, pool *RelayPool, onStall func(), onDead f
 		sess:              sess,
 		stdin:             stdin,
 		stdout:            bufio.NewReader(stdout),
-		errb:              errb,
 		pingThreshold:     pool.effectiveSignalPingThreshold(),
 		idlePingThreshold: pool.effectiveSignalIdlePingThreshold(),
 		pingTimeout:       pool.effectiveSignalPingTimeout(),
@@ -614,7 +610,6 @@ func (m *relaySignalMux) fail(err error) {
 // readLoop EOF (which would drop rc and kill active streams sharing it).
 func (m *relaySignalMux) stall(err error) {
 	m.fail(err)
-	m.close()
 	if m.onStall != nil {
 		m.retireOnce.Do(m.onStall)
 	}
