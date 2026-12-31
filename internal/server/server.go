@@ -459,7 +459,7 @@ func (s *Server) initSSH(cfg Config) error {
 	}
 	// Only sessions (TUI, commands, node/sftp subsystems) and ProxyJump forwards.
 	srv.ChannelHandlers = map[string]ssh.ChannelHandler{
-		"session":      ssh.DefaultSessionHandler,
+		"session":      s.handleSessionChannel,
 		"direct-tcpip": s.handleDirectTCPIP,
 	}
 	srv.RequestHandlers = map[string]ssh.RequestHandler{
@@ -812,6 +812,14 @@ func (s *Server) snapshotSessionPty(sess ssh.Session, requestType string) bool {
 		return true
 	}
 	pty, winch, isPty := sess.Pty()
+	if isPty {
+		if st, ok := sess.Context().Value(sessionPtyStateKey{}).(*sessionPtyState); ok && st != nil {
+			if win, ownWinch, hasPty := st.snapshot(); hasPty {
+				pty.Window = win
+				winch = ownWinch
+			}
+		}
+	}
 	s.ptySnapshots.Store(sess, ptySnapshot{pty: pty, winch: winch, ok: isPty})
 	s.ptySnapshotCount.Add(1)
 	return true
