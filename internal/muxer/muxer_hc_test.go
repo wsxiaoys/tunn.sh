@@ -1429,6 +1429,438 @@ func TestHCHerdrSpaceInterop(t *testing.T) {
 	})
 }
 
+// TestHCOvisWorkspaceLabels verifies Ovis workspace label precedence in
+// resolveHerdrSpaceLabelLocked, live labels event updates/clears, visibility
+// non-opt-in, Tab.Title non-interference, and NewTab ovis.workspace inheritance.
+func TestHCOvisWorkspaceLabels(t *testing.T) {
+	herdrSpaceIDRE := regexp.MustCompile(`^sp[0-9a-f]{32}$`)
+	herdrTabIDRE := regexp.MustCompile(`^tb[0-9a-f]{32}$`)
+
+	t.Run("precedence, shared space inheritance, whitespace fallback, and non-goals", func(t *testing.T) {
+		tmp := t.TempDir()
+		homePath := filepath.Join(tmp, "home")
+		dirFirst := filepath.Join(tmp, "alpha-live")
+		dirSecond := filepath.Join(tmp, "beta-ignored")
+		for _, d := range []string{homePath, dirFirst, dirSecond} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		srv := startFakeHCServer(t,
+			// ovis.workspace alone must NOT opt a terminal into visibility.
+			muxertest.HCTerminal{
+				Address: "t-hidden",
+				Argv:    []string{"bash"},
+				Cwd:     dirFirst,
+				State:   "live",
+				Labels:  map[string]string{"ovis.workspace": "Hidden Only"},
+			},
+			// Non-empty herdr-app doc sp.Name still wins over ovis.workspace, cwd, folder, and where.
+			muxertest.HCTerminal{
+				Address: "t-named",
+				Argv:    []string{"bash"},
+				Cwd:     dirFirst,
+				State:   "live",
+				Labels: map[string]string{
+					"herdr.space":    "spNamed",
+					"ovis.workspace": "Ovis Ignored",
+					"where":          "where-ignored / 1",
+				},
+			},
+			// Empty doc sp.Name: t-ovis-1 has no ovis.workspace, t-ovis-2 sets trimmed ovis.workspace.
+			// Both tabs inherit it, and ovis.tab/ovis.pane do not alter Tab.Title.
+			muxertest.HCTerminal{
+				Address:    "t-ovis-1",
+				Argv:       []string{"bash"},
+				Cwd:        dirSecond,
+				State:      "live",
+				Foreground: &muxertest.HCForeground{PID: 301, Name: "bash", Cwd: dirFirst},
+				Labels: map[string]string{
+					"herdr.space": "spOvis",
+					"ovis.tab":    "Ignored Ovis Tab",
+					"ovis.pane":   "Ignored Ovis Pane",
+					"where":       "where-ignored / 1",
+				},
+			},
+			muxertest.HCTerminal{
+				Address: "t-ovis-2",
+				Argv:    []string{"bash"},
+				Cwd:     dirSecond,
+				State:   "live",
+				Labels: map[string]string{
+					"herdr.space":    "spOvis",
+					"ovis.workspace": "  Ovis API  ",
+					"where":          "where-ignored / 2",
+				},
+			},
+			// Space absent from herdr-app doc uses trimmed ovis.workspace over cwd and where.
+			muxertest.HCTerminal{
+				Address: "t-ovis-nodoc",
+				Argv:    []string{"bash"},
+				Cwd:     dirFirst,
+				State:   "live",
+				Labels: map[string]string{
+					"herdr.space":    "spOvisNoDoc",
+					"ovis.workspace": "  Scratchpad  ",
+					"where":          "where-ignored / 1",
+				},
+			},
+			// Whitespace-only ovis.workspace is ignored and falls through to live cwd basename.
+			muxertest.HCTerminal{
+				Address: "t-blank-ovis",
+				Argv:    []string{"bash"},
+				Cwd:     dirFirst,
+				State:   "live",
+				Labels: map[string]string{
+					"herdr.space":    "spBlankOvis",
+					"ovis.workspace": "   	  ",
+					"where":          "where-fallback / 1",
+				},
+			},
+			// Non-Herdr custom workspace keeps labels["workspace"] as its WorkspaceLabel.
+			muxertest.HCTerminal{
+				Address: "t-custom",
+				Argv:    []string{"bash"},
+				Cwd:     dirFirst,
+				State:   "live",
+				Labels: map[string]string{
+					"workspace":      "fct-jobs",
+					"ovis.workspace": "Ignored For Custom",
+				},
+			},
+		)
+		srv.SetDoc("herdr-app", 1, map[string]any{
+			"spaces": []map[string]any{
+				{"id": "spNamed", "name": "Doc Name", "folder": "/ignored/folder"},
+				{"id": "spOvis", "name": "", "folder": "/srv/ignored-folder"},
+				{"id": "spBlankOvis", "name": "", "folder": "/srv/doc-folder"},
+			},
+		})
+		t.Setenv("HOME", homePath)
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath, "HOME=" + homePath})
+		forbidSubprocess(t)
+
+		tabs, _, err := (hcMuxer{}).Tabs(context.Background(), Query{Shell: "hc attach", Unit: "t-named"})
+		if err != nil {
+			t.Fatalf("Tabs err = %v", err)
+		}
+		want := []struct {
+			id    string
+			ws    string
+			label string
+			title string
+		}{
+			{"t-named", "spNamed", "Doc Name", "bash"},
+			{"t-ovis-1", "spOvis", "Ovis API", "bash"},
+			{"t-ovis-2", "spOvis", "Ovis API", "bash"},
+			{"t-blank-ovis", "spBlankOvis", "alpha-live", "bash"},
+			{"t-ovis-nodoc", "spOvisNoDoc", "Scratchpad", "bash"},
+			{"t-custom", "fct-jobs", "fct-jobs", "bash"},
+		}
+		if len(tabs) != len(want) {
+			t.Fatalf("len(tabs) = %d, want %d: %+v", len(tabs), len(want), tabs)
+		}
+		for i, w := range want {
+			if tabs[i].ID != w.id || tabs[i].Workspace != w.ws || tabs[i].WorkspaceLabel != w.label || tabs[i].Title != w.title {
+				t.Errorf("tab[%d] = (id=%q ws=%q wsLabel=%q title=%q), want (id=%q ws=%q wsLabel=%q title=%q)",
+					i, tabs[i].ID, tabs[i].Workspace, tabs[i].WorkspaceLabel, tabs[i].Title, w.id, w.ws, w.label, w.title)
+			}
+		}
+		if got := srv.DocSetCalls(); got != 0 {
+			t.Errorf("doc.set calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("null doc and live labels events update or clear ovis.workspace immediately", func(t *testing.T) {
+		tmp := t.TempDir()
+		homePath := filepath.Join(tmp, "home")
+		dirFirst := filepath.Join(tmp, "alpha-live")
+		dirSecond := filepath.Join(tmp, "beta-live")
+		for _, d := range []string{homePath, dirFirst, dirSecond} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		srv := startFakeHCServer(t,
+			muxertest.HCTerminal{
+				Address: "t1",
+				Argv:    []string{"bash"},
+				Cwd:     dirFirst,
+				State:   "live",
+				Labels: map[string]string{
+					"herdr.space":    "sp1",
+					"ovis.workspace": "Initial Ovis",
+				},
+			},
+			muxertest.HCTerminal{
+				Address: "t2",
+				Argv:    []string{"bash"},
+				Cwd:     dirSecond,
+				State:   "live",
+				Labels: map[string]string{
+					"herdr.space": "sp1",
+				},
+			},
+		)
+		srv.SetDoc("herdr-app", 1, nil)
+		t.Setenv("HOME", homePath)
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath, "HOME=" + homePath})
+		forbidSubprocess(t)
+
+		ctx := context.Background()
+		q := Query{Shell: "hc attach", Unit: "t1"}
+
+		tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+		if err != nil || len(tabs) != 2 || tabs[0].WorkspaceLabel != "Initial Ovis" || tabs[1].WorkspaceLabel != "Initial Ovis" {
+			t.Fatalf("initial Tabs = (%+v, %v), want both WorkspaceLabel=Initial Ovis", tabs, err)
+		}
+
+		// Live rename updates both tabs sharing sp1 immediately.
+		srv.BroadcastEvent(1, "labels", "t1", map[string]any{
+			"labels": map[string]string{
+				"herdr.space":    "sp1",
+				"ovis.workspace": "  Renamed Ovis  ",
+			},
+		})
+		eventually(t, 2*time.Second, "live labels rename updates WorkspaceLabel", func() bool {
+			tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+			return err == nil && len(tabs) == 2 &&
+				tabs[0].WorkspaceLabel == "Renamed Ovis" && tabs[1].WorkspaceLabel == "Renamed Ovis"
+		})
+
+		// Clearing ovis.workspace falls back immediately to first live cwd basename.
+		srv.BroadcastEvent(2, "labels", "t1", map[string]any{
+			"labels": map[string]string{
+				"herdr.space": "sp1",
+			},
+		})
+		eventually(t, 2*time.Second, "clearing ovis.workspace falls back to firstCwd", func() bool {
+			tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+			return err == nil && len(tabs) == 2 &&
+				tabs[0].WorkspaceLabel == "alpha-live" && tabs[1].WorkspaceLabel == "alpha-live"
+		})
+
+		// Setting ovis.workspace on another terminal in sp1 propagates across the whole space.
+		srv.BroadcastEvent(3, "labels", "t2", map[string]string{
+			"herdr.space":    "sp1",
+			"ovis.workspace": "From T2",
+		})
+		eventually(t, 2*time.Second, "setting ovis.workspace on second tab updates space label", func() bool {
+			tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+			return err == nil && len(tabs) == 2 &&
+				tabs[0].WorkspaceLabel == "From T2" && tabs[1].WorkspaceLabel == "From T2"
+		})
+
+		if got := srv.DocSetCalls(); got != 0 {
+			t.Errorf("doc.set calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("NewTab inherits trimmed ovis.workspace for existing herdr.space and omits otherwise", func(t *testing.T) {
+		ctx := context.Background()
+
+		srv := startFakeHCServer(t,
+			muxertest.HCTerminal{
+				Address: "t1",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels: map[string]string{
+					"herdr.space":    "sp1",
+					"ovis.workspace": "  Primary Ovis  ",
+				},
+			},
+			muxertest.HCTerminal{
+				Address: "t2a",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels: map[string]string{
+					"herdr.space":    "sp2",
+					"ovis.workspace": "   ",
+				},
+			},
+			muxertest.HCTerminal{
+				Address: "t2b",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels: map[string]string{
+					"herdr.space":    "sp2",
+					"ovis.workspace": "  Secondary Ovis  ",
+				},
+			},
+			muxertest.HCTerminal{
+				Address: "t3",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels: map[string]string{
+					"herdr.space": "sp3",
+				},
+			},
+			muxertest.HCTerminal{
+				Address: "t3-done",
+				Argv:    []string{"bash"},
+				State:   "finished",
+				Labels: map[string]string{
+					"herdr.space":    "sp3",
+					"ovis.workspace": "Finished Ovis",
+				},
+			},
+			muxertest.HCTerminal{
+				Address: "workstation-a/t9",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels: map[string]string{
+					"herdr.space":    "sp3",
+					"ovis.workspace": "Remote Ovis",
+				},
+			},
+			muxertest.HCTerminal{
+				Address: "t-custom",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels: map[string]string{
+					"workspace":      "fct-jobs",
+					"ovis.workspace": "Custom Ovis",
+				},
+			},
+			muxertest.HCTerminal{
+				Address: "t-hidden",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels: map[string]string{
+					"ovis.workspace": "Hidden Ovis",
+				},
+			},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
+		forbidSubprocess(t)
+
+		// 1. Explicit target opts.Workspace = sp2 -> inherits Secondary Ovis (skipping t2a whitespace).
+		if _, err := DoTabAction(ctx, Query{Shell: "hc attach", Unit: "t1"}, TabRequest{Action: "new", Workspace: "sp2"}); err != nil {
+			t.Fatalf("new(ws=sp2): %v", err)
+		}
+		// 2. Active q.Unit in sp2 + empty Workspace -> inherits Secondary Ovis.
+		if _, err := DoTabAction(ctx, Query{Shell: "hc attach", Unit: "t2a"}, TabRequest{Action: "new"}); err != nil {
+			t.Fatalf("new(active=t2a): %v", err)
+		}
+		// 3. Active q.Unit in custom workspace + empty Workspace -> joins knownHerdr[0] (sp1), inherits Primary Ovis.
+		if _, err := DoTabAction(ctx, Query{Shell: "hc attach", Unit: "t-custom"}, TabRequest{Action: "new"}); err != nil {
+			t.Fatalf("new(active=t-custom): %v", err)
+		}
+		// 4. Explicit target sp3 (no live local ovis.workspace; finished & remote ignored) -> omits ovis.workspace.
+		if _, err := DoTabAction(ctx, Query{Shell: "hc attach", Unit: "t1"}, TabRequest{Action: "new", Workspace: "sp3"}); err != nil {
+			t.Fatalf("new(ws=sp3): %v", err)
+		}
+		// 5. Explicit non-Herdr custom workspace -> labels["workspace"] only, omits ovis.workspace.
+		if _, err := DoTabAction(ctx, Query{Shell: "hc attach", Unit: "t1"}, TabRequest{Action: "new", Workspace: "fct-jobs"}); err != nil {
+			t.Fatalf("new(ws=fct-jobs): %v", err)
+		}
+
+		runs := srv.RunReqs()
+		if len(runs) != 5 {
+			t.Fatalf("len(runs) = %d, want 5", len(runs))
+		}
+
+		wantHerdr := []struct {
+			space string
+			ovis  string
+		}{
+			{"sp2", "Secondary Ovis"},
+			{"sp2", "Secondary Ovis"},
+			{"sp1", "Primary Ovis"},
+			{"sp3", ""},
+		}
+		for i, w := range wantHerdr {
+			if keep, _ := runs[i]["keep"].(bool); !keep {
+				t.Errorf("runs[%d].keep = %#v, want true", i, runs[i]["keep"])
+			}
+			lbls, _ := runs[i]["labels"].(map[string]any)
+			tabID, _ := lbls["herdr.tab"].(string)
+			if lbls["herdr.space"] != w.space || !herdrTabIDRE.MatchString(tabID) {
+				t.Errorf("runs[%d].labels = %#v, want herdr.space=%q + valid herdr.tab", i, lbls, w.space)
+			}
+			gotOvis, hasOvis := lbls["ovis.workspace"]
+			if w.ovis == "" {
+				if hasOvis {
+					t.Errorf("runs[%d].labels unexpectedly set ovis.workspace=%#v", i, gotOvis)
+				}
+			} else if gotOvis != w.ovis {
+				t.Errorf("runs[%d].labels[ovis.workspace] = %#v, want %q", i, gotOvis, w.ovis)
+			}
+		}
+
+		if _, hasKeep := runs[4]["keep"]; hasKeep {
+			t.Errorf("runs[4] (fct-jobs) unexpectedly set keep=%#v", runs[4]["keep"])
+		}
+		lbls4, _ := runs[4]["labels"].(map[string]any)
+		if lbls4["workspace"] != "fct-jobs" || len(lbls4) != 1 {
+			t.Errorf("runs[4].labels = %#v, want map[workspace:fct-jobs]", lbls4)
+		}
+		if got := srv.DocSetCalls(); got != 0 {
+			t.Errorf("srv doc.set calls = %d, want 0", got)
+		}
+
+		// Minting a brand-new space ID must omit ovis.workspace even if hidden/custom terminals carry it.
+		srvZero := startFakeHCServer(t,
+			muxertest.HCTerminal{
+				Address: "bg1",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels:  map[string]string{"ovis.workspace": "Hidden Ovis"},
+			},
+			muxertest.HCTerminal{
+				Address: "c1",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels:  map[string]string{"workspace": "fct-jobs", "ovis.workspace": "Custom Ovis"},
+			},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srvZero.SockPath})
+		if _, err := DoTabAction(ctx, Query{Shell: "hc attach"}, TabRequest{Action: "new"}); err != nil {
+			t.Fatalf("srvZero new: %v", err)
+		}
+		runsZero := srvZero.RunReqs()
+		if len(runsZero) != 1 {
+			t.Fatalf("len(runsZero) = %d, want 1", len(runsZero))
+		}
+		l0, _ := runsZero[0]["labels"].(map[string]any)
+		if !herdrSpaceIDRE.MatchString(fmt.Sprint(l0["herdr.space"])) || !herdrTabIDRE.MatchString(fmt.Sprint(l0["herdr.tab"])) {
+			t.Errorf("runsZero[0].labels = %#v, want minted sp/tb IDs", l0)
+		}
+		if _, hasOvis := l0["ovis.workspace"]; hasOvis {
+			t.Errorf("runsZero[0].labels unexpectedly set ovis.workspace: %#v", l0)
+		}
+		if got := srvZero.DocSetCalls(); got != 0 {
+			t.Errorf("srvZero doc.set calls = %d, want 0", got)
+		}
+
+		// Existing herdr-app doc space with no live terminals omits ovis.workspace.
+		srvDocEmpty := startFakeHCServer(t)
+		srvDocEmpty.SetDoc("herdr-app", 1, map[string]any{
+			"spaces": []map[string]any{{"id": "spDocOnly", "name": "Doc Only"}},
+		})
+		withEnviron(t, []string{"HC_SOCKET=" + srvDocEmpty.SockPath})
+		if _, err := DoTabAction(ctx, Query{Shell: "hc attach"}, TabRequest{Action: "new", Workspace: "spDocOnly"}); err != nil {
+			t.Fatalf("srvDocEmpty new: %v", err)
+		}
+		runsDoc := srvDocEmpty.RunReqs()
+		if len(runsDoc) != 1 {
+			t.Fatalf("len(runsDoc) = %d, want 1", len(runsDoc))
+		}
+		ld, _ := runsDoc[0]["labels"].(map[string]any)
+		if ld["herdr.space"] != "spDocOnly" || !herdrTabIDRE.MatchString(fmt.Sprint(ld["herdr.tab"])) {
+			t.Errorf("runsDoc[0].labels = %#v, want herdr.space=spDocOnly + valid herdr.tab", ld)
+		}
+		if _, hasOvis := ld["ovis.workspace"]; hasOvis {
+			t.Errorf("runsDoc[0].labels unexpectedly set ovis.workspace: %#v", ld)
+		}
+		if got := srvDocEmpty.DocSetCalls(); got != 0 {
+			t.Errorf("srvDocEmpty doc.set calls = %d, want 0", got)
+		}
+	})
+}
+
 // ── Live herdr-core integration tests (folded from hc_live_test.go) ──────────
 
 func startDisposableHCServer(t *testing.T) (sockPath string, hcEnv []string) {
