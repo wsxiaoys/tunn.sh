@@ -9,46 +9,68 @@ import (
 func psq(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 // ps1PathSetup idempotently adds $cache to the Windows User PATH (preserving
-// REG_EXPAND_SZ and unexpanded %VAR% entries via DoNotExpandEnvironmentNames)
-// and the current PowerShell session PATH when $bin exists. The
-// WM_SETTINGCHANGE broadcast runs only when HKCU\Environment\Path is modified.
+// existing REG_SZ when no %VAR% references exist, otherwise using REG_EXPAND_SZ
+// and keeping unexpanded %VAR% entries via DoNotExpandEnvironmentNames) and the
+// current PowerShell session PATH when $bin exists. The WM_SETTINGCHANGE
+// broadcast runs only when HKCU\Environment\Path is modified. Registry writes
+// are best-effort so read-only/GPO-locked HKCU\Environment still updates the
+// session PATH and runs tunn.exe; cache paths containing ';' or '%VAR%' tokens
+// are skipped with a warning to avoid splitting or expanding PATH entries.
 const ps1PathSetup = `if (Test-Path -LiteralPath $bin) {
-  $normCache = $cache.TrimEnd('\', '/')
-  $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-  if ($null -eq $envKey) { $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }
-  try {
-    $rawUserPath = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    $userPathStr = if ($rawUserPath -is [string]) { $rawUserPath } else { '' }
-    $userEntries = if ($userPathStr) { @($userPathStr -split ';' | Where-Object { $_ -ne '' }) } else { @() }
-    $inUserPath = $false
-    foreach ($e in $userEntries) {
-      $exp = [Environment]::ExpandEnvironmentVariables($e)
-      if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase) -or $exp.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) {
-        $inUserPath = $true
-        break
-      }
-    }
-    if (-not $inUserPath) {
-      $newUserPath = if ($userEntries.Count -gt 0) { ($userEntries -join ';') + ';' + $cache } else { $cache }
-      $envKey.SetValue('Path', $newUserPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
-      try {
-        if (-not ('TunnNative.User32' -as [type])) {
-          Add-Type -Namespace 'TunnNative' -Name 'User32' -MemberDefinition '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+  if ($cache.Contains(';') -or ($cache -match '%[^%]+%')) {
+    [Console]::Error.WriteLine("tunn.sh: warning: skipping PATH update because cache directory contains ';' or '%VAR%': $cache")
+  } else {
+    $normCache = $cache.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
+    $envKey = $null
+    try {
+      $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+      if ($null -eq $envKey) { $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }
+      $hasUserPath = @($envKey.GetValueNames()) -contains 'Path'
+      $userPathKind = if ($hasUserPath) { $envKey.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+      $rawUserPath = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      $userPathStr = if ($rawUserPath -is [string]) { $rawUserPath } else { '' }
+      $userEntries = @(if ($userPathStr) { $userPathStr -split ';' | Where-Object { $_.Trim() -ne '' } })
+      $inUserPath = $false
+      foreach ($e in $userEntries) {
+        $clean = $e.Trim().Trim('"')
+        $normE = $clean.Replace('/', '\').TrimEnd('\')
+        $exp = [Environment]::ExpandEnvironmentVariables($clean).Trim().Trim('"').Replace('/', '\').TrimEnd('\')
+        if ($normE.Equals($normCache, [StringComparison]::OrdinalIgnoreCase) -or $exp.Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) {
+          $inUserPath = $true
+          break
         }
-        $res = [UIntPtr]::Zero
-        $null = [TunnNative.User32]::SendMessageTimeoutW([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res)
-      } catch {}
+      }
+      if (-not $inUserPath) {
+        $trimmedUserPath = $userPathStr.TrimEnd(';')
+        $newUserPath = if ($trimmedUserPath.Trim()) { $trimmedUserPath + ';' + $cache } else { $cache }
+        $targetKind = if ($hasUserPath -and $userPathKind -eq [Microsoft.Win32.RegistryValueKind]::String -and ($userPathStr -notmatch '%[^%]+%')) {
+          [Microsoft.Win32.RegistryValueKind]::String
+        } else {
+          [Microsoft.Win32.RegistryValueKind]::ExpandString
+        }
+        $envKey.SetValue('Path', $newUserPath, $targetKind)
+        try {
+          if (-not ('TunnNative.User32' -as [type])) {
+            Add-Type -Namespace 'TunnNative' -Name 'User32' -MemberDefinition '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+          }
+          $res = [UIntPtr]::Zero
+          $null = [TunnNative.User32]::SendMessageTimeoutW([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res)
+        } catch {}
+      }
+    } catch {
+      [Console]::Error.WriteLine("tunn.sh: warning: could not update User PATH ($($_.Exception.Message))")
+    } finally {
+      if ($null -ne $envKey) { $envKey.Dispose() }
     }
-  } finally {
-    if ($null -ne $envKey) { $envKey.Dispose() }
-  }
-  $sessEntries = if ($env:Path) { @($env:Path -split ';' | Where-Object { $_ -ne '' }) } else { @() }
-  $inSessPath = $false
-  foreach ($e in $sessEntries) {
-    if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) { $inSessPath = $true; break }
-  }
-  if (-not $inSessPath) {
-    $env:Path = if ($env:Path) { $env:Path.TrimEnd(';') + ';' + $cache } else { $cache }
+    $sessEntries = @(if ($env:Path) { $env:Path -split ';' | Where-Object { $_.Trim() -ne '' } })
+    $inSessPath = $false
+    foreach ($e in $sessEntries) {
+      if ($e.Trim().Trim('"').Replace('/', '\').TrimEnd('\').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) { $inSessPath = $true; break }
+    }
+    if (-not $inSessPath) {
+      $trimmedSessPath = if ($env:Path) { $env:Path.TrimEnd(';') } else { '' }
+      $env:Path = if ($trimmedSessPath.Trim()) { $trimmedSessPath + ';' + $cache } else { $cache }
+    }
   }
 }
 `
@@ -285,7 +307,7 @@ func clientInstallScriptHTTPPS1(clients *clientSet, dlBaseURL, reqBaseURL string
 
 const noClientScriptPS1 = `& {
 [Console]::Error.WriteLine('tunn.sh: this server has no Windows tunn client binary to hand out')
-exit 1
+throw 'tunn.sh: this server has no Windows tunn client binary to hand out'
 }
 `
 
@@ -346,7 +368,7 @@ func inviteErrorScriptPS1(pub Public, reason string) string {
 	msg := "tunn.sh: " + reason + "\n" +
 		"Mint an invite code in the room's TUI (a device key, " + pub.SSH() + ", [1] nodes -> i), then run:\n\n" +
 		"  " + pub.SSH() + " connect --ps1 --code <code> | Out-String | iex\n"
-	return "& {\n[Console]::Error.WriteLine(" + psq(msg) + ")\nexit 1\n}\n"
+	return "& {\n[Console]::Error.WriteLine(" + psq(msg) + ")\nthrow " + psq("tunn.sh: "+reason) + "\n}\n"
 }
 
 func alreadyNodeScriptPS1(pub Public, roomID, nodeName string) string {
@@ -361,5 +383,6 @@ func alreadyNodeScriptPS1(pub Public, roomID, nodeName string) string {
 		"To reinstall or reconnect it in room " + roomID + ", run:\n\n" +
 		"  " + pub.SSH() + " connect --ps1 | Out-String | iex\n\n" +
 		"To move it to a different room, remove " + removeTarget + " (or close room " + roomID + ") in room " + roomID + "'s TUI first, then re-run the invite command.\n"
-	return "& {\n[Console]::Error.WriteLine(" + psq(msg) + ")\nexit 1\n}\n"
+	summary := "tunn.sh: this machine's SSH key is already enrolled as " + nodeDesc + " in room " + roomID
+	return "& {\n[Console]::Error.WriteLine(" + psq(msg) + ")\nthrow " + psq(summary) + "\n}\n"
 }
