@@ -35,10 +35,11 @@ func TestSelfBuildIsSha256(t *testing.T) {
 	}
 }
 
-// Only the update-managed $cache/tunn binary self-upgrades: a dev, test or
-// package-managed binary outside it is never clobbered, and any official
-// install (systemd, launchd, the detached fallback, Docker CMD, --foreground)
-// upgrades uniformly — no TUNN_DAEMON marker needed.
+// Only the update-managed $cache/tunn binary self-upgrades in non-foreground
+// mode: a dev, test or package-managed binary outside it is never clobbered,
+// foreground runs (`tunn connect -f`, Docker CMD, ephemeral CI runners) opt out
+// of self-upgrade, and any managed background install (systemd, launchd,
+// detached fallback) upgrades uniformly.
 func TestUpgradeAvailable(t *testing.T) {
 	t.Setenv("TUNN_SYNC", "")
 
@@ -82,6 +83,11 @@ func TestUpgradeAvailable(t *testing.T) {
 	}
 	if upgradeAvailable(managedCfg, "") {
 		t.Error("no served build must not upgrade")
+	}
+	fgCfg := managedCfg
+	fgCfg.Foreground = true
+	if upgradeAvailable(fgCfg, "bbbb") {
+		t.Error("foreground mode (cfg.Foreground=true) must not self-upgrade")
 	}
 	t.Setenv("TUNN_SYNC", "0")
 	if upgradeAvailable(managedCfg, "bbbb") {
@@ -1394,47 +1400,153 @@ func TestUpgradeDeferredWhileBusyCheckActive(t *testing.T) {
 	})
 }
 
-// ExtraDaemonArgs preserves unified daemon supervisor flags (--port, --no-panel,
-// --log) across self-upgrade re-exec without duplicating --log on Windows.
-func TestSelfUpgradePreservesExtraDaemonArgs(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
+// TestUpgradeDelegatesToOnUpgradeReady verifies that when Config.OnUpgradeReady
+// is set, internal/node downloads, checks abort/ctx, records upgrade.left, and
+// delegates handoff to OnUpgradeReady(bin) without invoking reapChildren,
+// refreshInstall, or execSelf directly.
+func TestUpgradeDelegatesToOnUpgradeReady(t *testing.T) {
+	t.Run("delegates after download and upgrade.left without direct reap/refresh/exec", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		bin := filepath.Join(h.cache, "tunn")
+		// Seed a stale systemd unit to verify refreshInstall is NOT run by internal/node.
+		staleSpec := daemonSpec(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state}, bin)
+		staleSpec.Argv = []string{bin, "daemon", "--relay", "tunn.sh"}
+		staleUnit := usersvc.RenderSystemd(staleSpec)
+		if err := os.MkdirAll(h.state, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(h.systemdPath(), []byte(staleUnit), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
-	var gotArgv []string
-	cfg := Config{
-		CacheDir: dir,
-		Server:   "tunn.sh",
-		ExtraDaemonArgs: []string{
-			"--port", "23456",
-			"--no-panel",
-			"--log", "/var/log/tunn-custom.log",
-		},
-		hooks: &nodeHooks{
-			downloadClient: func(_ context.Context, _ Config, _ string) error { return nil },
-			reapChildren:   func(time.Duration) {},
-			execSelf: func(_ string, argv, _ []string) error {
-				gotArgv = append([]string(nil), argv...)
+		var gotBin, leftAtCallback string
+		var reapCalled, execCalled bool
+		cfg := Config{
+			CacheDir: h.cache,
+			StateDir: h.state,
+			Server:   "tunn.sh",
+			Log:      &h.log,
+			OnUpgradeReady: func(b string) error {
+				gotBin = b
+				leftAtCallback = upgradeLeft(h.state)
 				return nil
 			},
-		},
-	}
-	if err := selfUpgrade(cfg, "bbbb"); err != nil {
-		t.Fatalf("selfUpgrade: %v", err)
-	}
-	want := []string{
-		filepath.Join(dir, "tunn"),
-		"_daemon",
-		"--relay", "tunn.sh",
-		"--port", "23456",
-		"--no-panel",
-		"--log", "/var/log/tunn-custom.log",
-	}
-	if !slices.Equal(gotArgv, want) {
-		t.Fatalf("exec argv = %v, want %v", gotArgv, want)
-	}
+			hooks: &nodeHooks{
+				selfBuild:      func() string { return "aaaa" },
+				downloadClient: func(context.Context, Config, string) error { return nil },
+				reapChildren:   func(time.Duration) { reapCalled = true },
+				execSelf: func(string, []string, []string) error {
+					execCalled = true
+					return nil
+				},
+			},
+		}
 
-	// windowsDaemonSpec must not duplicate --log when already present in ExtraDaemonArgs.
-	winSpec := windowsDaemonSpec(daemonSpec(cfg, filepath.Join(dir, "tunn.exe")), false)
+		if err := upgrade(context.Background(), cfg, "bbbb", func() bool { return false }); err != nil {
+			t.Fatalf("upgrade: %v", err)
+		}
+		if gotBin != bin {
+			t.Fatalf("OnUpgradeReady bin = %q, want %q", gotBin, bin)
+		}
+		if leftAtCallback != "aaaa" {
+			t.Fatalf("upgrade.left at OnUpgradeReady = %q, want %q", leftAtCallback, "aaaa")
+		}
+		if reapCalled {
+			t.Error("reapChildren must not be called by internal/node when OnUpgradeReady is set")
+		}
+		if execCalled {
+			t.Error("execSelf must not be called by internal/node when OnUpgradeReady is set")
+		}
+		if len(h.calls) != 0 {
+			t.Errorf("refreshInstall must not run when OnUpgradeReady is set; service calls = %v", h.calls)
+		}
+		gotUnit, err := os.ReadFile(h.systemdPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotUnit) != staleUnit {
+			t.Error("systemd unit was rewritten by internal/node despite OnUpgradeReady being set")
+		}
+	})
+
+	t.Run("abort when busy skips OnUpgradeReady and upgrade.left", func(t *testing.T) {
+		state := t.TempDir()
+		called := false
+		cfg := Config{
+			CacheDir: t.TempDir(),
+			StateDir: state,
+			Server:   "tunn.sh",
+			OnUpgradeReady: func(string) error {
+				called = true
+				return nil
+			},
+			hooks: &nodeHooks{
+				selfBuild:      func() string { return "aaaa" },
+				downloadClient: func(context.Context, Config, string) error { return nil },
+			},
+		}
+		err := upgrade(context.Background(), cfg, "bbbb", func() bool { return true })
+		if !errors.Is(err, errUpgradeAborted) {
+			t.Fatalf("err = %v, want errUpgradeAborted", err)
+		}
+		if called {
+			t.Error("OnUpgradeReady called despite abort=true")
+		}
+		if got := upgradeLeft(state); got != "" {
+			t.Errorf("upgrade.left = %q, want empty after abort", got)
+		}
+	})
+
+	t.Run("cancelled ctx skips OnUpgradeReady and upgrade.left", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		state := t.TempDir()
+		called := false
+		cfg := Config{
+			CacheDir: t.TempDir(),
+			StateDir: state,
+			Server:   "tunn.sh",
+			OnUpgradeReady: func(string) error {
+				called = true
+				return nil
+			},
+			hooks: &nodeHooks{
+				selfBuild: func() string { return "aaaa" },
+				downloadClient: func(context.Context, Config, string) error {
+					cancel()
+					return nil
+				},
+			},
+		}
+		err := upgrade(ctx, cfg, "bbbb", func() bool { return false })
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if called {
+			t.Error("OnUpgradeReady called despite cancelled ctx")
+		}
+		if got := upgradeLeft(state); got != "" {
+			t.Errorf("upgrade.left = %q, want empty after ctx cancel", got)
+		}
+	})
+}
+
+// windowsDaemonSpec must not duplicate --log when the supervisor has already
+// appended --log to spec.Argv.
+func TestWindowsDaemonSpecDoesNotDuplicateLogFlag(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg := Config{
+		CacheDir: dir,
+		StateDir: dir,
+		Server:   "tunn.sh",
+	}
+	spec := DaemonSpec(cfg, filepath.Join(dir, "tunn.exe"))
+	spec.Argv = append(spec.Argv, "--port", "23456", "--no-panel", "--log", "/var/log/tunn-custom.log")
+
+	winSpec := windowsDaemonSpec(spec, false)
 	logFlags := 0
 	for _, a := range winSpec.Argv {
 		if a == "--log" || strings.HasPrefix(a, "--log=") {

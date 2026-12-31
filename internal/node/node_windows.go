@@ -29,8 +29,8 @@ var winExecStart = func(cmd *exec.Cmd) error { return cmd.Start() }
 //     not come up (e.g. InteractiveToken task while logged out / Session-0),
 //     falls through to detached spawn so an online upgrade never orphans or
 //     kills the node.
-//   - Otherwise (detached / foreground / Task Scheduler unreachable / non-starting
-//     task), spawns the replacement tunn.exe detached
+//   - Otherwise (detached / Task Scheduler unreachable / non-starting task),
+//     spawns the replacement tunn.exe detached
 //     (CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS) with the same args and
 //     environment (ensuring --log points to daemon.log when stateDir is set)
 //     and exits cleanly so the replacement acquires the daemon.pid lock.

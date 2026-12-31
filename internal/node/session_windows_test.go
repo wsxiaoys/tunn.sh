@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -579,6 +580,56 @@ func TestWindowsDefaultExecSelfTaskSchedulerAndDetached(t *testing.T) {
 		wantArgs := []string{"tunn.exe", "_daemon", "--log", customLog}
 		if captured == nil || !slices.Equal(captured.Args, wantArgs) {
 			t.Fatalf("captured args = %v, want %v", captured.Args, wantArgs)
+		}
+	})
+
+	t.Run("ExecSelf succeeds when supervisor already released daemon lock", func(t *testing.T) {
+		stateDir := t.TempDir()
+		xmlPath := usersvc.TaskXMLPath(stateDir, windowsTaskName)
+		if err := os.WriteFile(xmlPath, []byte("xml"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lock, err := LockDaemon(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Supervisor releases daemon.pid before invoking ExecSelf.
+		lock.Release()
+
+		var calls []string
+		started := false
+		runService = func(name string, args ...string) ([]byte, error) {
+			if DaemonRunning(stateDir) {
+				t.Error("daemon.pid lock must already be released before schtasks /Run")
+			}
+			calls = append(calls, strings.Join(append([]string{name}, args...), " "))
+			// Simulate replacement acquiring daemon.pid and recording its new PID.
+			if err := os.WriteFile(pidFilePath(stateDir), []byte(fmt.Sprintf("%d\n", os.Getpid()+1)), 0o644); err != nil {
+				t.Errorf("write replacement pid: %v", err)
+			}
+			started = true
+			return nil, nil
+		}
+		isDaemonRunning = func(string) bool { return started }
+		detachedCalled := false
+		winExecStart = func(*exec.Cmd) error {
+			detachedCalled = true
+			return nil
+		}
+		exited := -1
+		winExecExit = func(code int) { exited = code }
+
+		if err := ExecSelf("tunn.exe", []string{"tunn.exe", "_daemon"}, []string{"TUNN_STATE=" + stateDir}); err != nil {
+			t.Fatalf("ExecSelf: %v", err)
+		}
+		if exited != 0 {
+			t.Errorf("winExecExit = %d, want 0", exited)
+		}
+		if detachedCalled {
+			t.Error("detached fallback should not run when scheduled task started")
+		}
+		if len(calls) != 1 || calls[0] != "schtasks /Run /TN tunn-node" {
+			t.Errorf("calls = %v, want [schtasks /Run /TN tunn-node]", calls)
 		}
 	})
 

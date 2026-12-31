@@ -1316,22 +1316,24 @@ func TestUnifiedDaemonReloadNodeAfterStopTimeout(t *testing.T) {
 	}
 }
 
-// TestUnifiedDaemonNodeConfigFlagsAndBusyCheck verifies buildNodeConfig wires
-// supervisor flags (--port, --no-panel, --log) into ExtraDaemonArgs and sets
-// BusyCheck to reflect active Device traffic.
-func TestUnifiedDaemonNodeConfigFlagsAndBusyCheck(t *testing.T) {
+// TestUnifiedDaemonNodeConfigUpgradeHookAndBusyCheck verifies buildNodeConfig
+// wires OnUpgradeReady (instead of smuggling flags via ExtraDaemonArgs) and
+// BusyCheck to reflect active Device traffic, while upgradeSpec constructs the
+// unified `tunn _daemon` argv with supervisor flags (--port, --no-panel, --log).
+func TestUnifiedDaemonNodeConfigUpgradeHookAndBusyCheck(t *testing.T) {
 	statusEnv(t)
 	var gotCfg atomic.Pointer[node.Config]
 	started := make(chan struct{}, 1)
 
 	customLog := filepath.Join(t.TempDir(), "custom-daemon.log")
 	port := testport.FreeTCPPortPair(t)
-	_, _, _, _ = startTestUnifiedDaemon(t, daemonSupervisorConfig{
+	supCfg := daemonSupervisorConfig{
 		PanelPortOverride: port,
 		PanelPortSet:      true,
 		NoPanel:           true,
 		LogPath:           customLog,
-	}, func(ctx context.Context, cfg node.Config) error {
+	}
+	_, _, _, _ = startTestUnifiedDaemon(t, supCfg, func(ctx context.Context, cfg node.Config) error {
 		cp := cfg
 		gotCfg.Store(&cp)
 		select {
@@ -1351,15 +1353,20 @@ func TestUnifiedDaemonNodeConfigFlagsAndBusyCheck(t *testing.T) {
 	if cfg == nil {
 		t.Fatal("node.Config was not captured")
 	}
-	wantExtra := []string{"--port", fmt.Sprintf("%d", port), "--no-panel", "--log", customLog}
-	if !reflect.DeepEqual(cfg.ExtraDaemonArgs, wantExtra) {
-		t.Fatalf("ExtraDaemonArgs = %v, want %v", cfg.ExtraDaemonArgs, wantExtra)
+	if cfg.OnUpgradeReady == nil {
+		t.Fatal("OnUpgradeReady is nil in unified mode, want wired supervisor handoff")
 	}
 	if cfg.BusyCheck == nil {
 		t.Fatal("BusyCheck is nil, want wired supervisor check")
 	}
 	if cfg.BusyCheck() {
 		t.Fatal("BusyCheck() = true when Device is stopped, want false")
+	}
+	d := &daemonSupervisor{cfg: supCfg}
+	spec := d.upgradeSpec(*cfg, "/cache/tunn")
+	wantArgv := []string{"/cache/tunn", "_daemon", "--relay", cfg.Server, "--port", fmt.Sprintf("%d", port), "--no-panel", "--log", customLog}
+	if !reflect.DeepEqual(spec.Argv, wantArgv) {
+		t.Fatalf("upgradeSpec().Argv = %v, want %v", spec.Argv, wantArgv)
 	}
 }
 

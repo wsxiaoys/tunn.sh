@@ -112,11 +112,20 @@ type Config struct {
 	// subsystem has active Exit or proxy sessions).
 	BusyCheck func() bool
 
-	// ExtraDaemonArgs holds additional CLI flags appended to the `tunn _daemon`
-	// argv constructed by daemonArgs (used by the unified daemon supervisor to
-	// preserve supervisor flags such as --port, --no-panel, and --log across
-	// self-upgrade re-exec).
-	ExtraDaemonArgs []string
+	// OnUpgradeReady, when non-nil, delegates process-wide self-upgrade handoff
+	// (subsystem teardown, OS service unit refresh, and execve / Windows
+	// relaunch) to the caller (e.g. the unified daemon supervisor).
+	//
+	// Invoked after download, SHA-256 verification, preflight, atomic binary
+	// swap ($cache/tunn), the post-download idle check, and upgrade.left
+	// recording. When set, internal/node does not call reapChildren,
+	// refreshInstall, or execSelf directly.
+	//
+	// Callers must NOT block waiting for Run to exit inside OnUpgradeReady
+	// (which runs on Run's goroutine or a deferred-upgrade goroutine); record
+	// the pending binary and cancel Run's context so the caller completes
+	// teardown before replacing the process image.
+	OnUpgradeReady func(bin string) error
 
 	// NoSSHIdentity is an in-memory hint (e.g. from enrollment) telling
 	// InstallSSHConfig that this node is Restricted and should omit
@@ -132,8 +141,8 @@ type Config struct {
 	HasLocalDevice bool
 
 	// Foreground marks ephemeral foreground runs (`tunn connect -f`), which
-	// skip live ~/.ssh/config.d/tunn.conf control-stream syncing and persistent
-	// prefs mutations.
+	// skip live ~/.ssh/config.d/tunn.conf control-stream syncing, persistent
+	// prefs mutations, and automatic self-upgrade.
 	Foreground bool
 
 	// ForceRestart instructs InstallDaemon to restart an existing installed

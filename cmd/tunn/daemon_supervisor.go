@@ -27,6 +27,7 @@ import (
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/ssh443/sshresolve"
+	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -179,6 +180,12 @@ type daemonSupervisor struct {
 	exitCodeMu sync.Mutex
 	exitCode   int
 	hasExit    bool
+
+	// Supervisor-owned self-upgrade handoff armed by node.Config.OnUpgradeReady.
+	upgradeMu         sync.Mutex
+	pendingUpgradeBin string
+	pendingUpgradeCfg node.Config
+	explicitShutdown  bool
 }
 
 // runUnifiedDaemon runs the unified `tunn _daemon` supervisor hosting:
@@ -194,6 +201,15 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	deps := cfg.Deps.resolve()
 	stateDir := env.StateDir()
 
+	var releaseLockOnce sync.Once
+	var daemonLock *node.DaemonLock
+	releaseLock := func() {
+		releaseLockOnce.Do(func() {
+			if daemonLock != nil {
+				daemonLock.Release()
+			}
+		})
+	}
 	if cfg.Mode != daemonModeForegroundDevice {
 		lock, err := node.LockDaemon(stateDir)
 		if err != nil {
@@ -204,14 +220,23 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			}
 			return exitErr
 		}
-		defer lock.Release()
+		daemonLock = lock
+		defer releaseLock()
 		selfupdate.CleanupStaleBackups(env.CacheDir())
 	}
 
 	watchCtx := parentCtx
+	var stopEventWatchOnce sync.Once
+	var stopEventWatchFn func()
+	stopEventWatch := func() {
+		stopEventWatchOnce.Do(func() {
+			if stopEventWatchFn != nil {
+				stopEventWatchFn()
+			}
+		})
+	}
 	if cfg.Mode != daemonModeForegroundDevice {
-		var stopEventWatch func()
-		watchCtx, stopEventWatch = node.WatchStopEvent(parentCtx, stateDir)
+		watchCtx, stopEventWatchFn = node.WatchStopEvent(parentCtx, stateDir)
 		defer stopEventWatch()
 	}
 
@@ -246,11 +271,15 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	if len(fileWriters) > 0 {
 		fileOut = &syncWriter{w: io.MultiWriter(fileWriters...)}
 	}
-	defer func() {
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-	}()
+	var closeLogOnce sync.Once
+	closeLog := func() {
+		closeLogOnce.Do(func() {
+			if logFile != nil {
+				_ = logFile.Close()
+			}
+		})
+	}
+	defer closeLog()
 
 	sockPath := ""
 	if cfg.Mode == daemonModeUnified {
@@ -316,6 +345,14 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 
 	// Bind Unix control socket ($TUNN_STATE/daemon.sock, mode 0600) in unified mode.
 	var unixLn net.Listener
+	var removeSockOnce sync.Once
+	removeSock := func() {
+		removeSockOnce.Do(func() {
+			if d.sockPath != "" {
+				_ = os.Remove(d.sockPath)
+			}
+		})
+	}
 	if cfg.Mode == daemonModeUnified {
 		if err := env.CheckUnixSocketPath(d.sockPath, "TUNN_STATE"); err != nil {
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: %v\n", err)
@@ -339,9 +376,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: chmod %s: %v\n", d.sockPath, err)
 			return exitErr
 		}
-		defer func() {
-			_ = os.Remove(d.sockPath)
-		}()
+		defer removeSock()
 	}
 
 	var legacyMigrated bool
@@ -544,7 +579,30 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		}
 	}
 
-	d.shutdown(unixSrv, tcpSrv, cfg.Mode == daemonModeForegroundDevice, &serveWG, unixLn, tcpLn, tcpLn6)
+	restorePAC := cfg.Mode == daemonModeForegroundDevice && !d.hasPendingUpgrade()
+	d.shutdown(unixSrv, tcpSrv, restorePAC, &serveWG, unixLn, tcpLn, tcpLn6)
+
+	upgradeBin, upgradeCfg := d.takePendingUpgrade(watchCtx.Err() == nil && exitCode == 0)
+	if upgradeBin != "" {
+		// Drain any tracked child processes remaining in internal/node, release
+		// signal/socket/stop-event/PID-lock resources, refresh the persisted
+		// service unit for unified mode, close daemon.log, and replace the
+		// process image.
+		d.deps.ReapChildren(5 * time.Second)
+		d.sigGrace.Stop()
+		removeSock()
+		stopEventWatch()
+		releaseLock()
+		spec := d.upgradeSpec(upgradeCfg, upgradeBin)
+		d.deps.RefreshInstall(upgradeCfg, spec)
+		envv := node.UpgradeEnv(os.Environ(), upgradeCfg.DirectPort)
+		closeLog()
+		if err := d.deps.ExecSelf(upgradeBin, spec.Argv, envv); err != nil {
+			fmt.Fprintf(stderr, "tunn.sh: _daemon: upgrade exec: %v\n", err)
+			return exitErr
+		}
+		return 0
+	}
 	return exitCode
 }
 
@@ -658,7 +716,61 @@ func (d *daemonSupervisor) effectivePanelPort() int {
 	return prefs.DefaultPanelPort
 }
 
-func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool) node.Config {
+func (d *daemonSupervisor) requestUpgrade(nodeCtx context.Context, bin string, cfg node.Config) error {
+	if strings.TrimSpace(bin) == "" {
+		return errors.New("empty upgrade binary path")
+	}
+	if nodeCtx != nil && nodeCtx.Err() != nil {
+		return nodeCtx.Err()
+	}
+	d.upgradeMu.Lock()
+	if d.explicitShutdown || d.ctx.Err() != nil {
+		d.upgradeMu.Unlock()
+		return context.Canceled
+	}
+	if d.pendingUpgradeBin == "" {
+		d.pendingUpgradeBin = bin
+		d.pendingUpgradeCfg = cfg
+	}
+	d.upgradeMu.Unlock()
+	d.cancel()
+	return nil
+}
+
+func (d *daemonSupervisor) hasPendingUpgrade() bool {
+	d.upgradeMu.Lock()
+	defer d.upgradeMu.Unlock()
+	return !d.explicitShutdown && d.pendingUpgradeBin != ""
+}
+
+func (d *daemonSupervisor) takePendingUpgrade(allow bool) (string, node.Config) {
+	d.upgradeMu.Lock()
+	defer d.upgradeMu.Unlock()
+	if !allow || d.explicitShutdown || d.pendingUpgradeBin == "" {
+		return "", node.Config{}
+	}
+	bin := d.pendingUpgradeBin
+	cfg := d.pendingUpgradeCfg
+	d.pendingUpgradeBin = ""
+	return bin, cfg
+}
+
+func (d *daemonSupervisor) upgradeSpec(cfg node.Config, bin string) usersvc.Spec {
+	spec := node.DaemonSpec(cfg, bin)
+	spec.Argv = append([]string(nil), spec.Argv...)
+	if d.cfg.PanelPortSet && d.cfg.PanelPortOverride > 0 {
+		spec.Argv = append(spec.Argv, "--port", strconv.Itoa(d.cfg.PanelPortOverride))
+	}
+	if d.cfg.NoPanel {
+		spec.Argv = append(spec.Argv, "--no-panel")
+	}
+	if d.cfg.LogPath != "" {
+		spec.Argv = append(spec.Argv, "--log", d.cfg.LogPath)
+	}
+	return spec
+}
+
+func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool, nodeCtx context.Context) node.Config {
 	p, _ := prefs.Load(env.DataDir())
 	relay := p.EffectiveRelay()
 	shell := p.Node.Shell
@@ -697,14 +809,11 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool) node.Config {
 	cfg.SignalOpener = d.signalOpener
 	cfg.Log = d.nodeLog
 	cfg.BusyCheck = d.isDeviceBusy
-	if d.cfg.PanelPortSet && d.cfg.PanelPortOverride > 0 {
-		cfg.ExtraDaemonArgs = append(cfg.ExtraDaemonArgs, "--port", strconv.Itoa(d.cfg.PanelPortOverride))
-	}
-	if d.cfg.NoPanel {
-		cfg.ExtraDaemonArgs = append(cfg.ExtraDaemonArgs, "--no-panel")
-	}
-	if d.cfg.LogPath != "" {
-		cfg.ExtraDaemonArgs = append(cfg.ExtraDaemonArgs, "--log", d.cfg.LogPath)
+	if d.cfg.Mode == daemonModeUnified {
+		upgradeCfg := cfg
+		cfg.OnUpgradeReady = func(bin string) error {
+			return d.requestUpgrade(nodeCtx, bin, upgradeCfg)
+		}
 	}
 	cfg.OnDirectListener = func(l *listener.Listener) {
 		d.sigGrace.attach(l)
@@ -732,7 +841,8 @@ func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 		d.nodeMu.Unlock()
 		return
 	}
-	cfg := d.buildNodeConfig(applyOverrides)
+	nodeCtx, nodeCancel := context.WithCancel(d.ctx)
+	cfg := d.buildNodeConfig(applyOverrides, nodeCtx)
 	refreshSSH := true
 	if d.cfg.Mode == daemonModeForegroundNode {
 		if cfg.DataDir == "" {
@@ -755,7 +865,6 @@ func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 			}
 		}
 	}
-	nodeCtx, nodeCancel := context.WithCancel(d.ctx)
 	nodeDone := make(chan struct{})
 	d.nodeRunning = true
 	d.nodeCancel = nodeCancel
@@ -1535,6 +1644,10 @@ func (d *daemonSupervisor) handleDaemonShutdown(w http.ResponseWriter, r *http.R
 	if !requireUnixPost(w, r, "daemon shutdown") {
 		return
 	}
+	d.upgradeMu.Lock()
+	d.explicitShutdown = true
+	d.pendingUpgradeBin = ""
+	d.upgradeMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]bool{"shutting_down": true})
 	go d.cancel()
 }
