@@ -164,6 +164,13 @@ func TestDeviceCommandsCRUD(t *testing.T) {
 	if edited := mustRunSSHJSON[deviceJSON](t, c, "device edit phone --name iphone --json"); edited.Name != "iphone" {
 		t.Fatalf("device edit json = %+v", edited)
 	}
+	rBeforeNoOp, _, _ := s.Mesh.Store.Room(room.ID)
+	if out, stderr, code := runSSH(t, c, "device edit iphone --name iphone"); code != 0 || stderr != "" || out != "updated iphone\n" {
+		t.Fatalf("device edit no-op = (%d, %q, %q), want (0, %q, %q)", code, out, stderr, "", "updated iphone\n")
+	}
+	if rAfterNoOp, _, _ := s.Mesh.Store.Room(room.ID); rAfterNoOp.Rev != rBeforeNoOp.Rev {
+		t.Fatalf("device edit no-op bumped Room.Rev: %d -> %d", rBeforeNoOp.Rev, rAfterNoOp.Rev)
+	}
 	rev := mustRunSSHJSON[struct {
 		Name    string `json:"name"`
 		Revoked bool   `json:"revoked"`

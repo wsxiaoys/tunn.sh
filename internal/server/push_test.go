@@ -723,3 +723,167 @@ func TestPushLiveArmedRoundTripAndRegisterPreservation(t *testing.T) {
 		t.Fatalf("after disable EP = %+v; want LiveEnabled=false PushToStartArmed=false", ep)
 	}
 }
+
+func TestPushSingleLivePubSubEvent(t *testing.T) {
+	t.Parallel()
+	h := newPushSSHHarness(t, true)
+	_, iosMem, iosClient := h.addApp("iphone-pubsub")
+	iosFP := iosMem.Fingerprint()
+
+	c, err := store.ConnectRedis("redis://" + h.mr.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	sub := c.Subscribe(ctx, store.RedisEvents)
+	t.Cleanup(func() { _ = sub.Close() })
+	if _, err := sub.Receive(ctx); err != nil {
+		t.Fatal(err)
+	}
+	msgCh := sub.Channel()
+
+	type liveEvt struct {
+		Type string `json:"type"`
+		Room string `json:"room"`
+		Key  string `json:"key"`
+	}
+	collectLiveEvents := func(step string, run func(), wantKey string) {
+		t.Helper()
+		run()
+		// Publish a sentinel event on the same channel so we can drain without
+		// relying on a blind sleep to detect duplicate publishes.
+		sentinel := "sentinel-" + step
+		if err := c.Publish(ctx, store.RedisEvents, fmt.Sprintf(`{"type":%q}`, sentinel)).Err(); err != nil {
+			t.Fatal(err)
+		}
+		var got []liveEvt
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case m := <-msgCh:
+				var e liveEvt
+				if err := json.Unmarshal([]byte(m.Payload), &e); err != nil {
+					continue
+				}
+				if e.Type == sentinel {
+					if len(got) != 1 || got[0].Room != h.room.ID || got[0].Key != wantKey {
+						t.Fatalf("%s: live events = %+v, want 1 event with room=%q key=%q", step, got, h.room.ID, wantKey)
+					}
+					return
+				}
+				if e.Type == "live" {
+					got = append(got, e)
+				}
+			case <-deadline:
+				t.Fatalf("%s: timed out waiting for sentinel (got %+v)", step, got)
+			}
+		}
+	}
+
+	collectLiveEvents("enable", func() {
+		if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --platform ios --env prod --start-token deadbeef01 --update-token cafebabe02 --armed=true"); code != 0 || stderr != "" {
+			t.Fatalf("enable = (%d, %q)", code, stderr)
+		}
+	}, "")
+
+	collectLiveEvents("clear-update-token", func() {
+		if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --clear-update-token"); code != 0 || stderr != "" {
+			t.Fatalf("clear-update-token = (%d, %q)", code, stderr)
+		}
+	}, iosFP)
+
+	collectLiveEvents("disable", func() {
+		if _, stderr, code := runSSH(t, iosClient, "push live --enabled=false"); code != 0 || stderr != "" {
+			t.Fatalf("disable = (%d, %q)", code, stderr)
+		}
+	}, iosFP)
+
+	collectLiveEvents("unregister", func() {
+		if _, stderr, code := runSSH(t, iosClient, "push unregister"); code != 0 || stderr != "" {
+			t.Fatalf("unregister = (%d, %q)", code, stderr)
+		}
+	}, iosFP)
+}
+
+type lookupCountingPushStore struct {
+	store.Store
+	store.PushRegistry
+	lookups atomic.Int64
+}
+
+func (s *lookupCountingPushStore) Lookup(key string) (store.LookupResult, bool, error) {
+	s.lookups.Add(1)
+	return s.Store.Lookup(key)
+}
+
+func TestPushAndWatchInfoNoRedundantLookup(t *testing.T) {
+	t.Parallel()
+	h := newPushSSHHarness(t, false)
+	_, _, iosClient := h.addApp("iphone-lookup")
+
+	counting := &lookupCountingPushStore{
+		Store:        h.s.Mesh.Store,
+		PushRegistry: h.s.Mesh.Store.(store.PushRegistry),
+	}
+	h.s.Mesh.Store = counting
+
+	// 1. `push register` through handleSession must use the door Lookup without a
+	// second Store.Lookup inside cmdPush.
+	counting.lookups.Store(0)
+	if _, stderr, code := runSSH(t, iosClient, "push register --platform ios --env prod --token 0123456789abcdef"); code != 0 || stderr != "" {
+		t.Fatalf("push register = (%d, %q)", code, stderr)
+	}
+	if got := counting.lookups.Load(); got != 1 {
+		t.Fatalf("push register Store.Lookup calls = %d, want 1", got)
+	}
+
+	// 2. `info --watch` through handleSession must do 1 door Lookup + 1
+	// post-subscribe TOCTOU Lookup before printing the initial snapshot (no
+	// redundant pre-subscribe Lookup).
+	counting.lookups.Store(0)
+	sess, err := iosClient.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Start("info --watch"); err != nil {
+		t.Fatal(err)
+	}
+	lineCh := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 0, 4096)
+		b := make([]byte, 1)
+		for {
+			n, rerr := stdout.Read(b)
+			if n > 0 {
+				if b[0] == '\n' {
+					lineCh <- string(buf)
+					return
+				}
+				buf = append(buf, b[0])
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case line := <-lineCh:
+		var out infoOutput
+		if err := json.Unmarshal([]byte(line), &out); err != nil || out.Room != h.room.ID {
+			t.Fatalf("initial watch line = %q (err=%v)", line, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial info --watch line")
+	}
+	if got := counting.lookups.Load(); got != 2 {
+		t.Fatalf("info --watch initial Store.Lookup calls = %d, want 2 (door + post-subscribe)", got)
+	}
+	_ = sess.Close()
+}

@@ -62,12 +62,12 @@ func (s *Server) cmdInfoWithLookup(sess ssh.Session, args []string, res store.Lo
 			return 2
 		}
 	}
-	if watch {
-		return s.watchInfo(sess, sessionKey(sess))
-	}
 	if !ok {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1
+	}
+	if watch {
+		return s.watchInfo(sess, sessionKey(sess), res, ok)
 	}
 	online := s.Mesh.Online(res.Room.ID)
 	if jsonOut {
@@ -81,12 +81,7 @@ func (s *Server) cmdInfoWithLookup(sess ssh.Session, args []string, res store.Lo
 // initial line, then a new line whenever the room's sharded watcher wakes
 // (coalesced over infoWatchCoalesce) or infoWatchTick fires and the rendered
 // JSON changed.
-func (s *Server) watchInfo(sess ssh.Session, key string) int {
-	res, ok, err := s.Mesh.Store.Lookup(key)
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
-		return 1
-	}
+func (s *Server) watchInfo(sess ssh.Session, key string, res store.LookupResult, ok bool) int {
 	if !ok {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1
@@ -97,6 +92,7 @@ func (s *Server) watchInfo(sess ssh.Session, key string) int {
 
 	// Re-read after subscribing so no change between the initial Lookup and
 	// WatchRoom is missed.
+	var err error
 	res, ok, err = s.Mesh.Store.Lookup(key)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)

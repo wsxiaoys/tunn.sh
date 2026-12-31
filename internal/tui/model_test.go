@@ -1830,3 +1830,37 @@ func TestInviteNodeAtomicHostKey(t *testing.T) {
 		t.Fatal("legacy-box was unexpectedly rotated by TUI invite approval")
 	}
 }
+
+func TestAddDeviceExistingNodeExplicitRenameIsAtomic(t *testing.T) {
+	t.Parallel()
+	m, ms := newTestModel(t, 100, 30)
+	nodeKey := newKey(t, "dev@gpu-box")
+	if _, err := ms.AddNode(m.roomID, nodeKey, "gpu-box"); err != nil {
+		t.Fatal(err)
+	}
+	m.refresh()
+	rBefore, _, _ := ms.Store.Room(m.roomID)
+
+	// Open Devices tab -> add SSH key -> paste nodeKey -> type explicit new name -> Enter.
+	m = send(m, keyPress("2"), keyPress("a"))
+	m.inputs[fieldKey].SetValue(nodeKey)
+	m.suggestName()
+	m.inputs[fieldName].SetValue("workstation")
+	m = send(m, keyPress("enter"))
+
+	if m.formErr != "" || m.mode != modeNormal {
+		t.Fatalf("submit failed: mode=%v formErr=%q", m.mode, m.formErr)
+	}
+	rAfter, _, _ := ms.Store.Room(m.roomID)
+	if rAfter.Rev != rBefore.Rev+1 {
+		t.Fatalf("Room.Rev after TUI dual-role AddDevice = %d, want %d (single atomic mutation)", rAfter.Rev, rBefore.Rev+1)
+	}
+	normKey, err := store.NormalizeKey(nodeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, ok, err := ms.Store.Lookup(normKey)
+	if err != nil || !ok || !res.IsDevice() || !res.IsNode() || res.Device.Name != "workstation" || res.Node.Name != "workstation" {
+		t.Fatalf("Lookup(nodeKey) = (%+v, %v, %v), want both named workstation", res, ok, err)
+	}
+}

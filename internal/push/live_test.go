@@ -1252,3 +1252,170 @@ func TestLiveCoordinatorCloseWaitsForInFlightFlush(t *testing.T) {
 		t.Fatal("Close did not return after in-flight flush unblocked")
 	}
 }
+
+type batchCountingPushStore struct {
+	store.Store
+	store.PushRegistry
+	batch     store.PushBatchReader
+	claimer   store.LiveStartClaimer
+	getCalls  atomic.Int64
+	mgetCalls atomic.Int64
+	failBatch atomic.Bool
+}
+
+func (s *batchCountingPushStore) GetPushEndpoint(fp string) (store.PushEndpoint, bool, error) {
+	s.getCalls.Add(1)
+	return s.PushRegistry.GetPushEndpoint(fp)
+}
+
+func (s *batchCountingPushStore) GetPushEndpoints(fps []string) (map[string]store.PushEndpoint, error) {
+	s.mgetCalls.Add(1)
+	if s.failBatch.Load() {
+		return nil, errors.New("simulated redis mget outage")
+	}
+	return s.batch.GetPushEndpoints(fps)
+}
+
+func (s *batchCountingPushStore) ClaimLiveStart(fp, startToken string, ttl time.Duration) (bool, error) {
+	return s.claimer.ClaimLiveStart(fp, startToken, ttl)
+}
+
+func (s *batchCountingPushStore) ReleaseLiveStart(fp string) error {
+	return s.claimer.ReleaseLiveStart(fp)
+}
+
+func TestLiveCoordinatorFlushUsesBatchReaderAndOutageSafe(t *testing.T) {
+	t.Parallel()
+	var wrapped *batchCountingPushStore
+	h := newLiveHarness(t, liveHarnessOpts{
+		senderOpts: SenderOptions{Workers: 1, QueueSize: 32, LiveBurst: 50},
+		liveOpts:   LiveOptions{Debounce: 20 * time.Millisecond, EndLinger: 5 * time.Second},
+		wrapStore: func(st *store.Redis) store.Store {
+			wrapped = &batchCountingPushStore{
+				Store:        st,
+				PushRegistry: st,
+				batch:        st,
+				claimer:      st,
+			}
+			return wrapped
+		},
+	})
+
+	fpA, _ := h.addIOS("iphone-batch-a", "start-a", "upd-a")
+	fpB, _ := h.addIOS("iphone-batch-b", "start-b", "upd-b")
+	if _, err := h.redis.AddDevice(h.roomID, newTestPubKey(t), "laptop-nopush"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Active flush uses 1 batched GetPushEndpoints call and 0 per-FP GetPushEndpoint calls.
+	h.setActive(LiveSummary{Working: 2})
+	h.sync()
+	got := map[string]recordedLivePush{}
+	for range 2 {
+		rec := recvLivePush(t, h.ios.ch)
+		got[rec.ep.FP] = rec
+	}
+	if got[fpA].summary.Event != LiveEventUpdate || got[fpB].summary.Event != LiveEventUpdate {
+		t.Fatalf("unexpected batched live pushes: %+v", got)
+	}
+	if g, mg := wrapped.getCalls.Load(), wrapped.mgetCalls.Load(); g != 0 || mg != 1 {
+		t.Fatalf("batch flush calls: GetPushEndpoint=%d GetPushEndpoints=%d, want 0 and 1", g, mg)
+	}
+
+	// 2. Idle flush enters linger state and arms end timers for both subscribers.
+	h.setActive(LiveSummary{Done: 2})
+	h.sync()
+	for range 2 {
+		rec := recvLivePush(t, h.ios.ch)
+		if rec.summary.Event != LiveEventUpdate || rec.summary.StaleAfter != 5*time.Second {
+			t.Fatalf("unexpected linger push: %+v", rec)
+		}
+	}
+	h.coord.mu.Lock()
+	timersBefore := len(h.coord.endTimers)
+	h.coord.mu.Unlock()
+	if timersBefore != 2 {
+		t.Fatalf("endTimers before outage = %d, want 2", timersBefore)
+	}
+
+	// 3. Simulated MGET outage during flush MUST return early without calling
+	// ClearSubscriber or pruneRoomFPs, preserving active/lingering state and end timers.
+	wrapped.failBatch.Store(true)
+	h.setActive(LiveSummary{Working: 1})
+	h.sync()
+	h.assertNoLivePush()
+
+	stA, okA := h.coord.getState(h.roomID, fpA)
+	stB, okB := h.coord.getState(h.roomID, fpB)
+	h.coord.mu.Lock()
+	timersAfter := len(h.coord.endTimers)
+	h.coord.mu.Unlock()
+	if !okA || !stA.lingering || !okB || !stB.lingering || timersAfter != 2 {
+		t.Fatalf("outage flush corrupted state/timers: stA=(%+v,%v) stB=(%+v,%v) timers=%d", stA, okA, stB, okB, timersAfter)
+	}
+
+	// 4. Once MGET recovers, flush resumes cleanly with a single batch read.
+	wrapped.getCalls.Store(0)
+	wrapped.mgetCalls.Store(0)
+	wrapped.failBatch.Store(false)
+	h.sync()
+	for range 2 {
+		rec := recvLivePush(t, h.ios.ch)
+		if rec.summary.Event != LiveEventUpdate || rec.summary.Working != 1 {
+			t.Fatalf("unexpected recovery push: %+v", rec)
+		}
+	}
+	if g, mg := wrapped.getCalls.Load(), wrapped.mgetCalls.Load(); g != 0 || mg != 1 {
+		t.Fatalf("recovery flush calls: GetPushEndpoint=%d GetPushEndpoints=%d, want 0 and 1", g, mg)
+	}
+}
+
+type serialOnlyPushStore struct {
+	store.Store
+	store.PushRegistry
+	getCalls atomic.Int64
+	failGet  atomic.Bool
+}
+
+func (s *serialOnlyPushStore) GetPushEndpoint(fp string) (store.PushEndpoint, bool, error) {
+	s.getCalls.Add(1)
+	if s.failGet.Load() {
+		return store.PushEndpoint{}, false, errors.New("simulated serial get outage")
+	}
+	return s.PushRegistry.GetPushEndpoint(fp)
+}
+
+func TestLiveCoordinatorFlushSerialFallback(t *testing.T) {
+	t.Parallel()
+	var wrapped *serialOnlyPushStore
+	h := newLiveHarness(t, liveHarnessOpts{
+		senderOpts: SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 50},
+		liveOpts:   LiveOptions{Debounce: 20 * time.Millisecond},
+		wrapStore: func(st *store.Redis) store.Store {
+			wrapped = &serialOnlyPushStore{Store: st, PushRegistry: st}
+			if _, ok := any(wrapped).(store.PushBatchReader); ok {
+				t.Fatal("serialOnlyPushStore unexpectedly implements PushBatchReader")
+			}
+			return wrapped
+		},
+	})
+	fp, _ := h.addIOS("iphone-serial", "start-ser", "upd-ser")
+
+	h.setActive(LiveSummary{Working: 1})
+	h.sync()
+	rec := recvLivePush(t, h.ios.ch)
+	if rec.ep.FP != fp || rec.summary.Event != LiveEventUpdate {
+		t.Fatalf("serial fallback push = %+v", rec)
+	}
+	if wrapped.getCalls.Load() == 0 {
+		t.Fatal("expected serial fallback to call GetPushEndpoint")
+	}
+
+	// Outage on serial GetPushEndpoint preserves tracked subscriber state.
+	wrapped.failGet.Store(true)
+	h.sync()
+	h.assertNoLivePush()
+	if _, ok := h.coord.getState(h.roomID, fp); !ok {
+		t.Fatal("serial GetPushEndpoint outage cleared subscriber state")
+	}
+}

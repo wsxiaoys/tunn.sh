@@ -364,8 +364,20 @@ func (m *Mesh) hasLiveSubscriberInRoom(room store.Room) bool {
 // flag to every node of roomID held by this edge, and broadcasts a room-scoped
 // live event on Redis so peer edges re-sync their nodes too.
 func (m *Mesh) SyncKeys(roomID string) {
+	m.SyncKeysWithLive(roomID, "")
+}
+
+// SyncKeysWithLive pushes the room's current authorized caller keys and
+// LiveCounts flag to every node of roomID held by this edge, and broadcasts a
+// single room-scoped live event on Redis (when clearFP is non-empty, peer edges
+// also clear cached live-dispatch state for that app fingerprint before
+// re-syncing their nodes).
+func (m *Mesh) SyncKeysWithLive(roomID, clearFP string) {
+	if m == nil || roomID == "" {
+		return
+	}
 	m.syncKeys(roomID)
-	m.events.liveChanged(roomID, "")
+	m.events.liveChanged(roomID, clearFP)
 }
 
 func (m *Mesh) syncKeys(roomID string) {

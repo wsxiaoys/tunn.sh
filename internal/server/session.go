@@ -92,7 +92,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 	case "diag":
 		code = s.cmdDiag(sess, args[1:])
 	case "push":
-		code = s.cmdPush(sess, args[1:])
+		code = s.cmdPushWithLookup(sess, args[1:], res, ok)
 	case "room":
 		code = s.cmdRoom(sess, args[1:], res, ok)
 	case "node":
