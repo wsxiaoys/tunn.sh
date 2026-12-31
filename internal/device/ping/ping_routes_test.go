@@ -384,6 +384,48 @@ func TestRoutePeerFailsFastWithoutCallerSrflx(t *testing.T) {
 	}
 }
 
+func TestRoutePeerDialsAmpSRFLXWithoutCallerSrflx(t *testing.T) {
+	t.Parallel()
+	tr := &fakePingTransport{relays: link.RelayResp{OK: true, Relays: []link.RelayOffer{
+		{
+			Name:          "coneR",
+			VNI:           105,
+			Token:         "tok-cone",
+			TargetHostKey: testHostKeyLine(t),
+			PunchToken:    "punchConeR",
+			Candidates:    []link.Candidate{{Type: "srflx", Host: "198.51.100.7", Port: 9}},
+		},
+		{
+			Name:          "ampR",
+			VNI:           106,
+			Token:         "tok-amp",
+			TargetHostKey: testHostKeyLine(t),
+			PunchToken:    "punchAmpR",
+			Amp:           true,
+			Candidates:    []link.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 41641}},
+		},
+	}}}
+	p := newTestPinger(t, tr)
+	var (
+		mu     sync.Mutex
+		dialed []dial.ProbeTarget
+	)
+	p.dialCandidateFn = func(_ context.Context, tg dial.ProbeTarget, _ string) (*liveDiag, error) {
+		mu.Lock()
+		dialed = append(dialed, tg)
+		mu.Unlock()
+		return nil, errors.New("stop")
+	}
+
+	_ = p.routePeer(context.Background(), nil)
+	if len(dialed) != 1 {
+		t.Fatalf("dialed %d target(s), want 1 (%+v)", len(dialed), dialed)
+	}
+	if dialed[0].Detail != "via ampR" || !dialed[0].Amp || dialed[0].Allow0RTT {
+		t.Fatalf("dialed[0] = (detail=%q, amp=%v, allow0RTT=%v), want (\"via ampR\", true, false)", dialed[0].Detail, dialed[0].Amp, dialed[0].Allow0RTT)
+	}
+}
+
 // ── IPv6 candidate filtering ─────────────────────────────────────────────────
 
 func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {

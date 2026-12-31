@@ -135,6 +135,8 @@ func (p *pinger) raceCandidates(ctx context.Context, targets []dial.ProbeTarget)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	finishGuards := dial.BeginProbeRace(targets)
+	defer finishGuards()
 	ch := make(chan raceResult, len(targets))
 	for _, tg := range targets {
 		go func(tg dial.ProbeTarget) {

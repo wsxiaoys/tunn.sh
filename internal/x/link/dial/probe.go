@@ -73,6 +73,7 @@ type ProbeTarget struct {
 	vni       uint32
 	bindToken string
 	tlsx      *tls.Config
+	guard     *peerRelayUnbindGuard
 }
 
 // Prober is the narrow route/NAT probe seam exposed to internal/device/ping.
@@ -274,7 +275,7 @@ func (p *Prober) UnwatchPunch(token string) {
 // PeerRelayTargets expands up to maxPeerRelays in-room relay offers and up to
 // maxPeerRelays amp relay offers into dialable ProbeTargets (matching live
 // dial), filtering unreachable candidates and binding each offer's pinned TLS
-// config and Geneve VNI/token.
+// config, Geneve VNI/token, and shared per-offer unbind guard.
 func (p *Prober) PeerRelayTargets(ctx context.Context, srflx *link.Candidate, offers []link.RelayOffer, flags byte, dbg func(string, ...any)) []ProbeTarget {
 	offers = selectPeerRelayOffers(offers, nil)
 	var targets []ProbeTarget
@@ -286,13 +287,17 @@ func (p *Prober) PeerRelayTargets(ctx context.Context, srflx *link.Candidate, of
 		cache := p.ticketCacheFor(pub)
 		tlsx := pinTLSDirectCached(pub, off.PunchToken, flags, cache)
 		offerCands := p.udp.preparePeerRelayCandidates(ctx, off.Candidates)
+		var guard *peerRelayUnbindGuard
 		for _, c := range orderCandidates(offerCands) {
-			timeout, ok := peerRelayTargetTimeout(srflx, offerCands, c)
+			timeout, ok := peerRelayTargetTimeoutOpts(srflx, offerCands, c, off.Amp, lanDialTimeout)
 			if !ok {
 				if dbg != nil {
 					dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
 				}
 				continue
+			}
+			if guard == nil {
+				guard = newProbePeerRelayUnbindGuard(&p.udp, off.VNI, off.Token)
 			}
 			targets = append(targets, ProbeTarget{
 				Candidate: c,
@@ -300,16 +305,57 @@ func (p *Prober) PeerRelayTargets(ctx context.Context, srflx *link.Candidate, of
 				Flags:     flags,
 				Detail:    "via " + off.Name,
 				Timeout:   timeout,
-				Allow0RTT: cache.hasTicket(),
+				// Match runner.launchPeerRelayOpts: bindGeneve only proves A↔R,
+				// not R↔B, so keep 0-RTT disabled while still attaching cache
+				// on tlsx for 1-RTT TLS 1.3 session resumption.
+				Allow0RTT: false,
 				Amp:       off.Amp,
 				relay:     true,
 				vni:       off.VNI,
 				bindToken: off.Token,
 				tlsx:      tlsx,
+				guard:     guard,
 			})
 		}
 	}
 	return targets
+}
+
+// BeginProbeRace holds a per-offer sentinel reference on each peer-relay
+// target's unbind guard across a concurrent race over targets, preventing a
+// fast-failing sibling from triggering GeneveUnbind before slower siblings
+// begin dialing. Call the returned release function once every concurrent dial
+// over targets has exited.
+func BeginProbeRace(targets []ProbeTarget) func() {
+	var guards []*peerRelayUnbindGuard
+	for i := range targets {
+		g := targets[i].guard
+		if g == nil {
+			continue
+		}
+		seen := false
+		for _, prev := range guards {
+			if prev == g {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			g.addAttempt()
+			guards = append(guards, g)
+		}
+	}
+	if len(guards) == 0 {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			for _, g := range guards {
+				g.doneAttempt()
+			}
+		})
+	}
 }
 
 // Dial opens one direct or Geneve peer-relay QUIC stream to tg, runs the
@@ -357,6 +403,10 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 	if err != nil {
 		return nil, err
 	}
+	if tg.relay && tg.guard != nil {
+		tg.guard.addAttempt()
+		defer tg.guard.doneAttempt()
+	}
 	dctx, cancel := context.WithTimeout(ctx, tg.Timeout)
 	defer cancel()
 
@@ -369,27 +419,17 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 		if !ok {
 			return nil, errors.New("invalid relay address")
 		}
-		bundle := p.udp.currentBundle()
-		cancelBind, err := p.udp.bindGeneve(dctx, addr, tg.vni, tg.bindToken)
+		bindCleanup, u, err := p.udp.bindGeneveGuarded(dctx, addr, ap, tg.vni, tg.bindToken, tg.guard)
 		if err != nil {
 			return nil, wrapDialError(ctx, dctx, phaseConnect, true, errDetail, err)
 		}
-		defer cancelBind()
-		stopBindCancel := context.AfterFunc(dctx, cancelBind)
-		defer stopBindCancel()
-		var unbindOnce sync.Once
-		unbind = func() {
-			unbindOnce.Do(func() {
-				if bundle != nil && bundle.geneveBinder != nil {
-					bundle.geneveBinder.Unbind(addr, tg.vni, tg.bindToken)
-				} else {
-					p.udp.unbindGeneve(addr, tg.vni, tg.bindToken)
-				}
-			})
-		}
+		defer bindCleanup()
+		unbind = u
 		qconn, err = p.udp.dialRelayQUIC(dctx, geneve.NewAddr(ap, tg.vni), tlsx, relayQUICConfig(), tg.Allow0RTT)
 		if err != nil {
-			unbind()
+			if unbind != nil {
+				unbind()
+			}
 			return nil, wrapDialError(ctx, dctx, phasePair, true, errDetail, err)
 		}
 	} else {
@@ -425,9 +465,18 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 		}
 		return nil, wrapDialError(ctx, dctx, phase, tg.relay, errDetail, err)
 	}
-	pipe.onClose = unbind
+	if !tg.relay || tg.guard == nil {
+		pipe.onClose = unbind
+	}
 	stopCancel()
-	return p.verifyProbePipe(ctx, dctx, pipe, tg.relay, errDetail, verify)
+	conn, err := p.verifyProbePipe(ctx, dctx, pipe, tg.relay, errDetail, verify)
+	if err != nil {
+		return nil, err
+	}
+	if tg.relay && tg.guard != nil {
+		pipe.onClose = tg.guard.acquireOwner()
+	}
+	return conn, nil
 }
 
 func (p *Prober) verifyProbePipe(ctx, dctx context.Context, pipe *quicPipe, relay bool, errDetail string, verify func(ProbeConn) error) (ProbeConn, error) {
@@ -547,6 +596,9 @@ func isDialTimeout(ctx, dctx context.Context, err error) bool {
 func wrapDialError(ctx, dctx context.Context, phase dialPhase, relay bool, detail string, err error) error {
 	if ctx.Err() != nil {
 		return &dialPhaseError{phase: phaseCanceled, relay: relay, detail: detail, err: ctx.Err()}
+	}
+	if errors.Is(err, context.Canceled) {
+		return &dialPhaseError{phase: phaseCanceled, relay: relay, detail: detail, err: err}
 	}
 	if isDialTimeout(ctx, dctx, err) {
 		return &dialPhaseError{phase: phase, relay: relay, detail: detail, timeout: true, err: context.DeadlineExceeded}
