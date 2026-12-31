@@ -9,11 +9,32 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
 )
+
+// parseSingleAuthorizedKey parses a single OpenSSH authorized_keys public-key
+// line, rejecting empty input, key options, and trailing data or extra keys.
+func parseSingleAuthorizedKey(line string) (ssh.PublicKey, error) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return nil, errors.New("empty authorized key")
+	}
+	pub, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(trimmed))
+	if err != nil {
+		return nil, err
+	}
+	if len(options) != 0 {
+		return nil, errors.New("authorized key must not include key options")
+	}
+	if strings.TrimSpace(string(rest)) != "" {
+		return nil, errors.New("authorized key must contain a single key")
+	}
+	return pub, nil
+}
 
 type ed25519GenerateRequest struct {
 	Comment    string `json:"comment"`

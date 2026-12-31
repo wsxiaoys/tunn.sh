@@ -1133,3 +1133,61 @@ func TestSessionUpdateNodesTrimmedHostKeyPreservesExit(t *testing.T) {
 		t.Fatalf("after padded key rotation: node=%q status=%q, want ''/idle", sess.SelectedExitNode(), sess.ExitStatus())
 	}
 }
+
+func TestSessionUpdateNodesRejectsOptionsAndMultiKeyHostKeys(t *testing.T) {
+	t.Parallel()
+	fc := &fakeClient{
+		dialExitFn: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+		},
+	}
+	hk1 := testAuthorizedKey(t)
+	hk2 := testAuthorizedKey(t)
+
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: -1,
+		Nodes: []exitdial.NodeEntry{
+			{Name: "valid-exit", HostKey: hk1},
+			{Name: "opts-exit", HostKey: `from="127.0.0.1" ` + hk1},
+			{Name: "multi-exit", HostKey: hk1 + "\n" + hk2},
+		},
+		OpenClient: func(tnet.Config) (Client, error) { return fc, nil },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	for _, name := range []string{"opts-exit", "multi-exit"} {
+		if _, _, err := sess.SetExit(context.Background(), name); err == nil || !strings.Contains(err.Error(), "no pinned host key") {
+			t.Fatalf("SetExit(%q) err = %v, want no pinned host key", name, err)
+		}
+	}
+
+	node, st, err := sess.SetExit(context.Background(), "valid-exit")
+	if err != nil || node != "valid-exit" || st != exit.StatusDirectWAN {
+		t.Fatalf("SetExit(valid-exit) = (%q, %q, %v), want (valid-exit, direct-wan, nil)", node, st, err)
+	}
+
+	// Replacing an active exit's host key with an option-prefixed line must clear it.
+	sess.UpdateNodes([]exitdial.NodeEntry{
+		{Name: "valid-exit", HostKey: `no-pty ` + hk1},
+	})
+	if sess.SelectedExitNode() != "" || sess.ExitStatus() != exit.StatusIdle {
+		t.Fatalf("after option-prefixed host key update: node=%q status=%q, want ''/idle", sess.SelectedExitNode(), sess.ExitStatus())
+	}
+
+	// Re-select with valid key, then replace with multi-key line -> must clear it.
+	sess.UpdateNodes([]exitdial.NodeEntry{{Name: "valid-exit", HostKey: hk1}})
+	if _, _, err := sess.SetExit(context.Background(), "valid-exit"); err != nil {
+		t.Fatalf("re-select SetExit(valid-exit): %v", err)
+	}
+	sess.UpdateNodes([]exitdial.NodeEntry{
+		{Name: "valid-exit", HostKey: hk1 + "\n" + hk2},
+	})
+	if sess.SelectedExitNode() != "" || sess.ExitStatus() != exit.StatusIdle {
+		t.Fatalf("after multi-key host key update: node=%q status=%q, want ''/idle", sess.SelectedExitNode(), sess.ExitStatus())
+	}
+}

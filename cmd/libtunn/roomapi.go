@@ -34,7 +34,7 @@ func relayConfig(relay, keyPEM, hostKeyLine string) (relayssh.RelayClientConfig,
 	cfg := relayssh.RelayClientConfig{Relay: normalizeRelay(relay), User: "tunn", Signer: signer}
 	trimmedHostKey := strings.TrimSpace(hostKeyLine)
 	if trimmedHostKey != "" {
-		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmedHostKey))
+		pub, err := parseSingleAuthorizedKey(trimmedHostKey)
 		if err != nil {
 			return relayssh.RelayClientConfig{}, err
 		}

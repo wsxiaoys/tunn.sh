@@ -35,21 +35,21 @@ func TestRoomWatchStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 
 	// Uninitialized Dart API with a non-zero port must fail synchronously.
 	got := decodeReply(t, roomWatchStartDart("127.0.0.1:22", key, "", 42, nil))
-	if got["error"] == nil {
+	if got["error"] != "room watch: dart api not initialized" {
 		if id, _ := got["id"].(string); id != "" {
 			roomWatchStop(id)
 		}
-		t.Fatalf("uninitialized dartAPI = %v, want synchronous error", got)
+		t.Fatalf("uninitialized dartAPI = %v, want room watch: dart api not initialized", got)
 	}
 
 	// port == 0 must fail synchronously even if the Dart API is initialized.
 	dartAPIInit.Store(true)
 	got = decodeReply(t, roomWatchStartDart("127.0.0.1:22", key, "", 0, nil))
-	if got["error"] == nil {
+	if got["error"] != "room watch: invalid port" {
 		if id, _ := got["id"].(string); id != "" {
 			roomWatchStop(id)
 		}
-		t.Fatalf("port == 0 = %v, want synchronous error", got)
+		t.Fatalf("port == 0 = %v, want room watch: invalid port", got)
 	}
 
 	if dialed.Load() != 0 {
@@ -79,21 +79,21 @@ func TestPairStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 
 	// Uninitialized Dart API with a non-zero port must fail synchronously.
 	got := decodeReply(t, pairStartDart("https://app.tunn.sh/#t=tok", key, "iphone", 42, nil))
-	if got["error"] == nil {
+	if got["error"] != "pair: dart api not initialized" {
 		if id, _ := got["id"].(string); id != "" {
 			pairStop(id)
 		}
-		t.Fatalf("uninitialized dartAPI = %v, want synchronous error", got)
+		t.Fatalf("uninitialized dartAPI = %v, want pair: dart api not initialized", got)
 	}
 
 	// port == 0 must fail synchronously even if the Dart API is initialized.
 	dartAPIInit.Store(true)
 	got = decodeReply(t, pairStartDart("https://app.tunn.sh/#t=tok", key, "iphone", 0, nil))
-	if got["error"] == nil {
+	if got["error"] != "pair: invalid port" {
 		if id, _ := got["id"].(string); id != "" {
 			pairStop(id)
 		}
-		t.Fatalf("port == 0 = %v, want synchronous error", got)
+		t.Fatalf("port == 0 = %v, want pair: invalid port", got)
 	}
 
 	if started.Load() != 0 {
@@ -174,30 +174,30 @@ func TestSSHConnectAndCtrlOpenDartRejectBadPortAndUninitializedAPI(t *testing.T)
 	})
 
 	got := decodeReply(t, sshConnectDart(`{"mode":"probe","target":"gpu.tunn"}`, 42, nil))
-	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+	if got["error"] != "ssh: dart api not initialized" || got["code"] != sshErrInvalidRequest {
 		t.Fatalf("sshConnectDart(uninitialized) = %v, want invalid_request", got)
 	}
 	got = decodeReply(t, sshCtrlOpenDart(1, 42, nil))
-	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+	if got["error"] != "ssh ctrl: dart api not initialized" || got["code"] != sshErrInvalidRequest {
 		t.Fatalf("sshCtrlOpenDart(uninitialized) = %v, want invalid_request", got)
 	}
 
 	dartAPIInit.Store(true)
 	got = decodeReply(t, sshConnectDart(`{"mode":"probe","target":"gpu.tunn"}`, 0, nil))
-	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+	if got["error"] != "ssh: invalid port" || got["code"] != sshErrInvalidRequest {
 		t.Fatalf("sshConnectDart(port==0) = %v, want invalid_request", got)
 	}
 	got = decodeReply(t, sshCtrlOpenDart(1, 0, nil))
-	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+	if got["error"] != "ssh ctrl: invalid port" || got["code"] != sshErrInvalidRequest {
 		t.Fatalf("sshCtrlOpenDart(port==0) = %v, want invalid_request", got)
 	}
 	got = decodeReply(t, sshSftpTransferDart(1, `{"op":"download_to_file","remote_path":"/a","local_path":"/b"}`, 0, nil))
-	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+	if got["error"] != "sftp transfer: invalid port" || got["code"] != sshErrInvalidRequest {
 		t.Fatalf("sshSftpTransferDart(port==0) = %v, want invalid_request", got)
 	}
 	dartAPIInit.Store(false)
 	got = decodeReply(t, sshSftpTransferDart(1, `{"op":"download_to_file","remote_path":"/a","local_path":"/b"}`, 42, nil))
-	if got["error"] == nil || got["code"] != sshErrInvalidRequest {
+	if got["error"] != "sftp transfer: dart api not initialized" || got["code"] != sshErrInvalidRequest {
 		t.Fatalf("sshSftpTransferDart(uninitialized) = %v, want invalid_request", got)
 	}
 }

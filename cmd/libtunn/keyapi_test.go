@@ -256,3 +256,53 @@ func TestEd25519GenerateEmptyAndInvalidRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSingleAuthorizedKeyAndCallers(t *testing.T) {
+	t.Parallel()
+
+	keyPEM, pubLine1 := testKeyPEM(t)
+	_, pubLine2 := testKeyPEM(t)
+
+	// Valid single keys (plain, with comment, with surrounding whitespace).
+	for _, raw := range []string{
+		pubLine1,
+		"  " + pubLine1 + "\n",
+		pubLine1 + " user@workstation",
+	} {
+		pub, err := parseSingleAuthorizedKey(raw)
+		if err != nil {
+			t.Fatalf("parseSingleAuthorizedKey(%q): %v", raw, err)
+		}
+		if pub.Type() != ssh.KeyAlgoED25519 {
+			t.Fatalf("parseSingleAuthorizedKey(%q) type = %q, want %q", raw, pub.Type(), ssh.KeyAlgoED25519)
+		}
+	}
+
+	// Rejected inputs: empty, malformed, key options, and trailing / multi-key lines.
+	invalidCases := map[string]string{
+		"empty":          "",
+		"whitespace":     "   \t\n",
+		"malformed":      "not-a-valid-key",
+		"option_from":    `from="127.0.0.1" ` + pubLine1,
+		"option_no_pty":  "no-pty " + pubLine1,
+		"multi_key_lf":   pubLine1 + "\n" + pubLine2,
+		"multi_key_crlf": pubLine1 + "\r\n" + pubLine2,
+	}
+	for name, raw := range invalidCases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseSingleAuthorizedKey(raw); err == nil {
+				t.Fatalf("parseSingleAuthorizedKey(%s) succeeded, want error", name)
+			}
+			// parseSSHHostKeys must preserve errSSHInvalidRequest %w wrapping.
+			if _, err := parseSSHHostKeys([]string{raw}); !errors.Is(err, errSSHInvalidRequest) {
+				t.Fatalf("parseSSHHostKeys(%s) err = %v, want errors.Is(errSSHInvalidRequest)", name, err)
+			}
+			// relayConfig must reject non-empty invalid/option/multi-key hostKeyLine.
+			if strings.TrimSpace(raw) != "" {
+				if _, err := relayConfig("127.0.0.1:2222", keyPEM, raw); err == nil {
+					t.Fatalf("relayConfig(%s) succeeded, want error", name)
+				}
+			}
+		})
+	}
+}

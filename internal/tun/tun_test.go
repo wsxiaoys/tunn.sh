@@ -2560,3 +2560,98 @@ func TestEngineCloseAbortsLateTCPHandshake(t *testing.T) {
 	h.Close()
 	<-dialDone
 }
+
+func TestInvalidTunnHostDNSNXDOMAINAndTCPFastRST(t *testing.T) {
+	t.Parallel()
+
+	upstreamAddr, upstreamHits := startMockUpstreamDNS(t, [4]byte{203, 0, 113, 9})
+
+	var (
+		dialNodeCalls atomic.Int32
+		mu            sync.Mutex
+		gotNodes      []string
+	)
+	h := newTestHarness(t, Config{
+		Router:      exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		UpstreamDNS: upstreamAddr,
+		DialNode: func(_ context.Context, node string, _ uint16) (net.Conn, error) {
+			dialNodeCalls.Add(1)
+			mu.Lock()
+			gotNodes = append(gotNodes, node)
+			mu.Unlock()
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				_, _ = io.Copy(c2, c2)
+			}()
+			return c1, nil
+		},
+	})
+
+	invalidHosts := []string{
+		"a.b.tunn",
+		"foo_bar.tunn",
+		"-bad.tunn",
+	}
+
+	// 1. DNS (UDP/53 and TCP/53, TypeA and TypeAAAA) must return NXDOMAIN
+	// locally without allocating Fake-IPs or querying upstream DNS.
+	for _, host := range invalidHosts {
+		for _, qtype := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
+			udpMsg := h.queryDNSUDP(t, host, qtype)
+			if udpMsg.RCode != dnsmessage.RCodeNameError || len(udpMsg.Answers) != 0 {
+				t.Fatalf("UDP DNS %s (%v): rcode=%v answers=%d, want NXDOMAIN empty", host, qtype, udpMsg.RCode, len(udpMsg.Answers))
+			}
+			tcpMsg := h.queryDNSTCP(t, host, qtype)
+			if tcpMsg.RCode != dnsmessage.RCodeNameError || len(tcpMsg.Answers) != 0 {
+				t.Fatalf("TCP DNS %s (%v): rcode=%v answers=%d, want NXDOMAIN empty", host, qtype, tcpMsg.RCode, len(tcpMsg.Answers))
+			}
+		}
+	}
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("upstream DNS hits for invalid *.tunn = %d, want 0", hits)
+	}
+	if allocs := h.engine.Stats().FakeIPAlloc; allocs != 0 {
+		t.Fatalf("FakeIPAlloc after invalid *.tunn queries = %d, want 0", allocs)
+	}
+
+	// 2. TCP defense-in-depth: even if a Fake-IP maps to an invalid *.tunn
+	// target, serveTCP must fail closed with RST without calling DialNode.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, host := range invalidHosts {
+		badIP, ok := h.engine.fakeIPs.Allocate(host)
+		if !ok {
+			t.Fatalf("fakeIPs.Allocate(%q) failed", host)
+		}
+		conn, err := h.dialTCP(ctx, badIP, 80)
+		if err == nil {
+			_ = conn.Close()
+			t.Fatalf("dialTCP(%s -> %s) succeeded, want fast-RST error", badIP, host)
+		}
+	}
+	if calls := dialNodeCalls.Load(); calls != 0 {
+		t.Fatalf("DialNode called %d times for invalid *.tunn targets, want 0", calls)
+	}
+
+	// 3. Valid single-label <node>.tunn still allocates a Fake-IP and dials DialNode.
+	validDNS := h.queryDNSUDP(t, "laptop.tunn", dnsmessage.TypeA)
+	if validDNS.RCode != dnsmessage.RCodeSuccess || len(validDNS.Answers) != 1 {
+		t.Fatalf("UDP DNS laptop.tunn: rcode=%v answers=%d, want NOERROR 1 answer", validDNS.RCode, len(validDNS.Answers))
+	}
+	if allocs := h.engine.Stats().FakeIPAlloc; allocs != 1 {
+		t.Fatalf("FakeIPAlloc after valid laptop.tunn query = %d, want 1", allocs)
+	}
+	validIP := netip.AddrFrom4(validDNS.Answers[0].Body.(*dnsmessage.AResource).A)
+	conn, err := h.dialTCP(ctx, validIP, 8080)
+	if err != nil {
+		t.Fatalf("dialTCP(laptop.tunn): %v", err)
+	}
+	_ = conn.Close()
+	mu.Lock()
+	if len(gotNodes) != 1 || gotNodes[0] != "laptop" {
+		mu.Unlock()
+		t.Fatalf("DialNode nodes = %v, want [laptop]", gotNodes)
+	}
+	mu.Unlock()
+}

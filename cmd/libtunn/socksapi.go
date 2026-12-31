@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -149,7 +148,7 @@ func socksSetExit(addr, nodeName string) string {
 	}
 	return jsonString(socksSetExitReply{
 		OK:     true,
-		Node:   strings.TrimSpace(nodeName),
+		Node:   proxy.SelectedExitNode(),
 		Status: string(st),
 	})
 }
