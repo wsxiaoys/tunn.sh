@@ -7,14 +7,14 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
-
-	"strconv"
-	"strings"
+	"golang.org/x/net/dns/dnsmessage"
 
 	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/device/exitdial"
@@ -380,25 +380,43 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		beforeExit := totalExitHits()
 		beforeMixedDirect := mixedDirectHits.Load()
 
-		// tun.Engine: unknown.tunn and a.b.tunn get Fake-IP (never hit upstream DNS) and RST on TCP / drop on UDP.
-		for _, host := range []string{"unknown.tunn", "a.b.tunn"} {
-			fakeIP, err := sim.clientStack.QueryDNSA(ctx, host)
-			if err != nil || !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
-				t.Fatalf("tun DNS(%s) = %v, err=%v; want Fake-IP (no public DNS leak)", host, fakeIP, err)
+		// tun.Engine: valid single-label unknown.tunn allocates a Fake-IP locally
+		// (never hitting upstream DNS) and fails closed with TCP RST on dial.
+		fakeIP, err := sim.clientStack.QueryDNSA(ctx, "unknown.tunn")
+		if err != nil || !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
+			t.Fatalf("tun DNS(unknown.tunn) = %v, err=%v; want Fake-IP (no public DNS leak)", fakeIP, err)
+		}
+		dctx, dcancel := context.WithTimeout(ctx, 2*time.Second)
+		_, tcpErr := sim.tunEchoTCP(dctx, fakeIP, echoPort, "tunn-reject")
+		dcancel()
+		if tcpErr == nil {
+			t.Fatal("tun TCP(unknown.tunn) succeeded, want rejection")
+		}
+
+		// tun.Engine: invalid / multi-label *.tunn hosts return local NXDOMAIN
+		// (RCodeNameError) with zero answers, zero Fake-IP allocation, and zero
+		// upstream DNS leak.
+		beforeFakeAllocs := sim.eng.Stats().FakeIPAlloc
+		invalidTunnHosts := []string{"a.b.tunn", "foo_bar.tunn", "-bad.tunn"}
+		for _, host := range invalidTunnHosts {
+			ip, rcode, err := sim.clientStack.QueryDNSAWithRCode(ctx, host)
+			if err != nil || rcode != dnsmessage.RCodeNameError || ip.IsValid() {
+				t.Fatalf("tun DNS A(%s) = (%v, %v), err=%v; want (invalid, RCodeNameError, nil)", host, ip, rcode, err)
 			}
-			dctx, dcancel := context.WithTimeout(ctx, 2*time.Second)
-			_, tcpErr := sim.tunEchoTCP(dctx, fakeIP, echoPort, "tunn-reject")
-			dcancel()
-			if tcpErr == nil {
-				t.Fatalf("tun TCP(%s) succeeded, want rejection", host)
+			msg6, err := sim.clientStack.QueryDNSRaw(ctx, host, dnsmessage.TypeAAAA)
+			if err != nil || msg6.Header.RCode != dnsmessage.RCodeNameError || len(msg6.Answers) != 0 {
+				t.Fatalf("tun DNS AAAA(%s) = (rcode=%v answers=%d), err=%v; want (RCodeNameError, 0, nil)", host, msg6.Header.RCode, len(msg6.Answers), err)
 			}
+		}
+		if got := sim.eng.Stats().FakeIPAlloc; got != beforeFakeAllocs {
+			t.Fatalf("tun FakeIPAlloc after invalid *.tunn queries = %d, want %d (no Fake-IP allocation)", got, beforeFakeAllocs)
 		}
 		if q, leaked := sim.upstreamDNS.HasTunnQuery(); leaked {
 			t.Fatalf("tun leaked .tunn query %q to upstream public DNS", q)
 		}
 
-		// socks.Server & exit.MixedServer: unknown.tunn, a.b.tunn, .tunn all rejected cleanly.
-		for _, host := range []string{"unknown.tunn", "a.b.tunn", ".tunn"} {
+		// socks.Server & exit.MixedServer: unknown.tunn and invalid *.tunn hosts all rejected cleanly.
+		for _, host := range append([]string{"unknown.tunn", ".tunn"}, invalidTunnHosts...) {
 			if _, rep, err := simutil.SOCKS5TCPEcho(ctx, socksAddr, host, echoPort, "tunn-socks"); err == nil && rep == 0 {
 				t.Fatalf("socks(%s) succeeded, want rejection", host)
 			}
