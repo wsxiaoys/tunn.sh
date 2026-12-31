@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -123,7 +124,7 @@ type Config struct {
 	// refreshInstall, or execSelf directly.
 	//
 	// Callers must NOT block waiting for Run to exit inside OnUpgradeReady
-	// (which runs on Run's goroutine or a deferred-upgrade goroutine); record
+	// (which runs on an async upgrade goroutine); record
 	// the pending binary and cancel Run's context so the caller completes
 	// teardown before replacing the process image.
 	OnUpgradeReady func(bin string) error
@@ -343,6 +344,7 @@ func Run(ctx context.Context, cfg Config) error {
 		defer rl.Close()
 		cfg.Log = rl
 	}
+	cfg.Log = syncLogWriter(cfg.Log)
 	if !cfg.SkipDaemonLock {
 		lock, err := lockDaemon(cfg.StateDir)
 		if err != nil {
@@ -679,6 +681,33 @@ func parseResumeGraceTTL() time.Duration {
 		}
 	}
 	return 0
+}
+
+// syncWriter serializes concurrent Write calls to an io.Writer so callers that
+// pass an unsynchronized writer (such as *bytes.Buffer) remain data-race-free
+// when background goroutines (async self-upgrade, control-stream reader,
+// watchTunnel) log to cfg.Log concurrently.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
+func syncLogWriter(w io.Writer) io.Writer {
+	if w == nil || w == io.Discard {
+		return w
+	}
+	switch w.(type) {
+	case *syncWriter, *RotatingLog:
+		return w
+	default:
+		return &syncWriter{w: w}
+	}
 }
 
 // shQuote single-quotes s for /bin/sh.

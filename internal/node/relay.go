@@ -282,6 +282,11 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 
 // handshake runs the control stream and the accept loop.
 func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
+	if cfg.Log == nil {
+		cfg.Log = io.Discard
+	}
+	cfg.Log = syncLogWriter(cfg.Log)
+
 	st, err := sess.OpenStream()
 	if err != nil {
 		return err
@@ -389,14 +394,6 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	}
 	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s\n", verb, w.Room, w.Name, detail)
 
-	if upgradeAvailable(cfg, w.Build) {
-		cfg.sshFallback = fallback
-		cfg.downloadURL = w.DownloadURL
-		srv.upgradeOnWelcome(cfg, w.Build)
-	} else if isUpgradeLeft(cfg, w.Build) {
-		fmt.Fprintf(cfg.Log, "tunn.sh: server advertises (%s…), the build this node just left; keeping the current build\n", sumPrefix(w.Build))
-	}
-
 	fatal := make(chan error, 1)
 	ctrlDone := make(chan struct{})
 	go func() {
@@ -422,6 +419,15 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 		_ = sess.Close()
 		<-ctrlDone
 	}()
+
+	if upgradeAvailable(cfg, w.Build) {
+		upgradeCfg := cfg
+		upgradeCfg.sshFallback = fallback
+		upgradeCfg.downloadURL = w.DownloadURL
+		srv.upgradeOnWelcome(upgradeCfg, w.Build)
+	} else if isUpgradeLeft(cfg, w.Build) {
+		fmt.Fprintf(cfg.Log, "tunn.sh: server advertises (%s…), the build this node just left; keeping the current build\n", sumPrefix(w.Build))
+	}
 
 	for {
 		st, err := sess.AcceptStream()
