@@ -615,3 +615,211 @@ func (c *trackingCloser) Close() error {
 	c.closed.Add(1)
 	return c.Conn.Close()
 }
+
+// TestDiscoverCallerPublicKeysTimeoutDedupAndIdentityAgentNone covers CAND-307
+// and CAND-119 invariants:
+//   - Capped `ssh -G` sub-budget keeps on-disk ~/.ssh/id_* (and .pub-only
+//     hardware stubs) + agent discovery working when `ssh -G` stalls.
+//   - Windows named pipe deduplication collapses `//./pipe/...`, `\\.\pipe\...`,
+//     `\.\pipe\...`, and case variants into a single agent dial.
+//   - Explicit `IdentityAgent none` skips agent dials unless IncludeAllAgents
+//     is set or SelfHealIdentityPath matches `ssh -G` IdentityFile.
+//   - Partial discovered keys are preserved when ctx expires during agent probing.
+func TestDiscoverCallerPublicKeysTimeoutDedupAndIdentityAgentNone(t *testing.T) {
+	t.Parallel()
+
+	serveMockAgent := func(t *testing.T, signers ...ssh.Signer) func(context.Context, string) (io.ReadWriteCloser, error) {
+		return func(_ context.Context, _ string) (io.ReadWriteCloser, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				_ = agent.ServeAgent(&stallingAgent{signers: signers}, c2)
+			}()
+			return c1, nil
+		}
+	}
+
+	t.Run("sshg_timeout_still_discovers_disk_pub_stub_and_agent_keys", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		_, diskPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		diskPub, err := ssh.NewPublicKey(diskPriv.Public())
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestOpenSSHKeyAt(t, filepath.Join(home, ".ssh", "id_ed25519"), diskPriv, nil)
+
+		// .pub-only hardware key stub (no private key file on disk).
+		_, stubPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stubPub, err := ssh.NewPublicKey(stubPriv.Public())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, ".ssh", "id_ed25519_sk.pub"), ssh.MarshalAuthorizedKey(stubPub), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		agentSigner := testSigner(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+
+		keys, err := DiscoverCallerPublicKeys(ctx, CallerSignerOptions{
+			Relay:    "tunn.sh",
+			UserHome: func() (string, error) { return home, nil },
+			Getenv: func(k string) string {
+				if k == "SSH_AUTH_SOCK" {
+					return "/tmp/live-agent.sock"
+				}
+				return ""
+			},
+			RunSSHG: func(sctx context.Context, _ []string, _ string) ([]byte, error) {
+				<-sctx.Done()
+				return nil, sctx.Err()
+			},
+			DialAgent: serveMockAgent(t, agentSigner),
+		})
+		if err != nil {
+			t.Fatalf("DiscoverCallerPublicKeys(slow ssh -G): %v", err)
+		}
+		have := make(map[string]bool, len(keys))
+		for _, k := range keys {
+			have[string(k.Marshal())] = true
+		}
+		if !have[string(diskPub.Marshal())] {
+			t.Fatal("missing on-disk id_ed25519 after ssh -G timeout")
+		}
+		if !have[string(stubPub.Marshal())] {
+			t.Fatal("missing .pub-only id_ed25519_sk.pub stub after ssh -G timeout")
+		}
+		if !have[string(agentSigner.PublicKey().Marshal())] {
+			t.Fatal("missing agent key after ssh -G timeout")
+		}
+	})
+
+	t.Run("windows_named_pipe_dedup_slashes_and_case", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		agentSigner := testSigner(t)
+		var dialCount atomic.Int32
+		keys, err := DiscoverCallerPublicKeys(context.Background(), CallerSignerOptions{
+			Relay:    "tunn.sh",
+			UserHome: func() (string, error) { return home, nil },
+			Getenv: func(k string) string {
+				if k == "SSH_AUTH_SOCK" {
+					return `\\.\PIPE\OPENSSH-SSH-AGENT`
+				}
+				return ""
+			},
+			RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+				return []byte("identityagent //./pipe/openssh-ssh-agent\n"), nil
+			},
+			DialAgent: func(ctx context.Context, addr string) (io.ReadWriteCloser, error) {
+				dialCount.Add(1)
+				return serveMockAgent(t, agentSigner)(ctx, addr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("DiscoverCallerPublicKeys: %v", err)
+		}
+		if got := dialCount.Load(); got != 1 {
+			t.Fatalf("DialAgent called %d times for identical Windows named pipe spellings, want 1", got)
+		}
+		if len(keys) != 1 || !bytes.Equal(keys[0].Marshal(), agentSigner.PublicKey().Marshal()) {
+			t.Fatalf("got %d keys, want 1 agent key", len(keys))
+		}
+	})
+
+	t.Run("respects_identity_agent_none_and_supports_hostkey_self_heal", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		hostKeyPath := filepath.Join(home, ".local", "share", "tunn.sh", "host_ed25519")
+		agentSigner := testSigner(t)
+
+		runCase := func(cfgText, selfHeal string, includeAll bool) (int, int) {
+			var dials atomic.Int32
+			keys, err := DiscoverCallerPublicKeys(context.Background(), CallerSignerOptions{
+				Relay:                "tunn.sh",
+				UserHome:             func() (string, error) { return home, nil },
+				IncludeAllAgents:     includeAll,
+				SelfHealIdentityPath: selfHeal,
+				Getenv: func(k string) string {
+					if k == "SSH_AUTH_SOCK" {
+						return "/tmp/good-agent.sock"
+					}
+					return ""
+				},
+				RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+					return []byte(cfgText), nil
+				},
+				DialAgent: func(ctx context.Context, addr string) (io.ReadWriteCloser, error) {
+					dials.Add(1)
+					return serveMockAgent(t, agentSigner)(ctx, addr)
+				},
+			})
+			if err != nil {
+				t.Fatalf("DiscoverCallerPublicKeys: %v", err)
+			}
+			return int(dials.Load()), len(keys)
+		}
+
+		// User-authored IdentityAgent none: zero agent dials.
+		if dials, nkeys := runCase("identityagent none\nidentityfile ~/.ssh/id_ed25519\n", "", false); dials != 0 || nkeys != 0 {
+			t.Fatalf("user IdentityAgent none: dials=%d keys=%d, want 0/0", dials, nkeys)
+		}
+		// User-authored IdentityAgent none even when SelfHealIdentityPath is set (different IdentityFile): zero dials.
+		if dials, nkeys := runCase("identityagent none\nidentityfile ~/.ssh/id_ed25519\n", hostKeyPath, false); dials != 0 || nkeys != 0 {
+			t.Fatalf("user IdentityAgent none with non-hostkey IdentityFile: dials=%d keys=%d, want 0/0", dials, nkeys)
+		}
+		// tunn.conf-pinned host_ed25519 with IdentityAgent none: self-heals by probing agent.
+		if dials, nkeys := runCase("identityagent none\nidentityfile "+filepath.ToSlash(hostKeyPath)+"\n", hostKeyPath, false); dials == 0 || nkeys != 1 {
+			t.Fatalf("host_ed25519 self-heal: dials=%d keys=%d, want >=1 / 1", dials, nkeys)
+		}
+		// Explicit IncludeAllAgents probes agent regardless.
+		if dials, nkeys := runCase("identityagent none\n", "", true); dials == 0 || nkeys != 1 {
+			t.Fatalf("IncludeAllAgents: dials=%d keys=%d, want >=1 / 1", dials, nkeys)
+		}
+	})
+
+	t.Run("returns_partial_keys_when_agent_probe_expires_ctx", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		_, diskPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		diskPub, err := ssh.NewPublicKey(diskPriv.Public())
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestOpenSSHKeyAt(t, filepath.Join(home, ".ssh", "id_ed25519"), diskPriv, nil)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		keys, err := DiscoverCallerPublicKeys(ctx, CallerSignerOptions{
+			Relay:    "tunn.sh",
+			UserHome: func() (string, error) { return home, nil },
+			Getenv: func(k string) string {
+				if k == "SSH_AUTH_SOCK" {
+					return "/tmp/hung-agent.sock"
+				}
+				return ""
+			},
+			RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+				return []byte("identityagent /tmp/hung-1.sock\n"), nil
+			},
+			DialAgent: func(dctx context.Context, _ string) (io.ReadWriteCloser, error) {
+				<-dctx.Done()
+				return nil, dctx.Err()
+			},
+		})
+		if len(keys) == 0 || !bytes.Equal(keys[0].Marshal(), diskPub.Marshal()) {
+			t.Fatalf("DiscoverCallerPublicKeys on agent timeout returned (%d keys, err=%v), want disk key retained", len(keys), err)
+		}
+	})
+}

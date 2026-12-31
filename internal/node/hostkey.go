@@ -469,15 +469,34 @@ func localDeviceKeyMatchesAuthorizedKeys(cfg Config, authorizedKeys []string, ho
 		return false
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	pubKeys, err := ssh443.DiscoverCallerPublicKeys(ctx, ssh443.CallerSignerOptions{
+	// Fast path: scan standard on-disk keys (and explicit -i flags, including
+	// .pub-only hardware key stubs) before spawning `ssh -G` or dialing any
+	// potentially hung SSH agent pipe.
+	for _, pub := range ssh443.DiscoverLocalDiskPublicKeys(ssh443.CallerSignerOptions{
 		Relay: cfg.Server,
 		SSH:   cfg.SSH,
-	})
-	if err != nil {
-		return false
+	}) {
+		if authKeys[string(pub.Marshal())] {
+			return true
+		}
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var hostKeyPath string
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		hostKeyPath = HostKeyPath(cfg.DataDir)
+	}
+	// Inspect any partial public keys returned even when ctx expires while
+	// probing a slow `ssh -G` or hung agent, so valid discovered Device keys
+	// are never discarded. SelfHealIdentityPath lets a workstation whose
+	// tunn.conf previously pinned host_ed25519 with IdentityAgent none recover
+	// once an SSH agent is available.
+	pubKeys, _ := ssh443.DiscoverCallerPublicKeys(ctx, ssh443.CallerSignerOptions{
+		Relay:                cfg.Server,
+		SSH:                  cfg.SSH,
+		SelfHealIdentityPath: hostKeyPath,
+	})
 	for _, pub := range pubKeys {
 		if authKeys[string(pub.Marshal())] {
 			return true
