@@ -4,13 +4,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/ssh443/sshresolve"
 )
 
 func TestWindowsUserPathContains(t *testing.T) {
@@ -113,222 +119,86 @@ func TestRunInstallWindowsUserPathStatus(t *testing.T) {
 	}
 }
 
-func TestFetchRoomIDArgsForProxyCommandModes(t *testing.T) {
-	ctx := context.Background()
-	sshCmd := []string{"ssh", "-i", "/data/host_ed25519"}
-	t.Setenv("TUNN_SSH_443_URL", "")
+func TestFetchRoomIDWithDial(t *testing.T) {
+	t.Parallel()
+	wantCmd := "sync " + runtime.GOOS + "/" + runtime.GOARCH
 
-	cases := []struct {
-		name       string
-		goos       string
-		mode       string
-		prefs443   bool
-		relay      string
-		wantSubstr []string
-		banSubstr  []string
-	}{
-		{
-			name:  "auto mode on linux uses ControlMaster and Happy Eyeballs _ssh443",
-			goos:  "linux",
-			mode:  "auto",
-			relay: "tunn.sh",
-			wantSubstr: []string{
-				"ControlMaster=auto",
-				"-o ProxyCommand=",
-				"_ssh443",
-				"--tcp-host",
-				"--relay tunn.sh",
-				"--ssh-host probe.tunn",
-				"-i /data/host_ed25519",
-				"tunn.sh sync " + runtime.GOOS + "/" + runtime.GOARCH,
-			},
-			banSubstr: []string{"ProxyCommand=none"},
-		},
-		{
-			name:  "always mode via env uses direct :443 without --tcp-host",
-			goos:  "linux",
-			mode:  "always",
-			relay: "tunn.sh",
-			wantSubstr: []string{
-				"ControlMaster=auto",
-				"-o ProxyCommand=",
-				"_ssh443",
-				"--relay tunn.sh",
-				"--ssh-host probe.tunn",
-				"-i /data/host_ed25519",
-			},
-			banSubstr: []string{"--tcp-host", "ProxyCommand=none"},
-		},
-		{
-			name:     "always mode via prefs.json uses direct :443 without --tcp-host",
-			goos:     "darwin",
-			mode:     "",
-			prefs443: true,
-			relay:    "tunn.sh",
-			wantSubstr: []string{
-				"ControlMaster=auto",
-				"-o ProxyCommand=",
-				"_ssh443",
-				"--relay tunn.sh",
-				"--ssh-host probe.tunn",
-			},
-			banSubstr: []string{"--tcp-host", "ProxyCommand=none"},
-		},
-		{
-			name:  "off mode passes ProxyCommand=none",
-			goos:  "linux",
-			mode:  "off",
-			relay: "tunn.sh",
-			wantSubstr: []string{
-				"ControlMaster=auto",
-				"-o ProxyCommand=none",
-				"tunn.sh sync " + runtime.GOOS + "/" + runtime.GOARCH,
-			},
-			banSubstr: []string{"_ssh443"},
-		},
-		{
-			name:  "windows omits ControlMaster and keeps _ssh443 ProxyCommand",
-			goos:  "windows",
-			mode:  "always",
-			relay: "tunn.sh",
-			wantSubstr: []string{
-				"-o ProxyCommand=",
-				"_ssh443",
-				"--relay tunn.sh",
-				"--ssh-host probe.tunn",
-			},
-			banSubstr: []string{"ControlMaster", "ControlPath", "ControlPersist", "--tcp-host", "ProxyCommand=none"},
-		},
-		{
-			name:       "non-22 relay passes ProxyCommand=none and -p 2222",
-			goos:       "linux",
-			mode:       "auto",
-			relay:      "relay.example:2222",
-			wantSubstr: []string{"-o ProxyCommand=none", "-p 2222", "relay.example sync "},
-			banSubstr:  []string{"_ssh443"},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dataDir := t.TempDir()
-			t.Setenv("TUNN_DATA", dataDir)
-			t.Setenv("TUNN_SSH_443", tc.mode)
-			if tc.prefs443 {
-				p := prefs.Default()
-				p.SSH443 = true
-				if err := prefs.Save(dataDir, p); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			got := strings.Join(fetchRoomIDArgsFor(ctx, tc.goos, tc.relay, sshCmd), " ")
-			for _, want := range tc.wantSubstr {
-				if !strings.Contains(got, want) {
-					t.Errorf("fetchRoomIDArgsFor = %q, missing %q", got, want)
-				}
-			}
-			for _, ban := range tc.banSubstr {
-				if strings.Contains(got, ban) {
-					t.Errorf("fetchRoomIDArgsFor = %q, unexpectedly contains %q", got, ban)
-				}
-			}
+	t.Run("success_and_options", func(t *testing.T) {
+		t.Parallel()
+		var gotCmd atomic.Value
+		addr, signer, gotUser := startTestRoomInfoSSHServer(t, func(cmd string, stdout, _ io.Writer) int {
+			gotCmd.Store(cmd)
+			_, _ = io.WriteString(stdout, `{"room":"amber-otter-42"}`+"\n")
+			return 0
 		})
-	}
-}
-
-func TestFetchRoomIDProxyCommandModes(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell script fake ssh")
-	}
-
-	dir := t.TempDir()
-	argLog := filepath.Join(dir, "argv.log")
-	fakeSSH := filepath.Join(dir, "fake-ssh.sh")
-	script := "#!/bin/sh\n" +
-		"printf '%s\n' \"$*\" >> " + argLog + "\n" +
-		"printf '{\"room\":\"amber-otter-42\"}\n'\n"
-	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	t.Setenv("TUNN_SSH_443_URL", "")
-	sshCmd := []string{fakeSSH, "-i", "/data/host_ed25519"}
-
-	cases := []struct {
-		name       string
-		mode       string
-		relay      string
-		wantSubstr []string
-		banSubstr  []string
-	}{
-		{
-			name:  "auto",
-			mode:  "auto",
-			relay: "tunn.sh",
-			wantSubstr: []string{
-				"-i /data/host_ed25519",
-				"-o ProxyCommand=",
-				"_ssh443",
-				"--tcp-host",
-				"--relay tunn.sh",
-				"--ssh-host probe.tunn",
-				"tunn.sh sync " + runtime.GOOS + "/" + runtime.GOARCH,
+		dataDir := t.TempDir()
+		sshCmd := []string{"ssh", "-i", "/data/host_ed25519"}
+		var gotOpts sshresolve.RelayDialOptions
+		room, err := fetchRoomIDWithDial(
+			context.Background(),
+			sshCmd,
+			"",
+			dataDir,
+			func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				gotOpts = opts
+				opts.Relay = addr
+				opts.Signers = []ssh.Signer{signer}
+				opts.Mode = "off"
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, exec.ErrNotFound }
+				opts.UserHome = func() (string, error) { return dataDir, nil }
+				return sshresolve.DialRelaySSH(ctx, opts)
 			},
-			banSubstr: []string{"ProxyCommand=none"},
-		},
-		{
-			name:  "always",
-			mode:  "always",
-			relay: "tunn.sh",
-			wantSubstr: []string{
-				"-i /data/host_ed25519",
-				"-o ProxyCommand=",
-				"_ssh443",
-				"--relay tunn.sh",
-				"--ssh-host probe.tunn",
-			},
-			banSubstr: []string{"--tcp-host", "ProxyCommand=none"},
-		},
-		{
-			name:       "off",
-			mode:       "off",
-			relay:      "tunn.sh",
-			wantSubstr: []string{"-o ProxyCommand=none", "tunn.sh sync "},
-			banSubstr:  []string{"_ssh443"},
-		},
-	}
+		)
+		if err != nil {
+			t.Fatalf("fetchRoomIDWithDial: %v", err)
+		}
+		if room != "amber-otter-42" {
+			t.Fatalf("room = %q, want amber-otter-42", room)
+		}
+		if gotOpts.Relay != prefs.DefaultRelay {
+			t.Errorf("Relay = %q, want %q", gotOpts.Relay, prefs.DefaultRelay)
+		}
+		if gotOpts.User != "tunn" || gotOpts.ConfigHost != sshresolve.DefaultTargetProbeHost || gotOpts.DataDir != dataDir {
+			t.Errorf("opts = (user=%q configHost=%q dataDir=%q)", gotOpts.User, gotOpts.ConfigHost, gotOpts.DataDir)
+		}
+		if strings.Join(gotOpts.SSH, " ") != strings.Join(sshCmd, " ") {
+			t.Errorf("SSH = %v, want %v", gotOpts.SSH, sshCmd)
+		}
+		if u, _ := gotUser.Load().(string); u != "tunn" {
+			t.Errorf("server saw user %q, want tunn", u)
+		}
+		if cmd, _ := gotCmd.Load().(string); cmd != wantCmd {
+			t.Errorf("server saw cmd %q, want %q", cmd, wantCmd)
+		}
+		if _, err := os.Stat(sshresolve.RelayKnownHostsPath(dataDir)); err != nil {
+			t.Errorf("relay_known_hosts not pinned: %v", err)
+		}
+	})
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_ = os.Remove(argLog)
-			t.Setenv("TUNN_DATA", t.TempDir())
-			t.Setenv("TUNN_SSH_443", tc.mode)
-
-			room, err := fetchRoomID(context.Background(), sshCmd, tc.relay)
-			if err != nil {
-				t.Fatalf("fetchRoomID(%s): %v", tc.mode, err)
-			}
-			if room != "amber-otter-42" {
-				t.Fatalf("room = %q, want amber-otter-42", room)
-			}
-			rawLog, err := os.ReadFile(argLog)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := strings.TrimSpace(string(rawLog))
-			for _, want := range tc.wantSubstr {
-				if !strings.Contains(got, want) {
-					t.Errorf("fetchRoomID(%s) args = %q, missing %q", tc.mode, got, want)
-				}
-			}
-			for _, ban := range tc.banSubstr {
-				if strings.Contains(got, ban) {
-					t.Errorf("fetchRoomID(%s) args = %q, unexpectedly contains %q", tc.mode, got, ban)
-				}
-			}
+	t.Run("remote_stderr_error_surfaced", func(t *testing.T) {
+		t.Parallel()
+		addr, signer, _ := startTestRoomInfoSSHServer(t, func(_ string, _, stderr io.Writer) int {
+			_, _ = io.WriteString(stderr, "tunn.sh: unauthorized\n")
+			return 1
 		})
-	}
+		dataDir := t.TempDir()
+		_, err := fetchRoomIDWithDial(
+			context.Background(),
+			[]string{"ssh"},
+			addr,
+			dataDir,
+			func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				opts.Signers = []ssh.Signer{signer}
+				opts.Mode = "off"
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, exec.ErrNotFound }
+				opts.UserHome = func() (string, error) { return dataDir, nil }
+				return sshresolve.DialRelaySSH(ctx, opts)
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "unauthorized") {
+			t.Fatalf("err = %v, want unauthorized", err)
+		}
+	})
 }
 
 func TestRunInstallSummaryAndGitHubStar(t *testing.T) {

@@ -33,7 +33,4 @@ func TestSelfupdateHideWindowConsole(t *testing.T) {
 		assertSelfupdateNoWindowConsole(t, preflightCmd(ctx, `C:\tmp\tunn-new.exe`))
 	})
 
-	t.Run("download ssh fallback", func(t *testing.T) {
-		assertSelfupdateNoWindowConsole(t, downloadCmd(ctx, []string{"ssh.exe", "-T", "tunn.sh", "download"}))
-	})
 }

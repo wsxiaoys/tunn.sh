@@ -1,14 +1,13 @@
 // Package clientsync implements `tunn _sync`: the caller-side background
-// refresh that `tunn dial` spawns once a punch succeeds. Over the relay's warm
-// ControlMaster it asks `ssh <relay> sync <os>/<arch>` what the current client
-// build and room ID are, then refreshes the client binary at $cache/tunn,
-// the managed ~/.ssh/config block and the locally rendered agent skill. It is
-// entirely best-effort and never blocks or writes to the caller; a non-blocking
-// flock, a cooldown stamp and a failure backoff keep it cheap.
+// refresh that `tunn dial` spawns once a punch succeeds. In-process over
+// sshresolve.DialRelaySSH it asks `<relay> sync <os>/<arch>` what the current
+// client build and room ID are, then refreshes the client binary at
+// $cache/tunn, the managed ~/.ssh/config block and the locally rendered agent
+// skill. It is entirely best-effort and never blocks or writes to the caller; a
+// non-blocking flock, a cooldown stamp and a failure backoff keep it cheap.
 package clientsync
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,14 +21,13 @@ import (
 	"time"
 
 	"tunn.sh/internal/atomicfile"
-	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/winconsole"
-	"tunn.sh/internal/x/link"
 )
 
 // syncSuccess is the cooldown after a successful refresh. Failures back off
@@ -41,14 +39,27 @@ type Config struct {
 	Relay    string   // relay ssh host (or host:port): "tunn.sh"
 	CacheDir string   // cache dir (binary); "" derives from TUNN_CACHE / ~/.cache/tunn.sh
 	StateDir string   // state dir (sync lock + stamp); "" derives from TUNN_STATE / ~/.local/state/tunn.sh
-	DataDir  string   // data dir (prefs.json); "" derives from TUNN_DATA / ~/.local/share/tunn.sh
+	DataDir  string   // data dir (prefs.json, relay_known_hosts); "" derives from TUNN_DATA / ~/.local/share/tunn.sh
 	SSH      []string // ssh command prefix (TUNN_SSH), default ["ssh"]
 	Log      io.Writer
 	Now      func() time.Time // test seam; nil = time.Now
+
+	// dialRelay overrides sshresolve.DialRelaySSH in tests (nil uses default).
+	dialRelay sshresolve.RelayDialFunc
 }
 
 // execPath is os.Executable, a seam so tests can stand in an eligible binary.
 var execPath = os.Executable
+
+func syncRelayDialOptions(relay, dataDir string, sshCmd []string) sshresolve.RelayDialOptions {
+	return sshresolve.RelayDialOptions{
+		Relay:      relay,
+		User:       "tunn",
+		SSH:        sshCmd,
+		ConfigHost: sshresolve.DefaultTargetProbeHost,
+		DataDir:    dataDir,
+	}
+}
 
 // Run refreshes the client binary, the managed ssh config block and the
 // room's agent skill from the relay. It returns nil when there is nothing to
@@ -112,11 +123,11 @@ func Run(ctx context.Context, cfg Config) error {
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
-	host, _ := link.SplitRelayHostPort(cfg.Relay)
 	platform := runtime.GOOS + "/" + runtime.GOARCH
+	dialOpts := syncRelayDialOptions(cfg.Relay, dataDir, sshCmd)
 
-	// Query the relay over the dial agent's warm ControlMaster.
-	out, err := runSSH(ctx, sshCmd, append(syncBaseArgs(ctx, cfg.Relay, sshCmd), host, "sync", platform))
+	// Query the relay in-process via DialRelaySSH.
+	out, err := sshresolve.RunRelayCommandWithDial(ctx, dialOpts, "sync "+platform, cfg.dialRelay, nil)
 	if err != nil {
 		return fail(fmt.Errorf("sync: %w", err))
 	}
@@ -142,7 +153,7 @@ func Run(ctx context.Context, cfg Config) error {
 	replaced := false
 	if p.AutoUpdate && resp.Build != "" && eligible(dir) {
 		if cur, _ := selfupdate.FileSHA256(bin); cur != resp.Build {
-			if err := downloadBinary(ctx, sshCmd, cfg.Relay, platform, dir, resp.Build, resp.DownloadURL, cfg.Log); err != nil {
+			if err := downloadBinary(ctx, dialOpts, cfg.dialRelay, platform, dir, resp.Build, resp.DownloadURL, cfg.Log); err != nil {
 				return fail(fmt.Errorf("sync: binary: %w", err))
 			}
 			replaced = true
@@ -227,45 +238,24 @@ func eligible(cache string) bool {
 	return selfupdate.Eligible(cache, execPath)
 }
 
-// syncBaseArgs matches the dial agent's ControlMaster options on Unix so the
-// sync ssh reuses the warm master: -T, a short connect timeout,
-// ControlMaster=auto on the same control path with ControlPersist=300,
-// BatchMode, -p for a non-22 relay port, and an explicit ProxyCommand scoped
-// to `Host *.tunn` (`probe.tunn`) so OpenSSH never inherits `Host <relay>`'s
-// managed `ProxyCommand tunn dial %h %p`. On Windows, Win32-OpenSSH does not
-// support ControlMaster, so those flags are omitted.
-func syncBaseArgs(ctx context.Context, relay string, sshCmd []string) []string {
-	args := cli.ControlMasterArgs(relay)
-	return append(args, cli.TargetProxyCommandArgs(ctx, relay, sshCmd)...)
-}
-
-// runSSH runs the ssh command with args and returns its stdout.
-func runSSH(ctx context.Context, sshCmd, args []string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
-	cmd.Env = env.SubprocessEnv()
-	winconsole.HideWindow(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return nil, fmt.Errorf("%v: %s", err, msg)
-		}
-		return nil, err
-	}
-	return stdout.Bytes(), nil
-}
-
 // preflightCheck runs the freshly downloaded binary with `version` and requires
 // a zero exit within selfupdate.PreflightTimeout, so a corrupt or foreign
 // binary never replaces a working $cache/tunn. A seam for tests.
 var preflightCheck = selfupdate.Preflight
 
 // downloadBinary fetches the client binary (over HTTPS when downloadURL is set,
-// else via `ssh [baseArgs] <host> download <platform>`) into a unique temp file
-// in dir, verifies its sha256 equals want, chmods it 0755, runs the
-// `tmp version` pre-flight check, and only then replaces <dir>/tunn. On any
-// failure it removes the temp file and leaves the existing binary untouched.
-func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, want, downloadURL string, logw io.Writer) error {
+// else in-process over SSH `download <platform>` via DialRelaySSH) into a
+// unique temp file in dir, verifies its sha256 equals want, chmods it 0755,
+// runs the `tmp version` pre-flight check, and only then replaces <dir>/tunn.
+// On any failure it removes the temp file and leaves the existing binary
+// untouched.
+func downloadBinary(
+	ctx context.Context,
+	dialOpts sshresolve.RelayDialOptions,
+	dialFn sshresolve.RelayDialFunc,
+	platform, dir, want, downloadURL string,
+	logw io.Writer,
+) error {
 	dlCfg := selfupdate.DownloadConfig{
 		CacheDir:  dir,
 		WantSHA:   want,
@@ -275,11 +265,9 @@ func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, 
 	if downloadURL != "" {
 		dlCfg.URL = downloadURL
 	} else {
-		host, _ := link.SplitRelayHostPort(relay)
-		cmd := append([]string(nil), sshCmd...)
-		cmd = append(cmd, syncBaseArgs(ctx, relay, sshCmd)...)
-		cmd = append(cmd, host, "download", platform)
-		dlCfg.Command = cmd
+		dlCfg.DownloadStream = func(dctx context.Context) (io.ReadCloser, error) {
+			return sshresolve.OpenRelayCommandStreamWithDial(dctx, dialOpts, "download "+platform, dialFn)
+		}
 	}
 	return selfupdate.Download(ctx, dlCfg)
 }

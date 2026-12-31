@@ -15,6 +15,7 @@ import (
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 )
@@ -299,54 +300,13 @@ func (d *Dialer) DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exi
 // On any error (including deadline or cancellation), conn is closed so any
 // blocked handshake Read/Write unblocks immediately.
 func DialSSHConn(ctx context.Context, conn net.Conn, addr string, cfg *ssh.ClientConfig, defaultTimeout time.Duration) (*ssh.Client, error) {
-	if err := ctx.Err(); err != nil {
-		_ = conn.Close()
-		return nil, err
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if defaultTimeout <= 0 {
 		defaultTimeout = DefaultNodeDialTimeout
 	}
-	deadline := time.Now().Add(defaultTimeout)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
-	}
-	_ = conn.SetDeadline(deadline)
-
-	type result struct {
-		client *ssh.Client
-		err    error
-	}
-	resCh := make(chan result)
-	abandoned := make(chan struct{})
-	go func() {
-		sc, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
-		if err != nil {
-			select {
-			case resCh <- result{err: err}:
-			case <-abandoned:
-			}
-			return
-		}
-		cl := ssh.NewClient(sc, chans, reqs)
-		select {
-		case resCh <- result{client: cl}:
-		case <-abandoned:
-			_ = cl.Close()
-		}
-	}()
-
-	select {
-	case res := <-resCh:
-		if res.err != nil {
-			_ = conn.Close()
-			return nil, res.err
-		}
-		_ = conn.SetDeadline(time.Time{})
-		return res.client, nil
-	case <-ctx.Done():
-		close(abandoned)
-		_ = conn.SetDeadline(time.Now())
-		_ = conn.Close()
-		return nil, ctx.Err()
-	}
+	dctx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	defer cancel()
+	return ssh443.DialSSHConn(dctx, conn, addr, cfg)
 }

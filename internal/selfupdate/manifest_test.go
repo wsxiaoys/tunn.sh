@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -626,17 +627,19 @@ func TestDownloadManifestVerification(t *testing.T) {
 		assertNoTempLeft(t, dir)
 	})
 
-	t.Run("refuses_command_fallback_when_pubkeys_set", func(t *testing.T) {
+	t.Run("refuses_stream_fallback_when_pubkeys_set", func(t *testing.T) {
 		withAllowedURLPrefix(t, "")
 		dir := t.TempDir()
 		err := Download(context.Background(), DownloadConfig{
-			Command:        []string{"/bin/echo", "nope"},
+			DownloadStream: func(context.Context) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader("nope\n")), nil
+			},
 			CacheDir:       dir,
 			WantSHA:        shaOf([]byte("nope\n")),
 			ReleasePubKeys: ptrString(trustedKeys),
 		})
 		if err == nil || !strings.Contains(err.Error(), "refusing unsigned download") {
-			t.Fatalf("Download(command with pubkeys) err = %v, want unsigned refusal", err)
+			t.Fatalf("Download(stream with pubkeys) err = %v, want unsigned refusal", err)
 		}
 		assertNoTempLeft(t, dir)
 	})

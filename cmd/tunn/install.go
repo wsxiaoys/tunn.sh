@@ -1,26 +1,23 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
-	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/sshconfig"
-	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link"
 )
 
@@ -186,35 +183,29 @@ func applySSH443Env(p *prefs.Prefs) {
 	}
 }
 
-func fetchRoomIDArgsFor(ctx context.Context, goos, relay string, sshCmd []string) []string {
+func fetchRoomID(ctx context.Context, sshCmd []string, relay string) (string, error) {
+	return fetchRoomIDWithDial(ctx, sshCmd, relay, env.DataDir(), sshresolve.DialRelaySSH)
+}
+
+func fetchRoomIDWithDial(ctx context.Context, sshCmd []string, relay, dataDir string, dialFn relayDialFunc) (string, error) {
 	relay = strings.TrimSpace(relay)
 	if relay == "" {
 		relay = prefs.DefaultRelay
 	}
-	host, _ := link.SplitRelayHostPort(relay)
-	args := cli.ControlMasterArgsFor(goos, relay)
-	args = append(args, cli.TargetProxyCommandArgs(ctx, relay, sshCmd)...)
-	return append(args, host, "sync", runtime.GOOS+"/"+runtime.GOARCH)
-}
-
-func fetchRoomID(ctx context.Context, sshCmd []string, relay string) (string, error) {
-	args := fetchRoomIDArgsFor(ctx, appDeps.effectiveGOOS(), relay, sshCmd)
-
-	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
-	cmd.Env = env.SubprocessEnv()
-	winconsole.HideWindow(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return "", fmt.Errorf("%v: %s", err, msg)
-		}
+	out, err := sshresolve.RunRelayCommandWithDial(ctx, sshresolve.RelayDialOptions{
+		Relay:      relay,
+		User:       "tunn",
+		SSH:        sshCmd,
+		ConfigHost: sshresolve.DefaultTargetProbeHost,
+		DataDir:    dataDir,
+	}, "sync "+runtime.GOOS+"/"+runtime.GOARCH, dialFn, nil)
+	if err != nil {
 		return "", err
 	}
 	var resp struct {
 		Room string `json:"room"`
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
+	if err := json.Unmarshal(out, &resp); err != nil {
 		return "", err
 	}
 	return resp.Room, nil

@@ -313,43 +313,22 @@ func runRoomInfoJSONWithDial(
 	fetchCtx, cancel := context.WithTimeout(ctx, exitNodesFetchTimeout)
 	defer cancel()
 
-	client, _, err := dialFn(fetchCtx, sshresolve.RelayDialOptions{
+	out, err := sshresolve.RunRelayCommandWithDial(fetchCtx, sshresolve.RelayDialOptions{
 		Relay:            relay,
 		User:             "tunn",
 		SSH:              sshCmd,
 		ConfigHost:       sshresolve.DefaultTargetProbeHost,
 		DataDir:          dataDir,
 		HandshakeTimeout: exitNodesFetchTimeout,
-	})
+	}, "info --json", dialFn, nil)
 	if err != nil {
-		return nil, fmt.Errorf("ssh %s info --json: %w", relay, err)
-	}
-	defer client.Close()
-	stop := context.AfterFunc(fetchCtx, func() { _ = client.Close() })
-	defer stop()
-
-	sess, err := client.NewSession()
-	if err != nil {
-		if fetchCtx.Err() != nil {
-			return nil, fmt.Errorf("ssh %s info --json: %w", relay, fetchCtx.Err())
+		var cmdErr *sshresolve.RelayCommandError
+		if errors.As(err, &cmdErr) && strings.TrimSpace(cmdErr.Stderr) != "" {
+			return nil, fmt.Errorf("ssh %s info --json: %s", relay, strings.TrimSpace(cmdErr.Stderr))
 		}
 		return nil, fmt.Errorf("ssh %s info --json: %w", relay, err)
 	}
-	defer sess.Close()
-
-	var stdoutBuf, stderrBuf bytes.Buffer
-	sess.Stdout = &stdoutBuf
-	sess.Stderr = &stderrBuf
-	if err := sess.Run("info --json"); err != nil {
-		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
-			return nil, fmt.Errorf("ssh %s info --json: %s", relay, msg)
-		}
-		if fetchCtx.Err() != nil {
-			return nil, fmt.Errorf("ssh %s info --json: %w", relay, fetchCtx.Err())
-		}
-		return nil, fmt.Errorf("ssh %s info --json: %w", relay, err)
-	}
-	return stdoutBuf.Bytes(), nil
+	return out, nil
 }
 
 // roomInfo is the combined result parsed from a single `ssh <relay> info --json`
