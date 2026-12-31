@@ -2646,6 +2646,91 @@ func TestQuicPipeCloseUnblocksFlowControlBlockedWriterPromptly(t *testing.T) {
 	}
 }
 
+// TestUnusedQuicPipeCloseDoesNotConsumePunchToken verifies that closing an
+// unused quicPipe (for example a losing parallel candidate aborted by runRace
+// after openDirectRung3 opened stream 0) sends only CONNECTION_CLOSE and never
+// emits STOP_SENDING / STREAM(FIN) on stream 0, which would otherwise wake
+// listener.handleQUIC's AcceptStream and consume the one-time punch token
+// needed by the winning connection.
+func TestUnusedQuicPipeCloseDoesNotConsumePunchToken(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		early bool
+	}{
+		{name: "1rtt", early: false},
+		{name: "earlyLink", early: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := testHostKey(t)
+			pub := key.Public().(ed25519.PublicKey)
+			var accepted atomic.Int32
+			dl, dlCtx := startRealListener(t, key, func(_ context.Context, c net.Conn) {
+				accepted.Add(1)
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			})
+
+			const tok = "tok-single-use-race"
+			dl.HandlePunch(dlCtx, link.PunchReq{Token: tok})
+
+			r := newPeerRelayRunner(t, Config{Target: "x", Log: io.Discard}, &stubRelayTransport{})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := r.initUDP(ctx, &r.waiter); err != nil {
+				t.Fatalf("initUDP: %v", err)
+			}
+			t.Cleanup(r.shutdownUDP)
+
+			addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.Port()}
+			dialCandidate := func() *quicPipe {
+				t.Helper()
+				qconn, err := r.dialQUIC(ctx, addr, pinTLSDirect(pub, tok, 0), quicConfig(), false)
+				if err != nil {
+					t.Fatalf("dialQUIC: %v", err)
+				}
+				_, qp, err := openDirectRung3(ctx, qconn, tc.early)
+				if err != nil {
+					_ = qconn.CloseWithError(0, "")
+					t.Fatalf("openDirectRung3: %v", err)
+				}
+				return qp
+			}
+
+			// Two parallel candidates complete QUIC handshake and open stream 0
+			// under the same one-time punch token.
+			winner := dialCandidate()
+			t.Cleanup(func() { _ = winner.Close() })
+			loser := dialCandidate()
+
+			// Abort the losing candidate before the winner writes its first byte.
+			if err := loser.Close(); err != nil {
+				t.Fatalf("loser.Close: %v", err)
+			}
+			// Give the listener goroutine a brief moment to process loser's
+			// teardown packets before the winner sends its first stream frame so
+			// a regression that emits STOP_SENDING / STREAM(FIN) reliably burns
+			// the one-time token first.
+			time.Sleep(25 * time.Millisecond)
+
+			const msg = "winner-still-holds-token"
+			_ = winner.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := io.WriteString(winner, msg); err != nil {
+				t.Fatalf("winner.Write: %v", err)
+			}
+			buf := make([]byte, len(msg))
+			if _, err := io.ReadFull(winner, buf); err != nil {
+				t.Fatalf("winner.ReadFull failed (punch token likely consumed by loser, accepted=%d): %v", accepted.Load(), err)
+			}
+			if string(buf) != msg {
+				t.Fatalf("winner echo = %q, want %q", buf, msg)
+			}
+			if got := accepted.Load(); got != 1 {
+				t.Fatalf("listener accepted %d stream(s), want 1 (loser must not wake AcceptStream)", got)
+			}
+		})
+	}
+}
+
 // TestResumeCloseFlushesFrameCloseAgainstRealListener exercises the real
 // listener.Listener + handleQUIC path to verify that closing a direct-QUIC
 // resume connection delivers frameClose and tears down both sides in ~1 RTT

@@ -395,6 +395,7 @@ type quicPipe struct {
 	conn    *quic.Conn
 	early   *earlyLink
 	onWrite func() // test-only hook invoked before writing to the stream
+	used    atomic.Bool
 
 	onCloseOnce sync.Once
 	onClose     func()
@@ -463,6 +464,7 @@ func (p *quicPipe) setLocalAddr(addr string) {
 }
 
 func (p *quicPipe) Read(b []byte) (int, error) {
+	p.used.Store(true)
 	var (
 		n   int
 		err error
@@ -482,6 +484,7 @@ func (p *quicPipe) Read(b []byte) (int, error) {
 }
 
 func (p *quicPipe) Write(b []byte) (int, error) {
+	p.used.Store(true)
 	if p.onWrite != nil {
 		p.onWrite()
 	}
@@ -532,6 +535,7 @@ func (p *quicPipe) SetWriteDeadline(t time.Time) error {
 // CloseWrite half-closes the stream (OpenSSH's channel CloseWrite); QUIC's
 // Stream.Close ends the write direction.
 func (p *quicPipe) CloseWrite() error {
+	p.used.Store(true)
 	if p.early != nil {
 		return p.early.closeWrite()
 	}
@@ -585,7 +589,23 @@ func closeQUICStreamAndConn(st *quic.Stream, conn *quic.Conn) error {
 // bundles.
 func (p *quicPipe) Close() error {
 	var err error
-	if p.early != nil {
+	if !p.used.Load() {
+		// Never emit STOP_SENDING / STREAM(FIN) on an unused stream: losing
+		// race candidates open stream 0 before winner selection, and any
+		// stream frame would wake AcceptStream on the node and consume the
+		// one-time punch token needed by the winning connection.
+		conn := p.conn
+		if p.early != nil {
+			p.early.mu.Lock()
+			p.early.closed = true
+			p.early.recoverCancel()
+			conn = p.early.conn
+			p.early.mu.Unlock()
+		}
+		if conn != nil {
+			err = conn.CloseWithError(0, "")
+		}
+	} else if p.early != nil {
 		err = p.early.close()
 	} else {
 		err = closeQUICStreamAndConn(p.st, p.conn)

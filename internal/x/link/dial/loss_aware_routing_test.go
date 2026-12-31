@@ -435,10 +435,16 @@ func dialWithMultiPacketLoss(t *testing.T, ctx context.Context, addr net.Addr, t
 	if err != nil {
 		return nil, err
 	}
+	// Drop only full-size STREAM datagrams (>= 900 bytes) and disable DPLPMTUD
+	// on the test transport: quic-go excludes both non-ack-eliciting ACK-only
+	// packets and Path MTU probe packets (IsPathMTUProbePacket) from
+	// ConnectionStats.PacketsLost. Under CPU contention right after handshake,
+	// an unfiltered 3-packet budget can be consumed by post-handshake ACK-only
+	// and MTU-probe packets, leaving PacketsLost < minHandshakeLossDegraded.
 	dpc := &dropPacketConn{
 		PacketConn: rawPC,
-		dropFn: func(_ int64, _ net.Addr) bool {
-			return armed.Load() && attempts.Add(1) <= 3
+		dropPktFn: func(_ int64, p []byte, _ net.Addr) bool {
+			return armed.Load() && len(p) >= 900 && attempts.Add(1) <= 3
 		},
 	}
 	qtr := &quic.Transport{Conn: dpc}
@@ -446,7 +452,12 @@ func dialWithMultiPacketLoss(t *testing.T, ctx context.Context, addr net.Addr, t
 		_ = qtr.Close()
 		_ = rawPC.Close()
 	})
-	qconn, err := qtr.Dial(ctx, addr, tlsCfg, qc)
+	dialQC := &quic.Config{}
+	if qc != nil {
+		dialQC = qc.Clone()
+	}
+	dialQC.DisablePathMTUDiscovery = true
+	qconn, err := qtr.Dial(ctx, addr, tlsCfg, dialQC)
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +468,7 @@ func dialWithMultiPacketLoss(t *testing.T, ctx context.Context, addr net.Addr, t
 	}
 	armed.Store(true)
 	chunk := make([]byte, 1000)
-	for range 10 {
+	for range 12 {
 		if _, werr := ust.Write(chunk); werr != nil {
 			_ = qconn.CloseWithError(0, "")
 			return nil, werr
@@ -520,8 +531,18 @@ func TestColdStartRunRaceCleanWinnerBeatsLossyWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(r.shutdownUDP)
+	var (
+		dialErrMu sync.Mutex
+		dialErr   error
+	)
 	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
-		return dialWithMultiPacketLoss(t, ctx, addr, tlsCfg, qc)
+		qcConn, derr := dialWithMultiPacketLoss(t, ctx, addr, tlsCfg, qc)
+		if derr != nil {
+			dialErrMu.Lock()
+			dialErr = derr
+			dialErrMu.Unlock()
+		}
+		return qcConn, derr
 	}
 	r.tlsx = pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0)
 
@@ -537,12 +558,15 @@ func TestColdStartRunRaceCleanWinnerBeatsLossyWinner(t *testing.T) {
 	}
 
 	p := peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}}}
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: true, allowPeerRelay: false})
 	if err != nil {
-		t.Fatalf("runRace: %v", err)
+		dialErrMu.Lock()
+		derr := dialErr
+		dialErrMu.Unlock()
+		t.Fatalf("runRace: %v (dialFn err=%v)", err, derr)
 	}
 	defer w.close()
 	if w.kind != "relay" {
@@ -579,18 +603,31 @@ func TestColdStartRunRaceLossyFallbackAdoptedWhenNoCleanWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(r.shutdownUDP)
+	var (
+		dialErrMu sync.Mutex
+		dialErr   error
+	)
 	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
-		return dialWithMultiPacketLoss(t, ctx, addr, tlsCfg, qc)
+		qcConn, derr := dialWithMultiPacketLoss(t, ctx, addr, tlsCfg, qc)
+		if derr != nil {
+			dialErrMu.Lock()
+			dialErr = derr
+			dialErrMu.Unlock()
+		}
+		return qcConn, derr
 	}
 	r.tlsx = pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0)
 
 	p := peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}}}
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: true, allowPeerRelay: false})
 	if err != nil {
-		t.Fatalf("runRace: %v", err)
+		dialErrMu.Lock()
+		derr := dialErr
+		dialErrMu.Unlock()
+		t.Fatalf("runRace: %v (dialFn err=%v)", err, derr)
 	}
 	defer w.close()
 	if w.kind != "direct" {

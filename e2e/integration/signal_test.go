@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -17,19 +18,48 @@ import (
 	"tunn.sh/internal/server"
 )
 
+// signalRuntimeDir creates a short isolated XDG_RUNTIME_DIR for signal tests.
+// On Unix it prefers /tmp (falling back to os.TempDir) so long $TMPDIR paths
+// such as macOS's /var/folders/.../T cannot push <rt>/tunn.sh/%C (40-hex
+// ControlMaster) or <rt>/tunn.sh/s-<12hex> sockets past macOS's 104-byte
+// sockaddr_un.sun_path limit (matching directMesh.runtimeDir).
+func signalRuntimeDir(t *testing.T) string {
+	t.Helper()
+	base := ""
+	if runtime.GOOS != "windows" {
+		base = "/tmp"
+	}
+	rt, err := os.MkdirTemp(base, "sigrt")
+	if err != nil && base != "" {
+		rt, err = os.MkdirTemp("", "sigrt")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rt) })
+	return rt
+}
+
 // signalSock finds the warm signal proxy's socket a client left in its runtime
 // dir rt. The socket is named s-<12hex>, where the key is a 48-bit hash of the
 // relay plus the caller's ssh identity ($HOME, ssh command prefix, agent). The
 // harness must NOT re-derive that key — it locates the socket the client
 // actually made, so it does not encode an assumption about the naming.
-func signalSock(t *testing.T, rt string) string {
+func signalSock(t *testing.T, rt, stderr string) string {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(rt, "tunn.sh", "s-????????????"))
+	sub := filepath.Join(rt, "tunn.sh")
+	matches, err := filepath.Glob(filepath.Join(sub, "s-????????????"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(matches) != 1 {
-		t.Fatalf("want exactly one warm signal socket under %s/tunn.sh, found %v", rt, matches)
+		entries, rerr := os.ReadDir(sub)
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("want exactly one warm signal socket under %s, found %v (dir entries=%v readErr=%v)\nstderr:\n%s",
+			sub, matches, names, rerr, stderr)
 	}
 	return matches[0]
 }
@@ -42,14 +72,18 @@ func (m *directMesh) runClientEnv(ctx context.Context, rt, home, name string, ar
 		"HOME="+home,
 		"PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"),
 		"TUNN_CACHE=",
+		"XDG_CACHE_HOME=",
+		"TUNN_RUNTIME=",
 		"TUNN_STUN=off",
 		"TUNN_STUN_SECONDARY=off",
 		// Keep the loopback relay mapping isolated from public tunn.sh:22/:443
-		// probing (matching direct_test.go's sshEnv) and disable local mDNS so
-		// same-host discovery cannot pre-empt StartPunch and bypass spawning
-		// the warm `tunn _signal` proxy under test.
+		// probing (matching direct_test.go's sshEnv) and disable local mDNS
+		// and peer-cache warm starts so same-host discovery or a cached entry
+		// from round 0 cannot pre-empt StartPunch and bypass the warm
+		// `tunn _signal` proxy under test.
 		"TUNN_SSH_443=off",
 		"TUNN_MDNS=0",
+		"TUNN_PEER_CACHE=0",
 		"XDG_RUNTIME_DIR="+rt,
 		"TUNN_SIGNAL_IDLE=60s",
 	)
@@ -68,11 +102,7 @@ func TestSignalStreamReuse(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 
-	rt, err := os.MkdirTemp("", "sigrt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(rt) })
+	rt := signalRuntimeDir(t)
 
 	home := m.callerHome(dialProxy())
 
@@ -83,10 +113,11 @@ func TestSignalStreamReuse(t *testing.T) {
 		defer cancel()
 		return m.runClientEnv(ctx, rt, home, clientBin, "ping", "--relay", pingRelay, "--json", "gpu")
 	}
-	if first := runPing(); first.code != 0 || !strings.Contains(first.stdout, `"target"`) {
+	first := runPing()
+	if first.code != 0 || !strings.Contains(first.stdout, `"target"`) {
 		t.Fatalf("first tunn ping: %+v", first)
 	}
-	pingSock := signalSock(t, rt)
+	pingSock := signalSock(t, rt, first.stderr)
 	fi1, err := os.Stat(pingSock)
 	if err != nil {
 		t.Fatalf("warm signal socket %s missing after the first ping: %v", pingSock, err)
@@ -106,11 +137,7 @@ func TestSignalStreamReuse(t *testing.T) {
 	sshBin := filepath.Join(home, "bin", "ssh")
 	// A separate runtime dir for the dial half, so it holds exactly one warm
 	// socket (the ping half's proxy is still alive in rt).
-	rtDial, err := os.MkdirTemp("", "sigrt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(rtDial) })
+	rtDial := signalRuntimeDir(t)
 	var firstDial, fiDial os.FileInfo
 	var dialSock string
 	for i := 0; i < 2; i++ {
@@ -120,7 +147,7 @@ func TestSignalStreamReuse(t *testing.T) {
 		if res.code != 0 || !strings.Contains(res.stdout, "signal-dial-ok") {
 			t.Fatalf("dial ssh (round %d): %+v", i, res)
 		}
-		sock := signalSock(t, rtDial)
+		sock := signalSock(t, rtDial, res.stderr)
 		if i == 0 {
 			dialSock = sock
 		} else if sock != dialSock {
