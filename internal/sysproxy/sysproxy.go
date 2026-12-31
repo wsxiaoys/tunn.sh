@@ -13,6 +13,7 @@
 package sysproxy
 
 import (
+	"errors"
 	"net/url"
 	"os"
 	"os/exec"
@@ -98,8 +99,21 @@ func applyPAC(r Runner, pacURL, statePath string, getenv func(string) string, lo
 // teardown undoes what the matching apply did even if the environment changed.
 func restorePAC(r Runner, statePath string, getenv func(string) string, lookPath func(string) (string, error)) (restored, skipped []string, err error) {
 	st, ok, err := loadState(statePath)
-	if err != nil || !ok {
+	if err != nil {
+		if errors.Is(err, ErrCorruptState) {
+			// The state file is 0-byte, truncated, or syntactically corrupt, so
+			// we cannot prove any OS proxy slot belongs to tunn. Respecting
+			// #290, leave OS proxy settings untouched and remove the unreadable
+			// state file so RestorePAC / POST /v1/web is not permanently bricked.
+			if rerr := removeState(statePath); rerr != nil {
+				return nil, nil, rerr
+			}
+			return nil, []string{statePath}, nil
+		}
 		return nil, nil, err
+	}
+	if !ok {
+		return nil, nil, nil
 	}
 	switch st.Backend {
 	case "darwin":
@@ -131,6 +145,17 @@ func buildExecCmd(name string, args ...string) *exec.Cmd {
 
 func (execRunner) Run(name string, args ...string) ([]byte, error) {
 	return buildExecCmd(name, args...).Output()
+}
+
+// isOwnedTunnPAC reports whether cur is already owned by tunn — either
+// matching the target pacURL or matching a previously persisted state's PACURL
+// (crash recovery when tunn restarts on a different port). Foreign PAC URLs
+// never match, preserving #290.
+func isOwnedTunnPAC(cur, pacURL, prevPACURL string) bool {
+	if isSameTunnPAC(cur, pacURL) {
+		return true
+	}
+	return prevPACURL != "" && isSameTunnPAC(cur, prevPACURL)
 }
 
 // isSameTunnPAC reports whether a and b point to the same PAC endpoint

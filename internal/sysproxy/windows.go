@@ -31,6 +31,11 @@ func applyPacWindows(r Runner, pacURL, statePath string) (ApplyResult, error) {
 	}
 	vals := parseRegQuery(out)
 
+	prevPACURL := ""
+	if prev, ok := loadPrevState(statePath); ok && (prev.Backend == "" || prev.Backend == "windows") {
+		prevPACURL = prev.PACURL
+	}
+
 	var confs []Conflict
 	if v, err := strconv.ParseUint(vals["proxyenable"], 0, 64); err == nil && v != 0 {
 		detail := "manual proxy already enabled"
@@ -43,7 +48,8 @@ func applyPacWindows(r Runner, pacURL, statePath string) (ApplyResult, error) {
 			Detail: detail,
 		})
 	}
-	if cur := vals["autoconfigurl"]; cur != "" && !isSameTunnPAC(cur, pacURL) {
+	cur := vals["autoconfigurl"]
+	if cur != "" && !isOwnedTunnPAC(cur, pacURL, prevPACURL) {
 		confs = append(confs, Conflict{
 			Target: winProxyTarget,
 			Kind:   "pac",
@@ -64,6 +70,15 @@ func applyPacWindows(r Runner, pacURL, statePath string) (ApplyResult, error) {
 		Modified: []string{winProxyTarget},
 		Backend:  "windows",
 	}); err != nil {
+		// Roll back AutoConfigURL so a failed state write never strands the OS
+		// proxy: restore the prior tunn-owned URL on port-change/re-apply, or
+		// delete AutoConfigURL if tunn freshly created it.
+		if cur != "" {
+			_, _ = r.Run("reg", "add", winInternetSettingsKey, "/v", "AutoConfigURL", "/t", "REG_SZ", "/d", cur, "/f")
+		} else {
+			_, _ = r.Run("reg", "delete", winInternetSettingsKey, "/v", "AutoConfigURL", "/f")
+		}
+		winNotifyInternetSettings()
 		return ApplyResult{}, err
 	}
 	return ApplyResult{Applied: []string{winProxyTarget}}, nil
