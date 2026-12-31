@@ -265,7 +265,7 @@ func TestRefresh(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(user), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || changed {
+	if changed, err := Refresh(cfg, "tunn.sh", ""); err != nil || changed {
 		t.Fatalf("absent block: changed=%v err=%v, want false nil", changed, err)
 	}
 	if b, _ := os.ReadFile(cfg); string(b) != user {
@@ -281,7 +281,7 @@ func TestRefresh(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(pinned), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	changed, err := Refresh(cfg, "tunn.sh")
+	changed, err := Refresh(cfg, "tunn.sh", "")
 	if err != nil || !changed {
 		t.Fatalf("refresh: changed=%v err=%v, want true nil", changed, err)
 	}
@@ -304,7 +304,7 @@ func TestRefresh(t *testing.T) {
 	}
 
 	// Idempotent: a second refresh changes nothing.
-	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || changed {
+	if changed, err := Refresh(cfg, "tunn.sh", ""); err != nil || changed {
 		t.Fatalf("second refresh: changed=%v err=%v, want false nil", changed, err)
 	}
 }
@@ -320,7 +320,7 @@ func TestRefreshPreservesIdentityAndPort(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || !changed {
+	if changed, err := Refresh(cfg, "tunn.sh", ""); err != nil || !changed {
 		t.Fatalf("refresh: changed=%v err=%v, want true nil", changed, err)
 	}
 	b, _ := os.ReadFile(cfg)
@@ -376,7 +376,7 @@ func TestRefreshUpgradesLegacyPlusBlock(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(legacy), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	changed, err := Refresh(cfg, "tunn.sh")
+	changed, err := Refresh(cfg, "tunn.sh", "")
 	if err != nil || !changed {
 		t.Fatalf("refresh legacy: changed=%v err=%v, want true nil", changed, err)
 	}
@@ -809,7 +809,7 @@ func TestInstallRespectsCustomTunnData(t *testing.T) {
 	}
 
 	// Refresh also preserves the custom TUNN_DATA path.
-	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || changed {
+	if changed, err := Refresh(cfg, "tunn.sh", ""); err != nil || changed {
 		t.Fatalf("Refresh after Install: changed=%v err=%v, want false nil", changed, err)
 	}
 }
@@ -839,7 +839,7 @@ func TestEdgeCasesOrphanEndAndUnterminatedBlock(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(orphan), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || !changed {
+	if changed, err := Refresh(cfg, "tunn.sh", ""); err != nil || !changed {
 		t.Fatalf("Refresh with orphan BlockEnd: changed=%v err=%v", changed, err)
 	}
 	if b, _ := os.ReadFile(cfg); strings.Contains(string(b), BlockStart) {
@@ -1494,7 +1494,7 @@ func TestUntouchedReadOnlyCRLFAndSymlinkPreserved(t *testing.T) {
 	if changed, err := Install(cfg, "tunn.sh", "22", "", true, ""); err != nil || changed {
 		t.Fatalf("second Install: changed=%v err=%v, want false nil", changed, err)
 	}
-	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || changed {
+	if changed, err := Refresh(cfg, "tunn.sh", ""); err != nil || changed {
 		t.Fatalf("Refresh: changed=%v err=%v, want false nil", changed, err)
 	}
 	if got2, _ := os.ReadFile(cfg); string(got2) != crlfCfg {

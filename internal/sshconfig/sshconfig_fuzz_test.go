@@ -224,7 +224,7 @@ func FuzzSSHConfigInstallRefreshRemove(f *testing.F) {
 			if changed, err := Install(cfgPath, "tunn.sh", "22", idFile, dialMode, ""); err == nil || changed {
 				t.Fatalf("Install succeeded on invalid config bytes: changed=%v err=%v", changed, err)
 			}
-			if changed, err := Refresh(cfgPath, "tunn.sh"); err == nil || changed {
+			if changed, err := Refresh(cfgPath, "tunn.sh", ""); err == nil || changed {
 				t.Fatalf("Refresh succeeded on invalid config bytes: changed=%v err=%v", changed, err)
 			}
 			if removed, err := Remove(cfgPath); err == nil || removed {
@@ -270,10 +270,10 @@ func FuzzSSHConfigInstallRefreshRemove(f *testing.F) {
 			t.Fatalf("Install #2 altered files despite reporting changed=false")
 		}
 
-		if _, err := Refresh(cfgPath, "tunn.sh"); err != nil {
+		if _, err := Refresh(cfgPath, "tunn.sh", ""); err != nil {
 			t.Fatalf("Refresh #1: %v", err)
 		}
-		refChanged2, err := Refresh(cfgPath, "tunn.sh")
+		refChanged2, err := Refresh(cfgPath, "tunn.sh", "")
 		if err != nil {
 			t.Fatalf("Refresh #2: %v", err)
 		}

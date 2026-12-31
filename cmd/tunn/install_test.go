@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/sshconfig"
 )
 
 func TestWindowsUserPathContains(t *testing.T) {
@@ -76,6 +77,12 @@ func TestRunInstallWindowsUserPathStatus(t *testing.T) {
 			home := t.TempDir()
 			cacheDir := filepath.Join(home, ".cache", "tunn.sh")
 			dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
+			if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cacheDir, "tunn.exe"), []byte("fake"), 0o755); err != nil {
+				t.Fatal(err)
+			}
 			t.Setenv("HOME", home)
 			t.Setenv("USERPROFILE", home)
 			t.Setenv("TUNN_CACHE", cacheDir)
@@ -486,4 +493,110 @@ func TestRunInstallSummaryAndGitHubStar(t *testing.T) {
 			t.Errorf("unchecked run should omit github star:\n%s", stderr.String())
 		}
 	})
+}
+
+func TestRunInstallNonCacheBinaryAndRefreshSSHConfig(t *testing.T) {
+	home := t.TempDir()
+	cacheDir := filepath.Join(home, "empty-cache")
+	dataDir := filepath.Join(home, "data")
+	scoopDir := filepath.Join(home, "scoop", "shims")
+	if err := os.MkdirAll(scoopDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonCacheBin := filepath.Join(scoopDir, "tunn.exe")
+	if err := os.WriteFile(nonCacheBin, []byte("fake-non-cache-exe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("TUNN_CACHE", cacheDir)
+	t.Setenv("TUNN_DATA", dataDir)
+
+	orig := appDeps
+	t.Cleanup(func() { appDeps = orig })
+
+	var checkedDir string
+	appDeps.GOOS = "windows"
+	appDeps.Executable = func() (string, error) { return nonCacheBin, nil }
+	appDeps.ChooseSetup = func(_ prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+		return prefs.Prefs{SSHConfig: true, Skill: false, AutoUpdate: true}, false, false, nil
+	}
+	appDeps.WarmSignal = func(context.Context, string) error { return nil }
+	appDeps.InWindowsUserPath = func(dir string) bool {
+		checkedDir = dir
+		return true
+	}
+
+	var stderr bytes.Buffer
+	if code := runInstall([]string{"--relay", "relay.example.com:2222"}, &stderr); code != 0 {
+		t.Fatalf("runInstall = %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	if checkedDir != scoopDir {
+		t.Errorf("InWindowsUserPath checked %q, want non-cache dir %q", checkedDir, scoopDir)
+	}
+	cacheBin := filepath.Join(cacheDir, "tunn.exe")
+	out := stderr.String()
+	for _, want := range []string{
+		"  binary       " + nonCacheBin + " (in User PATH)\n",
+		"  auto update  enabled (applies only to " + cacheBin + ")\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("runInstall stderr missing %q:\n%s", want, out)
+		}
+	}
+
+	cfgPath := filepath.Join(home, ".ssh", "config")
+	incPath := sshconfig.IncludePath(cfgPath)
+	incBytes, err := os.ReadFile(incPath)
+	if err != nil {
+		t.Fatalf("read tunn.conf: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		wantSlashBin := strings.ReplaceAll(nonCacheBin, `\`, "/")
+		wantPC := `ProxyCommand "` + wantSlashBin + `" dial --relay relay.example.com -- %h %p`
+		if !strings.Contains(string(incBytes), wantPC) {
+			t.Fatalf("tunn.conf missing non-cache ProxyCommand %q:\n%s", wantPC, incBytes)
+		}
+		if strings.Contains(string(incBytes), "empty-cache") {
+			t.Fatalf("tunn.conf unexpectedly pointed at non-existent cache dir:\n%s", incBytes)
+		}
+	}
+
+	// Background `tunn _refresh-ssh-config` must also keep the resolved non-cache
+	// binary path rather than overwriting tunn.conf back to non-existent cacheDir.
+	stderr.Reset()
+	if code := runRefreshSSHConfig([]string{"--relay", "relay.example.com"}, &stderr); code != 0 {
+		t.Fatalf("runRefreshSSHConfig = %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	afterRefresh, err := os.ReadFile(incPath)
+	if err != nil {
+		t.Fatalf("read tunn.conf after refresh: %v", err)
+	}
+	if !strings.Contains(string(afterRefresh), "Port 2222") {
+		t.Errorf("tunn.conf lost Port 2222 after refresh:\n%s", afterRefresh)
+	}
+	if runtime.GOOS == "windows" {
+		wantSlashBin := strings.ReplaceAll(nonCacheBin, `\`, "/")
+		if !strings.Contains(string(afterRefresh), wantSlashBin) || strings.Contains(string(afterRefresh), "empty-cache") {
+			t.Fatalf("runRefreshSSHConfig overwrote non-cache ProxyCommand:\n%s", afterRefresh)
+		}
+	}
+}
+
+func TestCappedBuffer(t *testing.T) {
+	t.Parallel()
+	cb := &cappedBuffer{max: 8}
+	if n, err := cb.Write([]byte("hello")); err != nil || n != 5 || cb.truncated {
+		t.Fatalf("first write = (%d, %v, trunc=%v), want (5, nil, false)", n, err, cb.truncated)
+	}
+	if n, err := cb.Write([]byte(" world!")); err != nil || n != 7 || !cb.truncated {
+		t.Fatalf("second write = (%d, %v, trunc=%v), want (7, nil, true)", n, err, cb.truncated)
+	}
+	if got := cb.buf.String(); got != "hello wo" {
+		t.Fatalf("buf = %q, want %q", got, "hello wo")
+	}
+	if n, err := cb.Write([]byte("more")); err != nil || n != 4 || cb.buf.String() != "hello wo" {
+		t.Fatalf("third write = (%d, %v, buf=%q)", n, err, cb.buf.String())
+	}
 }

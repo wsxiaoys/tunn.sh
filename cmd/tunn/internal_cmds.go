@@ -66,7 +66,8 @@ func runRefreshSSHConfig(args []string, stderr io.Writer) int {
 	if err != nil || home == "" {
 		return exitErr
 	}
-	if _, err := sshconfig.Refresh(filepath.Join(home, ".ssh", "config"), *relay); err != nil {
+	binPath := resolveDaemonBinary(env.CacheDir(), appDeps.effectiveGOOS())
+	if _, err := sshconfig.Refresh(filepath.Join(home, ".ssh", "config"), *relay, binPath); err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: _refresh-ssh-config:", err)
 		return exitErr
 	}
