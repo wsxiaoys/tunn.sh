@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -278,6 +279,35 @@ func TestRunPipesRelayWhenUDPInitFails(t *testing.T) {
 	}
 }
 
+// newSynctestLearnRunner wires a runner onto an in-memory natlab endpoint so
+// learnPeerOpts timing tests run deterministically inside testing/synctest
+// without real OS sockets or wall-clock scheduling jitter.
+func newSynctestLearnRunner(t *testing.T, ep *natlab.Endpoint, store link.CacheStore, primary, secondary string) (*runner, func()) {
+	t.Helper()
+	r := &runner{
+		cfg: Config{
+			StunPrimary:   primary,
+			StunSecondary: secondary,
+			Cache:         store,
+			Log:           io.Discard,
+		},
+	}
+	b := wireUDP(context.Background(), ep, nil)
+	r.installLocked(b)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		r.readNonQUIC(b.ctx, b.tr, b.stunCh, b.genevePC, b.geneveBinder, &r.waiter)
+	}()
+	synctest.Wait()
+	cleanup := func() {
+		r.shutdownUDP()
+		_ = ep.Close()
+		<-readDone
+	}
+	return r, cleanup
+}
+
 // TestLearnPeerOptsCapsStunWaitAheadOfPunchReq verifies that when UDP/3478 STUN
 // is blackholed (700ms stunGatherTimeout), learnPeerOpts caps its STUN wait at
 // stunPunchWait (~250ms) before sending PunchReq, allows blind WAN, and lets
@@ -285,81 +315,95 @@ func TestRunPipesRelayWhenUDPInitFails(t *testing.T) {
 // next dial sends PunchReq immediately without stalling.
 func TestLearnPeerOptsCapsStunWaitAheadOfPunchReq(t *testing.T) {
 	t.Parallel()
-	store := newMemCacheStore()
-	silent := startSilentStun(t, 0)
-	addr := silent.addr.String()
-	key := testHostKey(t)
-	nodeSrflx := link.Candidate{Type: "srflx", Host: "198.51.100.77", Port: 41000}
+	synctest.Test(t, func(t *testing.T) {
+		w := natlab.New(400)
+		callerEP := w.Add("caller-cone", natlab.Cone)
+		stunEP := w.Add("stun-blackhole", natlab.Public)
+		defer stunEP.Close()
+		addr := stunEP.PublicAddr().String()
 
-	var exchangeAt atomic.Int64
-	tr := &stubRelayTransport{
-		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
-			return &linktest.PunchFunc{
-				ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
-					exchangeAt.Store(time.Now().UnixNano())
-					return link.PunchResp{
-						OK:         true,
-						HostKey:    authKeyLine(t, key),
-						Candidates: []link.Candidate{nodeSrflx},
-					}, nil
-				},
-			}, nil
-		},
-	}
+		store := newMemCacheStore()
+		key := testHostKey(t)
+		nodeSrflx := link.Candidate{Type: "srflx", Host: "198.51.100.77", Port: 41000}
 
-	r := newCacheRunner(t, store, addr, "off")
-	r.cfg.Relay = "relay"
-	r.cfg.Target = "gpu.tunn"
-	r.cfg.DisableMDNS = true
-	r.cfg.NetMonitor = staticNetMonitor{fp: "fp-cap-stun"}
-	r.transport = tr
-	r.token = newToken()
-	sent := countStunWrites(r)
+		var exchangeAt atomic.Int64
+		tr := &stubRelayTransport{
+			StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+				return &linktest.PunchFunc{
+					ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
+						exchangeAt.Store(time.Now().UnixNano())
+						return link.PunchResp{
+							OK:         true,
+							HostKey:    authKeyLine(t, key),
+							Candidates: []link.Candidate{nodeSrflx},
+						}, nil
+					},
+				}, nil
+			},
+		}
 
-	start := time.Now()
-	p, err := r.learnPeerOpts(context.Background(), false)
-	if err != nil {
-		t.Fatalf("learnPeerOpts: %v", err)
-	}
-	if !p.wan {
-		t.Fatal("learnPeerOpts p.wan = false, want true (AllowBlindWAN on STUN timeout)")
-	}
-	exWait := time.Unix(0, exchangeAt.Load()).Sub(start)
-	if exWait >= 450*time.Millisecond {
-		t.Fatalf("PunchReq delayed by %v on blackholed STUN, want capped near stunPunchWait (%v) not stunGatherTimeout (%v)",
-			exWait, stunPunchWait, stunGatherTimeout)
-	}
+		r, cleanup := newSynctestLearnRunner(t, callerEP, store, addr, "off")
+		defer cleanup()
+		r.cfg.Relay = "relay"
+		r.cfg.Target = "gpu.tunn"
+		r.cfg.DisableMDNS = true
+		r.cfg.NetMonitor = staticNetMonitor{fp: "fp-cap-stun"}
+		r.transport = tr
+		r.token = newToken()
+		sent := countStunWrites(r)
 
-	// Background gatherStunClass finishes within stunGatherTimeout and caches
-	// natCacheStunTimeout.
-	cacheKey := natCacheKeyForLegs("fp-cap-stun", addr, nil)
-	cache := &natCache{store: store}
-	eventually(t, 2*time.Second, "background gatherStunClass caches natCacheStunTimeout", func() bool {
-		e, ok := cache.get(cacheKey, time.Now())
-		return ok && e.Class == natCacheStunTimeout
+		start := time.Now()
+		p, err := r.learnPeerOpts(context.Background(), false)
+		if err != nil {
+			t.Fatalf("learnPeerOpts: %v", err)
+		}
+		if !p.wan {
+			t.Fatal("learnPeerOpts p.wan = false, want true (AllowBlindWAN on STUN timeout)")
+		}
+		exWait := time.Unix(0, exchangeAt.Load()).Sub(start)
+		if exWait >= 450*time.Millisecond {
+			t.Fatalf("PunchReq delayed by %v on blackholed STUN, want capped near stunPunchWait (%v) not stunGatherTimeout (%v)",
+				exWait, stunPunchWait, stunGatherTimeout)
+		}
+
+		// Background gatherStunClass finishes within stunGatherTimeout and caches
+		// natCacheStunTimeout.
+		r.stunMu.Lock()
+		done1 := r.stunDone
+		r.stunMu.Unlock()
+		if done1 == nil {
+			t.Fatal("expected detached background gatherStunClass after stunPunchWait cap")
+		}
+		<-done1
+
+		cacheKey := natCacheKeyForLegs("fp-cap-stun", addr, nil)
+		cache := &natCache{store: store}
+		if e, ok := cache.get(cacheKey, time.Now()); !ok || e.Class != natCacheStunTimeout {
+			t.Fatalf("natCache.get = (%+v, %v), want Class=%q", e, ok, natCacheStunTimeout)
+		}
+
+		// Next dial on the same network hits natCacheStunTimeout and sends PunchReq
+		// immediately (<50ms synthetic time, 0ms expected) with zero additional STUN packets.
+		sentBefore := sent.Load()
+		if sentBefore == 0 {
+			t.Fatal("initial learnPeerOpts sent 0 STUN requests, want >0")
+		}
+		start2 := time.Now()
+		p2, err := r.learnPeerOpts(context.Background(), false)
+		if err != nil {
+			t.Fatalf("second learnPeerOpts: %v", err)
+		}
+		if !p2.wan {
+			t.Fatal("second learnPeerOpts p.wan = false, want true")
+		}
+		exWait2 := time.Unix(0, exchangeAt.Load()).Sub(start2)
+		if exWait2 > 50*time.Millisecond {
+			t.Fatalf("cached learnPeerOpts delayed PunchReq by %v, want <50ms", exWait2)
+		}
+		if got := sent.Load(); got != sentBefore {
+			t.Fatalf("cached learnPeerOpts sent %d STUN requests, want 0", got-sentBefore)
+		}
 	})
-
-	// Next dial on the same network hits natCacheStunTimeout and sends PunchReq
-	// immediately (<50ms) with zero additional STUN packets.
-	sentBefore := sent.Load()
-	if sentBefore == 0 {
-		t.Fatal("initial learnPeerOpts sent 0 STUN requests, want >0")
-	}
-	start2 := time.Now()
-	p2, err := r.learnPeerOpts(context.Background(), false)
-	if err != nil {
-		t.Fatalf("second learnPeerOpts: %v", err)
-	}
-	if !p2.wan {
-		t.Fatal("second learnPeerOpts p.wan = false, want true")
-	}
-	exWait2 := time.Unix(0, exchangeAt.Load()).Sub(start2)
-	if exWait2 > 50*time.Millisecond {
-		t.Fatalf("cached learnPeerOpts delayed PunchReq by %v, want <50ms", exWait2)
-	}
-	if got := sent.Load(); got != sentBefore {
-		t.Fatalf("cached learnPeerOpts sent %d STUN requests, want 0", got-sentBefore)
-	}
 }
 
 // TestLearnPeerOptsDoesNotBlockWarmBehindStun verifies that a warm ticket-only
@@ -367,45 +411,41 @@ func TestLearnPeerOptsCapsStunWaitAheadOfPunchReq(t *testing.T) {
 // immediately without blocking behind a blackholed STUN server.
 func TestLearnPeerOptsDoesNotBlockWarmBehindStun(t *testing.T) {
 	t.Parallel()
-	w := natlab.New(401)
-	callerEP := w.Add("caller-cone", natlab.Cone)
-	nodeEP := w.Add("node-pub", natlab.Public)
-	warmEP := w.Add("warm-pub", natlab.Public)
-	defer callerEP.Close()
-	defer nodeEP.Close()
-	defer warmEP.Close()
+	synctest.Test(t, func(t *testing.T) {
+		w := natlab.New(401)
+		callerEP := w.Add("caller-cone", natlab.Cone)
+		nodeEP := w.Add("node-pub", natlab.Public)
+		warmEP := w.Add("warm-pub", natlab.Public)
+		defer nodeEP.Close()
+		defer warmEP.Close()
 
-	key := testHostKey(t)
-	pub := key.Public().(ed25519.PublicKey)
-	var tk [32]byte
-	tk[0] = 77
-	_ = startWarmSimConfig(t, key, tk, warmSimConfig{pc: nodeEP, allow0RTT: true}, echoBackend)
+		key := testHostKey(t)
+		pub := key.Public().(ed25519.PublicKey)
+		var tk [32]byte
+		tk[0] = 77
+		sim := startWarmSimConfig(t, key, tk, warmSimConfig{pc: nodeEP, allow0RTT: true}, echoBackend)
+		defer sim.close()
 
-	nodeCand := candOf("host", nodeEP.PublicAddr())
-	store := newMemCacheStore()
-	warmTicketCacheAt(t, warmEP, nodeCand, pub, store)
-	seedPeerCache(t, store, "relay", "gpu.tunn", peerCacheEntry{
-		Candidates: []link.Candidate{nodeCand},
-		HostKey:    authKeyLine(t, key),
-	})
+		nodeCand := candOf("host", nodeEP.PublicAddr())
+		store := newMemCacheStore()
+		warmTicketCacheAt(t, warmEP, nodeCand, pub, store)
+		seedPeerCache(t, store, "relay", "gpu.tunn", peerCacheEntry{
+			Candidates: []link.Candidate{nodeCand},
+			HostKey:    authKeyLine(t, key),
+		})
 
-	// Blackholed STUN server in natlab (never answers).
-	stunEP := w.Add("stun-blackhole", natlab.Public)
-	defer stunEP.Close()
-	stopPunch := make(chan struct{})
-	t.Cleanup(func() { close(stopPunch) })
+		// Blackholed STUN server in natlab (never answers).
+		stunEP := w.Add("stun-blackhole", natlab.Public)
+		defer stunEP.Close()
+		stopPunch := make(chan struct{})
+		defer close(stopPunch)
 
-	r := &runner{
-		cfg: Config{
-			Relay:         "relay",
-			Target:        "gpu.tunn",
-			StunPrimary:   stunEP.PublicAddr().String(),
-			StunSecondary: "off",
-			Cache:         store,
-			DisableMDNS:   true,
-			Log:           io.Discard,
-		},
-		transport: &stubRelayTransport{
+		r, cleanup := newSynctestLearnRunner(t, callerEP, store, stunEP.PublicAddr().String(), "off")
+		defer cleanup()
+		r.cfg.Relay = "relay"
+		r.cfg.Target = "gpu.tunn"
+		r.cfg.DisableMDNS = true
+		r.transport = &stubRelayTransport{
 			StartPunchFn: func(punchCtx context.Context) (link.RelayPunch, error) {
 				// Return immediately so learnPeerOpts enters the STUN wait with warmCh active.
 				return &linktest.PunchFunc{
@@ -419,27 +459,23 @@ func TestLearnPeerOptsDoesNotBlockWarmBehindStun(t *testing.T) {
 					},
 				}, nil
 			},
-		},
-	}
-	b := wireUDP(context.Background(), callerEP, nil)
-	r.installLocked(b)
-	go r.readNonQUIC(b.ctx, b.tr, b.stunCh, b.genevePC, b.geneveBinder, &r.waiter)
-	defer r.shutdownUDP()
-	r.token = newToken()
+		}
+		r.token = newToken()
 
-	start := time.Now()
-	_, err := r.learnPeerOpts(context.Background(), true)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("learnPeerOpts: %v", err)
-	}
-	if r.earlyW == nil {
-		t.Fatal("expected warm early winner")
-	}
-	_ = r.earlyW.rw.Close()
-	if elapsed >= stunPunchWait {
-		t.Fatalf("learnPeerOpts took %v for warm hit with blackholed STUN, want <%v", elapsed, stunPunchWait)
-	}
+		start := time.Now()
+		_, err := r.learnPeerOpts(context.Background(), true)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("learnPeerOpts: %v", err)
+		}
+		if r.earlyW == nil {
+			t.Fatal("expected warm early winner")
+		}
+		_ = r.earlyW.rw.Close()
+		if elapsed >= stunPunchWait {
+			t.Fatalf("learnPeerOpts took %v for warm hit with blackholed STUN, want <%v", elapsed, stunPunchWait)
+		}
+	})
 }
 
 // TestLearnPeerOptsDoesNotBlockMDNSBehindStun verifies that an mDNS LAN winner
@@ -447,59 +483,76 @@ func TestLearnPeerOptsDoesNotBlockWarmBehindStun(t *testing.T) {
 // immediately instead of stalling behind STUN.
 func TestLearnPeerOptsDoesNotBlockMDNSBehindStun(t *testing.T) {
 	t.Parallel()
-	hub := mdns.NewHub()
-	room := "stun-nonblock-room"
-	silent := startSilentStun(t, 0)
+	synctest.Test(t, func(t *testing.T) {
+		w := natlab.New(402)
+		callerEP := w.Add("caller-cone", natlab.Cone)
+		nodeEP := w.Add("node-lan", natlab.Public)
+		stunEP := w.Add("stun-blackhole", natlab.Public)
+		defer stunEP.Close()
 
-	r := newCacheRunner(t, nil, silent.addr.String(), "off")
-	r.cfg.Relay = "relay"
-	r.cfg.Target = "workstation-a.tunn"
-	r.cfg.Room = room
-	r.cfg.Log = io.Discard
-	r.cfg.mdnsTransports = []mdns.Transport{hub.Join()}
-	stopPunch := make(chan struct{})
-	t.Cleanup(func() { close(stopPunch) })
-	punchStarted := make(chan struct{}, 1)
-	r.transport = &stubRelayTransport{
-		StartPunchFn: func(punchCtx context.Context) (link.RelayPunch, error) {
+		hub := mdns.NewHub()
+		room := "stun-nonblock-room"
+
+		r, cleanup := newSynctestLearnRunner(t, callerEP, nil, stunEP.PublicAddr().String(), "off")
+		defer cleanup()
+		r.cfg.Relay = "relay"
+		r.cfg.Target = "workstation-a.tunn"
+		r.cfg.Room = room
+		r.cfg.mdnsTransports = []mdns.Transport{hub.Join()}
+		stopPunch := make(chan struct{})
+		punchStarted := make(chan struct{}, 1)
+		r.transport = &stubRelayTransport{
+			StartPunchFn: func(punchCtx context.Context) (link.RelayPunch, error) {
+				select {
+				case punchStarted <- struct{}{}:
+				default:
+				}
+				// Return immediately so learnPeerOpts enters the STUN wait with mdnsCh active.
+				return &linktest.PunchFunc{
+					ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
+						select {
+						case <-punchCtx.Done():
+							return link.PunchResp{}, punchCtx.Err()
+						case <-stopPunch:
+							return link.PunchResp{}, errors.New("slow punch")
+						}
+					},
+				}, nil
+			},
+		}
+		r.token = newToken()
+
+		// Start advertising the mDNS peer once learnPeerOpts enters the STUN wait.
+		simStopCh := make(chan func(), 1)
+		go func() {
 			select {
-			case punchStarted <- struct{}{}:
-			default:
+			case <-punchStarted:
+				simStopCh <- startMDNSNodeSimOn(t, hub, room, "workstation-a", nodeEP, nodeEP.PublicAddr().Addr())
+			case <-stopPunch:
+				_ = nodeEP.Close()
+				simStopCh <- func() {}
 			}
-			// Return immediately so learnPeerOpts enters the STUN wait with mdnsCh active.
-			return &linktest.PunchFunc{
-				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
-					select {
-					case <-punchCtx.Done():
-						return link.PunchResp{}, punchCtx.Err()
-					case <-stopPunch:
-						return link.PunchResp{}, errors.New("slow punch")
-					}
-				},
-			}, nil
-		},
-	}
-	r.token = newToken()
+		}()
+		defer func() {
+			stopSim := <-simStopCh
+			stopSim()
+		}()
+		defer close(stopPunch)
 
-	// Start advertising the mDNS peer once learnPeerOpts enters the STUN wait.
-	go func() {
-		<-punchStarted
-		startMDNSNodeSim(t, hub, room, "workstation-a")
-	}()
-
-	start := time.Now()
-	_, err := r.learnPeerOpts(context.Background(), true)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("learnPeerOpts: %v", err)
-	}
-	if r.earlyW == nil {
-		t.Fatal("expected mDNS early winner")
-	}
-	_ = r.earlyW.rw.Close()
-	if elapsed >= stunPunchWait {
-		t.Fatalf("learnPeerOpts took %v for mDNS hit with blackholed STUN, want <%v", elapsed, stunPunchWait)
-	}
+		start := time.Now()
+		_, err := r.learnPeerOpts(context.Background(), true)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("learnPeerOpts: %v", err)
+		}
+		if r.earlyW == nil {
+			t.Fatal("expected mDNS early winner")
+		}
+		_ = r.earlyW.rw.Close()
+		if elapsed >= stunPunchWait {
+			t.Fatalf("learnPeerOpts took %v for mDNS hit with blackholed STUN, want <%v", elapsed, stunPunchWait)
+		}
+	})
 }
 
 // TestLearnPeerOptsBackToBackCancelsPriorDetachedStun verifies that a second
@@ -509,127 +562,131 @@ func TestLearnPeerOptsDoesNotBlockMDNSBehindStun(t *testing.T) {
 // cancels and awaits an in-flight detached gather.
 func TestLearnPeerOptsBackToBackCancelsPriorDetachedStun(t *testing.T) {
 	t.Parallel()
-	s1Addr, s1Drop := startToggleStun(t, true)
-	s2Addr, s2Drop := startToggleStun(t, true)
-	key := testHostKey(t)
-	nodeSrflx := link.Candidate{Type: "srflx", Host: "198.51.100.88", Port: 41001}
+	synctest.Test(t, func(t *testing.T) {
+		w := natlab.New(403)
+		primary, secondary := natStunServers(w)
+		callerEP := w.Add("caller-cone", natlab.Cone)
+		callerEP.Blackhole(true)
 
-	tr := &stubRelayTransport{
-		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
-			return &linktest.PunchFunc{
-				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
-					return link.PunchResp{
-						OK:         true,
-						HostKey:    authKeyLine(t, key),
-						Candidates: []link.Candidate{nodeSrflx},
-					}, nil
-				},
-			}, nil
-		},
-	}
+		key := testHostKey(t)
+		nodeSrflx := link.Candidate{Type: "srflx", Host: "198.51.100.88", Port: 41001}
 
-	r := newCacheRunner(t, nil, s1Addr.String(), s2Addr.String())
-	r.cfg.Relay = "relay"
-	r.cfg.Target = "gpu.tunn"
-	r.cfg.DisableMDNS = true
-	r.transport = tr
-	r.token = newToken()
-
-	var (
-		gatherCalls atomic.Int32
-		ctx1Ch      = make(chan context.Context, 1)
-		prevDone    atomic.Pointer[chan struct{}]
-		overlapErr  atomic.Pointer[string]
-	)
-	r.onStunGather = func(ctx context.Context) {
-		n := gatherCalls.Add(1)
-		if n == 1 {
-			ctx1Ch <- ctx
-			return
+		tr := &stubRelayTransport{
+			StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+				return &linktest.PunchFunc{
+					ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
+						return link.PunchResp{
+							OK:         true,
+							HostKey:    authKeyLine(t, key),
+							Candidates: []link.Candidate{nodeSrflx},
+						}, nil
+					},
+				}, nil
+			},
 		}
-		if n == 2 {
-			if p := prevDone.Load(); p != nil {
-				select {
-				case <-*p:
-				default:
-					msg := "attempt 1 detached gatherStunClass was still running when attempt 2 started"
-					overlapErr.Store(&msg)
+
+		r, cleanup := newSynctestLearnRunner(t, callerEP, nil, primary, secondary)
+		defer cleanup()
+		r.cfg.Relay = "relay"
+		r.cfg.Target = "gpu.tunn"
+		r.cfg.DisableMDNS = true
+		r.transport = tr
+		r.token = newToken()
+
+		var (
+			gatherCalls atomic.Int32
+			ctx1Ch      = make(chan context.Context, 1)
+			prevDone    atomic.Pointer[chan struct{}]
+			overlapErr  atomic.Pointer[string]
+		)
+		r.onStunGather = func(ctx context.Context) {
+			n := gatherCalls.Add(1)
+			if n == 1 {
+				ctx1Ch <- ctx
+				return
+			}
+			if n == 2 {
+				if p := prevDone.Load(); p != nil {
+					select {
+					case <-*p:
+					default:
+						msg := "attempt 1 detached gatherStunClass was still running when attempt 2 started"
+						overlapErr.Store(&msg)
+					}
 				}
 			}
 		}
-	}
 
-	// Attempt 1: STUN drops packets -> learnPeerOpts returns after stunPunchWait
-	// (~250ms) while gatherStunClass remains detached in the background.
-	p1, err := r.learnPeerOpts(context.Background(), false)
-	if err != nil {
-		t.Fatalf("attempt 1 learnPeerOpts: %v", err)
-	}
-	if !p1.wan {
-		t.Fatal("attempt 1 p.wan = false, want true")
-	}
-	var ctx1 context.Context
-	select {
-	case ctx1 = <-ctx1Ch:
-	case <-time.After(time.Second):
-		t.Fatal("attempt 1 did not invoke gatherStunClass")
-	}
-	if ctx1.Err() != nil {
-		t.Fatalf("attempt 1 stunCtx already canceled (%v); expected detached gather still running", ctx1.Err())
-	}
-	r.stunMu.Lock()
-	done1 := r.stunDone
-	r.stunMu.Unlock()
-	if done1 == nil {
-		t.Fatal("attempt 1 r.stunDone is nil; expected tracked detached gather")
-	}
-	select {
-	case <-done1:
-		t.Fatal("attempt 1 detached gather already exited before attempt 2")
-	default:
-	}
-	prevDone.Store(&done1)
+		// Attempt 1: STUN drops packets -> learnPeerOpts returns after stunPunchWait
+		// (~250ms) while gatherStunClass remains detached in the background.
+		p1, err := r.learnPeerOpts(context.Background(), false)
+		if err != nil {
+			t.Fatalf("attempt 1 learnPeerOpts: %v", err)
+		}
+		if !p1.wan {
+			t.Fatal("attempt 1 p.wan = false, want true")
+		}
+		var ctx1 context.Context
+		select {
+		case ctx1 = <-ctx1Ch:
+		case <-time.After(time.Second):
+			t.Fatal("attempt 1 did not invoke gatherStunClass")
+		}
+		if ctx1.Err() != nil {
+			t.Fatalf("attempt 1 stunCtx already canceled (%v); expected detached gather still running", ctx1.Err())
+		}
+		r.stunMu.Lock()
+		done1 := r.stunDone
+		r.stunMu.Unlock()
+		if done1 == nil {
+			t.Fatal("attempt 1 r.stunDone is nil; expected tracked detached gather")
+		}
+		select {
+		case <-done1:
+			t.Fatal("attempt 1 detached gather already exited before attempt 2")
+		default:
+		}
+		prevDone.Store(&done1)
 
-	// Enable STUN replies and immediately run attempt 2 on the exact same runner
-	// and udpBundle (simulating a cold-start retry).
-	s1Drop.Store(false)
-	s2Drop.Store(false)
-	start2 := time.Now()
-	p2, err := r.learnPeerOpts(context.Background(), false)
-	elapsed2 := time.Since(start2)
-	if err != nil {
-		t.Fatalf("attempt 2 learnPeerOpts: %v", err)
-	}
-	if msg := overlapErr.Load(); msg != nil {
-		t.Fatal(*msg)
-	}
-	if ctx1.Err() == nil {
-		t.Fatal("attempt 1 stunCtx was not canceled by attempt 2")
-	}
-	if !p2.wan || r.srflx == nil {
-		t.Fatalf("attempt 2 did not learn srflx on shared udpBundle (wan=%v, srflx=%v)", p2.wan, r.srflx)
-	}
-	if elapsed2 >= stunPunchWait {
-		t.Fatalf("attempt 2 took %v, want fast STUN completion (<%v)", elapsed2, stunPunchWait)
-	}
+		// Enable STUN replies and immediately run attempt 2 on the exact same runner
+		// and udpBundle (simulating a cold-start retry).
+		callerEP.Blackhole(false)
+		start2 := time.Now()
+		p2, err := r.learnPeerOpts(context.Background(), false)
+		elapsed2 := time.Since(start2)
+		if err != nil {
+			t.Fatalf("attempt 2 learnPeerOpts: %v", err)
+		}
+		if msg := overlapErr.Load(); msg != nil {
+			t.Fatal(*msg)
+		}
+		if ctx1.Err() == nil {
+			t.Fatal("attempt 1 stunCtx was not canceled by attempt 2")
+		}
+		if !p2.wan || r.srflx == nil {
+			t.Fatalf("attempt 2 did not learn srflx on shared udpBundle (wan=%v, srflx=%v)", p2.wan, r.srflx)
+		}
+		if elapsed2 >= stunPunchWait {
+			t.Fatalf("attempt 2 took %v, want fast STUN completion (<%v)", elapsed2, stunPunchWait)
+		}
 
-	// Attempt 3: drop packets again to detach, then verify shutdownUDP cancels
-	// and awaits the detached gather before returning.
-	s1Drop.Store(true)
-	s2Drop.Store(true)
-	if _, err := r.learnPeerOpts(context.Background(), false); err != nil {
-		t.Fatalf("attempt 3 learnPeerOpts: %v", err)
-	}
-	r.stunMu.Lock()
-	done3 := r.stunDone
-	r.stunMu.Unlock()
-	if done3 == nil {
-		t.Fatal("attempt 3 r.stunDone is nil; expected tracked detached gather")
-	}
-	r.shutdownUDP()
-	select {
-	case <-done3:
-	default:
-		t.Fatal("shutdownUDP returned while detached gatherStunClass was still running")
-	}
+		// Attempt 3: drop packets again to detach, then verify shutdownUDP cancels
+		// and awaits the detached gather before returning.
+		callerEP.Blackhole(true)
+		if _, err := r.learnPeerOpts(context.Background(), false); err != nil {
+			t.Fatalf("attempt 3 learnPeerOpts: %v", err)
+		}
+		r.stunMu.Lock()
+		done3 := r.stunDone
+		r.stunMu.Unlock()
+		if done3 == nil {
+			t.Fatal("attempt 3 r.stunDone is nil; expected tracked detached gather")
+		}
+		r.shutdownUDP()
+		select {
+		case <-done3:
+		default:
+			t.Fatal("shutdownUDP returned while detached gatherStunClass was still running")
+		}
+	})
 }

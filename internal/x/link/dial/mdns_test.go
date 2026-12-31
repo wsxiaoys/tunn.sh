@@ -47,9 +47,19 @@ func newDeadRelayTransport(hang bool) *stubRelayTransport {
 	}
 }
 
-// startMDNSNodeSim starts a rung-3 QUIC echo server that accepts ONLY the
-// room-scoped mdns.LANAuthToken(room) and advertises itself on hub.
+// startMDNSNodeSim starts a rung-3 QUIC echo server on loopback that accepts
+// ONLY the room-scoped mdns.LANAuthToken(room) and advertises itself on hub.
 func startMDNSNodeSim(t *testing.T, hub *mdns.Hub, room, nodeName string) {
+	t.Helper()
+	stop := startMDNSNodeSimOn(t, hub, room, nodeName, mustLoopback(t), netip.MustParseAddr("127.0.0.1"))
+	t.Cleanup(stop)
+}
+
+// startMDNSNodeSimOn starts a rung-3 QUIC echo server on pc, advertises
+// (advIP, pc.LocalAddr().Port) on hub, and returns an idempotent stop function
+// that shuts down the listener, advertiser, and worker goroutines cleanly (safe
+// for testing/synctest bubbles).
+func startMDNSNodeSimOn(t *testing.T, hub *mdns.Hub, room, nodeName string, pc net.PacketConn, advIP netip.Addr) func() {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -65,7 +75,6 @@ func startMDNSNodeSim(t *testing.T, hub *mdns.Hub, room, nodeName string) {
 		NextProtos:   []string{link.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 	}
-	pc := mustLoopback(t)
 	tr := &quic.Transport{Conn: pc}
 	ln, err := tr.ListenEarly(&tls.Config{
 		Certificates: []tls.Certificate{cert},
@@ -84,21 +93,20 @@ func startMDNSNodeSim(t *testing.T, hub *mdns.Hub, room, nodeName string) {
 	port := pc.LocalAddr().(*net.UDPAddr).Port
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() {
-		cancel()
-		_ = ln.Close()
-		_ = tr.Close()
-		_ = pc.Close()
-	})
 
 	// Echo server.
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
 			conn, err := ln.Accept(ctx)
 			if err != nil {
 				return
 			}
+			wg.Add(1)
 			go func(c *quic.Conn) {
+				defer wg.Done()
 				st, err := c.AcceptStream(ctx)
 				if err != nil {
 					return
@@ -119,19 +127,39 @@ func startMDNSNodeSim(t *testing.T, hub *mdns.Hub, room, nodeName string) {
 		ResponseJitter:  -1,
 	})
 	if err != nil {
+		cancel()
+		_ = ln.Close()
+		_ = tr.Close()
+		_ = pc.Close()
+		wg.Wait()
 		t.Fatal(err)
 	}
 	adv.SetSelf(mdns.Peer{
 		RoomToken: mdns.RoomToken(room),
 		PeerTag:   mdns.PeerTag(room, nodeName),
 		HostPub:   pub,
-		Addrs:     []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		Addrs:     []netip.Addr{advIP},
 		Port:      uint16(port),
 		Resume:    false,
 		TTL:       mdns.DefaultTTL,
 	})
-	t.Cleanup(func() { _ = adv.Close() })
-	go adv.Run(ctx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		adv.Run(ctx)
+	}()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			_ = adv.Close()
+			_ = ln.Close()
+			_ = tr.Close()
+			_ = pc.Close()
+			wg.Wait()
+		})
+	}
 }
 
 // TestDialMDNSZeroRelayFastFail verifies that a cold-start dial with NO warm
