@@ -403,9 +403,64 @@ void main() {
       for (final (input, expected) in const [
         ('/help', false), ('y/n', false), ('foo/bar', false), ('file.txt', false),
         ('~/', false), ('//foo/bar', false), ('/tmp/a.txt', true), ('~/.cache/x/a.png', true),
+        (r'C:\dir\file.go', true), ('C:/dir/file.go', true), (r'~\docs\a.png', true),
+        (r'C:\', false), (r'src\main.go', false), (r'\\server\share\a.go', false), (r'\\?\C:\a.go', false),
       ]) {
         expect(isRemotePathShapedToken(input), expected, reason: input);
       }
+    });
+
+    test('extracts Windows drive and backslash paths with line/col, preserves error:/foo/bar.go:10, and rejects UNC/device paths', () {
+      final t = _createTerminal(cols: 120);
+      for (final line in const [
+        r'abs C:\dir\file.go:12:4 and C:/dir/file.go:12 and (C:\dir\doc.md#L10-L20).',
+        r'rel .\src\main.go and ..\shared\config.yaml and src\main.go:42:7',
+        r'home ~\docs\notes.md and prefixed err:C:\foo\bar.go:9',
+        'posix error:/foo/bar.go:10 here',
+        r'unc \\server\share\file.go and \\server\share and //server/share/file.go',
+        r'dev \\?\C:\dir\file.go and \\.\pipe\foo and \??\C:\dir\file.go',
+        r'degenerate C:\ C:/ .\ ..\ foo\ 2026\12\07',
+      ]) {
+        t.writeText('$line\r\n');
+      }
+
+      for (final (x, y, target) in <(int, int, Object?)>[
+        (8, 0, _file(r'C:\dir\file.go', line: 12, column: 4)),
+        (32, 0, _file('C:/dir/file.go', line: 12)),
+        (56, 0, _file(r'C:\dir\doc.md', line: 10)),
+        (8, 1, _file(r'.\src\main.go')),
+        (28, 1, _file(r'..\shared\config.yaml')),
+        (52, 1, _file(r'src\main.go', line: 42, column: 7)),
+        (10, 2, _file(r'~\docs\notes.md')),
+        (44, 2, _file(r'C:\foo\bar.go', line: 9)),
+        (16, 3, _file('/foo/bar.go', line: 10)),
+        // UNC & Win32/NT device paths must never match.
+        (6, 4, isNull),
+        (15, 4, isNull),
+        (34, 4, isNull),
+        (55, 4, isNull),
+        (6, 5, isNull),
+        (12, 5, isNull),
+        (30, 5, isNull),
+        (46, 5, isNull),
+        (54, 5, isNull),
+        // Degenerate / date-like backslash tokens must not match.
+        (12, 6, isNull),
+        (16, 6, isNull),
+        (20, 6, isNull),
+        (24, 6, isNull),
+        (28, 6, isNull),
+        (36, 6, isNull),
+      ]) {
+        _expectTarget(t, x, y, target, reason: 'cell ($x,$y)');
+      }
+
+      // OSC 8 Windows drive path works and never strips C:; UNC OSC 8 is rejected.
+      final oscTerm = _createTerminal()
+        ..writeText('${_osc8('file:///C:/dir/file.go:12:4', 'winfile')}\r\n')
+        ..writeText('${_osc8('file:////server/share/file.go', 'uncfile')}\r\n');
+      _expectTarget(oscTerm, 1, 0, _file('/C:/dir/file.go', fromOsc8: true, line: 12, column: 4));
+      _expectTarget(oscTerm, 1, 1, isNull);
     });
   });
 }

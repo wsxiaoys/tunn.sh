@@ -100,5 +100,93 @@ void main() {
       expect(normalizePosixPath('/../../etc/hosts'), '/etc/hosts');
       expect(normalizePosixPath('/a/b/../../../..'), '/');
     });
+
+    test('canonicalizes Windows SFTP drive roots and never pops the drive letter', () {
+      expect(normalizePosixPath('/C:/a/../../b'), '/C:/b');
+      expect(normalizePosixPath('/C:/a/b/../../../..'), '/C:/');
+      expect(normalizePosixPath('/C:'), '/C:/');
+      expect(normalizePosixPath('/C:/'), '/C:/');
+      expect(normalizePosixPath('/C://Users/./Alice/../Bob/'), '/C:/Users/Bob');
+    });
+  });
+
+  group('Windows SFTP drive root helpers', () {
+    test('isRootPath matches POSIX root and canonical/bare Windows SFTP drive roots', () {
+      expect(isRootPath('/'), isTrue);
+      expect(isRootPath('/C:/'), isTrue);
+      expect(isRootPath('/C:'), isTrue);
+      expect(isRootPath('/d:/'), isTrue);
+      expect(isRootPath('/C:/Users'), isFalse);
+      expect(isRootPath('/home'), isFalse);
+      expect(isRootPath(''), isFalse);
+      expect(isRootPath('C:/'), isFalse);
+    });
+
+    test('isWindowsDrivePath and isDisallowedWindowsUncOrDevicePath classify Windows forms', () {
+      expect(isWindowsDrivePath(r'C:\Users\Alice'), isTrue);
+      expect(isWindowsDrivePath('C:/Users/Alice'), isTrue);
+      expect(isWindowsDrivePath('C:'), isTrue);
+      expect(isWindowsDrivePath('/C:/'), isTrue);
+      expect(isWindowsDrivePath('/C:'), isTrue);
+      expect(isWindowsDrivePath('/home/dev'), isFalse);
+      expect(isWindowsDrivePath(r'\\server\share'), isFalse);
+
+      expect(isDisallowedWindowsUncOrDevicePath(r'\\server\share'), isTrue);
+      expect(isDisallowedWindowsUncOrDevicePath('//server/share'), isTrue);
+      expect(isDisallowedWindowsUncOrDevicePath(r'\\?\C:\foo'), isTrue);
+      expect(isDisallowedWindowsUncOrDevicePath(r'\\.\pipe\foo'), isTrue);
+      expect(isDisallowedWindowsUncOrDevicePath(r'\??\C:\foo'), isTrue);
+      expect(isDisallowedWindowsUncOrDevicePath('/??/C:/foo'), isTrue);
+      expect(isDisallowedWindowsUncOrDevicePath(r'/\server'), isTrue);
+      expect(isDisallowedWindowsUncOrDevicePath(r'\/server'), isTrue);
+      expect(isDisallowedWindowsUncOrDevicePath('/C:/Users'), isFalse);
+      expect(isDisallowedWindowsUncOrDevicePath(r'C:\Users'), isFalse);
+    });
+
+    test('parentPath clamps at /C:/ for Windows drives while keeping POSIX / intact', () {
+      expect(parentPath('/C:/Users'), '/C:/');
+      expect(parentPath('/C:/Users/'), '/C:/');
+      expect(parentPath('/C:/'), '/C:/');
+      expect(parentPath('/C:'), '/C:/');
+      expect(parentPath('/C:///'), '/C:/');
+      expect(parentPath('/C:/Users/Alice'), '/C:/Users');
+
+      expect(parentPath('/'), '/');
+      expect(parentPath('/home'), '/');
+      expect(parentPath('/home/'), '/');
+      expect(parentPath('/home/dev'), '/home');
+    });
+
+    test('dirName preserves /C:/ drive root while keeping POSIX behavior unchanged', () {
+      expect(dirName('/C:/Users'), '/C:/');
+      expect(dirName('/C:/file.txt'), '/C:/');
+      expect(dirName('/C:/'), '/C:/');
+      expect(dirName('/C:'), '/C:/');
+      expect(dirName('/C:/Users/Alice'), '/C:/Users');
+
+      expect(dirName('/'), '/');
+      expect(dirName('/foo'), '/');
+      expect(dirName('/a/b'), '/a');
+      expect(dirName('foo'), '');
+    });
+
+    test('normalizeFolderPath canonicalizes /C: and /C:/ to /C:/', () {
+      expect(normalizeFolderPath('/C:'), '/C:/');
+      expect(normalizeFolderPath('/C:/'), '/C:/');
+      expect(normalizeFolderPath('/C:///'), '/C:/');
+      expect(normalizeFolderPath('  /C:/  '), '/C:/');
+      expect(normalizeFolderPath('/C:/Users/'), '/C:/Users');
+
+      expect(normalizeFolderPath('/'), '/');
+      expect(normalizeFolderPath('///'), '/');
+      expect(normalizeFolderPath('/home/dev/'), '/home/dev');
+      expect(normalizeFolderPath('relative'), '');
+    });
+
+    test('tildePath leaves paths unchanged for root home / or /C:/', () {
+      expect(tildePath('/C:/Users/Alice/proj', '/C:/Users/Alice'), '~/proj');
+      expect(tildePath('/C:/Users', '/C:/'), '/C:/Users');
+      expect(tildePath('/home/dev', '/'), '/home/dev');
+    });
   });
 }

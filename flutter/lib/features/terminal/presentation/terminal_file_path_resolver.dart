@@ -1,5 +1,6 @@
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 
@@ -22,12 +23,35 @@ class ResolvedTerminalFile {
 bool _isSupportedFileEntry(SftpEntry entry) =>
     entry.kind == SftpEntryKind.file || entry.kind == SftpEntryKind.directory;
 
+String? _normalizeBaseDir(String? dir) {
+  if (dir == null) {
+    return null;
+  }
+  final trimmed = dir.trim();
+  if (trimmed.isEmpty || isDisallowedWindowsUncOrDevicePath(trimmed)) {
+    return null;
+  }
+  if (isWindowsDrivePath(trimmed)) {
+    final sftp = toSftpWindowsPath(trimmed);
+    final normalized = normalizePosixPath(sftp);
+    return normalized.isEmpty ? null : normalized;
+  }
+  if (trimmed.startsWith('/')) {
+    final normalized = normalizePosixPath(trimmed);
+    return normalized.isEmpty ? null : normalized;
+  }
+  return null;
+}
+
 List<String> _buildCandidatePaths({
   required String rawPath,
   required TerminalFilesCache filesCache,
   required String? cwd,
   required String? home,
 }) {
+  if (isDisallowedWindowsUncOrDevicePath(rawPath)) {
+    return const <String>[];
+  }
   final candidates = <String>[];
   void addCandidate(String path) {
     final normalized = normalizePosixPath(path);
@@ -36,20 +60,42 @@ List<String> _buildCandidatePaths({
     }
   }
 
-  if (rawPath == '~' || rawPath.startsWith('~/')) {
-    if (home != null && home.isNotEmpty) {
-      addCandidate(expandTildePath(rawPath, home));
+  final normalizedCwd = _normalizeBaseDir(cwd);
+  final normalizedHome = _normalizeBaseDir(home);
+  final isWindowsContext =
+      isWindowsPlatform(filesCache.nodePlatform) ||
+      (normalizedCwd != null && isWindowsDrivePath(normalizedCwd)) ||
+      (normalizedHome != null && isWindowsDrivePath(normalizedHome));
+
+  if (isWindowsDrivePath(rawPath)) {
+    addCandidate(toSftpWindowsPath(rawPath));
+  } else if (rawPath == '~' ||
+      rawPath.startsWith('~/') ||
+      rawPath.startsWith(r'~\')) {
+    if (normalizedHome != null) {
+      final slashTilde = rawPath.startsWith(r'~\') || isWindowsContext
+          ? rawPath.replaceAll('\\', '/')
+          : rawPath;
+      addCandidate(expandTildePath(slashTilde, normalizedHome));
     }
   } else if (rawPath.startsWith('/')) {
     addCandidate(rawPath);
-  } else if (cwd != null && cwd.startsWith('/')) {
-    addCandidate(joinPath(cwd, rawPath));
-    final repo = filesCache.peekGitStatus(cwd)?.repo;
-    if (repo != null && repo.isNotEmpty && repo != cwd && repo.startsWith('/')) {
-      addCandidate(joinPath(repo, rawPath));
+  } else {
+    final rel = isWindowsContext ? rawPath.replaceAll('\\', '/') : rawPath;
+    if (normalizedCwd != null) {
+      addCandidate(joinPath(normalizedCwd, rel));
+      final rawRepo =
+          filesCache.peekGitStatus(normalizedCwd)?.repo ??
+          (cwd != null && cwd != normalizedCwd
+              ? filesCache.peekGitStatus(cwd)?.repo
+              : null);
+      final normalizedRepo = _normalizeBaseDir(rawRepo);
+      if (normalizedRepo != null && normalizedRepo != normalizedCwd) {
+        addCandidate(joinPath(normalizedRepo, rel));
+      }
+    } else if (normalizedHome != null) {
+      addCandidate(joinPath(normalizedHome, rel));
     }
-  } else if (home != null && home.isNotEmpty) {
-    addCandidate(joinPath(home, rawPath));
   }
   return candidates;
 }
@@ -123,10 +169,17 @@ Future<ResolvedTerminalFile?> resolveTerminalFilePath({
     return null;
   }
 
+  if (isDisallowedWindowsUncOrDevicePath(rawPath)) {
+    return null;
+  }
+
+  final isAbsolute = rawPath.startsWith('/') || isWindowsDrivePath(rawPath);
+  final normalizedCwd = _normalizeBaseDir(cwd);
   final needsHome =
       rawPath == '~' ||
       rawPath.startsWith('~/') ||
-      (!rawPath.startsWith('/') && (cwd == null || !cwd.startsWith('/')));
+      rawPath.startsWith(r'~\') ||
+      (!isAbsolute && normalizedCwd == null);
   final home = needsHome ? await filesCache.resolveHome() : filesCache.peekHome;
   final candidates = _buildCandidatePaths(
     rawPath: rawPath,

@@ -255,7 +255,7 @@ class TerminalFilesCache {
   /// `/`, symlink, or special file. Never used to prove non-existence.
   SftpEntry? peekFreshEntry(String path) {
     final normalized = normalizePosixPath(path);
-    if (normalized.isEmpty || normalized == '/') {
+    if (normalized.isEmpty || isRootPath(normalized)) {
       return null;
     }
     final parent = parentPath(normalized);

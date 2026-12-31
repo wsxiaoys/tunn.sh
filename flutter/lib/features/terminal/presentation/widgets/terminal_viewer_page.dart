@@ -78,7 +78,9 @@ mixin _TerminalViewerSessionMixin<T extends StatefulWidget> on State<T> {
   }
 
   void _insertPath(String path) {
-    final quoted = shellQuote(path);
+    final quoted = isWindowsPlatform(viewerSession.host.platform)
+        ? windowsShellQuotePath(path)
+        : shellQuote(path);
     final onInsertPath = viewerOnInsertPath;
     if (onInsertPath != null) {
       onInsertPath(quoted);

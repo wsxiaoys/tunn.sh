@@ -1,7 +1,38 @@
 /// POSIX path helpers shared by the files cache, files panel, and theme
-/// preferences. Every path is the node's absolute, slash-separated view —
-/// never a Windows path.
+/// preferences. Paths are the node's slash-separated SFTP view (including
+/// canonical Windows drive paths such as `/C:/Users/Alice` and drive root
+/// `/C:/`).
 library;
+
+final RegExp _sftpDriveRootRe = RegExp(r'^/[A-Za-z]:/?$');
+final RegExp _sftpDrivePrefixRe = RegExp(r'^/([A-Za-z]):($|/.*)$');
+final RegExp _windowsDrivePathRe = RegExp(r'^/?[A-Za-z]:($|[/\\].*)$');
+final RegExp _ntObjectNamespaceRe = RegExp(r'^[/\\]\?\?(?:$|[/\\])');
+
+/// Whether [path] is a filesystem root: POSIX `/` or a canonical SFTP Windows
+/// drive root (`/C:/` or `/C:`).
+bool isRootPath(String path) => path == '/' || _sftpDriveRootRe.hasMatch(path);
+
+/// Whether [path] begins with a Windows drive prefix in either native
+/// (`C:\...`, `C:/...`, `C:`) or leading-slash SFTP (`/C:/...`, `/C:\...`,
+/// `/C:`) form.
+bool isWindowsDrivePath(String path) => _windowsDrivePathRe.hasMatch(path);
+
+/// Whether [path] is a Windows UNC share (`\\server\share`, `//server/share`,
+/// `/\...`, `\/...`) or Win32/NT device namespace path (`\\?\...`,
+/// `\\.\...`, `\??\...`, `/??/...`), matching the daemon's SFTP guard.
+bool isDisallowedWindowsUncOrDevicePath(String path) {
+  if (path.length >= 2) {
+    final c0 = path.codeUnitAt(0);
+    final c1 = path.codeUnitAt(1);
+    final s0 = c0 == 0x2F || c0 == 0x5C;
+    final s1 = c1 == 0x2F || c1 == 0x5C;
+    if (s0 && s1) {
+      return true;
+    }
+  }
+  return _ntObjectNamespaceRe.hasMatch(path);
+}
 
 /// The final path segment, or the path itself when it has none. A trailing
 /// slash is ignored and `/` is its own name.
@@ -20,9 +51,13 @@ String baseName(String path) {
   return slash == -1 ? trimmed : trimmed.substring(slash + 1);
 }
 
-/// The folder holding [path]: `/` for a top-level entry and `''` for a bare
-/// name with no slash at all.
+/// The folder holding [path]: `/` for a top-level POSIX entry, `/C:/` for a
+/// top-level Windows SFTP drive entry or drive root, and `''` for a bare name
+/// with no slash at all.
 String dirName(String path) {
+  if (_sftpDriveRootRe.hasMatch(path)) {
+    return path.endsWith('/') ? path : '$path/';
+  }
   final slash = path.lastIndexOf('/');
   if (slash < 0) {
     return '';
@@ -30,7 +65,11 @@ String dirName(String path) {
   if (slash == 0) {
     return '/';
   }
-  return path.substring(0, slash);
+  final dir = path.substring(0, slash);
+  if (_sftpDriveRootRe.hasMatch(dir)) {
+    return '$dir/';
+  }
+  return dir;
 }
 
 /// [name] under [parent], collapsing a trailing slash on the parent.
@@ -44,7 +83,8 @@ String joinPath(String parent, String name) {
   return '$base/$name';
 }
 
-/// The parent folder of [path], saturating at `/`.
+/// The parent folder of [path], saturating at `/` (or `/C:/` for a canonical
+/// SFTP Windows drive path).
 String parentPath(String path) {
   if (path == '/') {
     return '/';
@@ -53,17 +93,24 @@ String parentPath(String path) {
   while (trimmed.length > 1 && trimmed.endsWith('/')) {
     trimmed = trimmed.substring(0, trimmed.length - 1);
   }
+  if (_sftpDriveRootRe.hasMatch(trimmed)) {
+    return '$trimmed/';
+  }
   final slash = trimmed.lastIndexOf('/');
   if (slash <= 0) {
     return '/';
   }
-  return trimmed.substring(0, slash);
+  final parent = trimmed.substring(0, slash);
+  if (_sftpDriveRootRe.hasMatch(parent)) {
+    return '$parent/';
+  }
+  return parent;
 }
 
 /// [path] with the user's [home] shown as `~`. An empty or root [home] leaves
 /// [path] unchanged.
 String tildePath(String path, String home) {
-  if (home.isEmpty || home == '/') {
+  if (home.isEmpty || isRootPath(home)) {
     return path;
   }
   if (path == home) {
@@ -75,8 +122,10 @@ String tildePath(String path, String home) {
   return path;
 }
 
-/// Normalizes an absolute POSIX directory [path]: trims whitespace and strips
-/// trailing slashes (preserving `/`). Returns `''` when [path] is not absolute.
+/// Normalizes an absolute POSIX or canonical SFTP Windows directory [path]:
+/// trims whitespace and strips trailing slashes while preserving `/` and
+/// canonicalizing Windows drive roots (`/C:` / `/C:/`) to `/C:/`.
+/// Returns `''` when [path] is not absolute.
 String normalizeFolderPath(String path) {
   var trimmed = path.trim();
   if (trimmed.isEmpty || !trimmed.startsWith('/')) {
@@ -85,19 +134,33 @@ String normalizeFolderPath(String path) {
   while (trimmed.length > 1 && trimmed.endsWith('/')) {
     trimmed = trimmed.substring(0, trimmed.length - 1);
   }
+  if (_sftpDriveRootRe.hasMatch(trimmed)) {
+    return '$trimmed/';
+  }
   return trimmed;
 }
 
-/// Normalizes an absolute POSIX [path]: trims whitespace, collapses repeated
-/// slashes and `.` segments, and resolves `..` segments (clamping at `/`).
+/// Normalizes an absolute POSIX or canonical SFTP Windows [path]: trims
+/// whitespace, collapses repeated slashes and `.` segments, and resolves `..`
+/// segments (clamping at `/` or `/C:/` without ever popping the drive letter).
 /// Returns `''` when [path] is empty or does not start with `/`.
 String normalizePosixPath(String path) {
   final trimmed = path.trim();
   if (trimmed.isEmpty || !trimmed.startsWith('/')) {
     return '';
   }
+  final driveMatch = _sftpDrivePrefixRe.firstMatch(trimmed);
+  final String prefix;
+  final String body;
+  if (driveMatch != null) {
+    prefix = '/${driveMatch.group(1)!}:';
+    body = driveMatch.group(2)!;
+  } else {
+    prefix = '';
+    body = trimmed;
+  }
   final segments = <String>[];
-  for (final segment in trimmed.split('/')) {
+  for (final segment in body.split('/')) {
     if (segment.isEmpty || segment == '.') {
       continue;
     }
@@ -108,6 +171,9 @@ String normalizePosixPath(String path) {
       continue;
     }
     segments.add(segment);
+  }
+  if (prefix.isNotEmpty) {
+    return segments.isEmpty ? '$prefix/' : '$prefix/${segments.join('/')}';
   }
   return segments.isEmpty ? '/' : '/${segments.join('/')}';
 }
@@ -208,7 +274,7 @@ Map<String, String> disambiguatedFolderLabels(
     final short = (resolvedHome.isNotEmpty && p == resolvedHome)
         ? '~'
         : baseName(p);
-    if ((counts[short] ?? 0) > 1 && p != '/' && short != '~') {
+    if ((counts[short] ?? 0) > 1 && !isRootPath(p) && short != '~') {
       final parent = baseName(parentPath(p));
       out[p] = parent.isNotEmpty && parent != '/' ? '$parent/$short' : p;
     } else {

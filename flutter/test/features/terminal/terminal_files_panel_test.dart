@@ -15,6 +15,7 @@ import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_folder_browser_view.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_viewer_page.dart';
 
@@ -34,6 +35,7 @@ typedef _PanelEnv = ({FakeSftpSession sftp, _FakeFilesSession session});
 _PanelEnv _panelSession({
   String home = '/home/u',
   String? cwd = '/home/u',
+  String platform = '',
   Map<String, List<SftpEntry>>? tree,
   Map<String, String> textFiles = const {},
   String muxer = '',
@@ -53,7 +55,7 @@ _PanelEnv _panelSession({
     files: {for (final e in textFiles.entries) e.key: Uint8List.fromList(utf8.encode(e.value))},
   );
   final session = _FakeFilesSession(
-    sftp: sftp, cwdValue: cwd, muxerValue: muxer, execResults: execResults,
+    sftp: sftp, cwdValue: cwd, platform: platform, muxerValue: muxer, execResults: execResults,
     execThrows: execThrows, pendingExec: pendingExec, connected: connected,
     linkReconnectingValue: linkReconnecting, openSftpFailures: openSftpFailures, openSftpGate: openSftpGate,
   );
@@ -159,6 +161,96 @@ void main() {
       await tester.pump();
       expect(inserted, ["'/home/u/my project'"]);
       expect(env.session.sent, isEmpty);
+    });
+
+    testWidgets('Windows node normalizes backslash session.cwd, clamps .. at /C:/, and inserts PowerShell-safe paths', (
+      tester,
+    ) async {
+      final env = _panelSession(
+        platform: 'windows/amd64',
+        home: '/C:/Users/Alice',
+        cwd: r'C:\Users\Alice',
+        tree: {
+          '/C:/': [sftpDir('/C:/Users', 'Users')],
+          '/C:/Users': [sftpDir('/C:/Users/Alice', 'Alice')],
+          '/C:/Users/Alice': [
+            sftpDir('/C:/Users/Alice/my project', 'my project'),
+            sftpFile('/C:/Users/Alice/README.md', 'README.md'),
+          ],
+        },
+        textFiles: {'/C:/Users/Alice/README.md': '# Windows'},
+      );
+      await _pumpPanel(tester, env.session);
+
+      // Native backslash session.cwd normalized to canonical SFTP /C:/Users/Alice.
+      expect(find.text('/C:/Users/Alice'), findsOneWidget);
+      expect(find.text('my project'), findsOneWidget);
+
+      // Insert path in Browse emits PowerShell-safe full Windows path.
+      await tester.tap(find.byTooltip('Insert path').first);
+      await tester.pump();
+      expect(env.session.sent, ["'C:/Users/Alice/my project' "]);
+
+      // Navigate up to /C:/Users then /C:/, where .. is disabled and cannot escape to /.
+      await _tapTransition(tester, find.text('..'));
+      expect(find.text('/C:/Users'), findsOneWidget);
+      await _tapTransition(tester, find.text('..'));
+      expect(find.text('/C:/'), findsOneWidget);
+      final parentInkWell = tester.widget<InkWell>(
+        find.ancestor(of: find.text('..'), matching: find.byType(InkWell)),
+      );
+      expect(parentInkWell.onTap, isNull);
+    });
+
+    testWidgets('TerminalFileViewerPage Insert path emits PowerShell-safe Windows path on Windows hosts', (
+      tester,
+    ) async {
+      final env = _panelSession(
+        platform: 'windows/amd64',
+        home: '/C:/Users/Alice',
+        cwd: '/C:/Users/Alice',
+        tree: {
+          '/C:/Users/Alice': [sftpFile("/C:/Users/Alice/it's a note.txt", "it's a note.txt")],
+        },
+        textFiles: {"/C:/Users/Alice/it's a note.txt": 'hello windows'},
+      );
+      await _pumpViewerPage(tester, env.session, "/C:/Users/Alice/it's a note.txt");
+      await tester.tap(find.byTooltip('Insert path'));
+      await tester.pump();
+      expect(env.session.sent, ["'C:/Users/Alice/it''s a note.txt' "]);
+    });
+
+    testWidgets('TerminalFolderBrowserView hides .. at Windows drive root /C:/', (
+      tester,
+    ) async {
+      final env = _panelSession(
+        platform: 'windows/amd64',
+        home: '/C:/Users/Alice',
+        cwd: '/C:/Users',
+        tree: {
+          '/C:/': [sftpDir('/C:/Users', 'Users')],
+          '/C:/Users': [sftpDir('/C:/Users/Alice', 'Alice')],
+        },
+      );
+      await pumpTerminalApp(
+        tester,
+        TerminalFolderBrowserView(
+          session: env.session,
+          palette: AppPalette.catppuccin,
+          brightness: Brightness.dark,
+          initialPath: r'C:\Users',
+          knownHome: '/C:/Users/Alice',
+          onBack: () {},
+          onSelect: (_) {},
+        ),
+        boxSize: const Size(400, 700),
+      );
+      await pumpTransition(tester);
+
+      expect(find.byKey(terminalFolderBrowserParentKey), findsOneWidget);
+      await _tapTransition(tester, find.byKey(terminalFolderBrowserParentKey));
+      expect(find.text('/C:/'), findsOneWidget);
+      expect(find.byKey(terminalFolderBrowserParentKey), findsNothing);
     });
 
     testWidgets(
@@ -1218,6 +1310,7 @@ class _FakeFilesSession extends TerminalSessionController {
   _FakeFilesSession({
     required this.sftp,
     this.cwdValue,
+    String platform = '',
     this.muxerValue = '',
     this.execResults = const {},
     this.execThrows = false,
@@ -1226,7 +1319,10 @@ class _FakeFilesSession extends TerminalSessionController {
     this.linkReconnectingValue = false,
     this.openSftpFailures = 0,
     this.openSftpGate,
-  }) : super(host: buildHost('files'), repository: FakeTerminalRepository.noNetwork());
+  }) : super(
+         host: buildHost('files', platform: platform),
+         repository: FakeTerminalRepository.noNetwork(),
+       );
 
   final SftpSession sftp;
   Future<SftpSession>? openSftpGate;

@@ -194,6 +194,40 @@ void main() {
       );
       expect(composeShareToAgentPrompt(userPrompt: ' ', uploadedPathsText: ''), isEmpty);
     });
+
+    test('ShareToAgentNodeOption.uploadDestinationDisplay resolves Windows custom dirs', () {
+      final now = DateTime(2026, 12, 13, 10, 30);
+      expect(
+        const ShareToAgentNodeOption(
+          name: 'win',
+          isOnline: true,
+          platform: 'windows/amd64',
+          home: '/C:/Users/Alice',
+          uploadDirectory: r'D:\uploads',
+        ).uploadDestinationDisplay(now),
+        '/D:/uploads',
+      );
+      expect(
+        const ShareToAgentNodeOption(
+          name: 'win',
+          isOnline: true,
+          platform: 'windows/amd64',
+          home: '/C:/Users/Alice',
+          uploadDirectory: 'C:/temp',
+        ).uploadDestinationDisplay(now),
+        '/C:/temp',
+      );
+      expect(
+        const ShareToAgentNodeOption(
+          name: 'win',
+          isOnline: true,
+          platform: 'windows/amd64',
+          home: '/C:/Users/Alice',
+          uploadDirectory: r'~\incoming',
+        ).uploadDestinationDisplay(now),
+        '~/incoming',
+      );
+    });
   });
 
   group('ShareToAgentSheet', () {

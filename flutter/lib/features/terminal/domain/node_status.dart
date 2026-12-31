@@ -94,6 +94,23 @@ String shellQuote(String arg) {
 /// `$`, `;`, `#`, `--`, etc.) are never interpreted.
 String psQuote(String arg) => "'${arg.replaceAll("'", "''")}'";
 
+final RegExp _windowsSafeUnquotedPathRe = RegExp(
+  r'^(?:[A-Za-z]:[/\\][A-Za-z0-9._/\\-]*|[A-Za-z0-9._/\\][A-Za-z0-9._/\\-]*)$',
+);
+
+/// Formats an SFTP or Win32 path for insertion into a Windows PowerShell
+/// terminal: converts `/C:/...` to a full Windows drive path (`C:/...`) and
+/// quotes with [psQuote] whenever the path contains spaces, quotes, or any
+/// PowerShell metacharacters (`` ` ``, `,`, `@`, `%`, `$`, `&`, `;`, `(`, `)`,
+/// `{`, `}`, `[`, `]`, `#`, `~`, etc.). Never emits `~/'...'`.
+String windowsShellQuotePath(String path) {
+  final winPath = toWindowsGitPath(path);
+  if (winPath.isNotEmpty && _windowsSafeUnquotedPathRe.hasMatch(winPath)) {
+    return winPath;
+  }
+  return psQuote(winPath);
+}
+
 /// Converts a canonical SFTP Windows path (e.g. `/C:/Users/Alice/repo`, `/C:`)
 /// or native Win32 path (`C:\Users\Alice\repo`, `C:`) into a forward-slash
 /// Win32 path suitable for `git -C` on Windows.

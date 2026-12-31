@@ -1,6 +1,8 @@
 /// Pure helpers for building safe remote upload paths.
 library;
 
+import 'package:tunn_app/core/paths/posix_paths.dart';
+
 /// Default remote directory (under the user's home) that uploads land in,
 /// with one dated subdirectory per day.
 const defaultUploadDirectoryName = '.cache/tunn.sh/uploads';
@@ -12,10 +14,26 @@ String uploadDateDirectory(DateTime now) {
       '${pad(now.month)}-${pad(now.day)}';
 }
 
+final RegExp _winDriveRe = RegExp(r'^/?([A-Za-z]):($|/.*)$');
+
+String _canonicalizeSftpDrivePath(String path) {
+  final normalized = path.trim().replaceAll('\\', '/');
+  final match = _winDriveRe.firstMatch(normalized);
+  if (match == null) {
+    return normalized;
+  }
+  final drive = match.group(1)!.toUpperCase();
+  final rest = match.group(2)!;
+  return normalizePosixPath('/$drive:${rest.isEmpty ? '/' : rest}');
+}
+
 /// Resolves the absolute remote upload directory for a host.
 ///
 /// [home] is the server-resolved home directory. A [custom] directory from
-/// host settings may be absolute, `~/`-relative, or home-relative.
+/// host settings may be absolute, `~/`-relative, or home-relative; on Windows
+/// hosts (when [isWindows] is true or [home] is a Windows drive path), Windows
+/// drive paths (`D:\uploads`, `C:/temp`) and tilde paths (`~\incoming`,
+/// `~/incoming`) are also resolved to canonical SFTP `/X:/...` form.
 ///
 /// Priority: [custom] (used as-is, no dated subdirectory appended), else the
 /// cache default `$home/.cache/tunn.sh/uploads/<yyyy-mm-dd>`.
@@ -23,8 +41,40 @@ String resolveUploadDirectory({
   required String home,
   required DateTime now,
   String? custom,
+  bool isWindows = false,
 }) {
   final base = custom?.trim();
+  final trimmedHome = home.trim();
+  final windows = isWindows || isWindowsDrivePath(trimmedHome);
+  if (windows) {
+    final root = isWindowsDrivePath(trimmedHome)
+        ? _canonicalizeSftpDrivePath(trimmedHome)
+        : (trimmedHome.isEmpty
+              ? '/'
+              : _stripTrailingSlash(trimmedHome.replaceAll('\\', '/')));
+    if (base == null || base.isEmpty) {
+      return joinPath(
+        root,
+        '$defaultUploadDirectoryName/${uploadDateDirectory(now)}',
+      );
+    }
+    if (isWindowsDrivePath(base)) {
+      return _canonicalizeSftpDrivePath(base);
+    }
+    if (base == '~' || base == '~/' || base == r'~\') {
+      return root;
+    }
+    if (base.startsWith('~/') || base.startsWith(r'~\')) {
+      final rel = base.substring(2).replaceAll('\\', '/');
+      return normalizePosixPath(joinPath(root, rel));
+    }
+    if (base.startsWith('/')) {
+      return normalizeFolderPath(base);
+    }
+    final rel = base.replaceAll('\\', '/');
+    return normalizePosixPath(joinPath(root, rel));
+  }
+
   final root = home.endsWith('/') ? home.substring(0, home.length - 1) : home;
   if (base == null || base.isEmpty) {
     return '$root/$defaultUploadDirectoryName/${uploadDateDirectory(now)}';

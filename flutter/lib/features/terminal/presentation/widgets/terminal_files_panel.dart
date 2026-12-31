@@ -205,7 +205,10 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   }
 
   void _insertPath(String path) {
-    _deliverInsertPath(shellQuote(path));
+    final quoted = isWindowsPlatform(widget.session.host.platform)
+        ? windowsShellQuotePath(path)
+        : shellQuote(path);
+    _deliverInsertPath(quoted);
     _close();
   }
 

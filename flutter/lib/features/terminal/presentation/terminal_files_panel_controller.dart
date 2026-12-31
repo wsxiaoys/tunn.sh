@@ -1,8 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
@@ -19,13 +21,13 @@ class TerminalFilesPanelController extends ChangeNotifier {
     _sftp = _cache.peekSftp;
     _home = _cache.peekHome;
     if (initialDirectory != null) {
-      _cwd = initialDirectory;
+      _cwd = _normalizePanelPath(initialDirectory);
       _ready = true;
       _seedFromCache();
     } else {
       final reported = session.cwd;
       if (reported != null && reported.isNotEmpty) {
-        _cwd = reported;
+        _cwd = _normalizePanelPath(reported);
         _ready = true;
         _seedFromCache();
       }
@@ -201,7 +203,11 @@ class TerminalFilesPanelController extends ChangeNotifier {
       var cwd = _cwd;
       if (cwd == null || cwd.isEmpty) {
         final reported = session.cwd;
-        cwd = (reported != null && reported.isNotEmpty) ? reported : home;
+        cwd = (reported != null && reported.isNotEmpty)
+            ? _normalizePanelPath(reported)
+            : home;
+      } else {
+        cwd = _normalizePanelPath(cwd);
       }
       // The reported folder may be gone; fall back to home. A cached listing
       // already proves it is a directory, so this costs nothing when warm.
@@ -301,9 +307,24 @@ class TerminalFilesPanelController extends ChangeNotifier {
     }
   }
 
+  String _normalizePanelPath(String path) {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) {
+      return '';
+    }
+    final sftpPath =
+        isWindowsPlatform(session.host.platform) || isWindowsDrivePath(trimmed)
+        ? toSftpWindowsPath(trimmed)
+        : trimmed;
+    final normalized = normalizeFolderPath(sftpPath);
+    return normalized.isNotEmpty ? normalized : sftpPath;
+  }
+
   Future<void> navigate(String path) async {
-    final cached = _cache.peekEntries(path);
-    _cwd = path;
+    final target = _normalizePanelPath(path);
+    final resolvedPath = target.isNotEmpty ? target : path;
+    final cached = _cache.peekEntries(resolvedPath);
+    _cwd = resolvedPath;
     _entries = cached?.entries;
     _browseBusy = cached == null;
     _browseError = null;
