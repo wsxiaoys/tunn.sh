@@ -37,7 +37,7 @@ const (
 	signalRequestTimeout = link.PunchTimeout
 	// signalOpRetire is a local-only op handled by the `tunn _signal` proxy
 	// (never forwarded to the relay). It asks the proxy to tear down if it was
-	// started before the cutoff carried in signalRetireReq.
+	// started at or before the cutoff carried in signalRetireReq.
 	signalOpRetire = "retire"
 	// signalRetireTimeout bounds the best-effort local Unix socket IPC for
 	// signalClient.retire so RetireStalePool never stalls.
@@ -379,9 +379,9 @@ func (c signalClient) roundTripStream(ctx context.Context, sock string, req prot
 	}
 }
 
-// retire asks an existing warm signal proxy for relay to tear down if it
-// predates before (or unconditionally when before is zero). It never spawns a
-// replacement proxy and ignores all errors.
+// retire asks an existing warm signal proxy for relay to tear down if it was
+// started at or before before (or unconditionally when before is zero). It
+// never spawns a replacement proxy and ignores all errors.
 func (c signalClient) retire(relay string, before time.Time) {
 	if relay == "" {
 		return
@@ -389,7 +389,13 @@ func (c signalClient) retire(relay string, before time.Time) {
 	sock := c.socketPath(relay)
 	if !before.IsZero() {
 		fi, err := os.Stat(sock)
-		if err != nil || !fi.ModTime().Before(before) {
+		// Skip only when the socket strictly postdates before. Using After
+		// (rather than !Before) matches Transport.RetireStalePool and avoids
+		// silent no-ops when fi.ModTime() and before fall in the same coarse
+		// wall-clock tick (e.g. Windows ~15.6ms GetSystemTimeAsFileTime / NTFS
+		// ModTime). A rare same-tick retire of a freshly bound replacement
+		// proxy is self-healing on the next dial.
+		if err != nil || fi.ModTime().After(before) {
 			return
 		}
 	}

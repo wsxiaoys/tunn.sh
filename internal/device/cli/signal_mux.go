@@ -938,7 +938,10 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 				hasUp := p.up != nil
 				started := p.upStarted
 				p.mu.Unlock()
-				stale := hasUp && (started.IsZero() || rreq.Before.IsZero() || started.Before(rreq.Before))
+				// Use !After (<=) rather than Before (<) because JSON-decoded
+				// rreq.Before carries no monotonic reading and coarse Windows
+				// wall-clock ticks (~15.6ms) often make started.Equal(rreq.Before).
+				stale := hasUp && (started.IsZero() || rreq.Before.IsZero() || !started.After(rreq.Before))
 				if stale {
 					p.dropUpstream(nil)
 				}
@@ -951,7 +954,7 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 				}
 				continue
 			}
-			stale := p.started.IsZero() || rreq.Before.IsZero() || p.started.Before(rreq.Before)
+			stale := p.started.IsZero() || rreq.Before.IsZero() || !p.started.After(rreq.Before)
 			payload, _ := json.Marshal(signalRetireResp{Retired: stale})
 			c.enqueue(proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
 			if stale {
