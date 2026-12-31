@@ -666,7 +666,6 @@ func fakeExitCertAndTLS(t *testing.T, wantToken string) (ed25519.PublicKey, ed25
 type countingStun struct {
 	addr *net.UDPAddr
 	reqs atomic.Int64
-	drop *atomic.Bool
 }
 
 type testStunOpts struct {
@@ -674,7 +673,6 @@ type testStunOpts struct {
 	silent    bool
 	lying     bool
 	mapped    netip.AddrPort
-	drop      *atomic.Bool
 	respondFn func(reqNum int64, from *net.UDPAddr) (netip.AddrPort, bool)
 }
 
@@ -686,7 +684,7 @@ func startTestStun(t *testing.T, opts testStunOpts) *countingStun {
 	}
 	t.Cleanup(func() { _ = pc.Close() })
 	la := pc.LocalAddr().(*net.UDPAddr)
-	cs := &countingStun{addr: la, drop: opts.drop}
+	cs := &countingStun{addr: la}
 	go func() {
 		buf := make([]byte, 1500)
 		for {
@@ -699,7 +697,7 @@ func startTestStun(t *testing.T, opts testStunOpts) *countingStun {
 				continue
 			}
 			reqN := cs.reqs.Add(1)
-			if opts.silent || (opts.drop != nil && opts.drop.Load()) {
+			if opts.silent {
 				continue
 			}
 			var mapped netip.AddrPort
@@ -744,14 +742,6 @@ func startLyingCountingStun(t *testing.T) *countingStun {
 func startMappedStun(t *testing.T, mapped netip.AddrPort) *net.UDPAddr {
 	t.Helper()
 	return startTestStun(t, testStunOpts{mapped: mapped}).addr
-}
-
-func startToggleStun(t *testing.T, initialDrop bool) (*net.UDPAddr, *atomic.Bool) {
-	t.Helper()
-	drop := &atomic.Bool{}
-	drop.Store(initialDrop)
-	cs := startTestStun(t, testStunOpts{drop: drop})
-	return cs.addr, drop
 }
 
 // countStunWrites wraps r's active STUN ChanConn write path so tests can assert
