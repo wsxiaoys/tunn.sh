@@ -396,6 +396,7 @@ func (s *Server) cmdOIDC(sess ssh.Session, key string, opts connectOpts, existin
 		roomID := s.inviteRoomID(err, key)
 		return fail(oidcReason(err, roomID))
 	}
+	connGuardFromContext(sess.Context()).promoteToKnown()
 	if hasExisting && existing.IsNode() && existing.Room.ID == verified.RoomID && opts.name != "" && opts.name != nd.Name {
 		updated, uerr := s.Mesh.UpdateNode(verified.RoomID, nd.Name, opts.name)
 		if uerr != nil {
@@ -510,6 +511,7 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 	}
 	claim := pair.Claim{Kind: pair.KindNode, Key: key, HostKey: hostKey, Label: opts.name, Fingerprint: fp}
 	_, _, err := s.Pair.Claim(sess.Context(), opts.code, claim, func(room string) {
+		connGuardFromContext(sess.Context()).extendMaxLifetime(pair.NodeTTL + 30*time.Second)
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: waiting for approval in room %s (key %s)...\n", room, fp)
 	})
 	var enrolled store.LookupResult
@@ -530,6 +532,7 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %s\n", reason)
 		return 1
 	}
+	connGuardFromContext(sess.Context()).promoteToKnown()
 	// Rolling-upgrade fallback: an older edge approving over Redis may not read
 	// Claim.HostKey yet, so backfill it if the node was enrolled without one.
 	if enrolled.Node.HostKey == "" && hostKey != "" {

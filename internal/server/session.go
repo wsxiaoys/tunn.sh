@@ -61,6 +61,9 @@ func (s *Server) handleSession(sess ssh.Session) {
 	if refused {
 		return
 	}
+	if ok {
+		connGuardFromContext(sess.Context()).promoteToKnown()
+	}
 	if sess.User() == skillsUser {
 		s.handleSkillsSession(sess, res, ok)
 		return
@@ -150,6 +153,7 @@ func (s *Server) shellWithLookup(sess ssh.Session, res store.LookupResult, ok bo
 			_ = sess.Exit(1)
 			return
 		}
+		connGuardFromContext(sess.Context()).promoteToKnown()
 		s.metrics.IncRoomCreate("ok")
 		detach := s.Mesh.AttachSSH(key)
 		defer detach()

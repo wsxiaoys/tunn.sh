@@ -3,11 +3,20 @@ package server
 import (
 	"bufio"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -20,6 +29,9 @@ import (
 	"charm.land/ssh"
 	wishtea "charm.land/wish/v2/bubbletea"
 	gossh "golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/pair"
+	"tunn.sh/internal/store"
 )
 
 func marshalEnvPayload(k, v string) []byte {
@@ -353,9 +365,73 @@ func TestSessionGuard_ConcurrentSessionChannelCaps(t *testing.T) {
 		assertNoSessionGoroutineLeak(t, base)
 	})
 
-	t.Run("keyed_cap_64_and_slot_release", func(t *testing.T) {
+	t.Run("unknown_key_cap_8_and_promotion_to_64", func(t *testing.T) {
 		s, addr := startSSHTestServer(t)
 		signer, _ := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeyedSSH(t, addr, "dev", signer)
+		if got := s.sshLimiter.unauthCount(); got != 1 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount before promotion = %d, want 1", got)
+		}
+
+		// Unpromoted unknown key is capped at maxKeylessSessionsPerConn (8).
+		chans := make([]gossh.Channel, 0, maxKeyedSessionsPerConn)
+		for i := 0; i < maxKeylessSessionsPerConn; i++ {
+			ch, reqs, err := cc.OpenChannel("session", nil)
+			if err != nil {
+				_ = cc.Close()
+				t.Fatalf("unknown-key OpenChannel %d/%d: %v", i+1, maxKeylessSessionsPerConn, err)
+			}
+			go gossh.DiscardRequests(reqs)
+			chans = append(chans, ch)
+		}
+		expectResourceShortage(t, cc)
+
+		// Free 1 slot so we can run `room create` on this same connection,
+		// promoting it to known and raising its session cap from 8 to 64.
+		_ = chans[0].Close()
+		chans = chans[1:]
+		waitForTimeout(t, "unknown-key slot freed for room create", 3*time.Second, func() bool {
+			return s.sessionTracker.total() == maxKeylessSessionsPerConn-1
+		})
+		if out, stderr, code := runSSH(t, cc, "room create"); code != 0 {
+			_ = cc.Close()
+			t.Fatalf("room create failed: code=%d out=%q stderr=%q", code, out, stderr)
+		}
+		waitForTimeout(t, "promoted connection released unauth slot", 2*time.Second, func() bool {
+			return s.sshLimiter.unauthCount() == 0
+		})
+
+		// Now the promoted connection can fill all maxKeyedSessionsPerConn (64) slots.
+		for len(chans) < maxKeyedSessionsPerConn {
+			ch, reqs, err := cc.OpenChannel("session", nil)
+			if err != nil {
+				_ = cc.Close()
+				t.Fatalf("promoted OpenChannel %d/%d: %v", len(chans)+1, maxKeyedSessionsPerConn, err)
+			}
+			go gossh.DiscardRequests(reqs)
+			chans = append(chans, ch)
+		}
+		expectResourceShortage(t, cc)
+
+		for _, c := range chans {
+			_ = c.Close()
+		}
+		_ = cc.Close()
+
+		waitForTimeout(t, "unknown->known tracker drained", 3*time.Second, func() bool {
+			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+		})
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("keyed_cap_64_and_slot_release", func(t *testing.T) {
+		s, addr := startSSHTestServer(t)
+		signer, key := mintSigner(t)
+		mustCreateRoom(t, s, key)
 		settleGoroutines()
 		base := runtime.NumGoroutine()
 
@@ -1181,6 +1257,878 @@ func TestConnGuard_IdleLifetimePromotionAndPostExitCloseGrace(t *testing.T) {
 		pconn.resumeReads()
 		_ = ch.Close()
 		_ = cc.Close()
+		assertNoSessionGoroutineLeak(t, base)
+	})
+}
+
+// ── Minimal RFC 4253/4252/4254 SSH client with configurable initial window ──
+//
+// golang.org/x/crypto/ssh hardcodes PeersWindow = 1<<20 on OpenChannel, so a
+// small raw client speaking curve25519-sha256 + aes128-gcm@openssh.com lets us
+// open a genuine RFC 4254 initial-window=0 "session" channel and reproduce the
+// zero-window Channel.Write stall end-to-end.
+
+type rawSSHGCM struct {
+	aead cipher.AEAD
+	iv   [12]byte
+}
+
+func newRawSSHGCM(key, iv []byte) (*rawSSHGCM, error) {
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(blk)
+	if err != nil {
+		return nil, err
+	}
+	g := &rawSSHGCM{aead: aead}
+	copy(g.iv[:], iv)
+	return g, nil
+}
+
+func (g *rawSSHGCM) incIV() {
+	for i := 11; i >= 4; i-- {
+		g.iv[i]++
+		if g.iv[i] != 0 {
+			break
+		}
+	}
+}
+
+func (g *rawSSHGCM) writePacket(w io.Writer, pkt []byte) error {
+	const blockSize = 16
+	pad := byte(blockSize - (1+len(pkt))%blockSize)
+	if pad < 4 {
+		pad += blockSize
+	}
+	length := uint32(1 + len(pkt) + int(pad))
+	var prefix [4]byte
+	binary.BigEndian.PutUint32(prefix[:], length)
+	if _, err := w.Write(prefix[:]); err != nil {
+		return err
+	}
+	plain := make([]byte, length)
+	plain[0] = pad
+	copy(plain[1:], pkt)
+	sealed := g.aead.Seal(nil, g.iv[:], plain, prefix[:])
+	g.incIV()
+	_, err := w.Write(sealed)
+	return err
+}
+
+func (g *rawSSHGCM) readPacket(r io.Reader) ([]byte, error) {
+	var prefix [4]byte
+	if _, err := io.ReadFull(r, prefix[:]); err != nil {
+		return nil, err
+	}
+	length := binary.BigEndian.Uint32(prefix[:])
+	ct := make([]byte, int(length)+g.aead.Overhead())
+	if _, err := io.ReadFull(r, ct); err != nil {
+		return nil, err
+	}
+	plain, err := g.aead.Open(nil, g.iv[:], ct, prefix[:])
+	if err != nil {
+		return nil, err
+	}
+	g.incIV()
+	pad := int(plain[0])
+	if pad < 4 || 1+pad > len(plain) {
+		return nil, fmt.Errorf("bad SSH padding %d", pad)
+	}
+	return plain[1 : len(plain)-pad], nil
+}
+
+func writePlainSSHPacket(w io.Writer, pkt []byte) error {
+	const blockSize = 8
+	pad := byte(blockSize - (5+len(pkt))%blockSize)
+	if pad < 4 {
+		pad += blockSize
+	}
+	length := uint32(1 + len(pkt) + int(pad))
+	buf := make([]byte, 4+length)
+	binary.BigEndian.PutUint32(buf[:4], length)
+	buf[4] = pad
+	copy(buf[5:], pkt)
+	_, err := w.Write(buf)
+	return err
+}
+
+func readPlainSSHPacket(r io.Reader) ([]byte, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	length := binary.BigEndian.Uint32(hdr[:4])
+	pad := int(hdr[4])
+	body := make([]byte, int(length)-1)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, err
+	}
+	if pad < 4 || pad > len(body) {
+		return nil, fmt.Errorf("bad plain SSH padding %d", pad)
+	}
+	return body[:len(body)-pad], nil
+}
+
+func marshalSSHString(b []byte) []byte {
+	out := make([]byte, 4+len(b))
+	binary.BigEndian.PutUint32(out[:4], uint32(len(b)))
+	copy(out[4:], b)
+	return out
+}
+
+func marshalSSHMPInt(secret []byte) []byte {
+	z := new(big.Int).SetBytes(secret)
+	b := z.Bytes()
+	if len(b) > 0 && b[0]&0x80 != 0 {
+		b = append([]byte{0}, b...)
+	}
+	return marshalSSHString(b)
+}
+
+func deriveSSHKey(kMPInt, h []byte, letter byte, sessionID []byte, n int) []byte {
+	d := sha256.New()
+	d.Write(kMPInt)
+	d.Write(h)
+	d.Write([]byte{letter})
+	d.Write(sessionID)
+	sum := d.Sum(nil)
+	return sum[:n]
+}
+
+// openZeroWindowExecSession authenticates as signer over a raw SSH2 connection,
+// opens a "session" channel with RFC 4254 initial window size = 0, and sends
+// an "exec" request for cmd. It returns the live underlying TCP conn once the
+// server replies SSH_MSG_CHANNEL_SUCCESS.
+func openZeroWindowExecSession(t *testing.T, addr string, signer gossh.Signer, cmd string) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("net.Dial: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	br := bufio.NewReader(conn)
+	clientVer := "SSH-2.0-tunn-zw-test"
+	if _, err := io.WriteString(conn, clientVer+"\r\n"); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write banner: %v", err)
+	}
+	serverVerLine, err := br.ReadString('\n')
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("read server banner: %v", err)
+	}
+	serverVer := strings.TrimRight(serverVerLine, "\r\n")
+
+	type kexInit struct {
+		Cookie                  [16]byte
+		KexAlgos                []string
+		ServerHostKeyAlgos      []string
+		CiphersClientServer     []string
+		CiphersServerClient     []string
+		MACsClientServer        []string
+		MACsServerClient        []string
+		CompressionClientServer []string
+		CompressionServerClient []string
+		LanguagesClientServer   []string
+		LanguagesServerClient   []string
+		FirstKexFollows         bool
+		Reserved                uint32
+	}
+	var ki kexInit
+	_, _ = rand.Read(ki.Cookie[:])
+	ki.KexAlgos = []string{"curve25519-sha256"}
+	ki.ServerHostKeyAlgos = []string{"ssh-ed25519"}
+	ki.CiphersClientServer = []string{"aes128-gcm@openssh.com"}
+	ki.CiphersServerClient = []string{"aes128-gcm@openssh.com"}
+	ki.MACsClientServer = []string{"hmac-sha2-256"}
+	ki.MACsServerClient = []string{"hmac-sha2-256"}
+	ki.CompressionClientServer = []string{"none"}
+	ki.CompressionServerClient = []string{"none"}
+	ic := append([]byte{20}, gossh.Marshal(ki)...)
+	if err := writePlainSSHPacket(conn, ic); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write KEXINIT: %v", err)
+	}
+	is, err := readPlainSSHPacket(br)
+	if err != nil || len(is) == 0 || is[0] != 20 {
+		_ = conn.Close()
+		t.Fatalf("read server KEXINIT: err=%v pkt=%v", err, is)
+	}
+
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("X25519 GenerateKey: %v", err)
+	}
+	qc := priv.PublicKey().Bytes()
+	if err := writePlainSSHPacket(conn, append([]byte{30}, marshalSSHString(qc)...)); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write KEX_ECDH_INIT: %v", err)
+	}
+	reply, err := readPlainSSHPacket(br)
+	if err != nil || len(reply) == 0 || reply[0] != 31 {
+		_ = conn.Close()
+		t.Fatalf("read KEX_ECDH_REPLY: err=%v msg=%d", err, func() byte {
+			if len(reply) > 0 {
+				return reply[0]
+			}
+			return 0
+		}())
+	}
+	var ecdhReply struct {
+		HostKey []byte
+		ServerQ []byte
+		Sig     []byte
+	}
+	if err := gossh.Unmarshal(reply[1:], &ecdhReply); err != nil {
+		_ = conn.Close()
+		t.Fatalf("unmarshal KEX_ECDH_REPLY: %v", err)
+	}
+	peerPub, err := ecdh.X25519().NewPublicKey(ecdhReply.ServerQ)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("NewPublicKey: %v", err)
+	}
+	shared, err := priv.ECDH(peerPub)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("ECDH: %v", err)
+	}
+	kMPInt := marshalSSHMPInt(shared)
+
+	hash := sha256.New()
+	hash.Write(marshalSSHString([]byte(clientVer)))
+	hash.Write(marshalSSHString([]byte(serverVer)))
+	hash.Write(marshalSSHString(ic))
+	hash.Write(marshalSSHString(is))
+	hash.Write(marshalSSHString(ecdhReply.HostKey))
+	hash.Write(marshalSSHString(qc))
+	hash.Write(marshalSSHString(ecdhReply.ServerQ))
+	hash.Write(kMPInt)
+	H := hash.Sum(nil)
+
+	if err := writePlainSSHPacket(conn, []byte{21}); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write NEWKEYS: %v", err)
+	}
+	for {
+		pkt, err := readPlainSSHPacket(br)
+		if err != nil {
+			_ = conn.Close()
+			t.Fatalf("read NEWKEYS: %v", err)
+		}
+		if len(pkt) > 0 && pkt[0] == 21 {
+			break
+		}
+	}
+
+	wGCM, err := newRawSSHGCM(deriveSSHKey(kMPInt, H, 'C', H, 16), deriveSSHKey(kMPInt, H, 'A', H, 12))
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("newRawSSHGCM write: %v", err)
+	}
+	rGCM, err := newRawSSHGCM(deriveSSHKey(kMPInt, H, 'D', H, 16), deriveSSHKey(kMPInt, H, 'B', H, 12))
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("newRawSSHGCM read: %v", err)
+	}
+
+	readNext := func() []byte {
+		for {
+			pkt, err := rGCM.readPacket(br)
+			if err != nil {
+				_ = conn.Close()
+				t.Fatalf("readPacket: %v", err)
+			}
+			if len(pkt) == 0 {
+				continue
+			}
+			// Ignore SSH_MSG_IGNORE (2), SSH_MSG_DEBUG (4), SSH_MSG_EXT_INFO (7),
+			// SSH_MSG_GLOBAL_REQUEST (80).
+			if pkt[0] == 2 || pkt[0] == 4 || pkt[0] == 7 || pkt[0] == 80 {
+				continue
+			}
+			return pkt
+		}
+	}
+
+	// SSH_MSG_SERVICE_REQUEST "ssh-userauth"
+	if err := wGCM.writePacket(conn, append([]byte{5}, marshalSSHString([]byte("ssh-userauth"))...)); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write SERVICE_REQUEST: %v", err)
+	}
+	if pkt := readNext(); pkt[0] != 6 {
+		_ = conn.Close()
+		t.Fatalf("expected SERVICE_ACCEPT (6), got %d", pkt[0])
+	}
+
+	// SSH_MSG_USERAUTH_REQUEST publickey
+	pubBlob := signer.PublicKey().Marshal()
+	algo := signer.PublicKey().Type()
+	var authPrefix []byte
+	authPrefix = append(authPrefix, 50)
+	authPrefix = append(authPrefix, marshalSSHString([]byte("tunn"))...)
+	authPrefix = append(authPrefix, marshalSSHString([]byte("ssh-connection"))...)
+	authPrefix = append(authPrefix, marshalSSHString([]byte("publickey"))...)
+	authPrefix = append(authPrefix, 1)
+	authPrefix = append(authPrefix, marshalSSHString([]byte(algo))...)
+	authPrefix = append(authPrefix, marshalSSHString(pubBlob)...)
+	signedData := append(marshalSSHString(H), authPrefix...)
+	sig, err := signer.Sign(rand.Reader, signedData)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("signer.Sign: %v", err)
+	}
+	authPkt := append(authPrefix, marshalSSHString(gossh.Marshal(sig))...)
+	if err := wGCM.writePacket(conn, authPkt); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write USERAUTH_REQUEST: %v", err)
+	}
+	if pkt := readNext(); pkt[0] != 52 {
+		_ = conn.Close()
+		t.Fatalf("expected USERAUTH_SUCCESS (52), got %d", pkt[0])
+	}
+
+	// SSH_MSG_CHANNEL_OPEN "session" with PeersWindow = 0 (zero window!)
+	chanOpen := struct {
+		ChanType      string
+		PeersID       uint32
+		PeersWindow   uint32
+		MaxPacketSize uint32
+	}{
+		ChanType:      "session",
+		PeersID:       0,
+		PeersWindow:   0,
+		MaxPacketSize: 32768,
+	}
+	if err := wGCM.writePacket(conn, append([]byte{90}, gossh.Marshal(chanOpen)...)); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write CHANNEL_OPEN: %v", err)
+	}
+	pkt := readNext()
+	if pkt[0] != 91 {
+		_ = conn.Close()
+		t.Fatalf("expected CHANNEL_OPEN_CONFIRMATION (91), got %d", pkt[0])
+	}
+	var openConf struct {
+		RecipientID uint32
+		SenderID    uint32
+		Window      uint32
+		MaxPacket   uint32
+	}
+	if err := gossh.Unmarshal(pkt[1:], &openConf); err != nil {
+		_ = conn.Close()
+		t.Fatalf("unmarshal CHANNEL_OPEN_CONFIRMATION: %v", err)
+	}
+
+	// SSH_MSG_CHANNEL_REQUEST "exec" cmd (WantReply = true)
+	execReq := struct {
+		RecipientID uint32
+		ReqType     string
+		WantReply   bool
+		Command     string
+	}{
+		RecipientID: openConf.SenderID,
+		ReqType:     "exec",
+		WantReply:   true,
+		Command:     cmd,
+	}
+	if err := wGCM.writePacket(conn, append([]byte{98}, gossh.Marshal(execReq)...)); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write CHANNEL_REQUEST exec: %v", err)
+	}
+	if pkt := readNext(); pkt[0] != 99 {
+		_ = conn.Close()
+		t.Fatalf("expected CHANNEL_SUCCESS (99), got %d", pkt[0])
+	}
+
+	_ = conn.SetDeadline(time.Time{})
+	return conn
+}
+
+// Not t.Parallel(): asserts zero goroutine leaks and exact unauth slot release.
+func TestConnGuard_UnknownKeyMaxLifetimePromotionAndInviteExtension(t *testing.T) {
+	t.Run("zero_window_exec_help_reaped_on_max_lifetime", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout:  5 * time.Second,
+			sshUnknownMaxLifetime: 150 * time.Millisecond,
+			sessionPreExecTimeout: 5 * time.Second,
+			sessionCloseGrace:     5 * time.Second,
+		})
+		addr := listenSSHTest(t, s, false).Addr().String()
+		signer, _ := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		// Open a zero-window "session" channel and exec "help". handleSession
+		// disarms idleTimer + preExecTimer and stalls inside Channel.Write
+		// waiting for SSH_MSG_CHANNEL_WINDOW_ADJUST that never arrives.
+		conn := openZeroWindowExecSession(t, addr, signer, "help")
+		defer conn.Close()
+
+		if got := s.sshLimiter.unauthCount(); got != 1 {
+			t.Fatalf("unauthCount during zero-window stall = %d, want 1", got)
+		}
+		if got := s.sessionTracker.total(); got != 1 {
+			t.Fatalf("sessionTracker.total() during zero-window stall = %d, want 1", got)
+		}
+
+		// Server must forcibly close the stalled connection after sshUnknownMaxLifetime.
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 256)
+		for {
+			_, err := conn.Read(buf)
+			if err != nil {
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() {
+					t.Fatalf("zero-window stalled connection was not closed after sshUnknownMaxLifetime: %v", err)
+				}
+				break
+			}
+		}
+		_ = conn.Close()
+
+		waitForTimeout(t, "zero-window unauth slot and session released", 2*time.Second, func() bool {
+			return s.sshLimiter.unauthCount() == 0 && s.sessionTracker.total() == 0
+		})
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("unknown_key_max_lifetime_zero_channel_reaped_zero_lookups", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout:  5 * time.Second,
+			sshUnknownMaxLifetime: 100 * time.Millisecond,
+		})
+		cs := &countingStore{Store: s.Mesh.Store}
+		s.Mesh.Store = cs
+		addr := listenSSHTest(t, s, false).Addr().String()
+		signer, _ := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeyedSSH(t, addr, "tunn", signer)
+		// Reset after VerifiedPublicKeyCallback's single lookup.
+		cs.lookups.Store(0)
+
+		assertClientClosedPromptly(t, cc, 2*time.Second)
+		_ = cc.Close()
+
+		waitForTimeout(t, "unknown-key 0-channel maxLifetime released", 2*time.Second, func() bool {
+			return s.sshLimiter.unauthCount() == 0
+		})
+		if got := cs.lookups.Load(); got != 0 {
+			t.Fatalf("0-channel unknown-key maxLifetime Store.Lookup calls = %d, want 0", got)
+		}
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("unknown_key_max_lifetime_promotes_on_out_of_band_enrollment", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout:  5 * time.Second,
+			sshUnknownMaxLifetime: 150 * time.Millisecond,
+		})
+		origHandler := s.SSH.Handler
+		holdStarted := make(chan struct{})
+		releaseHold := make(chan struct{})
+		s.SSH.Handler = func(sess ssh.Session) {
+			if len(sess.Command()) == 1 && sess.Command()[0] == "hold" {
+				close(holdStarted)
+				<-releaseHold
+				_ = sess.Exit(0)
+				return
+			}
+			origHandler(sess)
+		}
+		addr := listenSSHTest(t, s, false).Addr().String()
+		signer, key := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeyedSSH(t, addr, "tunn", signer)
+		sess, err := cc.NewSession()
+		if err != nil {
+			_ = cc.Close()
+			t.Fatalf("NewSession: %v", err)
+		}
+		if err := sess.Start("hold"); err != nil {
+			_ = cc.Close()
+			t.Fatalf("Start: %v", err)
+		}
+		<-holdStarted
+
+		// Enroll out-of-band before maxLifetimeTimer fires.
+		room := mustCreateRoom(t, s, key)
+
+		// When maxLifetimeTimer fires (150ms), onMaxLifetime sees hadChannel==true,
+		// runs a single Store.Lookup(key) -> ok==true, promotes to known, and keeps
+		// both the active session and connection alive.
+		waitForTimeout(t, "onMaxLifetime promoted out-of-band enrolled key", 2*time.Second, func() bool {
+			return s.sshLimiter.unauthCount() == 0
+		})
+		time.Sleep(100 * time.Millisecond)
+
+		close(releaseHold)
+		if err := sess.Wait(); err != nil {
+			_ = cc.Close()
+			t.Fatalf("hold session Wait after maxLifetime promotion: %v", err)
+		}
+		_ = sess.Close()
+
+		if out := mustRunSSH(t, cc, "info"); !strings.Contains(out, room.ID) {
+			_ = cc.Close()
+			t.Fatalf("info after out-of-band promotion = %q, want room %s", out, room.ID)
+		}
+		_ = cc.Close()
+
+		waitForTimeout(t, "out-of-band session drained", 2*time.Second, func() bool {
+			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+		})
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("shell_tui_new_key_promotes_immediately_and_survives_max_lifetime", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout:  100 * time.Millisecond,
+			sshUnknownMaxLifetime: 150 * time.Millisecond,
+		})
+		tuiStarted := make(chan struct{}, 1)
+		s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
+			select {
+			case tuiStarted <- struct{}{}:
+			default:
+			}
+			rec := &resizeRecorderModel{updated: make(chan tea.WindowSizeMsg, 16)}
+			return rec, []tea.ProgramOption{tea.WithoutSignalHandler()}
+		})(func(ssh.Session) {})
+
+		addr := listenSSHTest(t, s, false).Addr().String()
+		signer, key := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeyedSSH(t, addr, "tunn", signer)
+		if got := s.sshLimiter.unauthCount(); got != 1 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount before TUI room create = %d, want 1", got)
+		}
+
+		sess, err := cc.NewSession()
+		if err != nil {
+			_ = cc.Close()
+			t.Fatalf("NewSession: %v", err)
+		}
+		if err := sess.RequestPty("xterm-256color", 24, 80, gossh.TerminalModes{}); err != nil {
+			_ = cc.Close()
+			t.Fatalf("RequestPty: %v", err)
+		}
+		stdout, err := sess.StdoutPipe()
+		if err != nil {
+			_ = cc.Close()
+			t.Fatalf("StdoutPipe: %v", err)
+		}
+		stdin, err := sess.StdinPipe()
+		if err != nil {
+			_ = cc.Close()
+			t.Fatalf("StdinPipe: %v", err)
+		}
+		go func() { _, _ = io.Copy(io.Discard, stdout) }()
+		if err := sess.Shell(); err != nil {
+			_ = cc.Close()
+			t.Fatalf("Shell: %v", err)
+		}
+
+		select {
+		case <-tuiStarted:
+		case <-time.After(5 * time.Second):
+			_ = cc.Close()
+			t.Fatal("timed out waiting for TUI to start")
+		}
+
+		// shellWithLookup must promote immediately after CreateRoom(key),
+		// BEFORE s.tea starts.
+		if got := s.sshLimiter.unauthCount(); got != 0 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount once TUI started = %d, want 0", got)
+		}
+
+		// Stay open well past sshUnknownMaxLifetime (150ms) and sshUnauthIdleTimeout (100ms).
+		time.Sleep(300 * time.Millisecond)
+
+		if _, err := stdin.Write([]byte("q")); err != nil {
+			_ = cc.Close()
+			t.Fatalf("write quit to TUI after maxLifetime: %v", err)
+		}
+		if err := sess.Wait(); err != nil {
+			_ = cc.Close()
+			t.Fatalf("TUI Wait: %v", err)
+		}
+		_ = sess.Close()
+
+		res, ok, err := s.Mesh.Store.Lookup(key)
+		if err != nil || !ok {
+			_ = cc.Close()
+			t.Fatalf("Lookup(new key) = (%+v, %v, %v)", res, ok, err)
+		}
+		if out := mustRunSSH(t, cc, "info"); !strings.Contains(out, res.Room.ID) {
+			_ = cc.Close()
+			t.Fatalf("info after TUI exit = %q, want room %s", out, res.Room.ID)
+		}
+		_ = cc.Close()
+
+		waitForTimeout(t, "TUI session drained", 2*time.Second, func() bool {
+			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+		})
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("room_create_promotes_immediately_and_survives_max_lifetime", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout:  100 * time.Millisecond,
+			sshUnknownMaxLifetime: 150 * time.Millisecond,
+		})
+		addr := listenSSHTest(t, s, false).Addr().String()
+		signer, key := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeyedSSH(t, addr, "tunn", signer)
+		if got := s.sshLimiter.unauthCount(); got != 1 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount before room create = %d, want 1", got)
+		}
+
+		out, stderr, code := runSSH(t, cc, "room create --name alpha")
+		if code != 0 {
+			_ = cc.Close()
+			t.Fatalf("room create: code=%d out=%q stderr=%q", code, out, stderr)
+		}
+		if got := s.sshLimiter.unauthCount(); got != 0 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount right after room create = %d, want 0", got)
+		}
+
+		// Sit idle past both sshUnauthIdleTimeout and sshUnknownMaxLifetime.
+		time.Sleep(300 * time.Millisecond)
+
+		res, ok, err := s.Mesh.Store.Lookup(key)
+		if err != nil || !ok {
+			_ = cc.Close()
+			t.Fatalf("Lookup: (%+v, %v, %v)", res, ok, err)
+		}
+		if infoOut := mustRunSSH(t, cc, "info"); !strings.Contains(infoOut, res.Room.ID) {
+			_ = cc.Close()
+			t.Fatalf("info after room create promotion = %q, want room %s", infoOut, res.Room.ID)
+		}
+		_ = cc.Close()
+
+		waitForTimeout(t, "room create session drained", 2*time.Second, func() bool {
+			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+		})
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("oidc_enroll_promotes_immediately_and_survives_max_lifetime", func(t *testing.T) {
+		edKey := newTestEd25519OIDCKey(t, "guard-k1")
+		upstream, _, _, _, _ := newMockOIDCUpstream(t, "now", []testOIDCKey{edKey}, "max-age=600")
+		dir := t.TempDir()
+		s := newSSHTestServer(t, Config{
+			HostKeyPath:           filepath.Join(dir, "host_ed25519"),
+			Public:                "tunn.sh",
+			sshUnauthIdleTimeout:  100 * time.Millisecond,
+			sshUnknownMaxLifetime: 150 * time.Millisecond,
+			ExecUpstreams: map[string]ExecUpstreamSpec{
+				"now": {URL: upstream.URL, Caps: []string{ExecCapOIDC}},
+			},
+		})
+		addr := listenSSHTest(t, s, false).Addr().String()
+		_, devKey := mintSigner(t)
+		room := mustCreateRoom(t, s, devKey)
+		if err := s.Mesh.Store.EnsureOIDCRule(room.ID, store.OIDCRule{
+			Name:   "now",
+			Issuer: "https://now.tunn.sh",
+		}); err != nil {
+			t.Fatalf("EnsureOIDCRule: %v", err)
+		}
+
+		jwt := signTestJWT(t, map[string]any{"alg": "EdDSA", "kid": "guard-k1"}, map[string]any{
+			"iss": "https://now.tunn.sh",
+			"aud": "https://tunn.sh/rooms/" + room.ID,
+			"sub": "sb-guard",
+			"jti": "jti-guard-promote",
+			"exp": time.Now().Add(5 * time.Minute).Unix(),
+		}, edKey)
+
+		nodeSigner, _ := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeyedSSH(t, addr, "tunn", nodeSigner)
+		if got := s.sshLimiter.unauthCount(); got != 1 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount before OIDC enroll = %d, want 1", got)
+		}
+
+		out, stderr, code := runSSH(t, cc, "connect --enroll-only --oidc "+jwt+" --name oidc-node")
+		if code != 0 {
+			_ = cc.Close()
+			t.Fatalf("OIDC enroll failed: code=%d out=%q stderr=%q", code, out, stderr)
+		}
+		var er enrollResult
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &er); err != nil || er.Room != room.ID || er.Name != "oidc-node" {
+			_ = cc.Close()
+			t.Fatalf("OIDC enroll JSON = (%+v, %v, raw=%q)", er, err, out)
+		}
+		if got := s.sshLimiter.unauthCount(); got != 0 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount right after OIDC enroll = %d, want 0", got)
+		}
+
+		// Sit idle past both sshUnauthIdleTimeout and sshUnknownMaxLifetime.
+		time.Sleep(300 * time.Millisecond)
+
+		if infoOut := mustRunSSH(t, cc, "info"); !strings.Contains(infoOut, room.ID) {
+			_ = cc.Close()
+			t.Fatalf("info after OIDC promotion = %q, want room %s", infoOut, room.ID)
+		}
+		_ = cc.Close()
+
+		waitForTimeout(t, "OIDC session drained", 2*time.Second, func() bool {
+			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+		})
+		if s.execClient != nil {
+			s.execClient.CloseIdleConnections()
+		}
+		upstream.CloseClientConnections()
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("invite_valid_code_extends_lifetime_and_promotes_on_approval", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout:  100 * time.Millisecond,
+			sshUnknownMaxLifetime: 150 * time.Millisecond,
+		})
+		addr := listenSSHTest(t, s, false).Addr().String()
+		_, devKey := mintSigner(t)
+		room := mustCreateRoom(t, s, devKey)
+		link := s.Pair.Create(room.ID, pair.KindNode)
+
+		nodeSigner, _ := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeyedSSH(t, addr, "tunn", nodeSigner)
+		if got := s.sshLimiter.unauthCount(); got != 1 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount before invite = %d, want 1", got)
+		}
+
+		type cmdRes struct {
+			out, stderr string
+			code        int
+		}
+		done := make(chan cmdRes, 1)
+		go func() {
+			out, stderr, code := runSSH(t, cc, "connect --enroll-only --code "+link.Secret+" --name inv-node")
+			done <- cmdRes{out, stderr, code}
+		}()
+
+		_ = waitPendingClaim(t, link, "invite claim did not become pending")
+
+		// Wait well past sshUnknownMaxLifetime (150ms): onPending must have
+		// extended maxLifetimeTimer to pair.NodeTTL + 30s so the pending wait
+		// is NOT cut off.
+		time.Sleep(350 * time.Millisecond)
+		select {
+		case r := <-done:
+			_ = cc.Close()
+			t.Fatalf("pending invite ended prematurely after sshUnknownMaxLifetime: %+v", r)
+		default:
+		}
+		if got := s.sshLimiter.unauthCount(); got != 1 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount while invite still pending = %d, want 1", got)
+		}
+
+		// Approve the invite.
+		if err := link.Approve(func(cl pair.Claim) (string, error) {
+			nd, err := s.Mesh.EnrollNode(room.ID, cl.Key, store.EnrollNodeOptions{
+				Name:    cl.Label,
+				HostKey: cl.HostKey,
+			})
+			return nd.Name, err
+		}); err != nil {
+			_ = cc.Close()
+			t.Fatalf("link.Approve: %v", err)
+		}
+
+		res := <-done
+		if res.code != 0 {
+			_ = cc.Close()
+			t.Fatalf("invite enroll failed: %+v", res)
+		}
+		var er enrollResult
+		if err := json.Unmarshal([]byte(strings.TrimSpace(res.out)), &er); err != nil || er.Room != room.ID || er.Name != "inv-node" {
+			_ = cc.Close()
+			t.Fatalf("invite enroll JSON = (%+v, %v, raw=%q)", er, err, res.out)
+		}
+
+		// Promotion on enrollment must immediately release unauth slot.
+		if got := s.sshLimiter.unauthCount(); got != 0 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount right after invite approval = %d, want 0", got)
+		}
+
+		// Sit idle past both sshUnauthIdleTimeout and sshUnknownMaxLifetime.
+		time.Sleep(300 * time.Millisecond)
+		if infoOut := mustRunSSH(t, cc, "info"); !strings.Contains(infoOut, room.ID) {
+			_ = cc.Close()
+			t.Fatalf("info after invite promotion = %q, want room %s", infoOut, room.ID)
+		}
+		_ = cc.Close()
+
+		waitForTimeout(t, "invite session drained", 2*time.Second, func() bool {
+			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+		})
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("invite_invalid_code_does_not_extend_lifetime", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout:  5 * time.Second,
+			sshUnknownMaxLifetime: 150 * time.Millisecond,
+			sessionPreExecTimeout: 5 * time.Second,
+		})
+		addr := listenSSHTest(t, s, false).Addr().String()
+		signer, _ := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeyedSSH(t, addr, "tunn", signer)
+		out, stderr, code := runSSH(t, cc, "connect --enroll-only --code 00000-00000")
+		if code != 1 || out != "" || !strings.Contains(stderr, "invalid, expired or already used") {
+			_ = cc.Close()
+			t.Fatalf("invalid invite = (code=%d out=%q stderr=%q)", code, out, stderr)
+		}
+
+		// Hold a session channel open (disarming idleTimer): invalid invite must
+		// NOT have extended maxLifetimeTimer, so the connection closes promptly.
+		ch, reqs, err := cc.OpenChannel("session", nil)
+		if err != nil {
+			_ = cc.Close()
+			t.Fatalf("OpenChannel: %v", err)
+		}
+		go gossh.DiscardRequests(reqs)
+
+		assertClientClosedPromptly(t, cc, 2*time.Second)
+		_ = ch.Close()
+		_ = cc.Close()
+
+		waitForTimeout(t, "invalid invite conn drained", 2*time.Second, func() bool {
+			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
 }
