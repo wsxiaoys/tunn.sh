@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -615,6 +616,136 @@ func TestDialRelayHostStillResolvesRelayHost(t *testing.T) {
 	})
 	if len(resolvedHosts) != 1 || resolvedHosts[0] != "tunn.sh" {
 		t.Fatalf("DialRelayHost resolvedHosts = %v, want [tunn.sh]", resolvedHosts)
+	}
+}
+
+// blackholeBannerConn simulates a TCP :22 connection that completes SYN-ACK
+// and never sends an SSH banner. When SetReadDeadline is called with a
+// non-zero future deadline, it records the deadline and wakes Read promptly
+// with os.ErrDeadlineExceeded so tests verify deadline wiring without waiting
+// for the full 15s production handshakeTimeout; if no deadline is set, Read
+// blocks until Close.
+type blackholeBannerConn struct {
+	mu           sync.Mutex
+	readDeadline time.Time
+	deadlineCh   chan struct{}
+	closedCh     chan struct{}
+	closeOnce    sync.Once
+	deadlineOnce sync.Once
+}
+
+func newBlackholeBannerConn() *blackholeBannerConn {
+	return &blackholeBannerConn{
+		deadlineCh: make(chan struct{}),
+		closedCh:   make(chan struct{}),
+	}
+}
+
+func (c *blackholeBannerConn) Read([]byte) (int, error) {
+	select {
+	case <-c.closedCh:
+		return 0, net.ErrClosed
+	case <-c.deadlineCh:
+		select {
+		case <-c.closedCh:
+			return 0, net.ErrClosed
+		case <-time.After(100 * time.Millisecond):
+			return 0, os.ErrDeadlineExceeded
+		}
+	}
+}
+
+func (c *blackholeBannerConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *blackholeBannerConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closedCh) })
+	return nil
+}
+func (c *blackholeBannerConn) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+}
+func (c *blackholeBannerConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 22}
+}
+func (c *blackholeBannerConn) SetDeadline(t time.Time) error    { return c.SetReadDeadline(t) }
+func (c *blackholeBannerConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *blackholeBannerConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	if !t.IsZero() && c.readDeadline.IsZero() {
+		c.readDeadline = t
+		c.deadlineOnce.Do(func() { close(c.deadlineCh) })
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+// TestDialRelayHostL7BlackholeBannerReadBounded verifies that DialRelayHost
+// passed a deadline-less context (as in `tunn dial` via signal.NotifyContext)
+// still bounds SSH banner reads via ssh443.ProxyAutoWithOptions's handshake
+// deadline when :22 completes SYN-ACK then blackholes and :443 fails fast.
+func TestDialRelayHostL7BlackholeBannerReadBounded(t *testing.T) {
+	deadWS := "ws://" + deadPort(t)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock, err := gossh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(dialSSH443Env, "auto")
+	t.Setenv(dialSSH443URLEnv, deadWS)
+
+	conn := newBlackholeBannerConn()
+	var (
+		ctxHadDeadline atomic.Bool
+		dialedDeadline atomic.Int64
+	)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- DialRelayHost(context.Background(), RelayHostConfig{
+			Relay:  "tunn.sh",
+			Target: "tunn.sh",
+			Port:   "22",
+			SSH:    []string{"ssh", "-i", keyPath},
+			Stdin:  bytes.NewReader(nil),
+			Stdout: io.Discard,
+			dialTCP: func(ctx context.Context, _ string) (net.Conn, error) {
+				if dl, ok := ctx.Deadline(); ok {
+					ctxHadDeadline.Store(true)
+					dialedDeadline.Store(dl.UnixNano())
+				}
+				return conn, nil
+			},
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("DialRelayHost succeeded against blackholed :22 + failed :443, want error")
+		}
+	case <-time.After(3 * time.Second):
+		_ = conn.Close()
+		t.Fatal("DialRelayHost hung on L7-blackholed :22 banner read with deadline-less context")
+	}
+
+	if !ctxHadDeadline.Load() {
+		t.Fatal("DialRelayHost passed a deadline-less context to dialTCP in auto mode")
+	}
+	conn.mu.Lock()
+	rdl := conn.readDeadline
+	conn.mu.Unlock()
+	if rdl.IsZero() {
+		t.Fatal("verifySSHBanner did not set a read deadline on the :22 conn")
+	}
+	if got, want := rdl.UnixNano(), dialedDeadline.Load(); got != want {
+		t.Fatalf("conn read deadline = %v, want ctx deadline %v", rdl, time.Unix(0, want))
 	}
 }
 

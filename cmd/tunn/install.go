@@ -18,6 +18,7 @@ import (
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link"
@@ -180,11 +181,8 @@ func runInstall(args []string, stderr io.Writer) int {
 // environment to a recognized value, leaving p.SSH443 unchanged when unset or
 // unrecognized.
 func applySSH443Env(p *prefs.Prefs) {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("TUNN_SSH_443"))) {
-	case "always", "on", "1", "true", "yes", "force":
-		p.SSH443 = true
-	case "off", "auto", "0", "false", "no", "never":
-		p.SSH443 = false
+	if mode, ok := ssh443.ParseSSH443Mode(os.Getenv(ssh443.SSH443Env)); ok {
+		p.SSH443 = mode == "always"
 	}
 }
 

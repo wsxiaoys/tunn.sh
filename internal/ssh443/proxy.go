@@ -38,6 +38,9 @@ type DialOptions struct {
 	// SignerOptions, when non-nil, overrides the base CallerSignerOptions
 	// (useful for injecting test seams such as RunSSHG or DialAgent).
 	SignerOptions *CallerSignerOptions
+	// DialTCP, when non-nil, overrides the direct TCP dialer used by
+	// DialAutoWithOptions and ProxyAutoWithOptions (primarily for tests).
+	DialTCP func(ctx context.Context, addr string) (net.Conn, error)
 }
 
 func relayHostPortFromWSURL(rawURL string) string {
@@ -129,11 +132,18 @@ func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Con
 // explicit DialOptions, returning the winning connection and whether :443
 // WebSocket won.
 func DialAutoWithOptions(ctx context.Context, tcpAddr, wsURL string, opts DialOptions) (net.Conn, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ctx, cancel := withHandshakeTimeout(ctx)
 	defer cancel()
+	dialTCP := opts.DialTCP
+	if dialTCP == nil {
+		dialTCP = dialTCPAuto
+	}
 	return DialSSH443AutoResult(ctx,
 		func(dctx context.Context) (net.Conn, error) {
-			return dialTCPAuto(dctx, tcpAddr)
+			return dialTCP(dctx, tcpAddr)
 		},
 		func(dctx context.Context) (net.Conn, error) {
 			return DialWithOptions(dctx, wsURL, opts)

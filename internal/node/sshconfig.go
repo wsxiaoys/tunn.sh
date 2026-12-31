@@ -10,6 +10,7 @@ import (
 
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/sshconfig"
 )
@@ -51,7 +52,7 @@ func hostKeySplitIdentities(hostKeyPath string, isDevice, restricted bool) (rela
 // when <DataDir>/host_ed25519 is active; when a custom cfg.SSH override is set,
 // it falls back to ssh -G resolution.
 func InstallSSHConfig(cfg Config) (string, error) {
-	jump, port := splitServer(cfg.Server)
+	jump, port := ssh443.SplitRelay(cfg.Server)
 	relayID, targetID := resolvedSSHConfigIdentities(cfg, jump, port)
 	return InstallSSHConfigSplit(cfg, relayID, targetID)
 }
@@ -64,7 +65,7 @@ func InstallSSHConfigSplit(cfg Config, relayID, targetID sshconfig.HostIdentity)
 	if err != nil || home == "" {
 		return "", err
 	}
-	jump, port := splitServer(cfg.Server)
+	jump, port := ssh443.SplitRelay(cfg.Server)
 	path := filepath.Join(home, ".ssh", "config")
 	_, err = writeManagedBlockSplit(path, jump, port, relayID, targetID)
 	return path, err
@@ -90,7 +91,7 @@ func EnsureSSHConfigForHostKey(cfg Config) (string, error) {
 		return "", err
 	}
 	cfgPath := filepath.Join(home, ".ssh", "config")
-	jump, port := splitServer(cfg.Server)
+	jump, port := ssh443.SplitRelay(cfg.Server)
 	var targetID sshconfig.HostIdentity
 	if useHostKeyActive(cfg) {
 		targetID = sshconfig.IsolatedIdentity(HostKeyPath(cfg.DataDir))

@@ -636,7 +636,7 @@ func CheckIdentity(cfg Config) error {
 	if useHostKeyActive(cfg) {
 		return nil
 	}
-	host, port := splitServer(cfg.Server)
+	host, port := ssh443.SplitRelay(cfg.Server)
 	if host == "" {
 		return nil
 	}
@@ -653,17 +653,8 @@ func CheckIdentity(cfg Config) error {
 // RelayHost is the relay's ssh host (no port) from a "host[:port]" server
 // address.
 func RelayHost(server string) string {
-	host, _ := splitServer(server)
+	host, _ := ssh443.SplitRelay(server)
 	return host
-}
-
-// splitServer splits a "host[:port]" server address into its host and port.
-func splitServer(server string) (host, port string) {
-	host = server
-	if i := strings.LastIndex(server, ":"); i > 0 && !strings.HasSuffix(server, "]") {
-		host, port = server[:i], server[i+1:]
-	}
-	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"), port
 }
 
 // netmonAdapter adapts a netmon subscribe function to link.NetMonitor for

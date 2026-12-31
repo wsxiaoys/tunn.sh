@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -1504,6 +1505,134 @@ func TestStartSignalUpstreamInProcessSSH(t *testing.T) {
 	case <-connClosed:
 	case <-time.After(3 * time.Second):
 		t.Fatal("SSH server connection did not close after up.Close()")
+	}
+}
+
+// TestSSHSignalUpstreamConcurrentWriteAndClose is a regression test for the
+// x/crypto/ssh channel.sentEOF data race when signalMux closes
+// sshSignalUpstream concurrently with writeUpstream writing to stdin.
+func TestSSHSignalUpstreamConcurrentWriteAndClose(t *testing.T) {
+	t.Parallel()
+
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientSigner, err := ssh.NewSignerFromKey(clientPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if string(key.Marshal()) == string(clientSigner.PublicKey().Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				ssc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer ssc.Close()
+				go ssh.DiscardRequests(reqs)
+				for newChan := range chans {
+					if newChan.ChannelType() != "session" {
+						_ = newChan.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					ch, chReqs, err := newChan.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for req := range chReqs {
+							if req.Type == "exec" {
+								if req.WantReply {
+									_ = req.Reply(true, nil)
+								}
+								_, _ = io.Copy(io.Discard, ch)
+								return
+							}
+							if req.WantReply {
+								_ = req.Reply(false, nil)
+							}
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	addr := ln.Addr().String()
+	payload := bytes.Repeat([]byte("a"), 1024)
+	for i := 0; i < 16; i++ {
+		up, err := startSignalUpstream(context.Background(), SignalProxyConfig{
+			Relay:         addr,
+			disableSSH443: true,
+			dialRelay: func(ctx context.Context, _ sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				cl, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+					User:            "tunn",
+					Auth:            []ssh.AuthMethod{ssh.PublicKeys(clientSigner)},
+					HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+				})
+				return cl, false, err
+			},
+		})
+		if err != nil {
+			t.Fatalf("iter %d: startSignalUpstream: %v", i, err)
+		}
+
+		started := make(chan struct{})
+		writeDone := make(chan error, 1)
+		go func() {
+			var once sync.Once
+			for {
+				_, werr := up.Write(payload)
+				once.Do(func() { close(started) })
+				if werr != nil {
+					writeDone <- werr
+					return
+				}
+			}
+		}()
+
+		<-started
+		_ = up.Close()
+
+		select {
+		case werr := <-writeDone:
+			if werr == nil {
+				t.Fatalf("iter %d: writer exited with nil error after Close", i)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d: writer did not unblock after up.Close()", i)
+		}
 	}
 }
 

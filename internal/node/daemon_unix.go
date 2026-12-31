@@ -20,8 +20,15 @@ func defaultStartDetachedDirect(_ string, _ []string, _ []string) (detachedProce
 	return nil, errors.New("direct detached daemon launch is only supported on Windows")
 }
 
-func defaultPIDAlive(pid int) bool {
-	return syscall.Kill(pid, 0) == nil
+// PIDAlive reports whether a process with the given PID currently exists.
+// Non-positive PIDs return false (kill(0, 0) and kill(-1, 0) signal process
+// groups on Unix); EPERM indicates a live process owned by another UID.
+func PIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func defaultKillPID(pid int, _ string) error {

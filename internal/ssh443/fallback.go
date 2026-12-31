@@ -13,6 +13,7 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/x/link"
 )
 
 // The caller reaches the relay's SSH service over TCP :22 for the punch
@@ -152,13 +153,23 @@ func verifySSHBanner(ctx context.Context, conn net.Conn) (net.Conn, error) {
 // SplitRelay splits an ssh host ("tunn.sh") from an optional port, also
 // unwrapping bare bracketed IPv6 literals (e.g. "[::1]" -> "::1", "").
 func SplitRelay(s string) (host, port string) {
-	if h, p, err := net.SplitHostPort(s); err == nil {
-		return h, p
+	return link.SplitRelayHostPort(s)
+}
+
+// ParseSSH443Mode parses a TUNN_SSH_443 policy value into its canonical mode
+// ("off", "auto", or "always"). It returns ("", false) when raw is empty or
+// unrecognized.
+func ParseSSH443Mode(raw string) (mode string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off", "0", "false", "no", "never":
+		return "off", true
+	case "always", "on", "1", "true", "yes", "force":
+		return "always", true
+	case "auto":
+		return "auto", true
+	default:
+		return "", false
 	}
-	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
-		return s[1 : len(s)-1], ""
-	}
-	return s, ""
 }
 
 // SSH443Mode returns the fallback policy: explicit TUNN_SSH_443 wins,
@@ -172,15 +183,11 @@ func SSH443Mode() string {
 // explicit TUNN_SSH_443 wins, otherwise <dataDir>/prefs.json's ssh_443 (when
 // true -> "always"), else "auto".
 func SSH443ModeForDir(dataDir string) string {
-	if v := strings.ToLower(strings.TrimSpace(os.Getenv(SSH443Env))); v != "" {
-		switch v {
-		case "off", "0", "false", "no", "never":
-			return "off"
-		case "always", "on", "1", "true", "yes", "force":
-			return "always"
-		default:
-			return "auto"
+	if raw := strings.TrimSpace(os.Getenv(SSH443Env)); raw != "" {
+		if mode, ok := ParseSSH443Mode(raw); ok {
+			return mode
 		}
+		return "auto"
 	}
 	if p, _ := prefs.Load(dataDir); p.SSH443 {
 		return "always"

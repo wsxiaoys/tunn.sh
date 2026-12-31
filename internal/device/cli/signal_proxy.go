@@ -583,10 +583,13 @@ func startSignalUpstream(ctx context.Context, cfg SignalProxyConfig) (signalUpst
 }
 
 // sshSignalUpstream wraps an in-process SSH `signal` session as a
-// signalUpstream. Close tears down both the session and the *ssh.Client.
+// signalUpstream. Close tears down the session and *ssh.Client directly rather
+// than calling stdin.Close(): in x/crypto/ssh, sessionStdin.Close mutates
+// channel.sentEOF without synchronization against concurrent Write calls from
+// signalMux.writeUpstream.
 type sshSignalUpstream struct {
 	r      io.Reader
-	w      io.WriteCloser
+	w      io.Writer
 	sess   *ssh.Session
 	client *ssh.Client
 	once   sync.Once
@@ -596,7 +599,6 @@ func (u *sshSignalUpstream) Read(b []byte) (int, error)  { return u.r.Read(b) }
 func (u *sshSignalUpstream) Write(b []byte) (int, error) { return u.w.Write(b) }
 func (u *sshSignalUpstream) Close() error {
 	u.once.Do(func() {
-		_ = u.w.Close()
 		_ = u.sess.Close()
 		_ = u.client.Close()
 	})
