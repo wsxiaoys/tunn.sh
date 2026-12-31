@@ -245,3 +245,21 @@ func TestExtractNameAndConflictError(t *testing.T) {
 		t.Fatalf("errors.As(ConflictError) = %+v", target)
 	}
 }
+
+func TestNormalizeDomain(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"...", ""},
+		{"expose.example.com", "expose.example.com"},
+		{"  .Expose.Example.COM.  ", "expose.example.com"},
+		{"..WEB.EXAMPLE.ORG..", "web.example.org"},
+	} {
+		if got := expose.NormalizeDomain(tc.in); got != tc.want {
+			t.Errorf("NormalizeDomain(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

@@ -21,6 +21,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/relayproto"
 	"tunn.sh/internal/store"
 )
 
@@ -205,7 +206,7 @@ func FuzzDeviceKeyAndSignature(f *testing.F) {
 			if err2 != nil || canon2 != canon || !bytes.Equal(pub2.Marshal(), pub.Marshal()) {
 				t.Fatalf("parseDeviceKey canonical output failed re-parse: (%q, %v) vs %q", canon2, err2, canon)
 			}
-			if fp := fingerprint(canon); !strings.HasPrefix(fp, "SHA256:") {
+			if fp := store.KeyFingerprint(canon); !strings.HasPrefix(fp, "SHA256:") {
 				t.Fatalf("fingerprint(%q) = %q, want SHA256: prefix", canon, fp)
 			}
 			_ = verifyDeviceSignature(pub, msg, sig)
@@ -311,7 +312,7 @@ func FuzzVerifyUpgradeAuth(f *testing.F) {
 			Header:     make(http.Header),
 		}
 		if rawAuth != "" {
-			req.Header.Set(sshAuthHeader, rawAuth)
+			req.Header.Set(relayproto.SSHAuthHeader, rawAuth)
 		}
 		if wsProto != "" {
 			req.Header.Set("Sec-WebSocket-Protocol", wsProto)
@@ -370,7 +371,7 @@ func FuzzVerifyUpgradeAuth(f *testing.F) {
 				Header:     make(http.Header),
 			}
 			if mode&1 == 0 {
-				r.Header.Set(sshAuthHeader, token)
+				r.Header.Set(relayproto.SSHAuthHeader, token)
 			} else {
 				r.Header.Set("Sec-WebSocket-Protocol", token+", extra")
 			}
@@ -393,7 +394,7 @@ func FuzzVerifyUpgradeAuth(f *testing.F) {
 		// window, fail on Host tamper, and stranger keys always fail.
 		if mode&4 != 0 {
 			signReq := makeReq("")
-			msg := []byte(sshAuthMessage(signReq, ts))
+			msg := []byte(relayproto.SSHAuthMessage(signReq.Method, signReq.URL.Path, signReq.Host, ts))
 
 			// Stranger key must always be rejected even with a fresh valid signature.
 			if sSig, err := strangerEd.Sign(rand.Reader, msg); err == nil {

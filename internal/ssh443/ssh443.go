@@ -22,15 +22,8 @@ import (
 
 	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
-)
 
-const (
-	// authHeader is the signed upgrade credential the relay verifies before it
-	// starts SSH (internal/edgehttp: sshAuthHeader).
-	authHeader = "X-Tunn-Auth"
-	// authDomain is the fixed first line of the string the caller signs; it is
-	// domain separation, not a URL (internal/edgehttp: sshAuthMessage).
-	authDomain = "tunn.sh-ssh-443"
+	"tunn.sh/internal/relayproto"
 )
 
 // handshakeTimeout bounds the whole :443 dial sequence — TCP connect, TLS
@@ -210,7 +203,7 @@ func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *t
 	dialURL := scheme + "://" + hostHeader + "/"
 	ws, resp, err := websocket.Dial(ctx, dialURL, &websocket.DialOptions{
 		HTTPClient: hc,
-		HTTPHeader: http.Header{authHeader: {token}},
+		HTTPHeader: http.Header{relayproto.SSHAuthHeader: {token}},
 		Host:       hostHeader,
 	})
 	if err != nil {
@@ -280,7 +273,7 @@ func isAuthRejectedResponse(resp *http.Response) bool {
 // where the signature is the SSH wire-marshaled *ssh.Signature (preserving
 // sig.Format for RSA-SHA2 keys) covering the relay's exact upgrade message.
 func authToken(signer ssh.Signer, host, ts string) (string, error) {
-	msg := authDomain + "\nGET\n/\n" + host + "\n" + ts
+	msg := relayproto.SSHAuthMessage(http.MethodGet, "/", host, ts)
 	sig, err := signer.Sign(rand.Reader, []byte(msg))
 	if err != nil {
 		return "", err

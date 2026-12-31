@@ -957,6 +957,19 @@ func TestRuleMeetsIssuerPolicy(t *testing.T) {
 			t.Fatalf("external issuer accepted reserved claim %q", reserved)
 		}
 	}
+	for _, wsKey := range []string{" repo", "repo ", "my repo", "my\trepo", "my\nrepo"} {
+		wsRule := store.OIDCRule{
+			Name:   "ci",
+			Issuer: extIss.issuer,
+			Claims: map[string]string{"repository": "org/repo", wsKey: "x"},
+		}
+		if err := ruleMeetsIssuerPolicy(wsRule, extIss); err == nil {
+			t.Fatalf("external issuer accepted whitespace claim key %q", wsKey)
+		}
+		if _, ok := matchOIDCRule([]store.OIDCRule{wsRule}, extIss, map[string]any{"repository": "org/repo", wsKey: "x"}); ok {
+			t.Fatalf("matchOIDCRule matched rule with whitespace claim key %q", wsKey)
+		}
+	}
 	validRule := store.OIDCRule{
 		Name:   "ci",
 		Issuer: extIss.issuer,

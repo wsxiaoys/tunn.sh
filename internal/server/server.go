@@ -201,7 +201,7 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		Public:            pub,
 		AppURL:            cfg.AppURL,
-		ExposeDomain:      normalizeExposeDomain(cfg.ExposeDomain),
+		ExposeDomain:      expose.NormalizeDomain(cfg.ExposeDomain),
 		relayURL:          cfg.RelayURL,
 		shutdownCtx:       shutdownCtx,
 		shutdownCancel:    shutdownCancel,
@@ -548,9 +548,9 @@ const (
 
 // ExecUpstreamSpec is the configuration form of an exec upstream entry.
 type ExecUpstreamSpec struct {
-	URL    string
-	Caps   []string
-	Issuer string
+	URL    string   `json:"url"`
+	Caps   []string `json:"caps"`
+	Issuer string   `json:"issuer"`
 }
 
 // ExecUpstream is the validated runtime representation of an exec upstream.
@@ -562,6 +562,76 @@ type ExecUpstream struct {
 
 func (u *ExecUpstream) hasCap(cap string) bool {
 	return u != nil && u.Caps[cap]
+}
+
+func parseExecUpstream(user string, spec ExecUpstreamSpec) (*ExecUpstream, error) {
+	if !validExecUser(user) {
+		return nil, fmt.Errorf("bad exec upstream user %q: must match ^[a-z0-9][a-z0-9_-]*$", user)
+	}
+	if user == skillsUser || user == exposeUser {
+		return nil, fmt.Errorf("bad exec upstream user %q: reserved username", user)
+	}
+	rawURL := spec.URL
+	u, err := url.Parse(rawURL)
+	if rawURL == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
+		return nil, fmt.Errorf("bad exec upstream for %q: %q", user, rawURL)
+	}
+	u.Path = ""
+	u.RawPath = ""
+
+	var caps map[string]bool
+	if len(spec.Caps) > 0 {
+		caps = make(map[string]bool, len(spec.Caps))
+		for _, c := range spec.Caps {
+			switch c {
+			case ExecCapTouch, ExecCapAmp, ExecCapOIDC:
+			default:
+				return nil, fmt.Errorf("bad exec upstream for %q: unknown cap %q", user, c)
+			}
+			if caps[c] {
+				return nil, fmt.Errorf("bad exec upstream for %q: duplicate cap %q", user, c)
+			}
+			caps[c] = true
+		}
+		if caps[ExecCapTouch] && !caps[ExecCapOIDC] {
+			return nil, fmt.Errorf("bad exec upstream for %q: cap %q requires cap %q", user, ExecCapTouch, ExecCapOIDC)
+		}
+	}
+
+	var issuer string
+	if strings.TrimSpace(spec.Issuer) != "" {
+		if !caps[ExecCapOIDC] {
+			return nil, fmt.Errorf("bad exec upstream for %q: issuer requires cap %q", user, ExecCapOIDC)
+		}
+		issuer, err = ValidateOIDCIssuer(spec.Issuer)
+		if err != nil {
+			return nil, fmt.Errorf("bad exec upstream for %q: %w", user, err)
+		}
+	}
+	return &ExecUpstream{
+		URL:    u,
+		Caps:   caps,
+		Issuer: issuer,
+	}, nil
+}
+
+// ValidateExecUpstream validates an exec upstream username and spec, returning
+// the normalized spec (with trailing URL/issuer slashes stripped and empty Caps
+// normalized to nil).
+func ValidateExecUpstream(user string, spec ExecUpstreamSpec) (ExecUpstreamSpec, error) {
+	parsed, err := parseExecUpstream(user, spec)
+	if err != nil {
+		return ExecUpstreamSpec{}, err
+	}
+	var caps []string
+	if len(spec.Caps) > 0 {
+		caps = append([]string(nil), spec.Caps...)
+	}
+	return ExecUpstreamSpec{
+		URL:    parsed.URL.String(),
+		Caps:   caps,
+		Issuer: parsed.Issuer,
+	}, nil
 }
 
 func parseExecUpstreams(raw map[string]ExecUpstreamSpec, pub Public) (map[string]*ExecUpstream, map[string]oidcIssuer, error) {
@@ -578,73 +648,27 @@ func parseExecUpstreams(raw map[string]ExecUpstreamSpec, pub Public) (map[string
 	var issuers map[string]oidcIssuer
 	host := publicHost(pub)
 	for _, user := range users {
-		if !validExecUser(user) {
-			return nil, nil, fmt.Errorf("bad exec upstream user %q: must match ^[a-z0-9][a-z0-9_-]*$", user)
+		up, err := parseExecUpstream(user, raw[user])
+		if err != nil {
+			return nil, nil, err
 		}
-		if user == skillsUser || user == exposeUser {
-			return nil, nil, fmt.Errorf("bad exec upstream user %q: reserved username", user)
-		}
-		spec := raw[user]
-		rawURL := spec.URL
-		u, err := url.Parse(rawURL)
-		if rawURL == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
-			return nil, nil, fmt.Errorf("bad exec upstream for %q: %q", user, rawURL)
-		}
-		u.Path = ""
-		u.RawPath = ""
-
-		var caps map[string]bool
-		if len(spec.Caps) > 0 {
-			caps = make(map[string]bool, len(spec.Caps))
-			for _, c := range spec.Caps {
-				switch c {
-				case ExecCapTouch, ExecCapAmp, ExecCapOIDC:
-				default:
-					return nil, nil, fmt.Errorf("bad exec upstream for %q: unknown cap %q", user, c)
-				}
-				if caps[c] {
-					return nil, nil, fmt.Errorf("bad exec upstream for %q: duplicate cap %q", user, c)
-				}
-				caps[c] = true
+		if up.hasCap(ExecCapOIDC) {
+			if up.Issuer == "" {
+				up.Issuer = "https://" + user + "." + host
 			}
-			if caps[ExecCapTouch] && !caps[ExecCapOIDC] {
-				return nil, nil, fmt.Errorf("bad exec upstream for %q: cap %q requires cap %q", user, ExecCapTouch, ExecCapOIDC)
-			}
-		}
-
-		var issuer string
-		if strings.TrimSpace(spec.Issuer) != "" {
-			if !caps[ExecCapOIDC] {
-				return nil, nil, fmt.Errorf("bad exec upstream for %q: issuer requires cap %q", user, ExecCapOIDC)
-			}
-			var err error
-			issuer, err = ValidateOIDCIssuer(spec.Issuer)
-			if err != nil {
-				return nil, nil, fmt.Errorf("bad exec upstream for %q: %w", user, err)
-			}
-		} else if caps[ExecCapOIDC] {
-			issuer = "https://" + user + "." + host
-		}
-
-		if caps[ExecCapOIDC] {
 			if issuers == nil {
 				issuers = make(map[string]oidcIssuer)
 			}
-			if prev, dup := issuers[issuer]; dup {
-				return nil, nil, fmt.Errorf("bad exec upstream for %q: duplicate OIDC issuer %q (already used by %q)", user, issuer, prev.upstream)
+			if prev, dup := issuers[up.Issuer]; dup {
+				return nil, nil, fmt.Errorf("bad exec upstream for %q: duplicate OIDC issuer %q (already used by %q)", user, up.Issuer, prev.upstream)
 			}
-			issuers[issuer] = oidcIssuer{
-				issuer:   issuer,
-				jwksURL:  u.String() + "/v1/oidc/" + user + "/jwks.json",
+			issuers[up.Issuer] = oidcIssuer{
+				issuer:   up.Issuer,
+				jwksURL:  up.URL.String() + "/v1/oidc/" + user + "/jwks.json",
 				upstream: user,
 			}
 		}
-
-		out[user] = &ExecUpstream{
-			URL:    u,
-			Caps:   caps,
-			Issuer: issuer,
-		}
+		out[user] = up
 	}
 	return out, issuers, nil
 }

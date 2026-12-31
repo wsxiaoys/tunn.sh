@@ -292,7 +292,7 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		}
 		// Validate invite code format before emitting the bootstrap script that
 		// forwards --code (and --name) to local `tunn connect --code`.
-		if !isCrockfordInviteCode(opts.code) {
+		if !pair.IsNormalizedCode(opts.code) {
 			s.metrics.IncPairAttempt("invalid")
 			fmt.Fprint(sess, connectInviteErrorScript(s.Public, inviteReason(pair.ErrInvalid, ""), opts.ps1))
 			return 0
@@ -497,13 +497,18 @@ func oidcReason(err error, roomID string) string {
 	return err.Error()
 }
 
-// cmdInvite waits for the TUI to approve an invite code, then prints the
-// bootstrapper. The approving dialog enrolls the key (Mesh.Enroll), exactly
-// as the pairing dialog adds a device; here we only confirm it happened. The
-// wait is tied to the SSH session, so hanging up cancels the join.
+// cmdInvite waits for an invite code to be approved (via TUI or `invite approve`)
+// during `connect --enroll-only --code`, then writes JSON enrollResult. The
+// approver enrolls the key atomically (including HostKey for Ed25519 keys);
+// here we confirm enrollment and keep a rolling-upgrade HostKey backfill for
+// older edges. The wait is tied to the SSH session, so hanging up cancels it.
 func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 	fp := fingerprint(sess.PublicKey())
-	claim := pair.Claim{Kind: pair.KindNode, Key: key, Label: opts.name, Fingerprint: fp}
+	hostKey := ""
+	if isEd25519PublicKey(sess.PublicKey()) {
+		hostKey = key
+	}
+	claim := pair.Claim{Kind: pair.KindNode, Key: key, HostKey: hostKey, Label: opts.name, Fingerprint: fp}
 	_, _, err := s.Pair.Claim(sess.Context(), opts.code, claim, func(room string) {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: waiting for approval in room %s (key %s)...\n", room, fp)
 	})
@@ -522,28 +527,22 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 		s.metrics.IncPairAttempt(inviteErrorResult(err))
 		roomID := s.inviteRoomID(err, key)
 		reason := inviteReason(err, roomID)
-		if opts.enrollOnly {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %s\n", reason)
-			return 1
-		}
-		fmt.Fprint(sess, connectInviteErrorScript(s.Public, reason, opts.ps1))
-		return 0
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %s\n", reason)
+		return 1
 	}
-	if opts.enrollOnly && enrolled.Node.HostKey == "" && isEd25519PublicKey(sess.PublicKey()) {
-		if updated, serr := s.Mesh.Store.SetNodeHostKey(enrolled.Room.ID, key, key); serr == nil {
+	// Rolling-upgrade fallback: an older edge approving over Redis may not read
+	// Claim.HostKey yet, so backfill it if the node was enrolled without one.
+	if enrolled.Node.HostKey == "" && hostKey != "" {
+		if updated, serr := s.Mesh.Store.SetNodeHostKey(enrolled.Room.ID, key, hostKey); serr == nil {
 			*enrolled.Node = updated
 		}
 	}
 	s.metrics.IncPairAttempt("ok")
-	if opts.enrollOnly {
-		return writeJSON(sess, enrollResult{
-			Name:       enrolled.Node.Name,
-			Room:       enrolled.Room.ID,
-			Restricted: enrolled.Node.Restricted,
-		})
-	}
-	fmt.Fprint(sess, connectScript(s.Public, s.clients, s.DownloadBaseURL, opts))
-	return 0
+	return writeJSON(sess, enrollResult{
+		Name:       enrolled.Node.Name,
+		Room:       enrolled.Room.ID,
+		Restricted: enrolled.Node.Restricted,
+	})
 }
 
 func inviteErrorResult(err error) string {

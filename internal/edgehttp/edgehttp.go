@@ -79,7 +79,7 @@ type Server struct {
 
 // New returns the relay.
 func New(cfg Config) *Server {
-	cfg.ExposeDomain = normalizeExposeDomain(cfg.ExposeDomain)
+	cfg.ExposeDomain = expose.NormalizeDomain(cfg.ExposeDomain)
 	return &Server{cfg: cfg, limiter: newLimiter(10, time.Minute)}
 }
 
@@ -291,7 +291,7 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	}
 
 	// Pairing: wait for the TUI.
-	fp := fingerprint(key)
+	fp := store.KeyFingerprint(key)
 	claim := pair.Claim{Kind: pair.KindDevice, Key: key, Fingerprint: fp, Label: cleanLabel(hello.Label)}
 	roomID, _, err := s.cfg.Pair.Claim(ctx, hello.Token, claim, func(string) {
 		_ = wsjson.Write(ctx, c, relayproto.Msg{Type: relayproto.TypePending, Fingerprint: fp})
@@ -358,14 +358,6 @@ func verifyDeviceSignature(pub gossh.PublicKey, msg, sig []byte) bool {
 		}
 	}
 	return false
-}
-
-func fingerprint(key string) string {
-	pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(key))
-	if err != nil {
-		return ""
-	}
-	return gossh.FingerprintSHA256(pk)
 }
 
 // cleanLabel keeps a short, printable device label.
@@ -458,10 +450,6 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 
 // ── SSH on :443 (M-ssh-443) ─────────────────────────────────────────────────
 
-// sshAuthHeader carries the upgrade credential:
-// <base64 ssh pubkey>.<unix timestamp>.<base64 signature>.
-const sshAuthHeader = "X-Tunn-Auth"
-
 // sshAuthWindow is how many seconds the request timestamp may be from now.
 const sshAuthWindow = 30
 
@@ -471,18 +459,11 @@ const sshAuthWindow = 30
 // StatusMessageTooBig.
 const sshWSReadLimit = 1 << 20 // 1 MiB
 
-// sshAuthMessage is the string the caller signs: a fixed domain line, then the
-// request line (method, path, host) and the timestamp. Host is the literal
-// Host header value (it may include a port).
-func sshAuthMessage(r *http.Request, ts string) string {
-	return "tunn.sh-ssh-443\n" + r.Method + "\n" + r.URL.Path + "\n" + r.Host + "\n" + ts
-}
-
 // upgradeToken is the root upgrade's credential: the X-Tunn-Auth header, or —
 // since a browser cannot set arbitrary headers on a WebSocket, only offer
 // subprotocols — the first Sec-WebSocket-Protocol token.
 func upgradeToken(r *http.Request) string {
-	if tok := r.Header.Get(sshAuthHeader); tok != "" {
+	if tok := r.Header.Get(relayproto.SSHAuthHeader); tok != "" {
 		return tok
 	}
 	if p := r.Header.Get("Sec-WebSocket-Protocol"); p != "" {
@@ -533,7 +514,7 @@ func (s *Server) verifyUpgradeAuth(r *http.Request) (store.LookupResult, bool) {
 	if err := gossh.Unmarshal(sigWire, &sig); err != nil {
 		return store.LookupResult{}, false
 	}
-	if err := pub.Verify([]byte(sshAuthMessage(r, ts)), &sig); err != nil {
+	if err := pub.Verify([]byte(relayproto.SSHAuthMessage(r.Method, r.URL.Path, r.Host, ts)), &sig); err != nil {
 		return store.LookupResult{}, false
 	}
 	res, ok, err := s.cfg.Mesh.Store.Lookup(store.KeyString(pub))

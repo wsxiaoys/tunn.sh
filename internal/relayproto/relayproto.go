@@ -31,6 +31,21 @@ func SignInMessage(nonce []byte, origin, host string) []byte {
 // NonceSize is the length of the sign-in challenge nonce.
 const NonceSize = 32
 
+// SSHAuthHeader carries the signed :443 SSH WebSocket upgrade credential:
+// <base64url ssh pubkey>.<unix timestamp>.<base64url ssh signature>.
+const SSHAuthHeader = "X-Tunn-Auth"
+
+// SSHAuthDomain is the fixed first line of SSHAuthMessage (domain separation,
+// not a URL).
+const SSHAuthDomain = "tunn.sh-ssh-443"
+
+// SSHAuthMessage is the exact string signed for a :443 SSH WebSocket upgrade:
+// SSHAuthDomain, then method, path, literal Host header value (which may
+// include a port), and decimal Unix timestamp.
+func SSHAuthMessage(method, path, host, ts string) string {
+	return SSHAuthDomain + "\n" + method + "\n" + path + "\n" + host + "\n" + ts
+}
+
 // Message types on the relay pairing WebSocket (JSON text messages).
 const (
 	TypeChallenge = "challenge" // relay → device, first message: {nonce}

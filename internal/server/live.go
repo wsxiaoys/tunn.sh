@@ -104,7 +104,7 @@ func openLive(cfg Config, m *metrics.Metrics, exposeHostKey []byte) (live, error
 			EdgeID:   edgeID,
 			EdgeAddr: edgeAddr,
 		})
-		exposeEnabled := normalizeExposeDomain(cfg.ExposeDomain) != ""
+		exposeEnabled := expose.NormalizeDomain(cfg.ExposeDomain) != ""
 		if edgeAddr != "" {
 			// Streams from peer edges carry either node splices or forwarded
 			// public expose HTTP/WS/SSE requests.

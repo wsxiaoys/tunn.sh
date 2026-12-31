@@ -895,3 +895,131 @@ func TestNodeAddDeviceSelfEnrollRotatesMatchingHostKey(t *testing.T) {
 		t.Fatalf("ErrKeyTaken with matching HostKey = (%d, out=%q, err=%q)", codeT, outT, errT)
 	}
 }
+
+func TestConnectInviteAtomicHostKey(t *testing.T) {
+	t.Parallel()
+	h := newConnectHarness(t)
+	adminClient := dialSSH(t, h.addr, h.adminSigner)
+
+	type result struct {
+		out, stderr string
+		code        int
+	}
+
+	// 1. Ed25519 key via `connect --enroll-only --code` + `invite approve`:
+	//    Claim carries HostKey and approval sets Node.HostKey atomically in a single Room.Rev bump.
+	link1 := h.s.Pair.Create(h.room.ID, pair.KindNode)
+	t.Cleanup(link1.Cancel)
+	edSigner, edKey := mintSigner(t)
+	roomBefore1, _, _ := h.s.Mesh.Store.Room(h.room.ID)
+	done1 := make(chan result, 1)
+	go func() {
+		o, e, cd := runSSH(t, dialSSH(t, h.addr, edSigner), "connect --enroll-only --code "+link1.Secret+" --name atomic-box")
+		done1 <- result{o, e, cd}
+	}()
+	claim1 := waitPendingClaim(t, link1, "atomic Ed25519 pending claim")
+	if claim1.HostKey != edKey {
+		t.Fatalf("Ed25519 Claim.HostKey = %q, want %q", claim1.HostKey, edKey)
+	}
+	if _, stderr, code := runSSH(t, adminClient, "invite approve "+link1.Secret+" --json"); code != 0 {
+		t.Fatalf("invite approve Ed25519 = (%d, %q)", code, stderr)
+	}
+	res1 := <-done1
+	if res1.code != 0 {
+		t.Fatalf("connect --enroll-only Ed25519 = %+v", res1)
+	}
+	roomAfter1, _, _ := h.s.Mesh.Store.Room(h.room.ID)
+	if roomAfter1.Rev != roomBefore1.Rev+1 {
+		t.Fatalf("Ed25519 atomic invite bumped Room.Rev %d -> %d, want single bump (+1)", roomBefore1.Rev, roomAfter1.Rev)
+	}
+	if nd, ok := roomAfter1.Node("atomic-box"); !ok || nd.HostKey != edKey || !nd.Restricted {
+		t.Fatalf("enrolled Ed25519 node = (%+v, %v), want HostKey=%q Restricted=true", nd, ok, edKey)
+	}
+
+	// 2. Non-Ed25519 (ECDSA P-256) key leaves Claim.HostKey and Node.HostKey empty.
+	link2 := h.s.Pair.Create(h.room.ID, pair.KindNode)
+	t.Cleanup(link2.Cancel)
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecSigner, err := gossh.NewSignerFromKey(ecPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecKey := store.KeyString(ecSigner.PublicKey())
+	done2 := make(chan result, 1)
+	go func() {
+		o, e, cd := runSSH(t, dialSSH(t, h.addr, ecSigner), "connect --enroll-only --code "+link2.Secret+" --name ecdsa-box")
+		done2 <- result{o, e, cd}
+	}()
+	claim2 := waitPendingClaim(t, link2, "ECDSA pending claim")
+	if claim2.HostKey != "" {
+		t.Fatalf("ECDSA Claim.HostKey = %q, want empty", claim2.HostKey)
+	}
+	if _, stderr, code := runSSH(t, adminClient, "invite approve "+link2.Secret+" --json"); code != 0 {
+		t.Fatalf("invite approve ECDSA = (%d, %q)", code, stderr)
+	}
+	res2 := <-done2
+	if res2.code != 0 {
+		t.Fatalf("connect --enroll-only ECDSA = %+v", res2)
+	}
+	if lr, ok, err := h.s.Mesh.Store.Lookup(ecKey); err != nil || !ok || !lr.IsNode() || lr.Node.HostKey != "" {
+		t.Fatalf("ECDSA Lookup = (%+v, %v, %v), want empty HostKey", lr, ok, err)
+	}
+
+	// 3. Invite approval MUST NOT turn on RotateMatchingHostKey: an existing node
+	//    sharing the same HostKey remains intact rather than being silently rotated.
+	dupSigner, dupKey := mintSigner(t)
+	legacyKey := testKey(t)
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, legacyKey, store.EnrollNodeOptions{
+		Name:    "legacy-same-hk",
+		HostKey: dupKey,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	link3 := h.s.Pair.Create(h.room.ID, pair.KindNode)
+	t.Cleanup(link3.Cancel)
+	done3 := make(chan result, 1)
+	go func() {
+		o, e, cd := runSSH(t, dialSSH(t, h.addr, dupSigner), "connect --enroll-only --code "+link3.Secret+" --name invite-same-hk")
+		done3 <- result{o, e, cd}
+	}()
+	_ = waitPendingClaim(t, link3, "same-hostkey pending claim")
+	if _, stderr, code := runSSH(t, adminClient, "invite approve "+link3.Secret+" --json"); code != 0 {
+		t.Fatalf("invite approve same-hostkey = (%d, %q)", code, stderr)
+	}
+	if res3 := <-done3; res3.code != 0 {
+		t.Fatalf("connect --enroll-only same-hostkey = %+v", res3)
+	}
+	if lr, ok, _ := h.s.Mesh.Store.Lookup(legacyKey); !ok || !lr.IsNode() || lr.Node.Name != "legacy-same-hk" {
+		t.Fatalf("legacy node was unexpectedly rotated by invite approve: (%+v, %v)", lr, ok)
+	}
+	if lr, ok, _ := h.s.Mesh.Store.Lookup(dupKey); !ok || !lr.IsNode() || lr.Node.Name != "invite-same-hk" || lr.Node.HostKey != dupKey {
+		t.Fatalf("new invite node = (%+v, %v), want invite-same-hk with HostKey", lr, ok)
+	}
+
+	// 4. Rolling-upgrade fallback: an older edge approving without reading Claim.HostKey
+	//    still gets HostKey backfilled by cmdInvite.
+	link4 := h.s.Pair.Create(h.room.ID, pair.KindNode)
+	t.Cleanup(link4.Cancel)
+	fbSigner, fbKey := mintSigner(t)
+	done4 := make(chan result, 1)
+	go func() {
+		o, e, cd := runSSH(t, dialSSH(t, h.addr, fbSigner), "connect --enroll-only --code "+link4.Secret+" --name fallback-box")
+		done4 <- result{o, e, cd}
+	}()
+	_ = waitPendingClaim(t, link4, "rolling-upgrade fallback pending claim")
+	if err := link4.Approve(func(c pair.Claim) (string, error) {
+		nd, err := h.s.Mesh.EnrollNode(h.room.ID, c.Key, store.EnrollNodeOptions{Name: c.Label})
+		return nd.Name, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if res4 := <-done4; res4.code != 0 {
+		t.Fatalf("connect --enroll-only fallback = %+v", res4)
+	}
+	if lr, ok, err := h.s.Mesh.Store.Lookup(fbKey); err != nil || !ok || !lr.IsNode() || lr.Node.HostKey != fbKey {
+		t.Fatalf("rolling-upgrade fallback Lookup = (%+v, %v, %v), want HostKey=%q", lr, ok, err, fbKey)
+	}
+}

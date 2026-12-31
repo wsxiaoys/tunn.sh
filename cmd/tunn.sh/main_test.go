@@ -698,7 +698,7 @@ func TestParseConfigExecUpstreams(t *testing.T) {
 			[]string{
 				"--rooms", "/tmp/rooms",
 				"--key", "/tmp/host_ed25519",
-				"--exec-upstreams", `{"now":{"url":"http://127.0.0.1:8092","caps":["oidc","touch"],"issuer":"https://now.example/"}}`,
+				"--exec-upstreams", `{"now":{"url":"http://127.0.0.1:8092/","caps":["oidc","touch"],"issuer":"https://now.example/"}}`,
 			},
 			mapEnv(nil),
 			&stderr,
@@ -746,6 +746,13 @@ func TestParseConfigExecUpstreams(t *testing.T) {
 		{name: "empty_url_object", raw: `{"ops":{"url":""}}`},
 		{name: "missing_url_object", raw: `{"ops":{}}`},
 		{name: "empty_url_shorthand", raw: `{"ops":""}`},
+		{name: "invalid_user_uppercase", raw: `{"Ops":"https://ops.example"}`},
+		{name: "invalid_user_dot", raw: `{"bad.dot":"https://ops.example"}`},
+		{name: "reserved_user_skills", raw: `{"skills":"https://ops.example"}`},
+		{name: "reserved_user_expose", raw: `{"expose":"https://ops.example"}`},
+		{name: "bad_url_scheme", raw: `{"ops":"ftp://ops.example"}`},
+		{name: "bad_url_path", raw: `{"ops":"https://ops.example/prefix"}`},
+		{name: "bad_url_query", raw: `{"ops":"https://ops.example?a=1"}`},
 	} {
 		t.Run("invalid_"+tc.name, func(t *testing.T) {
 			t.Parallel()
