@@ -184,9 +184,8 @@ func TestDirectLANTokenRoomScopeAndPublicRejection(t *testing.T) {
 	// 4. Probe with LAN token is answered with Pong. Use a fresh UDP socket so
 	// stray packets from the rejected/closed QUIC handshakes above cannot race
 	// the read, and skip any expected prflx spray Ping that handleProbe fires
-	// concurrently with the Pong. Re-send the Ping on a short cadence because
-	// Listener.Start launches readNonQUIC asynchronously and quic-go drops
-	// non-QUIC datagrams arriving before ReadNonQUICPacket arms its queue.
+	// concurrently with the Pong. Re-send the Ping on a short cadence in case
+	// loopback UDP drops a datagram under -race parallel load.
 	probePC, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

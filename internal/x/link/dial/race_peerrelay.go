@@ -409,7 +409,7 @@ func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time, stageDon
 // skipped (see peerRelayTargetTimeout) so an unreachable relay fails fast.
 // It returns true if at least one candidate dial was launched.
 func (r *runner) launchPeerRelayOpts(ctx context.Context, off link.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun, stage *stageTracker, deliver func(*attempt, *winner)) bool {
-	pub, err := parseHostKey(off.TargetHostKey)
+	pub, err := link.ParseEd25519HostKey(off.TargetHostKey)
 	if err != nil || off.VNI == 0 || off.VNI > link.GeneveMaxVNI || off.Token == "" || off.PunchToken == "" {
 		r.dbg("peer-relay %s: bad offer: %v", off.Name, err)
 		return false

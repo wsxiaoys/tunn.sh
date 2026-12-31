@@ -381,6 +381,17 @@ func (l *Listener) startQUIC(pc net.PacketConn) error {
 	}
 	l.quicLn = ln
 
+	// Arm quic.Transport's non-QUIC packet queue synchronously before returning.
+	// ListenEarly has already started the socket read loop, and quic-go's
+	// handleNonQUICPacket silently drops non-QUIC datagrams arriving before the
+	// first ReadNonQUICPacket call allocates its queue, so early STUN replies,
+	// PunchPings, or Geneve BindReqs arriving before Start schedules readNonQUIC
+	// would otherwise be lost. Arm ONLY l.quicTr (l.relayTr sits on virtual
+	// l.genevePC and never reads non-QUIC packets).
+	armCtx, armCancel := context.WithCancel(context.Background())
+	armCancel()
+	_, _, _ = l.quicTr.ReadNonQUICPacket(armCtx, nil)
+
 	// Second quic.Transport over the virtual Geneve PacketConn so relayed
 	// peers handshake tunn-direct/3 or tunn-exit/1 end-to-end with this
 	// listener (reusing the exact same v3 TLS config / 0-RTT ticket key and

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -12,9 +11,9 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/nacl/secretbox"
-)
 
-const ed25519HostKeyType = "ssh-ed25519"
+	"tunn.sh/internal/x/link"
+)
 
 // OpenAgentsBlob verifies, unseals, decrypts, and validates a node's sealed
 // AgentsBlob for the given roomID, pinned OpenSSH Ed25519 hostKey, and 32-byte
@@ -59,8 +58,8 @@ func OpenAgentsWithDecryptor(blob AgentsBlob, roomID, hostKey string, dec Recipi
 		return nil, false
 	}
 
-	hostPub, ok := parseEd25519HostKey(hostKey)
-	if !ok {
+	hostPub, err := link.ParseEd25519HostKey(hostKey)
+	if err != nil {
 		return nil, false
 	}
 
@@ -137,8 +136,8 @@ func OpenAlertWithDecryptor(env AlertEnvelope, roomID, hostKey string, dec Recip
 		return AlertPayload{}, false
 	}
 
-	hostPub, ok := parseEd25519HostKey(hostKey)
-	if !ok {
+	hostPub, err := link.ParseEd25519HostKey(hostKey)
+	if err != nil {
 		return AlertPayload{}, false
 	}
 
@@ -209,36 +208,6 @@ func selectWrappedDEK(keys map[string]string, fp string) (string, bool) {
 		return v, true
 	}
 	return "", false
-}
-
-// parseEd25519HostKey parses an OpenSSH authorized_keys line
-// (`ssh-ed25519 <base64> [comment]`) into its raw 32-byte Ed25519 public key.
-// Rejects key options, non-ed25519 key types, and malformed/extra wire bytes.
-func parseEd25519HostKey(hostKey string) (ed25519.PublicKey, bool) {
-	fields := strings.Fields(hostKey)
-	if len(fields) < 2 || fields[0] != ed25519HostKeyType {
-		return nil, false
-	}
-	wire, err := base64.StdEncoding.DecodeString(fields[1])
-	if err != nil {
-		return nil, false
-	}
-	// OpenSSH wire blob: uint32(11) || "ssh-ed25519" || uint32(32) || pub(32).
-	if len(wire) != 4+len(ed25519HostKeyType)+4+ed25519.PublicKeySize {
-		return nil, false
-	}
-	if binary.BigEndian.Uint32(wire[0:4]) != uint32(len(ed25519HostKeyType)) {
-		return nil, false
-	}
-	if string(wire[4:15]) != ed25519HostKeyType {
-		return nil, false
-	}
-	if binary.BigEndian.Uint32(wire[15:19]) != ed25519.PublicKeySize {
-		return nil, false
-	}
-	pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
-	copy(pub, wire[19:51])
-	return pub, true
 }
 
 func parseAndValidateAgentsPayload(plainBytes []byte) ([]Agent, bool) {

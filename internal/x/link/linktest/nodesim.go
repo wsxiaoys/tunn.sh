@@ -8,8 +8,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"io"
 	"math/big"
@@ -33,19 +31,13 @@ func TestHostKey(t *testing.T) ed25519.PrivateKey {
 }
 
 // AuthKeyLine renders priv's public key in authorized_keys form, the same value
-// the node returns as host_key and the caller pins. Encoded directly in RFC 4253
-// / RFC 8709 wire format so internal/x/link/linktest stays free of x/crypto/ssh.
+// the node returns as host_key and the caller pins.
 func AuthKeyLine(t *testing.T, priv ed25519.PrivateKey) string {
 	t.Helper()
-	pub := priv.Public().(ed25519.PublicKey)
-	const keyType = "ssh-ed25519"
-	wire := make([]byte, 4+len(keyType)+4+len(pub))
-	binary.BigEndian.PutUint32(wire[0:4], uint32(len(keyType)))
-	copy(wire[4:4+len(keyType)], keyType)
-	off := 4 + len(keyType)
-	binary.BigEndian.PutUint32(wire[off:off+4], uint32(len(pub)))
-	copy(wire[off+4:], pub)
-	return keyType + " " + base64.StdEncoding.EncodeToString(wire)
+	if len(priv) != ed25519.PrivateKeySize {
+		t.Fatalf("AuthKeyLine: invalid ed25519 private key length %d", len(priv))
+	}
+	return link.FormatEd25519HostKey(priv.Public().(ed25519.PublicKey))
 }
 
 // SelfSignedCert builds a TLS cert whose key is priv (ed25519), the same shape

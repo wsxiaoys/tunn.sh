@@ -346,3 +346,133 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 		return dl.admission.unauth.Load() == 0
 	})
 }
+
+// TestNewArmsNonQUICReaderBeforeStart proves listener.New (via startQUIC)
+// synchronously arms l.quicTr.ReadNonQUICPacket before returning. Without
+// synchronous arming, ListenEarly starts the UDP read loop before Start()
+// schedules readNonQUIC, so early STUN replies, PunchPings, or Geneve BindReqs
+// arriving right after New() are silently dropped by quic-go.
+func TestNewArmsNonQUICReaderBeforeStart(t *testing.T) {
+	t.Parallel()
+
+	t.Run("queued_before_start", func(t *testing.T) {
+		t.Parallel()
+		l, err := New(Config{
+			HostKey:       hostKey(t),
+			Stun:          StunConfig{Primary: "off"},
+			DisableMDNS:   true,
+			DisableResume: true,
+			Log:           io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer l.Close()
+
+		peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatalf("listen peer: %v", err)
+		}
+		defer peer.Close()
+
+		want := link.EncodePunchProbe(link.PunchKindPing, "arm-direct-read")
+		target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: l.Port()}
+		if _, err := peer.WriteToUDP(want, target); err != nil {
+			t.Fatalf("WriteToUDP: %v", err)
+		}
+		// Give quic-go's ListenEarly receive loop time to ingest the datagram
+		// while neither Start() nor any caller ReadNonQUICPacket is running.
+		time.Sleep(25 * time.Millisecond)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		buf := make([]byte, 256)
+		n, addr, err := l.quicTr.ReadNonQUICPacket(ctx, buf)
+		if err != nil {
+			t.Fatalf("ReadNonQUICPacket missed early non-QUIC datagram: %v", err)
+		}
+		if !bytes.Equal(buf[:n], want) {
+			t.Fatalf("ReadNonQUICPacket payload = %x, want %x", buf[:n], want)
+		}
+		if ua, ok := addr.(*net.UDPAddr); !ok || ua.Port != peer.LocalAddr().(*net.UDPAddr).Port {
+			t.Fatalf("ReadNonQUICPacket addr = %v, want peer %v", addr, peer.LocalAddr())
+		}
+	})
+
+	t.Run("pong_after_deferred_start", func(t *testing.T) {
+		t.Parallel()
+		l, err := New(Config{
+			HostKey:       hostKey(t),
+			Stun:          StunConfig{Primary: "off"},
+			DisableMDNS:   true,
+			DisableResume: true,
+			Log:           io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer l.Close()
+
+		const tok = "arm-before-start-tok"
+		l.tokens.add(tok)
+
+		peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatalf("listen peer: %v", err)
+		}
+		defer peer.Close()
+
+		pkt := link.EncodePunchProbe(link.PunchKindPing, tok)
+		target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: l.Port()}
+		if _, err := peer.WriteToUDP(pkt, target); err != nil {
+			t.Fatalf("WriteToUDP: %v", err)
+		}
+		// Let quic-go receive and queue the PunchPing before Start() runs.
+		time.Sleep(25 * time.Millisecond)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go l.Start(ctx)
+
+		deadline := time.Now().Add(2 * time.Second)
+		buf := make([]byte, 256)
+		for {
+			if err := peer.SetReadDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			n, _, err := peer.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("expected Pong for pre-Start PunchPing: %v", err)
+			}
+			got := buf[:n]
+			if !link.IsPunchProbe(got) || link.PunchToken(got) != tok {
+				continue
+			}
+			if link.PunchKind(got) == link.PunchKindPing {
+				continue // handleProbe may also fire a prflx spray Ping
+			}
+			if link.PunchKind(got) == link.PunchKindPong {
+				break
+			}
+		}
+	})
+}
+
+func TestFormatSSHAuthorizedEd25519Guard(t *testing.T) {
+	t.Parallel()
+	if got := formatSSHAuthorizedEd25519(nil); got != "" {
+		t.Fatalf("formatSSHAuthorizedEd25519(nil) = %q, want empty", got)
+	}
+	if got := formatSSHAuthorizedEd25519(ed25519.PrivateKey{1, 2, 3}); got != "" {
+		t.Fatalf("formatSSHAuthorizedEd25519(short) = %q, want empty", got)
+	}
+	priv := hostKey(t)
+	got := formatSSHAuthorizedEd25519(priv)
+	pub, err := link.ParseEd25519HostKey(got)
+	if err != nil {
+		t.Fatalf("ParseEd25519HostKey(%q): %v", got, err)
+	}
+	if !pub.Equal(priv.Public()) {
+		t.Fatalf("round-trip key mismatch")
+	}
+}

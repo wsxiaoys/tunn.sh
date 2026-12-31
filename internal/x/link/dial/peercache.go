@@ -130,7 +130,7 @@ func usablePeerCacheEntry(e peerCacheEntry) bool {
 	if !hasCandidateType(e.Candidates, "host") && !hasCandidateType(e.Candidates, "srflx") {
 		return false
 	}
-	if _, err := parseHostKey(e.HostKey); err != nil {
+	if _, err := link.ParseEd25519HostKey(e.HostKey); err != nil {
 		return false
 	}
 	return true

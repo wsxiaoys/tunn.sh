@@ -205,8 +205,7 @@ func writeMagicAndFrame(w io.Writer, typ byte, payload []byte) error {
 	buf[magicLen] = typ
 	binary.BigEndian.PutUint32(buf[magicLen+1:magicLen+5], uint32(len(payload)))
 	copy(buf[magicLen+5:], payload)
-	_, err := w.Write(buf)
-	return err
+	return writeAll(w, buf)
 }
 
 // readFrame reads one framed message, allocating the payload.

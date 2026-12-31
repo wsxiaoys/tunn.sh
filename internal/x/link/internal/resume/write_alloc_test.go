@@ -203,3 +203,57 @@ func BenchmarkWriteLoopData(b *testing.B) {
 	s.terminate(io.EOF)
 	<-doneLoop
 }
+
+type partialWriter struct {
+	maxChunk int
+	buf      bytes.Buffer
+	calls    int
+}
+
+func (p *partialWriter) Write(b []byte) (int, error) {
+	p.calls++
+	if p.maxChunk <= 0 {
+		return 0, nil
+	}
+	n := len(b)
+	if n > p.maxChunk {
+		n = p.maxChunk
+	}
+	p.buf.Write(b[:n])
+	return n, nil
+}
+
+func TestWriteMagicAndFrameShortWrites(t *testing.T) {
+	t.Parallel()
+	payload := []byte("hello-partial-handshake-payload")
+
+	t.Run("partial_writes_complete", func(t *testing.T) {
+		t.Parallel()
+		pw := &partialWriter{maxChunk: 3}
+		if err := writeMagicAndFrame(pw, frameOpen, payload); err != nil {
+			t.Fatalf("writeMagicAndFrame: %v", err)
+		}
+		if pw.calls < 2 {
+			t.Fatalf("expected multiple Write calls, got %d", pw.calls)
+		}
+		r := bytes.NewReader(pw.buf.Bytes())
+		if err := readMagic(r); err != nil {
+			t.Fatalf("readMagic: %v", err)
+		}
+		typ, got, err := readFrame(r)
+		if err != nil {
+			t.Fatalf("readFrame: %v", err)
+		}
+		if typ != frameOpen || !bytes.Equal(got, payload) {
+			t.Fatalf("got (typ=%d, payload=%q), want (%d, %q)", typ, got, frameOpen, payload)
+		}
+	})
+
+	t.Run("zero_progress_returns_short_write", func(t *testing.T) {
+		t.Parallel()
+		pw := &partialWriter{maxChunk: 0}
+		if err := writeMagicAndFrame(pw, frameOpen, payload); err != io.ErrShortWrite {
+			t.Fatalf("writeMagicAndFrame error = %v, want io.ErrShortWrite", err)
+		}
+	})
+}

@@ -242,14 +242,14 @@ func ValidPrflxAddr(from net.Addr) (netip.AddrPort, bool) {
 
 // ValidHostKey checks that hostKey is a valid ed25519 authorized_keys line.
 func ValidHostKey(hostKey string) error {
-	_, err := parseHostKey(hostKey)
+	_, err := link.ParseEd25519HostKey(hostKey)
 	return err
 }
 
 // HasCachedTicket reports whether the prober's shared TLS session-ticket cache
 // holds a resumable ticket for the node identified by hostKey.
 func (p *Prober) HasCachedTicket(hostKey string) bool {
-	pub, err := parseHostKey(hostKey)
+	pub, err := link.ParseEd25519HostKey(hostKey)
 	if err != nil {
 		return false
 	}
@@ -281,7 +281,7 @@ func (p *Prober) PeerRelayTargets(ctx context.Context, srflx *link.Candidate, of
 	offers = selectPeerRelayOffers(offers, nil)
 	var targets []ProbeTarget
 	for _, off := range offers {
-		pub, err := parseHostKey(off.TargetHostKey)
+		pub, err := link.ParseEd25519HostKey(off.TargetHostKey)
 		if err != nil || off.VNI == 0 || off.VNI > link.GeneveMaxVNI || off.Token == "" || off.PunchToken == "" {
 			continue
 		}
@@ -371,7 +371,7 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 		if tg.HostKey == "" {
 			return nil, errors.New("no direct transport")
 		}
-		pub, err := parseHostKey(tg.HostKey)
+		pub, err := link.ParseEd25519HostKey(tg.HostKey)
 		if err != nil {
 			return nil, fmt.Errorf("host key: %w", err)
 		}
@@ -385,7 +385,7 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 	}
 	tlsx := tg.tlsx
 	if tlsx == nil && tg.HostKey != "" {
-		pub, err := parseHostKey(tg.HostKey)
+		pub, err := link.ParseEd25519HostKey(tg.HostKey)
 		if err != nil {
 			return nil, fmt.Errorf("host key: %w", err)
 		}
