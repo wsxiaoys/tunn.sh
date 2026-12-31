@@ -350,6 +350,114 @@ func TestDialDiagInProcess(t *testing.T) {
 			t.Fatal("blocked Write did not unblock after diagSession.Close")
 		}
 	})
+
+	t.Run("eof_waits_for_stderr_drain", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			errb := &syncBuffer{}
+			stderrDone := make(chan struct{})
+			ds := &diagSession{
+				stdout:     strings.NewReader(""),
+				errb:       errb,
+				stderrDone: stderrDone,
+			}
+			readErrCh := make(chan error, 1)
+			go func() {
+				_, err := ds.Read(make([]byte, 16))
+				readErrCh <- err
+			}()
+			synctest.Wait()
+			select {
+			case err := <-readErrCh:
+				t.Fatalf("Read returned %v before stderr drain completed", err)
+			default:
+			}
+			_, _ = errb.Write([]byte("tunn.sh: node too old\n"))
+			close(stderrDone)
+			synctest.Wait()
+			select {
+			case err := <-readErrCh:
+				if err != io.EOF {
+					t.Fatalf("Read error = %v, want io.EOF", err)
+				}
+			default:
+				t.Fatal("Read remained blocked after stderr drain completed")
+			}
+			if r := ds.Reason(); r != "tunn.sh: node too old" {
+				t.Fatalf("Reason() = %q, want %q", r, "tunn.sh: node too old")
+			}
+		})
+	})
+
+	t.Run("close_waits_for_stderr_drain", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			errb := &syncBuffer{}
+			stderrDone := make(chan struct{})
+			ds := &diagSession{
+				errb:       errb,
+				stderrDone: stderrDone,
+			}
+			closeErrCh := make(chan error, 1)
+			go func() {
+				closeErrCh <- ds.Close()
+			}()
+			synctest.Wait()
+			select {
+			case err := <-closeErrCh:
+				t.Fatalf("Close returned %v before stderr drain completed", err)
+			default:
+			}
+			_, _ = errb.Write([]byte("tunn.sh: closed diag note\n"))
+			close(stderrDone)
+			synctest.Wait()
+			select {
+			case err := <-closeErrCh:
+				if err != nil {
+					t.Fatalf("Close error = %v, want nil", err)
+				}
+			default:
+				t.Fatal("Close remained blocked after stderr drain completed")
+			}
+			if r := ds.Reason(); r != "tunn.sh: closed diag note" {
+				t.Fatalf("Reason() = %q, want %q", r, "tunn.sh: closed diag note")
+			}
+		})
+	})
+
+	t.Run("immediate_stderr_refusal_reason", func(t *testing.T) {
+		t.Parallel()
+		addr, signer, _ := startDiagTestSSHServer(t, func(_ string, ch ssh.Channel) {
+			_, _ = io.WriteString(ch.Stderr(), "tunn.sh: node offline\n")
+		})
+		dataDir := t.TempDir()
+		tr := &Transport{
+			sshCmd: []string{"/nonexistent-ssh"},
+			relay:  addr,
+			target: "gpu.tunn",
+			port:   "22",
+			dialRelay: func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				opts.Signers = []ssh.Signer{signer}
+				opts.Mode = "off"
+				opts.DataDir = dataDir
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, os.ErrNotExist }
+				opts.UserHome = func() (string, error) { return dataDir, nil }
+				return sshresolve.DialRelaySSH(ctx, opts)
+			},
+		}
+		ds, err := tr.DialDiag(context.Background())
+		if err != nil {
+			t.Fatalf("DialDiag: %v", err)
+		}
+		defer ds.Close()
+		got, err := drain(t, ds, 5*time.Second)
+		if err != nil || got != "" {
+			t.Fatalf("read = (%q, %v), want empty EOF", got, err)
+		}
+		if r := ds.Reason(); r != "tunn.sh: node offline" {
+			t.Fatalf("Reason() = %q, want %q", r, "tunn.sh: node offline")
+		}
+	})
 }
 
 type blackholeWriteConn struct {

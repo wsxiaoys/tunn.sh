@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -3007,5 +3008,81 @@ func TestRelaySignalMuxDeadUnbindsAndPreservesSiblingDialRelay(t *testing.T) {
 			t.Fatalf("Resolve after mid-RPC signal EOF = (%+v, %v), want recovered-*", info, err)
 		}
 		assertStreamEcho(t, liveStream, "after-inflight\n")
+	})
+}
+
+// TestSessionDiagEOFDrainsStderr pins that sessionDiag.Read waits for the
+// stderr copier goroutine before returning io.EOF so Reason() immediately sees
+// the remote diagnostic message after a relay refusal or channel close.
+func TestSessionDiagEOFDrainsStderr(t *testing.T) {
+	t.Parallel()
+
+	t.Run("eof_waits_for_stderr_drain", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			errb := &syncBuffer{}
+			stderrDone := make(chan struct{})
+			ds := &sessionDiag{
+				stdout:     strings.NewReader(""),
+				errb:       errb,
+				stderrDone: stderrDone,
+			}
+			readErrCh := make(chan error, 1)
+			go func() {
+				_, err := ds.Read(make([]byte, 16))
+				readErrCh <- err
+			}()
+			synctest.Wait()
+			select {
+			case err := <-readErrCh:
+				t.Fatalf("Read returned %v before stderr drain completed", err)
+			default:
+			}
+			_, _ = errb.Write([]byte("tunn.sh: node too old\n"))
+			close(stderrDone)
+			synctest.Wait()
+			select {
+			case err := <-readErrCh:
+				if err != io.EOF {
+					t.Fatalf("Read error = %v, want io.EOF", err)
+				}
+			default:
+				t.Fatal("Read remained blocked after stderr drain completed")
+			}
+			if r := ds.Reason(); r != "tunn.sh: node too old" {
+				t.Fatalf("Reason() = %q, want %q", r, "tunn.sh: node too old")
+			}
+		})
+	})
+
+	t.Run("immediate_stderr_refusal_reason", func(t *testing.T) {
+		t.Parallel()
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
+				if r.WantReply {
+					_ = r.Reply(true, nil)
+				}
+				_, _ = io.WriteString(ch.Stderr(), "tunn.sh: node offline\n")
+				writeExitStatus0(ch)
+			},
+		})
+		pool := newTestPool(t)
+		client := NewRelayClient(srv.cfg(t, pool))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		ds, err := client.DialDiag(ctx)
+		if err != nil {
+			t.Fatalf("DialDiag: %v", err)
+		}
+		defer ds.Close()
+
+		got, err := io.ReadAll(ds)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("ReadAll = (%q, %v), want empty EOF", got, err)
+		}
+		if r := ds.Reason(); r != "tunn.sh: node offline" {
+			t.Fatalf("Reason() = %q, want %q", r, "tunn.sh: node offline")
+		}
 	})
 }
