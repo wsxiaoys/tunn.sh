@@ -26,6 +26,7 @@ internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
     var hardwareCallbackRegisterCalls: Int = 0
     var clearHardwareCallbackCalls: Int = 0
     val stoppedIds = mutableListOf<String>()
+    val setUpstreamDnsCalls = mutableListOf<Pair<String, String>>()
     val notifiedNetworkChangeIds = mutableListOf<String>()
     val setRewriteHostsCalls = mutableListOf<Pair<String, String>>()
 
@@ -56,6 +57,7 @@ internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
     var onSetExit: (id: String, nodeName: String) -> String = { _, _ -> """{"ok":true}""" }
     var onSetRoutePolicy: (id: String, policy: String) -> String = { _, _ -> """{"ok":true}""" }
     var onSetRewriteHosts: (id: String, originsJSON: String) -> String = { _, _ -> """{"ok":true}""" }
+    var onSetUpstreamDNS: (id: String, upstreamDNS: String) -> String = { _, _ -> """{"ok":true}""" }
     var onNotifyNetworkChange: (id: String) -> String = { """{"ok":true}""" }
     var onStatus: (id: String) -> String = { """{"ok":true}""" }
 
@@ -107,6 +109,11 @@ internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
     override fun setRewriteHosts(id: String, originsJSON: String): String {
         synchronized(setRewriteHostsCalls) { setRewriteHostsCalls.add(id to originsJSON) }
         return onSetRewriteHosts(id, originsJSON)
+    }
+
+    override fun setUpstreamDNS(id: String, upstreamDNS: String): String {
+        synchronized(setUpstreamDnsCalls) { setUpstreamDnsCalls.add(id to upstreamDNS) }
+        return onSetUpstreamDNS(id, upstreamDNS)
     }
 
     override fun notifyNetworkChange(id: String): String {

@@ -242,6 +242,12 @@ func c_tunn_tun_set_route_policy(
 @_silgen_name("tunn_tun_set_status_callback")
 func c_tunn_tun_set_status_callback(_ fn: TunnTunStatusCallback?)
 
+@_silgen_name("tunn_tun_set_upstream_dns")
+func c_tunn_tun_set_upstream_dns(
+  _ id: UnsafePointer<CChar>?,
+  _ upstreamDNS: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
 @_silgen_name("tunn_tun_start_json")
 func c_tunn_tun_start_json(
   _ fd: Int32,

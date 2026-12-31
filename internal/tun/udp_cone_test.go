@@ -1092,3 +1092,130 @@ func TestHandleTCPDNSRespectsDNSSemaphore(t *testing.T) {
 	}
 	_ = conn.Close()
 }
+
+func TestEngineResetDirectUDPRecreatesSocketAndClearsDNSHealth(t *testing.T) {
+	t.Parallel()
+
+	srv1 := startObservedUDPEcho(t, "udp4", "127.0.0.1:0", "s1:")
+	var listenCalls atomic.Int32
+
+	h := newTestHarness(t, Config{
+		Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		UDPIdleTimeout: 30 * time.Second,
+	})
+	h.engine.listenDirectUDPFn = func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error) {
+		listenCalls.Add(1)
+		return listenDirectUDP(ctx, network, protectFD)
+	}
+
+	// Seed a deprioritized DNS entry to verify ResetDirectUDP clears DNS health too.
+	h.engine.SetUpstreamDNS("192.0.2.1:53,192.0.2.2:53")
+	_, ep := h.engine.dns.effectiveUpstreamDNSServersWithEpoch()
+	h.engine.dns.recordUpstreamOutcome(ep, "192.0.2.2:53", []string{"192.0.2.1:53"})
+	if got := h.engine.dns.effectiveUpstreamDNSServers(); got[0] != "192.0.2.2:53" {
+		t.Fatalf("pre-reset DNS order = %v, want 192.0.2.2:53 first", got)
+	}
+
+	client := h.listenClientUDP4(t)
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if _, err := client.WriteTo([]byte("before-roam"), srv1.addr); err != nil {
+		t.Fatalf("WriteTo before roam: %v", err)
+	}
+	buf := make([]byte, 1024)
+	n, _, err := client.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom before roam: %v", err)
+	}
+	if string(buf[:n]) != "s1:before-roam" {
+		t.Fatalf("before-roam reply = %q, want %q", string(buf[:n]), "s1:before-roam")
+	}
+	peer1 := <-srv1.lastPeer
+	if st := h.engine.Stats(); st.ActiveUDP != 1 || st.TotalUDP != 1 {
+		t.Fatalf("pre-reset Stats = %+v, want ActiveUDP=1 TotalUDP=1", st)
+	}
+
+	// Simulate physical network roam: ResetDirectUDP closes the old cone socket
+	// and resets DNS deprioritization.
+	h.engine.ResetDirectUDP()
+
+	if got := h.engine.dns.effectiveUpstreamDNSServers(); got[0] != "192.0.2.1:53" {
+		t.Fatalf("post-reset DNS order = %v, want original 192.0.2.1:53 restored", got)
+	}
+	eventually(t, 2*time.Second, "old direct UDP session closed", func() bool {
+		return h.engine.Stats().ActiveUDP == 0 && len(h.engine.udpSem) == 0
+	})
+
+	// Next packet from the same client endpoint immediately binds a fresh UDP socket.
+	if _, err := client.WriteTo([]byte("after-roam"), srv1.addr); err != nil {
+		t.Fatalf("WriteTo after roam: %v", err)
+	}
+	n, _, err = client.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom after roam: %v", err)
+	}
+	if string(buf[:n]) != "s1:after-roam" {
+		t.Fatalf("after-roam reply = %q, want %q", string(buf[:n]), "s1:after-roam")
+	}
+	peer2 := <-srv1.lastPeer
+	if peer2.String() == peer1.String() {
+		t.Fatalf("expected fresh UDP socket after ResetDirectUDP, still got %s", peer2)
+	}
+	if listenCalls.Load() < 2 {
+		t.Fatalf("listenDirectUDPFn calls = %d, want >= 2", listenCalls.Load())
+	}
+	if st := h.engine.Stats(); st.ActiveUDP != 1 || st.TotalUDP != 2 {
+		t.Fatalf("post-roam Stats = %+v, want ActiveUDP=1 TotalUDP=2", st)
+	}
+}
+
+func TestEngineResetDirectUDPConcurrentRace(t *testing.T) {
+	t.Parallel()
+
+	srv := startObservedUDPEcho(t, "udp4", "127.0.0.1:0", "ok:")
+	h := newTestHarness(t, Config{
+		Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		UDPIdleTimeout: 10 * time.Second,
+	})
+
+	client := h.listenClientUDP4(t)
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			_, _ = client.WriteTo([]byte("ping"), srv.addr)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			h.engine.ResetDirectUDP()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	wg.Wait()
+
+	// Final reset must drain cleanly and allow a fresh packet through.
+	h.engine.ResetDirectUDP()
+	eventually(t, 2*time.Second, "udp sessions drained after stress", func() bool {
+		return h.engine.Stats().ActiveUDP == 0 && len(h.engine.udpSem) == 0
+	})
+
+	if _, err := client.WriteTo([]byte("final"), srv.addr); err != nil {
+		t.Fatalf("final WriteTo: %v", err)
+	}
+	buf := make([]byte, 1024)
+	for {
+		n, _, err := client.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("final ReadFrom: %v", err)
+		}
+		if string(buf[:n]) == "ok:final" {
+			break
+		}
+	}
+}

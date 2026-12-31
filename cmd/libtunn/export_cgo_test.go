@@ -127,6 +127,11 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
+		"tunn_tun_set_upstream_dns": func() string {
+			p := tunn_tun_set_upstream_dns(nil, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
 		"tunn_tun_set_default_interface": func() string {
 			p := tunn_tun_set_default_interface(nil, 0)
 			defer tunn_dial_free(p)

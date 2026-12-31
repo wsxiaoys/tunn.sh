@@ -66,6 +66,10 @@ private struct CFFIPacketTunnelEngine: TunnPacketTunnelEngine {
     consumeCString(c_tunn_tun_status(tunID))
   }
 
+  func setUpstreamDNS(tunID: String, upstreamDNS: String) -> String {
+    consumeCString(c_tunn_tun_set_upstream_dns(tunID, upstreamDNS))
+  }
+
   func setDefaultInterface(tunID: String, ifIndex: UInt32) -> String {
     consumeCString(c_tunn_tun_set_default_interface(tunID, ifIndex))
   }

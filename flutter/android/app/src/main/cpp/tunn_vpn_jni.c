@@ -594,6 +594,14 @@ Java_sh_tunn_app_TunnVpnNative_nativeSetRewriteHosts(JNIEnv *env, jobject thiz, 
 }
 
 JNIEXPORT jstring JNICALL
+Java_sh_tunn_app_TunnVpnNative_nativeSetUpstreamDNS(JNIEnv *env, jobject thiz, jstring j_id, jstring j_upstream_dns) {
+    (void)thiz;
+    return ensure_libtunn()
+        ? call_go_json_2s(env, g_ffi.tunn_tun_set_upstream_dns, j_id, j_upstream_dns)
+        : libtunn_unavailable_json(env);
+}
+
+JNIEXPORT jstring JNICALL
 Java_sh_tunn_app_TunnVpnNative_nativeNotifyNetworkChange(JNIEnv *env, jobject thiz, jstring j_id) {
     (void)thiz;
     return ensure_libtunn()

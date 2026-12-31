@@ -25,6 +25,7 @@ const (
 	realIPCacheTTL             = 10 * time.Minute
 	realIPCacheLimit           = 4096
 	dnsUpstreamWait            = 5 * time.Second
+	dnsUpstreamCooldownTTL     = 30 * time.Second
 	dnsUDPHedgeInterval        = 500 * time.Millisecond
 	dnsUDPHedgeMaxWait         = 1000 * time.Millisecond
 	dnsUDPMaxAttempts          = 4
@@ -318,22 +319,27 @@ type parsedDNSQuery struct {
 }
 
 type dnsHandler struct {
-	router            *exitroute.Router
-	fakeIPs           *fakeIPPool
-	realIPs           *realIPCache
-	upstreamDNS       string
-	upstreamDNSList   []string
-	dnsAddr           netip.Addr
-	localAddr         netip.Addr
-	upstreamSem       chan struct{}
-	protectFD         func(int) error
-	exitActive        func() bool
-	queries           *atomic.Uint64
-	fakeAllocs        *atomic.Uint64
-	logf              func(string, ...any)
-	udpHedgeInterval  time.Duration
-	listenDirectUDPFn func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error)
-	dialDirectTCPFn   func(ctx context.Context, addr string, protectFD func(int) error) (net.Conn, error)
+	router              *exitroute.Router
+	fakeIPs             *fakeIPPool
+	realIPs             *realIPCache
+	upstreamMu          sync.RWMutex
+	upstreamDNS         string
+	upstreamDNSList     []string
+	upstreamEpoch       uint64
+	deprioritized       map[string]time.Time
+	dnsAddr             netip.Addr
+	localAddr           netip.Addr
+	upstreamSem         chan struct{}
+	protectFD           func(int) error
+	exitActive          func() bool
+	queries             *atomic.Uint64
+	fakeAllocs          *atomic.Uint64
+	logf                func(string, ...any)
+	udpHedgeInterval    time.Duration
+	upstreamCooldownTTL time.Duration
+	nowFn               func() time.Time
+	listenDirectUDPFn   func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error)
+	dialDirectTCPFn     func(ctx context.Context, addr string, protectFD func(int) error) (net.Conn, error)
 }
 
 func (h *dnsHandler) log(format string, args ...any) {
@@ -529,13 +535,111 @@ func (h *dnsHandler) normalizeUpstreamEntry(raw string) (string, bool) {
 	return entry, true
 }
 
+func (h *dnsHandler) now() time.Time {
+	if h != nil && h.nowFn != nil {
+		return h.nowFn()
+	}
+	return time.Now()
+}
+
+func (h *dnsHandler) cooldownTTL() time.Duration {
+	if h != nil && h.upstreamCooldownTTL > 0 {
+		return h.upstreamCooldownTTL
+	}
+	return dnsUpstreamCooldownTTL
+}
+
+func (h *dnsHandler) SetUpstreamDNS(raw string) {
+	if h == nil {
+		return
+	}
+	h.upstreamMu.Lock()
+	h.upstreamDNS = strings.TrimSpace(raw)
+	h.upstreamDNSList = nil
+	h.upstreamEpoch++
+	clear(h.deprioritized)
+	h.upstreamMu.Unlock()
+}
+
+func (h *dnsHandler) ResetUpstreamHealth() {
+	if h == nil {
+		return
+	}
+	h.upstreamMu.Lock()
+	h.upstreamEpoch++
+	clear(h.deprioritized)
+	h.upstreamMu.Unlock()
+}
+
+func (h *dnsHandler) recordUpstreamOutcome(epoch uint64, winner string, failed []string) {
+	if h == nil {
+		return
+	}
+	now := h.now()
+	if len(failed) == 0 {
+		h.upstreamMu.RLock()
+		stale := h.upstreamEpoch != epoch
+		_, wasDep := h.deprioritized[winner]
+		h.upstreamMu.RUnlock()
+		if stale || !wasDep {
+			return
+		}
+		h.upstreamMu.Lock()
+		if h.upstreamEpoch == epoch {
+			delete(h.deprioritized, winner)
+		}
+		h.upstreamMu.Unlock()
+		return
+	}
+	exp := now.Add(h.cooldownTTL())
+	h.upstreamMu.Lock()
+	if h.upstreamEpoch == epoch {
+		if h.deprioritized == nil {
+			h.deprioritized = make(map[string]time.Time, len(failed))
+		}
+		for srv, prevExp := range h.deprioritized {
+			if !now.Before(prevExp) {
+				delete(h.deprioritized, srv)
+			}
+		}
+		delete(h.deprioritized, winner)
+		for _, srv := range failed {
+			if srv != "" && srv != winner {
+				h.deprioritized[srv] = exp
+			}
+		}
+	}
+	h.upstreamMu.Unlock()
+}
+
 func (h *dnsHandler) effectiveUpstreamDNSServers() []string {
-	var rawEntries []string
+	servers, _ := h.effectiveUpstreamDNSServersWithEpoch()
+	return servers
+}
+
+func (h *dnsHandler) effectiveUpstreamDNSServersWithEpoch() ([]string, uint64) {
+	var (
+		rawEntries  []string
+		epoch       uint64
+		depSnapshot map[string]struct{}
+	)
 	if h != nil {
+		now := h.now()
+		h.upstreamMu.RLock()
+		epoch = h.upstreamEpoch
 		if h.upstreamDNS != "" {
 			rawEntries = append(rawEntries, strings.Split(h.upstreamDNS, ",")...)
 		}
 		rawEntries = append(rawEntries, h.upstreamDNSList...)
+		for srv, exp := range h.deprioritized {
+			if now.Before(exp) {
+				if depSnapshot == nil {
+					depSnapshot = make(map[string]struct{}, len(h.deprioritized))
+				}
+				depSnapshot[srv] = struct{}{}
+			}
+		}
+		h.upstreamMu.RUnlock()
 	}
 
 	appendDefaults := false
@@ -570,7 +674,20 @@ func (h *dnsHandler) effectiveUpstreamDNSServers() []string {
 			}
 		}
 	}
-	return out
+
+	if len(depSnapshot) > 0 && len(out) > 1 {
+		healthy := make([]string, 0, len(out))
+		demoted := make([]string, 0, len(depSnapshot))
+		for _, srv := range out {
+			if _, isDep := depSnapshot[srv]; isDep {
+				demoted = append(demoted, srv)
+			} else {
+				healthy = append(healthy, srv)
+			}
+		}
+		out = append(healthy, demoted...)
+	}
+	return out, epoch
 }
 
 func (h *dnsHandler) effectiveUpstreamDNS() string {
@@ -691,7 +808,7 @@ func tcpAttemptContext(ctx context.Context, remaining int) (context.Context, con
 }
 
 func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte, error) {
-	servers := h.effectiveUpstreamDNSServers()
+	servers, epoch := h.effectiveUpstreamDNSServersWithEpoch()
 	if len(servers) == 0 {
 		return nil, errors.New("tun: no upstream DNS servers configured")
 	}
@@ -726,6 +843,7 @@ func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte
 	}
 	resCh := make(chan udpAttemptResult, maxAttempts)
 	syncFailed := make([]bool, len(servers))
+	failed := make([]bool, len(servers))
 
 	launchServer := func(serverIdx int) {
 		srv := servers[serverIdx]
@@ -798,14 +916,26 @@ func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte
 			inFlight--
 			if res.err == nil {
 				if !isFailoverDNSRCode(res.resp) {
+					var demote []string
+					for i := 0; i < len(servers); i++ {
+						if i == res.serverIdx {
+							continue
+						}
+						if failed[i] || i < res.serverIdx {
+							demote = append(demote, servers[i])
+						}
+					}
+					h.recordUpstreamOutcome(epoch, servers[res.serverIdx], demote)
 					return res.resp, nil
 				}
 				if fallbackResp == nil {
 					fallbackResp = res.resp
 				}
+				failed[res.serverIdx] = true
 				syncFailed[res.serverIdx] = true
 			} else {
 				lastErr = res.err
+				failed[res.serverIdx] = true
 				if res.elapsed < syncFailThreshold {
 					syncFailed[res.serverIdx] = true
 				}
@@ -858,7 +988,7 @@ func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte
 }
 
 func (h *dnsHandler) forwardUpstreamTCP(ctx context.Context, raw []byte) ([]byte, error) {
-	servers := h.effectiveUpstreamDNSServers()
+	servers, epoch := h.effectiveUpstreamDNSServersWithEpoch()
 	if len(servers) == 0 {
 		return nil, errors.New("tun: no upstream DNS servers configured")
 	}
@@ -897,6 +1027,7 @@ func (h *dnsHandler) forwardUpstreamTCP(ctx context.Context, raw []byte) ([]byte
 			}
 			continue
 		}
+		h.recordUpstreamOutcome(epoch, srv, servers[:i])
 		return resp, nil
 	}
 	if fallbackResp != nil {

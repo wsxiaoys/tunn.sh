@@ -14,6 +14,7 @@ protocol TunnPacketTunnelEngine {
   func setRewriteHosts(tunID: String, originsJSON: String) -> String
   func updateNodes(tunID: String, nodesJSON: String) -> String
   func status(tunID: String) -> String
+  func setUpstreamDNS(tunID: String, upstreamDNS: String) -> String
   func setDefaultInterface(tunID: String, ifIndex: UInt32) -> String
   func notifyNetworkChange(tunID: String) -> String
   func configureDebugLog(dirPath: String, enabled: Bool) -> String
@@ -89,6 +90,7 @@ final class TunnPacketTunnelController {
   private(set) var tunID: String?
   private(set) var lastBoundInterfaceIndex: UInt32 = 0
   private(set) var lastLinkSignature: String?
+  private var lastSatisfiedLinkSignature: String?
   private(set) var lostConnectivitySinceLastActive: Bool = false
   private(set) var debugLogEnabled: Bool = false
   private(set) var startGeneration: UInt64 = 0
@@ -148,6 +150,7 @@ final class TunnPacketTunnelController {
     tunID = id
     lastBoundInterfaceIndex = initialInterfaceIndex ?? 0
     lastLinkSignature = nil
+    lastSatisfiedLinkSignature = nil
     lostConnectivitySinceLastActive = false
     onDebugLogStateChanged?(debugLogEnabled)
   }
@@ -159,6 +162,7 @@ final class TunnPacketTunnelController {
     tunID = nil
     lastBoundInterfaceIndex = 0
     lastLinkSignature = nil
+    lastSatisfiedLinkSignature = nil
     lostConnectivitySinceLastActive = false
     onDebugLogStateChanged?(debugLogEnabled)
     return previous
@@ -201,16 +205,34 @@ final class TunnPacketTunnelController {
     }
 
     if ifIndex != lastBoundInterfaceIndex {
+      let prevIfIndex = lastBoundInterfaceIndex
       lastBoundInterfaceIndex = ifIndex
       lastLinkSignature = normalizedSig
+      lastSatisfiedLinkSignature = normalizedSig
       lostConnectivitySinceLastActive = false
+      // Clear stale startup OS DNS back to policy defaults ONLY on an actual
+      // physical interface switch (prev != 0), BEFORE setDefaultInterface
+      // triggers Go's NotifyNetworkChange() -> RefreshDirectHosts().
+      if prevIfIndex != 0 {
+        _ = engine.setUpstreamDNS(tunID: id, upstreamDNS: "")
+      }
       _ = engine.setDefaultInterface(tunID: id, ifIndex: ifIndex)
       return .boundInterfaceChanged(ifIndex)
     }
 
     if lostConnectivitySinceLastActive {
+      let prevSatisfiedSig = lastSatisfiedLinkSignature
       lastLinkSignature = normalizedSig
+      if let nextSig = normalizedSig {
+        lastSatisfiedLinkSignature = nextSig
+      }
       lostConnectivitySinceLastActive = false
+      // Brief same-network offline->online recovery preserves valid startup OS
+      // resolvers; only clear when a distinct linkSignature confirms the
+      // underlying network actually changed across the offline gap.
+      if let prevSig = prevSatisfiedSig, let nextSig = normalizedSig, prevSig != nextSig {
+        _ = engine.setUpstreamDNS(tunID: id, upstreamDNS: "")
+      }
       _ = engine.notifyNetworkChange(tunID: id)
       return .notifiedNetworkChange
     }
@@ -219,11 +241,20 @@ final class TunnPacketTunnelController {
       if let prevSig = lastLinkSignature {
         if prevSig != nextSig {
           lastLinkSignature = nextSig
+          lastSatisfiedLinkSignature = nextSig
+          _ = engine.setUpstreamDNS(tunID: id, upstreamDNS: "")
           _ = engine.notifyNetworkChange(tunID: id)
           return .notifiedNetworkChange
         }
       } else {
         lastLinkSignature = nextSig
+        if let prevSatisfiedSig = lastSatisfiedLinkSignature, prevSatisfiedSig != nextSig {
+          lastSatisfiedLinkSignature = nextSig
+          _ = engine.setUpstreamDNS(tunID: id, upstreamDNS: "")
+          _ = engine.notifyNetworkChange(tunID: id)
+          return .notifiedNetworkChange
+        }
+        lastSatisfiedLinkSignature = nextSig
       }
     }
 

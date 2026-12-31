@@ -49,6 +49,7 @@ internal interface TunnVpnNativeApi {
     fun setExit(id: String, nodeName: String): String
     fun setRoutePolicy(id: String, policy: String): String
     fun setRewriteHosts(id: String, originsJSON: String): String
+    fun setUpstreamDNS(id: String, upstreamDNS: String): String = """{"ok":true}"""
     fun notifyNetworkChange(id: String): String = """{"ok":true}"""
     fun status(id: String): String
 }
@@ -152,6 +153,11 @@ object TunnVpnNative : TunnVpnNativeApi {
         return nativeSetRewriteHosts(id, originsJSON)
     }
 
+    override fun setUpstreamDNS(id: String, upstreamDNS: String): String {
+        if (!ensureLoaded()) return """{"error":"native VPN libraries unavailable"}"""
+        return nativeSetUpstreamDNS(id, upstreamDNS)
+    }
+
     override fun notifyNetworkChange(id: String): String {
         if (!ensureLoaded()) return """{"error":"native VPN libraries unavailable"}"""
         return nativeNotifyNetworkChange(id)
@@ -175,6 +181,7 @@ object TunnVpnNative : TunnVpnNativeApi {
     private external fun nativeSetExit(id: String, nodeName: String): String
     private external fun nativeSetRoutePolicy(id: String, policy: String): String
     private external fun nativeSetRewriteHosts(id: String, originsJSON: String): String
+    private external fun nativeSetUpstreamDNS(id: String, upstreamDNS: String): String
     private external fun nativeNotifyNetworkChange(id: String): String
     private external fun nativeStatus(id: String): String
 }

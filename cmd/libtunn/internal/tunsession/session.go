@@ -434,13 +434,31 @@ func (s *Session) SetRewriteHosts(origins []string) {
 	}
 }
 
-// NotifyNetworkChange refreshes direct-host bypass IPs, notifies the tnet
-// client of an underlying physical network change (resetting its scoped relay
-// and node pools without blocking), and resets the active exit transport
-// (keeping the selected exit node intact).
+// SetUpstreamDNS atomically replaces the TUN engine's upstream DNS server list
+// and resets any per-server cooldown state. An empty string reverts to the
+// routing policy's built-in dual-stack defaults.
+func (s *Session) SetUpstreamDNS(raw string) {
+	trimmed := strings.TrimSpace(raw)
+	label := trimmed
+	if label == "" {
+		label = "default"
+	}
+	sessionLogf(s.logw, "tun: set upstream dns=%s", label)
+	if eng := s.engine.Load(); eng != nil {
+		eng.SetUpstreamDNS(trimmed)
+	}
+}
+
+// NotifyNetworkChange resets active direct UDP cone sockets (so subsequent
+// datagrams immediately bind fresh sockets on the new physical interface),
+// refreshes direct-host bypass IPs, notifies the tnet client of an underlying
+// physical network change (resetting its scoped relay and node pools without
+// blocking), and resets the active exit transport (keeping the selected exit
+// node intact).
 func (s *Session) NotifyNetworkChange() {
 	sessionLogf(s.logw, "tun: notify network change")
 	if eng := s.engine.Load(); eng != nil {
+		eng.ResetDirectUDP()
 		eng.RefreshDirectHosts()
 	}
 	if s.client != nil {

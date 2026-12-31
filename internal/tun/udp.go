@@ -136,6 +136,8 @@ type udpSession interface {
 
 type directUDPSession struct {
 	key        directUDPKey
+	ctx        context.Context
+	cancel     context.CancelFunc
 	sendCh     chan udpOutboundPkt
 	lastActive atomic.Int64
 	removeOnce sync.Once
@@ -588,9 +590,12 @@ func (e *Engine) runUDPSessionIO(sessCtx context.Context, sessCancel context.Can
 	wg.Wait()
 }
 
-func newDirectUDPSession(key directUDPKey) *directUDPSession {
+func (e *Engine) newDirectUDPSession(key directUDPKey) *directUDPSession {
+	sessCtx, sessCancel := context.WithCancel(e.ctx)
 	return &directUDPSession{
 		key:        key,
+		ctx:        sessCtx,
+		cancel:     sessCancel,
 		sendCh:     make(chan udpOutboundPkt, udpSessionSendQueueSize),
 		fakeToReal: make(map[netip.Addr]netip.Addr),
 		realToFake: make(map[netip.AddrPort]netip.Addr),
@@ -599,42 +604,75 @@ func newDirectUDPSession(key directUDPKey) *directUDPSession {
 
 func (e *Engine) dispatchUDPDirect(srcIP netip.Addr, srcPort uint16, pkt udpOutboundPkt) bool {
 	key := directUDPKey{srcIP: srcIP, srcPort: srcPort, isV6: pkt.dstIP.Is6()}
-	return dispatchUDPSession(e, e.directUDPSessions, key, pkt, newDirectUDPSession, (*Engine).runDirectUDPSession)
+	return dispatchUDPSession(e, e.directUDPSessions, key, pkt, e.newDirectUDPSession, (*Engine).runDirectUDPSession)
+}
+
+// ResetDirectUDP closes all active direct UDP cone sessions so subsequent
+// datagrams immediately bind fresh sockets on the current physical interface.
+// It also clears any upstream DNS deprioritization cooldown state.
+func (e *Engine) ResetDirectUDP() {
+	if e == nil {
+		return
+	}
+	if e.dns != nil {
+		e.dns.ResetUpstreamHealth()
+	}
+	e.udpMu.Lock()
+	if len(e.directUDPSessions) == 0 {
+		e.udpMu.Unlock()
+		return
+	}
+	stale := make([]*directUDPSession, 0, len(e.directUDPSessions))
+	for k, sess := range e.directUDPSessions {
+		stale = append(stale, sess)
+		delete(e.directUDPSessions, k)
+	}
+	e.udpMu.Unlock()
+
+	for _, sess := range stale {
+		sess.cancel()
+	}
 }
 
 func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
 	defer func() {
+		sess.cancel()
 		removeUDPSession(e, e.directUDPSessions, sess.key, sess)
 		drainUDPSendCh(sess.sendCh)
 		<-e.udpSem
 	}()
+
+	if sess.ctx.Err() != nil {
+		return
+	}
 
 	network := "udp4"
 	if sess.key.isV6 {
 		network = "udp6"
 	}
 
-	sessCtx, sessCancel := context.WithCancel(e.ctx)
-	defer sessCancel()
-
 	listenFn := e.listenDirectUDPFn
 	if listenFn == nil {
 		listenFn = listenDirectUDP
 	}
-	pc, err := listenFn(sessCtx, network, e.cfg.ProtectFD)
+	pc, err := listenFn(sess.ctx, network, e.cfg.ProtectFD)
 	if err != nil {
-		if e.ctx.Err() == nil {
+		if sess.ctx.Err() == nil && e.ctx.Err() == nil {
 			e.logf("udp direct listen %s:%d failed: %v", sess.key.srcIP, sess.key.srcPort, err)
 		}
 		return
 	}
 	defer pc.Close()
 
-	e.runUDPSessionIO(sessCtx, sessCancel, sess.sendCh, &sess.lastActive, func() {
+	if sess.ctx.Err() != nil {
+		return
+	}
+
+	e.runUDPSessionIO(sess.ctx, sess.cancel, sess.sendCh, &sess.lastActive, func() {
 		removeUDPSession(e, e.directUDPSessions, sess.key, sess)
 		_ = pc.Close()
 	}, func(pkt udpOutboundPkt) bool {
-		return e.sendDirectUDPPacket(sessCtx, sess, pc, pkt)
+		return e.sendDirectUDPPacket(sess.ctx, sess, pc, pkt)
 	}, func() {
 		bp := udpCopyBufPool.Get().(*[]byte)
 		defer udpCopyBufPool.Put(bp)

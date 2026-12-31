@@ -567,6 +567,18 @@ func tunSetRewriteHosts(id, originsJSON string) string {
 	return okJSON()
 }
 
+// tunSetUpstreamDNS updates the running TUN engine's upstream DNS server list
+// after sanitizing rawCSV via sanitizeOSUpstreamDNS (an empty or unusable list
+// reverts to the routing policy's built-in dual-stack defaults).
+func tunSetUpstreamDNS(id, upstreamDNS string) string {
+	sess := lookupTUN(id)
+	if sess == nil {
+		return errorJSON(errUnknownTUN)
+	}
+	sess.SetUpstreamDNS(sanitizeOSUpstreamDNS(upstreamDNS))
+	return okJSON()
+}
+
 // tunSetDefaultInterface updates the Darwin InterfaceBinder physical interface
 // index (IP_BOUND_IF / IPV6_BOUND_IF) on the running TUN engine.
 func tunSetDefaultInterface(id string, ifIndex uint32) string {

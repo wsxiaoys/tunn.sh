@@ -341,7 +341,7 @@ internal object TunnVpnRuntime {
 
             val params = pending.params
             var pfdToClose: ParcelFileDescriptor? = null
-            val (parsed, initialPhysicalHandle) = try {
+            val (parsed, initialPhysicalHandle, initialUpstreamDNS) = try {
                 if (!nativeApi.registerProtect(service)) {
                     failPendingStart(service, pending, "Failed to register Android VPN protect callback.")
                     return@runOnWorker
@@ -406,7 +406,7 @@ internal object TunnVpnRuntime {
                     keyPEM = params.keyPEM,
                     configJSON = configJSON,
                 )
-                TunnVpnJson.parseReply(rawResult) to initialPhysicalHandle
+                Triple(TunnVpnJson.parseReply(rawResult), initialPhysicalHandle, upstreamDNS)
             } catch (t: Throwable) {
                 Log.e(TAG, "Unexpected error while starting Android VPN", t)
                 pfdToClose?.let { runCatching { it.close() } }
@@ -460,7 +460,7 @@ internal object TunnVpnRuntime {
             postMain {
                 val (active, currentExit) = activeNotificationState(service, pending.generation)
                 if (active) {
-                    service.startNetworkMonitor(initialPhysicalHandle)
+                    service.startNetworkMonitor(initialPhysicalHandle, initialUpstreamDNS)
                     service.updateNotification(currentExit)
                 }
             }
@@ -605,7 +605,7 @@ internal object TunnVpnRuntime {
         disconnectedSnap?.let { emitSnapshot(it) }
     }
 
-    internal fun onPhysicalNetworkChanged() {
+    internal fun onPhysicalNetworkChanged(upstreamDns: String = "") {
         val tunId = synchronized(lock) {
             if (status == TunnVpnStatus.CONNECTED) activeTunId else null
         } ?: return
@@ -614,7 +614,24 @@ internal object TunnVpnRuntime {
                 status == TunnVpnStatus.CONNECTED && activeTunId == tunId
             }
             if (!stillActive) return@runOnWorker
+            // Push the new physical network's DNS BEFORE notifyNetworkChange so
+            // RefreshDirectHosts() and relay/exit reconnect immediately resolve
+            // against the new network's resolvers (or policy defaults).
+            runCatching { nativeApi.setUpstreamDNS(tunId, upstreamDns) }
             runCatching { nativeApi.notifyNetworkChange(tunId) }
+        }
+    }
+
+    internal fun onUpstreamDnsChanged(upstreamDns: String) {
+        val tunId = synchronized(lock) {
+            if (status == TunnVpnStatus.CONNECTED) activeTunId else null
+        } ?: return
+        runOnWorker {
+            val stillActive = synchronized(lock) {
+                status == TunnVpnStatus.CONNECTED && activeTunId == tunId
+            }
+            if (!stillActive) return@runOnWorker
+            runCatching { nativeApi.setUpstreamDNS(tunId, upstreamDns) }
         }
     }
 

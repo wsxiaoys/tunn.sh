@@ -353,6 +353,17 @@ func (e *Engine) seedDirectHosts(hosts []string) {
 	}
 }
 
+// SetUpstreamDNS atomically replaces the engine's upstream DNS server list
+// (reusing the same CSV parsing and default-fallback rules as Config.UpstreamDNS)
+// and clears any per-server cooldown state. An empty string reverts to the
+// routing policy's built-in dual-stack defaults.
+func (e *Engine) SetUpstreamDNS(raw string) {
+	if e == nil || e.dns == nil {
+		return
+	}
+	e.dns.SetUpstreamDNS(raw)
+}
+
 // SetRoutePolicy atomically updates the routing policy without restarting Engine.
 func (e *Engine) SetRoutePolicy(p exitroute.Policy) {
 	if e == nil || e.router == nil {
