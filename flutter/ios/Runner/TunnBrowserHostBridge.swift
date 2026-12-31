@@ -111,12 +111,7 @@ extension TunnBrowserPlatformView {
         details: nil
       )
     }
-    // An explicit navigation to a new URL starts with a fresh WebContent
-    // termination reload budget so an earlier crash loop on another page does
-    // not suppress automatic recovery here.
-    terminationReloadGuard.reset()
-    lastRequestedURL = urlString
-    webView.load(URLRequest(url: url))
+    routeLoadURL(url, urlString: urlString, resetReloadGuard: true)
   }
 
   func goBack() {
@@ -195,29 +190,38 @@ extension TunnBrowserPlatformView {
 
   @MainActor
   func updateProxy(proxy: BridgeBrowserProxyConfig) throws {
-    let trimmedHost = proxy.host.trimmingCharacters(in: .whitespacesAndNewlines)
-    // An empty host with port 0 clears WKWebsiteDataStore's proxy
-    // configuration so traffic flows directly through the OS stack (used when
-    // System VPN mode is active and handles routing at L3).
-    if trimmedHost.isEmpty && proxy.port == 0 {
-      dataStore.proxyConfigurations = []
-      return
-    }
-    // The room's SOCKS5 engine re-bound its loopback listener on a foreground
-    // resume and the port may have changed; re-point this view at the new
-    // endpoint. WebKit reads the proxy when a load starts, so the new port
-    // takes effect on the next navigation (or reload).
-    guard let proxyConfig = BrowserProxyConfig.socksProxy(
-      host: trimmedHost,
-      portNumber: Int(proxy.port)
-    ) else {
+    guard let portNumber = Int(exactly: proxy.port) else {
       throw BrowserBridgeError(
         code: "bad-proxy",
         message: "updateProxy needs a valid host and port.",
         details: nil
       )
     }
-    dataStore.proxyConfigurations = [proxyConfig]
+    switch BrowserProxyConfig.proxyDecision(host: proxy.host, portNumber: portNumber) {
+    case .direct:
+      // An empty host with port 0 clears WKWebsiteDataStore's proxy
+      // configuration so traffic flows directly through the OS stack (used when
+      // System VPN mode is active and handles routing at L3).
+      dataStore.proxyConfigurations = []
+      isProxyReady = true
+      flushPendingLoadIfReady()
+    case .proxy(let proxyConfig):
+      // The room's SOCKS5 engine re-bound its loopback listener on a foreground
+      // resume and the port may have changed; re-point this view at the new
+      // endpoint. WebKit reads the proxy when a load starts, so the new port
+      // takes effect on the next navigation (or reload).
+      dataStore.proxyConfigurations = [proxyConfig]
+      isProxyReady = true
+      flushPendingLoadIfReady()
+    case .invalid:
+      // Reject malformed proxy updates without clearing or modifying the shared
+      // WKWebsiteDataStore.default().proxyConfigurations.
+      throw BrowserBridgeError(
+        code: "bad-proxy",
+        message: "updateProxy needs a valid host and port.",
+        details: nil
+      )
+    }
   }
 
   @MainActor

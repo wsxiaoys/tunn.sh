@@ -170,12 +170,22 @@ class TunnBrowserHostBridgeTest {
         assertEquals(emptyList<String>(), target.requestedUrls)
 
         bridge.loadUrl("https://workstation-a.tunn:8080/logs?follow=1")
-        assertEquals(listOf("https://workstation-a.tunn:8080/logs?follow=1"), target.requestedUrls)
+        // Valid external and blocked-scheme URLs must not throw bad-url; policy routing handles them.
+        bridge.loadUrl("mailto:dev@example.com")
+        bridge.loadUrl("file:///etc/hosts")
+        assertEquals(
+            listOf(
+                "https://workstation-a.tunn:8080/logs?follow=1",
+                "mailto:dev@example.com",
+                "file:///etc/hosts",
+            ),
+            target.requestedUrls,
+        )
 
         // Disposed target is a no-op even for invalid input.
         target.isDisposed = true
         bridge.loadUrl("")
-        assertEquals(1, target.requestedUrls.size)
+        assertEquals(3, target.requestedUrls.size)
     }
 
     @Test

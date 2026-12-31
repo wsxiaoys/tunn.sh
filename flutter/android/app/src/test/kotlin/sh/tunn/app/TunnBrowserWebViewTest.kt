@@ -540,6 +540,7 @@ class TunnBrowserWebViewTest {
         var lastReloadElapsedMs = 0L
         var lastRecordedUrl: String? = "https://example.com/crashy"
         val queuedUrls = mutableListOf<String>()
+        val openedExternal = mutableListOf<String>()
 
         val firstCrash = TunnBrowserPolicies.evaluateRenderProcessReload(
             nowElapsedMs = 1_000L,
@@ -566,7 +567,9 @@ class TunnBrowserWebViewTest {
         )
         assertFalse(suppressedCrash.shouldReload)
 
-        // External, blocked, and unparseable URLs must NOT reset the reload budget or lastRecordedUrl.
+        // External, blocked, and unparseable URLs must NOT reset the reload budget,
+        // overwrite lastRecordedUrl, or queue into requestLoadOrQueue; external URLs
+        // hand off immediately via openExternal and blocked URLs are silent no-ops.
         val nonResetCases = listOf(
             "mailto:dev@example.com" to BrowserSchemeDecision.OPEN_EXTERNALLY,
             "tel:+15551234567" to BrowserSchemeDecision.OPEN_EXTERNALLY,
@@ -586,13 +589,18 @@ class TunnBrowserWebViewTest {
                     lastRecordedUrl = allowedUrl
                 },
                 requestLoadOrQueue = queuedUrls::add,
+                openExternal = { uri -> openedExternal.add(uri.toString()) },
             )
             assertEquals("Unexpected decision for $url", expectedDecision, decision)
             assertEquals("Budget count must stay exhausted for $url", 2, consecutiveReloads)
             assertEquals("Budget timestamp must stay untouched for $url", 5_000L, lastReloadElapsedMs)
             assertEquals("https://example.com/crashy", lastRecordedUrl)
         }
-        assertEquals(nonResetCases.map { it.first }, queuedUrls)
+        assertTrue("External/blocked URLs must never enter requestLoadOrQueue", queuedUrls.isEmpty())
+        assertEquals(
+            listOf("mailto:dev@example.com", "tel:+15551234567", "sms:+15551234567"),
+            openedExternal,
+        )
         assertFalse(
             TunnBrowserPolicies.evaluateRenderProcessReload(
                 nowElapsedMs = 6_500L,
@@ -611,12 +619,14 @@ class TunnBrowserWebViewTest {
                 lastRecordedUrl = allowedUrl
             },
             requestLoadOrQueue = queuedUrls::add,
+            openExternal = { uri -> openedExternal.add(uri.toString()) },
         )
         assertEquals(BrowserSchemeDecision.ALLOW_IN_WEBVIEW, allowDecision)
         assertEquals(0, consecutiveReloads)
         assertEquals(0L, lastReloadElapsedMs)
         assertEquals("https://workstation-a.tunn:8080/fresh", lastRecordedUrl)
-        assertEquals("https://workstation-a.tunn:8080/fresh", queuedUrls.last())
+        assertEquals(listOf("https://workstation-a.tunn:8080/fresh"), queuedUrls)
+        assertEquals(3, openedExternal.size)
 
         // Recovery reload is allowed again immediately after navigating to the new page.
         val recoveredCrash = TunnBrowserPolicies.evaluateRenderProcessReload(
@@ -627,5 +637,135 @@ class TunnBrowserWebViewTest {
         assertTrue(recoveredCrash.shouldReload)
         assertEquals(1, recoveredCrash.nextConsecutiveReloads)
         assertEquals(7_000L, recoveredCrash.nextLastReloadElapsedMs)
+    }
+
+    @Test
+    fun handleRequestLoadUrlPreservesQueuedPendingLoadUrlWhileProxyNotReady() {
+        fun parseFake(url: String): Uri {
+            val uri = mock(Uri::class.java)
+            val scheme = url.substringBefore(":", missingDelimiterValue = "")
+            whenever(uri.scheme).thenReturn(scheme.ifEmpty { null })
+            whenever(uri.toString()).thenReturn(url)
+            return uri
+        }
+
+        val loadedUrls = mutableListOf<String>()
+        val openedExternal = mutableListOf<String>()
+        var completeProxyApply: (() -> Unit)? = null
+
+        val proxyController = TunnBrowserProxyController(
+            initialProxy = BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L),
+            isDisposed = { false },
+            onIssueLoad = loadedUrls::add,
+            isProxyOverrideSupported = { true },
+            setProxyOverride = { _, onApplied -> completeProxyApply = onApplied },
+            clearProxyOverride = { onApplied -> onApplied() },
+            logWarning = { _, _ -> },
+        )
+        proxyController.pendingLoadUrl = "https://workstation-a.tunn:8080/app"
+        proxyController.applyProxy()
+        assertFalse(proxyController.isProxyReady)
+
+        // External and blocked loadUrl calls must NOT clobber the queued https:// load.
+        var lastRecordedUrl = "https://workstation-a.tunn:8080/app"
+        assertEquals(
+            BrowserSchemeDecision.OPEN_EXTERNALLY,
+            TunnBrowserWebView.handleRequestLoadUrl(
+                url = "mailto:dev@example.com",
+                parseUri = ::parseFake,
+                onAllowInWebView = { lastRecordedUrl = it },
+                requestLoadOrQueue = proxyController::requestLoadOrQueue,
+                openExternal = { uri -> openedExternal.add(uri.toString()) },
+            ),
+        )
+        assertEquals(
+            BrowserSchemeDecision.BLOCK,
+            TunnBrowserWebView.handleRequestLoadUrl(
+                url = "file:///etc/hosts",
+                parseUri = ::parseFake,
+                onAllowInWebView = { lastRecordedUrl = it },
+                requestLoadOrQueue = proxyController::requestLoadOrQueue,
+                openExternal = { uri -> openedExternal.add(uri.toString()) },
+            ),
+        )
+
+        assertEquals(listOf("mailto:dev@example.com"), openedExternal)
+        assertEquals("https://workstation-a.tunn:8080/app", lastRecordedUrl)
+        assertEquals("https://workstation-a.tunn:8080/app", proxyController.pendingLoadUrl)
+        assertTrue(loadedUrls.isEmpty())
+
+        // Once proxy finishes applying, the original queued https:// URL flushes intact.
+        completeProxyApply!!.invoke()
+        assertTrue(proxyController.isProxyReady)
+        assertEquals(listOf("https://workstation-a.tunn:8080/app"), loadedUrls)
+    }
+
+    @Test
+    fun handleInitialUrlAndAllowedInWebViewInitialUrlEnforceSchemePolicy() {
+        fun parseFake(url: String): Uri {
+            val uri = mock(Uri::class.java)
+            val scheme = url.substringBefore(":", missingDelimiterValue = "")
+            whenever(uri.scheme).thenReturn(scheme.ifEmpty { null })
+            whenever(uri.toString()).thenReturn(url)
+            return uri
+        }
+
+        val allowed = mutableListOf<String>()
+        val external = mutableListOf<String>()
+
+        assertNull(TunnBrowserWebView.allowedInWebViewInitialUrl(null, ::parseFake))
+        assertNull(TunnBrowserWebView.allowedInWebViewInitialUrl("", ::parseFake))
+        assertNull(
+            TunnBrowserWebView.handleInitialUrl(
+                url = null,
+                parseUri = ::parseFake,
+                onAllowInWebView = allowed::add,
+                openExternal = { external.add(it.toString()) },
+            ),
+        )
+
+        assertEquals(
+            "https://workstation-a.tunn:8080/home",
+            TunnBrowserWebView.allowedInWebViewInitialUrl("https://workstation-a.tunn:8080/home", ::parseFake),
+        )
+        assertEquals(
+            BrowserSchemeDecision.ALLOW_IN_WEBVIEW,
+            TunnBrowserWebView.handleInitialUrl(
+                url = "https://workstation-a.tunn:8080/home",
+                parseUri = ::parseFake,
+                onAllowInWebView = allowed::add,
+                openExternal = { external.add(it.toString()) },
+            ),
+        )
+        assertEquals(listOf("https://workstation-a.tunn:8080/home"), allowed)
+        assertTrue(external.isEmpty())
+
+        assertNull(TunnBrowserWebView.allowedInWebViewInitialUrl("mailto:dev@example.com", ::parseFake))
+        assertEquals(
+            BrowserSchemeDecision.OPEN_EXTERNALLY,
+            TunnBrowserWebView.handleInitialUrl(
+                url = "mailto:dev@example.com",
+                parseUri = ::parseFake,
+                onAllowInWebView = allowed::add,
+                openExternal = { external.add(it.toString()) },
+            ),
+        )
+        assertEquals(1, allowed.size)
+        assertEquals(listOf("mailto:dev@example.com"), external)
+
+        for (blocked in listOf("file:///etc/hosts", "ftp://example.com/a", "http://", "no-scheme")) {
+            assertNull("Expected $blocked excluded from pooled initialUrl", TunnBrowserWebView.allowedInWebViewInitialUrl(blocked, ::parseFake))
+            assertEquals(
+                BrowserSchemeDecision.BLOCK,
+                TunnBrowserWebView.handleInitialUrl(
+                    url = blocked,
+                    parseUri = ::parseFake,
+                    onAllowInWebView = allowed::add,
+                    openExternal = { external.add(it.toString()) },
+                ),
+            )
+        }
+        assertEquals(1, allowed.size)
+        assertEquals(1, external.size)
     }
 }
