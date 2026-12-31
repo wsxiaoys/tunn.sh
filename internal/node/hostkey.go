@@ -142,17 +142,16 @@ func Enroll(ctx context.Context, cfg Config, opts EnrollOptions) (EnrollResult, 
 	}
 	defer client.Close()
 
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
+	defer stop()
+
 	sess, err := client.NewSession()
 	if err != nil {
 		return EnrollResult{}, wrapEnrollErr("", err)
 	}
 	defer sess.Close()
-
-	stop := context.AfterFunc(ctx, func() {
-		_ = sess.Close()
-		_ = client.Close()
-	})
-	defer stop()
 
 	var stdout, errBuf bytes.Buffer
 	sess.Stdout = &stdout
@@ -264,24 +263,23 @@ func probeHostKeyEnrolled(ctx context.Context, cfg Config, hostKeyPath string) b
 	if err != nil {
 		return false
 	}
-	dialOpts := nodeRelayDialOptions(cfg, hostSigner, false, 10*time.Second, false)
+	dialOpts := nodeRelayDialOptions(cfg, hostSigner, false, 10*time.Second, true)
 	client, _, err := cfg.hooks.dial()(ctx, dialOpts)
 	if err != nil {
 		return false
 	}
 	defer client.Close()
 
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
+	defer stop()
+
 	sess, err := client.NewSession()
 	if err != nil {
 		return false
 	}
 	defer sess.Close()
-
-	stop := context.AfterFunc(ctx, func() {
-		_ = sess.Close()
-		_ = client.Close()
-	})
-	defer stop()
 
 	sess.Stdout = io.Discard
 	sess.Stderr = io.Discard

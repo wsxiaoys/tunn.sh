@@ -291,7 +291,7 @@ func TestOptionAHostKeyPolicy(t *testing.T) {
 				return home, nil
 			},
 			RunSSHG: func(context.Context, []string, string) ([]byte, error) {
-				return []byte("hostname tunn.sh\nport 22\nstricthostkeychecking ask\nuserknownhostsfile " + userKH + "\n"), nil
+				return []byte("hostname tunn.sh\nport 22\nstricthostkeychecking ask\nuserknownhostsfile \"" + userKH + "\"\n"), nil
 			},
 			DialTCP: func(ctx context.Context, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, "tcp", srv.addr)
@@ -335,7 +335,7 @@ func TestOptionAHostKeyPolicy(t *testing.T) {
 				return home, nil
 			},
 			RunSSHG: func(context.Context, []string, string) ([]byte, error) {
-				return []byte("hostname tunn.sh\nport 22\nstricthostkeychecking accept-new\nuserknownhostsfile " + userKH + "\n"), nil
+				return []byte("hostname tunn.sh\nport 22\nstricthostkeychecking accept-new\nuserknownhostsfile \"" + userKH + "\"\n"), nil
 			},
 			DialTCP: func(ctx context.Context, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, "tcp", srv.addr)
@@ -633,6 +633,57 @@ func TestOptionAHostKeyPolicy(t *testing.T) {
 		wantPrefix := "[relay.example]:" + port + " "
 		if !strings.HasPrefix(string(b), wantPrefix) {
 			t.Fatalf("relay_known_hosts = %q, want prefix %q", string(b), wantPrefix)
+		}
+	})
+
+	t.Run("h_cross_file_revoked_key_overrides_earlier_match", func(t *testing.T) {
+		t.Parallel()
+		hostKey := newTestEd25519Signer(t)
+		srv := startMiniSSHRelay(t, hostKey, clientKey.PublicKey())
+
+		home := t.TempDir()
+		dataDir := t.TempDir()
+		userKH := filepath.Join(home, ".ssh", "known_hosts")
+		globalKH := filepath.Join(home, "etc", "ssh_known_hosts")
+		if err := os.MkdirAll(filepath.Dir(userKH), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(globalKH), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		matchedLine := xknownhosts.Line([]string{"tunn.sh:22"}, hostKey.PublicKey()) + "\n"
+		if err := os.WriteFile(userKH, []byte(matchedLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		revokedLine := "@revoked " + matchedLine
+		if err := os.WriteFile(globalKH, []byte(revokedLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, err := DialRelaySSH(context.Background(), RelayDialOptions{
+			Relay:   "tunn.sh",
+			DataDir: dataDir,
+			Signers: []ssh.Signer{clientKey},
+			Mode:    "off",
+			UserHome: func() (string, error) {
+				return home, nil
+			},
+			RunSSHG: func(context.Context, []string, string) ([]byte, error) {
+				return []byte(
+					"hostname tunn.sh\nport 22\nstricthostkeychecking ask\n" +
+						"userknownhostsfile \"" + userKH + "\"\n" +
+						"globalknownhostsfile \"" + globalKH + "\"\n",
+				), nil
+			},
+			DialTCP: func(ctx context.Context, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", srv.addr)
+			},
+		})
+		if !errors.Is(err, ErrRelayHostKeyMismatch) {
+			t.Fatalf("err = %v, want ErrRelayHostKeyMismatch", err)
+		}
+		if !strings.Contains(err.Error(), "revoked") {
+			t.Fatalf("err = %v, want mention of revoked key", err)
 		}
 	})
 }

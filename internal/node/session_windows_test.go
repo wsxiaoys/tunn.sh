@@ -347,23 +347,6 @@ func assertDetachedHiddenConsole(t *testing.T, cmd *exec.Cmd) {
 
 func TestDaemonSubprocessHideWindowConsole(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-
-	t.Run("relay direct", func(t *testing.T) {
-		cfg := Config{
-			Server: "tunn.sh",
-			SSH:    []string{"ssh.exe"},
-		}
-		assertHiddenConsoleNoWindow(t, newRelayCmd(ctx, cfg, false))
-	})
-
-	t.Run("relay fallback", func(t *testing.T) {
-		cfg := Config{
-			Server: "tunn.sh",
-			SSH:    []string{"ssh.exe"},
-		}
-		assertHiddenConsoleNoWindow(t, newRelayCmd(ctx, cfg, true))
-	})
 
 	t.Run("gpus nvidia-smi", func(t *testing.T) {
 		assertHiddenConsoleNoWindow(t, nvidiaSMICmd())

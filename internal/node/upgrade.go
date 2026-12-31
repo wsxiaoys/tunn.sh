@@ -750,8 +750,12 @@ func downloadSelfStream(ctx context.Context, cfg Config) (io.ReadCloser, error) 
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
 	sess, err := client.NewSession()
 	if err != nil {
+		stop()
 		_ = client.Close()
 		return nil, err
 	}
@@ -759,14 +763,11 @@ func downloadSelfStream(ctx context.Context, cfg Config) (io.ReadCloser, error) 
 	sess.Stderr = &stderr
 	stdout, err := sess.StdoutPipe()
 	if err != nil {
+		stop()
 		_ = sess.Close()
 		_ = client.Close()
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() {
-		_ = sess.Close()
-		_ = client.Close()
-	})
 	if err := sess.Start("download " + runtime.GOOS + "/" + runtime.GOARCH); err != nil {
 		stop()
 		_ = sess.Close()

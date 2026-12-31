@@ -267,27 +267,27 @@ func ExpandSSHPathTokens(raw, home, host, port string) string {
 	if port == "" {
 		port = "22"
 	}
-	var b strings.Builder
-	rest := raw
-	switch {
-	case raw == "~":
+	if raw == "~" {
 		if home != "" {
 			return home
 		}
 		return raw
-	case strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`):
-		if home != "" {
-			b.WriteString(home)
-			b.WriteByte(filepath.Separator)
-			rest = filepath.FromSlash(strings.ReplaceAll(raw[2:], `\`, "/"))
-		} else {
-			b.WriteString(raw[:2])
-			rest = raw[2:]
-		}
 	}
-	for i := 0; i < len(rest); i++ {
-		if rest[i] == '%' && i+1 < len(rest) {
-			switch rest[i+1] {
+	if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) {
+		expandedRest := expandSSHPercentTokens(raw[2:], home, host, port)
+		if home != "" {
+			return filepath.Join(home, filepath.FromSlash(strings.ReplaceAll(expandedRest, `\`, "/")))
+		}
+		return raw[:2] + expandedRest
+	}
+	return expandSSHPercentTokens(raw, home, host, port)
+}
+
+func expandSSHPercentTokens(s, home, host, port string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+1 < len(s) {
+			switch s[i+1] {
 			case '%':
 				b.WriteByte('%')
 				i++
@@ -314,7 +314,7 @@ func ExpandSSHPathTokens(raw, home, host, port string) string {
 				continue
 			}
 		}
-		b.WriteByte(rest[i])
+		b.WriteByte(s[i])
 	}
 	return b.String()
 }

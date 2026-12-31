@@ -253,6 +253,7 @@ func formatMismatchError(addr string, presented ssh.PublicKey, ke *xknownhosts.K
 
 func verifyRelayHostKey(cfg relayHostKeyConfig, addr string, key ssh.PublicKey) error {
 	var (
+		matched           bool
 		firstMismatch     *xknownhosts.KeyError
 		firstMismatchPath string
 	)
@@ -268,13 +269,16 @@ func verifyRelayHostKey(cfg relayHostKeyConfig, addr string, key ssh.PublicKey) 
 		}
 		switch res {
 		case khMatched:
-			return nil
+			matched = true
 		case khMismatch:
 			if firstMismatch == nil {
 				firstMismatch = ke
 				firstMismatchPath = p
 			}
 		}
+	}
+	if matched {
+		return nil
 	}
 	if firstMismatch != nil {
 		return formatMismatchError(addr, key, firstMismatch, firstMismatchPath)
