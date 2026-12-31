@@ -34,6 +34,13 @@ func TestMain(m *testing.M) {
 	// configure bus.pingInterval/bus.pingTimeout directly on their bus instance.
 	pubsubPingInterval = 15 * time.Second
 	pubsubPingTimeout = 15 * time.Second
+	// Bound pubsub resubscribe backoff for tests so a test that closes and
+	// restarts miniredis (e.g. TestRedisResubscribeResyncsRoomCache) cannot
+	// race a short initial jitter draw against mr.Restart(), escalate the
+	// production 1s..30s exponential backoff while miniredis is closed, and
+	// sleep past its wait budget. Backoff growth itself is unit-tested with a
+	// deterministic clock in internal/redisretry.
+	resubscribePolicy = redisretry.Policy{Min: 25 * time.Millisecond, Max: 200 * time.Millisecond, Window: time.Minute}
 	os.Exit(m.Run())
 }
 
@@ -689,14 +696,24 @@ func TestRedisResubscribeResyncsRoomCache(t *testing.T) {
 	})
 
 	// Drop every connection, then change the room with no event published.
-	gen := b.Generation()
-	f.mr.Close()
-	waitFor(t, "b loses its subscription", func() bool { return b.Generation() > gen })
+	// Stage the new room bytes before closing and wake immediately on b.Watch()
+	// (closed by onUnsubscribed -> publishAll) instead of 5ms polling so
+	// f.mr.Restart() runs as soon as b has taken its cache out of service.
 	room.Rev++
 	room.Devices[0].Name = "changed-while-b-was-not-subscribed"
-	raw, _ := json.Marshal(room)
+	raw, err := json.Marshal(room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := b.Watch()
+	f.mr.Close()
 	f.mr.Set(roomKey, string(raw))
 	f.mr.HSet("tunn:rooms", f.room, strconv.FormatUint(room.Rev, 10))
+	select {
+	case <-watch:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for b to lose its subscription")
+	}
 	if err := f.mr.Restart(); err != nil {
 		t.Fatal(err)
 	}
@@ -706,7 +723,7 @@ func TestRedisResubscribeResyncsRoomCache(t *testing.T) {
 	// resynced can do.
 	select {
 	case <-resynced:
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("b did not resync its room cache after resubscribing")
 	}
 	if !fromRAM(room.Rev) {
