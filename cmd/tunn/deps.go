@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
@@ -37,6 +39,7 @@ type daemonDeps struct {
 	NewExitServer   func(cfg exit.MixedConfig) (*exit.MixedServer, error)
 	ExitListenAddr  func(port int) string
 	ExitDial        func(relay string, logw io.Writer) exit.DialFunc
+	NodeDialer      func(relay string, logw io.Writer, onBypassIP func(netip.Addr)) exitdial.NodeDialer
 	FetchRoomInfo   func(ctx context.Context, relay string) (roomInfo, error)
 	LocalNodeName   func() string
 	ApplyPAC        func(pacURL, statePath string) (sysproxy.ApplyResult, error)
@@ -90,6 +93,13 @@ func (d daemonDeps) resolve() daemonDeps {
 	}
 	if d.ExitDial == nil {
 		d.ExitDial = def.ExitDial
+	}
+	if d.NodeDialer == nil {
+		if def.NodeDialer != nil {
+			d.NodeDialer = def.NodeDialer
+		} else {
+			d.NodeDialer = newDesktopNodeDialer
+		}
 	}
 	if d.FetchRoomInfo == nil {
 		if def.FetchRoomInfo != nil {
@@ -271,6 +281,7 @@ func defaultCLIDeps() cliDeps {
 			RunNode:         node.Run,
 			RunSignal:       cli.RunSignalProxyPersistent,
 			NewProxyHandler: webproxy.NewHandler,
+			NodeDialer:      newDesktopNodeDialer,
 			NewExitServer:   exit.NewMixedServer,
 			ExitListenAddr:  defaultExitListenAddr,
 			LocalNodeName:   defaultLocalNodeName,

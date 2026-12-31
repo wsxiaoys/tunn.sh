@@ -10,7 +10,7 @@ import (
 func TestRecentOriginsLRU(t *testing.T) {
 	t.Parallel()
 
-	h, err := NewHandler(Config{Addr: "127.0.0.1:22879", spawn: (&fakeSpawner{}).spawn}, nil)
+	h, err := NewHandler(Config{Addr: "127.0.0.1:22879"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,8 +79,7 @@ func TestHandleHostRejectionAndRewriteRules(t *testing.T) {
 
 	var seen []HostRejection
 	h, err := NewHandler(Config{
-		Addr:  "127.0.0.1:22879",
-		spawn: (&fakeSpawner{}).spawn,
+		Addr: "127.0.0.1:22879",
 		OnHostRejected: func(hr HostRejection) string {
 			seen = append(seen, hr)
 			return "http://127.0.0.1:22879/?rewrite_prompt=abc123"
@@ -127,7 +126,7 @@ func TestHandleHostRejectionAndRewriteRules(t *testing.T) {
 	if got := nilH.HandleHostRejection(hr); got != "" {
 		t.Fatalf("nil handler returned %q", got)
 	}
-	noHookH, err := NewHandler(Config{Addr: "127.0.0.1:22879", spawn: (&fakeSpawner{}).spawn}, nil)
+	noHookH, err := NewHandler(Config{Addr: "127.0.0.1:22879"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

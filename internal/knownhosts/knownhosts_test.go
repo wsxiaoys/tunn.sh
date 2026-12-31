@@ -484,3 +484,53 @@ func TestEnsureBOMHandling(t *testing.T) {
 		})
 	}
 }
+
+func TestVerify(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := Path(dir)
+	pub1, line1 := genEd25519Key(t)
+	pub2, _ := genEd25519Key(t)
+
+	// Missing file -> ErrHostKeyUnknown without creating file.
+	if err := Verify(path, "gpu.tunn", "22", pub1); !errors.Is(err, ErrHostKeyUnknown) {
+		t.Fatalf("Verify(missing) = %v, want ErrHostKeyUnknown", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("Verify created missing file: stat err = %v", err)
+	}
+
+	// Pin pub1 for gpu.tunn.
+	if err := Ensure(path, "gpu.tunn", "22", line1); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+
+	// Matching key -> nil.
+	if err := Verify(path, "GPU.TUNN.", "", pub1); err != nil {
+		t.Fatalf("Verify(match) = %v, want nil", err)
+	}
+
+	// Mismatched key -> ErrHostKeyMismatch.
+	if err := Verify(path, "gpu.tunn", "22", pub2); !errors.Is(err, ErrHostKeyMismatch) {
+		t.Fatalf("Verify(mismatch) = %v, want ErrHostKeyMismatch", err)
+	}
+
+	// Different host not in file -> ErrHostKeyUnknown.
+	if err := Verify(path, "other.tunn", "22", pub1); !errors.Is(err, ErrHostKeyUnknown) {
+		t.Fatalf("Verify(other host) = %v, want ErrHostKeyUnknown", err)
+	}
+
+	// UTF-8 BOM file still verifies without mutating the file.
+	bomPath := filepath.Join(dir, "known_hosts_bom")
+	bomData := append(append([]byte(nil), utf8BOM...), []byte("gpu.tunn "+line1+"\n")...)
+	if err := os.WriteFile(bomPath, bomData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(bomPath, "gpu.tunn", "22", pub1); err != nil {
+		t.Fatalf("Verify(utf8 BOM) = %v, want nil", err)
+	}
+	after, err := os.ReadFile(bomPath)
+	if err != nil || !bytes.Equal(after, bomData) {
+		t.Fatalf("Verify(utf8 BOM) mutated file")
+	}
+}

@@ -136,8 +136,10 @@ func TestHandlerDialNodeIndependentOfWebEnabled(t *testing.T) {
 	}()
 
 	h, err := NewHandler(Config{
-		Addr:  "127.0.0.1:22879",
-		spawn: (&fakeSpawner{}).spawn,
+		Addr:              "127.0.0.1:22879",
+		Dialer:            newFakeNodeDialer(nil),
+		DialChannel:       loopbackDialChannel,
+		KeepaliveInterval: -1,
 	}, nil)
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)

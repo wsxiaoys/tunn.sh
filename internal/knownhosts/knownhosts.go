@@ -26,9 +26,13 @@ import (
 // FileName is the basename of the managed known_hosts file inside DataDir.
 const FileName = "known_hosts"
 
-// ErrHostKeyMismatch is returned by Ensure when path already pins a different
-// host key for the target. Ensure never overwrites a mismatched pin.
+// ErrHostKeyMismatch is returned by Ensure and Verify when path already pins a
+// different host key for the target. Ensure never overwrites a mismatched pin.
 var ErrHostKeyMismatch = errors.New("knownhosts: host key mismatch")
+
+// ErrHostKeyUnknown is returned by Verify when path does not exist or has no
+// pinned host key entry for the target.
+var ErrHostKeyUnknown = errors.New("knownhosts: host key unknown")
 
 var (
 	utf8BOM    = []byte{0xEF, 0xBB, 0xBF}
@@ -45,6 +49,97 @@ func Path(dataDir string) string {
 	return filepath.Join(dataDir, FileName)
 }
 
+func normalizeTargetAddr(target, port string) (string, error) {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(target), "."))
+	if !strings.HasSuffix(host, naming.TargetSuffix) {
+		return "", fmt.Errorf("knownhosts: invalid target %q", target)
+	}
+	name := strings.TrimSuffix(host, naming.TargetSuffix)
+	if !naming.ValidName(name) {
+		return "", fmt.Errorf("knownhosts: invalid target %q", target)
+	}
+
+	portNum := "22"
+	if p := strings.TrimSpace(port); p != "" && p != "22" {
+		n, err := strconv.ParseUint(p, 10, 16)
+		if err != nil || n == 0 || n > 65535 {
+			return "", fmt.Errorf("knownhosts: invalid port %q", port)
+		}
+		portNum = strconv.FormatUint(n, 10)
+	}
+	return net.JoinHostPort(host, portNum), nil
+}
+
+// Verify checks pub against an existing known_hosts file at path without
+// modifying it. It returns nil if a matching pin exists, ErrHostKeyMismatch if
+// path pins a different key for target:port, or ErrHostKeyUnknown if path does
+// not exist or has no pin for target:port.
+func Verify(path, target, port string, pub ssh.PublicKey) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("knownhosts: empty path")
+	}
+	if pub == nil {
+		return errors.New("knownhosts: nil public key")
+	}
+	addr, err := normalizeTargetAddr(target, port)
+	if err != nil {
+		return err
+	}
+
+	existing, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ErrHostKeyUnknown
+		}
+		return fmt.Errorf("knownhosts: read %s: %w", path, err)
+	}
+	if bytes.HasPrefix(existing, utf16LEBOM) || bytes.HasPrefix(existing, utf16BEBOM) {
+		return fmt.Errorf("knownhosts: %s uses unsupported UTF-16 encoding (BOM detected)", path)
+	}
+	hadUTF8BOM := bytes.HasPrefix(existing, utf8BOM)
+	if hadUTF8BOM {
+		existing = existing[len(utf8BOM):]
+	}
+	if len(bytes.TrimSpace(existing)) == 0 {
+		return ErrHostKeyUnknown
+	}
+
+	verifyPath := path
+	if hadUTF8BOM {
+		tmp, err := os.CreateTemp("", "known_hosts.verify-*.tmp")
+		if err != nil {
+			return fmt.Errorf("knownhosts: create temp for BOM verification: %w", err)
+		}
+		tmpName := tmp.Name()
+		defer os.Remove(tmpName)
+		if _, err := tmp.Write(existing); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("knownhosts: write temp for BOM verification: %w", err)
+		}
+		if err := tmp.Close(); err != nil {
+			return fmt.Errorf("knownhosts: close temp for BOM verification: %w", err)
+		}
+		verifyPath = tmpName
+	}
+
+	cb, err := xknownhosts.New(verifyPath)
+	if err != nil {
+		return fmt.Errorf("knownhosts: parse %s: %w", path, err)
+	}
+	err = cb(addr, &net.TCPAddr{}, pub)
+	if err == nil {
+		return nil
+	}
+	var ke *xknownhosts.KeyError
+	if errors.As(err, &ke) {
+		if len(ke.Want) > 0 {
+			return ErrHostKeyMismatch
+		}
+		return ErrHostKeyUnknown
+	}
+	return fmt.Errorf("knownhosts: verify %s: %w", addr, err)
+}
+
 // Ensure pins hostKey for target (a single-label "<node>.tunn" host) and port
 // in the OpenSSH known_hosts file at path.
 //
@@ -58,24 +153,10 @@ func Ensure(path, target, port, hostKey string) error {
 		return errors.New("knownhosts: empty path")
 	}
 
-	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(target), "."))
-	if !strings.HasSuffix(host, naming.TargetSuffix) {
-		return fmt.Errorf("knownhosts: invalid target %q", target)
+	addr, err := normalizeTargetAddr(target, port)
+	if err != nil {
+		return err
 	}
-	name := strings.TrimSuffix(host, naming.TargetSuffix)
-	if !naming.ValidName(name) {
-		return fmt.Errorf("knownhosts: invalid target %q", target)
-	}
-
-	portNum := "22"
-	if p := strings.TrimSpace(port); p != "" && p != "22" {
-		n, err := strconv.ParseUint(p, 10, 16)
-		if err != nil || n == 0 || n > 65535 {
-			return fmt.Errorf("knownhosts: invalid port %q", port)
-		}
-		portNum = strconv.FormatUint(n, 10)
-	}
-	addr := net.JoinHostPort(host, portNum)
 
 	pub, _, opts, rest, err := ssh.ParseAuthorizedKey([]byte(hostKey))
 	if err != nil {

@@ -1,25 +1,31 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/knownhosts"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/winconsole"
@@ -90,29 +96,202 @@ func newUpExitClientConfig(
 	}
 	return exitdial.NewExitClientConfig(exitdial.ExitClientOptions{
 		BuildDialConfig: func(dctx context.Context, target string) dial.Config {
-			sshCmd := sshresolve.ResolveTargetSSH(dctx, strings.Fields(os.Getenv("TUNN_SSH")), target)
-			dcfg := dial.Config{
-				Relay:          relay,
-				Target:         target,
-				Port:           "22",
-				Log:            logw,
-				OnPeerEndpoint: onBypassIP,
-				RelayTransport: cli.NewTransport(cli.TransportConfig{
-					Relay:      relay,
-					Target:     target,
-					Port:       "22",
-					SSH:        sshCmd,
-					HideWindow: true,
-				}),
-			}
-			device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
-			return dcfg
+			return buildDesktopDialConfig(dctx, relay, target, logw, onBypassIP, env.CacheDir(), env.StateDir())
 		},
 		SignerSource:  newDesktopExitSignerSource(relay),
 		SubscribeRoam: netmon.Subscribe,
 		Log:           logw,
 		LogPrefix:     "tunn up",
 	})
+}
+
+func buildDesktopDialConfig(
+	dctx context.Context,
+	relay, target string,
+	logw io.Writer,
+	onBypassIP func(netip.Addr),
+	cacheDir, stateDir string,
+) dial.Config {
+	sshCmd := sshresolve.ResolveTargetSSH(dctx, strings.Fields(os.Getenv("TUNN_SSH")), target)
+	dcfg := dial.Config{
+		Relay:          relay,
+		Target:         target,
+		Port:           "22",
+		Log:            logw,
+		OnPeerEndpoint: onBypassIP,
+		RelayTransport: cli.NewTransport(cli.TransportConfig{
+			Relay:      relay,
+			Target:     target,
+			Port:       "22",
+			SSH:        sshCmd,
+			HideWindow: true,
+		}),
+	}
+	device.ApplyDialEnv(&dcfg, cacheDir, stateDir)
+	return dcfg
+}
+
+type desktopNodeDialer struct {
+	relay      string
+	logw       io.Writer
+	onBypassIP func(netip.Addr)
+	dataDir    func() string
+	cacheDir   func() string
+	stateDir   func() string
+	userHome   func() (string, error)
+	signerDeps exitSignerDeps
+	buildDial  func(dctx context.Context, target string) dial.Config
+	dialFn     func(ctx context.Context, cfg dial.Config) (net.Conn, error)
+	ensureKH   func(path, target, port, hostKey string) error
+	verifyKH   func(path, target, port string, pub ssh.PublicKey) error
+}
+
+var _ exitdial.NodeDialer = (*desktopNodeDialer)(nil)
+
+func newDesktopNodeDialer(relay string, logw io.Writer, onBypassIP func(netip.Addr)) exitdial.NodeDialer {
+	if strings.TrimSpace(relay) == "" {
+		relay = upDefaultRelay
+	}
+	if logw == nil {
+		logw = io.Discard
+	}
+	d := &desktopNodeDialer{
+		relay:      relay,
+		logw:       logw,
+		onBypassIP: onBypassIP,
+		dataDir:    env.DataDir,
+		cacheDir:   env.CacheDir,
+		stateDir:   env.StateDir,
+		userHome:   os.UserHomeDir,
+		signerDeps: appDeps.ExitSigner,
+		dialFn:     dial.Dial,
+		ensureKH:   knownhosts.Ensure,
+		verifyKH:   knownhosts.Verify,
+	}
+	d.buildDial = func(dctx context.Context, target string) dial.Config {
+		return buildDesktopDialConfig(dctx, d.relay, target, d.logw, d.onBypassIP, d.cacheDir(), d.stateDir())
+	}
+	return d
+}
+
+func (d *desktopNodeDialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (*ssh.Client, func(), error) {
+	target := exitdial.NormalizeTarget(node)
+	dialCtx, dialCancel := context.WithTimeout(ctx, exitdial.DefaultNodeDialTimeout)
+	defer dialCancel()
+
+	dcfg := d.buildDial(dialCtx, target)
+	khPath := knownhosts.Path(d.dataDir())
+
+	var (
+		hkMu       sync.Mutex
+		learnedPub ssh.PublicKey
+		hkErr      error
+	)
+	dcfg.OnHostKey = func(hostKeyLine string) {
+		pub, _, opts, rest, err := ssh.ParseAuthorizedKey([]byte(hostKeyLine))
+		if err != nil || len(opts) > 0 || len(bytes.TrimSpace(rest)) > 0 || pub.Type() != ssh.KeyAlgoED25519 {
+			hkMu.Lock()
+			if hkErr == nil {
+				if err != nil {
+					hkErr = fmt.Errorf("webproxy: parse relay host key for %s: %w", target, err)
+				} else {
+					hkErr = fmt.Errorf("webproxy: invalid relay host key for %s", target)
+				}
+			}
+			hkMu.Unlock()
+			return
+		}
+		var ensureErr error
+		if khPath != "" {
+			ensureErr = d.ensureKH(khPath, target, "22", hostKeyLine)
+		}
+		hkMu.Lock()
+		if ensureErr != nil {
+			if hkErr == nil {
+				hkErr = ensureErr
+			}
+		} else if learnedPub == nil {
+			learnedPub = pub
+		}
+		hkMu.Unlock()
+	}
+
+	conn, err := d.dialFn(dialCtx, dcfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dial(relay=%s target=%s): %w", d.relay, target, err)
+	}
+	release := func() {
+		_ = conn.Close()
+	}
+
+	hkMu.Lock()
+	pinnedPub := learnedPub
+	pinErr := hkErr
+	hkMu.Unlock()
+	if hostKey == nil && pinErr != nil {
+		release()
+		return nil, nil, pinErr
+	}
+
+	signers, cleanupSigners, err := resolveDesktopTargetSignersWithDeps(dialCtx, d.relay, target, d.signerDeps)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	defer cleanupSigners()
+
+	expectedPub := hostKey
+	if expectedPub == nil {
+		expectedPub = pinnedPub
+	}
+
+	auth := &ssh.ClientConfig{
+		User:            "tunn",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signers...)},
+		HostKeyCallback: d.hostKeyCallback(target, khPath, expectedPub),
+	}
+	cl, err := exitdial.DialSSHConn(dialCtx, conn, target, auth, exitdial.DefaultNodeDialTimeout)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return cl, release, nil
+}
+
+func (d *desktopNodeDialer) hostKeyCallback(target, khPath string, expectedPub ssh.PublicKey) ssh.HostKeyCallback {
+	return func(_ string, _ net.Addr, presented ssh.PublicKey) error {
+		if expectedPub != nil {
+			if bytes.Equal(presented.Marshal(), expectedPub.Marshal()) {
+				return nil
+			}
+			return fmt.Errorf("%w: server key does not match pinned key for %s", knownhosts.ErrHostKeyMismatch, target)
+		}
+		// No relay host key learned (e.g. pure relay fallback): fail closed
+		// against managed known_hosts, checking ~/.ssh/known_hosts only when
+		// managed known_hosts has no pin for target.
+		if khPath != "" {
+			err := d.verifyKH(khPath, target, "22", presented)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, knownhosts.ErrHostKeyUnknown) {
+				return err
+			}
+		}
+		if d.userHome != nil {
+			if home, err := d.userHome(); err == nil && strings.TrimSpace(home) != "" {
+				userKH := filepath.Join(home, ".ssh", "known_hosts")
+				err := d.verifyKH(userKH, target, "22", presented)
+				if err == nil {
+					return nil
+				}
+				if errors.Is(err, knownhosts.ErrHostKeyMismatch) {
+					return err
+				}
+			}
+		}
+		return fmt.Errorf("%w: no pinned host key for %s", knownhosts.ErrHostKeyUnknown, target)
+	}
 }
 
 // fetchRoomNodesArgsFor builds the OpenSSH arguments for `ssh <relay> info --json`,
