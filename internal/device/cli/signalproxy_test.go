@@ -1047,21 +1047,18 @@ func TestSignalClientRetireNonStaleReturnsPromptly(t *testing.T) {
 		write(proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
 	})
 
-	// Derive cutoff from socket mtime and wait past it before starting the mux
-	// so fi.ModTime().Before(before) is true while p.started > before without
-	// os.Chtimes (which fails on Windows AF_UNIX reparse points).
+	// Derive cutoff from socket mtime so !fi.ModTime().After(before) passes the
+	// client pre-check and reaches the mux, while the mux clock strictly
+	// postdates before without sleeping or using os.Chtimes (which fails on
+	// Windows AF_UNIX reparse points).
 	fi, err := os.Stat(sock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := fi.ModTime().Add(50 * time.Millisecond)
-	if d := time.Until(before); d > 0 {
-		timer := time.NewTimer(d)
-		<-timer.C
-		timer.Stop()
-	}
+	before := fi.ModTime()
+	opts := &signalMuxOptions{now: func() time.Time { return before.Add(time.Second) }}
 
-	cancel, done := startMuxOnListener(t, ln, upLocal, upRemote, time.Minute, nil, nil)
+	cancel, done := startMuxOnListener(t, ln, upLocal, upRemote, time.Minute, nil, opts)
 
 	start := time.Now()
 	sc.retire(relay, before)
@@ -1078,6 +1075,264 @@ func TestSignalClientRetireNonStaleReturnsPromptly(t *testing.T) {
 	}
 	cancel()
 	_ = waitSignalErr(t, done, 2*time.Second)
+}
+
+// TestSignalRetireEqualTimestampSameTick verifies signalClient.retire and
+// signalMux's signalOpRetire handler retire proxies/upstreams when before
+// equals fi.ModTime() / p.started / p.upStarted (e.g. within the same Windows
+// ~15.6ms wall-clock tick where NTFS ModTime and JSON-unmarshaled Before carry
+// no monotonic clock reading), while preserving proxies strictly newer than
+// before.
+func TestSignalRetireEqualTimestampSameTick(t *testing.T) {
+	t.Parallel()
+
+	t.Run("mux_standalone_equal_timestamp", func(t *testing.T) {
+		t.Parallel()
+		tick := time.Now()
+		sock := unixTestSock(t)
+		opts := &signalMuxOptions{now: func() time.Time { return tick }}
+		upRemote, _, done := startMuxOnSock(t, sock, time.Minute, nil, opts)
+		go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
+			payload, _ := json.Marshal(proto.ResolveInfo{Name: "gpu.tunn"})
+			write(proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
+		})
+
+		ctx := context.Background()
+		sendRetire := func(id uint64, before time.Time, wantRetired bool) {
+			t.Helper()
+			raw, _ := signalPayload(signalRetireReq{Before: before})
+			resp, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: id, Op: signalOpRetire, Payload: raw})
+			var rr signalRetireResp
+			if err != nil || !resp.OK || json.Unmarshal(resp.Payload, &rr) != nil || rr.Retired != wantRetired {
+				t.Fatalf("retire(%v) = (%+v, %v, retired=%v), want OK retired=%v", before, resp, err, rr.Retired, wantRetired)
+			}
+		}
+
+		// Strictly earlier cutoff must leave proxy alive.
+		sendRetire(1, tick.Add(-time.Nanosecond), false)
+		if resp, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu.tunn"}); err != nil || !resp.OK {
+			t.Fatalf("resolve after earlier cutoff = (%+v, %v), want OK", resp, err)
+		}
+
+		// Equal wall-clock timestamp (JSON strips monotonic reading) must retire.
+		sendRetire(3, tick, true)
+		if err := waitSignalErr(t, done, 2*time.Second); !errors.Is(err, ErrSignalRetired) {
+			t.Fatalf("serveSignalMux returned %v, want ErrSignalRetired", err)
+		}
+	})
+
+	t.Run("mux_persistent_equal_timestamp", func(t *testing.T) {
+		t.Parallel()
+		tick := time.Now()
+		sock := unixTestSock(t)
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var opens atomic.Int32
+		var firstClosed atomic.Bool
+		openUp := func(context.Context) (signalUpstream, func(), error) {
+			n := opens.Add(1)
+			var closed *atomic.Bool
+			if n == 1 {
+				closed = &firstClosed
+			}
+			return openFakeResolveUplink(t, "gpu-run-"+strconv.Itoa(int(n)), closed), nil, nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		mux := newSignalMux(ctx, ln, nil, openUp, PersistentSignalIdle, signalMuxOptions{
+			persistent: true,
+			now:        func() time.Time { return tick },
+		})
+		t.Cleanup(func() {
+			cancel()
+			_ = mux.stop(context.Canceled)
+		})
+
+		// Open upstream #1 at p.upStarted == tick.
+		resp1, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu.tunn"})
+		if err != nil || !resp1.OK || !strings.Contains(string(resp1.Payload), "gpu-run-1") {
+			t.Fatalf("first resolve = (%+v, %v), want OK gpu-run-1", resp1, err)
+		}
+
+		sendRetire := func(id uint64, before time.Time, wantRetired bool) {
+			t.Helper()
+			raw, _ := signalPayload(signalRetireReq{Before: before})
+			resp, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: id, Op: signalOpRetire, Payload: raw})
+			var rr signalRetireResp
+			if err != nil || !resp.OK || json.Unmarshal(resp.Payload, &rr) != nil || rr.Retired != wantRetired || !rr.Persistent {
+				t.Fatalf("retire(%v) = (%+v, %v, rr=%+v), want OK retired=%v persistent=true", before, resp, err, rr, wantRetired)
+			}
+		}
+
+		// Strictly earlier cutoff must preserve upstream #1.
+		sendRetire(2, tick.Add(-time.Nanosecond), false)
+		if firstClosed.Load() {
+			t.Fatal("first upstream closed unexpectedly on earlier cutoff")
+		}
+
+		// Equal timestamp must drop upstream #1 synchronously while keeping socket bound.
+		sendRetire(3, tick, true)
+		eventually(t, 2*time.Second, "first upstream closed on equal-timestamp retire", firstClosed.Load)
+
+		resp2, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: 4, Op: proto.SignalOpResolve, Target: "gpu.tunn"})
+		if err != nil || !resp2.OK || !strings.Contains(string(resp2.Payload), "gpu-run-2") {
+			t.Fatalf("post-retire resolve = (%+v, %v), want OK gpu-run-2", resp2, err)
+		}
+	})
+
+	t.Run("client_standalone_equal_mtime", func(t *testing.T) {
+		t.Parallel()
+		const relay = "tunn.sh"
+		sc := newTestSignalClient(t, shortTempDir(t, "sigsame"), nil)
+		sock := sc.socketPath(relay)
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tick := fi.ModTime()
+		upLocal, upRemote := net.Pipe()
+		go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
+			payload, _ := json.Marshal(proto.ResolveInfo{Name: "gpu.tunn"})
+			write(proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
+		})
+		opts := &signalMuxOptions{now: func() time.Time { return tick }}
+		_, done := startMuxOnListener(t, ln, upLocal, upRemote, time.Minute, nil, opts)
+
+		// Cutoff strictly before socket mtime must not retire.
+		sc.retire(relay, tick.Add(-time.Nanosecond))
+		select {
+		case err := <-done:
+			t.Fatalf("proxy exited unexpectedly on earlier cutoff: %v", err)
+		default:
+		}
+		if resp, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu.tunn"}); err != nil || !resp.OK {
+			t.Fatalf("resolve after earlier cutoff = (%+v, %v), want OK", resp, err)
+		}
+
+		// Cutoff equal to socket mtime and mux start time must retire.
+		sc.retire(relay, tick)
+		if err := waitSignalErr(t, done, 2*time.Second); !errors.Is(err, ErrSignalRetired) {
+			t.Fatalf("serveSignalMux returned %v, want ErrSignalRetired", err)
+		}
+	})
+
+	t.Run("client_persistent_equal_mtime", func(t *testing.T) {
+		t.Parallel()
+		const relay = "tunn.sh"
+		sc := newTestSignalClient(t, shortTempDir(t, "sigpsame"), nil)
+		sock := sc.socketPath(relay)
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tick := fi.ModTime()
+
+		var opens atomic.Int32
+		var firstClosed atomic.Bool
+		openUp := func(context.Context) (signalUpstream, func(), error) {
+			n := opens.Add(1)
+			var closed *atomic.Bool
+			if n == 1 {
+				closed = &firstClosed
+			}
+			return openFakeResolveUplink(t, "gpu-run-"+strconv.Itoa(int(n)), closed), nil, nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		mux := newSignalMux(ctx, ln, nil, openUp, PersistentSignalIdle, signalMuxOptions{
+			persistent: true,
+			now:        func() time.Time { return tick },
+		})
+		t.Cleanup(func() {
+			cancel()
+			_ = mux.stop(context.Canceled)
+		})
+
+		resp1, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu.tunn"})
+		if err != nil || !resp1.OK || !strings.Contains(string(resp1.Payload), "gpu-run-1") {
+			t.Fatalf("first resolve = (%+v, %v), want OK gpu-run-1", resp1, err)
+		}
+
+		// Earlier cutoff must not touch upstream #1.
+		sc.retire(relay, tick.Add(-time.Nanosecond))
+		if firstClosed.Load() {
+			t.Fatal("first upstream closed unexpectedly on earlier cutoff")
+		}
+
+		// Equal mtime and upStarted must retire upstream #1 synchronously.
+		sc.retire(relay, tick)
+		eventually(t, 2*time.Second, "first upstream closed on equal-mtime retire", firstClosed.Load)
+
+		resp2, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu.tunn"})
+		if err != nil || !resp2.OK || !strings.Contains(string(resp2.Payload), "gpu-run-2") {
+			t.Fatalf("post-retire resolve = (%+v, %v), want OK gpu-run-2", resp2, err)
+		}
+	})
+
+	t.Run("client_live_immediate_retire_standalone_and_persistent", func(t *testing.T) {
+		t.Parallel()
+		const relay = "tunn.sh"
+		const trials = 10
+
+		for i := range trials {
+			sc := newTestSignalClient(t, shortTempDir(t, "siglive"), nil)
+			sock := sc.socketPath(relay)
+			upRemote, _, done := startMuxOnSock(t, sock, time.Minute, nil, nil)
+			go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
+				payload, _ := json.Marshal(proto.ResolveInfo{Name: "gpu.tunn"})
+				write(proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
+			})
+			if resp, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu.tunn"}); err != nil || !resp.OK {
+				t.Fatalf("standalone trial %d initial resolve = (%+v, %v), want OK", i, resp, err)
+			}
+			before := time.Now()
+			sc.retire(relay, before)
+			if err := waitSignalErr(t, done, 2*time.Second); !errors.Is(err, ErrSignalRetired) {
+				t.Fatalf("standalone trial %d: mux returned %v, want ErrSignalRetired", i, err)
+			}
+		}
+
+		for i := range trials {
+			func() {
+				sc := newTestSignalClient(t, shortTempDir(t, "sigplive"), nil)
+				sock := sc.socketPath(relay)
+				ln, err := net.Listen("unix", sock)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var firstClosed atomic.Bool
+				var opens atomic.Int32
+				openUp := func(context.Context) (signalUpstream, func(), error) {
+					n := opens.Add(1)
+					var closed *atomic.Bool
+					if n == 1 {
+						closed = &firstClosed
+					}
+					return openFakeResolveUplink(t, "gpu-run-"+strconv.Itoa(int(n)), closed), nil, nil
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				mux := newSignalMux(ctx, ln, nil, openUp, PersistentSignalIdle, signalMuxOptions{persistent: true})
+				defer func() {
+					cancel()
+					_ = mux.stop(context.Canceled)
+				}()
+				if resp, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu.tunn"}); err != nil || !resp.OK {
+					t.Fatalf("persistent trial %d initial resolve = (%+v, %v), want OK", i, resp, err)
+				}
+				before := time.Now()
+				sc.retire(relay, before)
+				eventually(t, 2*time.Second, "persistent trial "+strconv.Itoa(i)+" upstream closed on immediate retire", firstClosed.Load)
+			}()
+		}
+	})
 }
 
 // TestRetireStalePoolRetiresSignalProxyAndRespawns verifies Transport.RetireStalePool
