@@ -671,15 +671,17 @@ func (t *Transport) DialDiag(ctx context.Context) (diag.Stream, error) {
 		}
 		return nil, err
 	}
-	errb := &syncBuffer{}
-	sess.Stderr = errb
+	stderr, err := sess.StderrPipe()
+	if err != nil {
+		stop()
+		_ = client.Close()
+		_ = sess.Close()
+		return nil, err
+	}
 	if err := sess.Start("diag " + t.target); err != nil {
 		stop()
 		_ = client.Close()
 		_ = sess.Close()
-		if msg := strings.TrimSpace(errb.String()); msg != "" {
-			return nil, errors.New(msg)
-		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -690,12 +692,19 @@ func (t *Transport) DialDiag(ctx context.Context) (diag.Stream, error) {
 		_ = sess.Close()
 		return nil, ctx.Err()
 	}
+	errb := &syncBuffer{}
+	stderrDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(errb, stderr)
+		close(stderrDone)
+	}()
 	return &diagSession{
-		client: client,
-		sess:   sess,
-		stdin:  stdin,
-		stdout: stdout,
-		errb:   errb,
+		client:     client,
+		sess:       sess,
+		stdin:      stdin,
+		stdout:     stdout,
+		errb:       errb,
+		stderrDone: stderrDone,
 	}, nil
 }
 
@@ -707,15 +716,22 @@ func (t *Transport) DialDiag(ctx context.Context) (diag.Stream, error) {
 // mutates x/crypto/ssh's channel.sentEOF without synchronization against
 // concurrent Write calls; only CloseWrite calls stdin.Close()).
 type diagSession struct {
-	client    *ssh.Client
-	sess      *ssh.Session
-	stdin     io.WriteCloser
-	stdout    io.Reader
-	errb      *syncBuffer
-	closeOnce sync.Once
+	client     *ssh.Client
+	sess       *ssh.Session
+	stdin      io.WriteCloser
+	stdout     io.Reader
+	errb       *syncBuffer
+	stderrDone <-chan struct{}
+	closeOnce  sync.Once
 }
 
-func (d *diagSession) Read(b []byte) (int, error)  { return d.stdout.Read(b) }
+func (d *diagSession) Read(b []byte) (int, error) {
+	n, err := d.stdout.Read(b)
+	if err == io.EOF && d.stderrDone != nil {
+		<-d.stderrDone
+	}
+	return n, err
+}
 func (d *diagSession) Write(b []byte) (int, error) { return d.stdin.Write(b) }
 func (d *diagSession) CloseWrite() error           { return d.stdin.Close() }
 func (d *diagSession) Close() error {
@@ -725,6 +741,9 @@ func (d *diagSession) Close() error {
 		}
 		if d.sess != nil {
 			_ = d.sess.Close()
+		}
+		if d.stderrDone != nil {
+			<-d.stderrDone
 		}
 	})
 	return nil

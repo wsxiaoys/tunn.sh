@@ -143,28 +143,44 @@ func (c *RelayClient) DialDiag(ctx context.Context) (diag.Stream, error) {
 			}
 			return nil, err
 		}
-		errb := &syncBuffer{}
-		sess.Stderr = errb
+		stderr, err := sess.StderrPipe()
+		if err != nil {
+			go func() { _ = sess.Close() }()
+			return nil, err
+		}
 		if err := c.setupStep(ctx, rc, func() error { return sess.Start("diag " + c.cfg.Target) }); err != nil {
 			go func() { _ = sess.Close() }()
 			return nil, err
 		}
+		errb := &syncBuffer{}
+		stderrDone := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(errb, stderr)
+			close(stderrDone)
+		}()
 		ok = true
-		return &sessionDiag{sess: sess, stdin: stdin, stdout: stdout, errb: errb, onClose: rc.release}, nil
+		return &sessionDiag{sess: sess, stdin: stdin, stdout: stdout, errb: errb, stderrDone: stderrDone, onClose: rc.release}, nil
 	})
 }
 
 // sessionDiag is one live diagnostic session on the in-process relay client.
 type sessionDiag struct {
-	sess      *ssh.Session
-	stdin     io.WriteCloser
-	stdout    io.Reader
-	errb      *syncBuffer
-	closeOnce sync.Once
-	onClose   func()
+	sess       *ssh.Session
+	stdin      io.WriteCloser
+	stdout     io.Reader
+	errb       *syncBuffer
+	stderrDone <-chan struct{}
+	closeOnce  sync.Once
+	onClose    func()
 }
 
-func (d *sessionDiag) Read(b []byte) (int, error)  { return d.stdout.Read(b) }
+func (d *sessionDiag) Read(b []byte) (int, error) {
+	n, err := d.stdout.Read(b)
+	if err == io.EOF && d.stderrDone != nil {
+		<-d.stderrDone
+	}
+	return n, err
+}
 func (d *sessionDiag) Write(b []byte) (int, error) { return d.stdin.Write(b) }
 func (d *sessionDiag) CloseWrite() error           { return d.stdin.Close() }
 func (d *sessionDiag) Close() error {
