@@ -126,6 +126,7 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	}
 	gotPrefs, err := prefs.Load(dataDir)
 	wantPrefs := prefs.Prefs{
+		DaemonManaged: true,
 		Node: prefs.NodePrefs{
 			Enabled:   true,
 			Shell:     "zsh",

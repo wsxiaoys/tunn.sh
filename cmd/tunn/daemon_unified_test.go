@@ -2162,3 +2162,163 @@ func TestUnifiedDaemonExposeAddShutdownNoPhantomPrefs(t *testing.T) {
 		}
 	})
 }
+
+// TestUnifiedDaemonExplicitlyEmptiedPrefsExitsZeroWithoutBackfill verifies
+// defense-in-depth in runUnifiedDaemon:
+//   - An explicitly-emptied unified prefs.json (DaemonManaged=true, zero active
+//     subsystems) NEVER backfills node.enabled=true, NEVER starts Node,
+//     uninstalls any lingering OS autostart service (without killPID), and
+//     exits cleanly with code 0.
+//   - `tunn install` preserves DaemonManaged as false on legacy pre-unified
+//     installs (so legacy upgrade backfill still works) AND preserves
+//     DaemonManaged as true on previously disconnected hosts (so reboot still
+//     exits 0 without re-enabling Node).
+func TestUnifiedDaemonExplicitlyEmptiedPrefsExitsZeroWithoutBackfill(t *testing.T) {
+	t.Run("daemon_managed_empty_prefs_exits_zero_and_uninstalls_service", func(t *testing.T) {
+		statusEnv(t)
+		withAppDeps(t)
+
+		p := prefs.Default()
+		p.DaemonManaged = true
+		p.Node.Enabled = false
+		p.Device.Enabled = false
+		saveTestPrefs(t, p)
+
+		var nodeStarts, uninstallCalls atomic.Int32
+		code := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
+			Mode:            daemonModeUnified,
+			PanelListenAddr: "127.0.0.1:0",
+			SkipLogFile:     true,
+			Deps: daemonDeps{
+				RunNode: func(ctx context.Context, _ node.Config) error {
+					nodeStarts.Add(1)
+					<-ctx.Done()
+					return nil
+				},
+				UninstallService: func(node.Config) ([]string, error) {
+					uninstallCalls.Add(1)
+					return []string{"removed leftover unit"}, nil
+				},
+			},
+		}, io.Discard)
+
+		if code != 0 {
+			t.Fatalf("runUnifiedDaemon exit = %d, want 0", code)
+		}
+		if nodeStarts.Load() != 0 {
+			t.Fatalf("RunNode called %d times on explicitly emptied prefs, want 0", nodeStarts.Load())
+		}
+		if uninstallCalls.Load() != 1 {
+			t.Fatalf("UninstallService called %d times, want 1", uninstallCalls.Load())
+		}
+		saved, err := prefs.Load(env.DataDir())
+		if err != nil {
+			t.Fatalf("prefs.Load: %v", err)
+		}
+		if saved.Node.Enabled || saved.Device.Enabled || len(saved.Expose) != 0 || !saved.DaemonManaged {
+			t.Fatalf("prefs mutated unexpectedly: %+v", saved)
+		}
+		if _, err := os.Stat(daemonSockPath()); !os.IsNotExist(err) {
+			t.Fatalf("daemon.sock should not exist after immediate idle exit: %v", err)
+		}
+	})
+
+	t.Run("tunn_install_preserves_legacy_backfill_and_disconnected_guard", func(t *testing.T) {
+		// Part 1: Legacy pre-unified prefs.json + `tunn install` keeps
+		// DaemonManaged=false so unified daemon upgrade still backfills Node.
+		statusEnv(t)
+		deps := withAppDeps(t)
+		deps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+			initial.SSHConfig = false
+			initial.Skill = false
+			return initial, false, false, nil
+		}
+		deps.WarmSignal = func(context.Context, string) error { return nil }
+
+		prefsFile := prefs.Path(env.DataDir())
+		if err := os.MkdirAll(filepath.Dir(prefsFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prefsFile, []byte(`{"ssh_config":true,"skill":true,"auto_update":true}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var errb strings.Builder
+		if code := runInstall(nil, &errb); code != 0 {
+			t.Fatalf("runInstall (legacy) exit = %d, stderr = %q", code, errb.String())
+		}
+		afterInstall, err := prefs.Load(env.DataDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterInstall.DaemonManaged {
+			t.Fatalf("runInstall on legacy host set DaemonManaged=true: %+v", afterInstall)
+		}
+
+		nodeStarted := make(chan struct{}, 1)
+		_, _, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+			Mode: daemonModeUnified,
+		}, func(ctx context.Context, _ node.Config) error {
+			select {
+			case nodeStarted <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil
+		})
+		select {
+		case <-nodeStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("legacy host after tunn install did not backfill/start Node")
+		}
+		cancel()
+		<-done
+
+		backfilled, _ := prefs.Load(env.DataDir())
+		if !backfilled.Node.Enabled || !backfilled.DaemonManaged {
+			t.Fatalf("after legacy backfill prefs = %+v, want Node.Enabled=true DaemonManaged=true", backfilled)
+		}
+
+		// Part 2: User disconnects -> runs `tunn install` again -> DaemonManaged
+		// stays true, so a subsequent daemon start exits 0 without enabling Node.
+		errb.Reset()
+		deps = withAppDeps(t)
+		deps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+			initial.SSHConfig = false
+			initial.Skill = false
+			return initial, false, false, nil
+		}
+		deps.WarmSignal = func(context.Context, string) error { return nil }
+		deps.DisconnectNode = func(node.Config) ([]string, error) { return nil, nil }
+
+		if code := disconnectCmd(nil, &errb); code != 0 {
+			t.Fatalf("disconnectCmd exit = %d, stderr = %q", code, errb.String())
+		}
+		errb.Reset()
+		if code := runInstall(nil, &errb); code != 0 {
+			t.Fatalf("runInstall (disconnected) exit = %d, stderr = %q", code, errb.String())
+		}
+		stillManaged, _ := prefs.Load(env.DataDir())
+		if !stillManaged.DaemonManaged || stillManaged.Node.Enabled {
+			t.Fatalf("after disconnect + install prefs = %+v, want DaemonManaged=true Node.Enabled=false", stillManaged)
+		}
+
+		var postDisconnectStarts atomic.Int32
+		code := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
+			Mode:            daemonModeUnified,
+			PanelListenAddr: "127.0.0.1:0",
+			SkipLogFile:     true,
+			Deps: daemonDeps{
+				RunNode: func(ctx context.Context, _ node.Config) error {
+					postDisconnectStarts.Add(1)
+					<-ctx.Done()
+					return nil
+				},
+				UninstallService: func(node.Config) ([]string, error) { return nil, nil },
+			},
+		}, io.Discard)
+		if code != 0 || postDisconnectStarts.Load() != 0 {
+			t.Fatalf("post-disconnect daemon = (code=%d nodeStarts=%d), want (0, 0)", code, postDisconnectStarts.Load())
+		}
+	})
+}

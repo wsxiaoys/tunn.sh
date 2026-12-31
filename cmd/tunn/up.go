@@ -150,6 +150,7 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 			}
 			updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
 				if !matched {
+					cur.DaemonManaged = true
 					cur.Device.Enabled = true
 				}
 				if relaySet {
@@ -260,6 +261,7 @@ func runDown(args []string, stderr io.Writer) int {
 			cur := p
 			if hadDevicePref || prefsExistsErr == nil {
 				updated, err := prefs.Update(dataDir, func(pr *prefs.Prefs) error {
+					pr.DaemonManaged = true
 					pr.Device.Enabled = false
 					return nil
 				})

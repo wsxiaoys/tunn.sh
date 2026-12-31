@@ -997,3 +997,69 @@ func TestGitHubStarredDefaultAndRoundTrip(t *testing.T) {
 		t.Fatalf("Load starred: GitHubStarred = false, want true")
 	}
 }
+
+func TestDaemonManagedDefaultRoundTripAndHasActiveSubsystems(t *testing.T) {
+	t.Parallel()
+	if Default().DaemonManaged {
+		t.Fatal("Default().DaemonManaged = true, want false")
+	}
+	if Default().HasActiveSubsystems() {
+		t.Fatal("Default().HasActiveSubsystems() = true, want false")
+	}
+
+	dir := t.TempDir()
+	// Legacy JSON without daemon_managed loads as false.
+	if err := os.WriteFile(Path(dir), []byte(`{"ssh_config":true,"skill":true,"auto_update":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if got.DaemonManaged {
+		t.Fatal("Load legacy: DaemonManaged = true, want false")
+	}
+
+	// Default false is omitted from serialized JSON.
+	if err := Save(dir, Default()); err != nil {
+		t.Fatalf("Save default: %v", err)
+	}
+	raw, err := os.ReadFile(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "daemon_managed") {
+		t.Fatalf("default prefs JSON should omit daemon_managed:\n%s", raw)
+	}
+
+	// True round-trips cleanly.
+	want := Default()
+	want.DaemonManaged = true
+	if err := Save(dir, want); err != nil {
+		t.Fatalf("Save managed: %v", err)
+	}
+	got, err = Load(dir)
+	if err != nil {
+		t.Fatalf("Load managed: %v", err)
+	}
+	if !got.DaemonManaged {
+		t.Fatal("Load managed: DaemonManaged = false, want true")
+	}
+
+	// HasActiveSubsystems covers Node, Device, and Expose independently.
+	pNode := Default()
+	pNode.Node.Enabled = true
+	if !pNode.HasActiveSubsystems() {
+		t.Error("Node.Enabled=true: HasActiveSubsystems() = false, want true")
+	}
+	pDev := Default()
+	pDev.Device.Enabled = true
+	if !pDev.HasActiveSubsystems() {
+		t.Error("Device.Enabled=true: HasActiveSubsystems() = false, want true")
+	}
+	pExp := Default()
+	pExp.Expose = []ExposeRule{{Name: "web", Target: "127.0.0.1:3000"}}
+	if !pExp.HasActiveSubsystems() {
+		t.Error("non-empty Expose: HasActiveSubsystems() = false, want true")
+	}
+}

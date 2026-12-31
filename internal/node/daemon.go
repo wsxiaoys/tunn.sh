@@ -1031,6 +1031,40 @@ func Status(cfg Config) DaemonStatus {
 	return st
 }
 
+// UninstallService removes any installed OS autostart service registration
+// (systemd user unit, launchd LaunchAgent plist, Windows Task Scheduler task)
+// WITHOUT stopping or signalling the running daemon process (no `--now`, no
+// `launchctl bootout`, no `schtasks /End`, no stop event, and no `killPID`).
+//
+// Safe to call from inside a running `tunn _daemon` right before graceful
+// exit(0) when zero subsystems remain active. Idempotent.
+func UninstallService(cfg Config) ([]string, error) {
+	var actions []string
+	var errs []error
+	home, _ := userHomeDir()
+
+	if home != "" {
+		got, err := usersvc.UninstallSystemdNoStop(home, unitName, runService)
+		actions = append(actions, got...)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		got, err = usersvc.UninstallLaunchdNoStop(home, launchLabel, runService)
+		actions = append(actions, got...)
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if cfg.StateDir != "" {
+		got, err := usersvc.UninstallSchtasksNoStop(cfg.StateDir, windowsTaskName, runService)
+		actions = append(actions, got...)
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return actions, errors.Join(errs...)
+}
+
 // Disconnect stops and removes the local node installation across every mode it
 // can be installed in, and returns the actions it took (for the caller to
 // print) so a repeated `tunn disconnect` reports "nothing to do".

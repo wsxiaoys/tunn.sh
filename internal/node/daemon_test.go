@@ -1488,3 +1488,117 @@ func TestPIDAliveUnix(t *testing.T) {
 		}
 	}
 }
+
+func TestUninstallServiceNoStopOrKill(t *testing.T) {
+	t.Run("systemd_and_live_daemon_never_killed", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		h.systemd = true
+		h.holdLock(t, 4242)
+		h.alive[4242] = true
+		seedFile(t, h.systemdPath(), "[Unit]\n")
+
+		var stopEvents int
+		origSignal := signalStopEvent
+		signalStopEvent = func(string) bool { stopEvents++; return true }
+		t.Cleanup(func() { signalStopEvent = origSignal })
+
+		actions, err := UninstallService(Config{CacheDir: h.cache, StateDir: h.state})
+		if err != nil {
+			t.Fatalf("UninstallService: %v", err)
+		}
+		wantCalls := []string{
+			"systemctl --user disable tunn",
+			"systemctl --user daemon-reload",
+		}
+		if !slices.Equal(h.calls, wantCalls) {
+			t.Fatalf("service calls = %v, want %v", h.calls, wantCalls)
+		}
+		if len(h.killed) != 0 {
+			t.Fatalf("UninstallService called killPID: %v", h.killed)
+		}
+		if stopEvents != 0 {
+			t.Fatalf("UninstallService called signalStopEvent %d times, want 0", stopEvents)
+		}
+		if _, err := os.Stat(h.systemdPath()); !os.IsNotExist(err) {
+			t.Fatalf("systemd unit still present: %v", err)
+		}
+		if len(actions) == 0 {
+			t.Fatal("expected non-empty actions")
+		}
+	})
+
+	t.Run("launchd_removes_plist_without_bootout_or_kill", func(t *testing.T) {
+		h := newDaemonHarness(t, "darwin")
+		h.launchd = true
+		h.holdLock(t, 4242)
+		h.alive[4242] = true
+		seedFile(t, h.launchdPath(), "<plist/>")
+
+		actions, err := UninstallService(Config{CacheDir: h.cache, StateDir: h.state})
+		if err != nil {
+			t.Fatalf("UninstallService: %v", err)
+		}
+		if len(h.calls) != 0 {
+			t.Fatalf("UninstallService invoked launchctl calls %v, want none", h.calls)
+		}
+		if len(h.killed) != 0 {
+			t.Fatalf("UninstallService called killPID: %v", h.killed)
+		}
+		if _, err := os.Stat(h.launchdPath()); !os.IsNotExist(err) {
+			t.Fatalf("launchd plist still present: %v", err)
+		}
+		if len(actions) == 0 {
+			t.Fatal("expected non-empty actions")
+		}
+	})
+
+	t.Run("schtasks_deletes_without_end_or_kill", func(t *testing.T) {
+		h := newDaemonHarness(t, "windows")
+		h.holdLock(t, 4242)
+		h.alive[4242] = true
+		xmlPath := usersvc.TaskXMLPath(h.state, windowsTaskName)
+		seedFile(t, xmlPath, "<Task/>")
+
+		origRun := runService
+		var schCalls []string
+		runService = func(name string, args ...string) ([]byte, error) {
+			line := name + " " + strings.Join(args, " ")
+			schCalls = append(schCalls, line)
+			return nil, nil
+		}
+		t.Cleanup(func() { runService = origRun })
+
+		actions, err := UninstallService(Config{CacheDir: h.cache, StateDir: h.state})
+		if err != nil {
+			t.Fatalf("UninstallService: %v", err)
+		}
+		wantCalls := []string{
+			"schtasks /?",
+			"schtasks /Query /TN " + windowsTaskName,
+			"schtasks /Delete /TN " + windowsTaskName + " /F",
+		}
+		if !slices.Equal(schCalls, wantCalls) {
+			t.Fatalf("schtasks calls = %v, want %v", schCalls, wantCalls)
+		}
+		if len(h.killed) != 0 {
+			t.Fatalf("UninstallService called killPID: %v", h.killed)
+		}
+		if _, err := os.Stat(xmlPath); !os.IsNotExist(err) {
+			t.Fatalf("task XML still present: %v", err)
+		}
+		if len(actions) == 0 {
+			t.Fatal("expected non-empty actions")
+		}
+	})
+
+	t.Run("idempotent_when_clean", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		actions, err := UninstallService(Config{CacheDir: h.cache, StateDir: h.state})
+		if err != nil {
+			t.Fatalf("UninstallService: %v", err)
+		}
+		if len(actions) != 0 || len(h.calls) != 0 || len(h.killed) != 0 {
+			t.Fatalf("clean UninstallService = (actions=%v calls=%v killed=%v), want all empty", actions, h.calls, h.killed)
+		}
+	})
+}

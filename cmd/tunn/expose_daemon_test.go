@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1357,4 +1358,507 @@ func TestExposeRealOpenSSHConflictAndRevoke(t *testing.T) {
 	waitForCond(t, 3*time.Second, "supA worker removed", func() bool {
 		return supA.Count() == 0
 	})
+}
+
+// TestExposeColdStartDeterministicErrorUninstallsService verifies Path A:
+// when a cold-start `tunn expose` hits a deterministic error (`conflict`,
+// `restricted`, `disabled`) and no other subsystem is enabled, `runExposeAdd`
+// shuts down the daemon AND uninstalls the OS autostart service via
+// effectiveDisconnectNode. When another subsystem IS active, neither shutdown
+// nor service uninstall occurs.
+func TestExposeColdStartDeterministicErrorUninstallsService(t *testing.T) {
+	deterministicCases := []struct {
+		name      string
+		stderrMsg string
+		wantSub   string
+	}{
+		{
+			name:      "conflict",
+			stderrMsg: `tunn.sh: expose "taken" failed: already exposed by node "workstation-b" (https://taken-abcdefgh.expose.example.com)` + "\n",
+			wantSub:   `already exposed by node "workstation-b"`,
+		},
+		{
+			name:      "restricted",
+			stderrMsg: "tunn.sh: permission denied (restricted nodes cannot expose public routes)\n",
+			wantSub:   "restricted nodes cannot expose",
+		},
+		{
+			name:      "disabled",
+			stderrMsg: "tunn.sh: public expose is disabled on this server\n",
+			wantSub:   "public expose is disabled",
+		},
+	}
+
+	for _, tc := range deterministicCases {
+		t.Run("cold_start_"+tc.name+"_shuts_down_and_uninstalls_service", func(t *testing.T) {
+			statusEnv(t)
+			deps := withAppDeps(t)
+			deps.ExposeInitialWait = 2 * time.Second
+			dataDir := env.DataDir()
+
+			// Simulate a host that previously ran `tunn disconnect`.
+			saveTestPrefs(t, prefs.Prefs{
+				SSHConfig:     true,
+				DaemonManaged: true,
+				Node:          prefs.NodePrefs{Enabled: false, PeerRelay: true, MDNS: true},
+			})
+
+			starter := func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+				p := newFakeExposeProc()
+				go func() {
+					p.writeStderr(tc.stderrMsg)
+					p.finish(errors.New("exit status 1"))
+				}()
+				return p, nil
+			}
+
+			daemonCtx, daemonCancel := context.WithCancel(context.Background())
+			daemonDone := make(chan int, 1)
+			t.Cleanup(func() {
+				daemonCancel()
+				select {
+				case <-daemonDone:
+				case <-time.After(3 * time.Second):
+				}
+			})
+
+			var installCalls, disconnectCalls, nodeStarts atomic.Int32
+			deps.InstallDaemon = func(cfg node.Config, bin string) (node.InstallResult, error) {
+				installCalls.Add(1)
+				go func() {
+					daemonDone <- runUnifiedDaemon(daemonCtx, daemonSupervisorConfig{
+						Mode:            daemonModeUnified,
+						PanelListenAddr: "127.0.0.1:0",
+						SkipLogFile:     true,
+						Deps: daemonDeps{
+							RunNode: func(ctx context.Context, _ node.Config) error {
+								nodeStarts.Add(1)
+								<-ctx.Done()
+								return nil
+							},
+							FetchRoomInfo: func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil },
+							ExposeStart:   starter,
+							ExposeNetmon:  func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+						},
+					}, io.Discard)
+				}()
+				return node.InstallResult{Path: "/fake/tunn.service"}, nil
+			}
+			deps.DisconnectNode = func(cfg node.Config) ([]string, error) {
+				disconnectCalls.Add(1)
+				return []string{"removed /fake/tunn.service"}, nil
+			}
+
+			var out, errb strings.Builder
+			if code := run([]string{"expose", "3000", "--name", "taken"}, &out, &errb); code != exitErr {
+				t.Fatalf("tunn expose exit = %d, want %d (out=%q err=%q)", code, exitErr, out.String(), errb.String())
+			}
+			if !strings.Contains(errb.String(), tc.wantSub) {
+				t.Fatalf("stderr = %q, want %q", errb.String(), tc.wantSub)
+			}
+			if installCalls.Load() != 1 {
+				t.Fatalf("InstallDaemon calls = %d, want 1", installCalls.Load())
+			}
+			if disconnectCalls.Load() != 1 {
+				t.Fatalf("DisconnectNode calls = %d, want 1", disconnectCalls.Load())
+			}
+			if nodeStarts.Load() != 0 {
+				t.Fatalf("RunNode calls = %d, want 0", nodeStarts.Load())
+			}
+			select {
+			case code := <-daemonDone:
+				if code != 0 {
+					t.Fatalf("daemon exited with code %d, want 0", code)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("daemon did not shut down after cold-start deterministic expose error")
+			}
+
+			saved, err := prefs.Load(dataDir)
+			if err != nil {
+				t.Fatalf("prefs.Load: %v", err)
+			}
+			if !saved.DaemonManaged || saved.HasActiveSubsystems() {
+				t.Fatalf("prefs after rollback = %+v, want DaemonManaged=true and zero active subsystems", saved)
+			}
+		})
+	}
+
+	t.Run("other_subsystem_active_keeps_daemon_and_service", func(t *testing.T) {
+		statusEnv(t)
+		deps := withAppDeps(t)
+		deps.ExposeInitialWait = 2 * time.Second
+		dataDir := env.DataDir()
+
+		// Node is already enabled in prefs, but daemon is cold-started by expose.
+		saveTestPrefs(t, prefs.Prefs{
+			SSHConfig:     true,
+			DaemonManaged: true,
+			Node:          prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
+		})
+
+		starter := func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+			p := newFakeExposeProc()
+			go func() {
+				p.writeStderr(`tunn.sh: expose "taken" failed: already exposed by node "workstation-b" (https://taken-abcdefgh.expose.example.com)` + "\n")
+				p.finish(errors.New("exit status 1"))
+			}()
+			return p, nil
+		}
+
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		daemonDone := make(chan int, 1)
+		t.Cleanup(func() {
+			daemonCancel()
+			select {
+			case <-daemonDone:
+			case <-time.After(3 * time.Second):
+			}
+		})
+
+		var disconnectCalls atomic.Int32
+		deps.InstallDaemon = func(cfg node.Config, bin string) (node.InstallResult, error) {
+			go func() {
+				daemonDone <- runUnifiedDaemon(daemonCtx, daemonSupervisorConfig{
+					Mode:            daemonModeUnified,
+					PanelListenAddr: "127.0.0.1:0",
+					SkipLogFile:     true,
+					Deps: daemonDeps{
+						RunNode: func(ctx context.Context, _ node.Config) error {
+							<-ctx.Done()
+							return nil
+						},
+						FetchRoomInfo: func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil },
+						ExposeStart:   starter,
+						ExposeNetmon:  func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+					},
+				}, io.Discard)
+			}()
+			return node.InstallResult{Path: "/fake/tunn.service"}, nil
+		}
+		deps.DisconnectNode = func(cfg node.Config) ([]string, error) {
+			disconnectCalls.Add(1)
+			return nil, nil
+		}
+
+		var out, errb strings.Builder
+		if code := run([]string{"expose", "3000", "--name", "taken"}, &out, &errb); code != exitErr {
+			t.Fatalf("tunn expose exit = %d, want %d", code, exitErr)
+		}
+		if disconnectCalls.Load() != 0 {
+			t.Fatalf("DisconnectNode called %d times while Node was enabled, want 0", disconnectCalls.Load())
+		}
+		if !newDaemonClient(daemonSockPath()).probe() {
+			t.Fatal("daemon stopped unexpectedly despite Node being enabled")
+		}
+		saved, _ := prefs.Load(dataDir)
+		if !saved.Node.Enabled || len(saved.Expose) != 0 {
+			t.Fatalf("prefs = %+v, want Node.Enabled=true and Expose empty", saved)
+		}
+	})
+}
+
+// TestExposeRemoteRevokeSoleRuleUninstallsServiceAndExitsZero verifies Path B:
+// revoking the sole expose rule when Node and Device are both disabled removes
+// the rule from prefs.json, uninstalls the OS autostart service via the
+// non-killing UninstallService helper (never calling DisconnectNode/killPID),
+// and gracefully shuts down the daemon with exit code 0. A subsequent daemon
+// restart against the resulting prefs.json also exits 0 without enabling Node.
+func TestExposeRemoteRevokeSoleRuleUninstallsServiceAndExitsZero(t *testing.T) {
+	statusEnv(t)
+	deps := withAppDeps(t)
+	dataDir := env.DataDir()
+
+	var disconnectCalls, uninstallCalls, nodeStarts atomic.Int32
+	deps.DisconnectNode = func(node.Config) ([]string, error) {
+		disconnectCalls.Add(1)
+		t.Errorf("DisconnectNode (killPID path) must never be called from inside running daemon")
+		return nil, nil
+	}
+
+	procCh := make(chan *fakeExposeProc, 2)
+	starter := func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+		p := newFakeExposeProc()
+		procCh <- p
+		go func() {
+			p.writeStdout(fmt.Sprintf("tunn.sh expose active:\n  https://%s-room.expose.example.com\nPress Ctrl-C to stop.\n", spec.Rule.Name))
+		}()
+		return p, nil
+	}
+
+	// Deliberately omit DaemonManaged here to also cover upgrades from pre-fix
+	// expose-only prefs.json files.
+	saveTestPrefs(t, prefs.Prefs{
+		SSHConfig: true,
+		Node:      prefs.NodePrefs{Enabled: false, PeerRelay: true, MDNS: true},
+		Expose:    []prefs.ExposeRule{{Name: "web", Target: "127.0.0.1:3000"}},
+	})
+
+	_, sockPath, _, daemonDone := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		Mode:            daemonModeUnified,
+		PanelListenAddr: "127.0.0.1:0",
+		SkipLogFile:     true,
+		Deps: daemonDeps{
+			ExposeStart:  starter,
+			ExposeNetmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+			UninstallService: func(node.Config) ([]string, error) {
+				uninstallCalls.Add(1)
+				return []string{"removed test unit"}, nil
+			},
+		},
+	}, func(ctx context.Context, _ node.Config) error {
+		nodeStarts.Add(1)
+		<-ctx.Done()
+		return nil
+	})
+
+	dc := newDaemonClient(sockPath)
+	waitForCond(t, 3*time.Second, "sole expose rule web connected", func() bool {
+		l, err := dc.exposeList(context.Background())
+		return err == nil && len(l.Rules) == 1 && l.Rules[0].State == exposeStateConnected
+	})
+
+	webProc := <-procCh
+	webProc.writeStderr(`tunn.sh: expose "web" revoked by device "laptop-1"` + "\n")
+	webProc.finish(errors.New("exit status 1"))
+
+	select {
+	case code := <-daemonDone:
+		if code != 0 {
+			t.Fatalf("daemon exited with code %d after sole expose revoke, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not shut down after sole expose rule was revoked")
+	}
+
+	if uninstallCalls.Load() != 1 {
+		t.Fatalf("UninstallService calls = %d, want 1", uninstallCalls.Load())
+	}
+	if disconnectCalls.Load() != 0 {
+		t.Fatalf("DisconnectNode calls = %d, want 0", disconnectCalls.Load())
+	}
+	if nodeStarts.Load() != 0 {
+		t.Fatalf("RunNode calls = %d, want 0", nodeStarts.Load())
+	}
+
+	saved, err := prefs.Load(dataDir)
+	if err != nil {
+		t.Fatalf("prefs.Load: %v", err)
+	}
+	if !saved.DaemonManaged || saved.Node.Enabled || saved.Device.Enabled || len(saved.Expose) != 0 {
+		t.Fatalf("prefs after sole revoke = %+v, want DaemonManaged=true and zero active subsystems", saved)
+	}
+
+	// Reboot/restart simulation: runUnifiedDaemon against the emptied prefs
+	// must NOT backfill node.enabled=true and must exit 0 cleanly.
+	var rebootUninstalls, rebootNodeStarts atomic.Int32
+	rebootCode := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
+		Mode:            daemonModeUnified,
+		PanelListenAddr: "127.0.0.1:0",
+		SkipLogFile:     true,
+		Deps: daemonDeps{
+			RunNode: func(ctx context.Context, _ node.Config) error {
+				rebootNodeStarts.Add(1)
+				<-ctx.Done()
+				return nil
+			},
+			UninstallService: func(node.Config) ([]string, error) {
+				rebootUninstalls.Add(1)
+				return nil, nil
+			},
+		},
+	}, io.Discard)
+	if rebootCode != 0 {
+		t.Fatalf("reboot runUnifiedDaemon exit = %d, want 0", rebootCode)
+	}
+	if rebootNodeStarts.Load() != 0 {
+		t.Fatalf("reboot runUnifiedDaemon started Node %d times, want 0", rebootNodeStarts.Load())
+	}
+	if rebootUninstalls.Load() != 1 {
+		t.Fatalf("reboot runUnifiedDaemon UninstallService calls = %d, want 1", rebootUninstalls.Load())
+	}
+	afterReboot, _ := prefs.Load(dataDir)
+	if afterReboot.Node.Enabled {
+		t.Fatalf("reboot backfilled Node.Enabled=true: %+v", afterReboot)
+	}
+}
+
+// TestExposeRemoteRevokeRacingConcurrentSubsystemEnable verifies that racing
+// handleExposeRevoked against concurrent /v1/node/start, /v1/device/start, or
+// /v1/expose/add never tears down the daemon or uninstalls the OS service when
+// another subsystem wins and becomes active, and cleanly rejects the enable
+// with 503 if revoke teardown won first.
+func TestExposeRemoteRevokeRacingConcurrentSubsystemEnable(t *testing.T) {
+	subsystems := []struct {
+		name  string
+		path  string
+		body  string
+		check func(p prefs.Prefs) bool
+	}{
+		{
+			name:  "node_start",
+			path:  "/v1/node/start",
+			check: func(p prefs.Prefs) bool { return p.Node.Enabled },
+		},
+		{
+			name:  "device_start",
+			path:  "/v1/device/start",
+			check: func(p prefs.Prefs) bool { return p.Device.Enabled },
+		},
+		{
+			name: "expose_add",
+			path: "/v1/expose/add",
+			body: `{"name":"api","target":"127.0.0.1:8080","wait_ms":2000}`,
+			check: func(p prefs.Prefs) bool {
+				for _, r := range p.Expose {
+					if r.Name == "api" {
+						return true
+					}
+				}
+				return false
+			},
+		},
+	}
+
+	for _, sub := range subsystems {
+		t.Run(sub.name, func(t *testing.T) {
+			for iter := range 6 {
+				statusEnv(t)
+				dataDir := env.DataDir()
+
+				procCh := make(chan *fakeExposeProc, 2)
+				starter := func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+					p := newFakeExposeProc()
+					if spec.Rule.Name == "web" {
+						procCh <- p
+					}
+					go func() {
+						p.writeStdout(fmt.Sprintf("tunn.sh expose active:\n  https://%s-room.expose.example.com\nPress Ctrl-C to stop.\n", spec.Rule.Name))
+						if spec.Rule.Name != "web" {
+							<-ctx.Done()
+							p.finish(ctx.Err())
+						}
+					}()
+					return p, nil
+				}
+
+				saveTestPrefs(t, prefs.Prefs{
+					SSHConfig:     true,
+					DaemonManaged: true,
+					Node:          prefs.NodePrefs{Enabled: false, PeerRelay: true, MDNS: true},
+					Expose:        []prefs.ExposeRule{{Name: "web", Target: "127.0.0.1:3000"}},
+				})
+
+				var uninstallCalls atomic.Int32
+				_, sockPath, cancel, daemonDone := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+					Mode:            daemonModeUnified,
+					PanelListenAddr: "127.0.0.1:0",
+					SkipLogFile:     true,
+					Deps: daemonDeps{
+						ExposeStart:  starter,
+						ExposeNetmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+						UninstallService: func(node.Config) ([]string, error) {
+							uninstallCalls.Add(1)
+							return nil, nil
+						},
+					},
+				}, nil)
+
+				dc := newDaemonClient(sockPath)
+				waitForCond(t, 3*time.Second, "web connected", func() bool {
+					l, err := dc.exposeList(context.Background())
+					return err == nil && len(l.Rules) == 1 && l.Rules[0].State == exposeStateConnected
+				})
+
+				webProc := <-procCh
+
+				gate := make(chan struct{})
+				var (
+					httpStatus int
+					httpErr    error
+					wg         sync.WaitGroup
+				)
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					<-gate
+					webProc.writeStderr(`tunn.sh: expose "web" revoked by device "laptop-1"` + "\n")
+					webProc.finish(errors.New("exit status 1"))
+				}()
+				go func() {
+					defer wg.Done()
+					<-gate
+					var r io.Reader
+					if sub.body != "" {
+						r = strings.NewReader(sub.body)
+					}
+					resp, err := dc.httpClient(5*time.Second).Post("http://daemon"+sub.path, "application/json", r)
+					if err != nil {
+						httpErr = err
+						return
+					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					httpStatus = resp.StatusCode
+				}()
+				close(gate)
+				wg.Wait()
+
+				// Wait for web to be cleared from prefs (revoke finished processing).
+				waitForCond(t, 3*time.Second, "web removed from prefs", func() bool {
+					p, err := prefs.Load(dataDir)
+					if err != nil {
+						return false
+					}
+					for _, r := range p.Expose {
+						if r.Name == "web" {
+							return false
+						}
+					}
+					return true
+				})
+
+				saved, err := prefs.Load(dataDir)
+				if err != nil {
+					t.Fatalf("iter %d prefs.Load: %v", iter, err)
+				}
+
+				if httpErr == nil && httpStatus == http.StatusOK {
+					// Enable won -> daemon MUST stay alive, service MUST NOT be uninstalled,
+					// and the enabled subsystem MUST be persisted.
+					if uninstallCalls.Load() != 0 {
+						t.Fatalf("iter %d: UninstallService called %d times despite %s returning 200 OK", iter, uninstallCalls.Load(), sub.name)
+					}
+					if !dc.probe() {
+						t.Fatalf("iter %d: daemon shut down despite %s returning 200 OK", iter, sub.name)
+					}
+					if !sub.check(saved) {
+						t.Fatalf("iter %d: %s returned 200 OK but prefs missing subsystem: %+v", iter, sub.name, saved)
+					}
+					cancel()
+					<-daemonDone
+				} else {
+					// Revoke won -> HTTP enable must have failed (503 or closed conn),
+					// daemon MUST exit 0, service uninstalled once, and prefs empty.
+					if httpErr == nil && httpStatus != http.StatusServiceUnavailable {
+						t.Fatalf("iter %d: unexpected HTTP status %d from %s", iter, httpStatus, sub.name)
+					}
+					select {
+					case code := <-daemonDone:
+						if code != 0 {
+							t.Fatalf("iter %d: daemon exited %d, want 0", iter, code)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatalf("iter %d: daemon did not exit after revoke won", iter)
+					}
+					if uninstallCalls.Load() != 1 {
+						t.Fatalf("iter %d: UninstallService calls = %d, want 1", iter, uninstallCalls.Load())
+					}
+					if sub.check(saved) {
+						t.Fatalf("iter %d: %s failed (%d, %v) but persisted into prefs: %+v", iter, sub.name, httpStatus, httpErr, saved)
+					}
+				}
+			}
+		})
+	}
 }
