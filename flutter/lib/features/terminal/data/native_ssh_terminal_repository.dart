@@ -85,8 +85,10 @@ class NativeSshTerminalRepository implements SshTerminalRepository {
     final stdoutController = StreamController<Uint8List>();
     final stderrController = StreamController<Uint8List>();
     final doneCompleter = Completer<void>();
+    doneCompleter.future.ignore();
     final readyCompleter = Completer<TunnSshReadyEvent>();
     var remoteClosed = false;
+    var closed = false;
     StreamSubscription<dynamic>? portSub;
 
     void handleMessage(dynamic message) {
@@ -114,7 +116,8 @@ class NativeSshTerminalRepository implements SshTerminalRepository {
           }
         case TunnSshClosedEvent(:final error, :final code):
           remoteClosed = true;
-          if (!readyCompleter.isCompleted) {
+          final wasReady = readyCompleter.isCompleted;
+          if (!wasReady) {
             readyCompleter.completeError(
               TunnSshException(
                 code: code ?? 'transport_closed',
@@ -135,7 +138,16 @@ class NativeSshTerminalRepository implements SshTerminalRepository {
             unawaited(stderrController.close());
           }
           if (!doneCompleter.isCompleted) {
-            doneCompleter.complete();
+            if (wasReady && !closed && error != null && error.isNotEmpty) {
+              doneCompleter.completeError(
+                TunnSshException(
+                  code: code ?? 'transport_closed',
+                  message: error,
+                ),
+              );
+            } else {
+              doneCompleter.complete();
+            }
           }
         case null:
           break;
@@ -175,6 +187,7 @@ class NativeSshTerminalRepository implements SshTerminalRepository {
         doneCompleter: doneCompleter,
         route: route,
         isRemoteClosed: () => remoteClosed,
+        onLocalClose: () => closed = true,
         openSharedSftp: openSharedSftp,
         eventSink: eventSink,
         initialTabAccepted: ready.initialTabAccepted,
@@ -182,6 +195,7 @@ class NativeSshTerminalRepository implements SshTerminalRepository {
         createReceivePort: _createReceivePort,
       );
     } catch (error) {
+      closed = true;
       if (sessionId != null) {
         try {
           backend.close(sessionId);
@@ -227,6 +241,7 @@ class NativeSshTerminalSession
     required this._doneCompleter,
     required this._route,
     required this._isRemoteClosed,
+    required this._onLocalClose,
     this._openSharedSftp,
     this._eventSink,
     required this.initialTabAccepted,
@@ -243,6 +258,7 @@ class NativeSshTerminalSession
   final Completer<void> _doneCompleter;
   final ValueNotifier<TunnelRoute?> _route;
   final bool Function() _isRemoteClosed;
+  final VoidCallback _onLocalClose;
   final NativeSharedSftpOpener? _openSharedSftp;
   final TerminalEventSink? _eventSink;
   final Pointer<Void> _dartApi;
@@ -394,6 +410,7 @@ class NativeSshTerminalSession
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _onLocalClose();
     unawaited(_ctrlChannel.close());
     final sub = _portSub;
     _portSub = null;

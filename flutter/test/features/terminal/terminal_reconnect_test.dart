@@ -1024,6 +1024,358 @@ void main() {
     );
   });
 
+  group('NativeSshTerminalRepository + TerminalSessionTransport closed-event propagation', () {
+    test(
+      'mid-session TunnSshClosedEvent with error triggers stream_error and auto-reconnects without clobbering to disconnected',
+      () async {
+        final ports = <ReceivePort>[];
+        final secondReadyGate = Completer<void>();
+        final secondConnectStarted = Completer<void>();
+        var nextId = 500;
+
+        final backend = FakeTunnSshBackend(
+          onConnect: (req, dartPort, dartApi) {
+            final attempt = ports.length;
+            final port = ports.last;
+            nextId += 1;
+            if (attempt == 1) {
+              scheduleMicrotask(() => port.sendPort.send('{"event":"ready"}'));
+            } else {
+              if (!secondConnectStarted.isCompleted) {
+                secondConnectStarted.complete();
+              }
+              unawaited(
+                secondReadyGate.future.then((_) {
+                  port.sendPort.send('{"event":"ready"}');
+                }),
+              );
+            }
+            return '{"id":$nextId}';
+          },
+        );
+
+        final repo = NativeSshTerminalRepository(
+          backend,
+          dartApi: nullptr,
+          createReceivePort: () {
+            final port = ReceivePort();
+            ports.add(port);
+            return port;
+          },
+        );
+
+        final statusEvents = <Map<String, Object?>>[];
+        final controller = TerminalSessionController(
+          host: buildHost('native-mid-drop').copyWith(
+            privateKey: 'KEY',
+            hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest',
+          ),
+          repository: repo,
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+          ),
+          reconnectInitialDelay: const Duration(milliseconds: 60),
+          reconnectMaxDelay: const Duration(milliseconds: 120),
+          maxAutoReconnectAttempts: 3,
+          eventSink: (event) {
+            if (event.kind == 'status') {
+              statusEvents.add(event.fields);
+            }
+          },
+        );
+        addTearDown(controller.dispose);
+
+        Future<void> waitFor(bool Function() predicate) {
+          if (predicate()) return Future<void>.value();
+          final c = Completer<void>();
+          void check() {
+            if (!c.isCompleted && predicate()) {
+              controller.removeListener(check);
+              c.complete();
+            }
+          }
+          controller.addListener(check);
+          return c.future.timeout(const Duration(seconds: 2));
+        }
+
+        await controller.connect();
+        expect(controller.status, TerminalConnectionStatus.connected);
+        expect(backend.connectCalls, hasLength(1));
+        statusEvents.clear();
+
+        // Emit stdout bytes and a mid-session transport error back-to-back to
+        // verify doneCompleter.completeError wins deterministically with no
+        // race against stream_closed.
+        ports.first.sendPort.send(Uint8List.fromList(utf8.encode('hi\r\n')));
+        ports.first.sendPort.send(
+          '{"event":"closed","error":"ssh: unexpected EOF","code":"transport_closed"}',
+        );
+
+        await waitFor(
+          () => controller.status == TerminalConnectionStatus.failed,
+        );
+        expect(controller.isReconnecting, isTrue);
+        expect(
+          resolveTerminalOverlayState(controller),
+          isA<TerminalOverlayDisconnected>()
+              .having((s) => s.isReconnecting, 'isReconnecting', isTrue)
+              .having((s) => s.failed, 'failed', isTrue),
+        );
+        expect(
+          statusEvents,
+          contains(
+            allOf(
+              containsPair('to', 'failed'),
+              containsPair('reason', 'stream_error'),
+            ),
+          ),
+        );
+        expect(
+          statusEvents.where((e) => e['reason'] == 'stream_closed'),
+          isEmpty,
+        );
+
+        await secondConnectStarted.future.timeout(const Duration(seconds: 2));
+        expect(backend.connectCalls, hasLength(2));
+        expect(controller.isReconnecting, isTrue);
+
+        secondReadyGate.complete();
+        await waitFor(
+          () => controller.status == TerminalConnectionStatus.connected,
+        );
+        await pumpEventQueue();
+        expect(controller.isReconnecting, isFalse);
+        expect(backend.connectCalls, hasLength(2));
+      },
+    );
+
+    test(
+      'clean mid-session TunnSshClosedEvent without error parks at disconnected (stream_closed) without auto-reconnect',
+      () async {
+        final ports = <ReceivePort>[];
+        final backend = FakeTunnSshBackend(
+          onConnect: (req, dartPort, dartApi) {
+            final port = ports.last;
+            scheduleMicrotask(() => port.sendPort.send('{"event":"ready"}'));
+            return '{"id":510}';
+          },
+        );
+        final repo = NativeSshTerminalRepository(
+          backend,
+          dartApi: nullptr,
+          createReceivePort: () {
+            final port = ReceivePort();
+            ports.add(port);
+            return port;
+          },
+        );
+
+        final statusEvents = <Map<String, Object?>>[];
+        final controller = TerminalSessionController(
+          host: buildHost('native-clean-exit').copyWith(
+            privateKey: 'KEY',
+            hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest',
+          ),
+          repository: repo,
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+          ),
+          reconnectInitialDelay: const Duration(milliseconds: 20),
+          reconnectMaxDelay: const Duration(milliseconds: 40),
+          maxAutoReconnectAttempts: 3,
+          eventSink: (event) {
+            if (event.kind == 'status') {
+              statusEvents.add(event.fields);
+            }
+          },
+        );
+        addTearDown(controller.dispose);
+
+        final disconnected = Completer<void>();
+        controller.addListener(() {
+          if (!disconnected.isCompleted &&
+              controller.status == TerminalConnectionStatus.disconnected) {
+            disconnected.complete();
+          }
+        });
+
+        await controller.connect();
+        expect(controller.status, TerminalConnectionStatus.connected);
+        statusEvents.clear();
+
+        ports.first.sendPort.send('{"event":"closed"}');
+        await disconnected.future.timeout(const Duration(seconds: 2));
+
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(controller.status, TerminalConnectionStatus.disconnected);
+        expect(controller.isReconnecting, isFalse);
+        expect(backend.connectCalls, hasLength(1));
+        expect(
+          statusEvents,
+          contains(
+            allOf(
+              containsPair('to', 'disconnected'),
+              containsPair('reason', 'stream_closed'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'local session.close() through TerminalSessionTransport completes cleanly without triggering auto-reconnect',
+      () async {
+        final ports = <ReceivePort>[];
+        final backend = FakeTunnSshBackend(
+          onConnect: (req, dartPort, dartApi) {
+            final port = ports.last;
+            scheduleMicrotask(() => port.sendPort.send('{"event":"ready"}'));
+            return '{"id":520}';
+          },
+          onClose: (_) {
+            // Even if the native side pushes a closed-with-error event during
+            // local close, local close must complete cleanly without reconnect.
+            ports.last.sendPort.send(
+              '{"event":"closed","error":"session closed","code":"transport_closed"}',
+            );
+          },
+        );
+        final repo = NativeSshTerminalRepository(
+          backend,
+          dartApi: nullptr,
+          createReceivePort: () {
+            final port = ReceivePort();
+            ports.add(port);
+            return port;
+          },
+        );
+
+        final host = buildHost('native-local-close').copyWith(
+          privateKey: 'KEY',
+          hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest',
+        );
+        final terminal = VtTerminal(cols: 80, rows: 24);
+        final keyboard = TerminalKeyboardController(VtKeyboard(terminal));
+        var status = TerminalConnectionStatus.idle;
+        String? lastReason;
+        var disposed = false;
+        final disconnected = Completer<void>();
+
+        late final TerminalSessionTransport transport;
+        late final TerminalReconnectCoordinator reconnect;
+        final branchResolver = RemoteGitBranchResolver(onBranchChanged: () {});
+        final focus = TerminalSessionFocusTracker(
+          isDisposed: () => disposed,
+          isConnected: () => status == TerminalConnectionStatus.connected,
+          getAux: () => transport.aux,
+        );
+        final routeTracker = TerminalTunnelRouteTracker(
+          noticeDelay: const Duration(milliseconds: 1500),
+          isDisposed: () => disposed,
+          isConnected: () => status == TerminalConnectionStatus.connected,
+          onNotifyStatus: () {},
+          emitEvent: (_, _) {},
+          onLinkRestored: () {},
+        );
+        final ctrl = TerminalCtrlCoordinator(
+          switchRedrawGrace: const Duration(milliseconds: 400),
+          branchResolver: branchResolver,
+          isConnected: () => status == TerminalConnectionStatus.connected,
+          getAux: () => transport.aux,
+          onNotifyStatus: () {},
+          onCwdChanged: (_) {},
+          emitEvent: (_, _) {},
+        );
+        final io = TerminalSessionIoBridge(
+          hostName: host.name,
+          terminal: terminal,
+          keyboard: keyboard,
+          getSession: () => transport.session,
+          isConnected: () => status == TerminalConnectionStatus.connected,
+          hadMuxer: () => false,
+          onNotifyStatus: () {},
+          onTerminalOutput: (_) {},
+          onStreamError: (error, [stackTrace]) =>
+              transport.handleStreamError(error, stackTrace),
+        );
+        final filesCache = TerminalFilesCache(
+          openSftp: () => Future.error(UnsupportedError('unused')),
+          exec: (command, {timeout = const Duration(seconds: 8)}) =>
+              Future.error(UnsupportedError('unused')),
+        );
+        transport = TerminalSessionTransport(
+          host: host,
+          repository: repo,
+          prefetchDebounce: const Duration(milliseconds: 1200),
+          keyboard: keyboard,
+          terminal: terminal,
+          latencyTracker: null,
+          ctrl: ctrl,
+          focus: focus,
+          routeTracker: routeTracker,
+          io: io,
+          getReconnect: () => reconnect,
+          getFilesCache: () => filesCache,
+          getStatus: () => status,
+          setStatus: (next, {reason}) {
+            status = next;
+            lastReason = reason;
+            routeTracker.syncNotice();
+            if (!disconnected.isCompleted &&
+                next == TerminalConnectionStatus.disconnected) {
+              disconnected.complete();
+            }
+          },
+          isDisposed: () => disposed,
+          notifyStatus: () {},
+          onFail: (_) => status = TerminalConnectionStatus.failed,
+          getLatencyTab: () => null,
+          onLastTabClosed: () {},
+        );
+        reconnect = TerminalReconnectCoordinator(
+          initialDelay: const Duration(milliseconds: 20),
+          maxDelay: const Duration(milliseconds: 40),
+          maxAttempts: 3,
+          getStatus: () => status,
+          isSessionAlive: () => transport.isSessionAlive,
+          closeSessionForReconnect: transport.closeSessionForReconnect,
+          markReconnectDisconnected: () =>
+              status = TerminalConnectionStatus.disconnected,
+          connect: transport.connect,
+          writeTerminal: io.writeTerminal,
+          onNotifyListeners: () {},
+          onAppPaused: () {},
+          onResumeAliveSession: ({required bool isActive}) {},
+          onPrepareResumeReconnect: () {},
+        );
+        addTearDown(() {
+          disposed = true;
+          io.dispose();
+          reconnect.dispose();
+          ctrl.dispose();
+          branchResolver.dispose();
+          routeTracker.dispose();
+          transport.dispose();
+          keyboard.dispose();
+          terminal.dispose();
+        });
+
+        await transport.connect();
+        expect(status, TerminalConnectionStatus.connected);
+        final activeSession = transport.session!;
+
+        await activeSession.close();
+        await disconnected.future.timeout(const Duration(seconds: 2));
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+
+        expect(status, TerminalConnectionStatus.disconnected);
+        expect(lastReason, 'stream_closed');
+        expect(reconnect.isReconnecting, isFalse);
+        expect(backend.connectCalls, hasLength(1));
+      },
+    );
+  });
+
   group('clean stream_closed behavior', () {
     Future<({FakeAsync fake, TerminalSessionController controller, FakeTerminalRepository repo})>
     connectFakeStream(String hostId, SshTerminalSession first, SshTerminalSession second) async {
