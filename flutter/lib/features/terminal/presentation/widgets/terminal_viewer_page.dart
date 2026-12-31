@@ -8,6 +8,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_prompt_delivery.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer_parts.dart';
@@ -93,7 +94,10 @@ mixin _TerminalViewerSessionMixin<T extends StatefulWidget> on State<T> {
     if (onSendComments != null) {
       sent = await onSendComments(prompt, commentCount);
     } else {
-      viewerSession.sendText(prompt);
+      // Do not pass shouldSubmitEnter: () => mounted because _pop runs right
+      // after sending; rely on sendTerminalLineWithDelayedEnter's isConnected
+      // check for the 120ms delayed Enter.
+      sendTerminalLineWithDelayedEnter(viewerSession, prompt);
       sent = true;
     }
     if (sent && mounted) {

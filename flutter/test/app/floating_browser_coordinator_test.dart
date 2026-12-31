@@ -457,6 +457,71 @@ void main() {
     );
 
     test(
+      'sendComments wraps multi-line prompt in DEC Mode 2004 bracketed paste followed by 120ms Enter',
+      () {
+        fakeAsync((async) {
+          final h = buildCoordinatorHarness();
+          unawaited(h.terminalWs.activeSession!.connect());
+          async.flushMicrotasks();
+          h.terminalWs.activeSession!.writeTerminal('\x1b[?2004h');
+
+          h.coordinator.prepareOpenTerminalUrl(
+            'http://node-a.tunn:5173/dashboard',
+            initialCommentMode: true,
+          );
+          final tab = h.browserWs.rootTabState.activeFloatingTabForNode(
+            h.nodeId,
+          )!;
+          const comments = <TerminalInlineComment>[
+            TerminalInlineComment(
+              id: 'c-1',
+              kind: TerminalInlineCommentKind.text,
+              targetLabel: 'ACTIVE TUNNELS',
+              anchor: '.kpi .label',
+              comment: 'Shorten label',
+            ),
+          ];
+          tab.setComments(comments);
+
+          bool? sent;
+          unawaited(
+            h.coordinator
+                .sendComments(
+                  nodeId: h.nodeId,
+                  tab: tab,
+                  comments: comments,
+                  summary: 'Tighten header',
+                  floatToTerminal: () async {},
+                )
+                .then((result) => sent = result),
+          );
+
+          async.flushMicrotasks();
+          expect(sent, isTrue);
+          expect(h.termSession.sentStrings, hasLength(1));
+          final framed = h.termSession.sentStrings.single;
+          expect(framed, startsWith('\x1b[200~'));
+          expect(framed, endsWith('\x1b[201~'));
+          expect(
+            framed,
+            contains(
+              'Inline UI comments on http://node-a.tunn:5173/dashboard:\n'
+              '1. [Text] "ACTIVE TUNNELS" (.kpi .label): Shorten label\n'
+              '\n'
+              'Tighten header',
+            ),
+          );
+
+          async.elapse(const Duration(milliseconds: 119));
+          expect(h.termSession.sentStrings, hasLength(1));
+
+          async.elapse(const Duration(milliseconds: 1));
+          expect(h.termSession.sentStrings, [framed, '\r']);
+        });
+      },
+    );
+
+    test(
       'disposing coordinator within 120ms of fallback send cancels pending Enter timer',
       () {
         fakeAsync((async) {
