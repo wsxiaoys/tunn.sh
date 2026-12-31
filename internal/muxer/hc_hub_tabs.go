@@ -11,11 +11,12 @@ import (
 )
 
 const (
-	hcWorkspaceLabelKey  = "workspace"
-	hcHerdrSpaceLabelKey = "herdr.space"
-	hcHerdrTabLabelKey   = "herdr.tab"
-	hcWhereLabelKey      = "where"
-	hcDefaultWorkspace   = "main"
+	hcWorkspaceLabelKey     = "workspace"
+	hcHerdrSpaceLabelKey    = "herdr.space"
+	hcHerdrTabLabelKey      = "herdr.tab"
+	hcOvisWorkspaceLabelKey = "ovis.workspace"
+	hcWhereLabelKey         = "where"
+	hcDefaultWorkspace      = "main"
 )
 
 // hcValidWorkspace returns a trimmed non-empty native workspace identifier
@@ -109,9 +110,12 @@ func (h *hcHub) orderedVisibleTermsLocked() []*hcTerminal {
 	return ordered
 }
 
-func (h *hcHub) resolveHerdrSpaceLabelLocked(spaceID, firstCwd, firstWhere, home string) string {
+func (h *hcHub) resolveHerdrSpaceLabelLocked(spaceID, firstOvisWorkspace, firstCwd, firstWhere, home string) string {
 	if sp, ok := h.herdrSpaces[spaceID]; ok && sp.Name != "" {
 		return sp.Name
+	}
+	if firstOvisWorkspace != "" {
+		return firstOvisWorkspace
 	}
 	if lbl := workspaceLabelForDir(firstCwd, home); lbl != "" {
 		return lbl
@@ -125,6 +129,24 @@ func (h *hcHub) resolveHerdrSpaceLabelLocked(spaceID, firstCwd, firstWhere, home
 		return firstWhere
 	}
 	return spaceID
+}
+
+func (h *hcHub) herdrSpaceOvisWorkspaceLocked(spaceID string) string {
+	if spaceID == "" {
+		return ""
+	}
+	for _, addr := range h.order {
+		t := h.terms[addr]
+		if !hcTerminalLive(t) {
+			continue
+		}
+		if sp, isHerdr := hcTerminalResolvedSpace(t); isHerdr && sp == spaceID {
+			if name := strings.TrimSpace(t.Labels[hcOvisWorkspaceLabelKey]); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 func (h *hcHub) knownHerdrSpaceIDsLocked() []string {
@@ -180,8 +202,8 @@ func (h *hcHub) neighbourUnitLocked(id string) string {
 // valid labels["herdr.space"] or labels["workspace"] label) as Tab units,
 // synced with any queued server events. Unlabeled background workers and
 // remote-machine mirror addresses are excluded. Herdr.app space labels resolve
-// from the read-only cached "herdr-app" doc, first live cwd, doc folder,
-// "where" label prefix, or raw space ID.
+// from the read-only cached "herdr-app" doc, live labels["ovis.workspace"],
+// first live cwd, doc folder, "where" label prefix, or raw space ID.
 func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 	hc, err := h.ensureConnected(ctx)
 	if err != nil {
@@ -197,6 +219,7 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 		return nil, "", nil
 	}
 
+	var firstOvisWorkspaceBySpace map[string]string
 	var firstCwdBySpace map[string]string
 	var firstWhereBySpace map[string]string
 	for _, t := range visibleTerms {
@@ -205,8 +228,14 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 			continue
 		}
 		if firstCwdBySpace == nil {
+			firstOvisWorkspaceBySpace = make(map[string]string)
 			firstCwdBySpace = make(map[string]string)
 			firstWhereBySpace = make(map[string]string)
+		}
+		if _, ok := firstOvisWorkspaceBySpace[ws]; !ok {
+			if name := strings.TrimSpace(t.Labels[hcOvisWorkspaceLabelKey]); name != "" {
+				firstOvisWorkspaceBySpace[ws] = name
+			}
 		}
 		if _, ok := firstCwdBySpace[ws]; !ok {
 			if c := hcTerminalCwd(t); c != "" {
@@ -232,7 +261,7 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 		ws, isHerdr := hcTerminalResolvedSpace(t)
 		wsLabel := ws
 		if isHerdr {
-			wsLabel = h.resolveHerdrSpaceLabelLocked(ws, firstCwdBySpace[ws], firstWhereBySpace[ws], home)
+			wsLabel = h.resolveHerdrSpaceLabelLocked(ws, firstOvisWorkspaceBySpace[ws], firstCwdBySpace[ws], firstWhereBySpace[ws], home)
 		}
 		tabs = append(tabs, Tab{
 			ID:             t.Address,
@@ -324,9 +353,10 @@ func (h *hcHub) FirstLiveID(ctx context.Context) (string, error) {
 // NewTab starts a new terminal via `terminal.run` RPC and returns its address.
 // Known Herdr.app spaces and default/empty/"main" workspace targets always
 // launch with keep=true and labels["herdr.space"] + labels["herdr.tab"] (joining
-// q.Unit's space, an existing known space, or minting a fresh space ID). Non-
-// Herdr.app custom workspaces (e.g. "fct-jobs") are forwarded as
-// labels["workspace"].
+// q.Unit's space, an existing known space, or minting a fresh space ID),
+// inheriting labels["ovis.workspace"] from live terminals in the target space
+// when present. Non-Herdr.app custom workspaces (e.g. "fct-jobs") are forwarded
+// as labels["workspace"].
 func (h *hcHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, error) {
 	argv, err := harnessCommand(opts.Harness, opts.Prompt)
 	if err != nil {
@@ -359,12 +389,10 @@ func (h *hcHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, e
 			}
 		}
 	}
-	h.mu.Unlock()
-
-	if ws != "" && ws != hcDefaultWorkspace && !slices.Contains(knownHerdr, ws) {
-		params["labels"] = map[string]string{hcWorkspaceLabelKey: ws}
-	} else {
-		spaceID := ""
+	isCustomWS := ws != "" && ws != hcDefaultWorkspace && !slices.Contains(knownHerdr, ws)
+	spaceID := ""
+	ovisWorkspace := ""
+	if !isCustomWS {
 		switch {
 		case ws != "" && ws != hcDefaultWorkspace:
 			spaceID = ws
@@ -372,14 +400,28 @@ func (h *hcHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, e
 			spaceID = activeHerdrSpace
 		case len(knownHerdr) > 0:
 			spaceID = knownHerdr[0]
-		default:
+		}
+		if spaceID != "" {
+			ovisWorkspace = h.herdrSpaceOvisWorkspaceLocked(spaceID)
+		}
+	}
+	h.mu.Unlock()
+
+	if isCustomWS {
+		params["labels"] = map[string]string{hcWorkspaceLabelKey: ws}
+	} else {
+		if spaceID == "" {
 			spaceID = newHerdrSpaceID()
 		}
-		params["keep"] = true
-		params["labels"] = map[string]string{
+		labels := map[string]string{
 			hcHerdrSpaceLabelKey: spaceID,
 			hcHerdrTabLabelKey:   newHerdrTabID(),
 		}
+		if ovisWorkspace != "" {
+			labels[hcOvisWorkspaceLabelKey] = ovisWorkspace
+		}
+		params["keep"] = true
+		params["labels"] = labels
 	}
 
 	raw, err := hc.client.Call(ctx, "terminal.run", params)
