@@ -375,7 +375,7 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
     TerminalSessionController session,
     String line, {
     bool clearDraft = true,
-    bool bracketedMultiline = false,
+    bool bracketedMultiline = true,
   }) {
     final scopeKey = TerminalComposeDraftBinder.scopeKeyOf(session);
     if (clearDraft) {

@@ -939,11 +939,8 @@ class _TerminalPageState extends State<TerminalPage>
                                     ),
                                 onInvalidateTapResolution:
                                     _invalidateTapResolution,
-                                onComposeSend: (line) => _handleComposeSend(
-                                  activeSession,
-                                  line,
-                                  bracketedMultiline: true,
-                                ),
+                                onComposeSend: (line) =>
+                                    _handleComposeSend(activeSession, line),
                                 onComposeInsert: (text) =>
                                     _handleComposeInsert(activeSession, text),
                                 onOpenTabs: () =>

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -18,6 +19,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_viewer_page.dart';
 import 'package:vt/vt.dart';
 
 import '../../support/core_doubles.dart';
@@ -1048,6 +1050,143 @@ void main() {
       expect(find.text('Second diff comment'), findsOneWidget);
       expect(find.text('Initial diff comment'), findsNothing);
     });
+
+    testWidgets(
+      'File Viewer and Diff Viewer wrap inline comments in DEC Mode 2004 bracketed paste + 120ms Enter',
+      (tester) async {
+        final aux = _buildRepoSession();
+        final harness = await pumpTerminalPage(
+          tester,
+          session: aux,
+          host: buildHost('node-a'),
+          viewportSize: const Size(390, 844),
+        );
+        harness.controller.writeTerminal('\x1b[?2004h');
+        await tester.pump();
+
+        // 1. File Viewer
+        await _tapT(tester, find.byTooltip('Files'));
+        await _tapT(tester, find.text('main.dart'));
+        await _addFileLineComment(tester, 2, 'Rename a');
+        await _tapT(tester, find.byKey(TerminalFileViewer.commentsTrayTriggerKey));
+
+        aux.sent.clear();
+        await tester.tap(find.byKey(TerminalFileViewer.sendCommentsButtonKey));
+        await tester.pump();
+
+        final fileChunksBeforeEnter = aux.sent.map(utf8.decode).toList();
+        expect(fileChunksBeforeEnter, hasLength(1));
+        expect(fileChunksBeforeEnter.single, startsWith('\x1b[200~'));
+        expect(fileChunksBeforeEnter.single, endsWith('\x1b[201~'));
+        expect(
+          fileChunksBeforeEnter.single,
+          contains('Inline comments on ~/repo/main.dart:\n1. [Line 2] "final a = 1;": Rename a'),
+        );
+
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(aux.sent, hasLength(1));
+        await tester.pump(const Duration(milliseconds: 30));
+        expect(aux.sent.map(utf8.decode).toList(), [fileChunksBeforeEnter.single, '\r']);
+        await pumpTransition(tester);
+
+        // 2. Diff Viewer
+        final addedLine = parseUnifiedDiffLines(_sampleDiff)
+            .firstWhere((l) => l.kind == DiffLineKind.added);
+        await _tapT(tester, find.byTooltip('Files'));
+        await _tapT(tester, find.text('Changes'));
+        await _tapT(tester, find.text('app.dart'));
+        await _addDiffComment(tester, addedLine.rawIndex, 'Use Duration here');
+        await _tapT(tester, find.byKey(TerminalDiffView.commentsTrayTriggerKey));
+
+        aux.sent.clear();
+        await tester.tap(find.byKey(TerminalDiffView.sendCommentsButtonKey));
+        await tester.pump();
+
+        final diffChunksBeforeEnter = aux.sent.map(utf8.decode).toList();
+        expect(diffChunksBeforeEnter, hasLength(1));
+        expect(diffChunksBeforeEnter.single, startsWith('\x1b[200~'));
+        expect(diffChunksBeforeEnter.single, endsWith('\x1b[201~'));
+        expect(
+          diffChunksBeforeEnter.single,
+          contains('Inline comments on lib/app.dart (diff):\n'),
+        );
+        expect(diffChunksBeforeEnter.single, contains('Use Duration here'));
+
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(aux.sent, hasLength(1));
+        await tester.pump(const Duration(milliseconds: 30));
+        expect(aux.sent.map(utf8.decode).toList(), [diffChunksBeforeEnter.single, '\r']);
+        await pumpTransition(tester);
+      },
+    );
+
+    testWidgets(
+      'standalone TerminalFileViewerPage fallback uses bracketed paste and still submits 120ms Enter after popping',
+      (tester) async {
+        final aux = _buildRepoSession();
+        final controller = await connectTerminalController(session: aux, waitInitialPoll: false);
+        controller.writeTerminal('\x1b[?2004h');
+
+        final navKey = GlobalKey<NavigatorState>();
+        await pumpTerminalApp(
+          tester,
+          Navigator(
+            key: navKey,
+            onGenerateRoute: (_) => MaterialPageRoute<void>(
+              builder: (_) => const SizedBox.expand(),
+            ),
+          ),
+          scaffold: false,
+          viewportSize: const Size(390, 844),
+        );
+
+        // Push with zero-duration reverse transition so _pop unmounts the page
+        // before the 120ms delayed Enter timer fires.
+        unawaited(
+          navKey.currentState!.push<bool>(
+            PageRouteBuilder<bool>(
+              transitionDuration: Duration.zero,
+              reverseTransitionDuration: Duration.zero,
+              pageBuilder: (_, _, _) => TerminalFileViewerPage(
+                session: controller,
+                palette: _palette,
+                brightness: Brightness.dark,
+                path: '$_testRepo/main.dart',
+              ),
+            ),
+          ),
+        );
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileViewerPage), findsOneWidget);
+        await pumpUntilCondition(
+          tester,
+          () => find.byKey(TerminalFileViewer.codeLineGutterKeyFor(2)).evaluate().isNotEmpty,
+        );
+
+        await _addFileLineComment(tester, 2, 'Keep this final');
+        await _tapT(tester, find.byKey(TerminalFileViewer.commentsTrayTriggerKey));
+
+        aux.sent.clear();
+        await tester.tap(find.byKey(TerminalFileViewer.sendCommentsButtonKey));
+        await tester.pump();
+
+        // Page popped and unmounted immediately, while Enter is still pending.
+        expect(find.byType(TerminalFileViewerPage), findsNothing);
+        final chunks = aux.sent.map(utf8.decode).toList();
+        expect(chunks, hasLength(1));
+        expect(chunks.single, startsWith('\x1b[200~'));
+        expect(chunks.single, endsWith('\x1b[201~'));
+        expect(
+          chunks.single,
+          contains('Inline comments on ~/repo/main.dart:\n1. [Line 2] "final a = 1;": Keep this final'),
+        );
+
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(aux.sent, hasLength(1));
+        await tester.pump(const Duration(milliseconds: 30));
+        expect(aux.sent.map(utf8.decode).toList(), [chunks.single, '\r']);
+      },
+    );
   });
 
   group('TUI inline comments', () {
@@ -1412,6 +1551,35 @@ void main() {
           h.session.sent.map(utf8.decode).join(),
           contains('Inline comments on terminal output:\n1. "ERROR: connection refused": Updated note\n\nSummary text'),
         );
+      });
+
+      testWidgets('wraps terminal output inline comments in DEC Mode 2004 bracketed paste + 120ms Enter', (
+        tester,
+      ) async {
+        final h = await pumpCommentTerminalPage(tester);
+        h.workspace.activeSession!.writeTerminal('\x1b[?2004h');
+        await tester.pump();
+
+        await selectFirstRowAndTapComment(tester);
+        await tester.enterText(find.byKey(TerminalPage.tuiCommentInputKey), 'Check listener port');
+
+        h.session.sent.clear();
+        await tester.tap(find.byKey(TerminalPage.tuiCommentSendButtonKey));
+        await tester.pump();
+
+        final chunksBeforeEnter = h.session.sent.map(utf8.decode).toList();
+        expect(chunksBeforeEnter, hasLength(1));
+        expect(chunksBeforeEnter.single, startsWith('\x1b[200~'));
+        expect(chunksBeforeEnter.single, endsWith('\x1b[201~'));
+        expect(
+          chunksBeforeEnter.single,
+          contains('Inline comments on terminal output:\n1. "ERROR: connection refused": Check listener port'),
+        );
+
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(h.session.sent, hasLength(1));
+        await tester.pump(const Duration(milliseconds: 30));
+        expect(h.session.sent.map(utf8.decode).toList(), [chunksBeforeEnter.single, '\r']);
       });
     });
   });
