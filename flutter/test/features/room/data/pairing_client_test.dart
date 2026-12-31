@@ -52,38 +52,75 @@ class _TrackingReceivePort extends Stream<dynamic> implements ReceivePort {
 }
 
 void main() {
-  group('PairingLink.parse & hostHeader', () {
-    test('parses hosted, custom relay, unescaped/default-port, and non-default port links', () {
-      final hosted = PairingLink.parse(
-        'https://app.tunn.sh/#t=0123456789abcdef0123456789abcdef',
-      );
+  group('PairingLink', () {
+    test('parses hosted, custom relay, unescaped, and non-default port links', () {
+      const hostedRaw =
+          'https://app.tunn.sh/#t=0123456789abcdef0123456789abcdef';
+      final hosted = PairingLink.parse(hostedRaw);
+      expect(hosted.raw, hostedRaw);
       expect(hosted.secret, '0123456789abcdef0123456789abcdef');
-      expect(hosted.origin, 'https://app.tunn.sh');
-      expect(hosted.pairUri.toString(), 'wss://tunn.sh/v1/pair');
-      expect(hosted.relayHost, 'tunn.sh');
 
-      final custom = PairingLink.parse(
-        'https://app.tunn.sh/#t=s3cret&relay=ws%3A%2F%2F127.0.0.1%3A8080',
-      );
-      expect(custom.pairUri.toString(), 'ws://127.0.0.1:8080/v1/pair');
-      expect(custom.relayHost, '127.0.0.1:8080');
+      const customRaw =
+          'https://app.tunn.sh/#t=s3cret&relay=ws%3A%2F%2F127.0.0.1%3A8080';
+      final custom = PairingLink.parse(customRaw);
+      expect(custom.raw, customRaw);
+      expect(custom.secret, 's3cret');
 
       final unescaped = PairingLink.parse(
         '  https://app.tunn.sh:443/#relay=wss://relay.example.com:443/&t=abc \n',
       );
+      expect(
+        unescaped.raw,
+        'https://app.tunn.sh:443/#relay=wss://relay.example.com:443/&t=abc',
+      );
       expect(unescaped.secret, 'abc');
-      expect(unescaped.origin, 'https://app.tunn.sh');
-      expect(unescaped.relayHost, 'relay.example.com');
 
-      expect(PairingLink.parse('https://app.tunn.sh:8443/#t=x').origin, 'https://app.tunn.sh:8443');
+      expect(PairingLink.parse('https://app.tunn.sh:8443/#t=x').secret, 'x');
       expect(PairingLink.parse('https://app.tunn.sh#t=abc').secret, 'abc');
-
-      expect(hostHeader(Uri.parse('wss://[::1]:9000/v1/pair')), '[::1]:9000');
-      expect(hostHeader(Uri.parse('ws://example.com:80/v1/pair')), 'example.com');
-      expect(hostHeader(Uri.parse('wss://example.com/v1/pair')), 'example.com');
     });
 
-    test('rejects invalid origins, missing secrets, and non-WebSocket relays', () {
+    test('isPairingUrl matches the https://app.tunn.sh/ prefix only', () {
+      for (final yes in const [
+        'https://app.tunn.sh/#t=abc',
+        'https://app.tunn.sh#t=abc',
+        'https://app.tunn.sh/',
+        'https://app.tunn.sh',
+        '  HTTPS://APP.TUNN.SH:8443/#t=abc  ',
+      ]) {
+        expect(PairingLink.isPairingUrl(yes), isTrue, reason: yes);
+      }
+      for (final no in const [
+        '',
+        'http://app.tunn.sh/#t=abc',
+        'https://app.tunn.sh/app#t=abc',
+        'https://app.tunn.sh/pair#t=abc',
+        'https://tunn.sh/#t=abc',
+        'https://evil.example/#t=abc',
+        'tunn://inbox',
+      ]) {
+        expect(PairingLink.isPairingUrl(no), isFalse, reason: no);
+      }
+    });
+
+    test('equality distinguishes secrets, relays, and origins', () {
+      final base = PairingLink.parse('https://app.tunn.sh/#t=abc');
+      final trimmed = PairingLink.parse('  https://app.tunn.sh/#t=abc  ');
+      final diffSecret = PairingLink.parse('https://app.tunn.sh/#t=xyz');
+      final diffRelay = PairingLink.parse(
+        'https://app.tunn.sh/#t=abc&relay=ws://127.0.0.1:8080',
+      );
+      final diffOrigin = PairingLink.parse(
+        'https://app.tunn.sh:8443/#t=abc',
+      );
+
+      expect(base, equals(trimmed));
+      expect(base.hashCode, equals(trimmed.hashCode));
+      expect(base, isNot(equals(diffSecret)));
+      expect(base, isNot(equals(diffRelay)));
+      expect(base, isNot(equals(diffOrigin)));
+    });
+
+    test('rejects invalid origins, missing secrets, and invalid relays', () {
       for (final bad in const [
         '',
         '   ',
@@ -126,18 +163,24 @@ void main() {
         );
       }
 
-      expect(
-        () => PairingLink.parse(
-          'https://app.tunn.sh/#t=abc&relay=https://tunn.sh',
-        ),
-        throwsA(
-          isA<PairingLinkException>().having(
-            (e) => e.message,
-            'message',
-            contains('invalid relay'),
+      for (final badRelay in const [
+        'https://app.tunn.sh/#t=abc&relay=https://tunn.sh',
+        'https://app.tunn.sh/#t=abc&relay=ws://',
+        'https://app.tunn.sh/#t=abc&relay=wss://:8080',
+        'https://app.tunn.sh/#t=abc&relay=not-a-uri',
+      ]) {
+        expect(
+          () => PairingLink.parse(badRelay),
+          throwsA(
+            isA<PairingLinkException>().having(
+              (e) => e.message,
+              'message',
+              contains('invalid relay'),
+            ),
           ),
-        ),
-      );
+          reason: badRelay,
+        );
+      }
     });
   });
 

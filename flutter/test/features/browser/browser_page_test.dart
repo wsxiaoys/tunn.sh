@@ -1693,13 +1693,36 @@ void main() {
           'Direct',
         );
 
-        // 3. Hidden on *.tunn URLs and when onTapExitBadge is null.
+        // 3. Hidden on single-label *.tunn URLs (case-insensitive) and when onTapExitBadge is null.
         await pumpBar(
           url: 'http://workstation-a.tunn:5173',
           exitNodeName: 'tokyo-vps',
           onTapExitBadge: () {},
         );
         expect(badge, findsNothing);
+        expect(find.byIcon(Icons.vpn_lock_rounded), findsOneWidget);
+
+        await pumpBar(
+          url: 'http://WORKSTATION-A.TUNN:5173',
+          exitNodeName: 'tokyo-vps',
+          onTapExitBadge: () {},
+        );
+        expect(badge, findsNothing);
+        expect(find.byIcon(Icons.vpn_lock_rounded), findsOneWidget);
+
+        // Bare .tunn and multi-label a.b.tunn are not treated as room tunnels.
+        for (final nonTunn in const [
+          'http://.tunn:5173',
+          'http://a.b.tunn:5173',
+        ]) {
+          await pumpBar(
+            url: nonTunn,
+            exitNodeName: 'tokyo-vps',
+            onTapExitBadge: () {},
+          );
+          expect(badge, findsOneWidget, reason: nonTunn);
+          expect(find.byIcon(Icons.vpn_lock_rounded), findsNothing, reason: nonTunn);
+        }
 
         await pumpBar(url: 'https://example.com');
         expect(badge, findsNothing);

@@ -132,9 +132,11 @@ bool isBrowserCannotConnectError(int code) =>
     code == browserCannotConnectToHostErrorCode ||
     code == browserAndroidCannotConnectErrorCode;
 
-/// Extracts the `<node>` label from a `<node>.tunn` URL, or null otherwise.
-String? _tunnNodeName(String url) {
-  final host = browserHostOf(url);
+/// Extracts the lowercased `<node>` label from a single-label `<node>.tunn`
+/// URL (case-insensitive, non-empty, containing no dots before `.tunn`), or
+/// null otherwise.
+String? parseTunnNodeName(String url) {
+  final host = browserHostOf(url)?.toLowerCase();
   if (host == null) {
     return null;
   }
@@ -142,21 +144,24 @@ String? _tunnNodeName(String url) {
   if (!host.endsWith(suffix)) {
     return null;
   }
-  final nodeName = host.substring(0, host.length - suffix.length);
-  return nodeName.isEmpty ? null : nodeName;
+  final label = host.substring(0, host.length - suffix.length);
+  if (label.isEmpty || label.contains('.')) {
+    return null;
+  }
+  return label;
 }
 
 /// The room-node name a `<name>.tunn` host names, when the room reports that
 /// node as offline (or does not know it at all), or null when the host names no
 /// room node — or one the room reports as online or sleeping.
 String? browserOfflineNodeName(String url, Iterable<RoomNode> nodes) {
-  final nodeName = _tunnNodeName(url);
+  final nodeName = parseTunnNodeName(url);
   if (nodeName == null) {
     return null;
   }
   for (final node in nodes) {
-    if (node.name == nodeName) {
-      return (node.online || node.sleeping) ? null : nodeName;
+    if (node.name.toLowerCase() == nodeName) {
+      return (node.online || node.sleeping) ? null : node.name;
     }
   }
   return nodeName;
@@ -165,13 +170,13 @@ String? browserOfflineNodeName(String url, Iterable<RoomNode> nodes) {
 /// The room-node name a `<name>.tunn` host names when the room reports that
 /// node as sleeping, or null otherwise.
 String? browserSleepingNodeName(String url, Iterable<RoomNode> nodes) {
-  final nodeName = _tunnNodeName(url);
+  final nodeName = parseTunnNodeName(url);
   if (nodeName == null) {
     return null;
   }
   for (final node in nodes) {
-    if (node.name == nodeName) {
-      return node.sleeping ? nodeName : null;
+    if (node.name.toLowerCase() == nodeName) {
+      return node.sleeping ? node.name : null;
     }
   }
   return null;
@@ -254,18 +259,7 @@ String? browserHostOf(String url) {
 
 /// Whether [url] targets a single-label room tunnel host (`<node>.tunn`,
 /// case-insensitive, with a non-empty label containing no dots before `.tunn`).
-bool isTunnHostUrl(String url) {
-  final host = browserHostOf(url)?.toLowerCase();
-  if (host == null) {
-    return false;
-  }
-  const suffix = '.tunn';
-  if (!host.endsWith(suffix)) {
-    return false;
-  }
-  final label = host.substring(0, host.length - suffix.length);
-  return label.isNotEmpty && !label.contains('.');
-}
+bool isTunnHostUrl(String url) => parseTunnNodeName(url) != null;
 
 /// Whether [url] supports rewriting the HTTP `Host` header to `localhost`:
 /// true only for `http://*.tunn` pages (not `https://`, since TLS cannot

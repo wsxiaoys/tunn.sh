@@ -27,12 +27,17 @@ export function nodePanelUrl(name: string): string | null {
 export function isSafeTunnHTTPURL(raw: string): boolean {
   try {
     const u = new URL(raw);
-    return (
-      u.protocol === "http:" &&
-      u.hostname.toLowerCase().endsWith(".tunn") &&
-      !u.username &&
-      !u.password
-    );
+    const host = u.hostname.toLowerCase();
+    if (
+      u.protocol !== "http:" ||
+      !host.endsWith(".tunn") ||
+      u.username ||
+      u.password
+    ) {
+      return false;
+    }
+    const label = host.slice(0, -".tunn".length);
+    return SINGLE_LABEL_NODE_RE.test(label);
   } catch {
     return false;
   }

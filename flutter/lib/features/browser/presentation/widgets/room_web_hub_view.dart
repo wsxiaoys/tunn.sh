@@ -91,9 +91,26 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
 
   static String _compactTunnDisplay(String url) {
     final display = formatBrowserDisplayUrl(url);
-    return display
-        .replaceFirst('.tunn:', ':')
-        .replaceFirst(RegExp(r'\.tunn(?=/|\?|#|$)'), '');
+    final nodeName = parseTunnNodeName(url);
+    if (nodeName == null) {
+      return display;
+    }
+    return display.replaceFirstMapped(
+      RegExp(
+        '(^|//|@)${RegExp.escape(nodeName)}' r'\.tunn(?=:|\?|#|/|$)',
+        caseSensitive: false,
+      ),
+      (m) => '${m[1]}$nodeName',
+    );
+  }
+
+  static String _compactTabTitle(BrowserTab tab) {
+    final rawTitle = browserTabTitle(tab);
+    final nodeName = parseTunnNodeName(tab.url);
+    if (nodeName != null && rawTitle.toLowerCase() == '$nodeName.tunn') {
+      return nodeName;
+    }
+    return rawTitle;
   }
 
   void _openBookmark(BrowserBookmark bookmark) {
@@ -262,10 +279,7 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
                     Icons.public_rounded,
                     tint: tab.id == activeTabId ? scheme.primary : null,
                   ),
-                  title: browserTabTitle(tab).replaceFirst(
-                    RegExp(r'\.tunn$'),
-                    '',
-                  ),
+                  title: _compactTabTitle(tab),
                   subtitle: tab.url.isEmpty
                       ? 'Start page'
                       : _compactTunnDisplay(tab.url),
