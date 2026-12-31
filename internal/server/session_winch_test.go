@@ -980,7 +980,7 @@ func TestSessionWinch_ParseAndPumpUnit(t *testing.T) {
 		defer close(done)
 		wrapped := &filteredSessionNewChannel{
 			NewChannel: &fakeNewChannel{acceptErr: errors.New("boom")},
-			state:      &sessionPtyState{},
+			state:      newSessionChannelState(),
 			done:       done,
 		}
 		if _, _, err := wrapped.Accept(); err == nil {
@@ -993,7 +993,7 @@ func TestSessionWinch_ParseAndPumpUnit(t *testing.T) {
 		done := make(chan struct{})
 		wrapped := &filteredSessionNewChannel{
 			NewChannel: &fakeNewChannel{reqs: rawReqs},
-			state:      &sessionPtyState{},
+			state:      newSessionChannelState(),
 			done:       done,
 		}
 		_, filteredReqs, err := wrapped.Accept()
@@ -1003,7 +1003,10 @@ func TestSessionWinch_ParseAndPumpUnit(t *testing.T) {
 		// Send a request that blocks on unbuffered filteredReqs (no reader),
 		// then close done and confirm filteredReqs closes promptly.
 		go func() {
-			rawReqs <- &gossh.Request{Type: "env"}
+			rawReqs <- &gossh.Request{
+				Type:    "env",
+				Payload: gossh.Marshal(struct{ Key, Value string }{"COLORTERM", "truecolor"}),
+			}
 		}()
 		time.Sleep(10 * time.Millisecond)
 		close(done)
