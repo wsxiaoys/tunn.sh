@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/tnet"
 )
@@ -49,17 +50,18 @@ func normalizeRelay(relay string) string {
 	return net.JoinHostPort(strings.ToLower(host), port)
 }
 
-// libtunnClient returns the memoized *tnet.Client for the canonical
-// (relay, signer public key, host-key pin) tuple. When any of those canonical
-// fields change, the previous client is closed and a new one is opened with
-// its own scoped relay and node pools.
-func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
+// libtunnClientWithConfig returns the memoized *tnet.Client for the canonical
+// (relay, signer public key, host-key pin) tuple together with the parsed
+// relayssh.RelayClientConfig so callers do not re-parse keyPEM and
+// hostKeyLine. When any of those canonical fields change, the previous client
+// is closed and a new one is opened with its own scoped relay and node pools.
+func libtunnClientWithConfig(relay, keyPEM, hostKeyLine string) (*tnet.Client, relayssh.RelayClientConfig, error) {
 	normalizedRelay := normalizeRelay(relay)
 	trimmedHostKeyLine := strings.TrimSpace(hostKeyLine)
 
 	cfg, err := relayConfig(normalizedRelay, keyPEM, trimmedHostKeyLine)
 	if err != nil {
-		return nil, err
+		return nil, relayssh.RelayClientConfig{}, err
 	}
 	key := tnetClientKey{
 		relay:      normalizedRelay,
@@ -72,7 +74,7 @@ func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
 	if tnetCurClient != nil && tnetCurKey == key {
 		c := tnetCurClient
 		tnetMu.Unlock()
-		return c, nil
+		return c, cfg, nil
 	}
 	tnetMu.Unlock()
 
@@ -86,7 +88,7 @@ func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
 		},
 	})
 	if err != nil {
-		return nil, err
+		return nil, relayssh.RelayClientConfig{}, err
 	}
 
 	tnetMu.Lock()
@@ -94,7 +96,7 @@ func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
 		c := tnetCurClient
 		tnetMu.Unlock()
 		_ = next.Close()
-		return c, nil
+		return c, cfg, nil
 	}
 	old := tnetCurClient
 	tnetCurClient = next
@@ -107,7 +109,16 @@ func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
 	if old != nil {
 		_ = old.Close()
 	}
-	return next, nil
+	return next, cfg, nil
+}
+
+// libtunnClient returns the memoized *tnet.Client for the canonical
+// (relay, signer public key, host-key pin) tuple. When any of those canonical
+// fields change, the previous client is closed and a new one is opened with
+// its own scoped relay and node pools.
+func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
+	c, _, err := libtunnClientWithConfig(relay, keyPEM, hostKeyLine)
+	return c, err
 }
 
 // libtunnCurrentClient returns the currently memoized *tnet.Client, or nil if

@@ -1085,3 +1085,51 @@ func TestSessionStartOrderingInitialInterfaceAndRewriteHosts(t *testing.T) {
 		t.Fatalf("after SetDefaultInterface(12): notifyCount = %d, want 1", got)
 	}
 }
+
+func TestSessionUpdateNodesTrimmedHostKeyPreservesExit(t *testing.T) {
+	t.Parallel()
+	fc := &fakeClient{
+		dialExitFn: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+		},
+	}
+	hk1 := testAuthorizedKey(t)
+	hk2 := testAuthorizedKey(t)
+
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: -1,
+		Nodes: []exitdial.NodeEntry{
+			{Name: "tokyo-vps", HostKey: "  " + hk1 + "\n"},
+		},
+		OpenClient: func(tnet.Config) (Client, error) { return fc, nil },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	node, st, err := sess.SetExit(context.Background(), "tokyo-vps")
+	if err != nil || node != "tokyo-vps" || st != exit.StatusDirectWAN {
+		t.Fatalf("SetExit(tokyo-vps) = (%q, %q, %v), want (tokyo-vps, direct-wan, nil)", node, st, err)
+	}
+
+	// Updating with trimmed host key must keep the exit selected.
+	sess.UpdateNodes([]exitdial.NodeEntry{{Name: "tokyo-vps", HostKey: hk1}})
+	if sess.SelectedExitNode() != "tokyo-vps" || sess.ExitStatus() != exit.StatusDirectWAN {
+		t.Fatalf("after trimmed UpdateNodes: node=%q status=%q, want tokyo-vps/direct-wan", sess.SelectedExitNode(), sess.ExitStatus())
+	}
+
+	// Updating with differently whitespace-padded identical host key must keep the exit selected.
+	sess.UpdateNodes([]exitdial.NodeEntry{{Name: "tokyo-vps", HostKey: "\t" + hk1 + "  \r\n"}})
+	if sess.SelectedExitNode() != "tokyo-vps" || sess.ExitStatus() != exit.StatusDirectWAN {
+		t.Fatalf("after padded UpdateNodes: node=%q status=%q, want tokyo-vps/direct-wan", sess.SelectedExitNode(), sess.ExitStatus())
+	}
+
+	// Updating with a padded rotated host key must clear the selected exit.
+	sess.UpdateNodes([]exitdial.NodeEntry{{Name: "tokyo-vps", HostKey: "  " + hk2 + "\n"}})
+	if sess.SelectedExitNode() != "" || sess.ExitStatus() != exit.StatusIdle {
+		t.Fatalf("after padded key rotation: node=%q status=%q, want ''/idle", sess.SelectedExitNode(), sess.ExitStatus())
+	}
+}
