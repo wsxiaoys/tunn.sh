@@ -11,14 +11,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/expose"
 	"tunn.sh/internal/interedge"
@@ -267,37 +264,6 @@ func (s *Server) serveRemoteExpose(w http.ResponseWriter, r *http.Request, label
 	rp.ServeHTTP(ew, r)
 }
 
-func isInterEdgeTimeoutError(err error) bool {
-	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, yamux.ErrTimeout) {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
-}
-
-func isInterEdgeSessionError(sess *yamux.Session, err error) bool {
-	if sess.IsClosed() {
-		return true
-	}
-	return errors.Is(err, yamux.ErrSessionShutdown) ||
-		errors.Is(err, yamux.ErrRemoteGoAway) ||
-		errors.Is(err, yamux.ErrConnectionReset) ||
-		errors.Is(err, yamux.ErrStreamsExhausted) ||
-		errors.Is(err, net.ErrClosed)
-}
-
-// abortInterEdgeStream ends c in both directions at once. hashicorp/yamux v0.1.2
-// Stream.Close only sends a FIN (waking blocked writes) and does not wake a
-// goroutine blocked in Stream.Read; expiring the read deadline wakes blocked
-// reads immediately (matching internal/mesh/splice.go abort semantics).
-func abortInterEdgeStream(c net.Conn) {
-	// Expire deadlines BEFORE Close so a stalled yamux sendClose (which blocks
-	// on ConnectionWriteTimeout under hashicorp/yamux#192) cannot delay waking
-	// a blocked Read.
-	_ = c.SetDeadline(time.Now())
-	_ = c.Close()
-}
-
 // abortOnCloseConn wraps an inter-edge stream so Close aborts both read and
 // write directions immediately (waking any goroutine blocked in yamux
 // Stream.Read, such as httputil.ReverseProxy's WebSocket splice copiers) and
@@ -318,7 +284,7 @@ func newAbortOnCloseConn(c net.Conn) *abortOnCloseConn {
 func (c *abortOnCloseConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
-		_ = c.Conn.SetDeadline(time.Now())
+		_ = c.Conn.SetDeadline(time.Unix(1, 0))
 		err = c.Conn.Close()
 		close(c.closed)
 	})
@@ -326,91 +292,26 @@ func (c *abortOnCloseConn) Close() error {
 }
 
 func dialInterEdgeExpose(ctx context.Context, peers *interedge.Pool, remoteEdgeAddr string, lease expose.Lease, label string) (net.Conn, error) {
-	if peers == nil {
-		return nil, errors.New("inter-edge pool unavailable")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		sess, err := peers.DataSession(ctx, remoteEdgeAddr)
-		if err != nil {
-			return nil, err
-		}
-		if lease.EdgeID != "" && sess.Edge != lease.EdgeID {
-			_ = sess.Close()
-			if attempt == 0 {
-				continue
-			}
-			return nil, fmt.Errorf("inter-edge peer mismatch at %s: got %s, want %s", remoteEdgeAddr, sess.Edge, lease.EdgeID)
-		}
-		// Apply only the stream-level OpenTimeout as the yamux deadline and let
-		// OpenAndWriteBounded / context.AfterFunc enforce ctx cancellation and
-		// deadline. Clamping the yamux deadline to ctx.Deadline() races yamux's
-		// timer against ctx's own timer, allowing ReadResult to return
-		// yamux.ErrTimeout before ctx.Err() becomes context.DeadlineExceeded.
-		deadline := time.Now().Add(exposeInterEdgeOpenTimeout)
-		open := interedge.Open{
+	st, _, result, err := peers.DialSplice(ctx, interedge.SpliceRequest{
+		EdgeAddr: remoteEdgeAddr,
+		EdgeID:   lease.EdgeID,
+		Open: interedge.Open{
 			Room:   lease.RoomID,
 			Target: label,
 			Kind:   interedge.KindExposeHTTP,
-		}
-		st, err := interedge.OpenAndWriteBounded(ctx, sess.Session, deadline, func(st *yamux.Stream) error {
-			return interedge.WriteOpen(st, open)
-		})
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if !isInterEdgeTimeoutError(err) && isInterEdgeSessionError(sess.Session, err) {
-				_ = sess.Close()
-				if attempt == 0 {
-					continue
-				}
-			}
-			return nil, err
-		}
-		_ = st.SetReadDeadline(deadline)
-		stopCancel := context.AfterFunc(ctx, func() {
-			abortInterEdgeStream(st)
-		})
-		result, err := interedge.ReadResult(st)
-		if err != nil {
-			if stopCancel() {
-				abortInterEdgeStream(st)
-			} else {
-				_ = st.SetDeadline(time.Now())
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if !isInterEdgeTimeoutError(err) && isInterEdgeSessionError(sess.Session, err) {
-				_ = sess.Close()
-				if attempt == 0 {
-					continue
-				}
-			}
-			return nil, err
-		}
-		if !stopCancel() {
-			_ = st.SetDeadline(time.Now())
-			return nil, ctx.Err()
-		}
-		if result == interedge.ResultOffline {
-			abortInterEdgeStream(st)
-			return nil, errExposeRemoteNotFound
-		}
-		if result != interedge.ResultOK {
-			abortInterEdgeStream(st)
-			return nil, fmt.Errorf("inter-edge expose rejected: %s", result)
-		}
-		_ = st.SetDeadline(time.Time{})
-		return newAbortOnCloseConn(st), nil
+		},
+		Timeout: exposeInterEdgeOpenTimeout,
+	})
+	if err != nil {
+		return nil, err
 	}
-	return nil, errors.New("inter-edge expose dial failed")
+	if result == interedge.ResultOffline {
+		return nil, errExposeRemoteNotFound
+	}
+	if result != interedge.ResultOK {
+		return nil, fmt.Errorf("inter-edge expose rejected: %s", result)
+	}
+	return newAbortOnCloseConn(st), nil
 }
 
 // ServeInterEdgeExpose serves one inter-edge stream carrying a forwarded
@@ -423,11 +324,11 @@ func ServeInterEdgeExpose(ctx context.Context, st net.Conn, hostLabel string, re
 	rt, ok := reg.LookupLocal(hostLabel)
 	if !ok {
 		_ = interedge.WriteResult(st, interedge.ResultOffline)
-		abortInterEdgeStream(st)
+		interedge.AbortStream(st)
 		return
 	}
 	if err := interedge.WriteResult(st, interedge.ResultOK); err != nil {
-		abortInterEdgeStream(st)
+		interedge.AbortStream(st)
 		return
 	}
 	_ = st.SetDeadline(time.Time{})
