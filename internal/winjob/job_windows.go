@@ -15,23 +15,20 @@ import (
 )
 
 // Job wraps an unnamed Windows Job Object configured with
-// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (and intentionally without
-// JOB_OBJECT_LIMIT_BREAKAWAY_OK) so terminating or closing the Job Object
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so terminating or closing the Job Object
 // terminates all assigned processes and their descendants atomically.
 type Job struct {
 	mu sync.Mutex
 	h  windows.Handle
 }
 
-// NewKillOnClose creates an unnamed Windows Job Object with
-// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
-func NewKillOnClose() (*Job, error) {
+func newJobWithLimits(limitFlags uint32) (*Job, error) {
 	h, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("CreateJobObject: %w", err)
 	}
 	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	info.BasicLimitInformation.LimitFlags = limitFlags
 	if _, err := windows.SetInformationJobObject(
 		h,
 		windows.JobObjectExtendedLimitInformation,
@@ -42,6 +39,22 @@ func NewKillOnClose() (*Job, error) {
 		return nil, fmt.Errorf("SetInformationJobObject: %w", err)
 	}
 	return &Job{h: h}, nil
+}
+
+// NewKillOnClose creates an unnamed Windows Job Object with
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (and intentionally without
+// JOB_OBJECT_LIMIT_BREAKAWAY_OK) for untrusted or managed subprocess trees.
+func NewKillOnClose() (*Job, error) {
+	return newJobWithLimits(windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+}
+
+// NewKillOnCloseAllowBreakaway creates an unnamed Windows Job Object with
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK. Normal
+// children still remain bound to the job and terminate on parent death, while
+// explicitly detached children spawned with CREATE_BREAKAWAY_FROM_JOB (such as
+// a self-upgrade replacement daemon) can break away cleanly.
+func NewKillOnCloseAllowBreakaway() (*Job, error) {
+	return newJobWithLimits(windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK)
 }
 
 // AttachPID creates a kill-on-close Job Object and assigns pid to it. If
@@ -72,6 +85,45 @@ func AttachCurrentProcess() (*Job, error) {
 		return nil, err
 	}
 	return j, nil
+}
+
+// AttachCurrentProcessAllowBreakaway creates a kill-on-close Job Object with
+// JOB_OBJECT_LIMIT_BREAKAWAY_OK and assigns the current process to it. Normal
+// child processes still terminate atomically on parent death, while explicitly
+// detached replacement processes using CREATE_BREAKAWAY_FROM_JOB survive exit.
+func AttachCurrentProcessAllowBreakaway() (*Job, error) {
+	j, err := NewKillOnCloseAllowBreakaway()
+	if err != nil {
+		return nil, err
+	}
+	if err := j.AssignCurrentProcess(); err != nil {
+		_ = j.Close()
+		return nil, err
+	}
+	return j, nil
+}
+
+// DisarmKillOnClose clears all Job Object limit flags (including
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) so closing the handle or exiting the
+// process will not terminate processes remaining in the job. Used strictly as
+// a last-resort fallback during self-upgrade after managed children have
+// already been reaped when an outer host Job Object forbids breakaway.
+func (j *Job) DisarmKillOnClose() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.h == 0 {
+		return nil
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	if _, err := windows.SetInformationJobObject(
+		j.h,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		return fmt.Errorf("SetInformationJobObject(disarm): %w", err)
+	}
+	return nil
 }
 
 // AssignProcess assigns an open process handle to the Job Object.

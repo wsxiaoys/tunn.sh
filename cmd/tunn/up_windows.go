@@ -3,10 +3,14 @@
 package main
 
 import (
+	"errors"
+	"os/exec"
 	"sync"
+	"syscall"
 
 	"golang.org/x/sys/windows"
 
+	"tunn.sh/internal/node"
 	"tunn.sh/internal/winjob"
 )
 
@@ -33,10 +37,12 @@ func detachUpConsole() {
 }
 
 // bindForegroundJobObject binds a foreground `-f` command (`tunn up -f`,
-// `tunn expose -f`, `tunn connect -f`) to a kill-on-close Job Object without
-// calling FreeConsole() or setting JOB_OBJECT_LIMIT_BREAKAWAY_OK, preserving
-// Ctrl-C/Ctrl-Break handling while guaranteeing child ssh/expose tunnels exit
-// immediately if the terminal/IDE tab is closed or the process is killed.
+// `tunn expose -f`, `tunn connect -f`) to a kill-on-close Job Object with
+// JOB_OBJECT_LIMIT_BREAKAWAY_OK (without calling FreeConsole()), preserving
+// Ctrl-C/Ctrl-Break handling and guaranteeing normal child ssh/expose tunnels
+// exit immediately if the terminal/IDE tab is closed, while allowing explicit
+// CREATE_BREAKAWAY_FROM_JOB spawns (self-upgrade replacement, browser launch)
+// to survive parent exit.
 func bindForegroundJobObject() {
 	bindUpJobObject()
 }
@@ -47,9 +53,34 @@ func bindUpJobObject() {
 	if upJob != nil {
 		return
 	}
-	job, err := winjob.AttachCurrentProcess()
+	job, err := winjob.AttachCurrentProcessAllowBreakaway()
 	if err != nil {
 		return
 	}
 	upJob = job
+	node.SetUpgradeJobDisarm(disarmUpJobObject)
+}
+
+func disarmUpJobObject() {
+	upJobMu.Lock()
+	job := upJob
+	upJobMu.Unlock()
+	if job != nil {
+		_ = job.DisarmKillOnClose()
+	}
+}
+
+func startDetachedBrowser(build func() *exec.Cmd) error {
+	cmd := build()
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_BREAKAWAY_FROM_JOB
+	if err := cmd.Start(); err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return build().Start()
+		}
+		return err
+	}
+	return nil
 }
