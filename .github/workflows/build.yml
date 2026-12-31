@@ -25,9 +25,13 @@ on:
 permissions:
   contents: read
 
+# Only cancel in-progress runs on pull requests. Allowing master (and
+# workflow_dispatch) runs to finish protects active Windows OIDC live-debug
+# runners and keeps rapid merge waves from cancelling every full-matrix master
+# run (GitHub Actions still keeps at most 1 latest pending run in the group).
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Lightweight path filter on master pushes so Go-only commits skip Flutter
