@@ -11,10 +11,11 @@ import (
 )
 
 var (
-	iphlpapi                    = windows.NewLazySystemDLL("iphlpapi.dll")
-	procNotifyIpInterfaceChange = iphlpapi.NewProc("NotifyIpInterfaceChange")
-	procNotifyRouteChange2      = iphlpapi.NewProc("NotifyRouteChange2")
-	procCancelMibChangeNotify2  = iphlpapi.NewProc("CancelMibChangeNotify2")
+	iphlpapi                         = windows.NewLazySystemDLL("iphlpapi.dll")
+	procNotifyIpInterfaceChange      = iphlpapi.NewProc("NotifyIpInterfaceChange")
+	procNotifyUnicastIpAddressChange = iphlpapi.NewProc("NotifyUnicastIpAddressChange")
+	procNotifyRouteChange2           = iphlpapi.NewProc("NotifyRouteChange2")
+	procCancelMibChangeNotify2       = iphlpapi.NewProc("CancelMibChangeNotify2")
 
 	winCallbackOnce sync.Once
 	winCallbackPtr  uintptr
@@ -25,9 +26,9 @@ var (
 )
 
 // winChangeCallback is the single process-wide IP Helper callback registered
-// via windows.NewCallback. Both PIPINTERFACE_CHANGE_CALLBACK and
-// PIPFORWARD_CHANGE_CALLBACK share the same 3-argument signature
-// (CallerContext, Row, NotificationType).
+// via windows.NewCallback. PIPINTERFACE_CHANGE_CALLBACK,
+// PUNICAST_IPADDRESS_CHANGE_CALLBACK, and PIPFORWARD_CHANGE_CALLBACK all share
+// the same 3-argument signature (CallerContext, Row, NotificationType).
 func winChangeCallback(callerContext, _, _ uintptr) uintptr {
 	winMonMu.RLock()
 	m := winMonitors[callerContext]
@@ -48,10 +49,29 @@ func getWinChangeCallback() uintptr {
 type winOSMonitor struct {
 	id          uintptr
 	ifaceHandle windows.Handle
+	addrHandle  windows.Handle
 	routeHandle windows.Handle
 	events      chan struct{}
 
 	closeOnce sync.Once
+}
+
+func registerMibNotify(proc *windows.LazyProc, cb, id uintptr) (windows.Handle, error) {
+	if err := proc.Find(); err != nil {
+		return 0, err
+	}
+	var h windows.Handle
+	r1, _, _ := proc.Call(
+		uintptr(windows.AF_UNSPEC),
+		cb,
+		id,
+		0, // InitialNotification = FALSE
+		uintptr(unsafe.Pointer(&h)),
+	)
+	if r1 != 0 {
+		return 0, windows.Errno(r1)
+	}
+	return h, nil
 }
 
 func newOSMonitor() (osMonitor, error) {
@@ -75,45 +95,23 @@ func newOSMonitor() (osMonitor, error) {
 	cb := getWinChangeCallback()
 
 	var firstErr error
-	if err := procNotifyIpInterfaceChange.Find(); err == nil {
-		var h windows.Handle
-		r1, _, _ := procNotifyIpInterfaceChange.Call(
-			uintptr(windows.AF_UNSPEC),
-			cb,
-			m.id,
-			0, // InitialNotification = FALSE
-			uintptr(unsafe.Pointer(&h)),
-		)
-		if r1 == 0 && h != 0 {
-			m.ifaceHandle = h
-		} else if r1 != 0 && firstErr == nil {
-			firstErr = windows.Errno(r1)
+	register := func(proc *windows.LazyProc, dst *windows.Handle) {
+		h, err := registerMibNotify(proc, cb, m.id)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return
 		}
-	} else {
-		firstErr = err
+		*dst = h
 	}
-
-	if err := procNotifyRouteChange2.Find(); err == nil {
-		var h windows.Handle
-		r1, _, _ := procNotifyRouteChange2.Call(
-			uintptr(windows.AF_UNSPEC),
-			cb,
-			m.id,
-			0, // InitialNotification = FALSE
-			uintptr(unsafe.Pointer(&h)),
-		)
-		if r1 == 0 && h != 0 {
-			m.routeHandle = h
-		} else if r1 != 0 && firstErr == nil {
-			firstErr = windows.Errno(r1)
-		}
-	} else if firstErr == nil {
-		firstErr = err
-	}
+	register(procNotifyIpInterfaceChange, &m.ifaceHandle)
+	register(procNotifyUnicastIpAddressChange, &m.addrHandle)
+	register(procNotifyRouteChange2, &m.routeHandle)
 
 	// Degrade gracefully if at least one registration succeeded; fail only if
-	// both failed.
-	if m.ifaceHandle == 0 && m.routeHandle == 0 {
+	// all three failed.
+	if m.ifaceHandle == 0 && m.addrHandle == 0 && m.routeHandle == 0 {
 		winMonMu.Lock()
 		delete(winMonitors, m.id)
 		winMonMu.Unlock()
@@ -139,20 +137,16 @@ func (m *winOSMonitor) Close() error {
 	var firstErr error
 	m.closeOnce.Do(func() {
 		// CancelMibChangeNotify2 blocks until any in-flight callback for the
-		// handle has returned, so cancel both handles before removing m.id
-		// from the dispatch map. Do not hold winMonMu across the cancel calls
+		// handle has returned, so cancel all handles before removing m.id from
+		// the dispatch map. Do not hold winMonMu across the cancel calls
 		// because an in-flight callback acquires winMonMu.RLock().
-		if m.ifaceHandle != 0 {
-			if r1, _, _ := procCancelMibChangeNotify2.Call(uintptr(m.ifaceHandle)); r1 != 0 && firstErr == nil {
-				firstErr = windows.Errno(r1)
+		for _, hp := range []*windows.Handle{&m.ifaceHandle, &m.addrHandle, &m.routeHandle} {
+			if *hp != 0 {
+				if r1, _, _ := procCancelMibChangeNotify2.Call(uintptr(*hp)); r1 != 0 && firstErr == nil {
+					firstErr = windows.Errno(r1)
+				}
+				*hp = 0
 			}
-			m.ifaceHandle = 0
-		}
-		if m.routeHandle != 0 {
-			if r1, _, _ := procCancelMibChangeNotify2.Call(uintptr(m.routeHandle)); r1 != 0 && firstErr == nil {
-				firstErr = windows.Errno(r1)
-			}
-			m.routeHandle = 0
 		}
 		winMonMu.Lock()
 		delete(winMonitors, m.id)

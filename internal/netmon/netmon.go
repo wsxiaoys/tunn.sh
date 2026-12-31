@@ -1,10 +1,10 @@
 // Package netmon detects userspace network changes and host sleep/wake with no
 // privileges: on Linux (AF_NETLINK / NETLINK_ROUTE), Darwin (PF_ROUTE), and
-// Windows (NotifyIpInterfaceChange / NotifyRouteChange2) it listens for
-// OS-native interface, address, and route events with bounded trailing-edge
-// burst coalescing (30ms quiet window, 100ms max wait), backed by a 2s polling
-// fallback that also compares wall vs. monotonic clocks to detect host
-// suspend/resume.
+// Windows (NotifyIpInterfaceChange / NotifyUnicastIpAddressChange /
+// NotifyRouteChange2) it listens for OS-native interface, address, and route
+// events with bounded trailing-edge burst coalescing (30ms quiet window, 100ms
+// max wait), backed by a 2s polling fallback that also compares wall vs.
+// sleep-excluding monotonic clocks to detect host suspend/resume.
 package netmon
 
 import (
@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"tunn.sh/internal/x/link"
@@ -103,10 +102,17 @@ type Watcher struct {
 	subs   map[chan Change]struct{}
 
 	start     time.Time
-	startOnce sync.Once
-	stopOnce  sync.Once
-	started   atomic.Bool
+	startMono int64
+	hasMono   bool
+
+	stateMu sync.Mutex
+	started bool
+	stopped bool
 }
+
+// timeNow returns the current time. Package var so tests can simulate wall
+// jumps while exercising Watcher.now() and readPlatformMono directly.
+var timeNow = time.Now
 
 func defaultOSMonitor() (osMonitor, error) {
 	if time.Now().UTC().Year() == 2000 {
@@ -135,6 +141,8 @@ func New(cfg Config) *Watcher {
 	if cfg.WakeThreshold <= 0 {
 		cfg.WakeThreshold = DefaultWakeThreshold
 	}
+	start := timeNow()
+	startMono, hasMono := readPlatformMono(start)
 	return &Watcher{
 		interval:      cfg.Interval,
 		wakeThreshold: cfg.WakeThreshold,
@@ -147,7 +155,9 @@ func New(cfg Config) *Watcher {
 		stopCh:        make(chan struct{}),
 		done:          make(chan struct{}),
 		subs:          map[chan Change]struct{}{},
-		start:         time.Now(),
+		start:         start,
+		startMono:     startMono,
+		hasMono:       hasMono,
 	}
 }
 
@@ -264,22 +274,33 @@ func Subscribe(ctx context.Context) (<-chan Change, func()) {
 }
 
 // Start begins polling until ctx is cancelled or Stop is called. It is a no-op
-// after the first call.
+// after the first call or after Stop has been called.
 func (w *Watcher) Start(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	w.startOnce.Do(func() {
-		w.started.Store(true)
-		go w.loop(ctx)
-	})
+	w.stateMu.Lock()
+	if w.started || w.stopped {
+		w.stateMu.Unlock()
+		return
+	}
+	w.started = true
+	go w.loop(ctx)
+	w.stateMu.Unlock()
 }
 
 // Stop ends the poll loop and returns once it has exited. It is safe to call
-// after a ctx cancellation (the loop may already be gone) and more than once.
+// before Start, after a ctx cancellation (the loop may already be gone), and
+// more than once.
 func (w *Watcher) Stop() {
-	w.stopOnce.Do(func() { close(w.stopCh) })
-	if w.started.Load() {
+	w.stateMu.Lock()
+	if !w.stopped {
+		w.stopped = true
+		close(w.stopCh)
+	}
+	wait := w.started
+	w.stateMu.Unlock()
+	if wait {
 		<-w.done
 	}
 }
@@ -289,10 +310,16 @@ func (w *Watcher) now() (int64, int64) {
 	if w.nowFn != nil {
 		return w.nowFn()
 	}
-	t := time.Now()
-	// t.Sub(start) uses the monotonic reading when both carry one: it stalls
-	// across a host suspend while UnixNano does not, which is exactly the gap
-	// the wake detector looks for.
+	t := timeNow()
+	if w.hasMono {
+		if m, ok := readPlatformMono(t); ok {
+			return t.UnixNano(), m - w.startMono
+		}
+	}
+	// On Linux/Darwin (and inside testing/synctest), t.Sub(start) uses the
+	// monotonic reading when both carry one: it stalls across a host suspend
+	// while UnixNano does not, which is exactly the gap the wake detector
+	// looks for.
 	return t.UnixNano(), int64(t.Sub(w.start))
 }
 
