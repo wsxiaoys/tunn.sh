@@ -3,14 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
-	"runtime"
-	"slices"
+	"net"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,9 +18,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"tunn.sh/internal/device/cli"
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/ssh443/sshresolve"
 )
 
 type fakeExposeProc struct {
@@ -71,8 +73,12 @@ func (p *fakeExposeProc) finish(err error) {
 	})
 }
 
-func TestBuildExposeSSHSpecAndRedaction(t *testing.T) {
+func TestBuildExposeExecCmdAndRedaction(t *testing.T) {
 	t.Parallel()
+
+	if got := buildExposeExecCmd(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"}); got != "" {
+		t.Fatalf("bare rule exec cmd = %q, want empty (triggers ssh shell)", got)
+	}
 
 	rule := prefs.ExposeRule{
 		Name:         "api",
@@ -80,134 +86,22 @@ func TestBuildExposeSSHSpecAndRedaction(t *testing.T) {
 		PreserveHost: true,
 		Auth:         "alice:super-secret-pass",
 	}
-
-	// Direct :22 spec with custom TUNN_SSH prefix and custom port.
-	spec := buildExposeSSHSpec(
-		rule,
-		"relay.example.com:2222",
-		[]string{"ssh", "-i", "/tmp/id_ed25519"},
-		false,
-		nil,
-		nil,
-	)
-	if spec.SSHBin != "ssh" {
-		t.Fatalf("SSHBin = %q, want ssh", spec.SSHBin)
-	}
-	joined := strings.Join(spec.Args, " ")
-	for _, want := range []string{
-		"-i /tmp/id_ed25519",
-		"-T",
-		"-o BatchMode=yes",
-		"-o ServerAliveInterval=15",
-		"-o ServerAliveCountMax=3",
-		"-o ProxyCommand=none",
-		"-p 2222",
-		"-R api:80:127.0.0.1:8080",
-		"expose@relay.example.com",
-		"-- --preserve-host --auth alice:super-secret-pass",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("direct spec missing %q in:\n%s", want, joined)
-		}
-	}
-	if strings.Contains(joined, "ExitOnForwardFailure") {
-		t.Errorf("direct spec must not pass ExitOnForwardFailure so server diagnostics reach stderr:\n%s", joined)
+	if got, want := buildExposeExecCmd(rule), "-- --preserve-host --auth alice:super-secret-pass"; got != want {
+		t.Fatalf("buildExposeExecCmd = %q, want %q", got, want)
 	}
 
-	// Password redaction in args and free text.
-	redactedArgs := strings.Join(redactExposeArgs(spec.Args), " ")
-	if strings.Contains(redactedArgs, "super-secret-pass") {
-		t.Fatalf("redactExposeArgs leaked password: %s", redactedArgs)
-	}
-	if !strings.Contains(redactedArgs, "--auth alice:<redacted>") {
-		t.Fatalf("redactExposeArgs = %s, want alice:<redacted>", redactedArgs)
-	}
 	redactedLine := redactExposeText("cmd --auth alice:super-secret-pass err=super-secret-pass", rule.Auth)
 	if strings.Contains(redactedLine, "super-secret-pass") {
 		t.Fatalf("redactExposeText leaked password: %s", redactedLine)
 	}
 
-	// Named rule with :443 fallback ProxyCommand and no optional flags.
-	defSpec := buildExposeSSHSpec(
-		prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"},
-		"tunn.sh",
-		[]string{"ssh", "-i", "/tmp/key"},
-		true,
-		func(string) (string, bool) { return "wss://tunn.sh:443", true },
-		func() (string, error) { return "/usr/local/bin/tunn", nil },
-	)
-	defJoined := strings.Join(defSpec.Args, " ")
-	if !strings.Contains(defJoined, "-R web:80:127.0.0.1:3000") {
-		t.Errorf("named rule forward missing in %s", defJoined)
-	}
-	// On Windows, ssh443.ProxyCommand double-quotes the executable path via
-	// winQuoteExe (internal/ssh443/proxycommand.go:106), whereas POSIX leaves
-	// unproblematic paths unquoted.
-	hasExpose443ProxyCommand := func(joined string) bool {
-		hasProxy := strings.Contains(joined, "ProxyCommand=/usr/local/bin/tunn _ssh443") ||
-			strings.Contains(joined, `ProxyCommand="/usr/local/bin/tunn" _ssh443`)
-		return hasProxy && strings.Contains(joined, "wss://tunn.sh:443")
-	}
-	for _, tc := range []struct {
-		name string
-		spec string
-		want bool
-	}{
-		{
-			name: "posix",
-			spec: "-o ProxyCommand=/usr/local/bin/tunn _ssh443 wss://tunn.sh:443",
-			want: true,
-		},
-		{
-			name: "windows",
-			spec: `-o ProxyCommand="/usr/local/bin/tunn" _ssh443 wss://tunn.sh:443`,
-			want: true,
-		},
-		{
-			name: "missing_proxy_command",
-			spec: "-o ProxyCommand=none wss://tunn.sh:443",
-			want: false,
-		},
-		{
-			name: "missing_relay_url",
-			spec: "-o ProxyCommand=/usr/local/bin/tunn _ssh443",
-			want: false,
-		},
-	} {
-		if got := hasExpose443ProxyCommand(tc.spec); got != tc.want {
-			t.Errorf("hasExpose443ProxyCommand(%s) = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-	if !hasExpose443ProxyCommand(defJoined) {
-		t.Errorf(":443 ProxyCommand missing in %s", defJoined)
-	}
-	if !strings.Contains(defJoined, "--relay tunn.sh") {
-		t.Errorf(":443 ProxyCommand missing --relay tunn.sh in %s", defJoined)
-	}
-	noIDSpec := buildExposeSSHSpec(
-		prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"},
-		"tunn.sh",
-		[]string{"ssh"},
-		true,
-		func(string) (string, bool) { return "wss://tunn.sh:443", true },
-		func() (string, error) { return "/usr/local/bin/tunn", nil },
-	)
-	noIDJoined := strings.Join(noIDSpec.Args, " ")
-	if !strings.Contains(noIDJoined, "--relay tunn.sh") || strings.Contains(noIDJoined, " -i ") {
-		t.Errorf("expose :443 without explicit -i = %s; want --relay tunn.sh and no injected -i", noIDJoined)
-	}
-	if strings.Contains(defJoined, " -- ") {
-		t.Errorf("default rule without flags should not include remote '--' args: %s", defJoined)
-	}
-
-	// Auth with space is POSIX-quoted and still redacted properly.
 	spaceRule := prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000", Auth: "alice:pass word"}
-	spaceSpec := buildExposeSSHSpec(spaceRule, "tunn.sh", nil, false, nil, nil)
-	if !strings.Contains(strings.Join(spaceSpec.Args, " "), "'alice:pass word'") {
-		t.Fatalf("expected quoted auth arg, got %v", spaceSpec.Args)
+	spaceCmd := buildExposeExecCmd(spaceRule)
+	if !strings.Contains(spaceCmd, "'alice:pass word'") {
+		t.Fatalf("expected POSIX-quoted auth arg, got %q", spaceCmd)
 	}
-	if strings.Contains(strings.Join(redactExposeArgs(spaceSpec.Args), " "), "pass word") {
-		t.Fatalf("redactExposeArgs leaked quoted auth password")
+	if strings.Contains(redactExposeText(spaceCmd, spaceRule.Auth), "pass word") {
+		t.Fatalf("redactExposeText leaked quoted auth password")
 	}
 }
 
@@ -294,31 +188,19 @@ func TestExposeSupervisorLifecycleAndRedaction(t *testing.T) {
 	}
 }
 
-func TestExposeSupervisor443FallbackAndErrorClassification(t *testing.T) {
+func TestExposeSupervisorModePropagationAndErrorClassification(t *testing.T) {
 	t.Parallel()
 
-	t.Run("auto 443 fallback on direct :22 failure", func(t *testing.T) {
+	t.Run("ssh443 policy propagates mode into exposeRunSpec", func(t *testing.T) {
 		t.Parallel()
-		var specs []exposeRunSpec
-		var mu sync.Mutex
+		var gotSpec atomic.Value
 
 		sup := newTestExposeSupervisor(t, exposeSupervisorConfig{
-			SSH443Policy:   func(string) string { return "auto" },
-			SSH443URL:      func(string) (string, bool) { return "wss://tunn.sh:443", true },
-			InitialBackoff: 5 * time.Second, // long backoff proves :443 retry is immediate
+			SSH443Policy: func(string) string { return "always" },
 			Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
-				mu.Lock()
-				specs = append(specs, spec)
-				attempt := len(specs)
-				mu.Unlock()
-
+				gotSpec.Store(spec)
 				p := newFakeExposeProc()
 				go func() {
-					if attempt == 1 {
-						p.writeStderr("ssh: connect to host tunn.sh port 22: Connection refused\n")
-						p.finish(errors.New("exit status 255"))
-						return
-					}
 					p.writeStdout("  https://amber-otter.expose.example.com\n")
 					<-ctx.Done()
 					p.finish(ctx.Err())
@@ -330,22 +212,20 @@ func TestExposeSupervisor443FallbackAndErrorClassification(t *testing.T) {
 		sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
 		st, ok := sup.WaitInitial(context.Background(), "web", 2*time.Second)
 		if !ok || st.State != exposeStateConnected || st.URL != "https://amber-otter.expose.example.com" {
-			t.Fatalf("WaitInitial = (%+v, %v), want connected over :443", st, ok)
+			t.Fatalf("WaitInitial = (%+v, %v), want connected", st, ok)
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		if len(specs) < 2 || specs[0].Fallback || !specs[1].Fallback {
-			t.Fatalf("expected attempt 1 direct (false) then attempt 2 fallback (true), got %d specs", len(specs))
+		spec, _ := gotSpec.Load().(exposeRunSpec)
+		if spec.Mode != "always" {
+			t.Fatalf("spec.Mode = %q, want always", spec.Mode)
 		}
 	})
 
-	t.Run("non-retryable server error surfaces immediately without 443 fallback", func(t *testing.T) {
+	t.Run("non-retryable server error surfaces immediately", func(t *testing.T) {
 		t.Parallel()
 		var attempts atomic.Int32
 
 		sup := newTestExposeSupervisor(t, exposeSupervisorConfig{
 			SSH443Policy:   func(string) string { return "auto" },
-			SSH443URL:      func(string) (string, bool) { return "wss://tunn.sh:443", true },
 			InitialBackoff: 5 * time.Second,
 			Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
 				attempts.Add(1)
@@ -367,7 +247,7 @@ func TestExposeSupervisor443FallbackAndErrorClassification(t *testing.T) {
 			t.Fatalf("LastError = %q, want restricted message", st.LastError)
 		}
 		if attempts.Load() != 1 {
-			t.Fatalf("attempts = %d, want 1 (must not trigger :443 fallback on server refusal)", attempts.Load())
+			t.Fatalf("attempts = %d, want 1", attempts.Load())
 		}
 	})
 }
@@ -815,61 +695,6 @@ func TestExposeSupervisorExponentialBackoffAndReset(t *testing.T) {
 	})
 }
 
-func TestExposeUsesHostTunnIdentityAndSSH443ConfigHost(t *testing.T) {
-	var gotSpec exposeRunSpec
-	started := make(chan struct{}, 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
-		Relay: func() string { return "tunn.sh" },
-		SSH:   func() []string { return []string{"ssh"} },
-		ResolveSSH: func(_ context.Context, _ []string) []string {
-			return []string{"ssh", "-i", "/data/host_ed25519", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"}
-		},
-		SSH443Policy: func(string) string { return "always" },
-		SSH443URL:    func(string) (string, bool) { return "wss://tunn.sh:443", true },
-		Executable:   func() (string, error) { return "/usr/local/bin/tunn", nil },
-		Netmon: func(ctx context.Context) (<-chan netmon.Change, func()) {
-			ch := make(chan netmon.Change)
-			return ch, func() {}
-		},
-		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
-			gotSpec = spec
-			select {
-			case started <- struct{}{}:
-			default:
-			}
-			p := newFakeExposeProc()
-			go func() {
-				<-ctx.Done()
-				p.finish(ctx.Err())
-			}()
-			return p, nil
-		},
-	})
-	defer sup.Remove("web")
-
-	sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		t.Fatal("expose worker did not start")
-	}
-
-	joined := strings.Join(gotSpec.Args, " ")
-	for _, want := range []string{
-		"-i /data/host_ed25519",
-		"-o IdentitiesOnly=yes",
-		"-o IdentityAgent=none",
-		"--ssh-host probe.tunn",
-		"expose@tunn.sh",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("expose argv = %q, missing %q", joined, want)
-		}
-	}
-}
-
 func TestClassifyExposeErrorStructuredCodesAndLegacyFallback(t *testing.T) {
 	t.Parallel()
 
@@ -1023,295 +848,434 @@ func TestExposeSupervisorRevokedStopsReconnectAndFiresCallback(t *testing.T) {
 	}
 }
 
-func TestBuildExposeSSHArgsExactOrder(t *testing.T) {
-	t.Parallel()
-
-	rule := prefs.ExposeRule{
-		Name:         "api",
-		Target:       "127.0.0.1:8080",
-		PreserveHost: true,
-		Auth:         "alice:secret",
-	}
-	spec := buildExposeSSHSpec(rule, "relay.example.com:2222", []string{"ssh", "-i", "/tmp/id_ed25519"}, false, nil, nil)
-	wantSpecArgs := []string{
-		"-i", "/tmp/id_ed25519",
-		"-T",
-		"-o", "BatchMode=yes",
-		"-o", "ServerAliveInterval=15",
-		"-o", "ServerAliveCountMax=3",
-		"-o", "ProxyCommand=none",
-		"-p", "2222",
-		"-R", "api:80:127.0.0.1:8080",
-		"expose@relay.example.com",
-		"--", "--preserve-host", "--auth", "alice:secret",
-	}
-	if !slices.Equal(spec.Args, wantSpecArgs) {
-		t.Fatalf("buildExposeSSHSpec args = %q, want %q", spec.Args, wantSpecArgs)
-	}
-
+type testExposeSSHBehavior struct {
+	rejectForward bool
+	diagStderr    string
+	bannerURL     string
+	onServerConn  func(ssc *ssh.ServerConn)
 }
 
-func TestBuildExposeListSSHArgsPolicies(t *testing.T) {
-	if exposeRoomListTimeout < 5*time.Second {
-		t.Fatalf("exposeRoomListTimeout = %v, want >= 5s so Happy Eyeballs/:443 handshake is not starved", exposeRoomListTimeout)
-	}
-
-	ctx := context.Background()
-	sshCmd := []string{"/usr/bin/ssh", "-i", "/tmp/id_ed25519"}
-	t.Setenv("TUNN_SSH_443_URL", "")
-	t.Setenv("TUNN_DATA", t.TempDir())
-
-	checkNoControlMaster := func(t *testing.T, args []string) {
-		t.Helper()
-		joined := strings.Join(args, " ")
-		for _, forbidden := range []string{"ControlMaster", "ControlPath", "ControlPersist"} {
-			if strings.Contains(joined, forbidden) {
-				t.Errorf("expose@ args must not include %s: %q", forbidden, joined)
-			}
-		}
-	}
-
-	t.Run("non-22 relay exact arg order", func(t *testing.T) {
-		t.Setenv("TUNN_SSH_443", "auto")
-		bin, listArgs := buildExposeListSSHArgs(ctx, "relay.example.com:2222", sshCmd)
-		if bin != "/usr/bin/ssh" {
-			t.Fatalf("bin = %q, want /usr/bin/ssh", bin)
-		}
-		wantListArgs := []string{
-			"-i", "/tmp/id_ed25519",
-			"-T",
-			"-o", "BatchMode=yes",
-			"-o", "ConnectTimeout=5",
-			"-o", "ProxyCommand=none",
-			"-p", "2222",
-			"expose@relay.example.com",
-			"ls", "--json",
-		}
-		if !slices.Equal(listArgs, wantListArgs) {
-			t.Fatalf("args = %q, want %q", listArgs, wantListArgs)
-		}
-		checkNoControlMaster(t, listArgs)
-	})
-
-	t.Run("auto mode uses TargetProxyCommandArgs Happy Eyeballs", func(t *testing.T) {
-		t.Setenv("TUNN_SSH_443", "auto")
-		bin, args := buildExposeListSSHArgs(ctx, "", sshCmd)
-		if bin != "/usr/bin/ssh" {
-			t.Fatalf("bin = %q, want /usr/bin/ssh", bin)
-		}
-		wantProxy := cli.TargetProxyCommandArgs(ctx, prefs.DefaultRelay, sshCmd)
-		wantArgs := append([]string{
-			"-i", "/tmp/id_ed25519",
-			"-T",
-			"-o", "BatchMode=yes",
-			"-o", "ConnectTimeout=5",
-		}, wantProxy...)
-		wantArgs = append(wantArgs, "expose@"+prefs.DefaultRelay, "ls", "--json")
-		if !slices.Equal(args, wantArgs) {
-			t.Fatalf("args = %q, want %q", args, wantArgs)
-		}
-		joined := strings.Join(args, " ")
-		for _, want := range []string{"_ssh443", "--tcp-host", "--relay " + prefs.DefaultRelay, "--ssh-host probe.tunn", "-i /tmp/id_ed25519"} {
-			if !strings.Contains(joined, want) {
-				t.Errorf("auto args = %q, missing %q", joined, want)
-			}
-		}
-		checkNoControlMaster(t, args)
-	})
-
-	t.Run("always mode uses direct :443 without --tcp-host", func(t *testing.T) {
-		t.Setenv("TUNN_SSH_443", "always")
-		bin, args := buildExposeListSSHArgs(ctx, "tunn.sh", nil)
-		if bin != "ssh" {
-			t.Fatalf("bin = %q, want ssh", bin)
-		}
-		joined := strings.Join(args, " ")
-		for _, want := range []string{"-o ConnectTimeout=5", "_ssh443", "--relay tunn.sh", "--ssh-host probe.tunn", "expose@tunn.sh ls --json"} {
-			if !strings.Contains(joined, want) {
-				t.Errorf("always args = %q, missing %q", joined, want)
-			}
-		}
-		for _, ban := range []string{"--tcp-host", "ProxyCommand=none"} {
-			if strings.Contains(joined, ban) {
-				t.Errorf("always args = %q, unexpectedly contains %q", joined, ban)
-			}
-		}
-		checkNoControlMaster(t, args)
-	})
-
-	t.Run("off mode disables ProxyCommand", func(t *testing.T) {
-		t.Setenv("TUNN_SSH_443", "off")
-		_, args := buildExposeListSSHArgs(ctx, "tunn.sh", sshCmd)
-		joined := strings.Join(args, " ")
-		if !strings.Contains(joined, "-o ProxyCommand=none") {
-			t.Errorf("off args = %q, missing -o ProxyCommand=none", joined)
-		}
-		if strings.Contains(joined, "_ssh443") {
-			t.Errorf("off args = %q, unexpectedly contains _ssh443", joined)
-		}
-		checkNoControlMaster(t, args)
-	})
+type testExposeSSHObserved struct {
+	user          atomic.Value
+	bindAddr      atomic.Value
+	bindPort      atomic.Uint32
+	sessionReq    atomic.Value
+	execCmd       atomic.Value
+	cancelForward atomic.Bool
+	connClosed    chan struct{}
 }
 
-func TestDefaultFetchRoomExposesSSH443Policies(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell script fake ssh")
+func startTestExposeSSHServer(t *testing.T, beh testExposeSSHBehavior) (addr string, signer ssh.Signer, obs *testExposeSSHObserved) {
+	t.Helper()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	dir := t.TempDir()
-	argLog := filepath.Join(dir, "argv.log")
-	fakeSSH := filepath.Join(dir, "fake-ssh.sh")
-	// Simulates a port-22-blocked network: fails if ProxyCommand=none is passed
-	// for tunn.sh, and succeeds when _ssh443 ProxyCommand is active (or when
-	// hitting a non-22 relay port).
-	script := fmt.Sprintf(`#!/bin/sh
-printf '%%s\n' "$*" >> %s
-for a in "$@"; do
-  if [ "$a" = "-G" ]; then
-    printf 'identityfile /data/host_ed25519\nidentitiesonly yes\nidentityagent none\n'
-    exit 0
-  fi
-done
-case "$*" in
-  *_ssh443*|*"-p 2222"*)
-    printf '{"room":"amber-otter","domain":"expose.example.com","routes":[{"name":"web","url":"https://web.expose.example.com","owner":"workstation-a"}]}\n'
-    exit 0
-    ;;
-  *)
-    printf 'ssh: connect to host tunn.sh port 22: Connection timed out\n' >&2
-    exit 255
-    ;;
-esac
-`, argLog)
-	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err = ssh.NewSignerFromKey(clientPriv)
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	t.Setenv("TUNN_SSH", fakeSSH)
-	t.Setenv("TUNN_SSH_443_URL", "")
+	obs = &testExposeSSHObserved{connClosed: make(chan struct{})}
+	var closeOnce sync.Once
 
-	cases := []struct {
-		name       string
-		mode       string
-		prefs443   bool
-		relay      string
-		wantErr    string
-		wantSubstr []string
-		banSubstr  []string
-	}{
-		{
-			name:  "auto mode succeeds in single ssh invocation when port 22 is unreachable",
-			mode:  "auto",
-			relay: "tunn.sh",
-			wantSubstr: []string{
-				"-i /data/host_ed25519",
-				"-o ConnectTimeout=5",
-				"-o ProxyCommand=",
-				"_ssh443",
-				"--tcp-host",
-				"--relay tunn.sh",
-				"--ssh-host probe.tunn",
-				"expose@tunn.sh ls --json",
-			},
-			banSubstr: []string{"ProxyCommand=none", "ControlMaster", "ControlPath", "ControlPersist"},
-		},
-		{
-			name:  "always mode via env uses direct :443 in single ssh invocation",
-			mode:  "always",
-			relay: "tunn.sh",
-			wantSubstr: []string{
-				"-o ProxyCommand=",
-				"_ssh443",
-				"--relay tunn.sh",
-				"--ssh-host probe.tunn",
-				"expose@tunn.sh ls --json",
-			},
-			banSubstr: []string{"--tcp-host", "ProxyCommand=none", "ControlMaster", "ControlPath", "ControlPersist"},
-		},
-		{
-			name:     "always mode via prefs.json uses direct :443 in single ssh invocation",
-			mode:     "",
-			prefs443: true,
-			relay:    "tunn.sh",
-			wantSubstr: []string{
-				"-o ProxyCommand=",
-				"_ssh443",
-				"--relay tunn.sh",
-				"--ssh-host probe.tunn",
-				"expose@tunn.sh ls --json",
-			},
-			banSubstr: []string{"--tcp-host", "ProxyCommand=none", "ControlMaster", "ControlPath", "ControlPersist"},
-		},
-		{
-			name:       "off mode fails directly without :443 fallback when port 22 is unreachable",
-			mode:       "off",
-			relay:      "tunn.sh",
-			wantErr:    "Connection timed out",
-			wantSubstr: []string{"-o ProxyCommand=none", "expose@tunn.sh ls --json"},
-			banSubstr:  []string{"_ssh443", "ControlMaster", "ControlPath", "ControlPersist"},
-		},
-		{
-			name:       "non-22 relay uses ProxyCommand=none and -p 2222",
-			mode:       "auto",
-			relay:      "relay.example:2222",
-			wantSubstr: []string{"-o ProxyCommand=none", "-p 2222", "expose@relay.example ls --json"},
-			banSubstr:  []string{"_ssh443", "ControlMaster", "ControlPath", "ControlPersist"},
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			obs.user.Store(c.User())
+			if string(key.Marshal()) == string(signer.PublicKey().Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized")
 		},
 	}
+	srvCfg.AddHostKey(hostSigner)
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_ = os.Remove(argLog)
-			dataDir := t.TempDir()
-			t.Setenv("TUNN_DATA", dataDir)
-			t.Setenv("TUNN_SSH_443", tc.mode)
-			if tc.prefs443 {
-				p := prefs.Default()
-				p.SSH443 = true
-				if err := prefs.Save(dataDir, p); err != nil {
-					t.Fatal(err)
-				}
-			}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
 
-			routes, err := defaultFetchRoomExposes(context.Background(), tc.relay)
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("defaultFetchRoomExposes err = %v, want substring %q", err, tc.wantErr)
-				}
-			} else {
-				if err != nil {
-					t.Fatalf("defaultFetchRoomExposes: %v", err)
-				}
-				if len(routes) != 1 || routes[0].Name != "web" {
-					t.Fatalf("routes = %+v, want [web]", routes)
-				}
-			}
-
-			rawLog, err := os.ReadFile(argLog)
+	go func() {
+		for {
+			c, err := ln.Accept()
 			if err != nil {
-				t.Fatal(err)
+				return
 			}
-			lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
-			// Exactly 2 invocations: ssh -G probe.tunn + single ssh expose@<host> ls --json.
-			if len(lines) != 2 {
-				t.Fatalf("expected 2 ssh invocations (-G + single expose ls), got %d:\n%s", len(lines), string(rawLog))
-			}
-			if !strings.Contains(lines[0], "-G probe.tunn") {
-				t.Errorf("first invocation = %q, want -G probe.tunn", lines[0])
-			}
-			listLine := lines[1]
-			for _, want := range tc.wantSubstr {
-				if !strings.Contains(listLine, want) {
-					t.Errorf("expose ls invocation = %q, missing %q", listLine, want)
+			go func(conn net.Conn) {
+				defer conn.Close()
+				defer closeOnce.Do(func() { close(obs.connClosed) })
+				ssc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
 				}
-			}
-			for _, ban := range tc.banSubstr {
-				if strings.Contains(listLine, ban) {
-					t.Errorf("expose ls invocation = %q, unexpectedly contains %q", listLine, ban)
+				defer ssc.Close()
+				go func() {
+					for req := range reqs {
+						switch req.Type {
+						case "tcpip-forward":
+							var payload tcpipForwardRequest
+							_ = ssh.Unmarshal(req.Payload, &payload)
+							obs.bindAddr.Store(payload.BindAddr)
+							obs.bindPort.Store(payload.BindPort)
+							if beh.rejectForward {
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+							} else if req.WantReply {
+								_ = req.Reply(true, ssh.Marshal(&struct{ Port uint32 }{Port: 80}))
+							}
+						case "cancel-tcpip-forward":
+							obs.cancelForward.Store(true)
+							if req.WantReply {
+								_ = req.Reply(true, nil)
+							}
+						default:
+							if req.WantReply {
+								_ = req.Reply(true, nil)
+							}
+						}
+					}
+				}()
+				for newChan := range chans {
+					if newChan.ChannelType() != "session" {
+						_ = newChan.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					ch, chReqs, err := newChan.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for req := range chReqs {
+							switch req.Type {
+							case "shell":
+								obs.sessionReq.Store("shell")
+								if req.WantReply {
+									_ = req.Reply(true, nil)
+								}
+							case "exec":
+								var payload struct{ Command string }
+								_ = ssh.Unmarshal(req.Payload, &payload)
+								obs.sessionReq.Store("exec")
+								obs.execCmd.Store(payload.Command)
+								if req.WantReply {
+									_ = req.Reply(true, nil)
+								}
+							default:
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+								continue
+							}
+							if beh.rejectForward {
+								if beh.diagStderr != "" {
+									_, _ = io.WriteString(ch.Stderr(), beh.diagStderr)
+								}
+								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{Status: 1}))
+								return
+							}
+							if beh.bannerURL != "" {
+								_, _ = io.WriteString(ch, "tunn.sh expose active:\n  "+beh.bannerURL+"\n")
+							}
+							if beh.onServerConn != nil {
+								go beh.onServerConn(ssc)
+							}
+							// Block until the client closes the SSH connection.
+							_ = ssc.Wait()
+							return
+						}
+					}()
 				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), signer, obs
+}
+
+func TestStartSSHExposeProcessInProcess(t *testing.T) {
+	t.Parallel()
+
+	t.Run("auth_exec_forwarded_tcpip_and_destination_validation", func(t *testing.T) {
+		t.Parallel()
+
+		// Local echo backend to receive forwarded-tcpip traffic.
+		var backendHits atomic.Int32
+		backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = backendLn.Close() })
+		go func() {
+			for {
+				c, err := backendLn.Accept()
+				if err != nil {
+					return
+				}
+				backendHits.Add(1)
+				go func(conn net.Conn) {
+					defer conn.Close()
+					_, _ = io.Copy(conn, conn)
+				}(c)
 			}
+		}()
+
+		fwdResultCh := make(chan error, 1)
+		addr, signer, obs := startTestExposeSSHServer(t, testExposeSSHBehavior{
+			bannerURL: "https://api-room.expose.example.com",
+			onServerConn: func(ssc *ssh.ServerConn) {
+				// 1. Mismatched DestAddr must be rejected without dialing backend.
+				badPayload := ssh.Marshal(&forwardedTCPIPData{
+					DestAddr: "wrong-name", DestPort: 80, OriginAddr: "127.0.0.1", OriginPort: 12345,
+				})
+				if ch, _, err := ssc.OpenChannel("forwarded-tcpip", badPayload); err == nil {
+					_ = ch.Close()
+					fwdResultCh <- errors.New("mismatched DestAddr was accepted")
+					return
+				}
+				// 2. Mismatched DestPort must also be rejected.
+				badPortPayload := ssh.Marshal(&forwardedTCPIPData{
+					DestAddr: "api", DestPort: 443, OriginAddr: "127.0.0.1", OriginPort: 12346,
+				})
+				if ch, _, err := ssc.OpenChannel("forwarded-tcpip", badPortPayload); err == nil {
+					_ = ch.Close()
+					fwdResultCh <- errors.New("mismatched DestPort was accepted")
+					return
+				}
+				if backendHits.Load() != 0 {
+					fwdResultCh <- fmt.Errorf("backend dialed %d times on rejected channels", backendHits.Load())
+					return
+				}
+				// 3. Matching DestAddr/DestPort splices bidirectionally.
+				okPayload := ssh.Marshal(&forwardedTCPIPData{
+					DestAddr: "api", DestPort: 80, OriginAddr: "127.0.0.1", OriginPort: 12347,
+				})
+				ch, reqs, err := ssc.OpenChannel("forwarded-tcpip", okPayload)
+				if err != nil {
+					fwdResultCh <- fmt.Errorf("valid forwarded-tcpip rejected: %w", err)
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				defer ch.Close()
+				if _, err := io.WriteString(ch, "ping-expose"); err != nil {
+					fwdResultCh <- err
+					return
+				}
+				_ = ch.CloseWrite()
+				echoed, err := io.ReadAll(ch)
+				if err != nil {
+					fwdResultCh <- err
+					return
+				}
+				if string(echoed) != "ping-expose" {
+					fwdResultCh <- fmt.Errorf("echoed = %q, want ping-expose", string(echoed))
+					return
+				}
+				fwdResultCh <- nil
+			},
 		})
+
+		dataDir := t.TempDir()
+		var gotOpts sshresolve.RelayDialOptions
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		proc, err := startSSHExposeProcessWithDial(ctx, exposeRunSpec{
+			Rule: prefs.ExposeRule{
+				Name:         "api",
+				Target:       backendLn.Addr().String(),
+				PreserveHost: true,
+				Auth:         "dev:s3cr3t pass",
+			},
+			Relay:   addr,
+			DataDir: dataDir,
+			Mode:    "off",
+		}, func(dctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+			gotOpts = opts
+			opts.Signers = []ssh.Signer{signer}
+			opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, exec.ErrNotFound }
+			opts.UserHome = func() (string, error) { return dataDir, nil }
+			return sshresolve.DialRelaySSH(dctx, opts)
+		})
+		if err != nil {
+			t.Fatalf("startSSHExposeProcessWithDial: %v", err)
+		}
+
+		drainDone := make(chan struct{})
+		var outBuf bytes.Buffer
+		go func() {
+			defer close(drainDone)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); _, _ = io.Copy(&outBuf, proc.Stdout()) }()
+			go func() { defer wg.Done(); _, _ = io.Copy(io.Discard, proc.Stderr()) }()
+			wg.Wait()
+		}()
+
+		select {
+		case ferr := <-fwdResultCh:
+			if ferr != nil {
+				t.Fatalf("forwarded-tcpip check failed: %v", ferr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for forwarded-tcpip round-trip")
+		}
+
+		if gotOpts.User != "expose" {
+			t.Errorf("User = %q, want expose", gotOpts.User)
+		}
+		if gotOpts.ConfigHost != sshresolve.DefaultTargetProbeHost {
+			t.Errorf("ConfigHost = %q, want %q", gotOpts.ConfigHost, sshresolve.DefaultTargetProbeHost)
+		}
+		if gotOpts.KeepAliveInterval != 15*time.Second || gotOpts.KeepAliveMaxMisses != 3 {
+			t.Errorf("keepalive = (%v, %d), want (15s, 3)", gotOpts.KeepAliveInterval, gotOpts.KeepAliveMaxMisses)
+		}
+		if req, _ := obs.sessionReq.Load().(string); req != "exec" {
+			t.Errorf("session req = %q, want exec", req)
+		}
+		if cmd, _ := obs.execCmd.Load().(string); cmd != "-- --preserve-host --auth 'dev:s3cr3t pass'" {
+			t.Errorf("exec cmd = %q, want quoted --auth", cmd)
+		}
+		if ba, _ := obs.bindAddr.Load().(string); ba != "api" || obs.bindPort.Load() != 80 {
+			t.Errorf("tcpip-forward = (%q, %d), want (api, 80)", ba, obs.bindPort.Load())
+		}
+
+		cancel()
+		_ = proc.Wait()
+		<-drainDone
+		select {
+		case <-obs.connClosed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("server SSH conn did not close on cancel")
+		}
+		if !obs.cancelForward.Load() {
+			t.Error("expected cancel-tcpip-forward on teardown")
+		}
+	})
+
+	t.Run("bare_rule_uses_shell_and_silent_forward_reject_classifies_conflict", func(t *testing.T) {
+		t.Parallel()
+
+		addr, signer, obs := startTestExposeSSHServer(t, testExposeSSHBehavior{
+			rejectForward: true,
+		})
+		dataDir := t.TempDir()
+		proc, err := startSSHExposeProcessWithDial(context.Background(), exposeRunSpec{
+			Rule:    prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"},
+			Relay:   addr,
+			DataDir: dataDir,
+			Mode:    "off",
+		}, func(dctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+			opts.Signers = []ssh.Signer{signer}
+			opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, exec.ErrNotFound }
+			opts.UserHome = func() (string, error) { return dataDir, nil }
+			return sshresolve.DialRelaySSH(dctx, opts)
+		})
+		if err != nil {
+			t.Fatalf("startSSHExposeProcessWithDial: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _, _ = io.Copy(io.Discard, proc.Stdout()) }()
+		go func() { defer wg.Done(); _, _ = io.Copy(io.Discard, proc.Stderr()) }()
+		wg.Wait()
+		waitErr := proc.Wait()
+
+		if req, _ := obs.sessionReq.Load().(string); req != "shell" {
+			t.Errorf("bare rule session req = %q, want shell", req)
+		}
+		if !errors.Is(waitErr, errExposeForwardRejected) {
+			t.Fatalf("waitErr = %v, want errExposeForwardRejected", waitErr)
+		}
+		code, _, _, nonRetry := classifyExposeError(nil, waitErr, "")
+		if code != exposeErrConflict || !nonRetry {
+			t.Fatalf("classifyExposeError = (%q, nonRetry=%v), want (conflict, true)", code, nonRetry)
+		}
+	})
+}
+
+func TestFetchRoomExposesInProcess(t *testing.T) {
+	t.Parallel()
+
+	if exposeRoomListTimeout < 5*time.Second {
+		t.Fatalf("exposeRoomListTimeout = %v, want >= 5s", exposeRoomListTimeout)
 	}
+
+	t.Run("success", func(t *testing.T) {
+		t.Parallel()
+		var gotCmd atomic.Value
+		addr, signer, gotUser := startTestRoomInfoSSHServer(t, func(cmd string, stdout, _ io.Writer) int {
+			gotCmd.Store(cmd)
+			_, _ = io.WriteString(stdout, `{"room":"amber-otter","domain":"expose.example.com","routes":[{"name":"web","url":"https://web.expose.example.com","owner":"workstation-a"}]}`+"\n")
+			return 0
+		})
+		dataDir := t.TempDir()
+		var gotOpts sshresolve.RelayDialOptions
+		routes, err := fetchRoomExposesWithDial(
+			context.Background(),
+			addr,
+			dataDir,
+			nil,
+			func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				gotOpts = opts
+				opts.Signers = []ssh.Signer{signer}
+				opts.Mode = "off"
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, exec.ErrNotFound }
+				opts.UserHome = func() (string, error) { return dataDir, nil }
+				return sshresolve.DialRelaySSH(ctx, opts)
+			},
+		)
+		if err != nil {
+			t.Fatalf("fetchRoomExposesWithDial: %v", err)
+		}
+		if len(routes) != 1 || routes[0].Name != "web" || routes[0].Owner != "workstation-a" {
+			t.Fatalf("routes = %+v, want [web/workstation-a]", routes)
+		}
+		if gotOpts.User != "expose" || gotOpts.ConfigHost != sshresolve.DefaultTargetProbeHost {
+			t.Errorf("opts = (user=%q configHost=%q), want (expose, %q)", gotOpts.User, gotOpts.ConfigHost, sshresolve.DefaultTargetProbeHost)
+		}
+		if u, _ := gotUser.Load().(string); u != "expose" {
+			t.Errorf("server saw user %q, want expose", u)
+		}
+		if cmd, _ := gotCmd.Load().(string); cmd != "ls --json" {
+			t.Errorf("server saw cmd %q, want ls --json", cmd)
+		}
+	})
+
+	t.Run("remote_stderr_first_line", func(t *testing.T) {
+		t.Parallel()
+		addr, signer, _ := startTestRoomInfoSSHServer(t, func(_ string, _, stderr io.Writer) int {
+			_, _ = io.WriteString(stderr, "tunn.sh: public expose is disabled\nsecond line\n")
+			return 1
+		})
+		dataDir := t.TempDir()
+		_, err := fetchRoomExposesWithDial(
+			context.Background(),
+			addr,
+			dataDir,
+			nil,
+			func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				opts.Signers = []ssh.Signer{signer}
+				opts.Mode = "off"
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, exec.ErrNotFound }
+				opts.UserHome = func() (string, error) { return dataDir, nil }
+				return sshresolve.DialRelaySSH(ctx, opts)
+			},
+		)
+		if err == nil || err.Error() != "tunn.sh: public expose is disabled" {
+			t.Fatalf("err = %v, want first stderr line", err)
+		}
+	})
 }
 
 func TestStoppedExposeStatuses(t *testing.T) {

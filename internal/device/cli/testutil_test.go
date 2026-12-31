@@ -3,7 +3,6 @@ package cli
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -17,7 +16,6 @@ import (
 
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/x/link"
 )
 
 const (
@@ -159,59 +157,6 @@ func runDialCLIArgHelper(mode string, args []string) int {
 		}
 		time.Sleep(d)
 		return 0
-	case "signal-stub":
-		if len(params) < 2 {
-			return 2
-		}
-		if err := appendFileLine(params[0], "start"); err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			return 2
-		}
-		d, err := time.ParseDuration(params[1])
-		if err != nil {
-			return 2
-		}
-		time.Sleep(d)
-		return 0
-	case "signal-denied-then-ok":
-		if len(params) < 1 {
-			return 2
-		}
-		if err := appendFileLine(params[0], "start"); err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			return 2
-		}
-		b, err := os.ReadFile(params[0])
-		if err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			return 2
-		}
-		runNum := strings.Count(strings.TrimSpace(string(b)), "\n") + 1
-		br := bufio.NewReader(os.Stdin)
-		for {
-			var req proto.SignalReq
-			if err := proto.ReadSignalReq(br, &req); err != nil {
-				return 0
-			}
-			switch req.Op {
-			case proto.SignalOpPing:
-				_ = proto.WriteSignalResp(os.Stdout, proto.SignalResp{ID: req.ID, OK: true})
-			case proto.SignalOpResolve:
-				if runNum == 1 {
-					_ = proto.WriteSignalResp(os.Stdout, proto.SignalResp{
-						ID:    req.ID,
-						Error: link.ErrDenied,
-						Code:  link.ErrCodeDenied,
-					})
-					continue
-				}
-				payload, _ := json.Marshal(proto.ResolveInfo{
-					Name:       fmt.Sprintf("gpu-run-%d", runNum),
-					Candidates: []link.Candidate{},
-				})
-				_ = proto.WriteSignalResp(os.Stdout, proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
-			}
-		}
 	default:
 		_, _ = fmt.Fprintf(os.Stderr, "unknown dialcli test helper mode: %q\n", mode)
 		return 2

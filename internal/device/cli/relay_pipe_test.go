@@ -201,8 +201,8 @@ func TestDialRelayReadinessTimeout(t *testing.T) {
 	}
 }
 
-// TestSubprocessEnvStripsPosixFDState pins that DialRelay, startSignalUpstream,
-// signalClient.launch, and syncCmd strip Win32-OpenSSH's *_POSIX_FD_STATE var.
+// TestSubprocessEnvStripsPosixFDState pins that DialRelay and
+// signalClient.launch strip Win32-OpenSSH's *_POSIX_FD_STATE var.
 func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 	const fdKey, keepKey = "CAFEBABE1234_POSIX_FD_STATE", "TUNN_TEST_PRESERVE_VAR"
 	t.Setenv(fdKey, "01020304")
@@ -234,19 +234,7 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 	_ = rw.Close()
 	assertEnvDump("DialRelay", relayDump)
 
-	// 2. startSignalUpstream
-	sigDump := filepath.Join(dir, "signal_up.env")
-	cmd, up, err := startSignalUpstream(context.Background(), SignalProxyConfig{
-		Relay: "relay", SSH: fakeSSH(t, "env-dump", sigDump, ""), disableSSH443: true,
-	})
-	if err != nil {
-		t.Fatalf("startSignalUpstream: %v", err)
-	}
-	_ = cmd.Wait()
-	_ = up.Close()
-	assertEnvDump("startSignalUpstream", sigDump)
-
-	// 3. signalClient.launch
+	// 2. signalClient.launch
 	launchDump, launchDone := filepath.Join(dir, "launch.env"), filepath.Join(dir, "launch.done")
 	t.Setenv(dialCLITestHelperEnv, "launch-env-dump")
 	t.Setenv(dialCLITestDumpPath, launchDump)

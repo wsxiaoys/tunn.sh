@@ -7,17 +7,16 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
-	"tunn.sh/internal/winconsole"
 )
 
 // Proxy half (`tunn _signal`) of the persistent multiplexed signaling path:
@@ -82,6 +81,8 @@ type SignalProxyConfig struct {
 	subscribeNetmon   func(context.Context) (<-chan netmon.Change, func())
 	runtimeDir        string
 	disableSSH443     bool
+	openUpstream      func(context.Context) (signalUpstream, error)
+	dialRelay         func(context.Context, sshresolve.RelayDialOptions) (*ssh.Client, bool, error)
 	socketIDFn        func(string) (socketIdentity, error)
 	pingThreshold     time.Duration
 	idlePingThreshold time.Duration
@@ -358,15 +359,11 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	if unsubNetmon != nil {
 		defer unsubNetmon()
 	}
-	cmd, up, err := startSignalUpstream(ctx, cfg)
+	up, err := startSignalUpstream(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	err = serveSignalMuxWithOpts(ctx, ln, up, cfg.Idle, changes, cfg.muxOptions(false, nil))
-	// The upstream ssh is our child: reap it (killing it via up.Close if it is
-	// still running) so the proxy process exits promptly.
-	go func() { _ = cmd.Wait() }()
-	return err
+	return serveSignalMuxWithOpts(ctx, ln, up, cfg.Idle, changes, cfg.muxOptions(false, nil))
 }
 
 // RunSignalProxyPersistent binds cfg.Sock once under cfg.lockPath() (retiring
@@ -468,13 +465,13 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 			noteFailure()
 			return nil, nil, ErrSignalNoUpstream
 		}
-		cmd, up, err := startSignalUpstream(openCtx, cfg)
+		up, err := startSignalUpstream(openCtx, cfg)
 		if err != nil {
 			noteFailure()
 			return nil, nil, err
 		}
 		resetBackoff()
-		return up, func() { go func() { _ = cmd.Wait() }() }, nil
+		return up, nil, nil
 	}
 	p := newSignalMux(ctx, ln, nil, openUpstream, cfg.Idle, cfg.muxOptions(true, resetBackoff))
 	for {
@@ -493,92 +490,115 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 	}
 }
 
-// signalUpstream is the read/write half of the persistent `ssh <relay> signal`
-// child: the proxy writes SignalReq lines to it and reads SignalResp lines.
+const (
+	signalKeepAliveInterval  = 15 * time.Second
+	signalKeepAliveMaxMisses = 3
+)
+
+// signalUpstream is the read/write half of the persistent relay `signal`
+// stream: the proxy writes SignalReq lines to it and reads SignalResp lines.
 type signalUpstream interface {
 	io.Reader
 	io.Writer
 	io.Closer
 }
 
-// startSignalUpstream starts the persistent `ssh -T <relay> signal` child and
-// returns it with its stdio as the upstream.
-func startSignalUpstream(ctx context.Context, cfg SignalProxyConfig) (*exec.Cmd, signalUpstream, error) {
-	sshCmd := cfg.resolvedSSH()
-	proxyCmd := ""
-	if !cfg.disableSSH443 {
-		if pc, ok := ssh443ProxyForHost(ctx, cfg.Relay, sshresolve.DefaultTargetProbeHost, sshCmd); ok {
-			proxyCmd = pc
-		}
+// startSignalUpstream dials the relay in-process via DialRelaySSH and starts
+// a `signal` exec session, returning its stdin/stdout as a signalUpstream.
+func startSignalUpstream(ctx context.Context, cfg SignalProxyConfig) (signalUpstream, error) {
+	if cfg.openUpstream != nil {
+		return cfg.openUpstream(ctx)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	args := signalUpstreamArgs(cfg.Relay, proxyCmd)
-	cmd := exec.Command(sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
-	cmd.Env = env.SubprocessEnv()
-	winconsole.HideWindow(cmd)
-	stdin, err := cmd.StdinPipe()
+	mode := ""
+	if cfg.disableSSH443 {
+		mode = "off"
+	}
+	dialFn := cfg.dialRelay
+	if dialFn == nil {
+		dialFn = sshresolve.DialRelaySSH
+	}
+	client, _, err := dialFn(ctx, sshresolve.RelayDialOptions{
+		Relay:              cfg.Relay,
+		User:               "tunn",
+		SSH:                cfg.resolvedSSH(),
+		ConfigHost:         sshresolve.DefaultTargetProbeHost,
+		DataDir:            env.DataDir(),
+		Mode:               mode,
+		KeepAliveInterval:  signalKeepAliveInterval,
+		KeepAliveMaxMisses: signalKeepAliveMaxMisses,
+	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
+	sess, err := client.NewSession()
 	if err != nil {
-		return nil, nil, err
+		stop()
+		_ = client.Close()
+		return nil, err
 	}
-	// Leave cmd.Stderr nil so os/exec attaches fd 2 directly to os.DevNull
-	// without allocating an extra os.Pipe or io.Copy goroutine (which could
-	// also block cmd.Wait if a ProxyCommand grandchild inherits stderr).
-	cmd.Stderr = nil
-	if err := cmd.Start(); err != nil {
-		return nil, nil, err
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		stop()
+		_ = sess.Close()
+		_ = client.Close()
+		return nil, err
 	}
-	up := &pipeUpstream{r: stdout, w: stdin, kill: func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-	}}
-	return cmd, up, nil
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		stop()
+		_ = stdin.Close()
+		_ = sess.Close()
+		_ = client.Close()
+		return nil, err
+	}
+	// Leave sess.Stderr nil so remote stderr is discarded without allocating
+	// extra pipes or copy goroutines.
+	sess.Stderr = nil
+	if err := sess.Start("signal"); err != nil {
+		stop()
+		_ = stdin.Close()
+		_ = sess.Close()
+		_ = client.Close()
+		return nil, err
+	}
+	if !stop() {
+		_ = stdin.Close()
+		_ = sess.Close()
+		_ = client.Close()
+		return nil, ctx.Err()
+	}
+	return &sshSignalUpstream{
+		r:      stdout,
+		w:      stdin,
+		sess:   sess,
+		client: client,
+	}, nil
 }
 
-// signalUpstreamArgs builds `ssh [opts] <host> signal`. It keeps the connection
-// alive with ssh's own keepalives so a dead path surfaces as an upstream EOF
-// instead of a silently half-open stream.
-func signalUpstreamArgs(relay, proxyCmd string) []string {
-	args := []string{
-		"-T",
-		"-o", "ConnectTimeout=5",
-		"-o", "BatchMode=yes",
-		"-o", "ServerAliveInterval=15",
-		"-o", "ServerAliveCountMax=2",
-	}
-	if proxyCmd != "" {
-		args = append(args, "-o", "ProxyCommand="+proxyCmd)
-	} else {
-		args = append(args, "-o", "ProxyCommand=none")
-	}
-	host, port := ssh443.SplitRelay(relay)
-	if port != "" && port != "22" {
-		args = append(args, "-p", port)
-	}
-	return append(args, host, "signal")
+// sshSignalUpstream wraps an in-process SSH `signal` session as a
+// signalUpstream. Close tears down both the session and the *ssh.Client.
+type sshSignalUpstream struct {
+	r      io.Reader
+	w      io.WriteCloser
+	sess   *ssh.Session
+	client *ssh.Client
+	once   sync.Once
 }
 
-// pipeUpstream is the ssh child's stdin/stdout as a signalUpstream. Close kills
-// the child (the socket teardown is the caller's job).
-type pipeUpstream struct {
-	r    io.ReadCloser
-	w    io.WriteCloser
-	kill func()
-}
-
-func (u *pipeUpstream) Read(b []byte) (int, error)  { return u.r.Read(b) }
-func (u *pipeUpstream) Write(b []byte) (int, error) { return u.w.Write(b) }
-func (u *pipeUpstream) Close() error {
-	_ = u.w.Close()
-	_ = u.r.Close()
-	if u.kill != nil {
-		u.kill()
-	}
+func (u *sshSignalUpstream) Read(b []byte) (int, error)  { return u.r.Read(b) }
+func (u *sshSignalUpstream) Write(b []byte) (int, error) { return u.w.Write(b) }
+func (u *sshSignalUpstream) Close() error {
+	u.once.Do(func() {
+		_ = u.w.Close()
+		_ = u.sess.Close()
+		_ = u.client.Close()
+	})
 	return nil
 }

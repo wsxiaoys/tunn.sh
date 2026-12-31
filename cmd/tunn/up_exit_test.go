@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,9 +13,8 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"path/filepath"
+	"os/exec"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,10 +22,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/stun"
@@ -689,91 +693,6 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 	}
 }
 
-func TestFetchRoomNodesArgsFor(t *testing.T) {
-	statusEnv(t)
-	wantControlPath := "ControlPath=" + cli.ControlSocketPath()
-
-	hasPair := func(args []string, k, v string) bool {
-		for i := 0; i+1 < len(args); i++ {
-			if args[i] == k && args[i+1] == v {
-				return true
-			}
-		}
-		return false
-	}
-	hasSubstr := func(args []string, sub string) bool {
-		for _, a := range args {
-			if strings.Contains(a, sub) {
-				return true
-			}
-		}
-		return false
-	}
-
-	t.Setenv("TUNN_SSH_443", "auto")
-	t.Setenv("TUNN_SSH_443_URL", "")
-	ctx := context.Background()
-	sshCmd := []string{"ssh", "-i", "/data/host_ed25519"}
-
-	for _, goos := range []string{"darwin", "linux"} {
-		args := fetchRoomNodesArgsFor(ctx, goos, "tunn.sh", sshCmd)
-		if len(args) < 3 || args[len(args)-3] != "tunn.sh" || args[len(args)-2] != "info" || args[len(args)-1] != "--json" {
-			t.Fatalf("%s args tail = %v, want [..., tunn.sh, info, --json]", goos, args)
-		}
-		for _, opt := range []string{
-			"ConnectTimeout=5",
-			"ControlMaster=auto",
-			wantControlPath,
-			"ControlPersist=300",
-			"BatchMode=yes",
-		} {
-			if !hasPair(args, "-o", opt) {
-				t.Errorf("%s args missing -o %s: %v", goos, opt, args)
-			}
-		}
-		if !hasSubstr(args, "ProxyCommand=") || !hasSubstr(args, "--ssh-host probe.tunn") {
-			t.Errorf("%s args missing Host *.tunn ProxyCommand: %v", goos, args)
-		}
-		if hasPair(args, "-p", "22") {
-			t.Errorf("%s args for default port should omit -p: %v", goos, args)
-		}
-
-		args22 := fetchRoomNodesArgsFor(ctx, goos, "tunn.sh:22", sshCmd)
-		if hasPair(args22, "-p", "22") {
-			t.Errorf("%s args for port 22 should omit -p: %v", goos, args22)
-		}
-
-		argsPort := fetchRoomNodesArgsFor(ctx, goos, "relay.example:2222", sshCmd)
-		if !hasPair(argsPort, "-p", "2222") {
-			t.Errorf("%s args for non-22 port missing -p 2222: %v", goos, argsPort)
-		}
-		if !hasPair(argsPort, "-o", "ProxyCommand=none") {
-			t.Errorf("%s args for non-22 port missing -o ProxyCommand=none: %v", goos, argsPort)
-		}
-		if argsPort[len(argsPort)-3] != "relay.example" {
-			t.Errorf("%s args host = %q, want relay.example (%v)", goos, argsPort[len(argsPort)-3], argsPort)
-		}
-	}
-
-	winArgs := fetchRoomNodesArgsFor(ctx, "windows", "relay.example:2222", sshCmd)
-	for _, forbidden := range []string{"ControlMaster", "ControlPath", "ControlPersist"} {
-		if hasSubstr(winArgs, forbidden) {
-			t.Errorf("windows args unexpectedly contain %s: %v", forbidden, winArgs)
-		}
-	}
-	for _, opt := range []string{"ConnectTimeout=5", "BatchMode=yes", "ProxyCommand=none"} {
-		if !hasPair(winArgs, "-o", opt) {
-			t.Errorf("windows args missing -o %s: %v", opt, winArgs)
-		}
-	}
-	if !hasPair(winArgs, "-p", "2222") {
-		t.Errorf("windows args missing -p 2222: %v", winArgs)
-	}
-	if len(winArgs) < 3 || winArgs[len(winArgs)-3] != "relay.example" || winArgs[len(winArgs)-2] != "info" || winArgs[len(winArgs)-1] != "--json" {
-		t.Fatalf("windows args tail = %v, want [..., relay.example, info, --json]", winArgs)
-	}
-}
-
 // Not parallel: mutates package-global appDeps via withAppDeps.
 func TestRefreshExitNodesDeduplicatesConcurrentCalls(t *testing.T) {
 	withAppDeps(t)
@@ -1173,153 +1092,170 @@ func TestUpExitClientConfigWiresThreeModeExitDial(t *testing.T) {
 	}
 }
 
-func TestRunRoomInfoJSONUsesHostTunnIdentity(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell script fake ssh")
-	}
-	dir := t.TempDir()
-	argLog := filepath.Join(dir, "argv.log")
-	fakeSSH := filepath.Join(dir, "fake-ssh.sh")
-	script := "#!/bin/sh\n" +
-		"printf '%s\n' \"$*\" >> " + argLog + "\n" +
-		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = \"-G\" ]; then\n" +
-		"    printf 'identityfile /data/host_ed25519\\nidentitiesonly yes\\nidentityagent none\\n'\n" +
-		"    exit 0\n" +
-		"  fi\n" +
-		"done\n" +
-		"printf '{\"self\":\"workstation\",\"nodes\":[{\"name\":\"gpu\",\"status\":\"online\",\"relay\":true}]}\n'\n"
-	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
+func startTestRoomInfoSSHServer(
+	t *testing.T,
+	handler func(cmd string, stdout, stderr io.Writer) int,
+) (addr string, clientSigner ssh.Signer, gotUser *atomic.Value) {
+	t.Helper()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TUNN_SSH", fakeSSH)
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientSigner, err = ssh.NewSignerFromKey(clientPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	out, err := runRoomInfoJSONFor(context.Background(), "linux", "tunn.sh")
-	if err != nil {
-		t.Fatalf("runRoomInfoJSONFor: %v", err)
+	gotUser = &atomic.Value{}
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			gotUser.Store(c.User())
+			if string(key.Marshal()) == string(clientSigner.PublicKey().Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized")
+		},
 	}
-	info, err := parseRoomInfo(out)
-	if err != nil || len(info.Nodes) != 1 || info.Nodes[0].Name != "gpu" {
-		t.Fatalf("parseRoomInfo = (%+v, %v)", info, err)
-	}
-	rawLog, err := os.ReadFile(argLog)
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 ssh invocations (-G probe.tunn + info --json), got %d:\n%s", len(lines), string(rawLog))
-	}
-	if !strings.Contains(lines[0], "-G probe.tunn") {
-		t.Errorf("first invocation = %q, want -G probe.tunn", lines[0])
-	}
-	for _, want := range []string{"-i /data/host_ed25519", "-o IdentitiesOnly=yes", "-o IdentityAgent=none", "tunn.sh info --json"} {
-		if !strings.Contains(lines[1], want) {
-			t.Errorf("info --json invocation = %q, missing %q", lines[1], want)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				ssc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer ssc.Close()
+				go ssh.DiscardRequests(reqs)
+				for newChan := range chans {
+					if newChan.ChannelType() != "session" {
+						_ = newChan.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					ch, chReqs, err := newChan.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for req := range chReqs {
+							if req.Type != "exec" {
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+								continue
+							}
+							var payload struct{ Command string }
+							_ = ssh.Unmarshal(req.Payload, &payload)
+							if req.WantReply {
+								_ = req.Reply(true, nil)
+							}
+							code := handler(payload.Command, ch, ch.Stderr())
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{Status: uint32(code)}))
+							return
+						}
+					}()
+				}
+			}(c)
 		}
-	}
+	}()
+	return ln.Addr().String(), clientSigner, gotUser
 }
 
-func TestRunRoomInfoJSONProxyCommandModes(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell script fake ssh")
-	}
-	dir := t.TempDir()
-	argLog := filepath.Join(dir, "argv.log")
-	fakeSSH := filepath.Join(dir, "fake-ssh.sh")
-	script := "#!/bin/sh\n" +
-		"printf '%s\n' \"$*\" >> " + argLog + "\n" +
-		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = \"-G\" ]; then\n" +
-		"    printf 'identityfile /data/host_ed25519\\nidentitiesonly yes\\nidentityagent none\\n'\n" +
-		"    exit 0\n" +
-		"  fi\n" +
-		"done\n" +
-		"printf '{\"self\":\"workstation\",\"nodes\":[]}\n'\n"
-	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TUNN_SSH", fakeSSH)
-	t.Setenv("TUNN_SSH_443_URL", "")
+func TestRunRoomInfoJSONInProcessDialRelaySSH(t *testing.T) {
+	t.Parallel()
 
-	cases := []struct {
-		name       string
-		mode       string
-		relay      string
-		wantSubstr []string
-		banSubstr  []string
-	}{
-		{
-			name:  "auto mode sets _ssh443 Happy Eyeballs with probe.tunn",
-			mode:  "auto",
-			relay: "tunn.sh",
-			wantSubstr: []string{
-				"-o ProxyCommand=",
-				"_ssh443",
-				"--tcp-host",
-				"--relay tunn.sh",
-				"--ssh-host probe.tunn",
-				"-i /data/host_ed25519",
-			},
-			banSubstr: []string{"ProxyCommand=none"},
-		},
-		{
-			name:  "always mode sets direct _ssh443 with probe.tunn",
-			mode:  "always",
-			relay: "tunn.sh",
-			wantSubstr: []string{
-				"-o ProxyCommand=",
-				"_ssh443",
-				"--relay tunn.sh",
-				"--ssh-host probe.tunn",
-				"-i /data/host_ed25519",
-			},
-			banSubstr: []string{"--tcp-host", "ProxyCommand=none"},
-		},
-		{
-			name:       "off mode sets ProxyCommand=none",
-			mode:       "off",
-			relay:      "tunn.sh",
-			wantSubstr: []string{"-o ProxyCommand=none"},
-			banSubstr:  []string{"_ssh443"},
-		},
-		{
-			name:       "non-22 relay without :443 URL sets ProxyCommand=none",
-			mode:       "auto",
-			relay:      "relay.example:2222",
-			wantSubstr: []string{"-o ProxyCommand=none", "-p 2222"},
-			banSubstr:  []string{"_ssh443"},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_ = os.Remove(argLog)
-			t.Setenv("TUNN_SSH_443", tc.mode)
-			if _, err := runRoomInfoJSONFor(context.Background(), "linux", tc.relay); err != nil {
-				t.Fatalf("runRoomInfoJSONFor(%s): %v", tc.mode, err)
-			}
-			rawLog, err := os.ReadFile(argLog)
-			if err != nil {
-				t.Fatal(err)
-			}
-			lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
-			if len(lines) != 2 {
-				t.Fatalf("expected 2 ssh invocations, got %d:\n%s", len(lines), string(rawLog))
-			}
-			infoLine := lines[1]
-			for _, want := range tc.wantSubstr {
-				if !strings.Contains(infoLine, want) {
-					t.Errorf("info invocation = %q, missing %q", infoLine, want)
-				}
-			}
-			for _, ban := range tc.banSubstr {
-				if strings.Contains(infoLine, ban) {
-					t.Errorf("info invocation = %q, unexpectedly contains %q", infoLine, ban)
-				}
-			}
+	t.Run("success_and_host_tunn_options", func(t *testing.T) {
+		t.Parallel()
+		var gotCmd atomic.Value
+		addr, signer, gotUser := startTestRoomInfoSSHServer(t, func(cmd string, stdout, _ io.Writer) int {
+			gotCmd.Store(cmd)
+			_, _ = io.WriteString(stdout, `{"self":"workstation","nodes":[{"name":"gpu","status":"online","relay":true}],"devices":[{"fingerprint":"fp1","self":true}]}`+"\n")
+			return 0
 		})
-	}
+		dataDir := t.TempDir()
+		var gotOpts sshresolve.RelayDialOptions
+		out, err := runRoomInfoJSONWithDial(
+			context.Background(),
+			addr,
+			dataDir,
+			[]string{"ssh", "-i", "/custom/key"},
+			func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				gotOpts = opts
+				opts.Signers = []ssh.Signer{signer}
+				opts.Mode = "off"
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, exec.ErrNotFound }
+				opts.UserHome = func() (string, error) { return dataDir, nil }
+				return sshresolve.DialRelaySSH(ctx, opts)
+			},
+		)
+		if err != nil {
+			t.Fatalf("runRoomInfoJSONWithDial: %v", err)
+		}
+		if gotOpts.ConfigHost != sshresolve.DefaultTargetProbeHost {
+			t.Errorf("ConfigHost = %q, want %q", gotOpts.ConfigHost, sshresolve.DefaultTargetProbeHost)
+		}
+		if gotOpts.DataDir != dataDir {
+			t.Errorf("DataDir = %q, want %q", gotOpts.DataDir, dataDir)
+		}
+		if u, _ := gotUser.Load().(string); u != "tunn" {
+			t.Errorf("SSH user = %q, want tunn", u)
+		}
+		if cmd, _ := gotCmd.Load().(string); cmd != "info --json" {
+			t.Errorf("SSH exec command = %q, want info --json", cmd)
+		}
+		info, err := parseRoomInfo(out)
+		if err != nil || len(info.Nodes) != 1 || info.Nodes[0].Name != "gpu" || info.Roles == nil || !info.Roles.Device {
+			t.Fatalf("parseRoomInfo = (%+v, %v)", info, err)
+		}
+		// Verify Option A pinned the relay host key in <DataDir>/relay_known_hosts.
+		if _, err := os.Stat(sshresolve.RelayKnownHostsPath(dataDir)); err != nil {
+			t.Errorf("relay_known_hosts not pinned: %v", err)
+		}
+	})
+
+	t.Run("remote_stderr_error_surfaced", func(t *testing.T) {
+		t.Parallel()
+		addr, signer, _ := startTestRoomInfoSSHServer(t, func(_ string, _, stderr io.Writer) int {
+			_, _ = io.WriteString(stderr, "tunn.sh: permission denied\n")
+			return 1
+		})
+		dataDir := t.TempDir()
+		_, err := runRoomInfoJSONWithDial(
+			context.Background(),
+			addr,
+			dataDir,
+			nil,
+			func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				opts.Signers = []ssh.Signer{signer}
+				opts.Mode = "off"
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, exec.ErrNotFound }
+				opts.UserHome = func() (string, error) { return dataDir, nil }
+				return sshresolve.DialRelaySSH(ctx, opts)
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "permission denied") {
+			t.Fatalf("err = %v, want permission denied", err)
+		}
+	})
 }
 
 func TestUpExitRoomInfoEvictsIdleDirectOnOfflineOrSinceChange(t *testing.T) {

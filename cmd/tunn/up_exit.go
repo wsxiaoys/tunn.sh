@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -28,8 +27,6 @@ import (
 	"tunn.sh/internal/knownhosts"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/ssh443/sshresolve"
-	"tunn.sh/internal/winconsole"
-	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 )
 
@@ -294,44 +291,65 @@ func (d *desktopNodeDialer) hostKeyCallback(target, khPath string, expectedPub s
 	}
 }
 
-// fetchRoomNodesArgsFor builds the OpenSSH arguments for `ssh <relay> info --json`,
-// reusing the shared cli.ControlMasterArgsFor builder and explicitly setting
-// ProxyCommand for `Host *.tunn` so OpenSSH never inherits `Host <relay>`'s
-// managed `ProxyCommand tunn dial %h %p`.
-func fetchRoomNodesArgsFor(ctx context.Context, goos, relay string, sshCmd []string) []string {
-	if strings.TrimSpace(relay) == "" {
-		relay = upDefaultRelay
-	}
-	host, _ := link.SplitRelayHostPort(relay)
-	args := cli.ControlMasterArgsFor(goos, relay)
-	args = append(args, cli.TargetProxyCommandArgs(ctx, relay, sshCmd)...)
-	return append(args, host, "info", "--json")
+// runRoomInfoJSON executes `info --json` on relay in-process via DialRelaySSH
+// using `Host *.tunn`'s resolved identity and Option A relay host-key verification.
+func runRoomInfoJSON(ctx context.Context, relay string) ([]byte, error) {
+	return runRoomInfoJSONWithDial(ctx, relay, env.DataDir(), strings.Fields(os.Getenv("TUNN_SSH")), sshresolve.DialRelaySSH)
 }
 
-// runRoomInfoJSONFor runs `ssh <relay> info --json` for target goos using
-// `Host *.tunn`'s resolved identity and returns its stdout bytes.
-func runRoomInfoJSONFor(ctx context.Context, goos, relay string) ([]byte, error) {
-	if strings.TrimSpace(relay) == "" {
+func runRoomInfoJSONWithDial(
+	ctx context.Context,
+	relay, dataDir string,
+	sshCmd []string,
+	dialFn relayDialFunc,
+) ([]byte, error) {
+	if dialFn == nil {
+		dialFn = sshresolve.DialRelaySSH
+	}
+	relay = strings.TrimSpace(relay)
+	if relay == "" {
 		relay = upDefaultRelay
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, exitNodesFetchTimeout)
 	defer cancel()
 
-	sshCmd := sshresolve.ResolveTargetSSH(fetchCtx, strings.Fields(os.Getenv("TUNN_SSH")), "")
-	args := fetchRoomNodesArgsFor(fetchCtx, goos, relay, sshCmd)
-
-	cmd := exec.CommandContext(fetchCtx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
-	cmd.Env = env.SubprocessEnv()
-	winconsole.HideWindow(cmd)
-	out, err := cmd.Output()
+	client, _, err := dialFn(fetchCtx, sshresolve.RelayDialOptions{
+		Relay:            relay,
+		User:             "tunn",
+		SSH:              sshCmd,
+		ConfigHost:       sshresolve.DefaultTargetProbeHost,
+		DataDir:          dataDir,
+		HandshakeTimeout: exitNodesFetchTimeout,
+	})
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
-			msg := strings.TrimSpace(string(ee.Stderr))
-			return nil, fmt.Errorf("ssh %s info --json: %s", relay, msg)
+		return nil, fmt.Errorf("ssh %s info --json: %w", relay, err)
+	}
+	defer client.Close()
+	stop := context.AfterFunc(fetchCtx, func() { _ = client.Close() })
+	defer stop()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		if fetchCtx.Err() != nil {
+			return nil, fmt.Errorf("ssh %s info --json: %w", relay, fetchCtx.Err())
 		}
 		return nil, fmt.Errorf("ssh %s info --json: %w", relay, err)
 	}
-	return out, nil
+	defer sess.Close()
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	sess.Stdout = &stdoutBuf
+	sess.Stderr = &stderrBuf
+	if err := sess.Run("info --json"); err != nil {
+		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
+			return nil, fmt.Errorf("ssh %s info --json: %s", relay, msg)
+		}
+		if fetchCtx.Err() != nil {
+			return nil, fmt.Errorf("ssh %s info --json: %w", relay, fetchCtx.Err())
+		}
+		return nil, fmt.Errorf("ssh %s info --json: %w", relay, err)
+	}
+	return stdoutBuf.Bytes(), nil
 }
 
 // roomInfo is the combined result parsed from a single `ssh <relay> info --json`
@@ -382,10 +400,10 @@ func parseRoomInfo(raw []byte) (roomInfo, error) {
 	}, nil
 }
 
-// fetchRoomInfoFor fetches caller room roles and room nodes in a single
-// `ssh <relay> info --json` call for target goos.
-func fetchRoomInfoFor(ctx context.Context, goos, relay string) (roomInfo, error) {
-	out, err := runRoomInfoJSONFor(ctx, goos, relay)
+// fetchRoomInfo fetches caller room roles and room nodes in a single
+// in-process `info --json` SSH call.
+func fetchRoomInfo(ctx context.Context, relay string) (roomInfo, error) {
+	out, err := runRoomInfoJSON(ctx, relay)
 	if err != nil {
 		return roomInfo{}, err
 	}
@@ -509,10 +527,7 @@ func (c *roomInfoCache) startFetchLocked(ctx context.Context, relay string) *roo
 
 	fetchFn := c.fetchFn
 	if fetchFn == nil {
-		goos := appDeps.GOOS
-		fetchFn = func(ctx context.Context, relay string) (roomInfo, error) {
-			return fetchRoomInfoFor(ctx, goos, relay)
-		}
+		fetchFn = fetchRoomInfo
 	}
 	localFn := c.localNameFn
 	shutdownCh := c.shutdownCh

@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +38,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/testport"
 	"tunn.sh/internal/webproxy"
@@ -1033,9 +1037,6 @@ func TestLocalAPILogsSnapshotAndSSE(t *testing.T) {
 // while `_up` runs, and removes the socket on teardown so `tunn dial` falls
 // back to ephemeral `_signal` after `tunn down`.
 func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses a #!/bin/sh fake ssh script")
-	}
 	statusEnv(t)
 
 	dir, err := os.MkdirTemp("", "uprt")
@@ -1046,16 +1047,118 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	t.Setenv("TUNN_RUNTIME", dir)
 	t.Setenv("TUNN_SSH_443", "off")
 
-	// Fake ssh answering SignalReq lines on stdin with a valid SignalResp so a
-	// real dialcli caller can complete a signaling round-trip over `_up`'s socket.
-	script := filepath.Join(t.TempDir(), "fakessh")
-	fakeSSHBody := "#!/bin/sh\nid=0\nwhile IFS= read -r _line; do\n  id=$((id + 1))\n  printf '{\"id\":%d,\"ok\":true,\"payload\":{\"ok\":true}}\\n' \"$id\"\ndone\n"
-	if err := os.WriteFile(script, []byte(fakeSSHBody), 0o755); err != nil {
+	// Start an in-process Go SSH server answering `signal` exec requests so
+	// RunSignalProxyPersistent dials in-process via DialRelaySSH and a real
+	// dialcli caller completes a signaling round-trip over `_up`'s socket.
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TUNN_SSH", script)
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientSigner, err := ssh.NewSignerFromKey(clientPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock, err := ssh.MarshalPrivateKey(clientPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-	const relay = "127.0.0.1:9"
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if string(key.Marshal()) == string(clientSigner.PublicKey().Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+	sshLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sshLn.Close() })
+	go func() {
+		for {
+			c, err := sshLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				ssc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer ssc.Close()
+				go func() {
+					for r := range reqs {
+						if r.WantReply {
+							_ = r.Reply(true, nil)
+						}
+					}
+				}()
+				for newChan := range chans {
+					if newChan.ChannelType() != "session" {
+						_ = newChan.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					ch, chReqs, err := newChan.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range chReqs {
+							if r.Type != "exec" {
+								if r.WantReply {
+									_ = r.Reply(false, nil)
+								}
+								continue
+							}
+							if r.WantReply {
+								_ = r.Reply(true, nil)
+							}
+							br := bufio.NewReader(ch)
+							for {
+								var req proto.SignalReq
+								if err := proto.ReadSignalReq(br, &req); err != nil {
+									return
+								}
+								_ = proto.WriteSignalResp(ch, proto.SignalResp{
+									ID:      req.ID,
+									OK:      true,
+									Payload: json.RawMessage(`{"ok":true}`),
+								})
+							}
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	sshCmd := []string{
+		"ssh",
+		"-F", os.DevNull,
+		"-i", keyPath,
+		"-o", "IdentitiesOnly=yes",
+		"-o", "StrictHostKeyChecking=no",
+		"-o", "UserKnownHostsFile=" + os.DevNull,
+	}
+	t.Setenv("TUNN_SSH", strings.Join(sshCmd, " "))
+	relay := sshLn.Addr().String()
 
 	withAppDeps(t)
 	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
@@ -1122,7 +1225,7 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	tr := cli.NewTransport(cli.TransportConfig{
 		Relay:  relay,
 		Target: "peer",
-		SSH:    []string{script},
+		SSH:    sshCmd,
 	})
 	rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer rcancel()

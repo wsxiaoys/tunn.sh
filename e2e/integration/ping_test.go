@@ -85,7 +85,7 @@ func (m *directMesh) ping(home string, extra ...string) (pingJSON, result) {
 // local fake STUN servers to drive NAT classification).
 func (m *directMesh) pingEnv(home string, extraEnv []string, extra ...string) (pingJSON, result) {
 	m.t.Helper()
-	args := append([]string{"ping", "--relay", fmt.Sprintf("127.0.0.1:%d", m.callerPort), "--json"}, extra...)
+	args := append([]string{"ping", "--relay", "tunn.sh", "--json"}, extra...)
 	args = append(args, "gpu")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -96,6 +96,7 @@ func (m *directMesh) pingEnv(home string, extraEnv []string, extra ...string) (p
 		"TUNN_CACHE=",
 		"XDG_RUNTIME_DIR=" + m.runtimeDir(),
 		"TUNN_SIGNAL_IDLE=60s",
+		"TUNN_SSH_443=off",
 	}
 	env = append(env, extraEnv...)
 	c.Env = append(os.Environ(), env...)

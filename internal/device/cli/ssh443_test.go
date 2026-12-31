@@ -130,8 +130,8 @@ func TestSSH443ProxyPolicy(t *testing.T) {
 	}
 }
 
-// TestBaseArgsCarriesProxy verifies baseArgs, relayArgs, and signalUpstreamArgs
-// carry ProxyCommand=<pc> when proxied and ProxyCommand=none when direct.
+// TestBaseArgsCarriesProxy verifies baseArgs and relayArgs carry
+// ProxyCommand=<pc> when proxied and ProxyCommand=none when direct.
 func TestBaseArgsCarriesProxy(t *testing.T) {
 	t.Parallel()
 	const pc = "tunn _ssh443 wss://tunn.sh:443"
@@ -146,8 +146,6 @@ func TestBaseArgsCarriesProxy(t *testing.T) {
 		{"baseArgs_direct", tc.baseArgs(true, ""), "ProxyCommand=none", "_ssh443"},
 		{"relayArgs_proxied", tc.relayArgs(pc), "ProxyCommand=" + pc, ""},
 		{"relayArgs_direct", tc.relayArgs(""), "ProxyCommand=none", "_ssh443"},
-		{"signalUpstreamArgs_proxied", signalUpstreamArgs("tunn.sh", pc), "ProxyCommand=" + pc, ""},
-		{"signalUpstreamArgs_direct", signalUpstreamArgs("tunn.sh", ""), "ProxyCommand=none", "_ssh443"},
 	} {
 		if !slices.Contains(c.args, c.want) {
 			t.Fatalf("%s = %v; missing %q", c.name, c.args, c.want)
