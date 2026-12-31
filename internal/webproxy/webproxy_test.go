@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -467,6 +469,7 @@ func TestBadGatewayHostKey(t *testing.T) {
 		{"mismatch", fmt.Errorf("pin check: %w", knownhosts.ErrHostKeyMismatch)},
 		{"unknown", fmt.Errorf("pin check: %w", knownhosts.ErrHostKeyUnknown)},
 		{"xknownhosts_keyerror", &xknownhosts.KeyError{Want: []xknownhosts.KnownKey{{Key: signer.PublicKey()}}}},
+		{"xknownhosts_revokederror", &xknownhosts.RevokedError{Revoked: xknownhosts.KnownKey{Key: signer.PublicKey()}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -963,5 +966,38 @@ func TestHandlerLogfConcurrentSafe(t *testing.T) {
 	got := buf.String()
 	if lines := strings.Count(got, "\n"); lines < workers*iters*2 {
 		t.Fatalf("logged %d lines, want >= %d", lines, workers*iters*2)
+	}
+}
+
+func TestClassifyFailureRevokedKey(t *testing.T) {
+	t.Parallel()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := signer.PublicKey()
+
+	// Raw *xknownhosts.RevokedError (defense-in-depth).
+	rawRevoked := &xknownhosts.RevokedError{Revoked: xknownhosts.KnownKey{Key: pub}}
+	if f := classifyFailure("laptop", 9000, rawRevoked); f.kind != failHostKey {
+		t.Fatalf("classifyFailure(raw RevokedError) = %v, want failHostKey", f.kind)
+	}
+
+	// End-to-end error returned by knownhosts.Verify on a @revoked entry.
+	khPath := filepath.Join(t.TempDir(), "known_hosts")
+	line := "@revoked laptop.tunn " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))) + "\n"
+	if err := os.WriteFile(khPath, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	verr := knownhosts.Verify(khPath, "laptop.tunn", "22", pub)
+	if !errors.Is(verr, knownhosts.ErrHostKeyMismatch) {
+		t.Fatalf("knownhosts.Verify(@revoked) = %v, want ErrHostKeyMismatch", verr)
+	}
+	if f := classifyFailure("laptop", 9000, verr); f.kind != failHostKey {
+		t.Fatalf("classifyFailure(Verify @revoked) = %v, want failHostKey", f.kind)
 	}
 }

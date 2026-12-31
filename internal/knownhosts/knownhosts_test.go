@@ -534,3 +534,210 @@ func TestVerify(t *testing.T) {
 		t.Fatalf("Verify(utf8 BOM) mutated file")
 	}
 }
+
+func TestRevokedEntries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("verify_and_ensure_reject_revoked_without_modifying_file", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		path := Path(dir)
+		pub1, line1 := genEd25519Key(t)
+		pub2, line2 := genEd25519Key(t)
+
+		orig := "@revoked gpu.tunn " + line1 + "\n"
+		if err := os.WriteFile(path, []byte(orig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// CheckFile classifies @revoked cleanly.
+		res, err := CheckFile(path, "gpu.tunn:22", pub1, true)
+		if err != nil {
+			t.Fatalf("CheckFile(revoked) err = %v", err)
+		}
+		if res.Status != CheckRevoked || res.Revoked == nil {
+			t.Fatalf("CheckFile(revoked) = %+v, want CheckRevoked with Revoked error", res)
+		}
+
+		// Verify maps @revoked to ErrHostKeyMismatch and preserves *xknownhosts.RevokedError.
+		verr := Verify(path, "gpu.tunn", "22", pub1)
+		if !errors.Is(verr, ErrHostKeyMismatch) {
+			t.Fatalf("Verify(revoked) = %v, want ErrHostKeyMismatch", verr)
+		}
+		var revErr *xknownhosts.RevokedError
+		if !errors.As(verr, &revErr) {
+			t.Fatalf("Verify(revoked) = %v, want *xknownhosts.RevokedError in chain", verr)
+		}
+
+		// Ensure maps @revoked to ErrHostKeyMismatch and leaves file untouched.
+		eerr := Ensure(path, "gpu.tunn", "22", line1)
+		if !errors.Is(eerr, ErrHostKeyMismatch) {
+			t.Fatalf("Ensure(revoked) = %v, want ErrHostKeyMismatch", eerr)
+		}
+		revErr = nil
+		if !errors.As(eerr, &revErr) {
+			t.Fatalf("Ensure(revoked) = %v, want *xknownhosts.RevokedError in chain", eerr)
+		}
+		after, err := os.ReadFile(path)
+		if err != nil || string(after) != orig {
+			t.Fatalf("Ensure(revoked) mutated file: got %q, want %q", string(after), orig)
+		}
+
+		// A different, unrevoked key is unknown to Verify and can be appended by Ensure
+		// while preserving the @revoked line.
+		if err := Verify(path, "gpu.tunn", "22", pub2); !errors.Is(err, ErrHostKeyUnknown) {
+			t.Fatalf("Verify(different key with revoked) = %v, want ErrHostKeyUnknown", err)
+		}
+		if err := Ensure(path, "gpu.tunn", "22", line2); err != nil {
+			t.Fatalf("Ensure(different key with revoked) = %v, want nil", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := orig + "gpu.tunn " + line2 + "\n"
+		if string(got) != want {
+			t.Fatalf("file after appending unrevoked key = %q, want %q", string(got), want)
+		}
+	})
+
+	t.Run("revoked_overrides_matching_entry_and_utf8_bom", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		path := Path(dir)
+		pub1, line1 := genEd25519Key(t)
+
+		orig := append(append([]byte(nil), utf8BOM...), []byte("gpu.tunn "+line1+"\n@revoked gpu.tunn "+line1+"\n")...)
+		if err := os.WriteFile(path, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		verr := Verify(path, "gpu.tunn", "22", pub1)
+		if !errors.Is(verr, ErrHostKeyMismatch) {
+			t.Fatalf("Verify(match+revoked+BOM) = %v, want ErrHostKeyMismatch", verr)
+		}
+		var revErr *xknownhosts.RevokedError
+		if !errors.As(verr, &revErr) || revErr.Revoked.Filename != path {
+			t.Fatalf("RevokedError filename = %v (as=%v), want %q", revErr, errors.As(verr, &revErr), path)
+		}
+
+		eerr := Ensure(path, "gpu.tunn", "22", line1)
+		if !errors.Is(eerr, ErrHostKeyMismatch) {
+			t.Fatalf("Ensure(match+revoked+BOM) = %v, want ErrHostKeyMismatch", eerr)
+		}
+		after, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(after, orig) {
+			t.Fatalf("Ensure(match+revoked+BOM) mutated file")
+		}
+	})
+}
+
+func TestCheckFileReadOnlyDirUTF8BOM(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("directory chmod 0500 read-only check requires non-root POSIX")
+	}
+
+	dir := filepath.Join(t.TempDir(), "ro-etc-ssh")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "ssh_known_hosts")
+	pub1, line1 := genEd25519Key(t)
+	pub2, _ := genEd25519Key(t)
+
+	bomData := append(append([]byte(nil), utf8BOM...), []byte("gpu.tunn "+line1+"\n")...)
+	if err := os.WriteFile(path, bomData, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	// Match must succeed without trying to create a temp file in the read-only dir.
+	res, err := CheckFile(path, "gpu.tunn:22", pub1, true)
+	if err != nil {
+		t.Fatalf("CheckFile(ro BOM match) err = %v", err)
+	}
+	if res.Status != CheckMatched {
+		t.Fatalf("CheckFile(ro BOM match) status = %v, want CheckMatched", res.Status)
+	}
+	if err := Verify(path, "gpu.tunn", "22", pub1); err != nil {
+		t.Fatalf("Verify(ro BOM match) = %v, want nil", err)
+	}
+
+	// Mismatch must report the real path (not the deleted temp file path).
+	res, err = CheckFile(path, "gpu.tunn:22", pub2, true)
+	if err != nil {
+		t.Fatalf("CheckFile(ro BOM mismatch) err = %v", err)
+	}
+	if res.Status != CheckMismatch || res.KeyErr == nil || len(res.KeyErr.Want) == 0 {
+		t.Fatalf("CheckFile(ro BOM mismatch) = %+v, want CheckMismatch with Want", res)
+	}
+	if gotFile := res.KeyErr.Want[0].Filename; gotFile != path {
+		t.Fatalf("KeyError filename = %q, want %q", gotFile, path)
+	}
+}
+
+func TestCheckFileStrictVsLenient(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	pub1, _ := genEd25519Key(t)
+
+	// UTF-16 BOM: strict errors, lenient returns CheckUnknown.
+	utf16Path := filepath.Join(dir, "utf16_kh")
+	if err := os.WriteFile(utf16Path, append([]byte{0xFF, 0xFE}, []byte("g\x00p\x00u\x00")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CheckFile(utf16Path, "gpu.tunn:22", pub1, true); err == nil || !strings.Contains(err.Error(), "UTF-16") {
+		t.Fatalf("CheckFile(utf16, strict) err = %v, want UTF-16 error", err)
+	}
+	if res, err := CheckFile(utf16Path, "gpu.tunn:22", pub1, false); err != nil || res.Status != CheckUnknown {
+		t.Fatalf("CheckFile(utf16, lenient) = (%+v, %v), want (CheckUnknown, nil)", res, err)
+	}
+
+	// Malformed line: strict errors, lenient returns CheckUnknown.
+	badPath := filepath.Join(dir, "bad_kh")
+	if err := os.WriteFile(badPath, []byte("gpu.tunn not-a-valid-key-line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CheckFile(badPath, "gpu.tunn:22", pub1, true); err == nil {
+		t.Fatal("CheckFile(malformed, strict) = nil, want parse error")
+	}
+	if res, err := CheckFile(badPath, "gpu.tunn:22", pub1, false); err != nil || res.Status != CheckUnknown {
+		t.Fatalf("CheckFile(malformed, lenient) = (%+v, %v), want (CheckUnknown, nil)", res, err)
+	}
+
+	// UTF-8 BOM + whitespace only: CheckUnknown without error.
+	wsPath := filepath.Join(dir, "ws_bom_kh")
+	if err := os.WriteFile(wsPath, append(append([]byte(nil), utf8BOM...), []byte("   \n\t\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := CheckFile(wsPath, "gpu.tunn:22", pub1, true); err != nil || res.Status != CheckUnknown {
+		t.Fatalf("CheckFile(bom+ws, strict) = (%+v, %v), want (CheckUnknown, nil)", res, err)
+	}
+}
+
+func TestPinFilePolicyNeutral(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "relay_known_hosts")
+
+	// PinFile accepts arbitrary host:port and non-Ed25519 keys (policy-neutral).
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecPub, err := ssh.NewPublicKey(&ecPriv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PinFile(path, "relay_known_hosts.lock", "relay_known_hosts.*.tmp", "relay.example:2222", ecPub); err != nil {
+		t.Fatalf("PinFile(ecdsa) = %v", err)
+	}
+	res, err := CheckFile(path, "relay.example:2222", ecPub, true)
+	if err != nil || res.Status != CheckMatched {
+		t.Fatalf("CheckFile after PinFile = (%+v, %v), want (CheckMatched, nil)", res, err)
+	}
+}

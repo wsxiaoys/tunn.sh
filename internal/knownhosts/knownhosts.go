@@ -1,8 +1,10 @@
 // Package knownhosts manages tunn.sh's dedicated OpenSSH UserKnownHostsFile
-// (~/.local/share/tunn.sh/known_hosts). When `tunn dial` learns a room node's
-// Ed25519 host key over authenticated relay signaling, Ensure pins that key
-// on first connect so OpenSSH verifies the inner SSH session without a TOFU
-// prompt, while refusing to overwrite an existing different key (fail-closed).
+// (~/.local/share/tunn.sh/known_hosts) and provides low-level OpenSSH
+// known_hosts file check/pin primitives shared with relay verification. When
+// `tunn dial` learns a room node's Ed25519 host key over authenticated relay
+// signaling, Ensure pins that key on first connect so OpenSSH verifies the
+// inner SSH session without a TOFU prompt, while refusing to overwrite an
+// existing different or revoked key (fail-closed).
 package knownhosts
 
 import (
@@ -26,8 +28,9 @@ import (
 // FileName is the basename of the managed known_hosts file inside DataDir.
 const FileName = "known_hosts"
 
-// ErrHostKeyMismatch is returned by Ensure and Verify when path already pins a
-// different host key for the target. Ensure never overwrites a mismatched pin.
+// ErrHostKeyMismatch is returned by Ensure, Verify, and PinFile when path
+// already pins a different host key or marks the key @revoked for the target.
+// Ensure and PinFile never overwrite a mismatched or revoked pin.
 var ErrHostKeyMismatch = errors.New("knownhosts: host key mismatch")
 
 // ErrHostKeyUnknown is returned by Verify when path does not exist or has no
@@ -39,6 +42,24 @@ var (
 	utf16LEBOM = []byte{0xFF, 0xFE}
 	utf16BEBOM = []byte{0xFE, 0xFF}
 )
+
+// CheckStatus classifies the outcome of checking a single known_hosts file
+// against a canonical host:port address and public key.
+type CheckStatus int
+
+const (
+	CheckUnknown  CheckStatus = iota // missing, empty, absent, or leniently skipped
+	CheckMatched                     // matching key pinned
+	CheckMismatch                    // different key pinned (KeyErr populated)
+	CheckRevoked                     // key marked @revoked (Revoked populated)
+)
+
+// CheckResult is the structured outcome of CheckFile.
+type CheckResult struct {
+	Status  CheckStatus
+	KeyErr  *xknownhosts.KeyError
+	Revoked *xknownhosts.RevokedError
+}
 
 // Path returns the managed known_hosts file path under dataDir, or "" if
 // dataDir is empty or whitespace-only.
@@ -70,10 +91,209 @@ func normalizeTargetAddr(target, port string) (string, error) {
 	return net.JoinHostPort(host, portNum), nil
 }
 
+func stripBOM(raw []byte) (content []byte, hadUTF8BOM, isUTF16 bool) {
+	if bytes.HasPrefix(raw, utf16LEBOM) || bytes.HasPrefix(raw, utf16BEBOM) {
+		return nil, false, true
+	}
+	if bytes.HasPrefix(raw, utf8BOM) {
+		return raw[len(utf8BOM):], true, false
+	}
+	return raw, false, false
+}
+
+func validateFileArgs(path, addr string, key ssh.PublicKey) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("knownhosts: empty path")
+	}
+	if strings.TrimSpace(addr) == "" {
+		return errors.New("knownhosts: empty address")
+	}
+	if key == nil {
+		return errors.New("knownhosts: nil public key")
+	}
+	return nil
+}
+
+// CheckFile checks key against a single OpenSSH known_hosts file at path for
+// addr (canonical "host:port") without modifying path.
+//
+// When strictParse is false, permission errors, UTF-16 BOM files, and parse
+// errors are treated as CheckUnknown (matching OpenSSH's lenient handling of
+// UserKnownHostsFile / GlobalKnownHostsFile). When strictParse is true, those
+// conditions return an error.
+//
+// UTF-8 BOM-prefixed files are verified via a temporary copy in os.TempDir()
+// so read-only directories (such as /etc/ssh) never fail with EACCES.
+func CheckFile(path, addr string, key ssh.PublicKey, strictParse bool) (CheckResult, error) {
+	if err := validateFileArgs(path, addr, key); err != nil {
+		return CheckResult{}, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) || (!strictParse && os.IsPermission(err)) {
+			return CheckResult{Status: CheckUnknown}, nil
+		}
+		return CheckResult{}, fmt.Errorf("knownhosts: read %s: %w", path, err)
+	}
+	content, hadUTF8BOM, isUTF16 := stripBOM(raw)
+	if isUTF16 {
+		if strictParse {
+			return CheckResult{}, fmt.Errorf("knownhosts: %s uses unsupported UTF-16 encoding (BOM detected)", path)
+		}
+		return CheckResult{Status: CheckUnknown}, nil
+	}
+	if len(bytes.TrimSpace(content)) == 0 {
+		return CheckResult{Status: CheckUnknown}, nil
+	}
+	// Empty tempDir keeps BOM verification temp files in os.TempDir(), never
+	// next to path (which may live in a read-only directory such as /etc/ssh).
+	return checkStripped(path, content, hadUTF8BOM, addr, key, strictParse, "")
+}
+
+func checkStripped(path string, content []byte, hadUTF8BOM bool, addr string, key ssh.PublicKey, strictParse bool, tempDir string) (CheckResult, error) {
+	verifyPath := path
+	if hadUTF8BOM {
+		tmp, err := os.CreateTemp(tempDir, "known_hosts.bom-*.tmp")
+		if err != nil {
+			return CheckResult{}, fmt.Errorf("knownhosts: create temp for BOM verification: %w", err)
+		}
+		tmpName := tmp.Name()
+		defer os.Remove(tmpName)
+		if _, err := tmp.Write(content); err != nil {
+			_ = tmp.Close()
+			return CheckResult{}, fmt.Errorf("knownhosts: write temp for BOM verification: %w", err)
+		}
+		if err := tmp.Close(); err != nil {
+			return CheckResult{}, fmt.Errorf("knownhosts: close temp for BOM verification: %w", err)
+		}
+		verifyPath = tmpName
+	}
+
+	cb, err := xknownhosts.New(verifyPath)
+	if err != nil {
+		if strictParse {
+			return CheckResult{}, fmt.Errorf("knownhosts: parse %s: %w", path, err)
+		}
+		return CheckResult{Status: CheckUnknown}, nil
+	}
+	// Pass a zero net.TCPAddr so host-key matching uses the canonical host:port
+	// identically across transports.
+	err = cb(addr, &net.TCPAddr{}, key)
+	if err == nil {
+		return CheckResult{Status: CheckMatched}, nil
+	}
+	var revErr *xknownhosts.RevokedError
+	if errors.As(err, &revErr) {
+		if hadUTF8BOM && revErr.Revoked.Filename == verifyPath {
+			revErr.Revoked.Filename = path
+		}
+		return CheckResult{Status: CheckRevoked, Revoked: revErr}, nil
+	}
+	var ke *xknownhosts.KeyError
+	if errors.As(err, &ke) {
+		if len(ke.Want) > 0 {
+			if hadUTF8BOM {
+				for i := range ke.Want {
+					if ke.Want[i].Filename == verifyPath {
+						ke.Want[i].Filename = path
+					}
+				}
+			}
+			return CheckResult{Status: CheckMismatch, KeyErr: ke}, nil
+		}
+		return CheckResult{Status: CheckUnknown}, nil
+	}
+	return CheckResult{}, fmt.Errorf("knownhosts: verify %s against %s: %w", addr, path, err)
+}
+
+func mismatchError(res CheckResult) error {
+	switch res.Status {
+	case CheckRevoked:
+		return fmt.Errorf("%w: %w", ErrHostKeyMismatch, res.Revoked)
+	case CheckMismatch:
+		return fmt.Errorf("%w: %w", ErrHostKeyMismatch, res.KeyErr)
+	default:
+		return nil
+	}
+}
+
+// PinFile atomically ensures key is pinned for addr (canonical "host:port") in
+// path under an exclusive file lock named lockName inside filepath.Dir(path).
+//
+// If path already contains a matching entry, PinFile is a no-op (stripping a
+// leading UTF-8 BOM atomically if present). If path pins a different key or
+// marks key @revoked, PinFile leaves path untouched and returns an error
+// wrapping ErrHostKeyMismatch (and the underlying *xknownhosts.KeyError or
+// *xknownhosts.RevokedError). Otherwise it appends xknownhosts.Line([addr], key)
+// and replaces path atomically via tmpPattern.
+func PinFile(path, lockName, tmpPattern, addr string, key ssh.PublicKey) error {
+	if err := validateFileArgs(path, addr, key); err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("knownhosts: mkdir %s: %w", dir, err)
+	}
+	if strings.TrimSpace(lockName) == "" {
+		lockName = filepath.Base(path) + ".lock"
+	}
+	if strings.TrimSpace(tmpPattern) == "" {
+		tmpPattern = filepath.Base(path) + ".*.tmp"
+	}
+
+	lockPath := filepath.Join(dir, lockName)
+	guard, err := flock.Lock(lockPath, 0o600)
+	if err != nil {
+		return fmt.Errorf("knownhosts: lock %s: %w", lockPath, err)
+	}
+	defer guard.Release()
+
+	existing, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("knownhosts: read %s: %w", path, err)
+	}
+	existing, hadUTF8BOM, isUTF16 := stripBOM(existing)
+	if isUTF16 {
+		return fmt.Errorf("knownhosts: %s uses unsupported UTF-16 encoding (BOM detected)", path)
+	}
+
+	if len(bytes.TrimSpace(existing)) > 0 {
+		res, err := checkStripped(path, existing, hadUTF8BOM, addr, key, true, dir)
+		if err != nil {
+			return err
+		}
+		if res.Status == CheckMatched {
+			if hadUTF8BOM {
+				if err := atomicfile.Write(path, tmpPattern, existing, 0o600); err != nil {
+					return fmt.Errorf("knownhosts: write atomic: %w", err)
+				}
+			}
+			return nil
+		}
+		if merr := mismatchError(res); merr != nil {
+			return merr
+		}
+	}
+
+	line := xknownhosts.Line([]string{addr}, key) + "\n"
+	out := make([]byte, 0, len(existing)+1+len(line))
+	out = append(out, existing...)
+	if len(out) > 0 && out[len(out)-1] != '\n' {
+		out = append(out, '\n')
+	}
+	out = append(out, line...)
+
+	if err := atomicfile.Write(path, tmpPattern, out, 0o600); err != nil {
+		return fmt.Errorf("knownhosts: write atomic: %w", err)
+	}
+	return nil
+}
+
 // Verify checks pub against an existing known_hosts file at path without
 // modifying it. It returns nil if a matching pin exists, ErrHostKeyMismatch if
-// path pins a different key for target:port, or ErrHostKeyUnknown if path does
-// not exist or has no pin for target:port.
+// path pins a different key or marks pub @revoked for target:port, or
+// ErrHostKeyUnknown if path does not exist or has no pin for target:port.
 func Verify(path, target, port string, pub ssh.PublicKey) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("knownhosts: empty path")
@@ -86,68 +306,27 @@ func Verify(path, target, port string, pub ssh.PublicKey) error {
 		return err
 	}
 
-	existing, err := os.ReadFile(path)
+	res, err := CheckFile(path, addr, pub, true)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return ErrHostKeyUnknown
-		}
-		return fmt.Errorf("knownhosts: read %s: %w", path, err)
+		return err
 	}
-	if bytes.HasPrefix(existing, utf16LEBOM) || bytes.HasPrefix(existing, utf16BEBOM) {
-		return fmt.Errorf("knownhosts: %s uses unsupported UTF-16 encoding (BOM detected)", path)
-	}
-	hadUTF8BOM := bytes.HasPrefix(existing, utf8BOM)
-	if hadUTF8BOM {
-		existing = existing[len(utf8BOM):]
-	}
-	if len(bytes.TrimSpace(existing)) == 0 {
-		return ErrHostKeyUnknown
-	}
-
-	verifyPath := path
-	if hadUTF8BOM {
-		tmp, err := os.CreateTemp("", "known_hosts.verify-*.tmp")
-		if err != nil {
-			return fmt.Errorf("knownhosts: create temp for BOM verification: %w", err)
-		}
-		tmpName := tmp.Name()
-		defer os.Remove(tmpName)
-		if _, err := tmp.Write(existing); err != nil {
-			_ = tmp.Close()
-			return fmt.Errorf("knownhosts: write temp for BOM verification: %w", err)
-		}
-		if err := tmp.Close(); err != nil {
-			return fmt.Errorf("knownhosts: close temp for BOM verification: %w", err)
-		}
-		verifyPath = tmpName
-	}
-
-	cb, err := xknownhosts.New(verifyPath)
-	if err != nil {
-		return fmt.Errorf("knownhosts: parse %s: %w", path, err)
-	}
-	err = cb(addr, &net.TCPAddr{}, pub)
-	if err == nil {
+	if res.Status == CheckMatched {
 		return nil
 	}
-	var ke *xknownhosts.KeyError
-	if errors.As(err, &ke) {
-		if len(ke.Want) > 0 {
-			return ErrHostKeyMismatch
-		}
-		return ErrHostKeyUnknown
+	if merr := mismatchError(res); merr != nil {
+		return merr
 	}
-	return fmt.Errorf("knownhosts: verify %s: %w", addr, err)
+	return ErrHostKeyUnknown
 }
 
 // Ensure pins hostKey for target (a single-label "<node>.tunn" host) and port
 // in the OpenSSH known_hosts file at path.
 //
 // If path already contains a matching entry (plain or hashed), Ensure is a
-// no-op and returns nil. If path already pins a different key for target:port,
-// Ensure leaves path untouched and returns ErrHostKeyMismatch. Otherwise,
-// Ensure appends the canonical known_hosts line and replaces path atomically
-// under an exclusive file lock.
+// no-op and returns nil. If path already pins a different key or marks the key
+// @revoked for target:port, Ensure leaves path untouched and returns
+// ErrHostKeyMismatch. Otherwise, Ensure appends the canonical known_hosts line
+// and replaces path atomically under an exclusive file lock.
 func Ensure(path, target, port, hostKey string) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("knownhosts: empty path")
@@ -172,91 +351,5 @@ func Ensure(path, target, port, hostKey string) error {
 		return fmt.Errorf("knownhosts: unsupported host key type %q", pub.Type())
 	}
 
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("knownhosts: mkdir %s: %w", dir, err)
-	}
-
-	lockPath := filepath.Join(dir, "known_hosts.lock")
-	guard, err := flock.Lock(lockPath, 0o600)
-	if err != nil {
-		return fmt.Errorf("knownhosts: lock %s: %w", lockPath, err)
-	}
-	defer guard.Release()
-
-	existing, err := os.ReadFile(path)
-	exists := true
-	if err != nil {
-		if os.IsNotExist(err) {
-			exists = false
-			existing = nil
-		} else {
-			return fmt.Errorf("knownhosts: read %s: %w", path, err)
-		}
-	}
-
-	if bytes.HasPrefix(existing, utf16LEBOM) || bytes.HasPrefix(existing, utf16BEBOM) {
-		return fmt.Errorf("knownhosts: %s uses unsupported UTF-16 encoding (BOM detected)", path)
-	}
-	hadUTF8BOM := bytes.HasPrefix(existing, utf8BOM)
-	if hadUTF8BOM {
-		existing = existing[len(utf8BOM):]
-	}
-
-	if exists && len(existing) > 0 {
-		verifyPath := path
-		if hadUTF8BOM {
-			tmp, err := os.CreateTemp(dir, "known_hosts.bom-*.tmp")
-			if err != nil {
-				return fmt.Errorf("knownhosts: create temp for BOM verification: %w", err)
-			}
-			tmpName := tmp.Name()
-			defer os.Remove(tmpName)
-			if _, err := tmp.Write(existing); err != nil {
-				_ = tmp.Close()
-				return fmt.Errorf("knownhosts: write temp for BOM verification: %w", err)
-			}
-			if err := tmp.Close(); err != nil {
-				return fmt.Errorf("knownhosts: close temp for BOM verification: %w", err)
-			}
-			verifyPath = tmpName
-		}
-		cb, err := xknownhosts.New(verifyPath)
-		if err != nil {
-			return fmt.Errorf("knownhosts: parse %s: %w", path, err)
-		}
-		err = cb(addr, &net.TCPAddr{}, pub)
-		if err == nil {
-			if hadUTF8BOM {
-				return writeAtomic(path, existing)
-			}
-			return nil
-		}
-		var ke *xknownhosts.KeyError
-		if errors.As(err, &ke) {
-			if len(ke.Want) > 0 {
-				return ErrHostKeyMismatch
-			}
-			// Host is not yet pinned; proceed to append.
-		} else {
-			return fmt.Errorf("knownhosts: verify %s: %w", addr, err)
-		}
-	}
-
-	line := xknownhosts.Line([]string{addr}, pub) + "\n"
-	out := make([]byte, 0, len(existing)+1+len(line))
-	out = append(out, existing...)
-	if len(out) > 0 && out[len(out)-1] != '\n' {
-		out = append(out, '\n')
-	}
-	out = append(out, line...)
-
-	return writeAtomic(path, out)
-}
-
-func writeAtomic(path string, data []byte) error {
-	if err := atomicfile.Write(path, "known_hosts.*.tmp", data, 0o600); err != nil {
-		return fmt.Errorf("knownhosts: write atomic: %w", err)
-	}
-	return nil
+	return PinFile(path, "known_hosts.lock", "known_hosts.*.tmp", addr, pub)
 }

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -686,6 +687,56 @@ func TestOptionAHostKeyPolicy(t *testing.T) {
 			t.Fatalf("err = %v, want mention of revoked key", err)
 		}
 	})
+
+	t.Run("i_readonly_dir_utf8_bom_global_known_hosts_verifies_without_eacces", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("directory chmod 0500 read-only check requires non-root POSIX")
+		}
+		hostKey := newTestEd25519Signer(t)
+		srv := startMiniSSHRelay(t, hostKey, clientKey.PublicKey())
+
+		home := t.TempDir()
+		dataDir := t.TempDir()
+		etcDir := filepath.Join(home, "etc-ro")
+		globalKH := filepath.Join(etcDir, "ssh_known_hosts")
+		if err := os.MkdirAll(etcDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		line := xknownhosts.Line([]string{"tunn.sh:22"}, hostKey.PublicKey()) + "\n"
+		bomContent := append([]byte{0xEF, 0xBB, 0xBF}, []byte(line)...)
+		if err := os.WriteFile(globalKH, bomContent, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(etcDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(etcDir, 0o700) })
+
+		cl, _, err := DialRelaySSH(context.Background(), RelayDialOptions{
+			Relay:   "tunn.sh",
+			DataDir: dataDir,
+			Signers: []ssh.Signer{clientKey},
+			Mode:    "off",
+			UserHome: func() (string, error) {
+				return home, nil
+			},
+			RunSSHG: func(context.Context, []string, string) ([]byte, error) {
+				return []byte(
+					"hostname tunn.sh\nport 22\nstricthostkeychecking yes\n" +
+						"userknownhostsfile /dev/null\n" +
+						"globalknownhostsfile \"" + globalKH + "\"\n",
+				), nil
+			},
+			DialTCP: func(ctx context.Context, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", srv.addr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("DialRelaySSH(readonly BOM global known_hosts): %v", err)
+		}
+		_ = cl.Close()
+	})
 }
 
 func TestDialRelaySSH443ParityHappyEyeballsAndKeepAlive(t *testing.T) {
@@ -848,4 +899,39 @@ func TestDialRelaySSH443ParityHappyEyeballsAndKeepAlive(t *testing.T) {
 			t.Fatal("usedWS = true, want false for custom-port ssh -G alias")
 		}
 	})
+}
+
+func TestPinRelayHostKeyRevokedAndMismatch(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	khPath := RelayKnownHostsPath(dir)
+	key1 := newTestEd25519Signer(t).PublicKey()
+	key2 := newTestEd25519Signer(t).PublicKey()
+
+	// Existing @revoked entry in relay_known_hosts -> ErrRelayHostKeyMismatch ("revoked"), file untouched.
+	revokedContent := "@revoked " + xknownhosts.Line([]string{"tunn.sh:22"}, key1) + "\n"
+	if err := os.WriteFile(khPath, []byte(revokedContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := pinRelayHostKey(khPath, "tunn.sh:22", key1)
+	if !errors.Is(err, ErrRelayHostKeyMismatch) || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("pinRelayHostKey(revoked) = %v, want ErrRelayHostKeyMismatch mentioning revoked", err)
+	}
+	if got, err := os.ReadFile(khPath); err != nil || string(got) != revokedContent {
+		t.Fatalf("pinRelayHostKey(revoked) mutated file: got %q", string(got))
+	}
+
+	// Existing different key in relay_known_hosts -> rich ErrRelayHostKeyMismatch with expected fingerprint, file untouched.
+	pinnedPath := filepath.Join(t.TempDir(), RelayKnownHostsFileName)
+	pinnedContent := xknownhosts.Line([]string{"tunn.sh:22"}, key1) + "\n"
+	if err := os.WriteFile(pinnedPath, []byte(pinnedContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = pinRelayHostKey(pinnedPath, "tunn.sh:22", key2)
+	if !errors.Is(err, ErrRelayHostKeyMismatch) || !strings.Contains(err.Error(), ssh.FingerprintSHA256(key1)) {
+		t.Fatalf("pinRelayHostKey(mismatch) = %v, want ErrRelayHostKeyMismatch with expected fingerprint", err)
+	}
+	if got, err := os.ReadFile(pinnedPath); err != nil || string(got) != pinnedContent {
+		t.Fatalf("pinRelayHostKey(mismatch) mutated file: got %q", string(got))
+	}
 }
