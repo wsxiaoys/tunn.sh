@@ -1,19 +1,16 @@
 package sshresolve
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
 	xknownhosts "golang.org/x/crypto/ssh/knownhosts"
 
-	"tunn.sh/internal/atomicfile"
-	"tunn.sh/internal/flock"
+	"tunn.sh/internal/knownhosts"
 	"tunn.sh/internal/ssh443"
 )
 
@@ -30,12 +27,6 @@ var (
 	// DataDir is available to pin) and the relay's host key is not in any
 	// configured known_hosts file.
 	ErrRelayHostKeyUnknown = errors.New("sshresolve: relay host key unknown")
-)
-
-var (
-	utf8BOM    = []byte{0xEF, 0xBB, 0xBF}
-	utf16LEBOM = []byte{0xFF, 0xFE}
-	utf16BEBOM = []byte{0xFE, 0xFF}
 )
 
 // RelayKnownHostsPath returns the managed relay known_hosts file path under
@@ -155,75 +146,9 @@ func buildRelayHostKeyCallback(cfg relayHostKeyConfig) ssh.HostKeyCallback {
 	}
 }
 
-type khCheckResult int
-
-const (
-	khUnknown khCheckResult = iota
-	khMatched
-	khMismatch
-)
-
-func checkSingleKnownHostsFile(path, addr string, key ssh.PublicKey, strictParse bool) (khCheckResult, *xknownhosts.KeyError, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) || (!strictParse && os.IsPermission(err)) {
-			return khUnknown, nil, nil
-		}
-		return khUnknown, nil, fmt.Errorf("sshresolve: read known_hosts %s: %w", path, err)
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return khUnknown, nil, nil
-	}
-	if bytes.HasPrefix(raw, utf16LEBOM) || bytes.HasPrefix(raw, utf16BEBOM) {
-		if strictParse {
-			return khUnknown, nil, fmt.Errorf("sshresolve: %s uses unsupported UTF-16 encoding (BOM detected)", path)
-		}
-		return khUnknown, nil, nil
-	}
-	verifyPath := path
-	if bytes.HasPrefix(raw, utf8BOM) {
-		tmp, err := os.CreateTemp("", "relay_known_hosts.bom-*.tmp")
-		if err != nil {
-			return khUnknown, nil, fmt.Errorf("sshresolve: temp file for BOM verification: %w", err)
-		}
-		tmpName := tmp.Name()
-		defer os.Remove(tmpName)
-		if _, err := tmp.Write(raw[len(utf8BOM):]); err != nil {
-			_ = tmp.Close()
-			return khUnknown, nil, err
-		}
-		if err := tmp.Close(); err != nil {
-			return khUnknown, nil, err
-		}
-		verifyPath = tmpName
-	}
-
-	cb, err := xknownhosts.New(verifyPath)
-	if err != nil {
-		if strictParse {
-			return khUnknown, nil, fmt.Errorf("sshresolve: parse %s: %w", path, err)
-		}
-		return khUnknown, nil, nil
-	}
-	// Pass a zero net.TCPAddr so host-key matching uses the canonical target
-	// host:port identically over both direct :22 and :443 WebSocket transports.
-	err = cb(addr, &net.TCPAddr{}, key)
-	if err == nil {
-		return khMatched, nil, nil
-	}
-	var revErr *xknownhosts.RevokedError
-	if errors.As(err, &revErr) {
-		return khMismatch, nil, fmt.Errorf("%w: host key for %s (%s) is revoked in %s",
-			ErrRelayHostKeyMismatch, xknownhosts.Normalize(addr), ssh.FingerprintSHA256(key), path)
-	}
-	var ke *xknownhosts.KeyError
-	if errors.As(err, &ke) {
-		if len(ke.Want) > 0 {
-			return khMismatch, ke, nil
-		}
-		return khUnknown, nil, nil
-	}
-	return khUnknown, nil, fmt.Errorf("sshresolve: verify %s against %s: %w", addr, path, err)
+func formatRevokedError(addr string, key ssh.PublicKey, path string) error {
+	return fmt.Errorf("%w: host key for %s (%s) is revoked in %s",
+		ErrRelayHostKeyMismatch, xknownhosts.Normalize(addr), ssh.FingerprintSHA256(key), path)
 }
 
 func formatMismatchError(addr string, presented ssh.PublicKey, ke *xknownhosts.KeyError, fallbackPath string) error {
@@ -263,16 +188,18 @@ func verifyRelayHostKey(cfg relayHostKeyConfig, addr string, key ssh.PublicKey) 
 	}
 	for _, p := range cfg.knownHostsFiles {
 		strictParse := relayClean != "" && filepath.Clean(p) == relayClean
-		res, ke, err := checkSingleKnownHostsFile(p, addr, key, strictParse)
+		res, err := knownhosts.CheckFile(p, addr, key, strictParse)
 		if err != nil {
-			return err
+			return fmt.Errorf("sshresolve: %w", err)
 		}
-		switch res {
-		case khMatched:
+		switch res.Status {
+		case knownhosts.CheckRevoked:
+			return formatRevokedError(addr, key, p)
+		case knownhosts.CheckMatched:
 			matched = true
-		case khMismatch:
+		case knownhosts.CheckMismatch:
 			if firstMismatch == nil {
-				firstMismatch = ke
+				firstMismatch = res.KeyErr
 				firstMismatchPath = p
 			}
 		}
@@ -298,65 +225,23 @@ func verifyRelayHostKey(cfg relayHostKeyConfig, addr string, key ssh.PublicKey) 
 
 // pinRelayHostKey atomically appends a canonical known_hosts line for addr and
 // key to path under an exclusive file lock. If path was concurrently populated
-// with a matching key it is a no-op; if it pins a different key, it fails
-// closed with ErrRelayHostKeyMismatch without overwriting.
+// with a matching key it is a no-op; if it pins a different key or marks key
+// @revoked, it fails closed with ErrRelayHostKeyMismatch without overwriting.
 func pinRelayHostKey(path, addr string, key ssh.PublicKey) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("sshresolve: mkdir %s: %w", dir, err)
+	err := knownhosts.PinFile(path, RelayKnownHostsFileName+".lock", RelayKnownHostsFileName+".*.tmp", addr, key)
+	if err == nil {
+		return nil
 	}
-	lockPath := filepath.Join(dir, RelayKnownHostsFileName+".lock")
-	guard, err := flock.Lock(lockPath, 0o600)
-	if err != nil {
-		return fmt.Errorf("sshresolve: lock %s: %w", lockPath, err)
+	var revErr *xknownhosts.RevokedError
+	if errors.As(err, &revErr) {
+		return formatRevokedError(addr, key, path)
 	}
-	defer guard.Release()
-
-	existing, err := os.ReadFile(path)
-	exists := true
-	if err != nil {
-		if os.IsNotExist(err) {
-			exists = false
-			existing = nil
-		} else {
-			return fmt.Errorf("sshresolve: read %s: %w", path, err)
-		}
+	var ke *xknownhosts.KeyError
+	if errors.As(err, &ke) {
+		return formatMismatchError(addr, key, ke, path)
 	}
-
-	if bytes.HasPrefix(existing, utf16LEBOM) || bytes.HasPrefix(existing, utf16BEBOM) {
-		return fmt.Errorf("sshresolve: %s uses unsupported UTF-16 encoding (BOM detected)", path)
+	if errors.Is(err, knownhosts.ErrHostKeyMismatch) {
+		return formatMismatchError(addr, key, nil, path)
 	}
-	hadUTF8BOM := bytes.HasPrefix(existing, utf8BOM)
-	if hadUTF8BOM {
-		existing = existing[len(utf8BOM):]
-	}
-
-	if exists && len(bytes.TrimSpace(existing)) > 0 {
-		res, ke, cerr := checkSingleKnownHostsFile(path, addr, key, true)
-		if cerr != nil {
-			return cerr
-		}
-		switch res {
-		case khMatched:
-			if hadUTF8BOM {
-				return atomicfile.Write(path, RelayKnownHostsFileName+".*.tmp", existing, 0o600)
-			}
-			return nil
-		case khMismatch:
-			return formatMismatchError(addr, key, ke, path)
-		}
-	}
-
-	line := xknownhosts.Line([]string{addr}, key) + "\n"
-	out := make([]byte, 0, len(existing)+1+len(line))
-	out = append(out, existing...)
-	if len(out) > 0 && out[len(out)-1] != '\n' {
-		out = append(out, '\n')
-	}
-	out = append(out, line...)
-
-	if err := atomicfile.Write(path, RelayKnownHostsFileName+".*.tmp", out, 0o600); err != nil {
-		return fmt.Errorf("sshresolve: write %s: %w", path, err)
-	}
-	return nil
+	return fmt.Errorf("sshresolve: %w", err)
 }

@@ -311,10 +311,14 @@ func classifyFailure(node string, port int, err error) failure {
 	}
 	f.detail = err.Error()
 
-	var keyErr *xknownhosts.KeyError
+	var (
+		keyErr *xknownhosts.KeyError
+		revErr *xknownhosts.RevokedError
+	)
 	if errors.Is(err, knownhosts.ErrHostKeyMismatch) ||
 		errors.Is(err, knownhosts.ErrHostKeyUnknown) ||
-		errors.As(err, &keyErr) {
+		errors.As(err, &keyErr) ||
+		errors.As(err, &revErr) {
 		f.kind = failHostKey
 		return f
 	}
