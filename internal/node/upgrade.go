@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,13 +11,13 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
+	"tunn.sh/internal/ssh443/sshresolve"
 )
 
 // defaultQuietWindow is how long an inner SSH session may go silent before it
@@ -690,47 +689,6 @@ func replaceClientFile(h *nodeHooks, src, dst string) error {
 	return selfupdate.ReplaceFileWith(src, dst, h.rename())
 }
 
-type sshDownloadStream struct {
-	r      io.Reader
-	client *ssh.Client
-	sess   *ssh.Session
-	stderr *bytes.Buffer
-	stop   func() bool
-	eof    atomic.Bool
-	once   sync.Once
-	err    error
-}
-
-func (s *sshDownloadStream) Read(p []byte) (int, error) {
-	n, err := s.r.Read(p)
-	if errors.Is(err, io.EOF) {
-		s.eof.Store(true)
-	}
-	return n, err
-}
-
-func (s *sshDownloadStream) Close() error {
-	s.once.Do(func() {
-		hitEOF := s.eof.Load()
-		if !hitEOF {
-			_ = s.sess.Close()
-			_ = s.client.Close()
-		}
-		waitErr := s.sess.Wait()
-		_ = s.sess.Close()
-		_ = s.client.Close()
-		s.stop()
-		if waitErr != nil && hitEOF {
-			if msg := strings.TrimSpace(s.stderr.String()); msg != "" {
-				s.err = fmt.Errorf("%v: %s", waitErr, msg)
-			} else {
-				s.err = waitErr
-			}
-		}
-	})
-	return s.err
-}
-
 func downloadSelfStream(ctx context.Context, cfg Config) (io.ReadCloser, error) {
 	var hostSigner ssh.Signer
 	if useHostKeyActive(cfg) {
@@ -746,44 +704,7 @@ func downloadSelfStream(ctx context.Context, cfg Config) (io.ReadCloser, error) 
 	}
 	fallback := cfg.sshFallback || (cfg.hooks.ssh443Policy(cfg.DataDir) == "always" && ssh443Applies(cfg))
 	dialOpts := nodeRelayDialOptions(cfg, hostSigner, fallback, 10*time.Second, false)
-	client, _, err := cfg.hooks.dial()(ctx, dialOpts)
-	if err != nil {
-		return nil, err
-	}
-	stop := context.AfterFunc(ctx, func() {
-		_ = client.Close()
-	})
-	sess, err := client.NewSession()
-	if err != nil {
-		stop()
-		_ = client.Close()
-		return nil, err
-	}
-	var stderr bytes.Buffer
-	sess.Stderr = &stderr
-	stdout, err := sess.StdoutPipe()
-	if err != nil {
-		stop()
-		_ = sess.Close()
-		_ = client.Close()
-		return nil, err
-	}
-	if err := sess.Start("download " + runtime.GOOS + "/" + runtime.GOARCH); err != nil {
-		stop()
-		_ = sess.Close()
-		_ = client.Close()
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return nil, fmt.Errorf("%w: %s", err, msg)
-		}
-		return nil, err
-	}
-	return &sshDownloadStream{
-		r:      stdout,
-		client: client,
-		sess:   sess,
-		stderr: &stderr,
-		stop:   stop,
-	}, nil
+	return sshresolve.OpenRelayCommandStreamWithDial(ctx, dialOpts, "download "+runtime.GOOS+"/"+runtime.GOARCH, cfg.hooks.dial())
 }
 
 // downloadSelf fetches the client binary (over HTTPS when cfg.downloadURL is

@@ -111,9 +111,9 @@ func TestSSH443ProxyPolicy(t *testing.T) {
 		idLookups.Store(0)
 		t.Setenv(dialSSH443Env, tc.mode)
 		t.Setenv(dialSSH443URLEnv, tc.url)
-		pc, ok := ssh443Proxy(context.Background(), tc.relay, tc.sshCmd)
+		pc, ok := ssh443ProxyForHost(context.Background(), tc.relay, "", tc.sshCmd)
 		if ok != tc.wantOK {
-			t.Fatalf("%s: ssh443Proxy ok=%v (pc=%q), want %v", tc.name, ok, pc, tc.wantOK)
+			t.Fatalf("%s: ssh443ProxyForHost ok=%v (pc=%q), want %v", tc.name, ok, pc, tc.wantOK)
 		}
 		for _, w := range tc.want {
 			if !strings.Contains(pc, w) {
@@ -535,12 +535,12 @@ func TestSSH443AlwaysModeUsesIdentityAgentWithoutStrictIdentityFile(t *testing.T
 
 	t.Setenv(dialSSH443Env, "always")
 	t.Setenv(dialSSH443URLEnv, wsURL)
-	pc, ok := ssh443Proxy(context.Background(), "tunn.sh", []string{"ssh"})
+	pc, ok := ssh443ProxyForHost(context.Background(), "tunn.sh", "", []string{"ssh"})
 	if !ok {
-		t.Fatal("ssh443Proxy(always) returned ok=false")
+		t.Fatal("ssh443ProxyForHost(always) returned ok=false")
 	}
 	if !strings.Contains(pc, "--relay tunn.sh") || strings.Contains(pc, " -i ") {
-		t.Fatalf("ssh443Proxy(always) = %q; want --relay tunn.sh without injected -i", pc)
+		t.Fatalf("ssh443ProxyForHost(always) = %q; want --relay tunn.sh without injected -i", pc)
 	}
 
 	// Simulate what `tunn _ssh443 --relay tunn.sh <url>` executes with SSH_AUTH_SOCK=""
@@ -764,72 +764,4 @@ func TestSyncCmdWithSSHAndSignalIdentityIsolation(t *testing.T) {
 	if c1.socketPath("tunn.sh") == c2.socketPath("tunn.sh") {
 		t.Fatalf("signal sockets collided across distinct sshCmd identities: %q", c1.socketPath("tunn.sh"))
 	}
-}
-
-func TestTargetProxyCommandArgs(t *testing.T) {
-	sshCmd := []string{"ssh", "-i", "/data/host_ed25519", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"}
-
-	t.Run("auto mode uses probe.tunn and forwards -i", func(t *testing.T) {
-		t.Setenv(dialSSH443Env, "auto")
-		t.Setenv(dialSSH443URLEnv, "")
-		args := TargetProxyCommandArgs(context.Background(), "tunn.sh", sshCmd)
-		if len(args) != 2 || args[0] != "-o" {
-			t.Fatalf("TargetProxyCommandArgs = %#v, want [-o ProxyCommand=...]", args)
-		}
-		for _, want := range []string{
-			"ProxyCommand=",
-			"_ssh443",
-			"--tcp-host",
-			"--relay tunn.sh",
-			"--ssh-host probe.tunn",
-			"-i /data/host_ed25519",
-			"wss://tunn.sh:443",
-		} {
-			if !strings.Contains(args[1], want) {
-				t.Errorf("TargetProxyCommandArgs(auto) = %q, missing %q", args[1], want)
-			}
-		}
-	})
-
-	t.Run("always mode uses direct :443 with probe.tunn", func(t *testing.T) {
-		t.Setenv(dialSSH443Env, "always")
-		t.Setenv(dialSSH443URLEnv, "")
-		args := TargetProxyCommandArgs(context.Background(), "tunn.sh", sshCmd)
-		if len(args) != 2 || args[0] != "-o" {
-			t.Fatalf("TargetProxyCommandArgs = %#v, want [-o ProxyCommand=...]", args)
-		}
-		if strings.Contains(args[1], "--tcp-host") {
-			t.Errorf("TargetProxyCommandArgs(always) unexpectedly contains --tcp-host: %q", args[1])
-		}
-		for _, want := range []string{
-			"ProxyCommand=",
-			"_ssh443",
-			"--relay tunn.sh",
-			"--ssh-host probe.tunn",
-			"-i /data/host_ed25519",
-			"wss://tunn.sh:443",
-		} {
-			if !strings.Contains(args[1], want) {
-				t.Errorf("TargetProxyCommandArgs(always) = %q, missing %q", args[1], want)
-			}
-		}
-	})
-
-	t.Run("off mode disables ProxyCommand", func(t *testing.T) {
-		t.Setenv(dialSSH443Env, "off")
-		t.Setenv(dialSSH443URLEnv, "")
-		args := TargetProxyCommandArgs(context.Background(), "tunn.sh", sshCmd)
-		if len(args) != 2 || args[0] != "-o" || args[1] != "ProxyCommand=none" {
-			t.Fatalf("TargetProxyCommandArgs(off) = %#v, want [-o ProxyCommand=none]", args)
-		}
-	})
-
-	t.Run("non-22 relay without :443 URL disables ProxyCommand", func(t *testing.T) {
-		t.Setenv(dialSSH443Env, "auto")
-		t.Setenv(dialSSH443URLEnv, "")
-		args := TargetProxyCommandArgs(context.Background(), "relay.example:2222", sshCmd)
-		if len(args) != 2 || args[0] != "-o" || args[1] != "ProxyCommand=none" {
-			t.Fatalf("TargetProxyCommandArgs(relay:2222) = %#v, want [-o ProxyCommand=none]", args)
-		}
-	})
 }

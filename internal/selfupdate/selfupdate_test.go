@@ -243,13 +243,11 @@ func TestDownloadRemovesTempOnReplaceFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := []byte("#!/bin/sh\nexit 0\n")
-	payloadPath := filepath.Join(dir, "payload")
-	if err := os.WriteFile(payloadPath, payload, 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	err := Download(context.Background(), DownloadConfig{
-		Command:  []string{"/bin/cat", payloadPath},
+		DownloadStream: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(payload)), nil
+		},
 		CacheDir: dir,
 		WantSHA:  shaOf(payload),
 		Replace: func(src, dst string) error {
@@ -279,15 +277,13 @@ func TestDownloadSuccessAndMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := []byte("#!/bin/sh\nexit 0\n")
-	payloadPath := filepath.Join(dir, "payload")
-	if err := os.WriteFile(payloadPath, payload, 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	// Checksum mismatch removes temp file, leaves OLD untouched, and includes got/want prefixes.
 	gotSHA := shaOf(payload)
 	err := Download(context.Background(), DownloadConfig{
-		Command:  []string{"/bin/cat", payloadPath},
+		DownloadStream: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(payload)), nil
+		},
 		CacheDir: dir,
 		WantSHA:  "deadbeef",
 	})
@@ -310,7 +306,9 @@ func TestDownloadSuccessAndMismatch(t *testing.T) {
 
 	// Matching checksum replaces bin.
 	if err := Download(context.Background(), DownloadConfig{
-		Command:  []string{"/bin/cat", payloadPath},
+		DownloadStream: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(payload)), nil
+		},
 		CacheDir: dir,
 		WantSHA:  shaOf(payload),
 	}); err != nil {
@@ -377,12 +375,10 @@ func TestDownloadCleansStaleOld(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := []byte("#!/bin/sh\nexit 0\n")
-	payloadPath := filepath.Join(dir, "payload")
-	if err := os.WriteFile(payloadPath, payload, 0o644); err != nil {
-		t.Fatal(err)
-	}
 	if err := Download(context.Background(), DownloadConfig{
-		Command:  []string{"/bin/cat", payloadPath},
+		DownloadStream: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(payload)), nil
+		},
 		CacheDir: dir,
 		WantSHA:  shaOf(payload),
 	}); err != nil {
@@ -738,9 +734,11 @@ func TestDownloadRefusesUntrustedAndFallbackWhenPinned(t *testing.T) {
 			},
 		},
 		{
-			name: "command_fallback_refused",
+			name: "stream_fallback_refused",
 			cfg: DownloadConfig{
-				Command:   []string{"/bin/echo", "should-not-run"},
+				DownloadStream: func(context.Context) (io.ReadCloser, error) {
+					return io.NopCloser(strings.NewReader("should-not-run\n")), nil
+				},
 				WantSHA:   shaOf([]byte("should-not-run\n")),
 				Preflight: preflight,
 			},

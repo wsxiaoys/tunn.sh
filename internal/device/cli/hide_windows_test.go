@@ -36,16 +36,6 @@ func assertNotHiddenWindow(t *testing.T, cmd *exec.Cmd) {
 	}
 }
 
-func TestDialDiagCmdHidesWindow(t *testing.T) {
-	tr := NewTransport(TransportConfig{
-		Relay:  "tunn.sh",
-		Target: "gpu.tunn",
-		SSH:    []string{"ssh.exe"},
-	})
-	cmd := tr.dialDiagCmd(context.Background(), "")
-	assertHiddenWindow(t, cmd)
-}
-
 func TestSyncCmdHidesWindow(t *testing.T) {
 	cmd := syncCmdWithSSH("tunn.exe", "tunn.sh", `C:\cache`, `C:\state`, []string{"ssh.exe"})
 	assertHiddenWindow(t, cmd)

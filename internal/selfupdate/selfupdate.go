@@ -4,7 +4,6 @@
 package selfupdate
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -337,20 +336,17 @@ func ReplaceFileWith(src, dst string, rename func(oldpath, newpath string) error
 // DownloadConfig configures one binary download and atomic replacement.
 type DownloadConfig struct {
 	// URL is an HTTP(S) URL to fetch the binary from. When non-empty, Download
-	// streams from URL via HTTP(S) instead of running Command.
+	// streams from URL via HTTP(S) instead of calling DownloadStream.
 	URL string
 	// HTTPClient is an optional HTTP client used when URL is non-empty.
 	// When nil, a default client with a 5-minute timeout and redirect policy
 	// (up to 10 redirects, http/https only, no https->http downgrade) is used.
 	HTTPClient *http.Client
 	// DownloadStream, when non-nil and URL is empty, opens an in-process byte
-	// stream for the binary instead of spawning Command. The returned
-	// ReadCloser is copied to the temp file and closed before SHA-256
-	// verification; any close error aborts the download.
+	// stream for the binary. The returned ReadCloser is copied to the temp file
+	// and closed before SHA-256 verification; any close error aborts the
+	// download.
 	DownloadStream func(ctx context.Context) (io.ReadCloser, error)
-	// Command is the full argv used to stream the binary to stdout when URL and
-	// DownloadStream are empty.
-	Command []string
 	// CacheDir holds both the temporary download file and the final "tunn" binary.
 	CacheDir string
 	// WantSHA is the expected hex-encoded SHA-256 digest of the downloaded binary.
@@ -426,22 +422,15 @@ func downloadHTTP(ctx context.Context, rawURL string, client *http.Client, dst *
 	return nil
 }
 
-func downloadCmd(ctx context.Context, argv []string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Env = env.SubprocessEnv()
-	winconsole.HideWindow(cmd)
-	return cmd
-}
-
-// Download fetches the binary (over HTTP(S) when cfg.URL is set, or by running
-// cfg.Command) into a unique temp file in cfg.CacheDir, verifies its sha256
-// equals cfg.WantSHA, chmods it 0755, runs the pre-flight check, and only then
-// replaces <CacheDir>/tunn. On any failure it removes the temp file and leaves
-// any existing binary untouched.
+// Download fetches the binary (over HTTP(S) when cfg.URL is set, or via
+// cfg.DownloadStream) into a unique temp file in cfg.CacheDir, verifies its
+// sha256 equals cfg.WantSHA, chmods it 0755, runs the pre-flight check, and
+// only then replaces <CacheDir>/tunn. On any failure it removes the temp file
+// and leaves any existing binary untouched.
 //
 // When AllowedURLPrefix is non-empty, cfg.URL is required and must satisfy
 // ValidateDownloadURL before any temp file is created or HTTP request is made;
-// falling back to cfg.DownloadStream or cfg.Command is refused.
+// falling back to cfg.DownloadStream is refused.
 //
 // When effective ReleasePubKeys is non-empty, cfg.URL is also required and the
 // sibling manifest.json is fetched, cryptographically verified, matched against
@@ -458,8 +447,8 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 	if pubKeys != "" && cfg.URL == "" {
 		return errors.New("selfupdate: refusing unsigned download without URL when release manifest verification is enabled")
 	}
-	if cfg.URL == "" && cfg.DownloadStream == nil && len(cfg.Command) == 0 {
-		return errors.New("selfupdate: empty download command")
+	if cfg.URL == "" && cfg.DownloadStream == nil {
+		return errors.New("selfupdate: empty download source")
 	}
 	if cfg.URL != "" {
 		if err := ValidateDownloadURL(cfg.URL, AllowedURLPrefix); err != nil {
@@ -529,7 +518,7 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 		if cerr := f.Close(); dlErr == nil {
 			dlErr = cerr
 		}
-	} else if cfg.DownloadStream != nil {
+	} else {
 		rc, serr := cfg.DownloadStream(ctx)
 		if serr != nil {
 			dlErr = serr
@@ -547,19 +536,6 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 		}
 		if cerr := f.Close(); dlErr == nil {
 			dlErr = cerr
-		}
-	} else {
-		cmd := downloadCmd(ctx, cfg.Command)
-		var stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = f, &stderr
-		dlErr = cmd.Run()
-		if cerr := f.Close(); dlErr == nil {
-			dlErr = cerr
-		}
-		if dlErr != nil {
-			if msg := strings.TrimSpace(stderr.String()); msg != "" {
-				dlErr = fmt.Errorf("%v: %s", dlErr, msg)
-			}
 		}
 	}
 	if dlErr != nil {

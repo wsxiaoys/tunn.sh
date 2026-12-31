@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"strings"
-	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -26,23 +25,6 @@ func dialRelayClient(ctx context.Context, cfg RelayClientConfig) (*ssh.Client, s
 	if err != nil {
 		return nil, "", err
 	}
-	// Best-effort TCP keepalive on direct TCP connections (wrapped WebSocket
-	// :443 conns may not implement these methods).
-	if tc, ok := conn.(interface {
-		SetKeepAlive(bool) error
-		SetKeepAlivePeriod(time.Duration) error
-	}); ok {
-		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(defaultRelayKeepAliveInterval)
-	}
-	// Bound the SSH handshake too: ssh.NewClientConn takes no context, and a
-	// black-holed TCP never resets, so without a deadline it would stall for
-	// the OS timeout. Clear it once the handshake is done, so the long-lived
-	// connection is not killed by it later.
-	_ = conn.SetDeadline(time.Now().Add(relaySetupTimeout))
-	stop := context.AfterFunc(dctx, func() {
-		_ = conn.Close()
-	})
 	var observedHostKey string
 	verify := cfg.HostKey
 	// Note: golang.org/x/crypto/ssh.ClientConfig has no KeepAlive field;
@@ -63,23 +45,11 @@ func dialRelayClient(ctx context.Context, cfg RelayClientConfig) (*ssh.Client, s
 			return nil
 		},
 	}
-	sc, chans, reqs, err := ssh.NewClientConn(conn, tmp.addr(), auth)
-	if !stop() {
-		if sc != nil {
-			_ = sc.Close()
-		}
-		_ = conn.Close()
-		if dctx.Err() != nil {
-			return nil, "", dctx.Err()
-		}
-		return nil, "", err
-	}
+	client, err := ssh443.DialSSHConn(dctx, conn, tmp.addr(), auth)
 	if err != nil {
-		_ = conn.Close()
 		return nil, "", err
 	}
-	_ = conn.SetDeadline(time.Time{})
-	return ssh.NewClient(sc, chans, reqs), observedHostKey, nil
+	return client, observedHostKey, nil
 }
 
 func (c *RelayClient) dialTCP(ctx context.Context, addr string) (net.Conn, error) {

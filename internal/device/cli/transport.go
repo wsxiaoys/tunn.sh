@@ -23,6 +23,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/env"
@@ -100,10 +102,11 @@ type Transport struct {
 	// production defaults.
 	signal signalClient
 
-	// Test seams for DialRelay readiness timeout handling.
+	// Test seams for DialRelay readiness timeout handling and DialDiag.
 	startTimeout     time.Duration
 	skipPipeDeadline bool
 	stderrSeen       chan struct{}
+	dialRelay        sshresolve.RelayDialFunc
 }
 
 var (
@@ -545,21 +548,6 @@ func (t *Transport) ensureControlMasterFor(goos string, ctx context.Context) {
 	}
 }
 
-// diagArgs builds `ssh [opts] <host> diag <target>`: the relay proxies this
-// session's bytes to the node's StreamDiag, so a caller can run the
-// internal/diag protocol over it.
-func (t *Transport) diagArgs(proxyCmd string) []string {
-	host, _ := ssh443.SplitRelay(t.relay)
-	return append(t.baseArgs(true, proxyCmd), host, "diag", t.target)
-}
-
-func (t *Transport) dialDiagCmd(ctx context.Context, proxyCmd string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), t.diagArgs(proxyCmd)...)...)
-	cmd.Env = env.SubprocessEnv()
-	winconsole.HideWindow(cmd)
-	return cmd
-}
-
 // Resolve asks the relay for the target's metadata over the warm `_signal` proxy.
 func (t *Transport) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, diag.ResolveTimeout)
@@ -578,63 +566,118 @@ func (t *Transport) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	return info, nil
 }
 
-// DialDiag starts the relay diagnostic session (`ssh <relay> diag <target>`) and
-// returns its stdin/stdout as a duplex. The child is reaped in the background; a
-// killed loser does not linger as a zombie.
+// DialDiag starts the relay diagnostic session (`diag <target>`) in-process via
+// sshresolve.DialRelaySSH and returns its stdin/stdout as a diag.Stream.
 func (t *Transport) DialDiag(ctx context.Context) (diag.Stream, error) {
-	pc := t.resolveProxyCmd(ctx)
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	t.ensureControlMaster(ctx)
-	cmd := t.dialDiagCmd(ctx, pc)
-	stdin, err := cmd.StdinPipe()
+	dialFn := t.dialRelay
+	if dialFn == nil {
+		dialFn = sshresolve.DialRelaySSH
+	}
+	client, _, err := dialFn(ctx, sshresolve.RelayDialOptions{
+		Relay:      t.relay,
+		User:       "tunn",
+		SSH:        t.sshCmd,
+		ConfigHost: sshresolve.TargetIdentityHost(t.target),
+		DataDir:    env.DataDir(),
+	})
 	if err != nil {
 		return nil, err
 	}
-	// An explicit os.Pipe (not cmd.StdoutPipe) so a background Wait only reaps
-	// the child and never closes the read end under an in-flight Read; see
-	// DialRelay. pr is closed by diagProcess.Close.
-	pr, pw, err := os.Pipe()
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
+	sess, err := client.NewSession()
 	if err != nil {
+		stop()
+		_ = client.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
-	cmd.Stdout = pw
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		stop()
+		_ = sess.Close()
+		_ = client.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		stop()
+		_ = sess.Close()
+		_ = client.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
 	errb := &syncBuffer{}
-	cmd.Stderr = errb
-	if err := cmd.Start(); err != nil {
-		_ = pr.Close()
-		_ = pw.Close()
+	sess.Stderr = errb
+	if err := sess.Start("diag " + t.target); err != nil {
+		stop()
+		_ = sess.Close()
+		_ = client.Close()
+		if msg := strings.TrimSpace(errb.String()); msg != "" {
+			return nil, errors.New(msg)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
-	_ = pw.Close()
-	waited := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(waited) }()
-	return &diagProcess{stdin: stdin, stdout: pr, errb: errb, proc: &process{cmd: cmd}, waited: waited}, nil
-}
-
-// diagProcess is the desktop central-relay diagnostic stream: the `ssh <relay>
-// diag` child's stdin is the write side and its stdout the read side.
-type diagProcess struct {
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-	errb   *syncBuffer
-	proc   *process
-	waited <-chan struct{}
-}
-
-func (d *diagProcess) Read(b []byte) (int, error)  { return d.stdout.Read(b) }
-func (d *diagProcess) Write(b []byte) (int, error) { return d.stdin.Write(b) }
-func (d *diagProcess) CloseWrite() error           { return d.stdin.Close() }
-func (d *diagProcess) Close() error {
-	err := d.stdin.Close()
-	d.proc.Kill()
-	if d.stdout != nil {
-		_ = d.stdout.Close()
+	if !stop() {
+		_ = sess.Close()
+		_ = client.Close()
+		return nil, ctx.Err()
 	}
-	return err
+	return &diagSession{
+		client: client,
+		sess:   sess,
+		stdin:  stdin,
+		stdout: stdout,
+		errb:   errb,
+	}, nil
 }
-func (d *diagProcess) Reason() string { return strings.TrimSpace(d.errb.String()) }
+
+// diagSession is the desktop central-relay diagnostic stream backed by an
+// in-process SSH `diag <target>` session. Close tears down sess and client
+// directly without calling stdin.Close() (which mutates x/crypto/ssh's
+// channel.sentEOF without synchronization against concurrent Write calls; only
+// CloseWrite calls stdin.Close()).
+type diagSession struct {
+	client    *ssh.Client
+	sess      *ssh.Session
+	stdin     io.WriteCloser
+	stdout    io.Reader
+	errb      *syncBuffer
+	closeOnce sync.Once
+}
+
+func (d *diagSession) Read(b []byte) (int, error)  { return d.stdout.Read(b) }
+func (d *diagSession) Write(b []byte) (int, error) { return d.stdin.Write(b) }
+func (d *diagSession) CloseWrite() error           { return d.stdin.Close() }
+func (d *diagSession) Close() error {
+	d.closeOnce.Do(func() {
+		if d.sess != nil {
+			_ = d.sess.Close()
+		}
+		if d.client != nil {
+			_ = d.client.Close()
+		}
+	})
+	return nil
+}
+func (d *diagSession) Reason() string { return strings.TrimSpace(d.errb.String()) }
 
 // relayPipe is the `ssh -W` fallback: the process's stdout is the read side and
 // its stdin the write side. br is a buffered reader so the readiness peek's

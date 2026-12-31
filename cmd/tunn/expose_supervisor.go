@@ -177,7 +177,7 @@ func buildExposeExecCmd(rule prefs.ExposeRule) string {
 	return strings.Join(parts, " ")
 }
 
-type relayDialFunc func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error)
+type relayDialFunc = sshresolve.RelayDialFunc
 
 func startSSHExposeProcess(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
 	return startSSHExposeProcessWithDial(ctx, spec, sshresolve.DialRelaySSH)
@@ -1337,43 +1337,23 @@ func fetchRoomExposesWithDial(
 	fetchCtx, cancel := context.WithTimeout(ctx, exposeRoomListTimeout)
 	defer cancel()
 
-	client, _, err := dialFn(fetchCtx, sshresolve.RelayDialOptions{
+	out, err := sshresolve.RunRelayCommandWithDial(fetchCtx, sshresolve.RelayDialOptions{
 		Relay:            relay,
 		User:             "expose",
 		SSH:              sshCmd,
 		ConfigHost:       sshresolve.DefaultTargetProbeHost,
 		DataDir:          dataDir,
 		HandshakeTimeout: exposeRoomListTimeout,
-	})
+	}, "ls --json", dialFn, nil)
 	if err != nil {
-		return nil, err
-	}
-	defer client.Close()
-	stop := context.AfterFunc(fetchCtx, func() { _ = client.Close() })
-	defer stop()
-
-	sess, err := client.NewSession()
-	if err != nil {
-		if fetchCtx.Err() != nil {
-			return nil, fetchCtx.Err()
-		}
-		return nil, err
-	}
-	defer sess.Close()
-
-	var stdoutBuf, stderrBuf bytes.Buffer
-	sess.Stdout = &stdoutBuf
-	sess.Stderr = &stderrBuf
-	if err := sess.Run("ls --json"); err != nil {
-		if stderrMsg := strings.TrimSpace(stderrBuf.String()); stderrMsg != "" {
-			firstLine := stderrMsg
-			if i := strings.IndexByte(firstLine, '\n'); i >= 0 {
-				firstLine = strings.TrimSpace(firstLine[:i])
+		var cmdErr *sshresolve.RelayCommandError
+		if errors.As(err, &cmdErr) {
+			if stderrMsg := strings.TrimSpace(cmdErr.Stderr); stderrMsg != "" {
+				if i := strings.IndexByte(stderrMsg, '\n'); i >= 0 {
+					stderrMsg = strings.TrimSpace(stderrMsg[:i])
+				}
+				return nil, errors.New(stderrMsg)
 			}
-			return nil, errors.New(firstLine)
-		}
-		if fetchCtx.Err() != nil {
-			return nil, fetchCtx.Err()
 		}
 		return nil, err
 	}
@@ -1383,7 +1363,7 @@ func fetchRoomExposesWithDial(
 		Domain string            `json:"domain"`
 		Routes []exposeRoomRoute `json:"routes"`
 	}
-	if err := json.Unmarshal(bytes.TrimSpace(stdoutBuf.Bytes()), &payload); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace(out), &payload); err != nil {
 		return nil, fmt.Errorf("invalid server response: %w", err)
 	}
 	return payload.Routes, nil

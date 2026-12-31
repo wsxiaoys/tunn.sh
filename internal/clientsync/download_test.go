@@ -2,6 +2,7 @@ package clientsync
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,26 +12,30 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/selfupdate"
+	"tunn.sh/internal/ssh443/sshresolve"
 )
 
-// stageBinary writes a payload and a stand-in `ssh` that cats it, returning the
-// ssh argv, a cache dir seeded with an existing $cache/tunn, and the binary path.
-func stageBinary(t *testing.T, body []byte) ([]string, string, string) {
+// stageBinary starts an in-process SSH server that serves body for `download`,
+// returning its dialFn, a cache dir seeded with an existing $cache/tunn, and
+// the binary path.
+func stageBinary(t *testing.T, body []byte) (sshresolve.RelayDialFunc, string, string) {
 	t.Helper()
 	dir := t.TempDir()
-	payload := filepath.Join(dir, "payload")
-	if err := os.WriteFile(payload, body, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// TestDownloadBinaryPreflight skips Windows and runs POSIX scripts; using
-	// /bin/sh avoids re-execing the Go test binary (~1s/call under -race).
-	ssh := []string{"/bin/sh", "-c", `cat "$1"`, "sh", payload}
+	srv := startFakeSyncServer(t, func(cmd string, stdout, _ io.Writer) int {
+		if strings.HasPrefix(cmd, "download ") {
+			_, _ = stdout.Write(body)
+			return 0
+		}
+		return 1
+	})
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD-CACHE-BINARY"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return ssh, dir, bin
+	return srv.dialFn(t), dir, bin
 }
 
 func assertNoTempLeft(t *testing.T, dir string) {
@@ -54,7 +59,7 @@ func TestDownloadBinaryPreflight(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX #!/bin/sh scripts; Windows preflight is exercised via selfupdate")
 	}
-	// Required when downloadURL is "": selfupdate.Download refuses command
+	// Required when downloadURL is "": selfupdate.Download refuses stream
 	// fallback while AllowedURLPrefix is non-empty.
 	oldPrefix := selfupdate.AllowedURLPrefix
 	oldPubKeys := selfupdate.ReleasePubKeys
@@ -89,8 +94,9 @@ func TestDownloadBinaryPreflight(t *testing.T) {
 					return orig(pctx, path)
 				}
 			}
-			sshCmd, dir, bin := stageBinary(t, []byte(tc.body))
-			err := downloadBinary(context.Background(), sshCmd, "tunn.sh", platform, dir, shaOf([]byte(tc.body)), "", nil)
+			dialFn, dir, bin := stageBinary(t, []byte(tc.body))
+			opts := syncRelayDialOptions("tunn.sh", dir, []string{"ssh"})
+			err := downloadBinary(context.Background(), opts, dialFn, platform, dir, shaOf([]byte(tc.body)), "", nil)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("downloadBinary accepted a binary that fails the pre-flight check")
@@ -139,8 +145,13 @@ func TestDownloadBinaryHTTP(t *testing.T) {
 	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Passing a nonexistent ssh command proves downloadBinary uses HTTP when downloadURL is set.
-	if err := downloadBinary(context.Background(), []string{"/nonexistent-ssh"}, "tunn.sh", runtime.GOOS+"/"+runtime.GOARCH, dir, shaOf(body), ts.URL+"/tunn", nil); err != nil {
+	// A failing dialFn proves downloadBinary uses HTTP when downloadURL is set.
+	failDial := func(context.Context, sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+		t.Fatal("dialRelay must not be called when downloadURL is set")
+		return nil, false, nil
+	}
+	opts := syncRelayDialOptions("tunn.sh", dir, []string{"/nonexistent-ssh"})
+	if err := downloadBinary(context.Background(), opts, failDial, runtime.GOOS+"/"+runtime.GOARCH, dir, shaOf(body), ts.URL+"/tunn", nil); err != nil {
 		t.Fatalf("downloadBinary(HTTP) = %v, want nil", err)
 	}
 	got, err := os.ReadFile(bin)

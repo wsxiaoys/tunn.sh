@@ -30,48 +30,14 @@ type RelayHostConfig struct {
 	dialTCP func(ctx context.Context, addr string) (net.Conn, error)
 }
 
-// ssh443Proxy returns the ProxyCommand for this caller's relay ssh and whether
-// to use it.
-//
-//   - "off" or no applicable :443 URL (e.g. a custom non-22 dev relay without
-//     TUNN_SSH_443_URL): returns "", false (direct TCP via ProxyCommand=none).
-//   - "auto": returns `tunn _ssh443 --tcp-host %h --tcp-port %p --relay <relay> ...`
-//     immediately with ZERO throwaway TCP probes and ZERO `ssh -G` subprocess
-//     overhead; `_ssh443 --tcp-host ... --relay ...` runs true concurrent Happy
-//     Eyeballs (ssh443.ProxyAutoWithOptions) and splices the winning socket
-//     directly to OpenSSH.
-//   - "always": returns `tunn _ssh443 --relay <relay> [-i ...] <url>` targeting
-//     :443 directly, passing only explicit -i flags so `_ssh443` resolves
-//     `ssh -G` (IdentityAgent, IdentityFile, IdentitiesOnly) through the unified
-//     ResolveCallerSigners pipeline.
-func ssh443Proxy(ctx context.Context, relay string, sshCmd []string) (string, bool) {
-	return ssh443ProxyForHost(ctx, relay, "", sshCmd)
-}
-
+// ssh443ProxyForHost returns the ProxyCommand for this caller's relay ssh
+// scoped to configHost and whether to use it.
 func ssh443ProxyForHost(_ context.Context, relay, configHost string, sshCmd []string) (string, bool) {
 	return ssh443.ResolveProxyCommand(ssh443.ProxyCommandOptions{
 		Relay:      relay,
 		ConfigHost: configHost,
 		SSH:        sshCmd,
 	})
-}
-
-// TargetProxyCommandArgs returns the OpenSSH `-o ProxyCommand=...` option pair
-// for an outbound relay SSH command running on behalf of `Host *.tunn`
-// (`sshresolve.DefaultTargetProbeHost`):
-//
-//   - When SSH-over-HTTPS :443 is active ("auto" or "always" with a :443 URL),
-//     returns `["-o", "ProxyCommand=<tunn _ssh443 ... --ssh-host probe.tunn ...>"]`.
-//   - Otherwise ("off" or no applicable :443 URL), returns `["-o", "ProxyCommand=none"]`.
-//
-// Passing this explicitly prevents OpenSSH from inheriting `Host <relay>`'s
-// managed `ProxyCommand tunn dial %h %p`, which would resolve :443 auth against
-// `Host <relay>` instead of `Host *.tunn`.
-func TargetProxyCommandArgs(ctx context.Context, relay string, sshCmd []string) []string {
-	if pc, ok := ssh443ProxyForHost(ctx, relay, sshresolve.DefaultTargetProbeHost, sshCmd); ok && pc != "" {
-		return []string{"-o", "ProxyCommand=" + pc}
-	}
-	return []string{"-o", "ProxyCommand=none"}
 }
 
 // IsRelayTarget reports whether target names the relay host itself (e.g.

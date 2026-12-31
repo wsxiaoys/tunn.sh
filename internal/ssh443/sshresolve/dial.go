@@ -3,7 +3,6 @@ package sshresolve
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
@@ -288,30 +287,6 @@ func DialRelaySSH(ctx context.Context, opts RelayDialOptions) (*ssh.Client, bool
 		return nil, false, err
 	}
 
-	// Best-effort TCP keepalive on direct TCP connections.
-	if tc, ok := conn.(interface {
-		SetKeepAlive(bool) error
-		SetKeepAlivePeriod(time.Duration) error
-	}); ok {
-		_ = tc.SetKeepAlive(true)
-		period := opts.KeepAliveInterval
-		if period <= 0 {
-			period = 15 * time.Second
-		}
-		_ = tc.SetKeepAlivePeriod(period)
-	}
-
-	// Bound the SSH handshake with dctx + SetDeadline, then clear the deadline
-	// immediately after handshake so the long-lived connection is not killed.
-	deadline := time.Now().Add(hsTimeout)
-	if dl, ok := dctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
-	}
-	_ = conn.SetDeadline(deadline)
-	stop := context.AfterFunc(dctx, func() {
-		_ = conn.Close()
-	})
-
 	hkCfg := buildRelayHostKeyConfig(sshgCfg, sshgOK, home, dataDir, dialHost, dialPort)
 	user := resolveSSHUser(opts.User, getenv)
 	sshCfg := &ssh.ClientConfig{
@@ -320,25 +295,14 @@ func DialRelaySSH(ctx context.Context, opts RelayDialOptions) (*ssh.Client, bool
 		HostKeyCallback: buildRelayHostKeyCallback(hkCfg),
 	}
 
-	sc, chans, reqs, err := ssh.NewClientConn(conn, hkCfg.targetAddr, sshCfg)
-	if !stop() {
-		if sc != nil {
-			_ = sc.Close()
-		}
-		_ = conn.Close()
-		if dctx.Err() != nil {
-			return nil, false, fmt.Errorf("ssh handshake %s: %w", hkCfg.targetAddr, dctx.Err())
-		}
-		return nil, false, err
-	}
+	client, err := ssh443.DialSSHConn(dctx, conn, hkCfg.targetAddr, sshCfg)
 	if err != nil {
-		_ = conn.Close()
 		return nil, false, err
 	}
-	_ = conn.SetDeadline(time.Time{})
-
-	client := ssh.NewClient(sc, chans, reqs)
 	if opts.KeepAliveInterval > 0 {
+		if tc, ok := conn.(interface{ SetKeepAlivePeriod(time.Duration) error }); ok {
+			_ = tc.SetKeepAlivePeriod(opts.KeepAliveInterval)
+		}
 		maxMisses := opts.KeepAliveMaxMisses
 		if maxMisses <= 0 {
 			maxMisses = 3

@@ -3,6 +3,8 @@ package cli
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"io"
 	"net"
@@ -11,10 +13,15 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/ssh443/sshresolve"
 )
 
 func fakeSSH(t *testing.T, mode string, params ...string) []string {
@@ -45,51 +52,225 @@ func drain(t *testing.T, r io.Reader, d time.Duration) (string, error) {
 }
 
 // TestDialSurvivesEarlyChildExit pins the StdoutPipe + concurrent Wait race for
-// both `ssh -W` (DialRelay) and `ssh <relay> diag` (DialDiag).
+// `ssh -W` (DialRelay).
 func TestDialSurvivesEarlyChildExit(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name, payload string
-		dial          func(context.Context, *Transport) (io.ReadCloser, <-chan struct{}, error)
-	}{
-		{"relay", "hello\nworld\n", func(ctx context.Context, cli *Transport) (io.ReadCloser, <-chan struct{}, error) {
-			cli.SetResumeFallback(true) // skip banner peek so every byte is drained here
-			rw, err := cli.DialRelay(ctx)
-			if err != nil {
-				return nil, nil, err
-			}
-			return rw, rw.(*relayPipe).waited, nil
-		}},
-		{"diag", "diag\nbytes\n", func(ctx context.Context, cli *Transport) (io.ReadCloser, <-chan struct{}, error) {
-			ds, err := cli.DialDiag(ctx)
-			if err != nil {
-				return nil, nil, err
-			}
-			return ds, ds.(*diagProcess).waited, nil
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			cli := &Transport{sshCmd: fakeSSH(t, "exit", tc.payload), relay: "relay", target: "gpu.tunn", port: "22"}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
+	const payload = "hello\nworld\n"
+	cli := &Transport{sshCmd: fakeSSH(t, "exit", payload), relay: "relay", target: "gpu.tunn", port: "22"}
+	cli.SetResumeFallback(true) // skip banner peek so every byte is drained here
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 
-			rc, waited, err := tc.dial(ctx, cli)
-			if err != nil {
-				t.Fatalf("dial: %v", err)
-			}
-			defer rc.Close()
-
-			select {
-			case <-waited:
-			case <-time.After(5 * time.Second):
-				t.Fatal("child process did not exit")
-			}
-			if got, err := drain(t, rc, 5*time.Second); err != nil || got != tc.payload {
-				t.Fatalf("read after child exit = (%q, %v), want %q", got, err, tc.payload)
-			}
-		})
+	rw, err := cli.DialRelay(ctx)
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
 	}
+	defer rw.Close()
+
+	select {
+	case <-rw.(*relayPipe).waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("child process did not exit")
+	}
+	if got, err := drain(t, rw, 5*time.Second); err != nil || got != payload {
+		t.Fatalf("read after child exit = (%q, %v), want %q", got, err, payload)
+	}
+}
+
+func startDiagTestSSHServer(t *testing.T, handler func(cmd string, ch ssh.Channel)) (string, ssh.Signer, *atomic.Value) {
+	t.Helper()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientSigner, err := ssh.NewSignerFromKey(clientPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotUser atomic.Value
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(meta ssh.ConnMetadata, _ ssh.PublicKey) (*ssh.Permissions, error) {
+			gotUser.Store(meta.User())
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				ssc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer ssc.Close()
+				go ssh.DiscardRequests(reqs)
+				for newChan := range chans {
+					if newChan.ChannelType() != "session" {
+						_ = newChan.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					ch, chReqs, err := newChan.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for req := range chReqs {
+							if req.Type != "exec" {
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+								continue
+							}
+							var p struct{ Command string }
+							if err := ssh.Unmarshal(req.Payload, &p); err != nil {
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+								return
+							}
+							if req.WantReply {
+								_ = req.Reply(true, nil)
+							}
+							handler(p.Command, ch)
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{Status: 0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), clientSigner, &gotUser
+}
+
+// TestDialDiagInProcess verifies that Transport.DialDiag runs in-process via
+// DialRelaySSH without spawning ssh subprocesses, forwards stdin/stdout/CloseWrite,
+// captures remote stderr into Reason(), and has no sentEOF race on concurrent
+// Write + Close.
+func TestDialDiagInProcess(t *testing.T) {
+	t.Parallel()
+
+	t.Run("duplex_closewrite_and_reason", func(t *testing.T) {
+		t.Parallel()
+		var gotCmd atomic.Value
+		addr, signer, gotUser := startDiagTestSSHServer(t, func(cmd string, ch ssh.Channel) {
+			gotCmd.Store(cmd)
+			_, _ = io.WriteString(ch.Stderr(), "tunn.sh: node diag note\n")
+			reqBytes, _ := io.ReadAll(ch)
+			_, _ = ch.Write(append([]byte("echo:"), reqBytes...))
+		})
+		dataDir := t.TempDir()
+		var gotOpts sshresolve.RelayDialOptions
+		tr := &Transport{
+			sshCmd: []string{"/nonexistent-ssh"},
+			relay:  addr,
+			target: "gpu.tunn",
+			port:   "22",
+			dialRelay: func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				gotOpts = opts
+				opts.Signers = []ssh.Signer{signer}
+				opts.Mode = "off"
+				opts.DataDir = dataDir
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, os.ErrNotExist }
+				opts.UserHome = func() (string, error) { return dataDir, nil }
+				return sshresolve.DialRelaySSH(ctx, opts)
+			},
+		}
+
+		ds, err := tr.DialDiag(context.Background())
+		if err != nil {
+			t.Fatalf("DialDiag: %v", err)
+		}
+		defer ds.Close()
+
+		if gotOpts.User != "tunn" || gotOpts.ConfigHost != "gpu.tunn" {
+			t.Errorf("opts = (user=%q configHost=%q), want (tunn, gpu.tunn)", gotOpts.User, gotOpts.ConfigHost)
+		}
+		if u, _ := gotUser.Load().(string); u != "tunn" {
+			t.Errorf("server saw user %q, want tunn", u)
+		}
+		if _, err := io.WriteString(ds, "ping-body"); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := ds.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+		got, err := drain(t, ds, 5*time.Second)
+		if err != nil || got != "echo:ping-body" {
+			t.Fatalf("read = (%q, %v), want %q", got, err, "echo:ping-body")
+		}
+		if cmd, _ := gotCmd.Load().(string); cmd != "diag gpu.tunn" {
+			t.Errorf("exec cmd = %q, want %q", cmd, "diag gpu.tunn")
+		}
+		if r := ds.Reason(); r != "tunn.sh: node diag note" {
+			t.Errorf("Reason() = %q, want %q", r, "tunn.sh: node diag note")
+		}
+	})
+
+	t.Run("concurrent_write_and_close_no_race", func(t *testing.T) {
+		t.Parallel()
+		addr, signer, _ := startDiagTestSSHServer(t, func(_ string, ch ssh.Channel) {
+			_, _ = io.Copy(io.Discard, ch)
+		})
+		dataDir := t.TempDir()
+		tr := &Transport{
+			sshCmd: []string{"/nonexistent-ssh"},
+			relay:  addr,
+			target: "gpu.tunn",
+			port:   "22",
+			dialRelay: func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				opts.Signers = []ssh.Signer{signer}
+				opts.Mode = "off"
+				opts.DataDir = dataDir
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, os.ErrNotExist }
+				opts.UserHome = func() (string, error) { return dataDir, nil }
+				return sshresolve.DialRelaySSH(ctx, opts)
+			},
+		}
+
+		ds, err := tr.DialDiag(context.Background())
+		if err != nil {
+			t.Fatalf("DialDiag: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			payload := []byte("diag-frame\n")
+			for range 64 {
+				if _, err := ds.Write(payload); err != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(5 * time.Millisecond)
+			_ = ds.Close()
+		}()
+		wg.Wait()
+	})
 }
 
 // TestDialRelaySurfacesStderrOnReadinessEOF pins that a refused `ssh -W`
@@ -138,23 +319,6 @@ func TestBaseArgsForOS(t *testing.T) {
 		{"windows", common, []string{"ControlMaster", "ControlPath", "ControlPersist"}},
 	} {
 		assertArgsFlags(t, tc.goos+" baseArgsFor", strings.Join(cli.baseArgsFor(tc.goos, true, cli.proxyCmd), " "), tc.want, tc.banned)
-	}
-}
-
-func TestControlMasterArgsFor(t *testing.T) {
-	t.Setenv("TUNN_RUNTIME", t.TempDir())
-	unixWant := []string{"-T", "ConnectTimeout=5", "ControlMaster=auto", "ControlPath=" + ControlSocketPath(), "ControlPersist=300", "BatchMode=yes", "-p 2222"}
-	for _, tc := range []struct {
-		goos, relay  string
-		want, banned []string
-	}{
-		{"linux", "relay.example:2222", unixWant, nil},
-		{"darwin", "relay.example:2222", unixWant, nil},
-		{"linux", "tunn.sh:22", nil, []string{"-p "}},
-		{"darwin", "tunn.sh:22", nil, []string{"-p "}},
-		{"windows", "relay.example:2222", []string{"-T", "ConnectTimeout=5", "BatchMode=yes", "-p 2222"}, []string{"ControlMaster", "ControlPath", "ControlPersist"}},
-	} {
-		assertArgsFlags(t, tc.goos+" ControlMasterArgsFor("+tc.relay+")", strings.Join(ControlMasterArgsFor(tc.goos, tc.relay), " "), tc.want, tc.banned)
 	}
 }
 

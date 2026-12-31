@@ -18,6 +18,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/winconsole"
 )
 
@@ -136,36 +137,21 @@ func Enroll(ctx context.Context, cfg Config, opts EnrollOptions) (EnrollResult, 
 	}
 
 	dialOpts := nodeRelayDialOptions(cfg, hostSigner, false, 10*time.Second, true)
-	client, _, err := cfg.hooks.dial()(ctx, dialOpts)
-	if err != nil {
-		return EnrollResult{}, wrapEnrollErr("", err)
-	}
-	defer client.Close()
-
-	stop := context.AfterFunc(ctx, func() {
-		_ = client.Close()
-	})
-	defer stop()
-
-	sess, err := client.NewSession()
-	if err != nil {
-		return EnrollResult{}, wrapEnrollErr("", err)
-	}
-	defer sess.Close()
-
-	var stdout, errBuf bytes.Buffer
-	sess.Stdout = &stdout
+	var errBuf bytes.Buffer
+	stderrSink := io.Writer(&errBuf)
 	if opts.Stderr != nil {
-		sess.Stderr = io.MultiWriter(opts.Stderr, &errBuf)
-	} else {
-		sess.Stderr = &errBuf
+		stderrSink = io.MultiWriter(opts.Stderr, &errBuf)
 	}
-
 	remote := enrollRemoteArgs(code, oidc, name)
-	if err := sess.Run(strings.Join(remote, " ")); err != nil {
+	out, err := sshresolve.RunRelayCommandWithDial(ctx, dialOpts, strings.Join(remote, " "), cfg.hooks.dial(), stderrSink)
+	if err != nil {
+		var cmdErr *sshresolve.RelayCommandError
+		if errors.As(err, &cmdErr) {
+			err = cmdErr.Err
+		}
 		return EnrollResult{}, wrapEnrollErr(errBuf.String(), err)
 	}
-	res, errText, err := parseEnrollResult(stdout.Bytes(), errBuf.String())
+	res, errText, err := parseEnrollResult(out, errBuf.String())
 	if err != nil {
 		return EnrollResult{}, wrapEnrollErr(errText, err)
 	}
@@ -264,26 +250,8 @@ func probeHostKeyEnrolled(ctx context.Context, cfg Config, hostKeyPath string) b
 		return false
 	}
 	dialOpts := nodeRelayDialOptions(cfg, hostSigner, false, 10*time.Second, true)
-	client, _, err := cfg.hooks.dial()(ctx, dialOpts)
-	if err != nil {
-		return false
-	}
-	defer client.Close()
-
-	stop := context.AfterFunc(ctx, func() {
-		_ = client.Close()
-	})
-	defer stop()
-
-	sess, err := client.NewSession()
-	if err != nil {
-		return false
-	}
-	defer sess.Close()
-
-	sess.Stdout = io.Discard
-	sess.Stderr = io.Discard
-	return sess.Run("info --json") == nil
+	_, err = sshresolve.RunRelayCommandWithDial(ctx, dialOpts, "info --json", cfg.hooks.dial(), nil)
+	return err == nil
 }
 
 func selfEnrollRemoteArgs(name string) []string {
