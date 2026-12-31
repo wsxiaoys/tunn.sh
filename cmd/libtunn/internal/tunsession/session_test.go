@@ -28,6 +28,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/tnet"
+	"tunn.sh/internal/x/netiface"
 )
 
 type mockDevice struct {
@@ -1389,5 +1390,116 @@ func TestSessionSetUpstreamDNSAndNotifyNetworkChangeResetsDirectUDP(t *testing.T
 	}
 	if st := sess.Status().Stats; st.TotalUDP != 2 {
 		t.Fatalf("post-roam TotalUDP = %d, want 2", st.TotalUDP)
+	}
+}
+
+func TestSessionNAT64LookupWiringAndRoamInvalidation(t *testing.T) {
+	// Not parallel: mutates global netiface platform interface snapshot & NAT64 cache.
+	t.Cleanup(func() {
+		netiface.ClearPlatformNAT64Prefix()
+		netiface.SetPlatformInterfaces(nil)
+		netiface.InvalidateNAT64()
+	})
+	netiface.ClearPlatformNAT64Prefix()
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "pdp_ip0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("2001:db8:c001::10/64")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+
+	// Mock upstream DNS server answering ipv4only.arpa AAAA with a switchable prefix.
+	var curAAAA atomic.Pointer[netip.Addr]
+	firstAAAA := netip.MustParseAddr("2001:2:0:aab1::192.0.0.170")
+	curAAAA.Store(&firstAAAA)
+
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, peer, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var p dnsmessage.Parser
+			hdr, err := p.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			q, err := p.Question()
+			if err != nil {
+				continue
+			}
+			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+				ID:                 hdr.ID,
+				Response:           true,
+				RecursionDesired:   hdr.RecursionDesired,
+				RecursionAvailable: true,
+				RCode:              dnsmessage.RCodeSuccess,
+			})
+			_ = b.StartQuestions()
+			_ = b.Question(q)
+			_ = b.StartAnswers()
+			if q.Type == dnsmessage.TypeAAAA && strings.EqualFold(strings.TrimSuffix(q.Name.String(), "."), "ipv4only.arpa") {
+				if aaaa := curAAAA.Load(); aaaa != nil {
+					_ = b.AAAAResource(dnsmessage.ResourceHeader{
+						Name:  q.Name,
+						Type:  dnsmessage.TypeAAAA,
+						Class: dnsmessage.ClassINET,
+						TTL:   60,
+					}, dnsmessage.AAAAResource{AAAA: aaaa.As16()})
+				}
+			}
+			if resp, err := b.Finish(); err == nil {
+				_, _ = pc.WriteTo(resp, peer)
+			}
+		}
+	}()
+
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		UpstreamDNS:    pc.LocalAddr().String(),
+		MemLogInterval: -1,
+		OpenClient:     stubOpenClient,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	pfx, ok := netiface.NAT64(ctx)
+	if !ok || pfx.String() != "2001:2:0:aab1::/96" {
+		t.Fatalf("NAT64 via DirectResolver = (%s, %v), want 2001:2:0:aab1::/96", pfx, ok)
+	}
+
+	// Switch upstream carrier prefix and trigger roam NotifyNetworkChange -> cache invalidates & re-warms.
+	secondAAAA := netip.MustParseAddr("64:ff9b::192.0.0.171")
+	curAAAA.Store(&secondAAAA)
+	sess.NotifyNetworkChange()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if p, ok := netiface.NAT64Cached(); ok && p.String() == "64:ff9b::/96" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if p, ok := netiface.NAT64Cached(); !ok || p.String() != "64:ff9b::/96" {
+		t.Fatalf("NAT64Cached after NotifyNetworkChange = (%s, %v), want 64:ff9b::/96", p, ok)
+	}
+
+	// Closing session restores previous lookup and clears DNS NAT64 cache.
+	sess.Close()
+	if p, ok := netiface.NAT64Cached(); ok {
+		t.Fatalf("NAT64Cached after Close = (%s, true), want false", p)
 	}
 }

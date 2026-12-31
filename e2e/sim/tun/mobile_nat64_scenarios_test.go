@@ -5,9 +5,11 @@ package tunsim
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -240,4 +242,170 @@ func TestTunSimMobileSleepWakeStorm(t *testing.T) {
 		engStats := sim.eng.Stats()
 		return sim.exitA.Srv.ActiveUDPSessions() == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0
 	})
+}
+
+// TestTunSimIPv6OnlyNAT64ActionDirectAndSTUN verifies end-to-end ActionDirect
+// (bypass:86 cnBypassHost, literal public IPv4, and exit-off) TCP & UDP
+// traffic plus Fake-IP STUN (UDP/3478) over an IPv6-only NAT64 network using a
+// custom Apple Review prefix (2001:2:0:aab1::/96), where raw AF_INET dials and
+// udp4 binds fail with ENETUNREACH.
+//
+// Non-parallel because it mutates global netiface platform interfaces and
+// platform NAT64 prefix.
+func TestTunSimIPv6OnlyNAT64ActionDirectAndSTUN(t *testing.T) {
+	t.Cleanup(func() {
+		netiface.ClearPlatformNAT64Prefix()
+		netiface.SetPlatformInterfaces(nil)
+		netiface.InvalidateNAT64()
+	})
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:           "pdp_ip0",
+			IsDefault:      true,
+			IsUp:           true,
+			IsPointToPoint: true,
+			Addrs: []netip.Prefix{
+				netip.MustParsePrefix("2001:db8:c001::20/64"),
+			},
+		},
+	})
+	nat64Raw := netip.MustParsePrefix("2001:2:0:aab1::/96")
+	netiface.SetPlatformNAT64Prefix(nat64Raw)
+
+	var sim *tunSim
+	var nat64TCPDials atomic.Int32
+	var nat64UDPListeners atomic.Int32
+
+	opts := defaultTunSimOptions(603)
+	opts.directTCPDialer = func(ctx context.Context, network, addr string, protectFD func(int) error) (net.Conn, error) {
+		if network != "tcp6" {
+			return nil, syscall.ENETUNREACH
+		}
+		ap, err := netip.ParseAddrPort(addr)
+		if err != nil || !nat64Raw.Contains(ap.Addr()) {
+			return nil, syscall.ENETUNREACH
+		}
+		nat64TCPDials.Add(1)
+		// Forward synthesized NAT64 TCP connection to the simulated direct echo server.
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp4", sim.directTCPV4Addr)
+	}
+	opts.directUDPListener = func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error) {
+		if network != "udp6" {
+			return nil, syscall.ENETUNREACH
+		}
+		nat64UDPListeners.Add(1)
+		// Real IPv6-only + NAT64 natlab client endpoint (IPv4 blackholed, NAT64 translates v6 -> v4 on sim.wan).
+		return sim.osRouter.WrapPacketConn(sim.clients.NewEndpoint("direct-nat64"), true), nil
+	}
+
+	sim = newTunSim(t, opts)
+	sim.SetClientIPv6(true)
+	sim.BlackholeClientIPv4(true)
+	sim.EnableClientNAT64(nat64Raw, natlab.Cone)
+
+	// Register public IPv4 UDP echo servers on sim.wan for cnBypassHost and
+	// literal public IPv4, plus a real RFC 5389 STUN responder for Fake-IP STUN.
+	startWANUDPEcho := func(name, prefix string) netip.AddrPort {
+		t.Helper()
+		ep := sim.wan.Add(name, natlab.Public)
+		t.Cleanup(func() { _ = ep.Close() })
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, peer, err := ep.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				_, _ = ep.WriteTo(append([]byte(prefix), buf[:n]...), peer)
+			}
+		}()
+		return ep.PublicAddr()
+	}
+	cnTarget := startWANUDPEcho("direct-cn", "direct-cn:")
+	litTarget := startWANUDPEcho("direct-lit", "direct-lit:")
+	stunAP := sim.wan.STUN(netip.MustParseAddr("192.0.2.55"))
+
+	// Configure upstream DNS records for cnBypassHost (ActionDirect under bypass:86)
+	// and fakeSTUNHost (ActionExit -> Fake-IP, but UDP/3478 goes direct via NAT64).
+	const fakeSTUNHost = "stun-exit.example"
+	sim.upstreamDNS.SetRecord(cnBypassHost, cnTarget.Addr())
+	sim.upstreamDNS.SetRecord(fakeSTUNHost, stunAP.Addr())
+	sim.upstreamDNS.SetRecord(publicEchoHost, litTarget.Addr())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// 1. Select IPv4-only exit-a over custom 2001:2:0:aab1::/96 NAT64 and switch to bypass:86.
+	if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
+		t.Fatalf("Select(exit-a) over custom NAT64: %v", err)
+	}
+	sim.eng.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86})
+
+	// 2. ActionDirect via bypass:86 (cnBypassHost) TCP + UDP over NAT64.
+	cnIP, err := sim.clientStack.QueryDNSA(ctx, cnBypassHost)
+	if err != nil || cnIP != cnTarget.Addr() {
+		t.Fatalf("QueryDNSA(%s) = (%v, %v), want %v", cnBypassHost, cnIP, err, cnTarget.Addr())
+	}
+	gotTCP, err := sim.tunEchoTCP(ctx, cnIP, echoPort, "cn-tcp")
+	if err != nil || gotTCP != "direct:cn-tcp" {
+		t.Fatalf("bypass:86 TCP over NAT64 = (%q, %v), want direct:cn-tcp", gotTCP, err)
+	}
+	gotUDP, err := sim.tunEchoUDP(ctx, cnIP, cnTarget.Port(), "cn-udp")
+	if err != nil || gotUDP != "direct-cn:cn-udp" {
+		t.Fatalf("bypass:86 UDP over NAT64 = (%q, %v), want direct-cn:cn-udp", gotUDP, err)
+	}
+
+	// 3. Fake-IP STUN (UDP/3478): fakeSTUNHost routes ActionExit -> Fake-IP,
+	// yet UDP/3478 bypasses exit, resolves via DirectResolver, synthesizes NAT64,
+	// reaches sim.wan STUN responder, and reverse-maps the Binding Response back
+	// to the client Fake-IP.
+	fakeSTUNIP, err := sim.clientStack.QueryDNSA(ctx, fakeSTUNHost)
+	if err != nil || !tun.DefaultFakeIPPrefix.Contains(fakeSTUNIP) {
+		t.Fatalf("QueryDNSA(%s) = (%v, %v), want Fake-IP", fakeSTUNHost, fakeSTUNIP, err)
+	}
+	stunConn, err := sim.clientStack.DialUDP(fakeSTUNIP, 3478)
+	if err != nil {
+		t.Fatalf("DialUDP Fake-IP STUN: %v", err)
+	}
+	defer stunConn.Close()
+	_ = stunConn.SetDeadline(time.Now().Add(5 * time.Second))
+	// Minimal RFC 5389 Binding Request (type 0x0001, len 0, magic cookie 0x2112A442, 12-byte txID).
+	stunReq := []byte{
+		0x00, 0x01, 0x00, 0x00,
+		0x21, 0x12, 0xa4, 0x42,
+		0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+	}
+	if _, err := stunConn.Write(stunReq); err != nil {
+		t.Fatalf("write Fake-IP STUN request: %v", err)
+	}
+	stunBuf := make([]byte, 512)
+	sn, err := stunConn.Read(stunBuf)
+	if err != nil {
+		t.Fatalf("read Fake-IP STUN response over NAT64: %v", err)
+	}
+	if sn < 20 || stunBuf[0] != 0x01 || stunBuf[1] != 0x01 {
+		t.Fatalf("unexpected STUN response: len=%d header=%x", sn, stunBuf[:min(sn, 20)])
+	}
+
+	// 4. Exit-off (clear exit node): literal public IPv4 flows ActionDirect over NAT64 TCP & UDP.
+	if _, err := sim.client.Select(ctx, exit.ExitNode{}); err != nil {
+		t.Fatalf("clear exit: %v", err)
+	}
+	gotLitTCP, err := sim.tunEchoTCP(ctx, litTarget.Addr(), echoPort, "lit-tcp")
+	if err != nil || gotLitTCP != "direct:lit-tcp" {
+		t.Fatalf("exit-off literal IPv4 TCP over NAT64 = (%q, %v), want direct:lit-tcp", gotLitTCP, err)
+	}
+	gotLitUDP, err := sim.tunEchoUDP(ctx, litTarget.Addr(), litTarget.Port(), "lit-udp")
+	if err != nil || gotLitUDP != "direct-lit:lit-udp" {
+		t.Fatalf("exit-off literal IPv4 UDP over NAT64 = (%q, %v), want direct-lit:lit-udp", gotLitUDP, err)
+	}
+
+	if nat64TCPDials.Load() < 2 {
+		t.Fatalf("expected >= 2 NAT64 TCP6 dials, got %d", nat64TCPDials.Load())
+	}
+	if nat64UDPListeners.Load() < 3 {
+		t.Fatalf("expected >= 3 NAT64 UDP6 listeners, got %d", nat64UDPListeners.Load())
+	}
+	sim.osRouter.AssertNoLoops(t, "action-direct-nat64")
 }

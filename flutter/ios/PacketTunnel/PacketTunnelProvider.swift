@@ -78,6 +78,14 @@ private struct CFFIPacketTunnelEngine: TunnPacketTunnelEngine {
     consumeCString(c_tunn_tun_notify_network_change(tunID))
   }
 
+  func setPlatformInterfaces(json: String) -> String {
+    consumeCString(c_tunn_netiface_set(json))
+  }
+
+  func setPlatformNAT64Prefix(prefix: String) -> String {
+    consumeCString(c_tunn_netiface_set_nat64_prefix(prefix))
+  }
+
   func configureDebugLog(dirPath: String, enabled: Bool) -> String {
     consumeCString(c_tunn_debug_log_configure(dirPath, enabled ? 1 : 0))
   }
@@ -92,6 +100,7 @@ private struct CFFIPacketTunnelEngine: TunnPacketTunnelEngine {
 final class PacketTunnelProvider: NEPacketTunnelProvider {
   private static let memLogIntervalSeconds: Int = 60
   private static let pathPrimeTimeoutMilliseconds: Int = 250
+  private static let nat64ProbeTimeoutMilliseconds: Int = 3000
   private static let afSysControl: UInt16 = 2 // AF_SYS_CONTROL (<sys/sys_domain.h>)
   private static let sysprotoControl: Int32 = 2 // SYSPROTO_CONTROL (<sys/sys_domain.h>)
   private static let utunOptIfname: Int32 = 2 // UTUN_OPT_IFNAME (<net/if_utun.h>)
@@ -123,8 +132,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ctrl.onClearLiveStatusCallback = { [weak self] in
       self?.clearLiveStatusCallback()
     }
+    ctrl.onBeforePlatformInterfacesMutate = { [weak self] in
+      self?.nat64ProbeStartedForCurrentSnapshot = false
+      self?.stopNAT64Probe()
+    }
     return ctrl
   }()
+  private let nat64ProbeQueue = DispatchQueue(label: "sh.tunn.packet-tunnel.nat64-probe")
+  private let nat64ProbeLock = NSLock()
+  private var nat64ProbeGen: UInt64 = 0
+  private var nat64ProbeActive: Bool = false
+  private var nat64ProbeConnection: NWConnection?
+  private var nat64ProbeTimeoutItem: DispatchWorkItem?
+  private var nat64ProbeStartedForCurrentSnapshot: Bool = false
   private var pathMonitor: NWPathMonitor?
   private var pathPrimeSession: TunnPathPrimeSession<Network.NWPath>?
   private var memLogTimer: DispatchSourceTimer?
@@ -132,6 +152,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private var liveStatusSeq: UInt64 = 0
 
   deinit {
+    stopNAT64Probe()
     let prime = pathPrimeSession
     let monitor = pathMonitor
     workQueue.async {
@@ -543,8 +564,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     completionHandler: @escaping (Error?) -> Void
   ) {
     let initial = resolveInitialPhysicalInterface(from: primedPath)
+    let platformSnapshots = Self.collectPlatformInterfaces(named: initial.name)
+    let syncResult = self.controller.syncPlatformInterfaces(platformSnapshots)
+    if self.controller.lastPlatformHasIPv4 == false,
+       self.controller.lastPlatformInterfacesJSON != "[]",
+       !self.nat64ProbeStartedForCurrentSnapshot,
+       let nwInterface = initial.nwInterface
+    {
+      self.nat64ProbeStartedForCurrentSnapshot = true
+      self.startNAT64Probe(on: nwInterface)
+    }
     TunnVpnShared.appendDebugLog(
-      "startTunnel path=\(initial.source) initialIfIndex=\(initial.ifIndex?.description ?? "0") \(Self.formatMemorySummary())"
+      "startTunnel path=\(initial.source) initialIfIndex=\(initial.ifIndex?.description ?? "0") platformSync=\(syncResult) \(Self.formatMemorySummary())"
     )
     guard let configJSON = TunnPacketTunnelController.encodeStartConfigJSON(
       config: config,
@@ -610,7 +641,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   private func resolveInitialPhysicalInterface(
     from primedPath: Network.NWPath?
-  ) -> (ifIndex: UInt32?, linkSignature: String?, source: String) {
+  ) -> (
+    ifIndex: UInt32?,
+    name: String?,
+    nwInterface: NWInterface?,
+    linkSignature: String?,
+    source: String
+  ) {
     if let path = primedPath,
        path.status == .satisfied,
        let physical = Self.pickPhysicalInterface(from: path)
@@ -622,20 +659,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         addresses: addresses,
         gateways: gateways
       )
-      return (physical.index, signature, "primed:\(physical.name)")
+      let nwIface = path.availableInterfaces.first(where: { $0.name == physical.name })
+      return (physical.index, physical.name, nwIface, signature, "primed:\(physical.name)")
     }
     // Note: self.defaultPath is legacy NetworkExtension.NWPath (only exposes
     // status/isExpensive/isConstrained, not availableInterfaces); use
     // isExpensive strictly as a cellular-preference hint for getifaddrs().
     let preferCellular = self.defaultPath?.isExpensive == true
-    let fallbackIdx = Self.detectInitialPhysicalInterfaceIndex(preferCellular: preferCellular)
+    let fallback = Self.detectInitialPhysicalInterface(preferCellular: preferCellular)
     let source: String
     if let path = primedPath {
       source = "fallback(status=\(path.status),expensive=\(preferCellular))"
     } else {
       source = "fallback(timeout,expensive=\(preferCellular))"
     }
-    return (fallbackIdx, nil, source)
+    return (fallback?.index, fallback?.name, nil, nil, source)
   }
 
   private func stopPathMonitor() {
@@ -653,6 +691,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
     let isSatisfied = path.status == .satisfied
     let physical = isSatisfied ? Self.pickPhysicalInterface(from: path) : nil
+    let platformSnapshots = Self.collectPlatformInterfaces(named: physical?.name)
+    let syncResult = controller.syncPlatformInterfaces(platformSnapshots)
+    if controller.lastPlatformHasIPv4 == false,
+       controller.lastPlatformInterfacesJSON != "[]",
+       !nat64ProbeStartedForCurrentSnapshot,
+       let physical = physical,
+       let nwInterface = path.availableInterfaces.first(where: { $0.name == physical.name })
+    {
+      nat64ProbeStartedForCurrentSnapshot = true
+      startNAT64Probe(on: nwInterface)
+    }
     let linkSignature: String?
     if let physical = physical {
       let addresses = Self.physicalInterfaceAddresses(named: physical.name)
@@ -672,8 +721,163 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       linkSignature: linkSignature
     )
     TunnVpnShared.appendDebugLog(
-      "pathUpdate status=\(path.status) ifIndex=\(physical?.index.description ?? "nil") prev=\(prevIndex) action=\(action) \(Self.formatMemorySummary())"
+      "pathUpdate status=\(path.status) ifIndex=\(physical?.index.description ?? "nil") prev=\(prevIndex) action=\(action) platformSync=\(syncResult) \(Self.formatMemorySummary())"
     )
+  }
+
+  // MARK: - Native NAT64 prefix discovery (zero-packet UDP NWConnection)
+
+  /// Probes the physical interface's native NAT64 prefix using Apple's
+  /// `Network` framework with a zero-packet UDP `NWConnection` targeting
+  /// RFC 7050's well-known `192.0.0.170:53` pinned to `interface`. On `.ready`,
+  /// Darwin's path synthesizer exposes the IPv6 address generated from either
+  /// RFC 8781 RA `PREF64` or the interface's carrier DNS64 (including custom
+  /// prefixes such as App Store Review's `2001:2:0:aab1::/96`), which is
+  /// forwarded to Go via `tunn_netiface_set_nat64_prefix`.
+  private func startNAT64Probe(on interface: NWInterface) {
+    stopNAT64Probe()
+    guard let targetV4 = IPv4Address("192.0.0.170") else {
+      return
+    }
+    let params = NWParameters.udp
+    params.requiredInterface = interface
+    let conn = NWConnection(
+      to: .hostPort(host: .ipv4(targetV4), port: 53),
+      using: params
+    )
+
+    nat64ProbeLock.lock()
+    nat64ProbeGen &+= 1
+    let gen = nat64ProbeGen
+    nat64ProbeActive = true
+    nat64ProbeConnection = conn
+    let timeoutItem = DispatchWorkItem { [weak self] in
+      guard let self = self else { return }
+      self.nat64ProbeLock.lock()
+      let expiredConn: NWConnection?
+      if self.nat64ProbeActive && self.nat64ProbeGen == gen {
+        self.nat64ProbeActive = false
+        expiredConn = self.nat64ProbeConnection
+        self.nat64ProbeConnection = nil
+        self.nat64ProbeTimeoutItem = nil
+      } else {
+        expiredConn = nil
+      }
+      self.nat64ProbeLock.unlock()
+      if let expiredConn = expiredConn {
+        expiredConn.stateUpdateHandler = nil
+        expiredConn.cancel()
+        TunnVpnShared.appendDebugLog("nat64Probe timeout iface=\(interface.name)")
+      }
+    }
+    nat64ProbeTimeoutItem = timeoutItem
+    nat64ProbeLock.unlock()
+
+    conn.stateUpdateHandler = { [weak self] state in
+      guard let self = self else {
+        conn.stateUpdateHandler = nil
+        conn.cancel()
+        return
+      }
+      switch state {
+      case .ready:
+        let synthesized = Self.extractSynthesizedNAT64IPv6(from: conn.currentPath?.remoteEndpoint)
+        var appliedReply: String?
+        var timeoutToCancel: DispatchWorkItem?
+        self.nat64ProbeLock.lock()
+        if self.nat64ProbeActive && self.nat64ProbeGen == gen {
+          self.nat64ProbeActive = false
+          self.nat64ProbeConnection = nil
+          timeoutToCancel = self.nat64ProbeTimeoutItem
+          self.nat64ProbeTimeoutItem = nil
+          if let synthesized = synthesized {
+            appliedReply = self.engine.setPlatformNAT64Prefix(prefix: synthesized)
+          }
+        }
+        self.nat64ProbeLock.unlock()
+        timeoutToCancel?.cancel()
+        conn.stateUpdateHandler = nil
+        conn.cancel()
+        if let appliedReply = appliedReply {
+          TunnVpnShared.appendDebugLog(
+            "nat64Probe ready iface=\(interface.name) synthesized=\(synthesized ?? "") reply=\(appliedReply)"
+          )
+        }
+      case .failed(let err):
+        var timeoutToCancel: DispatchWorkItem?
+        var wasCurrent = false
+        self.nat64ProbeLock.lock()
+        if self.nat64ProbeGen == gen {
+          wasCurrent = self.nat64ProbeActive
+          self.nat64ProbeActive = false
+          self.nat64ProbeConnection = nil
+          timeoutToCancel = self.nat64ProbeTimeoutItem
+          self.nat64ProbeTimeoutItem = nil
+        }
+        self.nat64ProbeLock.unlock()
+        timeoutToCancel?.cancel()
+        conn.stateUpdateHandler = nil
+        conn.cancel()
+        if wasCurrent {
+          TunnVpnShared.appendDebugLog("nat64Probe failed iface=\(interface.name) err=\(err)")
+        }
+      case .cancelled:
+        var timeoutToCancel: DispatchWorkItem?
+        self.nat64ProbeLock.lock()
+        if self.nat64ProbeGen == gen {
+          self.nat64ProbeActive = false
+          self.nat64ProbeConnection = nil
+          timeoutToCancel = self.nat64ProbeTimeoutItem
+          self.nat64ProbeTimeoutItem = nil
+        }
+        self.nat64ProbeLock.unlock()
+        timeoutToCancel?.cancel()
+      default:
+        break
+      }
+    }
+
+    nat64ProbeQueue.asyncAfter(
+      deadline: .now() + .milliseconds(Self.nat64ProbeTimeoutMilliseconds),
+      execute: timeoutItem
+    )
+    conn.start(queue: nat64ProbeQueue)
+  }
+
+  private func stopNAT64Probe() {
+    nat64ProbeLock.lock()
+    nat64ProbeGen &+= 1
+    nat64ProbeActive = false
+    let conn = nat64ProbeConnection
+    nat64ProbeConnection = nil
+    let timeout = nat64ProbeTimeoutItem
+    nat64ProbeTimeoutItem = nil
+    nat64ProbeLock.unlock()
+
+    timeout?.cancel()
+    conn?.stateUpdateHandler = nil
+    conn?.cancel()
+  }
+
+  private static func extractSynthesizedNAT64IPv6(from endpoint: Network.NWEndpoint?) -> String? {
+    guard case .hostPort(let host, _) = endpoint,
+          case .ipv6(let ipv6) = host
+    else {
+      return nil
+    }
+    let raw = ipv6.rawValue
+    guard raw.count == MemoryLayout<in6_addr>.size else {
+      return nil
+    }
+    var addr6 = in6_addr()
+    _ = withUnsafeMutableBytes(of: &addr6) { dst in
+      raw.copyBytes(to: dst)
+    }
+    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+    guard inet_ntop(AF_INET6, &addr6, &buf, socklen_t(buf.count)) != nil else {
+      return nil
+    }
+    return String(cString: buf)
   }
 
   private static func mapInterfaceKind(
@@ -774,11 +978,137 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     return results
   }
 
+  private static func extractCIDR(
+    addr sa: UnsafeMutablePointer<sockaddr>,
+    netmask maskSA: UnsafeMutablePointer<sockaddr>?
+  ) -> String? {
+    guard let ip = extractIPLiteral(from: sa) else {
+      return nil
+    }
+    guard let maskSA = maskSA else {
+      return ip
+    }
+    let family = Int32(sa.pointee.sa_family)
+    let maskLen = Int(maskSA.pointee.sa_len)
+    if family == AF_INET {
+      let offset = MemoryLayout<sockaddr_in>.offset(of: \.sin_addr) ?? 4
+      guard maskLen > offset else {
+        return ip
+      }
+      var maskBytes = [UInt8](repeating: 0, count: 4)
+      let copyCount = min(4, maskLen - offset)
+      let rawPtr = UnsafeRawPointer(maskSA).advanced(by: offset)
+      for i in 0..<copyCount {
+        maskBytes[i] = rawPtr.load(fromByteOffset: i, as: UInt8.self)
+      }
+      if let prefixLen = countPrefixBits(maskBytes) {
+        return "\(ip)/\(prefixLen)"
+      }
+      return ip
+    }
+    if family == AF_INET6 {
+      let offset = MemoryLayout<sockaddr_in6>.offset(of: \.sin6_addr) ?? 8
+      guard maskLen > offset else {
+        return ip
+      }
+      var maskBytes = [UInt8](repeating: 0, count: 16)
+      let copyCount = min(16, maskLen - offset)
+      let rawPtr = UnsafeRawPointer(maskSA).advanced(by: offset)
+      for i in 0..<copyCount {
+        maskBytes[i] = rawPtr.load(fromByteOffset: i, as: UInt8.self)
+      }
+      if let prefixLen = countPrefixBits(maskBytes) {
+        return "\(ip)/\(prefixLen)"
+      }
+      return ip
+    }
+    return ip
+  }
+
+  private static func countPrefixBits(_ bytes: [UInt8]) -> Int? {
+    var bits = 0
+    var seenZero = false
+    for b in bytes {
+      for shift in stride(from: 7, through: 0, by: -1) {
+        let isOne = ((b >> shift) & 1) == 1
+        if isOne {
+          if seenZero {
+            return nil
+          }
+          bits += 1
+        } else {
+          seenZero = true
+        }
+      }
+    }
+    return bits
+  }
+
+  /// Collects the active physical interface's `getifaddrs` snapshot for Go's
+  /// `tunn_netiface_set` so `HasIPv4Route()` reflects the exact address
+  /// families of the physical interface our sockets are bound to (never
+  /// falling through to `utunN`'s `198.18.0.2`).
+  private static func collectPlatformInterfaces(
+    named targetName: String?
+  ) -> [TunnPacketTunnelController.PlatformInterfaceSnapshot] {
+    guard let targetName = targetName,
+          !TunnPacketTunnelController.isIgnoredPhysicalInterfaceName(targetName)
+    else {
+      return []
+    }
+    var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+      return []
+    }
+    defer { freeifaddrs(ifaddrPtr) }
+
+    var addrs: [String] = []
+    var isPointToPoint = false
+    var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+    while let entry = cursor?.pointee {
+      cursor = entry.ifa_next
+      let flags = Int32(entry.ifa_flags)
+      guard (flags & IFF_UP) != 0,
+            (flags & IFF_RUNNING) != 0,
+            (flags & IFF_LOOPBACK) == 0,
+            let sa = entry.ifa_addr,
+            let ifaName = entry.ifa_name
+      else {
+        continue
+      }
+      let name = String(cString: ifaName)
+      guard name == targetName else {
+        continue
+      }
+      if (flags & IFF_POINTOPOINT) != 0 {
+        isPointToPoint = true
+      }
+      if let cidr = extractCIDR(addr: sa, netmask: entry.ifa_netmask) {
+        addrs.append(cidr)
+      }
+    }
+    guard !addrs.isEmpty else {
+      return []
+    }
+    return [
+      TunnPacketTunnelController.PlatformInterfaceSnapshot(
+        name: targetName,
+        addrs: addrs,
+        isDefault: true,
+        isUp: true,
+        isLoopback: false,
+        isPointToPoint: isPointToPoint
+      )
+    ]
+  }
+
   /// Synchronously inspects active non-tunnel, non-loopback interfaces via
   /// `getifaddrs` as a fallback when `NWPathMonitor` priming times out or is
   /// not yet satisfied. Filters non-actionable link-local/unspecified/multicast
   /// addresses and prefers `pdp_ip*` when `preferCellular` is true.
-  private static func detectInitialPhysicalInterfaceIndex(preferCellular: Bool) -> UInt32? {
+  private static func detectInitialPhysicalInterface(
+    preferCellular: Bool
+  ) -> (index: UInt32, name: String)? {
     var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
       return nil
@@ -806,7 +1136,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         )
       )
     }
-    return TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+    return TunnPacketTunnelController.selectFallbackPhysicalInterface(
       from: entries,
       preferCellular: preferCellular,
       resolveIfIndex: { if_nametoindex($0) }
@@ -939,6 +1269,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   private func failStart(_ error: Error, completionHandler: (Error?) -> Void) {
     stopPathMonitor()
+    controller.clearPlatformNetworkState()
     TunnVpnShared.appendDebugLog("startTunnel failed: \(error.localizedDescription)")
     if let launchID = activeLaunchID {
       TunnVpnShared.clearStartState(matchingLaunchID: launchID)

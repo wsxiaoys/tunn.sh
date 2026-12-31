@@ -17,6 +17,8 @@ protocol TunnPacketTunnelEngine {
   func setUpstreamDNS(tunID: String, upstreamDNS: String) -> String
   func setDefaultInterface(tunID: String, ifIndex: UInt32) -> String
   func notifyNetworkChange(tunID: String) -> String
+  func setPlatformInterfaces(json: String) -> String
+  func setPlatformNAT64Prefix(prefix: String) -> String
   func configureDebugLog(dirPath: String, enabled: Bool) -> String
   func clearDebugLog() -> String
 }
@@ -143,6 +145,20 @@ final class TunnPacketTunnelController {
     let address: String
   }
 
+  struct PlatformInterfaceSnapshot: Equatable {
+    let name: String
+    let addrs: [String]
+    let isDefault: Bool
+    let isUp: Bool
+    let isLoopback: Bool
+    let isPointToPoint: Bool
+  }
+
+  enum PlatformInterfacesSyncResult: Equatable {
+    case unchanged
+    case updated(hasIPv4: Bool, needsNAT64Probe: Bool)
+  }
+
   enum NetworkPathAction: Equatable, CustomStringConvertible {
     case none
     case boundInterfaceChanged(UInt32)
@@ -169,10 +185,13 @@ final class TunnPacketTunnelController {
   private(set) var lostConnectivitySinceLastActive: Bool = false
   private(set) var debugLogEnabled: Bool = false
   private(set) var startGeneration: UInt64 = 0
+  private(set) var lastPlatformInterfacesJSON: String?
+  private(set) var lastPlatformHasIPv4: Bool?
 
   var onDebugLogStateChanged: ((Bool) -> Void)?
   var onRegisterLiveStatusCallback: (() -> Void)?
   var onClearLiveStatusCallback: (() -> Void)?
+  var onBeforePlatformInterfacesMutate: (() -> Void)?
 
   init(engine: TunnPacketTunnelEngine) {
     self.engine = engine
@@ -259,8 +278,57 @@ final class TunnPacketTunnelController {
     lastLinkSignature = nil
     lastSatisfiedLinkSignature = nil
     lostConnectivitySinceLastActive = false
+    clearPlatformNetworkState()
     onDebugLogStateChanged?(debugLogEnabled)
     return previous
+  }
+
+  /// Pushes the active physical interface snapshot to Go's `netiface` via
+  /// `tunn_netiface_set` whenever it changes, and clears any stale platform
+  /// NAT64 prefix on change. Duplicate snapshots are deduplicated so benign
+  /// `NWPath` refreshes do not cancel in-flight NAT64 probes or wipe cached
+  /// prefixes.
+  @discardableResult
+  func syncPlatformInterfaces(
+    _ interfaces: [PlatformInterfaceSnapshot]
+  ) -> PlatformInterfacesSyncResult {
+    let encoded = Self.encodePlatformInterfacesJSON(interfaces)
+    if encoded.json == lastPlatformInterfacesJSON {
+      return .unchanged
+    }
+    onBeforePlatformInterfacesMutate?()
+    lastPlatformInterfacesJSON = encoded.json
+    lastPlatformHasIPv4 = encoded.hasIPv4
+    _ = engine.setPlatformInterfaces(json: encoded.json)
+    _ = engine.setPlatformNAT64Prefix(prefix: "")
+    let needsProbe = !encoded.hasIPv4 && encoded.json != "[]"
+    return .updated(hasIPv4: encoded.hasIPv4, needsNAT64Probe: needsProbe)
+  }
+
+  /// Forwards a probed NAT64 CIDR prefix or RFC 7050 synthesized IPv6 address
+  /// to Go when the active physical interface snapshot is still IPv6-only.
+  @discardableResult
+  func applyProbedNAT64Prefix(_ prefixOrSynthesizedIPv6: String) -> Bool {
+    let trimmed = prefixOrSynthesizedIPv6.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          lastPlatformHasIPv4 == false,
+          let json = lastPlatformInterfacesJSON,
+          json != "[]"
+    else {
+      return false
+    }
+    _ = engine.setPlatformNAT64Prefix(prefix: trimmed)
+    return true
+  }
+
+  /// Clears Go's platform interface snapshot and platform NAT64 prefix back to
+  /// defaults (called on tunnel stop or failed start).
+  func clearPlatformNetworkState() {
+    onBeforePlatformInterfacesMutate?()
+    lastPlatformInterfacesJSON = nil
+    lastPlatformHasIPv4 = nil
+    _ = engine.setPlatformNAT64Prefix(prefix: "")
+    _ = engine.setPlatformInterfaces(json: "")
   }
 
   /// Evaluates a physical network path update against the active tunnel's bound
@@ -403,14 +471,14 @@ final class TunnPacketTunnelController {
   /// multicast addresses (`fe80::/10`, `169.254.0.0/16`, etc.), and prefers
   /// `pdp_ip*` over `en*` when `preferCellular` is true (e.g.
   /// `defaultPath?.isExpensive == true`).
-  static func selectFallbackPhysicalInterfaceIndex(
+  static func selectFallbackPhysicalInterface(
     from entries: [InterfaceAddressEntry],
     preferCellular: Bool,
     resolveIfIndex: (String) -> UInt32
-  ) -> UInt32? {
-    var firstEnIdx: UInt32?
-    var firstCellularIdx: UInt32?
-    var firstOtherIdx: UInt32?
+  ) -> (index: UInt32, name: String)? {
+    var firstEn: (index: UInt32, name: String)?
+    var firstCellular: (index: UInt32, name: String)?
+    var firstOther: (index: UInt32, name: String)?
 
     for entry in entries {
       if isIgnoredPhysicalInterfaceName(entry.name) {
@@ -423,29 +491,172 @@ final class TunnPacketTunnelController {
       guard idx > 0 else {
         continue
       }
+      let match = (index: idx, name: entry.name)
       if entry.name.hasPrefix("pdp_ip") {
         if preferCellular {
-          return idx
+          return match
         }
-        if firstCellularIdx == nil {
-          firstCellularIdx = idx
+        if firstCellular == nil {
+          firstCellular = match
         }
       } else if entry.name.hasPrefix("en") {
         if !preferCellular {
-          return idx
+          return match
         }
-        if firstEnIdx == nil {
-          firstEnIdx = idx
+        if firstEn == nil {
+          firstEn = match
         }
-      } else if firstOtherIdx == nil {
-        firstOtherIdx = idx
+      } else if firstOther == nil {
+        firstOther = match
       }
     }
 
     if preferCellular {
-      return firstCellularIdx ?? firstEnIdx ?? firstOtherIdx
+      return firstCellular ?? firstEn ?? firstOther
     }
-    return firstEnIdx ?? firstCellularIdx ?? firstOtherIdx
+    return firstEn ?? firstCellular ?? firstOther
+  }
+
+  static func selectFallbackPhysicalInterfaceIndex(
+    from entries: [InterfaceAddressEntry],
+    preferCellular: Bool,
+    resolveIfIndex: (String) -> UInt32
+  ) -> UInt32? {
+    selectFallbackPhysicalInterface(
+      from: entries,
+      preferCellular: preferCellular,
+      resolveIfIndex: resolveIfIndex
+    )?.index
+  }
+
+  /// Strips optional brackets, CIDR prefix length, and `%zone` scope from an
+  /// address literal so IPv4/IPv6 family and loopback/benchmark checks operate
+  /// on the bare IP string.
+  private static func stripAddressDecorations(_ raw: String) -> String {
+    var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if candidate.hasPrefix("["), let closeIdx = candidate.firstIndex(of: "]") {
+      candidate = String(candidate[candidate.index(after: candidate.startIndex)..<closeIdx])
+    }
+    if let slashIdx = candidate.firstIndex(of: "/") {
+      candidate = String(candidate[..<slashIdx])
+    }
+    if let pctIdx = candidate.firstIndex(of: "%") {
+      candidate = String(candidate[..<pctIdx])
+    }
+    return candidate
+  }
+
+  /// Returns `true` when `raw` is a usable physical interface address (excluding
+  /// link-local, loopback, unspecified, multicast, and Fake-IP `198.18.0.0/15`).
+  static func isUsablePlatformAddress(_ raw: String) -> Bool {
+    guard !isNonActionableLinkAddress(raw) else {
+      return false
+    }
+    let bare = stripAddressDecorations(raw)
+    guard !bare.isEmpty else {
+      return false
+    }
+    var addr4 = in_addr()
+    if bare.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
+      let hostOrder = UInt32(bigEndian: addr4.s_addr)
+      let b0 = (hostOrder >> 24) & 0xff
+      let b1 = (hostOrder >> 16) & 0xff
+      // Exclude loopback 127.0.0.0/8 and RFC 2544 / Fake-IP 198.18.0.0/15.
+      if b0 == 127 || (b0 == 198 && (b1 & 0xfe) == 18) {
+        return false
+      }
+      return true
+    }
+    var addr6 = in6_addr()
+    if bare.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+      let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+      // Exclude IPv6 loopback ::1.
+      let isLoopback6 = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+      return !isLoopback6
+    }
+    return false
+  }
+
+  /// Returns `true` when `raw` parses as an IPv4 address or IPv4 CIDR prefix.
+  static func isIPv4Address(_ raw: String) -> Bool {
+    let bare = stripAddressDecorations(raw)
+    guard !bare.isEmpty else {
+      return false
+    }
+    var addr4 = in_addr()
+    return bare.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1
+  }
+
+  /// Filters and deterministically encodes physical interface snapshots into
+  /// the JSON array schema expected by Go's `tunn_netiface_set`, returning both
+  /// the JSON string (`"[]"` when offline/empty) and whether any usable IPv4
+  /// address is present.
+  static func encodePlatformInterfacesJSON(
+    _ interfaces: [PlatformInterfaceSnapshot]
+  ) -> (json: String, hasIPv4: Bool) {
+    var filtered: [PlatformInterfaceSnapshot] = []
+    filtered.reserveCapacity(interfaces.count)
+    var hasIPv4 = false
+
+    for ifc in interfaces {
+      if !ifc.isUp || ifc.isLoopback || isIgnoredPhysicalInterfaceName(ifc.name) {
+        continue
+      }
+      let usableAddrs = Array(
+        Set(
+          ifc.addrs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { isUsablePlatformAddress($0) }
+        )
+      ).sorted()
+      guard !usableAddrs.isEmpty else {
+        continue
+      }
+      if usableAddrs.contains(where: { isIPv4Address($0) }) {
+        hasIPv4 = true
+      }
+      filtered.append(
+        PlatformInterfaceSnapshot(
+          name: ifc.name,
+          addrs: usableAddrs,
+          isDefault: ifc.isDefault,
+          isUp: true,
+          isLoopback: false,
+          isPointToPoint: ifc.isPointToPoint
+        )
+      )
+    }
+
+    filtered.sort { lhs, rhs in
+      if lhs.isDefault != rhs.isDefault {
+        return lhs.isDefault && !rhs.isDefault
+      }
+      return lhs.name < rhs.name
+    }
+
+    if filtered.isEmpty {
+      return ("[]", false)
+    }
+
+    let payload: [[String: Any]] = filtered.map { ifc in
+      [
+        "name": ifc.name,
+        "addrs": ifc.addrs,
+        "is_default": ifc.isDefault,
+        "is_up": ifc.isUp,
+        "is_loopback": ifc.isLoopback,
+        "is_point_to_point": ifc.isPointToPoint,
+      ]
+    }
+    guard let data = try? JSONSerialization.data(
+            withJSONObject: payload,
+            options: [.sortedKeys]
+          ),
+          let json = String(data: data, encoding: .utf8)
+    else {
+      return ("[]", false)
+    }
+    return (json, hasIPv4)
   }
 
   /// Returns `true` for link-local (`fe80::/10`, `169.254.0.0/16`),

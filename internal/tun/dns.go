@@ -994,7 +994,9 @@ func (h *dnsHandler) forwardUpstreamTCP(ctx context.Context, raw []byte) ([]byte
 	}
 	dialFn := h.dialDirectTCPFn
 	if dialFn == nil {
-		dialFn = dialDirectTCP
+		dialFn = func(ctx context.Context, addr string, protectFD func(int) error) (net.Conn, error) {
+			return dialDirectTCPRaw(ctx, "tcp", addr, protectFD)
+		}
 	}
 	var (
 		lastErr      error

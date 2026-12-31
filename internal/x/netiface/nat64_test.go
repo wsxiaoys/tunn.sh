@@ -486,3 +486,198 @@ func TestNAT64WarmAndCached(t *testing.T) {
 		}
 	}
 }
+
+func TestNAT64PlatformPrefixPrecedenceAndSnapshotInvalidation(t *testing.T) {
+	origLookup := lookupNetIP
+	t.Cleanup(func() {
+		lookupNetIP = origLookup
+		ClearPlatformNAT64Prefix()
+		SetPlatformInterfaces(nil)
+		InvalidateNAT64()
+	})
+	ClearPlatformNAT64Prefix()
+	InvalidateNAT64()
+
+	var dnsCalls atomic.Int32
+	lookupNetIP = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		dnsCalls.Add(1)
+		return []netip.Addr{netip.MustParseAddr("64:ff9b::192.0.0.170")}, nil
+	}
+
+	cellSnap := []PlatformInterface{
+		{
+			Name:           "pdp_ip0",
+			Addrs:          []netip.Prefix{netip.MustParsePrefix("2001:db8:c001::5/64")},
+			IsDefault:      true,
+			IsUp:           true,
+			IsPointToPoint: true,
+		},
+	}
+	SetPlatformInterfaces(cellSnap)
+
+	// Install Apple Review custom NAT64 prefix via platform hook.
+	customPfx := netip.MustParsePrefix("2001:2:0:aab1::/96")
+	SetPlatformNAT64Prefix(customPfx)
+
+	// NAT64Cached, NAT64, and WarmNAT64 use the platform prefix with 0 DNS calls.
+	WarmNAT64()
+	if pfx, ok := NAT64Cached(); !ok || pfx.String() != "2001:2:0:aab1::/96" {
+		t.Fatalf("NAT64Cached() = (%s, %v), want (2001:2:0:aab1::/96, true)", pfx, ok)
+	}
+	if pfx, ok := NAT64(context.Background()); !ok || pfx.String() != "2001:2:0:aab1::/96" {
+		t.Fatalf("NAT64() = (%s, %v), want (2001:2:0:aab1::/96, true)", pfx, ok)
+	}
+	if dnsCalls.Load() != 0 {
+		t.Fatalf("platform prefix should not issue DNS lookups, got %d", dnsCalls.Load())
+	}
+
+	// Identical interface snapshot refresh preserves platform prefix.
+	SetPlatformInterfaces(cellSnap)
+	if pfx, ok := NAT64Cached(); !ok || pfx.String() != "2001:2:0:aab1::/96" {
+		t.Fatalf("NAT64Cached after identical snapshot = (%s, %v), want (2001:2:0:aab1::/96, true)", pfx, ok)
+	}
+
+	// InvalidateNAT64 clears DNS cache but preserves explicit platform prefix.
+	InvalidateNAT64()
+	if pfx, ok := NAT64Cached(); !ok || pfx.String() != "2001:2:0:aab1::/96" {
+		t.Fatalf("NAT64Cached after InvalidateNAT64 = (%s, %v), want (2001:2:0:aab1::/96, true)", pfx, ok)
+	}
+
+	// Switching to a different IPv6-only snapshot clears the stale platform prefix
+	// and falls back to RFC 7050 ipv4only.arpa lookup.
+	SetPlatformInterfaces([]PlatformInterface{
+		{
+			Name:           "pdp_ip0",
+			Addrs:          []netip.Prefix{netip.MustParsePrefix("2001:db8:c002::9/64")},
+			IsDefault:      true,
+			IsUp:           true,
+			IsPointToPoint: true,
+		},
+	})
+	if pfx, ok := NAT64Cached(); ok {
+		t.Fatalf("NAT64Cached after changed snapshot = (%s, true), want false", pfx)
+	}
+	if pfx, ok := NAT64(context.Background()); !ok || pfx.String() != "64:ff9b::/96" {
+		t.Fatalf("NAT64 after changed snapshot = (%s, %v), want (64:ff9b::/96, true)", pfx, ok)
+	}
+	if dnsCalls.Load() != 1 {
+		t.Fatalf("expected 1 DNS lookup after snapshot change, got %d", dnsCalls.Load())
+	}
+
+	// Re-install platform prefix, then switch to dual-stack Wi-Fi: HasIPv4Route()
+	// becomes true and NAT64()/NAT64Cached() must return false.
+	SetPlatformNAT64Prefix(customPfx)
+	SetPlatformInterfaces([]PlatformInterface{
+		{
+			Name:      "en0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("192.168.1.42/24"), netip.MustParsePrefix("2001:db8:f1f1::42/64")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+	if !HasIPv4Route() {
+		t.Fatal("HasIPv4Route() = false on dual-stack Wi-Fi, want true")
+	}
+	if pfx, ok := NAT64(context.Background()); ok {
+		t.Fatalf("dual-stack NAT64() = %s, want false", pfx)
+	}
+	if pfx, ok := NAT64Cached(); ok {
+		t.Fatalf("dual-stack NAT64Cached() = %s, want false", pfx)
+	}
+}
+
+func TestNAT64SetLookupAndOutOfOrderRestore(t *testing.T) {
+	origLookup := lookupNetIP
+	t.Cleanup(func() {
+		lookupNetIP = origLookup
+		ClearPlatformNAT64Prefix()
+		SetPlatformInterfaces(nil)
+		InvalidateNAT64()
+	})
+	ClearPlatformNAT64Prefix()
+	SetPlatformInterfaces([]PlatformInterface{
+		{
+			Name:      "pdp_ip0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("2001:db8::1/64")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+	lookupNetIP = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("64:ff9b::192.0.0.170")}, nil
+	}
+
+	restore1 := SetNAT64Lookup(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("2001:db8:1::192.0.0.170")}, nil
+	})
+	if pfx, ok := NAT64(context.Background()); !ok || pfx.String() != "2001:db8:1::/96" {
+		t.Fatalf("NAT64 with lookup1 = (%s, %v), want 2001:db8:1::/96", pfx, ok)
+	}
+
+	restore2 := SetNAT64Lookup(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("2001:db8:2::192.0.0.170")}, nil
+	})
+	if pfx, ok := NAT64(context.Background()); !ok || pfx.String() != "2001:db8:2::/96" {
+		t.Fatalf("NAT64 with lookup2 = (%s, %v), want 2001:db8:2::/96", pfx, ok)
+	}
+
+	// Out-of-order restore of lookup1 must keep lookup2 active.
+	restore1()
+	restore1() // idempotent
+	InvalidateNAT64()
+	if pfx, ok := NAT64(context.Background()); !ok || pfx.String() != "2001:db8:2::/96" {
+		t.Fatalf("NAT64 after out-of-order restore1 = (%s, %v), want 2001:db8:2::/96", pfx, ok)
+	}
+
+	// Restoring lookup2 reverts cleanly to base lookupNetIP.
+	restore2()
+	if pfx, ok := NAT64(context.Background()); !ok || pfx.String() != "64:ff9b::/96" {
+		t.Fatalf("NAT64 after restore2 = (%s, %v), want 64:ff9b::/96", pfx, ok)
+	}
+}
+
+func TestNAT64PlatformPrefixWakesInFlightProbe(t *testing.T) {
+	t.Cleanup(func() {
+		ClearPlatformNAT64Prefix()
+		SetPlatformInterfaces(nil)
+		InvalidateNAT64()
+	})
+	ClearPlatformNAT64Prefix()
+	SetPlatformInterfaces([]PlatformInterface{
+		{
+			Name:      "pdp_ip0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("2001:db8::2/64")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+
+	probeStarted := make(chan struct{}, 1)
+	restore := SetNAT64Lookup(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		select {
+		case probeStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	defer restore()
+
+	resultCh := make(chan NAT64Prefix, 1)
+	go func() {
+		pfx, _ := NAT64(context.Background())
+		resultCh <- pfx
+	}()
+
+	<-probeStarted
+	SetPlatformNAT64Prefix(netip.MustParsePrefix("2001:2:0:aab1::/96"))
+
+	select {
+	case got := <-resultCh:
+		if got.String() != "2001:2:0:aab1::/96" {
+			t.Fatalf("NAT64() after platform prefix wakeup = %s, want 2001:2:0:aab1::/96", got)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("NAT64() did not wake up promptly when SetPlatformNAT64Prefix arrived")
+	}
+}

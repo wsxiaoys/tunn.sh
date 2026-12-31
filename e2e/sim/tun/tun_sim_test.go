@@ -329,15 +329,17 @@ func (m *mockUpstreamDNS) HasTunnQuery() (string, bool) {
 }
 
 type tunSimOptions struct {
-	seed           int64
-	probeDelay     time.Duration
-	minDwell       time.Duration
-	healthInterval time.Duration
-	probeBackoff   []time.Duration
-	udpIdleTimeout time.Duration
-	fakeIPPoolSize int
-	maxUDPSessions int
-	upstreamDNS    string
+	seed              int64
+	probeDelay        time.Duration
+	minDwell          time.Duration
+	healthInterval    time.Duration
+	probeBackoff      []time.Duration
+	udpIdleTimeout    time.Duration
+	fakeIPPoolSize    int
+	maxUDPSessions    int
+	upstreamDNS       string
+	directTCPDialer   func(ctx context.Context, network, addr string, protectFD func(int) error) (net.Conn, error)
+	directUDPListener func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error)
 }
 
 func defaultTunSimOptions(seed int64) tunSimOptions {
@@ -544,11 +546,13 @@ func newTunSim(t *testing.T, opts tunSimOptions) *tunSim {
 			}
 			return s.upstreamDNS.addr
 		}(),
-		ProtectFD:      s.osRouter.ProtectFD,
-		Router:         s.routeRouter,
-		Exit:           s.client,
-		DirectHosts:    []string{s.stunPrimary.Addr().String(), s.stunSecondary.Addr().String()},
-		UDPIdleTimeout: opts.udpIdleTimeout,
+		ProtectFD:         s.osRouter.ProtectFD,
+		DirectTCPDialer:   opts.directTCPDialer,
+		DirectUDPListener: opts.directUDPListener,
+		Router:            s.routeRouter,
+		Exit:              s.client,
+		DirectHosts:       []string{s.stunPrimary.Addr().String(), s.stunSecondary.Addr().String()},
+		UDPIdleTimeout:    opts.udpIdleTimeout,
 		DialNode: func(_ context.Context, node string, port uint16) (net.Conn, error) {
 			s.mu.Lock()
 			s.nodeDialCalls = append(s.nodeDialCalls, fmt.Sprintf("%s:%d", node, port))

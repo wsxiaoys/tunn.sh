@@ -18,6 +18,7 @@ import (
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/proxyutil"
+	"tunn.sh/internal/x/netiface"
 )
 
 // Stats holds a point-in-time snapshot of Engine counters.
@@ -273,7 +274,9 @@ func (e *Engine) DirectResolver() *net.Resolver {
 				servers := e.dns.effectiveUpstreamDNSServers()
 				dialFn := e.dns.dialDirectTCPFn
 				if dialFn == nil {
-					dialFn = dialDirectTCP
+					dialFn = func(ctx context.Context, addr string, protectFD func(int) error) (net.Conn, error) {
+						return dialDirectTCPRaw(ctx, "tcp", addr, protectFD)
+					}
 				}
 				var lastErr error
 				for i, addr := range servers {
@@ -299,8 +302,9 @@ func (e *Engine) DirectResolver() *net.Resolver {
 }
 
 // ResolveDirectIP resolves host directly over the protected physical interface
-// (bypassing the TUN stack and Fake-IP pool) and returns the first IPv4 (or
-// IPv6 fallback) address.
+// (bypassing the TUN stack and Fake-IP pool) and returns the preferred address
+// (IPv4 first when the host has an IPv4 route, or IPv6 first when on an
+// IPv6-only network).
 func (e *Engine) ResolveDirectIP(ctx context.Context, host string) (netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return ip.Unmap(), nil
@@ -311,9 +315,13 @@ func (e *Engine) ResolveDirectIP(ctx context.Context, host string) (netip.Addr, 
 	if err != nil {
 		return netip.Addr{}, err
 	}
+	preferV6 := !netiface.HasIPv4Route()
 	for _, a := range addrs {
 		u := a.Unmap()
-		if u.Is4() {
+		if preferV6 && u.Is6() {
+			return u, nil
+		}
+		if !preferV6 && u.Is4() {
 			return u, nil
 		}
 	}
