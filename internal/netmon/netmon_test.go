@@ -1311,3 +1311,139 @@ func TestSubscribeDoesNotHoldLockDuringStop(t *testing.T) {
 	}
 	unsub2()
 }
+
+// TestWatcherStartStopRace verifies that Watcher.Start and Watcher.Stop
+// synchronize cleanly under all interleavings:
+//   - Stop before Start prevents loop() and osMonFn from ever running.
+//   - Concurrent Start/Stop never lets Stop return while loop() is still
+//     running or before an opened OS monitor has been closed.
+//   - Concurrent Stop calls all wait until loop() has exited.
+func TestWatcherStartStopRace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stop_before_start", func(t *testing.T) {
+		t.Parallel()
+		var osMonCalls, snapCalls atomic.Int32
+		w := newWatcher(Config{Interval: time.Millisecond}, nil, func() string {
+			snapCalls.Add(1)
+			return "a"
+		})
+		w.osMonFn = func() (osMonitor, error) {
+			osMonCalls.Add(1)
+			return newFakeOSMon(), nil
+		}
+
+		w.Stop()
+		w.Start(context.Background())
+		w.Stop()
+
+		if osMonCalls.Load() != 0 || snapCalls.Load() != 0 {
+			t.Fatalf("Start after Stop ran loop: osMonCalls=%d snapCalls=%d", osMonCalls.Load(), snapCalls.Load())
+		}
+	})
+
+	t.Run("concurrent_start_stop", func(t *testing.T) {
+		t.Parallel()
+		const iters = 500
+		for i := 0; i < iters; i++ {
+			var opened, closed atomic.Bool
+			var stopReturned atomic.Bool
+			w := newWatcher(Config{Interval: time.Hour}, nil, func() string { return "a" })
+			w.osMonFn = func() (osMonitor, error) {
+				if stopReturned.Load() {
+					t.Errorf("iter %d: osMonFn invoked after Stop() returned", i)
+				}
+				opened.Store(true)
+				return &closeTrackOSMon{closed: &closed}, nil
+			}
+
+			gate := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-gate
+				w.Start(context.Background())
+			}()
+			go func() {
+				defer wg.Done()
+				<-gate
+				w.Stop()
+				stopReturned.Store(true)
+				if opened.Load() && !closed.Load() {
+					t.Errorf("iter %d: Stop() returned before OS monitor Close() finished", i)
+				}
+				w.stateMu.Lock()
+				wasStarted := w.started
+				w.stateMu.Unlock()
+				if wasStarted {
+					select {
+					case <-w.done:
+					default:
+						t.Errorf("iter %d: Stop() returned before w.done closed", i)
+					}
+				}
+			}()
+			close(gate)
+			wg.Wait()
+			if opened.Load() && !closed.Load() {
+				t.Fatalf("iter %d: OS monitor leaked (opened without close)", i)
+			}
+		}
+	})
+
+	t.Run("concurrent_double_stop_waits_for_close", func(t *testing.T) {
+		t.Parallel()
+		mon := &blockingCloseOSMon{
+			ch:      make(chan struct{}),
+			started: make(chan struct{}),
+			unblock: make(chan struct{}),
+		}
+		w := newWatcher(Config{Interval: time.Hour}, nil, func() string { return "a" })
+		w.osMonFn = func() (osMonitor, error) { return mon, nil }
+		w.Start(context.Background())
+
+		stop1Done := make(chan struct{})
+		stop2Done := make(chan struct{})
+		go func() {
+			w.Stop()
+			close(stop1Done)
+		}()
+		select {
+		case <-mon.started:
+		case <-time.After(2 * time.Second):
+			close(mon.unblock)
+			t.Fatal("timed out waiting for mon.Close() to start")
+		}
+		go func() {
+			w.Stop()
+			close(stop2Done)
+		}()
+
+		select {
+		case <-stop2Done:
+			close(mon.unblock)
+			t.Fatal("second Stop() returned before loop finished Close()")
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		close(mon.unblock)
+		for name, ch := range map[string]chan struct{}{"stop1": stop1Done, "stop2": stop2Done} {
+			select {
+			case <-ch:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not return after unblocking Close()", name)
+			}
+		}
+	})
+}
+
+type closeTrackOSMon struct {
+	closed *atomic.Bool
+}
+
+func (c *closeTrackOSMon) Events() <-chan struct{} { return nil }
+func (c *closeTrackOSMon) Close() error {
+	c.closed.Store(true)
+	return nil
+}
