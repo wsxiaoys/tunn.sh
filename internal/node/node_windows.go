@@ -3,9 +3,13 @@
 package node
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+
+	"golang.org/x/sys/windows"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/usersvc"
@@ -19,6 +23,32 @@ var winExecExit = os.Exit
 // winExecStart starts the detached replacement process on Windows self-upgrade.
 // Overridden in tests so they can inspect the constructed *exec.Cmd.
 var winExecStart = func(cmd *exec.Cmd) error { return cmd.Start() }
+
+var (
+	upgradeJobDisarmMu sync.Mutex
+	upgradeJobDisarmFn func()
+)
+
+// SetUpgradeJobDisarm registers a process-level callback invoked only if
+// spawning a detached self-upgrade replacement with CREATE_BREAKAWAY_FROM_JOB
+// fails with ERROR_ACCESS_DENIED (strict outer host Job Object). The callback
+// clears JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on the daemon's own Job Object
+// (after managed children have already been reaped) before retrying without
+// CREATE_BREAKAWAY_FROM_JOB.
+func SetUpgradeJobDisarm(fn func()) {
+	upgradeJobDisarmMu.Lock()
+	upgradeJobDisarmFn = fn
+	upgradeJobDisarmMu.Unlock()
+}
+
+func disarmUpgradeJob() {
+	upgradeJobDisarmMu.Lock()
+	fn := upgradeJobDisarmFn
+	upgradeJobDisarmMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
 
 // defaultExecSelf replaces the running Windows daemon after selfupdate has
 // swapped tunn.exe via .old rename (Windows has no in-place exec(2)):
@@ -58,9 +88,23 @@ func defaultExecSelf(argv0 string, argv []string, envv []string) error {
 		args = append(args, "--log", daemonLogPath(stateDir))
 	}
 	cmd := detachedDaemonCmd(argv0, args, envv)
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_BREAKAWAY_FROM_JOB
 	if err := winExecStart(cmd); err != nil {
-		reacquireHeldDaemonLock(releasedLock)
-		return err
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			// An outer host/CI Job Object forbids breakaway. Disarm our own
+			// kill-on-close Job Object (managed children have already been
+			// reaped) so os.Exit(0) does not terminate the replacement, then
+			// retry once without CREATE_BREAKAWAY_FROM_JOB.
+			disarmUpgradeJob()
+			fallback := detachedDaemonCmd(argv0, args, envv)
+			if ferr := winExecStart(fallback); ferr != nil {
+				reacquireHeldDaemonLock(releasedLock)
+				return ferr
+			}
+		} else {
+			reacquireHeldDaemonLock(releasedLock)
+			return err
+		}
 	}
 	winExecExit(0)
 	return nil

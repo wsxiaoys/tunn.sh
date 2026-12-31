@@ -126,10 +126,14 @@ type daemonSupervisor struct {
 	// Diagnostic ping handler (available even when Device is stopped).
 	pingRT *upRuntime
 
-	// Serializes prefs.json read-modify-write operations across LocalAPI handlers.
+	// Serializes prefs.json read-modify-write operations across LocalAPI handlers
+	// and protects the last-known-good prefs snapshot used when a runtime
+	// prefs.Load hits a transient OS/AV sharing lock.
 	// Leaf lock: never acquire subsystem locks (nodeOpMu/nodeMu/devOpMu/devMu/
 	// exposeOpMu/exposeSup.mu) while holding prefsMu.
-	prefsMu sync.Mutex
+	prefsMu      sync.Mutex
+	lastPrefs    prefs.Prefs
+	hasLastPrefs bool
 
 	// Node subsystem state. Lock order: nodeOpMu -> nodeMu / prefsMu.
 	nodeOpMu     sync.Mutex
@@ -281,6 +285,18 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	}
 	defer closeLog()
 
+	// Load startup prefs with a bounded retry for transient Windows AV/sharing
+	// locks before failing closed, and seed d.lastPrefs atomically before any
+	// subsystem, roomInfoCache, or HTTP listener starts.
+	startupPrefs, err := loadStartupPrefs(ctx, env.DataDir())
+	if err != nil {
+		fmt.Fprintf(stderr, "tunn.sh: _daemon: load prefs: %v\n", err)
+		if fileOut != nil {
+			fmt.Fprintf(fileOut, "tunn.sh: _daemon: load prefs: %v\n", err)
+		}
+		return exitErr
+	}
+
 	sockPath := ""
 	if cfg.Mode == daemonModeUnified {
 		sockPath = daemonSockPath()
@@ -307,6 +323,8 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		exposeLog:    ring.TaggedWriter(logSourceExpose, fileOut),
 		sockPath:     sockPath,
 		binarySHA256: binarySHA256,
+		lastPrefs:    startupPrefs,
+		hasLastPrefs: true,
 		signalOpener: node.NewSignalOpener(),
 		sigGrace:     newResumeGraceSignal(stderr),
 	}
@@ -393,10 +411,9 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	case daemonModeForegroundNode:
 		wantNode = true
 	default:
-		p, _ := prefs.Load(env.DataDir())
-		wantNode = p.Node.Enabled
-		wantDevice = p.Device.Enabled
-		initExpose = p.Expose
+		wantNode = startupPrefs.Node.Enabled
+		wantDevice = startupPrefs.Device.Enabled
+		initExpose = startupPrefs.Expose
 		if !wantNode && !wantDevice && len(initExpose) == 0 {
 			wantNode = true
 			backfillNodePrefs = true
@@ -688,8 +705,76 @@ func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC boo
 	_, _, _ = d.stopDevice(restorePAC, false)
 }
 
+var (
+	prefsLoadFn          = prefs.Load
+	startupPrefsWaitMax  = 1500 * time.Millisecond
+	startupPrefsWaitStep = 100 * time.Millisecond
+)
+
+// loadStartupPrefs loads prefs.json at daemon startup with a brief bounded
+// retry so transient Windows AV/backup sharing locks succeed without bouncing
+// the OS service, while persistent read/permission errors fail closed.
+// prefs.Load already returns (Default(), nil) for os.ErrNotExist and
+// quarantines corrupt/BOM JSON cleanly.
+func loadStartupPrefs(ctx context.Context, dataDir string) (prefs.Prefs, error) {
+	p, err := prefsLoadFn(dataDir)
+	if err == nil {
+		return p, nil
+	}
+	deadline := time.Now().Add(startupPrefsWaitMax)
+	for err != nil && time.Now().Before(deadline) {
+		if ctx != nil && ctx.Err() != nil {
+			return prefs.Prefs{}, ctx.Err()
+		}
+		step := startupPrefsWaitStep
+		if rem := time.Until(deadline); rem < step {
+			step = rem
+		}
+		if step > 0 {
+			timer := time.NewTimer(step)
+			if ctx != nil {
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return prefs.Prefs{}, ctx.Err()
+				case <-timer.C:
+				}
+			} else {
+				<-timer.C
+			}
+		}
+		p, err = prefsLoadFn(dataDir)
+	}
+	return p, err
+}
+
+// loadPrefsOrCached reads prefs.json and refreshes the last-known-good cache;
+// if reading fails (e.g. transient Windows AV exclusive lock), it logs a
+// warning and preserves the cached snapshot instead of silently resetting to
+// public defaults.
+func (d *daemonSupervisor) loadPrefsOrCached() prefs.Prefs {
+	p, err := prefsLoadFn(env.DataDir())
+	if err == nil {
+		d.prefsMu.Lock()
+		d.lastPrefs = p
+		d.hasLastPrefs = true
+		d.prefsMu.Unlock()
+		return p
+	}
+	d.prefsMu.Lock()
+	cached, ok := d.lastPrefs, d.hasLastPrefs
+	d.prefsMu.Unlock()
+	if d.panelLog != nil {
+		fmt.Fprintf(d.panelLog, "warning: prefs load failed (%v); using last-known-good prefs\n", err)
+	}
+	if ok {
+		return cached
+	}
+	return prefs.Default()
+}
+
 func (d *daemonSupervisor) effectiveRelay() string {
-	p, _ := prefs.Load(env.DataDir())
+	p := d.loadPrefsOrCached()
 	if d.cfg.RelaySet && strings.TrimSpace(d.cfg.RelayOverride) != "" {
 		return strings.TrimSpace(d.cfg.RelayOverride)
 	}
@@ -706,7 +791,7 @@ func (d *daemonSupervisor) effectivePanelPort() int {
 	if d.cfg.PanelPortSet && d.cfg.PanelPortOverride >= 1 && d.cfg.PanelPortOverride <= 65534 {
 		return d.cfg.PanelPortOverride
 	}
-	p, _ := prefs.Load(env.DataDir())
+	p := d.loadPrefsOrCached()
 	if p.PanelPort >= 1 && p.PanelPort <= 65534 {
 		return p.PanelPort
 	}
@@ -771,7 +856,7 @@ func (d *daemonSupervisor) upgradeSpec(cfg node.Config, bin string) usersvc.Spec
 }
 
 func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool, nodeCtx context.Context) node.Config {
-	p, _ := prefs.Load(env.DataDir())
+	p := d.loadPrefsOrCached()
 	relay := p.EffectiveRelay()
 	shell := p.Node.Shell
 	noRelay := !p.Node.PeerRelay
@@ -852,7 +937,7 @@ func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 		}
 	}
 	if refreshSSH {
-		if p, _ := prefs.Load(env.DataDir()); p.SSHConfig {
+		if p := d.loadPrefsOrCached(); p.SSHConfig {
 			freshEnroll := applyOverrides && (d.cfg.NoSSHIdentitySet || d.cfg.HasLocalDeviceSet)
 			var sshErr error
 			if !freshEnroll && node.IsDefaultSSH(cfg.SSH) {
@@ -1052,7 +1137,7 @@ func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
 		return exitAddr, nil
 	}
 
-	initialPrefs, _ := prefs.Load(env.DataDir())
+	initialPrefs := d.loadPrefsOrCached()
 	relay := d.effectiveRelay()
 	actualPort := d.panelPort
 	actualAddr := d.panelAddr
@@ -1521,7 +1606,11 @@ func (d *daemonSupervisor) handlePing(w http.ResponseWriter, r *http.Request) {
 func (d *daemonSupervisor) updatePrefs(mutate func(*prefs.Prefs) error) error {
 	d.prefsMu.Lock()
 	defer d.prefsMu.Unlock()
-	_, err := prefs.Update(env.DataDir(), mutate)
+	updated, err := prefs.Update(env.DataDir(), mutate)
+	if err == nil {
+		d.lastPrefs = updated
+		d.hasLastPrefs = true
+	}
 	return err
 }
 

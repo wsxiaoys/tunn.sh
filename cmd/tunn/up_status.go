@@ -32,16 +32,17 @@ func isHeadlessEnv() bool {
 }
 
 func openBrowser(rawURL string) error {
-	var cmd *exec.Cmd
-	switch appDeps.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", rawURL)
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
-	default:
-		cmd = exec.Command("xdg-open", rawURL)
+	build := func() *exec.Cmd {
+		switch appDeps.GOOS {
+		case "darwin":
+			return exec.Command("open", rawURL)
+		case "windows":
+			return exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+		default:
+			return exec.Command("xdg-open", rawURL)
+		}
 	}
-	return cmd.Start()
+	return startDetachedBrowser(build)
 }
 
 // ── probing & status ────────────────────────────────────────────────────────
