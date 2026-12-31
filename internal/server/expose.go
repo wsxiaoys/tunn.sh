@@ -91,11 +91,6 @@ func nextExposeOriginPort() uint32 {
 	return 10000 + (exposeOriginPort.Add(1) % 50000)
 }
 
-func normalizeExposeDomain(raw string) string {
-	d := strings.ToLower(strings.TrimSpace(raw))
-	return strings.Trim(d, ".")
-}
-
 // RFC 4254 Section 7.1 global request payloads for tcpip-forward and
 // cancel-tcpip-forward.
 type tcpipForwardRequest struct {

@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,10 +29,6 @@ const exposeInterEdgeResponseHeaderTimeout = 35 * time.Second
 var exposeInterEdgeOpenTimeout = interedge.OpenTimeout
 
 var errExposeRemoteNotFound = errors.New("expose: remote route not found")
-
-func normalizeExposeDomain(raw string) string {
-	return strings.Trim(strings.ToLower(strings.TrimSpace(raw)), ".")
-}
 
 func (s *Server) serveExpose(w http.ResponseWriter, r *http.Request, label string) {
 	if s.cfg.Expose == nil {

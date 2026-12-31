@@ -9,8 +9,6 @@ import (
 	"tunn.sh/internal/pair"
 )
 
-const crockfordAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-
 // handleKeylessSession handles SSH connections that fell back to zero-prompt
 // keyboard-interactive auth (sess.PublicKey() == nil). It never touches the
 // room store, pairing registry, OIDC enrollment, exec upstreams, callers, or
@@ -101,20 +99,8 @@ func (s *Server) cmdKeylessInstall(sess ssh.Session, args []string) int {
 	return 0
 }
 
-func isCrockfordInviteCode(s string) bool {
-	if len(s) != 10 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if strings.IndexByte(crockfordAlphabet, s[i]) < 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func formatConnectCode(code string) string {
-	if isCrockfordInviteCode(code) {
+	if pair.IsNormalizedCode(code) {
 		return pair.GroupCode(code)
 	}
 	return code

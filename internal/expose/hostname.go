@@ -58,6 +58,12 @@ func (e *ConflictError) Error() string {
 
 func (e *ConflictError) Unwrap() error { return ErrConflict }
 
+// NormalizeDomain normalizes a configured public expose domain: trims
+// surrounding whitespace, lowercases it, and strips leading and trailing dots.
+func NormalizeDomain(raw string) string {
+	return strings.Trim(strings.ToLower(strings.TrimSpace(raw)), ".")
+}
+
 // ValidateName normalizes a required bind name to lowercase and checks that it
 // is a valid DNS label of 1..MaxNameLen (54) chars ([a-z0-9-], no leading or
 // trailing -).

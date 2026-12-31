@@ -22,6 +22,7 @@ import (
 	"syscall"
 
 	"tunn.sh/internal/buildinfo"
+	"tunn.sh/internal/expose"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/server"
 )
@@ -159,7 +160,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		NodeRate:         *nodeRate,
 		STUNAddr:         *stunAddr,
 		MetricsAddr:      *metricsAddr,
-		ExposeDomain:     strings.Trim(strings.ToLower(strings.TrimSpace(*exposeDomain)), "."),
+		ExposeDomain:     expose.NormalizeDomain(*exposeDomain),
 	}, nil
 }
 
@@ -358,75 +359,34 @@ func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) 
 		if len(val) == 0 {
 			return nil, fmt.Errorf("--exec-upstreams: %q: empty value", user)
 		}
+		var spec server.ExecUpstreamSpec
 		switch val[0] {
 		case '"':
 			var u string
 			if err := json.Unmarshal(val, &u); err != nil {
 				return nil, fmt.Errorf("--exec-upstreams: %q: invalid URL string: %w", user, err)
 			}
-			if u == "" {
-				return nil, fmt.Errorf("--exec-upstreams: %q: url is required", user)
-			}
-			out[user] = server.ExecUpstreamSpec{
+			spec = server.ExecUpstreamSpec{
 				URL:  u,
 				Caps: []string{server.ExecCapOIDC, server.ExecCapTouch},
 			}
 		case '{':
-			var obj struct {
-				URL    string   `json:"url"`
-				Caps   []string `json:"caps"`
-				Issuer string   `json:"issuer"`
-			}
 			dec := json.NewDecoder(bytes.NewReader(val))
 			dec.DisallowUnknownFields()
-			if err := dec.Decode(&obj); err != nil {
+			if err := dec.Decode(&spec); err != nil {
 				return nil, fmt.Errorf("--exec-upstreams: %q: %w", user, err)
 			}
 			if err := dec.Decode(&struct{}{}); err != io.EOF {
 				return nil, fmt.Errorf("--exec-upstreams: %q: unexpected trailing data", user)
 			}
-			if obj.URL == "" {
-				return nil, fmt.Errorf("--exec-upstreams: %q: url is required", user)
-			}
-			var seen map[string]bool
-			if len(obj.Caps) == 0 {
-				obj.Caps = nil
-			} else {
-				seen = make(map[string]bool, len(obj.Caps))
-				for _, c := range obj.Caps {
-					switch c {
-					case server.ExecCapTouch, server.ExecCapAmp, server.ExecCapOIDC:
-					default:
-						return nil, fmt.Errorf("--exec-upstreams: %q: unknown cap %q", user, c)
-					}
-					if seen[c] {
-						return nil, fmt.Errorf("--exec-upstreams: %q: duplicate cap %q", user, c)
-					}
-					seen[c] = true
-				}
-				if seen[server.ExecCapTouch] && !seen[server.ExecCapOIDC] {
-					return nil, fmt.Errorf("--exec-upstreams: %q: cap %q requires cap %q", user, server.ExecCapTouch, server.ExecCapOIDC)
-				}
-			}
-			var issuer string
-			if strings.TrimSpace(obj.Issuer) != "" {
-				if !seen[server.ExecCapOIDC] {
-					return nil, fmt.Errorf("--exec-upstreams: %q: issuer requires cap %q", user, server.ExecCapOIDC)
-				}
-				var err error
-				issuer, err = server.ValidateOIDCIssuer(obj.Issuer)
-				if err != nil {
-					return nil, fmt.Errorf("--exec-upstreams: %q: %w", user, err)
-				}
-			}
-			out[user] = server.ExecUpstreamSpec{
-				URL:    obj.URL,
-				Caps:   obj.Caps,
-				Issuer: issuer,
-			}
 		default:
 			return nil, fmt.Errorf("--exec-upstreams: %q: expected URL string or object", user)
 		}
+		normSpec, err := server.ValidateExecUpstream(user, spec)
+		if err != nil {
+			return nil, fmt.Errorf("--exec-upstreams: %q: %w", user, err)
+		}
+		out[user] = normSpec
 	}
 	return out, nil
 }

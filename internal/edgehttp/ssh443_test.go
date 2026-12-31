@@ -24,6 +24,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/relayproto"
 	"tunn.sh/internal/store"
 )
 
@@ -44,7 +45,7 @@ func signer(t *testing.T) gossh.Signer {
 // authHeader signs r's upgrade message with s and returns the X-Tunn-Auth value.
 func authHeader(t *testing.T, s gossh.Signer, r *http.Request, ts string) string {
 	t.Helper()
-	sig, err := s.Sign(rand.Reader, []byte(sshAuthMessage(r, ts)))
+	sig, err := s.Sign(rand.Reader, []byte(relayproto.SSHAuthMessage(r.Method, r.URL.Path, r.Host, ts)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,12 +230,12 @@ func TestSSHUpgradeAuth(t *testing.T) {
 	ts := func(d time.Duration) string { return strconv.FormatInt(now+int64(d/time.Second), 10) }
 	signed := func(sg gossh.Signer, when string) *http.Request {
 		r := upgradeRequest()
-		r.Header.Set(sshAuthHeader, authHeader(t, sg, r, when))
+		r.Header.Set(relayproto.SSHAuthHeader, authHeader(t, sg, r, when))
 		return r
 	}
 	header := func(pub gossh.PublicKey, when, sigB64 string) *http.Request {
 		r := upgradeRequest()
-		r.Header.Set(sshAuthHeader, base64.RawURLEncoding.EncodeToString(pub.Marshal())+"."+when+"."+sigB64)
+		r.Header.Set(relayproto.SSHAuthHeader, base64.RawURLEncoding.EncodeToString(pub.Marshal())+"."+when+"."+sigB64)
 		return r
 	}
 
@@ -258,11 +259,11 @@ func TestSSHUpgradeAuth(t *testing.T) {
 				t.Fatal("rsa signer does not implement AlgorithmSigner")
 			}
 			when := ts(0)
-			sig, err := as.SignWithAlgorithm(rand.Reader, []byte(sshAuthMessage(r, when)), gossh.KeyAlgoRSASHA256)
+			sig, err := as.SignWithAlgorithm(rand.Reader, []byte(relayproto.SSHAuthMessage(r.Method, r.URL.Path, r.Host, when)), gossh.KeyAlgoRSASHA256)
 			if err != nil {
 				t.Fatal(err)
 			}
-			r.Header.Set(sshAuthHeader, base64.RawURLEncoding.EncodeToString(rsaMember.PublicKey().Marshal())+"."+when+"."+
+			r.Header.Set(relayproto.SSHAuthHeader, base64.RawURLEncoding.EncodeToString(rsaMember.PublicKey().Marshal())+"."+when+"."+
 				base64.RawURLEncoding.EncodeToString(gossh.Marshal(sig)))
 			return r
 		}(), true},
@@ -287,12 +288,12 @@ func TestSSHUpgradeAuth(t *testing.T) {
 		{"missing header", upgradeRequest(), false},
 		{"missing parts", func() *http.Request {
 			r := upgradeRequest()
-			r.Header.Set(sshAuthHeader, "abc.def")
+			r.Header.Set(relayproto.SSHAuthHeader, "abc.def")
 			return r
 		}(), false},
 		{"bad base64", func() *http.Request {
 			r := upgradeRequest()
-			r.Header.Set(sshAuthHeader, "!!.123.!!")
+			r.Header.Set(relayproto.SSHAuthHeader, "!!.123.!!")
 			return r
 		}(), false},
 		{"bad timestamp", header(admin.PublicKey(), "later",
@@ -404,7 +405,7 @@ func TestSSHUpgradeSplice(t *testing.T) {
 	r := upgradeRequest()
 	c, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
 		Host:       "tunn.sh",
-		HTTPHeader: http.Header{sshAuthHeader: {authHeader(t, admin, r, strconv.FormatInt(time.Now().Unix(), 10))}},
+		HTTPHeader: http.Header{relayproto.SSHAuthHeader: {authHeader(t, admin, r, strconv.FormatInt(time.Now().Unix(), 10))}},
 	})
 	if err != nil {
 		t.Fatalf("dial: %v (resp %v)", err, resp)
@@ -570,7 +571,7 @@ func TestSSHUpgradeRemoteAddr(t *testing.T) {
 
 			r := upgradeRequest()
 			hdr := http.Header{
-				sshAuthHeader: {authHeader(t, admin, r, strconv.FormatInt(time.Now().Unix(), 10))},
+				relayproto.SSHAuthHeader: {authHeader(t, admin, r, strconv.FormatInt(time.Now().Unix(), 10))},
 			}
 			if tc.headerVal != "" {
 				hdr.Set(tc.ipHeader, tc.headerVal)
@@ -660,7 +661,7 @@ func TestSSHUpgradeAuthTimestampBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := strconv.FormatInt(time.Now().Unix()+tc.offset, 10)
 			r := upgradeRequest()
-			r.Header.Set(sshAuthHeader, authHeader(t, admin, r, ts))
+			r.Header.Set(relayproto.SSHAuthHeader, authHeader(t, admin, r, ts))
 			_, got := s.verifyUpgradeAuth(r)
 			if got != tc.want {
 				t.Fatalf("offset=%ds: verifyUpgradeAuth = %v, want %v", tc.offset, got, tc.want)
@@ -710,7 +711,7 @@ func TestSSHUpgradeAuthRejectsRolelessLookupResult(t *testing.T) {
 
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	r := upgradeRequest()
-	r.Header.Set(sshAuthHeader, authHeader(t, ghost, r, ts))
+	r.Header.Set(relayproto.SSHAuthHeader, authHeader(t, ghost, r, ts))
 	if res, ok := srv.verifyUpgradeAuth(r); ok {
 		t.Fatalf("verifyUpgradeAuth accepted roleless LookupResult: %+v", res)
 	}
@@ -723,7 +724,7 @@ func TestSSHUpgradeAuthRejectsRolelessLookupResult(t *testing.T) {
 
 	_, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
 		Host:       "tunn.sh",
-		HTTPHeader: http.Header{sshAuthHeader: {r.Header.Get(sshAuthHeader)}},
+		HTTPHeader: http.Header{relayproto.SSHAuthHeader: {r.Header.Get(relayproto.SSHAuthHeader)}},
 	})
 	if err == nil {
 		t.Fatal("expected roleless upgrade to be rejected, got WebSocket 101")
@@ -755,12 +756,12 @@ func TestSSHUpgradeAuthBindsMethodAndPath(t *testing.T) {
 	postReq := httptest.NewRequest(http.MethodPost, "https://tunn.sh/v1/ssh", nil)
 	postReq.Host = "tunn.sh"
 	wantPostMsg := "tunn.sh-ssh-443\nPOST\n/v1/ssh\ntunn.sh\n" + ts
-	if got := sshAuthMessage(postReq, ts); got != wantPostMsg {
+	if got := relayproto.SSHAuthMessage(postReq.Method, postReq.URL.Path, postReq.Host, ts); got != wantPostMsg {
 		t.Fatalf("sshAuthMessage(POST /v1/ssh) = %q, want %q", got, wantPostMsg)
 	}
 
 	// 2. Signature over canonical POST /v1/ssh succeeds for POST /v1/ssh.
-	postReq.Header.Set(sshAuthHeader, signRawSSHAuthHeader(t, admin, wantPostMsg, ts))
+	postReq.Header.Set(relayproto.SSHAuthHeader, signRawSSHAuthHeader(t, admin, wantPostMsg, ts))
 	if _, ok := s.verifyUpgradeAuth(postReq); !ok {
 		t.Fatal("verifyUpgradeAuth rejected valid canonical POST /v1/ssh signature")
 	}
@@ -770,21 +771,21 @@ func TestSSHUpgradeAuthBindsMethodAndPath(t *testing.T) {
 	getHdr := signRawSSHAuthHeader(t, admin, getMsg, ts)
 
 	rValid := upgradeRequest()
-	rValid.Header.Set(sshAuthHeader, getHdr)
+	rValid.Header.Set(relayproto.SSHAuthHeader, getHdr)
 	if _, ok := s.verifyUpgradeAuth(rValid); !ok {
 		t.Fatal("verifyUpgradeAuth rejected valid GET / signature")
 	}
 
 	rMethodReplay := upgradeRequest()
 	rMethodReplay.Method = http.MethodPost
-	rMethodReplay.Header.Set(sshAuthHeader, getHdr)
+	rMethodReplay.Header.Set(relayproto.SSHAuthHeader, getHdr)
 	if _, ok := s.verifyUpgradeAuth(rMethodReplay); ok {
 		t.Fatal("verifyUpgradeAuth accepted GET / signature replayed on POST /")
 	}
 
 	rPathReplay := upgradeRequest()
 	rPathReplay.URL.Path = "/v1/ssh"
-	rPathReplay.Header.Set(sshAuthHeader, getHdr)
+	rPathReplay.Header.Set(relayproto.SSHAuthHeader, getHdr)
 	if _, ok := s.verifyUpgradeAuth(rPathReplay); ok {
 		t.Fatal("verifyUpgradeAuth accepted GET / signature replayed on GET /v1/ssh")
 	}

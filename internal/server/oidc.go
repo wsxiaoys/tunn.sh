@@ -80,57 +80,43 @@ type oidcVerifiedToken struct {
 	Claims map[string]any
 }
 
+func validateHTTPSOrLoopbackURL(raw, label string, stripTrailingSlash bool) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("%s is empty", label)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s URL %q: %w", label, raw, err)
+	}
+	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return "", fmt.Errorf("invalid %s URL %q", label, raw)
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !isLoopbackHost(u.Hostname()) {
+			return "", fmt.Errorf("invalid %s URL %q: http is only allowed for loopback hosts", label, raw)
+		}
+	default:
+		return "", fmt.Errorf("invalid %s URL %q: scheme must be https", label, raw)
+	}
+	if stripTrailingSlash {
+		u.Path = strings.TrimRight(u.Path, "/")
+		u.RawPath = ""
+	}
+	return u.String(), nil
+}
+
 // ValidateOIDCIssuer validates an OIDC issuer URL: https:// (or http:// only
 // for loopback hosts) with a non-empty host and no userinfo, query, or
 // fragment. Any trailing slash is stripped to produce a canonical issuer value.
 func ValidateOIDCIssuer(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", errors.New("issuer is empty")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "", fmt.Errorf("invalid issuer URL %q: %w", raw, err)
-	}
-	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
-		return "", fmt.Errorf("invalid issuer URL %q", raw)
-	}
-	switch u.Scheme {
-	case "https":
-	case "http":
-		if !isLoopbackHost(u.Hostname()) {
-			return "", fmt.Errorf("invalid issuer URL %q: http is only allowed for loopback hosts", raw)
-		}
-	default:
-		return "", fmt.Errorf("invalid issuer URL %q: scheme must be https", raw)
-	}
-	u.Path = strings.TrimRight(u.Path, "/")
-	u.RawPath = ""
-	return u.String(), nil
+	return validateHTTPSOrLoopbackURL(raw, "issuer", true)
 }
 
 func validateOIDCJWKSURI(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", errors.New("jwks_uri is empty")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "", fmt.Errorf("invalid jwks_uri URL %q: %w", raw, err)
-	}
-	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
-		return "", fmt.Errorf("invalid jwks_uri URL %q", raw)
-	}
-	switch u.Scheme {
-	case "https":
-	case "http":
-		if !isLoopbackHost(u.Hostname()) {
-			return "", fmt.Errorf("invalid jwks_uri URL %q: http is only allowed for loopback hosts", raw)
-		}
-	default:
-		return "", fmt.Errorf("invalid jwks_uri URL %q: scheme must be https", raw)
-	}
-	return u.String(), nil
+	return validateHTTPSOrLoopbackURL(raw, "jwks_uri", false)
 }
 
 func isReservedOIDCClaim(k string) bool {
@@ -140,6 +126,19 @@ func isReservedOIDCClaim(k string) bool {
 	default:
 		return false
 	}
+}
+
+func validateOIDCClaimKey(k string) error {
+	if k == "" {
+		return errors.New("claim key must be non-empty")
+	}
+	if strings.ContainsAny(k, " \t\r\n") {
+		return fmt.Errorf("claim key %q must not contain whitespace", k)
+	}
+	if isReservedOIDCClaim(k) {
+		return fmt.Errorf("claim %q is reserved and cannot be used in an OIDC rule", k)
+	}
+	return nil
 }
 
 func formatOIDCTTL(d time.Duration) string {
@@ -169,14 +168,8 @@ func parseExternalOIDCIssuer(rawIssuer string, spec ExternalOIDCIssuerSpec) (oid
 		reqClaims = make([]string, 0, len(spec.RequiredClaims))
 		for _, raw := range spec.RequiredClaims {
 			c := strings.TrimSpace(raw)
-			if c == "" {
-				return oidcIssuer{}, fmt.Errorf("issuer %q: required_claims contains an empty claim", canon)
-			}
-			if strings.ContainsAny(c, " \t\r\n") {
-				return oidcIssuer{}, fmt.Errorf("issuer %q: required_claims %q must not contain whitespace", canon, c)
-			}
-			if isReservedOIDCClaim(c) {
-				return oidcIssuer{}, fmt.Errorf("issuer %q: required_claims cannot include reserved JWT claim %q", canon, c)
+			if err := validateOIDCClaimKey(c); err != nil {
+				return oidcIssuer{}, fmt.Errorf("issuer %q: required_claims: %w", canon, err)
 			}
 			if seen[c] {
 				return oidcIssuer{}, fmt.Errorf("issuer %q: duplicate required_claims entry %q", canon, c)
@@ -791,11 +784,11 @@ func ruleMeetsIssuerPolicy(rule store.OIDCRule, iss oidcIssuer) error {
 		return fmt.Errorf("external OIDC issuer %s requires at least one claim", iss.issuer)
 	}
 	for k, v := range rule.Claims {
-		if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
-			return fmt.Errorf("OIDC rule claim %q must have a non-empty key and value", k)
+		if err := validateOIDCClaimKey(k); err != nil {
+			return err
 		}
-		if isReservedOIDCClaim(k) {
-			return fmt.Errorf("claim %q is reserved and cannot be used in an OIDC rule", k)
+		if strings.TrimSpace(v) == "" {
+			return fmt.Errorf("OIDC rule claim %q must have a non-empty value", k)
 		}
 	}
 	for _, req := range iss.requiredClaims {

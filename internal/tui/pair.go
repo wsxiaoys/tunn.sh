@@ -148,6 +148,7 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if node {
 				nd, err := m.mesh.EnrollNode(m.roomID, c.Key, store.EnrollNodeOptions{
 					Name:       c.Label,
+					HostKey:    c.HostKey,
 					Restricted: m.inviteRestricted,
 				})
 				name = nd.Name

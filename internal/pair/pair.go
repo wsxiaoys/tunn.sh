@@ -97,31 +97,27 @@ const (
 	StateCanceled = "canceled"
 )
 
-// isCrockfordCode reports whether s, after stripping dashes and spaces, is
-// exactly codeLen Crockford base32 characters (case-insensitive).
-func isCrockfordCode(s string) bool {
-	n := 0
-	for _, r := range s {
-		if r == '-' || unicode.IsSpace(r) {
-			continue
-		}
-		if r >= 'a' && r <= 'z' {
-			r = r - 'a' + 'A'
-		}
-		if !strings.ContainsRune(crockford, r) {
+// IsNormalizedCode reports whether s is a canonical (already normalized)
+// invite code: exactly codeLen uppercase Crockford base32 characters with no
+// dashes or spaces.
+func IsNormalizedCode(s string) bool {
+	if len(s) != codeLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if strings.IndexByte(crockford, s[i]) < 0 {
 			return false
 		}
-		n++
 	}
-	return n == codeLen
+	return true
 }
 
 // normalizeSecret canonicalizes a node invite code (10 Crockford chars,
 // forgiving of case/dashes/spaces) while leaving case-sensitive device secrets
 // untouched.
 func normalizeSecret(secret string) string {
-	if isCrockfordCode(secret) {
-		return NormalizeCode(secret)
+	if norm := NormalizeCode(secret); IsNormalizedCode(norm) {
+		return norm
 	}
 	return secret
 }
@@ -196,6 +192,7 @@ func New() *Registry {
 type Claim struct {
 	Kind        Kind   `json:"kind"`
 	Key         string `json:"key"` // public key, authorized_keys form
+	HostKey     string `json:"host_key,omitempty"`
 	Fingerprint string `json:"fingerprint"`
 	Label       string `json:"label"` // suggested name, e.g. "chrome-macos"
 }

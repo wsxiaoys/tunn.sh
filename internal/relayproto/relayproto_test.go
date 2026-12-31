@@ -92,3 +92,19 @@ func TestSignInVectors(t *testing.T) {
 		t.Fatal("ed25519.Verify accepted wrong origin")
 	}
 }
+
+func TestSSHAuthMessage(t *testing.T) {
+	t.Parallel()
+	if SSHAuthHeader != "X-Tunn-Auth" {
+		t.Fatalf("SSHAuthHeader = %q, want X-Tunn-Auth", SSHAuthHeader)
+	}
+	if SSHAuthDomain != "tunn.sh-ssh-443" {
+		t.Fatalf("SSHAuthDomain = %q, want tunn.sh-ssh-443", SSHAuthDomain)
+	}
+	if got, want := SSHAuthMessage("GET", "/", "tunn.sh", "1700000000"), "tunn.sh-ssh-443\nGET\n/\ntunn.sh\n1700000000"; got != want {
+		t.Fatalf("SSHAuthMessage(GET /) = %q, want %q", got, want)
+	}
+	if got, want := SSHAuthMessage("POST", "/v1/ssh", "tunn.sh:8443", "1700000001"), "tunn.sh-ssh-443\nPOST\n/v1/ssh\ntunn.sh:8443\n1700000001"; got != want {
+		t.Fatalf("SSHAuthMessage(POST /v1/ssh) = %q, want %q", got, want)
+	}
+}

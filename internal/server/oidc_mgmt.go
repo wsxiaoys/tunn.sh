@@ -258,16 +258,12 @@ func (s *Server) cmdOIDCAdd(sess ssh.Session, res store.LookupResult, ok bool) i
 		}
 		k = strings.TrimSpace(k)
 		v = strings.TrimSpace(v)
-		if k == "" || v == "" {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: invalid --claim %q: claim key and value must be non-empty\n", raw)
+		if err := validateOIDCClaimKey(k); err != nil {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: invalid --claim %q: %v\n", raw, err)
 			return 1
 		}
-		if strings.ContainsAny(k, " \t\r\n") {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: invalid --claim %q: claim key must not contain whitespace\n", raw)
-			return 1
-		}
-		if isReservedOIDCClaim(k) {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: claim %q is reserved and cannot be used in an OIDC rule\n", k)
+		if v == "" {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: invalid --claim %q: claim value must be non-empty\n", raw)
 			return 1
 		}
 		if _, dup := claims[k]; dup {

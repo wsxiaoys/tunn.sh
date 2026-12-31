@@ -1776,3 +1776,57 @@ func TestNodeSleepingTUI(t *testing.T) {
 		t.Errorf("sleeping copyCmd flash = %q, want %q", got, "copied: ssh gamma.tunn")
 	}
 }
+
+func TestInviteNodeAtomicHostKey(t *testing.T) {
+	t.Parallel()
+	m, ms := newTestModel(t, 100, 40)
+	reg := pair.New()
+	m = m.WithPairing(reg, func(s string) string { return "https://app.example/app#t=" + s })
+
+	nodeKey := newKey(t, "")
+	legacyKey := newKey(t, "")
+	if _, err := ms.EnrollNode(m.roomID, legacyKey, store.EnrollNodeOptions{
+		Name:    "legacy-box",
+		HostKey: nodeKey,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	roomBefore, _, _ := ms.Store.Room(m.roomID)
+	m = send(m, keyPress("i"))
+	code := m.link.Secret
+
+	result := make(chan string, 1)
+	pending := make(chan struct{})
+	go func() {
+		_, name, err := reg.Claim(context.Background(), pair.GroupCode(code),
+			pair.Claim{Kind: pair.KindNode, Key: nodeKey, HostKey: nodeKey, Label: "tui-atomic", Fingerprint: "SHA256:tui"},
+			func(string) { close(pending) })
+		if err != nil {
+			name = err.Error()
+		}
+		result <- name
+	}()
+	select {
+	case <-pending:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pending node claim")
+	}
+
+	m = send(m, keyPress("y"))
+	if name := <-result; name != "tui-atomic" {
+		t.Fatalf("approved name = %q, want tui-atomic", name)
+	}
+	roomAfter, _, _ := ms.Store.Room(m.roomID)
+	if roomAfter.Rev != roomBefore.Rev+1 {
+		t.Fatalf("Room.Rev = %d -> %d, want single bump (+1)", roomBefore.Rev, roomAfter.Rev)
+	}
+	wantHK := strings.TrimSpace(nodeKey)
+	if nd, ok := roomAfter.Node("tui-atomic"); !ok || nd.HostKey != wantHK || !nd.Restricted {
+		t.Fatalf("enrolled node = (%+v, %v), want HostKey=%q Restricted=true", nd, ok, wantHK)
+	}
+	// Existing node with matching HostKey must remain untouched (no RotateMatchingHostKey).
+	if _, ok := roomAfter.Node("legacy-box"); !ok {
+		t.Fatal("legacy-box was unexpectedly rotated by TUI invite approval")
+	}
+}

@@ -3,6 +3,7 @@ package pair
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -293,5 +294,52 @@ func TestCreateDeviceSecretNoLeadingDash(t *testing.T) {
 		if base64.RawURLEncoding.EncodeToString(raw) != l.Secret {
 			t.Fatalf("device secret %q: not canonical base64url", l.Secret)
 		}
+	}
+}
+
+func TestIsNormalizedCodeAndClaimHostKeyJSON(t *testing.T) {
+	t.Parallel()
+	for _, valid := range []string{"K7QW29XM4T", "0123456789", NewCode()} {
+		if !IsNormalizedCode(valid) {
+			t.Errorf("IsNormalizedCode(%q) = false, want true", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"k7qw29xm4t",  // lowercase
+		"K7QW2-9XM4T", // hyphenated
+		"K7QW2 9XM4T", // space
+		" K7QW29XM4T", // leading space
+		"K7QW29XM4",   // too short
+		"K7QW29XM4TA", // too long
+		"K7QW29XM4I",  // ambiguous I
+		"K7QW29XM4L",  // ambiguous L
+		"K7QW29XM4O",  // ambiguous O
+		"K7QW29XM4U",  // ambiguous U
+	} {
+		if IsNormalizedCode(invalid) {
+			t.Errorf("IsNormalizedCode(%q) = true, want false", invalid)
+		}
+	}
+
+	// Claim.HostKey marshals with omitempty and round-trips cleanly.
+	noHK, err := json.Marshal(Claim{Kind: KindNode, Key: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(noHK), "host_key") {
+		t.Fatalf("empty HostKey should be omitted: %s", noHK)
+	}
+	withHK := Claim{Kind: KindNode, Key: "k", HostKey: "ssh-ed25519 AAAA", Fingerprint: "SHA256:x", Label: "box"}
+	b, err := json.Marshal(withHK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Claim
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got != withHK {
+		t.Fatalf("Claim JSON round-trip = %+v, want %+v", got, withHK)
 	}
 }

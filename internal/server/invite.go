@@ -216,6 +216,7 @@ func (s *Server) cmdInviteApprove(sess ssh.Session, res store.LookupResult, ok b
 			}
 			nd, err := s.Mesh.EnrollNode(res.Room.ID, c.Key, store.EnrollNodeOptions{
 				Name:       name,
+				HostKey:    c.HostKey,
 				Restricted: restricted,
 			})
 			enrolledName = nd.Name
