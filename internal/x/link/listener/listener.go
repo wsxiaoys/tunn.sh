@@ -7,8 +7,6 @@ package listener
 import (
 	"context"
 	"crypto/ed25519"
-	"encoding/base64"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -448,18 +446,8 @@ func formatSSHAuthorizedEd25519(priv ed25519.PrivateKey) string {
 	if len(priv) != ed25519.PrivateKeySize {
 		return ""
 	}
-	pub, ok := priv.Public().(ed25519.PublicKey)
-	if !ok || len(pub) != ed25519.PublicKeySize {
-		return ""
-	}
-	const keyType = "ssh-ed25519"
-	blob := make([]byte, 4+len(keyType)+4+len(pub))
-	binary.BigEndian.PutUint32(blob[0:4], uint32(len(keyType)))
-	copy(blob[4:4+len(keyType)], keyType)
-	off := 4 + len(keyType)
-	binary.BigEndian.PutUint32(blob[off:off+4], uint32(len(pub)))
-	copy(blob[off+4:], pub)
-	return keyType + " " + base64.StdEncoding.EncodeToString(blob)
+	pub, _ := priv.Public().(ed25519.PublicKey)
+	return link.FormatEd25519HostKey(pub)
 }
 
 // ParseAdvertise parses a TUNN_DIRECT_ADVERTISE override string ("host:port",

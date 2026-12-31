@@ -845,7 +845,7 @@ func TestRelayFirstCarryoverConeCallerSymmetricNode(t *testing.T) {
 		r.token = tok
 		r.resumeMode = true
 
-		pub, err := parseHostKey(node.HostKeyLine)
+		pub, err := link.ParseEd25519HostKey(node.HostKeyLine)
 		if err != nil {
 			t.Fatal(err)
 		}

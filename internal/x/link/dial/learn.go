@@ -103,7 +103,7 @@ func (r *runner) acquire(ctx context.Context) (*winner, <-chan *winner, error) {
 	}
 	if p.hostPub != nil {
 		if r.cfg.OnHostKey != nil && !p.untrustedHostKey {
-			if line := formatHostKey(p.hostPub); line != "" {
+			if line := link.FormatEd25519HostKey(p.hostPub); line != "" {
 				r.cfg.OnHostKey(line)
 			}
 		}
@@ -723,7 +723,7 @@ func (r *runner) startWarmLAN(ctx context.Context, cache *peerCache, key string)
 	if !ok || !usablePeerCacheEntry(e) {
 		return warmStart{}
 	}
-	pub, err := parseHostKey(e.HostKey)
+	pub, err := link.ParseEd25519HostKey(e.HostKey)
 	if err != nil {
 		return warmStart{}
 	}
@@ -841,7 +841,7 @@ func (r *runner) lookupColdEarlyPeer(ctx context.Context, cache *peerCache, key 
 	if !ok || !usablePeerCacheEntry(e) {
 		return peer{}, false
 	}
-	pub, err := parseHostKey(e.HostKey)
+	pub, err := link.ParseEd25519HostKey(e.HostKey)
 	if err != nil {
 		return peer{}, false
 	}
@@ -968,7 +968,7 @@ func (r *runner) finishPunchResp(res punchResult, srflx *link.Candidate, callerC
 		r.warnPunchDenied(err)
 		return peer{}, err
 	}
-	pub, err := parseHostKey(res.resp.HostKey)
+	pub, err := link.ParseEd25519HostKey(res.resp.HostKey)
 	if err != nil {
 		return peer{}, fmt.Errorf("punch host key: %w", err)
 	}

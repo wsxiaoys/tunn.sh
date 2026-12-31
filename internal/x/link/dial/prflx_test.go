@@ -128,7 +128,7 @@ func TestRaceModePrflxAndPunchPong(t *testing.T) {
 	}
 	defer r.shutdownUDP()
 
-	pub, err := parseHostKey(node.HostKeyLine)
+	pub, err := link.ParseEd25519HostKey(node.HostKeyLine)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +200,7 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 	}
 	defer r.shutdownUDP()
 
-	pub, err := parseHostKey(node.HostKeyLine)
+	pub, err := link.ParseEd25519HostKey(node.HostKeyLine)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +285,7 @@ func TestRelayFirstRacePrflxWithoutWan(t *testing.T) {
 	}
 	defer r.shutdownUDP()
 
-	pub, err := parseHostKey(node.HostKeyLine)
+	pub, err := link.ParseEd25519HostKey(node.HostKeyLine)
 	if err != nil {
 		t.Fatal(err)
 	}

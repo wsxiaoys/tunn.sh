@@ -689,19 +689,19 @@ func TestFormatHostKeyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	line := formatHostKey(pub)
+	line := link.FormatEd25519HostKey(pub)
 	if !strings.HasPrefix(line, "ssh-ed25519 ") {
 		t.Fatalf("formatHostKey = %q, want ssh-ed25519 prefix", line)
 	}
-	got, err := parseHostKey(line)
+	got, err := link.ParseEd25519HostKey(line)
 	if err != nil {
-		t.Fatalf("parseHostKey(%q): %v", line, err)
+		t.Fatalf("link.ParseEd25519HostKey(%q): %v", line, err)
 	}
 	if !got.Equal(pub) {
 		t.Fatalf("round-trip mismatch: got %x, want %x", got, pub)
 	}
-	if bad := formatHostKey(ed25519.PublicKey{1, 2, 3}); bad != "" {
-		t.Errorf("formatHostKey(short) = %q, want empty", bad)
+	if bad := link.FormatEd25519HostKey(ed25519.PublicKey{1, 2, 3}); bad != "" {
+		t.Errorf("link.FormatEd25519HostKey(short) = %q, want empty", bad)
 	}
 }
 
@@ -747,7 +747,7 @@ func TestOnHostKeyWarmPeerCache(t *testing.T) {
 	_, _ = rand.Read(ticketKey[:])
 	sim := startWarmSim(t, key, ticketKey, echoBackend)
 
-	wantKey := formatHostKey(key.Public().(ed25519.PublicKey))
+	wantKey := link.FormatEd25519HostKey(key.Public().(ed25519.PublicKey))
 	resp := punchRespJSON(wantKey, "host", "127.0.0.1", sim.port)
 	cache := newMemCacheStore()
 
@@ -836,7 +836,7 @@ func TestOnHostKeyNotFiredWhenPunchHasNoKey(t *testing.T) {
 func TestOnHostKeyNotFiredForUntrustedMDNS(t *testing.T) {
 	t.Parallel()
 	node := startTestNode(t, testHostKey(t), "", echoBackend)
-	pub, err := parseHostKey(node.HostKeyLine)
+	pub, err := link.ParseEd25519HostKey(node.HostKeyLine)
 	if err != nil {
 		t.Fatalf("parseHostKey: %v", err)
 	}

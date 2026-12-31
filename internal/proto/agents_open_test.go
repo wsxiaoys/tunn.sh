@@ -14,6 +14,8 @@ import (
 	"golang.org/x/crypto/nacl/box"
 	"golang.org/x/crypto/nacl/secretbox"
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/x/link"
 )
 
 func sealRawAgentsPlaintext(
@@ -470,15 +472,15 @@ func TestBehaviorVectorsFixtureProtoConsistency(t *testing.T) {
 		}
 	}
 
-	// Verify ssh.MarshalAuthorizedKey round-trip matches parseEd25519HostKey.
+	// Verify ssh.MarshalAuthorizedKey round-trip matches link.ParseEd25519HostKey.
 	_, hostPriv := deriveHostIdentity(t, seqBytes(0x01, ed25519.SeedSize))
 	pub := hostPriv.Public().(ed25519.PublicKey)
 	sshPub, err := ssh.NewPublicKey(pub)
 	if err != nil {
 		t.Fatal(err)
 	}
-	parsed, ok := parseEd25519HostKey(string(ssh.MarshalAuthorizedKey(sshPub)))
-	if !ok || !bytes.Equal(parsed, pub) {
-		t.Fatalf("parseEd25519HostKey round-trip failed")
+	parsed, err := link.ParseEd25519HostKey(string(ssh.MarshalAuthorizedKey(sshPub)))
+	if err != nil || !bytes.Equal(parsed, pub) {
+		t.Fatalf("link.ParseEd25519HostKey round-trip failed: err=%v", err)
 	}
 }
