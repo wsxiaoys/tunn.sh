@@ -96,6 +96,111 @@ func TestNAT64ExtractAndSynthesizeAllPrefixLengths(t *testing.T) {
 			if gotV6 != wantV6 {
 				t.Fatalf("Synthesize(%s) = %s, want %s", tc.synthV4, gotV6, wantV6)
 			}
+			gotV4, ok := pfx.ExtractIPv4(gotV6)
+			if !ok || gotV4 != netip.MustParseAddr(tc.synthV4) {
+				t.Fatalf("ExtractIPv4(%s) = (%s, %v), want (%s, true)", gotV6, gotV4, ok, tc.synthV4)
+			}
+		})
+	}
+}
+
+func TestNAT64PrefixExtractIPv4RoundTripAndRejections(t *testing.T) {
+	t.Parallel()
+
+	prefixes := []struct {
+		cidr      string
+		zeroStart int
+	}{
+		{"64:ff9b::/96", 16},
+		{"2001:db8:122:344:ff00::/96", 16}, // non-zero byte 8 inside /96 prefix is valid
+		{"2001:db8:122:344::/64", 13},
+		{"2001:db8:122:300::/56", 12},
+		{"2001:db8:122::/48", 11},
+		{"2001:db8:100::/40", 10},
+		{"2001:db8::/32", 9},
+	}
+	testIPv4s := []string{
+		"192.0.2.33",
+		"192.0.0.170",
+		"192.0.0.171",
+		"0.0.0.0",
+		"255.255.255.255",
+		"127.0.0.1",
+		"198.18.0.1",
+		"10.0.0.2",
+		"203.0.113.42",
+	}
+
+	// Invalid zero receiver always rejects.
+	var zeroPfx NAT64Prefix
+	if v4, ok := zeroPfx.ExtractIPv4(netip.MustParseAddr("64:ff9b::c000:221")); ok {
+		t.Fatalf("zero NAT64Prefix.ExtractIPv4 = (%s, true), want false", v4)
+	}
+
+	for _, tc := range prefixes {
+		t.Run(tc.cidr, func(t *testing.T) {
+			pfx, ok := NewNAT64Prefix(netip.MustParsePrefix(tc.cidr))
+			if !ok {
+				t.Fatalf("NewNAT64Prefix(%s) failed", tc.cidr)
+			}
+
+			// Pure lossless bijection for every IPv4 address.
+			for _, s := range testIPv4s {
+				want := netip.MustParseAddr(s)
+				v6, ok := pfx.Synthesize(want)
+				if !ok {
+					t.Fatalf("Synthesize(%s) failed", want)
+				}
+				got, ok := pfx.ExtractIPv4(v6)
+				if !ok || got != want {
+					t.Fatalf("ExtractIPv4(%s) = (%s, %v), want (%s, true)", v6, got, ok, want)
+				}
+			}
+
+			baseV6, ok := pfx.Synthesize(netip.MustParseAddr("192.0.2.33"))
+			if !ok {
+				t.Fatalf("Synthesize base failed")
+			}
+
+			// Reject invalid, IPv4, 4-in-6, and zoned addresses.
+			if got, ok := pfx.ExtractIPv4(netip.Addr{}); ok {
+				t.Errorf("ExtractIPv4(invalid) = (%s, true), want false", got)
+			}
+			if got, ok := pfx.ExtractIPv4(netip.MustParseAddr("192.0.2.33")); ok {
+				t.Errorf("ExtractIPv4(IPv4) = (%s, true), want false", got)
+			}
+			if got, ok := pfx.ExtractIPv4(netip.MustParseAddr("::ffff:192.0.2.33")); ok {
+				t.Errorf("ExtractIPv4(4-in-6) = (%s, true), want false", got)
+			}
+			if got, ok := pfx.ExtractIPv4(baseV6.WithZone("eth0")); ok {
+				t.Errorf("ExtractIPv4(zoned %s) = (%s, true), want false", baseV6.WithZone("eth0"), got)
+			}
+
+			// Reject out-of-prefix address (flip last bit of prefix).
+			flipped := baseV6.As16()
+			lastPrefixByte := pfx.Prefix().Bits()/8 - 1
+			flipped[lastPrefixByte] ^= 0x01
+			if got, ok := pfx.ExtractIPv4(netip.AddrFrom16(flipped)); ok {
+				t.Errorf("ExtractIPv4(out-of-prefix %s) = (%s, true), want false", netip.AddrFrom16(flipped), got)
+			}
+
+			if pfx.Prefix().Bits() < 96 {
+				// Reject non-zero u-octet (byte 8).
+				badU := baseV6.As16()
+				badU[8] = 0x01
+				if got, ok := pfx.ExtractIPv4(netip.AddrFrom16(badU)); ok {
+					t.Errorf("ExtractIPv4(non-zero u-octet %s) = (%s, true), want false", netip.AddrFrom16(badU), got)
+				}
+
+				// Reject any non-zero suffix byte.
+				for idx := tc.zeroStart; idx < 16; idx++ {
+					badSuf := baseV6.As16()
+					badSuf[idx] = 0x01
+					if got, ok := pfx.ExtractIPv4(netip.AddrFrom16(badSuf)); ok {
+						t.Errorf("ExtractIPv4(non-zero suffix byte %d: %s) = (%s, true), want false", idx, netip.AddrFrom16(badSuf), got)
+					}
+				}
+			}
 		})
 	}
 }

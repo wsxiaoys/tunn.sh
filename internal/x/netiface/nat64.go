@@ -109,6 +109,68 @@ func (p NAT64Prefix) Synthesize(v4 netip.Addr) (netip.Addr, bool) {
 	return netip.AddrFrom16(b), true
 }
 
+// ExtractIPv4 extracts the embedded IPv4 address from a NAT64-synthesized IPv6
+// address under p per RFC 6052 §2.2. It is the exact inverse of Synthesize:
+// ExtractIPv4(Synthesize(v4)) == (v4, true) for every valid IPv4 address.
+//
+// It rejects invalid prefixes, invalid or non-IPv6 addresses, 4-in-6 mapped
+// addresses, zoned addresses, addresses outside p, and (for prefix lengths
+// shorter than /96) non-zero RFC 6052 u-octet (byte 8) or suffix bytes.
+func (p NAT64Prefix) ExtractIPv4(v6 netip.Addr) (netip.Addr, bool) {
+	if !p.IsValid() || !v6.IsValid() || !v6.Is6() || v6.Is4In6() || v6.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	if !p.prefix.Contains(v6) {
+		return netip.Addr{}, false
+	}
+	b := v6.As16()
+	var a4 [4]byte
+	var zeroStart int
+	switch p.prefix.Bits() {
+	case 96:
+		a4 = [4]byte{b[12], b[13], b[14], b[15]}
+		zeroStart = 16
+	case 64:
+		if b[8] != 0 {
+			return netip.Addr{}, false
+		}
+		a4 = [4]byte{b[9], b[10], b[11], b[12]}
+		zeroStart = 13
+	case 56:
+		if b[8] != 0 {
+			return netip.Addr{}, false
+		}
+		a4 = [4]byte{b[7], b[9], b[10], b[11]}
+		zeroStart = 12
+	case 48:
+		if b[8] != 0 {
+			return netip.Addr{}, false
+		}
+		a4 = [4]byte{b[6], b[7], b[9], b[10]}
+		zeroStart = 11
+	case 40:
+		if b[8] != 0 {
+			return netip.Addr{}, false
+		}
+		a4 = [4]byte{b[5], b[6], b[7], b[9]}
+		zeroStart = 10
+	case 32:
+		if b[8] != 0 {
+			return netip.Addr{}, false
+		}
+		a4 = [4]byte{b[4], b[5], b[6], b[7]}
+		zeroStart = 9
+	default:
+		return netip.Addr{}, false
+	}
+	for i := zeroStart; i < 16; i++ {
+		if b[i] != 0 {
+			return netip.Addr{}, false
+		}
+	}
+	return netip.AddrFrom4(a4), true
+}
+
 // ExtractNAT64Prefix extracts a validated RFC 6052 NAT64 prefix from a single
 // IPv6 address synthesized for RFC 7050's well-known IPv4 addresses
 // (192.0.0.170 or 192.0.0.171), such as an ipv4only.arpa AAAA record or a

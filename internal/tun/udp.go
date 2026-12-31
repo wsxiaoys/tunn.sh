@@ -705,10 +705,15 @@ func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
 			}
 
 			sess.fakeMu.Lock()
-			if clientIP, mapped := sess.realToClient[netip.AddrPortFrom(replyIP, replyPort)]; mapped {
-				replyIP = clientIP
-			}
+			clientIP, mapped := sess.realToClient[netip.AddrPortFrom(replyIP, replyPort)]
 			sess.fakeMu.Unlock()
+			if mapped {
+				replyIP = clientIP
+			} else if !sess.key.isV6 && nat64Pfx.IsValid() && replyIP.Is6() {
+				if v4, ok := nat64Pfx.ExtractIPv4(replyIP); ok && netiface.IsPublic(v4) {
+					replyIP = v4
+				}
+			}
 
 			if replyIP.Is6() != sess.key.isV6 {
 				continue
@@ -762,15 +767,14 @@ func (e *Engine) sendDirectUDPPacket(sessCtx context.Context, sess *directUDPSes
 		if wireIP.Is6() != sockIsV6 {
 			return true
 		}
-		if wireIP != pkt.dstIP {
-			sess.fakeMu.Lock()
-			setBoundedMap(sess.realToClient, netip.AddrPortFrom(wireIP, pkt.dstPort), pkt.dstIP, udpSessionMaxMapEntries)
-			sess.fakeMu.Unlock()
-		} else {
-			sess.fakeMu.Lock()
-			delete(sess.realToClient, netip.AddrPortFrom(wireIP, pkt.dstPort))
-			sess.fakeMu.Unlock()
-		}
+		// Non-Fake-IP NAT64 replies are reverse-mapped statelessly via
+		// nat64Pfx.ExtractIPv4 on receive, so never insert them into
+		// realToClient (which is bounded at 256 entries for Fake-IP
+		// mappings). Still clear any stale Fake-IP collision for this
+		// wire endpoint.
+		sess.fakeMu.Lock()
+		delete(sess.realToClient, netip.AddrPortFrom(wireIP, pkt.dstPort))
+		sess.fakeMu.Unlock()
 	}
 
 	dstUDP := net.UDPAddrFromAddrPort(netip.AddrPortFrom(wireIP, pkt.dstPort))
