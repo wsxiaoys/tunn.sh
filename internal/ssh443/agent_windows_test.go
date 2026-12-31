@@ -11,8 +11,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -493,5 +496,225 @@ func TestDiscoverCallerPublicKeysWindowsNamedPipe(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("DiscoverCallerPublicKeys did not return key from Windows named pipe %s (got %d keys)", pipeName, len(keys))
+	}
+}
+
+var (
+	advapi32DLL                    = windows.NewLazySystemDLL("advapi32.dll")
+	procImpersonateNamedPipeClient = advapi32DLL.NewProc("ImpersonateNamedPipeClient")
+	procRevertToSelf               = advapi32DLL.NewProc("RevertToSelf")
+)
+
+// TestDialWindowsNamedPipeSecurityIdentification verifies that
+// dialWindowsNamedPipe passes SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+// so a pipe server can inspect the client's TokenUser SID (required by
+// Win32-OpenSSH openssh-ssh-agent) while being blocked from opening local
+// objects under the caller's security token (ERROR_BAD_IMPERSONATION_LEVEL).
+func TestDialWindowsNamedPipeSecurityIdentification(t *testing.T) {
+	pipeName := testWindowsPipeName(t, "sqos-id")
+	h := createTestNamedPipe(t, pipeName, 1)
+
+	secretPath := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("top-secret"), 0o600); err != nil {
+		_ = windows.CloseHandle(h)
+		t.Fatal(err)
+	}
+	secretPtr, err := windows.UTF16PtrFromString(secretPath)
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		t.Fatal(err)
+	}
+
+	type auditResult struct {
+		level     uint32
+		sid       string
+		createErr error
+		serverErr error
+	}
+	resCh := make(chan auditResult, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		defer func() {
+			_ = windows.DisconnectNamedPipe(h)
+			_ = windows.CloseHandle(h)
+		}()
+
+		if err := connectTestNamedPipe(h, 5000); err != nil {
+			resCh <- auditResult{serverErr: fmt.Errorf("connect: %w", err)}
+			return
+		}
+		// Read one byte before calling ImpersonateNamedPipeClient (required by Win32).
+		ev, err := windows.CreateEvent(nil, 1, 0, nil)
+		if err != nil {
+			resCh <- auditResult{serverErr: fmt.Errorf("CreateEvent: %w", err)}
+			return
+		}
+		defer windows.CloseHandle(ev)
+		var buf [1]byte
+		var n uint32
+		ov := windows.Overlapped{HEvent: ev}
+		err = windows.ReadFile(h, buf[:], &n, &ov)
+		if errors.Is(err, windows.ERROR_IO_PENDING) {
+			if _, werr := windows.WaitForSingleObject(ev, 5000); werr != nil {
+				resCh <- auditResult{serverErr: fmt.Errorf("WaitForSingleObject: %w", werr)}
+				return
+			}
+			err = windows.GetOverlappedResult(h, &ov, &n, false)
+		}
+		if err != nil {
+			resCh <- auditResult{serverErr: fmt.Errorf("ReadFile: %w", err)}
+			return
+		}
+
+		r1, _, e1 := procImpersonateNamedPipeClient.Call(uintptr(h))
+		if r1 == 0 {
+			resCh <- auditResult{serverErr: fmt.Errorf("ImpersonateNamedPipeClient: %w", e1)}
+			return
+		}
+		defer procRevertToSelf.Call()
+
+		var tok windows.Token
+		if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &tok); err != nil {
+			resCh <- auditResult{serverErr: fmt.Errorf("OpenThreadToken: %w", err)}
+			return
+		}
+		defer tok.Close()
+
+		var level uint32
+		var outLen uint32
+		if err := windows.GetTokenInformation(tok, windows.TokenImpersonationLevel, (*byte)(unsafe.Pointer(&level)), uint32(unsafe.Sizeof(level)), &outLen); err != nil {
+			resCh <- auditResult{serverErr: fmt.Errorf("GetTokenInformation(TokenImpersonationLevel): %w", err)}
+			return
+		}
+		tu, err := tok.GetTokenUser()
+		if err != nil {
+			resCh <- auditResult{serverErr: fmt.Errorf("GetTokenUser: %w", err)}
+			return
+		}
+		fh, createErr := windows.CreateFile(
+			secretPtr,
+			windows.GENERIC_READ,
+			windows.FILE_SHARE_READ,
+			nil,
+			windows.OPEN_EXISTING,
+			windows.FILE_ATTRIBUTE_NORMAL,
+			0,
+		)
+		if createErr == nil {
+			_ = windows.CloseHandle(fh)
+		}
+		resCh <- auditResult{
+			level:     level,
+			sid:       tu.User.Sid.String(),
+			createErr: createErr,
+		}
+	}()
+
+	c, err := dialWindowsNamedPipe(context.Background(), pipeName)
+	if err != nil {
+		t.Fatalf("dialWindowsNamedPipe(%s): %v", pipeName, err)
+	}
+	if _, err := c.Write([]byte{'x'}); err != nil {
+		_ = c.Close()
+		t.Fatalf("write to pipe: %v", err)
+	}
+	res := <-resCh
+	_ = c.Close()
+
+	if res.serverErr != nil {
+		t.Fatalf("pipe server audit failed: %v", res.serverErr)
+	}
+	if res.level != windows.SecurityIdentification {
+		t.Fatalf("TokenImpersonationLevel = %d, want %d (SecurityIdentification)", res.level, windows.SecurityIdentification)
+	}
+	if res.sid == "" {
+		t.Fatal("TokenUser SID was empty; openssh-ssh-agent SID verification requires non-empty SID")
+	}
+	if !errors.Is(res.createErr, windows.ERROR_BAD_IMPERSONATION_LEVEL) {
+		t.Fatalf("CreateFile under impersonated token err = %v, want ERROR_BAD_IMPERSONATION_LEVEL", res.createErr)
+	}
+}
+
+// TestDialSSHAgentRejectsInvalidWindowsNamedPipe verifies bare `\\.\pipe\`,
+// whitespace-only suffixes, and `..` traversal paths are rejected instead of
+// opening the NPFS root directory (`\Device\NamedPipe\`).
+func TestDialSSHAgentRejectsInvalidWindowsNamedPipe(t *testing.T) {
+	t.Parallel()
+	for _, bad := range []string{
+		`\\.\pipe\`,
+		`\\?\pipe\`,
+		`\.\pipe\`,
+		`//./pipe/`,
+		`\\.\pipe\   `,
+		`\\.\pipe\..\escape`,
+		`\\.\pipe\sub\..\escape`,
+	} {
+		if rwc, err := dialWindowsNamedPipe(context.Background(), bad); err == nil {
+			_ = rwc.Close()
+			t.Errorf("dialWindowsNamedPipe(%q) unexpectedly succeeded", bad)
+		}
+		if rwc, err := dialSSHAgent(context.Background(), bad); err == nil {
+			_ = rwc.Close()
+			t.Errorf("dialSSHAgent(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+// TestDialSSHAgentWindowsSingleBackslashNamedPipe verifies that single-leading-
+// backslash pipe paths emitted by Win32-OpenSSH `ssh -G` (`\.\pipe\...`) are
+// recognized, canonicalized to `\\.\pipe\...`, and dialed cleanly.
+func TestDialSSHAgentWindowsSingleBackslashNamedPipe(t *testing.T) {
+	pipeName := testWindowsPipeName(t, "single-bs")
+	singleBackslash := strings.TrimPrefix(pipeName, `\`) // `\.\pipe\...`
+	h := createTestNamedPipe(t, pipeName, 1)
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		t.Fatal(err)
+	}
+	wantSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		t.Fatal(err)
+	}
+	kr := agent.NewKeyring()
+	if err := kr.Add(agent.AddedKey{PrivateKey: priv}); err != nil {
+		_ = windows.CloseHandle(h)
+		t.Fatal(err)
+	}
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		if err := connectTestNamedPipe(h, 5000); err != nil {
+			_ = windows.CloseHandle(h)
+			return
+		}
+		f := os.NewFile(uintptr(h), pipeName)
+		defer f.Close()
+		_ = agent.ServeAgent(kr, f)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	signers, cleanup, err := ResolveCallerSigners(ctx, CallerSignerOptions{
+		Relay:    "tunn.sh",
+		UserHome: func() (string, error) { return t.TempDir(), nil },
+		Getenv:   func(string) string { return "" },
+		RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+			return []byte("identityagent " + singleBackslash + "\n"), nil
+		},
+	})
+	if err != nil {
+		<-srvDone
+		t.Fatalf("ResolveCallerSigners(%q): %v", singleBackslash, err)
+	}
+	cleanup()
+	<-srvDone
+
+	if len(signers) != 1 || !bytes.Equal(signers[0].PublicKey().Marshal(), wantSigner.PublicKey().Marshal()) {
+		t.Fatalf("got %d signers for %q, want matching ed25519 key", len(signers), singleBackslash)
 	}
 }

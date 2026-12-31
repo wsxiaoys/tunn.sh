@@ -581,22 +581,48 @@ func TestResolveCallerSignersDefaultFallback(t *testing.T) {
 func TestIsWindowsNamedPipe(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		addr string
-		want bool
+		addr      string
+		wantOK    bool
+		wantCanon string
 	}{
-		{`\\.\pipe\openssh-ssh-agent`, true},
-		{`//./pipe/openssh-ssh-agent`, true},
-		{`\\.\PIPE\OpenSSH-SSH-Agent`, true},
-		{`\\?\pipe\custom`, true},
-		{`//?/pipe/custom`, true},
-		{`C:\Users\u\agent.sock`, false},
-		{`C:/Users/u/agent.sock`, false},
-		{`/tmp/agent.sock`, false},
-		{`\\server\share\pipe`, false},
-		{"", false},
+		{`\\.\pipe\openssh-ssh-agent`, true, `\\.\pipe\openssh-ssh-agent`},
+		{`//./pipe/openssh-ssh-agent`, true, `\\.\pipe\openssh-ssh-agent`},
+		{`\\.\PIPE\OpenSSH-SSH-Agent`, true, `\\.\pipe\OpenSSH-SSH-Agent`},
+		{`\\?\pipe\custom`, true, `\\?\pipe\custom`},
+		{`//?/pipe/custom`, true, `\\?\pipe\custom`},
+		{`\.\pipe\openssh-ssh-agent`, true, `\\.\pipe\openssh-ssh-agent`},
+		{`\?\pipe\custom-agent`, true, `\\?\pipe\custom-agent`},
+		{`/./pipe/openssh-ssh-agent`, true, `\\.\pipe\openssh-ssh-agent`},
+		{`/?/pipe/custom-agent`, true, `\\?\pipe\custom-agent`},
+		{`\\.\pipe\my custom agent`, true, `\\.\pipe\my custom agent`},
+		{`\\.\pipe\sub\agent`, true, `\\.\pipe\sub\agent`},
+		{`\\.\pipe\foo..bar`, true, `\\.\pipe\foo..bar`},
+		{`\\.\pipe\`, false, ""},
+		{`\\?\pipe\`, false, ""},
+		{`\.\pipe\`, false, ""},
+		{`\?\pipe\`, false, ""},
+		{`//./pipe/`, false, ""},
+		{`\\.\pipe\   `, false, ""},
+		{`\\.\pipe\\`, false, ""},
+		{`\\.\pipe\\agent`, false, ""},
+		{`\\.\pipe\agent\`, false, ""},
+		{`\\.\pipe\.`, false, ""},
+		{`\\.\pipe\..`, false, ""},
+		{`\\.\pipe\..\secret`, false, ""},
+		{`\\.\pipe\sub\..\secret`, false, ""},
+		{"\\\\.\\pipe\\bad\x00name", false, ""},
+		{`C:\Users\u\agent.sock`, false, ""},
+		{`C:/Users/u/agent.sock`, false, ""},
+		{`/tmp/agent.sock`, false, ""},
+		{`\\server\share\pipe`, false, ""},
+		{"", false, ""},
 	} {
-		if got := isWindowsNamedPipe(tc.addr); got != tc.want {
-			t.Errorf("isWindowsNamedPipe(%q) = %v, want %v", tc.addr, got, tc.want)
+		if got := isWindowsNamedPipe(tc.addr); got != tc.wantOK {
+			t.Errorf("isWindowsNamedPipe(%q) = %v, want %v", tc.addr, got, tc.wantOK)
+		}
+		gotCanon, gotOK := NormalizeWindowsNamedPipe(tc.addr)
+		if gotOK != tc.wantOK || gotCanon != tc.wantCanon {
+			t.Errorf("NormalizeWindowsNamedPipe(%q) = (%q, %v), want (%q, %v)", tc.addr, gotCanon, gotOK, tc.wantCanon, tc.wantOK)
 		}
 	}
 }
