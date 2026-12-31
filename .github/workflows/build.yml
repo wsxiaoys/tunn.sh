@@ -16,6 +16,11 @@ on:
   # matrix and the Flutter/web jobs stay on master pushes.
   pull_request:
   workflow_dispatch:
+    inputs:
+      debug_on_failure:
+        description: Enroll live tunn.sh OIDC debug node if the Windows job fails
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -426,20 +431,33 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $failLog = Join-Path $env:RUNNER_TEMP 'tunn-debug-failure.log'
+          "=== step: go vet & test (windows caller packages) ===" | Set-Content -LiteralPath $failLog -Encoding UTF8
           $pkgs = @(go list -deps -f '{{if and .Module .Module.Main}}{{.ImportPath}}{{end}}' ./cmd/tunn | Where-Object { $_ } | Sort-Object)
           if ($LASTEXITCODE -ne 0 -or $pkgs.Count -eq 0) {
             throw "failed to resolve Windows caller packages"
           }
           Write-Host "Windows caller packages ($($pkgs.Count)): $($pkgs -join ' ')"
-          go vet @pkgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -v -count=1 @pkgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            go vet @pkgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $failLog -Append
+            $rc = $LASTEXITCODE
+            if ($rc -eq 0) {
+              go test -v -count=1 @pkgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $failLog -Append
+              $rc = $LASTEXITCODE
+            }
+          } finally {
+            $ErrorActionPreference = $prevEAP
+          }
+          if ($rc -ne 0) { exit $rc }
       - name: live PowerShell 5.1 + 7 & Win32-OpenSSH test
         timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $failLog = Join-Path $env:RUNNER_TEMP 'tunn-debug-failure.log'
+          "=== step: live PowerShell 5.1 + 7 & Win32-OpenSSH test ===" | Set-Content -LiteralPath $failLog -Encoding UTF8
           $patterns = @(
             '^TestWindowsPS1'
             '^TestConnectPS1'
@@ -469,12 +487,21 @@ jobs:
           $filter = ($patterns -join '|')
           $matchedTests = @($allTests | Where-Object { $_ -match $filter })
           Write-Host "Running $($matchedTests.Count) Windows ./internal/server tests: $($matchedTests -join ' ')"
-          go test -v -count=1 ./internal/server -run $filter
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            go test -v -count=1 ./internal/server -run $filter 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $failLog -Append
+            $rc = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $prevEAP
+          }
+          if ($rc -ne 0) { exit $rc }
       - name: provision restricted non-admin user & firewall for Windows node E2E
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $failLog = Join-Path $env:RUNNER_TEMP 'tunn-debug-failure.log'
+          "=== step: provision restricted non-admin user & firewall for Windows node E2E ===" | Set-Content -LiteralPath $failLog -Encoding UTF8
           Start-Service seclogon -ErrorAction SilentlyContinue
 
           $user = 'tunn_lowpriv'
@@ -501,10 +528,19 @@ jobs:
           $serverBin = Join-Path $env:RUNNER_TEMP 'tunn.sh.exe'
 
           $env:CGO_ENABLED = '0'
-          go build -o $tunnBin ./cmd/tunn
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go build -o $serverBin ./cmd/tunn.sh
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            go build -o $tunnBin ./cmd/tunn 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $failLog -Append
+            $rc = $LASTEXITCODE
+            if ($rc -eq 0) {
+              go build -o $serverBin ./cmd/tunn.sh 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $failLog -Append
+              $rc = $LASTEXITCODE
+            }
+          } finally {
+            $ErrorActionPreference = $prevEAP
+          }
+          if ($rc -ne 0) { exit $rc }
           icacls $cacheDir /grant "${user}:(OI)(CI)F" /T /Q | Out-Null
 
           # Scope Windows Firewall rules to tunn_lowpriv's tunn.exe: block inbound,
@@ -525,12 +561,23 @@ jobs:
           TUNN_WIN_E2E: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          go vet ./e2e/integration/winnode
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -v -count=1 -timeout 10m ./e2e/integration/winnode
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $failLog = Join-Path $env:RUNNER_TEMP 'tunn-debug-failure.log'
+          "=== step: restricted Windows node E2E ===" | Set-Content -LiteralPath $failLog -Encoding UTF8
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            go vet ./e2e/integration/winnode 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $failLog -Append
+            $rc = $LASTEXITCODE
+            if ($rc -eq 0) {
+              go test -v -count=1 -timeout 10m ./e2e/integration/winnode 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $failLog -Append
+              $rc = $LASTEXITCODE
+            }
+          } finally {
+            $ErrorActionPreference = $prevEAP
+          }
+          if ($rc -ne 0) { exit $rc }
       - name: Join tunn.sh room for live debugging on failure
-        if: failure() && github.event_name != 'pull_request'
+        if: failure() && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'workflow_dispatch' && inputs.debug_on_failure == true))
         timeout-minutes: 30
         shell: pwsh
         env:
@@ -542,14 +589,15 @@ jobs:
             exit 0
           }
           $sentinel = Join-Path $env:RUNNER_TEMP 'tunn-debug-done'
-          Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+          $claimed = Join-Path $env:RUNNER_TEMP 'tunn-debug-claimed'
+          Remove-Item -LiteralPath $sentinel, $claimed -Force -ErrorAction SilentlyContinue
           $uri = "$($env:ACTIONS_ID_TOKEN_REQUEST_URL)&audience=https://tunn.sh/rooms/$($env:TUNN_DEBUG_ROOM)"
           $jwt = (Invoke-RestMethod -Headers @{ Authorization = "bearer $($env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)" } -Uri $uri).value
           if ($jwt) {
             Write-Host "::add-mask::$jwt"
           }
           $nodeName = "ci-win-$($env:GITHUB_RUN_ID)"
-          Write-Host "Enrolling live debug node $nodeName (create $sentinel or run 'ssh tunn.sh node revoke $nodeName' to finish early)..."
+          Write-Host "Enrolling live debug node $nodeName (run 'ssh tunn.sh node revoke $nodeName' or create $sentinel to finish early; create $claimed within 10m to extend up to 30m)..."
 
           $sshDir = Join-Path $env:USERPROFILE '.ssh'
           New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
@@ -670,11 +718,21 @@ jobs:
               }
             }
 
+            $idleDeadline = [DateTimeOffset]::UtcNow.AddMinutes(10)
+            $wasClaimed = $false
             while (-not $proc.WaitForExit(2000)) {
               & $drainLog $outLog ([ref]$outPos)
               & $drainLog $errLog ([ref]$errPos)
               if (Test-Path -LiteralPath $sentinel) {
                 Write-Host "Debug sentinel detected ($sentinel); stopping live debug session."
+                break
+              }
+              if (-not $wasClaimed -and (Test-Path -LiteralPath $claimed)) {
+                $wasClaimed = $true
+                Write-Host "Debug claim sentinel detected ($claimed); extending session up to step timeout."
+              }
+              if (-not $wasClaimed -and [DateTimeOffset]::UtcNow -ge $idleDeadline) {
+                Write-Host "No debug session claimed within 10 minutes ($claimed not found); stopping live debug session."
                 break
               }
             }
@@ -690,7 +748,7 @@ jobs:
             Get-Process -Name 'tunn' -ErrorAction SilentlyContinue | Where-Object {
               $_.Path -and ($_.Path -like "$env:USERPROFILE*" -or $_.Path -like "$env:LOCALAPPDATA*")
             } | Stop-Process -Force -ErrorAction SilentlyContinue
-            foreach ($f in @($keyPath, "$keyPath.pub", $bootstrapPath, $outLog, $errLog)) {
+            foreach ($f in @($keyPath, "$keyPath.pub", $bootstrapPath, $outLog, $errLog, $claimed, $sentinel)) {
               Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
             }
           }
