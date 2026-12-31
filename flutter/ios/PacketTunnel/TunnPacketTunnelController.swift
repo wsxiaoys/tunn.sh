@@ -52,6 +52,63 @@ struct TunnEngineResponse: Equatable {
   }
 }
 
+/// One-shot async priming coordinator for `NWPathMonitor` on a serial work
+/// queue. Advances startup on the first path callback or after `timeout`,
+/// whichever happens first, without blocking the queue, and guarantees
+/// `onFinish` is invoked at most once (including on explicit `cancel()`).
+final class TunnPathPrimeSession<Path> {
+  enum Result {
+    case primed(Path)
+    case timedOut
+    case cancelled
+  }
+
+  private var completed = false
+  private var timeoutWorkItem: DispatchWorkItem?
+  private var onFinish: ((Result) -> Void)?
+
+  init(
+    queue: DispatchQueue,
+    timeout: DispatchTimeInterval,
+    onFinish: @escaping (Result) -> Void
+  ) {
+    self.onFinish = onFinish
+    let item = DispatchWorkItem { [weak self] in
+      self?.complete(.timedOut)
+    }
+    self.timeoutWorkItem = item
+    queue.asyncAfter(deadline: .now() + timeout, execute: item)
+  }
+
+  /// Consumes the first path update for priming. Returns `true` if this call
+  /// completed priming; returns `false` once priming has already finished so
+  /// the caller can route subsequent updates to normal roam handling.
+  @discardableResult
+  func receivePath(_ path: Path) -> Bool {
+    guard !completed else {
+      return false
+    }
+    complete(.primed(path))
+    return true
+  }
+
+  func cancel() {
+    complete(.cancelled)
+  }
+
+  private func complete(_ result: Result) {
+    guard !completed else {
+      return
+    }
+    completed = true
+    timeoutWorkItem?.cancel()
+    timeoutWorkItem = nil
+    let handler = onFinish
+    onFinish = nil
+    handler?(result)
+  }
+}
+
 /// Manages active tunnel state, startup orchestration, IPC message dispatch
 /// (`handleAppMessage`), debug log configuration, and default-interface binding
 /// deduplication for `PacketTunnelProvider`. All methods are expected to be
@@ -66,6 +123,24 @@ final class TunnPacketTunnelController {
     let subnetMask: String?
     let dnsAddress: String?
     let excludedIpv4Cidrs: [String]?
+  }
+
+  enum PhysicalInterfaceKind: Equatable {
+    case wifi
+    case wiredEthernet
+    case cellular
+    case loopback
+    case other
+  }
+
+  struct PathInterfaceCandidate: Equatable {
+    let name: String
+    let kind: PhysicalInterfaceKind
+  }
+
+  struct InterfaceAddressEntry: Equatable {
+    let name: String
+    let address: String
   }
 
   enum NetworkPathAction: Equatable, CustomStringConvertible {
@@ -127,7 +202,8 @@ final class TunnPacketTunnelController {
     fd: Int32,
     keyPEM: String,
     configJSON: String,
-    initialInterfaceIndex: UInt32? = nil
+    initialInterfaceIndex: UInt32? = nil,
+    initialLinkSignature: String? = nil
   ) -> TunnEngineResponse {
     onRegisterLiveStatusCallback?()
     let rawReply = engine.startJSON(fd: fd, keyPEM: keyPEM, configJSON: configJSON)
@@ -138,19 +214,38 @@ final class TunnPacketTunnelController {
         ? TunnEngineResponse(ok: false, error: "tunn_tun_start_json returned no tunnel id.")
         : response
     }
-    activateTunnel(id: id, initialInterfaceIndex: initialInterfaceIndex)
+    activateTunnel(
+      id: id,
+      initialInterfaceIndex: initialInterfaceIndex,
+      initialLinkSignature: initialLinkSignature
+    )
     return response
   }
 
-  /// Records the active tunnel ID and initial bound physical interface index
-  /// without re-invoking `setDefaultInterface` (already bound inside
+  /// Records the active tunnel ID, initial bound physical interface index, and
+  /// optional primed link signature baseline without re-invoking
+  /// `setDefaultInterface` or `notifyNetworkChange` (already bound inside
   /// `tunsession.Start` via `initial_if_index`), preventing a redundant FFI
-  /// call on `NWPathMonitor`'s first event.
-  func activateTunnel(id: String, initialInterfaceIndex: UInt32?) {
+  /// reset on `NWPathMonitor`'s startup events.
+  func activateTunnel(
+    id: String,
+    initialInterfaceIndex: UInt32?,
+    initialLinkSignature: String? = nil
+  ) {
+    let boundIndex = initialInterfaceIndex ?? 0
+    let normalizedSig: String?
+    if boundIndex > 0,
+       let raw = initialLinkSignature?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !raw.isEmpty
+    {
+      normalizedSig = raw
+    } else {
+      normalizedSig = nil
+    }
     tunID = id
-    lastBoundInterfaceIndex = initialInterfaceIndex ?? 0
-    lastLinkSignature = nil
-    lastSatisfiedLinkSignature = nil
+    lastBoundInterfaceIndex = boundIndex
+    lastLinkSignature = normalizedSig
+    lastSatisfiedLinkSignature = normalizedSig
     lostConnectivitySinceLastActive = false
     onDebugLogStateChanged?(debugLogEnabled)
   }
@@ -281,6 +376,76 @@ final class TunnPacketTunnelController {
       name.hasPrefix("lo") ||
       name.hasPrefix("awdl") ||
       name.hasPrefix("llw")
+  }
+
+  /// Selects the first usable physical interface from `NWPath.availableInterfaces`
+  /// strictly preserving iOS's routing-priority order (e.g. Wi-Fi Assist puts
+  /// `.cellular` ahead of degraded `.wifi`; wired Ethernet ahead of `.wifi`).
+  static func selectPhysicalInterface(
+    from candidates: [PathInterfaceCandidate],
+    resolveIfIndex: (String) -> UInt32
+  ) -> (index: UInt32, name: String)? {
+    for candidate in candidates {
+      if candidate.kind == .loopback || isIgnoredPhysicalInterfaceName(candidate.name) {
+        continue
+      }
+      let idx = resolveIfIndex(candidate.name)
+      if idx > 0 {
+        return (index: idx, name: candidate.name)
+      }
+    }
+    return nil
+  }
+
+  /// Selects a fallback physical interface index from `getifaddrs()` address
+  /// entries when `NWPathMonitor` priming timed out or is not yet satisfied.
+  /// Skips ignored interfaces and non-actionable link-local/unspecified/
+  /// multicast addresses (`fe80::/10`, `169.254.0.0/16`, etc.), and prefers
+  /// `pdp_ip*` over `en*` when `preferCellular` is true (e.g.
+  /// `defaultPath?.isExpensive == true`).
+  static func selectFallbackPhysicalInterfaceIndex(
+    from entries: [InterfaceAddressEntry],
+    preferCellular: Bool,
+    resolveIfIndex: (String) -> UInt32
+  ) -> UInt32? {
+    var firstEnIdx: UInt32?
+    var firstCellularIdx: UInt32?
+    var firstOtherIdx: UInt32?
+
+    for entry in entries {
+      if isIgnoredPhysicalInterfaceName(entry.name) {
+        continue
+      }
+      if isNonActionableLinkAddress(entry.address) {
+        continue
+      }
+      let idx = resolveIfIndex(entry.name)
+      guard idx > 0 else {
+        continue
+      }
+      if entry.name.hasPrefix("pdp_ip") {
+        if preferCellular {
+          return idx
+        }
+        if firstCellularIdx == nil {
+          firstCellularIdx = idx
+        }
+      } else if entry.name.hasPrefix("en") {
+        if !preferCellular {
+          return idx
+        }
+        if firstEnIdx == nil {
+          firstEnIdx = idx
+        }
+      } else if firstOtherIdx == nil {
+        firstOtherIdx = idx
+      }
+    }
+
+    if preferCellular {
+      return firstCellularIdx ?? firstEnIdx ?? firstOtherIdx
+    }
+    return firstEnIdx ?? firstCellularIdx ?? firstOtherIdx
   }
 
   /// Returns `true` for link-local (`fe80::/10`, `169.254.0.0/16`),

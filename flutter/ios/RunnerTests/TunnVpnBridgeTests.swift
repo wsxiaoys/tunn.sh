@@ -1271,6 +1271,366 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertNotEqual(changedGw, baseline)
   }
 
+  func testPacketTunnelControllerSelectPhysicalInterfacePreservesIOSPriorityOrder() {
+    let indices: [String: UInt32] = [
+      "lo0": 1,
+      "en0": 5,
+      "en5": 6,
+      "pdp_ip0": 9,
+      "utun0": 12,
+      "awdl0": 14,
+      "llw0": 15,
+    ]
+    let resolve: (String) -> UInt32 = { indices[$0] ?? 0 }
+
+    // Wi-Fi Assist: iOS places .cellular ahead of degraded .wifi.
+    let wifiAssist = TunnPacketTunnelController.selectPhysicalInterface(
+      from: [
+        .init(name: "pdp_ip0", kind: .cellular),
+        .init(name: "en0", kind: .wifi),
+      ],
+      resolveIfIndex: resolve
+    )
+    XCTAssertEqual(wifiAssist?.index, 9)
+    XCTAssertEqual(wifiAssist?.name, "pdp_ip0")
+
+    // Wired Ethernet ahead of Wi-Fi: iOS priority order is respected.
+    let wired = TunnPacketTunnelController.selectPhysicalInterface(
+      from: [
+        .init(name: "en5", kind: .wiredEthernet),
+        .init(name: "en0", kind: .wifi),
+      ],
+      resolveIfIndex: resolve
+    )
+    XCTAssertEqual(wired?.index, 6)
+    XCTAssertEqual(wired?.name, "en5")
+
+    // Loopback, ignored virtual/tunnel/P2P interfaces, and vanished (ifIndex == 0)
+    // interfaces are skipped while preserving order of remaining interfaces.
+    let filtered = TunnPacketTunnelController.selectPhysicalInterface(
+      from: [
+        .init(name: "lo0", kind: .loopback),
+        .init(name: "custom_lo", kind: .loopback),
+        .init(name: "utun0", kind: .other),
+        .init(name: "awdl0", kind: .wifi),
+        .init(name: "llw0", kind: .wifi),
+        .init(name: "en99", kind: .wifi),
+        .init(name: "pdp_ip0", kind: .cellular),
+        .init(name: "en0", kind: .wifi),
+      ],
+      resolveIfIndex: resolve
+    )
+    XCTAssertEqual(filtered?.index, 9)
+    XCTAssertEqual(filtered?.name, "pdp_ip0")
+
+    // Completely offline startup returns nil -> initial_if_index encodes as 0.
+    let offline = TunnPacketTunnelController.selectPhysicalInterface(
+      from: [],
+      resolveIfIndex: resolve
+    )
+    XCTAssertNil(offline)
+    let startCfg = TunnVpnStartConfig(
+      launchID: "launch-offline",
+      relay: "relay.example.com",
+      hostKeyLine: "relay.example.com ssh-ed25519 AAAA",
+      nodesJSON: "[]",
+      exitNode: "",
+      routePolicy: "all",
+      rewriteHosts: []
+    )
+    let encoded = TunnPacketTunnelController.encodeStartConfigJSON(
+      config: startCfg,
+      mtu: 1400,
+      upstreamDNS: "",
+      initialInterfaceIndex: offline?.index
+    )
+    let dict = encoded.flatMap { TunnPacketTunnelController.parseJSONDict($0) }
+    XCTAssertEqual(dict?["initial_if_index"] as? Int, 0)
+  }
+
+  func testPacketTunnelControllerSelectFallbackPhysicalInterfaceFiltersLinkLocalAndPrefersCellularWhenExpensive() {
+    let indices: [String: UInt32] = [
+      "lo0": 1,
+      "en0": 5,
+      "en1": 6,
+      "pdp_ip0": 9,
+      "utun0": 12,
+      "awdl0": 14,
+      "llw0": 15,
+      "bridge100": 20,
+    ]
+    let resolve: (String) -> UInt32 = { indices[$0] ?? 0 }
+
+    // Cellular with Wi-Fi toggled on (unassociated) & Continuity en1 holding link-local only:
+    // en0/en1 fe80:: and 169.254.* MUST be rejected so pdp_ip0 (10.x.x.x) is chosen.
+    let cellularWithLinkLocalEn = TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+      from: [
+        .init(name: "en0", address: "fe80::1"),
+        .init(name: "en0", address: "fe80:5::abcd:1234"),
+        .init(name: "en1", address: "169.254.10.2"),
+        .init(name: "en1", address: "febf::1"),
+        .init(name: "en1", address: "0.0.0.0"),
+        .init(name: "en1", address: "::"),
+        .init(name: "en1", address: "ff02::1"),
+        .init(name: "pdp_ip0", address: "10.42.0.5"),
+      ],
+      preferCellular: false,
+      resolveIfIndex: resolve
+    )
+    XCTAssertEqual(cellularWithLinkLocalEn, 9)
+
+    // IPv6-only cellular with link-local en0 selects pdp_ip0.
+    let cellularIPv6 = TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+      from: [
+        .init(name: "en0", address: "fe80::1234"),
+        .init(name: "pdp_ip0", address: "2607:fb90:1234::1"),
+      ],
+      preferCellular: false,
+      resolveIfIndex: resolve
+    )
+    XCTAssertEqual(cellularIPv6, 9)
+
+    // Both en0 and pdp_ip0 have routable addresses:
+    // preferCellular == true (defaultPath?.isExpensive == true) selects pdp_ip0;
+    // preferCellular == false selects en0.
+    let dualActive: [TunnPacketTunnelController.InterfaceAddressEntry] = [
+      .init(name: "en0", address: "192.168.1.10"),
+      .init(name: "pdp_ip0", address: "10.42.0.5"),
+    ]
+    XCTAssertEqual(
+      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+        from: dualActive,
+        preferCellular: true,
+        resolveIfIndex: resolve
+      ),
+      9
+    )
+    XCTAssertEqual(
+      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+        from: dualActive,
+        preferCellular: false,
+        resolveIfIndex: resolve
+      ),
+      5
+    )
+
+    // Personal Hotspot over Wi-Fi (isExpensive == true, only en0 routable) falls back to en0.
+    XCTAssertEqual(
+      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+        from: [.init(name: "en0", address: "172.20.10.2")],
+        preferCellular: true,
+        resolveIfIndex: resolve
+      ),
+      5
+    )
+
+    // Ignored interfaces (utun/awdl/llw/lo) with routable addresses are skipped;
+    // pdp_ip0 is preferred over non-en/non-cellular interfaces like bridge100.
+    XCTAssertEqual(
+      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+        from: [
+          .init(name: "lo0", address: "127.0.0.1"),
+          .init(name: "utun0", address: "100.64.0.1"),
+          .init(name: "awdl0", address: "192.168.50.1"),
+          .init(name: "llw0", address: "192.168.51.1"),
+          .init(name: "bridge100", address: "192.168.2.1"),
+          .init(name: "pdp_ip0", address: "10.42.0.5"),
+        ],
+        preferCellular: false,
+        resolveIfIndex: resolve
+      ),
+      9
+    )
+
+    // Completely offline (no entries or only link-local/ignored entries) returns nil (0).
+    XCTAssertNil(
+      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+        from: [],
+        preferCellular: false,
+        resolveIfIndex: resolve
+      )
+    )
+    XCTAssertNil(
+      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+        from: [
+          .init(name: "en0", address: "fe80::1"),
+          .init(name: "en1", address: "169.254.1.2"),
+          .init(name: "utun0", address: "100.64.0.1"),
+        ],
+        preferCellular: true,
+        resolveIfIndex: resolve
+      )
+    )
+  }
+
+  func testPacketTunnelControllerStartJSONSeedsBaselineSignatureWithoutSpuriousReset() {
+    let engine = FakePacketTunnelEngine()
+    let controller = TunnPacketTunnelController(engine: engine)
+    let cellSig = "9|10.42.0.5|"
+
+    let resp = controller.startJSON(
+      fd: 15,
+      keyPEM: "dummy-key",
+      configJSON: #"{"mtu":1400,"initial_if_index":9}"#,
+      initialInterfaceIndex: 9,
+      initialLinkSignature: cellSig
+    )
+    XCTAssertTrue(resp.ok)
+    XCTAssertEqual(controller.lastBoundInterfaceIndex, 9)
+    XCTAssertEqual(controller.lastLinkSignature, cellSig)
+    XCTAssertTrue(engine.roamEvents.isEmpty)
+
+    // Matching post-start NWPathMonitor event MUST NOT trigger setDefaultInterface,
+    // setUpstreamDNS, or notifyNetworkChange.
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 9, linkSignature: cellSig),
+      .none
+    )
+    XCTAssertTrue(engine.roamEvents.isEmpty)
+
+    // Distinct signature on same interface DOES detect the network change.
+    let newCellSig = "9|10.99.0.1|"
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 9, linkSignature: newCellSig),
+      .notifiedNetworkChange
+    )
+    XCTAssertEqual(
+      engine.roamEvents,
+      [
+        "setUpstreamDNS:tun-1:",
+        "notifyNetworkChange:tun-1",
+      ]
+    )
+
+    // Offline startup (initialInterfaceIndex: nil) ignores any stray signature and
+    // binds cleanly once connectivity arrives.
+    _ = controller.deactivateTunnel()
+    engine.roamEvents.removeAll()
+    let offlineResp = controller.startJSON(
+      fd: 16,
+      keyPEM: "dummy-key",
+      configJSON: #"{"mtu":1400,"initial_if_index":0}"#,
+      initialInterfaceIndex: nil,
+      initialLinkSignature: "0|invalid|"
+    )
+    XCTAssertTrue(offlineResp.ok)
+    XCTAssertEqual(controller.lastBoundInterfaceIndex, 0)
+    XCTAssertNil(controller.lastLinkSignature)
+    XCTAssertTrue(engine.roamEvents.isEmpty)
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: false, ifIndex: nil, linkSignature: nil),
+      .none
+    )
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 9, linkSignature: cellSig),
+      .boundInterfaceChanged(9)
+    )
+    XCTAssertEqual(engine.roamEvents, ["setDefaultInterface:tun-1:9"])
+  }
+
+  func testPathPrimeSessionCompletesOnFirstPathTimeoutAndCancelWithoutDeadlock() {
+    let serialQueue = DispatchQueue(label: "sh.tunn.test.path-prime")
+
+    // 1. First path arrives before timeout: advances asynchronously on serialQueue
+    //    without deadlock, cancels timeout, and routes subsequent updates to roam handling.
+    let primedExp = expectation(description: "primed on first path")
+    var primedResults: [String] = []
+    var subsequentPaths: [String] = []
+    serialQueue.async {
+      let session = TunnPathPrimeSession<String>(
+        queue: serialQueue,
+        timeout: .milliseconds(250)
+      ) { result in
+        switch result {
+        case .primed(let value):
+          primedResults.append("primed:\(value)")
+        case .timedOut:
+          primedResults.append("timedOut")
+        case .cancelled:
+          primedResults.append("cancelled")
+        }
+        primedExp.fulfill()
+      }
+      serialQueue.async {
+        if !session.receivePath("pdp_ip0") {
+          subsequentPaths.append("pdp_ip0")
+        }
+        if !session.receivePath("en0") {
+          subsequentPaths.append("en0")
+        }
+      }
+    }
+    wait(for: [primedExp], timeout: 1.0)
+    serialQueue.sync {}
+    XCTAssertEqual(primedResults, ["primed:pdp_ip0"])
+    XCTAssertEqual(subsequentPaths, ["en0"])
+
+    // 2. Timeout fires before any path arrives: completes once with .timedOut,
+    //    and a late path is forwarded to roam handling (returns false).
+    let timeoutExp = expectation(description: "timed out cleanly")
+    var timeoutResults: [String] = []
+    var lateSession: TunnPathPrimeSession<String>?
+    serialQueue.async {
+      lateSession = TunnPathPrimeSession<String>(
+        queue: serialQueue,
+        timeout: .milliseconds(40)
+      ) { result in
+        switch result {
+        case .primed(let value):
+          timeoutResults.append("primed:\(value)")
+        case .timedOut:
+          timeoutResults.append("timedOut")
+        case .cancelled:
+          timeoutResults.append("cancelled")
+        }
+        timeoutExp.fulfill()
+      }
+    }
+    wait(for: [timeoutExp], timeout: 1.0)
+    var lateConsumed = true
+    serialQueue.sync {
+      lateConsumed = lateSession?.receivePath("pdp_ip0") ?? true
+    }
+    XCTAssertFalse(lateConsumed)
+    XCTAssertEqual(timeoutResults, ["timedOut"])
+
+    // 3. Explicit cancel before path or timeout invokes .cancelled once immediately
+    //    and suppresses later path and timeout callbacks.
+    let cancelExp = expectation(description: "cancelled cleanly")
+    var cancelResults: [String] = []
+    var cancelledSession: TunnPathPrimeSession<String>?
+    serialQueue.async {
+      let session = TunnPathPrimeSession<String>(
+        queue: serialQueue,
+        timeout: .milliseconds(50)
+      ) { result in
+        switch result {
+        case .primed(let value):
+          cancelResults.append("primed:\(value)")
+        case .timedOut:
+          cancelResults.append("timedOut")
+        case .cancelled:
+          cancelResults.append("cancelled")
+        }
+        cancelExp.fulfill()
+      }
+      cancelledSession = session
+      session.cancel()
+      // Second cancel and late path must both be ignored.
+      session.cancel()
+      XCTAssertFalse(session.receivePath("en0"))
+    }
+    wait(for: [cancelExp], timeout: 1.0)
+    // Wait briefly past the 50ms timeout window to confirm timeout does not fire again.
+    let settleExp = expectation(description: "timeout suppressed after cancel")
+    serialQueue.asyncAfter(deadline: .now() + .milliseconds(80)) {
+      _ = cancelledSession
+      settleExp.fulfill()
+    }
+    wait(for: [settleExp], timeout: 1.0)
+    XCTAssertEqual(cancelResults, ["cancelled"])
+  }
+
   // MARK: - setExit Failure Reconciliation
 
   @MainActor

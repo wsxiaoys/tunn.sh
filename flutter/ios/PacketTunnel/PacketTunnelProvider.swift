@@ -91,6 +91,7 @@ private struct CFFIPacketTunnelEngine: TunnPacketTunnelEngine {
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
   private static let memLogIntervalSeconds: Int = 60
+  private static let pathPrimeTimeoutMilliseconds: Int = 250
   private static let afSysControl: UInt16 = 2 // AF_SYS_CONTROL (<sys/sys_domain.h>)
   private static let sysprotoControl: Int32 = 2 // SYSPROTO_CONTROL (<sys/sys_domain.h>)
   private static let utunOptIfname: Int32 = 2 // UTUN_OPT_IFNAME (<net/if_utun.h>)
@@ -125,9 +126,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     return ctrl
   }()
   private var pathMonitor: NWPathMonitor?
+  private var pathPrimeSession: TunnPathPrimeSession<Network.NWPath>?
   private var memLogTimer: DispatchSourceTimer?
   private var activeLaunchID: String?
   private var liveStatusSeq: UInt64 = 0
+
+  deinit {
+    let prime = pathPrimeSession
+    let monitor = pathMonitor
+    workQueue.async {
+      monitor?.pathUpdateHandler = nil
+      monitor?.cancel()
+      prime?.cancel()
+    }
+  }
 
   fileprivate static func enqueueLiveStatus(tunID: String, node: String, status: String) {
     activeProviderLock.lock()
@@ -191,6 +203,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return
       }
       let startGen = self.controller.beginStart()
+      self.stopPathMonitor()
       self.activeLaunchID = nil
       TunnVpnShared.clearLastError()
       TunnVpnShared.removeLiveStatus()
@@ -245,66 +258,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.failStart(settingsError, completionHandler: completionHandler)
             return
           }
-          let initialIfIndex = Self.detectInitialPhysicalInterfaceIndex()
-          guard let configJSON = TunnPacketTunnelController.encodeStartConfigJSON(
+          self.primePathMonitorAndStart(
+            startGen: startGen,
             config: config,
-            mtu: netConfig.mtu,
-            upstreamDNS: upstreamDNS,
-            initialInterfaceIndex: initialIfIndex
-          ) else {
-            self.failStart(
-              self.makeError(code: 1005, message: "Failed to encode TUN start configuration JSON."),
-              completionHandler: completionHandler
-            )
-            return
-          }
-          guard let rawFd = self.resolveUtunFileDescriptor() else {
-            self.failStart(
-              self.makeError(code: 1002, message: "Could not locate utun file descriptor."),
-              completionHandler: completionHandler
-            )
-            return
-          }
-
-          // Duplicate the utun descriptor and transfer ownership unconditionally
-          // to tunn_tun_start_json: Go closes dupFd on every error path as well
-          // as on tunn_tun_stop, leaving NEPacketTunnelFlow's original fd untouched.
-          let dupFd = dup(rawFd)
-          guard dupFd >= 0 else {
-            self.failStart(
-              self.makeError(code: 1003, message: "dup(utun) failed with errno \(errno)."),
-              completionHandler: completionHandler
-            )
-            return
-          }
-
-          // Register Apple Secure Enclave callbacks before tunn_tun_start_json
-          // parses any hardware key specifier.
-          TunnHardwareLibtunnCallbacks.register()
-
-          // Atomic single-shot start: controller registers live status callback
-          // BEFORE tunn_tun_start_json (and clears it on error), binds
-          // initial_if_index / rewrite_hosts / exit_node inside Go, and records
-          // lastBoundInterfaceIndex without a redundant setDefaultInterface call.
-          let startResp = self.controller.startJSON(
-            fd: dupFd,
             keyPEM: keyPEM,
-            configJSON: configJSON,
-            initialInterfaceIndex: initialIfIndex
+            netConfig: netConfig,
+            upstreamDNS: upstreamDNS,
+            completionHandler: completionHandler
           )
-          guard startResp.ok else {
-            self.failStart(
-              self.makeError(
-                code: 1004,
-                message: startResp.error ?? "tunn_tun_start_json failed."
-              ),
-              completionHandler: completionHandler
-            )
-            return
-          }
-
-          self.startPathMonitor()
-          completionHandler(nil)
         }
       }
     }
@@ -489,21 +450,201 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     return matchedFd
   }
 
-  // MARK: - Physical interface monitor (IP_BOUND_IF roam handling)
+  // MARK: - Physical interface monitor (IP_BOUND_IF priming & roam handling)
 
-  private func startPathMonitor() {
+  /// Starts `NWPathMonitor` asynchronously on `workQueue` BEFORE calling
+  /// `controller.startJSON(...)`, advancing `startTunnel` on the first path
+  /// callback (typically <5ms on Darwin) or after a bounded 250ms fallback
+  /// timer without ever blocking serial `workQueue`.
+  private func primePathMonitorAndStart(
+    startGen: UInt64,
+    config: TunnVpnStartConfig,
+    keyPEM: String,
+    netConfig: TunnNetworkConfig,
+    upstreamDNS: String,
+    completionHandler: @escaping (Error?) -> Void
+  ) {
     stopPathMonitor()
     let monitor = NWPathMonitor()
-    monitor.pathUpdateHandler = { [weak self] path in
-      self?.handlePathUpdate(path)
+    let session = TunnPathPrimeSession<Network.NWPath>(
+      queue: workQueue,
+      timeout: .milliseconds(Self.pathPrimeTimeoutMilliseconds)
+    ) { [weak self, weak monitor] result in
+      guard let self = self else {
+        completionHandler(nil)
+        return
+      }
+      switch result {
+      case .cancelled:
+        TunnVpnShared.appendDebugLog("startTunnel cancelled while priming path monitor")
+        completionHandler(self.makeError(code: 1008, message: "Tunnel start was cancelled."))
+      case .primed(let path):
+        if let monitor = monitor, self.pathMonitor === monitor {
+          self.pathPrimeSession = nil
+        }
+        guard self.controller.isStartGenerationCurrent(startGen) else {
+          if let monitor = monitor, self.pathMonitor === monitor {
+            self.stopPathMonitor()
+          }
+          TunnVpnShared.appendDebugLog("startTunnel cancelled while priming path monitor")
+          completionHandler(self.makeError(code: 1008, message: "Tunnel start was cancelled."))
+          return
+        }
+        self.completeStartTunnel(
+          config: config,
+          keyPEM: keyPEM,
+          netConfig: netConfig,
+          upstreamDNS: upstreamDNS,
+          primedPath: path,
+          completionHandler: completionHandler
+        )
+      case .timedOut:
+        if let monitor = monitor, self.pathMonitor === monitor {
+          self.pathPrimeSession = nil
+        }
+        guard self.controller.isStartGenerationCurrent(startGen) else {
+          if let monitor = monitor, self.pathMonitor === monitor {
+            self.stopPathMonitor()
+          }
+          TunnVpnShared.appendDebugLog("startTunnel cancelled while priming path monitor")
+          completionHandler(self.makeError(code: 1008, message: "Tunnel start was cancelled."))
+          return
+        }
+        self.completeStartTunnel(
+          config: config,
+          keyPEM: keyPEM,
+          netConfig: netConfig,
+          upstreamDNS: upstreamDNS,
+          primedPath: nil,
+          completionHandler: completionHandler
+        )
+      }
+    }
+    monitor.pathUpdateHandler = { [weak self, weak monitor, weak session] path in
+      guard let self = self, let monitor = monitor, self.pathMonitor === monitor else {
+        return
+      }
+      if session?.receivePath(path) == true {
+        return
+      }
+      self.handlePathUpdate(path)
     }
     pathMonitor = monitor
+    pathPrimeSession = session
     monitor.start(queue: workQueue)
   }
 
+  private func completeStartTunnel(
+    config: TunnVpnStartConfig,
+    keyPEM: String,
+    netConfig: TunnNetworkConfig,
+    upstreamDNS: String,
+    primedPath: Network.NWPath?,
+    completionHandler: @escaping (Error?) -> Void
+  ) {
+    let initial = resolveInitialPhysicalInterface(from: primedPath)
+    TunnVpnShared.appendDebugLog(
+      "startTunnel path=\(initial.source) initialIfIndex=\(initial.ifIndex?.description ?? "0") \(Self.formatMemorySummary())"
+    )
+    guard let configJSON = TunnPacketTunnelController.encodeStartConfigJSON(
+      config: config,
+      mtu: netConfig.mtu,
+      upstreamDNS: upstreamDNS,
+      initialInterfaceIndex: initial.ifIndex
+    ) else {
+      self.failStart(
+        self.makeError(code: 1005, message: "Failed to encode TUN start configuration JSON."),
+        completionHandler: completionHandler
+      )
+      return
+    }
+    guard let rawFd = self.resolveUtunFileDescriptor() else {
+      self.failStart(
+        self.makeError(code: 1002, message: "Could not locate utun file descriptor."),
+        completionHandler: completionHandler
+      )
+      return
+    }
+
+    // Duplicate the utun descriptor and transfer ownership unconditionally
+    // to tunn_tun_start_json: Go closes dupFd on every error path as well
+    // as on tunn_tun_stop, leaving NEPacketTunnelFlow's original fd untouched.
+    let dupFd = dup(rawFd)
+    guard dupFd >= 0 else {
+      self.failStart(
+        self.makeError(code: 1003, message: "dup(utun) failed with errno \(errno)."),
+        completionHandler: completionHandler
+      )
+      return
+    }
+
+    // Register Apple Secure Enclave callbacks before tunn_tun_start_json
+    // parses any hardware key specifier.
+    TunnHardwareLibtunnCallbacks.register()
+
+    // Atomic single-shot start: controller registers live status callback
+    // BEFORE tunn_tun_start_json (and clears it on error), binds
+    // initial_if_index / rewrite_hosts / exit_node inside Go, and seeds
+    // lastBoundInterfaceIndex + initialLinkSignature without a redundant
+    // setDefaultInterface / notifyNetworkChange call.
+    let startResp = self.controller.startJSON(
+      fd: dupFd,
+      keyPEM: keyPEM,
+      configJSON: configJSON,
+      initialInterfaceIndex: initial.ifIndex,
+      initialLinkSignature: initial.linkSignature
+    )
+    guard startResp.ok else {
+      self.failStart(
+        self.makeError(
+          code: 1004,
+          message: startResp.error ?? "tunn_tun_start_json failed."
+        ),
+        completionHandler: completionHandler
+      )
+      return
+    }
+
+    completionHandler(nil)
+  }
+
+  private func resolveInitialPhysicalInterface(
+    from primedPath: Network.NWPath?
+  ) -> (ifIndex: UInt32?, linkSignature: String?, source: String) {
+    if let path = primedPath,
+       path.status == .satisfied,
+       let physical = Self.pickPhysicalInterface(from: path)
+    {
+      let addresses = Self.physicalInterfaceAddresses(named: physical.name)
+      let gateways = Self.extractGateways(from: path)
+      let signature = TunnPacketTunnelController.buildLinkSignature(
+        ifIndex: physical.index,
+        addresses: addresses,
+        gateways: gateways
+      )
+      return (physical.index, signature, "primed:\(physical.name)")
+    }
+    // Note: self.defaultPath is legacy NetworkExtension.NWPath (only exposes
+    // status/isExpensive/isConstrained, not availableInterfaces); use
+    // isExpensive strictly as a cellular-preference hint for getifaddrs().
+    let preferCellular = self.defaultPath?.isExpensive == true
+    let fallbackIdx = Self.detectInitialPhysicalInterfaceIndex(preferCellular: preferCellular)
+    let source: String
+    if let path = primedPath {
+      source = "fallback(status=\(path.status),expensive=\(preferCellular))"
+    } else {
+      source = "fallback(timeout,expensive=\(preferCellular))"
+    }
+    return (fallbackIdx, nil, source)
+  }
+
   private func stopPathMonitor() {
+    let pendingPrime = pathPrimeSession
+    pathPrimeSession = nil
+    pathMonitor?.pathUpdateHandler = nil
     pathMonitor?.cancel()
     pathMonitor = nil
+    pendingPrime?.cancel()
   }
 
   private func handlePathUpdate(_ path: Network.NWPath) {
@@ -535,20 +676,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     )
   }
 
-  private static func pickPhysicalInterface(from path: Network.NWPath) -> (index: UInt32, name: String)? {
-    let preferredTypes: [NWInterface.InterfaceType] = [.wifi, .wiredEthernet, .cellular, .other]
-    for type in preferredTypes {
-      for iface in path.availableInterfaces where iface.type == type {
-        if TunnPacketTunnelController.isIgnoredPhysicalInterfaceName(iface.name) {
-          continue
-        }
-        let idx = if_nametoindex(iface.name)
-        if idx > 0 {
-          return (index: idx, name: iface.name)
-        }
-      }
+  private static func mapInterfaceKind(
+    _ type: NWInterface.InterfaceType
+  ) -> TunnPacketTunnelController.PhysicalInterfaceKind {
+    switch type {
+    case .wifi:
+      return .wifi
+    case .wiredEthernet:
+      return .wiredEthernet
+    case .cellular:
+      return .cellular
+    case .loopback:
+      return .loopback
+    case .other:
+      return .other
+    @unknown default:
+      return .other
     }
-    return nil
+  }
+
+  private static func pickPhysicalInterface(from path: Network.NWPath) -> (index: UInt32, name: String)? {
+    let candidates = path.availableInterfaces.map { iface in
+      TunnPacketTunnelController.PathInterfaceCandidate(
+        name: iface.name,
+        kind: mapInterfaceKind(iface.type)
+      )
+    }
+    return TunnPacketTunnelController.selectPhysicalInterface(from: candidates) {
+      if_nametoindex($0)
+    }
   }
 
   private static func extractGateways(from path: Network.NWPath) -> [String] {
@@ -560,6 +716,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return endpoint.debugDescription
       }
     }
+  }
+
+  private static func extractIPLiteral(from sa: UnsafeMutablePointer<sockaddr>) -> String? {
+    let family = Int32(sa.pointee.sa_family)
+    if family == AF_INET, Int(sa.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size {
+      var sin = sockaddr_in()
+      memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+      var addr = sin.sin_addr
+      var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+      if inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil {
+        return String(cString: buf)
+      }
+    } else if family == AF_INET6, Int(sa.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size {
+      var sin6 = sockaddr_in6()
+      memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+      var addr6 = sin6.sin6_addr
+      var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+      if inet_ntop(AF_INET6, &addr6, &buf, socklen_t(buf.count)) != nil {
+        return String(cString: buf)
+      }
+    }
+    return nil
   }
 
   private static func physicalInterfaceAddresses(named targetName: String) -> [String] {
@@ -580,47 +758,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       guard (flags & IFF_UP) != 0,
             (flags & IFF_RUNNING) != 0,
             (flags & IFF_LOOPBACK) == 0,
-            let sa = entry.ifa_addr
+            let sa = entry.ifa_addr,
+            let ifaName = entry.ifa_name
       else {
         continue
       }
-      let name = String(cString: entry.ifa_name)
+      let name = String(cString: ifaName)
       guard name == targetName else {
         continue
       }
-      let family = Int32(sa.pointee.sa_family)
-      if family == AF_INET, Int(sa.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size {
-        var sin = sockaddr_in()
-        memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
-        var addr = sin.sin_addr
-        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        if inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil {
-          results.append(String(cString: buf))
-        }
-      } else if family == AF_INET6, Int(sa.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size {
-        var sin6 = sockaddr_in6()
-        memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
-        var addr6 = sin6.sin6_addr
-        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-        if inet_ntop(AF_INET6, &addr6, &buf, socklen_t(buf.count)) != nil {
-          results.append(String(cString: buf))
-        }
+      if let ip = extractIPLiteral(from: sa) {
+        results.append(ip)
       }
     }
     return results
   }
 
   /// Synchronously inspects active non-tunnel, non-loopback interfaces via
-  /// `getifaddrs` so `IP_BOUND_IF` is bound before the first exit QUIC dial
-  /// (without waiting for `NWPathMonitor`'s asynchronous first callback).
-  private static func detectInitialPhysicalInterfaceIndex() -> UInt32? {
+  /// `getifaddrs` as a fallback when `NWPathMonitor` priming times out or is
+  /// not yet satisfied. Filters non-actionable link-local/unspecified/multicast
+  /// addresses and prefers `pdp_ip*` when `preferCellular` is true.
+  private static func detectInitialPhysicalInterfaceIndex(preferCellular: Bool) -> UInt32? {
     var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
       return nil
     }
     defer { freeifaddrs(ifaddrPtr) }
 
-    var fallbackIdx: UInt32?
+    var entries: [TunnPacketTunnelController.InterfaceAddressEntry] = []
     var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
     while let entry = cursor?.pointee {
       cursor = entry.ifa_next
@@ -628,29 +793,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       guard (flags & IFF_UP) != 0,
             (flags & IFF_RUNNING) != 0,
             (flags & IFF_LOOPBACK) == 0,
-            let sa = entry.ifa_addr
+            let sa = entry.ifa_addr,
+            let ifaName = entry.ifa_name,
+            let ip = extractIPLiteral(from: sa)
       else {
         continue
       }
-      let family = Int32(sa.pointee.sa_family)
-      guard family == AF_INET || family == AF_INET6 else {
-        continue
-      }
-      let name = String(cString: entry.ifa_name)
-      if TunnPacketTunnelController.isIgnoredPhysicalInterfaceName(name) {
-        continue
-      }
-      let idx = if_nametoindex(name)
-      guard idx > 0 else { continue }
-      // Prefer Wi-Fi / Ethernet (`en*`) over cellular (`pdp_ip*`) when both are up.
-      if name.hasPrefix("en") {
-        return idx
-      }
-      if fallbackIdx == nil {
-        fallbackIdx = idx
-      }
+      entries.append(
+        TunnPacketTunnelController.InterfaceAddressEntry(
+          name: String(cString: ifaName),
+          address: ip
+        )
+      )
     }
-    return fallbackIdx
+    return TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+      from: entries,
+      preferCellular: preferCellular,
+      resolveIfIndex: { if_nametoindex($0) }
+    )
   }
 
   // MARK: - Memory watermark logging
@@ -778,6 +938,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   }
 
   private func failStart(_ error: Error, completionHandler: (Error?) -> Void) {
+    stopPathMonitor()
     TunnVpnShared.appendDebugLog("startTunnel failed: \(error.localizedDescription)")
     if let launchID = activeLaunchID {
       TunnVpnShared.clearStartState(matchingLaunchID: launchID)
