@@ -22,7 +22,6 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
@@ -408,7 +407,6 @@ func Run(ctx context.Context, cfg Config) error {
 		DisableMDNS:      cfg.NoMDNS || !env.Bool("TUNN_MDNS", true),
 		ResumeGraceTTL:   parseResumeGraceTTL(),
 		NetMonitor:       netmonAdapter{sub: cfg.hooks.netmon()},
-		ListenUDP:        listenUDPWithTune,
 		Log:              cfg.Log,
 		OnStream:         func(_ context.Context, c net.Conn) { srv.serveConn(c) },
 		OnDiagStream:     func(_ context.Context, c net.Conn) { srv.serveDiag(c) },
@@ -671,16 +669,6 @@ func (a netmonAdapter) Subscribe(ctx context.Context) (<-chan link.NetChange, fu
 }
 
 func (a netmonAdapter) Fingerprint() string { return "" }
-
-// listenUDPWithTune binds a UDP socket and tunes its OS send/receive buffers.
-func listenUDPWithTune(network, address string) (net.PacketConn, error) {
-	pc, err := net.ListenPacket(network, address)
-	if err != nil {
-		return nil, err
-	}
-	netwin.TuneUDPBuffers(pc)
-	return pc, nil
-}
 
 // parseResumeGraceTTL reads TUNN_RESUME_GRACE_TTL (returning 0 when unset or
 // invalid so listener uses its default).

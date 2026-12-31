@@ -3,15 +3,12 @@ package device
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/stun"
@@ -31,39 +28,6 @@ func (netmonAdapter) Subscribe(ctx context.Context) (<-chan link.NetChange, func
 
 func (netmonAdapter) Fingerprint() string {
 	return netmon.Fingerprint()
-}
-
-// ListenUDP binds a local UDP socket and tunes its kernel send/receive buffers
-// via internal/netwin.TuneUDPBuffers.
-func ListenUDP(network, addr string) (net.PacketConn, error) {
-	pc, err := net.ListenPacket(network, addr)
-	if err != nil {
-		return nil, err
-	}
-	if uc, ok := pc.(*net.UDPConn); ok {
-		netwin.TuneUDPBuffers(uc)
-	}
-	return pc, nil
-}
-
-// ListenUDPWithControl binds a local UDP socket with an optional syscall
-// control hook (e.g. mobile VPN socket protection) and tunes its kernel
-// send/receive buffers via internal/netwin.TuneUDPBuffers.
-func ListenUDPWithControl(ctrl func(network, address string, c syscall.RawConn) error) func(network, addr string) (net.PacketConn, error) {
-	if ctrl == nil {
-		return ListenUDP
-	}
-	return func(network, addr string) (net.PacketConn, error) {
-		lc := net.ListenConfig{Control: ctrl}
-		pc, err := lc.ListenPacket(context.Background(), network, addr)
-		if err != nil {
-			return nil, err
-		}
-		if uc, ok := pc.(*net.UDPConn); ok {
-			netwin.TuneUDPBuffers(uc)
-		}
-		return pc, nil
-	}
 }
 
 // QuietStdLog silences the standard logger once unless TUNN_DEBUG is true.
@@ -98,8 +62,8 @@ func ResolveRoom(explicit, stateDir string) string {
 
 // ApplyDialEnv populates cfg with tunn.sh's host-side defaults resolved from
 // TUNN_* environment variables, the room fallback (TUNN_ROOM / $stateDir/daemon.json),
-// file-backed CacheStore (when cacheDir != "" and cfg.Cache == nil), NetMonitor,
-// and ListenUDP. Fields already explicitly set on cfg are preserved.
+// file-backed CacheStore (when cacheDir != "" and cfg.Cache == nil), and NetMonitor.
+// Fields already explicitly set on cfg are preserved.
 func ApplyDialEnv(cfg *dial.Config, cacheDir, stateDir string) {
 	if cfg.StunPrimary == "" {
 		cfg.StunPrimary = os.Getenv(stun.EnvPrimary)
@@ -115,13 +79,6 @@ func ApplyDialEnv(cfg *dial.Config, cacheDir, stateDir string) {
 	}
 	if cfg.NetMonitor == nil {
 		cfg.NetMonitor = NetMonitor()
-	}
-	if cfg.ListenUDP == nil {
-		if cfg.SocketControl != nil {
-			cfg.ListenUDP = ListenUDPWithControl(cfg.SocketControl)
-		} else {
-			cfg.ListenUDP = ListenUDP
-		}
 	}
 	if !cfg.DisableResume && !env.Bool("TUNN_RESUME", true) {
 		cfg.DisableResume = true

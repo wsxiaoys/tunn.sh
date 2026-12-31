@@ -57,8 +57,11 @@ func TestApplyDialEnvMapsAllKnobs(t *testing.T) {
 	if cfg.Room != "room-a" {
 		t.Fatalf("Room = %q, want room-a", cfg.Room)
 	}
-	if cfg.Cache == nil || cfg.NetMonitor == nil || cfg.ListenUDP == nil {
-		t.Fatalf("expected Cache, NetMonitor, ListenUDP populated: %+v", cfg)
+	if cfg.Cache == nil || cfg.NetMonitor == nil {
+		t.Fatalf("expected Cache and NetMonitor populated: %+v", cfg)
+	}
+	if cfg.ListenUDP != nil {
+		t.Fatalf("expected ListenUDP to remain nil so dial uses its tuned default binder")
 	}
 	if !cfg.DisableResume || !cfg.DisableUpgrade || !cfg.DisableRelayFirst ||
 		!cfg.DisablePeerRelay || !cfg.DisableMDNS || !cfg.Disable0RTT ||

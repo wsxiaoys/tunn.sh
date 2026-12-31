@@ -148,8 +148,8 @@ type Config struct {
 	// Nil disables network-change monitoring.
 	NetMonitor link.NetMonitor
 
-	// ListenUDP overrides net.ListenPacket when binding the shared UDP socket
-	// (e.g. so the host can tune OS UDP buffers). Nil uses net.ListenPacket.
+	// ListenUDP overrides binding the shared UDP socket (e.g. for simulated
+	// sockets in tests). Nil uses net.ListenPacket with netiface.TuneUDPBuffers.
 	ListenUDP func(network, address string) (net.PacketConn, error)
 
 	// Log receives diagnostic messages. Nil discards.
@@ -418,16 +418,34 @@ func New(cfg Config) (*Listener, error) {
 }
 
 // bindUDPPort binds the listener's single direct UDP socket on port (or an
-// ephemeral port when port == 0).
+// ephemeral port when port == 0). Default sockets (listenUDP == nil) have their
+// OS send/receive buffers tuned via netiface.TuneUDPBuffers; custom ListenUDP
+// overrides are left untouched.
 func bindUDPPort(port int, listenUDP func(network, address string) (net.PacketConn, error)) (net.PacketConn, int, error) {
+	return bindUDPPortWith(port, listenUDP, netiface.TuneUDPBuffers)
+}
+
+func bindUDPPortWith(
+	port int,
+	listenUDP func(network, address string) (net.PacketConn, error),
+	tune func(net.PacketConn) (int, int),
+) (net.PacketConn, int, error) {
 	addr := ":0"
 	if port > 0 {
 		addr = fmt.Sprintf(":%d", port)
 	}
-	if listenUDP == nil {
-		listenUDP = net.ListenPacket
+	var (
+		pc  net.PacketConn
+		err error
+	)
+	if listenUDP != nil {
+		pc, err = listenUDP("udp", addr)
+	} else {
+		pc, err = net.ListenPacket("udp", addr)
+		if err == nil && tune != nil {
+			tune(pc)
+		}
 	}
-	pc, err := listenUDP("udp", addr)
 	if err != nil {
 		return nil, 0, err
 	}

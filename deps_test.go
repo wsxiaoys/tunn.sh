@@ -262,13 +262,12 @@ func TestDialDeps(t *testing.T) {
 }
 
 // buildinfo, relayproto, resume, diag, usersvc, naming, httprewrite, env, skill,
-// redisretry, and atomicfile are dependency-free (standard library only;
-// httprewrite may also use naming). netmon, flock, netwin, sysproxy, and
-// winconsole are stdlib-only except for OS-specific golang.org/x/sys syscalls
-// (see modAllowed below); netmon additionally uses netiface (stdlib-only on
-// Unix, golang.org/x/sys/windows on Windows for IP Helper route lookup). proto
-// is stdlib-only except for the sealed room-agent snapshot (see modAllowed
-// below).
+// redisretry, atomicfile, and netwin are dependency-free (standard library only;
+// httprewrite may also use naming). netmon, flock, sysproxy, and winconsole are
+// stdlib-only except for OS-specific golang.org/x/sys syscalls (see modAllowed
+// below); netmon additionally uses netiface (stdlib-only on Unix,
+// golang.org/x/sys/windows on Windows for IP Helper route lookup). proto is
+// stdlib-only except for the sealed room-agent snapshot (see modAllowed below).
 func TestProtoStdlibOnly(t *testing.T) {
 	t.Parallel()
 	pkgs := []string{
@@ -322,10 +321,9 @@ func TestProtoStdlibOnly(t *testing.T) {
 	// Darwin — so it links golang.org/x/sys/unix. Windows needs the same
 	// treatment for the same reason (iphlpapi's NotifyIpInterfaceChange /
 	// NotifyRouteChange2 callbacks, exposed by golang.org/x/sys/windows), hence
-	// the module-wide allowance. flock, netwin, sysproxy, and winconsole are
-	// similarly stdlib-only on Unix (except netwin's golang.org/x/sys/unix on
-	// Linux) and use golang.org/x/sys/windows for Win32/registry/socket calls on
-	// Windows. All are pure Go and already in cmd/tunn's and cmd/libtunn's
+	// the module-wide allowance. flock, sysproxy, and winconsole are similarly
+	// stdlib-only on Unix and use golang.org/x/sys/windows for Win32/registry
+	// calls on Windows. All are pure Go and already in cmd/tunn's and cmd/libtunn's
 	// closure, so no target grows a dependency it did not already have.
 	// proto is stdlib-only except for the sealed room-agent snapshot: sealing
 	// and unsealing a RoomAgentsBlob is NaCl box + secretbox, which the
@@ -341,7 +339,6 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"./internal/netmon":     {"golang.org/x/sys"},
 		"./internal/proto":      {"golang.org/x/crypto", "golang.org/x/sys"},
 		"./internal/flock":      {"golang.org/x/sys"},
-		"./internal/netwin":     {"golang.org/x/sys"},
 		"./internal/sysproxy":   {"golang.org/x/sys"},
 		"./internal/winconsole": {"golang.org/x/sys"},
 		"./internal/winjob":     {"golang.org/x/sys"},
