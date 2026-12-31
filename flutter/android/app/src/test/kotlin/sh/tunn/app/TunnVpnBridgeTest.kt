@@ -752,7 +752,7 @@ class TunnVpnBridgeTest {
             TunnVpnRuntime.requestStop(context) {}
             drain()
 
-            verify(service, never()).startNetworkMonitor(any())
+            verify(service, never()).startNetworkMonitor(any(), any())
             verify(service, never()).updateNotification(any())
         }
 

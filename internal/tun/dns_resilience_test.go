@@ -971,3 +971,185 @@ func TestBypassDNSIPv6LiteralUpstreamFormatting(t *testing.T) {
 		t.Fatalf("effectiveUpstreamDNSServers() = %v, want %v", got, want)
 	}
 }
+
+func TestEngineSetUpstreamDNSLiveSwitchAndClear(t *testing.T) {
+	t.Parallel()
+
+	ipA := [4]byte{198, 51, 100, 11}
+	ipB := [4]byte{198, 51, 100, 22}
+	srvA, hitsA := startRCodeMockUpstreamDNS(t, "udp4", "127.0.0.1:0", dnsmessage.RCodeSuccess, ipA)
+	srvB, hitsB := startRCodeMockUpstreamDNS(t, "udp4", "127.0.0.1:0", dnsmessage.RCodeSuccess, ipB)
+
+	router := exitroute.New(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86})
+	router.SetDirectHosts([]string{"roam-dns.example"})
+
+	h := newTestHarness(t, Config{
+		Router:             router,
+		UpstreamDNS:        srvA,
+		UpstreamDNSServers: []string{srvA},
+	})
+
+	// Initial query uses srvA.
+	msg1 := h.queryDNSUDP(t, "roam-dns.example", dnsmessage.TypeA)
+	if len(msg1.Answers) != 1 || msg1.Answers[0].Body.(*dnsmessage.AResource).A != ipA {
+		t.Fatalf("initial DNS answer = %+v, want %v", msg1.Answers, ipA)
+	}
+	if hitsA.Load() == 0 || hitsB.Load() != 0 {
+		t.Fatalf("initial hits = (A:%d, B:%d), want A>0 B=0", hitsA.Load(), hitsB.Load())
+	}
+
+	// Switch upstream DNS live to srvB; both TUN UDP/53 and DirectResolver must use srvB.
+	h.engine.SetUpstreamDNS(srvB)
+	hitsABefore := hitsA.Load()
+	msg2 := h.queryDNSUDP(t, "roam-dns.example", dnsmessage.TypeA)
+	if len(msg2.Answers) != 1 || msg2.Answers[0].Body.(*dnsmessage.AResource).A != ipB {
+		t.Fatalf("post-switch DNS answer = %+v, want %v", msg2.Answers, ipB)
+	}
+	if hitsA.Load() != hitsABefore || hitsB.Load() == 0 {
+		t.Fatalf("post-switch hits = (A:%d->%d, B:%d), want A unchanged B>0", hitsABefore, hitsA.Load(), hitsB.Load())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	addrs, err := h.engine.DirectResolver().LookupNetIP(ctx, "ip4", "direct-roam.example")
+	if err != nil {
+		t.Fatalf("DirectResolver after SetUpstreamDNS: %v", err)
+	}
+	if !slices.Contains(addrs, netip.AddrFrom4(ipB)) {
+		t.Fatalf("DirectResolver returned %v, want %v", addrs, netip.AddrFrom4(ipB))
+	}
+
+	// Clearing via SetUpstreamDNS("") clears both upstreamDNS and UpstreamDNSServers
+	// and falls back to routing policy defaults (bypass:86 -> CN dual-stack).
+	h.engine.SetUpstreamDNS("")
+	gotDefaults := h.engine.dns.effectiveUpstreamDNSServers()
+	if len(gotDefaults) == 0 || gotDefaults[0] != DefaultCNUpstreamDNS {
+		t.Fatalf(`after SetUpstreamDNS(""), servers = %v, want %s first`, gotDefaults, DefaultCNUpstreamDNS)
+	}
+
+	// Concurrent SetUpstreamDNS + queries must be race-free.
+	h.engine.SetUpstreamDNS(srvA + "," + srvB)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			if i%2 == 0 {
+				h.engine.SetUpstreamDNS(srvA)
+			} else {
+				h.engine.SetUpstreamDNS(srvB)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		raw := buildRawDNSQuery(t, 0x9988, "race.example", dnsmessage.TypeA)
+		for i := 0; i < 20; i++ {
+			qctx, qcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = h.engine.dns.forwardUpstreamUDP(qctx, raw)
+			qcancel()
+		}
+	}()
+	wg.Wait()
+}
+
+func TestDNSUpstreamDeprioritizationCooldownAndReset(t *testing.T) {
+	t.Parallel()
+
+	wantIP := [4]byte{203, 0, 113, 44}
+	dead1, dead1Hits := startBlackholeUDP(t)
+	dead2, dead2Hits := startBlackholeUDP(t)
+	healthy, healthyHits := startRCodeMockUpstreamDNS(t, "udp4", "127.0.0.1:0", dnsmessage.RCodeSuccess, wantIP)
+
+	var fakeNowMu sync.Mutex
+	fakeNow := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	advance := func(d time.Duration) {
+		fakeNowMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		fakeNowMu.Unlock()
+	}
+
+	h := &dnsHandler{
+		upstreamDNS:         dead1 + "," + dead2 + "," + healthy,
+		udpHedgeInterval:    80 * time.Millisecond,
+		upstreamCooldownTTL: 30 * time.Second,
+		nowFn: func() time.Time {
+			fakeNowMu.Lock()
+			defer fakeNowMu.Unlock()
+			return fakeNow
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Query 1 stalls across dead1 and dead2, then hedges to healthy and demotes both dead servers.
+	resp1, err := h.forwardUpstreamUDP(ctx, buildRawDNSQuery(t, 0x4101, "q1.example", dnsmessage.TypeA))
+	if err != nil {
+		t.Fatalf("query 1 failed: %v", err)
+	}
+	var msg1 dnsmessage.Message
+	if err := msg1.Unpack(resp1); err != nil {
+		t.Fatalf("Unpack q1: %v", err)
+	}
+	if len(msg1.Answers) != 1 || msg1.Answers[0].Body.(*dnsmessage.AResource).A != wantIP {
+		t.Fatalf("q1 answers = %+v, want %v", msg1.Answers, wantIP)
+	}
+	if dead1Hits.Load() < 1 || dead2Hits.Load() < 1 || healthyHits.Load() < 1 {
+		t.Fatalf("q1 hits = (dead1:%d, dead2:%d, healthy:%d), want all >= 1", dead1Hits.Load(), dead2Hits.Load(), healthyHits.Load())
+	}
+
+	// Effective order now puts healthy first while keeping dead1, dead2 at the tail.
+	ordered := h.effectiveUpstreamDNSServers()
+	if !slices.Equal(ordered, []string{healthy, dead1, dead2}) {
+		t.Fatalf("deprioritized order = %v, want [%s %s %s]", ordered, healthy, dead1, dead2)
+	}
+
+	// Query 2 must hit healthy immediately without touching dead1 or dead2.
+	d1Before, d2Before := dead1Hits.Load(), dead2Hits.Load()
+	start := time.Now()
+	resp2, err := h.forwardUpstreamUDP(ctx, buildRawDNSQuery(t, 0x4102, "q2.example", dnsmessage.TypeA))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("query 2 failed: %v", err)
+	}
+	if elapsed > 60*time.Millisecond {
+		t.Fatalf("query 2 took %v, expected immediate hit on healthy server without hedge stall", elapsed)
+	}
+	if dead1Hits.Load() != d1Before || dead2Hits.Load() != d2Before {
+		t.Fatalf("query 2 still probed demoted servers: dead1 %d->%d, dead2 %d->%d", d1Before, dead1Hits.Load(), d2Before, dead2Hits.Load())
+	}
+	var msg2 dnsmessage.Message
+	if err := msg2.Unpack(resp2); err != nil {
+		t.Fatalf("Unpack q2: %v", err)
+	}
+	if len(msg2.Answers) != 1 || msg2.Answers[0].Body.(*dnsmessage.AResource).A != wantIP {
+		t.Fatalf("q2 answers = %+v, want %v", msg2.Answers, wantIP)
+	}
+
+	// ResetUpstreamHealth (roam) immediately restores original server priority order.
+	h.ResetUpstreamHealth()
+	if got := h.effectiveUpstreamDNSServers(); !slices.Equal(got, []string{dead1, dead2, healthy}) {
+		t.Fatalf("after ResetUpstreamHealth order = %v, want original order", got)
+	}
+
+	// Re-demote, then verify cooldown expiry automatically restores order.
+	if _, err := h.forwardUpstreamUDP(ctx, buildRawDNSQuery(t, 0x4103, "q3.example", dnsmessage.TypeA)); err != nil {
+		t.Fatalf("query 3 failed: %v", err)
+	}
+	if got := h.effectiveUpstreamDNSServers(); got[0] != healthy {
+		t.Fatalf("expected %s first after re-demotion, got %v", healthy, got)
+	}
+	advance(31 * time.Second)
+	if got := h.effectiveUpstreamDNSServers(); !slices.Equal(got, []string{dead1, dead2, healthy}) {
+		t.Fatalf("after cooldown expiry order = %v, want original order", got)
+	}
+
+	// Epoch guard: an in-flight completion from an older epoch must not pollute the new epoch.
+	_, staleEpoch := h.effectiveUpstreamDNSServersWithEpoch()
+	h.SetUpstreamDNS(dead1 + "," + healthy)
+	h.recordUpstreamOutcome(staleEpoch, healthy, []string{dead1})
+	if got := h.effectiveUpstreamDNSServers(); !slices.Equal(got, []string{dead1, healthy}) {
+		t.Fatalf("stale epoch polluted new upstream order: %v", got)
+	}
+}

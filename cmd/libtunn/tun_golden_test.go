@@ -316,7 +316,7 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 		Ok: []tunFFIContractRow{
 			{
 				Name:        "ok",
-				Description: "success-only tunn_tun_* reply (stop, update_nodes, set_rewrite_hosts, set_default_interface, notify_network_change)",
+				Description: "success-only tunn_tun_* reply (stop, update_nodes, set_rewrite_hosts, set_upstream_dns, set_default_interface, notify_network_change)",
 				ExpectOK:    true,
 				Wire:        mustRawJSON(t, okReply{OK: true}),
 			},

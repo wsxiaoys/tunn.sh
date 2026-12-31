@@ -806,6 +806,18 @@ func tunn_tun_set_rewrite_hosts(id, originsJSON *C.char) *C.char {
 	return C.CString(tunSetRewriteHosts(cGoString(id), cGoString(originsJSON)))
 }
 
+// tunn_tun_set_upstream_dns updates the running TUN engine's upstream DNS
+// server list (comma-separated OS DNS literals sanitized identically to
+// tunn_tun_start_json; an empty or unusable list reverts to the routing
+// policy's built-in dual-stack defaults) and resets any per-server cooldown
+// state. Returns {"ok":true} or {"error":"..."}. The caller owns the returned
+// string and frees it with tunn_dial_free.
+//
+//export tunn_tun_set_upstream_dns
+func tunn_tun_set_upstream_dns(id, upstreamDNS *C.char) *C.char {
+	return C.CString(tunSetUpstreamDNS(cGoString(id), cGoString(upstreamDNS)))
+}
+
 // tunn_tun_set_default_interface updates the Darwin InterfaceBinder physical
 // interface index (IP_BOUND_IF / IPV6_BOUND_IF) on the running TUN engine
 // identified by id when NWPathMonitor reports a network switch. Returns

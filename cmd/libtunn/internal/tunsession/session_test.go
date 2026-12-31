@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/net/dns/dnsmessage"
 	wgtun "golang.zx2c4.com/wireguard/tun"
 
 	"tunn.sh/internal/device/exitdial"
@@ -1189,5 +1191,203 @@ func TestSessionUpdateNodesRejectsOptionsAndMultiKeyHostKeys(t *testing.T) {
 	})
 	if sess.SelectedExitNode() != "" || sess.ExitStatus() != exit.StatusIdle {
 		t.Fatalf("after multi-key host key update: node=%q status=%q, want ''/idle", sess.SelectedExitNode(), sess.ExitStatus())
+	}
+}
+
+type packetInjectDevice struct {
+	*mockDevice
+	rxCh chan []byte
+}
+
+func newPacketInjectDevice() *packetInjectDevice {
+	return &packetInjectDevice{
+		mockDevice: newMockDevice(),
+		rxCh:       make(chan []byte, 8),
+	}
+}
+
+func (d *packetInjectDevice) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	select {
+	case <-d.closeCh:
+		return 0, os.ErrClosed
+	case pkt := <-d.rxCh:
+		n := copy(bufs[0][offset:], pkt)
+		sizes[0] = n
+		return 1, nil
+	}
+}
+
+func buildIPv4UDPPacket(srcIP, dstIP [4]byte, srcPort, dstPort uint16, payload []byte) []byte {
+	udpLen := 8 + len(payload)
+	totalLen := 20 + udpLen
+	pkt := make([]byte, totalLen)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
+	pkt[8] = 64
+	pkt[9] = 17 // UDP
+	copy(pkt[12:16], srcIP[:])
+	copy(pkt[16:20], dstIP[:])
+	// IPv4 header checksum.
+	var sum uint32
+	for i := 0; i < 20; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(pkt[i : i+2]))
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	binary.BigEndian.PutUint16(pkt[10:12], ^uint16(sum))
+	// UDP header (checksum 0 = optional for IPv4).
+	binary.BigEndian.PutUint16(pkt[20:22], srcPort)
+	binary.BigEndian.PutUint16(pkt[22:24], dstPort)
+	binary.BigEndian.PutUint16(pkt[24:26], uint16(udpLen))
+	copy(pkt[28:], payload)
+	return pkt
+}
+
+func startSessionMockDNS(t *testing.T, answerIP [4]byte) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock dns: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, raddr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var p dnsmessage.Parser
+			hdr, err := p.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			q, err := p.Question()
+			if err != nil {
+				continue
+			}
+			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+				ID:                 hdr.ID,
+				Response:           true,
+				Authoritative:      true,
+				RecursionDesired:   hdr.RecursionDesired,
+				RecursionAvailable: true,
+			})
+			_ = b.StartQuestions()
+			_ = b.Question(q)
+			if q.Type == dnsmessage.TypeA {
+				_ = b.StartAnswers()
+				_ = b.AResource(dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				}, dnsmessage.AResource{A: answerIP})
+			}
+			if resp, err := b.Finish(); err == nil {
+				_, _ = pc.WriteTo(resp, raddr)
+			}
+		}
+	}()
+	return pc.LocalAddr().String()
+}
+
+func TestSessionSetUpstreamDNSAndNotifyNetworkChangeResetsDirectUDP(t *testing.T) {
+	t.Parallel()
+
+	ipA := [4]byte{198, 51, 100, 101}
+	ipB := [4]byte{198, 51, 100, 202}
+	dnsA := startSessionMockDNS(t, ipA)
+	dnsB := startSessionMockDNS(t, ipB)
+
+	// Start a local UDP echo peer to verify ResetDirectUDP opens a fresh mapped port.
+	echoPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp echo: %v", err)
+	}
+	t.Cleanup(func() { _ = echoPC.Close() })
+	peersCh := make(chan string, 8)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			_, raddr, err := echoPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			peersCh <- raddr.String()
+		}
+	}()
+	echoAddr := echoPC.LocalAddr().(*net.UDPAddr)
+
+	dev := newPacketInjectDevice()
+	fc := &fakeClient{}
+	var capturedResolveDirect func(context.Context, string) (netip.Addr, error)
+
+	sess, err := Start(Config{
+		Device:                dev,
+		MTU:                   1360,
+		UpstreamDNS:           dnsA,
+		InitialInterfaceIndex: 5,
+		MemLogInterval:        -1,
+		OpenClient: func(cfg tnet.Config) (Client, error) {
+			capturedResolveDirect = cfg.ResolveDirect
+			return fc, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	// 1. Initial direct resolution hits dnsA.
+	got1, err := capturedResolveDirect(context.Background(), "roam-check.example")
+	if err != nil || got1 != netip.AddrFrom4(ipA) {
+		t.Fatalf("initial ResolveDirect = (%v, %v), want %v", got1, err, netip.AddrFrom4(ipA))
+	}
+
+	// 2. Session.SetUpstreamDNS switches direct resolution immediately to dnsB.
+	sess.SetUpstreamDNS(dnsB)
+	got2, err := capturedResolveDirect(context.Background(), "roam-check.example")
+	if err != nil || got2 != netip.AddrFrom4(ipB) {
+		t.Fatalf("post-SetUpstreamDNS ResolveDirect = (%v, %v), want %v", got2, err, netip.AddrFrom4(ipB))
+	}
+
+	// 3. Inject a direct UDP packet through the TUN device -> opens a direct cone socket.
+	pkt := buildIPv4UDPPacket([4]byte{198, 18, 0, 2}, [4]byte{127, 0, 0, 1}, 40001, uint16(echoAddr.Port), []byte("hello"))
+	dev.rxCh <- pkt
+	var peer1 string
+	select {
+	case peer1 = <-peersCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first direct UDP packet")
+	}
+	if st := sess.Status().Stats; st.ActiveUDP != 1 || st.TotalUDP != 1 {
+		t.Fatalf("pre-roam stats = %+v, want ActiveUDP=1 TotalUDP=1", st)
+	}
+
+	// 4. NotifyNetworkChange resets direct UDP cone sockets.
+	sess.NotifyNetworkChange()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.Status().Stats.ActiveUDP != 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := sess.Status().Stats; st.ActiveUDP != 0 {
+		t.Fatalf("post-NotifyNetworkChange ActiveUDP = %d, want 0", st.ActiveUDP)
+	}
+
+	// 5. Next datagram from the same source port binds a fresh direct UDP socket.
+	dev.rxCh <- pkt
+	var peer2 string
+	select {
+	case peer2 = <-peersCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-roam direct UDP packet")
+	}
+	if peer2 == peer1 {
+		t.Fatalf("expected fresh direct UDP mapped socket after NotifyNetworkChange, still got %s", peer2)
+	}
+	if st := sess.Status().Stats; st.TotalUDP != 2 {
+		t.Fatalf("post-roam TotalUDP = %d, want 2", st.TotalUDP)
 	}
 }

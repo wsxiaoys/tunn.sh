@@ -1451,3 +1451,45 @@ func mustJSONQuote(t *testing.T, s string) string {
 	}
 	return string(b)
 }
+
+func TestTunSetUpstreamDNS(t *testing.T) {
+	installTunTestSeams(t,
+		func(fd, mtu int) (wgtun.Device, error) {
+			return newMockTUNDevice(mtu), nil
+		},
+		func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{}, errors.New("unused")
+		},
+	)
+
+	// Unknown handle fails closed.
+	if got := decodeReply(t, tunSetUpstreamDNS("tun-missing", "192.168.1.1")); got["error"] == nil {
+		t.Fatalf("tunSetUpstreamDNS(missing) = %v, want error", got)
+	}
+
+	key, hostKey := testKeyPEM(t)
+	start := decodeReply(t, testTunStartJSON(t, 11, 1360, "127.0.0.1:2222", key, hostKey, `[]`, "", "bypass:86", "192.168.1.1"))
+	id, _ := start["id"].(string)
+	if id == "" {
+		t.Fatalf("start failed: %v", start)
+	}
+	t.Cleanup(func() { _ = tunStop(id) })
+
+	// Valid CSV with mixed loop/unusable entries succeeds and logs sanitized list.
+	if got := decodeReply(t, tunSetUpstreamDNS(id, "198.18.0.1,127.0.0.1,10.0.0.53,2606:4700:4700::1111")); got["ok"] != true {
+		t.Fatalf("tunSetUpstreamDNS(valid) = %v, want ok:true", got)
+	}
+	// Empty or loop-only CSV reverts to policy defaults cleanly.
+	if got := decodeReply(t, tunSetUpstreamDNS(id, "")); got["ok"] != true {
+		t.Fatalf("tunSetUpstreamDNS(empty) = %v, want ok:true", got)
+	}
+	if got := decodeReply(t, tunSetUpstreamDNS(id, "198.18.0.1,::1,fe80::1")); got["ok"] != true {
+		t.Fatalf("tunSetUpstreamDNS(unusable) = %v, want ok:true", got)
+	}
+
+	// Stopped handle fails closed.
+	_ = tunStop(id)
+	if got := decodeReply(t, tunSetUpstreamDNS(id, "1.1.1.1")); got["error"] == nil {
+		t.Fatalf("tunSetUpstreamDNS(stopped) = %v, want error", got)
+	}
+}

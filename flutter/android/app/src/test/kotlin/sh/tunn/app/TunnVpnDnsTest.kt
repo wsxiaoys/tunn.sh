@@ -181,7 +181,7 @@ class TunnVpnDnsTest {
     @Test
     fun networkRoamTrackerHandlesWifiCellularSwitchesAndIgnoresVpnTransport() {
         var roamCount = 0
-        val tracker = TunnVpnNetworkRoamTracker { roamCount += 1 }
+        val tracker = TunnVpnNetworkRoamTracker(onRoam = { roamCount += 1 })
 
         // Seed baseline with Wi-Fi (handle 10). Initial callback for handle 10 must not roam.
         tracker.seedBaseline(10L)
@@ -244,19 +244,158 @@ class TunnVpnDnsTest {
         TunnVpnRuntime.onServiceStart(svc)
         drain()
 
-        verify(svc).startNetworkMonitor(1234L)
+        verify(svc).startNetworkMonitor(1234L, "")
 
-        // Connected: physical roam invokes nativeApi.notifyNetworkChange(tunId).
-        TunnVpnRuntime.onPhysicalNetworkChanged()
+        // Connected: physical roam invokes setUpstreamDNS BEFORE notifyNetworkChange.
+        val callOrder = mutableListOf<String>()
+        nativeApi.onSetUpstreamDNS = { id, dns ->
+            callOrder.add("setUpstreamDNS:$id:$dns")
+            """{"ok":true}"""
+        }
+        nativeApi.onNotifyNetworkChange = { id ->
+            callOrder.add("notifyNetworkChange:$id")
+            """{"ok":true}"""
+        }
+        TunnVpnRuntime.onPhysicalNetworkChanged("10.0.0.53,2001:db8:64::1")
         drain()
+        assertEquals(
+            listOf(
+                "setUpstreamDNS:tun-roam:10.0.0.53,2001:db8:64::1",
+                "notifyNetworkChange:tun-roam",
+            ),
+            callOrder,
+        )
+        assertEquals(listOf("tun-roam" to "10.0.0.53,2001:db8:64::1"), nativeApi.setUpstreamDnsCalls)
         assertEquals(listOf("tun-roam"), nativeApi.notifiedNetworkChangeIds)
 
-        // After stop: roam callback is ignored again.
+        // After stop: roam and DNS-only callbacks are ignored again.
         TunnVpnRuntime.requestStop(context) {}
         drain()
-        TunnVpnRuntime.onPhysicalNetworkChanged()
+        TunnVpnRuntime.onPhysicalNetworkChanged("1.1.1.1")
+        TunnVpnRuntime.onUpstreamDnsChanged("8.8.8.8")
         drain()
+        assertEquals(listOf("tun-roam" to "10.0.0.53,2001:db8:64::1"), nativeApi.setUpstreamDnsCalls)
         assertEquals(listOf("tun-roam"), nativeApi.notifiedNetworkChangeIds)
+    }
+
+    @Test
+    fun roamTrackerAndServicePushFreshDnsBeforeNotifyNetworkChange() = withVpnRuntimeHarness(queued = false) {
+        val runtimeSvc = makeService(fd = 77)
+        TunnVpnRuntime.detectPhysicalNetworkHandleOverride = { 10L }
+        TunnVpnRuntime.detectUpstreamDnsOverride = { "192.168.1.1" }
+        nativeApi.onStartJson = { _, _, _ ->
+            """{"ok":true,"id":"tun-dns-roam","node":"tokyo","status":"direct-wan","policy":"bypass:86"}"""
+        }
+        val events = mutableListOf<String>()
+        nativeApi.onSetUpstreamDNS = { id, dns ->
+            events.add("dns:$id:$dns")
+            """{"ok":true}"""
+        }
+        nativeApi.onNotifyNetworkChange = { id ->
+            events.add("roam:$id")
+            """{"ok":true}"""
+        }
+
+        TunnVpnRuntime.requestStart(context, defaultParams(exitNode = "tokyo", routePolicy = "bypass:86", keyPEM = "TEST-KEY")) {}
+        TunnVpnRuntime.onServiceStart(runtimeSvc)
+
+        val cm = mock(ConnectivityManager::class.java)
+        val request = mock(NetworkRequest::class.java)
+        val wifiNet = mock(Network::class.java).also { `when`(it.networkHandle).thenReturn(10L) }
+        val cellNet = mock(Network::class.java).also { `when`(it.networkHandle).thenReturn(20L) }
+        val wifi2Net = mock(Network::class.java).also { `when`(it.networkHandle).thenReturn(30L) }
+        val vpnNet = mock(Network::class.java).also { `when`(it.networkHandle).thenReturn(99L) }
+
+        val wifiCaps = mockWifiCapabilities()
+        val cellCaps = mock(NetworkCapabilities::class.java).also { caps ->
+            `when`(caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)).thenReturn(false)
+            `when`(caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)).thenReturn(true)
+            `when`(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true)
+        }
+        val vpnCaps = mock(NetworkCapabilities::class.java).also { caps ->
+            `when`(caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)).thenReturn(true)
+            `when`(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true)
+        }
+
+        val wifiLp = mock(LinkProperties::class.java).also {
+            `when`(it.interfaceName).thenReturn("wlan0")
+            `when`(it.linkAddresses).thenReturn(emptyList())
+            `when`(it.dnsServers).thenReturn(listOf(InetAddress.getByName("192.168.1.1")))
+        }
+        val cellLp = mock(LinkProperties::class.java).also {
+            `when`(it.interfaceName).thenReturn("rmnet0")
+            `when`(it.linkAddresses).thenReturn(emptyList())
+            `when`(it.dnsServers).thenReturn(listOf(InetAddress.getByName("2001:db8:64::1")))
+        }
+        val wifi2Lp = mock(LinkProperties::class.java).also {
+            `when`(it.interfaceName).thenReturn("wlan0")
+            `when`(it.linkAddresses).thenReturn(emptyList())
+            `when`(it.dnsServers).thenReturn(listOf(InetAddress.getByName("10.10.0.1")))
+        }
+        val vpnLp = mock(LinkProperties::class.java).also {
+            `when`(it.interfaceName).thenReturn("tun0")
+            `when`(it.linkAddresses).thenReturn(emptyList())
+            `when`(it.dnsServers).thenReturn(listOf(InetAddress.getByName("198.18.0.1")))
+        }
+
+        `when`(cm.getNetworkCapabilities(wifiNet)).thenReturn(wifiCaps)
+        `when`(cm.getNetworkCapabilities(cellNet)).thenReturn(cellCaps)
+        `when`(cm.getNetworkCapabilities(wifi2Net)).thenReturn(wifiCaps)
+        `when`(cm.getNetworkCapabilities(vpnNet)).thenReturn(vpnCaps)
+        `when`(cm.getLinkProperties(wifiNet)).thenReturn(wifiLp)
+        `when`(cm.getLinkProperties(cellNet)).thenReturn(cellLp)
+        // Simulate wifi2Net LinkProperties not yet populated during onAvailable.
+        `when`(cm.getLinkProperties(wifi2Net)).thenReturn(null)
+        `when`(cm.getLinkProperties(vpnNet)).thenReturn(vpnLp)
+
+        var cb: ConnectivityManager.NetworkCallback? = null
+        doAnswer { inv ->
+            cb = inv.getArgument(1)
+            null
+        }.`when`(cm).registerNetworkCallback(any(NetworkRequest::class.java), any(ConnectivityManager.NetworkCallback::class.java))
+
+        val svc = testVpnServiceWithConnectivityManager(cm, request)
+        svc.startNetworkMonitor(initialPhysicalHandle = 10L, initialUpstreamDns = "192.168.1.1")
+        val callback = cb!!
+
+        // Baseline Wi-Fi delivery matching startup DNS does not fire spurious updates.
+        callback.onAvailable(wifiNet)
+        callback.onLinkPropertiesChanged(wifiNet, wifiLp)
+        // VPN interface LinkProperties must be ignored completely.
+        callback.onAvailable(vpnNet)
+        callback.onLinkPropertiesChanged(vpnNet, vpnLp)
+        assertTrue("baseline + VPN callbacks must not fire roam/dns updates", events.isEmpty())
+
+        // Make-before-break Wi-Fi -> Cellular (with IPv6 DNS64):
+        callback.onAvailable(cellNet)
+        callback.onLinkPropertiesChanged(cellNet, cellLp)
+        assertTrue("secondary cellular arriving while Wi-Fi is active must not roam yet", events.isEmpty())
+        callback.onLost(wifiNet)
+        assertEquals(
+            listOf(
+                "dns:tun-dns-roam:2001:db8:64:0:0:0:0:1",
+                "roam:tun-dns-roam",
+            ),
+            events,
+        )
+
+        // Cellular -> Wi-Fi 2 where LinkProperties arrives AFTER onAvailable:
+        // onAvailable clears stale Cellular DNS ("") BEFORE notifyNetworkChange,
+        // then onLinkPropertiesChanged installs Wi-Fi 2 LAN DNS ("10.10.0.1").
+        events.clear()
+        callback.onAvailable(wifi2Net)
+        assertEquals(
+            listOf(
+                "dns:tun-dns-roam:",
+                "roam:tun-dns-roam",
+            ),
+            events,
+        )
+        events.clear()
+        callback.onLinkPropertiesChanged(wifi2Net, wifi2Lp)
+        assertEquals(listOf("dns:tun-dns-roam:10.10.0.1"), events)
+
+        svc.stopNetworkMonitor()
     }
 
     private fun testVpnServiceWithConnectivityManager(

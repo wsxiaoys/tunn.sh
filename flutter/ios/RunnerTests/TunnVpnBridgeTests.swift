@@ -136,8 +136,10 @@ private final class FakePacketTunnelEngine: TunnPacketTunnelEngine {
   var statusReply = #"{"ok":true,"node":"tokyo","status":"direct-wan","policy":"all"}"#
   var startJSONHistory: [(fd: Int32, keyPEM: String, configJSON: String)] = []
   var onStartJSON: (() -> Void)?
+  var upstreamDNSHistory: [(String, String)] = []
   var defaultInterfaceHistory: [(String, UInt32)] = []
   var notifyNetworkChangeHistory: [String] = []
+  var roamEvents: [String] = []
   var debugLogConfigHistory: [(String, Bool)] = []
   var clearDebugLogCount: Int = 0
 
@@ -178,13 +180,21 @@ private final class FakePacketTunnelEngine: TunnPacketTunnelEngine {
     return statusReply
   }
 
+  func setUpstreamDNS(tunID: String, upstreamDNS: String) -> String {
+    upstreamDNSHistory.append((tunID, upstreamDNS))
+    roamEvents.append("setUpstreamDNS:\(tunID):\(upstreamDNS)")
+    return #"{"ok":true}"#
+  }
+
   func setDefaultInterface(tunID: String, ifIndex: UInt32) -> String {
     defaultInterfaceHistory.append((tunID, ifIndex))
+    roamEvents.append("setDefaultInterface:\(tunID):\(ifIndex)")
     return #"{"ok":true}"#
   }
 
   func notifyNetworkChange(tunID: String) -> String {
     notifyNetworkChangeHistory.append(tunID)
+    roamEvents.append("notifyNetworkChange:\(tunID)")
     return #"{"ok":true}"#
   }
 
@@ -1114,6 +1124,91 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertEqual(engine.defaultInterfaceHistory.count, 3)
     XCTAssertEqual(engine.defaultInterfaceHistory[2].1, 7)
     XCTAssertEqual(engine.notifyNetworkChangeHistory.count, 2)
+    // Verify startup OS DNS clearing: cleared ONLY on actual network changes
+    // (step 3 wifiA->wifiB, step 5 ifIndex 5->9, step 6 ifIndex 9->5), NEVER on
+    // initial baseline, same-network offline->online recovery (step 4), or
+    // initial interface bind from nil (step 7).
+    XCTAssertEqual(
+      engine.roamEvents,
+      [
+        "setUpstreamDNS:tun-roam:",
+        "notifyNetworkChange:tun-roam",
+        "notifyNetworkChange:tun-roam",
+        "setUpstreamDNS:tun-roam:",
+        "setDefaultInterface:tun-roam:9",
+        "setUpstreamDNS:tun-roam:",
+        "setDefaultInterface:tun-roam:5",
+        "setDefaultInterface:tun-roam-2:7",
+      ]
+    )
+  }
+
+  func testPacketTunnelControllerRoamClearsUpstreamDNSAcrossOfflineNetworkSwitch() {
+    let engine = FakePacketTunnelEngine()
+    let controller = TunnPacketTunnelController(engine: engine)
+    controller.activateTunnel(id: "tun-dns", initialInterfaceIndex: 5)
+
+    let wifiA = "5|192.168.1.10|192.168.1.1"
+    let wifiB = "5|10.20.0.15|10.20.0.1"
+
+    // Adopt baseline Wi-Fi A.
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: wifiA),
+      .none
+    )
+    XCTAssertTrue(engine.roamEvents.isEmpty)
+
+    // Brief same-network offline -> online with nil signature preserves startup OS DNS.
+    _ = controller.handleNetworkPathUpdate(isSatisfied: false, ifIndex: 5, linkSignature: nil)
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: nil),
+      .notifiedNetworkChange
+    )
+    XCTAssertEqual(engine.roamEvents, ["notifyNetworkChange:tun-dns"])
+    // Subsequent identical Wi-Fi A signature is adopted silently (no DNS clear, no second roam).
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: wifiA),
+      .none
+    )
+    XCTAssertEqual(engine.roamEvents, ["notifyNetworkChange:tun-dns"])
+
+    // Offline on Wi-Fi A -> online directly on Wi-Fi B (same en0 ifIndex, distinct signature)
+    // clears stale startup OS DNS BEFORE notifyNetworkChange.
+    engine.roamEvents.removeAll()
+    _ = controller.handleNetworkPathUpdate(isSatisfied: false, ifIndex: nil, linkSignature: nil)
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: wifiB),
+      .notifiedNetworkChange
+    )
+    XCTAssertEqual(
+      engine.roamEvents,
+      [
+        "setUpstreamDNS:tun-dns:",
+        "notifyNetworkChange:tun-dns",
+      ]
+    )
+
+    // Offline on Wi-Fi B -> online with nil signature first, then Wi-Fi A signature arrives:
+    // clears stale startup OS DNS BEFORE notifyNetworkChange once distinct signature is observed.
+    engine.roamEvents.removeAll()
+    _ = controller.handleNetworkPathUpdate(isSatisfied: false, ifIndex: nil, linkSignature: nil)
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: nil),
+      .notifiedNetworkChange
+    )
+    XCTAssertEqual(engine.roamEvents, ["notifyNetworkChange:tun-dns"])
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: wifiA),
+      .notifiedNetworkChange
+    )
+    XCTAssertEqual(
+      engine.roamEvents,
+      [
+        "notifyNetworkChange:tun-dns",
+        "setUpstreamDNS:tun-dns:",
+        "notifyNetworkChange:tun-dns",
+      ]
+    )
   }
 
   func testPacketTunnelControllerLinkSignatureFilteringAndCanonicalization() {
