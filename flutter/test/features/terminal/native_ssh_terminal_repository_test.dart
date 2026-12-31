@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
+import 'package:tunn_app/core/ssh/ssh_error_formatter.dart';
 import 'package:tunn_app/features/room/data/native_dial_probe.dart';
 import 'package:tunn_app/features/sftp/data/native_ssh_sftp_repository.dart';
 import 'package:tunn_app/features/terminal/data/native_ssh_terminal_repository.dart';
@@ -243,6 +244,172 @@ void main() {
       );
       expect(mismatchBackend.closes, [55]);
     });
+
+    test(
+      'completes session.done with TunnSshException on post-ready TunnSshClosedEvent with error',
+      () async {
+        for (final entry in [
+          (
+            payload:
+                '{"event":"closed","error":"ssh: unexpected EOF","code":"transport_closed"}',
+            expectedCode: 'transport_closed',
+            expectedMessage: 'ssh: unexpected EOF',
+          ),
+          (
+            payload: '{"event":"closed","error":"connection reset by peer"}',
+            expectedCode: 'transport_closed',
+            expectedMessage: 'connection reset by peer',
+          ),
+        ]) {
+          late ReceivePort port;
+          final backend = FakeTunnSshBackend(
+            onConnect: (req, dartPort, dartApi) {
+              scheduleMicrotask(() => port.sendPort.send('{"event":"ready"}'));
+              return '{"id":201}';
+            },
+          );
+          final repo = NativeSshTerminalRepository(
+            backend,
+            dartApi: nullptr,
+            createReceivePort: () => port = ReceivePort(),
+          );
+          final session = await repo.connect(nodeTarget, columns: 80, rows: 24);
+          expect(session.isAlive, isTrue);
+
+          final doneExpectation = expectLater(
+            session.done,
+            throwsA(
+              isA<TunnSshException>()
+                  .having((e) => e.code, 'code', entry.expectedCode)
+                  .having((e) => e.message, 'message', entry.expectedMessage),
+            ),
+          );
+
+          port.sendPort.send(entry.payload);
+          await doneExpectation;
+          expect(session.isAlive, isFalse);
+          await session.close();
+        }
+      },
+    );
+
+    test(
+      'suppresses unhandled Zone error when post-ready TunnSshClosedEvent error arrives before done is listened to, and still delivers it to later listeners',
+      () async {
+        final uncaught = <Object>[];
+        await runZonedGuarded<Future<void>>(
+          () async {
+            late ReceivePort port;
+            final backend = FakeTunnSshBackend(
+              onConnect: (req, dartPort, dartApi) {
+                scheduleMicrotask(
+                  () => port.sendPort.send('{"event":"ready"}'),
+                );
+                return '{"id":202}';
+              },
+            );
+            final repo = NativeSshTerminalRepository(
+              backend,
+              dartApi: nullptr,
+              createReceivePort: () => port = ReceivePort(),
+            );
+            final session = await repo.connect(nodeTarget, columns: 80, rows: 24);
+
+            // Emit mid-session error with nobody awaiting or listening to session.done.
+            port.sendPort.send(
+              '{"event":"closed","error":"network reset","code":"transport_closed"}',
+            );
+            await pumpEventQueue();
+            expect(session.isAlive, isFalse);
+
+            // A subsequent stream listener on session.done still receives the error.
+            final receivedError = Completer<Object>();
+            final sub = session.done.asStream().listen(
+              (_) {},
+              onError: (Object error) {
+                if (!receivedError.isCompleted) {
+                  receivedError.complete(error);
+                }
+              },
+            );
+            addTearDown(sub.cancel);
+
+            final error = await receivedError.future.timeout(
+              const Duration(seconds: 2),
+            );
+            expect(
+              error,
+              isA<TunnSshException>()
+                  .having((e) => e.code, 'code', 'transport_closed')
+                  .having((e) => e.message, 'message', 'network reset'),
+            );
+            await session.close();
+          },
+          (error, _) => uncaught.add(error),
+        );
+        expect(uncaught, isEmpty);
+      },
+    );
+
+    test(
+      'completes session.done cleanly on post-ready TunnSshClosedEvent without error and on local session.close()',
+      () async {
+        // Clean remote shell exit (no error).
+        late ReceivePort cleanPort;
+        final cleanBackend = FakeTunnSshBackend(
+          onConnect: (req, dartPort, dartApi) {
+            scheduleMicrotask(
+              () => cleanPort.sendPort.send('{"event":"ready"}'),
+            );
+            return '{"id":203}';
+          },
+        );
+        final cleanRepo = NativeSshTerminalRepository(
+          cleanBackend,
+          dartApi: nullptr,
+          createReceivePort: () => cleanPort = ReceivePort(),
+        );
+        final cleanSession = await cleanRepo.connect(
+          nodeTarget,
+          columns: 80,
+          rows: 24,
+        );
+        cleanPort.sendPort.send('{"event":"closed"}');
+        await cleanSession.done.timeout(const Duration(seconds: 2));
+        expect(cleanSession.isAlive, isFalse);
+        await cleanSession.close();
+
+        // Local user-initiated session.close() completes cleanly even if
+        // backend.close triggers a closed event carrying an error.
+        late ReceivePort localPort;
+        final localBackend = FakeTunnSshBackend(
+          onConnect: (req, dartPort, dartApi) {
+            scheduleMicrotask(
+              () => localPort.sendPort.send('{"event":"ready"}'),
+            );
+            return '{"id":204}';
+          },
+          onClose: (_) {
+            localPort.sendPort.send(
+              '{"event":"closed","error":"local close","code":"transport_closed"}',
+            );
+          },
+        );
+        final localRepo = NativeSshTerminalRepository(
+          localBackend,
+          dartApi: nullptr,
+          createReceivePort: () => localPort = ReceivePort(),
+        );
+        final localSession = await localRepo.connect(
+          nodeTarget,
+          columns: 80,
+          rows: 24,
+        );
+        await localSession.close();
+        await localSession.done.timeout(const Duration(seconds: 2));
+        expect(localSession.isAlive, isFalse);
+      },
+    );
   });
 
   group('NativeDialProbe', () {
