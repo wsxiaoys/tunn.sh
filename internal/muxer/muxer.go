@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	posixpath "path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -711,28 +713,144 @@ func headName(ctx context.Context, pid int) string {
 	return filepath.Base(strings.TrimSpace(string(out)))
 }
 
-// dir expands a leading "~" / "~/" against homeDir and returns path only when
-// it names an existing absolute directory; "" otherwise.
-func dir(path string) string {
-	if path == "" {
-		return ""
+func isWinSlash(c byte) bool {
+	return c == '/' || c == '\\'
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func upperDrive(c byte) byte {
+	if c >= 'a' && c <= 'z' {
+		return c - ('a' - 'A')
 	}
-	if path == "~" || strings.HasPrefix(path, "~/") {
-		home := homeDir()
-		if home == "" {
-			return ""
+	return c
+}
+
+// isDisallowedWindowsPath reports whether p uses a UNC or Win32/NT device
+// namespace prefix (\\..., //..., /\..., \/..., \??\..., /??/...) that must
+// be rejected before calling os.Stat to prevent outbound SMB/NTLM credential
+// leaks or device namespace access.
+func isDisallowedWindowsPath(p string) bool {
+	if len(p) >= 2 && isWinSlash(p[0]) && isWinSlash(p[1]) {
+		return true
+	}
+	if len(p) >= 3 && isWinSlash(p[0]) && p[1] == '?' && p[2] == '?' && (len(p) == 3 || isWinSlash(p[3])) {
+		return true
+	}
+	return false
+}
+
+// parseWindowsDrivePath parses an explicit Windows drive path in either
+// canonical SFTP form ("/C:/...", "/C:\...", "/C:") or native form
+// ("C:/...", "C:\...", "C:") into its uppercase drive letter and slash-cleaned
+// path component (always starting with "/"). Rejects drive-relative paths like
+// "C:foo" or "/C:foo" and root-relative backslash paths like "\C:\foo".
+func parseWindowsDrivePath(p string) (drive byte, rest string, ok bool) {
+	var rawRest string
+	switch {
+	case len(p) >= 3 && p[0] == '/' && isASCIILetter(p[1]) && p[2] == ':':
+		if len(p) > 3 && !isWinSlash(p[3]) {
+			return 0, "", false
+		}
+		drive = p[1]
+		rawRest = p[3:]
+	case len(p) >= 2 && isASCIILetter(p[0]) && p[1] == ':':
+		if len(p) > 2 && !isWinSlash(p[2]) {
+			return 0, "", false
+		}
+		drive = p[0]
+		rawRest = p[2:]
+	default:
+		return 0, "", false
+	}
+	cleaned := posixpath.Clean("/" + strings.ReplaceAll(rawRest, "\\", "/"))
+	return upperDrive(drive), cleaned, true
+}
+
+// formatWindowsNativeDrivePath formats a parsed Windows drive letter and
+// slash-cleaned path component as a native Windows absolute path (e.g.
+// `C:\Users\Alice\repo`, or `C:\` for a drive root).
+func formatWindowsNativeDrivePath(drive byte, cleanedSlashPath string) string {
+	cleaned := posixpath.Clean("/" + strings.ReplaceAll(cleanedSlashPath, "\\", "/"))
+	return string(upperDrive(drive)) + ":" + strings.ReplaceAll(cleaned, "/", "\\")
+}
+
+// normalizeDirInput normalizes a candidate directory path for either POSIX
+// (isWindows=false) or Windows (isWindows=true) without touching the
+// filesystem:
+//
+//   - On POSIX: expands "~" and "~/..." against home and requires a leading
+//     "/". Leading "/" on paths like "/C:/foo" is preserved and "~\" is never
+//     treated as tilde expansion.
+//   - On Windows: rejects NUL bytes and UNC/device paths (\\..., //...,
+//     /\..., \/..., \??\..., /??/...) up front, expands "~", "~/...", and
+//     "~\..." against home, converts explicit SFTP ("/[A-Za-z]:...") and
+//     native ("[A-Za-z]:...") drive paths (canonicalizing bare/root forms to
+//     "C:\"), and rejects generic POSIX paths like "/tmp".
+func normalizeDirInput(path, home string, isWindows bool) (string, bool) {
+	if path == "" || strings.ContainsRune(path, 0) {
+		return "", false
+	}
+	if !isWindows {
+		if path == "~" || strings.HasPrefix(path, "~/") {
+			if home == "" || strings.ContainsRune(home, 0) {
+				return "", false
+			}
+			if path == "~" {
+				path = home
+			} else {
+				path = posixpath.Join(home, path[2:])
+			}
+		}
+		if !strings.HasPrefix(path, "/") {
+			return "", false
+		}
+		return path, true
+	}
+
+	if isDisallowedWindowsPath(path) {
+		return "", false
+	}
+
+	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
+		if home == "" || strings.ContainsRune(home, 0) || isDisallowedWindowsPath(home) {
+			return "", false
+		}
+		drive, homeRest, ok := parseWindowsDrivePath(home)
+		if !ok {
+			return "", false
 		}
 		if path == "~" {
-			path = home
-		} else {
-			path = filepath.Join(home, path[2:])
+			return formatWindowsNativeDrivePath(drive, homeRest), true
 		}
+		sub := strings.ReplaceAll(path[2:], "\\", "/")
+		return formatWindowsNativeDrivePath(drive, homeRest+"/"+sub), true
 	}
-	if !filepath.IsAbs(path) {
+
+	drive, rest, ok := parseWindowsDrivePath(path)
+	if !ok {
+		return "", false
+	}
+	return formatWindowsNativeDrivePath(drive, rest), true
+}
+
+// dir normalizes path for the host platform (expanding "~"/"~/" on POSIX, and
+// "~"/"~/"/"~\" plus SFTP/native drive paths on Windows while rejecting UNC
+// and device paths before os.Stat) and returns it only when it names an
+// existing absolute directory; "" otherwise.
+func dir(path string) string {
+	home := ""
+	if path == "~" || strings.HasPrefix(path, "~/") || (runtime.GOOS == "windows" && strings.HasPrefix(path, `~\`)) {
+		home = homeDir()
+	}
+	norm, ok := normalizeDirInput(path, home, runtime.GOOS == "windows")
+	if !ok || !filepath.IsAbs(norm) {
 		return ""
 	}
-	if info, err := os.Stat(path); err == nil && info.IsDir() {
-		return path
+	if info, err := os.Stat(norm); err == nil && info.IsDir() {
+		return norm
 	}
 	return ""
 }
