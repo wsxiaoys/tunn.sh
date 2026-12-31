@@ -52,4 +52,5 @@ func bindUpJobObject() {
 		return
 	}
 	upJob = job
+	winjob.SetProcessJob(job)
 }

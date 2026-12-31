@@ -340,6 +340,9 @@ func assertDetachedHiddenConsole(t *testing.T, cmd *exec.Cmd) {
 	if cmd.SysProcAttr.CreationFlags&windows.CREATE_NO_WINDOW != 0 {
 		t.Errorf("CreationFlags = %#x, must not set CREATE_NO_WINDOW alongside DETACHED_PROCESS", cmd.SysProcAttr.CreationFlags)
 	}
+	if cmd.SysProcAttr.CreationFlags&windows.CREATE_BREAKAWAY_FROM_JOB != 0 {
+		t.Errorf("CreationFlags = %#x, must never set CREATE_BREAKAWAY_FROM_JOB (fails with ERROR_ACCESS_DENIED under restrictive ancestor jobs)", cmd.SysProcAttr.CreationFlags)
+	}
 	if !cmd.SysProcAttr.HideWindow {
 		t.Error("HideWindow = false, want true")
 	}
