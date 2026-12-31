@@ -435,16 +435,20 @@ func dialWithMultiPacketLoss(t *testing.T, ctx context.Context, addr net.Addr, t
 	if err != nil {
 		return nil, err
 	}
-	// Drop only full-size STREAM datagrams (>= 900 bytes) and disable DPLPMTUD
-	// on the test transport: quic-go excludes both non-ack-eliciting ACK-only
-	// packets and Path MTU probe packets (IsPathMTUProbePacket) from
-	// ConnectionStats.PacketsLost. Under CPU contention right after handshake,
-	// an unfiltered 3-packet budget can be consumed by post-handshake ACK-only
-	// and MTU-probe packets, leaving PacketsLost < minHandshakeLossDegraded.
+	// Drop only 1-RTT short-header STREAM datagrams (RFC 9000 §17.3: bit 7 == 0,
+	// >= 900 bytes) and disable DPLPMTUD on the test transport:
+	//  - quic-go excludes non-ack-eliciting ACK-only packets and Path MTU probe
+	//    packets (IsPathMTUProbePacket) from ConnectionStats.PacketsLost.
+	//  - quic-go flushes outgoing packets asynchronously via sendQueue, so a
+	//    1200-byte long-header (bit 7 == 1) coalesced Initial+Handshake Finished
+	//    datagram can still reach WriteTo after qtr.Dial returns and armed is
+	//    set. Dropping it consumes a drop slot and stalls server handshake
+	//    completion until Handshake PTO fires, letting 1-RTT PTO probes (which do
+	//    not increment PacketsLost) mask kPacketThreshold loss detection.
 	dpc := &dropPacketConn{
 		PacketConn: rawPC,
 		dropPktFn: func(_ int64, p []byte, _ net.Addr) bool {
-			return armed.Load() && len(p) >= 900 && attempts.Add(1) <= 3
+			return armed.Load() && len(p) >= 900 && p[0]&0x80 == 0 && attempts.Add(1) <= 3
 		},
 	}
 	qtr := &quic.Transport{Conn: dpc}
@@ -486,8 +490,9 @@ func dialWithMultiPacketLoss(t *testing.T, ctx context.Context, addr net.Addr, t
 			_ = qconn.CloseWithError(0, "")
 			return nil, ctx.Err()
 		case <-deadline.C:
+			st := qconn.ConnectionStats()
 			_ = qconn.CloseWithError(0, "")
-			return nil, errors.New("timed out waiting for multi-packet QUIC loss")
+			return nil, fmt.Errorf("timed out waiting for multi-packet QUIC loss (sent=%d lost=%d dropped=%d)", st.PacketsSent, st.PacketsLost, attempts.Load())
 		}
 	}
 	return qconn, nil
