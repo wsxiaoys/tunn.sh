@@ -108,7 +108,19 @@ func (r *logRing) SnapshotSource(n int, source string) []string {
 }
 
 func (r *logRing) SubscribeSource(n int, source string) ([]string, <-chan string, func()) {
+	initial, ch, unsub, _ := r.TrySubscribeSource(n, source, 0)
+	return initial, ch, unsub
+}
+
+// TrySubscribeSource registers a log subscriber when active subscribers are
+// below maxSubs (or unconditionally when maxSubs <= 0). Returns ok=false when
+// the subscriber cap has been reached.
+func (r *logRing) TrySubscribeSource(n int, source string, maxSubs int) ([]string, <-chan string, func(), bool) {
 	r.mu.Lock()
+	if maxSubs > 0 && len(r.subs) >= maxSubs {
+		r.mu.Unlock()
+		return nil, nil, nil, false
+	}
 	initial := r.snapshotLocked(n, source)
 	sub := &logSub{
 		source: source,
@@ -125,7 +137,7 @@ func (r *logRing) SubscribeSource(n int, source string) ([]string, <-chan string
 			r.mu.Unlock()
 		})
 	}
-	return initial, sub.ch, unsub
+	return initial, sub.ch, unsub, true
 }
 
 // TaggedWriter returns an io.Writer that buffers partial lines per source,

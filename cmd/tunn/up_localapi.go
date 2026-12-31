@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -66,15 +67,20 @@ func newWebUIHandler(sub fs.FS) http.Handler {
 	})
 }
 
+// maxLogSSESubscribers bounds concurrent GET /v1/logs?follow=1 SSE streams to
+// prevent resource amplification against the local daemon panel.
+const maxLogSSESubscribers = 32
+
 // localSecurityMiddleware enforces:
 //   - 403 for any request whose Host is not 127.0.0.1:<port>, localhost:<port>,
 //     [::1]:<port>, or <self>.tunn:<port> (case-insensitive, when selfNode
 //     returns a valid single-label node name)
-//   - 403 for a mutating POST /v1/* without same-origin evidence
-//     (Sec-Fetch-Site: same-origin, matching Origin, or a non-browser client
-//     sending neither Origin nor Sec-Fetch-Site). Loopback Hosts accept any
-//     loopback Origin (127.0.0.1, localhost, or [::1]); <self>.tunn:<port>
-//     requires Origin == "http://"+host.
+//   - 403 for cross-site / same-site (e.g. cross-port loopback) requests to
+//     /v1/* (both GET and mutating methods, checked on path.Clean(r.URL.Path)
+//     without mutating r.URL.Path): GET/HEAD/OPTIONS allow "", "same-origin",
+//     and "none"; mutating methods allow "" and "same-origin". When Origin is
+//     present, loopback Hosts accept any loopback Origin on the same port and
+//     <self>.tunn:<port> requires Origin == "http://"+host.
 func localSecurityMiddleware(port int, next http.Handler, selfNode func() string) http.Handler {
 	portStr := strconv.Itoa(port)
 	allowedHost1 := "127.0.0.1:" + portStr
@@ -98,12 +104,21 @@ func localSecurityMiddleware(port int, next http.Handler, selfNode func() string
 			http.Error(w, "forbidden: invalid Host header", http.StatusForbidden)
 			return
 		}
-		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/") {
+		cleanPath := path.Clean(r.URL.Path)
+		if cleanPath == "/v1" || strings.HasPrefix(cleanPath, "/v1/") {
 			sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 			origin := strings.ToLower(strings.TrimSpace(r.Header.Get("Origin")))
-			if sfs != "" && sfs != "same-origin" {
-				http.Error(w, "forbidden: cross-site request", http.StatusForbidden)
-				return
+			switch r.Method {
+			case http.MethodGet, http.MethodHead, http.MethodOptions:
+				if sfs != "" && sfs != "same-origin" && sfs != "none" {
+					http.Error(w, "forbidden: cross-site request", http.StatusForbidden)
+					return
+				}
+			default:
+				if sfs != "" && sfs != "same-origin" {
+					http.Error(w, "forbidden: cross-site request", http.StatusForbidden)
+					return
+				}
 			}
 			if origin != "" {
 				if isLoopback {
@@ -476,7 +491,11 @@ func serveLogRing(w http.ResponseWriter, r *http.Request, ring *logRing, shutdow
 			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
-		initial, ch, unsub := ring.SubscribeSource(n, source)
+		initial, ch, unsub, ok := ring.TrySubscribeSource(n, source, maxLogSSESubscribers)
+		if !ok {
+			writeJSONError(w, http.StatusTooManyRequests, "too many active log streams")
+			return
+		}
 		defer unsub()
 
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -485,7 +504,9 @@ func serveLogRing(w http.ResponseWriter, r *http.Request, ring *logRing, shutdow
 		w.WriteHeader(http.StatusOK)
 
 		for _, line := range initial {
-			fmt.Fprintf(w, "data: %s\n\n", line)
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", line); err != nil {
+				return
+			}
 		}
 		flusher.Flush()
 
@@ -499,7 +520,9 @@ func serveLogRing(w http.ResponseWriter, r *http.Request, ring *logRing, shutdow
 				if !ok {
 					return
 				}
-				fmt.Fprintf(w, "data: %s\n\n", line)
+				if _, err := fmt.Fprintf(w, "data: %s\n\n", line); err != nil {
+					return
+				}
 				flusher.Flush()
 			}
 		}

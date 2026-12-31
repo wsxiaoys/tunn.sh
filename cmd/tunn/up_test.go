@@ -2384,3 +2384,415 @@ func (failingNodeDialer) Dial(context.Context, string, ssh.PublicKey) (*ssh.Clie
 func failingTestNodeDialer(string, io.Writer, func(netip.Addr)) exitdial.NodeDialer {
 	return failingNodeDialer{}
 }
+
+func TestLocalSecurityMiddlewareV1ReadAndPathCleaning(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		method       string
+		path         string
+		host         string
+		origin       string
+		secFetchSite string
+		wantStatus   int
+		wantPath     string
+	}{
+		{
+			name:         "GET /v1/logs rejects cross-site Sec-Fetch-Site",
+			method:       http.MethodGet,
+			path:         "/v1/logs?follow=1",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "GET /v1/status rejects cross-site Sec-Fetch-Site",
+			method:       http.MethodGet,
+			path:         "/v1/status",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "GET /v1/exit rejects cross-site Sec-Fetch-Site",
+			method:       http.MethodGet,
+			path:         "/v1/exit?refresh=1",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "GET /v1/status rejects same-site cross-port loopback",
+			method:       http.MethodGet,
+			path:         "/v1/status",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "same-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "GET /v1/exit rejects same-site cross-port loopback",
+			method:       http.MethodGet,
+			path:         "/v1/exit?refresh=1",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "same-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "GET /v1/status allows same-origin Sec-Fetch-Site",
+			method:       http.MethodGet,
+			path:         "/v1/status",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+			wantPath:     "/v1/status",
+		},
+		{
+			name:         "GET /v1/status allows direct navigation Sec-Fetch-Site none",
+			method:       http.MethodGet,
+			path:         "/v1/status",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "none",
+			wantStatus:   http.StatusOK,
+			wantPath:     "/v1/status",
+		},
+		{
+			name:       "GET /v1/status allows non-browser empty Sec-Fetch-Site",
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "127.0.0.1:22879",
+			wantStatus: http.StatusOK,
+			wantPath:   "/v1/status",
+		},
+		{
+			name:         "POST /v1/web rejects Sec-Fetch-Site none",
+			method:       http.MethodPost,
+			path:         "/v1/web",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "none",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "POST /v1/web rejects Sec-Fetch-Site same-site",
+			method:       http.MethodPost,
+			path:         "/v1/web",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "same-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:       "GET /v1/status rejects foreign Origin",
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "127.0.0.1:22879",
+			origin:     "https://evil.example",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "GET /v1/status rejects cross-port loopback Origin",
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "127.0.0.1:22879",
+			origin:     "http://127.0.0.1:3000",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "GET /v1/status allows matching loopback Origin",
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "127.0.0.1:22879",
+			origin:     "http://127.0.0.1:22879",
+			wantStatus: http.StatusOK,
+			wantPath:   "/v1/status",
+		},
+		{
+			name:         "POST //v1/web rejects cross-site via cleaned path",
+			method:       http.MethodPost,
+			path:         "//v1/web",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "POST /a/../v1/web rejects cross-site via cleaned path",
+			method:       http.MethodPost,
+			path:         "/a/../v1/web",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "GET //v1/status rejects cross-site via cleaned path",
+			method:       http.MethodGet,
+			path:         "//v1/status",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "GET //v1/status does not mutate r.URL.Path when allowed",
+			method:       http.MethodGet,
+			path:         "//v1/status",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+			wantPath:     "//v1/status",
+		},
+		{
+			name:         "GET / remains accessible with cross-site Sec-Fetch-Site",
+			method:       http.MethodGet,
+			path:         "/",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusOK,
+			wantPath:     "/",
+		},
+		{
+			name:         "GET /proxy.pac remains accessible with cross-site Sec-Fetch-Site",
+			method:       http.MethodGet,
+			path:         "/proxy.pac",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusOK,
+			wantPath:     "/proxy.pac",
+		},
+		{
+			name:         "GET /proxy.pac remains accessible with Sec-Fetch-Site none",
+			method:       http.MethodGet,
+			path:         "/proxy.pac",
+			host:         "127.0.0.1:22879",
+			secFetchSite: "none",
+			wantStatus:   http.StatusOK,
+			wantPath:     "/proxy.pac",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath string
+			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				w.WriteHeader(http.StatusOK)
+			})
+			h := localSecurityMiddleware(22879, next, func() string { return "workstation" })
+			req := httptest.NewRequest(tc.method, "http://"+tc.host+tc.path, nil)
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantPath != "" && gotPath != tc.wantPath {
+				t.Fatalf("next saw r.URL.Path = %q, want %q", gotPath, tc.wantPath)
+			}
+		})
+	}
+
+	t.Run("ServeMux_double_slash_POST_returns_403_not_307", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v1/web", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		h := localSecurityMiddleware(22879, mux, nil)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:22879//v1/web", nil)
+		req.Host = "127.0.0.1:22879"
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST //v1/web status = %d, want 403 (Location=%q)", rec.Code, rec.Header().Get("Location"))
+		}
+	})
+}
+
+type sseTestResponseWriter struct {
+	mu          sync.Mutex
+	header      http.Header
+	code        int
+	writeErr    error
+	onFirstFlsh func()
+	flushedOnce bool
+}
+
+func newSSETestResponseWriter(writeErr error, onFirstFlush func()) *sseTestResponseWriter {
+	return &sseTestResponseWriter{
+		header:      make(http.Header),
+		writeErr:    writeErr,
+		onFirstFlsh: onFirstFlush,
+	}
+}
+
+func (w *sseTestResponseWriter) Header() http.Header { return w.header }
+
+func (w *sseTestResponseWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	if w.code == 0 {
+		w.code = code
+	}
+	w.mu.Unlock()
+}
+
+func (w *sseTestResponseWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	err := w.writeErr
+	w.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (w *sseTestResponseWriter) Flush() {
+	w.mu.Lock()
+	cb := w.onFirstFlsh
+	first := !w.flushedOnce
+	w.flushedOnce = true
+	w.mu.Unlock()
+	if first && cb != nil {
+		cb()
+	}
+}
+
+func TestServeLogRingSubscriberCapAndWriteError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("caps_concurrent_sse_subscribers", func(t *testing.T) {
+		t.Parallel()
+		ring := newLogRing(64)
+		shutdownCh := make(chan struct{})
+		defer close(shutdownCh)
+
+		type activeStream struct {
+			cancel context.CancelFunc
+			done   chan struct{}
+			rw     *sseTestResponseWriter
+		}
+		streams := make([]activeStream, 0, maxLogSSESubscribers)
+
+		openStream := func() activeStream {
+			ctx, cancel := context.WithCancel(context.Background())
+			flushed := make(chan struct{})
+			rw := newSSETestResponseWriter(nil, func() { close(flushed) })
+			done := make(chan struct{})
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:22879/v1/logs?follow=1", nil).WithContext(ctx)
+			go func() {
+				defer close(done)
+				serveLogRing(rw, req, ring, shutdownCh)
+			}()
+			select {
+			case <-flushed:
+			case <-done:
+				t.Fatalf("SSE stream exited unexpectedly before flush (status=%d)", rw.code)
+			case <-time.After(3 * time.Second):
+				cancel()
+				t.Fatal("timed out waiting for SSE stream flush")
+			}
+			return activeStream{cancel: cancel, done: done, rw: rw}
+		}
+
+		for i := 0; i < maxLogSSESubscribers; i++ {
+			streams = append(streams, openStream())
+		}
+		defer func() {
+			for _, s := range streams {
+				s.cancel()
+				<-s.done
+			}
+		}()
+
+		// The (maxLogSSESubscribers + 1)th stream must fail immediately with 429.
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:22879/v1/logs?follow=1", nil)
+		serveLogRing(rec, req, ring, shutdownCh)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("over-cap SSE status = %d, want 429 (body=%q)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "too many active log streams") {
+			t.Fatalf("over-cap SSE body = %q, want too many active log streams", rec.Body.String())
+		}
+
+		// Closing one active stream must free a slot for a new subscriber.
+		streams[0].cancel()
+		select {
+		case <-streams[0].done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for cancelled SSE stream to exit")
+		}
+		streams[0] = openStream()
+		if streams[0].rw.code != http.StatusOK {
+			t.Fatalf("replacement SSE status = %d, want 200", streams[0].rw.code)
+		}
+	})
+
+	t.Run("exits_and_unsubscribes_on_snapshot_write_error", func(t *testing.T) {
+		t.Parallel()
+		ring := newLogRing(16)
+		ring.Append("node", "initial line")
+		shutdownCh := make(chan struct{})
+		defer close(shutdownCh)
+
+		rw := newSSETestResponseWriter(errors.New("broken pipe"), nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:22879/v1/logs?follow=1", nil)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			serveLogRing(rw, req, ring, shutdownCh)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("serveLogRing did not exit on snapshot write error")
+		}
+		ring.mu.Lock()
+		subs := len(ring.subs)
+		ring.mu.Unlock()
+		if subs != 0 {
+			t.Fatalf("ring.subs = %d after snapshot write error, want 0", subs)
+		}
+	})
+
+	t.Run("exits_and_unsubscribes_on_live_write_error", func(t *testing.T) {
+		t.Parallel()
+		ring := newLogRing(16)
+		shutdownCh := make(chan struct{})
+		defer close(shutdownCh)
+
+		flushed := make(chan struct{})
+		rw := newSSETestResponseWriter(errors.New("broken pipe"), func() { close(flushed) })
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:22879/v1/logs?follow=1", nil)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			serveLogRing(rw, req, ring, shutdownCh)
+		}()
+
+		select {
+		case <-flushed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for initial SSE flush")
+		}
+
+		ring.Append("node", "live line triggering write error")
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("serveLogRing did not exit on live stream write error")
+		}
+		ring.mu.Lock()
+		subs := len(ring.subs)
+		ring.mu.Unlock()
+		if subs != 0 {
+			t.Fatalf("ring.subs = %d after live write error, want 0", subs)
+		}
+	})
+}
