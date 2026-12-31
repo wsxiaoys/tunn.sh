@@ -1032,51 +1032,142 @@ func TestSignalMuxRetireOp(t *testing.T) {
 	}
 }
 
+type retireSpyListener struct {
+	net.Listener
+
+	mu               sync.Mutex
+	capturing        bool
+	accepts          int
+	sawNonStaleReply bool
+}
+
+func (l *retireSpyListener) startCapture() {
+	l.mu.Lock()
+	l.capturing = true
+	l.accepts = 0
+	l.sawNonStaleReply = false
+	l.mu.Unlock()
+}
+
+func (l *retireSpyListener) captureStats() (accepts int, sawNonStaleReply bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.accepts, l.sawNonStaleReply
+}
+
+func (l *retireSpyListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	capturing := l.capturing
+	if capturing {
+		l.accepts++
+	}
+	l.mu.Unlock()
+	if !capturing {
+		return c, nil
+	}
+	return &retireSpyConn{Conn: c, parent: l}, nil
+}
+
+type retireSpyConn struct {
+	net.Conn
+	parent *retireSpyListener
+	wmu    sync.Mutex
+	buf    []byte
+}
+
+func (c *retireSpyConn) Write(p []byte) (int, error) {
+	// Record complete SignalResp frames before writing to the socket so
+	// sawNonStaleReply happens-before the client reads the reply and returns.
+	c.wmu.Lock()
+	c.buf = append(c.buf, p...)
+	for {
+		i := bytes.IndexByte(c.buf, '\n')
+		if i < 0 {
+			break
+		}
+		line := bytes.TrimSpace(c.buf[:i])
+		c.buf = c.buf[i+1:]
+		var resp proto.SignalResp
+		if json.Unmarshal(line, &resp) == nil && resp.OK {
+			var rr struct {
+				Retired *bool `json:"retired"`
+			}
+			if json.Unmarshal(resp.Payload, &rr) == nil && rr.Retired != nil && !*rr.Retired {
+				c.parent.mu.Lock()
+				c.parent.sawNonStaleReply = true
+				c.parent.mu.Unlock()
+			}
+		}
+	}
+	c.wmu.Unlock()
+	return c.Conn.Write(p)
+}
+
 // TestSignalClientRetireNonStaleReturnsPromptly verifies a non-stale proxy
-// replying retired=false returns immediately instead of waiting signalRetireTimeout.
+// replying retired=false returns immediately instead of entering
+// waitForSocketRetired and polling until signalRetireTimeout.
 func TestSignalClientRetireNonStaleReturnsPromptly(t *testing.T) {
 	t.Parallel()
 	const relay = "tunn.sh"
 	sc := newTestSignalClient(t, shortTempDir(t, "sigretfast"), nil)
 	sock := sc.socketPath(relay)
-	ln, err := net.Listen("unix", sock)
+	rawLn, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
+	ln := &retireSpyListener{Listener: rawLn}
 	upLocal, upRemote := net.Pipe()
 	go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
 		payload, _ := json.Marshal(proto.ResolveInfo{Name: "gpu.tunn"})
 		write(proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
 	})
 
-	// Derive cutoff from socket mtime and wait past it before starting the mux
-	// so fi.ModTime().Before(before) is true while p.started > before without
-	// os.Chtimes (which fails on Windows AF_UNIX reparse points).
+	// Derive cutoff from socket mtime and wait strictly past it before starting
+	// the mux so fi.ModTime().Before(before) is true while p.started > before
+	// without os.Chtimes (which fails on Windows AF_UNIX reparse points).
 	fi, err := os.Stat(sock)
 	if err != nil {
 		t.Fatal(err)
 	}
 	before := fi.ModTime().Add(50 * time.Millisecond)
-	if d := time.Until(before); d > 0 {
-		timer := time.NewTimer(d)
-		<-timer.C
-		timer.Stop()
+	for !time.Now().After(before) {
+		time.Sleep(time.Millisecond)
 	}
 
 	cancel, done := startMuxOnListener(t, ln, upLocal, upRemote, time.Minute, nil, nil)
 
-	start := time.Now()
+	// Warm the accept loop before retiring so the retire RPC exercises a live
+	// mux rather than goroutine startup scheduling.
+	if resp, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu.tunn"}); err != nil || !resp.OK {
+		t.Fatalf("warmup resolve = (%+v, %v), want OK", resp, err)
+	}
+
+	ln.startCapture()
 	sc.retire(relay, before)
-	if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
-		t.Fatalf("retire on non-stale proxy took %v, want < 100ms (signalRetireTimeout=%v)", elapsed, signalRetireTimeout)
+
+	if resp, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu.tunn"}); err != nil || !resp.OK {
+		t.Fatalf("resolve after non-stale retire = (%+v, %v), want OK", resp, err)
 	}
 	select {
 	case err := <-done:
 		t.Fatalf("proxy exited unexpectedly on non-stale retire: %v", err)
 	default:
 	}
-	if resp, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu.tunn"}); err != nil || !resp.OK {
-		t.Fatalf("resolve after non-stale retire = (%+v, %v), want OK", resp, err)
+
+	accepts, sawNonStaleReply := ln.captureStats()
+	if !sawNonStaleReply {
+		t.Fatal("proxy did not write retired=false response during sc.retire")
+	}
+	// Expect exactly 2 accepted connections after startCapture:
+	// 1 for signalOpRetire inside sc.retire + 1 for the post-retire resolve.
+	// Any extra accept means sc.retire fell through into waitForSocketRetired
+	// and polled signalDialable(sock) instead of returning on retired=false.
+	if accepts != 2 {
+		t.Fatalf("accepted %d connections for retire+resolve, want 2 (extra accepts indicate waitForSocketRetired polling)", accepts)
 	}
 	cancel()
 	_ = waitSignalErr(t, done, 2*time.Second)

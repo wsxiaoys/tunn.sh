@@ -564,19 +564,36 @@ func TestKeepaliveStunConcurrentV4V6(t *testing.T) {
 	if err != nil {
 		t.Skipf("IPv6 loopback unavailable: %v", err)
 	}
-	defer v6pc.Close()
 
 	v4pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
+		_ = v6pc.Close()
 		t.Fatal(err)
 	}
-	defer v4pc.Close()
 
 	mappedV4 := netip.MustParseAddrPort("198.51.100.60:46001")
 	mappedV6 := netip.MustParseAddrPort("[2001:db8::60]:46001")
 
-	serveDelayed := func(pc net.PacketConn, mapped netip.AddrPort, delay time.Duration) {
+	// Rendezvous barrier: neither STUN responder answers until both the IPv4
+	// and IPv6 probes have arrived. Concurrent probing completes immediately
+	// without wall-clock sleeps, whereas serial probing deadlocks the first
+	// leg until it times out and increments keepaliveFails.
+	v4Got := make(chan struct{})
+	v6Got := make(chan struct{})
+	stopSrv := make(chan struct{})
+	var srvWG sync.WaitGroup
+	t.Cleanup(func() {
+		close(stopSrv)
+		_ = v4pc.Close()
+		_ = v6pc.Close()
+		srvWG.Wait()
+	})
+
+	serveBarrier := func(pc net.PacketConn, mapped netip.AddrPort, myGot, peerGot chan struct{}) {
+		var once sync.Once
+		srvWG.Add(1)
 		go func() {
+			defer srvWG.Done()
 			buf := make([]byte, 1500)
 			for {
 				n, from, rerr := pc.ReadFrom(buf)
@@ -587,16 +604,23 @@ func TestKeepaliveStunConcurrentV4V6(t *testing.T) {
 				if derr != nil || msg.Type != stun.BindingRequest {
 					continue
 				}
+				once.Do(func() { close(myGot) })
 				tx := msg.TransactionID
+				srvWG.Add(1)
 				go func() {
-					time.Sleep(delay)
+					defer srvWG.Done()
+					select {
+					case <-peerGot:
+					case <-stopSrv:
+						return
+					}
 					_, _ = pc.WriteTo(stun.EncodeBindingResponse(tx, mapped), from)
 				}()
 			}
 		}()
 	}
-	serveDelayed(v4pc, mappedV4, 80*time.Millisecond)
-	serveDelayed(v6pc, mappedV6, 80*time.Millisecond)
+	serveBarrier(v4pc, mappedV4, v4Got, v6Got)
+	serveBarrier(v6pc, mappedV6, v6Got, v4Got)
 
 	dl, ctx := newStunTestListener(t, v4pc.LocalAddr().String())
 
@@ -609,17 +633,21 @@ func TestKeepaliveStunConcurrentV4V6(t *testing.T) {
 	dl.stun.lastV4Mapped = mappedV4
 	dl.stun.lastV6Mapped = mappedV6
 
-	start := time.Now()
 	dl.keepaliveStun(ctx)
-	elapsed := time.Since(start)
+	select {
+	case <-v4Got:
+	default:
+		t.Fatal("v4 STUN primary was not probed")
+	}
+	select {
+	case <-v6Got:
+	default:
+		t.Fatal("v6 STUN primary was not probed")
+	}
 	if dl.stun.keepaliveFails != 0 {
 		t.Fatalf("keepaliveFails = %d, want 0", dl.stun.keepaliveFails)
 	}
 	if dl.stun.refreshCount.Load() != 0 {
 		t.Fatalf("refreshCount = %d, want 0 (unchanged mappings)", dl.stun.refreshCount.Load())
-	}
-	// Two 80ms probes in parallel take ~80ms; serial would take >=160ms.
-	if elapsed >= 150*time.Millisecond {
-		t.Fatalf("keepaliveStun(v4+v6) took %v, want <150ms (probed concurrently)", elapsed)
 	}
 }
