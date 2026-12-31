@@ -15,6 +15,7 @@ protocol TunnPacketTunnelEngine {
   func updateNodes(tunID: String, nodesJSON: String) -> String
   func status(tunID: String) -> String
   func setDefaultInterface(tunID: String, ifIndex: UInt32) -> String
+  func notifyNetworkChange(tunID: String) -> String
   func configureDebugLog(dirPath: String, enabled: Bool) -> String
   func clearDebugLog() -> String
 }
@@ -66,10 +67,29 @@ final class TunnPacketTunnelController {
     let excludedIpv4Cidrs: [String]?
   }
 
+  enum NetworkPathAction: Equatable, CustomStringConvertible {
+    case none
+    case boundInterfaceChanged(UInt32)
+    case notifiedNetworkChange
+
+    var description: String {
+      switch self {
+      case .none:
+        return "none"
+      case .boundInterfaceChanged(let ifIndex):
+        return "bound(\(ifIndex))"
+      case .notifiedNetworkChange:
+        return "notifyNetworkChange"
+      }
+    }
+  }
+
   private let engine: TunnPacketTunnelEngine
 
   private(set) var tunID: String?
   private(set) var lastBoundInterfaceIndex: UInt32 = 0
+  private(set) var lastLinkSignature: String?
+  private(set) var lostConnectivitySinceLastActive: Bool = false
   private(set) var debugLogEnabled: Bool = false
   private(set) var startGeneration: UInt64 = 0
 
@@ -127,6 +147,8 @@ final class TunnPacketTunnelController {
   func activateTunnel(id: String, initialInterfaceIndex: UInt32?) {
     tunID = id
     lastBoundInterfaceIndex = initialInterfaceIndex ?? 0
+    lastLinkSignature = nil
+    lostConnectivitySinceLastActive = false
     onDebugLogStateChanged?(debugLogEnabled)
   }
 
@@ -136,20 +158,193 @@ final class TunnPacketTunnelController {
     let previous = tunID
     tunID = nil
     lastBoundInterfaceIndex = 0
+    lastLinkSignature = nil
+    lostConnectivitySinceLastActive = false
     onDebugLogStateChanged?(debugLogEnabled)
     return previous
   }
 
-  /// Updates the bound physical interface index when it changes.
-  /// Returns `true` if `setDefaultInterface` was invoked on the engine.
+  /// Evaluates a physical network path update against the active tunnel's bound
+  /// interface index and canonical link signature.
+  ///
+  /// - Unsatisfied paths (or missing physical interfaces) latch
+  ///   `lostConnectivitySinceLastActive` so returning on the same interface
+  ///   triggers `notifyNetworkChange`.
+  /// - Interface index changes call `setDefaultInterface` ONLY (Go's
+  ///   `Session.SetDefaultInterface` already invokes `NotifyNetworkChange()`
+  ///   when `prev != 0 && prev != ifIndex`).
+  /// - Same-interface updates call `notifyNetworkChange` only after offline
+  ///   recovery or when a non-empty `linkSignature` changes; the first
+  ///   non-empty signature is adopted silently as baseline.
+  @discardableResult
+  func handleNetworkPathUpdate(
+    isSatisfied: Bool,
+    ifIndex: UInt32?,
+    linkSignature: String? = nil
+  ) -> NetworkPathAction {
+    guard let id = tunID else {
+      return .none
+    }
+    guard isSatisfied, let ifIndex = ifIndex, ifIndex > 0 else {
+      if lastBoundInterfaceIndex > 0 || lastLinkSignature != nil {
+        lostConnectivitySinceLastActive = true
+      }
+      lastLinkSignature = nil
+      return .none
+    }
+
+    let normalizedSig: String?
+    if let raw = linkSignature?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+      normalizedSig = raw
+    } else {
+      normalizedSig = nil
+    }
+
+    if ifIndex != lastBoundInterfaceIndex {
+      lastBoundInterfaceIndex = ifIndex
+      lastLinkSignature = normalizedSig
+      lostConnectivitySinceLastActive = false
+      _ = engine.setDefaultInterface(tunID: id, ifIndex: ifIndex)
+      return .boundInterfaceChanged(ifIndex)
+    }
+
+    if lostConnectivitySinceLastActive {
+      lastLinkSignature = normalizedSig
+      lostConnectivitySinceLastActive = false
+      _ = engine.notifyNetworkChange(tunID: id)
+      return .notifiedNetworkChange
+    }
+
+    if let nextSig = normalizedSig {
+      if let prevSig = lastLinkSignature {
+        if prevSig != nextSig {
+          lastLinkSignature = nextSig
+          _ = engine.notifyNetworkChange(tunID: id)
+          return .notifiedNetworkChange
+        }
+      } else {
+        lastLinkSignature = nextSig
+      }
+    }
+
+    return .none
+  }
+
+  /// Convenience wrapper over `handleNetworkPathUpdate` for callers providing
+  /// only a physical interface index.
+  /// Returns `true` if `setDefaultInterface` or `notifyNetworkChange` was invoked.
   @discardableResult
   func handleInterfaceChange(_ ifIndex: UInt32?) -> Bool {
-    guard let id = tunID, let ifIndex = ifIndex, ifIndex > 0, ifIndex != lastBoundInterfaceIndex else {
-      return false
+    handleNetworkPathUpdate(
+      isSatisfied: (ifIndex ?? 0) > 0,
+      ifIndex: ifIndex,
+      linkSignature: nil
+    ) != .none
+  }
+
+  /// Returns `true` for virtual/tunnel/peer-to-peer interface names that must
+  /// never be selected as the underlying physical interface.
+  static func isIgnoredPhysicalInterfaceName(_ name: String) -> Bool {
+    name.isEmpty ||
+      name.hasPrefix("utun") ||
+      name.hasPrefix("lo") ||
+      name.hasPrefix("awdl") ||
+      name.hasPrefix("llw")
+  }
+
+  /// Returns `true` for link-local (`fe80::/10`, `169.254.0.0/16`),
+  /// unspecified (`::`, `0.0.0.0`), multicast (`ff00::/8`), or empty literals
+  /// filtered out when building a roam `linkSignature`.
+  static func isNonActionableLinkAddress(_ raw: String) -> Bool {
+    var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if candidate.isEmpty {
+      return true
     }
-    lastBoundInterfaceIndex = ifIndex
-    _ = engine.setDefaultInterface(tunID: id, ifIndex: ifIndex)
-    return true
+    // Unwrap bracketed IPv6 literal with optional :port suffix (e.g. [fe80::1%en0]:0).
+    if candidate.hasPrefix("["), let closeIdx = candidate.firstIndex(of: "]") {
+      let innerStart = candidate.index(after: candidate.startIndex)
+      let trailingStart = candidate.index(after: closeIdx)
+      let trailing = candidate[trailingStart...]
+      if trailing.isEmpty ||
+         (trailing.hasPrefix(":") && !trailing.dropFirst().isEmpty && trailing.dropFirst().allSatisfy(\.isNumber))
+      {
+        candidate = String(candidate[innerStart..<closeIdx])
+      }
+    }
+    // Strip optional /prefix CIDR length.
+    if let slashIdx = candidate.firstIndex(of: "/") {
+      let prefixPart = candidate[candidate.index(after: slashIdx)...]
+      if !prefixPart.isEmpty && prefixPart.allSatisfy(\.isNumber) {
+        candidate = String(candidate[..<slashIdx])
+      }
+    }
+    // Strip optional %zone scope identifier (e.g. fe80::1%en0).
+    if let pctIdx = candidate.firstIndex(of: "%") {
+      candidate = String(candidate[..<pctIdx])
+    }
+    // Strip optional IPv4 :port suffix (single colon only).
+    if let firstColon = candidate.firstIndex(of: ":"),
+       firstColon == candidate.lastIndex(of: ":")
+    {
+      let portPart = candidate[candidate.index(after: firstColon)...]
+      if !portPart.isEmpty && portPart.allSatisfy(\.isNumber) {
+        candidate = String(candidate[..<firstColon])
+      }
+    }
+    if candidate.isEmpty {
+      return true
+    }
+    if candidate == "0.0.0.0" || candidate.hasPrefix("169.254.") {
+      return true
+    }
+    if candidate.contains(":") {
+      if candidate == "::" || candidate.hasPrefix("ff") {
+        return true
+      }
+      // RFC 4291 IPv6 link-local fe80::/10 (fe80..febf).
+      if candidate.hasPrefix("fe") {
+        let firstGroup = candidate.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        if firstGroup.count == 4,
+           let val = UInt16(firstGroup, radix: 16),
+           (val & 0xffc0) == 0xfe80
+        {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  /// Builds a canonical link signature for an active physical interface from
+  /// its interface index, non-link-local IPv4/IPv6 addresses, and `NWPath`
+  /// gateways. Returns `nil` when `ifIndex == 0` or neither addresses nor
+  /// gateways contain an actionable literal.
+  static func buildLinkSignature(
+    ifIndex: UInt32,
+    addresses: [String],
+    gateways: [String]
+  ) -> String? {
+    guard ifIndex > 0 else {
+      return nil
+    }
+    let canonicalAddrs = Array(
+      Set(
+        addresses
+          .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+          .filter { !isNonActionableLinkAddress($0) }
+      )
+    ).sorted()
+    let canonicalGateways = Array(
+      Set(
+        gateways
+          .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+          .filter { !isNonActionableLinkAddress($0) }
+      )
+    ).sorted()
+    guard !canonicalAddrs.isEmpty || !canonicalGateways.isEmpty else {
+      return nil
+    }
+    return "\(ifIndex)|\(canonicalAddrs.joined(separator: ","))|\(canonicalGateways.joined(separator: ","))"
   }
 
   func configureDebugLog(enabled: Bool) {

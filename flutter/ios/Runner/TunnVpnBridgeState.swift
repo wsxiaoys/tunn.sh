@@ -116,6 +116,34 @@ struct TunnVpnBridgeState {
     lastExitStatus = response.status ?? ""
   }
 
+  /// Reconciles cached exit/route metadata after a failed `.setExit` IPC call.
+  /// Applies a successful `.status` IPC reply when available, or falls back to
+  /// clearing cached exit state to Direct mode when `fallbackClearToDirect` is
+  /// true. Returns `true` only when `(lastExitNode, lastExitStatus, lastRoutePolicy)`
+  /// changed.
+  @discardableResult
+  mutating func applySetExitFailureReconciliation(
+    statusResponse: TunnVpnIpcResponse?,
+    fallbackClearToDirect: Bool
+  ) -> Bool {
+    let prevExitNode = lastExitNode
+    let prevExitStatus = lastExitStatus
+    let prevRoutePolicy = lastRoutePolicy
+
+    if let statusResponse = statusResponse, statusResponse.ok {
+      applyStatusIpcResponse(statusResponse)
+    } else if fallbackClearToDirect {
+      lastExitNode = nil
+      lastExitStatus = ""
+    } else {
+      return false
+    }
+
+    return lastExitNode != prevExitNode ||
+      lastExitStatus != prevExitStatus ||
+      lastRoutePolicy != prevRoutePolicy
+  }
+
   /// Applies a live status payload pushed from `PacketTunnel` via the shared App
   /// Group file + Darwin notification. Drops stale reads with `seq <= lastLiveSeq`
   /// for the same `launchID`, adopts a new `launchID` (resetting seq tracking),

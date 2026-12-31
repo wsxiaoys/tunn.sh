@@ -70,6 +70,10 @@ private struct CFFIPacketTunnelEngine: TunnPacketTunnelEngine {
     consumeCString(c_tunn_tun_set_default_interface(tunID, ifIndex))
   }
 
+  func notifyNetworkChange(tunID: String) -> String {
+    consumeCString(c_tunn_tun_notify_network_change(tunID))
+  }
+
   func configureDebugLog(dirPath: String, enabled: Bool) -> String {
     consumeCString(c_tunn_debug_log_configure(dirPath, enabled ? 1 : 0))
   }
@@ -502,27 +506,104 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     guard controller.tunID != nil else {
       return
     }
-    let ifIndex = Self.pickPhysicalInterfaceIndex(from: path)
-    TunnVpnShared.appendDebugLog(
-      "pathUpdate status=\(path.status) ifIndex=\(ifIndex?.description ?? "nil") prev=\(controller.lastBoundInterfaceIndex) \(Self.formatMemorySummary())"
+    let isSatisfied = path.status == .satisfied
+    let physical = isSatisfied ? Self.pickPhysicalInterface(from: path) : nil
+    let linkSignature: String?
+    if let physical = physical {
+      let addresses = Self.physicalInterfaceAddresses(named: physical.name)
+      let gateways = Self.extractGateways(from: path)
+      linkSignature = TunnPacketTunnelController.buildLinkSignature(
+        ifIndex: physical.index,
+        addresses: addresses,
+        gateways: gateways
+      )
+    } else {
+      linkSignature = nil
+    }
+    let prevIndex = controller.lastBoundInterfaceIndex
+    let action = controller.handleNetworkPathUpdate(
+      isSatisfied: isSatisfied,
+      ifIndex: physical?.index,
+      linkSignature: linkSignature
     )
-    controller.handleInterfaceChange(ifIndex)
+    TunnVpnShared.appendDebugLog(
+      "pathUpdate status=\(path.status) ifIndex=\(physical?.index.description ?? "nil") prev=\(prevIndex) action=\(action) \(Self.formatMemorySummary())"
+    )
   }
 
-  private static func pickPhysicalInterfaceIndex(from path: Network.NWPath) -> UInt32? {
+  private static func pickPhysicalInterface(from path: Network.NWPath) -> (index: UInt32, name: String)? {
     let preferredTypes: [NWInterface.InterfaceType] = [.wifi, .wiredEthernet, .cellular, .other]
     for type in preferredTypes {
       for iface in path.availableInterfaces where iface.type == type {
-        if iface.name.hasPrefix("utun") || iface.name.hasPrefix("lo") {
+        if TunnPacketTunnelController.isIgnoredPhysicalInterfaceName(iface.name) {
           continue
         }
         let idx = if_nametoindex(iface.name)
         if idx > 0 {
-          return idx
+          return (index: idx, name: iface.name)
         }
       }
     }
     return nil
+  }
+
+  private static func extractGateways(from path: Network.NWPath) -> [String] {
+    path.gateways.map { endpoint in
+      switch endpoint {
+      case .hostPort(let host, _):
+        return host.debugDescription
+      default:
+        return endpoint.debugDescription
+      }
+    }
+  }
+
+  private static func physicalInterfaceAddresses(named targetName: String) -> [String] {
+    guard !TunnPacketTunnelController.isIgnoredPhysicalInterfaceName(targetName) else {
+      return []
+    }
+    var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+      return []
+    }
+    defer { freeifaddrs(ifaddrPtr) }
+
+    var results: [String] = []
+    var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+    while let entry = cursor?.pointee {
+      cursor = entry.ifa_next
+      let flags = Int32(entry.ifa_flags)
+      guard (flags & IFF_UP) != 0,
+            (flags & IFF_RUNNING) != 0,
+            (flags & IFF_LOOPBACK) == 0,
+            let sa = entry.ifa_addr
+      else {
+        continue
+      }
+      let name = String(cString: entry.ifa_name)
+      guard name == targetName else {
+        continue
+      }
+      let family = Int32(sa.pointee.sa_family)
+      if family == AF_INET, Int(sa.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size {
+        var sin = sockaddr_in()
+        memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+        var addr = sin.sin_addr
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        if inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil {
+          results.append(String(cString: buf))
+        }
+      } else if family == AF_INET6, Int(sa.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size {
+        var sin6 = sockaddr_in6()
+        memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+        var addr6 = sin6.sin6_addr
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        if inet_ntop(AF_INET6, &addr6, &buf, socklen_t(buf.count)) != nil {
+          results.append(String(cString: buf))
+        }
+      }
+    }
+    return results
   }
 
   /// Synchronously inspects active non-tunnel, non-loopback interfaces via
@@ -552,7 +633,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         continue
       }
       let name = String(cString: entry.ifa_name)
-      if name.hasPrefix("utun") || name.hasPrefix("lo") || name.hasPrefix("awdl") || name.hasPrefix("llw") {
+      if TunnPacketTunnelController.isIgnoredPhysicalInterfaceName(name) {
         continue
       }
       let idx = if_nametoindex(name)

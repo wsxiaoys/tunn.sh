@@ -472,21 +472,64 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     let session = try await activeSession()
     let statusGen = state.statusGeneration
     let cmdGen = state.commandGeneration
-    let response = try await sendCheckedIpc(
-      session: session,
-      request: TunnVpnIpcRequest(cmd: .setExit, node: nodeName),
-      errorCode: "set_exit_failed",
-      fallbackMessage: "Failed to switch exit node."
-    )
-    let currentStatus = activeManager?.session.status ?? .invalid
-    let profileInstalled = activeManager != nil
-    if state.statusGeneration == statusGen,
-       state.commandGeneration == cmdGen,
-       currentStatus == .connected
-    {
-      state.applySetExitResponse(response, requestedNode: nodeName)
+    do {
+      let response = try await sendCheckedIpc(
+        session: session,
+        request: TunnVpnIpcRequest(cmd: .setExit, node: nodeName),
+        errorCode: "set_exit_failed",
+        fallbackMessage: "Failed to switch exit node."
+      )
+      let currentStatus = activeManager?.session.status ?? .invalid
+      let profileInstalled = activeManager != nil
+      if state.statusGeneration == statusGen,
+         state.commandGeneration == cmdGen,
+         currentStatus == .connected
+      {
+        state.applySetExitResponse(response, requestedNode: nodeName)
+      }
+      return snapshot(status: currentStatus, profileInstalled: profileInstalled)
+    } catch {
+      await reconcileAfterSetExitFailure(
+        session: session,
+        statusGen: statusGen,
+        cmdGen: cmdGen,
+        fallbackClearToDirect: !nodeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      )
+      throw error
     }
-    return snapshot(status: currentStatus, profileInstalled: profileInstalled)
+  }
+
+  @MainActor
+  private func reconcileAfterSetExitFailure(
+    session: TunnVpnManagerSession,
+    statusGen: UInt64,
+    cmdGen: UInt64,
+    fallbackClearToDirect: Bool
+  ) async {
+    guard state.statusGeneration == statusGen,
+          state.commandGeneration == cmdGen,
+          activeManager?.session.status == .connected,
+          session.canSendProviderMessages
+    else {
+      return
+    }
+    let statusResponse: TunnVpnIpcResponse? = await withCheckedContinuation { continuation in
+      sendIpc(session: session, request: TunnVpnIpcRequest(cmd: .status)) { response in
+        continuation.resume(returning: response)
+      }
+    }
+    guard state.statusGeneration == statusGen,
+          state.commandGeneration == cmdGen,
+          activeManager?.session.status == .connected
+    else {
+      return
+    }
+    if state.applySetExitFailureReconciliation(
+      statusResponse: statusResponse,
+      fallbackClearToDirect: fallbackClearToDirect
+    ) {
+      pushSnapshot(snapshot(status: .connected, profileInstalled: activeManager != nil))
+    }
   }
 
   @MainActor
