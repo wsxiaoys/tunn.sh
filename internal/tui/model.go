@@ -17,6 +17,7 @@ package tui
 
 import (
 	"image/color"
+	"sync"
 	"time"
 
 	"charm.land/bubbles/v2/help"
@@ -144,13 +145,55 @@ type Model struct {
 	pairReg          *pair.Registry
 	pairLink         func(secret string) string
 	browser          bool
-	link             *pair.Link // the open dialog's link
-	inviteRestricted bool       // node invite dialog: Restricted checkbox (default true)
+	link             *pair.Link  // the open dialog's link
+	active           *activeLink // shared across Bubble Tea value copies for exit cleanup
+	inviteRestricted bool        // node invite dialog: Restricted checkbox (default true)
 
 	room     store.Room
 	online   map[string]mesh.NodeInfo
 	notes    map[string]string // cached notes for offline/sleeping nodes
 	wakeable func(store.Node) bool
+}
+
+// activeLink tracks the TUI session's currently open pairing or invite link
+// across Bubble Tea's value-copied Model updates so external cleanup hooks
+// (abrupt SSH disconnect, EOF, or s.callers kick) can cancel it safely.
+type activeLink struct {
+	mu   sync.Mutex
+	link *pair.Link
+}
+
+func (a *activeLink) set(l *pair.Link) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.link = l
+	a.mu.Unlock()
+}
+
+func (a *activeLink) clear(l *pair.Link) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.link == l {
+		a.link = nil
+	}
+	a.mu.Unlock()
+}
+
+func (a *activeLink) cancel() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	l := a.link
+	a.link = nil
+	a.mu.Unlock()
+	if l != nil {
+		l.Cancel()
+	}
 }
 
 // WithWakeable configures a predicate reporting whether an offline node is
@@ -161,12 +204,87 @@ func (m Model) WithWakeable(fn func(store.Node) bool) Model {
 	return m
 }
 
-// New builds a Model for `self` (the ssh key running the TUI) in room roomID.
+// Cleanup cancels any active pairing or invite link owned by this TUI session.
+// It is safe to call on the initial Model passed to tea.NewProgram when the
+// hosting SSH session exits (including abrupt disconnect or server revocation
+// kick), and safe to call multiple times.
+func (m Model) Cleanup() {
+	m.cancelLink()
+}
 
-func New(m *mesh.Mesh, roomID, self, sshCmd string) Model {
+func (m *Model) setLink(l *pair.Link) {
+	if m.link != nil && m.link != l {
+		m.link.Cancel()
+	}
+	m.link = l
+	if m.active != nil {
+		m.active.set(l)
+	}
+}
+
+func (m *Model) clearLink() {
+	l := m.link
+	m.link = nil
+	if m.active != nil {
+		m.active.clear(l)
+	}
+}
+
+func (m *Model) cancelLink() {
+	l := m.link
+	m.link = nil
+	if m.active != nil {
+		m.active.cancel()
+	}
+	if l != nil {
+		l.Cancel()
+	}
+}
+
+func (m *Model) enterClosed(reason string) {
+	m.cancelLink()
+	m.mode, m.closed = modeClosed, reason
+}
+
+// requireDeviceAuth authoritatively verifies (bypassing any edge RAM cache)
+// that m.selfKey is still an authorized device of m.roomID before a mutating
+// TUI action runs.
+//
+// On a transient store error (err != nil), it refuses the mutation and flashes
+// store.ErrUnavailable without closing the TUI session. On an authoritative
+// denial (missing selfKey, revoked/moved key, or demoted dual-role key), it
+// cancels any active pairing/invite link and transitions to modeClosed.
+func (m *Model) requireDeviceAuth() bool {
+	if m.selfKey == "" {
+		m.enterClosed("Your key no longer manages this room.")
+		return false
+	}
+	res, ok, err := m.mesh.LookupAuthoritative(m.selfKey)
+	if err != nil {
+		m.setFlash("error: " + store.ErrUnavailable.Error())
+		return false
+	}
+	if !ok || res.Room.ID != m.roomID {
+		m.enterClosed("Your key was revoked from this room.")
+		return false
+	}
+	if !res.IsDevice() {
+		m.enterClosed("Your key no longer manages this room.")
+		return false
+	}
+	return true
+}
+
+// New builds a Model for `self` (name and SSH public key `selfKey`) in room
+// roomID. Setting `selfKey` before the initial refresh avoids transiently
+// entering modeClosed when a cross-edge rename has not yet propagated to the
+// local room cache.
+
+func New(m *mesh.Mesh, roomID, self, selfKey, sshCmd string) Model {
 	md := Model{
-		mesh: m, roomID: roomID, self: self, sshCmd: sshCmd,
+		mesh: m, roomID: roomID, self: self, selfKey: selfKey, sshCmd: sshCmd,
 		keys: defaultKeys(), help: help.New(), now: time.Now(),
+		active: &activeLink{},
 	}
 	for i := range md.inputs {
 		md.inputs[i] = textinput.New()
@@ -235,16 +353,16 @@ func (m *Model) refresh() {
 		}
 	}
 	if !ok {
-		m.mode, m.closed = modeClosed, "This room was closed."
+		m.enterClosed("This room was closed.")
 		return
 	}
 	me, ok := lookup(room, m.selfKey)
 	if !ok {
-		m.mode, m.closed = modeClosed, "Your key was revoked from this room."
+		m.enterClosed("Your key was revoked from this room.")
 		return
 	}
 	if me.Kind == "" {
-		m.mode, m.closed = modeClosed, "Your key no longer manages this room."
+		m.enterClosed("Your key no longer manages this room.")
 		return
 	}
 	m.self = me.Name
@@ -326,13 +444,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
-			if m.link != nil {
-				m.link.Cancel()
-			}
+			m.cancelLink()
 			return m, tea.Quit
 		}
 		if m.phase != phaseMain {
 			if key.Matches(msg, m.keys.Quit) {
+				m.cancelLink()
 				return m, tea.Quit
 			}
 			return m.skip(), nil

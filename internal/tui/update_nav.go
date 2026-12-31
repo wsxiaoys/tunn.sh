@@ -194,6 +194,7 @@ func (m Model) connectCmd() string { return m.sshCmd + " connect | sh" }
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch m.mode {
 	case modeClosed:
+		m.cancelLink()
 		return m, tea.Quit
 	case modeForm:
 		return m.formKey(msg)
@@ -207,6 +208,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.filterKey(msg)
 	case modeHelp:
 		if key.Matches(msg, m.keys.Quit) {
+			m.cancelLink()
 			return m, tea.Quit
 		}
 		m.mode = modeNormal
@@ -221,6 +223,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.clampCursor()
 		return m, nil
 	case key.Matches(msg, k.Quit):
+		m.cancelLink()
 		return m, tea.Quit
 	case key.Matches(msg, k.Help):
 		m.mode = modeHelp

@@ -23,8 +23,9 @@ const callerSweepInterval = 5 * time.Second
 // `diag`, or room-scoped `signal`): the caller's member key, the target node
 // key (empty for room-scoped sessions such as `signal`), and how to end it.
 type callerSession struct {
-	caller, node string // member keys; node == "" means room-scoped (e.g. signal)
+	caller, node string // member keys; node == "" means room-scoped (e.g. signal, tui)
 	kind         string // optional log prefix (default "ssh -J")
+	deviceOnly   bool   // requires res.IsDevice() (e.g. TUI management sessions)
 	fingerprint  string // the caller's, for the log
 	close        func() // closes the caller's channel / stream
 
@@ -163,7 +164,7 @@ func (c *callerSessions) recheck(roomID string) {
 			continue
 		}
 		for _, s := range sessions {
-			if !admits(res, ok, rooms[s], s.node) {
+			if !admits(res, ok, rooms[s], s.node, s.deviceOnly) {
 				s.end(rooms[s])
 			}
 		}
@@ -206,19 +207,24 @@ func (c *callerSessions) closed(room string, s *callerSession) {
 	if err != nil {
 		return // an outage is no answer about the caller
 	}
-	if admits(res, ok, room, s.node) {
+	if admits(res, ok, room, s.node, s.deviceOnly) {
 		return // not a revocation
 	}
 	s.log(room)
 }
 
 // admits is the predicate a caller session's grant applied, on the caller's
-// Lookup: the caller is still a member of room (a paired device included), and
-// when nodeKey is non-empty, Allowed still holds for it on that target node.
-// Room-scoped sessions (nodeKey == "", such as `signal`) remain admitted for as
-// long as the caller key still belongs to room.
-func admits(res store.LookupResult, ok bool, room, nodeKey string) bool {
+// Lookup: the caller is still a member of room (a paired device included),
+// when deviceOnly is true it is still a device of room, and when nodeKey is
+// non-empty, Allowed still holds for it on that target node. Room-scoped
+// sessions (nodeKey == "", such as `signal` or `tui`) remain admitted for as
+// long as the caller key still belongs to room (and remains a device when
+// deviceOnly is set).
+func admits(res store.LookupResult, ok bool, room, nodeKey string, deviceOnly bool) bool {
 	if !ok || res.Room.ID != room {
+		return false
+	}
+	if deviceOnly && !res.IsDevice() {
 		return false
 	}
 	if nodeKey == "" {

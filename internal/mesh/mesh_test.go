@@ -2281,3 +2281,56 @@ func TestMeshAddRemoveOIDCRuleNotifiesWatchers(t *testing.T) {
 		t.Fatal("RemoveOIDCRule did not trigger OnRoomChanged")
 	}
 }
+
+type testStaleAuthStore struct {
+	store.Store
+	stale store.LookupResult
+}
+
+func (s *testStaleAuthStore) Lookup(string) (store.LookupResult, bool, error) {
+	return s.stale, true, nil
+}
+
+func (s *testStaleAuthStore) LookupAuthoritative(key string) (store.LookupResult, bool, error) {
+	return s.Store.Lookup(key)
+}
+
+func TestMeshLookupAuthoritative(t *testing.T) {
+	t.Parallel()
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminKey := newKey(t)
+	backupKey := newKey(t)
+	room, err := st.CreateRoom(adminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddDevice(room.ID, backupKey, "backup"); err != nil {
+		t.Fatal(err)
+	}
+	preRevoke, ok, err := st.Lookup(adminKey)
+	if err != nil || !ok {
+		t.Fatalf("pre-revoke lookup: ok=%v err=%v", ok, err)
+	}
+	if _, err := st.RemoveDevice(room.ID, room.Devices[0].Name); err != nil {
+		t.Fatal(err)
+	}
+
+	// Store implementing LookupAuthoritative bypasses stale Lookup cache.
+	cachedMesh := New(&testStaleAuthStore{Store: st, stale: preRevoke})
+	if _, ok, err := cachedMesh.Store.Lookup(adminKey); err != nil || !ok {
+		t.Fatalf("sanity check stale Lookup: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := cachedMesh.LookupAuthoritative(adminKey); err != nil || ok {
+		t.Fatalf("LookupAuthoritative with stale cache: ok=%v err=%v; want false, nil", ok, err)
+	}
+
+	// Plain store falls back to Store.Lookup.
+	plainMesh := New(st)
+	res, ok, err := plainMesh.LookupAuthoritative(backupKey)
+	if err != nil || !ok || !res.IsDevice() {
+		t.Fatalf("plain LookupAuthoritative(backup): ok=%v isDev=%v err=%v", ok, res.IsDevice(), err)
+	}
+}
