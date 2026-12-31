@@ -1636,6 +1636,180 @@ func TestSSHSignalUpstreamConcurrentWriteAndClose(t *testing.T) {
 	}
 }
 
+type signalBlackholeConn struct {
+	net.Conn
+	armed        atomic.Bool
+	writeBlocked chan struct{}
+	blockedOnce  sync.Once
+	closed       chan struct{}
+	closeOnce    sync.Once
+}
+
+func newSignalBlackholeConn(c net.Conn) *signalBlackholeConn {
+	return &signalBlackholeConn{
+		Conn:         c,
+		writeBlocked: make(chan struct{}),
+		closed:       make(chan struct{}),
+	}
+}
+
+func (c *signalBlackholeConn) Write(p []byte) (int, error) {
+	if c.armed.Load() {
+		c.blockedOnce.Do(func() { close(c.writeBlocked) })
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *signalBlackholeConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// TestSSHSignalUpstreamCloseUnblocksBlackholedWrite verifies that
+// sshSignalUpstream.Close closes *ssh.Client before *ssh.Session so a
+// concurrent write blocked on a blackholed socket (holding x/crypto/ssh's
+// handshakeTransport.mu) cannot deadlock teardown.
+func TestSSHSignalUpstreamCloseUnblocksBlackholedWrite(t *testing.T) {
+	t.Parallel()
+
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientSigner, err := ssh.NewSignerFromKey(clientPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if string(key.Marshal()) == string(clientSigner.PublicKey().Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				ssc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer ssc.Close()
+				go ssh.DiscardRequests(reqs)
+				for newChan := range chans {
+					if newChan.ChannelType() != "session" {
+						_ = newChan.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					ch, chReqs, err := newChan.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for req := range chReqs {
+							if req.Type == "exec" {
+								if req.WantReply {
+									_ = req.Reply(true, nil)
+								}
+								_, _ = io.Copy(io.Discard, ch)
+								return
+							}
+							if req.WantReply {
+								_ = req.Reply(false, nil)
+							}
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	addr := ln.Addr().String()
+	var bconn *signalBlackholeConn
+	up, err := startSignalUpstream(context.Background(), SignalProxyConfig{
+		Relay:         addr,
+		disableSSH443: true,
+		dialRelay: func(_ context.Context, _ sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+			raw, err := net.Dial("tcp", addr)
+			if err != nil {
+				return nil, false, err
+			}
+			bconn = newSignalBlackholeConn(raw)
+			sc, chans, reqs, err := ssh.NewClientConn(bconn, addr, &ssh.ClientConfig{
+				User:            "tunn",
+				Auth:            []ssh.AuthMethod{ssh.PublicKeys(clientSigner)},
+				HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			})
+			if err != nil {
+				_ = bconn.Close()
+				return nil, false, err
+			}
+			return ssh.NewClient(sc, chans, reqs), false, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("startSignalUpstream: %v", err)
+	}
+
+	bconn.armed.Store(true)
+	writeDone := make(chan error, 1)
+	go func() {
+		_, werr := up.Write(bytes.Repeat([]byte("s"), 1024))
+		writeDone <- werr
+	}()
+
+	select {
+	case <-bconn.writeBlocked:
+	case <-time.After(5 * time.Second):
+		_ = bconn.Close()
+		t.Fatal("writer did not block on blackholed TCP conn")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- up.Close() }()
+
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		_ = bconn.Close()
+		t.Fatal("sshSignalUpstream.Close() deadlocked while writer held handshakeTransport.mu")
+	}
+
+	select {
+	case werr := <-writeDone:
+		if werr == nil {
+			t.Fatal("blocked writer returned nil error after up.Close()")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked writer did not unblock after up.Close()")
+	}
+}
+
 // TestRunSignalProxyPersistentUplinkLazyReuseAndTeardown verifies lazy uplink
 // opening, single-stream reuse across requests (zero SSH spawns), and clean
 // teardown in RunSignalProxyPersistent.

@@ -43,20 +43,14 @@ func ControlSocketPath() string {
 	return filepath.Join(dir, "%C")
 }
 
-// SpawnSync starts `tunn _sync` in its own session (detached), so it survives
-// the caller closing this ProxyCommand and never blocks or writes to the
-// caller's stdout/stderr — this process is OpenSSH's byte pipe. `tunn _sync`
-// connects in-process via DialRelaySSH to refresh the client, the ssh config
-// block and the room skill. Best effort: any failure is silent.
-// TUNN_SYNC=false disables it.
-func SpawnSync(relay, cacheDir, stateDir string) {
-	SpawnSyncWithSSH(relay, cacheDir, stateDir, nil)
-}
-
-// SpawnSyncWithSSH is like SpawnSync, forwarding sshCmd via repeatable
-// `--ssh-arg` flags so the detached `tunn _sync` authenticates with the
-// caller's resolved `Host *.tunn` identity instead of falling back to
-// `Host <relay>`.
+// SpawnSyncWithSSH starts `tunn _sync` in its own session (detached), so it
+// survives the caller closing this ProxyCommand and never blocks or writes to
+// the caller's stdout/stderr — this process is OpenSSH's byte pipe.
+// `tunn _sync` connects in-process via DialRelaySSH to refresh the client, the
+// ssh config block and the room skill, forwarding sshCmd via repeatable
+// `--ssh-arg` flags so the detached child authenticates with the caller's
+// resolved `Host *.tunn` identity instead of falling back to `Host <relay>`.
+// Best effort: any failure is silent. TUNN_SYNC=false disables it.
 func SpawnSyncWithSSH(relay, cacheDir, stateDir string, sshCmd []string) {
 	if !env.Bool("TUNN_SYNC", true) {
 		return
@@ -85,10 +79,6 @@ func SpawnSyncWithSSH(relay, cacheDir, stateDir string, sshCmd []string) {
 		_ = cmd.Wait() // reap the detached child
 		devnull.Close()
 	}()
-}
-
-func syncCmd(exe, relay, cacheDir, stateDir string) *exec.Cmd {
-	return syncCmdWithSSH(exe, relay, cacheDir, stateDir, nil)
 }
 
 func syncCmdWithSSH(exe, relay, cacheDir, stateDir string, sshCmd []string) *exec.Cmd {

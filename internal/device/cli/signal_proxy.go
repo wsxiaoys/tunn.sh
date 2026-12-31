@@ -546,16 +546,15 @@ func startSignalUpstream(ctx context.Context, cfg SignalProxyConfig) (signalUpst
 	stdin, err := sess.StdinPipe()
 	if err != nil {
 		stop()
-		_ = sess.Close()
 		_ = client.Close()
+		_ = sess.Close()
 		return nil, err
 	}
 	stdout, err := sess.StdoutPipe()
 	if err != nil {
 		stop()
-		_ = stdin.Close()
-		_ = sess.Close()
 		_ = client.Close()
+		_ = sess.Close()
 		return nil, err
 	}
 	// Leave sess.Stderr nil so remote stderr is discarded without allocating
@@ -563,15 +562,13 @@ func startSignalUpstream(ctx context.Context, cfg SignalProxyConfig) (signalUpst
 	sess.Stderr = nil
 	if err := sess.Start("signal"); err != nil {
 		stop()
-		_ = stdin.Close()
-		_ = sess.Close()
 		_ = client.Close()
+		_ = sess.Close()
 		return nil, err
 	}
 	if !stop() {
-		_ = stdin.Close()
-		_ = sess.Close()
 		_ = client.Close()
+		_ = sess.Close()
 		return nil, ctx.Err()
 	}
 	return &sshSignalUpstream{
@@ -583,10 +580,11 @@ func startSignalUpstream(ctx context.Context, cfg SignalProxyConfig) (signalUpst
 }
 
 // sshSignalUpstream wraps an in-process SSH `signal` session as a
-// signalUpstream. Close tears down the session and *ssh.Client directly rather
-// than calling stdin.Close(): in x/crypto/ssh, sessionStdin.Close mutates
-// channel.sentEOF without synchronization against concurrent Write calls from
-// signalMux.writeUpstream.
+// signalUpstream. Close tears down *ssh.Client before *ssh.Session (so a
+// blackholed socket never blocks sess.Close waiting on x/crypto/ssh's
+// handshakeTransport.mu) and never calls stdin.Close(): in x/crypto/ssh,
+// sessionStdin.Close mutates channel.sentEOF without synchronization against
+// concurrent Write calls from signalMux.writeUpstream.
 type sshSignalUpstream struct {
 	r      io.Reader
 	w      io.Writer
@@ -599,8 +597,8 @@ func (u *sshSignalUpstream) Read(b []byte) (int, error)  { return u.r.Read(b) }
 func (u *sshSignalUpstream) Write(b []byte) (int, error) { return u.w.Write(b) }
 func (u *sshSignalUpstream) Close() error {
 	u.once.Do(func() {
-		_ = u.sess.Close()
 		_ = u.client.Close()
+		_ = u.sess.Close()
 	})
 	return nil
 }

@@ -420,7 +420,7 @@ func assertArgsFlags(t *testing.T, label, joined string, want, banned []string) 
 func TestBaseArgsForOS(t *testing.T) {
 	t.Parallel()
 	cli := &Transport{relay: "tunn.sh:2222", proxyCmd: "tunn _ssh443 wss://tunn.sh"}
-	common := []string{"-T", "ConnectTimeout=5", "ServerAliveInterval=15", "ServerAliveCountMax=2", "BatchMode=yes", "ProxyCommand=" + cli.proxyCmd, "-p 2222"}
+	common := []string{"-T", "ConnectTimeout=5", "ServerAliveInterval=15", "ServerAliveCountMax=2", "ProxyCommand=" + cli.proxyCmd, "-p 2222"}
 	for _, tc := range []struct {
 		goos         string
 		want, banned []string
@@ -428,7 +428,7 @@ func TestBaseArgsForOS(t *testing.T) {
 		{"linux", append(common, "ControlMaster=auto", "ControlPath=", "ControlPersist=300"), nil},
 		{"windows", common, []string{"ControlMaster", "ControlPath", "ControlPersist"}},
 	} {
-		assertArgsFlags(t, tc.goos+" baseArgsFor", strings.Join(cli.baseArgsFor(tc.goos, true, cli.proxyCmd), " "), tc.want, tc.banned)
+		assertArgsFlags(t, tc.goos+" baseArgsFor", strings.Join(cli.baseArgsFor(tc.goos, cli.proxyCmd), " "), tc.want, tc.banned)
 	}
 }
 
@@ -523,17 +523,17 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 	})
 	assertEnvDump("signalClient.launch", launchDump)
 
-	// 4. syncCmd (used by SpawnSync)
+	// 3. syncCmdWithSSH (used by SpawnSyncWithSSH)
 	var sawKeep bool
-	for _, entry := range syncCmd("/usr/local/bin/tunn", "relay", dir, dir).Env {
+	for _, entry := range syncCmdWithSSH("/usr/local/bin/tunn", "relay", dir, dir, nil).Env {
 		k, v, _ := strings.Cut(entry, "=")
 		if strings.EqualFold(k, fdKey) {
-			t.Fatalf("syncCmd leaked %q", entry)
+			t.Fatalf("syncCmdWithSSH leaked %q", entry)
 		}
 		sawKeep = sawKeep || (k == keepKey && v == "ok")
 	}
 	if !sawKeep {
-		t.Fatalf("syncCmd dropped %s", keepKey)
+		t.Fatalf("syncCmdWithSSH dropped %s", keepKey)
 	}
 }
 

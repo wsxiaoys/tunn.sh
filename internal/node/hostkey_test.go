@@ -25,6 +25,7 @@ import (
 	"github.com/hashicorp/yamux"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin/yamuxcfg"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
@@ -329,21 +330,6 @@ func TestEnsureHostKeyAndIsolatedSSHArgs(t *testing.T) {
 		if IsDefaultSSH(custom) {
 			t.Errorf("IsDefaultSSH(%v) = true, want false", custom)
 		}
-	}
-
-	// HostKeySSHArgs preserves Unix and Windows paths with spaces as single argv elements.
-	unixKey := "/Users/Alice Smith/.local/share/tunn.sh/host_ed25519"
-	gotUnix := HostKeySSHArgs("ssh", unixKey)
-	wantUnix := []string{"ssh", "-i", unixKey, "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"}
-	if !slices.Equal(gotUnix, wantUnix) {
-		t.Fatalf("HostKeySSHArgs(unix) = %#v, want %#v", gotUnix, wantUnix)
-	}
-
-	winKey := `C:\Users\Alice Smith\.local\share\tunn.sh\host_ed25519`
-	gotWin := HostKeySSHArgs("ssh.exe", winKey)
-	wantWin := []string{"ssh.exe", "-i", winKey, "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"}
-	if !slices.Equal(gotWin, wantWin) {
-		t.Fatalf("HostKeySSHArgs(win) = %#v, want %#v", gotWin, wantWin)
 	}
 }
 
@@ -948,14 +934,7 @@ func TestSSHPipeConnConcurrentWriteAndClose(t *testing.T) {
 			t.Fatalf("iter %d: Start: %v", i, err)
 		}
 
-		conn := &sshPipeConn{
-			Reader: stdout,
-			Writer: stdin,
-			closeFn: func() error {
-				_ = sshSess.Close()
-				return client.Close()
-			},
-		}
+		conn := newSSHPipeConn(client, sshSess, stdout, stdin)
 
 		started := make(chan struct{})
 		writeDone := make(chan error, 1)
@@ -983,6 +962,321 @@ func TestSSHPipeConnConcurrentWriteAndClose(t *testing.T) {
 			t.Fatalf("iter %d: writer did not unblock after conn.Close()", i)
 		}
 	}
+}
+
+// blackholeNetConn wraps a net.Conn so that once armed, Write blocks until
+// Close is called — simulating a blackholed TCP socket where x/crypto/ssh's
+// handshakeTransport.writePacket holds handshakeTransport.mu indefinitely.
+type blackholeNetConn struct {
+	net.Conn
+	armed        atomic.Bool
+	writeBlocked chan struct{}
+	blockedOnce  sync.Once
+	closed       chan struct{}
+	closeOnce    sync.Once
+}
+
+func newBlackholeNetConn(c net.Conn) *blackholeNetConn {
+	return &blackholeNetConn{
+		Conn:         c,
+		writeBlocked: make(chan struct{}),
+		closed:       make(chan struct{}),
+	}
+}
+
+func (c *blackholeNetConn) Write(p []byte) (int, error) {
+	if c.armed.Load() {
+		c.blockedOnce.Do(func() { close(c.writeBlocked) })
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blackholeNetConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// TestSSHPipeConnCloseUnblocksBlackholedWrite is a regression test for the
+// x/crypto/ssh handshakeTransport.mu deadlock: when a concurrent writer is
+// blocked writing to a blackholed TCP socket while holding
+// handshakeTransport.mu, tearing down sshPipeConn or watchTunnel must close
+// ssh.Client before ssh.Session so teardown never deadlocks.
+func TestSSHPipeConnCloseUnblocksBlackholedWrite(t *testing.T) {
+	t.Run("sshPipeConn_Close", func(t *testing.T) {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clientSigner, err := ssh.NewSignerFromKey(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		addr := startFakeNodeRelaySSH(t, nil, func(_ ssh.PublicKey, _ string, ch ssh.Channel) uint32 {
+			_, _ = io.Copy(io.Discard, ch)
+			return 0
+		}, nil)
+
+		raw, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("net.Dial: %v", err)
+		}
+		bconn := newBlackholeNetConn(raw)
+		sc, chans, reqs, err := ssh.NewClientConn(bconn, addr, &ssh.ClientConfig{
+			User:            "tunn",
+			Auth:            []ssh.AuthMethod{ssh.PublicKeys(clientSigner)},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		})
+		if err != nil {
+			_ = bconn.Close()
+			t.Fatalf("ssh.NewClientConn: %v", err)
+		}
+		client := ssh.NewClient(sc, chans, reqs)
+
+		sshSess, err := client.NewSession()
+		if err != nil {
+			_ = client.Close()
+			t.Fatalf("NewSession: %v", err)
+		}
+		stdin, err := sshSess.StdinPipe()
+		if err != nil {
+			_ = client.Close()
+			_ = sshSess.Close()
+			t.Fatalf("StdinPipe: %v", err)
+		}
+		stdout, err := sshSess.StdoutPipe()
+		if err != nil {
+			_ = client.Close()
+			_ = sshSess.Close()
+			t.Fatalf("StdoutPipe: %v", err)
+		}
+		if err := sshSess.Start("drain"); err != nil {
+			_ = client.Close()
+			_ = sshSess.Close()
+			t.Fatalf("Start: %v", err)
+		}
+
+		conn := newSSHPipeConn(client, sshSess, stdout, stdin)
+
+		bconn.armed.Store(true)
+		writeDone := make(chan error, 1)
+		go func() {
+			_, werr := conn.Write(bytes.Repeat([]byte("x"), 1024))
+			writeDone <- werr
+		}()
+
+		select {
+		case <-bconn.writeBlocked:
+		case <-time.After(5 * time.Second):
+			_ = client.Close()
+			t.Fatal("writer did not block on blackholed TCP conn")
+		}
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- conn.Close() }()
+
+		select {
+		case <-closeDone:
+		case <-time.After(5 * time.Second):
+			_ = bconn.Close()
+			t.Fatal("conn.Close() deadlocked while writer held handshakeTransport.mu")
+		}
+
+		select {
+		case werr := <-writeDone:
+			if werr == nil {
+				t.Fatal("blocked writer returned nil error after conn.Close()")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("blocked writer did not unblock after conn.Close()")
+		}
+	})
+
+	t.Run("runOnce_watchTunnel", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("HOME", dir)
+		t.Setenv("USERPROFILE", dir)
+
+		hk, err := loadOrCreateHostKey(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := newInnerServer(hk, "")
+		changes := make(chan netmon.Change, 1)
+		srv.watch = changes
+		dl, err := listener.New(listener.Config{HostKey: hk, StunPrimary: "off", StunSecondary: "off", DisableMDNS: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dl.Close()
+
+		_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srvHostSigner, err := ssh.NewSignerFromKey(hostPriv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverDone := make(chan struct{})
+		var srvWG sync.WaitGroup
+		t.Cleanup(func() {
+			close(serverDone)
+			_ = ln.Close()
+			srvWG.Wait()
+		})
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			srvCfg := &ssh.ServerConfig{
+				PublicKeyCallback: func(_ ssh.ConnMetadata, _ ssh.PublicKey) (*ssh.Permissions, error) {
+					return &ssh.Permissions{}, nil
+				},
+			}
+			srvCfg.AddHostKey(srvHostSigner)
+			sc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+			if err != nil {
+				return
+			}
+			defer sc.Close()
+			go ssh.DiscardRequests(reqs)
+			for nc := range chans {
+				if nc.ChannelType() != "session" {
+					_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
+					continue
+				}
+				ch, creqs, err := nc.Accept()
+				if err != nil {
+					return
+				}
+				defer ch.Close()
+				for req := range creqs {
+					if req.Type != "subsystem" {
+						if req.WantReply {
+							_ = req.Reply(false, nil)
+						}
+						continue
+					}
+					var payload struct{ Name string }
+					_ = ssh.Unmarshal(req.Payload, &payload)
+					if payload.Name != proto.Subsystem {
+						if req.WantReply {
+							_ = req.Reply(false, nil)
+						}
+						return
+					}
+					if req.WantReply {
+						_ = req.Reply(true, nil)
+					}
+					ys, err := yamux.Server(ch, yamuxcfg.Config())
+					if err != nil {
+						return
+					}
+					defer ys.Close()
+					st, err := ys.AcceptStream()
+					if err != nil {
+						return
+					}
+					ctrl := proto.NewConn(st)
+					if _, err := ctrl.Recv(); err != nil {
+						return
+					}
+					if err := ctrl.Send(proto.Msg{Type: proto.TypeWelcome, Name: "test-node"}); err != nil {
+						return
+					}
+					<-serverDone
+					return
+				}
+			}
+		}()
+		addr := ln.Addr().String()
+
+		var bconnMu sync.Mutex
+		var bconn *blackholeNetConn
+		var connected bool
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		runErr := make(chan error, 1)
+		go func() {
+			runErr <- runOnce(ctx, Config{
+				Server:    addr,
+				SSH:       []string{"ssh"},
+				DataDir:   dir,
+				ConfigDir: dir,
+				Log:       io.Discard,
+				hooks: &nodeHooks{
+					ssh443Mode:        func() string { return "off" },
+					netmonPingTimeout: 100 * time.Millisecond,
+					dialRelay: func(_ context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+						raw, err := net.Dial("tcp", addr)
+						if err != nil {
+							return nil, false, err
+						}
+						bc := newBlackholeNetConn(raw)
+						sc, chans, reqs, err := ssh.NewClientConn(bc, addr, &ssh.ClientConfig{
+							User:            "tunn",
+							Auth:            []ssh.AuthMethod{ssh.PublicKeys(opts.Signers...)},
+							HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+						})
+						if err != nil {
+							_ = bc.Close()
+							return nil, false, err
+						}
+						bconnMu.Lock()
+						bconn = bc
+						bconnMu.Unlock()
+						return ssh.NewClient(sc, chans, reqs), false, nil
+					},
+				},
+			}, srv, dl, &connected, false)
+		}()
+
+		eventually(t, 5*time.Second, "runOnce completed handshake", func() bool {
+			return srv.everConnected.Load()
+		})
+
+		bconnMu.Lock()
+		bc := bconn
+		bconnMu.Unlock()
+		if bc == nil {
+			t.Fatal("blackholeNetConn was not captured")
+		}
+
+		// Blackhole the socket and trigger a netmon change: probeSession sends
+		// a yamux ping whose write blocks in bc.Write holding handshakeTransport.mu.
+		// watchTunnel must still tear down the tunnel without deadlocking.
+		bc.armed.Store(true)
+		changes <- netmon.Change{Reason: netmon.ReasonWake}
+
+		select {
+		case <-bc.writeBlocked:
+		case <-time.After(5 * time.Second):
+			_ = bc.Close()
+			t.Fatal("yamux ping did not block on blackholed TCP conn")
+		}
+
+		select {
+		case err := <-runErr:
+			if !errors.Is(err, errTunnelNetChanged) {
+				t.Fatalf("runOnce err = %v, want errTunnelNetChanged", err)
+			}
+		case <-time.After(5 * time.Second):
+			_ = bc.Close()
+			t.Fatal("runOnce/watchTunnel deadlocked tearing down blackholed SSH session")
+		}
+	})
 }
 
 func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {

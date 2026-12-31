@@ -305,8 +305,8 @@ func startSSHExposeProcessWithDial(ctx context.Context, spec exposeRunSpec, dial
 	}
 	if err != nil {
 		setupStop()
-		_ = sess.Close()
 		teardown()
+		_ = sess.Close()
 		fwdWG.Wait()
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
@@ -346,8 +346,8 @@ func startSSHExposeProcessWithDial(ctx context.Context, spec exposeRunSpec, dial
 		waitErr := sess.Wait()
 		close(sessDone)
 		diagCancel()
-		_ = sess.Close()
 		teardown()
+		_ = sess.Close()
 		fwdWG.Wait()
 		_ = stdoutW.Close()
 		_ = stderrW.Close()
