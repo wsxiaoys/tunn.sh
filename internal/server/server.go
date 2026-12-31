@@ -54,8 +54,8 @@ type Config struct {
 	RoomsDir        string // room-<id>.json files ("" = in memory)
 	RedisURL        string // keep rooms in this Redis instead; alternative to RoomsDir
 	ClientPath      string // single `tunn` client binary (server OS/arch)
-	ClientsDir      string // directory of tunn-<os>-<arch> binaries or SHA256SUMS (overrides ClientPath)
-	DownloadBaseURL string // external HTTPS base URL for client binary downloads ("" = local files or default in SHA256SUMS-only mode)
+	ClientsDir      string // directory of tunn-<os>-<arch> binaries, manifest.json, or SHA256SUMS (overrides ClientPath)
+	DownloadBaseURL string // external HTTPS base URL for client binary downloads ("" = local files or default in manifest-only mode)
 	Public          string // how clients reach us: "tunn.sh" or "host:port"
 	EdgeAddr        string // inter-edge HOST:PORT, bound and advertised verbatim, or "auto" ("" = none); needs RedisURL
 	EdgeRegion      string // this edge's region, shown on the nodes it holds ("" = none); used with RedisURL only

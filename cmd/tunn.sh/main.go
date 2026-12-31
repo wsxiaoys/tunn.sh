@@ -40,8 +40,8 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		rooms     = fs.String("rooms", "", "directory of room-<id>.json files (required unless TUNN_REDIS_URL is set)")
 		key       = fs.String("key", "", "SSH host private key file (required unless TUNN_HOST_KEY is set; generated if absent)")
 		client    = fs.String("client", defaultClient(), "the `tunn` client binary handed to nodes by `connect`")
-		clients   = fs.String("clients", "", "directory of tunn client binaries named tunn-<os>-<arch> or SHA256SUMS (overrides --client)")
-		dlBaseURL = fs.String("dl-base-url", getenv("TUNN_DL_BASE_URL"), "HTTPS base URL for tunn client binary downloads (env: TUNN_DL_BASE_URL; empty = serve local binaries or default in SHA256SUMS-only mode)")
+		clients   = fs.String("clients", "", "directory of tunn client binaries named tunn-<os>-<arch>, manifest.json, or SHA256SUMS (overrides --client)")
+		dlBaseURL = fs.String("dl-base-url", getenv("TUNN_DL_BASE_URL"), "HTTPS base URL for tunn client binary downloads (env: TUNN_DL_BASE_URL; empty = serve local binaries or default in manifest-only mode)")
 		public    = fs.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: 127.0.0.1:<addr port>)`)
 
 		webAddr          = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)

@@ -4,4 +4,4 @@
 !dist/
 dist/*
 !dist/tunn.sh-linux-amd64
-!dist/SHA256SUMS
+!dist/manifest.json

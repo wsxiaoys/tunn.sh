@@ -655,6 +655,58 @@ func TestLoadClientSetAndSHA256SUMS(t *testing.T) {
 		}
 	})
 
+	t.Run("manifest_json_only_mode", func(t *testing.T) {
+		t.Parallel()
+		linuxSum, winSum := strings.Repeat("a", 64), strings.Repeat("b", 64)
+		manifest := `{"v":1,"release_ts":1767150000,"clients":{"linux/amd64":"` + linuxSum + `","windows/amd64":"` + winSum + `"},"sig":"dummy"}`
+		dir := writeFakeClients(t, map[string][]byte{"manifest.json": []byte(manifest)})
+		s := newSSHTestServer(t, Config{RoomsDir: t.TempDir(), ClientsDir: dir})
+		if s.DownloadBaseURL != DefaultDownloadBaseURL {
+			t.Fatalf("DownloadBaseURL = %q, want %q", s.DownloadBaseURL, DefaultDownloadBaseURL)
+		}
+		if got, ok := s.Mesh.ClientSum("linux/amd64"); !ok || got != linuxSum {
+			t.Errorf("linux sum = (%q, %v), want %q", got, ok, linuxSum)
+		}
+		if got, ok := s.Mesh.ClientSum("windows/amd64"); !ok || got != winSum {
+			t.Errorf("windows sum = (%q, %v), want %q", got, ok, winSum)
+		}
+		if got := s.Mesh.ClientDownloadURL("windows/amd64"); got != DefaultDownloadBaseURL+"/tunn-windows-amd64.exe" {
+			t.Errorf("windows URL = %q", got)
+		}
+		if got := s.Mesh.ClientDownloadURL("darwin/arm64"); got != "" {
+			t.Errorf("absent platform URL = %q, want empty", got)
+		}
+	})
+
+	t.Run("precedence_disk_over_manifest_over_sha256sums", func(t *testing.T) {
+		t.Parallel()
+		diskPayload := []byte("on-disk-client-binary")
+		manifestSum := strings.Repeat("d", 64)
+		sumsLinux := strings.Repeat("f", 64)
+		sumsDarwin := strings.Repeat("e", 64)
+		sumsArm := strings.Repeat("1", 64)
+		manifest := `{"v":1,"release_ts":1767150000,"clients":{"linux/amd64":"` + manifestSum + `","darwin/arm64":"` + manifestSum + `"},"sig":"dummy"}`
+		sums := sumsLinux + "  tunn-linux-amd64\n" + sumsDarwin + "  tunn-darwin-arm64\n" + sumsArm + "  tunn-linux-arm64\n"
+		dir := writeFakeClients(t, map[string][]byte{
+			"tunn-linux-amd64": diskPayload,
+			"manifest.json":    []byte(manifest),
+			"SHA256SUMS":       []byte(sums),
+		})
+		cs, err := loadClientSet("", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c, ok := cs.get("linux/amd64"); !ok || c.sum() != sha256Hex(diskPayload) {
+			t.Errorf("linux/amd64 sum = %q, want on-disk %q", c.sum(), sha256Hex(diskPayload))
+		}
+		if c, ok := cs.get("darwin/arm64"); !ok || c.sum() != manifestSum {
+			t.Errorf("darwin/arm64 sum = %q, want manifest.json %q", c.sum(), manifestSum)
+		}
+		if c, ok := cs.get("linux/arm64"); !ok || c.sum() != sumsArm {
+			t.Errorf("linux/arm64 sum = %q, want SHA256SUMS fallback %q", c.sum(), sumsArm)
+		}
+	})
+
 	t.Run("errors", func(t *testing.T) {
 		t.Parallel()
 		if _, err := loadClientSet("", t.TempDir()); err == nil {
@@ -665,6 +717,17 @@ func TestLoadClientSetAndSHA256SUMS(t *testing.T) {
 			"bad_hex":     "not-a-sha256  tunn-linux-amd64\n",
 		} {
 			dir := writeFakeClients(t, map[string][]byte{"SHA256SUMS": []byte(manifest)})
+			if _, err := loadClientSet("", dir); err == nil {
+				t.Errorf("%s: expected error", name)
+			}
+		}
+		for name, manifest := range map[string]string{
+			"manifest_bad_json":    `{not-json`,
+			"manifest_bad_version": `{"v":2,"clients":{"linux/amd64":"` + strings.Repeat("a", 64) + `"}}`,
+			"manifest_bad_hex":     `{"v":1,"clients":{"linux/amd64":"not-a-sha256"}}`,
+			"manifest_empty":       `{"v":1,"clients":{}}`,
+		} {
+			dir := writeFakeClients(t, map[string][]byte{"manifest.json": []byte(manifest)})
 			if _, err := loadClientSet("", dir); err == nil {
 				t.Errorf("%s: expected error", name)
 			}

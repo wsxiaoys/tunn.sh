@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"tunn.sh/internal/buildinfo"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/winconsole"
@@ -358,6 +359,15 @@ type DownloadConfig struct {
 	Preflight func(ctx context.Context, path string) error
 	// Replace installs the verified temp file over dst. Defaults to ReplaceFile.
 	Replace func(src, dst string) error
+	// Platform overrides the target "<os>/<arch>" key looked up in manifest.json.
+	// Defaults to runtime.GOOS + "/" + runtime.GOARCH.
+	Platform string
+	// CurrentBuildTime overrides buildinfo.BuildTimestamp() for anti-rollback
+	// checks (optional test seam). When nil, buildinfo.BuildTimestamp() is used.
+	CurrentBuildTime *int64
+	// ReleasePubKeys overrides package-level ReleasePubKeys for manifest
+	// verification (optional test seam). When nil, ReleasePubKeys is used.
+	ReleasePubKeys *string
 }
 
 func defaultHTTPClient() *http.Client {
@@ -428,10 +438,22 @@ func downloadCmd(ctx context.Context, argv []string) *exec.Cmd {
 //
 // When AllowedURLPrefix is non-empty, cfg.URL is required and must satisfy
 // ValidateDownloadURL before any temp file is created or HTTP request is made;
-// falling back to cfg.Command is refused.
+// falling back to cfg.DownloadStream or cfg.Command is refused.
+//
+// When effective ReleasePubKeys is non-empty, cfg.URL is also required and the
+// sibling manifest.json is fetched, cryptographically verified, matched against
+// cfg.WantSHA for the target platform, and checked against the running binary's
+// monotonic BuildTimestamp floor before downloading the binary.
 func Download(ctx context.Context, cfg DownloadConfig) error {
+	pubKeys := ReleasePubKeys
+	if cfg.ReleasePubKeys != nil {
+		pubKeys = *cfg.ReleasePubKeys
+	}
 	if AllowedURLPrefix != "" && cfg.URL == "" {
 		return fmt.Errorf("selfupdate: refusing download without URL under allowed prefix %q", AllowedURLPrefix)
+	}
+	if pubKeys != "" && cfg.URL == "" {
+		return errors.New("selfupdate: refusing unsigned download without URL when release manifest verification is enabled")
 	}
 	if cfg.URL == "" && cfg.DownloadStream == nil && len(cfg.Command) == 0 {
 		return errors.New("selfupdate: empty download command")
@@ -439,6 +461,38 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 	if cfg.URL != "" {
 		if err := ValidateDownloadURL(cfg.URL, AllowedURLPrefix); err != nil {
 			return err
+		}
+	}
+	if pubKeys != "" {
+		platform := cfg.Platform
+		if platform == "" {
+			platform = runtime.GOOS + "/" + runtime.GOARCH
+		}
+		manifestURL, err := ManifestURLFor(cfg.URL)
+		if err != nil {
+			return err
+		}
+		rawManifest, err := fetchManifestHTTP(ctx, manifestURL, cfg.HTTPClient)
+		if err != nil {
+			return err
+		}
+		m, err := ParseAndVerifyManifest(rawManifest, pubKeys)
+		if err != nil {
+			return err
+		}
+		wantSum, ok := m.Clients[platform]
+		if !ok {
+			return fmt.Errorf("selfupdate: release manifest missing platform %q", platform)
+		}
+		if cfg.WantSHA == "" || wantSum != cfg.WantSHA {
+			return fmt.Errorf("selfupdate: release manifest sha256 mismatch for %s (manifest %s…, want %s…)", platform, shaPrefix(wantSum), shaPrefix(cfg.WantSHA))
+		}
+		currentBuildTime := buildinfo.BuildTimestamp()
+		if cfg.CurrentBuildTime != nil {
+			currentBuildTime = *cfg.CurrentBuildTime
+		}
+		if currentBuildTime > 0 && m.ReleaseTS < currentBuildTime {
+			return fmt.Errorf("selfupdate: refusing rollback from build %d to older release %d", currentBuildTime, m.ReleaseTS)
 		}
 	}
 	preflight := cfg.Preflight

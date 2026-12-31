@@ -6,11 +6,11 @@
 #   make dist
 #   docker build -t tunn.sh .
 #
-# The image runs the linux/amd64 server and ships only SHA256SUMS for the
+# The image runs the linux/amd64 server and ships only manifest.json for the
 # five tunn clients (linux/amd64, linux/arm64, darwin/arm64, windows/amd64,
 # windows/arm64). The client binaries themselves are distributed via GitHub
-# Releases (--dl-base-url / TUNN_DL_BASE_URL), while SHA256SUMS powers client
-# version checks and installer checksum verification.
+# Releases (--dl-base-url / TUNN_DL_BASE_URL), while manifest.json powers
+# client version checks and installer checksum verification.
 FROM --platform=linux/amd64 alpine:3.22
 
 # OCI labels, so an image names its source however it was built. CI's
@@ -32,12 +32,11 @@ RUN apk add --no-cache ca-certificates && \
     mkdir -p /usr/local/share/tunn/clients /data/rooms && \
     chown -R tunn:tunn /data
 
-# The static server binary and SHA256SUMS manifest produced by `make dist`
-# (after `scripts/sign-clients.sh` signs the darwin client and refreshes
-# SHA256SUMS). Client binaries are served from GitHub Releases rather than
-# bundled in the server image.
+# The static server binary from `make dist` and the PQ-signed manifest.json
+# produced after `scripts/sign-clients.sh` signs the darwin client. Client
+# binaries are served from GitHub Releases rather than bundled in the image.
 COPY dist/tunn.sh-linux-amd64 /usr/local/bin/tunn.sh
-COPY dist/SHA256SUMS /usr/local/share/tunn/clients/SHA256SUMS
+COPY dist/manifest.json /usr/local/share/tunn/clients/manifest.json
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN chmod 0755 /usr/local/bin/tunn.sh /usr/local/bin/docker-entrypoint.sh && \

@@ -14,7 +14,7 @@
 #                 set, TUNN_ROOMS is ignored
 #   TUNN_HOST_KEY SSH host private key as inline OpenSSH/PEM text; when set,
 #                 no key file and no volume is needed
-#   TUNN_CLIENTS  directory of tunn-<os>-<arch> clients or SHA256SUMS (default: image path)
+#   TUNN_CLIENTS  directory of tunn-<os>-<arch> clients, manifest.json, or SHA256SUMS (default: image path)
 #   TUNN_DL_BASE_URL HTTPS base URL for tunn client binary downloads
 #                 (default: https://github.com/wsxiaoys/tunn.sh/releases/download/prod;
 #                 empty = serve local binaries from TUNN_CLIENTS when present)

@@ -274,8 +274,13 @@ func TestRunCooldown(t *testing.T) {
 // <cache>/tunn is replaced and the built-in skill is rendered and installed.
 func TestRunApplies(t *testing.T) {
 	oldPrefix := selfupdate.AllowedURLPrefix
+	oldPubKeys := selfupdate.ReleasePubKeys
 	selfupdate.AllowedURLPrefix = ""
-	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+	selfupdate.ReleasePubKeys = ""
+	t.Cleanup(func() {
+		selfupdate.AllowedURLPrefix = oldPrefix
+		selfupdate.ReleasePubKeys = oldPubKeys
+	})
 
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -340,8 +345,13 @@ func TestRunApplies(t *testing.T) {
 // untouched and records a failure.
 func TestRunShaMismatch(t *testing.T) {
 	oldPrefix := selfupdate.AllowedURLPrefix
+	oldPubKeys := selfupdate.ReleasePubKeys
 	selfupdate.AllowedURLPrefix = ""
-	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+	selfupdate.ReleasePubKeys = ""
+	t.Cleanup(func() {
+		selfupdate.AllowedURLPrefix = oldPrefix
+		selfupdate.ReleasePubKeys = oldPubKeys
+	})
 
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -491,8 +501,13 @@ func TestRunAppliesWithDownloadURL(t *testing.T) {
 	defer ts.Close()
 
 	oldPrefix := selfupdate.AllowedURLPrefix
+	oldPubKeys := selfupdate.ReleasePubKeys
 	selfupdate.AllowedURLPrefix = ts.URL + "/"
-	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+	selfupdate.ReleasePubKeys = ""
+	t.Cleanup(func() {
+		selfupdate.AllowedURLPrefix = oldPrefix
+		selfupdate.ReleasePubKeys = oldPubKeys
+	})
 
 	resp, _ := json.Marshal(struct {
 		Build       string `json:"build"`
@@ -598,8 +613,13 @@ func TestSyncBaseArgsProxyCommandModes(t *testing.T) {
 
 func TestRunAndDownloadBinaryPassTargetProxyCommand(t *testing.T) {
 	oldPrefix := selfupdate.AllowedURLPrefix
+	oldPubKeys := selfupdate.ReleasePubKeys
 	selfupdate.AllowedURLPrefix = ""
-	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+	selfupdate.ReleasePubKeys = ""
+	t.Cleanup(func() {
+		selfupdate.AllowedURLPrefix = oldPrefix
+		selfupdate.ReleasePubKeys = oldPubKeys
+	})
 
 	oldPreflight := preflightCheck
 	preflightCheck = func(context.Context, string) error { return nil }

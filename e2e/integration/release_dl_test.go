@@ -15,9 +15,9 @@ import (
 	"testing"
 )
 
-// TestGitHubReleaseDownloadFlow exercises the production SHA256SUMS-only
+// TestGitHubReleaseDownloadFlow exercises the production manifest.json-only
 // deployment mode end-to-end: the server has no client binaries on disk (only
-// SHA256SUMS) and points --dl-base-url at a mock release HTTP server.
+// manifest.json) and points --dl-base-url at a mock release HTTP server.
 // It verifies:
 //   - GET /dl/{os}/{arch} returns 302 Found to <dl-base-url>/tunn-<os>-<arch>
 //   - GET /install.sh embeds the direct release URL
@@ -47,11 +47,12 @@ func TestGitHubReleaseDownloadFlow(t *testing.T) {
 	}))
 	defer releaseSrv.Close()
 
-	// SHA256SUMS-only --clients directory (no binaries on disk).
+	// manifest.json-only --clients directory (no binaries on disk).
 	sumsDir := t.TempDir()
-	manifest := fmt.Sprintf("%s  tunn.sh-linux-amd64\n%s  %s\n%s  tunn-windows-amd64.exe\n",
-		strings.Repeat("0", 64), sum, hostFilename, strings.Repeat("1", 64))
-	if err := os.WriteFile(filepath.Join(sumsDir, "SHA256SUMS"), []byte(manifest), 0o644); err != nil {
+	hostPlatform := runtime.GOOS + "/" + runtime.GOARCH
+	manifest := fmt.Sprintf(`{"v":1,"release_ts":1767150000,"clients":{%q:%q,"windows/amd64":%q},"sig":"test-sig"}`,
+		hostPlatform, sum, strings.Repeat("1", 64))
+	if err := os.WriteFile(filepath.Join(sumsDir, "manifest.json"), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

@@ -173,8 +173,13 @@ func assertNoTempLeft(t *testing.T, dir string) {
 // working binary passes.
 func TestDownloadSelfPreflight(t *testing.T) {
 	oldPrefix := selfupdate.AllowedURLPrefix
+	oldPubKeys := selfupdate.ReleasePubKeys
 	selfupdate.AllowedURLPrefix = ""
-	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+	selfupdate.ReleasePubKeys = ""
+	t.Cleanup(func() {
+		selfupdate.AllowedURLPrefix = oldPrefix
+		selfupdate.ReleasePubKeys = oldPubKeys
+	})
 	// Keep sequential: selfupdate.Download writes and directly execs a fresh
 	// temp binary, which can hit Linux ETXTBSY (golang/go#22315) if a sibling
 	// parallel test forks concurrently while the file is open for writing.
@@ -216,8 +221,13 @@ func TestDownloadSelfPreflight(t *testing.T) {
 // downloads in-process without spawning ssh.
 func TestDownloadSelfUsesFallbackMode(t *testing.T) {
 	oldPrefix := selfupdate.AllowedURLPrefix
+	oldPubKeys := selfupdate.ReleasePubKeys
 	selfupdate.AllowedURLPrefix = ""
-	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+	selfupdate.ReleasePubKeys = ""
+	t.Cleanup(func() {
+		selfupdate.AllowedURLPrefix = oldPrefix
+		selfupdate.ReleasePubKeys = oldPubKeys
+	})
 
 	t.Setenv(ssh443.SSH443Env, "auto")
 	t.Setenv(ssh443.SSH443URLEnv, "")
@@ -507,8 +517,13 @@ func TestDownloadSelfHTTP(t *testing.T) {
 	defer ts.Close()
 
 	oldPrefix := selfupdate.AllowedURLPrefix
+	oldPubKeys := selfupdate.ReleasePubKeys
 	selfupdate.AllowedURLPrefix = ts.URL + "/"
-	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+	selfupdate.ReleasePubKeys = ""
+	t.Cleanup(func() {
+		selfupdate.AllowedURLPrefix = oldPrefix
+		selfupdate.ReleasePubKeys = oldPubKeys
+	})
 
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")

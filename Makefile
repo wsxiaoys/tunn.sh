@@ -5,7 +5,9 @@ ADDR    ?= :2222
 PUBLIC  ?= 127.0.0.1:2222
 STATE   ?= .dev
 DIST    ?= dist
+BUILD_TS ?=
 LDFLAGS ?= -s -w
+EFFECTIVE_LDFLAGS = $(LDFLAGS)$(if $(strip $(BUILD_TS)), -X tunn.sh/internal/buildinfo.BuildTime=$(strip $(BUILD_TS)))
 # Binaries `make sign-clients` signs; empty = the script's default
 # (dist/tunn-darwin-arm64).
 SIGN_CLIENTS ?=
@@ -44,8 +46,8 @@ dev: build
 ## build: build the web UI and compile the server (bin/tunn.sh) and static client (bin/tunn); plain `go build` embeds a placeholder panel
 .PHONY: build
 build: webui
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/tunn.sh ./cmd/tunn.sh
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/tunn ./cmd/tunn
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o bin/tunn.sh ./cmd/tunn.sh
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o bin/tunn ./cmd/tunn
 
 DIST_CLIENT_SPECS := \
 	linux:amd64:tunn-linux-amd64:./cmd/tunn \
@@ -68,8 +70,8 @@ dist-clients: webui
 	rc=0; pids=""; \
 	for spec in $(DIST_CLIENT_SPECS); do \
 		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; rest=$${rest#*:}; out=$${rest%%:*}; pkg=$${rest#*:}; \
-		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/$$out $$pkg"; \
-		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o "$(DIST)/$$out" "$$pkg" & \
+		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o $(DIST)/$$out $$pkg"; \
+		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o "$(DIST)/$$out" "$$pkg" & \
 		pids="$$pids $$!"; \
 	done; \
 	for pid in $$pids; do wait "$$pid" || rc=1; done; \
@@ -84,8 +86,8 @@ dist: webui
 	rc=0; pids=""; \
 	for spec in $(DIST_CLIENT_SPECS) $(DIST_SERVER_SPECS); do \
 		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; rest=$${rest#*:}; out=$${rest%%:*}; pkg=$${rest#*:}; \
-		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/$$out $$pkg"; \
-		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o "$(DIST)/$$out" "$$pkg" & \
+		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o $(DIST)/$$out $$pkg"; \
+		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o "$(DIST)/$$out" "$$pkg" & \
 		pids="$$pids $$!"; \
 	done; \
 	for pid in $$pids; do wait "$$pid" || rc=1; done; \

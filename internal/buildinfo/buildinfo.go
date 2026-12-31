@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 )
 
@@ -18,6 +19,25 @@ var Revision string
 // -ldflags "-X tunn.sh/internal/buildinfo.Version=<semver>". Empty for
 // untagged builds.
 var Version string
+
+// BuildTime is the release Unix timestamp (seconds, base 10) stamped into a
+// release build via -ldflags "-X tunn.sh/internal/buildinfo.BuildTime=<unix_ts>".
+// Empty for local / untagged builds.
+var BuildTime string
+
+// BuildTimestamp returns BuildTime parsed as a positive Unix timestamp in
+// seconds, or 0 when BuildTime is empty, non-positive, or unparseable.
+func BuildTimestamp() int64 {
+	return parseBuildTimestamp(BuildTime)
+}
+
+func parseBuildTimestamp(s string) int64 {
+	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
 
 // shortRevLen matches the 12-character hex prefix used by Go pseudo-versions
 // and elsewhere in the repo.

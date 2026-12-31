@@ -5,8 +5,8 @@ name: release
 # `release` job builds and signs the dist/ binaries once, uploads the `dist`
 # workflow artifact, publishes the `latest` GitHub Release carrying the five Go
 # tunn clients, and then builds and pushes the container image to GHCR as
-# `:latest` (which ships the linux/amd64 server binary plus the 5-client
-# SHA256SUMS, strictly after release assets are live). (The sideloadable Android
+# `:latest` (which ships the linux/amd64 server binary plus the PQ-signed
+# 5-client manifest.json, strictly after release assets are live). (The sideloadable Android
 # APK is built by android.yml alongside the Play bundle and uploaded as a
 # workflow artifact (`tunn-android.apk`), not published here.) The image
 # packages the built artifacts (the Dockerfile is package-only); it does not
@@ -116,8 +116,15 @@ jobs:
           cache: npm
           cache-dependency-path: cmd/tunn/webui/package-lock.json
 
+      - name: compute release timestamp
+        id: release_ts
+        run: |
+          ts=$(date -u +%s)
+          echo "ts=$ts" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_TS=$ts"
+
       - name: build the release binaries
-        run: make dist
+        run: make dist BUILD_TS="${{ steps.release_ts.outputs.ts }}"
 
       # rcodesign runs on Linux, so no macOS runner is needed. The signing
       # certificate lives only in repo secrets and is written to $RUNNER_TEMP;
@@ -158,17 +165,33 @@ jobs:
           echo "$info" | grep -q 'identifier: sh.tunn.client'
           echo "$info" | grep -qE 'signature_verifies: true'
 
-      # The release and container image carry checksums for the five Go client
-      # binaries (the sideloadable Android APK is built by android.yml and
-      # uploaded as a workflow artifact), so replace the six-binary manifest
-      # from `make dist` with the five-client manifest before uploading `dist`
-      # and publishing.
-      - name: checksum the client assets
+      # Sign the five final Go client binaries (after rcodesign mutates
+      # tunn-darwin-arm64) into dist/manifest.json using the composite PQ
+      # ssh-mldsa44-ed25519 release key, then self-verify dist/manifest.json
+      # against DefaultReleasePubKeys and the on-disk binaries before uploading
+      # or publishing.
+      - name: sign and verify client manifest.json
+        env:
+          RELEASE_SIGN_KEY_BASE64: ${{ secrets.RELEASE_SIGN_KEY_BASE64 }}
+          RELEASE_TS: ${{ steps.release_ts.outputs.ts }}
         run: |
-          cd dist
-          sha256sum tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 \
-            tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS
-          cat SHA256SUMS
+          set -eu
+          : "${RELEASE_SIGN_KEY_BASE64:?RELEASE_SIGN_KEY_BASE64 secret is not set}"
+          key="$RUNNER_TEMP/release-sign.key"
+          trap 'rm -f "$key"' EXIT
+          umask 077
+          printf '%s' "$RELEASE_SIGN_KEY_BASE64" | base64 -d > "$key"
+          go run ./internal/selfupdate/cmd/signmanifest \
+            --key "$key" \
+            --release-ts "$RELEASE_TS" \
+            --dir dist \
+            --out dist/manifest.json
+          rm -f "$key"
+          rm -f dist/SHA256SUMS
+          go run ./internal/selfupdate/cmd/signmanifest \
+            --verify dist/manifest.json \
+            --dir dist
+          cat dist/manifest.json
 
       - name: upload dist artifact
         uses: actions/upload-artifact@v4
@@ -190,7 +213,7 @@ jobs:
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -eu
-          files="dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 dist/tunn-windows-amd64.exe dist/tunn-windows-arm64.exe dist/SHA256SUMS"
+          files="dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 dist/tunn-windows-amd64.exe dist/tunn-windows-arm64.exe dist/manifest.json"
           git tag -f latest "$TARGET_SHA"
           if gh release view latest >/dev/null 2>&1; then
             push_err=$(mktemp)
@@ -218,7 +241,7 @@ jobs:
           fi
 
       # The Dockerfile is package-only: it COPYs the linux/amd64 server binary
-      # and the 5-client SHA256SUMS from dist/. This runs strictly after the
+      # and the 5-client manifest.json from dist/. This runs strictly after the
       # GitHub Release publish step succeeds so release assets are live before
       # the image referencing their checksums is pushed.
       - uses: docker/setup-buildx-action@v3

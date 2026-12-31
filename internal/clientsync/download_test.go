@@ -57,8 +57,13 @@ func TestDownloadBinaryPreflight(t *testing.T) {
 	// Required when downloadURL is "": selfupdate.Download refuses command
 	// fallback while AllowedURLPrefix is non-empty.
 	oldPrefix := selfupdate.AllowedURLPrefix
+	oldPubKeys := selfupdate.ReleasePubKeys
 	selfupdate.AllowedURLPrefix = ""
-	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+	selfupdate.ReleasePubKeys = ""
+	t.Cleanup(func() {
+		selfupdate.AllowedURLPrefix = oldPrefix
+		selfupdate.ReleasePubKeys = oldPubKeys
+	})
 	// Keep sequential: downloadBinary writes and directly execs a temp binary,
 	// which can hit Linux ETXTBSY (golang/go#22315) under concurrent forks.
 	platform := runtime.GOOS + "/" + runtime.GOARCH
@@ -121,8 +126,13 @@ func TestDownloadBinaryHTTP(t *testing.T) {
 	defer ts.Close()
 
 	oldPrefix := selfupdate.AllowedURLPrefix
+	oldPubKeys := selfupdate.ReleasePubKeys
 	selfupdate.AllowedURLPrefix = ts.URL + "/"
-	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+	selfupdate.ReleasePubKeys = ""
+	t.Cleanup(func() {
+		selfupdate.AllowedURLPrefix = oldPrefix
+		selfupdate.ReleasePubKeys = oldPubKeys
+	})
 
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")
