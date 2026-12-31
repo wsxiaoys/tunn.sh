@@ -4,6 +4,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
@@ -16,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 
 	gossh "golang.org/x/crypto/ssh"
@@ -401,6 +403,69 @@ func TestWindowsPS1KeylessLive(t *testing.T) {
 				incBytes, err := os.ReadFile(sshconfig.IncludePath(filepath.Join(sshDir, "config")))
 				if err != nil || !strings.Contains(string(incBytes), "ProxyJump 127.0.0.1") {
 					t.Fatalf("tunn.conf check failed: err=%v body=%q", err, string(incBytes))
+				}
+			})
+
+			// 2b. Fresh USERPROFILE with no .ssh directory, StrictHostKeyChecking=accept-new
+			//     on the initial ssh (where known_hosts cannot yet be saved), and NO TUNN_SSH
+			//     override must complete headless without hanging on a host-key prompt or
+			//     failing with CreateProcessW failed error:2.
+			t.Run("fresh_home_accept_new_no_tunn_ssh", func(t *testing.T) {
+				_, freshPort := startWindowsSSHServer(t, "")
+				t.Cleanup(func() {
+					_ = exec.Command("ssh-keygen", "-R", fmt.Sprintf("[127.0.0.1]:%s", freshPort)).Run()
+				})
+				home := filepath.Join(t.TempDir(), "fresh user")
+				if err := os.MkdirAll(home, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				// Point stage 1 UserKnownHostsFile at a nonexistent directory to mirror a
+				// brand-new Windows host whose %USERPROFILE%\.ssh does not exist yet
+				// (Win32-OpenSSH resolves ~ via GetUserProfileDirectoryW, not $env:USERPROFILE).
+				missingKH := filepath.Join(t.TempDir(), "missing-ssh-dir", "known_hosts")
+				env := replaceEnv(os.Environ(), map[string]string{
+					"USERPROFILE":       home,
+					"HOME":              home,
+					"TUNN_SSH":          "",
+					"TUNN_KEYGEN_RETRY": "",
+				})
+				cmdStr := fmt.Sprintf(
+					`$ErrorActionPreference = 'Continue'; `+
+						`ssh -F NUL -o PubkeyAuthentication=no -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=%s -p %s 127.0.0.1 install --dial=false --ps1 | Out-String | iex; `+
+						`Write-Output ("EAP=" + $ErrorActionPreference); `+
+						`Write-Output ("RETRY=" + $env:TUNN_KEYGEN_RETRY); `+
+						`Write-Output ("SSH=" + $env:TUNN_SSH)`,
+					psq(missingKH), freshPort,
+				)
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, sh.exe, "-NoProfile", "-NonInteractive", "-Command", cmdStr)
+				cmd.Env = env
+				rawOut, err := cmd.CombinedOutput()
+				out := string(rawOut)
+				if err != nil {
+					t.Fatalf("%s fresh accept-new keyless failed (ctxErr=%v): %v\noutput:\n%s", sh.exe, ctx.Err(), err, out)
+				}
+				if strings.Contains(out, "CreateProcessW") {
+					t.Fatalf("unexpected CreateProcessW error in output:\n%s", out)
+				}
+				if !strings.Contains(out, "EAP=Continue") || strings.Contains(out, "RETRY=1") {
+					t.Fatalf("scope/env check failed:\n%s", out)
+				}
+				pubBytes, err := os.ReadFile(filepath.Join(home, ".ssh", "id_ed25519.pub"))
+				if err != nil {
+					t.Fatalf("expected id_ed25519.pub created: %v", err)
+				}
+				if _, _, _, _, err := gossh.ParseAuthorizedKey(pubBytes); err != nil {
+					t.Fatalf("parse generated id_ed25519.pub: %v", err)
+				}
+				incPath := sshconfig.IncludePath(filepath.Join(home, ".ssh", "config"))
+				incBytes, err := os.ReadFile(incPath)
+				if err != nil {
+					t.Fatalf("expected tunn.conf written: %v", err)
+				}
+				if !strings.Contains(string(incBytes), "ProxyJump 127.0.0.1") {
+					t.Fatalf("tunn.conf missing ProxyJump 127.0.0.1:\n%s", incBytes)
 				}
 			})
 

@@ -545,28 +545,154 @@ jobs:
           Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
           $uri = "$($env:ACTIONS_ID_TOKEN_REQUEST_URL)&audience=https://tunn.sh/rooms/$($env:TUNN_DEBUG_ROOM)"
           $jwt = (Invoke-RestMethod -Headers @{ Authorization = "bearer $($env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)" } -Uri $uri).value
+          if ($jwt) {
+            Write-Host "::add-mask::$jwt"
+          }
           $nodeName = "ci-win-$($env:GITHUB_RUN_ID)"
           Write-Host "Enrolling live debug node $nodeName (create $sentinel or run 'ssh tunn.sh node revoke $nodeName' to finish early)..."
-          $job = Start-Job -ArgumentList $jwt, $nodeName -ScriptBlock {
-            param($jwtArg, $nameArg)
-            ssh -o StrictHostKeyChecking=accept-new tunn.sh connect --ps1 --oidc $jwtArg --foreground --name $nameArg | Out-String | iex
+
+          $sshDir = Join-Path $env:USERPROFILE '.ssh'
+          New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
+          $knownHosts = Join-Path $sshDir 'known_hosts'
+          $keyPath = Join-Path $sshDir "tunn-debug-key-$($env:GITHUB_RUN_ID)"
+          $bootstrapPath = Join-Path $env:RUNNER_TEMP "tunn-debug-bootstrap-$($env:GITHUB_RUN_ID).ps1"
+          $outLog = Join-Path $env:RUNNER_TEMP "tunn-debug-out-$($env:GITHUB_RUN_ID).log"
+          $errLog = Join-Path $env:RUNNER_TEMP "tunn-debug-err-$($env:GITHUB_RUN_ID).log"
+          foreach ($f in @($keyPath, "$keyPath.pub", $bootstrapPath, $outLog, $errLog)) {
+            Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
           }
+
+          $sshExe = (Get-Command ssh.exe -ErrorAction Stop).Source
+          $keygenExe = (Get-Command ssh-keygen.exe -ErrorAction Stop).Source
+          $pwshExe = (Get-Command pwsh.exe -ErrorAction Stop).Source
+
+          $proc = $null
           try {
-            while ($job.State -eq 'Running') {
-              Receive-Job -Job $job
+            # Generate an ephemeral SSH key inside %USERPROFILE%\.ssh so Win32-OpenSSH
+            # authenticates directly without a keyless round-trip or askpass prompt.
+            $kgPsi = New-Object System.Diagnostics.ProcessStartInfo
+            $kgPsi.FileName = $keygenExe
+            $kgPsi.Arguments = "-q -t ed25519 -N `"`" -f `"$keyPath`""
+            $kgPsi.UseShellExecute = $false
+            $kgPsi.RedirectStandardInput = $true
+            $kgPsi.RedirectStandardOutput = $true
+            $kgPsi.RedirectStandardError = $true
+            $kgPsi.CreateNoWindow = $true
+            $kgProc = [System.Diagnostics.Process]::Start($kgPsi)
+            try {
+              $kgProc.StandardInput.Close()
+              $kgErrTask = $kgProc.StandardError.ReadToEndAsync()
+              $kgOut = $kgProc.StandardOutput.ReadToEnd()
+              $kgProc.WaitForExit()
+              $kgErr = $kgErrTask.GetAwaiter().GetResult()
+              if ($kgOut) { Write-Host $kgOut.TrimEnd() }
+              if ($kgErr) { Write-Host $kgErr.TrimEnd() }
+              if ($kgProc.ExitCode -ne 0) {
+                throw "ssh-keygen failed with exit code $($kgProc.ExitCode)"
+              }
+            } finally {
+              $kgProc.Dispose()
+            }
+
+            # Fetch the PS1 bootstrapper via Win32-OpenSSH using -F NUL (isolating
+            # from any test-created ~/.ssh/config), TOFU accept-new, and BatchMode=yes.
+            $sshPsi = New-Object System.Diagnostics.ProcessStartInfo
+            $sshPsi.FileName = $sshExe
+            $sshPsi.ArgumentList.Add('-F')
+            $sshPsi.ArgumentList.Add('NUL')
+            $sshPsi.ArgumentList.Add('-i')
+            $sshPsi.ArgumentList.Add($keyPath)
+            $sshPsi.ArgumentList.Add('-o')
+            $sshPsi.ArgumentList.Add('IdentitiesOnly=yes')
+            $sshPsi.ArgumentList.Add('-o')
+            $sshPsi.ArgumentList.Add('StrictHostKeyChecking=accept-new')
+            $sshPsi.ArgumentList.Add('-o')
+            $sshPsi.ArgumentList.Add("UserKnownHostsFile=$knownHosts")
+            $sshPsi.ArgumentList.Add('-o')
+            $sshPsi.ArgumentList.Add('BatchMode=yes')
+            $sshPsi.ArgumentList.Add('tunn.sh')
+            $sshPsi.ArgumentList.Add("connect --ps1 --oidc $jwt --foreground --name $nodeName")
+            $sshPsi.UseShellExecute = $false
+            $sshPsi.RedirectStandardInput = $true
+            $sshPsi.RedirectStandardOutput = $true
+            $sshPsi.RedirectStandardError = $true
+            $sshPsi.CreateNoWindow = $true
+            $sshProc = [System.Diagnostics.Process]::Start($sshPsi)
+            $bootstrapScript = ''
+            try {
+              $sshProc.StandardInput.Close()
+              $sshErrTask = $sshProc.StandardError.ReadToEndAsync()
+              $bootstrapScript = $sshProc.StandardOutput.ReadToEnd()
+              $sshProc.WaitForExit()
+              $sshErr = $sshErrTask.GetAwaiter().GetResult()
+              if ($sshErr) { Write-Host $sshErr.TrimEnd() }
+              if ($sshProc.ExitCode -ne 0 -or -not $bootstrapScript.Trim()) {
+                throw "ssh bootstrap fetch failed (exit $($sshProc.ExitCode))"
+              }
+            } finally {
+              $sshProc.Dispose()
+            }
+
+            [IO.File]::WriteAllText($bootstrapPath, $bootstrapScript, (New-Object System.Text.UTF8Encoding($false)))
+
+            # Keep TUNN_SSH unset so tunn.exe enrolls and connects with its isolated host_ed25519 key.
+            Remove-Item Env:TUNN_SSH -ErrorAction SilentlyContinue
+
+            # Run the bootstrapper in a child pwsh process with redirected log files so both
+            # stdout and stderr (including [Console]::Error.WriteLine and tunn.exe logs) stream
+            # live into GitHub Actions without Start-Job/Receive-Job aborting on native stderr.
+            $proc = Start-Process -FilePath $pwshExe `
+              -ArgumentList @('-NoProfile', '-NonInteractive', '-File', $bootstrapPath) `
+              -RedirectStandardOutput $outLog `
+              -RedirectStandardError $errLog `
+              -NoNewWindow -PassThru
+
+            $outPos = [long]0
+            $errPos = [long]0
+            $drainLog = {
+              param([string]$path, [ref]$pos)
+              if (-not (Test-Path -LiteralPath $path)) { return }
+              $fs = $null
+              try {
+                $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                if ($fs.Length -le $pos.Value) { return }
+                $null = $fs.Seek($pos.Value, [IO.SeekOrigin]::Begin)
+                $buf = New-Object byte[] ($fs.Length - $pos.Value)
+                $n = $fs.Read($buf, 0, $buf.Length)
+                if ($n -gt 0) {
+                  $pos.Value += $n
+                  $text = [System.Text.Encoding]::UTF8.GetString($buf, 0, $n)
+                  [Console]::Out.Write($text)
+                  [Console]::Out.Flush()
+                }
+              } finally {
+                if ($null -ne $fs) { $fs.Dispose() }
+              }
+            }
+
+            while (-not $proc.WaitForExit(2000)) {
+              & $drainLog $outLog ([ref]$outPos)
+              & $drainLog $errLog ([ref]$errPos)
               if (Test-Path -LiteralPath $sentinel) {
                 Write-Host "Debug sentinel detected ($sentinel); stopping live debug session."
                 break
               }
-              Start-Sleep -Seconds 2
             }
-            Receive-Job -Job $job
+            & $drainLog $outLog ([ref]$outPos)
+            & $drainLog $errLog ([ref]$errPos)
+            if ($proc.HasExited) {
+              Write-Host "Live debug session exited (exit code $($proc.ExitCode))."
+            }
           } finally {
-            Stop-Job -Job $job -ErrorAction SilentlyContinue | Out-Null
-            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue | Out-Null
+            if ($null -ne $proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
             Get-Process -Name 'tunn' -ErrorAction SilentlyContinue | Where-Object {
               $_.Path -and ($_.Path -like "$env:USERPROFILE*" -or $_.Path -like "$env:LOCALAPPDATA*")
             } | Stop-Process -Force -ErrorAction SilentlyContinue
+            foreach ($f in @($keyPath, "$keyPath.pub", $bootstrapPath, $outLog, $errLog)) {
+              Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+            }
           }
           exit 0
       - name: cleanup restricted Windows node E2E

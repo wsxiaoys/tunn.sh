@@ -300,6 +300,10 @@ else
   echo "tunn.sh: using existing SSH key $key" >&2
 fi
 ssh_cmd=${TUNN_SSH:-ssh}
+reexec_ssh=$ssh_cmd
+if [ -z "${TUNN_SSH:-}" ]; then
+  reexec_ssh="ssh -o StrictHostKeyChecking=accept-new"
+fi
 tmp_dir=${TMPDIR:-/tmp}
 if command -v mktemp >/dev/null 2>&1; then
   script_tmp=$(mktemp "$tmp_dir/tunn-bootstrap.XXXXXX")
@@ -309,9 +313,9 @@ else
 fi
 trap 'rm -f "$script_tmp"' EXIT
 if [ "$pin_identity" = 1 ]; then
-  $ssh_cmd -i "$key" -o IdentitiesOnly=yes ` + sshArgs + ` ` + shq(remoteCmd) + ` </dev/null > "$script_tmp"
+  $reexec_ssh -i "$key" -o IdentitiesOnly=yes ` + sshArgs + ` ` + shq(remoteCmd) + ` </dev/null > "$script_tmp"
 else
-  $ssh_cmd -i "$key" ` + sshArgs + ` ` + shq(remoteCmd) + ` </dev/null > "$script_tmp"
+  $reexec_ssh -i "$key" ` + sshArgs + ` ` + shq(remoteCmd) + ` </dev/null > "$script_tmp"
 fi
 status=0
 if [ "$pin_identity" = 1 ]; then
@@ -398,14 +402,16 @@ if (-not (Test-Path -LiteralPath $key)) {
 } else {
   [Console]::Error.WriteLine("tunn.sh: using existing SSH key $key")
 }
-$sshSpec = if ($env:TUNN_SSH -and $env:TUNN_SSH.Trim()) { $env:TUNN_SSH.Trim() } else { 'ssh' }
+$customSSH = ($env:TUNN_SSH -and $env:TUNN_SSH.Trim())
+$sshSpec = if ($customSSH) { $env:TUNN_SSH.Trim() } else { 'ssh' }
 $sshParts = [regex]::Split($sshSpec, '\s+')
 $sshExe = $sshParts[0]
 $sshExtra = if ($sshParts.Length -gt 1) { ($sshParts[1..($sshParts.Length - 1)] -join ' ') + ' ' } else { '' }
+$tofuArgs = if (-not $customSSH) { '-o StrictHostKeyChecking=accept-new ' } else { '' }
 $idArgs = if ($pinIdentity) { "-i $quotedKey -o IdentitiesOnly=yes " } else { "-i $quotedKey " }
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $sshExe
-$psi.Arguments = "${sshExtra}${idArgs}" + ` + psq(sshArgs+" "+winArgQuote(remoteCmd)) + `
+$psi.Arguments = "${sshExtra}${tofuArgs}${idArgs}" + ` + psq(sshArgs+" "+winArgQuote(remoteCmd)) + `
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardInput = $true
