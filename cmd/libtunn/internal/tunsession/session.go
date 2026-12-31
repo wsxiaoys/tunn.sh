@@ -339,8 +339,8 @@ func (s *Session) UpdateNodes(nodes []exitdial.NodeEntry) {
 			continue
 		}
 		var pub ssh.PublicKey
-		if strings.TrimSpace(e.HostKey) != "" {
-			if parsed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(e.HostKey)); err == nil {
+		if trimmed := strings.TrimSpace(e.HostKey); trimmed != "" {
+			if parsed, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(trimmed)); err == nil && len(options) == 0 && strings.TrimSpace(string(rest)) == "" {
 				pub = parsed
 			}
 		}

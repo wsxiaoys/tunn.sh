@@ -322,6 +322,15 @@ func (p *Proxy) SetExit(ctx context.Context, node string) (string, error) {
 	return string(st), err
 }
 
+// SelectedExitNode returns the canonical name of the currently selected exit
+// node, or "" when no exit node is selected.
+func (p *Proxy) SelectedExitNode() string {
+	if p == nil || p.exitClient == nil {
+		return ""
+	}
+	return p.exitClient.SelectedNode().Name
+}
+
 // SetExitRoute updates the exit routing policy and returns its canonical form.
 func (p *Proxy) SetExitRoute(raw string) (string, error) {
 	return p.mixed.SetExitRoute(raw)

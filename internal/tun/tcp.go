@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -41,14 +40,6 @@ func (e *Engine) resolveTarget(dstIP netip.Addr) (target string, ok bool) {
 		}
 	}
 	return dstIP.String(), true
-}
-
-func extractNodeName(host string) string {
-	h := normalizeDomain(host)
-	if strings.HasSuffix(h, naming.TargetSuffix) {
-		return strings.TrimSuffix(h, naming.TargetSuffix)
-	}
-	return h
 }
 
 func (e *Engine) handleTCP(r *tcp.ForwarderRequest) {
@@ -179,8 +170,8 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 			r.Complete(true)
 			return
 		}
-		node := extractNodeName(target)
-		if node == "" {
+		node, ok := naming.ParseTunnHost(target)
+		if !ok {
 			r.Complete(true)
 			return
 		}

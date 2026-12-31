@@ -243,19 +243,9 @@ func parseSSHHostKeys(lines []string) ([]ssh.PublicKey, error) {
 	}
 	keys := make([]ssh.PublicKey, 0, len(lines))
 	for i, raw := range lines {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			return nil, fmt.Errorf("%w: host_keys[%d] is empty", errSSHInvalidRequest, i)
-		}
-		pub, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(trimmed))
+		pub, err := parseSingleAuthorizedKey(raw)
 		if err != nil {
 			return nil, fmt.Errorf("%w: host_keys[%d]: %v", errSSHInvalidRequest, i, err)
-		}
-		if len(options) != 0 {
-			return nil, fmt.Errorf("%w: host_keys[%d] must not include key options", errSSHInvalidRequest, i)
-		}
-		if strings.TrimSpace(string(rest)) != "" {
-			return nil, fmt.Errorf("%w: host_keys[%d] must contain a single key", errSSHInvalidRequest, i)
 		}
 		keys = append(keys, pub)
 	}

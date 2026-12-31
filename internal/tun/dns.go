@@ -17,6 +17,7 @@ import (
 
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
+	"tunn.sh/internal/naming"
 )
 
 const (
@@ -370,7 +371,13 @@ func (h *dnsHandler) handleLocal(raw []byte) (resp []byte, direct *parsedDNSQuer
 	}
 
 	switch action {
-	case exitroute.ActionExit, exitroute.ActionNode:
+	case exitroute.ActionNode:
+		if _, ok := naming.ParseTunnHost(qname); !ok {
+			resp, berr := buildEmptyDNSResponse(hdr, q, true, dnsmessage.RCodeNameError)
+			return resp, nil, true, berr
+		}
+		fallthrough
+	case exitroute.ActionExit:
 		if q.Type == dnsmessage.TypeA && q.Class == dnsmessage.ClassINET {
 			ip, ok := h.fakeIPs.Allocate(qname)
 			if !ok {

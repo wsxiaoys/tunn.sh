@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"strings"
 
@@ -80,8 +81,8 @@ func parseNetifaceSnapshot(rawJSON string) ([]netiface.PlatformInterface, error)
 func netifaceSet(rawJSON string) string {
 	ifaces, err := parseNetifaceSnapshot(rawJSON)
 	if err != nil {
-		return jsonString(map[string]any{"error": "invalid interfaces json: " + err.Error()})
+		return errorJSON(fmt.Errorf("invalid interfaces json: %w", err))
 	}
 	netiface.SetPlatformInterfaces(ifaces)
-	return jsonString(map[string]any{"ok": true})
+	return okJSON()
 }

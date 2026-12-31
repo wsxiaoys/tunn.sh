@@ -141,19 +141,9 @@ func parseHardwareKeySpec(raw string) (parsedHardwareKey, error) {
 		return parsedHardwareKey{}, errors.New("hwsigner: hw_key_id contains NUL byte")
 	}
 
-	pubLine := strings.TrimSpace(spec.PublicKeyOpenSSH)
-	if pubLine == "" {
-		return parsedHardwareKey{}, errors.New("hwsigner: empty hw_public_key_openssh")
-	}
-	pub, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(pubLine))
+	pub, err := parseSingleAuthorizedKey(spec.PublicKeyOpenSSH)
 	if err != nil {
-		return parsedHardwareKey{}, fmt.Errorf("hwsigner: parse hw_public_key_openssh: %w", err)
-	}
-	if len(options) != 0 {
-		return parsedHardwareKey{}, errors.New("hwsigner: hw_public_key_openssh must not include key options")
-	}
-	if strings.TrimSpace(string(rest)) != "" {
-		return parsedHardwareKey{}, errors.New("hwsigner: hw_public_key_openssh must contain a single key")
+		return parsedHardwareKey{}, fmt.Errorf("hwsigner: hw_public_key_openssh: %w", err)
 	}
 	if pub.Type() != ssh.KeyAlgoECDSA256 {
 		return parsedHardwareKey{}, fmt.Errorf("hwsigner: hardware key must be %s, got %s", ssh.KeyAlgoECDSA256, pub.Type())

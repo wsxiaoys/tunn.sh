@@ -1086,9 +1086,16 @@ func TestProxySetExitValidationAndKeyRotation(t *testing.T) {
 		t.Fatalf("SetExit(badkey) err = %v, want no pinned host key", err)
 	}
 
-	st, err := p.SetExit(context.Background(), "  TOKYO-VPS  ")
+	if got := p.SelectedExitNode(); got != "" {
+		t.Fatalf("initial SelectedExitNode() = %q, want empty", got)
+	}
+
+	st, err := p.SetExit(context.Background(), "  TOKYO-VPS.tunn  ")
 	if err != nil || st != string(exit.StatusDirectWAN) {
-		t.Fatalf("SetExit(TOKYO-VPS) = (%q, %v), want (direct-wan, nil)", st, err)
+		t.Fatalf("SetExit(TOKYO-VPS.tunn) = (%q, %v), want (direct-wan, nil)", st, err)
+	}
+	if got := p.SelectedExitNode(); got != "tokyo-vps" {
+		t.Fatalf("SelectedExitNode() = %q, want tokyo-vps", got)
 	}
 	if len(dialed) != 1 || dialed[0].Name != "tokyo-vps" || dialed[0].HostKey != hk1 {
 		t.Fatalf("dialed = %+v, want tokyo-vps with pinned host key", dialed)
@@ -1097,12 +1104,19 @@ func TestProxySetExitValidationAndKeyRotation(t *testing.T) {
 	// Key rotation via UpdateNodes clears active exit session.
 	sess1 := last
 	p.UpdateNodes([]Node{{Name: "tokyo-vps", HostKey: hk2}})
-	if p.exitClient.SelectedNode().Name != "" || !sess1.closed.Load() {
-		t.Fatalf("after key rotation: SelectedNode=%q closed=%v, want empty/true", p.exitClient.SelectedNode().Name, sess1.closed.Load())
+	if p.SelectedExitNode() != "" || !sess1.closed.Load() {
+		t.Fatalf("after key rotation: SelectedExitNode=%q closed=%v, want empty/true", p.SelectedExitNode(), sess1.closed.Load())
 	}
 
-	// Guard against nil exitClient.
+	// Guard against nil receiver and nil exitClient.
+	var nilProxy *Proxy
+	if got := nilProxy.SelectedExitNode(); got != "" {
+		t.Fatalf("nil Proxy SelectedExitNode() = %q, want empty", got)
+	}
 	bare := &Proxy{}
+	if got := bare.SelectedExitNode(); got != "" {
+		t.Fatalf("nil exitClient SelectedExitNode() = %q, want empty", got)
+	}
 	if _, err := bare.SetExit(context.Background(), "tokyo-vps"); err == nil {
 		t.Fatal("nil exitClient SetExit returned nil error")
 	}
