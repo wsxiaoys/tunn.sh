@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -108,6 +109,19 @@ func (c *fakeNAT64PacketConn) recordedWrites() []netip.AddrPort {
 	out := make([]netip.AddrPort, len(c.writes))
 	copy(out, c.writes)
 	return out
+}
+
+func (c *fakeNAT64PacketConn) inject(from netip.AddrPort, payload []byte) bool {
+	cp := append([]byte(nil), payload...)
+	select {
+	case <-c.closed:
+		return false
+	case c.rxCh <- fakeUDPRx{
+		from:    net.UDPAddrFromAddrPort(from),
+		payload: cp,
+	}:
+		return true
+	}
 }
 
 func startDualRecordMockDNS(t *testing.T, records map[string][]netip.Addr) string {
@@ -518,5 +532,341 @@ func TestDirectUDPFakeIPSTUNAndResolveDirectIPOverIPv6OnlyNAT64(t *testing.T) {
 	}
 	if gotDualV4 != dualV4 {
 		t.Fatalf("ResolveDirectIP(dual-stun.example) on dual-stack = %v, want IPv4 %v", gotDualV4, dualV4)
+	}
+}
+
+func TestDirectUDPNAT64ConeNATAndSpoofRejection(t *testing.T) {
+	prefixes := []struct {
+		name string
+		cidr string
+	}{
+		{name: "prefix96", cidr: "2001:2:0:aab1::/96"},
+		{name: "prefix64", cidr: "2001:db8:122:344::/64"},
+	}
+
+	for _, tc := range prefixes {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() {
+				netiface.ClearPlatformNAT64Prefix()
+				netiface.SetPlatformInterfaces(nil)
+				netiface.InvalidateNAT64()
+			})
+			netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+				{
+					Name:           "pdp_ip0",
+					Addrs:          []netip.Prefix{netip.MustParsePrefix("2001:db8:c001::5/64")},
+					IsDefault:      true,
+					IsUp:           true,
+					IsPointToPoint: true,
+				},
+			})
+			rawPfx := netip.MustParsePrefix(tc.cidr)
+			netiface.SetPlatformNAT64Prefix(rawPfx)
+			pfx, ok := netiface.NewNAT64Prefix(rawPfx)
+			if !ok {
+				t.Fatalf("NewNAT64Prefix(%s) failed", tc.cidr)
+			}
+			mustSynth := func(v4 string, port uint16) netip.AddrPort {
+				t.Helper()
+				v6, ok := pfx.Synthesize(netip.MustParseAddr(v4))
+				if !ok {
+					t.Fatalf("Synthesize(%s) failed", v4)
+				}
+				return netip.AddrPortFrom(v6, port)
+			}
+
+			var (
+				mu       sync.Mutex
+				fakeConn *fakeNAT64PacketConn
+			)
+			h := newTestHarness(t, Config{
+				Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+				UDPIdleTimeout: 5 * time.Second,
+				DirectUDPListener: func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error) {
+					fc := newFakeNAT64PacketConn(network)
+					mu.Lock()
+					fakeConn = fc
+					mu.Unlock()
+					return fc, nil
+				},
+			})
+
+			client := h.listenClientUDP4(t)
+			_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+			buf := make([]byte, 256)
+
+			// 1. Establish the direct UDP Cone NAT session by sending to 203.0.113.42:9000.
+			initialDst := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 42), Port: 9000}
+			if _, err := client.WriteTo([]byte("hello-cone"), initialDst); err != nil {
+				t.Fatalf("WriteTo initial: %v", err)
+			}
+			n, from, err := client.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("ReadFrom initial: %v", err)
+			}
+			if from.String() != initialDst.String() || string(buf[:n]) != "echo:hello-cone" {
+				t.Fatalf("initial reply = (%s, %q), want (%s, echo:hello-cone)", from, buf[:n], initialDst)
+			}
+
+			mu.Lock()
+			fc := fakeConn
+			mu.Unlock()
+			if fc == nil {
+				t.Fatal("expected fakeNAT64PacketConn to be opened")
+			}
+
+			// 2. Cone NAT reply from an alternate remote port on the same peer IPv4
+			// (e.g., STUN CHANGE-REQUEST / ICE prflx).
+			if !fc.inject(mustSynth("203.0.113.42", 9001), []byte("alt-port")) {
+				t.Fatal("inject alt-port failed")
+			}
+			n, from, err = client.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("ReadFrom alt-port: %v", err)
+			}
+			if from.String() != "203.0.113.42:9001" || string(buf[:n]) != "alt-port" {
+				t.Fatalf("alt-port reply = (%s, %q), want (203.0.113.42:9001, alt-port)", from, buf[:n])
+			}
+
+			// 3. Cone NAT reply from an alternate remote public IPv4 address
+			// (e.g., QUIC preferred_address migration / P2P peer).
+			if !fc.inject(mustSynth("198.51.100.77", 54321), []byte("alt-ip")) {
+				t.Fatal("inject alt-ip failed")
+			}
+			n, from, err = client.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("ReadFrom alt-ip: %v", err)
+			}
+			if from.String() != "198.51.100.77:54321" || string(buf[:n]) != "alt-ip" {
+				t.Fatalf("alt-ip reply = (%s, %q), want (198.51.100.77:54321, alt-ip)", from, buf[:n])
+			}
+
+			// 4. Spoofed NAT64 packets encoding non-public IPv4 addresses (Fake-IP,
+			// loopback, TUN client IP, RFC1918, CGNAT), out-of-prefix IPv6, and
+			// malformed RFC 6052 u-octet/suffix packets must all be dropped.
+			for _, spoofV4 := range []string{"198.18.0.1", "127.0.0.1", "10.0.0.2", "192.168.1.1", "100.64.0.1"} {
+				if !fc.inject(mustSynth(spoofV4, 9000), []byte("spoof:"+spoofV4)) {
+					t.Fatalf("inject spoof %s failed", spoofV4)
+				}
+			}
+			if !fc.inject(netip.MustParseAddrPort("[2001:db8:ffff::1]:9000"), []byte("spoof:out-of-prefix")) {
+				t.Fatal("inject out-of-prefix failed")
+			}
+			if pfx.Prefix().Bits() < 96 {
+				validV6, _ := pfx.Synthesize(netip.MustParseAddr("203.0.113.55"))
+				badU := validV6.As16()
+				badU[8] = 0x01
+				if !fc.inject(netip.AddrPortFrom(netip.AddrFrom16(badU), 9000), []byte("spoof:bad-u")) {
+					t.Fatal("inject bad-u failed")
+				}
+				badSuf := validV6.As16()
+				badSuf[15] = 0x01
+				if !fc.inject(netip.AddrPortFrom(netip.AddrFrom16(badSuf), 9000), []byte("spoof:bad-suffix")) {
+					t.Fatal("inject bad-suffix failed")
+				}
+			}
+
+			// Inject a valid sentinel packet after all spoofed packets. Because
+			// ReadFrom processes packets in FIFO order, receiving the sentinel
+			// immediately proves every preceding spoofed packet was dropped.
+			if !fc.inject(mustSynth("203.0.113.99", 9999), []byte("sentinel")) {
+				t.Fatal("inject sentinel failed")
+			}
+			n, from, err = client.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("ReadFrom sentinel: %v", err)
+			}
+			if from.String() != "203.0.113.99:9999" || string(buf[:n]) != "sentinel" {
+				t.Fatalf("after spoofed packets got (%s, %q), want (203.0.113.99:9999, sentinel)", from, buf[:n])
+			}
+		})
+	}
+}
+
+func TestDirectUDPNAT64Over256EndpointsPreservesFakeIPAndCollisionCleanup(t *testing.T) {
+	t.Cleanup(func() {
+		netiface.ClearPlatformNAT64Prefix()
+		netiface.SetPlatformInterfaces(nil)
+		netiface.InvalidateNAT64()
+	})
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:           "pdp_ip0",
+			Addrs:          []netip.Prefix{netip.MustParsePrefix("2001:db8:c001::5/64")},
+			IsDefault:      true,
+			IsUp:           true,
+			IsPointToPoint: true,
+		},
+	})
+	rawPfx := netip.MustParsePrefix("2001:2:0:aab1::/96")
+	netiface.SetPlatformNAT64Prefix(rawPfx)
+	pfx, ok := netiface.NewNAT64Prefix(rawPfx)
+	if !ok {
+		t.Fatal("NewNAT64Prefix failed")
+	}
+
+	fakeResolvedV4 := netip.MustParseAddr("198.51.100.20")
+	dnsAddr := startDualRecordMockDNS(t, map[string][]netip.Addr{
+		"v4only-stun.example": {fakeResolvedV4},
+	})
+
+	var (
+		mu       sync.Mutex
+		fakeConn *fakeNAT64PacketConn
+	)
+	h := newTestHarness(t, Config{
+		UpstreamDNS:    dnsAddr,
+		Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		DirectHosts:    []string{"198.51.100.0/24", "203.0.113.0/24"},
+		Exit:           noopExitDialer{},
+		UDPIdleTimeout: 5 * time.Second,
+		DirectUDPListener: func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error) {
+			fc := newFakeNAT64PacketConn(network)
+			mu.Lock()
+			fakeConn = fc
+			mu.Unlock()
+			return fc, nil
+		},
+	})
+
+	// Allocate a Fake-IP for v4only-stun.example.
+	resp := h.queryDNSUDP(t, "v4only-stun.example", dnsmessage.TypeA)
+	var v4FakeIP netip.Addr
+	for _, ans := range resp.Answers {
+		if ar, ok := ans.Body.(*dnsmessage.AResource); ok {
+			ip := netip.AddrFrom4(ar.A)
+			if DefaultFakeIPPrefix.Contains(ip) {
+				v4FakeIP = ip
+				break
+			}
+		}
+	}
+	if !v4FakeIP.IsValid() {
+		t.Fatalf("no Fake-IP allocated: %+v", resp.Answers)
+	}
+
+	client := h.listenClientUDP4(t)
+	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 256)
+
+	// 1. Send a Fake-IP STUN packet on this socket so realToClient records the Fake-IP mapping.
+	fakeSTUNAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(v4FakeIP, stunUDPPort))
+	if _, err := client.WriteTo([]byte("stun-init"), fakeSTUNAddr); err != nil {
+		t.Fatalf("WriteTo fake STUN: %v", err)
+	}
+	n, from, err := client.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom fake STUN: %v", err)
+	}
+	if from.String() != fakeSTUNAddr.String() || string(buf[:n]) != "echo:stun-init" {
+		t.Fatalf("fake STUN reply = (%s, %q), want (%s, echo:stun-init)", from, buf[:n], fakeSTUNAddr)
+	}
+
+	// 2. Send to 300 distinct public IPv4 destinations (> udpSessionMaxMapEntries=256)
+	// on the exact same UDP socket.
+	const totalEndpoints = 300
+	dsts := make([]netip.AddrPort, 0, totalEndpoints)
+	for i := 0; i < totalEndpoints; i++ {
+		var ip netip.Addr
+		if i < 150 {
+			ip = netip.AddrFrom4([4]byte{198, 51, 100, byte(100 + i)})
+		} else {
+			ip = netip.AddrFrom4([4]byte{203, 0, 113, byte(1 + (i - 150))})
+		}
+		ap := netip.AddrPortFrom(ip, uint16(10000+i))
+		dsts = append(dsts, ap)
+		msg := fmt.Sprintf("pkt-%d", i)
+		if _, err := client.WriteTo([]byte(msg), net.UDPAddrFromAddrPort(ap)); err != nil {
+			t.Fatalf("WriteTo endpoint %d (%s): %v", i, ap, err)
+		}
+		n, from, err := client.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("ReadFrom endpoint %d (%s): %v", i, ap, err)
+		}
+		if from.String() != ap.String() || string(buf[:n]) != "echo:"+msg {
+			t.Fatalf("endpoint %d reply = (%s, %q), want (%s, %q)", i, from, buf[:n], ap, "echo:"+msg)
+		}
+	}
+
+	// 3. Verify realToClient was NOT polluted by any of the 300 non-Fake-IP NAT64
+	// destinations and still holds only the single Fake-IP entry.
+	h.engine.udpMu.Lock()
+	if len(h.engine.directUDPSessions) != 1 {
+		h.engine.udpMu.Unlock()
+		t.Fatalf("directUDPSessions count = %d, want 1", len(h.engine.directUDPSessions))
+	}
+	var sess *directUDPSession
+	for _, s := range h.engine.directUDPSessions {
+		sess = s
+	}
+	h.engine.udpMu.Unlock()
+
+	sess.fakeMu.Lock()
+	mapLen := len(sess.realToClient)
+	sess.fakeMu.Unlock()
+	if mapLen != 1 {
+		t.Fatalf("len(sess.realToClient) = %d after %d non-Fake-IP NAT64 destinations, want 1 (Fake-IP only)", mapLen, totalEndpoints)
+	}
+
+	mu.Lock()
+	fc := fakeConn
+	mu.Unlock()
+
+	// 4. Inject fresh replies from ALL 300 endpoints (proving zero eviction drops)
+	// AND from the Fake-IP's synthesized real address (proving Fake-IP entry was
+	// never evicted and still takes precedence over ExtractIPv4).
+	for i, ap := range dsts {
+		v6, ok := pfx.Synthesize(ap.Addr())
+		if !ok {
+			t.Fatalf("Synthesize(%s) failed", ap.Addr())
+		}
+		wantPayload := fmt.Sprintf("recheck-%d", i)
+		if !fc.inject(netip.AddrPortFrom(v6, ap.Port()), []byte(wantPayload)) {
+			t.Fatalf("inject recheck %d failed", i)
+		}
+		n, from, err := client.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("ReadFrom recheck %d (%s): %v", i, ap, err)
+		}
+		if from.String() != ap.String() || string(buf[:n]) != wantPayload {
+			t.Fatalf("recheck %d reply = (%s, %q), want (%s, %q)", i, from, buf[:n], ap, wantPayload)
+		}
+	}
+
+	fakeWireV6, ok := pfx.Synthesize(fakeResolvedV4)
+	if !ok {
+		t.Fatal("Synthesize fakeResolvedV4 failed")
+	}
+	if !fc.inject(netip.AddrPortFrom(fakeWireV6, stunUDPPort), []byte("fakeip-still-live")) {
+		t.Fatal("inject fakeip-still-live failed")
+	}
+	n, from, err = client.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom fakeip-still-live: %v", err)
+	}
+	if from.String() != fakeSTUNAddr.String() || string(buf[:n]) != "fakeip-still-live" {
+		t.Fatalf("Fake-IP reply after >256 endpoints = (%s, %q), want (%s, fakeip-still-live)", from, buf[:n], fakeSTUNAddr)
+	}
+
+	// 5. Collision cleanup: sending directly to the real IP 198.51.100.20:3478 on
+	// the same socket must delete the stale Fake-IP entry from realToClient so
+	// replies now surface with the real IPv4 source.
+	realSTUNAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(fakeResolvedV4, stunUDPPort))
+	if _, err := client.WriteTo([]byte("direct-real"), realSTUNAddr); err != nil {
+		t.Fatalf("WriteTo real STUN: %v", err)
+	}
+	n, from, err = client.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom real STUN: %v", err)
+	}
+	if from.String() != realSTUNAddr.String() || string(buf[:n]) != "echo:direct-real" {
+		t.Fatalf("real STUN reply after collision cleanup = (%s, %q), want (%s, echo:direct-real)", from, buf[:n], realSTUNAddr)
+	}
+
+	sess.fakeMu.Lock()
+	mapLenAfter := len(sess.realToClient)
+	sess.fakeMu.Unlock()
+	if mapLenAfter != 0 {
+		t.Fatalf("len(sess.realToClient) after collision cleanup = %d, want 0", mapLenAfter)
 	}
 }
