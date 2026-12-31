@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -671,7 +672,15 @@ func TestRedisEnrollNodeRotateMatchingHostKeyAndIndex(t *testing.T) {
 
 func TestRedisNodeExpiryFilterReEnrollAndPrune(t *testing.T) {
 	t.Parallel()
-	mr, s := newRedis(t)
+	mr, raw := newRedis(t)
+	s := raw.(*Redis)
+	var clockMu sync.Mutex
+	now := time.Now().UTC()
+	s.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
 
 	admin := newKey(t)
 	dualKey := newKey(t)
@@ -685,8 +694,8 @@ func TestRedisNodeExpiryFilterReEnrollAndPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	past := time.Now().UTC().Add(-time.Minute)
-	future := time.Now().UTC().Add(time.Hour)
+	past := now.Add(-time.Minute)
+	future := now.Add(time.Hour)
 
 	if _, err := s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
 		Name:      "ci-1",
@@ -730,7 +739,7 @@ func TestRedisNodeExpiryFilterReEnrollAndPrune(t *testing.T) {
 
 	// PruneExpiredNodes releases non-device expired key, preserves dual-role device key,
 	// and is idempotent.
-	shortTTL := time.Now().UTC().Add(40 * time.Millisecond)
+	shortTTL := now.Add(time.Minute)
 	if _, err := s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
 		Name:      "ci-1",
 		ExpiresAt: &shortTTL,
@@ -743,7 +752,9 @@ func TestRedisNodeExpiryFilterReEnrollAndPrune(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(60 * time.Millisecond)
+	clockMu.Lock()
+	now = shortTTL.Add(time.Second)
+	clockMu.Unlock()
 
 	// Dual-role key returns Device with Node == nil before prune.
 	dualRes, dualOK, err := s.Lookup(dualKey)

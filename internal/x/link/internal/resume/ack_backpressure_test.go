@@ -557,8 +557,9 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 		activeTr net.Conn
 		dials    atomic.Int32
 	)
+	scfg := ServerDefaults()
 	ccfg := ClientDefaults()
-	h, cl, sc, _, _ := connectWithDial(t, ServerDefaults(), ccfg, func(h *harness) DialFunc {
+	h, cl, sc, _, _ := connectWithDial(t, scfg, ccfg, func(h *harness) DialFunc {
 		return func() (net.Conn, error) {
 			dials.Add(1)
 			cc, srv := newBufferedPipe(transportBuf)
@@ -659,6 +660,27 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 		readErrCh <- nil
 	}()
 
+	waitBackpressure := func(stage string) {
+		t.Helper()
+		if !waitFor(10*time.Second, func() bool {
+			cs := snapSession(cl.s)
+			ss := snapSession(sc.s)
+			if ss.incLen < scfg.MaxInbuf {
+				return false
+			}
+			var inflight uint64
+			if cs.sent > cs.acked {
+				inflight = cs.sent - cs.acked
+			}
+			return inflight >= uint64(ccfg.MaxBackup) || (cs.sent == totalBytes && inflight > 0)
+		}) {
+			cs := snapSession(cl.s)
+			ss := snapSession(sc.s)
+			t.Fatalf("%s: timed out waiting for inflight backpressure (sent=%d acked=%d incLen=%d)",
+				stage, cs.sent, cs.acked, ss.incLen)
+		}
+	}
+
 	// 1. Live SwapTransportIf mid-upload while server reader is paused.
 	select {
 	case <-swapReady:
@@ -667,7 +689,7 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for swap point")
 	}
-	time.Sleep(25 * time.Millisecond) // let client saturate inflight window while reader paused
+	waitBackpressure("pre-swap")
 	newC, newS := newBufferedPipe(transportBuf)
 	go func() { _ = h.m.Serve(newS) }()
 	swapCtx, swapCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -690,7 +712,7 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for drop point")
 	}
-	time.Sleep(25 * time.Millisecond) // let client saturate inflight window while reader paused
+	waitBackpressure("pre-drop")
 	genBeforeDrop := cl.s.genOf()
 	mu.Lock()
 	toDrop := activeTr

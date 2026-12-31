@@ -1215,7 +1215,7 @@ func TestExternalOIDCEnrollmentE2E(t *testing.T) {
 			shortIssuer: {
 				JWKSURI:        jwksSrv.URL + "/.well-known/jwks",
 				RequiredClaims: []string{"repository"},
-				TTL:            "200ms",
+				TTL:            "500ms",
 			},
 		},
 	})
@@ -1348,12 +1348,29 @@ func TestExternalOIDCEnrollmentE2E(t *testing.T) {
 	if shortCode != 0 {
 		t.Fatalf("short-TTL Door 2 = (%d, stderr=%q)", shortCode, shortErr)
 	}
-	if !strings.Contains(shortOut, `"expires_at":`) {
+	var shortRes enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(shortOut)), &shortRes); err != nil {
+		t.Fatalf("unmarshal short-TTL enrollResult %q: %v", shortOut, err)
+	}
+	if shortRes.ExpiresAt == nil {
 		t.Fatalf("short-TTL enrollResult missing expires_at: %s", shortOut)
 	}
-	time.Sleep(300 * time.Millisecond)
-	if _, ok, err := s.Mesh.Store.Lookup(shortKey); err != nil || ok {
-		t.Fatalf("Lookup(shortKey) after TTL expiry = (ok=%v, err=%v), want expired/not found", ok, err)
+	if d := time.Until(*shortRes.ExpiresAt); d > 0 {
+		time.Sleep(d)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, ok, err := s.Mesh.Store.Lookup(shortKey)
+		if err != nil {
+			t.Fatalf("Lookup(shortKey) after TTL expiry err = %v", err)
+		}
+		if !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Lookup(shortKey) still found after TTL expiry (%v)", shortRes.ExpiresAt)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	if infoAfter := mustRunSSH(t, cDev, "info --json"); strings.Contains(infoAfter, `"ci-short"`) {
 		t.Fatalf("expired node ci-short still present in info --json: %s", infoAfter)

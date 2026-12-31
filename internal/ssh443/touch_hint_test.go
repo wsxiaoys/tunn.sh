@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -112,11 +113,10 @@ func TestIsTerminalWriterNonTTY(t *testing.T) {
 }
 
 func TestWrapSignerWithTouchHint(t *testing.T) {
-	origDelay := touchHintDelay
-	touchHintDelay = 40 * time.Millisecond
-	t.Cleanup(func() { touchHintDelay = origDelay })
+	t.Parallel()
 
 	t.Run("sk_key_prints_immediately", func(t *testing.T) {
+		t.Parallel()
 		var hint safeBuffer
 		sk := newSyntheticSKEd25519Signer(t, 0x01, 1)
 		wrapped := WrapSignerWithTouchHint(sk, &hint, true)
@@ -129,45 +129,59 @@ func TestWrapSignerWithTouchHint(t *testing.T) {
 	})
 
 	t.Run("fast_agent_software_key_prints_nothing", func(t *testing.T) {
-		var hint safeBuffer
-		s := testSigner(t)
-		wrapped := WrapSignerWithTouchHint(s, &hint, true)
-		if _, err := wrapped.Sign(rand.Reader, []byte("challenge")); err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
-		// Wait beyond touchHintDelay to prove timer was cancelled cleanly.
-		time.Sleep(touchHintDelay * 2)
-		if got := hint.String(); got != "" {
-			t.Fatalf("fast agent signer emitted unexpected hint: %q", got)
-		}
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			var hint safeBuffer
+			s := testSigner(t)
+			wrapped := WrapSignerWithTouchHint(s, &hint, true)
+			if _, err := wrapped.Sign(rand.Reader, []byte("challenge")); err != nil {
+				t.Fatalf("Sign: %v", err)
+			}
+			// Advance virtual clock beyond touchHintDelay to prove timer was cancelled cleanly.
+			time.Sleep(touchHintDelay * 2)
+			synctest.Wait()
+			if got := hint.String(); got != "" {
+				t.Fatalf("fast agent signer emitted unexpected hint: %q", got)
+			}
+		})
 	})
 
 	t.Run("blocking_agent_key_prints_after_delay", func(t *testing.T) {
-		var hint safeBuffer
+		t.Parallel()
 		_, ecSigner := newTestECDSASigner(t)
-		slow := &delayedSigner{signer: ecSigner, delay: touchHintDelay * 3}
-		wrapped := WrapSignerWithTouchHint(slow, &hint, true)
-		if _, err := wrapped.Sign(rand.Reader, []byte("challenge")); err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
-		if got := hint.String(); got != TouchHintMessage {
-			t.Fatalf("slow agent hint = %q, want %q", got, TouchHintMessage)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			var hint safeBuffer
+			slow := &delayedSigner{signer: ecSigner, delay: touchHintDelay * 3}
+			wrapped := WrapSignerWithTouchHint(slow, &hint, true)
+			if _, err := wrapped.Sign(rand.Reader, []byte("challenge")); err != nil {
+				t.Fatalf("Sign: %v", err)
+			}
+			synctest.Wait()
+			if got := hint.String(); got != TouchHintMessage {
+				t.Fatalf("slow agent hint = %q, want %q", got, TouchHintMessage)
+			}
+		})
 	})
 
 	t.Run("disk_file_key_never_prints", func(t *testing.T) {
-		var hint safeBuffer
-		slow := &delayedSigner{signer: testSigner(t), delay: touchHintDelay * 2}
-		wrapped := WrapSignerWithTouchHint(slow, &hint, false)
-		if _, err := wrapped.Sign(rand.Reader, []byte("challenge")); err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
-		if got := hint.String(); got != "" {
-			t.Fatalf("disk signer emitted unexpected hint: %q", got)
-		}
+		t.Parallel()
+		s := testSigner(t)
+		synctest.Test(t, func(t *testing.T) {
+			var hint safeBuffer
+			slow := &delayedSigner{signer: s, delay: touchHintDelay * 2}
+			wrapped := WrapSignerWithTouchHint(slow, &hint, false)
+			if _, err := wrapped.Sign(rand.Reader, []byte("challenge")); err != nil {
+				t.Fatalf("Sign: %v", err)
+			}
+			synctest.Wait()
+			if got := hint.String(); got != "" {
+				t.Fatalf("disk signer emitted unexpected hint: %q", got)
+			}
+		})
 	})
 
 	t.Run("preserves_algorithm_signer", func(t *testing.T) {
+		t.Parallel()
 		priv, err := rsa.GenerateKey(rand.Reader, 2048)
 		if err != nil {
 			t.Fatal(err)
@@ -180,26 +194,29 @@ func TestWrapSignerWithTouchHint(t *testing.T) {
 		if !ok {
 			t.Fatal("rsa signer does not implement ssh.AlgorithmSigner")
 		}
-		var hint safeBuffer
-		slow := &delayedAlgorithmSigner{
-			delayedSigner: delayedSigner{signer: rsaSigner, delay: touchHintDelay * 3},
-			algSigner:     as,
-		}
-		wrapped := WrapSignerWithTouchHint(slow, &hint, true)
-		wAlg, ok := wrapped.(ssh.AlgorithmSigner)
-		if !ok {
-			t.Fatal("wrapped AlgorithmSigner lost ssh.AlgorithmSigner interface")
-		}
-		sig, err := wAlg.SignWithAlgorithm(rand.Reader, []byte("rsa-msg"), ssh.KeyAlgoRSASHA256)
-		if err != nil {
-			t.Fatalf("SignWithAlgorithm: %v", err)
-		}
-		if sig.Format != ssh.KeyAlgoRSASHA256 {
-			t.Fatalf("sig.Format = %q, want %q", sig.Format, ssh.KeyAlgoRSASHA256)
-		}
-		if got := hint.String(); got != TouchHintMessage {
-			t.Fatalf("AlgorithmSigner hint = %q, want %q", got, TouchHintMessage)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			var hint safeBuffer
+			slow := &delayedAlgorithmSigner{
+				delayedSigner: delayedSigner{signer: rsaSigner, delay: touchHintDelay * 3},
+				algSigner:     as,
+			}
+			wrapped := WrapSignerWithTouchHint(slow, &hint, true)
+			wAlg, ok := wrapped.(ssh.AlgorithmSigner)
+			if !ok {
+				t.Fatal("wrapped AlgorithmSigner lost ssh.AlgorithmSigner interface")
+			}
+			sig, err := wAlg.SignWithAlgorithm(rand.Reader, []byte("rsa-msg"), ssh.KeyAlgoRSASHA256)
+			if err != nil {
+				t.Fatalf("SignWithAlgorithm: %v", err)
+			}
+			synctest.Wait()
+			if sig.Format != ssh.KeyAlgoRSASHA256 {
+				t.Fatalf("sig.Format = %q, want %q", sig.Format, ssh.KeyAlgoRSASHA256)
+			}
+			if got := hint.String(); got != TouchHintMessage {
+				t.Fatalf("AlgorithmSigner hint = %q, want %q", got, TouchHintMessage)
+			}
+		})
 	})
 
 	t.Run("nil_writer_returns_unwrapped", func(t *testing.T) {

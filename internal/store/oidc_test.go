@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -159,74 +160,76 @@ func TestLocalOIDCRuleCloneSortAndEnsure(t *testing.T) {
 
 func TestLocalClaimAndReleaseOIDCJTI(t *testing.T) {
 	t.Parallel()
-	s, err := Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.ClaimOIDCJTI("", time.Minute); err == nil {
-		t.Fatal("empty jti accepted")
-	}
-	if _, err := s.ClaimOIDCJTI("jti-1", 0); err == nil {
-		t.Fatal("zero ttl accepted")
-	}
-
-	ok, err := s.ClaimOIDCJTI("jti-1", time.Minute)
-	if err != nil || !ok {
-		t.Fatalf("first claim = (%v, %v), want (true, nil)", ok, err)
-	}
-	ok, err = s.ClaimOIDCJTI("jti-1", time.Minute)
-	if err != nil || ok {
-		t.Fatalf("duplicate claim = (%v, %v), want (false, nil)", ok, err)
-	}
-	if err := s.ReleaseOIDCJTI("jti-1"); err != nil {
-		t.Fatalf("ReleaseOIDCJTI: %v", err)
-	}
-	ok, err = s.ClaimOIDCJTI("jti-1", time.Minute)
-	if err != nil || !ok {
-		t.Fatalf("claim after release = (%v, %v), want (true, nil)", ok, err)
-	}
-
-	// Expiry allows reuse.
-	ok, err = s.ClaimOIDCJTI("jti-short", 20*time.Millisecond)
-	if err != nil || !ok {
-		t.Fatalf("short claim = (%v, %v)", ok, err)
-	}
-	time.Sleep(35 * time.Millisecond)
-	ok, err = s.ClaimOIDCJTI("jti-short", time.Minute)
-	if err != nil || !ok {
-		t.Fatalf("claim after expiry = (%v, %v), want (true, nil)", ok, err)
-	}
-
-	// Concurrent race: exactly one winner.
-	var wins atomic.Int32
-	var wg sync.WaitGroup
-	for range 16 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if won, err := s.ClaimOIDCJTI("jti-race", time.Minute); err == nil && won {
-				wins.Add(1)
-			}
-		}()
-	}
-	wg.Wait()
-	if wins.Load() != 1 {
-		t.Fatalf("concurrent ClaimOIDCJTI winners = %d, want 1", wins.Load())
-	}
-
-	// Bounded map eviction check.
-	loc := s.(*Local)
-	for i := range localMaxOIDCJTIs + 50 {
-		if _, err := loc.ClaimOIDCJTI(fmt.Sprintf("cap-%d", i), time.Minute); err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := Open("")
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	loc.mu.Lock()
-	n := len(loc.oidcJTIs)
-	loc.mu.Unlock()
-	if n > localMaxOIDCJTIs {
-		t.Fatalf("oidcJTIs grew to %d, want <= %d", n, localMaxOIDCJTIs)
-	}
+		if _, err := s.ClaimOIDCJTI("", time.Minute); err == nil {
+			t.Fatal("empty jti accepted")
+		}
+		if _, err := s.ClaimOIDCJTI("jti-1", 0); err == nil {
+			t.Fatal("zero ttl accepted")
+		}
+
+		ok, err := s.ClaimOIDCJTI("jti-1", time.Minute)
+		if err != nil || !ok {
+			t.Fatalf("first claim = (%v, %v), want (true, nil)", ok, err)
+		}
+		ok, err = s.ClaimOIDCJTI("jti-1", time.Minute)
+		if err != nil || ok {
+			t.Fatalf("duplicate claim = (%v, %v), want (false, nil)", ok, err)
+		}
+		if err := s.ReleaseOIDCJTI("jti-1"); err != nil {
+			t.Fatalf("ReleaseOIDCJTI: %v", err)
+		}
+		ok, err = s.ClaimOIDCJTI("jti-1", time.Minute)
+		if err != nil || !ok {
+			t.Fatalf("claim after release = (%v, %v), want (true, nil)", ok, err)
+		}
+
+		// Expiry allows reuse.
+		ok, err = s.ClaimOIDCJTI("jti-short", 20*time.Millisecond)
+		if err != nil || !ok {
+			t.Fatalf("short claim = (%v, %v)", ok, err)
+		}
+		time.Sleep(35 * time.Millisecond)
+		ok, err = s.ClaimOIDCJTI("jti-short", time.Minute)
+		if err != nil || !ok {
+			t.Fatalf("claim after expiry = (%v, %v), want (true, nil)", ok, err)
+		}
+
+		// Concurrent race: exactly one winner.
+		var wins atomic.Int32
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if won, err := s.ClaimOIDCJTI("jti-race", time.Minute); err == nil && won {
+					wins.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if wins.Load() != 1 {
+			t.Fatalf("concurrent ClaimOIDCJTI winners = %d, want 1", wins.Load())
+		}
+
+		// Bounded map eviction check.
+		loc := s.(*Local)
+		for i := range localMaxOIDCJTIs + 50 {
+			if _, err := loc.ClaimOIDCJTI(fmt.Sprintf("cap-%d", i), time.Minute); err != nil {
+				t.Fatal(err)
+			}
+		}
+		loc.mu.Lock()
+		n := len(loc.oidcJTIs)
+		loc.mu.Unlock()
+		if n > localMaxOIDCJTIs {
+			t.Fatalf("oidcJTIs grew to %d, want <= %d", n, localMaxOIDCJTIs)
+		}
+	})
 }
 
 func TestRedisAndCacheOIDC(t *testing.T) {

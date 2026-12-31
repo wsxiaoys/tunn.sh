@@ -629,6 +629,16 @@ func TestCacheExpiryFilteringAndNoRedisHammer(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
 
+	var clockMu sync.Mutex
+	now := time.Now().UTC()
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	a.Redis.now, a.now = clock, clock
+	b.Redis.now, b.now = clock, clock
+
 	admin := newKey(t)
 	dualKey := newKey(t)
 	ephKey := newKey(t)
@@ -640,7 +650,7 @@ func TestCacheExpiryFilteringAndNoRedisHammer(t *testing.T) {
 	if _, err := a.AddDevice(room.ID, dualKey, "laptop"); err != nil {
 		t.Fatal(err)
 	}
-	exp := time.Now().UTC().Add(50 * time.Millisecond)
+	exp := now.Add(time.Minute)
 	if _, err := a.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
 		Name:      "ci-runner",
 		ExpiresAt: &exp,
@@ -663,8 +673,10 @@ func TestCacheExpiryFilteringAndNoRedisHammer(t *testing.T) {
 	a.rec.take()
 	b.rec.take()
 
-	// Wait past ExpiresAt.
-	time.Sleep(70 * time.Millisecond)
+	// Advance clock deterministically past ExpiresAt with zero wall-clock sleep.
+	clockMu.Lock()
+	now = exp.Add(time.Second)
+	clockMu.Unlock()
 
 	// Repeated Cache.Lookup(ephKey) must return miss directly from RAM with ZERO Redis hits.
 	for range 5 {
