@@ -443,11 +443,12 @@ func TestExposeSupervisorRealOpenSSHIntegration(t *testing.T) {
 	})
 	defer sup.StopAll()
 
-	// 1. Add named route with Basic Auth and wait for real OpenSSH to connect.
+	// 1. Add named route with Basic Auth + PreserveHost and wait for in-process Go SSH to connect.
 	sup.Upsert(prefs.ExposeRule{
-		Name:   "app",
-		Target: backendAddr,
-		Auth:   "dev:s3cr3t-e2e-pass",
+		Name:         "app",
+		Target:       backendAddr,
+		PreserveHost: true,
+		Auth:         "dev:s3cr3t-e2e-pass",
 	})
 
 	st, ok := sup.WaitInitial(context.Background(), "app", 10*time.Second)
@@ -501,6 +502,31 @@ func TestExposeSupervisorRealOpenSSHIntegration(t *testing.T) {
 	resp, body := doReq("dev", "s3cr3t-e2e-pass")
 	if resp.StatusCode != http.StatusOK || body != "hello-from-expose-backend:/ping" {
 		t.Fatalf("authenticated response = (%d, %q), want (200, hello-from-expose-backend:/ping)", resp.StatusCode, body)
+	}
+	if gotHost := resp.Header.Get("X-Backend-Host"); gotHost != wantHost {
+		t.Fatalf("X-Backend-Host = %q, want %q (--preserve-host)", gotHost, wantHost)
+	}
+
+	// 2b. Verify in-process defaultFetchRoomExposes (`expose@<relay> ls --json`) returns the active route.
+	roomRoutes, err := fetchRoomExposesWithDial(
+		context.Background(),
+		sshLn.Addr().String(),
+		dir,
+		[]string{
+			sshPath,
+			"-F", "/dev/null",
+			"-i", keyPath,
+			"-o", "IdentitiesOnly=yes",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("fetchRoomExposesWithDial: %v", err)
+	}
+	if len(roomRoutes) != 1 || roomRoutes[0].Name != "app" || roomRoutes[0].URL != wantURL {
+		t.Fatalf("roomRoutes = %+v, want [{Name:app URL:%s}]", roomRoutes, wantURL)
 	}
 
 	// 3. Simulate sleep/wake disconnect via netmon -> must reconnect immediately

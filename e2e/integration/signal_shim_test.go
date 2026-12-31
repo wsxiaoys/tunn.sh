@@ -2,22 +2,27 @@ package integration
 
 import (
 	"bufio"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
-	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 )
 
-const signalShimEnv = "TUNN_E2E_SIGNAL_SHIM"
-
-// signalShimSpec configures how the e2e `ssh` shim intercepts `ssh ... signal`
-// for tests that need to fake or rewrite signaling responses.
+// signalShimSpec configures how the e2e in-process SSH signal shim intercepts
+// `signal` sessions for tests that need to fake or rewrite signaling responses.
 type signalShimSpec struct {
 	// FakePunchResp, when non-empty, answers `punch` ops locally with this raw
 	// JSON PunchResp instead of forwarding them to the relay (unless
@@ -35,73 +40,241 @@ type signalShimSpec struct {
 	ConeResolve bool `json:"cone_resolve,omitempty"`
 }
 
-// writeSignalShimSSH installs a wrapper `home/bin/ssh` that intercepts
-// `ssh ... signal` via the test binary (TestMain) with spec, optionally logs
-// `-W` PIDs to pidFile, and delegates every other ssh invocation to the real
-// ssh with `-F <home>/.ssh/config`.
+// writeSignalShimSSH starts an in-process Go SSH signal shim in front of the
+// test relay for `home`, points `Host tunn.sh` in `home/.ssh/config` at the
+// shim port so `tunn _signal` (which uses in-process DialRelaySSH + `ssh -G`)
+// routes `signal` sessions through the shim, and installs a `home/bin/ssh`
+// wrapper that keeps `ssh -W` pointing directly at the real relay port while
+// optionally recording `-W` PIDs to pidFile.
 func writeSignalShimSSH(t *testing.T, home string, spec signalShimSpec, pidFile string) {
 	t.Helper()
 	realSSH, err := exec.LookPath("ssh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	testBin, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	specJSON, err := json.Marshal(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
 	cfgPath := filepath.Join(home, ".ssh", "config")
+	cfgRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStr := string(cfgRaw)
+	realPort, keyPath := parseCallerConfigPortAndKey(t, cfgStr)
+
+	keyBytes, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read caller key %s: %v", keyPath, err)
+	}
+	clientSigner, err := ssh.ParsePrivateKey(keyBytes)
+	if err != nil {
+		t.Fatalf("parse caller key %s: %v", keyPath, err)
+	}
+
+	shimPort := startInProcessSignalShimServer(t, net.JoinHostPort("127.0.0.1", realPort), clientSigner, spec)
+
+	// Rewrite Host tunn.sh's Port to the shim port so `ssh -G tunn.sh` (used
+	// by DialRelaySSH inside `tunn _signal`) dials the in-process shim.
+	updatedCfg := replaceFirstPortLine(cfgStr, realPort, strconv.Itoa(shimPort))
+	if err := os.WriteFile(cfgPath, []byte(updatedCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	var pidLine string
 	if pidFile != "" {
-		pidLine = "for a in \"$@\"; do\n" +
-			"  if [ \"$a\" = -W ]; then echo $$ >> " + shQuote(pidFile) + "; fi\n" +
-			"done\n"
+		pidLine = "  if [ \"$a\" = -W ]; then is_w=1; echo $$ >> " + shQuote(pidFile) + "; fi\n"
+	} else {
+		pidLine = "  if [ \"$a\" = -W ]; then is_w=1; fi\n"
 	}
 	shim := "#!/bin/sh\n" +
+		"is_w=0\n" +
 		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = signal ]; then\n" +
-		"    " + signalShimEnv + "=" + shQuote(string(specJSON)) + " exec " + shQuote(testBin) + " " + shQuote(realSSH) + " -F " + shQuote(cfgPath) + " \"$@\"\n" +
-		"  fi\n" +
-		"done\n" +
 		pidLine +
+		"done\n" +
+		"if [ \"$is_w\" = 1 ]; then\n" +
+		"  exec " + shQuote(realSSH) + " -F " + shQuote(cfgPath) + " -o Port=" + shQuote(realPort) + " \"$@\"\n" +
+		"fi\n" +
 		"exec " + shQuote(realSSH) + " -F " + shQuote(cfgPath) + " \"$@\"\n"
 	if err := writeExecFile(filepath.Join(home, "bin", "ssh"), []byte(shim)); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// runSignalShim runs inside the test binary when invoked by writeSignalShimSSH
-// for `ssh ... signal`. os.Args[1:] is the real ssh argv.
-func runSignalShim() {
-	var spec signalShimSpec
-	if err := json.Unmarshal([]byte(os.Getenv(signalShimEnv)), &spec); err != nil {
-		fmt.Fprintln(os.Stderr, "signal shim spec:", err)
-		os.Exit(2)
+func parseCallerConfigPortAndKey(t *testing.T, cfg string) (port, keyPath string) {
+	t.Helper()
+	for _, line := range strings.Split(cfg, "\n") {
+		f := strings.Fields(strings.TrimSpace(line))
+		if len(f) < 2 {
+			continue
+		}
+		if port == "" && strings.EqualFold(f[0], "Port") {
+			port = f[1]
+		}
+		if keyPath == "" && strings.EqualFold(f[0], "IdentityFile") {
+			keyPath = f[1]
+		}
 	}
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "signal shim: missing ssh command")
-		os.Exit(2)
+	if port == "" || keyPath == "" {
+		t.Fatalf("could not extract Port/IdentityFile from caller ssh config:\n%s", cfg)
 	}
-	cmd := exec.Command(os.Args[1], os.Args[2:]...)
-	cmd.Stderr = os.Stderr
-	upIn, err := cmd.StdinPipe()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "signal shim stdin:", err)
-		os.Exit(2)
-	}
-	upOut, err := cmd.StdoutPipe()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "signal shim stdout:", err)
-		os.Exit(2)
-	}
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintln(os.Stderr, "signal shim start:", err)
-		os.Exit(2)
-	}
+	return port, keyPath
+}
 
+func replaceFirstPortLine(cfg, oldPort, newPort string) string {
+	lines := strings.Split(cfg, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "Port "+oldPort {
+			lines[i] = strings.Replace(line, "Port "+oldPort, "Port "+newPort, 1)
+			break
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func startInProcessSignalShimServer(t *testing.T, upstreamAddr string, clientSigner ssh.Signer, spec signalShimSpec) int {
+	t.Helper()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, _ ssh.PublicKey) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveSignalShimConn(c, srvCfg, upstreamAddr, clientSigner, spec)
+		}
+	}()
+
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func serveSignalShimConn(conn net.Conn, srvCfg *ssh.ServerConfig, upstreamAddr string, clientSigner ssh.Signer, spec signalShimSpec) {
+	defer conn.Close()
+	ssc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+	if err != nil {
+		return
+	}
+	defer ssc.Close()
+	go func() {
+		for r := range reqs {
+			if r.WantReply {
+				_ = r.Reply(true, nil)
+			}
+		}
+	}()
+
+	for newChan := range chans {
+		if newChan.ChannelType() != "session" {
+			_ = newChan.Reject(ssh.UnknownChannelType, "unsupported")
+			continue
+		}
+		ch, chReqs, err := newChan.Accept()
+		if err != nil {
+			return
+		}
+		go handleSignalShimSession(ssc.User(), ch, chReqs, upstreamAddr, clientSigner, spec)
+	}
+}
+
+func handleSignalShimSession(user string, ch ssh.Channel, chReqs <-chan *ssh.Request, upstreamAddr string, clientSigner ssh.Signer, spec signalShimSpec) {
+	defer ch.Close()
+	for req := range chReqs {
+		if req.Type != "exec" {
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			continue
+		}
+		var payload struct{ Command string }
+		if err := ssh.Unmarshal(req.Payload, &payload); err != nil {
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			return
+		}
+		if user == "" {
+			user = "tunn"
+		}
+		upClient, err := ssh.Dial("tcp", upstreamAddr, &ssh.ClientConfig{
+			User:            user,
+			Auth:            []ssh.AuthMethod{ssh.PublicKeys(clientSigner)},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		})
+		if err != nil {
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			return
+		}
+		defer upClient.Close()
+		upSess, err := upClient.NewSession()
+		if err != nil {
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			return
+		}
+		defer upSess.Close()
+		upIn, err := upSess.StdinPipe()
+		if err != nil {
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			return
+		}
+		upOut, err := upSess.StdoutPipe()
+		if err != nil {
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			return
+		}
+		if err := upSess.Start(payload.Command); err != nil {
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			return
+		}
+		if req.WantReply {
+			_ = req.Reply(true, nil)
+		}
+		if payload.Command == "signal" {
+			proxySignalStream(ch, ch, upOut, upIn, spec)
+		} else {
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(ch, upOut)
+			}()
+			_, _ = io.Copy(upIn, ch)
+			_ = upIn.Close()
+			wg.Wait()
+		}
+		_ = upSess.Wait()
+		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{Status: 0}))
+		return
+	}
+}
+
+func proxySignalStream(clientIn io.Reader, clientOut io.Writer, upOut io.Reader, upIn io.WriteCloser, spec signalShimSpec) {
 	var (
 		outMu sync.Mutex
 		opsMu sync.Mutex
@@ -110,7 +283,7 @@ func runSignalShim() {
 	writeOut := func(resp proto.SignalResp) error {
 		outMu.Lock()
 		defer outMu.Unlock()
-		return proto.WriteSignalResp(os.Stdout, resp)
+		return proto.WriteSignalResp(clientOut, resp)
 	}
 
 	done := make(chan struct{})
@@ -165,7 +338,7 @@ func runSignalShim() {
 		}
 	}()
 
-	br := bufio.NewReader(os.Stdin)
+	br := bufio.NewReader(clientIn)
 	for {
 		var req proto.SignalReq
 		if err := proto.ReadSignalReq(br, &req); err != nil {
@@ -205,5 +378,4 @@ func runSignalShim() {
 	}
 	_ = upIn.Close()
 	<-done
-	_ = cmd.Wait()
 }

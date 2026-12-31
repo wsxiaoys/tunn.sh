@@ -10,20 +10,18 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"tunn.sh/internal/device/cli"
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/prefs"
-	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
-	"tunn.sh/internal/winconsole"
 )
 
 const (
@@ -39,6 +37,12 @@ const (
 	defaultExposeStopWait       = 3 * time.Second
 	exposeRoomListTimeout       = 10 * time.Second
 
+	exposeKeepAliveInterval   = 15 * time.Second
+	exposeKeepAliveMaxMisses  = 3
+	exposeForwardDialTimeout  = 10 * time.Second
+	exposeRejectDiagTimeout   = 5 * time.Second
+	exposeCancelForwardBudget = 150 * time.Millisecond
+
 	exposeErrConflict    = "conflict"
 	exposeErrRestricted  = "restricted"
 	exposeErrDisabled    = "disabled"
@@ -46,6 +50,10 @@ const (
 	exposeErrRevoked     = "revoked"
 	exposeErrNetwork     = "network"
 )
+
+// errExposeForwardRejected is returned by sshExposeProcess.Wait when the relay
+// synchronously rejected the RFC 4254 tcpip-forward request.
+var errExposeForwardRejected = errors.New("remote port forwarding failed")
 
 func isDeterministicExposeError(code string) bool {
 	switch code {
@@ -92,7 +100,7 @@ func stoppedExposeStatuses(rules []prefs.ExposeRule) []exposeStatus {
 	return out
 }
 
-// exposeRoomRoute is one active expose route reported by `ssh expose@tunn.sh ls --json`.
+// exposeRoomRoute is one active expose route reported by `expose@<relay> ls --json`.
 type exposeRoomRoute struct {
 	Name      string `json:"name"`
 	URL       string `json:"url"`
@@ -107,61 +115,294 @@ type exposeListResp struct {
 	RoomRoutes []exposeRoomRoute `json:"room_routes,omitempty"`
 }
 
-// exposeProcess abstracts one running `ssh -R` subprocess for unit testing.
+// exposeProcess abstracts one running expose SSH session for unit testing.
 type exposeProcess interface {
 	Stdout() io.Reader
 	Stderr() io.Reader
 	Wait() error
 }
 
-// exposeRunSpec describes one `ssh -R` attempt constructed by the supervisor.
+// exposeRunSpec describes one in-process expose SSH attempt constructed by the
+// supervisor.
 type exposeRunSpec struct {
-	Rule     prefs.ExposeRule
-	Relay    string
-	SSHBin   string
-	Args     []string
-	Fallback bool
+	Rule    prefs.ExposeRule
+	Relay   string
+	DataDir string
+	SSH     []string
+	Mode    string
 }
 
-// exposeStarter starts one `ssh -R` attempt under ctx.
+// exposeStarter starts one expose SSH attempt under ctx.
 type exposeStarter func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error)
 
-type osExposeProcess struct {
+// RFC 4254 Section 7.1 global request payload for tcpip-forward and
+// cancel-tcpip-forward.
+type tcpipForwardRequest struct {
+	BindAddr string
+	BindPort uint32
+}
+
+// RFC 4254 Section 7.2 channel open payload for forwarded-tcpip.
+type forwardedTCPIPData struct {
+	DestAddr   string
+	DestPort   uint32
+	OriginAddr string
+	OriginPort uint32
+}
+
+type sshExposeProcess struct {
 	stdout io.ReadCloser
 	stderr io.ReadCloser
 	waitCh chan error
 }
 
-func (p *osExposeProcess) Stdout() io.Reader { return p.stdout }
-func (p *osExposeProcess) Stderr() io.Reader { return p.stderr }
-func (p *osExposeProcess) Wait() error       { return <-p.waitCh }
+func (p *sshExposeProcess) Stdout() io.Reader { return p.stdout }
+func (p *sshExposeProcess) Stderr() io.Reader { return p.stderr }
+func (p *sshExposeProcess) Wait() error       { return <-p.waitCh }
 
-func startOSExposeProcess(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
-	cmd := exec.CommandContext(ctx, spec.SSHBin, spec.Args...)
-	ep := prepareExposeProc(cmd)
-	winconsole.HideWindow(cmd)
-	cmd.Stdin = nil
+// buildExposeExecCmd formats the remote command sent via SSH exec when session
+// options (--preserve-host / --auth) are active. Returning "" signals the
+// caller to open a bare shell (exposeCmdBare on the relay).
+func buildExposeExecCmd(rule prefs.ExposeRule) string {
+	if !rule.PreserveHost && rule.Auth == "" {
+		return ""
+	}
+	parts := []string{"--"}
+	if rule.PreserveHost {
+		parts = append(parts, "--preserve-host")
+	}
+	if rule.Auth != "" {
+		parts = append(parts, "--auth", quoteRemoteArg(rule.Auth))
+	}
+	return strings.Join(parts, " ")
+}
+
+type relayDialFunc func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error)
+
+func startSSHExposeProcess(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+	return startSSHExposeProcessWithDial(ctx, spec, sshresolve.DialRelaySSH)
+}
+
+func startSSHExposeProcessWithDial(ctx context.Context, spec exposeRunSpec, dialFn relayDialFunc) (exposeProcess, error) {
+	if dialFn == nil {
+		dialFn = sshresolve.DialRelaySSH
+	}
+	relay := strings.TrimSpace(spec.Relay)
+	if relay == "" {
+		relay = prefs.DefaultRelay
+	}
+	client, _, err := dialFn(ctx, sshresolve.RelayDialOptions{
+		Relay:              relay,
+		User:               "expose",
+		SSH:                spec.SSH,
+		ConfigHost:         sshresolve.DefaultTargetProbeHost,
+		DataDir:            spec.DataDir,
+		Mode:               spec.Mode,
+		KeepAliveInterval:  exposeKeepAliveInterval,
+		KeepAliveMaxMisses: exposeKeepAliveMaxMisses,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Guard setup requests (tcpip-forward, NewSession, Start/Shell) against
+	// context cancellation so a stalled relay never hangs Start.
+	setupStop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
+
+	// Register forwarded-tcpip BEFORE requesting tcpip-forward so no incoming
+	// channel can race ahead of handler registration.
+	fwdChans := client.HandleChannelOpen("forwarded-tcpip")
+	if fwdChans == nil {
+		setupStop()
+		_ = client.Close()
+		return nil, errors.New("expose: failed to register forwarded-tcpip handler")
+	}
+
+	fwdCtx, fwdCancel := context.WithCancel(ctx)
+	var fwdWG sync.WaitGroup
+	fwdWG.Add(1)
+	go func() {
+		defer fwdWG.Done()
+		for newChan := range fwdChans {
+			var data forwardedTCPIPData
+			if err := ssh.Unmarshal(newChan.ExtraData(), &data); err != nil {
+				_ = newChan.Reject(ssh.Prohibited, "invalid forwarded-tcpip payload")
+				continue
+			}
+			if data.DestAddr != spec.Rule.Name || data.DestPort != 80 {
+				_ = newChan.Reject(ssh.Prohibited, "unexpected forward destination")
+				continue
+			}
+			fwdWG.Add(1)
+			go func(nc ssh.NewChannel) {
+				defer fwdWG.Done()
+				handleForwardedTCPIP(fwdCtx, nc, spec.Rule.Target)
+			}(newChan)
+		}
+	}()
+
+	fwdPayload := ssh.Marshal(&tcpipForwardRequest{
+		BindAddr: spec.Rule.Name,
+		BindPort: 80,
+	})
+	fwdOK, _, err := client.SendRequest("tcpip-forward", true, fwdPayload)
+	if err != nil {
+		setupStop()
+		fwdCancel()
+		_ = client.Close()
+		fwdWG.Wait()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("expose tcpip-forward: %w", err)
+	}
+
+	var closeOnce sync.Once
+	teardown := func() {
+		closeOnce.Do(func() {
+			fwdCancel()
+			if fwdOK {
+				cancelDone := make(chan struct{})
+				go func() {
+					_, _, _ = client.SendRequest("cancel-tcpip-forward", true, fwdPayload)
+					close(cancelDone)
+				}()
+				select {
+				case <-cancelDone:
+				case <-time.After(exposeCancelForwardBudget):
+				}
+			}
+			_ = client.Close()
+		})
+	}
+
+	sess, err := client.NewSession()
+	if err != nil {
+		setupStop()
+		teardown()
+		fwdWG.Wait()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !fwdOK {
+			return nil, fmt.Errorf("%w: %v", errExposeForwardRejected, err)
+		}
+		return nil, fmt.Errorf("expose session: %w", err)
+	}
+
 	stdoutR, stdoutW := io.Pipe()
 	stderrR, stderrW := io.Pipe()
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
-	if err := cmd.Start(); err != nil {
+	sess.Stdout = stdoutW
+	sess.Stderr = stderrW
+
+	execCmd := buildExposeExecCmd(spec.Rule)
+	if execCmd != "" {
+		err = sess.Start(execCmd)
+	} else {
+		err = sess.Shell()
+	}
+	if err != nil {
+		setupStop()
+		_ = sess.Close()
+		teardown()
+		fwdWG.Wait()
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
 		_ = stderrR.Close()
 		_ = stderrW.Close()
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !fwdOK {
+			return nil, fmt.Errorf("%w: %v", errExposeForwardRejected, err)
+		}
+		return nil, fmt.Errorf("expose start: %w", err)
 	}
-	ep.Attach()
+	setupStop()
+
+	// When tcpip-forward was rejected, still drain the session briefly so the
+	// relay can flush structured rejection diagnostics (conflict owner,
+	// restricted, disabled, invalid_name) to stderr before exiting.
+	waitCtx := ctx
+	diagCancel := func() {}
+	if !fwdOK {
+		waitCtx, diagCancel = context.WithTimeout(ctx, exposeRejectDiagTimeout)
+	}
+
+	sessDone := make(chan struct{})
+	go func() {
+		select {
+		case <-waitCtx.Done():
+			teardown()
+			_ = sess.Close()
+		case <-sessDone:
+		}
+	}()
+
 	waitCh := make(chan error, 1)
 	go func() {
-		err := cmd.Wait()
-		ep.Finish()
+		waitErr := sess.Wait()
+		close(sessDone)
+		diagCancel()
+		_ = sess.Close()
+		teardown()
+		fwdWG.Wait()
 		_ = stdoutW.Close()
 		_ = stderrW.Close()
-		waitCh <- err
+		if !fwdOK && ctx.Err() == nil {
+			if waitErr != nil {
+				waitErr = fmt.Errorf("%w: %v", errExposeForwardRejected, waitErr)
+			} else {
+				waitErr = errExposeForwardRejected
+			}
+		}
+		waitCh <- waitErr
 	}()
-	return &osExposeProcess{stdout: stdoutR, stderr: stderrR, waitCh: waitCh}, nil
+
+	return &sshExposeProcess{stdout: stdoutR, stderr: stderrR, waitCh: waitCh}, nil
+}
+
+func handleForwardedTCPIP(ctx context.Context, nc ssh.NewChannel, target string) {
+	dialCtx, dialCancel := context.WithTimeout(ctx, exposeForwardDialTimeout)
+	var d net.Dialer
+	backend, err := d.DialContext(dialCtx, "tcp", target)
+	dialCancel()
+	if err != nil {
+		_ = nc.Reject(ssh.ConnectionFailed, err.Error())
+		return
+	}
+
+	ch, reqs, err := nc.Accept()
+	if err != nil {
+		_ = backend.Close()
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+
+	stop := context.AfterFunc(ctx, func() {
+		_ = backend.Close()
+		_ = ch.Close()
+	})
+	defer stop()
+	defer backend.Close()
+	defer ch.Close()
+
+	var cpWG sync.WaitGroup
+	cpWG.Add(1)
+	go func() {
+		defer cpWG.Done()
+		_, _ = io.Copy(backend, ch)
+		if cw, ok := backend.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = backend.Close()
+		}
+	}()
+	_, _ = io.Copy(ch, backend)
+	_ = ch.CloseWrite()
+	cpWG.Wait()
 }
 
 // exposeSupervisorConfig configures an exposeSupervisor. Zero/nil fields take
@@ -178,10 +419,7 @@ type exposeSupervisorConfig struct {
 
 	Start          exposeStarter
 	Netmon         func(ctx context.Context) (<-chan netmon.Change, func())
-	ResolveSSH     func(ctx context.Context, sshCmd []string) []string
 	SSH443Policy   func(dataDir string) string
-	SSH443URL      func(relay string) (string, bool)
-	Executable     func() (string, error)
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
 	HealthyReset   time.Duration
@@ -205,24 +443,10 @@ func (c exposeSupervisorConfig) withDefaults() exposeSupervisorConfig {
 		c.Log = io.Discard
 	}
 	if c.Start == nil {
-		c.Start = startOSExposeProcess
+		c.Start = startSSHExposeProcess
 	}
 	if c.Netmon == nil {
 		c.Netmon = netmon.Subscribe
-	}
-	if c.ResolveSSH == nil {
-		c.ResolveSSH = func(ctx context.Context, sshCmd []string) []string {
-			return sshresolve.ResolveTargetSSH(ctx, sshCmd, "")
-		}
-	}
-	if c.SSH443Policy == nil {
-		c.SSH443Policy = ssh443.SSH443ModeForDir
-	}
-	if c.SSH443URL == nil {
-		c.SSH443URL = ssh443.SSH443URL
-	}
-	if c.Executable == nil {
-		c.Executable = os.Executable
 	}
 	if c.InitialBackoff <= 0 {
 		c.InitialBackoff = defaultExposeInitialBackoff
@@ -239,7 +463,7 @@ func (c exposeSupervisorConfig) withDefaults() exposeSupervisorConfig {
 	return c
 }
 
-// exposeSupervisor manages one independent supervised `ssh -R` worker per
+// exposeSupervisor manages one independent supervised expose SSH worker per
 // ExposeRule, sharing a single netmon subscription for wake/roam fast reconnect.
 type exposeSupervisor struct {
 	cfg    exposeSupervisorConfig
@@ -380,7 +604,7 @@ func (s *exposeSupervisor) Upsert(rule prefs.ExposeRule) *exposeWorker {
 }
 
 // Remove stops and removes the worker for name (trimmed, lowercased), waiting
-// briefly for its ssh child to exit. Sibling workers are untouched.
+// briefly for its SSH session to exit. Sibling workers are untouched.
 func (s *exposeSupervisor) Remove(name string) bool {
 	key := strings.ToLower(strings.TrimSpace(name))
 	s.mu.Lock()
@@ -559,7 +783,7 @@ func (s *exposeSupervisor) WaitInitial(ctx context.Context, name string, timeout
 	return w.waitInitial(ctx, timeout), true
 }
 
-// exposeWorker supervises one `ssh -R` subprocess for a single ExposeRule.
+// exposeWorker supervises one in-process expose SSH session for a single ExposeRule.
 type exposeWorker struct {
 	sup    *exposeSupervisor
 	rule   prefs.ExposeRule
@@ -691,22 +915,11 @@ func (w *exposeWorker) logf(format string, args ...any) {
 	fmt.Fprintf(w.cfg.Log, "expose(%s): %s\n", w.label(), strings.TrimRight(msg, "\r\n"))
 }
 
-func (w *exposeWorker) resetSSH443(relay string) (useFallback, triedFallback bool) {
-	mode := w.cfg.SSH443Policy(w.cfg.DataDir())
-	_, applies := w.cfg.SSH443URL(relay)
-	if mode == "always" && applies {
-		return true, true
-	}
-	return false, false
-}
-
 func (w *exposeWorker) run() {
 	defer close(w.done)
 
 	initBackoff := w.cfg.InitialBackoff
 	backoff := initBackoff
-	relay := w.cfg.Relay()
-	useFallback, triedFallback := w.resetSSH443(relay)
 	attemptNum := 0
 
 	for {
@@ -719,12 +932,22 @@ func (w *exposeWorker) run() {
 		default:
 		}
 
-		relay = strings.TrimSpace(w.cfg.Relay())
+		relay := strings.TrimSpace(w.cfg.Relay())
 		w.mu.Lock()
 		w.relay = relay
 		w.mu.Unlock()
-		sshCmd := w.cfg.ResolveSSH(w.ctx, w.cfg.SSH())
-		spec := buildExposeSSHSpec(w.rule, relay, sshCmd, useFallback, w.cfg.SSH443URL, w.cfg.Executable)
+		dataDir := w.cfg.DataDir()
+		mode := ""
+		if w.cfg.SSH443Policy != nil {
+			mode = w.cfg.SSH443Policy(dataDir)
+		}
+		spec := exposeRunSpec{
+			Rule:    w.rule,
+			Relay:   relay,
+			DataDir: dataDir,
+			SSH:     w.cfg.SSH(),
+			Mode:    mode,
+		}
 
 		if attemptNum > 0 {
 			w.mu.Lock()
@@ -733,7 +956,7 @@ func (w *exposeWorker) run() {
 		}
 		attemptNum++
 
-		w.logf("starting %s %s", spec.SSHBin, strings.Join(redactExposeArgs(spec.Args), " "))
+		w.logf("connecting expose@%s (%s -> %s)", relay, w.rule.Name, w.rule.Target)
 
 		startTime := time.Now()
 		res := w.runAttempt(spec)
@@ -754,7 +977,6 @@ func (w *exposeWorker) run() {
 			w.broadcastLocked()
 			w.mu.Unlock()
 			backoff = initBackoff
-			useFallback, triedFallback = w.resetSSH443(relay)
 			continue
 		}
 
@@ -780,19 +1002,6 @@ func (w *exposeWorker) run() {
 				go w.cfg.OnRevoked(w.rule.Name)
 			}
 			return
-		}
-
-		// Direct :22 failure before connecting in auto mode -> immediate :443 fallback
-		// unless the server itself rejected auth/forward/disabled/restricted.
-		if !res.connected && !res.nonRetryable {
-			mode := w.cfg.SSH443Policy(w.cfg.DataDir())
-			_, applies := w.cfg.SSH443URL(relay)
-			if mode == "auto" && !triedFallback && applies {
-				triedFallback = true
-				useFallback = true
-				w.logf("could not reach %s over :22 (%s); retrying over :443", relay, res.errMsg)
-				continue
-			}
 		}
 
 		if res.connected && time.Since(startTime) >= w.cfg.HealthyReset {
@@ -844,13 +1053,11 @@ func (w *exposeWorker) run() {
 
 		if wokeByNet {
 			backoff = initBackoff
-			useFallback, triedFallback = w.resetSSH443(w.cfg.Relay())
 		} else {
 			backoff *= 2
 			if backoff > w.cfg.MaxBackoff {
 				backoff = w.cfg.MaxBackoff
 			}
-			useFallback, triedFallback = w.resetSSH443(w.cfg.Relay())
 		}
 	}
 }
@@ -869,12 +1076,6 @@ func (w *exposeWorker) runAttempt(spec exposeRunSpec) exposeAttemptResult {
 	attemptCtx, attemptCancel := context.WithCancel(w.ctx)
 	defer attemptCancel()
 
-	proc, err := w.cfg.Start(attemptCtx, spec)
-	if err != nil {
-		msg := redactExposeText(err.Error(), w.rule.Auth)
-		return exposeAttemptResult{errMsg: msg}
-	}
-
 	attemptDone := make(chan struct{})
 	var netTriggered atomic.Bool
 	var netReason atomic.Value
@@ -888,6 +1089,25 @@ func (w *exposeWorker) runAttempt(spec exposeRunSpec) exposeAttemptResult {
 			attemptCancel()
 		}
 	}()
+
+	proc, err := w.cfg.Start(attemptCtx, spec)
+	if err != nil {
+		close(attemptDone)
+		if netTriggered.Load() {
+			reason, _ := netReason.Load().(netmon.Reason)
+			return exposeAttemptResult{
+				netTriggered: true,
+				netReason:    reason,
+			}
+		}
+		code, msg, owner, nonRetryable := classifyExposeError(nil, err, w.rule.Auth)
+		return exposeAttemptResult{
+			nonRetryable:  nonRetryable,
+			errCode:       code,
+			errMsg:        msg,
+			conflictOwner: owner,
+		}
+	}
 
 	var connected atomic.Bool
 	var stderrMu sync.Mutex
@@ -983,92 +1203,6 @@ func (w *exposeWorker) runAttempt(spec exposeRunSpec) exposeAttemptResult {
 	}
 }
 
-// buildExposeBaseSSHArgs builds the shared OpenSSH prefix for expose@ relay
-// invocations, placing extraOpts immediately after BatchMode=yes followed by
-// proxyArgs.
-func buildExposeBaseSSHArgs(
-	relay string,
-	sshCmd []string,
-	proxyArgs []string,
-	extraOpts ...string,
-) (sshBin, host string, args []string) {
-	sshBin = "ssh"
-	if len(sshCmd) > 0 {
-		sshBin = sshCmd[0]
-		if len(sshCmd) > 1 {
-			args = append(args, sshCmd[1:]...)
-		}
-	}
-	host, port := ssh443.SplitRelay(relay)
-	if host == "" {
-		host = prefs.DefaultRelay
-	}
-	args = append(args, "-T", "-o", "BatchMode=yes")
-	args = append(args, extraOpts...)
-	args = append(args, proxyArgs...)
-	if port != "" {
-		args = append(args, "-p", port)
-	}
-	return sshBin, host, args
-}
-
-// buildExposeSSHSpec builds the stock OpenSSH invocation for one ExposeRule.
-func buildExposeSSHSpec(
-	rule prefs.ExposeRule,
-	relay string,
-	sshCmd []string,
-	fallback bool,
-	ssh443URLFn func(string) (string, bool),
-	exeFn func() (string, error),
-) exposeRunSpec {
-	proxyArgs := []string{"-o", "ProxyCommand=none"}
-	if fallback {
-		proxyArgs = []string{"-o", "ProxyCommand=" + exposeSSH443ProxyCommand(sshCmd, relay, ssh443URLFn, exeFn)}
-	}
-	sshBin, host, args := buildExposeBaseSSHArgs(
-		relay, sshCmd, proxyArgs,
-		"-o", "ServerAliveInterval=15",
-		"-o", "ServerAliveCountMax=3",
-	)
-	args = append(args, "-R", rule.Name+":80:"+rule.Target, "expose@"+host)
-
-	if rule.PreserveHost || rule.Auth != "" {
-		args = append(args, "--")
-		if rule.PreserveHost {
-			args = append(args, "--preserve-host")
-		}
-		if rule.Auth != "" {
-			args = append(args, "--auth", quoteRemoteArg(rule.Auth))
-		}
-	}
-
-	return exposeRunSpec{
-		Rule:     rule,
-		Relay:    relay,
-		SSHBin:   sshBin,
-		Args:     args,
-		Fallback: fallback,
-	}
-}
-
-func exposeSSH443ProxyCommand(
-	sshCmd []string,
-	relay string,
-	ssh443URLFn func(string) (string, bool),
-	exeFn func() (string, error),
-) string {
-	pc, _ := ssh443.ResolveProxyCommand(ssh443.ProxyCommandOptions{
-		Mode:       "always",
-		Relay:      relay,
-		ConfigHost: sshresolve.DefaultTargetProbeHost,
-		SSH:        sshCmd,
-		ForceURL:   true,
-		URLFn:      ssh443URLFn,
-		ExeFn:      exeFn,
-	})
-	return pc
-}
-
 // quoteRemoteArg POSIX-quotes s when it contains whitespace or shell quote
 // characters so charm.land/ssh's shlex command parser recovers s verbatim.
 func quoteRemoteArg(s string) string {
@@ -1090,32 +1224,6 @@ func parseExposeURL(line string) string {
 		return ""
 	}
 	return fields[0]
-}
-
-// redactExposeArgs returns a copy of args with any `--auth` credential password
-// redacted so it is safe to log.
-func redactExposeArgs(args []string) []string {
-	out := make([]string, len(args))
-	copy(out, args)
-	for i := 0; i < len(out); i++ {
-		switch {
-		case out[i] == "--auth" && i+1 < len(out):
-			out[i+1] = redactAuthValue(out[i+1])
-			i++
-		case strings.HasPrefix(out[i], "--auth="):
-			val := strings.TrimPrefix(out[i], "--auth=")
-			out[i] = "--auth=" + redactAuthValue(val)
-		}
-	}
-	return out
-}
-
-func redactAuthValue(val string) string {
-	raw := strings.Trim(val, "'")
-	if user, _, ok := strings.Cut(raw, ":"); ok && user != "" {
-		return user + ":<redacted>"
-	}
-	return "<redacted>"
 }
 
 // redactExposeText removes plaintext basic-auth passwords from log lines and
@@ -1161,7 +1269,7 @@ func extractExposeConflictOwner(line string) string {
 }
 
 func classifyExposeError(stderrLines []string, waitErr error, auth string) (code, msg, conflictOwner string, nonRetryable bool) {
-	// Pass 1: prefer explicit server diagnostics over generic OpenSSH forward warnings.
+	// Pass 1: prefer explicit server diagnostics over generic forward rejection.
 	for _, line := range stderrLines {
 		low := strings.ToLower(line)
 		switch {
@@ -1183,7 +1291,10 @@ func classifyExposeError(stderrLines []string, waitErr error, auth string) (code
 			return exposeErrInvalidName, line, "", true
 		}
 	}
-	// Pass 2: fallback for legacy servers that only trigger OpenSSH's generic warning.
+	// Pass 2: synchronous tcpip-forward rejection (or legacy stderr fallback).
+	if errors.Is(waitErr, errExposeForwardRejected) {
+		return exposeErrConflict, "remote port forwarding failed (route conflict, restricted key, or expose disabled on server)", "", true
+	}
 	for _, line := range stderrLines {
 		low := strings.ToLower(line)
 		if strings.Contains(low, "remote port forwarding failed") {
@@ -1202,40 +1313,22 @@ func classifyExposeError(stderrLines []string, waitErr error, auth string) (code
 	return exposeErrNetwork, "ssh exited", "", false
 }
 
-// buildExposeListSSHArgs builds the OpenSSH invocation for
-// `ssh expose@<relay> ls --json` using cli.TargetProxyCommandArgs (Happy
-// Eyeballs _ssh443 --tcp in auto, direct _ssh443 in always, ProxyCommand=none
-// in off). ControlMaster is intentionally omitted because expose@ uses a
-// distinct SSH username from the default relay ControlMaster socket.
-func buildExposeListSSHArgs(
-	ctx context.Context,
-	relay string,
-	sshCmd []string,
-) (sshBin string, args []string) {
-	relay = strings.TrimSpace(relay)
-	host, port := ssh443.SplitRelay(relay)
-	if host == "" {
-		host = prefs.DefaultRelay
-		if port != "" {
-			relay = net.JoinHostPort(host, port)
-		} else {
-			relay = host
-		}
-	}
-	sshBin, host, args = buildExposeBaseSSHArgs(
-		relay, sshCmd, cli.TargetProxyCommandArgs(ctx, relay, sshCmd),
-		"-o", "ConnectTimeout=5",
-	)
-	args = append(args, "expose@"+host, "ls", "--json")
-	return sshBin, args
+// defaultFetchRoomExposes queries `expose@<relay> ls --json` in-process via
+// DialRelaySSH using Host *.tunn identity resolution and Option A relay
+// host-key verification.
+func defaultFetchRoomExposes(ctx context.Context, relay string) ([]exposeRoomRoute, error) {
+	return fetchRoomExposesWithDial(ctx, relay, env.DataDir(), strings.Fields(os.Getenv("TUNN_SSH")), sshresolve.DialRelaySSH)
 }
 
-// defaultFetchRoomExposes queries `ssh expose@<relay> ls --json` in a single
-// SSH invocation using Host *.tunn identity resolution and
-// cli.TargetProxyCommandArgs (without ControlMaster, since expose@ uses a
-// distinct SSH username).
-func defaultFetchRoomExposes(ctx context.Context, relay string) ([]exposeRoomRoute, error) {
-	dataDir := env.DataDir()
+func fetchRoomExposesWithDial(
+	ctx context.Context,
+	relay, dataDir string,
+	sshCmd []string,
+	dialFn relayDialFunc,
+) ([]exposeRoomRoute, error) {
+	if dialFn == nil {
+		dialFn = sshresolve.DialRelaySSH
+	}
 	relay = strings.TrimSpace(relay)
 	if relay == "" {
 		p, _ := prefs.Load(dataDir)
@@ -1244,31 +1337,53 @@ func defaultFetchRoomExposes(ctx context.Context, relay string) ([]exposeRoomRou
 	fetchCtx, cancel := context.WithTimeout(ctx, exposeRoomListTimeout)
 	defer cancel()
 
-	sshCmd := sshresolve.ResolveTargetSSH(fetchCtx, strings.Fields(os.Getenv("TUNN_SSH")), "")
-	bin, args := buildExposeListSSHArgs(fetchCtx, relay, sshCmd)
-	cmd := exec.CommandContext(fetchCtx, bin, args...)
-	cmd.Env = env.SubprocessEnv()
-	winconsole.HideWindow(cmd)
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-	out, err := cmd.Output()
+	client, _, err := dialFn(fetchCtx, sshresolve.RelayDialOptions{
+		Relay:            relay,
+		User:             "expose",
+		SSH:              sshCmd,
+		ConfigHost:       sshresolve.DefaultTargetProbeHost,
+		DataDir:          dataDir,
+		HandshakeTimeout: exposeRoomListTimeout,
+	})
 	if err != nil {
+		return nil, err
+	}
+	defer client.Close()
+	stop := context.AfterFunc(fetchCtx, func() { _ = client.Close() })
+	defer stop()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		if fetchCtx.Err() != nil {
+			return nil, fetchCtx.Err()
+		}
+		return nil, err
+	}
+	defer sess.Close()
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	sess.Stdout = &stdoutBuf
+	sess.Stderr = &stderrBuf
+	if err := sess.Run("ls --json"); err != nil {
 		if stderrMsg := strings.TrimSpace(stderrBuf.String()); stderrMsg != "" {
-			// Return the first meaningful stderr line.
 			firstLine := stderrMsg
 			if i := strings.IndexByte(firstLine, '\n'); i >= 0 {
 				firstLine = strings.TrimSpace(firstLine[:i])
 			}
 			return nil, errors.New(firstLine)
 		}
+		if fetchCtx.Err() != nil {
+			return nil, fetchCtx.Err()
+		}
 		return nil, err
 	}
+
 	var payload struct {
 		Room   string            `json:"room"`
 		Domain string            `json:"domain"`
 		Routes []exposeRoomRoute `json:"routes"`
 	}
-	if err := json.Unmarshal(bytes.TrimSpace(out), &payload); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace(stdoutBuf.Bytes()), &payload); err != nil {
 		return nil, fmt.Errorf("invalid server response: %w", err)
 	}
 	return payload.Routes, nil

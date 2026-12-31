@@ -105,10 +105,7 @@ func (d daemonDeps) resolve() daemonDeps {
 		if def.FetchRoomInfo != nil {
 			d.FetchRoomInfo = def.FetchRoomInfo
 		} else {
-			goos := appDeps.effectiveGOOS()
-			d.FetchRoomInfo = func(ctx context.Context, relay string) (roomInfo, error) {
-				return fetchRoomInfoFor(ctx, goos, relay)
-			}
+			d.FetchRoomInfo = fetchRoomInfo
 		}
 	}
 	if d.LocalNodeName == nil {
