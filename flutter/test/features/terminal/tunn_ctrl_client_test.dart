@@ -844,11 +844,88 @@ void main() {
       expect(shellQuote("it's"), r"'it'\''s'");
     });
 
+    test('isWindowsPlatform matches windows os/arch forms', () {
+      expect(isWindowsPlatform('windows/amd64'), isTrue);
+      expect(isWindowsPlatform('windows/arm64'), isTrue);
+      expect(isWindowsPlatform('WINDOWS/AMD64'), isTrue);
+      expect(isWindowsPlatform('windows'), isTrue);
+      expect(isWindowsPlatform('linux/amd64'), isFalse);
+      expect(isWindowsPlatform('darwin/arm64'), isFalse);
+      expect(isWindowsPlatform('windows-box/amd64'), isFalse);
+      expect(isWindowsPlatform(''), isFalse);
+      expect(isWindowsPlatform(null), isFalse);
+    });
+
+    test('psQuote wraps every argument in PowerShell single quotes', () {
+      expect(psQuote('C:/Users/Alice/repo'), "'C:/Users/Alice/repo'");
+      expect(psQuote("it's a,b@c%d"), "'it''s a,b@c%d'");
+      expect(psQuote('--'), "'--'");
+      expect(psQuote(r'$HOME;rm -rf'), r"'$HOME;rm -rf'");
+      expect(psQuote(''), "''");
+    });
+
+    test('toWindowsGitPath normalizes SFTP, Win32, and drive-root paths', () {
+      expect(
+        toWindowsGitPath('/C:/Users/Alice/repo'),
+        'C:/Users/Alice/repo',
+      );
+      expect(
+        toWindowsGitPath(r'C:\Users\Alice\repo'),
+        'C:/Users/Alice/repo',
+      );
+      expect(toWindowsGitPath('/c:/users/a'), 'C:/users/a');
+      expect(toWindowsGitPath('/C:'), 'C:/');
+      expect(toWindowsGitPath('C:'), 'C:/');
+      expect(toWindowsGitPath('/C:/'), 'C:/');
+      expect(toWindowsGitPath('C:/'), 'C:/');
+      expect(toWindowsGitPath(r'c:\'), 'C:/');
+      expect(toWindowsGitPath('/home/user/repo'), '/home/user/repo');
+    });
+
+    test('toSftpWindowsPath normalizes Windows git roots to canonical SFTP form', () {
+      expect(
+        toSftpWindowsPath('C:/Users/Alice/repo'),
+        '/C:/Users/Alice/repo',
+      );
+      expect(toSftpWindowsPath('c:/users/a'), '/C:/users/a');
+      expect(
+        toSftpWindowsPath(r'C:\Users\Alice\repo\'),
+        '/C:/Users/Alice/repo',
+      );
+      expect(toSftpWindowsPath('C:/'), '/C:/');
+      expect(toSftpWindowsPath('C:'), '/C:/');
+      expect(toSftpWindowsPath('/c:/users/a'), '/C:/users/a');
+      expect(toSftpWindowsPath('/C:'), '/C:/');
+      expect(
+        toSftpWindowsPath('C:/Users/Alice/repo\r\n'),
+        '/C:/Users/Alice/repo',
+      );
+      expect(
+        toSftpWindowsPath('C:/Users/Alice/../Bob'),
+        '/C:/Users/Bob',
+      );
+      expect(toSftpWindowsPath('/home/user/repo'), '/home/user/repo');
+    });
+
     test('gitCmd builds the read-only, non-prompting command line', () {
       expect(
         gitCmd('/srv/my app', 'status'),
         'GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat git --no-pager --no-optional-locks '
         "--literal-pathspecs -c core.fsmonitor= -C '/srv/my app' status",
+      );
+    });
+
+    test('gitCmd emits PowerShell 5.1/7 syntax on Windows', () {
+      expect(
+        gitCmd("/C:/Users/O'Connor/my repo", 'rev-parse --abbrev-ref HEAD', isWindows: true),
+        r"$env:GIT_TERMINAL_PROMPT='0'; $env:GIT_PAGER='cat'; "
+        '& git --no-pager --no-optional-locks --literal-pathspecs '
+        "-c 'core.fsmonitor=' -C 'C:/Users/O''Connor/my repo' "
+        'rev-parse --abbrev-ref HEAD',
+      );
+      expect(
+        gitCmd('/C:', 'status', isWindows: true),
+        contains("-C 'C:/' status"),
       );
     });
 

@@ -6,9 +6,17 @@ import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 /// [SshSessionAux], guarding against stale in-flight lookups across directory
 /// changes and disconnects.
 class RemoteGitBranchResolver {
-  RemoteGitBranchResolver({required this._onBranchChanged});
+  RemoteGitBranchResolver({
+    required this._onBranchChanged,
+    this.nodePlatform = '',
+  });
 
   final VoidCallback _onBranchChanged;
+
+  /// The node's platform in `os/arch` form (e.g. `windows/amd64`).
+  final String nodePlatform;
+
+  bool get _isWindows => isWindowsPlatform(nodePlatform);
 
   String? _gitBranch;
   int _epoch = 0;
@@ -39,7 +47,9 @@ class RemoteGitBranchResolver {
     final epoch = ++_epoch;
     String? branch;
     try {
-      final result = await aux.exec(gitCmd(cwd, 'rev-parse --abbrev-ref HEAD'));
+      final result = await aux.exec(
+        gitCmd(cwd, 'rev-parse --abbrev-ref HEAD', isWindows: _isWindows),
+      );
       if (_disposed || epoch != _epoch) {
         return;
       }
@@ -68,7 +78,9 @@ class RemoteGitBranchResolver {
   /// resolve one.
   Future<String?> _detachedHead(SshSessionAux aux, String cwd) async {
     try {
-      final result = await aux.exec(gitCmd(cwd, 'rev-parse --short HEAD'));
+      final result = await aux.exec(
+        gitCmd(cwd, 'rev-parse --short HEAD', isWindows: _isWindows),
+      );
       if (result.exitCode == 0) {
         final sha = result.stdout.trim();
         if (sha.isNotEmpty) {

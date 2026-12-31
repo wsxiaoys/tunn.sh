@@ -81,7 +81,10 @@ class TerminalSessionController extends ChangeNotifier {
     localEcho = LocalEchoEngine(clock: clock, onChanged: notifyTerminalChanged);
     vtKeyboard = VtKeyboard(terminal);
     keyboard = TerminalKeyboardController(vtKeyboard);
-    _branchResolver = RemoteGitBranchResolver(onBranchChanged: _notifyStatus);
+    _branchResolver = RemoteGitBranchResolver(
+      onBranchChanged: _notifyStatus,
+      nodePlatform: host.platform,
+    );
     _ctrl = TerminalCtrlCoordinator(
       pollingPolicy: pollingPolicy,
       switchRedrawGrace: switchRedrawGrace,
