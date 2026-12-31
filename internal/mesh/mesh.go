@@ -324,7 +324,7 @@ type Mesh struct {
 func New(st store.Store) *Mesh {
 	return &Mesh{
 		Store:   st,
-		nodes:   newLocalDirectory(),
+		nodes:   newLocalDirectory(true),
 		events:  &localBus{},
 		ssh:     map[string]int{},
 		seen:    map[string]*list.Element{},

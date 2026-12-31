@@ -267,7 +267,7 @@ func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisD
 		resyncInterval:   presenceResyncInterval,
 		agentsWakeDelay:  agentsWakeDebounce,
 		agentsWakeTimers: map[string]*time.Timer{},
-		local:            newLocalDirectory(), held: map[string]heldNode{}, presence: map[string]nodeLease{}}
+		local:            newLocalDirectory(false), held: map[string]heldNode{}, presence: map[string]nodeLease{}}
 }
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
@@ -419,5 +419,7 @@ func (m *Mesh) reconcileRoom(roomID string) {
 	}
 	if ok {
 		m.syncKeys(roomID)
+	} else if obs := m.live(); obs != nil {
+		obs.DropRoom(roomID)
 	}
 }

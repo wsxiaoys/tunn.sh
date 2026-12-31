@@ -136,6 +136,7 @@ func (m *Mesh) RemoveNode(roomID, name string) error {
 		n.kick(ErrMemberRevoke.Error())
 	}
 	m.nodes.delLastNote(nd.Key)
+	m.nodes.delLastSeen(nd.Key)
 	m.dropSeen(nd.Key)
 	m.syncKeys(roomID)
 	m.changed(roomID)
@@ -163,6 +164,7 @@ func (m *Mesh) EnrollNode(roomID, key string, opts store.EnrollNodeOptions) (sto
 			liveNote = oldNode.Note()
 		}
 		m.nodes.moveLastNote(oldKey, res.Node.Key, liveNote)
+		m.nodes.delLastSeen(oldKey)
 		if oldNode != nil {
 			if isDevice {
 				oldNode.kick(ErrNoLongerNode.Error())
@@ -208,6 +210,7 @@ func (m *Mesh) rotateNodeKey(roomID, oldKey, newKey, note string) (store.Node, b
 			}
 		}
 		m.nodes.moveLastNote(normOld, nd.Key, liveNote)
+		m.nodes.delLastSeen(normOld)
 		if !isDevice {
 			m.dropSeen(normOld)
 		}
@@ -233,6 +236,7 @@ func (m *Mesh) PruneExpiredNodes(roomID string) ([]store.Node, error) {
 			}
 		}
 		m.nodes.delLastNote(nd.Key)
+		m.nodes.delLastSeen(nd.Key)
 		m.dropSeen(nd.Key)
 	}
 	m.syncKeys(roomID)
@@ -292,6 +296,7 @@ func (m *Mesh) CloseRoom(roomID string) error {
 	}
 	for _, n := range room.Nodes {
 		m.nodes.delLastNote(n.Key)
+		m.nodes.delLastSeen(n.Key)
 		m.dropSeen(n.Key)
 	}
 	for _, n := range m.nodes.inRoom(roomID) {

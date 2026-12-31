@@ -230,11 +230,20 @@ func (d *redisDirectory) lastSeen(key string) (time.Time, bool) {
 	return time.Unix(sec, 0), true
 }
 
-// setLastNote updates the local-directory note cache; Redis persistence is
-// handled atomically with the lease in put and refreshLeaseScript.
-func (d *redisDirectory) setLastNote(key, note string) {
-	d.local.setLastNote(key, note)
+// delLastSeen deletes tunn:node:<key>:seen (called when a node is revoked,
+// rotated, pruned, or a room is closed).
+func (d *redisDirectory) delLastSeen(key string) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	if err := d.c.Del(ctx, redisNodeSeenKey(key)).Err(); err != nil {
+		slog.Warn("mesh redis del node seen failed", "err", err)
+	}
 }
+
+// setLastNote is a no-op on Redis: lastNotes reads exclusively from Redis,
+// where note persistence is handled atomically with the lease in put and
+// refreshLeaseScript.
+func (d *redisDirectory) setLastNote(string, string) {}
 
 // lastNotes batch-reads tunn:node:<key>:note for keys in one MGET round trip.
 func (d *redisDirectory) lastNotes(keys []string) map[string]string {
@@ -267,7 +276,6 @@ func (d *redisDirectory) lastNotes(keys []string) map[string]string {
 
 // delLastNote deletes tunn:node:<key>:note (called when a node is revoked or a room is closed).
 func (d *redisDirectory) delLastNote(key string) {
-	d.local.delLastNote(key)
 	ctx, cancel := redisCtx()
 	defer cancel()
 	if err := d.c.Del(ctx, redisNodeNoteKey(key)).Err(); err != nil {
@@ -281,7 +289,6 @@ func (d *redisDirectory) moveLastNote(oldKey, newKey, liveNote string) {
 	if oldKey == "" || newKey == "" || oldKey == newKey {
 		return
 	}
-	d.local.moveLastNote(oldKey, newKey, liveNote)
 	ctx, cancel := redisCtx()
 	defer cancel()
 	note := proto.NormalizeNote(liveNote)

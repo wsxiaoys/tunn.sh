@@ -1441,7 +1441,7 @@ func TestLocalBusWatch(t *testing.T) {
 // late unregister leaves the newer one in place.
 func TestLocalDirectoryReplaceAndStaleRemove(t *testing.T) {
 	t.Parallel()
-	d := newLocalDirectory()
+	d := newLocalDirectory(true)
 	a := &Node{Room: "r", Key: "k"}
 	b := &Node{Room: "r", Key: "k"}
 	if old := d.put(a); old != nil {
@@ -1465,7 +1465,7 @@ func TestLocalDirectoryReplaceAndStaleRemove(t *testing.T) {
 
 func TestLocalDirectoryInRoom(t *testing.T) {
 	t.Parallel()
-	d := newLocalDirectory()
+	d := newLocalDirectory(true)
 	d.put(&Node{Room: "r", Key: "a"})
 	d.put(&Node{Room: "r", Key: "b"})
 	d.put(&Node{Room: "other", Key: "c"})
@@ -1479,7 +1479,7 @@ func TestLocalDirectoryInRoom(t *testing.T) {
 
 func TestLocalDirectoryRegistration(t *testing.T) {
 	t.Parallel()
-	d := newLocalDirectory()
+	d := newLocalDirectory(true)
 	if reg, ok := d.registration("r", "k"); ok || reg != "" {
 		t.Fatalf("offline registration = (%q, %v), want (\"\", false)", reg, ok)
 	}
