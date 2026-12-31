@@ -75,8 +75,8 @@ type RelayClientConfig struct {
 // The connection is rebuilt when it dies. A network change (interface switch,
 // airplane-mode window, relay restart) kills the cached TCP, and every later
 // operation on that dead client fails — so without a rebuild the resume loop
-// could never reattach. A connection-level failure drops the pooled client (see
-// invalidate) and the operation is retried once on a fresh connection. A healthy
+// could never reattach. A connection-level failure drops/retires the pooled
+// client (see withRelay) and the operation is retried once on a fresh connection. A healthy
 // connection is kept, so one client still serves a whole session.
 type RelayClient struct {
 	cfg     RelayClientConfig

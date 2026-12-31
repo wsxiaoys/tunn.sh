@@ -78,41 +78,27 @@ func relayConnDead(err error) bool {
 	return errors.As(err, &ne)
 }
 
-// invalidate drops the pooled connection when an operation failed with a
-// connection-level error. A relay-level refusal (a healthy connection) is left
-// in place.
-func (c *RelayClient) invalidate(rc *relayConn, err error) {
-	if rc != nil && relayConnDead(err) {
-		c.cfg.Pool.drop(rc)
-	}
-}
-
-// setup runs one connection-touching setup step (NewSession, Start,
-// OpenChannel) against the shared connection under relaySetupTimeout, so a
-// stalled connection fails fast instead of pinning the caller past its own
-// handshake deadline. A setup-bound timeout retires the connection, so the next
-// call reaches dial() while any live stream sharing it keeps running; a
-// connection-level error drops it. A relay-level refusal passes through with the
-// connection kept.
+// runPooledSetup runs one connection-touching setup step (NewSession, Start,
+// OpenChannel) against rc under timeout, so a stalled connection fails fast
+// instead of pinning the caller past its own deadline.
 //
-// A step cut short by the CALLER's context ending is neither: it is an
-// abandoned request (the race moved on to another path, or `probeUpgrade` gave
-// up on a background probe), and the connection it is running on is shared with
-// the live fallback stream, so dropping it would close that stream out from
-// under the caller. Only the setup bound's own expiry retires it, activeRefs-aware.
-func setup[T any](c *RelayClient, ctx context.Context, rc *relayConn, fn func() (T, error)) (T, error) {
+// A step cut short by the CALLER's context ending is an abandoned request, not
+// a dead connection: runPooledSetup returns ctx.Err() without touching rc and
+// closes any late-arriving io.Closer asynchronously so a blackholed socket
+// never stalls the caller. Only a connection-level failure or timeout expiring
+// while ctx is still live retires rc via pool.retire (activeRefs-aware: idle
+// connections close immediately while connections carrying active sibling
+// streams keep running until their last pin releases). A relay-level refusal
+// passes through with rc left in place.
+func runPooledSetup[T any](ctx context.Context, pool *RelayPool, rc *relayConn, timeout time.Duration, fn func() (T, error)) (T, error) {
+	var zero T
 	// The caller already abandoned this request: do not start the step at all.
 	// Launching fn here would race it against ctx.Done and, losing that race,
 	// leak whatever fn opened (a session with a live watchdog goroutine) — the
 	// abandoned StartPunch case. Checking first makes the abandonment
 	// deterministic: nothing is opened, so nothing is left to close.
 	if err := ctx.Err(); err != nil {
-		var zero T
 		return zero, err
-	}
-	timeout := relaySetupTimeout
-	if c != nil && c.cfg.Pool != nil {
-		timeout = c.cfg.Pool.effectiveSetupTimeout()
 	}
 	sctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -133,27 +119,38 @@ func setup[T any](c *RelayClient, ctx context.Context, rc *relayConn, fn func() 
 	}()
 	select {
 	case o := <-ch:
-		if o.err != nil {
-			c.invalidate(rc, o.err)
-		}
-		return o.v, o.err
-	case <-sctx.Done():
-		// The caller's context ending means this request was abandoned, not
-		// that the connection stalled: keep the shared client (see this
-		// function's comment).
-		if ctx.Err() == nil {
-			if rc != nil && c != nil && c.cfg.Pool != nil {
-				// Retire (activeRefs-aware), not drop: the connection is shared
-				// with the live fallback stream, so a slow setup step must not tear
-				// it down under a sibling. Matches the pooled watch path.
-				c.cfg.Pool.retire(rc)
+		if err := ctx.Err(); err != nil {
+			if o.err == nil {
+				go closeIfCloser(o.v)
 			}
-			var zero T
-			return zero, fmt.Errorf("%w: %w", errRelayConnStalled, sctx.Err())
+			return zero, err
 		}
-		var zero T
-		return zero, sctx.Err()
+		if o.err != nil {
+			if rc != nil && pool != nil && relayConnDead(o.err) {
+				pool.retire(rc)
+			}
+			return zero, o.err
+		}
+		return o.v, nil
+	case <-sctx.Done():
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		if rc != nil && pool != nil {
+			pool.retire(rc)
+		}
+		return zero, fmt.Errorf("%w: %w", errRelayConnStalled, sctx.Err())
 	}
+}
+
+// setup runs one RelayClient setup step (NewSession, Start, OpenChannel) under
+// the pool's effectiveSetupTimeout().
+func setup[T any](c *RelayClient, ctx context.Context, rc *relayConn, fn func() (T, error)) (T, error) {
+	var pool *RelayPool
+	if c != nil {
+		pool = c.cfg.Pool
+	}
+	return runPooledSetup(ctx, pool, rc, pool.effectiveSetupTimeout(), fn)
 }
 
 // closeIfCloser closes v if it implements io.Closer (guarding against typed

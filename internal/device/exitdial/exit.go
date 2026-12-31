@@ -63,29 +63,21 @@ func (w *ConnSession) RemoteIP() netip.Addr {
 	return NetAddrIP(w.ec.Conn.RemoteAddr())
 }
 
-// Stats returns live QUIC connection statistics for the underlying ExitConn.
+// Stats returns live QUIC connection statistics from the underlying exit session.
 func (w *ConnSession) Stats() (exit.SessionStats, bool) {
-	if w == nil || w.ec == nil || w.ec.Conn == nil {
+	if w == nil || w.sess == nil {
 		return exit.SessionStats{}, false
 	}
-	st := w.ec.Conn.ConnectionStats()
-	return exit.SessionStats{
-		SmoothedRTT:     st.SmoothedRTT,
-		LatestRTT:       st.LatestRTT,
-		MinRTT:          st.MinRTT,
-		PacketsSent:     st.PacketsSent,
-		PacketsLost:     st.PacketsLost,
-		PacketsReceived: st.PacketsReceived,
-	}, true
+	return w.sess.Stats()
 }
 
 // Closed returns a channel that is closed when the underlying QUIC connection
 // closes (including proactive closes on port-hop exhaustion or roam failure).
 func (w *ConnSession) Closed() <-chan struct{} {
-	if w == nil || w.ec == nil || w.ec.Conn == nil {
+	if w == nil || w.sess == nil {
 		return nil
 	}
-	return w.ec.Conn.Context().Done()
+	return w.sess.Closed()
 }
 
 // ClosedByRoam reports whether the underlying ExitConn was closed proactively
@@ -232,6 +224,7 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		}
 		return exit.DialResult{}, MapExitDialError(err)
 	}
+	authStart := time.Now()
 	sess, err := exit.DialSession(ctx, ec.Conn, nil, cfg.SignerSource)
 	if err != nil {
 		if errors.Is(err, exit.ErrAuth) && cfg.OnAuthFailure != nil {
@@ -243,6 +236,7 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		_ = ec.Close()
 		return exit.DialResult{}, err
 	}
+	authElapsed := time.Since(authStart)
 	authFP := sess.AuthFingerprint()
 	if authFP != "" && cfg.OnAuthSuccess != nil {
 		cfg.OnAuthSuccess(authFP)
@@ -252,17 +246,11 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		rtt           time.Duration
 		handshakeLost uint64
 	)
-	if ec.Conn != nil {
-		st := ec.Conn.ConnectionStats()
+	if st, ok := sess.Stats(); ok {
 		handshakeLost = st.PacketsLost
-		switch {
-		case st.MinRTT > 0:
-			rtt = st.MinRTT
-		case st.SmoothedRTT > 0:
-			rtt = st.SmoothedRTT
-		case st.LatestRTT > 0:
-			rtt = st.LatestRTT
-		}
+		rtt = exitSessionRTT(st, authElapsed)
+	} else {
+		rtt = max(authElapsed, time.Nanosecond)
 	}
 	var onClose func()
 	if cfg.OnConnected != nil {
@@ -288,6 +276,22 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		HandshakeLost: handshakeLost,
 		AuthFP:        authFP,
 	}, nil
+}
+
+// exitSessionRTT selects the best positive QUIC RTT estimate from st, falling
+// back to authElapsed (clamped to >= 1ns) when coarse clocks or fast loopback
+// handshakes leave all QUIC RTT stats at zero.
+func exitSessionRTT(st exit.SessionStats, authElapsed time.Duration) time.Duration {
+	switch {
+	case st.MinRTT > 0:
+		return st.MinRTT
+	case st.SmoothedRTT > 0:
+		return st.SmoothedRTT
+	case st.LatestRTT > 0:
+		return st.LatestRTT
+	default:
+		return max(authElapsed, time.Nanosecond)
+	}
 }
 
 func logf(w io.Writer, prefix, format string, args ...any) {
