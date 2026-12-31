@@ -500,19 +500,19 @@ func (h *hcHub) EnsureAttachUnit(ctx context.Context, _ Query) error {
 	return nil
 }
 
-// FallbackUnit picks a surviving visible neighbour terminal address (preferring
+// fallbackUnit picks a surviving visible neighbour terminal address (preferring
 // the same resolved space/workspace) after closedUnit exits.
-func (h *hcHub) FallbackUnit(ctx context.Context, _ Query, closedUnit string) string {
+func (h *hcHub) fallbackUnit(ctx context.Context, _ Query, closedUnit string) (string, error) {
 	hc, err := h.ensureConnected(ctx)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	hc.syncEvents(ctx)
 
 	h.mu.Lock()
 	next := h.neighbourUnitLocked(closedUnit)
 	h.mu.Unlock()
-	return next
+	return next, nil
 }
 
 // ReadScreen reads the visible screen text of terminal id via OpenRPC

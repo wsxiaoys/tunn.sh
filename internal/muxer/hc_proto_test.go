@@ -22,6 +22,7 @@ import (
 
 func TestHCSocketPath(t *testing.T) {
 	t.Run("HC_SOCKET wins directly", func(t *testing.T) {
+		withHCRunUserDir(t, "")
 		withEnviron(t, []string{"HC_SOCKET=/tmp/explicit-hc.sock", "HC_SESSION=ignored"})
 		if got, err := hcSocketPath(); err != nil || got != "/tmp/explicit-hc.sock" {
 			t.Fatalf("hcSocketPath() = (%q, %v), want (/tmp/explicit-hc.sock, nil)", got, err)
@@ -29,9 +30,25 @@ func TestHCSocketPath(t *testing.T) {
 	})
 
 	t.Run("missing socket returns error", func(t *testing.T) {
+		withHCRunUserDir(t, "")
 		withEnviron(t, []string{"XDG_RUNTIME_DIR=" + t.TempDir(), "XDG_STATE_HOME=" + t.TempDir(), "HC_SESSION=nonexistent-session-xyz"})
 		if got, err := hcSocketPath(); err == nil {
 			t.Fatalf("hcSocketPath() = %q, want error", got)
+		}
+	})
+
+	t.Run("live socket discovery performs zero probe dials", func(t *testing.T) {
+		withHCRunUserDir(t, "")
+		tmp := shortTempDir(t, "hc-sp-np-*")
+		sock := filepath.Join(tmp, "herdr-core", "np.sock")
+		srv := startFakeHCServerAt(t, sock)
+		withEnviron(t, []string{"XDG_RUNTIME_DIR=" + tmp, "HC_SESSION=np"})
+		got, err := hcSocketPath()
+		if err != nil || got != sock {
+			t.Fatalf("hcSocketPath() = (%q, %v), want (%q, nil)", got, err, sock)
+		}
+		if n := srv.AcceptedConns(); n != 0 {
+			t.Fatalf("AcceptedConns after hcSocketPath() = %d, want 0 (zero dial probes)", n)
 		}
 	})
 
@@ -64,41 +81,27 @@ func TestHCSocketPath(t *testing.T) {
 			},
 		},
 		{
-			name: "skips stale socket in XDG_STATE_HOME",
-			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
-				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
-				createStaleSocket(t, filepath.Join(stateDir, "herdr-core", "stale-st", "stale-st.sock"))
-				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=stale-st"}, "", true
-			},
-		},
-		{
-			name: "skips stale socket in HOME/.local/state",
+			name: "discovers HOME/.local/state when XDG_STATE_HOME unset",
 			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
 				runDir, homeDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "home")
-				createStaleSocket(t, filepath.Join(homeDir, ".local", "state", "herdr-core", "stale-home", "stale-home.sock"))
-				return []string{"XDG_RUNTIME_DIR=" + runDir, "HOME=" + homeDir, "HC_SESSION=stale-home"}, "", true
+				homeSock := filepath.Join(homeDir, ".local", "state", "herdr-core", "hs", "hs.sock")
+				createTempSocket(t, homeSock)
+				return []string{"XDG_RUNTIME_DIR=" + runDir, "HOME=" + homeDir, "HC_SESSION=hs"}, homeSock, false
 			},
 		},
 		{
-			name: "skips stale socket in XDG_RUNTIME_DIR",
+			name: "returns stale socket inode without dial-probing (recovery happens on dial)",
 			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
 				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
-				createStaleSocket(t, filepath.Join(runDir, "herdr-core", "stale-rt.sock"))
-				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=stale-rt"}, "", true
-			},
-		},
-		{
-			name: "skips stale XDG_RUNTIME_DIR socket and falls back to live XDG_STATE_HOME",
-			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
-				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
-				createStaleSocket(t, filepath.Join(runDir, "herdr-core", "fb.sock"))
+				staleRun := filepath.Join(runDir, "herdr-core", "fb.sock")
+				createStaleSocket(t, staleRun)
 				stateSock := filepath.Join(stateDir, "herdr-core", "fb", "fb.sock")
 				createTempSocket(t, stateSock)
-				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=fb"}, stateSock, false
+				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=fb"}, staleRun, false
 			},
 		},
 		{
-			name: "prefers live XDG_RUNTIME_DIR socket over stale XDG_STATE_HOME",
+			name: "prefers XDG_RUNTIME_DIR socket over XDG_STATE_HOME",
 			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
 				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
 				runSock := filepath.Join(runDir, "herdr-core", "pref.sock")
@@ -119,6 +122,7 @@ func TestHCSocketPath(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			withHCRunUserDir(t, "")
 			env, want, wantErr := tc.setup(t, shortTempDir(t, "hc-sp-*"))
 			withEnviron(t, env)
 			got, err := hcSocketPath()
@@ -130,77 +134,79 @@ func TestHCSocketPath(t *testing.T) {
 }
 
 func TestHCEnsureSocket(t *testing.T) {
-	cases := []struct {
-		name      string
-		wantStart bool
-		setup     func(t *testing.T, tmp string) (env []string, wantSock string, onStart func())
-	}{
-		{
-			name:      "auto-starts hc server when only stale HOME/.local/state socket exists",
-			wantStart: true,
-			setup: func(t *testing.T, tmp string) ([]string, string, func()) {
-				runDir, homeDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "home")
-				createStaleSocket(t, filepath.Join(homeDir, ".local", "state", "herdr-core", "reboot", "reboot.sock"))
-				runSock := filepath.Join(runDir, "herdr-core", "reboot.sock")
-				return []string{"XDG_RUNTIME_DIR=" + runDir, "HOME=" + homeDir, "HC_SESSION=reboot"},
-					runSock, func() { createTempSocket(t, runSock) }
-			},
-		},
-		{
-			name:      "auto-starts hc server when only stale XDG_RUNTIME_DIR socket exists",
-			wantStart: true,
-			setup: func(t *testing.T, tmp string) ([]string, string, func()) {
-				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
-				runSock := filepath.Join(runDir, "herdr-core", "crash.sock")
-				createStaleSocket(t, runSock)
-				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=crash"},
-					runSock, func() { _ = os.Remove(runSock); createTempSocket(t, runSock) }
-			},
-		},
-		{
-			name:      "does not start hc server when explicit HC_SOCKET is stale",
-			wantStart: false,
-			setup: func(t *testing.T, tmp string) ([]string, string, func()) {
-				stale := filepath.Join(tmp, "explicit.sock")
-				createStaleSocket(t, stale)
-				return []string{"HC_SOCKET=" + stale}, stale, nil
-			},
-		},
-		{
-			name:      "does not start hc server when live fallback exists behind stale runtime socket",
-			wantStart: false,
-			setup: func(t *testing.T, tmp string) ([]string, string, func()) {
-				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
-				createStaleSocket(t, filepath.Join(runDir, "herdr-core", "fb-live.sock"))
-				stateSock := filepath.Join(stateDir, "herdr-core", "fb-live", "fb-live.sock")
-				createTempSocket(t, stateSock)
-				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=fb-live"}, stateSock, nil
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			env, wantSock, onStart := tc.setup(t, shortTempDir(t, "hc-ens-*"))
-			withEnviron(t, env)
-			var cmds []string
-			withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
-				if !tc.wantStart {
-					t.Fatalf("unexpected command: %s %v", name, args)
-				}
-				cmds = append(cmds, strings.TrimSpace(name+" "+strings.Join(args, " ")))
-				onStart()
-				return nil, nil
-			})
-			got, err := hcEnsureSocket(context.Background())
-			if err != nil || got != wantSock {
-				t.Fatalf("hcEnsureSocket() = (%q, %v), want (%q, nil)", got, err, wantSock)
-			}
-			if tc.wantStart && (len(cmds) != 1 || cmds[0] != "hc server start") {
-				t.Fatalf("commands = %v, want [hc server start]", cmds)
-			}
+	t.Run("existing live socket runs no command and performs zero probe dials", func(t *testing.T) {
+		withHCRunUserDir(t, "")
+		tmp := shortTempDir(t, "hc-ens-live-*")
+		runSock := filepath.Join(tmp, "herdr-core", "live.sock")
+		srv := startFakeHCServerAt(t, runSock)
+		withEnviron(t, []string{"XDG_RUNTIME_DIR=" + tmp, "HC_SESSION=live"})
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command: %s %v", name, args)
+			return nil, errors.New("unexpected")
 		})
-	}
+
+		got, err := hcEnsureSocket(context.Background())
+		if err != nil || got != runSock {
+			t.Fatalf("hcEnsureSocket() = (%q, %v), want (%q, nil)", got, err, runSock)
+		}
+		if n := srv.AcceptedConns(); n != 0 {
+			t.Fatalf("AcceptedConns after hcEnsureSocket() = %d, want 0", n)
+		}
+	})
+
+	t.Run("cold-starts via hc server start when no socket exists", func(t *testing.T) {
+		withHCRunUserDir(t, "")
+		tmp := shortTempDir(t, "hc-ens-cold-*")
+		runSock := filepath.Join(tmp, "herdr-core", "cold.sock")
+		withEnviron(t, []string{"XDG_RUNTIME_DIR=" + tmp, "XDG_STATE_HOME=" + filepath.Join(tmp, "state"), "HC_SESSION=cold"})
+		var cmds []string
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+			createTempSocket(t, runSock)
+			return nil, nil
+		})
+
+		got, err := hcEnsureSocket(context.Background())
+		if err != nil || got != runSock {
+			t.Fatalf("hcEnsureSocket() = (%q, %v), want (%q, nil)", got, err, runSock)
+		}
+		if len(cmds) != 1 || cmds[0] != "hc server start" {
+			t.Fatalf("commands = %v, want [hc server start]", cmds)
+		}
+	})
+
+	t.Run("does not start hc server when explicit HC_SOCKET is stale or missing", func(t *testing.T) {
+		withHCRunUserDir(t, "")
+		tmp := shortTempDir(t, "hc-ens-exp-*")
+		stale := filepath.Join(tmp, "explicit.sock")
+		createStaleSocket(t, stale)
+		missing := filepath.Join(tmp, "missing.sock")
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		for _, p := range []string{stale, missing} {
+			withEnviron(t, []string{"HC_SOCKET=" + p})
+			if got, err := hcEnsureSocket(context.Background()); err != nil || got != p {
+				t.Fatalf("hcEnsureSocket(%q) = (%q, %v), want (%q, nil)", p, got, err, p)
+			}
+		}
+	})
+
+	t.Run("returns error when hc server start fails", func(t *testing.T) {
+		withHCRunUserDir(t, "")
+		tmp := shortTempDir(t, "hc-ens-fail-*")
+		withEnviron(t, []string{"XDG_RUNTIME_DIR=" + tmp, "XDG_STATE_HOME=" + filepath.Join(tmp, "state"), "HC_SESSION=fail"})
+		startErr := errors.New("hc start failed")
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			return nil, startErr
+		})
+
+		if got, err := hcEnsureSocket(context.Background()); !errors.Is(err, startErr) || got != "" {
+			t.Fatalf("hcEnsureSocket() = (%q, %v), want (\"\", %v)", got, err, startErr)
+		}
+	})
 }
 
 func TestHCFrameRoundTrip(t *testing.T) {

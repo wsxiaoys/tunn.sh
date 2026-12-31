@@ -158,6 +158,20 @@ func startFakeHCServer(t *testing.T, initial ...muxertest.HCTerminal) *muxertest
 	return srv
 }
 
+func startFakeHCServerAt(t *testing.T, sockPath string, initial ...muxertest.HCTerminal) *muxertest.FakeHCServer {
+	t.Helper()
+	srv := muxertest.StartFakeHCServerAt(t, sockPath, initial...)
+	t.Cleanup(func() { closeHCHub(sockPath) })
+	return srv
+}
+
+func withHCRunUserDir(t *testing.T, dir string) {
+	t.Helper()
+	prev := hcRunUserDir
+	hcRunUserDir = func() string { return dir }
+	t.Cleanup(func() { hcRunUserDir = prev })
+}
+
 func createTempSocket(t *testing.T, path string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {

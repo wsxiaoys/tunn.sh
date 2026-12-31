@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -97,9 +98,10 @@ type HCRecvFrame struct {
 
 // FakeHCServer is an in-process fake framed herdr-core Unix socket server.
 type FakeHCServer struct {
-	t        *testing.T
-	SockPath string
-	ln       net.Listener
+	t             *testing.T
+	SockPath      string
+	ln            net.Listener
+	acceptedConns atomic.Int64
 
 	mu             sync.Mutex
 	features       []string
@@ -261,16 +263,28 @@ func StartFakeHCServer(t *testing.T, initial ...HCTerminal) *FakeHCServer {
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
-	sock := filepath.Join(dir, "s.sock")
-	ln, err := net.Listen("unix", sock)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return StartFakeHCServerAt(t, filepath.Join(dir, "s.sock"), initial...)
+}
+
+// StartFakeHCServerAt starts an in-process fake framed herdr-core Unix socket
+// server listening directly on sockPath.
+func StartFakeHCServerAt(t *testing.T, sockPath string, initial ...HCTerminal) *FakeHCServer {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("herdr-core Unix domain socket server requires Unix")
+	}
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll %s: %v", filepath.Dir(sockPath), err)
+	}
+	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
-		_ = os.RemoveAll(dir)
-		t.Fatalf("net.Listen: %v", err)
+		t.Fatalf("net.Listen(%s): %v", sockPath, err)
 	}
 
 	srv := &FakeHCServer{
 		t:        t,
-		SockPath: sock,
+		SockPath: sockPath,
 		ln:       ln,
 		features: []string{"framed", "attach", "events", "status", "size_control"},
 		terms:    map[string]*HCTerminal{},
@@ -295,9 +309,14 @@ func StartFakeHCServer(t *testing.T, initial ...HCTerminal) *FakeHCServer {
 	go srv.acceptLoop()
 	t.Cleanup(func() {
 		srv.Close()
-		_ = os.RemoveAll(dir)
 	})
 	return srv
+}
+
+// AcceptedConns returns the total number of raw Unix socket connections
+// accepted by the fake server (including any non-RPC probe dials).
+func (s *FakeHCServer) AcceptedConns() int64 {
+	return s.acceptedConns.Load()
 }
 
 // Close shuts down the listener and all active connections.
@@ -331,6 +350,7 @@ func (s *FakeHCServer) acceptLoop() {
 		if err != nil {
 			return
 		}
+		s.acceptedConns.Add(1)
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
