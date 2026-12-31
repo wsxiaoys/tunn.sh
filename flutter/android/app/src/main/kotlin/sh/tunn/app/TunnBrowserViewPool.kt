@@ -5,6 +5,7 @@ import android.content.MutableContextWrapper
 import android.util.Log
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import io.flutter.plugin.common.BinaryMessenger
@@ -202,7 +203,27 @@ internal object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
         runCatching { webView.destroy() }
     }
 
+    /**
+     * Enforces [TunnBrowserPolicies.schemeDecision] for navigations initiated by a
+     * parked (hidden) [WebView]. Unlike a visible view, [BrowserSchemeDecision.OPEN_EXTERNALLY]
+     * schemes (`mailto:`, `tel:`, `sms:`) and [BrowserSchemeDecision.BLOCK] schemes are
+     * cancelled silently so a hidden background tab cannot hijack the foreground or
+     * navigate to disallowed schemes (mirroring iOS `TunnBrowserViewPool.parkedNavigationPolicy`).
+     */
+    internal fun parkedNavigationShouldCancel(scheme: String?): Boolean =
+        when (TunnBrowserPolicies.schemeDecision(scheme)) {
+            BrowserSchemeDecision.ALLOW_IN_WEBVIEW -> false
+            BrowserSchemeDecision.OPEN_EXTERNALLY,
+            BrowserSchemeDecision.BLOCK,
+            -> true
+        }
+
     private fun parkedLivenessClient(entry: PooledEntry): WebViewClient = object : WebViewClient() {
+        override fun shouldOverrideUrlLoading(
+            view: WebView?,
+            request: WebResourceRequest?,
+        ): Boolean = parkedNavigationShouldCancel(request?.url?.scheme)
+
         override fun onRenderProcessGone(
             view: WebView?,
             detail: RenderProcessGoneDetail?

@@ -645,4 +645,145 @@ class TunnShareBridgeTest {
     private fun awaitExecutorIdle(executor: ExecutorService) {
         executor.submit {}.get(5, TimeUnit.SECONDS)
     }
+
+    @Test
+    fun registerPrunesStaleOrphansOnIoExecutorWhilePreservingInFlightAndPendingBatches() {
+        val cacheDir = Files.createTempDirectory("share-bridge-startup-prune-").toFile()
+        try {
+            val resolver = mock(ContentResolver::class.java)
+            val context = mockContext(cacheDir, resolver)
+
+            val incomingRoot = File(cacheDir, "shared_incoming").apply { mkdirs() }
+            val realNowMs = System.currentTimeMillis()
+            // Advance simulated clock 48h ahead so even a freshly created batch would look
+            // >24h old by mtime unless explicitly excluded via activeStagingBatchIds / pendingPayload.
+            val futureNowMs = realNowMs + 48L * 60L * 60L * 1000L
+
+            val staleOrphan = File(incomingRoot, "stale-orphan").apply {
+                mkdirs()
+                File(this, "old.bin").writeText("leaked")
+                assertTrue(setLastModified(futureNowMs - 25L * 60L * 60L * 1000L))
+            }
+            val freshOrphan = File(incomingRoot, "fresh-orphan").apply {
+                mkdirs()
+                File(this, "recent.bin").writeText("recent")
+                assertTrue(setLastModified(futureNowMs - 2L * 60L * 60L * 1000L))
+            }
+            val zeroMtimeOrphan = File(incomingRoot, "zero-mtime-orphan").apply {
+                mkdirs()
+                File(this, "unknown.bin").writeText("unknown")
+                assertTrue(setLastModified(0L))
+            }
+            assertEquals(0L, zeroMtimeOrphan.lastModified())
+
+            val uri = mockContentUri("cold-share.txt")
+            `when`(resolver.openInputStream(uri)).thenReturn(ByteArrayInputStream("cold-payload".toByteArray()))
+
+            val mainQueue = LinkedBlockingQueue<Runnable>()
+            val createdExecutors = mutableListOf<ExecutorService>()
+            val bridge = TunnShareBridge(
+                appContext = context,
+                mainHandler = queuingHandler(mainQueue),
+                executorFactory = { newTrackingExecutor(createdExecutors) },
+                nowMs = { futureNowMs },
+            )
+
+            // MainActivity cold-start order: handleIntent() runs before register().
+            // Keep deliveryRunnable queued on mainQueue so pendingPayload is still null
+            // when register()'s startup prune runs on ioExecutor; activeStagingBatchIds must protect it.
+            bridge.handleIntent(mockSendIntent(uri = uri))
+
+            val engine = mock(FlutterEngine::class.java)
+            val dartExecutor = mock(DartExecutor::class.java)
+            val messenger = mock(BinaryMessenger::class.java)
+            `when`(engine.dartExecutor).thenReturn(dartExecutor)
+            `when`(dartExecutor.binaryMessenger).thenReturn(messenger)
+
+            bridge.register(engine)
+            assertEquals("register() must reuse the same single-threaded ioExecutor", 1, createdExecutors.size)
+            awaitExecutorIdle(createdExecutors[0])
+
+            assertFalse("stale orphan batch must be pruned on startup", staleOrphan.exists())
+            assertTrue("fresh orphan batch must be preserved", freshOrphan.exists())
+            assertTrue("zero-mtime orphan must be conservatively preserved", zeroMtimeOrphan.exists())
+
+            val deliveryRunnable = mainQueue.poll(5, TimeUnit.SECONDS)
+            assertNotNull("cold-start delivery runnable should be queued", deliveryRunnable)
+            deliveryRunnable!!.run()
+
+            // Verify the cold-start batch survived startup pruning, and create a second stale orphan
+            // to prove a subsequent register() also excludes pendingPayload.batchId.
+            val staleOrphan2 = File(incomingRoot, "stale-orphan-2").apply {
+                mkdirs()
+                File(this, "old2.bin").writeText("leaked2")
+                assertTrue(setLastModified(futureNowMs - 30L * 60L * 60L * 1000L))
+            }
+            bridge.register(engine)
+            awaitExecutorIdle(createdExecutors[0])
+
+            assertFalse("second stale orphan must be pruned", staleOrphan2.exists())
+            val pending = bridge.takePendingShare()
+            assertNotNull("pendingPayload must survive startup pruning", pending)
+            assertEquals(1, pending!!.attachments.size)
+            assertTrue(
+                "pendingPayload attachment file must survive startup pruning",
+                File(pending.attachments[0].localPath).exists(),
+            )
+
+            bridge.detach()
+            assertTrue(createdExecutors[0].awaitTermination(5, TimeUnit.SECONDS))
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun registerStartupPruningSkipsWhenDetachedBeforeExecution() {
+        val cacheDir = Files.createTempDirectory("share-bridge-prune-detached-").toFile()
+        try {
+            val context = mockContext(cacheDir, mock(ContentResolver::class.java))
+            val incomingRoot = File(cacheDir, "shared_incoming").apply { mkdirs() }
+            val nowMs = 1_700_000_000_000L
+            val staleOrphan = File(incomingRoot, "stale-orphan").apply {
+                mkdirs()
+                File(this, "old.bin").writeText("leaked")
+                assertTrue(setLastModified(nowMs - 48L * 60L * 60L * 1000L))
+            }
+
+            val queuedTasks = mutableListOf<Runnable>()
+            val mockExecutor = mock(ExecutorService::class.java)
+            `when`(mockExecutor.isShutdown).thenReturn(false)
+            doAnswer { invocation ->
+                queuedTasks.add(invocation.getArgument(0))
+                null
+            }.`when`(mockExecutor).execute(any(Runnable::class.java))
+
+            val bridge = TunnShareBridge(
+                appContext = context,
+                mainHandler = immediateHandler(),
+                executorFactory = { mockExecutor },
+                nowMs = { nowMs },
+            )
+
+            val engine = mock(FlutterEngine::class.java)
+            val dartExecutor = mock(DartExecutor::class.java)
+            val messenger = mock(BinaryMessenger::class.java)
+            `when`(engine.dartExecutor).thenReturn(dartExecutor)
+            `when`(dartExecutor.binaryMessenger).thenReturn(messenger)
+
+            bridge.register(engine)
+            assertEquals(1, queuedTasks.size)
+
+            // Detach before the queued maintenance runnable executes.
+            bridge.detach()
+            queuedTasks[0].run()
+
+            assertTrue(
+                "detached generation must abort queued startup pruning without touching disk",
+                staleOrphan.exists(),
+            )
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
 }

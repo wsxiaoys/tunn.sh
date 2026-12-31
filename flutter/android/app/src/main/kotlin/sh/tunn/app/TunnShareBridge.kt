@@ -36,6 +36,7 @@ class TunnShareBridge internal constructor(
             Thread(runnable, "tunn-share-io").apply { isDaemon = true }
         }
     },
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) :
     IncomingSharesStreamHandler(),
     TunnShareHostApi {
@@ -49,6 +50,7 @@ class TunnShareBridge internal constructor(
     private var detachGeneration: Long = 0L
     private var eventSink: PigeonEventSink<BridgeSharePayload>? = null
     private var pendingPayload: BridgeSharePayload? = null
+    private val activeStagingBatchIds = HashSet<String>()
 
     private var binaryMessenger: BinaryMessenger? = null
     private var eventChannel: IncomingSharesEventChannel? = null
@@ -105,6 +107,30 @@ class TunnShareBridge internal constructor(
             streamHandler = this,
         )
         TunnShareHostApi.setUp(messenger, this)
+        scheduleStartupMaintenance()
+    }
+
+    private fun scheduleStartupMaintenance() {
+        val generation = synchronized(stateLock) { detachGeneration }
+        submitIoTask {
+            val excludedBatchIds = synchronized(stateLock) {
+                if (detachGeneration != generation) {
+                    return@submitIoTask
+                }
+                buildSet {
+                    pendingPayload?.batchId?.let(::add)
+                    addAll(activeStagingBatchIds)
+                }
+            }
+            runCatching {
+                ShareStaging.pruneStaleBatches(
+                    root = File(appContext.cacheDir, SHARED_INCOMING_DIR),
+                    maxAgeMs = ShareStaging.ORPHAN_BATCH_MAX_AGE_MS,
+                    excludingBatchIds = excludedBatchIds,
+                    nowMs = nowMs(),
+                )
+            }
+        }
     }
 
     fun detach() {
@@ -114,6 +140,7 @@ class TunnShareBridge internal constructor(
             val existing = pendingPayload
             pendingPayload = null
             eventSink = null
+            activeStagingBatchIds.clear()
             existing
         }
         if (stalePending != null && stalePending.attachments.isNotEmpty()) {
@@ -170,9 +197,9 @@ class TunnShareBridge internal constructor(
             return
         }
 
-        val generation = synchronized(stateLock) { detachGeneration }
         val batchId = UUID.randomUUID().toString()
         if (uris.isEmpty()) {
+            val generation = synchronized(stateLock) { detachGeneration }
             deliverPayload(
                 BridgeSharePayload(
                     batchId = batchId,
@@ -185,34 +212,48 @@ class TunnShareBridge internal constructor(
             return
         }
 
+        val generation = synchronized(stateLock) {
+            activeStagingBatchIds.add(batchId)
+            detachGeneration
+        }
+
         submitIoTask {
             if (isDetached(generation)) {
+                synchronized(stateLock) { activeStagingBatchIds.remove(batchId) }
                 return@submitIoTask
             }
-            val batchDir = File(File(appContext.cacheDir, SHARED_INCOMING_DIR), batchId)
-            val attachments = copyUrisToBatch(
-                uris = uris,
-                batchDir = batchDir,
-                fallbackMimeType = intentMimeType,
-                shouldAbort = { isDetached(generation) },
-            )
-            if (isDetached(generation)) {
-                deleteBatchDirSync(batchId)
-                return@submitIoTask
+            var handedOffToDeliver = false
+            try {
+                val batchDir = File(File(appContext.cacheDir, SHARED_INCOMING_DIR), batchId)
+                val attachments = copyUrisToBatch(
+                    uris = uris,
+                    batchDir = batchDir,
+                    fallbackMimeType = intentMimeType,
+                    shouldAbort = { isDetached(generation) },
+                )
+                if (isDetached(generation)) {
+                    deleteBatchDirSync(batchId)
+                    return@submitIoTask
+                }
+                if (sharedText == null && sharedUrl == null && attachments.isEmpty()) {
+                    deleteBatchDirSync(batchId)
+                    return@submitIoTask
+                }
+                handedOffToDeliver = true
+                deliverPayload(
+                    BridgeSharePayload(
+                        batchId = batchId,
+                        sharedText = sharedText,
+                        sharedUrl = sharedUrl,
+                        attachments = attachments,
+                    ),
+                    generation = generation,
+                )
+            } finally {
+                if (!handedOffToDeliver) {
+                    synchronized(stateLock) { activeStagingBatchIds.remove(batchId) }
+                }
             }
-            if (sharedText == null && sharedUrl == null && attachments.isEmpty()) {
-                deleteBatchDirSync(batchId)
-                return@submitIoTask
-            }
-            deliverPayload(
-                BridgeSharePayload(
-                    batchId = batchId,
-                    sharedText = sharedText,
-                    sharedUrl = sharedUrl,
-                    attachments = attachments,
-                ),
-                generation = generation,
-            )
         }
     }
 
@@ -222,6 +263,7 @@ class TunnShareBridge internal constructor(
             var sink: PigeonEventSink<BridgeSharePayload>? = null
             var replaced: BridgeSharePayload? = null
             synchronized(stateLock) {
+                activeStagingBatchIds.remove(payload.batchId)
                 if (detachGeneration != generation) {
                     isStale = true
                 } else {
