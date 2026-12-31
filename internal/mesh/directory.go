@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"maps"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -57,6 +58,8 @@ type nodeDirectory interface {
 	agentCounts(keys []string) map[string]proto.AgentCounts
 	// lastSeen returns when node key was last seen going offline, if known.
 	lastSeen(key string) (since time.Time, ok bool)
+	// delLastSeen deletes any cached last-seen timestamp for node key (e.g. on revoke).
+	delLastSeen(key string)
 	// setLastNote updates or clears the cached last-known note for node key.
 	setLastNote(key, note string)
 	// lastNotes batch-reads the cached last-known notes for keys in one round
@@ -80,25 +83,162 @@ type localAgents struct {
 	counts *proto.AgentCounts
 }
 
-// localDirectory is the in-process node directory: a node not in its map is
-// offline.
-type localDirectory struct {
-	mu        sync.Mutex
-	nodes     map[string]map[string]*Node // room → member key → node
-	regs      map[string]uint64           // member key → registration seq for current node
-	nextReg   uint64
-	agentsMap map[string]localAgents // member key → latest agent snapshot
-	seenAt    map[string]time.Time   // member key → last clean disconnect time
-	lastNote  map[string]string      // member key → last-known normalized note
+// localOfflineCap bounds seenAt and lastNote in a standalone localDirectory
+// so long-running single-edge processes never grow unbounded across node churn.
+const localOfflineCap = 4096
+
+type cachedNote struct {
+	note string
+	at   time.Time
 }
 
-func newLocalDirectory() *localDirectory {
-	return &localDirectory{
-		nodes:     map[string]map[string]*Node{},
-		regs:      map[string]uint64{},
-		agentsMap: map[string]localAgents{},
-		seenAt:    map[string]time.Time{},
-		lastNote:  map[string]string{},
+// localDirectory is the in-process node directory: a node not in its map is
+// offline. When cacheOffline is false (e.g. embedded inside redisDirectory,
+// which reads lastSeen/lastNotes exclusively from Redis), seenAt and lastNote
+// are left unpopulated.
+type localDirectory struct {
+	mu           sync.Mutex
+	cacheOffline bool
+	nowFn        func() time.Time            // optional clock seam for tests; nil uses time.Now
+	maxOffline   int                         // cap on len(seenAt) and len(lastNote); <= 0 uses localOfflineCap
+	nodes        map[string]map[string]*Node // room → member key → node
+	regs         map[string]uint64           // member key → registration seq for current node
+	nextReg      uint64
+	agentsMap    map[string]localAgents // member key → latest agent snapshot
+	seenAt       map[string]time.Time   // member key → last clean disconnect time
+	lastNote     map[string]cachedNote  // member key → last-known normalized note + timestamp
+}
+
+func newLocalDirectory(cacheOffline bool) *localDirectory {
+	d := &localDirectory{
+		cacheOffline: cacheOffline,
+		nodes:        map[string]map[string]*Node{},
+		regs:         map[string]uint64{},
+		agentsMap:    map[string]localAgents{},
+	}
+	if cacheOffline {
+		d.seenAt = map[string]time.Time{}
+		d.lastNote = map[string]cachedNote{}
+	}
+	return d
+}
+
+func (d *localDirectory) now() time.Time {
+	if d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
+}
+
+func (d *localDirectory) offlineCap() int {
+	if d.maxOffline > 0 {
+		return d.maxOffline
+	}
+	return localOfflineCap
+}
+
+type agedKey struct {
+	key string
+	at  time.Time
+}
+
+func (d *localDirectory) setLastSeenLocked(key string, now time.Time) {
+	if d.seenAt == nil {
+		d.seenAt = map[string]time.Time{}
+	}
+	d.seenAt[key] = now
+	limit := d.offlineCap()
+	if len(d.seenAt) <= limit {
+		return
+	}
+	for k, t := range d.seenAt {
+		if now.Sub(t) >= lastSeenTTL {
+			delete(d.seenAt, k)
+		}
+	}
+	excess := len(d.seenAt) - limit
+	if excess <= 0 {
+		return
+	}
+	if excess == 1 {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, t := range d.seenAt {
+			if k == key {
+				continue
+			}
+			if first || t.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = t
+				first = false
+			}
+		}
+		if !first {
+			delete(d.seenAt, oldestKey)
+		}
+		return
+	}
+	entries := make([]agedKey, 0, len(d.seenAt)-1)
+	for k, t := range d.seenAt {
+		if k == key {
+			continue
+		}
+		entries = append(entries, agedKey{key: k, at: t})
+	}
+	slices.SortFunc(entries, func(a, b agedKey) int { return a.at.Compare(b.at) })
+	for i := 0; i < excess && i < len(entries); i++ {
+		delete(d.seenAt, entries[i].key)
+	}
+}
+
+func (d *localDirectory) setLastNoteLocked(key, note string, now time.Time) {
+	if d.lastNote == nil {
+		d.lastNote = map[string]cachedNote{}
+	}
+	d.lastNote[key] = cachedNote{note: note, at: now}
+	limit := d.offlineCap()
+	if len(d.lastNote) <= limit {
+		return
+	}
+	for k, entry := range d.lastNote {
+		if now.Sub(entry.at) >= noteCacheTTL {
+			delete(d.lastNote, k)
+		}
+	}
+	excess := len(d.lastNote) - limit
+	if excess <= 0 {
+		return
+	}
+	if excess == 1 {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, entry := range d.lastNote {
+			if k == key {
+				continue
+			}
+			if first || entry.at.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = entry.at
+				first = false
+			}
+		}
+		if !first {
+			delete(d.lastNote, oldestKey)
+		}
+		return
+	}
+	entries := make([]agedKey, 0, len(d.lastNote)-1)
+	for k, entry := range d.lastNote {
+		if k == key {
+			continue
+		}
+		entries = append(entries, agedKey{key: k, at: entry.at})
+	}
+	slices.SortFunc(entries, func(a, b agedKey) int { return a.at.Compare(b.at) })
+	for i := 0; i < excess && i < len(entries); i++ {
+		delete(d.lastNote, entries[i].key)
 	}
 }
 
@@ -114,11 +254,13 @@ func (d *localDirectory) put(n *Node) *Node {
 	room[n.Key] = n
 	d.nextReg++
 	d.regs[n.Key] = d.nextReg
-	delete(d.seenAt, n.Key)
-	if note := n.Note(); note != "" {
-		d.lastNote[n.Key] = note
-	} else {
-		delete(d.lastNote, n.Key)
+	if d.cacheOffline {
+		delete(d.seenAt, n.Key)
+		if note := n.Note(); note != "" {
+			d.setLastNoteLocked(n.Key, note, d.now())
+		} else {
+			delete(d.lastNote, n.Key)
+		}
 	}
 	if old != nil {
 		delete(d.agentsMap, n.Key)
@@ -138,7 +280,14 @@ func (d *localDirectory) remove(n *Node) {
 		if cur, ok := d.agentsMap[n.Key]; ok && cur.n == n {
 			delete(d.agentsMap, n.Key)
 		}
-		d.seenAt[n.Key] = time.Now()
+		if d.cacheOffline {
+			now := d.now()
+			d.setLastSeenLocked(n.Key, now)
+			if cur, ok := d.lastNote[n.Key]; ok {
+				cur.at = now
+				d.lastNote[n.Key] = cur
+			}
+		}
 	}
 }
 
@@ -152,57 +301,94 @@ func (d *localDirectory) registration(roomID, key string) (string, bool) {
 }
 
 func (d *localDirectory) lastSeen(key string) (time.Time, bool) {
+	if !d.cacheOffline {
+		return time.Time{}, false
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	t, ok := d.seenAt[key]
-	return t, ok
+	if !ok {
+		return time.Time{}, false
+	}
+	if d.now().Sub(t) >= lastSeenTTL {
+		delete(d.seenAt, key)
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func (d *localDirectory) delLastSeen(key string) {
+	if !d.cacheOffline {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.seenAt, key)
 }
 
 func (d *localDirectory) setLastNote(key, note string) {
+	if !d.cacheOffline {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if note != "" {
-		d.lastNote[key] = note
+		d.setLastNoteLocked(key, note, d.now())
 	} else {
 		delete(d.lastNote, key)
 	}
 }
 
 func (d *localDirectory) lastNotes(keys []string) map[string]string {
-	if len(keys) == 0 {
+	if len(keys) == 0 || !d.cacheOffline {
 		return nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	now := d.now()
 	out := make(map[string]string, len(keys))
 	for _, k := range keys {
-		if note := d.lastNote[k]; note != "" {
-			out[k] = note
+		entry, ok := d.lastNote[k]
+		if !ok {
+			continue
+		}
+		if now.Sub(entry.at) >= noteCacheTTL {
+			delete(d.lastNote, k)
+			continue
+		}
+		if entry.note != "" {
+			out[k] = entry.note
 		}
 	}
 	return out
 }
 
 func (d *localDirectory) delLastNote(key string) {
+	if !d.cacheOffline {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.lastNote, key)
 }
 
 func (d *localDirectory) moveLastNote(oldKey, newKey, liveNote string) {
-	if oldKey == "" || newKey == "" || oldKey == newKey {
+	if !d.cacheOffline || oldKey == "" || newKey == "" || oldKey == newKey {
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	now := d.now()
 	note := proto.NormalizeNote(liveNote)
 	if note == "" {
-		note = d.lastNote[oldKey]
-	}
-	if note != "" {
-		d.lastNote[newKey] = note
+		if entry, ok := d.lastNote[oldKey]; ok && now.Sub(entry.at) < noteCacheTTL {
+			note = entry.note
+		}
 	}
 	delete(d.lastNote, oldKey)
+	if note != "" {
+		d.setLastNoteLocked(newKey, note, now)
+	}
 }
 
 func (d *localDirectory) get(roomID, key string) *Node {
