@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
 )
@@ -159,26 +158,29 @@ func userShell() string {
 	return sh
 }
 
-func encodeUTF16LEBase64(s string) string {
-	u16 := utf16.Encode([]rune(s))
-	buf := make([]byte, len(u16)*2)
-	for i, v := range u16 {
-		buf[i*2] = byte(v)
-		buf[i*2+1] = byte(v >> 8)
-	}
-	return base64.StdEncoding.EncodeToString(buf)
-}
+// powerShellExecTrailer runs inside the decoded scriptblock immediately after
+// the user's command so PowerShell's automatic $? reflects the final statement
+// (invoking a scriptblock resets $? to $true upon return). Tracking
+// $global:__tunn_e0 distinguishes a PowerShell cmdlet error (which increments
+// $Error.Count without updating $LASTEXITCODE) from a failing external process
+// so stale $LASTEXITCODE values do not leak into subsequent cmdlet errors.
+const powerShellExecTrailer = "if (-not $?) { if ($Error.Count -gt $global:__tunn_e0) { exit 1 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } } else { exit 0 }"
 
-// powerShellExecScript wraps a non-interactive SSH exec command so PowerShell
-// speaks BOM-free UTF-8 on stdin/stdout/pipes and propagates real external
-// non-zero exit codes (instead of collapsing them to 1) while handling
-// trailing comments, subsequent successful statements, explicit exit codes,
-// and cmdlet errors.
-func powerShellExecScript(c string) string {
-	return "[Console]::InputEncoding=[Console]::OutputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false)\n" +
-		"$global:LASTEXITCODE=0\n" +
-		c + "\n" +
-		"if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } } else { exit 0 }"
+// powerShellExecCommand builds an ASCII-only -Command argument that configures
+// BOM-free UTF-8 I/O and initializes exit-code tracking outside the user's
+// scriptblock, then decodes and invokes the UTF-8 Base64 user command plus
+// powerShellExecTrailer via [scriptblock]::Create.
+//
+// Using -Command instead of -EncodedCommand avoids Windows PowerShell 5.1's
+// unconditional `#< CLIXML` serialization onto redirected stderr, halves inline
+// command encoding overhead (UTF-8 vs UTF-16LE), and keeps the preamble out of
+// the user's scriptblock so leading `using namespace` / `using module` /
+// `param(...)` statements parse cleanly.
+func powerShellExecCommand(c string) string {
+	b64 := base64.StdEncoding.EncodeToString([]byte(c + "\n" + powerShellExecTrailer))
+	return "[Console]::InputEncoding=[Console]::OutputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false); " +
+		"$global:LASTEXITCODE=0; $global:__tunn_e0=$Error.Count; " +
+		"& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + b64 + "'))))"
 }
 
 func cmdExeCommand(sh, c string) *exec.Cmd {
@@ -195,7 +197,7 @@ func loginShellForCandidate(cand winShellCandidate) *exec.Cmd {
 
 func shellCommandForCandidate(cand winShellCandidate, c string) *exec.Cmd {
 	if cand.isPowerShell {
-		return exec.Command(cand.path, "-NoProfile", "-NonInteractive", "-EncodedCommand", encodeUTF16LEBase64(powerShellExecScript(c)))
+		return exec.Command(cand.path, "-NoProfile", "-NonInteractive", "-Command", powerShellExecCommand(c))
 	}
 	return cmdExeCommand(cand.path, c)
 }
@@ -232,7 +234,7 @@ func customShell(c string) *exec.Cmd {
 }
 
 // shellCommand runs a non-interactive SSH exec command via the resolved
-// PowerShell (-NoProfile -NonInteractive -EncodedCommand <wrapper>), or
+// PowerShell (-NoProfile -NonInteractive -Command <wrapper>), or
 // cmd.exe /C <cmd> when PowerShell is unavailable.
 func shellCommand(c string) *exec.Cmd {
 	cands := windowsShellCandidates()
