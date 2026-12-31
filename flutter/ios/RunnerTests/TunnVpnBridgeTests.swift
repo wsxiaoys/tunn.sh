@@ -136,6 +136,7 @@ private final class FakePacketTunnelEngine: TunnPacketTunnelEngine {
   var startJSONHistory: [(fd: Int32, keyPEM: String, configJSON: String)] = []
   var onStartJSON: (() -> Void)?
   var defaultInterfaceHistory: [(String, UInt32)] = []
+  var notifyNetworkChangeHistory: [String] = []
   var debugLogConfigHistory: [(String, Bool)] = []
   var clearDebugLogCount: Int = 0
 
@@ -178,6 +179,11 @@ private final class FakePacketTunnelEngine: TunnPacketTunnelEngine {
 
   func setDefaultInterface(tunID: String, ifIndex: UInt32) -> String {
     defaultInterfaceHistory.append((tunID, ifIndex))
+    return #"{"ok":true}"#
+  }
+
+  func notifyNetworkChange(tunID: String) -> String {
+    notifyNetworkChangeHistory.append(tunID)
     return #"{"ok":true}"#
   }
 
@@ -951,6 +957,502 @@ final class TunnVpnBridgeTests: XCTestCase {
         "must clear live status callback on error for \(badReply)"
       )
       XCTAssertNil(controller.tunID)
+    }
+  }
+
+
+  // MARK: - Network Roam State Machine & Link Signature Hygiene
+
+  func testPacketTunnelControllerNetworkRoamStateMachine() {
+    let engine = FakePacketTunnelEngine()
+    let controller = TunnPacketTunnelController(engine: engine)
+
+    // Inactive tunnel ignores all path updates.
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(
+        isSatisfied: true,
+        ifIndex: 5,
+        linkSignature: "5|192.168.1.10|192.168.1.1"
+      ),
+      .none
+    )
+    XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
+    XCTAssertTrue(engine.notifyNetworkChangeHistory.isEmpty)
+
+    // Activate with initialInterfaceIndex = 5.
+    controller.activateTunnel(id: "tun-roam", initialInterfaceIndex: 5)
+    XCTAssertEqual(controller.lastBoundInterfaceIndex, 5)
+    XCTAssertNil(controller.lastLinkSignature)
+    XCTAssertFalse(controller.lostConnectivitySinceLastActive)
+
+    // 1. Initial NWPathMonitor callback with matching initialInterfaceIndex adopts
+    // baseline signature silently without firing setDefaultInterface or notifyNetworkChange.
+    let wifiA = "5|192.168.1.10|192.168.1.1"
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: wifiA),
+      .none
+    )
+    XCTAssertEqual(controller.lastLinkSignature, wifiA)
+    XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
+    XCTAssertTrue(engine.notifyNetworkChangeHistory.isEmpty)
+
+    // 2. Unchanged signature or transient empty signature on same interface is a no-op.
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: wifiA),
+      .none
+    )
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: nil),
+      .none
+    )
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: "   "),
+      .none
+    )
+    XCTAssertEqual(controller.lastLinkSignature, wifiA)
+    XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
+    XCTAssertTrue(engine.notifyNetworkChangeHistory.isEmpty)
+
+    // 3. Same interface with changed linkSignature (Wi-Fi A -> Wi-Fi B / DHCP change)
+    // fires notifyNetworkChange ONLY (not setDefaultInterface).
+    let wifiB = "5|10.0.0.23|10.0.0.1"
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: wifiB),
+      .notifiedNetworkChange
+    )
+    XCTAssertEqual(controller.lastLinkSignature, wifiB)
+    XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
+    XCTAssertEqual(engine.notifyNetworkChangeHistory, ["tun-roam"])
+
+    // Repeat of wifiB does not re-fire.
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: wifiB),
+      .none
+    )
+    XCTAssertEqual(engine.notifyNetworkChangeHistory, ["tun-roam"])
+
+    // 4. Offline (.unsatisfied) -> back online on same ifIndex fires notifyNetworkChange
+    // even when the restored linkSignature matches the pre-offline signature.
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: false, ifIndex: 5, linkSignature: nil),
+      .none
+    )
+    XCTAssertTrue(controller.lostConnectivitySinceLastActive)
+    XCTAssertNil(controller.lastLinkSignature)
+    // Repeated offline callback stays latched without firing.
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: false, ifIndex: nil, linkSignature: nil),
+      .none
+    )
+    XCTAssertEqual(engine.notifyNetworkChangeHistory, ["tun-roam"])
+
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: wifiB),
+      .notifiedNetworkChange
+    )
+    XCTAssertFalse(controller.lostConnectivitySinceLastActive)
+    XCTAssertEqual(controller.lastLinkSignature, wifiB)
+    XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
+    XCTAssertEqual(engine.notifyNetworkChangeHistory, ["tun-roam", "tun-roam"])
+
+    // Next unchanged callback after recovery is a no-op.
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: wifiB),
+      .none
+    )
+    XCTAssertEqual(engine.notifyNetworkChangeHistory.count, 2)
+
+    // 5. Interface index switch (Wi-Fi 5 -> Cellular 9) calls setDefaultInterface ONLY
+    // and NEVER double-fires notifyNetworkChange (Go SetDefaultInterface resets already).
+    let cell = "9|100.64.0.42|"
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 9, linkSignature: cell),
+      .boundInterfaceChanged(9)
+    )
+    XCTAssertEqual(controller.lastBoundInterfaceIndex, 9)
+    XCTAssertEqual(controller.lastLinkSignature, cell)
+    XCTAssertFalse(controller.lostConnectivitySinceLastActive)
+    XCTAssertEqual(engine.defaultInterfaceHistory.count, 1)
+    XCTAssertEqual(engine.defaultInterfaceHistory[0].0, "tun-roam")
+    XCTAssertEqual(engine.defaultInterfaceHistory[0].1, 9)
+    XCTAssertEqual(engine.notifyNetworkChangeHistory.count, 2)
+
+    // 6. Offline -> back online on a DIFFERENT interface index also calls setDefaultInterface ONLY.
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: false, ifIndex: nil, linkSignature: nil),
+      .none
+    )
+    XCTAssertTrue(controller.lostConnectivitySinceLastActive)
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5, linkSignature: wifiA),
+      .boundInterfaceChanged(5)
+    )
+    XCTAssertFalse(controller.lostConnectivitySinceLastActive)
+    XCTAssertEqual(controller.lastBoundInterfaceIndex, 5)
+    XCTAssertEqual(controller.lastLinkSignature, wifiA)
+    XCTAssertEqual(engine.defaultInterfaceHistory.count, 2)
+    XCTAssertEqual(engine.defaultInterfaceHistory[1].1, 5)
+    XCTAssertEqual(engine.notifyNetworkChangeHistory.count, 2)
+
+    // 7. Deactivation resets roam state; startup with nil initialInterfaceIndex handles
+    // initial offline cleanly without spurious notifyNetworkChange.
+    _ = controller.deactivateTunnel()
+    XCTAssertNil(controller.lastLinkSignature)
+    XCTAssertFalse(controller.lostConnectivitySinceLastActive)
+
+    controller.activateTunnel(id: "tun-roam-2", initialInterfaceIndex: nil)
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: false, ifIndex: nil, linkSignature: nil),
+      .none
+    )
+    XCTAssertFalse(controller.lostConnectivitySinceLastActive)
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 7, linkSignature: "7|192.168.2.5|192.168.2.1"),
+      .boundInterfaceChanged(7)
+    )
+    XCTAssertEqual(engine.defaultInterfaceHistory.count, 3)
+    XCTAssertEqual(engine.defaultInterfaceHistory[2].1, 7)
+    XCTAssertEqual(engine.notifyNetworkChangeHistory.count, 2)
+  }
+
+  func testPacketTunnelControllerLinkSignatureFilteringAndCanonicalization() {
+    // Physical interface exclusion list.
+    for ignored in ["", "utun0", "utun12", "lo0", "awdl0", "llw0"] {
+      XCTAssertTrue(
+        TunnPacketTunnelController.isIgnoredPhysicalInterfaceName(ignored),
+        "expected \(ignored) to be ignored"
+      )
+    }
+    for physical in ["en0", "en1", "pdp_ip0", "pdp_ip1"] {
+      XCTAssertFalse(
+        TunnPacketTunnelController.isIgnoredPhysicalInterfaceName(physical),
+        "expected \(physical) to be kept"
+      )
+    }
+
+    // Zero ifIndex or link-local-only inputs return nil.
+    XCTAssertNil(
+      TunnPacketTunnelController.buildLinkSignature(
+        ifIndex: 0,
+        addresses: ["192.168.1.10"],
+        gateways: ["192.168.1.1"]
+      )
+    )
+    XCTAssertNil(
+      TunnPacketTunnelController.buildLinkSignature(
+        ifIndex: 5,
+        addresses: ["fe80::1", "fe80::abcd%en0", "febf::1", "169.254.10.2", "0.0.0.0", "::", "ff02::1"],
+        gateways: ["[fe80::1%en0]:0", "fe80::2%en0", "169.254.0.1:0", "::"]
+      )
+    )
+
+    // Benign link-local churn and input reordering produce identical canonical signatures.
+    let baseline = TunnPacketTunnelController.buildLinkSignature(
+      ifIndex: 5,
+      addresses: ["192.168.1.10", "2001:DB8::42"],
+      gateways: ["192.168.1.1"]
+    )
+    let withChurn = TunnPacketTunnelController.buildLinkSignature(
+      ifIndex: 5,
+      addresses: ["fe80::1234%en0", "2001:db8::42", "169.254.1.9", "192.168.1.10", "192.168.1.10"],
+      gateways: ["[fe80::1%en0]:0", "192.168.1.1", "ff02::2", "192.168.1.1"]
+    )
+    XCTAssertEqual(baseline, "5|192.168.1.10,2001:db8::42|192.168.1.1")
+    XCTAssertEqual(withChurn, baseline)
+
+    // Distinct address or gateway produces a distinct signature.
+    let changedAddr = TunnPacketTunnelController.buildLinkSignature(
+      ifIndex: 5,
+      addresses: ["192.168.1.25", "2001:db8::42"],
+      gateways: ["192.168.1.1"]
+    )
+    let changedGw = TunnPacketTunnelController.buildLinkSignature(
+      ifIndex: 5,
+      addresses: ["192.168.1.10", "2001:db8::42"],
+      gateways: ["192.168.1.254"]
+    )
+    XCTAssertNotEqual(changedAddr, baseline)
+    XCTAssertNotEqual(changedGw, baseline)
+  }
+
+  // MARK: - setExit Failure Reconciliation
+
+  @MainActor
+  func testSetExitFailureReconcilesViaStatusIpcAndRethrowsOriginalError() async throws {
+    let f = BridgeFixture(status: .connected)
+
+    // Seed active exit node "tokyo" and routePolicy "bypass:86".
+    f.session.ipcHandler = { req, reply in
+      switch req.cmd {
+      case .status:
+        reply(try? JSONEncoder().encode(
+          TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "bypass:86")
+        ))
+      default:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true)))
+      }
+    }
+    let seeded = try await f.bridge.getState()
+    XCTAssertEqual(seeded.exitNode, "tokyo")
+    XCTAssertEqual(seeded.exitStatus, "direct-wan")
+    XCTAssertEqual(seeded.routePolicy, "bypass:86")
+    f.events.removeAll()
+
+    // 1. Mid-switch failure: Go dropped back to Direct ("", "idle"); .status reconciles,
+    // emits one snapshot, and rethrows original set_exit_failed error.
+    f.session.ipcHandler = { req, reply in
+      switch req.cmd {
+      case .setExit:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "dial timeout")))
+      case .status:
+        reply(try? JSONEncoder().encode(
+          TunnVpnIpcResponse(ok: true, node: "", status: "idle", policy: "bypass:86")
+        ))
+      default:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true)))
+      }
+    }
+
+    do {
+      _ = try await f.bridge.setExit(nodeName: "london")
+      XCTFail("Expected set_exit_failed")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "set_exit_failed")
+      XCTAssertEqual(err.message, "dial timeout")
+    }
+    let afterDrop = f.bridge.snapshot(status: .connected, profileInstalled: true)
+    XCTAssertNil(afterDrop.exitNode)
+    XCTAssertEqual(afterDrop.exitStatus, "idle")
+    XCTAssertEqual(afterDrop.routePolicy, "bypass:86")
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertNil(f.events[0].exitNode)
+    XCTAssertEqual(f.events[0].exitStatus, "idle")
+
+    // 2. Pre-dial validation failure where previous exit stays active: .status matches
+    // cached state, so no snapshot is pushed and original error is rethrown.
+    f.session.ipcHandler = { req, reply in
+      switch req.cmd {
+      case .setExit:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan")))
+      default:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true)))
+      }
+    }
+    _ = try await f.bridge.setExit(nodeName: "tokyo")
+    f.events.removeAll()
+
+    f.session.ipcHandler = { req, reply in
+      switch req.cmd {
+      case .setExit:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "unknown node")))
+      case .status:
+        reply(try? JSONEncoder().encode(
+          TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "bypass:86")
+        ))
+      default:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true)))
+      }
+    }
+    do {
+      _ = try await f.bridge.setExit(nodeName: "missing")
+      XCTFail("Expected set_exit_failed")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "set_exit_failed")
+      XCTAssertEqual(err.message, "unknown node")
+    }
+    XCTAssertEqual(f.bridge.snapshot(status: .connected, profileInstalled: true).exitNode, "tokyo")
+    XCTAssertEqual(f.bridge.snapshot(status: .connected, profileInstalled: true).exitStatus, "direct-wan")
+    XCTAssertTrue(f.events.isEmpty)
+
+    // 3. Fallback clear when .status also fails for a non-empty target node:
+    // clears exitNode/exitStatus, emits snapshot, and preserves original setExit error.
+    f.session.ipcHandler = { req, reply in
+      switch req.cmd {
+      case .setExit:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "udp blocked")))
+      case .status:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "status ipc failed")))
+      default:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true)))
+      }
+    }
+    do {
+      _ = try await f.bridge.setExit(nodeName: "london")
+      XCTFail("Expected set_exit_failed")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "set_exit_failed")
+      XCTAssertEqual(err.message, "udp blocked")
+    }
+    let afterFallback = f.bridge.snapshot(status: .connected, profileInstalled: true)
+    XCTAssertNil(afterFallback.exitNode)
+    XCTAssertEqual(afterFallback.exitStatus, "")
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertNil(f.events[0].exitNode)
+    XCTAssertEqual(f.events[0].exitStatus, "")
+
+    // 4. Switching to Direct ("") fails and .status also fails: does NOT fallback-clear
+    // cached exit node or emit a snapshot.
+    f.session.ipcHandler = { req, reply in
+      switch req.cmd {
+      case .setExit:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan")))
+      default:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true)))
+      }
+    }
+    _ = try await f.bridge.setExit(nodeName: "tokyo")
+    f.events.removeAll()
+
+    f.session.ipcHandler = { req, reply in
+      switch req.cmd {
+      case .setExit:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "clear failed")))
+      case .status:
+        reply(nil)
+      default:
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true)))
+      }
+    }
+    do {
+      _ = try await f.bridge.setExit(nodeName: "")
+      XCTFail("Expected set_exit_failed")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "set_exit_failed")
+      XCTAssertEqual(err.message, "clear failed")
+    }
+    XCTAssertEqual(f.bridge.snapshot(status: .connected, profileInstalled: true).exitNode, "tokyo")
+    XCTAssertTrue(f.events.isEmpty)
+  }
+
+  @MainActor
+  func testSetExitFailureReconciliationRespectsGenerationAndStatusGuards() async throws {
+    // A. Status generation advances while follow-up .status IPC is in flight -> ignored.
+    do {
+      let f = BridgeFixture(status: .connected)
+      f.session.ipcHandler = { req, reply in
+        if req.cmd == .setExit {
+          reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan")))
+        } else {
+          reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true)))
+        }
+      }
+      _ = try await f.bridge.setExit(nodeName: "tokyo")
+      f.events.removeAll()
+
+      var pendingStatusReply: ((Data?) -> Void)?
+      f.session.ipcHandler = { req, reply in
+        switch req.cmd {
+        case .setExit:
+          reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "switch failed")))
+        case .status:
+          pendingStatusReply = reply
+        default:
+          reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true)))
+        }
+      }
+
+      let task = Task { @MainActor in
+        try await f.bridge.setExit(nodeName: "london")
+      }
+      for _ in 0..<10 where pendingStatusReply == nil {
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 5_000_000)
+      }
+      XCTAssertNotNil(pendingStatusReply)
+
+      // Bump statusGeneration via handleStatusChange before .status resolves.
+      f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
+      let eventCountBeforeStatus = f.events.count
+
+      pendingStatusReply?(try? JSONEncoder().encode(
+        TunnVpnIpcResponse(ok: true, node: "osaka", status: "peer-relay", policy: "all")
+      ))
+
+      do {
+        _ = try await task.value
+        XCTFail("Expected set_exit_failed")
+      } catch let err as VpnBridgeError {
+        XCTAssertEqual(err.code, "set_exit_failed")
+        XCTAssertEqual(err.message, "switch failed")
+      }
+
+      XCTAssertEqual(f.bridge.snapshot(status: .connected, profileInstalled: true).exitNode, "tokyo")
+      XCTAssertEqual(f.events.count, eventCountBeforeStatus)
+    }
+
+    // B. Command generation advances via stop() while .status is in flight -> does not resurrect.
+    do {
+      let f = BridgeFixture(status: .connected)
+      f.session.ipcHandler = { req, reply in
+        if req.cmd == .setExit {
+          reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan")))
+        } else {
+          reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true)))
+        }
+      }
+      _ = try await f.bridge.setExit(nodeName: "tokyo")
+      f.events.removeAll()
+
+      var pendingStatusReply: ((Data?) -> Void)?
+      f.session.ipcHandler = { req, reply in
+        switch req.cmd {
+        case .setExit:
+          reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "switch failed")))
+        case .status:
+          pendingStatusReply = reply
+        default:
+          reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true)))
+        }
+      }
+
+      let task = Task { @MainActor in
+        try await f.bridge.setExit(nodeName: "london")
+      }
+      for _ in 0..<10 where pendingStatusReply == nil {
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 5_000_000)
+      }
+      XCTAssertNotNil(pendingStatusReply)
+
+      try await f.bridge.stop()
+      f.session.status = .disconnected
+      f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
+      let eventCountAfterStop = f.events.count
+
+      pendingStatusReply?(try? JSONEncoder().encode(
+        TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "all")
+      ))
+
+      do {
+        _ = try await task.value
+        XCTFail("Expected set_exit_failed")
+      } catch let err as VpnBridgeError {
+        XCTAssertEqual(err.code, "set_exit_failed")
+        XCTAssertEqual(err.message, "switch failed")
+      }
+
+      let snap = f.bridge.snapshot(status: .disconnected, profileInstalled: true)
+      XCTAssertNil(snap.exitNode)
+      XCTAssertEqual(snap.exitStatus, "")
+      XCTAssertEqual(f.events.count, eventCountAfterStop)
+    }
+
+    // C. setExit failing while session is .connecting (not .connected) skips .status IPC
+    // and rethrows original error without mutating state or pushing a snapshot.
+    do {
+      let f = BridgeFixture(status: .connecting)
+      f.session.ipcHandler = { _, reply in
+        reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "not ready")))
+      }
+      do {
+        _ = try await f.bridge.setExit(nodeName: "london")
+        XCTFail("Expected set_exit_failed")
+      } catch let err as VpnBridgeError {
+        XCTAssertEqual(err.code, "set_exit_failed")
+        XCTAssertEqual(err.message, "not ready")
+      }
+      XCTAssertEqual(f.session.sentRequests.map(\.cmd), [.setExit])
+      XCTAssertTrue(f.events.isEmpty)
     }
   }
 
