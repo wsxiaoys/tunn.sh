@@ -101,6 +101,7 @@ type Config struct {
 	sessionCloseGrace      time.Duration
 	sshUnauthIdleTimeout   time.Duration
 	sshKeylessMaxLifetime  time.Duration
+	sshUnknownMaxLifetime  time.Duration
 	sshMaxUnauthConns      int
 }
 
@@ -167,6 +168,7 @@ type Server struct {
 	sessionCloseGrace      time.Duration
 	sshUnauthIdleTimeout   time.Duration
 	sshKeylessMaxLifetime  time.Duration
+	sshUnknownMaxLifetime  time.Duration
 	proxyProtocol          bool
 	sshLimiter             *sshConnLimiter
 	roomCreateLimiter      *roomCreateLimiter
@@ -278,6 +280,7 @@ func New(cfg Config) (*Server, error) {
 	s.sessionCloseGrace = cfg.sessionCloseGrace
 	s.sshUnauthIdleTimeout = cfg.sshUnauthIdleTimeout
 	s.sshKeylessMaxLifetime = cfg.sshKeylessMaxLifetime
+	s.sshUnknownMaxLifetime = cfg.sshUnknownMaxLifetime
 	if cfg.exposeSessionForwardWait > 0 {
 		s.exposeSessionForwardWait.Store(int64(cfg.exposeSessionForwardWait))
 	}

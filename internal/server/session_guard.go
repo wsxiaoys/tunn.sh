@@ -26,9 +26,10 @@ const (
 	// session channel.
 	maxSessionSignalQueue = 16
 
-	// Per-*gossh.ServerConn concurrent "session" channel caps. Keyless
-	// connections get a tight limit; keyed connections get a generous limit to
-	// preserve OpenSSH ControlMaster, sftp, and parallel CLI workflows.
+	// Per-*gossh.ServerConn concurrent "session" channel caps. Keyless and
+	// unpromoted unknown-key connections get a tight limit; known (or promoted)
+	// keyed connections get a generous limit to preserve OpenSSH ControlMaster,
+	// sftp, and parallel CLI workflows.
 	maxKeylessSessionsPerConn = 8
 	maxKeyedSessionsPerConn   = 64
 
@@ -69,6 +70,14 @@ const (
 	// connections (every keyless command returns an immediate bootstrap or
 	// error response).
 	defaultKeylessMaxLifetime = 60 * time.Second
+
+	// defaultUnknownKeyMaxLifetime enforces a hard ceiling on unpromoted
+	// unknown-key SSH connections so an unauthenticated throwaway key cannot
+	// pin an unauth connection slot indefinitely (e.g. via a zero-window
+	// channel stall). Legitimate room creation/enrollment promotes the
+	// connection to known (canceling this timer), and verified pending invite
+	// claims extend it.
+	defaultUnknownKeyMaxLifetime = 60 * time.Second
 )
 
 var errUnauthCapReached = errors.New("too many unauthenticated connections")
@@ -110,6 +119,7 @@ type sshConnGuard struct {
 	idleTimer         *time.Timer
 	idleGen           uint64
 	maxLifetimeTimer  *time.Timer
+	maxLifetimeGen    uint64
 }
 
 func newSSHConnGuard(s *Server, conn net.Conn) *sshConnGuard {
@@ -208,9 +218,7 @@ func (g *sshConnGuard) armKeyless() bool {
 	if g.activeChannels == 0 {
 		g.armIdleTimerLocked()
 	}
-	if maxLife := g.server.keylessMaxLifetime(); maxLife > 0 {
-		g.maxLifetimeTimer = time.AfterFunc(maxLife, g.onMaxLifetime)
-	}
+	g.armMaxLifetimeLocked(g.server.keylessMaxLifetime())
 	g.mu.Unlock()
 	return true
 }
@@ -249,8 +257,45 @@ func (g *sshConnGuard) armUnknownKey(key string) bool {
 	if g.activeChannels == 0 {
 		g.armIdleTimerLocked()
 	}
+	g.armMaxLifetimeLocked(g.server.unknownKeyMaxLifetime())
 	g.mu.Unlock()
 	return true
+}
+
+func (g *sshConnGuard) isKnown() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.authKind == connAuthKnown
+}
+
+func (g *sshConnGuard) armMaxLifetimeLocked(d time.Duration) {
+	if g.done || d <= 0 || (g.authKind != connAuthKeyless && g.authKind != connAuthUnknown) {
+		return
+	}
+	if g.maxLifetimeTimer != nil {
+		g.maxLifetimeTimer.Stop()
+		g.maxLifetimeTimer = nil
+	}
+	g.maxLifetimeGen++
+	gen := g.maxLifetimeGen
+	g.maxLifetimeTimer = time.AfterFunc(d, func() {
+		g.onMaxLifetime(gen)
+	})
+}
+
+func (g *sshConnGuard) extendMaxLifetime(d time.Duration) {
+	if g == nil || d <= 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.done || g.authKind != connAuthUnknown {
+		return
+	}
+	g.armMaxLifetimeLocked(d)
 }
 
 func (g *sshConnGuard) promoteToKnown() {
@@ -267,6 +312,11 @@ func (g *sshConnGuard) promoteToKnown() {
 	if g.idleTimer != nil {
 		g.idleTimer.Stop()
 		g.idleTimer = nil
+	}
+	g.maxLifetimeGen++
+	if g.maxLifetimeTimer != nil {
+		g.maxLifetimeTimer.Stop()
+		g.maxLifetimeTimer = nil
 	}
 	releaseSlot := g.unauthSlotHeld
 	g.unauthSlotHeld = false
@@ -322,9 +372,26 @@ func (g *sshConnGuard) onIdleTimeout(gen uint64) {
 	}
 }
 
-func (g *sshConnGuard) onMaxLifetime() {
+func (g *sshConnGuard) onMaxLifetime(gen uint64) {
 	g.mu.Lock()
-	shouldClose := !g.done && g.authKind == connAuthKeyless
+	if g.done || g.maxLifetimeGen != gen || (g.authKind != connAuthKeyless && g.authKind != connAuthUnknown) {
+		g.mu.Unlock()
+		return
+	}
+	authKind := g.authKind
+	hadChannel := g.hadChannel
+	key := g.key
+	g.mu.Unlock()
+
+	if authKind == connAuthUnknown && hadChannel && key != "" && g.server != nil && g.server.Mesh != nil && g.server.Mesh.Store != nil {
+		if _, ok, err := g.server.Mesh.Store.Lookup(key); err == nil && ok {
+			g.promoteToKnown()
+			return
+		}
+	}
+
+	g.mu.Lock()
+	shouldClose := !g.done && g.maxLifetimeGen == gen && g.authKind != connAuthKnown
 	g.mu.Unlock()
 	if shouldClose {
 		g.closeUnderlying(nil)
@@ -402,6 +469,7 @@ func (g *sshConnGuard) cleanup() {
 		g.idleTimer.Stop()
 		g.idleTimer = nil
 	}
+	g.maxLifetimeGen++
 	if g.maxLifetimeTimer != nil {
 		g.maxLifetimeTimer.Stop()
 		g.maxLifetimeTimer = nil
@@ -1022,7 +1090,10 @@ func (f *filteredSessionNewChannel) pumpRequests(rawReqs <-chan *gossh.Request, 
 func sessionLimitForContext(ctx ssh.Context) int {
 	if ctx != nil {
 		if pk, ok := ctx.Value(ssh.ContextKeyPublicKey).(ssh.PublicKey); ok && pk != nil {
-			return maxKeyedSessionsPerConn
+			guard := connGuardFromContext(ctx)
+			if guard == nil || guard.isKnown() {
+				return maxKeyedSessionsPerConn
+			}
 		}
 	}
 	return maxKeylessSessionsPerConn
@@ -1064,6 +1135,13 @@ func (s *Server) keylessMaxLifetime() time.Duration {
 		return s.sshKeylessMaxLifetime
 	}
 	return defaultKeylessMaxLifetime
+}
+
+func (s *Server) unknownKeyMaxLifetime() time.Duration {
+	if s != nil && s.sshUnknownMaxLifetime > 0 {
+		return s.sshUnknownMaxLifetime
+	}
+	return defaultUnknownKeyMaxLifetime
 }
 
 // handleSessionChannel wraps ssh.DefaultSessionHandler with the per-connection
