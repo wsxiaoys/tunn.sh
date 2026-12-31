@@ -28,7 +28,6 @@ typedef NativeSharedSftpOpener = Future<SftpSession> Function(int sessionId);
 class NativeSshTerminalRepository implements SshTerminalRepository {
   NativeSshTerminalRepository(
     this._backend, {
-    this.resolveRelayHost,
     this.openSharedSftp,
     this.eventSink,
     Pointer<Void>? dartApi,
@@ -40,7 +39,6 @@ class NativeSshTerminalRepository implements SshTerminalRepository {
            connectTimeoutSafetyBuffer ?? const Duration(seconds: 2);
 
   final TunnSshBackend? _backend;
-  final RelayHostResolver? resolveRelayHost;
   final NativeSharedSftpOpener? openSharedSftp;
   final TerminalEventSink? eventSink;
   final Pointer<Void> _dartApi;
@@ -66,7 +64,6 @@ class NativeSshTerminalRepository implements SshTerminalRepository {
     final req = buildSshConnectRequest(
       host,
       mode: 'terminal',
-      resolveRelayHost: resolveRelayHost,
       cols: columns,
       rows: rows,
       initialTabId: initialTabId,

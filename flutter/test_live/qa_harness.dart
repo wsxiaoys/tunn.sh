@@ -11,7 +11,6 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/native/tunn_native_library.dart';
@@ -523,20 +522,9 @@ class QaSessionHarness {
       ),
     );
 
-    RoomTarget? resolve(String id) {
-      if (roomController.isRelayHost(id)) {
-        return roomController.relayHost;
-      }
-      return null;
-    }
-
-    final sftpRepository = NativeSshSftpRepository(
-      nativeLib!.ssh,
-      resolveRelayHost: resolve,
-    );
+    final sftpRepository = NativeSshSftpRepository(nativeLib!.ssh);
     final repository = NativeSshTerminalRepository(
       nativeLib.ssh,
-      resolveRelayHost: resolve,
       openSharedSftp: sftpRepository.openShared,
       eventSink: log.recordTerminalEvent,
       // Observe real-time transport status events pushed by libtunn during

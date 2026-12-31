@@ -17,20 +17,15 @@ import '../../support/core_doubles.dart';
 import '../../support/test_ssh_key.dart';
 
 void main() {
-  const relayTarget = RoomTarget(
-    id: '__room_relay__',
-    name: 'tunn.sh',
-    host: 'relay.example.com',
-    port: 2222,
-    hostKey: testEd25519PublicKeyOpenSsh,
-  );
   const nodeTarget = RoomTarget(
     id: 'node-1',
     name: 'gpu',
     host: 'gpu.tunn',
     port: 22,
     privateKey: testEd25519PrivateKeyPem,
-    bastionHostId: '__room_relay__',
+    relayHost: 'relay.example.com',
+    relayPort: 2222,
+    relayHostKey: testEd25519PublicKeyOpenSsh,
     hostKey: testEd25519PublicKeyOpenSsh,
     roomId: 'calm-otter-42',
   );
@@ -80,7 +75,6 @@ void main() {
       final sftpRepo = NativeSshSftpRepository(backend, dartApi: nullptr);
       final termRepo = NativeSshTerminalRepository(
         backend,
-        resolveRelayHost: (id) => id == relayTarget.id ? relayTarget : null,
         openSharedSftp: sftpRepo.openShared,
         dartApi: nullptr,
         createReceivePort: () {

@@ -6,9 +6,6 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/ssh/ssh_error_formatter.dart';
 
-/// Resolves the relay [RoomTarget] for a node's `bastionHostId`.
-typedef RelayHostResolver = RoomTarget? Function(String id);
-
 /// Request payload serialized to JSON for `tunn_ssh_connect`.
 class TunnSshConnectRequest {
   const TunnSshConnectRequest({
@@ -68,28 +65,20 @@ String formatRelayAddress(String host, int port) {
 }
 
 /// Builds a [TunnSshConnectRequest] for [host] in [mode] (`terminal` or
-/// `sftp`), resolving relay endpoint and pinned relay host key via
-/// [resolveRelayHost] when [host.hasBastion] is true.
+/// `sftp`) using the relay endpoint and pinned host key carried directly on
+/// [host].
 TunnSshConnectRequest buildSshConnectRequest(
   RoomTarget host, {
   required String mode,
-  RelayHostResolver? resolveRelayHost,
   int cols = 80,
   int rows = 24,
   String? initialTabId,
   bool keepSize = false,
 }) {
-  final relayTarget =
-      host.hasBastion ? resolveRelayHost?.call(host.bastionHostId) : null;
-  final relay = relayTarget != null
-      ? formatRelayAddress(relayTarget.host, relayTarget.port)
-      : 'tunn.sh';
-  final relayHostKey = relayTarget?.hostKey.trim() ?? '';
+  final relay = formatRelayAddress(host.relayHost, host.relayPort);
+  final relayHostKey = host.relayHostKey.trim();
   final hostKey = host.hostKey.trim();
-  final hostRoom = host.roomId.trim();
-  final room = hostRoom.isNotEmpty
-      ? hostRoom
-      : (relayTarget?.roomId.trim() ?? '');
+  final room = host.roomId.trim();
   final trimmedTab = initialTabId?.trim() ?? '';
   return TunnSshConnectRequest(
     mode: mode,
@@ -313,6 +302,188 @@ int parseTunnSshSftpOpen(String json) {
     throw const AppFailure('The tunn ssh engine returned no SFTP handle id.');
   }
   return sftpId;
+}
+
+/// Request payload serialized to JSON for `tunn_ssh_sftp_op`.
+sealed class TunnSshSftpOpRequest {
+  const TunnSshSftpOpRequest();
+
+  const factory TunnSshSftpOpRequest.list(String path) =
+      TunnSshSftpListRequest;
+
+  const factory TunnSshSftpOpRequest.stat(String path) =
+      TunnSshSftpStatRequest;
+
+  const factory TunnSshSftpOpRequest.resolve(String path) =
+      TunnSshSftpResolveRequest;
+
+  const factory TunnSshSftpOpRequest.read(String path, {int? maxBytes}) =
+      TunnSshSftpReadRequest;
+
+  const factory TunnSshSftpOpRequest.mkdir(String path) =
+      TunnSshSftpMkdirRequest;
+
+  const factory TunnSshSftpOpRequest.rename({
+    required String from,
+    required String to,
+  }) = TunnSshSftpRenameRequest;
+
+  const factory TunnSshSftpOpRequest.delete(
+    String path, {
+    required bool isDir,
+  }) = TunnSshSftpDeleteRequest;
+
+  Map<String, Object?> toJson();
+
+  String toJsonString() => jsonEncode(toJson());
+}
+
+final class TunnSshSftpListRequest extends TunnSshSftpOpRequest {
+  const TunnSshSftpListRequest(this.path);
+
+  final String path;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+    'op': 'list',
+    'path': path,
+  };
+}
+
+final class TunnSshSftpStatRequest extends TunnSshSftpOpRequest {
+  const TunnSshSftpStatRequest(this.path);
+
+  final String path;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+    'op': 'stat',
+    'path': path,
+  };
+}
+
+final class TunnSshSftpResolveRequest extends TunnSshSftpOpRequest {
+  const TunnSshSftpResolveRequest(this.path);
+
+  final String path;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+    'op': 'resolve',
+    'path': path,
+  };
+}
+
+final class TunnSshSftpReadRequest extends TunnSshSftpOpRequest {
+  const TunnSshSftpReadRequest(this.path, {this.maxBytes});
+
+  final String path;
+  final int? maxBytes;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+    'op': 'read',
+    'path': path,
+    'max_bytes': ?maxBytes,
+  };
+}
+
+final class TunnSshSftpMkdirRequest extends TunnSshSftpOpRequest {
+  const TunnSshSftpMkdirRequest(this.path);
+
+  final String path;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+    'op': 'mkdir',
+    'path': path,
+  };
+}
+
+final class TunnSshSftpRenameRequest extends TunnSshSftpOpRequest {
+  const TunnSshSftpRenameRequest({required this.from, required this.to});
+
+  final String from;
+  final String to;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+    'op': 'rename',
+    'from': from,
+    'to': to,
+  };
+}
+
+final class TunnSshSftpDeleteRequest extends TunnSshSftpOpRequest {
+  const TunnSshSftpDeleteRequest(this.path, {required this.isDir});
+
+  final String path;
+  final bool isDir;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+    'op': 'delete',
+    'path': path,
+    'is_dir': isDir,
+  };
+}
+
+/// Request payload serialized to JSON for `tunn_ssh_sftp_transfer`.
+sealed class TunnSshSftpTransferRequest {
+  const TunnSshSftpTransferRequest({
+    required this.remotePath,
+    required this.localPath,
+  });
+
+  const factory TunnSshSftpTransferRequest.downloadToFile({
+    required String remotePath,
+    required String localPath,
+    int? maxBytes,
+  }) = TunnSshSftpDownloadRequest;
+
+  const factory TunnSshSftpTransferRequest.uploadFromFile({
+    required String remotePath,
+    required String localPath,
+  }) = TunnSshSftpUploadRequest;
+
+  final String remotePath;
+  final String localPath;
+
+  Map<String, Object?> toJson();
+
+  String toJsonString() => jsonEncode(toJson());
+}
+
+final class TunnSshSftpDownloadRequest extends TunnSshSftpTransferRequest {
+  const TunnSshSftpDownloadRequest({
+    required super.remotePath,
+    required super.localPath,
+    this.maxBytes,
+  });
+
+  final int? maxBytes;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+    'op': 'download_to_file',
+    'remote_path': remotePath,
+    'local_path': localPath,
+    'max_bytes': ?maxBytes,
+  };
+}
+
+final class TunnSshSftpUploadRequest extends TunnSshSftpTransferRequest {
+  const TunnSshSftpUploadRequest({
+    required super.remotePath,
+    required super.localPath,
+  });
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+    'op': 'upload_from_file',
+    'remote_path': remotePath,
+    'local_path': localPath,
+  };
 }
 
 /// Parses `tunn_ssh_sftp_op`'s JSON reply, throwing [TunnSshException] on error

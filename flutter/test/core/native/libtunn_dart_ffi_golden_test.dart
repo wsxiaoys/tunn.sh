@@ -183,6 +183,80 @@ void main() {
       }
     });
 
+    test('ssh_sftp_op_requests and ssh_sftp_transfer_request match typed encoders', () {
+      final opRows = _rows(doc, 'ssh_sftp_op_requests');
+      expect(opRows, hasLength(7));
+      for (final row in opRows) {
+        final name = row['name']! as String;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final TunnSshSftpOpRequest req = switch (name) {
+          'list' => TunnSshSftpOpRequest.list(wire['path']! as String),
+          'stat' => TunnSshSftpOpRequest.stat(wire['path']! as String),
+          'resolve' => TunnSshSftpOpRequest.resolve(wire['path']! as String),
+          'read' => TunnSshSftpOpRequest.read(
+            wire['path']! as String,
+            maxBytes: wire['max_bytes'] as int?,
+          ),
+          'mkdir' => TunnSshSftpOpRequest.mkdir(wire['path']! as String),
+          'rename' => TunnSshSftpOpRequest.rename(
+            from: wire['from']! as String,
+            to: wire['to']! as String,
+          ),
+          'delete_dir' => TunnSshSftpOpRequest.delete(
+            wire['path']! as String,
+            isDir: wire['is_dir']! as bool,
+          ),
+          _ => fail('unhandled ssh_sftp_op_requests case: $name'),
+        };
+        expect(req.toJson(), wire, reason: 'ssh_sftp_op_requests/$name');
+        expect(
+          jsonDecode(req.toJsonString()),
+          wire,
+          reason: 'ssh_sftp_op_requests/$name json',
+        );
+      }
+      expect(
+        const TunnSshSftpOpRequest.read('/home/dev/notes.md').toJson(),
+        {'op': 'read', 'path': '/home/dev/notes.md'},
+      );
+
+      final transferRows = _rows(doc, 'ssh_sftp_transfer_request');
+      expect(transferRows, hasLength(2));
+      for (final row in transferRows) {
+        final name = row['name']! as String;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final TunnSshSftpTransferRequest req = switch (name) {
+          'download_to_file' => TunnSshSftpTransferRequest.downloadToFile(
+            remotePath: wire['remote_path']! as String,
+            localPath: wire['local_path']! as String,
+            maxBytes: wire['max_bytes'] as int?,
+          ),
+          'upload_from_file' => TunnSshSftpTransferRequest.uploadFromFile(
+            remotePath: wire['remote_path']! as String,
+            localPath: wire['local_path']! as String,
+          ),
+          _ => fail('unhandled ssh_sftp_transfer_request case: $name'),
+        };
+        expect(req.toJson(), wire, reason: 'ssh_sftp_transfer_request/$name');
+        expect(
+          jsonDecode(req.toJsonString()),
+          wire,
+          reason: 'ssh_sftp_transfer_request/$name json',
+        );
+      }
+      expect(
+        const TunnSshSftpTransferRequest.downloadToFile(
+          remotePath: '/home/dev/report.pdf',
+          localPath: '/tmp/cache/report.pdf',
+        ).toJson(),
+        {
+          'op': 'download_to_file',
+          'remote_path': '/home/dev/report.pdf',
+          'local_path': '/tmp/cache/report.pdf',
+        },
+      );
+    });
+
     test('ssh_exec, ssh_ctrl_open, ssh_sftp_open, ssh_sftp_op_replies, and ssh_sftp_transfer match parsers', () {
       for (final row in _rows(doc, 'ssh_exec')) {
         final expectOk = row['expect_ok']! as bool;

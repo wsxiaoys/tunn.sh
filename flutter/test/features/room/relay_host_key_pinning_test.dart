@@ -154,11 +154,9 @@ void main() {
         await controller.init();
         expect(seen, ['']);
         expect(controller.relay.hostKey, pinnedRelayKey);
-        expect(controller.relayHost.hostKey, pinnedRelayKey);
-        expect(
-          controller.hostFor(controller.room!.nodes.single).hostKey,
-          nodeHostKey,
-        );
+        final nodeTarget = controller.hostFor(controller.room!.nodes.single);
+        expect(nodeTarget.relayHostKey, pinnedRelayKey);
+        expect(nodeTarget.hostKey, nodeHostKey);
 
         await controller.refresh();
         expect(seen, ['', pinnedRelayKey]);

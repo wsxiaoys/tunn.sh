@@ -48,15 +48,15 @@ abstract class SftpSession {
   /// Streams the remote file at [path] directly into [localPath], returning the
   /// total number of bytes written.
   ///
-  /// Throws [SftpDownloadCancelledException] if [isCancelled] returns `true`
-  /// and [SftpFileTooLargeException] if [maxBytes] is exceeded, cleaning up any
-  /// partial file at [localPath].
+  /// Throws [SftpDownloadCancelledException] when [cancel] completes before the
+  /// download finishes and [SftpFileTooLargeException] if [maxBytes] is
+  /// exceeded, cleaning up any partial file at [localPath].
   Future<int> readToFile(
     String path,
     String localPath, {
     int? maxBytes,
     void Function(int bytesRead, int? total)? onProgress,
-    bool Function()? isCancelled,
+    Future<void>? cancel,
   });
 
   Future<void> write(

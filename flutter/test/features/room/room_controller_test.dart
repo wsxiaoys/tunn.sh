@@ -176,7 +176,7 @@ void main() {
       expect(c.status, RoomStatus.needsSetup);
     });
 
-    test('relay failure surfaces error message and RoomTarget builders populate bastion, shell, platform, and relayHost', () async {
+    test('relay failure surfaces error message and hostFor populates relay metadata, shell, and platform', () async {
       final errCtrl = build(
         InMemoryRoomRepository(paired: true),
         FakeRoomClient(error: const AppFailure('not in a room')),
@@ -185,7 +185,17 @@ void main() {
       expect(errCtrl.status, RoomStatus.error);
       expect(errCtrl.errorMessage, contains('not in a room'));
 
-      final c = build(InMemoryRoomRepository(paired: true), FakeRoomClient());
+      final c = build(
+        InMemoryRoomRepository(
+          paired: true,
+          relay: const RelayConfig(
+            host: 'relay.example.com',
+            port: 2222,
+            hostKey: 'ssh-ed25519 AAAArelay',
+          ),
+        ),
+        FakeRoomClient(),
+      );
       await c.init();
       final host = c.hostFor(
         const RoomNode(
@@ -196,13 +206,12 @@ void main() {
         ),
       );
       expect(host.endpoint, 'gpu.tunn:22');
-      expect(host.bastionHostId, roomRelayHostId);
+      expect(host.relayHost, 'relay.example.com');
+      expect(host.relayPort, 2222);
+      expect(host.relayHostKey, 'ssh-ed25519 AAAArelay');
       expect(host.privateKey, c.identity!.privateKeyPem);
       expect(host.shell, 'zellij attach -c tunn');
       expect(host.platform, 'darwin/arm64');
-      expect(c.relayHost.endpoint, 'tunn.sh:22');
-      expect(c.isRelayHost(roomRelayHostId), isTrue);
-      expect(c.isRelayHost('other'), isFalse);
     });
   });
 

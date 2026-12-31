@@ -55,7 +55,8 @@ abstract interface class TunnSshBackend {
   });
 
   /// Writes outbound bytes to `tunn.ctrl:0` channel [ctrlId] without blocking.
-  /// Returns `0` on success, `-1` if unknown/closed, or `-2` if buffer full.
+  /// Returns `0` on success or `-1` on error (unknown/closed channel or write
+  /// queue failure).
   int ctrlWrite(int ctrlId, Uint8List data);
 
   /// Closes `tunn.ctrl:0` channel [ctrlId] without blocking. Idempotent.
@@ -156,23 +157,6 @@ class TunnSshLibrary implements TunnSshBackend {
       return null;
     }
   }
-
-  static TunnSshLibrary? tryLoad({
-    String? overridePath,
-    bool? isIOS,
-    bool? isAndroid,
-    DynamicLibrary Function()? processLibrary,
-    DynamicLibrary Function(String path)? openLibrary,
-    Map<String, String>? environment,
-  }) => openTunnDylib(
-    tryBind,
-    overridePath: overridePath,
-    isIOS: isIOS,
-    isAndroid: isAndroid,
-    processLibrary: processLibrary,
-    openLibrary: openLibrary,
-    environment: environment,
-  );
 
   @override
   String connect({

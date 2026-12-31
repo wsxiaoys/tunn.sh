@@ -106,16 +106,16 @@ void _writeDummy(File file, [List<int> bytes = const [0, 1, 2, 3]]) {
 FakeSftpSession _videoSftp(
   String name,
   int size, {
-  Future<int> Function(File file, String localPath, void Function(int, int)? onProgress, bool Function()? isCancelled)?
+  Future<int> Function(File file, String localPath, void Function(int, int)? onProgress, Future<void>? cancel)?
   onDownload,
 }) {
   final path = '/home/dev/$name';
   return FakeSftpSession(
     home: '/home/dev',
     tree: {'/home/dev': [sftpFile(path, name, size: size)]},
-    onReadToFile: (_, localPath, {maxBytes, onProgress, isCancelled}) async {
+    onReadToFile: (_, localPath, {maxBytes, onProgress, cancel}) async {
       final file = File(localPath);
-      if (onDownload != null) return onDownload(file, localPath, onProgress, isCancelled);
+      if (onDownload != null) return onDownload(file, localPath, onProgress, cancel);
       _writeDummy(file, [0, 0, 0, 1]);
       onProgress?.call(size, size);
       return size;
@@ -203,12 +203,14 @@ void main() {
         final sftp = _videoSftp(
           'demo.mp4',
           totalSize,
-          onDownload: (file, localPath, onProgress, isCancelled) async {
+          onDownload: (file, localPath, onProgress, cancel) async {
+            var cancelled = false;
+            unawaited(cancel?.whenComplete(() => cancelled = true));
             downloadedPath = localPath;
             _writeDummy(file);
             onProgress?.call(1200000, totalSize);
             await chunk1Gate.future;
-            if (isCancelled?.call() == true) throw const SftpDownloadCancelledException();
+            if (cancelled) throw const SftpDownloadCancelledException();
             _writeDummy(file, [0, 1, 2, 3, 4, 5, 6, 7]);
             onProgress?.call(totalSize, totalSize);
             await chunk2Gate.future;
@@ -288,14 +290,16 @@ void main() {
         final sftp = _videoSftp(
           'clip.m4v',
           smallSize,
-          onDownload: (file, localPath, onProgress, isCancelled) async {
+          onDownload: (file, localPath, onProgress, cancel) async {
+            var cancelled = false;
+            unawaited(cancel?.whenComplete(() => cancelled = true));
             attempt++;
             _writeDummy(file, [9, 8, 7]);
             if (attempt == 1) {
               firstPath = localPath;
               onProgress?.call(1000000, smallSize);
               await firstAttemptGate.future;
-              if (isCancelled?.call() == true) {
+              if (cancelled) {
                 if (file.existsSync()) file.deleteSync();
                 throw const SftpDownloadCancelledException();
               }
@@ -783,7 +787,7 @@ void main() {
 
       final cancelledPath = '${tempDir.path}/cancelled.txt';
       await expectLater(
-        session.readToFile('/README', cancelledPath, isCancelled: () => true),
+        session.readToFile('/README', cancelledPath, cancel: Future<void>.value()),
         throwsA(isA<SftpDownloadCancelledException>()),
       );
       expect(File(cancelledPath).existsSync(), isFalse);

@@ -23,7 +23,6 @@ const RoomTarget demoRoomTarget = RoomTarget(
   name: 'demo',
   host: 'demo.tunn.sh',
   port: 22,
-  username: 'demo',
 );
 
 /// The README the demo's file tree carries, also printed by the demo terminal's

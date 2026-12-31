@@ -88,7 +88,7 @@ class FakeSftpSession implements SftpSession {
     String localPath, {
     int? maxBytes,
     void Function(int bytesRead, int? total)? onProgress,
-    bool Function()? isCancelled,
+    Future<void>? cancel,
   })?
   onReadToFile;
   final Completer<List<SftpEntry>>? listGate;
@@ -219,7 +219,7 @@ class FakeSftpSession implements SftpSession {
     String localPath, {
     int? maxBytes,
     void Function(int bytesRead, int? total)? onProgress,
-    bool Function()? isCancelled,
+    Future<void>? cancel,
   }) async {
     final custom = onReadToFile;
     if (custom != null) {
@@ -228,14 +228,23 @@ class FakeSftpSession implements SftpSession {
         localPath,
         maxBytes: maxBytes,
         onProgress: onProgress,
-        isCancelled: isCancelled,
+        cancel: cancel,
       );
     }
     if (hangRead) {
       return Completer<int>().future;
     }
-    if (isCancelled?.call() == true) {
-      throw const SftpDownloadCancelledException();
+    if (cancel != null) {
+      var cancelled = false;
+      unawaited(
+        cancel
+            .whenComplete(() => cancelled = true)
+            .catchError((Object _, StackTrace _) {}),
+      );
+      await Future<void>.microtask(() {});
+      if (cancelled) {
+        throw const SftpDownloadCancelledException();
+      }
     }
     final bytes = files[path] ??
         (throwOnMissingFile

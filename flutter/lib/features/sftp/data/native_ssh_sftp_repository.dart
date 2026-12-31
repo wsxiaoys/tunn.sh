@@ -19,7 +19,6 @@ import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 class NativeSshSftpRepository implements SftpRepository {
   NativeSshSftpRepository(
     this._backend, {
-    this.resolveRelayHost,
     Pointer<Void>? dartApi,
     @visibleForTesting ReceivePort Function()? createReceivePort,
     @visibleForTesting Duration? connectTimeoutSafetyBuffer,
@@ -32,7 +31,6 @@ class NativeSshSftpRepository implements SftpRepository {
            tempDirectoryProvider ?? (() => Directory.systemTemp);
 
   final TunnSshBackend? _backend;
-  final RelayHostResolver? resolveRelayHost;
   final Pointer<Void> _dartApi;
   final ReceivePort Function() _createReceivePort;
   final Duration _connectTimeoutSafetyBuffer;
@@ -48,11 +46,7 @@ class NativeSshSftpRepository implements SftpRepository {
       );
     }
 
-    final req = buildSshConnectRequest(
-      host,
-      mode: 'sftp',
-      resolveRelayHost: resolveRelayHost,
-    );
+    final req = buildSshConnectRequest(host, mode: 'sftp');
     if (req.keySpec.trim().isEmpty) {
       throw AppFailure(
         'Could not open files on ${host.host}:${host.port}.',
@@ -204,7 +198,7 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
 
   @override
   Future<List<SftpEntry>> list(String path) async {
-    final reply = await _runOp({'op': 'list', 'path': path});
+    final reply = await _runOp(TunnSshSftpOpRequest.list(path));
     final rawEntries = reply['entries'];
     if (rawEntries is! List) {
       throw const AppFailure('SFTP list returned malformed entries.');
@@ -218,7 +212,7 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
   @override
   Future<SftpEntry?> stat(String path) async {
     try {
-      final reply = await _runOp({'op': 'stat', 'path': path});
+      final reply = await _runOp(TunnSshSftpOpRequest.stat(path));
       final raw = reply['entry'];
       if (raw is! Map) {
         return null;
@@ -236,7 +230,7 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
 
   @override
   Future<String> resolve(String path) async {
-    final reply = await _runOp({'op': 'resolve', 'path': path});
+    final reply = await _runOp(TunnSshSftpOpRequest.resolve(path));
     final resolved = reply['path'];
     if (resolved is! String) {
       throw const AppFailure('SFTP resolve returned malformed path.');
@@ -251,11 +245,9 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
     void Function(int bytesRead, int? total)? onProgress,
   }) async {
     try {
-      final reply = await _runOp(<String, Object?>{
-        'op': 'read',
-        'path': path,
-        'max_bytes': ?maxBytes,
-      });
+      final reply = await _runOp(
+        TunnSshSftpOpRequest.read(path, maxBytes: maxBytes),
+      );
       final b64 = reply['data_b64'];
       if (b64 is! String) {
         throw const AppFailure('SFTP read returned malformed payload.');
@@ -280,21 +272,17 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
     String localPath, {
     int? maxBytes,
     void Function(int bytesRead, int? total)? onProgress,
-    bool Function()? isCancelled,
-  }) async {
-    if (isCancelled?.call() == true) {
-      throw const SftpDownloadCancelledException();
-    }
+    Future<void>? cancel,
+  }) {
     return _runTransfer(
-      request: <String, Object?>{
-        'op': 'download_to_file',
-        'remote_path': path,
-        'local_path': localPath,
-        'max_bytes': ?maxBytes,
-      },
+      request: TunnSshSftpTransferRequest.downloadToFile(
+        remotePath: path,
+        localPath: localPath,
+        maxBytes: maxBytes,
+      ),
       maxBytes: maxBytes,
       onProgress: onProgress,
-      isCancelled: isCancelled,
+      cancel: cancel,
     );
   }
 
@@ -306,11 +294,10 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
     void Function(int bytesSent)? onProgress,
   }) async {
     await _runTransfer(
-      request: <String, Object?>{
-        'op': 'upload_from_file',
-        'remote_path': path,
-        'local_path': localPath,
-      },
+      request: TunnSshSftpTransferRequest.uploadFromFile(
+        remotePath: path,
+        localPath: localPath,
+      ),
       onProgress: onProgress == null
           ? null
           : (bytes, _) => onProgress(bytes),
@@ -361,21 +348,19 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
 
   @override
   Future<void> makeDirectory(String path) async {
-    await _runOp({'op': 'mkdir', 'path': path});
+    await _runOp(TunnSshSftpOpRequest.mkdir(path));
   }
 
   @override
   Future<void> rename(String from, String to) async {
-    await _runOp({'op': 'rename', 'from': from, 'to': to});
+    await _runOp(TunnSshSftpOpRequest.rename(from: from, to: to));
   }
 
   @override
   Future<void> delete(SftpEntry entry) async {
-    await _runOp({
-      'op': 'delete',
-      'path': entry.path,
-      'is_dir': entry.isDirectory,
-    });
+    await _runOp(
+      TunnSshSftpOpRequest.delete(entry.path, isDir: entry.isDirectory),
+    );
   }
 
   @override
@@ -401,7 +386,7 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
     }
   }
 
-  Future<Map<String, Object?>> _runOp(Map<String, Object?> op) async {
+  Future<Map<String, Object?>> _runOp(TunnSshSftpOpRequest request) async {
     if (_closed) {
       throw const TunnSshException(
         code: 'session_closed',
@@ -411,16 +396,16 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
     final raw = await sshSftpOpOffUiThread(
       _backend,
       sftpId: _sftpId,
-      opJson: jsonEncode(op),
+      opJson: request.toJsonString(),
     );
     return parseTunnSshSftpOp(raw);
   }
 
   Future<int> _runTransfer({
-    required Map<String, Object?> request,
+    required TunnSshSftpTransferRequest request,
     int? maxBytes,
     void Function(int bytes, int? total)? onProgress,
-    bool Function()? isCancelled,
+    Future<void>? cancel,
   }) async {
     if (_closed) {
       throw const TunnSshException(
@@ -431,16 +416,16 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
     final progressPort = _createReceivePort();
     final completer = Completer<int>();
     int? transferId;
+    var finished = false;
     var cancelSent = false;
-    Timer? cancelPollTimer;
     StreamSubscription<dynamic>? sub;
 
-    void maybeCancel() {
-      if (cancelSent || transferId == null) return;
-      if (isCancelled?.call() == true) {
-        cancelSent = true;
-        _backend.sftpCancel(transferId);
-      }
+    void triggerCancel(int id) {
+      if (finished || cancelSent) return;
+      cancelSent = true;
+      try {
+        _backend.sftpCancel(id);
+      } catch (_) {}
     }
 
     sub = progressPort.listen((message) {
@@ -448,7 +433,6 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
       final event = parseTunnSshSftpTransferEvent(message);
       switch (event) {
         case TunnSshSftpTransferProgressEvent(:final bytes, :final total):
-          maybeCancel();
           onProgress?.call(bytes, total);
         case TunnSshSftpTransferDoneEvent(:final bytes):
           completer.complete(bytes);
@@ -485,26 +469,25 @@ class NativeSshSftpSession implements LocalFileUploadSftpSession {
     try {
       final reply = _backend.sftpTransfer(
         sftpId: _sftpId,
-        requestJson: jsonEncode(request),
+        requestJson: request.toJsonString(),
         progressPort: progressPort.sendPort.nativePort,
         dartApi: _dartApi,
       );
-      transferId = parseTunnSshSftpTransferStart(reply);
-      _activeTransfers.add(transferId);
+      final id = parseTunnSshSftpTransferStart(reply);
+      transferId = id;
+      _activeTransfers.add(id);
 
-      if (isCancelled != null) {
-        maybeCancel();
-        if (!cancelSent) {
-          cancelPollTimer = Timer.periodic(
-            const Duration(milliseconds: 50),
-            (_) => maybeCancel(),
-          );
-        }
+      if (cancel != null) {
+        unawaited(
+          cancel
+              .whenComplete(() => triggerCancel(id))
+              .catchError((Object _, StackTrace _) {}),
+        );
       }
 
       return await completer.future;
     } finally {
-      cancelPollTimer?.cancel();
+      finished = true;
       if (transferId != null) {
         _activeTransfers.remove(transferId);
       }
