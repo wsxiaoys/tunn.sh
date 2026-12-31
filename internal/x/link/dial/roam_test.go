@@ -294,23 +294,25 @@ func TestNonBlockingProbeNowOnUDPBlackhole(t *testing.T) {
 }
 
 // TestCancelStaleRedialOnNewRoamEpoch verifies O2: when redialWithReason is
-// stuck on a dead network (either in learn(dctx) or in raceRedial(dctx, p)),
-// an offline transition (ev.fp == "") does NOT cancel it, whereas a new
-// non-empty roamEpoch immediately cancels dctx so resume.Client.Run wakes
-// without waiting for backoff and succeeds on the new network with a fresh UDP
-// socket.
+// stuck on a dead network (in fastRedial(dctx), learn(dctx), or
+// raceRedial(dctx, p)), an offline transition (ev.fp == "") does NOT cancel
+// it, whereas a new non-empty roamEpoch immediately cancels dctx so
+// resume.Client.Run wakes without waiting for backoff and succeeds on the new
+// network with a fresh UDP socket.
 func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 	t.Parallel()
 
-	for _, stuckIn := range []string{"learn", "raceRedial"} {
+	for _, stuckIn := range []string{"fastRedial", "learn", "raceRedial"} {
 		t.Run(stuckIn, func(t *testing.T) {
 			t.Parallel()
 			var (
-				learnCalls   atomic.Int32
-				stuckCancel  atomic.Bool
-				stuckCtx     atomic.Pointer[context.Context]
-				enteredStuck = make(chan struct{}, 2)
-				allowGood    atomic.Bool
+				learnCalls      atomic.Int32
+				redialArmed     atomic.Bool
+				stuckCtx        atomic.Pointer[context.Context]
+				enteredStuck    = make(chan struct{}, 2)
+				stuckCancelled  = make(chan struct{})
+				stuckCancelOnce sync.Once
+				allowGood       atomic.Bool
 			)
 
 			h := startRoamRun(t, roamRunOpts{
@@ -332,7 +334,7 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 							default:
 							}
 							<-ctx.Done()
-							stuckCancel.Store(true)
+							stuckCancelOnce.Do(func() { close(stuckCancelled) })
 							return peer{}, ctx.Err()
 						}
 						// stuckIn == "raceRedial": return an unreachable candidate so
@@ -344,7 +346,15 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 						}, nil
 					}
 					cfg.startRelayFn = func(ctx context.Context, _ chan<- *winner) {
-						if stuckIn == "raceRedial" && !allowGood.Load() {
+						// Check redialArmed before ctx.Err(): the initial Dial's raceCtx is
+						// cancelled before Dial returns (and therefore before redialArmed is
+						// set), so any initial-Dial escalation goroutine that fired past
+						// HeadStart under load sees !redialArmed or ctx.Err() != nil and
+						// exits without latching stuckCtx / enteredStuck.
+						if !redialArmed.Load() || ctx.Err() != nil || allowGood.Load() {
+							return
+						}
+						if stuckIn == "fastRedial" || (stuckIn == "raceRedial" && learnCalls.Load() >= 2) {
 							c := ctx
 							stuckCtx.Store(&c)
 							select {
@@ -352,7 +362,7 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 							default:
 							}
 							<-ctx.Done()
-							stuckCancel.Store(true)
+							stuckCancelOnce.Do(func() { close(stuckCancelled) })
 							return
 						}
 					}
@@ -362,14 +372,23 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 			h.writeAndWait(t, "init\n", 6*time.Second)
 			h.waitSubscribed(t)
 
-			// Drop the live direct connection so resume.Client enters redialWithReason
+			// Arm the stuck hooks only after the initial connection is live, then
+			// drop the direct connection so resume.Client enters redialWithReason
 			// and blocks on the dead network.
+			redialArmed.Store(true)
 			h.closeNodeConns()
 
 			select {
 			case <-enteredStuck:
 			case <-time.After(4 * time.Second):
 				t.Fatalf("timed out waiting for redialWithReason to enter stuck %s", stuckIn)
+			}
+			wantLearns := int32(2)
+			if stuckIn == "fastRedial" {
+				wantLearns = 1
+			}
+			if got := learnCalls.Load(); got != wantLearns {
+				t.Fatalf("learnCalls on entering stuck %s = %d, want %d", stuckIn, got, wantLearns)
 			}
 
 			socksBeforeRoam := h.sockNum.Load()
@@ -384,11 +403,17 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 			}
 			// handleRoamEvent cancels redial synchronously before signaling roamHandled,
 			// so checking the stuck redial context directly is deterministic.
-			if pctx := stuckCtx.Load(); pctx != nil && (*pctx).Err() != nil {
-				t.Fatalf("offline transition (fp == \"\") unexpectedly cancelled redial context in %s: %v", stuckIn, (*pctx).Err())
+			if pctx := stuckCtx.Load(); pctx == nil || (*pctx).Err() != nil {
+				var err error
+				if pctx != nil {
+					err = (*pctx).Err()
+				}
+				t.Fatalf("offline transition (fp == \"\") unexpectedly cancelled redial context in %s: %v", stuckIn, err)
 			}
-			if stuckCancel.Load() {
+			select {
+			case <-stuckCancelled:
 				t.Fatalf("offline transition (fp == \"\") unexpectedly cancelled redial in %s", stuckIn)
+			default:
 			}
 
 			// New non-empty roamEpoch must immediately cancel the stale redial,
@@ -404,7 +429,9 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 			}
 
 			h.writeAndWait(t, "recovered\n", 4*time.Second)
-			if !stuckCancel.Load() {
+			select {
+			case <-stuckCancelled:
+			case <-time.After(2 * time.Second):
 				t.Fatalf("stale redial in %s was not cancelled by new roamEpoch", stuckIn)
 			}
 			if got := h.sockNum.Load(); got <= socksBeforeRoam {
