@@ -110,6 +110,50 @@ func (s *Server) wakeOffline(ctx context.Context, callerKey, host string) (*mesh
 	return s.Mesh.Resolve(callerKey, host)
 }
 
+// openStreamWithStaleWake opens a stream of kind (with optional pipelined
+// payload) to the already-resolved target t, bounding each open attempt with
+// openTimeout when openTimeout > 0. If requireServes is non-empty, t must
+// advertise that stream kind before the initial open and again after a
+// stale-lease re-resolve. When the initial open fails with mesh.ErrOffline
+// (for example after an inter-edge splice hit a stale lease), it attempts one
+// wake using the outer ctx (not the per-attempt open timeout), re-resolves
+// host for caller, and retries once with a fresh openTimeout.
+func (s *Server) openStreamWithStaleWake(ctx context.Context, caller, host string, t *mesh.Target, kind string, payload []byte, requireServes string, openTimeout time.Duration) (*mesh.Target, *mesh.Stream, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if requireServes != "" && !t.Serves(requireServes) {
+		return nil, nil, mesh.Unsupported(requireServes)
+	}
+	open := func(target *mesh.Target) (*mesh.Stream, error) {
+		if openTimeout > 0 {
+			openCtx, cancel := context.WithTimeout(ctx, openTimeout)
+			defer cancel()
+			return s.Mesh.OpenWithPayload(openCtx, target, kind, payload)
+		}
+		return s.Mesh.OpenWithPayload(ctx, target, kind, payload)
+	}
+	st, err := open(t)
+	if err != nil && errors.Is(err, mesh.ErrOffline) {
+		stale := t.LeaseEpoch()
+		if werr := s.wakeIfOffline(ctx, caller, host, err, stale, stale != ""); werr != nil {
+			return nil, nil, werr
+		}
+		t, err = s.Mesh.Resolve(caller, host)
+		if err != nil {
+			return nil, nil, err
+		}
+		if requireServes != "" && !t.Serves(requireServes) {
+			return nil, nil, mesh.Unsupported(requireServes)
+		}
+		st, err = open(t)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return t, st, nil
+}
+
 func (s *Server) runWake(roomID string, nodeKey, nodeName, upstreamKey, upstreamTarget string, upstream *ExecUpstream, baseline string, hasBaseline bool) error {
 	baseCtx := s.lifecycleContext()
 	if err := baseCtx.Err(); err != nil {

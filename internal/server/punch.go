@@ -6,7 +6,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
 )
 
@@ -21,6 +20,9 @@ var punchTimeout = 5 * time.Second
 // reqLine — the signaling stays opaque end to end. Every failure (unknown,
 // offline or denied target, an old node, or a timeout) is returned as an error.
 func (s *Server) punchExchange(ctx context.Context, key, arg string, reqLine []byte) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	_, host, err := resolveTarget(arg)
 	if err != nil {
 		s.metrics.IncSignal("punch", signalErrorResult(err))
@@ -31,37 +33,7 @@ func (s *Server) punchExchange(ctx context.Context, key, arg string, reqLine []b
 		s.metrics.IncSignal("punch", signalErrorResult(err))
 		return nil, err
 	}
-	if !t.Serves(proto.StreamPunch) {
-		err := mesh.Unsupported(proto.StreamPunch)
-		s.metrics.IncSignal("punch", signalErrorResult(err))
-		return nil, err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	openCtx, cancelOpen := context.WithTimeout(ctx, punchTimeout)
-	stream, err := s.Mesh.OpenWithPayload(openCtx, t, proto.StreamPunch, reqLine)
-	cancelOpen()
-	if err != nil && errors.Is(err, mesh.ErrOffline) {
-		stale := t.LeaseEpoch()
-		if werr := s.wakeIfOffline(ctx, key, host, err, stale, stale != ""); werr != nil {
-			s.metrics.IncSignal("punch", signalErrorResult(werr))
-			return nil, werr
-		}
-		t, err = s.Mesh.Resolve(key, host)
-		if err != nil {
-			s.metrics.IncSignal("punch", signalErrorResult(err))
-			return nil, err
-		}
-		if !t.Serves(proto.StreamPunch) {
-			err := mesh.Unsupported(proto.StreamPunch)
-			s.metrics.IncSignal("punch", signalErrorResult(err))
-			return nil, err
-		}
-		retryCtx, cancelRetry := context.WithTimeout(ctx, punchTimeout)
-		stream, err = s.Mesh.OpenWithPayload(retryCtx, t, proto.StreamPunch, reqLine)
-		cancelRetry()
-	}
+	_, stream, err := s.openStreamWithStaleWake(ctx, key, host, t, proto.StreamPunch, reqLine, proto.StreamPunch, punchTimeout)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			s.metrics.IncSignal("punch", "timeout")

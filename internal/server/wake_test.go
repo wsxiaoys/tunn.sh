@@ -1037,6 +1037,145 @@ func TestWakeStaleLeaseInterEdgeSplice(t *testing.T) {
 			t.Fatalf("b.InterEdge.Streams() = %d, want 2", got)
 		}
 	})
+
+	t.Run("relay_exceeds_open_timeout", func(t *testing.T) {
+		const (
+			openRelayTimeout = 200 * time.Millisecond
+			wakeDelay        = 350 * time.Millisecond
+			ackDelay         = 40 * time.Millisecond
+		)
+		ctrls := make(chan link.RelayControl, 4)
+		var (
+			f         *staleLeaseFixture
+			mu        sync.Mutex
+			calls     int
+			gotReq    execRequest
+			attachErr error
+			attached  []*yamux.Session
+			wg        sync.WaitGroup
+		)
+		f = newStaleLeaseFixture(t, "now", func(w http.ResponseWriter, r *http.Request) {
+			var req execRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			calls++
+			gotReq = req
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "waking\n")
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				time.Sleep(wakeDelay)
+				sess, err := connectNodeErr(f.b, f.nodeKey, proto.Msg{
+					Platform: "linux/amd64", HostKey: fakeNodeHostKey,
+					Streams: []string{proto.StreamSSH, proto.StreamRelay},
+				})
+				if err == nil {
+					serveRelayNodeHook(sess, ctrls, ackAfter(ackDelay))
+				}
+				mu.Lock()
+				if err != nil {
+					attachErr = err
+				} else {
+					attached = append(attached, sess)
+				}
+				mu.Unlock()
+			}()
+		})
+		t.Cleanup(func() {
+			wg.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			for _, sess := range attached {
+				_ = sess.Close()
+			}
+		})
+		f.a.wakeTimeout = 5 * time.Second
+		f.plantStaleLease(t, f.nodeKey, []string{proto.StreamSSH, proto.StreamRelay})
+
+		tg, err := f.a.Mesh.Resolve(f.adminKey, f.nodeName)
+		if err != nil {
+			t.Fatalf("Resolve stale target: %v", err)
+		}
+		start := time.Now()
+		st, err := f.a.openRelay(t.Context(), f.adminKey, f.nodeName, tg, link.RelayControl{
+			Role: "relay", VNI: 77, TokenA: "tokA", TokenB: "tokB",
+		}, openRelayTimeout)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("openRelay over stale lease (wakeDelay=%v > timeout=%v): %v", wakeDelay, openRelayTimeout, err)
+		}
+		st.Close()
+		if elapsed < wakeDelay {
+			t.Fatalf("openRelay elapsed = %v, want >= %v", elapsed, wakeDelay)
+		}
+		if c := mustRecvRelayCtrl(t, ctrls, "relay control"); c.Role != "relay" || c.VNI != 77 || c.TokenA != "tokA" || c.TokenB != "tokB" {
+			t.Fatalf("relay control = %+v", c)
+		}
+		mu.Lock()
+		aErr, gotCalls, args := attachErr, calls, gotReq.Args
+		mu.Unlock()
+		if aErr != nil || gotCalls != 1 || len(args) != 2 || args[0] != "touch" || args[1] != f.nodeName {
+			t.Fatalf("wake capture = (attachErr=%v calls=%d args=%v)", aErr, gotCalls, args)
+		}
+		if got := f.b.InterEdge.Streams(); got != 2 {
+			t.Fatalf("b.InterEdge.Streams() = %d, want 2", got)
+		}
+	})
+
+	t.Run("relay_recheck_serves_after_wake", func(t *testing.T) {
+		ctrls := make(chan link.RelayControl, 4)
+		var f *staleLeaseFixture
+		cap, handler := newWakeAttachHandler(t, func() *Server { return f.b }, func() string { return f.nodeKey }, []string{proto.StreamSSH, proto.StreamPunch}, func(sess *yamux.Session) {
+			serveRelayNode(sess, ctrls)
+		})
+		f = newStaleLeaseFixture(t, "now", handler)
+		f.plantStaleLease(t, f.nodeKey, []string{proto.StreamSSH, proto.StreamRelay})
+
+		tg, err := f.a.Mesh.Resolve(f.adminKey, f.nodeName)
+		if err != nil || !tg.Serves(proto.StreamRelay) {
+			t.Fatalf("Resolve stale target = (%+v, %v), want Serves(StreamRelay)", tg, err)
+		}
+		st, err := f.a.openRelay(t.Context(), f.adminKey, f.nodeName, tg, link.RelayControl{
+			Role: "relay", VNI: 88, TokenA: "tokA", TokenB: "tokB",
+		}, time.Second)
+		if !errors.Is(err, mesh.ErrUnsupported) {
+			if st != nil {
+				st.Close()
+			}
+			t.Fatalf("openRelay(Role=relay) after wake without StreamRelay = %v, want mesh.ErrUnsupported", err)
+		}
+		cap.mu.Lock()
+		aErr, calls := cap.attachErr, cap.calls
+		cap.mu.Unlock()
+		if aErr != nil || calls != 1 {
+			t.Fatalf("wake capture = (attachErr=%v calls=%d), want (nil, 1)", aErr, calls)
+		}
+		if got := f.b.InterEdge.Streams(); got != 1 {
+			t.Fatalf("b.InterEdge.Streams() = %d, want 1", got)
+		}
+		select {
+		case c := <-ctrls:
+			t.Fatalf("node received control despite post-wake Role=relay guard: %+v", c)
+		default:
+		}
+
+		tg2, err := f.a.Mesh.Resolve(f.adminKey, f.nodeName)
+		if err != nil {
+			t.Fatalf("Resolve post-wake target: %v", err)
+		}
+		st, err = f.a.openRelay(t.Context(), f.adminKey, f.nodeName, tg2, link.RelayControl{
+			Role: "target", VNI: 88, Token: "tokB", PunchToken: "punch88",
+		}, time.Second)
+		if err != nil {
+			t.Fatalf("openRelay(Role=target) after wake without StreamRelay: %v", err)
+		}
+		st.Close()
+		if c := mustRecvRelayCtrl(t, ctrls, "target control"); c.Role != "target" || c.VNI != 88 || c.Token != "tokB" || c.PunchToken != "punch88" {
+			t.Fatalf("target control = %+v", c)
+		}
+	})
 }
 
 func TestWakeStaleLeaseNonWakeableAnd501(t *testing.T) {
