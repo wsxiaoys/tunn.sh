@@ -154,7 +154,7 @@ class _NetworkDiagnosticsPageState extends State<NetworkDiagnosticsPage> {
       _netcheckError = null;
     });
     try {
-      final result = await widget.netcheckProbe.run(_controller.relayHost.host);
+      final result = await widget.netcheckProbe.run(_controller.relay.host.trim());
       if (generation != _netcheckGeneration) return;
       _setState(() {
         _netcheck = result;

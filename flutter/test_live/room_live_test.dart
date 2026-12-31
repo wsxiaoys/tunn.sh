@@ -122,13 +122,6 @@ void main() {
     nodeHost = controller.hostFor(liveNode);
   });
 
-  RoomTarget? resolve(String id) {
-    if (controller.isRelayHost(id)) {
-      return controller.relayHost;
-    }
-    return null;
-  }
-
   test('the embedded engine lists the room and its nodes', () async {
     final info = await NativeRoomClient().fetchRoom(
       relay: relay,
@@ -151,10 +144,7 @@ void main() {
 
   test('opens a two-hop terminal session and runs a command', () async {
     final nativeLib = TunnNativeLibrary.tryLoad();
-    final repository = NativeSshTerminalRepository(
-      nativeLib?.ssh,
-      resolveRelayHost: resolve,
-    );
+    final repository = NativeSshTerminalRepository(nativeLib?.ssh);
     final marker = 'TUNN_E2E_OK_${DateTime.now().millisecondsSinceEpoch}';
     final session = await repository.connect(nodeHost, columns: 80, rows: 24);
     final buffer = StringBuffer();
@@ -178,10 +168,7 @@ void main() {
 
   test('opens an SFTP session and lists the home directory', () async {
     final nativeLib = TunnNativeLibrary.tryLoad();
-    final repository = NativeSshSftpRepository(
-      nativeLib?.ssh,
-      resolveRelayHost: resolve,
-    );
+    final repository = NativeSshSftpRepository(nativeLib?.ssh);
     final session = await repository.connect(nodeHost);
     try {
       final home = await session.resolve('.');

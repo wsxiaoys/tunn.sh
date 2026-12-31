@@ -18,20 +18,15 @@ import '../../support/core_doubles.dart';
 import '../../support/test_ssh_key.dart';
 
 void main() {
-  const relayTarget = RoomTarget(
-    id: '__room_relay__',
-    name: 'tunn.sh',
-    host: 'relay.example.com',
-    port: 2222,
-    hostKey: testEd25519PublicKeyOpenSsh,
-  );
   const nodeTarget = RoomTarget(
     id: 'node-1',
     name: 'workstation-a',
     host: 'workstation-a.tunn',
     port: 22,
     privateKey: testEd25519PrivateKeyPem,
-    bastionHostId: '__room_relay__',
+    relayHost: 'relay.example.com',
+    relayPort: 2222,
+    relayHostKey: testEd25519PublicKeyOpenSsh,
     hostKey: testEd25519PublicKeyOpenSsh,
     roomId: 'calm-otter-42',
   );
@@ -49,7 +44,6 @@ void main() {
       );
       final repo = NativeSshSftpRepository(
         backend,
-        resolveRelayHost: (id) => id == relayTarget.id ? relayTarget : null,
         dartApi: nullptr,
         createReceivePort: () => port = ReceivePort(),
       );
@@ -305,7 +299,7 @@ void main() {
               progressPort.sendPort.send(
                 '{"event":"error","code":"too_large","error":"too big","bytes_read":300,"max_bytes":256}',
               );
-            } else if (mode == 'cancel') {
+            } else if (mode == 'cancel_mid') {
               progressPort.sendPort.send('{"event":"progress","bytes":50,"total":200}');
             }
           });
@@ -328,16 +322,23 @@ void main() {
       addTearDown(session.close);
 
       final progress = <(int, int?)>[];
+      final lateCancel = Completer<void>();
       final bytes = await session.readToFile(
         '/remote.bin',
         '/tmp/local.bin',
         maxBytes: 1024,
         onProgress: (b, t) => progress.add((b, t)),
+        cancel: lateCancel.future,
       );
       expect(bytes, 200);
       expect(progress, [(100, 200)]);
       expect(backend.sftpTransfers.last.request['op'], 'download_to_file');
       expect(backend.sftpTransfers.last.request['max_bytes'], 1024);
+
+      // Completing cancel after transfer finishes must not call sftpCancel.
+      lateCancel.complete();
+      await pumpEventQueue();
+      expect(backend.sftpCancels, isEmpty);
 
       mode = 'too_large';
       await expectLater(
@@ -349,18 +350,34 @@ void main() {
         ),
       );
 
-      mode = 'cancel';
-      var cancelled = false;
+      // Mid-transfer cancel invokes sftpCancel immediately.
+      mode = 'cancel_mid';
+      final midCancel = Completer<void>();
       await expectLater(
         session.readToFile(
           '/slow.bin',
           '/tmp/slow.bin',
-          onProgress: (_, _) => cancelled = true,
-          isCancelled: () => cancelled,
+          onProgress: (_, _) {
+            if (!midCancel.isCompleted) midCancel.complete();
+          },
+          cancel: midCancel.future,
         ),
         throwsA(isA<SftpDownloadCancelledException>()),
       );
-      expect(backend.sftpCancels, contains(3));
+      expect(backend.sftpCancels, [3]);
+
+      // Pre-cancelled Future invokes sftpCancel immediately without waiting for progress.
+      mode = 'cancel_pre';
+      final preCancel = Completer<void>()..complete();
+      await expectLater(
+        session.readToFile(
+          '/already-cancelled.bin',
+          '/tmp/already-cancelled.bin',
+          cancel: preCancel.future,
+        ),
+        throwsA(isA<SftpDownloadCancelledException>()),
+      );
+      expect(backend.sftpCancels, [3, 4]);
     });
 
     test('writeFile uploads local path zero-copy; write spills non-local stream to temp file and cleans up', () async {

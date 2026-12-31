@@ -13,11 +13,6 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
 
-/// The relay is the bastion every node session hops through. It is a real
-/// [RoomTarget] so the existing bastion machinery (`SshClientFactory` →
-/// `forwardLocal`) drives the two-hop connection unchanged.
-const String roomRelayHostId = 'tunn.room.relay';
-
 enum RoomStatus { loading, needsSetup, connecting, ready, error }
 
 /// Where a pairing-link onboarding stands.
@@ -122,32 +117,8 @@ class RoomController extends ChangeNotifier {
       _relay.hostKey.trim().isNotEmpty &&
       isRelayHostKeyMismatchError(_errorMessage);
 
-  /// The bastion every node session hops through.
-  RoomTarget get relayHost {
-    final identity = _identity;
-    final isHw = identity?.isHardwareBacked ?? false;
-    return RoomTarget(
-      id: roomRelayHostId,
-      name: _relay.host.trim(),
-      host: _relay.host.trim(),
-      port: _relay.port,
-      privateKey: isHw ? '' : (identity?.privateKeyPem ?? ''),
-      hardwareKeyId: isHw ? identity!.hardwareKeyId!.trim() : '',
-      hardwarePublicKeyOpenSsh: isHw ? identity!.publicKeyOpenSsh.trim() : '',
-      hostKey: _relay.hostKey,
-      roomId: _room?.room ?? '',
-    );
-  }
-
-  bool isRelayHost(String id) => id == roomRelayHostId;
-
-  /// The two-hop connection profile for [node]: an inner SSH to the node's
-  /// embedded server, tunnelled through the relay bastion via `direct-tcpip`
-  /// to `<node>.tunn`.
-  ///
-  /// The SSH username is intentionally left empty (reserved for future use);
-  /// tunn.sh authenticates by public key and addresses nodes as
-  /// `<node>.tunn`, not `<node>@<node>.tunn`.
+  /// The connection profile for [node]: an inner SSH to the node's embedded
+  /// server, carrying the current relay endpoint and pinned relay host key.
   RoomTarget hostFor(RoomNode node) {
     final identity = _identity;
     final isHw = identity?.isHardwareBacked ?? false;
@@ -159,7 +130,9 @@ class RoomController extends ChangeNotifier {
       privateKey: isHw ? '' : (identity?.privateKeyPem ?? ''),
       hardwareKeyId: isHw ? identity!.hardwareKeyId!.trim() : '',
       hardwarePublicKeyOpenSsh: isHw ? identity!.publicKeyOpenSsh.trim() : '',
-      bastionHostId: roomRelayHostId,
+      relayHost: _relay.host.trim(),
+      relayPort: _relay.port,
+      relayHostKey: _relay.hostKey.trim(),
       shell: node.shell,
       platform: node.platform,
       hostKey: node.hostKey,

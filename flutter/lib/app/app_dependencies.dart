@@ -252,9 +252,6 @@ class AppDependencies {
     disposers.add(liveActivityController.dispose);
     roomController.setOnUnpair(handleClearIdentity);
 
-    RoomTarget? resolveRelayHost(String id) =>
-        roomController.isRelayHost(id) ? roomController.relayHost : null;
-
     final RoomWatchSource? roomWatch = dialLibrary == null
         ? null
         : NativeRoomWatch(dialLibrary);
@@ -271,13 +268,9 @@ class AppDependencies {
         ? null
         : () => resetRelayOffUiThread(dialLibrary);
 
-    final sftpRepository = NativeSshSftpRepository(
-      sshLibrary,
-      resolveRelayHost: resolveRelayHost,
-    );
+    final sftpRepository = NativeSshSftpRepository(sshLibrary);
     final terminalRepository = NativeSshTerminalRepository(
       sshLibrary,
-      resolveRelayHost: resolveRelayHost,
       openSharedSftp: sftpRepository.openShared,
       eventSink: diagEventSink,
     );

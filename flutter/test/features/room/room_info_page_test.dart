@@ -125,7 +125,7 @@ void main() {
       await tester.pump();
 
       expect(find.text('Network diagnostics'), findsOneWidget);
-      expect(netcheck.relays, [controller.relayHost.host]);
+      expect(netcheck.relays, [controller.relay.host.trim()]);
       expect(ping.calls, isEmpty);
       expect(nodeCard('gpu'), findsNothing);
       for (final n in ['laptop', 'nas']) {

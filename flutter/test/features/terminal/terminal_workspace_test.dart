@@ -26,7 +26,6 @@ void main() {
       name: 'First',
       host: '192.168.1.10',
       port: 22,
-      username: 'user',
       privateKey: 'key',
     );
     const secondHost = RoomTarget(
@@ -34,7 +33,6 @@ void main() {
       name: 'Second',
       host: '192.168.1.11',
       port: 22,
-      username: 'user',
       privateKey: 'key',
     );
 

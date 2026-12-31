@@ -162,25 +162,6 @@ class TunnDialLibrary implements TunnDialBackend {
     }
   }
 
-  /// Loads the bridge by probing candidate `libtunn` locations via
-  /// [openTunnDylib]. Returns null when nothing resolves.
-  static TunnDialLibrary? tryLoad({
-    String? overridePath,
-    bool? isIOS,
-    bool? isAndroid,
-    DynamicLibrary Function()? processLibrary,
-    DynamicLibrary Function(String path)? openLibrary,
-    Map<String, String>? environment,
-  }) => openTunnDylib(
-    tryBind,
-    overridePath: overridePath,
-    isIOS: isIOS,
-    isAndroid: isAndroid,
-    processLibrary: processLibrary,
-    openLibrary: openLibrary,
-    environment: environment,
-  );
-
   @override
   String netcheck(String relay) => _stringCall(_netcheck, relay);
 

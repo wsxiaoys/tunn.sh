@@ -173,6 +173,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   int _videoBytesRead = 0;
   int? _videoTotalBytes;
   bool _videoWasCancelled = false;
+  Completer<void>? _videoDownloadCancel;
   bool _minimizedToFloat = false;
   String? _text;
   bool _truncated = false;
@@ -251,12 +252,21 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     _seedFromSnapshotAndLoad();
   }
 
+  void _cancelActiveVideoDownload() {
+    final completer = _videoDownloadCancel;
+    _videoDownloadCancel = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
+  }
+
   @override
   void didUpdateWidget(TerminalFileViewer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.file.path != widget.file.path) {
       final snapshot = widget.initialSnapshot;
       _loadGeneration++;
+      _cancelActiveVideoDownload();
       if (_ownsVideoFile && !_minimizedToFloat) {
         _deleteTempVideoFile(_videoPath);
       }
@@ -291,6 +301,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     _copyResetTimer?.cancel();
     _copyResetTimer = null;
     _loadGeneration++;
+    _cancelActiveVideoDownload();
     if (_ownsVideoFile && !_minimizedToFloat) {
       _deleteTempVideoFile(_videoPath);
     }
@@ -353,6 +364,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     }
     final path = widget.file.path;
     final generation = ++_loadGeneration;
+    _cancelActiveVideoDownload();
     if (!silent) {
       setState(() {
         _phase = _ViewerPhase.loading;
@@ -516,6 +528,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
 
   void _cancelVideoDownload() {
     _loadGeneration++;
+    _cancelActiveVideoDownload();
     setState(() {
       _phase = _ViewerPhase.videoConfirm;
       _videoWasCancelled = true;
@@ -529,6 +542,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     required int? expectedSize,
     required int generation,
   }) async {
+    _cancelActiveVideoDownload();
+    final cancelCompleter = Completer<void>();
+    _videoDownloadCancel = cancelCompleter;
     final localPath = _createVideoTempPath(widget.file.name);
     setState(() {
       _phase = _ViewerPhase.videoDownloading;
@@ -565,10 +581,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
             }
           });
         },
-        isCancelled: () =>
-            !mounted ||
-            generation != _loadGeneration ||
-            widget.file.path != path,
+        cancel: cancelCompleter.future,
       );
       if (!mounted ||
           generation != _loadGeneration ||
@@ -625,6 +638,10 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         _phase = _ViewerPhase.error;
         _error = '$error';
       });
+    } finally {
+      if (identical(_videoDownloadCancel, cancelCompleter)) {
+        _videoDownloadCancel = null;
+      }
     }
   }
 

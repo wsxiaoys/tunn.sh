@@ -25,7 +25,6 @@ import 'test_ssh_key.dart';
 RoomTarget buildHost(
   String id, {
   String? name,
-  String username = 'user',
   String platform = '',
 }) {
   return RoomTarget(
@@ -33,7 +32,6 @@ RoomTarget buildHost(
     name: name ?? 'Host $id',
     host: '192.168.1.1',
     port: 22,
-    username: username,
     privateKey: 'test-key',
     platform: platform,
   );

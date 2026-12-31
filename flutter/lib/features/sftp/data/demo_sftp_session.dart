@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -116,10 +117,19 @@ class DemoSftpSession implements SftpSession {
     String localPath, {
     int? maxBytes,
     void Function(int bytesRead, int? total)? onProgress,
-    bool Function()? isCancelled,
+    Future<void>? cancel,
   }) async {
-    if (isCancelled?.call() == true) {
-      throw const SftpDownloadCancelledException();
+    var cancelled = false;
+    if (cancel != null) {
+      unawaited(
+        cancel
+            .whenComplete(() => cancelled = true)
+            .catchError((Object _, StackTrace _) {}),
+      );
+      await Future<void>.microtask(() {});
+      if (cancelled) {
+        throw const SftpDownloadCancelledException();
+      }
     }
     final target = _normalize(path);
     final bytes = _nodes[target]?.bytes;

@@ -53,14 +53,7 @@ void main() {
       expect(parseP256OpenSshPublicKeyUncompressed(offCurveLine), isNull);
     });
 
-    test('RoomTarget.libtunnKeySpec and buildSshConnectRequest forward hardware key spec to libtunn', () {
-      const relay = RoomTarget(
-        id: '__room_relay__',
-        name: 'tunn.sh',
-        host: 'relay.example.com',
-        port: 2222,
-        hostKey: testEd25519PublicKeyOpenSsh,
-      );
+    test('RoomTarget.libtunnKeySpec and buildSshConnectRequest forward hardware key spec and relay fields directly', () {
       const node = RoomTarget(
         id: 'room-node:workstation-a',
         name: 'workstation-a',
@@ -68,7 +61,9 @@ void main() {
         port: 22,
         hardwareKeyId: 'tunn-device-hw1',
         hardwarePublicKeyOpenSsh: testP256PublicKeyOpenSsh,
-        bastionHostId: '__room_relay__',
+        relayHost: 'relay.example.com',
+        relayPort: 2222,
+        relayHostKey: testEd25519PublicKeyOpenSsh,
         hostKey: testEd25519PublicKeyOpenSsh,
         roomId: 'calm-otter-42',
       );
@@ -81,7 +76,6 @@ void main() {
       final req = buildSshConnectRequest(
         node,
         mode: 'terminal',
-        resolveRelayHost: (id) => id == relay.id ? relay : null,
         cols: 120,
         rows: 40,
         initialTabId: 'tab-2',
@@ -102,15 +96,7 @@ void main() {
       expect(wire['keep_size'], isTrue);
     });
 
-    test('buildSshConnectRequest falls back to relay roomId when host roomId is blank', () {
-      const relay = RoomTarget(
-        id: '__room_relay__',
-        name: 'tunn.sh',
-        host: 'relay.example.com',
-        port: 22,
-        hostKey: testEd25519PublicKeyOpenSsh,
-        roomId: 'fallback-room-99',
-      );
+    test('buildSshConnectRequest formats default relay port and empty relayHost cleanly', () {
       const node = RoomTarget(
         id: 'room-node:workstation-b',
         name: 'workstation-b',
@@ -118,18 +104,25 @@ void main() {
         port: 22,
         hardwareKeyId: 'tunn-device-hw1',
         hardwarePublicKeyOpenSsh: testP256PublicKeyOpenSsh,
-        bastionHostId: '__room_relay__',
+        relayHost: 'relay.example.com',
+        relayPort: 22,
+        relayHostKey: testEd25519PublicKeyOpenSsh,
         hostKey: testEd25519PublicKeyOpenSsh,
-        roomId: '   ',
+        roomId: '  room-99  ',
       );
 
-      final req = buildSshConnectRequest(
-        node,
-        mode: 'terminal',
-        resolveRelayHost: (id) => id == relay.id ? relay : null,
+      final req = buildSshConnectRequest(node, mode: 'sftp');
+      expect(req.relay, 'relay.example.com');
+      expect(req.relayHostKey, testEd25519PublicKeyOpenSsh);
+      expect(req.room, 'room-99');
+      expect(req.toJson()['room'], 'room-99');
+
+      final defaultRelayReq = buildSshConnectRequest(
+        node.copyWith(relayHost: '', relayHostKey: ''),
+        mode: 'sftp',
       );
-      expect(req.room, 'fallback-room-99');
-      expect(req.toJson()['room'], 'fallback-room-99');
+      expect(defaultRelayReq.relay, 'tunn.sh');
+      expect(defaultRelayReq.relayHostKey, '');
     });
   });
 }
