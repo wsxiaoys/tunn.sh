@@ -1461,3 +1461,30 @@ func TestInstallDaemonForceRestartUnchangedUnits(t *testing.T) {
 		}
 	})
 }
+
+func TestPIDAliveUnix(t *testing.T) {
+	t.Parallel()
+
+	if !PIDAlive(os.Getpid()) {
+		t.Fatalf("PIDAlive(self=%d) = false, want true", os.Getpid())
+	}
+	for _, badPID := range []int{0, -1, -os.Getpid()} {
+		if PIDAlive(badPID) {
+			t.Errorf("PIDAlive(%d) = true, want false", badPID)
+		}
+	}
+
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run exited helper: %v", err)
+	}
+	if PIDAlive(cmd.Process.Pid) {
+		t.Errorf("PIDAlive(exited=%d) = true, want false", cmd.Process.Pid)
+	}
+
+	if err := syscall.Kill(1, 0); errors.Is(err, syscall.EPERM) {
+		if !PIDAlive(1) {
+			t.Error("PIDAlive(1) = false on EPERM, want true")
+		}
+	}
+}

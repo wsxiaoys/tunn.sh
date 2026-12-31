@@ -62,6 +62,10 @@ var (
 	// $state/daemon.pid. Seamable for tests.
 	isDaemonRunning = daemonRunning
 
+	// defaultPIDAlive is the default PIDAlive implementation; kept as a
+	// package helper alongside pidAlive for internal tests.
+	defaultPIDAlive = PIDAlive
+
 	// pidAlive reports whether pid names a live process. A seam so tests can
 	// drive the pid-replacement path deterministically.
 	pidAlive = defaultPIDAlive

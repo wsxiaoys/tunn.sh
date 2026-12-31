@@ -193,7 +193,7 @@ func SelfEnroll(ctx context.Context, cfg Config, opts SelfEnrollOptions) (Enroll
 	if !useHostKeyActive(cfg) {
 		return EnrollResult{}, false, nil
 	}
-	if host, _ := splitServer(cfg.Server); host == "" {
+	if host, _ := ssh443.SplitRelay(cfg.Server); host == "" {
 		return EnrollResult{}, false, nil
 	}
 	name := strings.TrimSpace(opts.Name)
@@ -300,7 +300,7 @@ func selfEnrollDialArgs(cfg Config, use443 bool, remote []string) (string, []str
 	if len(sshCmd) == 0 || strings.TrimSpace(sshCmd[0]) == "" {
 		sshCmd = []string{"ssh"}
 	}
-	host, port := splitServer(cfg.Server)
+	host, port := ssh443.SplitRelay(cfg.Server)
 	args := append([]string(nil), sshCmd[1:]...)
 	args = append(args, "-T", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
 	if use443 {

@@ -552,3 +552,24 @@ func TestRunPreserves443AcrossNonRoamReconnect(t *testing.T) {
 		}
 	})
 }
+
+func TestRelayHostIPv6(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		server string
+		want   string
+	}{
+		{"tunn.sh", "tunn.sh"},
+		{"tunn.sh:2222", "tunn.sh"},
+		{"127.0.0.1:22", "127.0.0.1"},
+		{"2001:db8::1", "2001:db8::1"},
+		{"[2001:db8::1]", "2001:db8::1"},
+		{"[2001:db8::1]:2222", "2001:db8::1"},
+		{"::1", "::1"},
+		{"", ""},
+	} {
+		if got := RelayHost(tc.server); got != tc.want {
+			t.Errorf("RelayHost(%q) = %q, want %q", tc.server, got, tc.want)
+		}
+	}
+}

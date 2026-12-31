@@ -64,6 +64,60 @@ func TestSSH443ModePrefs(t *testing.T) {
 	}
 }
 
+func TestParseSSH443Mode(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		raw      string
+		wantMode string
+		wantOK   bool
+	}{
+		{"off", "off", true},
+		{"OFF", "off", true},
+		{" 0 ", "off", true},
+		{"false", "off", true},
+		{"no", "off", true},
+		{"never", "off", true},
+		{"always", "always", true},
+		{" ALWAYS ", "always", true},
+		{"on", "always", true},
+		{"1", "always", true},
+		{"true", "always", true},
+		{"yes", "always", true},
+		{"force", "always", true},
+		{"auto", "auto", true},
+		{" Auto ", "auto", true},
+		{"", "", false},
+		{"   ", "", false},
+		{"garbage", "", false},
+		{"2", "", false},
+	} {
+		mode, ok := ParseSSH443Mode(tc.raw)
+		if mode != tc.wantMode || ok != tc.wantOK {
+			t.Errorf("ParseSSH443Mode(%q) = (%q, %v), want (%q, %v)", tc.raw, mode, ok, tc.wantMode, tc.wantOK)
+		}
+	}
+}
+
+func TestSplitRelayIPv6(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in, wantHost, wantPort string
+	}{
+		{"tunn.sh", "tunn.sh", ""},
+		{"tunn.sh:22", "tunn.sh", "22"},
+		{"2001:db8::1", "2001:db8::1", ""},
+		{"[2001:db8::1]", "2001:db8::1", ""},
+		{"[2001:db8::1]:2222", "2001:db8::1", "2222"},
+		{"::1", "::1", ""},
+		{"", "", ""},
+	} {
+		h, p := SplitRelay(tc.in)
+		if h != tc.wantHost || p != tc.wantPort {
+			t.Errorf("SplitRelay(%q) = (%q, %q), want (%q, %q)", tc.in, h, p, tc.wantHost, tc.wantPort)
+		}
+	}
+}
+
 func TestProxyCommandAutoForOS(t *testing.T) {
 	t.Parallel()
 	unixGot := proxyCommandWithRelayFor("linux", "/opt/my dir/tunn", "%h", "%p", "", "", "wss://tunn.sh:443", []string{"/home/u/my key/id_ed25519"})
@@ -714,4 +768,54 @@ func TestProxyAutoWithOptionsConfigHostAndLazySSHG(t *testing.T) {
 			t.Fatalf("RunSSHG sshCmd = %v, want [ssh -F /tmp/custom_cfg]", gotSSHCmds)
 		}
 	})
+}
+
+// TestProxyAutoWithOptionsL7Blackhole22AndFailed443TimesOut verifies that when
+// :22 accepts TCP and never writes an SSH banner while :443 fails fast,
+// ProxyAutoWithOptions(context.Background(), ...) times out at handshakeTimeout
+// rather than hanging indefinitely.
+func TestProxyAutoWithOptionsL7Blackhole22AndFailed443TimesOut(t *testing.T) {
+	// Must exceed SSH443AutoHeadStart (250ms) so :443 starts and fails fast
+	// before the handshake deadline fires on the stalled :22 banner read.
+	shrinkHandshakeTimeout(t, 500*time.Millisecond)
+	stalled22 := stalledListener(t)
+
+	var wsHits atomic.Int32
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wsHits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(wsSrv.Close)
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := writeTestKey(t, priv, nil)
+
+	done := make(chan error, 1)
+	go func() {
+		var out bytes.Buffer
+		done <- ProxyAutoWithOptions(
+			context.Background(),
+			stalled22,
+			wsURL,
+			DialOptions{Identities: []string{keyPath}},
+			bytes.NewReader(nil),
+			&out,
+		)
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("ProxyAutoWithOptions succeeded against stalled :22 + failed :443, want error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ProxyAutoWithOptions hung on L7-blackholed :22 + failed :443")
+	}
+	if wsHits.Load() < 1 {
+		t.Fatalf("wsHits = %d, want >= 1 (expected :443 to run and fail fast)", wsHits.Load())
+	}
 }

@@ -487,3 +487,38 @@ func TestRunInstallSummaryAndGitHubStar(t *testing.T) {
 		}
 	})
 }
+
+func TestApplySSH443Env(t *testing.T) {
+	for _, tc := range []struct {
+		env     string
+		initial bool
+		want    bool
+	}{
+		{"always", false, true},
+		{"ON", false, true},
+		{"1", false, true},
+		{"true", false, true},
+		{"yes", false, true},
+		{"force", false, true},
+		{"off", true, false},
+		{"auto", true, false},
+		{"0", true, false},
+		{"false", true, false},
+		{"no", true, false},
+		{"never", true, false},
+		// Unset and unrecognized values MUST remain no-ops preserving p.SSH443.
+		{"", true, true},
+		{"", false, false},
+		{"   ", true, true},
+		{"garbage", true, true},
+		{"garbage", false, false},
+		{"maybe", true, true},
+	} {
+		t.Setenv("TUNN_SSH_443", tc.env)
+		p := prefs.Prefs{SSH443: tc.initial}
+		applySSH443Env(&p)
+		if p.SSH443 != tc.want {
+			t.Errorf("applySSH443Env(env=%q, initial=%v) -> %v, want %v", tc.env, tc.initial, p.SSH443, tc.want)
+		}
+	}
+}

@@ -109,7 +109,8 @@ func defaultStartDetachedDirect(bin string, args []string, envv []string) (detac
 	}, nil
 }
 
-func defaultPIDAlive(pid int) bool {
+// PIDAlive reports whether a process with the given PID currently exists.
+func PIDAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}

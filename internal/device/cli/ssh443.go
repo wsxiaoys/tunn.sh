@@ -114,11 +114,12 @@ func resolveSSHHostname(sshCmd []string, host string) string {
 }
 
 // DialRelayHost proxies OpenSSH's stdio directly to the relay's SSH service
-// (`Host <relay>` ProxyCommand): in auto mode it runs the shared Happy Eyeballs
-// race (ssh443.DialSSH443Auto, ssh443.SSH443AutoHeadStart) between direct TCP :22
-// and the relay's :443 WebSocket endpoint, returning the first live connection
-// and closing any late loser. In off mode it dials TCP directly; in always mode
-// it goes straight to :443. It does not start the resume engine or punch/signal
+// (`Host <relay>` ProxyCommand): in auto mode it delegates to
+// ssh443.ProxyAutoWithOptions (Happy Eyeballs race with bounded handshake and
+// banner-read deadline between direct TCP :22 and the relay's :443 WebSocket
+// endpoint), in always mode it delegates to ssh443.ProxyWithOptions, and in
+// off mode (or when no :443 endpoint applies) it dials TCP directly and
+// splices stdio. It does not start the resume engine or punch/signal
 // machinery.
 func DialRelayHost(ctx context.Context, cfg RelayHostConfig) error {
 	relayHost, relayPort := ssh443.SplitRelay(cfg.Relay)
@@ -135,41 +136,37 @@ func DialRelayHost(ctx context.Context, cfg RelayHostConfig) error {
 	}
 	mode := ssh443.SSH443Mode()
 	wsURL, hasWS := ssh443.SSH443URL(net.JoinHostPort(relayHost, targetPort))
-
 	addr := net.JoinHostPort(dialHost, targetPort)
-	dialTCP := func(dctx context.Context) (net.Conn, error) {
+
+	if mode == "off" || !hasWS {
+		var (
+			conn net.Conn
+			err  error
+		)
 		if cfg.dialTCP != nil {
-			return cfg.dialTCP(dctx, addr)
+			conn, err = cfg.dialTCP(ctx, addr)
+		} else {
+			d := net.Dialer{Timeout: relayDirectTimeout}
+			conn, err = d.DialContext(ctx, "tcp", addr)
 		}
-		d := net.Dialer{Timeout: relayDirectTimeout}
-		return d.DialContext(dctx, "tcp", addr)
+		if err != nil {
+			return err
+		}
+		return ssh443.Splice(ctx, conn, cfg.Stdin, cfg.Stdout)
 	}
+
 	relayForAuth := cfg.Relay
 	if relayHost != "" && targetPort != "" && targetPort != "22" && relayPort == "" {
 		relayForAuth = net.JoinHostPort(relayHost, targetPort)
 	}
-	dialWS := func(dctx context.Context) (net.Conn, error) {
-		return ssh443.DialWithOptions(dctx, wsURL, ssh443.DialOptions{
-			Relay:     relayForAuth,
-			SSH:       cfg.SSH,
-			TouchHint: cfg.TouchHint,
-		})
+	dialOpts := ssh443.DialOptions{
+		Relay:     relayForAuth,
+		SSH:       cfg.SSH,
+		TouchHint: cfg.TouchHint,
+		DialTCP:   cfg.dialTCP,
 	}
-
-	var (
-		conn net.Conn
-		err  error
-	)
-	switch {
-	case mode == "off" || !hasWS:
-		conn, err = dialTCP(ctx)
-	case mode == "always":
-		conn, err = dialWS(ctx)
-	default:
-		conn, err = ssh443.DialSSH443Auto(ctx, dialTCP, dialWS)
+	if mode == "always" {
+		return ssh443.ProxyWithOptions(ctx, wsURL, dialOpts, cfg.Stdin, cfg.Stdout)
 	}
-	if err != nil {
-		return err
-	}
-	return ssh443.Splice(ctx, conn, cfg.Stdin, cfg.Stdout)
+	return ssh443.ProxyAutoWithOptions(ctx, addr, wsURL, dialOpts, cfg.Stdin, cfg.Stdout)
 }

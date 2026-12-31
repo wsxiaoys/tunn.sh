@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/atomicfile"
+	"tunn.sh/internal/node"
 	"tunn.sh/internal/x/link"
 )
 
@@ -134,7 +135,7 @@ func (t *dialSessionTracker) Close() {
 // <stateDir>/sessions/*.json, pruning stale files whose PIDs are no longer
 // alive. Results are sorted by StartedAt desc, then Target asc.
 func readLiveDialSessions(stateDir string) []dialSessionRecord {
-	return readLiveDialSessionsWithCheck(stateDir, processAlive)
+	return readLiveDialSessionsWithCheck(stateDir, node.PIDAlive)
 }
 
 func readLiveDialSessionsWithCheck(stateDir string, aliveFn func(int) bool) []dialSessionRecord {
