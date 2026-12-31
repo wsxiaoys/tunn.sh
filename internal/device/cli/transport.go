@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
@@ -649,39 +650,121 @@ type relayPipe struct {
 	proc   *process
 	waited <-chan struct{}
 
-	// Fallback read-deadline timer for platforms where p.rd.SetReadDeadline
-	// returns os.ErrNoDeadline (e.g. Windows os.Pipe).
-	rdMu         sync.Mutex
-	rdTimer      *time.Timer
-	readTimedOut atomic.Bool
+	// Optional test hook overriding p.proc.Kill; always called at most once
+	// via killOnce to prevent post-reap PID-reuse kills.
+	killFn        func()
+	killOnce      sync.Once
+	closeReadOnce sync.Once
+	closeWriteMu  sync.Mutex
+	writeClosed   bool
+
+	// Fallback read/write deadline timers and lifecycle state for platforms
+	// where os.Pipe SetReadDeadline / SetWriteDeadline returns os.ErrNoDeadline
+	// (e.g. Windows). All timer, generation, closed, and fired fields are
+	// serialized by rdMu.
+	rdMu          sync.Mutex
+	closed        bool
+	rdTimer       *time.Timer
+	rdGen         uint64
+	readFired     bool
+	wdTimer       *time.Timer
+	wdGen         uint64
+	writeFired    bool
+	readTimedOut  atomic.Bool
+	writeTimedOut atomic.Bool
+}
+
+func (p *relayPipe) killProc() {
+	p.killOnce.Do(func() {
+		if p.killFn != nil {
+			p.killFn()
+			return
+		}
+		if p.proc != nil {
+			p.proc.Kill()
+		}
+	})
+}
+
+func (p *relayPipe) closeRead() {
+	p.closeReadOnce.Do(func() {
+		if p.rd != nil {
+			_ = p.rd.Close()
+		}
+	})
+}
+
+func (p *relayPipe) closeWrite() error {
+	p.closeWriteMu.Lock()
+	if p.writeClosed {
+		p.closeWriteMu.Unlock()
+		return nil
+	}
+	p.writeClosed = true
+	p.closeWriteMu.Unlock()
+	if p.w != nil {
+		return p.w.Close()
+	}
+	return nil
+}
+
+func (p *relayPipe) fireReadTimeout() {
+	p.killProc()
+	p.closeRead()
+}
+
+func (p *relayPipe) fireWriteTimeout() {
+	// Kill the child process before closing stdin so any blocked Windows
+	// synchronous pipe write / grandchild reader is torn down cleanly.
+	p.killProc()
+	_ = p.closeWrite()
 }
 
 func (p *relayPipe) Read(b []byte) (int, error) {
+	if p.readTimedOut.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
 	n, err := p.br.Read(b)
 	if n == 0 && err != nil && p.readTimedOut.Load() {
 		return 0, os.ErrDeadlineExceeded
 	}
 	return n, err
 }
-func (p *relayPipe) Write(b []byte) (int, error) { return p.w.Write(b) }
-func (p *relayPipe) CloseWrite() error           { return p.w.Close() }
+
+func (p *relayPipe) Write(b []byte) (int, error) {
+	if p.writeTimedOut.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	n, err := p.w.Write(b)
+	if err != nil && p.writeTimedOut.Load() {
+		return n, os.ErrDeadlineExceeded
+	}
+	return n, err
+}
+
+func (p *relayPipe) CloseWrite() error { return p.closeWrite() }
+
 func (p *relayPipe) Close() error {
 	p.rdMu.Lock()
+	alreadyClosed := p.closed
+	p.closed = true
+	p.rdGen++
+	p.wdGen++
 	if p.rdTimer != nil {
 		p.rdTimer.Stop()
 		p.rdTimer = nil
 	}
+	if p.wdTimer != nil {
+		p.wdTimer.Stop()
+		p.wdTimer = nil
+	}
 	p.rdMu.Unlock()
-	var err error
-	if p.w != nil {
-		err = p.w.Close()
+	if alreadyClosed {
+		return nil
 	}
-	if p.proc != nil {
-		p.proc.Kill()
-	}
-	if p.rd != nil {
-		_ = p.rd.Close()
-	}
+	err := p.closeWrite()
+	p.killProc()
+	p.closeRead()
 	return err
 }
 
@@ -689,11 +772,26 @@ func (p *relayPipe) Close() error {
 // so a relay that accepts the connection but never speaks does not stall the
 // handshake until the OS gives up.
 func (p *relayPipe) SetDeadline(t time.Time) error {
-	_ = p.SetReadDeadline(t)
-	return p.SetWriteDeadline(t)
+	rerr := p.SetReadDeadline(t)
+	werr := p.SetWriteDeadline(t)
+	if rerr != nil {
+		return rerr
+	}
+	return werr
 }
 
 func (p *relayPipe) SetReadDeadline(t time.Time) error {
+	p.rdMu.Lock()
+	if p.closed {
+		p.rdMu.Unlock()
+		return net.ErrClosed
+	}
+	if p.readFired {
+		p.rdMu.Unlock()
+		return os.ErrDeadlineExceeded
+	}
+	p.rdMu.Unlock()
+
 	d, ok := p.rd.(interface{ SetReadDeadline(time.Time) error })
 	if !ok {
 		return nil
@@ -706,6 +804,16 @@ func (p *relayPipe) SetReadDeadline(t time.Time) error {
 	// Windows): arm a timer that kills the child and closes the read end when
 	// the deadline expires so a blocked Read unblocks with os.ErrDeadlineExceeded.
 	p.rdMu.Lock()
+	if p.closed {
+		p.rdMu.Unlock()
+		return net.ErrClosed
+	}
+	if p.readFired {
+		p.rdMu.Unlock()
+		return os.ErrDeadlineExceeded
+	}
+	p.rdGen++
+	gen := p.rdGen
 	if p.rdTimer != nil {
 		p.rdTimer.Stop()
 		p.rdTimer = nil
@@ -714,41 +822,93 @@ func (p *relayPipe) SetReadDeadline(t time.Time) error {
 		p.rdMu.Unlock()
 		return nil
 	}
-	fire := func() {
-		p.readTimedOut.Store(true)
-		if p.proc != nil {
-			p.proc.Kill()
-		}
-		if p.rd != nil {
-			_ = p.rd.Close()
-		}
-	}
 	dur := time.Until(t)
 	if dur <= 0 {
+		p.readFired = true
+		p.readTimedOut.Store(true)
 		p.rdMu.Unlock()
-		fire()
+		p.fireReadTimeout()
 		return nil
 	}
-	var timer *time.Timer
-	timer = time.AfterFunc(dur, func() {
+	p.rdTimer = time.AfterFunc(dur, func() {
 		p.rdMu.Lock()
-		if p.rdTimer != timer {
+		if p.closed || p.readFired || p.rdGen != gen {
 			p.rdMu.Unlock()
 			return
 		}
 		p.rdTimer = nil
+		p.readFired = true
+		p.readTimedOut.Store(true)
 		p.rdMu.Unlock()
-		fire()
+		p.fireReadTimeout()
 	})
-	p.rdTimer = timer
 	p.rdMu.Unlock()
 	return nil
 }
 
 func (p *relayPipe) SetWriteDeadline(t time.Time) error {
-	if d, ok := p.w.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		return d.SetWriteDeadline(t)
+	p.rdMu.Lock()
+	if p.closed {
+		p.rdMu.Unlock()
+		return net.ErrClosed
 	}
+	if p.writeFired {
+		p.rdMu.Unlock()
+		return os.ErrDeadlineExceeded
+	}
+	p.rdMu.Unlock()
+
+	d, ok := p.w.(interface{ SetWriteDeadline(time.Time) error })
+	if !ok {
+		return nil
+	}
+	err := d.SetWriteDeadline(t)
+	if !errors.Is(err, os.ErrNoDeadline) {
+		return err
+	}
+	// Fallback when p.w does not support SetWriteDeadline (e.g. os.Pipe on
+	// Windows): arm a timer that kills the child and closes the write end when
+	// the deadline expires so a blocked Write unblocks with os.ErrDeadlineExceeded.
+	p.rdMu.Lock()
+	if p.closed {
+		p.rdMu.Unlock()
+		return net.ErrClosed
+	}
+	if p.writeFired {
+		p.rdMu.Unlock()
+		return os.ErrDeadlineExceeded
+	}
+	p.wdGen++
+	gen := p.wdGen
+	if p.wdTimer != nil {
+		p.wdTimer.Stop()
+		p.wdTimer = nil
+	}
+	if t.IsZero() {
+		p.rdMu.Unlock()
+		return nil
+	}
+	dur := time.Until(t)
+	if dur <= 0 {
+		p.writeFired = true
+		p.writeTimedOut.Store(true)
+		p.rdMu.Unlock()
+		p.fireWriteTimeout()
+		return nil
+	}
+	p.wdTimer = time.AfterFunc(dur, func() {
+		p.rdMu.Lock()
+		if p.closed || p.writeFired || p.wdGen != gen {
+			p.rdMu.Unlock()
+			return
+		}
+		p.wdTimer = nil
+		p.writeFired = true
+		p.writeTimedOut.Store(true)
+		p.rdMu.Unlock()
+		p.fireWriteTimeout()
+	})
+	p.rdMu.Unlock()
 	return nil
 }
 

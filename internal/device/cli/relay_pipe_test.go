@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -500,13 +501,33 @@ func TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged(t *testing.T) {
 // noDeadlineReader mimics os.Pipe on Windows by returning os.ErrNoDeadline.
 type noDeadlineReader struct {
 	*io.PipeReader
-	closed atomic.Bool
+	closed     atomic.Bool
+	closeCount atomic.Int32
 }
 
 func (r *noDeadlineReader) SetReadDeadline(time.Time) error { return os.ErrNoDeadline }
 func (r *noDeadlineReader) Close() error {
 	r.closed.Store(true)
+	r.closeCount.Add(1)
 	return r.PipeReader.Close()
+}
+
+// noDeadlineWriter mimics os.Pipe stdin on Windows by returning os.ErrNoDeadline.
+type noDeadlineWriter struct {
+	*io.PipeWriter
+	closed     atomic.Bool
+	closeCount atomic.Int32
+	onClose    func()
+}
+
+func (w *noDeadlineWriter) SetWriteDeadline(time.Time) error { return os.ErrNoDeadline }
+func (w *noDeadlineWriter) Close() error {
+	w.closed.Store(true)
+	w.closeCount.Add(1)
+	if w.onClose != nil {
+		w.onClose()
+	}
+	return w.PipeWriter.Close()
 }
 
 type nopWriteCloser struct{}
@@ -603,4 +624,345 @@ func TestRelayPipeSetReadDeadlineFallback(t *testing.T) {
 			}
 		})
 	})
+}
+
+// TestRelayPipeDeadlineAfterCloseReturnsErrClosed verifies that calling
+// SetReadDeadline, SetWriteDeadline, or SetDeadline after Close() returns
+// net.ErrClosed without arming timers, re-closing pipes, or re-invoking proc.Kill.
+func TestRelayPipeDeadlineAfterCloseReturnsErrClosed(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		pr, pw := io.Pipe()
+		inR, inW := io.Pipe()
+		defer pw.Close()
+		defer inR.Close()
+
+		rd := &noDeadlineReader{PipeReader: pr}
+		wr := &noDeadlineWriter{PipeWriter: inW}
+		var kills atomic.Int32
+		rp := &relayPipe{
+			br:     bufio.NewReader(rd),
+			w:      wr,
+			rd:     rd,
+			killFn: func() { kills.Add(1) },
+		}
+
+		if err := rp.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := rp.SetReadDeadline(time.Now().Add(30 * time.Millisecond)); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("SetReadDeadline after Close = %v, want net.ErrClosed", err)
+		}
+		if err := rp.SetWriteDeadline(time.Now().Add(30 * time.Millisecond)); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("SetWriteDeadline after Close = %v, want net.ErrClosed", err)
+		}
+		if err := rp.SetDeadline(time.Now().Add(30 * time.Millisecond)); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("SetDeadline after Close = %v, want net.ErrClosed", err)
+		}
+
+		time.Sleep(80 * time.Millisecond)
+		synctest.Wait()
+
+		if got := kills.Load(); got != 1 {
+			t.Fatalf("kill count = %d, want 1", got)
+		}
+		if got := rd.closeCount.Load(); got != 1 {
+			t.Fatalf("rd.Close count = %d, want 1", got)
+		}
+		if got := wr.closeCount.Load(); got != 1 {
+			t.Fatalf("w.Close count = %d, want 1", got)
+		}
+		if rp.readTimedOut.Load() || rp.writeTimedOut.Load() {
+			t.Fatalf("timedOut flags set after Close: read=%v write=%v", rp.readTimedOut.Load(), rp.writeTimedOut.Load())
+		}
+		rp.rdMu.Lock()
+		hasTimer := rp.rdTimer != nil || rp.wdTimer != nil
+		rp.rdMu.Unlock()
+		if hasTimer {
+			t.Fatal("timers armed after Close()")
+		}
+	})
+}
+
+// TestRelayPipeClearAndExtendVsFireRace verifies that clearing or extending a
+// fallback deadline never races fire():
+//   - If SetReadDeadline(zero) returns nil, fire() never kills the pipe.
+//   - If fire() already won rdMu, SetReadDeadline(zero) and SetReadDeadline(future)
+//     return os.ErrDeadlineExceeded and install zero leaked timers.
+func TestRelayPipeClearAndExtendVsFireRace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("clear_vs_fire_with_slow_kill", func(t *testing.T) {
+		t.Parallel()
+		for i := range 60 {
+			pr, pw := io.Pipe()
+			rd := &noDeadlineReader{PipeReader: pr}
+			var kills atomic.Int32
+			rp := &relayPipe{
+				br: bufio.NewReader(rd),
+				w:  nopWriteCloser{},
+				rd: rd,
+				killFn: func() {
+					time.Sleep(time.Millisecond)
+					kills.Add(1)
+				},
+			}
+			if err := rp.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+				_ = pw.Close()
+				_ = rp.Close()
+				t.Fatalf("trial %d SetReadDeadline: %v", i, err)
+			}
+			time.Sleep(time.Millisecond)
+			clearErr := rp.SetReadDeadline(time.Time{})
+			// Wait past slow kill latency to catch any stray post-clear fire().
+			time.Sleep(4 * time.Millisecond)
+
+			if clearErr == nil {
+				if rd.closed.Load() || kills.Load() != 0 || rp.readTimedOut.Load() {
+					_ = pw.Close()
+					_ = rp.Close()
+					t.Fatalf("trial %d: SetReadDeadline(zero) returned nil, yet pipe was killed (closed=%v kills=%d timedOut=%v)",
+						i, rd.closed.Load(), kills.Load(), rp.readTimedOut.Load())
+				}
+			} else if !errors.Is(clearErr, os.ErrDeadlineExceeded) {
+				_ = pw.Close()
+				_ = rp.Close()
+				t.Fatalf("trial %d: SetReadDeadline(zero) = %v, want nil or os.ErrDeadlineExceeded", i, clearErr)
+			}
+			_ = pw.Close()
+			_ = rp.Close()
+		}
+	})
+
+	t.Run("extend_after_fire_returns_deadline_exceeded_without_leaking_timer", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			rp, rd, _ := newNoDeadlineRelayPipe(t)
+			if err := rp.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+			time.Sleep(30 * time.Millisecond)
+			synctest.Wait()
+
+			if !rd.closed.Load() {
+				t.Fatal("expected initial deadline to close rd")
+			}
+			if err := rp.SetReadDeadline(time.Now().Add(time.Hour)); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("SetReadDeadline(future) after fire = %v, want os.ErrDeadlineExceeded", err)
+			}
+			if err := rp.SetReadDeadline(time.Time{}); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("SetReadDeadline(zero) after fire = %v, want os.ErrDeadlineExceeded", err)
+			}
+			rp.rdMu.Lock()
+			leaked := rp.rdTimer != nil
+			rp.rdMu.Unlock()
+			if leaked {
+				t.Fatal("SetReadDeadline(future) leaked rdTimer after readFired=true")
+			}
+		})
+	})
+}
+
+// TestRelayPipeSetWriteDeadlineFallback verifies the symmetric os.ErrNoDeadline
+// fallback on SetWriteDeadline and SetDeadline, including kill-before-w.Close
+// ordering, single-kill guarantee across Close(), and live two-pipe os.Pipe()
+// write unblocking.
+func TestRelayPipeSetWriteDeadlineFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("timeout_unblocks_and_kills_before_w_close", func(t *testing.T) {
+		t.Parallel()
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		defer inR.Close()
+		defer outW.Close()
+
+		var mu sync.Mutex
+		var events []string
+		var kills atomic.Int32
+		rd := &noDeadlineReader{PipeReader: outR}
+		wr := &noDeadlineWriter{
+			PipeWriter: inW,
+			onClose: func() {
+				mu.Lock()
+				events = append(events, "w.Close")
+				mu.Unlock()
+			},
+		}
+		rp := &relayPipe{
+			br: bufio.NewReader(rd),
+			w:  wr,
+			rd: rd,
+			killFn: func() {
+				kills.Add(1)
+				mu.Lock()
+				events = append(events, "kill")
+				mu.Unlock()
+			},
+		}
+		defer rp.Close()
+
+		if err := rp.SetDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+			t.Fatalf("SetDeadline: %v", err)
+		}
+
+		writeDone := make(chan error, 1)
+		go func() {
+			_, err := rp.Write([]byte("blocked-write"))
+			writeDone <- err
+		}()
+
+		select {
+		case err := <-writeDone:
+			var ne net.Error
+			if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &ne) || !ne.Timeout() {
+				t.Fatalf("Write err = %v, want os.ErrDeadlineExceeded net.Error.Timeout()", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Write did not unblock after fallback write deadline")
+		}
+
+		if err := rp.SetWriteDeadline(time.Time{}); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("SetWriteDeadline(zero) after fire = %v, want os.ErrDeadlineExceeded", err)
+		}
+		_ = rp.Close()
+		if got := kills.Load(); got != 1 {
+			t.Fatalf("kill count across timeout + Close = %d, want 1", got)
+		}
+		mu.Lock()
+		gotEvents := append([]string(nil), events...)
+		mu.Unlock()
+		if len(gotEvents) < 2 || gotEvents[0] != "kill" || gotEvents[1] != "w.Close" {
+			t.Fatalf("teardown order = %v, want [kill w.Close]", gotEvents)
+		}
+	})
+
+	t.Run("clear_and_close_cancel_write_timer", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			inR, inW := io.Pipe()
+			outR, outW := io.Pipe()
+			defer inR.Close()
+			defer outW.Close()
+
+			rd := &noDeadlineReader{PipeReader: outR}
+			wr := &noDeadlineWriter{PipeWriter: inW}
+			rp := &relayPipe{br: bufio.NewReader(rd), w: wr, rd: rd}
+			defer rp.Close()
+
+			if err := rp.SetWriteDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+				t.Fatalf("SetWriteDeadline: %v", err)
+			}
+			if err := rp.SetWriteDeadline(time.Time{}); err != nil {
+				t.Fatalf("clear SetWriteDeadline: %v", err)
+			}
+			time.Sleep(80 * time.Millisecond)
+			synctest.Wait()
+			if wr.closed.Load() || rp.writeTimedOut.Load() {
+				t.Fatal("write fallback timer fired despite clear")
+			}
+
+			gotCh := make(chan string, 1)
+			go func() {
+				var buf [8]byte
+				n, _ := inR.Read(buf[:])
+				gotCh <- string(buf[:n])
+			}()
+			if _, err := rp.Write([]byte("ping")); err != nil {
+				t.Fatalf("Write after clear: %v", err)
+			}
+			if got := <-gotCh; got != "ping" {
+				t.Fatalf("read = %q, want ping", got)
+			}
+		})
+	})
+
+	t.Run("real_two_os_pipes_setdeadline_unblocks_write", func(t *testing.T) {
+		t.Parallel()
+		inR, inW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		outR, outW, err := os.Pipe()
+		if err != nil {
+			_ = inR.Close()
+			_ = inW.Close()
+			t.Fatal(err)
+		}
+		defer inR.Close()
+		defer outW.Close()
+
+		var kills atomic.Int32
+		rp := &relayPipe{
+			br:     bufio.NewReader(outR),
+			w:      inW,
+			rd:     outR,
+			killFn: func() { kills.Add(1) },
+		}
+		defer rp.Close()
+
+		if err := rp.SetDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+			t.Fatalf("SetDeadline on real os.Pipe = %v, want nil", err)
+		}
+
+		// Write enough bytes to fill the OS pipe buffer (4 KiB on Windows,
+		// 64 KiB on Unix) so Write blocks until the deadline expires.
+		payload := make([]byte, 256*1024)
+		writeDone := make(chan error, 1)
+		go func() {
+			_, werr := rp.Write(payload)
+			writeDone <- werr
+		}()
+
+		select {
+		case err := <-writeDone:
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Write on real os.Pipe err = %v, want os.ErrDeadlineExceeded", err)
+			}
+		case <-time.After(2 * time.Second):
+			_ = rp.Close()
+			t.Fatal("Write on real os.Pipe blocked past 50ms SetDeadline")
+		}
+	})
+}
+
+// TestRelayPipePastReadDeadlineIgnoresBufferedBytes verifies that once a past
+// SetReadDeadline has expired and torn down p.rd, Read returns
+// os.ErrDeadlineExceeded instead of draining stale buffered bytes from p.br.
+func TestRelayPipePastReadDeadlineIgnoresBufferedBytes(t *testing.T) {
+	t.Parallel()
+	pr, pw := io.Pipe()
+	rd := &noDeadlineReader{PipeReader: pr}
+	var kills atomic.Int32
+	rp := &relayPipe{
+		br:     bufio.NewReader(rd),
+		w:      nopWriteCloser{},
+		rd:     rd,
+		killFn: func() { kills.Add(1) },
+	}
+	defer pw.Close()
+	defer rp.Close()
+
+	go func() { _, _ = pw.Write([]byte("SSH-2.0-test\r\n")) }()
+	if _, err := rp.br.Peek(1); err != nil {
+		t.Fatalf("Peek(1): %v", err)
+	}
+
+	if err := rp.SetReadDeadline(time.Now().Add(-time.Millisecond)); err != nil {
+		t.Fatalf("SetReadDeadline(past): %v", err)
+	}
+	var buf [32]byte
+	if n, err := rp.Read(buf[:]); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Read after past deadline = (%d %q, %v), want (0, os.ErrDeadlineExceeded)", n, string(buf[:n]), err)
+	}
+	if !rd.closed.Load() {
+		t.Fatal("rd was not closed on past SetReadDeadline")
+	}
+	if err := rp.SetReadDeadline(time.Time{}); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("SetReadDeadline(zero) after past deadline = %v, want os.ErrDeadlineExceeded", err)
+	}
+	_ = rp.Close()
+	if got := kills.Load(); got != 1 {
+		t.Fatalf("kill count across past deadline + Close = %d, want 1", got)
+	}
 }
