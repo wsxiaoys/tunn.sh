@@ -152,22 +152,13 @@ func Enroll(ctx context.Context, cfg Config, opts EnrollOptions) (EnrollResult, 
 	policy := cfg.hooks.ssh443Policy(cfg.DataDir)
 	can443 := ssh443Applies(cfg)
 
-	run443 := func() (EnrollResult, string, error) {
-		return runEnrollOnce(ctx, cfg, hostKeyPath, true, []string{hostKeyPath}, remote, opts.Stderr)
-	}
-
-	var (
-		res     EnrollResult
-		errText string
-	)
-	if policy == "always" && can443 {
-		res, errText, err = run443()
-	} else {
-		res, errText, err = runEnrollOnce(ctx, cfg, hostKeyPath, false, nil, remote, opts.Stderr)
-		if err != nil && ctx.Err() == nil && policy == "auto" && can443 && !enrollServerAnswered(errText) {
-			res, errText, err = run443()
+	res, errText, err := runWithSSH443Fallback(ctx, policy, can443, func(use443 bool) (EnrollResult, string, error) {
+		var wsIDs []string
+		if use443 {
+			wsIDs = []string{hostKeyPath}
 		}
-	}
+		return runEnrollOnce(ctx, cfg, hostKeyPath, use443, wsIDs, remote, opts.Stderr)
+	})
 	if err != nil {
 		return EnrollResult{}, wrapEnrollErr(errText, err)
 	}
@@ -225,26 +216,39 @@ func SelfEnroll(ctx context.Context, cfg Config, opts SelfEnrollOptions) (Enroll
 	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))) + "\n"
 	remote := selfEnrollRemoteArgs(name)
 
-	var (
-		res     EnrollResult
-		errText string
-	)
-	if policy == "always" && can443 {
-		res, errText, err = runSelfEnrollOnce(ctx, cfg, true, remote, pubLine, opts.Stderr)
-	} else {
-		res, errText, err = runSelfEnrollOnce(ctx, cfg, false, remote, pubLine, opts.Stderr)
-		if err != nil && ctx.Err() == nil && policy == "auto" && can443 && !enrollServerAnswered(errText) {
-			res, errText, err = runSelfEnrollOnce(ctx, cfg, true, remote, pubLine, opts.Stderr)
-		}
-	}
+	res, errText, err := runWithSSH443Fallback(ctx, policy, can443, func(use443 bool) (EnrollResult, string, error) {
+		return runSelfEnrollOnce(ctx, cfg, use443, remote, pubLine, opts.Stderr)
+	})
 	if err != nil {
 		return EnrollResult{}, false, wrapEnrollErr(errText, err)
 	}
 	return res, true, nil
 }
 
+// runWithSSH443Fallback executes attempt under the node's :443 policy:
+//   - "always" (when can443): runs once over :443.
+//   - "auto" (when can443): tries direct :22 first and retries once over :443
+//     if the direct attempt fails without context cancellation and without a
+//     relay diagnostic on stderr.
+//   - otherwise ("off" or !can443): runs once over direct :22.
+func runWithSSH443Fallback[T any](
+	ctx context.Context,
+	policy string,
+	can443 bool,
+	attempt func(use443 bool) (T, string, error),
+) (T, string, error) {
+	if policy == "always" && can443 {
+		return attempt(true)
+	}
+	res, errText, err := attempt(false)
+	if err != nil && ctx.Err() == nil && policy == "auto" && can443 && !enrollServerAnswered(errText) {
+		return attempt(true)
+	}
+	return res, errText, err
+}
+
 func probeHostKeyEnrolled(ctx context.Context, cfg Config, hostKeyPath, policy string, can443 bool) bool {
-	runProbe := func(use443 bool) (string, error) {
+	_, _, err := runWithSSH443Fallback(ctx, policy, can443, func(use443 bool) (struct{}, string, error) {
 		var wsIDs []string
 		if use443 {
 			wsIDs = []string{hostKeyPath}
@@ -257,22 +261,9 @@ func probeHostKeyEnrolled(ctx context.Context, cfg Config, hostKeyPath, policy s
 		cmd.Stdout = io.Discard
 		cmd.Stderr = &errBuf
 		err := cmd.Run()
-		return errBuf.String(), err
-	}
-
-	if policy == "always" && can443 {
-		_, err := runProbe(true)
-		return err == nil
-	}
-	errText, err := runProbe(false)
-	if err == nil {
-		return true
-	}
-	if ctx.Err() == nil && policy == "auto" && can443 && !enrollServerAnswered(errText) {
-		_, err = runProbe(true)
-		return err == nil
-	}
-	return false
+		return struct{}{}, errBuf.String(), err
+	})
+	return err == nil
 }
 
 func selfEnrollRemoteArgs(name string) []string {

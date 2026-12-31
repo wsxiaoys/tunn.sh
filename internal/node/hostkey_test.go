@@ -1617,3 +1617,78 @@ exit 1
 		t.Fatalf("custom SSH should not invoke ssh at all")
 	}
 }
+
+func TestRunWithSSH443Fallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("always with can443 calls 443 directly", func(t *testing.T) {
+		var calls []bool
+		got, _, err := runWithSSH443Fallback(context.Background(), "always", true, func(use443 bool) (string, string, error) {
+			calls = append(calls, use443)
+			return "ok", "", nil
+		})
+		if err != nil || got != "ok" || !slices.Equal(calls, []bool{true}) {
+			t.Fatalf("got=(%q, %v) calls=%v, want ok, nil, [true]", got, err, calls)
+		}
+	})
+
+	t.Run("always without can443 falls back to direct only", func(t *testing.T) {
+		var calls []bool
+		_, _, err := runWithSSH443Fallback(context.Background(), "always", false, func(use443 bool) (string, string, error) {
+			calls = append(calls, use443)
+			return "", "connect timeout", errors.New("exit 255")
+		})
+		if err == nil || !slices.Equal(calls, []bool{false}) {
+			t.Fatalf("err=%v calls=%v, want err and [false]", err, calls)
+		}
+	})
+
+	t.Run("auto retries on 443 after transport failure", func(t *testing.T) {
+		var calls []bool
+		got, _, err := runWithSSH443Fallback(context.Background(), "auto", true, func(use443 bool) (string, string, error) {
+			calls = append(calls, use443)
+			if !use443 {
+				return "", "ssh: connect to host tunn.sh port 22: Connection timed out", errors.New("exit 255")
+			}
+			return "via-443", "", nil
+		})
+		if err != nil || got != "via-443" || !slices.Equal(calls, []bool{false, true}) {
+			t.Fatalf("got=(%q, %v) calls=%v, want via-443, nil, [false true]", got, err, calls)
+		}
+	})
+
+	t.Run("auto skips 443 retry when relay answered", func(t *testing.T) {
+		var calls []bool
+		_, errText, err := runWithSSH443Fallback(context.Background(), "auto", true, func(use443 bool) (string, string, error) {
+			calls = append(calls, use443)
+			return "", "tunn.sh: invalid invite code", errors.New("exit 1")
+		})
+		if err == nil || errText != "tunn.sh: invalid invite code" || !slices.Equal(calls, []bool{false}) {
+			t.Fatalf("err=%v errText=%q calls=%v, want single direct call", err, errText, calls)
+		}
+	})
+
+	t.Run("auto skips 443 retry when ctx cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var calls []bool
+		_, _, err := runWithSSH443Fallback(ctx, "auto", true, func(use443 bool) (string, string, error) {
+			calls = append(calls, use443)
+			cancel()
+			return "", "killed", ctx.Err()
+		})
+		if !errors.Is(err, context.Canceled) || !slices.Equal(calls, []bool{false}) {
+			t.Fatalf("err=%v calls=%v, want Canceled and [false]", err, calls)
+		}
+	})
+
+	t.Run("off does not retry on 443", func(t *testing.T) {
+		var calls []bool
+		_, _, err := runWithSSH443Fallback(context.Background(), "off", true, func(use443 bool) (string, string, error) {
+			calls = append(calls, use443)
+			return "", "ssh: connect timeout", errors.New("exit 255")
+		})
+		if err == nil || !slices.Equal(calls, []bool{false}) {
+			t.Fatalf("err=%v calls=%v, want err and [false]", err, calls)
+		}
+	})
+}

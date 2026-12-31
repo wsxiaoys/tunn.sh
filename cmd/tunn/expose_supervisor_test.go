@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/prefs"
 )
@@ -1045,40 +1049,268 @@ func TestBuildExposeSSHArgsExactOrder(t *testing.T) {
 		t.Fatalf("buildExposeSSHSpec args = %q, want %q", spec.Args, wantSpecArgs)
 	}
 
-	bin, listArgs := buildExposeListSSHArgs("relay.example.com:2222", []string{"/usr/bin/ssh", "-i", "/tmp/id_ed25519"}, false, nil, nil)
-	if bin != "/usr/bin/ssh" {
-		t.Fatalf("buildExposeListSSHArgs bin = %q, want /usr/bin/ssh", bin)
-	}
-	wantListArgs := []string{
-		"-i", "/tmp/id_ed25519",
-		"-T",
-		"-o", "BatchMode=yes",
-		"-o", "ConnectTimeout=3",
-		"-o", "ProxyCommand=none",
-		"-p", "2222",
-		"expose@relay.example.com",
-		"ls", "--json",
-	}
-	if !slices.Equal(listArgs, wantListArgs) {
-		t.Fatalf("buildExposeListSSHArgs direct args = %q, want %q", listArgs, wantListArgs)
+}
+
+func TestBuildExposeListSSHArgsPolicies(t *testing.T) {
+	if exposeRoomListTimeout < 5*time.Second {
+		t.Fatalf("exposeRoomListTimeout = %v, want >= 5s so Happy Eyeballs/:443 handshake is not starved", exposeRoomListTimeout)
 	}
 
-	urlFn := func(string) (string, bool) { return "wss://tunn.sh:443", true }
-	exeFn := func() (string, error) { return "/usr/local/bin/tunn", nil }
-	fbBin, fbArgs := buildExposeListSSHArgs("", nil, true, urlFn, exeFn)
-	if fbBin != "ssh" {
-		t.Fatalf("buildExposeListSSHArgs fallback bin = %q, want ssh", fbBin)
+	ctx := context.Background()
+	sshCmd := []string{"/usr/bin/ssh", "-i", "/tmp/id_ed25519"}
+	t.Setenv("TUNN_SSH_443_URL", "")
+	t.Setenv("TUNN_DATA", t.TempDir())
+
+	checkNoControlMaster := func(t *testing.T, args []string) {
+		t.Helper()
+		joined := strings.Join(args, " ")
+		for _, forbidden := range []string{"ControlMaster", "ControlPath", "ControlPersist"} {
+			if strings.Contains(joined, forbidden) {
+				t.Errorf("expose@ args must not include %s: %q", forbidden, joined)
+			}
+		}
 	}
-	wantFBArgs := []string{
-		"-T",
-		"-o", "BatchMode=yes",
-		"-o", "ConnectTimeout=3",
-		"-o", "ProxyCommand=" + exposeSSH443ProxyCommand(nil, "", urlFn, exeFn),
-		"expose@" + prefs.DefaultRelay,
-		"ls", "--json",
+
+	t.Run("non-22 relay exact arg order", func(t *testing.T) {
+		t.Setenv("TUNN_SSH_443", "auto")
+		bin, listArgs := buildExposeListSSHArgs(ctx, "relay.example.com:2222", sshCmd)
+		if bin != "/usr/bin/ssh" {
+			t.Fatalf("bin = %q, want /usr/bin/ssh", bin)
+		}
+		wantListArgs := []string{
+			"-i", "/tmp/id_ed25519",
+			"-T",
+			"-o", "BatchMode=yes",
+			"-o", "ConnectTimeout=5",
+			"-o", "ProxyCommand=none",
+			"-p", "2222",
+			"expose@relay.example.com",
+			"ls", "--json",
+		}
+		if !slices.Equal(listArgs, wantListArgs) {
+			t.Fatalf("args = %q, want %q", listArgs, wantListArgs)
+		}
+		checkNoControlMaster(t, listArgs)
+	})
+
+	t.Run("auto mode uses TargetProxyCommandArgs Happy Eyeballs", func(t *testing.T) {
+		t.Setenv("TUNN_SSH_443", "auto")
+		bin, args := buildExposeListSSHArgs(ctx, "", sshCmd)
+		if bin != "/usr/bin/ssh" {
+			t.Fatalf("bin = %q, want /usr/bin/ssh", bin)
+		}
+		wantProxy := cli.TargetProxyCommandArgs(ctx, prefs.DefaultRelay, sshCmd)
+		wantArgs := append([]string{
+			"-i", "/tmp/id_ed25519",
+			"-T",
+			"-o", "BatchMode=yes",
+			"-o", "ConnectTimeout=5",
+		}, wantProxy...)
+		wantArgs = append(wantArgs, "expose@"+prefs.DefaultRelay, "ls", "--json")
+		if !slices.Equal(args, wantArgs) {
+			t.Fatalf("args = %q, want %q", args, wantArgs)
+		}
+		joined := strings.Join(args, " ")
+		for _, want := range []string{"_ssh443", "--tcp-host", "--relay " + prefs.DefaultRelay, "--ssh-host probe.tunn", "-i /tmp/id_ed25519"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("auto args = %q, missing %q", joined, want)
+			}
+		}
+		checkNoControlMaster(t, args)
+	})
+
+	t.Run("always mode uses direct :443 without --tcp-host", func(t *testing.T) {
+		t.Setenv("TUNN_SSH_443", "always")
+		bin, args := buildExposeListSSHArgs(ctx, "tunn.sh", nil)
+		if bin != "ssh" {
+			t.Fatalf("bin = %q, want ssh", bin)
+		}
+		joined := strings.Join(args, " ")
+		for _, want := range []string{"-o ConnectTimeout=5", "_ssh443", "--relay tunn.sh", "--ssh-host probe.tunn", "expose@tunn.sh ls --json"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("always args = %q, missing %q", joined, want)
+			}
+		}
+		for _, ban := range []string{"--tcp-host", "ProxyCommand=none"} {
+			if strings.Contains(joined, ban) {
+				t.Errorf("always args = %q, unexpectedly contains %q", joined, ban)
+			}
+		}
+		checkNoControlMaster(t, args)
+	})
+
+	t.Run("off mode disables ProxyCommand", func(t *testing.T) {
+		t.Setenv("TUNN_SSH_443", "off")
+		_, args := buildExposeListSSHArgs(ctx, "tunn.sh", sshCmd)
+		joined := strings.Join(args, " ")
+		if !strings.Contains(joined, "-o ProxyCommand=none") {
+			t.Errorf("off args = %q, missing -o ProxyCommand=none", joined)
+		}
+		if strings.Contains(joined, "_ssh443") {
+			t.Errorf("off args = %q, unexpectedly contains _ssh443", joined)
+		}
+		checkNoControlMaster(t, args)
+	})
+}
+
+func TestDefaultFetchRoomExposesSSH443Policies(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fake ssh")
 	}
-	if !slices.Equal(fbArgs, wantFBArgs) {
-		t.Fatalf("buildExposeListSSHArgs fallback args = %q, want %q", fbArgs, wantFBArgs)
+
+	dir := t.TempDir()
+	argLog := filepath.Join(dir, "argv.log")
+	fakeSSH := filepath.Join(dir, "fake-ssh.sh")
+	// Simulates a port-22-blocked network: fails if ProxyCommand=none is passed
+	// for tunn.sh, and succeeds when _ssh443 ProxyCommand is active (or when
+	// hitting a non-22 relay port).
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %s
+for a in "$@"; do
+  if [ "$a" = "-G" ]; then
+    printf 'identityfile /data/host_ed25519\nidentitiesonly yes\nidentityagent none\n'
+    exit 0
+  fi
+done
+case "$*" in
+  *_ssh443*|*"-p 2222"*)
+    printf '{"room":"amber-otter","domain":"expose.example.com","routes":[{"name":"web","url":"https://web.expose.example.com","owner":"workstation-a"}]}\n'
+    exit 0
+    ;;
+  *)
+    printf 'ssh: connect to host tunn.sh port 22: Connection timed out\n' >&2
+    exit 255
+    ;;
+esac
+`, argLog)
+	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TUNN_SSH", fakeSSH)
+	t.Setenv("TUNN_SSH_443_URL", "")
+
+	cases := []struct {
+		name       string
+		mode       string
+		prefs443   bool
+		relay      string
+		wantErr    string
+		wantSubstr []string
+		banSubstr  []string
+	}{
+		{
+			name:  "auto mode succeeds in single ssh invocation when port 22 is unreachable",
+			mode:  "auto",
+			relay: "tunn.sh",
+			wantSubstr: []string{
+				"-i /data/host_ed25519",
+				"-o ConnectTimeout=5",
+				"-o ProxyCommand=",
+				"_ssh443",
+				"--tcp-host",
+				"--relay tunn.sh",
+				"--ssh-host probe.tunn",
+				"expose@tunn.sh ls --json",
+			},
+			banSubstr: []string{"ProxyCommand=none", "ControlMaster", "ControlPath", "ControlPersist"},
+		},
+		{
+			name:  "always mode via env uses direct :443 in single ssh invocation",
+			mode:  "always",
+			relay: "tunn.sh",
+			wantSubstr: []string{
+				"-o ProxyCommand=",
+				"_ssh443",
+				"--relay tunn.sh",
+				"--ssh-host probe.tunn",
+				"expose@tunn.sh ls --json",
+			},
+			banSubstr: []string{"--tcp-host", "ProxyCommand=none", "ControlMaster", "ControlPath", "ControlPersist"},
+		},
+		{
+			name:     "always mode via prefs.json uses direct :443 in single ssh invocation",
+			mode:     "",
+			prefs443: true,
+			relay:    "tunn.sh",
+			wantSubstr: []string{
+				"-o ProxyCommand=",
+				"_ssh443",
+				"--relay tunn.sh",
+				"--ssh-host probe.tunn",
+				"expose@tunn.sh ls --json",
+			},
+			banSubstr: []string{"--tcp-host", "ProxyCommand=none", "ControlMaster", "ControlPath", "ControlPersist"},
+		},
+		{
+			name:       "off mode fails directly without :443 fallback when port 22 is unreachable",
+			mode:       "off",
+			relay:      "tunn.sh",
+			wantErr:    "Connection timed out",
+			wantSubstr: []string{"-o ProxyCommand=none", "expose@tunn.sh ls --json"},
+			banSubstr:  []string{"_ssh443", "ControlMaster", "ControlPath", "ControlPersist"},
+		},
+		{
+			name:       "non-22 relay uses ProxyCommand=none and -p 2222",
+			mode:       "auto",
+			relay:      "relay.example:2222",
+			wantSubstr: []string{"-o ProxyCommand=none", "-p 2222", "expose@relay.example ls --json"},
+			banSubstr:  []string{"_ssh443", "ControlMaster", "ControlPath", "ControlPersist"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(argLog)
+			dataDir := t.TempDir()
+			t.Setenv("TUNN_DATA", dataDir)
+			t.Setenv("TUNN_SSH_443", tc.mode)
+			if tc.prefs443 {
+				p := prefs.Default()
+				p.SSH443 = true
+				if err := prefs.Save(dataDir, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			routes, err := defaultFetchRoomExposes(context.Background(), tc.relay)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("defaultFetchRoomExposes err = %v, want substring %q", err, tc.wantErr)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("defaultFetchRoomExposes: %v", err)
+				}
+				if len(routes) != 1 || routes[0].Name != "web" {
+					t.Fatalf("routes = %+v, want [web]", routes)
+				}
+			}
+
+			rawLog, err := os.ReadFile(argLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+			// Exactly 2 invocations: ssh -G probe.tunn + single ssh expose@<host> ls --json.
+			if len(lines) != 2 {
+				t.Fatalf("expected 2 ssh invocations (-G + single expose ls), got %d:\n%s", len(lines), string(rawLog))
+			}
+			if !strings.Contains(lines[0], "-G probe.tunn") {
+				t.Errorf("first invocation = %q, want -G probe.tunn", lines[0])
+			}
+			listLine := lines[1]
+			for _, want := range tc.wantSubstr {
+				if !strings.Contains(listLine, want) {
+					t.Errorf("expose ls invocation = %q, missing %q", listLine, want)
+				}
+			}
+			for _, ban := range tc.banSubstr {
+				if strings.Contains(listLine, ban) {
+					t.Errorf("expose ls invocation = %q, unexpectedly contains %q", listLine, ban)
+				}
+			}
+		})
 	}
 }
 
