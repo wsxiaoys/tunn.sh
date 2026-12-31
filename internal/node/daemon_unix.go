@@ -24,8 +24,14 @@ func defaultPIDAlive(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }
 
+func currentProcessStartTimeFT() uint64 { return 0 }
+
 func defaultKillPID(pid int, _ string) error {
 	return syscall.Kill(pid, syscall.SIGTERM)
+}
+
+func defaultKillDaemonPID(_ string, meta pidMeta, expectedBin string) error {
+	return defaultKillPID(meta.pid, expectedBin)
 }
 
 func isNoSuchProcess(err error) bool {
