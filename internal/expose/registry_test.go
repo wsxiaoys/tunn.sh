@@ -1560,3 +1560,206 @@ func TestRedisRoomIndexListByRoomPruneAndCrossEdgeRevoke(t *testing.T) {
 		t.Fatalf("post-revoke ListByRoom = (%+v, %v), want empty", routes, err)
 	}
 }
+
+func assertRouteDoneOpen(t *testing.T, rt *expose.Route, label string) {
+	t.Helper()
+	done := rt.Done()
+	if done == nil {
+		t.Fatalf("%s: Done() = nil, want non-nil channel", label)
+	}
+	select {
+	case <-done:
+		t.Fatalf("%s: Done() already closed", label)
+	default:
+	}
+}
+
+func assertRouteDoneClosed(t *testing.T, rt *expose.Route, label string) {
+	t.Helper()
+	done := rt.Done()
+	if done == nil {
+		t.Fatalf("%s: Done() = nil, want closed channel", label)
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatalf("%s: Done() is still open, want closed", label)
+	}
+}
+
+func TestRouteDoneLifecycleAndUnregisterOnCloseSemantics(t *testing.T) {
+	t.Parallel()
+
+	// Nil and unregistered literal Route safely return nil Done().
+	var nilRt *expose.Route
+	if nilRt.Done() != nil {
+		t.Fatal("(*Route)(nil).Done() != nil")
+	}
+	if (&expose.Route{}).Done() != nil {
+		t.Fatal("(&Route{}).Done() != nil")
+	}
+
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	reg := expose.New(t.Context(), expose.Options{
+		HostKey:       testHostKey,
+		Store:         st,
+		SweepInterval: -1,
+	})
+	defer reg.Close()
+
+	ownerKey := testKey(t)
+	room, err := st.CreateRoom(ownerKey)
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	nodeKey := testKey(t)
+	if _, err := st.AddNode(room.ID, nodeKey, "n1"); err != nil {
+		t.Fatalf("AddNode: %v", err)
+	}
+
+	// 1. Unregister closes Done() without invoking OnClose.
+	var unregClosed atomic.Int32
+	rtUnreg, err := reg.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "unreg",
+		MemberKey: nodeKey,
+		OnClose:   func(expose.CloseReason) { unregClosed.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("Register unreg: %v", err)
+	}
+	assertRouteDoneOpen(t, rtUnreg, "rtUnreg before Unregister")
+	if !reg.Unregister(rtUnreg.HostLabel) {
+		t.Fatal("Unregister = false, want true")
+	}
+	assertRouteDoneClosed(t, rtUnreg, "rtUnreg after Unregister")
+	if unregClosed.Load() != 0 {
+		t.Fatalf("Unregister invoked OnClose %d times, want 0", unregClosed.Load())
+	}
+
+	// 2. UnregisterRoute closes Done() without invoking OnClose; stale UnregisterRoute
+	// does not close a replacement route's Done().
+	var unregRtClosed atomic.Int32
+	rtUnreg2, err := reg.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "unreg-rt",
+		MemberKey: nodeKey,
+		OnClose:   func(expose.CloseReason) { unregRtClosed.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("Register unreg-rt: %v", err)
+	}
+	assertRouteDoneOpen(t, rtUnreg2, "rtUnreg2 before UnregisterRoute")
+	if !reg.UnregisterRoute(rtUnreg2) {
+		t.Fatal("UnregisterRoute(rtUnreg2) = false, want true")
+	}
+	assertRouteDoneClosed(t, rtUnreg2, "rtUnreg2 after UnregisterRoute")
+	if unregRtClosed.Load() != 0 {
+		t.Fatalf("UnregisterRoute invoked OnClose %d times, want 0", unregRtClosed.Load())
+	}
+
+	// 3. Same-member takeover closes replaced route's Done() and invokes OnClose;
+	// stale UnregisterRoute(old) leaves replacement Done() open.
+	var takeoverOldClosed atomic.Int32
+	rtOld, err := reg.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "takeover",
+		MemberKey: nodeKey,
+		OnClose:   func(expose.CloseReason) { takeoverOldClosed.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("Register old takeover: %v", err)
+	}
+	rtNew, err := reg.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "takeover",
+		MemberKey: nodeKey,
+	})
+	if err != nil {
+		t.Fatalf("Register new takeover: %v", err)
+	}
+	assertRouteDoneClosed(t, rtOld, "rtOld after takeover")
+	if takeoverOldClosed.Load() != 1 {
+		t.Fatalf("rtOld OnClose = %d, want 1", takeoverOldClosed.Load())
+	}
+	assertRouteDoneOpen(t, rtNew, "rtNew after takeover")
+	if reg.UnregisterRoute(rtOld) {
+		t.Fatal("UnregisterRoute(stale rtOld) = true, want false")
+	}
+	assertRouteDoneOpen(t, rtNew, "rtNew after stale UnregisterRoute")
+
+	// 4. Revoke closes Done() and invokes OnClose, leaving sibling route Done() open.
+	var revClosed atomic.Int32
+	rtRev, err := reg.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "rev",
+		MemberKey: nodeKey,
+		OnClose:   func(expose.CloseReason) { revClosed.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("Register rev: %v", err)
+	}
+	found, err := reg.Revoke(t.Context(), room.ID, "rev", `device "owner"`)
+	if err != nil || !found {
+		t.Fatalf("Revoke(rev) = (%v, %v), want (true, nil)", found, err)
+	}
+	assertRouteDoneClosed(t, rtRev, "rtRev after Revoke")
+	if revClosed.Load() != 1 {
+		t.Fatalf("rtRev OnClose = %d, want 1", revClosed.Load())
+	}
+	assertRouteDoneOpen(t, rtNew, "sibling rtNew after rev Revoke")
+
+	// 5. HandleRemoteRevoke closes Done() and invokes OnClose.
+	var remClosed atomic.Int32
+	rtRem, err := reg.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "rem",
+		MemberKey: nodeKey,
+		OnClose:   func(expose.CloseReason) { remClosed.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("Register rem: %v", err)
+	}
+	reg.HandleRemoteRevoke(rtRem.HostLabel, "", `device "remote"`)
+	assertRouteDoneClosed(t, rtRem, "rtRem after HandleRemoteRevoke")
+	if remClosed.Load() != 1 {
+		t.Fatalf("rtRem OnClose = %d, want 1", remClosed.Load())
+	}
+
+	// 6. Recheck member removal closes Done() and invokes OnClose.
+	var recheckClosed atomic.Int32
+	rtRecheck, err := reg.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "recheck",
+		MemberKey: nodeKey,
+		OnClose:   func(expose.CloseReason) { recheckClosed.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("Register recheck: %v", err)
+	}
+	if _, err := st.RemoveNode(room.ID, "n1"); err != nil {
+		t.Fatalf("RemoveNode: %v", err)
+	}
+	reg.Recheck(room.ID)
+	assertRouteDoneClosed(t, rtRecheck, "rtRecheck after Recheck")
+	assertRouteDoneClosed(t, rtNew, "rtNew after Recheck")
+	if recheckClosed.Load() != 1 {
+		t.Fatalf("rtRecheck OnClose = %d, want 1", recheckClosed.Load())
+	}
+
+	// 7. Registry.Close closes Done() for remaining routes.
+	rtClose, err := reg.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "onclose",
+		MemberKey: ownerKey,
+	})
+	if err != nil {
+		t.Fatalf("Register onclose: %v", err)
+	}
+	assertRouteDoneOpen(t, rtClose, "rtClose before Registry.Close")
+	reg.Close()
+	assertRouteDoneClosed(t, rtClose, "rtClose after Registry.Close")
+}

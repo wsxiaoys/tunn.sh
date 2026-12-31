@@ -1313,3 +1313,84 @@ func TestExposeRemoteRevokeLocalSessionNotice(t *testing.T) {
 		t.Fatalf("rm missing = (%d, %q), want exit 1 not found", rmCode, rmErr)
 	}
 }
+
+type stalledCloseSSHChannel struct {
+	closeStarted chan struct{}
+	closeGate    chan struct{}
+	closeCount   atomic.Int32
+	startOnce    sync.Once
+}
+
+func (c *stalledCloseSSHChannel) Read([]byte) (int, error)                       { return 0, io.EOF }
+func (c *stalledCloseSSHChannel) Write(p []byte) (int, error)                    { return len(p), nil }
+func (c *stalledCloseSSHChannel) CloseWrite() error                              { return nil }
+func (c *stalledCloseSSHChannel) SendRequest(string, bool, []byte) (bool, error) { return false, nil }
+func (c *stalledCloseSSHChannel) Stderr() io.ReadWriter                          { return nil }
+func (c *stalledCloseSSHChannel) Close() error {
+	c.closeCount.Add(1)
+	c.startOnce.Do(func() { close(c.closeStarted) })
+	<-c.closeGate
+	return nil
+}
+
+func TestExposeRouteTrackerStalledChannelTeardownNonBlocking(t *testing.T) {
+	t.Parallel()
+
+	routeCtx, routeCancel := context.WithCancel(context.Background())
+	tracker := newExposeRouteTracker(routeCancel)
+
+	stalled := &stalledCloseSSHChannel{
+		closeStarted: make(chan struct{}),
+		closeGate:    make(chan struct{}),
+	}
+	tracked, ok := tracker.track(&sshChannelConn{Channel: stalled})
+	if !ok {
+		t.Fatal("track(stalled) = false, want true")
+	}
+
+	// teardown must return immediately even while gossh.Channel.Close blocks.
+	done := make(chan struct{})
+	go func() {
+		tracker.teardown()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		close(stalled.closeGate)
+		t.Fatal("tracker.teardown() blocked on stalled sshChannelConn.Close()")
+	}
+
+	// Route context is immediately canceled and new connections are rejected.
+	if routeCtx.Err() == nil {
+		t.Fatal("routeCtx not canceled after teardown")
+	}
+	if _, ok := tracker.track(&sshChannelConn{Channel: stalled}); ok {
+		t.Fatal("track after teardown = true, want false")
+	}
+
+	// Background closer must invoke the underlying Close() off-goroutine.
+	select {
+	case <-stalled.closeStarted:
+	case <-time.After(2 * time.Second):
+		close(stalled.closeGate)
+		t.Fatal("background teardown goroutine did not call Close()")
+	}
+
+	// Concurrent Close() from caller must coalesce via sync.Once (never double-close).
+	callerClosed := make(chan error, 1)
+	go func() { callerClosed <- tracked.Close() }()
+
+	close(stalled.closeGate)
+	select {
+	case err := <-callerClosed:
+		if err != nil {
+			t.Fatalf("tracked.Close() = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("tracked.Close() did not return after unblocking stalled channel")
+	}
+	if got := stalled.closeCount.Load(); got != 1 {
+		t.Fatalf("underlying Channel.Close() count = %d, want 1", got)
+	}
+}

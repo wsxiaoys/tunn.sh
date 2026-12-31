@@ -60,6 +60,39 @@ func (s *Server) serveExpose(w http.ResponseWriter, r *http.Request, label strin
 	http.NotFound(w, r)
 }
 
+// withRouteDone derives a child context from parent that is canceled as soon as
+// done closes. The returned cleanup func cancels the derived context and waits
+// for the watcher goroutine (if any) to exit.
+func withRouteDone(parent context.Context, done <-chan struct{}) (context.Context, func()) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if done == nil {
+		return parent, func() {}
+	}
+	select {
+	case <-done:
+		ctx, cancel := context.WithCancel(parent)
+		cancel()
+		return ctx, cancel
+	default:
+	}
+	ctx, cancel := context.WithCancel(parent)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		select {
+		case <-done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() {
+		cancel()
+		<-exited
+	}
+}
+
 func serveLocalExpose(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -72,11 +105,16 @@ func serveLocalExpose(
 	start := time.Now()
 	rcfg := rt.Config()
 
-	ew := &exposeResponseWriter{ResponseWriter: w}
+	origCtx := r.Context()
+	routeDone := rt.Done()
+	reqCtx, stopRouteDone := withRouteDone(origCtx, routeDone)
+	defer stopRouteDone()
+
+	ew := &exposeResponseWriter{ResponseWriter: w, routeDone: routeDone}
+	r = r.Clone(reqCtx)
 	var reqCounter *countingReadCloser
 	if r.Body != nil {
 		reqCounter = &countingReadCloser{ReadCloser: r.Body}
-		r = r.Clone(r.Context())
 		r.Body = reqCounter
 	}
 
@@ -157,7 +195,7 @@ func serveLocalExpose(
 			pr.Out.Header.Set("X-Forwarded-Proto", "https")
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
-			if errors.Is(err, context.Canceled) {
+			if errors.Is(err, context.Canceled) && origCtx.Err() != nil {
 				return
 			}
 			log.Debug("expose proxy error", "host", rt.HostLabel, "err", err)
@@ -309,11 +347,23 @@ func ServeInterEdgeExpose(ctx context.Context, st net.Conn, hostLabel string, re
 		interedge.AbortStream(st)
 		return
 	}
+	if done := rt.Done(); done != nil {
+		select {
+		case <-done:
+			_ = interedge.WriteResult(st, interedge.ResultOffline)
+			interedge.AbortStream(st)
+			return
+		default:
+		}
+	}
 	if err := interedge.WriteResult(st, interedge.ResultOK); err != nil {
 		interedge.AbortStream(st)
 		return
 	}
 	_ = st.SetDeadline(time.Time{})
+
+	streamCtx, stopRouteDone := withRouteDone(ctx, rt.Done())
+	defer stopRouteDone()
 
 	ac := newAbortOnCloseConn(st)
 	ln := newSingleConnListener(ac)
@@ -324,10 +374,7 @@ func ServeInterEdgeExpose(ctx context.Context, st net.Conn, hostLabel string, re
 		ReadHeaderTimeout: 10 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 		BaseContext: func(net.Listener) context.Context {
-			if ctx != nil {
-				return ctx
-			}
-			return context.Background()
+			return streamCtx
 		},
 		ConnState: func(_ net.Conn, cs http.ConnState) {
 			if cs == http.StateClosed || cs == http.StateHijacked {
@@ -336,13 +383,11 @@ func ServeInterEdgeExpose(ctx context.Context, st net.Conn, hostLabel string, re
 		},
 	}
 	srv.SetKeepAlivesEnabled(false)
-	if ctx != nil {
-		stop := context.AfterFunc(ctx, func() {
-			_ = ln.Close()
-			_ = ac.Close()
-		})
-		defer stop()
-	}
+	stop := context.AfterFunc(streamCtx, func() {
+		_ = ln.Close()
+		_ = ac.Close()
+	})
+	defer stop()
 	_ = srv.Serve(ln)
 	if ln.wasAccepted() {
 		// For hijacked connections (WebSockets), srv.Serve returns as soon as
@@ -399,9 +444,10 @@ func (l *singleConnListener) Addr() net.Addr {
 
 type exposeResponseWriter struct {
 	http.ResponseWriter
-	status   int
-	wroteHdr bool
-	bytes    atomic.Int64
+	routeDone <-chan struct{}
+	status    int
+	wroteHdr  bool
+	bytes     atomic.Int64
 }
 
 func (w *exposeResponseWriter) statusCode() int {
@@ -448,7 +494,24 @@ func (w *exposeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		w.status = http.StatusSwitchingProtocols
 		w.wroteHdr = true
 	}
-	return &countingConn{Conn: conn, n: &w.bytes}, rw, nil
+	var c net.Conn = &countingConn{Conn: conn, n: &w.bytes}
+	if w.routeDone != nil {
+		ac := newAbortOnCloseConn(c)
+		select {
+		case <-w.routeDone:
+			_ = ac.Close()
+		default:
+			go func() {
+				select {
+				case <-w.routeDone:
+					_ = ac.Close()
+				case <-ac.closed:
+				}
+			}()
+		}
+		c = ac
+	}
+	return c, rw, nil
 }
 
 func (w *exposeResponseWriter) Unwrap() http.ResponseWriter {
