@@ -386,21 +386,45 @@ void main() {
     });
   });
 
+  group('parseTunnNodeName', () {
+    test('extracts single-label *.tunn node names case-insensitively', () {
+      expect(parseTunnNodeName('http://laptop.tunn:5173'), 'laptop');
+      expect(parseTunnNodeName('https://LAPTOP.TUNN:5173/app'), 'laptop');
+      expect(parseTunnNodeName('HTTP://Workstation-A.TuNn/'), 'workstation-a');
+    });
+
+    test('rejects bare .tunn, multi-label hosts, and non-.tunn URLs', () {
+      expect(parseTunnNodeName('http://.tunn:5173'), isNull);
+      expect(parseTunnNodeName('http://..tunn:5173'), isNull);
+      expect(parseTunnNodeName('http://a.b.tunn:5173'), isNull);
+      expect(parseTunnNodeName('http://A.B.TUNN:5173'), isNull);
+      expect(parseTunnNodeName('https://example.com'), isNull);
+      expect(parseTunnNodeName(''), isNull);
+    });
+  });
+
   group('browserOfflineNodeName', () {
     const nodes = [
       RoomNode(name: 'gpu', status: NodeStatus.offline),
       RoomNode(name: 'laptop', status: NodeStatus.online),
+      RoomNode(name: 'sandbox', status: NodeStatus.sleeping),
     ];
 
-    test('is null for an online node, a non-node host, and a blank URL', () {
+    test('is null for an online node, a non-node host, invalid .tunn hosts, and a blank URL', () {
       expect(browserOfflineNodeName('http://laptop.tunn:8080', nodes), isNull);
+      expect(browserOfflineNodeName('http://LAPTOP.TUNN:8080', nodes), isNull);
+      expect(browserOfflineNodeName('http://.tunn:8080', nodes), isNull);
+      expect(browserOfflineNodeName('http://a.b.tunn:8080', nodes), isNull);
       expect(browserOfflineNodeName('http://example.com', nodes), isNull);
       expect(browserOfflineNodeName('', nodes), isNull);
     });
 
-    test('names an offline or unknown node', () {
+    test('names an offline, unknown, or sleeping node case-insensitively', () {
       expect(browserOfflineNodeName('http://gpu.tunn:3000', nodes), 'gpu');
-      expect(browserOfflineNodeName('http://ghost.tunn:3000', nodes), 'ghost');
+      expect(browserOfflineNodeName('http://GPU.TUNN:3000', nodes), 'gpu');
+      expect(browserOfflineNodeName('http://GHOST.TUNN:3000', nodes), 'ghost');
+      expect(browserSleepingNodeName('http://SANDBOX.TUNN:3000', nodes), 'sandbox');
+      expect(browserSleepingNodeName('http://a.b.tunn:3000', nodes), isNull);
     });
   });
 

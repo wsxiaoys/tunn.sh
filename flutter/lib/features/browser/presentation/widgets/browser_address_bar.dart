@@ -61,10 +61,7 @@ class BrowserAddressBar extends StatelessWidget {
   /// the page can start filtering the suggestions.
   final ValueChanged<String> onChanged;
 
-  bool get _isTunnel {
-    final host = browserHostOf(url);
-    return host != null && host.endsWith('.tunn');
-  }
+  bool get _isTunnel => isTunnHostUrl(url);
 
   IconData get _prefixIcon {
     if (_isTunnel) {

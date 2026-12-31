@@ -4,6 +4,7 @@ import {
   aggregateInboundSessions,
   formatDirectLine,
   formatSince,
+  isSafeTunnHTTPURL,
   nodePanelUrl,
 } from "../utils";
 import { makeDial, makeInbound } from "./testHelpers";
@@ -165,5 +166,29 @@ describe("nodePanelUrl", () => {
     expect(nodePanelUrl("alpha/path")).toBeNull();
     expect(nodePanelUrl("alpha:123")).toBeNull();
     expect(nodePanelUrl("bad name")).toBeNull();
+  });
+});
+
+describe("isSafeTunnHTTPURL", () => {
+  it("accepts http:// single-label <node>.tunn URLs case-insensitively", () => {
+    expect(isSafeTunnHTTPURL("http://alpha.tunn:22879/")).toBe(true);
+    expect(isSafeTunnHTTPURL("http://Build-Box-1.TUNN:8080/app?q=1")).toBe(true);
+    expect(isSafeTunnHTTPURL("HTTP://A.TUNN")).toBe(true);
+  });
+
+  it("rejects bare .tunn, multi-label hosts, invalid labels, non-http, credentials, and malformed URLs", () => {
+    expect(isSafeTunnHTTPURL("http://.tunn:22879/")).toBe(false);
+    expect(isSafeTunnHTTPURL("http://..tunn:22879/")).toBe(false);
+    expect(isSafeTunnHTTPURL("http://a.b.tunn:22879/")).toBe(false);
+    expect(isSafeTunnHTTPURL("http://A.B.TUNN:22879/")).toBe(false);
+    expect(isSafeTunnHTTPURL("http://-leading.tunn:22879/")).toBe(false);
+    expect(isSafeTunnHTTPURL("http://trailing-.tunn:22879/")).toBe(false);
+    expect(isSafeTunnHTTPURL("http://alpha.tunn./")).toBe(false);
+    expect(isSafeTunnHTTPURL("https://alpha.tunn:22879/")).toBe(false);
+    expect(isSafeTunnHTTPURL("http://user@alpha.tunn:22879/")).toBe(false);
+    expect(isSafeTunnHTTPURL("http://:pass@alpha.tunn:22879/")).toBe(false);
+    expect(isSafeTunnHTTPURL("http://example.com/")).toBe(false);
+    expect(isSafeTunnHTTPURL("javascript:alert(1)")).toBe(false);
+    expect(isSafeTunnHTTPURL("")).toBe(false);
   });
 });

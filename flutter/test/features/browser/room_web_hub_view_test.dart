@@ -546,4 +546,35 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'compacts single-label *.tunn URLs case-insensitively and leaves bare .tunn and multi-label a.b.tunn intact',
+    (tester) async {
+      final workspace = await makeWorkspace(
+        recents: const [
+          'HTTP://WORKSTATION-A.TUNN:5173/app',
+          'http://a.b.tunn:3000/nested',
+          'http://.tunn:4000',
+        ],
+      );
+      workspace.newTab(url: 'HTTP://DEV-LAPTOP.TUNN:8080/dash');
+      workspace.newTab(url: 'http://a.b.tunn:9000/page');
+      workspace.newTab(url: 'http://.tunn:9001');
+
+      await tester.pumpWidget(wrapHub(workspace));
+
+      // Single-label uppercase .TUNN tab title and subtitle are compacted.
+      expect(find.text('dev-laptop'), findsOneWidget);
+      expect(find.text('dev-laptop:8080/dash'), findsOneWidget);
+      expect(find.text('workstation-a:5173/app'), findsOneWidget);
+
+      // Multi-label and bare .tunn hosts are not stripped.
+      expect(find.text('a.b.tunn'), findsOneWidget);
+      expect(find.text('a.b.tunn:9000/page'), findsOneWidget);
+      expect(find.text('a.b.tunn:3000/nested'), findsOneWidget);
+      expect(find.text('.tunn'), findsOneWidget);
+      expect(find.text('.tunn:9001'), findsOneWidget);
+      expect(find.text('.tunn:4000'), findsOneWidget);
+    },
+  );
 }

@@ -9,10 +9,9 @@
 ///
 /// This is the single source of truth for network path canonicalization across
 /// iOS, macOS, and Android: native platforms emit raw snapshots via Pigeon and
-/// Dart normalizes them here using the exact same rules as
-/// [canonicalNetworkPathFingerprint] (dropping non-actionable IPv6 link-local /
+/// Dart normalizes them here — dropping non-actionable IPv6 link-local /
 /// multicast / unspecified literals, sorting and deduping items and tokens,
-/// preserving `primary=` interface priority and `exp`/`con` flags).
+/// and preserving `primary=` interface priority and `exp`/`con` flags.
 String canonicalNetworkPathSnapshot({
   required String status,
   int? networkHandle,
@@ -76,100 +75,6 @@ String canonicalNetworkPathSnapshot({
   }
   final sortedRest = normalizedRest.toList()..sort();
   return '$firstToken|${sortedRest.join('|')}';
-}
-
-/// Normalizes a raw native network path fingerprint so benign OS refreshes
-/// (interface-list reordering, duplicate entries, IPv6 link-local / multicast /
-/// unspecified gateway or address churn) compare equal to their predecessor.
-///
-/// Algorithm:
-/// 1. Split on `|`, trim each token, drop empty tokens.
-/// 2. Keep the first token (status / Android `net=…` marker) as-is, in place.
-/// 3. For each remaining token, split its items on `,`, trim, drop empty items
-///    and non-actionable address literals (IPv6 link-local `fe80:…`, IPv6
-///    multicast `ff…`, bare unspecified `::`), dedupe, sort ascending, and
-///    rejoin with `,`. Tokens whose items are all dropped disappear.
-/// 4. Sort and dedupe the remaining tokens ascending, then rejoin with `|`.
-///
-/// Note: `if=` interface lists are treated as a set so benign secondary
-/// interface reordering is suppressed, while `primary=<iface>` preserves the
-/// active route interface so primary Wi-Fi <-> cellular handoffs always change
-/// the canonical fingerprint. `exp`/`con` flag changes remain actionable.
-/// Never throws on arbitrary input.
-String canonicalNetworkPathFingerprint(String raw) {
-  final trimmed = raw.trim();
-  if (trimmed.isEmpty) {
-    return '';
-  }
-
-  final rawTokens = <String>[];
-  for (final part in trimmed.split('|')) {
-    final token = part.trim();
-    if (token.isNotEmpty) {
-      rawTokens.add(token);
-    }
-  }
-  if (rawTokens.isEmpty) {
-    return '';
-  }
-
-  final firstToken = rawTokens.first;
-  if (rawTokens.length == 1) {
-    return firstToken;
-  }
-
-  final normalizedRest = <String>{};
-  for (var i = 1; i < rawTokens.length; i++) {
-    final canonicalToken = _canonicalizeToken(rawTokens[i]);
-    if (canonicalToken != null) {
-      normalizedRest.add(canonicalToken);
-    }
-  }
-
-  if (normalizedRest.isEmpty) {
-    return firstToken;
-  }
-  final sortedRest = normalizedRest.toList()..sort();
-  return '$firstToken|${sortedRest.join('|')}';
-}
-
-String? _canonicalizeToken(String token) {
-  final commaParts = token.split(',');
-  final nonEmptyParts = <String>[];
-  for (final part in commaParts) {
-    final trimmedPart = part.trim();
-    if (trimmedPart.isNotEmpty) {
-      nonEmptyParts.add(trimmedPart);
-    }
-  }
-
-  final isBareKeyValueList =
-      commaParts.length > 1 &&
-      nonEmptyParts.isNotEmpty &&
-      nonEmptyParts.every((part) => part.contains('='));
-
-  var prefix = '';
-  List<String> rawItems;
-
-  if (isBareKeyValueList) {
-    rawItems = commaParts;
-  } else {
-    final eqIndex = token.indexOf('=');
-    final commaIndex = token.indexOf(',');
-    if (eqIndex > 0 && (commaIndex == -1 || eqIndex < commaIndex)) {
-      final key = token.substring(0, eqIndex).trim();
-      if (key.isNotEmpty) {
-        prefix = '$key=';
-        rawItems = token.substring(eqIndex + 1).split(',');
-      } else {
-        rawItems = commaParts;
-      }
-    } else {
-      rawItems = commaParts;
-    }
-  }
-
-  return _canonicalizeItems(prefix, rawItems);
 }
 
 String? _canonicalizeItems(String prefix, Iterable<String> rawItems) {
@@ -295,9 +200,10 @@ bool _containsWhitespace(String value) {
   return false;
 }
 
-/// Stateful de-noise filter for native network path fingerprints.
+/// Stateful de-noise filter for canonical network path fingerprints produced by
+/// [canonicalNetworkPathSnapshot].
 ///
-/// Suppresses benign OS refreshes that canonicalize to the same path and
+/// Suppresses benign OS refreshes that produce the same canonical path and
 /// A -> B -> A oscillations within a short [churnWindow], treats `unsatisfied`
 /// / `lost` markers as baseline resets rather than actionable events, and lets
 /// genuine path changes and post-window refreshes through.
@@ -323,17 +229,17 @@ class NetworkPathChangeFilter {
   String? _previousCanonical;
   DateTime? _lastActionableAt;
 
-  /// True when [raw] is a rebind-worthy path change rather than a benign OS
-  /// refresh, drop marker, or rapid oscillation.
-  bool isActionable(String raw) {
-    final canonical = canonicalNetworkPathFingerprint(raw);
+  /// True when [canonical] is a rebind-worthy path change rather than a benign
+  /// OS refresh, drop marker, or rapid oscillation.
+  bool isActionable(String canonical) {
+    final normalized = canonical.trim();
     final now = _clock();
 
-    if (canonical == 'unsatisfied' || canonical == 'lost') {
+    if (normalized == 'unsatisfied' || normalized == 'lost') {
       // A dropped path is not itself a rebind target; record it as the
       // baseline so a subsequent real change (even back to the same network)
       // is actionable.
-      _lastCanonical = canonical;
+      _lastCanonical = normalized;
       _previousCanonical = null;
       _lastActionableAt = now;
       return false;
@@ -344,26 +250,25 @@ class NetworkPathChangeFilter {
     if (lastCanonical != null && lastActionableAt != null) {
       final diff = now.difference(lastActionableAt);
       if (diff >= Duration.zero && diff < churnWindow) {
-        if (canonical == lastCanonical) {
+        if (normalized == lastCanonical) {
           return false; // benign refresh: same canonical within the window
         }
-        if (_previousCanonical != null && canonical == _previousCanonical) {
+        if (_previousCanonical != null && normalized == _previousCanonical) {
           return false; // A -> B -> A oscillation within the window
         }
       }
     }
 
     _previousCanonical = _lastCanonical;
-    _lastCanonical = canonical;
+    _lastCanonical = normalized;
     _lastActionableAt = now;
     return true;
   }
 
   /// Seeds the remembered baseline without emitting an actionable event
   /// (used for the initial snapshot reported when a native monitor attaches).
-  void seedBaseline(String raw) {
-    final canonical = canonicalNetworkPathFingerprint(raw);
-    _lastCanonical = canonical;
+  void seedBaseline(String canonical) {
+    _lastCanonical = canonical.trim();
     _previousCanonical = null;
     _lastActionableAt = _clock();
   }

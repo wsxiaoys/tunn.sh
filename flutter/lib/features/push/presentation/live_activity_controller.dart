@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:tunn_app/features/push/domain/live_activity_preferences.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/domain/push_service.dart';
+import 'package:tunn_app/features/room/domain/pairing_link.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
@@ -21,13 +22,7 @@ bool isInboxDeepLink(String rawUrl) {
 
 /// Returns true when [rawUrl] is a tunn.sh pairing link
 /// (`https://app.tunn.sh/#t=…`), the URL the room TUI's QR code encodes.
-bool isPairingDeepLink(String rawUrl) {
-  final uri = Uri.tryParse(rawUrl.trim());
-  if (uri == null) return false;
-  return uri.scheme.toLowerCase() == 'https' &&
-      uri.host.toLowerCase() == 'app.tunn.sh' &&
-      (uri.path == '/' || uri.path.isEmpty);
-}
+bool isPairingDeepLink(String rawUrl) => PairingLink.isPairingUrl(rawUrl);
 
 /// Coordinates opt-in Live Activity (iOS ActivityKit) and Live Status
 /// notification (Android FCM) state, token sync with the relay, foreground
