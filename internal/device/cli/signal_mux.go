@@ -26,10 +26,6 @@ const (
 	// defaultSignalPingTimeout bounds how long a SignalOpPing probe may wait
 	// for OK: true before declaring the upstream signal stream dead.
 	defaultSignalPingTimeout = 2500 * time.Millisecond
-	// defaultSignalUpstreamWait bounds how long ensureUpstream waits in
-	// persistent eager-SSH mode (openUp == nil) for the supervisor loop to
-	// attach a freshly built upstream across startup, retire, or reconnect gaps.
-	defaultSignalUpstreamWait = 3 * time.Second
 	// defaultSignalClientWriteTimeout bounds how long a local caller connection's
 	// writer goroutine may block writing one SignalResp before evicting that
 	// stalled local client.
@@ -224,12 +220,10 @@ type signalMuxOptions struct {
 	pingThreshold      time.Duration // 0 = defaultSignalPingThreshold; < 0 disables
 	idlePingThreshold  time.Duration // 0 = defaultSignalIdlePingThreshold; < 0 disables
 	pingTimeout        time.Duration // 0 = defaultSignalPingTimeout
-	upstreamWait       time.Duration // 0 = defaultSignalUpstreamWait
 	clientWriteTimeout time.Duration // 0 = defaultSignalClientWriteTimeout
 	clientQueueCap     int           // 0 = defaultSignalClientQueueCap
 	clientCloseDrain   time.Duration // 0 = min(defaultSignalClientCloseDrain, clientWriteTimeout)
 	now                func() time.Time
-	onUpstreamEnded    func(err error)
 	onRetireWake       func()
 }
 
@@ -245,12 +239,10 @@ type signalMux struct {
 	pingThreshold      time.Duration
 	idlePingThreshold  time.Duration
 	pingTimeout        time.Duration
-	upstreamWait       time.Duration
 	clientWriteTimeout time.Duration
 	clientQueueCap     int
 	clientCloseDrain   time.Duration
 	nowFn              func() time.Time
-	onUpstreamEnded    func(err error)
 	onRetireWake       func()
 
 	mu            sync.Mutex
@@ -262,7 +254,6 @@ type signalMux struct {
 	onUpClose     func()
 	upStarted     time.Time
 	lastRecv      time.Time
-	upChanged     chan struct{}
 	conns         map[*signalClientConn]struct{}
 	pending       map[uint64]*pendingSignal
 	internalPings map[uint64]chan bool
@@ -313,13 +304,6 @@ func (p *signalMux) effectivePingTimeout() time.Duration {
 	return defaultSignalPingTimeout
 }
 
-func (p *signalMux) effectiveUpstreamWait() time.Duration {
-	if p.upstreamWait > 0 {
-		return p.upstreamWait
-	}
-	return defaultSignalUpstreamWait
-}
-
 func (p *signalMux) effectiveClientWriteTimeout() time.Duration {
 	if p.clientWriteTimeout > 0 {
 		return p.clientWriteTimeout
@@ -355,7 +339,7 @@ func (p *signalMux) newClientConn(c net.Conn) *signalClientConn {
 // changes disables the network-change teardown. It does not remove any socket
 // file.
 func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idle time.Duration, changes <-chan netmon.Change) error {
-	return serveSignalMuxWithOpts(ctx, ln, up, nil, idle, changes, signalMuxOptions{})
+	return serveSignalMuxWithOpts(ctx, ln, up, idle, changes, signalMuxOptions{})
 }
 
 func newSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, openUp signalUpstreamOpener, idle time.Duration, opts signalMuxOptions) *signalMux {
@@ -373,14 +357,11 @@ func newSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, openU
 		pingThreshold:      opts.pingThreshold,
 		idlePingThreshold:  opts.idlePingThreshold,
 		pingTimeout:        opts.pingTimeout,
-		upstreamWait:       opts.upstreamWait,
 		clientWriteTimeout: opts.clientWriteTimeout,
 		clientQueueCap:     opts.clientQueueCap,
 		clientCloseDrain:   opts.clientCloseDrain,
 		nowFn:              opts.now,
-		onUpstreamEnded:    opts.onUpstreamEnded,
 		onRetireWake:       opts.onRetireWake,
-		upChanged:          make(chan struct{}),
 		conns:              map[*signalClientConn]struct{}{},
 		pending:            map[uint64]*pendingSignal{},
 		internalPings:      map[uint64]chan bool{},
@@ -397,8 +378,8 @@ func newSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, openU
 	return p
 }
 
-func serveSignalMuxWithOpts(ctx context.Context, ln net.Listener, up signalUpstream, openUp signalUpstreamOpener, idle time.Duration, changes <-chan netmon.Change, opts signalMuxOptions) error {
-	p := newSignalMux(ctx, ln, up, openUp, idle, opts)
+func serveSignalMuxWithOpts(ctx context.Context, ln net.Listener, up signalUpstream, idle time.Duration, changes <-chan netmon.Change, opts signalMuxOptions) error {
+	p := newSignalMux(ctx, ln, up, nil, idle, opts)
 	select {
 	case <-p.done:
 	case <-ctx.Done():
@@ -435,10 +416,6 @@ func (p *signalMux) setUpstream(up signalUpstream, onClose func()) bool {
 	p.lastRecv = now
 	p.pinging = false
 	p.pingWaiters = nil
-	if p.upChanged != nil {
-		close(p.upChanged)
-	}
-	p.upChanged = make(chan struct{})
 	p.mu.Unlock()
 	go p.readLoop(up, upCtx)
 	return true
@@ -448,7 +425,7 @@ func (p *signalMux) setUpstream(up signalUpstream, onClose func()) bool {
 // or unconditionally when target == nil), failing in-flight requests with
 // SignalUnavailable without closing the listener ln. Used by persistent mode to
 // keep the Unix socket persistently bound across upstream reconnects.
-func (p *signalMux) dropUpstream(target signalUpstream, err error) bool {
+func (p *signalMux) dropUpstream(target signalUpstream) bool {
 	p.mu.Lock()
 	if p.up == nil || (target != nil && p.up != target) {
 		p.mu.Unlock()
@@ -493,15 +470,12 @@ func (p *signalMux) dropUpstream(target signalUpstream, err error) bool {
 	for _, pr := range pend {
 		pr.conn.enqueue(proto.SignalResp{ID: pr.id, Error: proto.SignalUnavailable})
 	}
-	if p.onUpstreamEnded != nil {
-		p.onUpstreamEnded(err)
-	}
 	return true
 }
 
 func (p *signalMux) failUpstream(up signalUpstream, err error) {
 	if p.persistent {
-		p.dropUpstream(up, err)
+		p.dropUpstream(up)
 		return
 	}
 	p.stop(err)
@@ -681,10 +655,6 @@ func (p *signalMux) stop(err error) error {
 		p.internalPings = map[uint64]chan bool{}
 		waiters := p.pingWaiters
 		p.pingWaiters = nil
-		if p.upChanged != nil {
-			close(p.upChanged)
-			p.upChanged = nil
-		}
 		pend := make([]*pendingSignal, 0, len(p.pending))
 		for _, pr := range p.pending {
 			pend = append(pend, pr)
@@ -754,12 +724,7 @@ func (p *signalMux) stop(err error) error {
 }
 
 // ensureUpstream returns the active upstream stream, opening it lazily on first
-// use when the mux was started with an openUp callback. In persistent eager-SSH
-// mode (openUp == nil, persistent == true), when the upstream is temporarily
-// nil across startup, retire, or reconnect backoff, it wakes the supervisor
-// loop and waits briefly (bounded by effectiveUpstreamWait and muxCtx) for
-// setUpstream to attach the rebuilt upstream instead of immediately failing
-// callers with SignalUnavailable.
+// use when the mux was started with an openUp callback.
 func (p *signalMux) ensureUpstream() (signalUpstream, error) {
 	p.mu.Lock()
 	if p.stopped {
@@ -772,44 +737,8 @@ func (p *signalMux) ensureUpstream() (signalUpstream, error) {
 		return up, nil
 	}
 	if p.openUp == nil {
-		if !p.persistent {
-			p.mu.Unlock()
-			return nil, ErrSignalNoUpstream
-		}
-		if p.upChanged == nil {
-			p.upChanged = make(chan struct{})
-		}
-		ch := p.upChanged
 		p.mu.Unlock()
-		if p.onRetireWake != nil {
-			p.onRetireWake()
-		}
-		timer := time.NewTimer(p.effectiveUpstreamWait())
-		defer timer.Stop()
-		for {
-			select {
-			case <-ch:
-				p.mu.Lock()
-				if p.stopped {
-					p.mu.Unlock()
-					return nil, errors.New("signal: mux stopped")
-				}
-				if p.up != nil {
-					up := p.up
-					p.mu.Unlock()
-					return up, nil
-				}
-				if p.upChanged == nil {
-					p.upChanged = make(chan struct{})
-				}
-				ch = p.upChanged
-				p.mu.Unlock()
-			case <-timer.C:
-				return nil, ErrSignalNoUpstream
-			case <-p.muxCtx.Done():
-				return nil, errors.New("signal: mux stopped")
-			}
-		}
+		return nil, ErrSignalNoUpstream
 	}
 	p.mu.Unlock()
 
@@ -899,7 +828,7 @@ func (p *signalMux) dispatch(up signalUpstream, resp proto.SignalResp) {
 		// subsequent request immediately after the caller reads this response
 		// cannot reuse the denied upstream (and in standalone mode, the
 		// listener is already closed so the next call respawns cleanly).
-		p.dropUpstream(up, ErrSignalDenied)
+		p.dropUpstream(up)
 		if !p.persistent {
 			p.mu.Lock()
 			p.retiring = true
@@ -1011,7 +940,7 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 				p.mu.Unlock()
 				stale := hasUp && (started.IsZero() || rreq.Before.IsZero() || started.Before(rreq.Before))
 				if stale {
-					p.dropUpstream(nil, ErrSignalRetired)
+					p.dropUpstream(nil)
 				}
 				if (stale || (!hasUp && rreq.Before.IsZero())) && p.onRetireWake != nil {
 					p.onRetireWake()
