@@ -139,6 +139,18 @@ func (p *Pool) ControlSession(ctx context.Context, addr string) (*Session, error
 	return p.sessionFor(ctx, addr, pr)
 }
 
+func (p *Pool) dataStripesLocked(addr string) *dataStripes {
+	ds := p.dataPeers[addr]
+	if ds == nil {
+		ds = &dataStripes{}
+		for i := range ds.slots {
+			ds.slots[i] = &peer{}
+		}
+		p.dataPeers[addr] = ds
+	}
+	return ds
+}
+
 // DataSession returns a bulk-data session to the edge at addr from the striped
 // data pool (for StreamSSH, StreamSSHResume, KindExposeHTTP), round-robin across
 // DefaultDataStripes independent TCP/yamux connections so bulk traffic stays
@@ -157,18 +169,87 @@ func (p *Pool) DataSession(ctx context.Context, addr string) (*Session, error) {
 		p.mu.Unlock()
 		return nil, net.ErrClosed
 	}
-	ds := p.dataPeers[addr]
-	if ds == nil {
-		ds = &dataStripes{}
-		for i := range ds.slots {
-			ds.slots[i] = &peer{}
+	ds := p.dataStripesLocked(addr)
+	idx := (ds.next.Add(1) - 1) % uint64(len(ds.slots))
+	pr := ds.slots[idx]
+	p.mu.Unlock()
+
+	return p.sessionFor(ctx, addr, pr)
+}
+
+// nextDataStripe picks the next round-robin data stripe index for addr.
+// Callers that retry pin this index (never a raw *peer pointer) and re-lookup
+// the slot via dataSessionAt on each attempt so prune cannot orphan a *peer.
+func (p *Pool) nextDataStripe(addr string) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return 0, net.ErrClosed
+	}
+	ds := p.dataStripesLocked(addr)
+	return int((ds.next.Add(1) - 1) % uint64(len(ds.slots))), nil
+}
+
+// dataSessionAt returns the pooled bulk-data session for addr at stripeIdx,
+// re-looking up ds.slots[stripeIdx] under p.mu on each attempt.
+func (p *Pool) dataSessionAt(ctx context.Context, addr string, stripeIdx int) (*Session, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p.prune(time.Now())
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	ds := p.dataStripesLocked(addr)
+	idx := int(uint(stripeIdx) % uint(len(ds.slots)))
+	pr := ds.slots[idx]
+	p.mu.Unlock()
+
+	return p.sessionFor(ctx, addr, pr)
+}
+
+// evictEdge detaches and closes any cached control or data session for addr
+// whose peer edge ID equals oldEdge. Callers invoke this only after a fresh
+// redial confirms addr now serves a different edge ID, preventing stale leases
+// from evicting healthy sibling stripes. Lock order matches Pool.Close:
+// snapshot *peer pointers under p.mu, detach matching pr.sess under pr.mu, and
+// call Close outside all locks.
+func (p *Pool) evictEdge(addr, oldEdge string) {
+	if oldEdge == "" {
+		return
+	}
+	p.mu.Lock()
+	peers := make([]*peer, 0, 1+DefaultDataStripes)
+	if pr := p.peers[addr]; pr != nil {
+		peers = append(peers, pr)
+	}
+	if ds := p.dataPeers[addr]; ds != nil {
+		for _, pr := range ds.slots {
+			if pr != nil {
+				peers = append(peers, pr)
+			}
 		}
-		p.dataPeers[addr] = ds
 	}
 	p.mu.Unlock()
 
-	idx := (ds.next.Add(1) - 1) % uint64(len(ds.slots))
-	return p.sessionFor(ctx, addr, ds.slots[idx])
+	var toClose []*Session
+	for _, pr := range peers {
+		pr.mu.Lock()
+		if pr.sess != nil && pr.sess.Edge == oldEdge {
+			toClose = append(toClose, pr.sess)
+			pr.sess = nil
+		}
+		pr.mu.Unlock()
+	}
+	for _, s := range toClose {
+		_ = s.Close()
+	}
 }
 
 func (p *Pool) sessionFor(ctx context.Context, addr string, pr *peer) (*Session, error) {

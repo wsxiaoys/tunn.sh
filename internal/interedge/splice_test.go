@@ -628,4 +628,349 @@ func TestPoolDialSplice(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("data_stripes_peer_replacement_sweeps_old_edge", func(t *testing.T) {
+		t.Parallel()
+		addr := freeAddr(t)
+		var oldHandled atomic.Int32
+		oldLn, err := Listen(addr, "edge-old", func(st *yamux.Stream, _ string) {
+			defer AbortStream(st)
+			oldHandled.Add(1)
+			_, _ = ReadOpen(st)
+			_ = WriteResult(st, ResultOffline)
+		})
+		if err != nil {
+			t.Fatalf("Listen old: %v", err)
+		}
+		defer func() {
+			oldLn.CloseSessions()
+			_ = oldLn.Close()
+		}()
+
+		p := NewPool("edge-a")
+		defer p.Close()
+
+		// Pre-warm control session and all DefaultDataStripes data stripes on edge-old.
+		ctrlOld, err := p.ControlSession(context.Background(), addr)
+		if err != nil {
+			t.Fatalf("ControlSession old: %v", err)
+		}
+		oldStripes := make([]*Session, DefaultDataStripes)
+		seenOld := map[*Session]bool{ctrlOld: true}
+		for i := range DefaultDataStripes {
+			s, err := p.DataSession(context.Background(), addr)
+			if err != nil {
+				t.Fatalf("DataSession old[%d]: %v", i, err)
+			}
+			if s.Edge != "edge-old" {
+				t.Fatalf("old stripe[%d].Edge = %q, want edge-old", i, s.Edge)
+			}
+			if seenOld[s] {
+				t.Fatalf("old stripe[%d] collided with another session", i)
+			}
+			seenOld[s] = true
+			oldStripes[i] = s
+		}
+
+		// Stop accepting on oldLn (keeping existing yamux sessions alive to
+		// simulate a draining edge) and start edge-new on the same address.
+		if err := oldLn.Close(); err != nil {
+			t.Fatalf("oldLn.Close: %v", err)
+		}
+		newLn := listenWithHandler(t, addr, "edge-new", func(st *yamux.Stream, _ string) {
+			defer AbortStream(st)
+			if _, err := ReadOpen(st); err != nil {
+				return
+			}
+			if err := WriteResult(st, ResultOK); err != nil {
+				return
+			}
+			_, _ = io.Copy(st, st)
+		})
+
+		// First Control: false splice hits stale stripe 0 on attempt 0, redials
+		// pinned stripe 0 on attempt 1, confirms edge-new != edge-old, and
+		// sweeps the remaining 3 edge-old stripes + control slot.
+		st, edgeID, res, err := p.DialSplice(context.Background(), SpliceRequest{
+			EdgeAddr: addr,
+			EdgeID:   "edge-new",
+			Open:     Open{Room: "r", Target: "n", Kind: "ssh", Caller: "c"},
+			Payload:  []byte("hello-new\n"),
+			Control:  false,
+		})
+		if err != nil {
+			t.Fatalf("DialSplice(Control: false) after rollover: %v", err)
+		}
+		if edgeID != "edge-new" || res != ResultOK {
+			AbortStream(st)
+			t.Fatalf("DialSplice = (edge=%q, res=%q), want (edge-new, %q)", edgeID, res, ResultOK)
+		}
+		buf := make([]byte, len("hello-new\n"))
+		if _, err := io.ReadFull(st, buf); err != nil {
+			AbortStream(st)
+			t.Fatalf("read echo: %v", err)
+		}
+		AbortStream(st)
+		if string(buf) != "hello-new\n" {
+			t.Fatalf("echo = %q, want %q", buf, "hello-new\n")
+		}
+
+		for i, s := range oldStripes {
+			if !s.IsClosed() {
+				t.Fatalf("stale edge-old data stripe[%d] was not evicted after confirmed rollover", i)
+			}
+		}
+		if !ctrlOld.IsClosed() {
+			t.Fatal("stale edge-old control session was not evicted after confirmed rollover")
+		}
+
+		// Subsequent data and control splices must all hit edge-new cleanly.
+		for i := range DefaultDataStripes {
+			st2, edge2, res2, err := p.DialSplice(context.Background(), SpliceRequest{
+				EdgeAddr: addr,
+				EdgeID:   "edge-new",
+				Open:     Open{Room: "r", Target: "n", Kind: "ssh", Caller: "c"},
+				Control:  false,
+			})
+			if err != nil || edge2 != "edge-new" || res2 != ResultOK {
+				if st2 != nil {
+					AbortStream(st2)
+				}
+				t.Fatalf("subsequent data DialSplice[%d] = (edge=%q, res=%q, err=%v), want (edge-new, %q, nil)", i, edge2, res2, err, ResultOK)
+			}
+			AbortStream(st2)
+		}
+		stCtrl, edgeCtrl, resCtrl, err := p.DialSplice(context.Background(), SpliceRequest{
+			EdgeAddr: addr,
+			EdgeID:   "edge-new",
+			Open:     Open{Room: "r", Target: "n", Kind: "punch", Caller: "c"},
+			Control:  true,
+		})
+		if err != nil || edgeCtrl != "edge-new" || resCtrl != ResultOK {
+			if stCtrl != nil {
+				AbortStream(stCtrl)
+			}
+			t.Fatalf("subsequent control DialSplice = (edge=%q, res=%q, err=%v), want (edge-new, %q, nil)", edgeCtrl, resCtrl, err, ResultOK)
+		}
+		AbortStream(stCtrl)
+
+		if got := oldHandled.Load(); got != 0 {
+			t.Fatalf("old listener handled %d splices, want 0", got)
+		}
+		if got := newLn.Accepted(); got != 1+DefaultDataStripes {
+			t.Fatalf("new listener Accepted() = %d, want %d (1 control + %d data)", got, 1+DefaultDataStripes, DefaultDataStripes)
+		}
+	})
+
+	t.Run("data_stripes_silent_dead_stripes_retry_pinned_stripe", func(t *testing.T) {
+		t.Parallel()
+		var (
+			ln       *Listener
+			deadMu   sync.Mutex
+			deadAddr = map[string]bool{}
+			deadHits atomic.Int32
+			okHits   atomic.Int32
+		)
+		ln = listenWithHandler(t, freeAddr(t), "edge-b", func(st *yamux.Stream, _ string) {
+			if _, err := ReadOpen(st); err != nil {
+				AbortStream(st)
+				return
+			}
+			remote := st.RemoteAddr().String()
+			deadMu.Lock()
+			isDead := deadAddr[remote]
+			deadMu.Unlock()
+			if isDead {
+				deadHits.Add(1)
+				// Kill only the matching initial stripe session (leaving the
+				// other pre-warmed stripes still "silently dead") without
+				// writing a Result, so attempt 1 must redial the SAME pinned
+				// stripe instead of stepping onto another dead sibling stripe.
+				ln.mu.Lock()
+				var target *yamux.Session
+				for s := range ln.sessions {
+					if s.RemoteAddr().String() == remote {
+						target = s
+						break
+					}
+				}
+				ln.mu.Unlock()
+				if target != nil {
+					_ = target.Close()
+				}
+				return
+			}
+			okHits.Add(1)
+			defer AbortStream(st)
+			if err := WriteResult(st, ResultOK); err != nil {
+				return
+			}
+			_, _ = io.Copy(st, st)
+		})
+		addr := ln.Addr().String()
+		p := NewPool("edge-a")
+		defer p.Close()
+
+		// Pre-warm all DefaultDataStripes data stripes and mark all 4 as
+		// silently dead on first use.
+		initialStripes := make([]*Session, DefaultDataStripes)
+		for i := range DefaultDataStripes {
+			s, err := p.DataSession(context.Background(), addr)
+			if err != nil {
+				t.Fatalf("DataSession initial[%d]: %v", i, err)
+			}
+			initialStripes[i] = s
+			deadMu.Lock()
+			deadAddr[s.LocalAddr().String()] = true
+			deadMu.Unlock()
+		}
+
+		// Every Control: false request must succeed on attempt 1 by redialing
+		// its pinned stripe, even while all remaining sibling stripes are dead.
+		for i := range DefaultDataStripes {
+			st, edgeID, res, err := p.DialSplice(context.Background(), SpliceRequest{
+				EdgeAddr: addr,
+				EdgeID:   "edge-b",
+				Open:     Open{Room: "r", Target: "n", Kind: "ssh", Caller: "c"},
+				Payload:  []byte("ping\n"),
+				Control:  false,
+			})
+			if err != nil {
+				t.Fatalf("DialSplice[%d] against silent dead stripes failed: %v", i, err)
+			}
+			if edgeID != "edge-b" || res != ResultOK {
+				AbortStream(st)
+				t.Fatalf("DialSplice[%d] = (edge=%q, res=%q), want (edge-b, %q)", i, edgeID, res, ResultOK)
+			}
+			buf := make([]byte, len("ping\n"))
+			if _, err := io.ReadFull(st, buf); err != nil {
+				AbortStream(st)
+				t.Fatalf("DialSplice[%d] echo read: %v", i, err)
+			}
+			AbortStream(st)
+			if string(buf) != "ping\n" {
+				t.Fatalf("DialSplice[%d] echo = %q, want %q", i, buf, "ping\n")
+			}
+		}
+
+		for i, s := range initialStripes {
+			if !s.IsClosed() {
+				t.Fatalf("initial dead stripe[%d] was not closed", i)
+			}
+		}
+		if got := deadHits.Load(); got != DefaultDataStripes {
+			t.Fatalf("deadHits = %d, want %d", got, DefaultDataStripes)
+		}
+		if got := okHits.Load(); got != DefaultDataStripes {
+			t.Fatalf("okHits = %d, want %d", got, DefaultDataStripes)
+		}
+		if got := ln.Accepted(); got != 2*DefaultDataStripes {
+			t.Fatalf("listener Accepted() = %d, want %d", got, 2*DefaultDataStripes)
+		}
+	})
+
+	t.Run("data_stripes_stale_lease_does_not_evict_healthy_siblings", func(t *testing.T) {
+		t.Parallel()
+		ln := listenWithHandler(t, freeAddr(t), "edge-new", func(st *yamux.Stream, _ string) {
+			defer AbortStream(st)
+			if _, err := ReadOpen(st); err != nil {
+				return
+			}
+			if err := WriteResult(st, ResultOK); err != nil {
+				return
+			}
+			_, _ = io.Copy(st, st)
+		})
+		addr := ln.Addr().String()
+		p := NewPool("edge-a")
+		defer p.Close()
+
+		// Pre-warm control session and all DefaultDataStripes healthy on edge-new.
+		ctrl, err := p.ControlSession(context.Background(), addr)
+		if err != nil {
+			t.Fatalf("ControlSession: %v", err)
+		}
+		stripes := make([]*Session, DefaultDataStripes)
+		for i := range DefaultDataStripes {
+			s, err := p.DataSession(context.Background(), addr)
+			if err != nil {
+				t.Fatalf("DataSession[%d]: %v", i, err)
+			}
+			stripes[i] = s
+		}
+		if got := ln.Accepted(); got != 1+DefaultDataStripes {
+			t.Fatalf("warm Accepted() = %d, want %d", got, 1+DefaultDataStripes)
+		}
+
+		// A stale lease asks for edge-old while addr is already served by edge-new.
+		// Attempt 0 closes only stripe 0; attempt 1 reconnects to edge-new
+		// (newSess.Edge == oldEdge == "edge-new"), so sibling stripes 1..3 and
+		// the control session MUST NOT be evicted.
+		st, _, _, err := p.DialSplice(context.Background(), SpliceRequest{
+			EdgeAddr: addr,
+			EdgeID:   "edge-old",
+			Open:     Open{Room: "r", Target: "n", Kind: "ssh", Caller: "c"},
+			Control:  false,
+		})
+		if st != nil || err == nil || !strings.Contains(err.Error(), "peer mismatch") {
+			if st != nil {
+				AbortStream(st)
+			}
+			t.Fatalf("stale lease DialSplice = (%v, %v), want nil stream and peer mismatch error", st, err)
+		}
+
+		if ctrl.IsClosed() {
+			t.Fatal("stale lease evicted healthy control session")
+		}
+		ctrlAfter, err := p.ControlSession(context.Background(), addr)
+		if err != nil || ctrlAfter != ctrl {
+			t.Fatalf("control session replaced after stale lease: before=%p after=%p err=%v", ctrl, ctrlAfter, err)
+		}
+		if !stripes[0].IsClosed() {
+			t.Fatal("pinned stripe 0 was not closed to verify edge ownership on attempt 0")
+		}
+		for i := 1; i < DefaultDataStripes; i++ {
+			if stripes[i].IsClosed() {
+				t.Fatalf("stale lease evicted healthy sibling stripe[%d]", i)
+			}
+		}
+		// Only the single pinned stripe should have redialed.
+		if got := ln.Accepted(); got != 1+DefaultDataStripes+1 {
+			t.Fatalf("Accepted() after stale lease = %d, want %d (only pinned stripe redialed)", got, 1+DefaultDataStripes+1)
+		}
+
+		// Subsequent round-robin DataSession calls must reuse stripes 1..3 and
+		// the freshly redialed stripe 0 with zero additional dials.
+		for i := 1; i <= DefaultDataStripes; i++ {
+			slot := i % DefaultDataStripes
+			s, err := p.DataSession(context.Background(), addr)
+			if err != nil {
+				t.Fatalf("DataSession post-stale slot %d: %v", slot, err)
+			}
+			if slot != 0 && s != stripes[slot] {
+				t.Fatalf("sibling stripe[%d] replaced: before=%p after=%p", slot, stripes[slot], s)
+			}
+			if slot == 0 && (s == stripes[0] || s.Edge != "edge-new" || s.IsClosed()) {
+				t.Fatalf("pinned stripe[0] = (%p, edge=%q, closed=%v), want fresh live edge-new session", s, s.Edge, s.IsClosed())
+			}
+		}
+		if got := ln.Accepted(); got != 1+DefaultDataStripes+1 {
+			t.Fatalf("Accepted() after reusing all stripes = %d, want %d", got, 1+DefaultDataStripes+1)
+		}
+
+		// Healthy edge-new splice succeeds immediately.
+		stOK, edgeOK, resOK, err := p.DialSplice(context.Background(), SpliceRequest{
+			EdgeAddr: addr,
+			EdgeID:   "edge-new",
+			Open:     Open{Room: "r", Target: "n", Kind: "ssh", Caller: "c"},
+			Control:  false,
+		})
+		if err != nil || edgeOK != "edge-new" || resOK != ResultOK {
+			if stOK != nil {
+				AbortStream(stOK)
+			}
+			t.Fatalf("post-stale healthy DialSplice = (edge=%q, res=%q, err=%v), want (edge-new, %q, nil)", edgeOK, resOK, err, ResultOK)
+		}
+		AbortStream(stOK)
+	})
 }

@@ -105,9 +105,14 @@ func isSessionError(sess *yamux.Session, err error) bool {
 // optional pipelined req.Payload), and reads the holding edge's Result line.
 //
 // It retries once if the pooled session identifies a different peer EdgeID than
-// req.EdgeID (evicting the stale session first) or if a non-timeout session
-// error occurs. Per-stream deadline expirations and caller cancellations abort
-// only the single stream and never close the shared inter-edge yamux session.
+// req.EdgeID (closing the mismatched session and, once the redial confirms the
+// address rolled over to a different edge ID, sweeping any remaining cached
+// sessions for the old edge) or if a non-timeout session error occurs. For
+// striped data sessions (Control: false), the stripe index is pinned across
+// retry attempts and re-looked up under p.mu so attempt 1 redials the same
+// slot instead of stepping onto another stale stripe. Per-stream deadline
+// expirations and caller cancellations abort only the single stream and never
+// close the shared inter-edge yamux session.
 //
 // On ResultOK, DialSplice clears the stream deadline and returns
 // (st, edgeID, ResultOK, nil). On any non-ResultOK remote answer, DialSplice
@@ -125,6 +130,18 @@ func (p *Pool) DialSplice(ctx context.Context, req SpliceRequest) (st *yamux.Str
 	}
 	payload := bytes.Clone(req.Payload)
 
+	stripeIdx := -1
+	if !req.Control {
+		if err := ctx.Err(); err != nil {
+			return nil, "", "", err
+		}
+		stripeIdx, err = p.nextDataStripe(req.EdgeAddr)
+		if err != nil {
+			return nil, "", "", err
+		}
+	}
+
+	var mismatchedEdge string
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, "", "", err
@@ -133,17 +150,26 @@ func (p *Pool) DialSplice(ctx context.Context, req SpliceRequest) (st *yamux.Str
 		if req.Control {
 			sess, err = p.ControlSession(ctx, req.EdgeAddr)
 		} else {
-			sess, err = p.DataSession(ctx, req.EdgeAddr)
+			sess, err = p.dataSessionAt(ctx, req.EdgeAddr, stripeIdx)
 		}
 		if err != nil {
 			return nil, "", "", err
 		}
+		// Only sweep remaining stripes + control slot for mismatchedEdge once
+		// attempt 1's fresh redial proves req.EdgeAddr actually rolled over to
+		// a different edge ID. If sess.Edge == mismatchedEdge, the caller held
+		// a stale lease and sibling stripes must remain untouched.
+		if attempt > 0 && mismatchedEdge != "" && sess.Edge != mismatchedEdge {
+			p.evictEdge(req.EdgeAddr, mismatchedEdge)
+		}
 		// If the pooled session points to a different (e.g. draining) edge ID
-		// that previously bound req.EdgeAddr, close it so the next Pool call
-		// redials the new edge holding the lease instead of routing to the old edge.
+		// that previously bound req.EdgeAddr, close only this slot's session on
+		// attempt 0 so attempt 1 redials the same slot to confirm whether
+		// req.EdgeAddr rolled over.
 		if req.EdgeID != "" && sess.Edge != req.EdgeID {
-			_ = sess.Close()
 			if attempt == 0 {
+				mismatchedEdge = sess.Edge
+				_ = sess.Close()
 				continue
 			}
 			return nil, "", "", fmt.Errorf("inter-edge peer mismatch at %s: got %s, want %s", req.EdgeAddr, sess.Edge, req.EdgeID)
