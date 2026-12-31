@@ -1397,6 +1397,9 @@ func TestConnectSummaryBranchesAccessAndGitHubStar(t *testing.T) {
 
 	t.Run("background_reload_restricted_and_non_interactive_no_star", func(t *testing.T) {
 		home, state := statusEnv(t)
+		if err := os.MkdirAll(state, 0o700); err != nil {
+			t.Fatal(err)
+		}
 		pidGuard, err := flock.Lock(filepath.Join(state, "daemon.pid"), 0o600)
 		if err != nil {
 			t.Fatalf("lock daemon.pid: %v", err)
