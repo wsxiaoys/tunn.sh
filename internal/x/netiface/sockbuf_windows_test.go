@@ -1,6 +1,6 @@
 //go:build windows
 
-package netwin
+package netiface
 
 import "golang.org/x/sys/windows"
 

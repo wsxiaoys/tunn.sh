@@ -31,7 +31,7 @@ func natKey(t *testing.T, primary, secondary string) string {
 		}
 		return strings.ToLower(strings.TrimSpace(s))
 	}
-	return natCacheKey(ifaceFingerprint(), norm(primary), norm(secondary))
+	return natCacheKey(netiface.Fingerprint(), norm(primary), norm(secondary))
 }
 
 // seedNatCache writes entries to store.
@@ -358,7 +358,7 @@ func TestNatCachePutPreservesOtherEntries(t *testing.T) {
 // ifaceFingerprint is stable across calls (order-independent canonical form).
 func TestIfaceFingerprintStable(t *testing.T) {
 	t.Parallel()
-	if a, b := ifaceFingerprint(), ifaceFingerprint(); a != b {
+	if a, b := netiface.Fingerprint(), netiface.Fingerprint(); a != b {
 		t.Fatalf("fingerprint flapped: %q vs %q", a, b)
 	}
 }
@@ -707,9 +707,9 @@ func TestIfaceFingerprintIncludesCGNAT(t *testing.T) {
 			IsUp:      true,
 		},
 	})
-	fp1 := ifaceFingerprint()
+	fp1 := netiface.Fingerprint()
 	if !strings.Contains(fp1, "100.64.1.2/") {
-		t.Fatalf("ifaceFingerprint() = %q, want CGNAT address 100.64.1.2 included", fp1)
+		t.Fatalf("netiface.Fingerprint() = %q, want CGNAT address 100.64.1.2 included", fp1)
 	}
 
 	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
@@ -720,7 +720,7 @@ func TestIfaceFingerprintIncludesCGNAT(t *testing.T) {
 			IsUp:      true,
 		},
 	})
-	fp2 := ifaceFingerprint()
+	fp2 := netiface.Fingerprint()
 	if fp1 == fp2 {
 		t.Fatalf("ifaceFingerprint did not change across CGNAT switch: both %q", fp1)
 	}
@@ -747,7 +747,7 @@ func TestIfaceFingerprintFiltersNoisyIfacesAndMasksIPv6(t *testing.T) {
 			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
 		},
 	}
-	baseFP := ifaceFingerprintFor(base)
+	baseFP := netiface.FingerprintFor(base, netiface.DefaultRoute{})
 
 	// Noisy interfaces must not change the fingerprint.
 	noisy := []netiface.Addr{
@@ -759,10 +759,10 @@ func TestIfaceFingerprintFiltersNoisyIfacesAndMasksIPv6(t *testing.T) {
 		{Iface: "bridge0", IP: netip.MustParseAddr("192.168.64.1"), Prefix: netip.MustParsePrefix("192.168.64.0/24")},
 		{Iface: "lo0", IP: netip.MustParseAddr("127.0.0.1"), Prefix: netip.MustParsePrefix("127.0.0.0/8")},
 	}
-	if got := ifaceFingerprintFor(append(append([]netiface.Addr(nil), base...), noisy...)); got != baseFP {
+	if got := netiface.FingerprintFor(append(append([]netiface.Addr(nil), base...), noisy...), netiface.DefaultRoute{}); got != baseFP {
 		t.Fatalf("noisy interfaces changed ifaceFingerprint: got %q, want %q", got, baseFP)
 	}
-	if got := ifaceFingerprintFor(noisy); got != "" {
+	if got := netiface.FingerprintFor(noisy, netiface.DefaultRoute{}); got != "" {
 		t.Fatalf("noisy-only ifaceFingerprint = %q, want empty", got)
 	}
 
@@ -785,7 +785,7 @@ func TestIfaceFingerprintFiltersNoisyIfacesAndMasksIPv6(t *testing.T) {
 			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
 		},
 	}
-	if got := ifaceFingerprintFor(rotated); got != baseFP {
+	if got := netiface.FingerprintFor(rotated, netiface.DefaultRoute{}); got != baseFP {
 		t.Fatalf("same-/64 SLAAC rotation changed ifaceFingerprint: got %q, want %q", got, baseFP)
 	}
 
@@ -798,7 +798,7 @@ func TestIfaceFingerprintFiltersNoisyIfacesAndMasksIPv6(t *testing.T) {
 			Prefix: netip.MustParsePrefix("2001:db8:2::/64"),
 		},
 	}
-	if got := ifaceFingerprintFor(diffPrefix); got == baseFP {
+	if got := netiface.FingerprintFor(diffPrefix, netiface.DefaultRoute{}); got == baseFP {
 		t.Fatalf("different IPv6 /64 prefix kept same ifaceFingerprint %q", baseFP)
 	}
 
@@ -807,14 +807,14 @@ func TestIfaceFingerprintFiltersNoisyIfacesAndMasksIPv6(t *testing.T) {
 		{Iface: "pdp_ip0", IP: netip.MustParseAddr("100.64.1.2"), Prefix: netip.MustParsePrefix("100.64.0.0/10")},
 		{Iface: "utun3", IP: netip.MustParseAddr("100.64.0.5"), Prefix: netip.MustParsePrefix("100.64.0.0/10")},
 	} {
-		if got := ifaceFingerprintFor(append(append([]netiface.Addr(nil), base...), realAddr)); got == baseFP {
+		if got := netiface.FingerprintFor(append(append([]netiface.Addr(nil), base...), realAddr), netiface.DefaultRoute{}); got == baseFP {
 			t.Fatalf("adding %s did not change ifaceFingerprint %q", realAddr.Iface, baseFP)
 		}
 	}
 
 	// Unsorted input order must produce the exact same canonical fingerprint.
 	reversed := []netiface.Addr{base[1], base[0]}
-	if got := ifaceFingerprintFor(reversed); got != baseFP {
+	if got := netiface.FingerprintFor(reversed, netiface.DefaultRoute{}); got != baseFP {
 		t.Fatalf("reversed input order changed ifaceFingerprint: got %q, want %q", got, baseFP)
 	}
 
@@ -825,8 +825,8 @@ func TestIfaceFingerprintFiltersNoisyIfacesAndMasksIPv6(t *testing.T) {
 		{IP: netip.MustParseAddr("2001:db8:5::1"), Prefix: netip.MustParsePrefix("2001:db8:5::/64")},
 		{IP: netip.MustParseAddr("2001:db8:5::2"), Prefix: netip.MustParsePrefix("2001:db8:5::/64")},
 	}
-	gotEmpty := ifaceFingerprintFor(emptyIface)
-	wantEmpty := "10.0.0.5/10.0.0.0/24,2001:db8:5::/64"
+	gotEmpty := netiface.FingerprintFor(emptyIface, netiface.DefaultRoute{})
+	wantEmpty := "10.0.0.5/24;2001:db8:5::/64;"
 	if gotEmpty != wantEmpty {
 		t.Fatalf("empty-Iface ifaceFingerprintFor = %q, want %q", gotEmpty, wantEmpty)
 	}
@@ -1177,7 +1177,7 @@ func TestNATCacheProberSelectWANCandidatesNoHairpin(t *testing.T) {
 		Primary:   primaryCfg,
 		Secondary: secondaryCfg,
 	})
-	fallbackKey := natCacheKeyForLegs(ifaceFingerprint(), resolvedPrimary, resolvedSecondaries)
+	fallbackKey := natCacheKeyForLegs(netiface.Fingerprint(), resolvedPrimary, resolvedSecondaries)
 	monitor := staticNetMonitor{fp: "eth0:172.16.0.6/30;def4=eth0/172.16.0.5;"}
 	monitorKey := natCacheKeyForLegs(monitor.Fingerprint(), resolvedPrimary, resolvedSecondaries)
 
@@ -1245,7 +1245,7 @@ func TestNATCacheProberSelectWANCandidatesNoHairpin(t *testing.T) {
 // probes live STUN servers (never skipping legs from the cache) and preserves
 // an existing valid NoHairpin=true hint while refreshing the entry's timestamp,
 // using NetMonitor.Fingerprint() when configured and falling back to
-// ifaceFingerprint() when nil.
+// netiface.Fingerprint() when nil.
 func TestNATCacheProberGatherNATPreservesNoHairpin(t *testing.T) {
 	t.Parallel()
 
@@ -1269,7 +1269,7 @@ func TestNATCacheProberGatherNATPreservesNoHairpin(t *testing.T) {
 			primary := startCountingStun(t, 0)
 			secondary := startCountingStun(t, 0)
 			store := newMemCacheStore()
-			fp := ifaceFingerprint()
+			fp := netiface.Fingerprint()
 			if tc.netMonitor != nil {
 				fp = tc.netMonitor.Fingerprint()
 			}
@@ -1436,5 +1436,31 @@ func TestNatCacheSplitExitRetainsMappingAndProbesBoth(t *testing.T) {
 	if primary.reqs.Load() == 0 || secondary.reqs.Load() == 0 {
 		t.Fatalf("natCacheSplit hit must probe both servers: primary=%d secondary=%d",
 			primary.reqs.Load(), secondary.reqs.Load())
+	}
+}
+
+// TestNatFingerprintFallbackMatchesNetiface verifies that an unmonitored
+// runner (Config.NetMonitor == nil) uses netiface.Fingerprint(), including
+// default-route egress and default-route noisy-interface exemption so NAT cache
+// keys match NetMonitor-backed callers.
+func TestNatFingerprintFallbackMatchesNetiface(t *testing.T) {
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "bridge0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("192.168.64.10/24")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+	r := &runner{}
+	got := r.natFingerprint()
+	want := netiface.Fingerprint()
+	if got != want {
+		t.Fatalf("runner.natFingerprint() = %q, want netiface.Fingerprint() = %q", got, want)
+	}
+	if !strings.Contains(got, "bridge0:192.168.64.10/24;") || !strings.Contains(got, "def4=bridge0;") {
+		t.Fatalf("runner.natFingerprint() = %q, want default-route bridge0 entry and def4=bridge0;", got)
 	}
 }

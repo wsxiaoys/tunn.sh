@@ -9,6 +9,7 @@ import (
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/netiface"
 )
 
 // relayPeer is one online node of a room as a peer-relay pick sees it,
@@ -93,8 +94,9 @@ func (m *Mesh) RelayAnchors(roomID, targetKey, callerIP string, callerCands []li
 
 // publicCandidates filters cands to host and srflx entries whose host is a
 // globally routable public unicast IP (excluding private, loopback, link-local,
-// unspecified, multicast, CGNAT, and invalid addresses). Always returns a
-// non-nil slice so JSON callers marshal [] rather than null.
+// unspecified, multicast, CGNAT, RFC 2544 benchmarking 198.18/15, zoned, and
+// invalid addresses). Always returns a non-nil slice so JSON callers marshal []
+// rather than null.
 func publicCandidates(in []link.Candidate) []link.Candidate {
 	out := []link.Candidate{}
 	seen := make(map[link.Candidate]bool, len(in))
@@ -110,7 +112,7 @@ func publicCandidates(in []link.Candidate) []link.Candidate {
 			continue
 		}
 		ip = ip.Unmap()
-		if !ip.IsGlobalUnicast() || ip.IsPrivate() || cgNat(ip) {
+		if !netiface.IsPublic(ip) {
 			continue
 		}
 		cand := link.Candidate{Type: c.Type, Host: ip.String(), Port: c.Port}

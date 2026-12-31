@@ -784,30 +784,38 @@ func TestDropSeenWhileConnectedDoesNotResurrect(t *testing.T) {
 func TestCleanCandidates(t *testing.T) {
 	t.Parallel()
 	got := cleanCandidates([]link.Candidate{
-		{Type: "host", Host: "192.168.1.20", Port: 2222},        // kept: LAN host
-		{Type: "host", Host: "10.0.0.5", Port: 2222},            // kept: LAN host
-		{Type: "host", Host: "fd00::1", Port: 2222},             // kept: ULA host
-		{Type: "host", Host: "100.128.0.1", Port: 2222},         // kept (just past CGNAT)
-		{Type: "host", Host: "::ffff:192.168.1.20", Port: 2222}, // kept, unmapped to a dup
-		{Type: "srflx", Host: "203.0.113.7", Port: 2222},        // kept: public srflx
-		{Type: "srflx", Host: "198.51.100.9", Port: 40000},      // kept: public srflx
-		{Type: "srflx", Host: "192.168.1.20", Port: 2222},       // dropped: private srflx
-		{Type: "srflx", Host: "10.0.0.5", Port: 2222},           // dropped: private srflx
-		{Type: "srflx", Host: "fd00::1", Port: 2222},            // dropped: ULA srflx
-		{Type: "srflx", Host: "100.64.0.1", Port: 2222},         // dropped: CGNAT
-		{Type: "relay", Host: "203.0.113.7", Port: 2222},        // dropped: unknown type
-		{Type: "host", Host: "127.0.0.1", Port: 2222},           // dropped: loopback
-		{Type: "host", Host: "::1", Port: 2222},                 // dropped: loopback v6
-		{Type: "host", Host: "169.254.1.1", Port: 2222},         // dropped: link-local
-		{Type: "host", Host: "fe80::1", Port: 2222},             // dropped: link-local v6
-		{Type: "host", Host: "0.0.0.0", Port: 2222},             // dropped: unspecified
-		{Type: "host", Host: "224.0.0.1", Port: 2222},           // dropped: multicast
-		{Type: "host", Host: "100.64.0.1", Port: 2222},          // dropped: CGNAT
-		{Type: "host", Host: "100.127.255.1", Port: 2222},       // dropped: CGNAT ceiling
-		{Type: "host", Host: "not-an-ip", Port: 2222},           // dropped: bad host
-		{Type: "host", Host: "192.168.1.20", Port: 0},           // dropped: port
-		{Type: "host", Host: "192.168.1.20", Port: 70000},       // dropped: port
-		{Type: "host", Host: "192.168.1.20", Port: 2222},        // dropped: duplicate
+		{Type: "host", Host: "192.168.1.20", Port: 2222},            // kept: LAN host
+		{Type: "host", Host: "10.0.0.5", Port: 2222},                // kept: LAN host
+		{Type: "host", Host: "fd00::1", Port: 2222},                 // kept: ULA host
+		{Type: "host", Host: "100.128.0.1", Port: 2222},             // kept (just past CGNAT)
+		{Type: "host", Host: "::ffff:192.168.1.20", Port: 2222},     // kept, unmapped to a dup
+		{Type: "srflx", Host: "203.0.113.7", Port: 2222},            // kept: public srflx
+		{Type: "srflx", Host: "198.51.100.9", Port: 40000},          // kept: public srflx
+		{Type: "srflx", Host: "192.168.1.20", Port: 2222},           // dropped: private srflx
+		{Type: "srflx", Host: "10.0.0.5", Port: 2222},               // dropped: private srflx
+		{Type: "srflx", Host: "fd00::1", Port: 2222},                // dropped: ULA srflx
+		{Type: "srflx", Host: "100.64.0.1", Port: 2222},             // dropped: CGNAT
+		{Type: "relay", Host: "203.0.113.7", Port: 2222},            // dropped: unknown type
+		{Type: "host", Host: "127.0.0.1", Port: 2222},               // dropped: loopback
+		{Type: "host", Host: "::1", Port: 2222},                     // dropped: loopback v6
+		{Type: "host", Host: "169.254.1.1", Port: 2222},             // dropped: link-local
+		{Type: "host", Host: "fe80::1", Port: 2222},                 // dropped: link-local v6
+		{Type: "host", Host: "0.0.0.0", Port: 2222},                 // dropped: unspecified
+		{Type: "host", Host: "224.0.0.1", Port: 2222},               // dropped: multicast
+		{Type: "host", Host: "100.64.0.1", Port: 2222},              // dropped: CGNAT
+		{Type: "host", Host: "100.127.255.1", Port: 2222},           // dropped: CGNAT ceiling
+		{Type: "host", Host: "198.18.0.1", Port: 2222},              // dropped: RFC 2544 Fake-IP/benchmarking
+		{Type: "srflx", Host: "198.18.0.1", Port: 2222},             // dropped: RFC 2544 srflx
+		{Type: "host", Host: "198.19.255.254", Port: 2222},          // dropped: RFC 2544 ceiling
+		{Type: "srflx", Host: "::ffff:198.18.0.1", Port: 2222},      // dropped: 4-in-6 RFC 2544
+		{Type: "host", Host: "2001:db8::1%eth0", Port: 2222},        // dropped: zoned global IPv6
+		{Type: "srflx", Host: "2001:db8::1%eth0", Port: 2222},       // dropped: zoned global IPv6 srflx
+		{Type: "host", Host: "fd00::1%eth0", Port: 2222},            // dropped: zoned ULA IPv6
+		{Type: "host", Host: "::ffff:203.0.113.7%eth0", Port: 2222}, // dropped: zoned 4-in-6
+		{Type: "host", Host: "not-an-ip", Port: 2222},               // dropped: bad host
+		{Type: "host", Host: "192.168.1.20", Port: 0},               // dropped: port
+		{Type: "host", Host: "192.168.1.20", Port: 70000},           // dropped: port
+		{Type: "host", Host: "192.168.1.20", Port: 2222},            // dropped: duplicate
 	})
 	want := []link.Candidate{
 		{Type: "host", Host: "192.168.1.20", Port: 2222},
