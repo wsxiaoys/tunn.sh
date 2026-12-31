@@ -13,6 +13,7 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -190,6 +191,47 @@ String osc8(String uri, String label) =>
 
     expect(copiedText, '/home/dev/docs/notes.txt');
     expect(find.text('Path copied'), findsOneWidget);
+  });
+
+  testWidgets('tapping Windows absolute and relative backslash file links opens file viewer against native Windows cwd', (
+    tester,
+  ) async {
+    final sftp = FakeSftpSession(
+      home: '/C:/Users/Alice',
+      tree: {
+        '/C:/dir': [sftpFile('/C:/dir/file.go', 'file.go')],
+        '/C:/Users/Alice/proj/src': [
+          sftpFile('/C:/Users/Alice/proj/src/main.go', 'main.go'),
+        ],
+      },
+      files: {
+        '/C:/dir/file.go': Uint8List.fromList(utf8.encode('package dir\n')),
+        '/C:/Users/Alice/proj/src/main.go': Uint8List.fromList(
+          utf8.encode('package main\n'),
+        ),
+      },
+    );
+    await pumpPage(
+      tester,
+      sftp: sftp,
+      cwd: r'C:\Users\Alice\proj',
+      output: 'err C:\\dir\\file.go:12:4\r\nrel src\\main.go:5\r\n',
+    );
+
+    await tapCell(tester, const VtCellOffset(8, 0));
+    expect(find.text('file.go'), findsOneWidget);
+    expect(find.text('Open'), findsOneWidget);
+    await tester.tap(find.text('Open'));
+    await pumpTransition(tester);
+    expect(find.byType(TerminalFileViewer), findsOneWidget);
+    expect(find.textContaining('package dir'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Back'));
+    await pumpTransition(tester);
+
+    await tapCell(tester, const VtCellOffset(8, 1));
+    expect(find.text('main.go'), findsOneWidget);
+    expect(find.text('Open'), findsOneWidget);
   });
 
   testWidgets('Folder action on a file opens Files panel in its parent directory', (
@@ -1528,6 +1570,147 @@ group('resolveTerminalFilePath', () {
       expect(resolved, isNotNull);
       expect(resolved!.entry.path, uploadAbsPath);
       expect(resolved.displayPath, inserted);
+    });
+
+    test('resolves Windows drive, relative backslash, and tilde paths against native Windows cwd and rejects UNC/device', () async {
+      final sftp = FakeSftpSession(
+        home: '/C:/Users/Alice',
+        tree: {
+          '/C:/dir': [sftpFile('/C:/dir/file.go', 'file.go')],
+          '/C:/Users/Alice/proj/src': [sftpFile('/C:/Users/Alice/proj/src/main.go', 'main.go')],
+          '/C:/Users/Alice/docs': [sftpFile('/C:/Users/Alice/docs/notes.md', 'notes.md')],
+          '/C:/': [sftpFile('/C:/top.txt', 'top.txt')],
+        },
+      );
+      final cache = TerminalFilesCache(
+        openSftp: () async => sftp,
+        exec: (_) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+        nodePlatform: 'windows/amd64',
+      );
+      await cache.resolveHome();
+
+      // 1) Absolute backslash drive path with line:col
+      final absBackslash = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: r'C:\dir\file.go',
+          fromOsc8: false,
+          line: 12,
+          column: 4,
+        ),
+        filesCache: cache,
+        cwd: r'C:\Users\Alice\proj',
+      );
+      expect(absBackslash?.entry.path, '/C:/dir/file.go');
+      expect(absBackslash?.line, 12);
+      expect(absBackslash?.column, 4);
+
+      // 2) Absolute forward-slash drive path
+      final absForward = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: 'C:/dir/file.go',
+          fromOsc8: false,
+          line: 12,
+        ),
+        filesCache: cache,
+        cwd: r'C:\Users\Alice\proj',
+      );
+      expect(absForward?.entry.path, '/C:/dir/file.go');
+      expect(absForward?.line, 12);
+
+      // 3) Explicit relative backslash path against native Windows cwd
+      final dotRel = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: r'.\src\main.go',
+          fromOsc8: false,
+        ),
+        filesCache: cache,
+        cwd: r'C:\Users\Alice\proj',
+      );
+      expect(dotRel?.entry.path, '/C:/Users/Alice/proj/src/main.go');
+
+      // 4) Bare multi-segment backslash path against native Windows cwd
+      final bareRel = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: r'src\main.go',
+          fromOsc8: false,
+        ),
+        filesCache: cache,
+        cwd: r'C:\Users\Alice\proj',
+      );
+      expect(bareRel?.entry.path, '/C:/Users/Alice/proj/src/main.go');
+
+      // 5) Excess .. clamps at /C:/ and never drops the drive letter
+      final clamped = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: r'..\..\..\..\top.txt',
+          fromOsc8: false,
+        ),
+        filesCache: cache,
+        cwd: r'C:\Users\Alice\proj',
+      );
+      expect(clamped?.entry.path, '/C:/top.txt');
+
+      // 6) Tilde backslash path
+      final tilde = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: r'~\docs\notes.md',
+          fromOsc8: false,
+        ),
+        filesCache: cache,
+      );
+      expect(tilde?.entry.path, '/C:/Users/Alice/docs/notes.md');
+
+      // 7) UNC and Win32 device paths are rejected without issuing any SFTP stat
+      sftp.statCalls.clear();
+      expect(
+        await resolveTerminalFilePath(
+          target: const TerminalFilePathTarget(
+            rawPath: r'\\server\share\file.go',
+            fromOsc8: true,
+          ),
+          filesCache: cache,
+          cwd: r'C:\Users\Alice\proj',
+        ),
+        isNull,
+      );
+      expect(
+        await resolveTerminalFilePath(
+          target: const TerminalFilePathTarget(
+            rawPath: r'\\?\C:\dir\file.go',
+            fromOsc8: true,
+          ),
+          filesCache: cache,
+          cwd: r'C:\Users\Alice\proj',
+        ),
+        isNull,
+      );
+      expect(sftp.statCalls, isEmpty);
+
+      // 8) bestEffortInitialTerminalPath normalizes Windows drive, relative, and tilde paths
+      expect(
+        bestEffortInitialTerminalPath(
+          r'C:\dir\file.go',
+          cwd: r'C:\Users\Alice\proj',
+          home: '/C:/Users/Alice',
+        ),
+        '/C:/dir/file.go',
+      );
+      expect(
+        bestEffortInitialTerminalPath(
+          r'.\src\main.go',
+          cwd: r'C:\Users\Alice\proj',
+          home: '/C:/Users/Alice',
+        ),
+        '/C:/Users/Alice/proj/src/main.go',
+      );
+      expect(
+        bestEffortInitialTerminalPath(
+          r'~\docs\notes.md',
+          cwd: r'C:\Users\Alice\proj',
+          home: '/C:/Users/Alice',
+        ),
+        '/C:/Users/Alice/docs/notes.md',
+      );
     });
   });
   });

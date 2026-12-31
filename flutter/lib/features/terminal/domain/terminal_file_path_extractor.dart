@@ -1,3 +1,4 @@
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:vt/vt.dart' show decodePercentEncodedPath;
 
 /// A tappable target extracted from a terminal cell: either an `http://` /
@@ -44,18 +45,23 @@ final class TerminalFilePathTarget extends TerminalTapTarget {
 /// be treated as part of the target.
 const _trailingPunctuation = '.,;:!?)]"\'>';
 
-/// Matches candidate plain-text POSIX file paths with an optional trailing
-/// `#L<line>(-L?<end>)` or `:<line>(:<col>)` anchor:
-/// - Home-relative: `~/...`
-/// - Absolute: `/...` (not starting with `//`)
-/// - Explicit relative: `./...`, `../...`
-/// - Bare multi-segment relative: `seg1/seg2...`
+/// Matches candidate plain-text POSIX or Windows file paths with an optional
+/// trailing `#L<line>(-L?<end>)` or `:<line>(:<col>)` anchor:
+/// - Windows absolute drive: `C:\...`, `C:/...` (only at a genuine left
+///   boundary so `error:/foo/bar.go:10` still extracts `/foo/bar.go:10`)
+/// - Home-relative: `~/...`, `~\...`
+/// - POSIX absolute: `/...` (not starting with `//`)
+/// - Explicit relative: `./...`, `../...`, `.\...`, `..\...`
+/// - Bare multi-segment relative: `seg1/seg2...`, `seg1\seg2...`
 final _filePathPattern = RegExp(
   r'(?:'
-  r'~/(?:[A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/]*)'
+  r'(?<=^|[\t\n\r "\x27(,;:<=\[`{]|[^\x00-\x7F])[A-Za-z]:[/\\][A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/\\]*'
+  r'|~[/\\](?:[A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/\\]*)'
   r'|/(?!/)[A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/]*'
   r'|\.\.?/[A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/]*'
+  r'|\.\.?\\[A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/\\]*'
   r'|[A-Za-z0-9._@\-+][A-Za-z0-9._~+\-@%$]*/[A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/]*'
+  r'|[A-Za-z0-9._@\-+][A-Za-z0-9._~+\-@%$]*\\[A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/\\]*'
   r')(?:(?:#L\d+(?:-L?\d+)?)|(?::\d+(?::\d+)?))?',
 );
 
@@ -63,13 +69,29 @@ final _osc8LineFragmentPattern = RegExp(r'^L(\d+)(?:(?:-L?\d+)|(?::(\d+)))?$');
 final _trailingHashLinePattern = RegExp(r'#L(\d+)(?:-L?\d+)?$');
 final _trailingLineColPattern = RegExp(r':(\d+)(?::(\d+))?$');
 final _digitsOnlyPattern = RegExp(r'^[0-9]+$');
+final _winDriveLeadingPattern = RegExp(r'^[A-Za-z]:[/\\]');
+final _winDriveColonPattern = RegExp(r'^[A-Za-z]:');
+final _sftpDriveColonPattern = RegExp(r'^/[A-Za-z]:');
+final _pathSeparatorPattern = RegExp(r'[/\\]');
+
+/// Minimum index at which a `:line(:col)` suffix may begin so we never strip a
+/// Windows drive colon (`C:` or `/C:`).
+int _minLineColStart(String path) {
+  if (_winDriveColonPattern.hasMatch(path)) {
+    return 3;
+  }
+  if (_sftpDriveColonPattern.hasMatch(path)) {
+    return 4;
+  }
+  return 1;
+}
 
 /// Parses an OSC 8 `file://` [uri] into a [TerminalFilePathTarget], decoding
 /// percent-encoded path segments and extracting optional line/column anchors.
 TerminalFilePathTarget? parseOsc8FileUri(Uri uri) {
   final rawUriPath = uri.host == '~' ? '~${uri.path}' : uri.path;
   var decodedPath = decodePercentEncodedPath(rawUriPath);
-  if (decodedPath.isEmpty) {
+  if (decodedPath.isEmpty || isDisallowedWindowsUncOrDevicePath(decodedPath)) {
     return null;
   }
 
@@ -88,7 +110,8 @@ TerminalFilePathTarget? parseOsc8FileUri(Uri uri) {
   }
 
   final lineColMatch = _trailingLineColPattern.firstMatch(decodedPath);
-  if (lineColMatch != null && lineColMatch.start > 0) {
+  if (lineColMatch != null &&
+      lineColMatch.start >= _minLineColStart(decodedPath)) {
     decodedPath = decodedPath.substring(0, lineColMatch.start);
     line ??= int.tryParse(lineColMatch.group(1)!);
     final colGroup = lineColMatch.group(2);
@@ -122,7 +145,8 @@ TerminalFilePathTarget? extractPlainTextFilePathAt(
         !_isPathLeftBoundary(text.codeUnitAt(match.start - 1))) {
       continue;
     }
-    if (_isInsideUriScheme(text, match.start)) {
+    if (_isInsideUriScheme(text, match.start) ||
+        _isInsideUncOrDevicePath(text, match.start)) {
       continue;
     }
 
@@ -144,7 +168,8 @@ TerminalFilePathTarget? extractPlainTextFilePathAt(
       path = path.substring(0, hashMatch.start);
     } else {
       final lineColMatch = _trailingLineColPattern.firstMatch(path);
-      if (lineColMatch != null) {
+      if (lineColMatch != null &&
+          lineColMatch.start >= _minLineColStart(path)) {
         line = int.tryParse(lineColMatch.group(1)!);
         final colGroup = lineColMatch.group(2);
         if (colGroup != null) {
@@ -174,10 +199,19 @@ TerminalFilePathTarget? extractPlainTextFilePathAt(
 /// least two non-empty segments (`/tmp/a.txt`), or a home-relative path with at
 /// least one segment after `~/` (`~/.cache/tunn.sh/uploads/2026-12-10/a.png`).
 bool isRemotePathShapedToken(String rawPath) {
-  if (rawPath.startsWith('~/')) {
+  if (isDisallowedWindowsUncOrDevicePath(rawPath)) {
+    return false;
+  }
+  if (rawPath.startsWith('~/') || rawPath.startsWith(r'~\')) {
     return rawPath
         .substring(2)
-        .split('/')
+        .split(_pathSeparatorPattern)
+        .any((segment) => segment.isNotEmpty);
+  }
+  if (_winDriveLeadingPattern.hasMatch(rawPath)) {
+    return rawPath
+        .substring(3)
+        .split(_pathSeparatorPattern)
         .any((segment) => segment.isNotEmpty);
   }
   if (rawPath.startsWith('/') && !rawPath.startsWith('//')) {
@@ -275,24 +309,64 @@ bool _isInsideUriScheme(String text, int index) {
   return false;
 }
 
+/// True when [index] sits inside a UNC (`\\server\share\...`, `//server/...`)
+/// or Win32/NT device namespace (`\\?\...`, `\\.\...`, `\??\...`) token.
+bool _isInsideUncOrDevicePath(String text, int index) {
+  var start = index;
+  while (start > 0) {
+    final cu = text.codeUnitAt(start - 1);
+    if (cu <= 0x20 ||
+        cu > 0x7F ||
+        cu == 0x22 /* '"' */ ||
+        cu == 0x27 /* "\'" */ ||
+        cu == 0x28 /* '(' */ ||
+        cu == 0x29 /* ')' */ ||
+        cu == 0x2C /* ',' */ ||
+        cu == 0x3B /* ';' */ ||
+        cu == 0x3C /* '<' */ ||
+        cu == 0x3D /* '=' */ ||
+        cu == 0x3E /* '>' */ ||
+        cu == 0x5B /* '[' */ ||
+        cu == 0x5D /* ']' */ ||
+        cu == 0x60 /* '`' */ ||
+        cu == 0x7B /* '{' */ ||
+        cu == 0x7D /* '}' */) {
+      break;
+    }
+    start--;
+  }
+  return isDisallowedWindowsUncOrDevicePath(text.substring(start));
+}
+
 bool _isValidPlainTextPath(String path) {
-  if (path.isEmpty || path == '/' || path.startsWith('//')) {
+  if (path.isEmpty ||
+      path == '/' ||
+      isDisallowedWindowsUncOrDevicePath(path)) {
     return false;
   }
-  if (path.startsWith('~/')) {
+  if (_winDriveLeadingPattern.hasMatch(path)) {
+    return path
+        .substring(3)
+        .split(_pathSeparatorPattern)
+        .any((s) => s.isNotEmpty);
+  }
+  if (path.startsWith('~/') || path.startsWith(r'~\')) {
     if (path.length <= 2) {
       return false;
     }
-  } else if (path.startsWith('./')) {
+  } else if (path.startsWith('./') || path.startsWith(r'.\')) {
     if (path.length <= 2) {
       return false;
     }
-  } else if (path.startsWith('../')) {
+  } else if (path.startsWith('../') || path.startsWith(r'..\')) {
     if (path.length <= 3) {
       return false;
     }
   } else if (!path.startsWith('/')) {
-    final segments = path.split('/').where((s) => s.isNotEmpty).toList();
+    final segments = path
+        .split(_pathSeparatorPattern)
+        .where((s) => s.isNotEmpty)
+        .toList();
     if (segments.length < 2) {
       return false;
     }
@@ -301,7 +375,9 @@ bool _isValidPlainTextPath(String path) {
 }
 
 bool _isAllNumericPathSegments(String path) {
-  final segments = path.split('/').where((s) => s.isNotEmpty);
+  final segments = path
+      .split(_pathSeparatorPattern)
+      .where((s) => s.isNotEmpty);
   if (segments.isEmpty) {
     return true;
   }

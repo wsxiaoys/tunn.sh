@@ -6,6 +6,7 @@ import 'package:tunn_app/core/platform/external_url_opener.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
@@ -23,9 +24,34 @@ String bestEffortInitialTerminalPath(
   required String? home,
 }) {
   final trimmed = rawPath.trim();
-  if (trimmed == '~' || trimmed.startsWith('~/')) {
-    if (home != null && home.isNotEmpty) {
-      final normalized = normalizePosixPath(expandTildePath(trimmed, home));
+  if (trimmed.isEmpty || isDisallowedWindowsUncOrDevicePath(trimmed)) {
+    return trimmed;
+  }
+  final normalizedHome = (home != null && home.trim().isNotEmpty)
+      ? (isWindowsDrivePath(home.trim())
+            ? toSftpWindowsPath(home.trim())
+            : home.trim())
+      : null;
+  final normalizedCwd = (cwd != null && cwd.trim().isNotEmpty)
+      ? (isWindowsDrivePath(cwd.trim())
+            ? toSftpWindowsPath(cwd.trim())
+            : cwd.trim())
+      : null;
+  if (isWindowsDrivePath(trimmed)) {
+    final normalized = normalizePosixPath(toSftpWindowsPath(trimmed));
+    return normalized.isEmpty ? trimmed : normalized;
+  }
+  if (trimmed == '~' ||
+      trimmed.startsWith('~/') ||
+      trimmed.startsWith(r'~\')) {
+    if (normalizedHome != null && normalizedHome.isNotEmpty) {
+      final slashTilde =
+          trimmed.startsWith(r'~\') || isWindowsDrivePath(normalizedHome)
+          ? trimmed.replaceAll('\\', '/')
+          : trimmed;
+      final normalized = normalizePosixPath(
+        expandTildePath(slashTilde, normalizedHome),
+      );
       if (normalized.isNotEmpty) {
         return normalized;
       }
@@ -36,8 +62,11 @@ String bestEffortInitialTerminalPath(
     final normalized = normalizePosixPath(trimmed);
     return normalized.isEmpty ? trimmed : normalized;
   }
-  if (cwd != null && cwd.startsWith('/')) {
-    final normalized = normalizePosixPath(joinPath(cwd, trimmed));
+  if (normalizedCwd != null && normalizedCwd.startsWith('/')) {
+    final rel = isWindowsDrivePath(normalizedCwd)
+        ? trimmed.replaceAll('\\', '/')
+        : trimmed;
+    final normalized = normalizePosixPath(joinPath(normalizedCwd, rel));
     if (normalized.isNotEmpty) {
       return normalized;
     }

@@ -8,6 +8,7 @@ import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:tunn_app/features/sftp/domain/upload_path.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
 
 enum TerminalUploadPhase {
   confirming,
@@ -79,6 +80,9 @@ class TerminalUploadController extends ChangeNotifier {
   /// The uploaded paths, individually shell-quoted and space-separated,
   /// ready to insert into a terminal command line.
   String get quotedPathsForInsertion {
+    if (isWindowsPlatform(host.platform)) {
+      return uploadedPaths.map(windowsShellQuotePath).join(' ');
+    }
     final home = _home;
     return uploadedPaths
         .map((path) {
@@ -163,6 +167,7 @@ class TerminalUploadController extends ChangeNotifier {
         home: home,
         now: _now(),
         custom: host.uploadDirectory,
+        isWindows: isWindowsPlatform(host.platform),
       );
       _destination = directory;
       await _ensureDirectory(session, directory);
@@ -188,7 +193,7 @@ class TerminalUploadController extends ChangeNotifier {
           _now(),
         );
         existing.add(name);
-        final remotePath = '$directory/$name';
+        final remotePath = joinPath(directory, name);
         final localPath = item.file.localPath;
         if (localPath != null && session is LocalFileUploadSftpSession) {
           await session.writeFile(
@@ -251,6 +256,9 @@ class TerminalUploadController extends ChangeNotifier {
     var path = '';
     for (final segment in segments) {
       path = '$path/$segment';
+      if (isRootPath(path)) {
+        continue;
+      }
       try {
         await session.makeDirectory(path);
       } catch (_) {

@@ -7,6 +7,7 @@ import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 /// The in-sheet folder browser view.
@@ -87,13 +88,26 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
 
   TerminalFilesCache get _cache => widget.session.filesCache;
 
+  String _normalizeBrowserPath(String path) {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) {
+      return '';
+    }
+    final sftpPath =
+        isWindowsPlatform(widget.session.host.platform) ||
+            isWindowsDrivePath(trimmed)
+        ? toSftpWindowsPath(trimmed)
+        : trimmed;
+    return normalizeFolderPath(sftpPath);
+  }
+
   @override
   void initState() {
     super.initState();
     _home = widget.knownHome;
     final initial = widget.initialPath == null
         ? ''
-        : normalizeFolderPath(widget.initialPath!);
+        : _normalizeBrowserPath(widget.initialPath!);
     _cwd = initial.isNotEmpty
         ? initial
         : ((_home != null && _home!.isNotEmpty) ? _home! : '/');
@@ -143,7 +157,7 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
       }
       var target = _cwd;
       if (widget.initialPath == null ||
-          normalizeFolderPath(widget.initialPath!).isEmpty) {
+          _normalizeBrowserPath(widget.initialPath!).isEmpty) {
         target = home;
       } else if (target != home &&
           _cache.peekEntries(target) == null &&
@@ -550,7 +564,7 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
             (_showHidden || !entry.name.startsWith('.')))
           entry,
     ];
-    final hasParent = _cwd != '/';
+    final hasParent = !isRootPath(_cwd);
     if (!hasParent && dirs.isEmpty) {
       return Padding(
         padding: const EdgeInsets.all(24),

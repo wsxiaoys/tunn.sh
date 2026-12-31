@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/sftp/domain/upload_path.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
 
 /// Default coding-agent harness ids used when a node has no live session yet
 /// (for example, an unconnected or sleeping node). Shell (`''`) is
@@ -138,6 +139,7 @@ class ShareToAgentNodeOption {
     this.home,
     this.supportsCwd = true,
     this.uploadDirectory,
+    this.platform,
   });
 
   final String name;
@@ -160,6 +162,9 @@ class ShareToAgentNodeOption {
   /// `RoomTarget.uploadDirectory`).
   final String? uploadDirectory;
 
+  /// Optional node platform in `os/arch` form (e.g. `windows/amd64`).
+  final String? platform;
+
   /// Coding-agent harnesses available on this node (strictly excluding Shell),
   /// deduplicated case-insensitively. Returns an empty list when the node
   /// reports no coding agents.
@@ -179,14 +184,19 @@ class ShareToAgentNodeOption {
   /// Display path for where shared attachments will be uploaded on this node,
   /// reusing the exact convention from `TerminalUploadController`.
   String uploadDestinationDisplay(DateTime now) {
+    final isWindows = isWindowsPlatform(platform);
     final resolvedHome = home?.trim();
     if (resolvedHome != null && resolvedHome.isNotEmpty) {
       final absolute = resolveUploadDirectory(
         home: resolvedHome,
         now: now,
         custom: uploadDirectory,
+        isWindows: isWindows,
       );
-      return tildePath(absolute, resolvedHome);
+      final normalizedHome = isWindows || isWindowsDrivePath(resolvedHome)
+          ? toSftpWindowsPath(resolvedHome)
+          : resolvedHome;
+      return tildePath(absolute, normalizedHome);
     }
     final custom = uploadDirectory?.trim();
     if (custom != null && custom.isNotEmpty) {

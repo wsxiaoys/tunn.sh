@@ -41,6 +41,76 @@ void main() {
         '/h/.cache/tunn.sh/uploads/2026-07-04',
       );
     });
+
+    test('resolves Windows drive, tilde-backslash, and relative overrides to canonical SFTP paths', () {
+      const winHome = '/C:/Users/Alice';
+      expect(
+        resolveUploadDirectory(home: winHome, now: now, isWindows: true),
+        '/C:/Users/Alice/.cache/tunn.sh/uploads/2026-07-04',
+      );
+      expect(
+        resolveUploadDirectory(
+          home: winHome,
+          now: now,
+          custom: r'D:\uploads',
+          isWindows: true,
+        ),
+        '/D:/uploads',
+      );
+      expect(
+        resolveUploadDirectory(
+          home: winHome,
+          now: now,
+          custom: 'C:/temp/',
+          isWindows: true,
+        ),
+        '/C:/temp',
+      );
+      expect(
+        resolveUploadDirectory(
+          home: winHome,
+          now: now,
+          custom: r'~\incoming',
+          isWindows: true,
+        ),
+        '/C:/Users/Alice/incoming',
+      );
+      expect(
+        resolveUploadDirectory(
+          home: winHome,
+          now: now,
+          custom: '~/incoming',
+          isWindows: true,
+        ),
+        '/C:/Users/Alice/incoming',
+      );
+      expect(
+        resolveUploadDirectory(
+          home: winHome,
+          now: now,
+          custom: r'D:\',
+          isWindows: true,
+        ),
+        '/D:/',
+      );
+      expect(
+        resolveUploadDirectory(
+          home: r'C:\Users\Alice',
+          now: now,
+          custom: r'uploads\drop',
+        ),
+        '/C:/Users/Alice/uploads/drop',
+      );
+      // Also auto-detects Windows SFTP drive home without explicit isWindows flag.
+      expect(
+        resolveUploadDirectory(home: winHome, now: now, custom: r'D:\uploads'),
+        '/D:/uploads',
+      );
+      expect(
+        resolveUploadDirectory(home: winHome, now: now, custom: r'~\incoming'),
+        '/C:/Users/Alice/incoming',
+      );
+    });
   });
 
   group('sanitizeUploadFileName', () {

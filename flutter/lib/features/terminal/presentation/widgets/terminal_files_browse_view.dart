@@ -59,19 +59,20 @@ class TerminalFilesBrowseView extends StatelessWidget {
   Widget _pathBar(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
+    final atRoot = isRootPath(cwd);
     return Padding(
       padding: const EdgeInsets.fromLTRB(8, 6, 4, 6),
       child: Row(
         children: [
           InkWell(
-            onTap: cwd == '/' ? null : () => onNavigate(parentPath(cwd)),
+            onTap: atRoot ? null : () => onNavigate(parentPath(cwd)),
             borderRadius: BorderRadius.circular(4),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               child: Text(
                 '..',
                 style: TextStyle(
-                  color: cwd == '/' ? muted : foreground,
+                  color: atRoot ? muted : foreground,
                   fontFamily: kMonospaceFontFamily,
                   fontFamilyFallback: kMonospaceFontFallback,
                   fontSize: 13,

@@ -345,6 +345,7 @@ class ShareToAgentCoordinator {
         home: home,
         supportsCwd: supportsCwd,
         uploadDirectory: session?.host.uploadDirectory,
+        platform: node.platform,
       );
 
       if (node.online) {

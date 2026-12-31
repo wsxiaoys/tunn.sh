@@ -11,6 +11,7 @@ import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart' show SftpUploadFile;
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -254,6 +255,80 @@ void main() {
       await controller.uploadAll();
       expect(controller.uploadedPaths, ['/srv/drop zone/a.txt']);
       expect(controller.quotedPathsForInsertion, "'/srv/drop zone/a.txt'");
+    });
+
+    test('windowsShellQuotePath quotes spaces, quotes, and PowerShell metacharacters safely', () {
+      expect(
+        windowsShellQuotePath('/C:/Users/Alice/IMG_6340.png'),
+        'C:/Users/Alice/IMG_6340.png',
+      );
+      expect(windowsShellQuotePath('/C:/'), 'C:/');
+      expect(windowsShellQuotePath('/C:'), 'C:/');
+      expect(
+        windowsShellQuotePath('/C:/Users/Alice/Screenshot 2026-12-31.png'),
+        "'C:/Users/Alice/Screenshot 2026-12-31.png'",
+      );
+      expect(
+        windowsShellQuotePath("/C:/Users/Alice/it's/file.txt"),
+        "'C:/Users/Alice/it''s/file.txt'",
+      );
+      expect(
+        windowsShellQuotePath(r'/C:/Users/Alice/a,b@c%d$e`f&g;h(1){2}.txt'),
+        r"'C:/Users/Alice/a,b@c%d$e`f&g;h(1){2}.txt'",
+      );
+    });
+
+    test('on Windows hosts emits PowerShell-safe full Windows drive paths and never ~/ quoting', () async {
+      final winSftp = FakeSftpSession(
+        home: '/C:/Users/Alice',
+        tree: {'/C:/Users/Alice': []},
+      );
+      final controller = TerminalUploadController(
+        host: buildHost('win', platform: 'windows/amd64'),
+        repository: FakeSftpRepository(winSftp),
+        now: () => fixedNow,
+      )..prepare([
+          _file('Screenshot 2026-12-31.png', [1, 2]),
+          _file('IMG_6340.png', [3, 4]),
+          _file("it's \$1.png", [5]),
+        ]);
+      await controller.uploadAll();
+
+      expect(controller.phase, TerminalUploadPhase.success);
+      expect(winSftp.madeDirectories, isNot(contains('/C:')));
+      expect(
+        controller.quotedPathsForInsertion,
+        "'C:/Users/Alice/.cache/tunn.sh/uploads/2026-07-04/Screenshot 2026-12-31.png' "
+        'C:/Users/Alice/.cache/tunn.sh/uploads/2026-07-04/IMG_6340.png '
+        "'C:/Users/Alice/.cache/tunn.sh/uploads/2026-07-04/it''s \$1.png'",
+      );
+      expect(controller.quotedPathsForInsertion, isNot(contains('~/')));
+    });
+
+    test(r'on Windows hosts resolves custom D:\uploads, C:/temp, ~\incoming, and drive root D:\', () async {
+      for (final (custom, expectedRemote, expectedInserted) in const [
+        (r'D:\uploads', '/D:/uploads/my shot.png', "'D:/uploads/my shot.png'"),
+        ('C:/temp', '/C:/temp/my shot.png', "'C:/temp/my shot.png'"),
+        (r'~\incoming', '/C:/Users/Alice/incoming/my shot.png', "'C:/Users/Alice/incoming/my shot.png'"),
+        (r'D:\', '/D:/my shot.png', "'D:/my shot.png'"),
+      ]) {
+        final winSftp = FakeSftpSession(
+          home: '/C:/Users/Alice',
+          tree: {'/C:/Users/Alice': [], '/D:/': []},
+        );
+        final controller = TerminalUploadController(
+          host: buildHost('win', platform: 'windows/amd64').copyWith(
+            uploadDirectory: custom,
+          ),
+          repository: FakeSftpRepository(winSftp),
+          now: () => fixedNow,
+        )..prepare([_file('my shot.png', [9])]);
+        await controller.uploadAll();
+
+        expect(controller.phase, TerminalUploadPhase.success, reason: custom);
+        expect(controller.uploadedPaths, [expectedRemote], reason: custom);
+        expect(controller.quotedPathsForInsertion, expectedInserted, reason: custom);
+      }
     });
 
     test('reports failure and keeps state recoverable on write errors', () async {
