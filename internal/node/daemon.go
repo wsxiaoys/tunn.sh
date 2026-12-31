@@ -220,11 +220,11 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 		return InstallResult{}, err
 	}
 	spec := daemonSpec(cfg, bin)
-	opt := daemonInstallOptions(log, cfg.ForceRestart)
+	opt := daemonInstallOptions(log, cfg)
 	switch goos {
 	case "linux":
 		if usersvc.SystemdReachable(runService) {
-			if cfg.ForceRestart && !usersvc.FileExists(usersvc.UnitPath(home, spec.UnitName)) {
+			if opt.ForceRestart && !usersvc.FileExists(usersvc.UnitPath(home, spec.UnitName)) {
 				stopDetachedForUpgrade(cfg.StateDir, bin)
 			}
 			if path, err := usersvc.InstallSystemd(home, spec, opt); err == nil {
@@ -242,7 +242,7 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 		}
 	case "darwin":
 		if usersvc.LaunchdReachable(runService) {
-			if cfg.ForceRestart && !usersvc.FileExists(usersvc.PlistPath(home, spec.LaunchLabel)) {
+			if opt.ForceRestart && !usersvc.FileExists(usersvc.PlistPath(home, spec.LaunchLabel)) {
 				stopDetachedForUpgrade(cfg.StateDir, bin)
 			}
 			if path, err := usersvc.InstallLaunchd(home, spec, opt); err == nil {
@@ -312,7 +312,7 @@ func installWindowsDaemon(cfg Config, bin string, spec usersvc.Spec, opt usersvc
 	if isDaemonRunning(cfg.StateDir) {
 		prevPID = readPID(pidFilePath(cfg.StateDir))
 	}
-	if cfg.ForceRestart {
+	if opt.ForceRestart {
 		if !taskExisted {
 			stopDetachedForUpgrade(cfg.StateDir, expectedDaemonBinary(cfg.CacheDir, bin))
 		} else if isDaemonRunning(cfg.StateDir) {
@@ -456,21 +456,42 @@ func daemonSpec(cfg Config, bin string) usersvc.Spec {
 	}
 }
 
-// daemonInstallOptions is the install policy both platforms share: an unchanged
-// unit is left alone (the advertised re-install must not cycle a running node),
-// and a changed one is restarted by a detached child after restartDelaySeconds
-// — warned about first, since that child outlives the session `connect` runs in,
-// which is the session the node it restarts serves.
-func daemonInstallOptions(log io.Writer, forceRestart bool) usersvc.Options {
-	return usersvc.Options{
+// daemonInstallOptions is the install policy platforms share: by default an
+// unchanged unit is left alone (the advertised re-install must not cycle a
+// running node), and a changed or force-restarted one is restarted by a
+// detached child after restartDelaySeconds — warned about first, since that
+// child outlives the session `connect` runs in, which is the session the node
+// it restarts serves.
+//
+// When cfg.EnsureRunning is set:
+//   - If no daemon currently holds $state/daemon.pid, the service is started
+//     synchronously (KeepUnchanged=false, ForceRestart=false, Detach=nil,
+//     Warn=nil), avoiding a 2s detached sleep and false session-drop warning
+//     and ensuring `systemctl --user enable --now` re-enables a disabled unit.
+//   - If a daemon still holds $state/daemon.pid (e.g. a legacy pre-unified
+//     daemon without daemon.sock), ForceRestart is enabled with Detach and Warn
+//     intact so an SSH session carried by that daemon is not torn down inline.
+func daemonInstallOptions(log io.Writer, cfg Config) usersvc.Options {
+	opt := usersvc.Options{
 		Run:           runService,
 		Log:           log,
 		KeepUnchanged: true,
-		ForceRestart:  forceRestart,
+		ForceRestart:  cfg.ForceRestart,
 		Detach:        startDetached,
 		RestartDelay:  restartDelaySeconds,
 		Warn:          func() { warnRestart(log) },
 	}
+	if cfg.EnsureRunning {
+		if !isDaemonRunning(cfg.StateDir) {
+			opt.KeepUnchanged = false
+			opt.ForceRestart = false
+			opt.Detach = nil
+			opt.Warn = nil
+		} else {
+			opt.ForceRestart = true
+		}
+	}
+	return opt
 }
 
 // stopDetachedForUpgrade gracefully stops an unmanaged detached daemon before a

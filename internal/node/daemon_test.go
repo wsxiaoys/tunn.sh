@@ -1602,3 +1602,134 @@ func TestUninstallServiceNoStopOrKill(t *testing.T) {
 		}
 	})
 }
+
+func TestInstallDaemonEnsureRunningUnchangedUnits(t *testing.T) {
+	t.Run("systemd_stopped_starts_synchronously", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		h.systemd = true
+		seedFile(t, h.systemdPath(), usersvc.RenderSystemd(h.spec("tunn.sh")))
+		cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log, EnsureRunning: true}
+		if _, err := InstallDaemon(cfg, "/cache/tunn"); err != nil {
+			t.Fatalf("InstallDaemon: %v", err)
+		}
+		wantCalls := []string{
+			"systemctl --user daemon-reload",
+			"systemctl --user enable --now tunn",
+			"loginctl show-user testuser -p Linger",
+		}
+		if !slices.Equal(h.calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", h.calls, wantCalls)
+		}
+		if len(h.detached) != 0 {
+			t.Fatalf("stopped EnsureRunning must not schedule detached restart, got %v", h.detached)
+		}
+		if strings.Contains(h.logString(), "unit unchanged") {
+			t.Fatalf("EnsureRunning must not skip unchanged unit: %q", h.logString())
+		}
+		if strings.Contains(h.logString(), "about to restart") {
+			t.Fatalf("stopped EnsureRunning must not warn about session drop: %q", h.logString())
+		}
+	})
+
+	t.Run("systemd_running_preserves_detached_restart", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		h.systemd = true
+		h.holdLock(t, 4242)
+		h.alive[4242] = true
+		seedFile(t, h.systemdPath(), usersvc.RenderSystemd(h.spec("tunn.sh")))
+		cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log, EnsureRunning: true}
+		if _, err := InstallDaemon(cfg, "/cache/tunn"); err != nil {
+			t.Fatalf("InstallDaemon: %v", err)
+		}
+		wantCalls := []string{
+			"systemctl --user daemon-reload",
+			"loginctl show-user testuser -p Linger",
+		}
+		if !slices.Equal(h.calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", h.calls, wantCalls)
+		}
+		if len(h.detached) != 1 || h.detached[0] != "sleep 2; 'systemctl' '--user' 'restart' 'tunn'" {
+			t.Fatalf("detached = %v, want systemd restart script", h.detached)
+		}
+		if !strings.Contains(h.logString(), "about to restart") {
+			t.Fatalf("running EnsureRunning must preserve restart warning: %q", h.logString())
+		}
+		if strings.Contains(h.logString(), "unit unchanged") {
+			t.Fatalf("running EnsureRunning must not skip unchanged unit: %q", h.logString())
+		}
+	})
+
+	t.Run("systemd_running_detached_no_unit_stops_old_pid", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		h.systemd = true
+		h.holdLock(t, 4242)
+		h.alive[4242] = true
+		cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log, EnsureRunning: true}
+		if _, err := InstallDaemon(cfg, "/cache/tunn"); err != nil {
+			t.Fatalf("InstallDaemon: %v", err)
+		}
+		if !slices.Equal(h.killed, []int{4242}) {
+			t.Fatalf("killed = %v, want [4242]", h.killed)
+		}
+		wantCalls := []string{
+			"systemctl --user daemon-reload",
+			"systemctl --user enable --now tunn",
+			"loginctl show-user testuser -p Linger",
+		}
+		if !slices.Equal(h.calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", h.calls, wantCalls)
+		}
+	})
+
+	t.Run("launchd_stopped_starts_synchronously", func(t *testing.T) {
+		h := newDaemonHarness(t, "darwin")
+		h.launchd = true
+		seedFile(t, h.launchdPath(), usersvc.RenderLaunchd(h.spec("tunn.sh")))
+		cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log, EnsureRunning: true}
+		if _, err := InstallDaemon(cfg, "/cache/tunn"); err != nil {
+			t.Fatalf("InstallDaemon: %v", err)
+		}
+		joined := strings.Join(h.calls, "\n")
+		if !strings.Contains(joined, "launchctl bootout") || !strings.Contains(joined, "launchctl bootstrap") {
+			t.Fatalf("stopped launchd EnsureRunning must bootout+bootstrap synchronously, calls:\n%s", joined)
+		}
+		if len(h.detached) != 0 {
+			t.Fatalf("stopped EnsureRunning must not schedule detached restart, got %v", h.detached)
+		}
+		if strings.Contains(h.logString(), "unit unchanged") {
+			t.Fatalf("EnsureRunning must not skip unchanged plist: %q", h.logString())
+		}
+		if strings.Contains(h.logString(), "about to restart") {
+			t.Fatalf("stopped EnsureRunning must not warn about session drop: %q", h.logString())
+		}
+	})
+
+	t.Run("launchd_running_preserves_detached_restart", func(t *testing.T) {
+		h := newDaemonHarness(t, "darwin")
+		h.launchd = true
+		h.holdLock(t, 4242)
+		h.alive[4242] = true
+		seedFile(t, h.launchdPath(), usersvc.RenderLaunchd(h.spec("tunn.sh")))
+		cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log, EnsureRunning: true}
+		if _, err := InstallDaemon(cfg, "/cache/tunn"); err != nil {
+			t.Fatalf("InstallDaemon: %v", err)
+		}
+		if len(h.calls) != 0 {
+			t.Fatalf("expected no inline launchctl calls, got %v", h.calls)
+		}
+		if len(h.detached) != 1 {
+			t.Fatalf("detached = %v, want 1 launchd restart script", h.detached)
+		}
+		for _, want := range []string{"sleep 2", "launchctl bootout", "launchctl bootstrap", "launchctl kickstart -k"} {
+			if !strings.Contains(h.detached[0], want) {
+				t.Fatalf("detached script missing %q:\n%s", want, h.detached[0])
+			}
+		}
+		if !strings.Contains(h.logString(), "about to restart") {
+			t.Fatalf("running EnsureRunning must preserve restart warning: %q", h.logString())
+		}
+		if strings.Contains(h.logString(), "unit unchanged") {
+			t.Fatalf("running EnsureRunning must not skip unchanged plist: %q", h.logString())
+		}
+	})
+}
