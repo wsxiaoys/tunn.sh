@@ -3,7 +3,6 @@
 package netiface
 
 import (
-	"net"
 	"net/netip"
 	"unsafe"
 
@@ -30,19 +29,24 @@ func osDefaultRoute() DefaultRoute {
 		disconnected bool
 	}
 
-	ifaceInfos := make(map[uint32]ifaceInfo)
+	ifaceInfos := make(map[uint64]ifaceInfo)
 	ifaceEntries := make(map[ifaceEntryKey]ifaceEntry)
 
-	lookupIface := func(idx uint32) (string, bool) {
-		if info, ok := ifaceInfos[idx]; ok {
+	lookupIface := func(luid uint64) (string, bool) {
+		if luid == 0 {
+			return "", false
+		}
+		if info, ok := ifaceInfos[luid]; ok {
 			return info.name, info.up
 		}
 		var info ifaceInfo
-		if ifc, err := net.InterfaceByIndex(int(idx)); err == nil && ifc != nil {
-			info.name = ifc.Name
-			info.up = ifc.Flags&net.FlagUp != 0 && ifc.Flags&net.FlagLoopback == 0
+		var ifRow windows.MibIfRow2
+		ifRow.InterfaceLuid = luid
+		if err := windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, &ifRow); err == nil {
+			info.name = windows.UTF16ToString(ifRow.Alias[:])
+			info.up = ifRow.OperStatus == windows.IfOperStatusUp && ifRow.Type != windows.IF_TYPE_SOFTWARE_LOOPBACK
 		}
-		ifaceInfos[idx] = info
+		ifaceInfos[luid] = info
 		return info.name, info.up
 	}
 
@@ -80,7 +84,7 @@ func osDefaultRoute() DefaultRoute {
 		default:
 			continue
 		}
-		name, up := lookupIface(row.InterfaceIndex)
+		name, up := lookupIface(row.InterfaceLuid)
 		if !up || name == "" {
 			continue
 		}

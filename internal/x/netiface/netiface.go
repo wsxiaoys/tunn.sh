@@ -137,36 +137,6 @@ func ListMonitor() []Addr {
 	return buildMonitor(raw, def4, def6)
 }
 
-func enumerateRaw() []rawIface {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
-	raw := make([]rawIface, 0, len(ifaces))
-	for _, ifc := range ifaces {
-		addrs, err := ifc.Addrs()
-		if err != nil {
-			continue
-		}
-		var prefixes []netip.Prefix
-		for _, a := range addrs {
-			ipnet, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			if p, ok := prefixOf(ipnet); ok {
-				prefixes = append(prefixes, p)
-			}
-		}
-		raw = append(raw, rawIface{
-			Name:  ifc.Name,
-			Up:    ifc.Flags&net.FlagUp != 0,
-			Addrs: prefixes,
-		})
-	}
-	return raw
-}
-
 // Usable reports whether ip is an address a peer could dial: not loopback,
 // link-local unicast, multicast or unspecified, and not CGNAT (100.64/10).
 // RFC1918, ULA and global unicast are all kept.
