@@ -318,9 +318,13 @@ func TestKeylessConnectAndInstallScripts(t *testing.T) {
 			out := mustRunSSH(t, kc, tc.cmd)
 			assertContainsAll(t, tc.cmd, out,
 				"#!/bin/sh", "TUNN_KEYGEN_RETRY", "id_ed25519 id_ecdsa id_rsa id_ed25519_sk id_ecdsa_sk id_dsa",
-				`key="$ssh_dir/tunn_ed25519"`, "-o IdentitiesOnly=yes", `TUNN_SSH="$ssh_cmd -i $key -o IdentitiesOnly=yes"`,
+				`key="$ssh_dir/tunn_ed25519"`, "-o IdentitiesOnly=yes", "-o StrictHostKeyChecking=accept-new",
+				`TUNN_SSH="$ssh_cmd -i $key -o IdentitiesOnly=yes"`,
 				"-p '2222' 'example.com'", shq(tc.wantRemote),
 			)
+			if strings.Contains(out, "StrictHostKeyChecking=no") {
+				t.Fatalf("%s must never weaken StrictHostKeyChecking to no", tc.cmd)
+			}
 			assertShSyntax(t, tc.cmd, out)
 		})
 	}
@@ -338,8 +342,12 @@ func TestKeylessConnectAndInstallScripts(t *testing.T) {
 				"& {", "$env:TUNN_KEYGEN_RETRY -eq '1'", "$env:TUNN_KEYGEN_RETRY = $prevRetry", "$env:TUNN_SSH = $prevSSH",
 				"} finally {\n  $env:TUNN_KEYGEN_RETRY = $prevRetry\n  $env:TUNN_SSH = $prevSSH\n}\n}\n",
 				`-q -t ed25519 -N "" -f `, "ProcessStartInfo", "tunn_ed25519", "-o IdentitiesOnly=yes",
+				"-o StrictHostKeyChecking=accept-new ",
 				"Invoke-Expression $script", psq("-p 2222 example.com "+winArgQuote(tc.wantRemote)),
 			)
+			if strings.Contains(out, "StrictHostKeyChecking=no") {
+				t.Fatalf("%s must never weaken StrictHostKeyChecking to no", tc.cmd)
+			}
 			assertBalancedPS1ScriptBlock(t, out)
 		})
 	}
@@ -624,6 +632,57 @@ func TestKeylessRealOpenSSHEndToEnd(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(freshHome, ".ssh", "id_ed25519")); err != nil {
 			t.Fatalf("expected id_ed25519 created: %v", err)
+		}
+		if confBytes, err := os.ReadFile(filepath.Join(freshHome, ".ssh", "config.d", "tunn.conf")); err != nil || !strings.Contains(string(confBytes), "Host *.tunn") {
+			t.Fatalf("tunn.conf = (%q, %v)", string(confBytes), err)
+		}
+	})
+
+	t.Run("real_openssh_fresh_home_accept_new_no_tunn_ssh", func(t *testing.T) {
+		freshHome := t.TempDir()
+		// Wrap the real ssh binary so ~/.ssh/known_hosts resolves inside freshHome
+		// (OpenSSH uses getpwuid instead of $HOME for known_hosts) while keeping
+		// TUNN_SSH unset so keylessBootstrapScript takes its default TOFU re-exec path.
+		binDir := t.TempDir()
+		sshWrap := filepath.Join(binDir, "ssh")
+		wrapBody := fmt.Sprintf("#!/bin/sh\nexec %s -F /dev/null -o UserKnownHostsFile=\"$HOME/.ssh/known_hosts\" \"$@\"\n", shq(sshBin))
+		if err := os.WriteFile(sshWrap, []byte(wrapBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		pathEnv := binDir + string(os.PathListSeparator) + os.Getenv("PATH")
+
+		// Stage 1: initial ssh -o StrictHostKeyChecking=accept-new with no ~/.ssh dir
+		// cannot persist known_hosts yet, and receives the keyless bootstrap script.
+		stage1 := exec.Command(sshWrap,
+			"-o", "IdentityFile=/dev/null", "-o", "IdentitiesOnly=yes",
+			"-o", "StrictHostKeyChecking=accept-new", "-p", port, host, "install", "--dial=false",
+		)
+		stage1.Env = []string{"HOME=" + freshHome, "PATH=" + pathEnv, "SSH_AUTH_SOCK="}
+		stage1.Stdin = strings.NewReader("")
+		var s1Out, s1Err bytes.Buffer
+		stage1.Stdout, stage1.Stderr = &s1Out, &s1Err
+		if err := stage1.Run(); err != nil || !strings.Contains(s1Out.String(), "TUNN_KEYGEN_RETRY") {
+			t.Fatalf("stage1 accept-new keyless ssh = (%v, err=%q, out=%q)", err, s1Err.String(), s1Out.String())
+		}
+		if _, err := os.Stat(filepath.Join(freshHome, ".ssh")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected ~/.ssh absent after stage1 (err=%v)", err)
+		}
+
+		// Stage 2: keylessBootstrapScript creates ~/.ssh + id_ed25519 and re-execs
+		// with -o StrictHostKeyChecking=accept-new (TUNN_SSH unset), persisting
+		// known_hosts and completing install --dial=false without prompting.
+		shCmd := exec.Command("sh")
+		shCmd.Stdin = strings.NewReader(s1Out.String())
+		shCmd.Env = []string{"HOME=" + freshHome, "PATH=" + pathEnv, "SSH_AUTH_SOCK="}
+		if combined, err := shCmd.CombinedOutput(); err != nil {
+			t.Fatalf("self-healing accept-new sh failed: %v\n%s", err, combined)
+		}
+		if _, err := os.Stat(filepath.Join(freshHome, ".ssh", "id_ed25519")); err != nil {
+			t.Fatalf("expected id_ed25519 created: %v", err)
+		}
+		khBytes, err := os.ReadFile(filepath.Join(freshHome, ".ssh", "known_hosts"))
+		if err != nil || len(bytes.TrimSpace(khBytes)) == 0 {
+			t.Fatalf("expected known_hosts populated on re-exec: err=%v body=%q", err, string(khBytes))
 		}
 		if confBytes, err := os.ReadFile(filepath.Join(freshHome, ".ssh", "config.d", "tunn.conf")); err != nil || !strings.Contains(string(confBytes), "Host *.tunn") {
 			t.Fatalf("tunn.conf = (%q, %v)", string(confBytes), err)
