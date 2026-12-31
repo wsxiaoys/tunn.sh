@@ -136,6 +136,9 @@ class TerminalFilesCache {
   /// folders prompt. The wire form is `os/arch` (`darwin/arm64`): match the OS half.
   bool get _skipTccFolders => nodePlatform.split('/').first == 'darwin';
 
+  /// Whether the node runs Windows (`windows/amd64`, `windows/arm64`, etc.).
+  bool get _isWindows => isWindowsPlatform(nodePlatform);
+
   int _generation = 0;
 
   SftpSession? _sftp;
@@ -346,8 +349,8 @@ class TerminalFilesCache {
 
   Future<CachedGitStatus> _fetchGitStatus(String cwd, int generation) async {
     try {
-      final result = await _exec(statusCmd(cwd));
-      final parsed = parseStatus(result.stdout);
+      final result = await _exec(statusCmd(cwd, isWindows: _isWindows));
+      final parsed = parseStatus(result.stdout, isWindows: _isWindows);
       if (parsed == null || parsed.repo.isEmpty || result.exitCode != 0) {
         return _cacheStatus(
           cwd,
@@ -401,7 +404,9 @@ class TerminalFilesCache {
 
   String _repoMessage(ExecOutput result) {
     final stderr = result.stderr.toLowerCase();
-    if (stderr.contains('not found') || stderr.contains('no such file')) {
+    if (stderr.contains('not found') ||
+        stderr.contains('no such file') ||
+        stderr.contains('is not recognized')) {
       return 'Git is unavailable on this node';
     }
     return 'Not a git repository';
@@ -415,7 +420,9 @@ class TerminalFilesCache {
     bool staged = false,
   }) async {
     final change = GitChange(x: ' ', y: 'M', path: relativePath);
-    final result = await _exec(diffCmd(repo, change, staged: staged));
+    final result = await _exec(
+      diffCmd(repo, change, staged: staged, isWindows: _isWindows),
+    );
     return result.stdout.isEmpty ? '(no changes)' : result.stdout;
   }
 
@@ -473,7 +480,13 @@ class TerminalFilesCache {
     }
     ExecOutput result;
     try {
-      result = await _exec(gitCmd(root, 'ls-files -z -co --exclude-standard'));
+      result = await _exec(
+        gitCmd(
+          root,
+          'ls-files -z -co --exclude-standard',
+          isWindows: _isWindows,
+        ),
+      );
     } catch (_) {
       return null;
     }

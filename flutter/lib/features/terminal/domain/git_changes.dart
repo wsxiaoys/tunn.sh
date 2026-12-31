@@ -7,19 +7,39 @@ import 'package:tunn_app/features/terminal/domain/node_status.dart';
 /// One `exec` that reads the repo root and the status together: `rev-parse`
 /// prints the root, a NUL, then `git status`. A NUL cannot appear in a path,
 /// so it is the one safe separator (stderr is not NUL-delimited).
-String statusCmd(String from) {
+String statusCmd(String from, {bool isWindows = false}) {
+  if (isWindows) {
+    final winFrom = psQuote(toWindowsGitPath(from));
+    final gitBase =
+        '& git --no-pager --no-optional-locks --literal-pathspecs '
+        "-c 'core.fsmonitor=' -C $winFrom";
+    return r"$env:GIT_TERMINAL_PROMPT='0'; $env:GIT_PAGER='cat'; "
+        '\$r = ($gitBase rev-parse --show-toplevel); '
+        r'if ($? -and $LASTEXITCODE -eq 0 -and $r) { '
+        r'[Console]::Out.Write((($r -join "`n").TrimEnd("`r", "`n")) + [char]0); '
+        '[Console]::Out.Flush(); '
+        '$gitBase status --porcelain=v1 -z -b '
+        r'} else { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }';
+  }
   final root = gitCmd(from, 'rev-parse --show-toplevel');
   final status = gitCmd(from, 'status --porcelain=v1 -z -b');
   return 'r=\$($root) && printf \'%s\\0\' "\$r" && $status';
 }
 
 /// The combined `exec`'s answer: the repo root, then the porcelain status.
-({String repo, String status})? parseStatus(String stdout) {
+/// When [isWindows] is true, normalizes the Windows repo root (e.g.
+/// `C:/Users/Alice/repo`) to canonical SFTP form (`/C:/Users/Alice/repo`).
+({String repo, String status})? parseStatus(
+  String stdout, {
+  bool isWindows = false,
+}) {
   final nul = stdout.indexOf('\u0000');
   if (nul < 0) {
     return null;
   }
-  return (repo: stdout.substring(0, nul), status: stdout.substring(nul + 1));
+  final rawRepo = stdout.substring(0, nul);
+  final repo = isWindows ? toSftpWindowsPath(rawRepo) : rawRepo;
+  return (repo: repo, status: stdout.substring(nul + 1));
 }
 
 /// What `git status -b` says about the checked-out branch.
@@ -225,7 +245,19 @@ GitChangeGroup groupChanges(List<GitChange> list) {
 /// One change's read-only diff command, rooted at the repository root. The
 /// index is diffed against `HEAD` when [staged], else the work tree against
 /// the index.
-String diffCmd(String repo, GitChange change, {required bool staged}) {
+String diffCmd(
+  String repo,
+  GitChange change, {
+  required bool staged,
+  bool isWindows = false,
+}) {
+  if (isWindows) {
+    final quotedPath = psQuote(change.path);
+    final args = staged
+        ? "diff --cached --no-color '--' $quotedPath"
+        : "diff --no-color '--' $quotedPath";
+    return gitCmd(repo, args, isWindows: true);
+  }
   final args = staged
       ? 'diff --cached --no-color -- ${shellQuote(change.path)}'
       : 'diff --no-color -- ${shellQuote(change.path)}';

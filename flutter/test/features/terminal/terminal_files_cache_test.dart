@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
@@ -656,6 +657,105 @@ void main() {
     });
   });
 
+  group('TerminalFilesCache Windows PowerShell git integration', () {
+    const winHome = '/C:/Users/Alice';
+    const winRepo = '/C:/Users/Alice/repo';
+    const winSub = '/C:/Users/Alice/repo/docs';
+
+    test('normalizes Windows repo root to canonical SFTP path and runs PowerShell status/diff/ls-files', () async {
+      final h = _Harness(
+        platform: 'windows/amd64',
+        tree: {
+          winRepo: [sftpFile('$winRepo/README.md', 'README.md')],
+          winSub: [sftpFile('$winSub/guide.md', 'guide.md')],
+        },
+      );
+      final winStatus = statusCmd(winSub, isWindows: true);
+      final winLsFiles = gitCmd(
+        winRepo,
+        'ls-files -z -co --exclude-standard',
+        isWindows: true,
+      );
+      final winDiff = diffCmd(
+        winRepo,
+        const GitChange(x: ' ', y: 'M', path: "-it's.txt"),
+        staged: true,
+        isWindows: true,
+      );
+
+      h.execResults[winStatus] = const ExecOutput(
+        stdout: 'c:/Users/Alice/repo\u0000## main\u0000 M README.md\u0000',
+        stderr: '',
+        exitCode: 0,
+      );
+      h.execResults[winLsFiles] = const ExecOutput(
+        stdout: 'README.md\u0000docs/guide.md\u0000',
+        stderr: '',
+        exitCode: 0,
+      );
+      h.execResults[winDiff] = const ExecOutput(
+        stdout: "diff --git a/-it's.txt b/-it's.txt",
+        stderr: '',
+        exitCode: 0,
+      );
+
+      await h.cache.loadEntries(winRepo);
+      final status = await h.cache.loadGitStatus(winSub);
+      expect(status.isRepo, isTrue);
+      expect(status.repo, winRepo);
+      expect(status.branch?.name, 'main');
+      expect(tildePath(status.repo, winHome), '~/repo');
+      expect(
+        h.cache.peekFreshEntry(joinPath(status.repo, 'README.md'))?.name,
+        'README.md',
+      );
+      expect(h.callsFor(winStatus), 1);
+
+      final docs = await h.cache.loadDocs(winSub);
+      expect(docs.docs.map((d) => d.path), [
+        '$winRepo/docs/guide.md',
+        '$winRepo/README.md',
+      ]);
+      expect(h.callsFor(winLsFiles), 1);
+
+      final diffText = await h.cache.diff(
+        status.repo,
+        "-it's.txt",
+        staged: true,
+      );
+      expect(diffText, contains('diff --git'));
+      expect(h.callsFor(winDiff), 1);
+    });
+
+    test('maps PowerShell missing-git error to Git is unavailable on this node', () async {
+      final h = _Harness(platform: 'windows/arm64');
+      h.execResults[statusCmd(winRepo, isWindows: true)] = const ExecOutput(
+        stdout: '',
+        stderr:
+            "git : The term 'git' is not recognized as the name of a cmdlet, "
+            'function, script file, or operable program.',
+        exitCode: 1,
+      );
+
+      final status = await h.cache.loadGitStatus(winRepo);
+      expect(status.isRepo, isFalse);
+      expect(status.message, 'Git is unavailable on this node');
+    });
+
+    test('maps non-repo Windows git error to Not a git repository', () async {
+      final h = _Harness(platform: 'windows/amd64');
+      h.execResults[statusCmd(winHome, isWindows: true)] = const ExecOutput(
+        stdout: '',
+        stderr: 'fatal: not a git repository (or any of the parent directories): .git',
+        exitCode: 128,
+      );
+
+      final status = await h.cache.loadGitStatus(winHome);
+      expect(status.isRepo, isFalse);
+      expect(status.message, 'Not a git repository');
+    });
+  });
+
   group('TerminalSessionController prefetch', () {
     ControllableAuxSession auxSession(_FakeSftp sftp, String cwd) =>
         ControllableAuxSession(
@@ -838,15 +938,68 @@ void main() {
         expect(git.branch?.name, 'main');
       },
     );
+
+    test(
+      'wires Windows host.platform into both filesCache and RemoteGitBranchResolver',
+      () {
+        fakeAsync((async) {
+          const winRepo = '/C:/Users/Alice/repo';
+          final sftp = _FakeSftp(
+            home: '/C:/Users/Alice',
+            tree: {winRepo: []},
+          );
+          final session = auxSession(sftp, winRepo);
+          final winStatus = statusCmd(winRepo, isWindows: true);
+          final winBranch = gitCmd(
+            winRepo,
+            'rev-parse --abbrev-ref HEAD',
+            isWindows: true,
+          );
+          session.execResults[winStatus] = const ExecOutput(
+            stdout: 'C:/Users/Alice/repo\u0000## feat-win\u0000',
+            stderr: '',
+            exitCode: 0,
+          );
+          session.execResults[winBranch] = const ExecOutput(
+            stdout: 'feat-win\r\n',
+            stderr: '',
+            exitCode: 0,
+          );
+          final controller = _controllerFor(
+            session,
+            debounce: const Duration(milliseconds: 30),
+            platform: 'windows/amd64',
+          );
+          try {
+            unawaited(controller.connect());
+            async.flushMicrotasks();
+            async.elapse(const Duration(milliseconds: 120));
+            async.flushMicrotasks();
+
+            expect(controller.gitBranch, 'feat-win');
+            expect(session.commands, contains(winBranch));
+            expect(session.commands, contains(winStatus));
+            expect(
+              controller.filesCache.peekGitStatus(winRepo)?.repo,
+              winRepo,
+            );
+          } finally {
+            controller.dispose();
+            async.flushMicrotasks();
+          }
+        });
+      },
+    );
   });
 }
 
 TerminalSessionController _controllerFor(
   ControllableAuxSession session, {
   Duration debounce = const Duration(milliseconds: 1200),
+  String platform = '',
 }) {
   return TerminalSessionController(
-    host: buildHost('files'),
+    host: buildHost('files', platform: platform),
     repository: FakeTerminalRepository.immediate(session),
     pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
       Duration(milliseconds: 10),

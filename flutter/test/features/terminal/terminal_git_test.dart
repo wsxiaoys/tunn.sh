@@ -45,6 +45,32 @@ group('statusCmd', () {
       expect(cmd, contains(gitCmd('/repo', 'status --porcelain=v1 -z -b')));
       expect(cmd, contains("printf '%s\\0' \"\$r\""));
     });
+
+    test('emits PowerShell 5.1/7-safe command on Windows', () {
+      final cmd = statusCmd("/C:/Users/O'Connor/repo", isWindows: true);
+      expect(
+        cmd,
+        r"$env:GIT_TERMINAL_PROMPT='0'; $env:GIT_PAGER='cat'; "
+        r'$r = (& git --no-pager --no-optional-locks --literal-pathspecs '
+        r"-c 'core.fsmonitor=' -C 'C:/Users/O''Connor/repo' "
+        r'rev-parse --show-toplevel); '
+        r'if ($? -and $LASTEXITCODE -eq 0 -and $r) { '
+        r'[Console]::Out.Write((($r -join "`n").TrimEnd("`r", "`n")) + [char]0); '
+        r'[Console]::Out.Flush(); '
+        r'& git --no-pager --no-optional-locks --literal-pathspecs '
+        r"-c 'core.fsmonitor=' -C 'C:/Users/O''Connor/repo' "
+        r'status --porcelain=v1 -z -b '
+        r'} else { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }',
+      );
+      expect(cmd, isNot(contains('&&')));
+    });
+
+    test('normalizes Windows drive root /C: to C:/ in statusCmd', () {
+      final cmd = statusCmd('/C:', isWindows: true);
+      expect(cmd, contains("-C 'C:/' rev-parse --show-toplevel"));
+      expect(cmd, contains("-C 'C:/' status --porcelain=v1 -z -b"));
+      expect(cmd, isNot(contains("-C 'C:' ")));
+    });
   });
 
   group('parseStatus', () {
@@ -53,6 +79,28 @@ group('statusCmd', () {
       expect(parsed, isNotNull);
       expect(parsed!.repo, '/repo');
       expect(parsed.status, '## main\u0000 M a.txt\u0000');
+    });
+
+    test('normalizes Windows git root to canonical SFTP path when isWindows', () {
+      final parsed = parseStatus(
+        'c:/users/a\u0000## main\u0000 M a.txt\u0000',
+        isWindows: true,
+      );
+      expect(parsed, isNotNull);
+      expect(parsed!.repo, '/C:/users/a');
+      expect(parsed.status, '## main\u0000 M a.txt\u0000');
+
+      final backslash = parseStatus(
+        r'C:\Users\Alice\repo' '\u0000## main\u0000',
+        isWindows: true,
+      );
+      expect(backslash!.repo, '/C:/Users/Alice/repo');
+
+      final driveRoot = parseStatus(
+        'C:/\u0000## main\u0000',
+        isWindows: true,
+      );
+      expect(driveRoot!.repo, '/C:/');
     });
 
     test('returns null without the NUL separator', () {
@@ -214,6 +262,37 @@ group('statusCmd', () {
         gitCmd('/repo', 'diff --no-color -- a.txt'),
       );
     });
+
+    test('Windows diffCmd quotes -- and paths with psQuote', () {
+      const stagedChange = GitChange(
+        x: 'M',
+        y: ' ',
+        path: "-it's,a@b%c.txt",
+      );
+      expect(
+        diffCmd(
+          '/C:/Users/Alice/repo',
+          stagedChange,
+          staged: true,
+          isWindows: true,
+        ),
+        gitCmd(
+          '/C:/Users/Alice/repo',
+          "diff --cached --no-color '--' '-it''s,a@b%c.txt'",
+          isWindows: true,
+        ),
+      );
+
+      const unstagedChange = GitChange(x: ' ', y: 'M', path: 'src/a.txt');
+      expect(
+        diffCmd('/C:', unstagedChange, staged: false, isWindows: true),
+        gitCmd(
+          '/C:',
+          "diff --no-color '--' 'src/a.txt'",
+          isWindows: true,
+        ),
+      );
+    });
   });
   });
 
@@ -364,6 +443,49 @@ test('resolves named branch and notifies once on change', () async {
       expect(aux.commands.length, 1);
     },
   );
+
+  test('uses PowerShell gitCmd on Windows nodes (including detached HEAD)', () async {
+    var notifications = 0;
+    final resolver = RemoteGitBranchResolver(
+      onBranchChanged: () => notifications += 1,
+      nodePlatform: 'windows/amd64',
+    );
+    final aux = ControllableAuxSession(
+      onExec: (cmd) async {
+        if (cmd.contains('--abbrev-ref')) {
+          return const ExecOutput(exitCode: 0, stdout: 'HEAD\r\n', stderr: '');
+        }
+        return const ExecOutput(exitCode: 0, stdout: 'deadbee\r\n', stderr: '');
+      },
+    );
+
+    await resolver.resolve(aux, '/C:/Users/Alice/repo');
+    expect(resolver.gitBranch, 'deadbee');
+    expect(notifications, 1);
+    expect(aux.commands, [
+      gitCmd('/C:/Users/Alice/repo', 'rev-parse --abbrev-ref HEAD', isWindows: true),
+      gitCmd('/C:/Users/Alice/repo', 'rev-parse --short HEAD', isWindows: true),
+    ]);
+
+    // Also verifies windows/arm64 and drive-root /C: -> C:/.
+    final armResolver = RemoteGitBranchResolver(
+      onBranchChanged: () {},
+      nodePlatform: 'windows/arm64',
+    );
+    final armAux = ControllableAuxSession(
+      onExec: (_) async =>
+          const ExecOutput(exitCode: 0, stdout: 'main\r\n', stderr: ''),
+    );
+    await armResolver.resolve(armAux, '/C:');
+    expect(armResolver.gitBranch, 'main');
+    expect(armAux.commands, [
+      gitCmd('/C:', 'rev-parse --abbrev-ref HEAD', isWindows: true),
+    ]);
+    expect(armAux.commands.single, contains("-C 'C:/'"));
+
+    resolver.dispose();
+    armResolver.dispose();
+  });
   });
 
   group('syntax & diff highlight', () {

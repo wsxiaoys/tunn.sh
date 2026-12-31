@@ -67,6 +67,18 @@ class ExecOutput {
       'stderr: ${jsonEncode(stderr)})';
 }
 
+final RegExp _leadingSlashDriveRe = RegExp(r'^/([A-Za-z]):($|/.*)$');
+final RegExp _nativeDriveRe = RegExp(r'^([A-Za-z]):($|/.*)$');
+
+/// Whether [platform] (in `os/arch` form, e.g. `windows/amd64`,
+/// `windows/arm64`) identifies a Windows node.
+bool isWindowsPlatform(String? platform) {
+  if (platform == null || platform.isEmpty) {
+    return false;
+  }
+  return platform.trim().split('/').first.toLowerCase() == 'windows';
+}
+
 /// Quotes one argument as a single POSIX shell word. A plain word passes
 /// through unchanged; anything else is wrapped in single quotes with embedded
 /// quotes escaped.
@@ -77,9 +89,85 @@ String shellQuote(String arg) {
   return "'${arg.replaceAll("'", r"'\''")}'";
 }
 
+/// Quotes one argument as a single PowerShell 5.1 / 7 verbatim string literal.
+/// Always wraps in single quotes so PowerShell metacharacters (`,`, `@`, `%`,
+/// `$`, `;`, `#`, `--`, etc.) are never interpreted.
+String psQuote(String arg) => "'${arg.replaceAll("'", "''")}'";
+
+/// Converts a canonical SFTP Windows path (e.g. `/C:/Users/Alice/repo`, `/C:`)
+/// or native Win32 path (`C:\Users\Alice\repo`, `C:`) into a forward-slash
+/// Win32 path suitable for `git -C` on Windows.
+///
+/// Drive roots (`/C:` and `C:`) always become `C:/` so Win32 never treats them
+/// as drive-relative current directories.
+String toWindowsGitPath(String path) {
+  final normalized = path.replaceAll('\\', '/');
+  final leading = _leadingSlashDriveRe.firstMatch(normalized);
+  if (leading != null) {
+    final drive = leading.group(1)!.toUpperCase();
+    final rest = leading.group(2)!;
+    return rest.isEmpty ? '$drive:/' : '$drive:$rest';
+  }
+  final native = _nativeDriveRe.firstMatch(normalized);
+  if (native != null) {
+    final drive = native.group(1)!.toUpperCase();
+    final rest = native.group(2)!;
+    return rest.isEmpty ? '$drive:/' : '$drive:$rest';
+  }
+  return normalized;
+}
+
+String _cleanDriveRest(String rest) {
+  final segments = <String>[];
+  for (final segment in rest.split('/')) {
+    if (segment.isEmpty || segment == '.') {
+      continue;
+    }
+    if (segment == '..') {
+      if (segments.isNotEmpty) {
+        segments.removeLast();
+      }
+      continue;
+    }
+    segments.add(segment);
+  }
+  return segments.isEmpty ? '/' : '/${segments.join('/')}';
+}
+
+/// Converts a Windows `git` path (`C:/Users/Alice/repo`, `c:/users/a`,
+/// `C:\Users\Alice\repo`, `C:/`, etc.) into canonical SFTP drive-path form
+/// (`/C:/Users/Alice/repo`, `/C:/`) matching the node's `formatWinDrivePath`.
+String toSftpWindowsPath(String path) {
+  final trimmed = path.replaceAll(RegExp(r'[\r\n]+$'), '');
+  final normalized = trimmed.replaceAll('\\', '/');
+  final leading = _leadingSlashDriveRe.firstMatch(normalized);
+  if (leading != null) {
+    final drive = leading.group(1)!.toUpperCase();
+    final rest = leading.group(2)!;
+    return '/$drive:${_cleanDriveRest(rest)}';
+  }
+  final native = _nativeDriveRe.firstMatch(normalized);
+  if (native != null) {
+    final drive = native.group(1)!.toUpperCase();
+    final rest = native.group(2)!;
+    return '/$drive:${_cleanDriveRest(rest)}';
+  }
+  return normalized;
+}
+
 /// One read-only git invocation rooted at [root]. It never prompts, never
 /// pages, never touches the optional locks or fsmonitor, and treats pathspecs
 /// literally — the same command line the web client runs over `exec`.
-String gitCmd(String root, String args) =>
-    'GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat git --no-pager --no-optional-locks '
-    '--literal-pathspecs -c core.fsmonitor= -C ${shellQuote(root)} $args';
+///
+/// When [isWindows] is true, emits a PowerShell 5.1 / 7 invocation targeting
+/// [toWindowsGitPath] quoted with [psQuote].
+String gitCmd(String root, String args, {bool isWindows = false}) {
+  if (isWindows) {
+    final winRoot = psQuote(toWindowsGitPath(root));
+    return r"$env:GIT_TERMINAL_PROMPT='0'; $env:GIT_PAGER='cat'; "
+        '& git --no-pager --no-optional-locks --literal-pathspecs '
+        "-c 'core.fsmonitor=' -C $winRoot $args";
+  }
+  return 'GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat git --no-pager --no-optional-locks '
+      '--literal-pathspecs -c core.fsmonitor= -C ${shellQuote(root)} $args';
+}
