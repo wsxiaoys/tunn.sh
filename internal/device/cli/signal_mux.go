@@ -253,6 +253,9 @@ type signalMux struct {
 	upCancel      context.CancelFunc
 	onUpClose     func()
 	upStarted     time.Time
+	openCancel    context.CancelFunc
+	openStarted   time.Time
+	openGen       uint64
 	lastRecv      time.Time
 	conns         map[*signalClientConn]struct{}
 	pending       map[uint64]*pendingSignal
@@ -393,6 +396,20 @@ func serveSignalMuxWithOpts(ctx context.Context, ln net.Listener, up signalUpstr
 	return p.stopErr
 }
 
+func (p *signalMux) installUpstreamLocked(up signalUpstream, onClose func()) context.Context {
+	now := p.clockNow()
+	upCtx, upCancel := context.WithCancel(p.muxCtx)
+	p.up = up
+	p.upCtx = upCtx
+	p.upCancel = upCancel
+	p.onUpClose = onClose
+	p.upStarted = now
+	p.lastRecv = now
+	p.pinging = false
+	p.pingWaiters = nil
+	return upCtx
+}
+
 // setUpstream attaches up as the active upstream stream and starts its
 // readLoop. Returns false (closing up and calling onClose) if the mux is
 // already stopped.
@@ -406,71 +423,202 @@ func (p *signalMux) setUpstream(up signalUpstream, onClose func()) bool {
 		}
 		return false
 	}
-	now := p.clockNow()
-	upCtx, upCancel := context.WithCancel(p.muxCtx)
-	p.up = up
-	p.upCtx = upCtx
-	p.upCancel = upCancel
-	p.onUpClose = onClose
-	p.upStarted = now
-	p.lastRecv = now
-	p.pinging = false
-	p.pingWaiters = nil
+	upCtx := p.installUpstreamLocked(up, onClose)
 	p.mu.Unlock()
 	go p.readLoop(up, upCtx)
 	return true
 }
 
-// dropUpstream detaches and closes the active upstream stream (matching target,
-// or unconditionally when target == nil), failing in-flight requests with
-// SignalUnavailable without closing the listener ln. Used by persistent mode to
-// keep the Unix socket persistently bound across upstream reconnects.
-func (p *signalMux) dropUpstream(target signalUpstream) bool {
+// setUpstreamForOpen installs up from an in-flight ensureUpstream open only if
+// the mux is still live and the open generation has not been canceled or
+// superseded. Otherwise it closes up and invokes onClose.
+func (p *signalMux) setUpstreamForOpen(up signalUpstream, onClose func(), gen uint64, openCtx context.Context) bool {
 	p.mu.Lock()
-	if p.up == nil || (target != nil && p.up != target) {
+	if p.openGen == gen {
+		p.openCancel = nil
+		p.openStarted = time.Time{}
+	}
+	if p.stopped || p.openGen != gen || openCtx.Err() != nil {
 		p.mu.Unlock()
+		_ = up.Close()
+		if onClose != nil {
+			onClose()
+		}
 		return false
 	}
-	up := p.up
-	upCancel := p.upCancel
-	onUpClose := p.onUpClose
+	upCtx := p.installUpstreamLocked(up, onClose)
+	p.mu.Unlock()
+	go p.readLoop(up, upCtx)
+	return true
+}
+
+type detachedUpstream struct {
+	up        signalUpstream
+	upCancel  context.CancelFunc
+	onUpClose func()
+	pings     map[uint64]chan bool
+	waiters   []chan bool
+	pend      []*pendingSignal
+}
+
+func (p *signalMux) detachUpstreamLocked() detachedUpstream {
+	d := detachedUpstream{
+		up:        p.up,
+		upCancel:  p.upCancel,
+		onUpClose: p.onUpClose,
+		pings:     p.internalPings,
+		waiters:   p.pingWaiters,
+		pend:      make([]*pendingSignal, 0, len(p.pending)),
+	}
+	for _, pr := range p.pending {
+		d.pend = append(d.pend, pr)
+	}
 	p.up = nil
 	p.upCtx = nil
 	p.upCancel = nil
 	p.onUpClose = nil
+	p.upStarted = time.Time{}
 	p.pinging = false
 	p.stopSilenceLocked()
-	pings := p.internalPings
 	p.internalPings = map[uint64]chan bool{}
-	waiters := p.pingWaiters
 	p.pingWaiters = nil
-	pend := make([]*pendingSignal, 0, len(p.pending))
-	for _, pr := range p.pending {
-		pend = append(pend, pr)
-	}
 	p.pending = map[uint64]*pendingSignal{}
-	p.mu.Unlock()
+	return d
+}
 
-	if upCancel != nil {
-		upCancel()
+func finishDetachedUpstream(d detachedUpstream) {
+	if d.upCancel != nil {
+		d.upCancel()
 	}
-	for _, ch := range pings {
+	for _, ch := range d.pings {
 		select {
 		case ch <- false:
 		default:
 		}
 	}
-	for _, w := range waiters {
+	for _, w := range d.waiters {
 		w <- false
 	}
-	_ = up.Close()
-	if onUpClose != nil {
-		onUpClose()
+	if d.up != nil {
+		_ = d.up.Close()
 	}
-	for _, pr := range pend {
+	if d.onUpClose != nil {
+		d.onUpClose()
+	}
+	for _, pr := range d.pend {
 		pr.conn.enqueue(proto.SignalResp{ID: pr.id, Error: proto.SignalUnavailable})
 	}
+}
+
+// cancelInFlightOpen cancels any in-flight openUp call (bumping openGen so a
+// racing completion is discarded) without touching an already-live p.up.
+// Locks only p.mu (preserving strict upOpenMu -> mu lock ordering).
+func (p *signalMux) cancelInFlightOpen() bool {
+	p.mu.Lock()
+	cancel := p.openCancel
+	if cancel == nil {
+		p.mu.Unlock()
+		return false
+	}
+	p.openGen++
+	p.openCancel = nil
+	p.openStarted = time.Time{}
+	p.mu.Unlock()
+	cancel()
 	return true
+}
+
+// dropUpstream detaches and closes the active upstream stream (matching target,
+// or unconditionally when target == nil, in which case any in-flight openUp is
+// also canceled and fenced via openGen), failing in-flight requests with
+// SignalUnavailable without closing the listener ln. Used by persistent mode to
+// keep the Unix socket persistently bound across upstream reconnects.
+func (p *signalMux) dropUpstream(target signalUpstream) bool {
+	p.mu.Lock()
+	if target != nil {
+		if p.up == nil || p.up != target {
+			p.mu.Unlock()
+			return false
+		}
+		d := p.detachUpstreamLocked()
+		p.mu.Unlock()
+		finishDetachedUpstream(d)
+		return true
+	}
+	var (
+		hasUp      bool
+		d          detachedUpstream
+		openCancel context.CancelFunc
+	)
+	if p.up != nil {
+		hasUp = true
+		d = p.detachUpstreamLocked()
+	}
+	if p.openCancel != nil {
+		openCancel = p.openCancel
+		p.openCancel = nil
+		p.openStarted = time.Time{}
+	}
+	if !hasUp && openCancel == nil {
+		p.mu.Unlock()
+		return false
+	}
+	p.openGen++
+	p.mu.Unlock()
+
+	if openCancel != nil {
+		openCancel()
+	}
+	if hasUp {
+		finishDetachedUpstream(d)
+	}
+	return true
+}
+
+// retirePersistent retires a stale live upstream or stale in-flight openUp
+// according to before (unconditional when before.IsZero()). Locks only p.mu
+// (never upOpenMu) and invokes onRetireWake before canceling/closing.
+func (p *signalMux) retirePersistent(before time.Time) bool {
+	var (
+		hadUp      bool
+		stale      bool
+		d          detachedUpstream
+		openCancel context.CancelFunc
+	)
+	p.mu.Lock()
+	if p.up != nil {
+		hadUp = true
+		stale = p.upStarted.IsZero() || before.IsZero() || p.upStarted.Before(before)
+		if stale {
+			d = p.detachUpstreamLocked()
+			p.openGen++
+			if p.openCancel != nil {
+				openCancel = p.openCancel
+				p.openCancel = nil
+				p.openStarted = time.Time{}
+			}
+		}
+	} else if p.openCancel != nil {
+		stale = p.openStarted.IsZero() || before.IsZero() || p.openStarted.Before(before)
+		if stale {
+			p.openGen++
+			openCancel = p.openCancel
+			p.openCancel = nil
+			p.openStarted = time.Time{}
+		}
+	}
+	p.mu.Unlock()
+
+	if (stale || (!hadUp && before.IsZero())) && p.onRetireWake != nil {
+		p.onRetireWake()
+	}
+	if openCancel != nil {
+		openCancel()
+	}
+	if hadUp && stale {
+		finishDetachedUpstream(d)
+	}
+	return stale
 }
 
 func (p *signalMux) failUpstream(up signalUpstream, err error) {
@@ -638,6 +786,10 @@ func (p *signalMux) stop(err error) error {
 		p.stopErr = err
 		p.mu.Lock()
 		p.stopped = true
+		p.openGen++
+		openCancel := p.openCancel
+		p.openCancel = nil
+		p.openStarted = time.Time{}
 		up := p.up
 		upCancel := p.upCancel
 		onUpClose := p.onUpClose
@@ -645,6 +797,7 @@ func (p *signalMux) stop(err error) error {
 		p.upCtx = nil
 		p.upCancel = nil
 		p.onUpClose = nil
+		p.upStarted = time.Time{}
 		p.pinging = false
 		if p.idleTimer != nil {
 			p.idleTimer.Stop()
@@ -672,6 +825,9 @@ func (p *signalMux) stop(err error) error {
 		_ = p.ln.Close()
 		p.mu.Unlock()
 
+		if openCancel != nil {
+			openCancel()
+		}
 		if p.muxCancel != nil {
 			p.muxCancel()
 		}
@@ -755,14 +911,28 @@ func (p *signalMux) ensureUpstream() (signalUpstream, error) {
 		p.mu.Unlock()
 		return up, nil
 	}
+	openCtx, openCancel := context.WithCancel(p.muxCtx)
+	gen := p.openGen
+	p.openCancel = openCancel
+	p.openStarted = p.clockNow()
 	p.mu.Unlock()
 
-	up, onClose, err := p.openUp(p.muxCtx)
+	defer func() {
+		p.mu.Lock()
+		if p.openGen == gen {
+			p.openCancel = nil
+			p.openStarted = time.Time{}
+		}
+		p.mu.Unlock()
+		openCancel()
+	}()
+
+	up, onClose, err := p.openUp(openCtx)
 	if err != nil {
 		return nil, err
 	}
-	if !p.setUpstream(up, onClose) {
-		return nil, errors.New("signal: mux stopped")
+	if !p.setUpstreamForOpen(up, onClose, gen, openCtx) {
+		return nil, errors.New("signal: upstream open canceled")
 	}
 	return up, nil
 }
@@ -934,18 +1104,8 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 				return
 			}
 			if p.persistent {
-				p.mu.Lock()
-				hasUp := p.up != nil
-				started := p.upStarted
-				p.mu.Unlock()
-				stale := hasUp && (started.IsZero() || rreq.Before.IsZero() || started.Before(rreq.Before))
-				if stale {
-					p.dropUpstream(nil)
-				}
-				if (stale || (!hasUp && rreq.Before.IsZero())) && p.onRetireWake != nil {
-					p.onRetireWake()
-				}
-				payload, _ := json.Marshal(signalRetireResp{Retired: stale, Persistent: true})
+				retired := p.retirePersistent(rreq.Before)
+				payload, _ := json.Marshal(signalRetireResp{Retired: retired, Persistent: true})
 				if !c.enqueue(proto.SignalResp{ID: req.ID, OK: true, Payload: payload}) {
 					return
 				}
