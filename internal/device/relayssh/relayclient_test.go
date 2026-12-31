@@ -302,6 +302,158 @@ func TestSetupTimeoutRetiresSharedConnection(t *testing.T) {
 	assertStalledTimeout("setup(nil)", nilErr)
 }
 
+// TestSetupCanceledCtxRaceClosesAsyncAndPreservesConn verifies that when fn
+// completes simultaneously with caller ctx cancellation, setup returns
+// context.Canceled without leaking or blocking on Close(), and never retires or
+// drops the shared pooled connection even when fn returned a dead-conn error.
+func TestSetupCanceledCtxRaceClosesAsyncAndPreservesConn(t *testing.T) {
+	t.Parallel()
+
+	t.Run("closes_closer_async_on_cancel", func(t *testing.T) {
+		t.Parallel()
+		pool := newTestPool(t)
+		fr := startFakeRelay(t, link.PunchResp{}, relayBannerBackend)
+		c := fr.client(t, pool)
+		rc, err := c.connect(context.Background())
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		for range 20 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cl := &blockingTestCloser{started: make(chan struct{}), release: release}
+			done := make(chan error, 1)
+			go func() {
+				v, err := setup(c, ctx, rc, func() (*blockingTestCloser, error) {
+					cancel()
+					return cl, nil
+				})
+				if v != nil {
+					done <- fmt.Errorf("unexpected non-nil closer returned on canceled ctx")
+					return
+				}
+				done <- err
+			}()
+			err := waitChan(t, done, 2*time.Second, "setup canceled race past blocking Close")
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("setup err = %v, want context.Canceled", err)
+			}
+			waitClosed(t, cl.started, 2*time.Second, "async closeIfCloser invocation")
+		}
+		if pool.cached(c.key) != rc {
+			t.Fatal("canceled setup race evicted the shared connection")
+		}
+		if retired, _, closed := rcState(rc); retired || closed {
+			t.Fatalf("rc state = (retired=%v, closed=%v), want (false, false)", retired, closed)
+		}
+	})
+
+	t.Run("dead_conn_err_on_canceled_ctx_preserves_conn", func(t *testing.T) {
+		t.Parallel()
+		pool := newTestPool(t)
+		fr := startFakeRelay(t, link.PunchResp{}, relayBannerBackend)
+		c := fr.client(t, pool)
+		rc, err := c.connect(context.Background())
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+
+		for range 20 {
+			ctx, cancel := context.WithCancel(context.Background())
+			_, err := setup(c, ctx, rc, func() (struct{}, error) {
+				cancel()
+				return struct{}{}, io.EOF
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("setup err = %v, want context.Canceled", err)
+			}
+		}
+		if pool.cached(c.key) != rc {
+			t.Fatal("dead-conn error racing with canceled ctx evicted the shared connection")
+		}
+		if retired, _, closed := rcState(rc); retired || closed {
+			t.Fatalf("rc state = (retired=%v, closed=%v), want (false, false)", retired, closed)
+		}
+	})
+}
+
+// TestSetupConnErrorRetiresWithoutDroppingActiveSibling verifies that a
+// connection-level setup error retires rc (activeRefs-aware) rather than
+// hard-dropping an active sibling stream pinned on the same pooled connection.
+func TestSetupConnErrorRetiresWithoutDroppingActiveSibling(t *testing.T) {
+	t.Parallel()
+	pool := newTestPool(t)
+	fr := startFakeRelay(t, link.PunchResp{}, relayBannerBackend)
+	c := fr.client(t, pool)
+	rc, err := c.connect(context.Background())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	rc.acquire()
+	_, err = setup(c, context.Background(), rc, func() (struct{}, error) {
+		return struct{}{}, io.EOF
+	})
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("setup err = %v, want io.EOF", err)
+	}
+	if pool.cached(c.key) == rc {
+		t.Fatal("setup connection error left rc cached in pool")
+	}
+	if retired, refs, closed := rcState(rc); !retired || refs != 1 || closed {
+		t.Fatalf("rc state after setup conn error = (retired=%v, activeRefs=%d, closed=%v), want (true, 1, false)", retired, refs, closed)
+	}
+
+	rc.release()
+	if retired, refs, closed := rcState(rc); !retired || refs != 0 || !closed {
+		t.Fatalf("rc state after sibling release = (retired=%v, activeRefs=%d, closed=%v), want (true, 0, true)", retired, refs, closed)
+	}
+}
+
+// TestPooledWatchSetupTimeoutWrapsStalledAndUsesWatchBudget verifies that
+// pooledWatchSetup uses effectiveWatchSetupTimeout (distinct from
+// effectiveSetupTimeout), wraps timeout in errRelayConnStalled +
+// context.DeadlineExceeded, and retires a pinned rc without hard-dropping it.
+func TestPooledWatchSetupTimeoutWrapsStalledAndUsesWatchBudget(t *testing.T) {
+	t.Parallel()
+	pool := newTestPoolWith(t, func(p *RelayPool) {
+		p.setupTimeout = 5 * time.Second
+		p.watchSetupTimeout = 60 * time.Millisecond
+	})
+	fr := startFakeRelay(t, link.PunchResp{}, relayBannerBackend)
+	c := fr.client(t, pool)
+	rc, err := c.connect(context.Background())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	rc.acquire()
+	defer rc.release()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	start := time.Now()
+	_, err = pooledWatchSetup(context.Background(), pool, rc, func() (struct{}, error) {
+		<-release
+		return struct{}{}, nil
+	})
+	elapsed := time.Since(start)
+	if !errors.Is(err, errRelayConnStalled) || !errors.Is(err, context.DeadlineExceeded) || !relayConnDead(err) {
+		t.Fatalf("pooledWatchSetup err = %v, want stalled + deadline exceeded + relayConnDead", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("pooledWatchSetup took %v, want ~60ms watchSetupTimeout (not 5s setupTimeout)", elapsed)
+	}
+	if retired, refs, closed := rcState(rc); !retired || refs != 1 || closed {
+		t.Fatalf("rc state = (retired=%v, activeRefs=%d, closed=%v), want (true, 1, false)", retired, refs, closed)
+	}
+	if pool.cached(c.key) == rc {
+		t.Fatal("pooledWatchSetup timeout left retired rc cached in pool")
+	}
+}
+
 // TestRelayClientAbandonedPunchKeepsSharedConnection: canceling a punch while
 // waiting for the response unblocks promptly and keeps the shared connection.
 func TestRelayClientAbandonedPunchKeepsSharedConnection(t *testing.T) {

@@ -79,7 +79,7 @@ func retireOrDropRoomConn(ctx context.Context, pool *RelayPool, rc *relayConn, e
 	if err == nil || ctx.Err() != nil || !relayConnDead(err) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, errRelayConnStalled) || errors.Is(err, context.DeadlineExceeded) {
 		pool.retire(rc)
 	} else {
 		pool.drop(rc)
@@ -107,54 +107,10 @@ func (n notifyReader) Read(p []byte) (int, error) {
 	return k, err
 }
 
-// pooledWatchSetup runs one connection-touching setup step (NewSession or
-// Start) under pool.effectiveWatchSetupTimeout() without touching the shared
-// pooled connection on a caller cancel (matching RelayClient's setup
-// invariant). If ctx ends while fn is in flight, it returns ctx.Err()
-// immediately and closes any late-arriving io.Closer; only a connection-level
-// failure or the setup timeout expiring with a live ctx retires rc via
-// pool.retire (idle connections close immediately; connections with
-// activeRefs > 0 drain until their last pin releases).
+// pooledWatchSetup runs one room-info/watch setup step (NewSession or Start)
+// under pool.effectiveWatchSetupTimeout().
 func pooledWatchSetup[T any](ctx context.Context, pool *RelayPool, rc *relayConn, fn func() (T, error)) (T, error) {
-	var zero T
-	if err := ctx.Err(); err != nil {
-		return zero, err
-	}
-	sctx, cancel := context.WithTimeout(ctx, pool.effectiveWatchSetupTimeout())
-	defer cancel()
-	type outcome struct {
-		v   T
-		err error
-	}
-	ch := make(chan outcome)
-	go func() {
-		v, err := fn()
-		select {
-		case ch <- outcome{v, err}:
-		case <-sctx.Done():
-			closeIfCloser(v)
-		}
-	}()
-	select {
-	case o := <-ch:
-		if err := ctx.Err(); err != nil {
-			go closeIfCloser(o.v)
-			return zero, err
-		}
-		if o.err != nil {
-			if relayConnDead(o.err) {
-				pool.retire(rc)
-			}
-			return zero, o.err
-		}
-		return o.v, nil
-	case <-sctx.Done():
-		if err := ctx.Err(); err != nil {
-			return zero, err
-		}
-		pool.retire(rc)
-		return zero, sctx.Err()
-	}
+	return runPooledSetup(ctx, pool, rc, pool.effectiveWatchSetupTimeout(), fn)
 }
 
 func startPooledCmd(ctx context.Context, pool *RelayPool, rc *relayConn, sess *ssh.Session, cmd string) (io.Reader, *syncBuffer, error) {
