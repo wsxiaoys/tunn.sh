@@ -419,6 +419,167 @@ func TestLogsSystemdUsesJournalctl(t *testing.T) {
 	}
 }
 
+// On a systemd install with a non-empty daemon.log (stopped daemon), `tunn logs`
+// prefers daemon.log over journalctl — for one-shot tailing, subsystem filters
+// (--node/--device/--expose), and -f follow mode.
+func TestLogsSystemdPrefersNonEmptyDaemonLog(t *testing.T) {
+	home, state := statusEnv(t)
+	unit := filepath.Join(home, ".config", "systemd", "user", "tunn.service")
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unit, []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(state, "daemon.log")
+	content := strings.Join([]string{
+		"2026/01/01 00:00:01 [node] node started",
+		"2026/01/01 00:00:02 [device] device listening",
+		"2026/01/01 00:00:03 [expose] expose ready",
+		"2026/01/01 00:00:04 [node] fatal: auth revoked",
+	}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	withAppDeps(t)
+	journalCalls := 0
+	appDeps.RunJournalctl = func(_ context.Context, _ []string, _, _ io.Writer) error {
+		journalCalls++
+		return nil
+	}
+
+	// Plain tail reads daemon.log without calling journalctl.
+	var out, errb strings.Builder
+	if code := logsCmd(context.Background(), []string{"-n", "2"}, &out, &errb); code != 0 {
+		t.Fatalf("logs -n 2 exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	wantTail := "2026/01/01 00:00:03 [expose] expose ready\n2026/01/01 00:00:04 [node] fatal: auth revoked\n"
+	if out.String() != wantTail {
+		t.Errorf("logs -n 2 = %q, want %q", out.String(), wantTail)
+	}
+
+	// Subsystem filters (--node, --device, --expose) filter daemon.log lines.
+	filterCases := []struct {
+		flag string
+		want string
+	}{
+		{"--node", "2026/01/01 00:00:01 [node] node started\n2026/01/01 00:00:04 [node] fatal: auth revoked\n"},
+		{"--device", "2026/01/01 00:00:02 [device] device listening\n"},
+		{"--expose", "2026/01/01 00:00:03 [expose] expose ready\n"},
+	}
+	for _, tc := range filterCases {
+		out.Reset()
+		errb.Reset()
+		if code := logsCmd(context.Background(), []string{tc.flag, "-n", "50"}, &out, &errb); code != 0 {
+			t.Fatalf("logs %s exit = %d, want 0 (stderr %q)", tc.flag, code, errb.String())
+		}
+		if out.String() != tc.want {
+			t.Errorf("logs %s = %q, want %q", tc.flag, out.String(), tc.want)
+		}
+	}
+
+	// -f follows daemon.log (including newly appended lines) without calling journalctl.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var followOut syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		var fe strings.Builder
+		done <- logsCmd(ctx, []string{"-f", "--node"}, &followOut, &fe)
+	}()
+	waitFor(t, func() bool { return strings.Contains(followOut.String(), "fatal: auth revoked") })
+
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("2026/01/01 00:00:05 [device] ignored\n2026/01/01 00:00:06 [node] reconnected\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	waitFor(t, func() bool { return strings.Contains(followOut.String(), "reconnected") })
+	if strings.Contains(followOut.String(), "[device]") {
+		t.Errorf("logs -f --node leaked device line: %q", followOut.String())
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("logs -f exit = %d, want 0", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("logs -f did not return after context cancel")
+	}
+
+	if journalCalls != 0 {
+		t.Errorf("RunJournalctl called %d times with non-empty daemon.log, want 0", journalCalls)
+	}
+}
+
+// On a systemd install with an existing 0-byte daemon.log, `tunn logs` falls
+// back to journalctl so early startup failures before anything is logged remain
+// visible.
+func TestLogsSystemdEmptyDaemonLogFallsBackToJournalctl(t *testing.T) {
+	home, state := statusEnv(t)
+	unit := filepath.Join(home, ".config", "systemd", "user", "tunn.service")
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unit, []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "daemon.log"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	withAppDeps(t)
+	var got []string
+	appDeps.RunJournalctl = func(_ context.Context, args []string, _, _ io.Writer) error {
+		got = append([]string(nil), args...)
+		return nil
+	}
+
+	var out, errb strings.Builder
+	if code := logsCmd(context.Background(), []string{"-n", "25"}, &out, &errb); code != 0 {
+		t.Fatalf("logs exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	want := []string{"--user", "-u", "tunn", "-n", "25", "--no-pager"}
+	if !slices.Equal(got, want) {
+		t.Errorf("journalctl args = %v, want %v", got, want)
+	}
+}
+
+// On a non-systemd host an existing 0-byte daemon.log still succeeds via
+// tailLog rather than reporting a missing-log error.
+func TestLogsNonSystemdEmptyDaemonLogSucceeds(t *testing.T) {
+	_, state := statusEnv(t)
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "daemon.log"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb strings.Builder
+	if code := logsCmd(context.Background(), nil, &out, &errb); code != 0 {
+		t.Fatalf("logs exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if out.Len() != 0 {
+		t.Errorf("stdout = %q, want empty", out.String())
+	}
+	if errb.Len() != 0 {
+		t.Errorf("stderr = %q, want empty", errb.String())
+	}
+}
+
 // -f streams lines appended after the initial tail and returns 0 on cancel.
 func TestLogsFollow(t *testing.T) {
 	_, state := statusEnv(t)
