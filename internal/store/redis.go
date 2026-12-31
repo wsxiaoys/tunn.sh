@@ -437,37 +437,97 @@ func writeRoom[T any](s *Redis, ctx context.Context, roomID, lookupKey string, f
 	}, watch...)
 }
 
+type redisPruneResult struct {
+	pruned      []Node
+	keyReleased bool
+}
+
+// pruneExpiredNodesCtx runs expired-node pruning on roomID through commitRoom.
+// When checkKey is non-empty, keyReleased reports whether checkKey is absent
+// from roomID after pruning (either released by this prune or already gone).
+func (s *Redis) pruneExpiredNodesCtx(ctx context.Context, roomID, checkKey string) (redisPruneResult, error) {
+	return writeRoomWithPrune(s, ctx, roomID, "", func(r *Room, _ string, pruned []Node) (redisPruneResult, roomDelta, error) {
+		return redisPruneResult{
+			pruned:      pruned,
+			keyReleased: checkKey != "" && !r.HasKey(checkKey),
+		}, roomDelta{}, nil
+	}, redisRoomKey(roomID))
+}
+
+// tryPruneForeignOwner prunes expired nodes in ownerID via commitRoom at most
+// once per ownerID on the cold cross-room collision path, returning true when
+// key is no longer owned by ownerID (including when ownerID was closed
+// concurrently) so the caller may retry its transaction.
+func (s *Redis) tryPruneForeignOwner(ctx context.Context, attempted *map[string]struct{}, ownerID, key string) (bool, error) {
+	if ownerID == "" {
+		return false, nil
+	}
+	if *attempted != nil {
+		if _, seen := (*attempted)[ownerID]; seen || len(*attempted) >= redisMaxAttempts {
+			return false, nil
+		}
+	} else {
+		*attempted = make(map[string]struct{}, 1)
+	}
+	(*attempted)[ownerID] = struct{}{}
+	res, err := s.pruneExpiredNodesCtx(ctx, ownerID, key)
+	if errors.Is(err, ErrNoRoom) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return res.keyReleased, nil
+}
+
 func writeRoomWithPrune[T any](s *Redis, ctx context.Context, roomID, lookupKey string, fn func(r *Room, keyOwner string, pruned []Node) (T, roomDelta, error), watch ...string) (T, error) {
 	var out, zero T
-	err := s.txn(ctx, func(tx *redis.Tx) error {
-		r, err := getRoom(ctx, tx, roomID)
-		if err != nil {
-			return err
-		}
-		keyOwner := ""
-		if lookupKey != "" {
-			if keyOwner, err = keyRoom(ctx, tx, lookupKey); err != nil {
+	var prunedOwners map[string]struct{}
+	for {
+		var foreignOwner string
+		err := s.txn(ctx, func(tx *redis.Tx) error {
+			foreignOwner = ""
+			r, err := getRoom(ctx, tx, roomID)
+			if err != nil {
 				return err
 			}
+			keyOwner := ""
+			if lookupKey != "" {
+				if keyOwner, err = keyRoom(ctx, tx, lookupKey); err != nil {
+					return err
+				}
+			}
+			pruned, pruneDelta := r.pruneExpiredNodes(s.nowTime())
+			if lookupKey != "" && slices.Contains(pruneDelta.release, lookupKey) {
+				keyOwner = ""
+			}
+			var fnDelta roomDelta
+			if out, fnDelta, err = fn(r, keyOwner, pruned); err != nil {
+				if errors.Is(err, ErrKeyTaken) && keyOwner != "" && keyOwner != roomID {
+					foreignOwner = keyOwner
+				}
+				return err
+			}
+			delta := mergeRoomDeltas(pruneDelta, fnDelta)
+			if !delta.changed {
+				return nil
+			}
+			return s.commitRoom(ctx, tx, r, delta.claim, delta.release, delta.dropPush)
+		}, watch...)
+		if errors.Is(err, ErrKeyTaken) && foreignOwner != "" {
+			retry, pruneErr := s.tryPruneForeignOwner(ctx, &prunedOwners, foreignOwner, lookupKey)
+			if pruneErr != nil {
+				return zero, pruneErr
+			}
+			if retry {
+				continue
+			}
 		}
-		pruned, pruneDelta := r.pruneExpiredNodes(s.nowTime())
-		if lookupKey != "" && slices.Contains(pruneDelta.release, lookupKey) {
-			keyOwner = ""
+		if err != nil {
+			return zero, err
 		}
-		var fnDelta roomDelta
-		if out, fnDelta, err = fn(r, keyOwner, pruned); err != nil {
-			return err
-		}
-		delta := mergeRoomDeltas(pruneDelta, fnDelta)
-		if !delta.changed {
-			return nil
-		}
-		return s.commitRoom(ctx, tx, r, delta.claim, delta.release, delta.dropPush)
-	}, watch...)
-	if err != nil {
-		return zero, err
+		return out, nil
 	}
-	return out, nil
 }
 
 func (s *Redis) nextRoomID() string {
@@ -499,13 +559,20 @@ func (s *Redis) CreateRoomWithName(keyLine, deviceName string) (Room, error) {
 	comment := KeyComment(keyLine)
 	ctx, cancel := redisCtx()
 	defer cancel()
-	for range maxRoomIDAttempts {
-		id := s.nextRoomID()
+	var prunedOwners map[string]struct{}
+	var id string
+	for attempts := 0; attempts < maxRoomIDAttempts; {
+		if id == "" {
+			id = s.nextRoomID()
+		}
 		var r Room
+		var foreignOwner string
 		err := s.txn(ctx, func(tx *redis.Tx) error {
+			foreignOwner = ""
 			if owner, err := keyRoom(ctx, tx, key); err != nil {
 				return err
 			} else if owner != "" {
+				foreignOwner = owner
 				return ErrRoomCreated
 			}
 			if n, err := tx.Exists(ctx, redisRoomKey(id)).Result(); err != nil {
@@ -517,7 +584,18 @@ func (s *Redis) CreateRoomWithName(keyLine, deviceName string) (Room, error) {
 			return s.commitRoom(ctx, tx, &r, []string{key}, nil, nil)
 		}, redisKeyKey(key), redisRoomKey(id))
 		if errors.Is(err, errRoomIDTaken) {
+			id = ""
+			attempts++
 			continue
+		}
+		if errors.Is(err, ErrRoomCreated) && foreignOwner != "" {
+			retry, pruneErr := s.tryPruneForeignOwner(ctx, &prunedOwners, foreignOwner, key)
+			if pruneErr != nil {
+				return Room{}, pruneErr
+			}
+			if retry {
+				continue
+			}
 		}
 		if err != nil {
 			return Room{}, err
@@ -697,9 +775,11 @@ func (s *Redis) EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Enro
 func (s *Redis) PruneExpiredNodes(roomID string) ([]Node, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
-	return writeRoomWithPrune(s, ctx, roomID, "", func(_ *Room, _ string, pruned []Node) ([]Node, roomDelta, error) {
-		return pruned, roomDelta{}, nil
-	}, redisRoomKey(roomID))
+	res, err := s.pruneExpiredNodesCtx(ctx, roomID, "")
+	if err != nil {
+		return nil, err
+	}
+	return res.pruned, nil
 }
 
 // EnsureOIDCRule idempotently ensures rule exists in roomID's OIDC trust rules.

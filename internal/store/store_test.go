@@ -1913,3 +1913,296 @@ func TestLocalNodeExpiryFilterReEnrollRollbackAndPrune(t *testing.T) {
 		}
 	})
 }
+
+func TestLocalForeignExpiredNodePruneOnCreateAndCrossRoomMutations(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		s, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loc := s.(*Local)
+
+		adminA := newKey(t)
+		adminB := newKey(t)
+		roomA, err := s.CreateRoom(adminA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roomB, err := s.CreateRoom(adminB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Existing node in room B used for RotateNodeKey and name-collision rollback tests.
+		rotOldKey := newKey(t)
+		if _, err := s.AddNode(roomB.ID, rotOldKey, "box-b"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Keys to enroll in room A as ephemeral nodes that will expire together.
+		kCreate := newKey(t)
+		kAddNode := newKey(t)
+		kAddNodeOpts := newKey(t)
+		kEnrollNode := newKey(t)
+		kAddDev := newKey(t)
+		kEnrollDev := newKey(t)
+		kRotate := newKey(t)
+		kRollback := newKey(t)
+		kDual := newKey(t)
+		kLive := newKey(t)
+
+		if _, err := s.AddDevice(roomA.ID, kDual, "dual-dev"); err != nil {
+			t.Fatal(err)
+		}
+
+		shortTTL := time.Now().UTC().Add(40 * time.Millisecond)
+		longTTL := time.Now().UTC().Add(time.Hour)
+		for _, tc := range []struct {
+			key  string
+			name string
+			exp  *time.Time
+		}{
+			{kCreate, "eph-create", &shortTTL},
+			{kAddNode, "eph-addnode", &shortTTL},
+			{kAddNodeOpts, "eph-addnode-opts", &shortTTL},
+			{kEnrollNode, "eph-enrollnode", &shortTTL},
+			{kAddDev, "eph-adddev", &shortTTL},
+			{kEnrollDev, "eph-enrolldev", &shortTTL},
+			{kRotate, "eph-rotate", &shortTTL},
+			{kDual, "dual-dev", &shortTTL},
+			{kLive, "live-node", &longTTL},
+		} {
+			if _, err := s.EnrollNode(roomA.ID, tc.key, EnrollNodeOptions{
+				Name:      tc.name,
+				ExpiresAt: tc.exp,
+			}); err != nil {
+				t.Fatalf("EnrollNode(%s): %v", tc.name, err)
+			}
+		}
+		time.Sleep(60 * time.Millisecond)
+
+		// 1. Dual-role key (device + expired node in room A) MUST still fail with ErrRoomCreated / ErrKeyTaken.
+		rABefore, _, _ := s.Room(roomA.ID)
+		if _, err := s.CreateRoomWithName(kDual, "steal-dual"); !errors.Is(err, ErrRoomCreated) {
+			t.Fatalf("CreateRoomWithName(dual) = %v, want ErrRoomCreated", err)
+		}
+		if _, err := s.AddNode(roomB.ID, kDual, "steal-dual"); !errors.Is(err, ErrKeyTaken) {
+			t.Fatalf("AddNode(dual) = %v, want ErrKeyTaken", err)
+		}
+		if _, err := s.EnrollNode(roomB.ID, kDual, EnrollNodeOptions{Name: "steal-dual"}); !errors.Is(err, ErrKeyTaken) {
+			t.Fatalf("EnrollNode(dual) = %v, want ErrKeyTaken", err)
+		}
+		if _, err := s.AddDevice(roomB.ID, kDual, "steal-dual"); !errors.Is(err, ErrKeyTaken) {
+			t.Fatalf("AddDevice(dual) = %v, want ErrKeyTaken", err)
+		}
+		if _, err := s.EnrollDevice(roomB.ID, kDual, "steal-dual"); !errors.Is(err, ErrKeyTaken) {
+			t.Fatalf("EnrollDevice(dual) = %v, want ErrKeyTaken", err)
+		}
+		if _, err := s.RotateNodeKey(roomB.ID, rotOldKey, kDual); !errors.Is(err, ErrKeyTaken) {
+			t.Fatalf("RotateNodeKey(dual) = %v, want ErrKeyTaken", err)
+		}
+		if res, ok, err := s.Lookup(kDual); err != nil || !ok || res.Room.ID != roomA.ID || !res.IsDevice() {
+			t.Fatalf("Lookup(dual) after blocked steals = (%+v, %v, %v)", res, ok, err)
+		}
+		rAAfterDual, _, _ := s.Room(roomA.ID)
+		if rAAfterDual.Rev != rABefore.Rev {
+			t.Fatalf("dual-role collisions mutated room A rev from %d to %d", rABefore.Rev, rAAfterDual.Rev)
+		}
+
+		// 2. Live (non-expired) node in room A MUST still fail with ErrRoomCreated / ErrKeyTaken.
+		if _, err := s.CreateRoomWithName(kLive, "steal-live"); !errors.Is(err, ErrRoomCreated) {
+			t.Fatalf("CreateRoomWithName(live) = %v, want ErrRoomCreated", err)
+		}
+		if _, err := s.AddNode(roomB.ID, kLive, "steal-live"); !errors.Is(err, ErrKeyTaken) {
+			t.Fatalf("AddNode(live) = %v, want ErrKeyTaken", err)
+		}
+		if _, err := s.EnrollNode(roomB.ID, kLive, EnrollNodeOptions{Name: "steal-live"}); !errors.Is(err, ErrKeyTaken) {
+			t.Fatalf("EnrollNode(live) = %v, want ErrKeyTaken", err)
+		}
+		if _, err := s.AddDevice(roomB.ID, kLive, "steal-live"); !errors.Is(err, ErrKeyTaken) {
+			t.Fatalf("AddDevice(live) = %v, want ErrKeyTaken", err)
+		}
+		if _, err := s.RotateNodeKey(roomB.ID, rotOldKey, kLive); !errors.Is(err, ErrKeyTaken) {
+			t.Fatalf("RotateNodeKey(live) = %v, want ErrKeyTaken", err)
+		}
+
+		// 3. Rollback discipline: target mutation error MUST NOT prune room A.
+		loc.mu.Lock()
+		roomARevPreErr := loc.rooms[roomA.ID].Rev
+		loc.mu.Unlock()
+		if _, err := s.AddNode(roomB.ID, kAddNode, "box-b"); !errors.Is(err, ErrNameTaken) {
+			t.Fatalf("AddNode(name clash) = %v, want ErrNameTaken", err)
+		}
+		if _, err := s.EnrollNode(roomB.ID, kAddNode, EnrollNodeOptions{ExpectedRev: 999, Name: "ok-name"}); !errors.Is(err, ErrRevMismatch) {
+			t.Fatalf("EnrollNode(rev mismatch) = %v, want ErrRevMismatch", err)
+		}
+		if _, err := s.RotateNodeKey(roomB.ID, newKey(t), kAddNode); !errors.Is(err, ErrNoMember) {
+			t.Fatalf("RotateNodeKey(missing old) = %v, want ErrNoMember", err)
+		}
+		loc.mu.Lock()
+		if loc.rooms[roomA.ID].Rev != roomARevPreErr || loc.byKey[kAddNode] != roomA.ID {
+			loc.mu.Unlock()
+			t.Fatalf("failed room B mutation modified room A: rev=%d (want %d), owner=%q",
+				loc.rooms[roomA.ID].Rev, roomARevPreErr, loc.byKey[kAddNode])
+		}
+		loc.mu.Unlock()
+
+		// 4. CreateRoomWithName on expired ephemeral node in room A succeeds and prunes room A.
+		roomC, err := s.CreateRoomWithName(kCreate, "fresh-dev")
+		if err != nil {
+			t.Fatalf("CreateRoomWithName(expired) = %v", err)
+		}
+		if roomC.Rev != 1 {
+			t.Fatalf("roomC.Rev = %d, want 1", roomC.Rev)
+		}
+		if res, ok, err := s.Lookup(kCreate); err != nil || !ok || res.Room.ID != roomC.ID || !res.IsDevice() || res.Device.Name != "fresh-dev" {
+			t.Fatalf("Lookup(kCreate) = (%+v, %v, %v)", res, ok, err)
+		}
+		rAAfterCreate, _, _ := s.Room(roomA.ID)
+		if rAAfterCreate.Rev != roomARevPreErr+1 {
+			t.Fatalf("roomA.Rev after CreateRoomWithName = %d, want %d", rAAfterCreate.Rev, roomARevPreErr+1)
+		}
+		// Dual-role device key and live node in room A remain intact.
+		if res, ok, err := s.Lookup(kDual); err != nil || !ok || res.Room.ID != roomA.ID || !res.IsDevice() || res.IsNode() {
+			t.Fatalf("Lookup(kDual) after room A prune = (%+v, %v, %v)", res, ok, err)
+		}
+		if res, ok, err := s.Lookup(kLive); err != nil || !ok || res.Room.ID != roomA.ID || !res.IsNode() {
+			t.Fatalf("Lookup(kLive) after room A prune = (%+v, %v, %v)", res, ok, err)
+		}
+
+		// 5. Re-enroll separate expired ephemeral nodes into room A for each cross-room mutation path
+		// so each path exercises its own cold-collision foreign prune independently.
+		enrollExpiredInA := func(key, name string) uint64 {
+			t.Helper()
+			exp := time.Now().UTC().Add(20 * time.Millisecond)
+			if _, err := s.EnrollNode(roomA.ID, key, EnrollNodeOptions{
+				Name:      name,
+				ExpiresAt: &exp,
+			}); err != nil {
+				t.Fatalf("enrollExpiredInA(%s): %v", name, err)
+			}
+			rA, _, _ := s.Room(roomA.ID)
+			time.Sleep(30 * time.Millisecond)
+			return rA.Rev
+		}
+
+		// AddNode
+		revA := enrollExpiredInA(kAddNode, "eph-addnode")
+		if _, err := s.AddNode(roomB.ID, kAddNode, "moved-addnode"); err != nil {
+			t.Fatalf("AddNode(expired foreign): %v", err)
+		}
+		if res, ok, err := s.Lookup(kAddNode); err != nil || !ok || res.Room.ID != roomB.ID || !res.IsNode() {
+			t.Fatalf("Lookup(kAddNode) = (%+v, %v, %v)", res, ok, err)
+		}
+		if rA, _, _ := s.Room(roomA.ID); rA.Rev != revA+1 {
+			t.Fatalf("roomA.Rev after AddNode = %d, want %d", rA.Rev, revA+1)
+		}
+
+		// AddNodeWithOptions
+		revA = enrollExpiredInA(kAddNodeOpts, "eph-addnode-opts")
+		if _, err := s.AddNodeWithOptions(roomB.ID, kAddNodeOpts, AddNodeOptions{Name: "moved-opts", Restricted: true}); err != nil {
+			t.Fatalf("AddNodeWithOptions(expired foreign): %v", err)
+		}
+		if res, ok, err := s.Lookup(kAddNodeOpts); err != nil || !ok || res.Room.ID != roomB.ID || !res.Node.Restricted {
+			t.Fatalf("Lookup(kAddNodeOpts) = (%+v, %v, %v)", res, ok, err)
+		}
+		if rA, _, _ := s.Room(roomA.ID); rA.Rev != revA+1 {
+			t.Fatalf("roomA.Rev after AddNodeWithOptions = %d, want %d", rA.Rev, revA+1)
+		}
+
+		// EnrollNode (with ExpectedRev)
+		revA = enrollExpiredInA(kEnrollNode, "eph-enrollnode")
+		rBSnap, _, _ := s.Room(roomB.ID)
+		if _, err := s.EnrollNode(roomB.ID, kEnrollNode, EnrollNodeOptions{Name: "moved-enrollnode", ExpectedRev: rBSnap.Rev}); err != nil {
+			t.Fatalf("EnrollNode(expired foreign): %v", err)
+		}
+		if res, ok, err := s.Lookup(kEnrollNode); err != nil || !ok || res.Room.ID != roomB.ID || !res.IsNode() {
+			t.Fatalf("Lookup(kEnrollNode) = (%+v, %v, %v)", res, ok, err)
+		}
+		if rA, _, _ := s.Room(roomA.ID); rA.Rev != revA+1 {
+			t.Fatalf("roomA.Rev after EnrollNode = %d, want %d", rA.Rev, revA+1)
+		}
+
+		// AddDevice
+		revA = enrollExpiredInA(kAddDev, "eph-adddev")
+		if _, err := s.AddDevice(roomB.ID, kAddDev, "moved-adddev"); err != nil {
+			t.Fatalf("AddDevice(expired foreign): %v", err)
+		}
+		if res, ok, err := s.Lookup(kAddDev); err != nil || !ok || res.Room.ID != roomB.ID || !res.IsDevice() {
+			t.Fatalf("Lookup(kAddDev) = (%+v, %v, %v)", res, ok, err)
+		}
+		if rA, _, _ := s.Room(roomA.ID); rA.Rev != revA+1 {
+			t.Fatalf("roomA.Rev after AddDevice = %d, want %d", rA.Rev, revA+1)
+		}
+
+		// EnrollDevice
+		revA = enrollExpiredInA(kEnrollDev, "eph-enrolldev")
+		if _, err := s.EnrollDevice(roomB.ID, kEnrollDev, "moved-enrolldev"); err != nil {
+			t.Fatalf("EnrollDevice(expired foreign): %v", err)
+		}
+		if res, ok, err := s.Lookup(kEnrollDev); err != nil || !ok || res.Room.ID != roomB.ID || !res.IsDevice() {
+			t.Fatalf("Lookup(kEnrollDev) = (%+v, %v, %v)", res, ok, err)
+		}
+		if rA, _, _ := s.Room(roomA.ID); rA.Rev != revA+1 {
+			t.Fatalf("roomA.Rev after EnrollDevice = %d, want %d", rA.Rev, revA+1)
+		}
+
+		// RotateNodeKey
+		revA = enrollExpiredInA(kRotate, "eph-rotate")
+		if _, err := s.RotateNodeKey(roomB.ID, rotOldKey, kRotate); err != nil {
+			t.Fatalf("RotateNodeKey(expired foreign): %v", err)
+		}
+		if res, ok, err := s.Lookup(kRotate); err != nil || !ok || res.Room.ID != roomB.ID || !res.IsNode() || res.Node.Name != "box-b" {
+			t.Fatalf("Lookup(kRotate) = (%+v, %v, %v)", res, ok, err)
+		}
+		if rA, _, _ := s.Room(roomA.ID); rA.Rev != revA+1 {
+			t.Fatalf("roomA.Rev after RotateNodeKey = %d, want %d", rA.Rev, revA+1)
+		}
+
+		// 6. Reload from disk: all rooms and key indices must be cleanly persisted with no conflicts.
+		reloaded, err := Open(dir)
+		if err != nil {
+			t.Fatalf("Open(dir) reload: %v", err)
+		}
+		for _, k := range []string{kAddNode, kAddNodeOpts, kEnrollNode, kAddDev, kEnrollDev, kRotate} {
+			if res, ok, err := reloaded.Lookup(k); err != nil || !ok || res.Room.ID != roomB.ID {
+				t.Fatalf("reloaded.Lookup = (%+v, %v, %v), want room %s", res, ok, err, roomB.ID)
+			}
+		}
+		if res, ok, err := reloaded.Lookup(kCreate); err != nil || !ok || res.Room.ID != roomC.ID {
+			t.Fatalf("reloaded.Lookup(kCreate) = (%+v, %v, %v), want room %s", res, ok, err, roomC.ID)
+		}
+
+		// 7. Disk save failure rollback: failing to save pruned room A MUST leave s.rooms[roomA]
+		// and s.byKey completely untouched on both CreateRoomWithName and cross-room AddNode.
+		revABeforeSaveFail := enrollExpiredInA(kRollback, "eph-rollback")
+		blocker := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origDir := loc.dir
+		loc.dir = blocker
+		if _, err := s.CreateRoomWithName(kRollback, "should-fail"); err == nil {
+			t.Fatal("CreateRoomWithName succeeded despite broken dir")
+		}
+		if _, err := s.AddNode(roomB.ID, kRollback, "should-fail"); err == nil {
+			t.Fatal("AddNode succeeded despite broken dir")
+		}
+		loc.dir = origDir
+		loc.mu.Lock()
+		if loc.rooms[roomA.ID].Rev != revABeforeSaveFail {
+			loc.mu.Unlock()
+			t.Fatalf("save failure mutated roomA.Rev = %d, want %d", loc.rooms[roomA.ID].Rev, revABeforeSaveFail)
+		}
+		if _, found := loc.rooms[roomA.ID].NodeByKey(kRollback); !found {
+			loc.mu.Unlock()
+			t.Fatal("save failure removed kRollback from roomA.Nodes in memory")
+		}
+		if loc.byKey[kRollback] != roomA.ID {
+			loc.mu.Unlock()
+			t.Fatalf("save failure corrupted byKey[kRollback] = %q, want %q", loc.byKey[kRollback], roomA.ID)
+		}
+		loc.mu.Unlock()
+	})
+}
