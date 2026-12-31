@@ -529,6 +529,48 @@ func TestInstallLaunchdRetriesBootstrap(t *testing.T) {
 	}
 }
 
+func TestInstallLaunchd(t *testing.T) {
+	prevRetry := launchdRetry
+	launchdRetry = 0
+	t.Cleanup(func() { launchdRetry = prevRetry })
+
+	t.Run("first install removes plist when load fails", func(t *testing.T) {
+		home := t.TempDir()
+		spec := nodeSpec()
+		path := PlistPath(home, spec.LaunchLabel)
+		run := &fakeRun{fail: map[string]error{
+			"launchctl bootstrap " + LaunchdDomain() + " " + path: os.ErrPermission,
+		}}
+		if _, err := InstallLaunchd(home, spec, Options{Run: run.run}); err == nil {
+			t.Fatal("expected error when launchctl bootstrap fails")
+		}
+		if FileExists(path) {
+			t.Errorf("failed first install left stale plist at %s", path)
+		}
+	})
+
+	t.Run("existing plist preserved when load fails", func(t *testing.T) {
+		home := t.TempDir()
+		spec := nodeSpec()
+		path := PlistPath(home, spec.LaunchLabel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("<old plist/>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run := &fakeRun{fail: map[string]error{
+			"launchctl bootstrap " + LaunchdDomain() + " " + path: os.ErrPermission,
+		}}
+		if _, err := InstallLaunchd(home, spec, Options{Run: run.run}); err == nil {
+			t.Fatal("expected error when launchctl bootstrap fails")
+		}
+		if !FileExists(path) {
+			t.Errorf("failed re-install deleted pre-existing plist at %s", path)
+		}
+	})
+}
+
 func TestUninstallSystemd(t *testing.T) {
 	t.Parallel()
 	t.Run("reachable", func(t *testing.T) {
@@ -643,6 +685,76 @@ func TestUninstallLaunchd(t *testing.T) {
 		}
 		if FileExists(path) {
 			t.Error("plist still present")
+		}
+	})
+
+	t.Run("unloaded", func(t *testing.T) {
+		home := t.TempDir()
+		path := PlistPath(home, "sh.tunn.client")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("<plist/>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		job := LaunchdDomain() + "/sh.tunn.client"
+		run := &fakeRun{fail: map[string]error{
+			"launchctl bootout " + job: os.ErrNotExist,
+			"launchctl print " + job:   os.ErrNotExist,
+		}}
+		actions, err := UninstallLaunchd(home, "sh.tunn.client", run.run)
+		if err != nil {
+			t.Fatalf("UninstallLaunchd: %v", err)
+		}
+		wantCalls := []string{
+			"launchctl print " + LaunchdDomain(),
+			"launchctl bootout " + job,
+			"launchctl print " + job,
+		}
+		if !reflect.DeepEqual(run.calls, wantCalls) {
+			t.Errorf("calls = %v, want %v", run.calls, wantCalls)
+		}
+		if wantActions := []string{"removed " + path}; !reflect.DeepEqual(actions, wantActions) {
+			t.Errorf("actions = %v, want %v", actions, wantActions)
+		}
+		if FileExists(path) {
+			t.Error("plist still present")
+		}
+	})
+
+	t.Run("bootout error when still loaded", func(t *testing.T) {
+		home := t.TempDir()
+		path := PlistPath(home, "sh.tunn.client")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("<plist/>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		job := LaunchdDomain() + "/sh.tunn.client"
+		run := &fakeRun{fail: map[string]error{
+			"launchctl bootout " + job: os.ErrPermission,
+		}}
+		actions, err := UninstallLaunchd(home, "sh.tunn.client", run.run)
+		if err == nil {
+			t.Fatal("expected error when bootout fails for a loaded job")
+		}
+		if !strings.Contains(err.Error(), "launchctl bootout "+job) {
+			t.Errorf("err = %v, want bootout error", err)
+		}
+		wantCalls := []string{
+			"launchctl print " + LaunchdDomain(),
+			"launchctl bootout " + job,
+			"launchctl print " + job,
+		}
+		if !reflect.DeepEqual(run.calls, wantCalls) {
+			t.Errorf("calls = %v, want %v", run.calls, wantCalls)
+		}
+		if len(actions) != 0 {
+			t.Errorf("actions = %v, want none", actions)
+		}
+		if !FileExists(path) {
+			t.Error("plist removed despite bootout error on loaded job")
 		}
 	})
 

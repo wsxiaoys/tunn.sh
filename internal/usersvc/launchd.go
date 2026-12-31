@@ -12,7 +12,8 @@ import (
 // launchdRetry is how long loadLaunchd waits between bootstrap attempts:
 // `launchctl bootout` returns before the old job is actually gone, and a
 // bootstrap in that window fails with error 5 and leaves no agent at all.
-const launchdRetry = 250 * time.Millisecond
+// A var so tests do not sleep.
+var launchdRetry = 250 * time.Millisecond
 
 // RenderLaunchd renders spec's launchd LaunchAgent plist. Environment keys are
 // emitted in sorted order, so an unchanged install reproduces the file byte for
@@ -82,7 +83,13 @@ func InstallLaunchd(home string, spec Spec, opt Options) (string, error) {
 		}
 		return path, opt.Detach(restartLaunchdScript(spec.LaunchLabel, path, opt.RestartDelay))
 	}
-	return path, loadLaunchd(opt.Run, spec.LaunchLabel, path)
+	if err := loadLaunchd(opt.Run, spec.LaunchLabel, path); err != nil {
+		if !existed {
+			_ = os.Remove(path)
+		}
+		return path, err
+	}
+	return path, nil
 }
 
 // refreshLaunchd rewrites a changed plist and re-registers the job through a
@@ -183,9 +190,17 @@ func uninstallLaunchd(home, label string, run Runner, bootout bool) ([]string, e
 	if bootout && LaunchdReachable(run) {
 		job := LaunchdDomain() + "/" + label
 		if err := verb(run, "launchctl", "bootout", job); err != nil {
-			return actions, err
+			// When the job is already unloaded from the GUI domain (e.g.
+			// disabled in System Settings or previously booted out),
+			// `launchctl bootout` exits non-zero (exit 3 / 113). Probe
+			// whether the job is still loaded; if not, proceed to remove the
+			// plist without recording a bootout action.
+			if _, perr := run("launchctl", "print", job); perr == nil {
+				return actions, err
+			}
+		} else {
+			actions = append(actions, "booted out "+job)
 		}
-		actions = append(actions, "booted out "+job)
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return actions, err
