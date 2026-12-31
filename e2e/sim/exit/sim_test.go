@@ -315,6 +315,24 @@ func (s *exitSim) RebindClientIPv6()                                  { s.client
 func (s *exitSim) clientStatsTo(dst netip.AddrPort) natlab.FlowStats  { return s.clients.StatsTo(dst) }
 func (s *exitSim) getRelayCalls() []simutil.RelayCallRecord           { return s.signals.RelayCalls() }
 
+// waitClientQuietTo waits until no client-originated datagrams have been
+// delivered to dst for quiet, draining in-flight teardown frames from retiring
+// sessions before resetting WAN stats.
+func (s *exitSim) waitClientQuietTo(dst netip.AddrPort, quiet time.Duration) {
+	s.t.Helper()
+	lastPkts := s.clientStatsTo(dst).DeliveredPackets
+	quietSince := time.Now()
+	simutil.WaitUntil(s.t, 3*time.Second, "retiring client traffic to drain", func() bool {
+		cur := s.clientStatsTo(dst).DeliveredPackets
+		if cur != lastPkts {
+			lastPkts = cur
+			quietSince = time.Now()
+			return false
+		}
+		return time.Since(quietSince) >= quiet
+	})
+}
+
 func (s *exitSim) recordBypassIP(ip netip.Addr) {
 	if !ip.IsValid() {
 		return
