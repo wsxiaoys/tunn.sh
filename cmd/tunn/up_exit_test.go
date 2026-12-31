@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -1403,4 +1404,218 @@ func TestUpExitRoomInfoEvictsIdleDirectOnOfflineOrSinceChange(t *testing.T) {
 	if !s2.closed.Load() {
 		t.Fatal("idle StatusDirect session 2 was not closed when node since timestamp changed")
 	}
+}
+
+func TestStoppedDeviceStatusPreservesCachedRoomNodes(t *testing.T) {
+	statusEnv(t)
+	withAppDeps(t)
+
+	newStoppedSupervisor := func(
+		t *testing.T,
+		fetchFn func(context.Context, string) (roomInfo, error),
+	) (*daemonSupervisor, http.Handler) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		shutdownCh := make(chan struct{})
+		t.Cleanup(func() {
+			cancel()
+			close(shutdownCh)
+		})
+		d := &daemonSupervisor{
+			cfg: daemonSupervisorConfig{
+				RelayOverride: "tunn.sh",
+				RelaySet:      true,
+			},
+			ctx:        ctx,
+			cancel:     cancel,
+			shutdownCh: shutdownCh,
+			panelAddr:  "127.0.0.1:22879",
+			panelPort:  22879,
+			logPath:    daemonLogFilePath(),
+		}
+		d.roomCache = newRoomInfoCache(
+			shutdownCh,
+			d.effectiveRelay,
+			fetchFn,
+			func() string { return "workstation-a" },
+		)
+		return d, d.buildMux()
+	}
+
+	getStatus := func(t *testing.T, h http.Handler) (statusReport, map[string]any) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/v1/status", nil)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/status status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var rep statusReport
+		if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal statusReport: %v", err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("unmarshal raw status JSON: %v", err)
+		}
+		return rep, raw
+	}
+
+	getExit := func(t *testing.T, h http.Handler, query string) exitStatus {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/v1/exit"+query, nil)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/exit%s status = %d, want 200 (body=%s)", query, rec.Code, rec.Body.String())
+		}
+		var out exitStatus
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal exitStatus: %v", err)
+		}
+		return out
+	}
+
+	rawExitMap := func(t *testing.T, raw map[string]any) map[string]any {
+		t.Helper()
+		dev, ok := raw["device"].(map[string]any)
+		if !ok {
+			t.Fatalf("raw status missing device object: %+v", raw)
+		}
+		ex, ok := dev["exit"].(map[string]any)
+		if !ok {
+			t.Fatalf("raw status missing device.exit object: %+v", dev)
+		}
+		return ex
+	}
+
+	t.Run("empty_room_cache_omits_nodes", func(t *testing.T) {
+		_, h := newStoppedSupervisor(t, func(context.Context, string) (roomInfo, error) {
+			return roomInfo{}, nil
+		})
+
+		rep, raw := getStatus(t, h)
+		if rep.Device.Running {
+			t.Fatal("device.running = true, want false")
+		}
+		if rep.Device.Exit == nil {
+			t.Fatal("device.exit is nil")
+		}
+		if rep.Device.Exit.Enabled || rep.Device.Exit.Status != string(exit.StatusIdle) {
+			t.Fatalf("device.exit = %+v, want enabled=false status=idle", rep.Device.Exit)
+		}
+		if len(rep.Device.Exit.Nodes) != 0 || rep.Device.Exit.NodesFetchError != "" {
+			t.Fatalf("device.exit cached fields = (nodes=%+v, err=%q), want empty", rep.Device.Exit.Nodes, rep.Device.Exit.NodesFetchError)
+		}
+		rawExit := rawExitMap(t, raw)
+		if _, exists := rawExit["nodes"]; exists {
+			t.Fatalf("raw device.exit should omit nodes when roomCache is empty: %+v", rawExit)
+		}
+		if _, exists := rawExit["nodes_fetch_error"]; exists {
+			t.Fatalf("raw device.exit should omit nodes_fetch_error when empty: %+v", rawExit)
+		}
+	})
+
+	t.Run("cached_nodes_and_fetch_error_preserved", func(t *testing.T) {
+		var (
+			mu       sync.Mutex
+			fetchErr error
+		)
+		d, h := newStoppedSupervisor(t, func(_ context.Context, _ string) (roomInfo, error) {
+			mu.Lock()
+			err := fetchErr
+			mu.Unlock()
+			if err != nil {
+				return roomInfo{}, err
+			}
+			return roomInfo{
+				Roles: &roomRoles{Node: true},
+				Nodes: []exitNodeInfo{
+					{Name: "workstation-a", Status: "online", Platform: "linux/amd64", Relay: false},
+					{Name: "exit-box", Status: "online", Platform: "linux/amd64", Note: "Primary exit relay", NAT: "cone", Relay: true},
+					{Name: "workstation-b", Status: "online", Platform: "linux/arm64", Relay: false},
+				},
+			}, nil
+		})
+
+		// Simulate WebUI initial load: GET /v1/exit?refresh=1 populates roomCache.
+		exitResp := getExit(t, h, "?refresh=1")
+		if len(exitResp.Nodes) != 2 {
+			t.Fatalf("GET /v1/exit returned %d nodes, want 2: %+v", len(exitResp.Nodes), exitResp.Nodes)
+		}
+
+		// Simulate 3s WebUI poll: GET /v1/status must retain cached peer nodes when Device is stopped.
+		rep, raw := getStatus(t, h)
+		if rep.Device.Running {
+			t.Fatal("device.running = true, want false")
+		}
+		if rep.Device.Exit == nil {
+			t.Fatal("device.exit is nil")
+		}
+		if rep.Device.Exit.Enabled || rep.Device.Exit.Status != string(exit.StatusIdle) {
+			t.Fatalf("device.exit = %+v, want enabled=false status=idle", rep.Device.Exit)
+		}
+		if len(rep.Device.Exit.Nodes) != 2 {
+			t.Fatalf("GET /v1/status device.exit.nodes len = %d, want 2: %+v", len(rep.Device.Exit.Nodes), rep.Device.Exit.Nodes)
+		}
+		if rep.Device.Exit.Nodes[0].Name != "exit-box" || !rep.Device.Exit.Nodes[0].Relay {
+			t.Fatalf("nodes[0] = %+v, want exit-box relay", rep.Device.Exit.Nodes[0])
+		}
+		if rep.Device.Exit.Nodes[1].Name != "workstation-b" || rep.Device.Exit.Nodes[1].Relay {
+			t.Fatalf("nodes[1] = %+v, want workstation-b non-relay", rep.Device.Exit.Nodes[1])
+		}
+		if rep.Device.Exit.NodesFetchError != "" {
+			t.Fatalf("nodes_fetch_error = %q, want empty", rep.Device.Exit.NodesFetchError)
+		}
+		if _, exists := rawExitMap(t, raw)["nodes_fetch_error"]; exists {
+			t.Fatalf("raw device.exit should omit empty nodes_fetch_error: %+v", rawExitMap(t, raw))
+		}
+
+		// Verify stoppedDeviceStatus itself stays untouched (offline CLI / golden fixtures).
+		direct := stoppedDeviceStatus(d.panelAddr, d.panelPort, d.effectiveRelay(), d.logPath, rep.DaemonStatus)
+		if direct.Exit == nil || len(direct.Exit.Nodes) != 0 || direct.Exit.NodesFetchError != "" {
+			t.Fatalf("stoppedDeviceStatus() mutated Exit nodes/error: %+v", direct.Exit)
+		}
+
+		// Transient fetch error surfaces nodes_fetch_error while keeping cached peers on same relay.
+		mu.Lock()
+		fetchErr = errors.New("relay info failed")
+		mu.Unlock()
+		errExitResp := getExit(t, h, "?refresh=1")
+		if errExitResp.NodesFetchError != "relay info failed" {
+			t.Fatalf("GET /v1/exit nodes_fetch_error = %q, want %q", errExitResp.NodesFetchError, "relay info failed")
+		}
+
+		repErr, _ := getStatus(t, h)
+		if repErr.Device.Exit == nil {
+			t.Fatal("device.exit is nil on error")
+		}
+		if repErr.Device.Exit.NodesFetchError != "relay info failed" {
+			t.Fatalf("GET /v1/status nodes_fetch_error = %q, want %q", repErr.Device.Exit.NodesFetchError, "relay info failed")
+		}
+		if len(repErr.Device.Exit.Nodes) != 2 {
+			t.Fatalf("GET /v1/status dropped cached nodes on same-relay error: %+v", repErr.Device.Exit.Nodes)
+		}
+	})
+
+	t.Run("fetch_error_without_prior_nodes", func(t *testing.T) {
+		_, h := newStoppedSupervisor(t, func(context.Context, string) (roomInfo, error) {
+			return roomInfo{}, errors.New("relay unreachable")
+		})
+
+		_ = getExit(t, h, "?refresh=1")
+		rep, raw := getStatus(t, h)
+		if rep.Device.Exit == nil {
+			t.Fatal("device.exit is nil")
+		}
+		if rep.Device.Exit.NodesFetchError != "relay unreachable" {
+			t.Fatalf("GET /v1/status nodes_fetch_error = %q, want %q", rep.Device.Exit.NodesFetchError, "relay unreachable")
+		}
+		if len(rep.Device.Exit.Nodes) != 0 {
+			t.Fatalf("GET /v1/status nodes = %+v, want empty", rep.Device.Exit.Nodes)
+		}
+		if _, exists := rawExitMap(t, raw)["nodes"]; exists {
+			t.Fatalf("raw device.exit should omit nodes when empty: %+v", rawExitMap(t, raw))
+		}
+	})
 }

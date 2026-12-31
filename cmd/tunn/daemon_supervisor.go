@@ -1442,6 +1442,9 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 		dev.LogPath = d.logPath
 	} else {
 		dev = stoppedDeviceStatus(d.panelAddr, d.panelPort, relay, d.logPath, st)
+		if dev.Exit != nil && d.roomCache != nil {
+			dev.Exit.Nodes, dev.Exit.NodesFetchError = d.roomCache.cachedNodes(relay)
+		}
 	}
 
 	var notesPath string
