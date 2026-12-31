@@ -118,6 +118,7 @@ type roomLock struct {
 type LiveCoordinator struct {
 	store         store.Store
 	reg           store.PushRegistry
+	batch         store.PushBatchReader
 	claimer       store.LiveStartClaimer
 	sender        *Sender
 	counts        RoomCountsFunc
@@ -148,6 +149,7 @@ func NewLiveCoordinator(st store.Store, sender *Sender, countsFn RoomCountsFunc,
 	if !ok {
 		return nil
 	}
+	batch, _ := st.(store.PushBatchReader)
 	claimer, _ := st.(store.LiveStartClaimer)
 	debounce := opts.Debounce
 	if debounce <= 0 {
@@ -172,6 +174,7 @@ func NewLiveCoordinator(st store.Store, sender *Sender, countsFn RoomCountsFunc,
 	return &LiveCoordinator{
 		store:         st,
 		reg:           reg,
+		batch:         batch,
 		claimer:       claimer,
 		sender:        sender,
 		counts:        countsFn,
@@ -583,6 +586,29 @@ func (c *LiveCoordinator) flush(roomID string) {
 		done:    rawCounts.Done,
 	}
 
+	var (
+		batchEps map[string]store.PushEndpoint
+		useBatch bool
+	)
+	if c.batch != nil && len(room.Devices) > 0 {
+		fps := make([]string, 0, len(room.Devices))
+		for _, dev := range room.Devices {
+			if fp := dev.Fingerprint(); fp != "" {
+				fps = append(fps, fp)
+			}
+		}
+		if len(fps) > 0 {
+			var err error
+			batchEps, err = c.batch.GetPushEndpoints(fps)
+			if err != nil {
+				// Outage-safe early return: preserve active Live Activity state
+				// and end timers without clearing subscribers or pruning FPs.
+				return
+			}
+			useBatch = true
+		}
+	}
+
 	nowActive := agg.active() > 0
 	keepFPs := map[string]bool{}
 
@@ -591,10 +617,19 @@ func (c *LiveCoordinator) flush(roomID string) {
 		if fp == "" {
 			continue
 		}
-		ep, found, err := c.reg.GetPushEndpoint(fp)
-		if err != nil {
-			keepFPs[fp] = true
-			continue
+		var (
+			ep    store.PushEndpoint
+			found bool
+		)
+		if useBatch {
+			ep, found = batchEps[fp]
+		} else {
+			var err error
+			ep, found, err = c.reg.GetPushEndpoint(fp)
+			if err != nil {
+				keepFPs[fp] = true
+				continue
+			}
 		}
 		if !found || !ep.LiveEnabled {
 			c.ClearSubscriber(roomID, fp)

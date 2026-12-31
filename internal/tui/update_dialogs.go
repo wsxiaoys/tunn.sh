@@ -301,9 +301,6 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		}
 		var dev store.Device
 		dev, err = m.mesh.AddDevice(m.roomID, keyLine, name)
-		if err == nil && name != res.Name() {
-			dev, err = m.mesh.RenameDevice(m.roomID, dev.Name, name)
-		}
 		savedName = dev.Name
 	} else {
 		if name == m.suggested {

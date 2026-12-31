@@ -278,6 +278,7 @@ func (r *Room) addDevice(in addDeviceInput, keyOwner string, now time.Time) (Dev
 	if keyOwner != "" && keyOwner != r.ID {
 		return Device{}, roomDelta{}, ErrKeyTaken
 	}
+	nIdx := -1
 	if keyOwner == r.ID {
 		if _, ok := r.DeviceByKey(in.key); ok {
 			return Device{}, roomDelta{}, ErrKeyTaken
@@ -285,15 +286,14 @@ func (r *Room) addDevice(in addDeviceInput, keyOwner string, now time.Time) (Dev
 		// The key is already a node of this room: a device may also hold
 		// a node entry (the dual presence the key index accounts for), so
 		// the add proceeds and claims nothing.
+		nIdx = slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Key == in.key })
 	}
 
 	name := in.name
-	if name == "" {
-		if n, ok := r.NodeByKey(in.key); ok {
-			name = n.Name
-		} else {
-			name = uniqueName(*r, DeriveName(in.keyComment, in.key, false), in.key)
-		}
+	if nIdx >= 0 && (name == "" || in.suffixOnClash) {
+		name = r.Nodes[nIdx].Name
+	} else if name == "" {
+		name = uniqueName(*r, DeriveName(in.keyComment, in.key, false), in.key)
 	} else if r.nameTakenByOther(name, in.key) {
 		if in.suffixOnClash {
 			name = uniqueName(*r, name, in.key)
@@ -305,6 +305,10 @@ func (r *Room) addDevice(in addDeviceInput, keyOwner string, now time.Time) (Dev
 	d := Device{Name: name, Key: in.key, Added: now}
 	r.Devices = append(r.Devices, d)
 	sortDevices(r.Devices)
+	if nIdx >= 0 && r.Nodes[nIdx].Name != name {
+		r.Nodes[nIdx].Name = name
+		sortNodes(r.Nodes)
+	}
 
 	var claim []string
 	if keyOwner == "" {
@@ -328,13 +332,19 @@ func (r *Room) enrollDevice(in addDeviceInput, keyOwner string, now time.Time) (
 }
 
 // renameDevice renames the device called name to newName, and also renames the
-// same key's node entry if present.
+// same key's node entry if present. A true no-op (name == newName and any
+// paired node already matches) returns changed=false so Room.Rev does not
+// advance.
 func (r *Room) renameDevice(name, newName string) (Device, roomDelta, error) {
 	idx := slices.IndexFunc(r.Devices, func(d Device) bool { return d.Name == name })
 	if idx < 0 {
 		return Device{}, roomDelta{}, ErrNoMember
 	}
 	d := r.Devices[idx]
+	nIdx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Key == d.Key })
+	if name == newName && (nIdx < 0 || r.Nodes[nIdx].Name == newName) {
+		return d, roomDelta{}, nil
+	}
 	if r.nameTakenByOther(newName, d.Key) {
 		return Device{}, roomDelta{}, ErrNameTaken
 	}
@@ -342,7 +352,7 @@ func (r *Room) renameDevice(name, newName string) (Device, roomDelta, error) {
 	r.Devices[idx] = d
 	sortDevices(r.Devices)
 
-	if nIdx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Key == d.Key }); nIdx >= 0 {
+	if nIdx >= 0 {
 		r.Nodes[nIdx].Name = newName
 		sortNodes(r.Nodes)
 	}
@@ -443,18 +453,17 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 	if keyOwner != "" && keyOwner != r.ID {
 		return Node{}, roomDelta{}, ErrKeyTaken
 	}
-	name := in.name
+	dIdx := -1
 	if keyOwner == r.ID {
 		if _, ok := r.NodeByKey(in.key); ok {
 			return Node{}, roomDelta{}, ErrKeyTaken
 		}
-		if d, ok := r.DeviceByKey(in.key); ok {
-			if name == "" {
-				name = d.Name
-			}
-		}
+		dIdx = slices.IndexFunc(r.Devices, func(d Device) bool { return d.Key == in.key })
 	}
-	if name == "" {
+	name := in.name
+	if dIdx >= 0 && (name == "" || in.suffixOnClash) {
+		name = r.Devices[dIdx].Name
+	} else if name == "" {
 		name = uniqueName(*r, DeriveName(in.keyComment, in.key, true), in.key)
 	} else if r.nameTakenByOther(name, in.key) {
 		if in.suffixOnClash {
@@ -476,6 +485,10 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 	n := Node{Name: name, Key: in.key, HostKey: in.hostKey, Restricted: in.restricted, Upstream: upstream, Added: now, ExpiresAt: cloneTimePtr(in.expiresAt)}
 	r.Nodes = append(r.Nodes, n)
 	sortNodes(r.Nodes)
+	if dIdx >= 0 && r.Devices[dIdx].Name != name {
+		r.Devices[dIdx].Name = name
+		sortDevices(r.Devices)
+	}
 
 	var claim []string
 	if keyOwner == "" {
@@ -581,13 +594,19 @@ func (r *Room) enrollNodeAtRev(in addNodeInput, expectedRev uint64, keyOwner str
 }
 
 // updateNode renames the node called name to newName, and also renames the
-// same key's device entry if present.
+// same key's device entry if present. A true no-op (name == newName and any
+// paired device already matches) returns changed=false so Room.Rev does not
+// advance.
 func (r *Room) updateNode(name, newName string) (Node, roomDelta, error) {
 	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Name == name })
 	if idx < 0 {
 		return Node{}, roomDelta{}, ErrNoMember
 	}
 	n := r.Nodes[idx]
+	dIdx := slices.IndexFunc(r.Devices, func(d Device) bool { return d.Key == n.Key })
+	if name == newName && (dIdx < 0 || r.Devices[dIdx].Name == newName) {
+		return n.clone(), roomDelta{}, nil
+	}
 	if r.nameTakenByOther(newName, n.Key) {
 		return Node{}, roomDelta{}, ErrNameTaken
 	}
@@ -595,11 +614,11 @@ func (r *Room) updateNode(name, newName string) (Node, roomDelta, error) {
 	r.Nodes[idx] = n
 	sortNodes(r.Nodes)
 
-	if dIdx := slices.IndexFunc(r.Devices, func(d Device) bool { return d.Key == n.Key }); dIdx >= 0 {
+	if dIdx >= 0 {
 		r.Devices[dIdx].Name = newName
 		sortDevices(r.Devices)
 	}
-	return n, roomDelta{changed: true}, nil
+	return n.clone(), roomDelta{changed: true}, nil
 }
 
 // editNode atomically applies any combination of rename and restricted toggle
@@ -629,7 +648,7 @@ func (r *Room) editNode(name string, opts EditNodeOptions) (EditNodeResult, room
 		res.RestrictedChanged = true
 	}
 
-	res.Node = n
+	res.Node = n.clone()
 	if !res.Changed() {
 		return res, roomDelta{}, nil
 	}
@@ -655,11 +674,11 @@ func (r *Room) setNodeRestricted(name string, restricted bool) (Node, roomDelta,
 	}
 	n := r.Nodes[idx]
 	if n.Restricted == restricted {
-		return n, roomDelta{}, nil
+		return n.clone(), roomDelta{}, nil
 	}
 	n.Restricted = restricted
 	r.Nodes[idx] = n
-	return n, roomDelta{changed: true}, nil
+	return n.clone(), roomDelta{changed: true}, nil
 }
 
 // setNodeHostKey persists the SSH host key for the node with auth key key.
@@ -673,11 +692,11 @@ func (r *Room) setNodeHostKey(key, hostKey string) (Node, roomDelta, error) {
 	hostKey = strings.TrimSpace(hostKey)
 	n := r.Nodes[idx]
 	if n.HostKey == hostKey {
-		return n, roomDelta{}, nil
+		return n.clone(), roomDelta{}, nil
 	}
 	n.HostKey = hostKey
 	r.Nodes[idx] = n
-	return n, roomDelta{changed: true}, nil
+	return n.clone(), roomDelta{changed: true}, nil
 }
 
 // rotateNodeKeyInput is a validated RotateNodeKey request.
@@ -716,7 +735,7 @@ func (r *Room) rotateNodeKey(in rotateNodeKeyInput, newKeyOwner string) (Node, r
 	}
 	n := r.Nodes[idx]
 	if in.oldKey == in.newKey {
-		return n, roomDelta{}, nil
+		return n.clone(), roomDelta{}, nil
 	}
 	if newKeyOwner != "" && newKeyOwner != r.ID {
 		return Node{}, roomDelta{}, ErrKeyTaken
@@ -738,7 +757,7 @@ func (r *Room) rotateNodeKey(in rotateNodeKeyInput, newKeyOwner string) (Node, r
 	if !r.HasKey(in.oldKey) {
 		release = []string{in.oldKey}
 	}
-	return n, roomDelta{claim: claim, release: release, changed: true}, nil
+	return n.clone(), roomDelta{claim: claim, release: release, changed: true}, nil
 }
 
 // removeNode revokes the node called name.

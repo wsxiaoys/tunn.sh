@@ -106,39 +106,16 @@ func (s *Server) cmdDeviceEdit(sess ssh.Session, res store.LookupResult, ok bool
 	roomID := res.Room.ID
 	target := opts.arg(0)
 	newName := opts.str("--name")
-	var dev store.Device
-	renamed := false
-
-	if newName != target {
-		var err error
-		dev, err = s.Mesh.RenameDevice(roomID, target, newName)
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
-		renamed = true
-	} else {
-		room, found, err := s.Mesh.Store.Room(roomID)
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
-			return 1
-		}
-		if !found {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrNoRoom)
-			return 1
-		}
-		var exists bool
-		dev, exists = room.Device(target)
-		if !exists {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrNoMember)
-			return 1
-		}
+	dev, err := s.Mesh.RenameDevice(roomID, target, newName)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		return 1
 	}
 
 	if opts.flag("--json") {
 		return writeJSON(sess, toDeviceJSON(dev))
 	}
-	if renamed {
+	if newName != target {
 		fmt.Fprintf(sess, "renamed %s -> %s\n", target, dev.Name)
 	} else {
 		fmt.Fprintf(sess, "updated %s\n", dev.Name)

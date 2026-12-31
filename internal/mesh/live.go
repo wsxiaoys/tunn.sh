@@ -45,16 +45,6 @@ func (m *Mesh) Close() {
 	}
 }
 
-// NotifyLiveChanged broadcasts a room-scoped live-subscription change on Redis
-// (optionally naming an app fingerprint whose cached live-dispatch state peer
-// edges should clear before re-syncing TypeKeys{LiveCounts}).
-func (m *Mesh) NotifyLiveChanged(roomID, fp string) {
-	if m == nil || roomID == "" {
-		return
-	}
-	m.events.liveChanged(roomID, fp)
-}
-
 // RoomAgentCounts aggregates the latest opt-in desensitized AgentCounts across
 // all online member nodes of roomID (held locally and on peer edges) into int
 // fields so rooms with 8+ nodes never wrap uint8. reported is true iff at least

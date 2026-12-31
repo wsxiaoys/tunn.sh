@@ -37,6 +37,10 @@ func (s *Server) cmdPush(sess ssh.Session, args []string) int {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		return 1
 	}
+	return s.cmdPushWithLookup(sess, args, res, ok)
+}
+
+func (s *Server) cmdPushWithLookup(sess ssh.Session, args []string, res store.LookupResult, ok bool) int {
 	if !ok || !res.IsDevice() {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: push is only available to device keys")
 		return 1
@@ -130,8 +134,7 @@ func (s *Server) cmdPushUnregister(sess ssh.Session, roomID string, dev store.De
 		return 1
 	}
 	s.LivePush.ClearSubscriber(roomID, fp)
-	s.Mesh.NotifyLiveChanged(roomID, fp)
-	s.Mesh.SyncKeys(roomID)
+	s.Mesh.SyncKeysWithLive(roomID, fp)
 	return 0
 }
 
@@ -277,8 +280,7 @@ func (s *Server) disablePushLive(sess ssh.Session, reg store.PushRegistry, roomI
 	}
 	s.releaseLiveStart(fp)
 	s.LivePush.ClearSubscriber(roomID, fp)
-	s.Mesh.NotifyLiveChanged(roomID, fp)
-	s.Mesh.SyncKeys(roomID)
+	s.Mesh.SyncKeysWithLive(roomID, fp)
 	return 0
 }
 
@@ -327,14 +329,15 @@ func (s *Server) enablePushLive(sess ssh.Session, reg store.PushRegistry, roomID
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
+	clearFP := ""
 	if opts.clearUpdateToken {
 		s.releaseLiveStart(fp)
 		s.LivePush.ClearSubscriber(roomID, fp)
-		s.Mesh.NotifyLiveChanged(roomID, fp)
+		clearFP = fp
 	} else if opts.startToken != "" && opts.startToken != prevStartToken {
 		s.releaseLiveStart(fp)
 	}
-	s.Mesh.SyncKeys(roomID)
+	s.Mesh.SyncKeysWithLive(roomID, clearFP)
 	s.LivePush.Schedule(roomID)
 	return 0
 }

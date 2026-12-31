@@ -628,8 +628,7 @@ func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
 	if err := regA.PutPushEndpoint(ep); err != nil {
 		t.Fatal(err)
 	}
-	edgeA.NotifyLiveChanged(f.room, app.Fingerprint())
-	edgeA.SyncKeys(f.room)
+	edgeA.SyncKeysWithLive(f.room, app.Fingerprint())
 
 	select {
 	case got := <-spy.cleared:

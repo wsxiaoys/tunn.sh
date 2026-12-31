@@ -2206,3 +2206,290 @@ func TestLocalForeignExpiredNodePruneOnCreateAndCrossRoomMutations(t *testing.T)
 		loc.mu.Unlock()
 	})
 }
+
+func TestDualRoleAtomicNameSyncAndSuffixOnClash(t *testing.T) {
+	t.Parallel()
+	t.Run("local", func(t *testing.T) {
+		t.Parallel()
+		testDualRoleAtomicNameSyncAndSuffixOnClash(t, memStore(t))
+	})
+	t.Run("redis", func(t *testing.T) {
+		t.Parallel()
+		_, s := newRedis(t)
+		testDualRoleAtomicNameSyncAndSuffixOnClash(t, s)
+	})
+}
+
+func testDualRoleAtomicNameSyncAndSuffixOnClash(t *testing.T, s Store) {
+	t.Helper()
+	owner, nodeA, nodeB, peer := newKey(t), newKey(t), newKey(t), newKey(t)
+	room, err := s.CreateRoomWithName(owner, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddNode(room.ID, peer, "taken"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. AddDevice on existing node key with explicit name atomically syncs both
+	// Device and Node in a single revision bump; taken name returns ErrNameTaken
+	// without mutating either entry.
+	if _, err := s.AddNode(room.ID, nodeA, "gpu-old"); err != nil {
+		t.Fatal(err)
+	}
+	rBefore, _, _ := s.Room(room.ID)
+	if _, err := s.AddDevice(room.ID, nodeA, "taken"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("AddDevice(taken) = %v, want ErrNameTaken", err)
+	}
+	if rAfterErr, _, _ := s.Room(room.ID); rAfterErr.Rev != rBefore.Rev {
+		t.Fatalf("Rev bumped on ErrNameTaken: %d -> %d", rBefore.Rev, rAfterErr.Rev)
+	}
+	dev, err := s.AddDevice(room.ID, nodeA, "laptop")
+	if err != nil || dev.Name != "laptop" {
+		t.Fatalf("AddDevice(explicit rename) = (%+v, %v)", dev, err)
+	}
+	rAfter, _, _ := s.Room(room.ID)
+	if rAfter.Rev != rBefore.Rev+1 {
+		t.Fatalf("Rev after dual-role AddDevice = %d, want %d", rAfter.Rev, rBefore.Rev+1)
+	}
+	res, ok, err := s.Lookup(nodeA)
+	if err != nil || !ok || !res.IsDevice() || !res.IsNode() || res.Device.Name != "laptop" || res.Node.Name != "laptop" {
+		t.Fatalf("Lookup(nodeA) after AddDevice = (%+v, %v, %v), want both named laptop", res, ok, err)
+	}
+
+	// 2. EnrollDevice (suffixOnClash=true) on existing node key MUST reuse the
+	// existing node name rather than overwriting it with "device" or a label.
+	if _, err := s.AddNode(room.ID, nodeB, "workstation"); err != nil {
+		t.Fatal(err)
+	}
+	enrolledDev, err := s.EnrollDevice(room.ID, nodeB, "")
+	if err != nil || enrolledDev.Name != "workstation" {
+		t.Fatalf("EnrollDevice(existing node, empty label) = (%+v, %v), want name=workstation", enrolledDev, err)
+	}
+	res, ok, err = s.Lookup(nodeB)
+	if err != nil || !ok || !res.IsDevice() || !res.IsNode() || res.Device.Name != "workstation" || res.Node.Name != "workstation" {
+		t.Fatalf("Lookup(nodeB) after EnrollDevice = (%+v, %v, %v), want both named workstation", res, ok, err)
+	}
+
+	// 3. AddNode on existing device key with explicit name atomically syncs both
+	// Node and Device in one revision bump; taken name fails cleanly.
+	rBefore, _, _ = s.Room(room.ID)
+	if _, err := s.AddNode(room.ID, owner, "taken"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("AddNode(taken) = %v, want ErrNameTaken", err)
+	}
+	if rAfterErr, _, _ := s.Room(room.ID); rAfterErr.Rev != rBefore.Rev {
+		t.Fatalf("Rev bumped on AddNode ErrNameTaken: %d -> %d", rBefore.Rev, rAfterErr.Rev)
+	}
+	nd, err := s.AddNode(room.ID, owner, "owner-box")
+	if err != nil || nd.Name != "owner-box" {
+		t.Fatalf("AddNode(explicit rename) = (%+v, %v)", nd, err)
+	}
+	rAfter, _, _ = s.Room(room.ID)
+	if rAfter.Rev != rBefore.Rev+1 {
+		t.Fatalf("Rev after dual-role AddNode = %d, want %d", rAfter.Rev, rBefore.Rev+1)
+	}
+	res, ok, err = s.Lookup(owner)
+	if err != nil || !ok || !res.IsDevice() || !res.IsNode() || res.Device.Name != "owner-box" || res.Node.Name != "owner-box" {
+		t.Fatalf("Lookup(owner) after AddNode = (%+v, %v, %v), want both named owner-box", res, ok, err)
+	}
+
+	// 4. EnrollNode with SuffixOnClash=true on existing device key MUST reuse the
+	// existing device name instead of overwriting it.
+	devOnly := newKey(t)
+	if _, err := s.AddDevice(room.ID, devOnly, "ipad-pro"); err != nil {
+		t.Fatal(err)
+	}
+	enrRes, err := s.EnrollNode(room.ID, devOnly, EnrollNodeOptions{
+		Name:          "different-label",
+		SuffixOnClash: true,
+	})
+	if err != nil || enrRes.Node.Name != "ipad-pro" {
+		t.Fatalf("EnrollNode(SuffixOnClash=true on existing device) = (%+v, %v), want name=ipad-pro", enrRes, err)
+	}
+	res, ok, err = s.Lookup(devOnly)
+	if err != nil || !ok || !res.IsDevice() || !res.IsNode() || res.Device.Name != "ipad-pro" || res.Node.Name != "ipad-pro" {
+		t.Fatalf("Lookup(devOnly) after EnrollNode = (%+v, %v, %v), want both named ipad-pro", res, ok, err)
+	}
+}
+
+func TestRenameNoOpAndLegacySplitHealing(t *testing.T) {
+	t.Parallel()
+	checkNoOps := func(t *testing.T, s Store) {
+		t.Helper()
+		owner, box := newKey(t), newKey(t)
+		room, err := s.CreateRoomWithName(owner, "admin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddNode(room.ID, owner, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddNode(room.ID, box, "gpu"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Missing member with name == newName returns ErrNoMember.
+		if _, err := s.RenameDevice(room.ID, "ghost", "ghost"); !errors.Is(err, ErrNoMember) {
+			t.Fatalf("RenameDevice(missing, same) = %v, want ErrNoMember", err)
+		}
+		if _, err := s.UpdateNode(room.ID, "ghost", "ghost"); !errors.Is(err, ErrNoMember) {
+			t.Fatalf("UpdateNode(missing, same) = %v, want ErrNoMember", err)
+		}
+
+		// Same-name rename on aligned dual-role and single-role entries is a no-op
+		// that does not bump Room.Rev.
+		rBefore, _, _ := s.Room(room.ID)
+		if d, err := s.RenameDevice(room.ID, "admin", "admin"); err != nil || d.Name != "admin" {
+			t.Fatalf("RenameDevice(no-op) = (%+v, %v)", d, err)
+		}
+		if n, err := s.UpdateNode(room.ID, "admin", "admin"); err != nil || n.Name != "admin" {
+			t.Fatalf("UpdateNode(dual no-op) = (%+v, %v)", n, err)
+		}
+		if n, err := s.UpdateNode(room.ID, "gpu", "gpu"); err != nil || n.Name != "gpu" {
+			t.Fatalf("UpdateNode(single no-op) = (%+v, %v)", n, err)
+		}
+		if rAfter, _, _ := s.Room(room.ID); rAfter.Rev != rBefore.Rev {
+			t.Fatalf("Room.Rev bumped on no-op rename: %d -> %d", rBefore.Rev, rAfter.Rev)
+		}
+	}
+	t.Run("local", func(t *testing.T) { t.Parallel(); checkNoOps(t, memStore(t)) })
+	t.Run("redis", func(t *testing.T) { t.Parallel(); _, s := newRedis(t); checkNoOps(t, s) })
+
+	// Legacy split room on disk (same key with Device.Name != Node.Name):
+	// RenameDevice(room, devName, devName) and UpdateNode(room, nodeName, nodeName)
+	// MUST heal the split and bump Room.Rev rather than treating it as a no-op.
+	t.Run("legacy_split_healing", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		k1, k2 := newKey(t), newKey(t)
+		raw := `{"id":"split-room-01","rev":3,"devices":[{"name":"dev-a","key":"` + k1 + `"},{"name":"dev-b","key":"` + k2 + `"}],"nodes":[{"name":"node-a","key":"` + k1 + `"},{"name":"node-b","key":"` + k2 + `"}]}`
+		if err := os.WriteFile(filepath.Join(dir, RoomFile("split-room-01")), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Heal k1 via RenameDevice(dev-a -> dev-a).
+		if _, err := s.RenameDevice("split-room-01", "dev-a", "dev-a"); err != nil {
+			t.Fatalf("RenameDevice heal: %v", err)
+		}
+		r, _, _ := s.Room("split-room-01")
+		if r.Rev != 4 {
+			t.Fatalf("Rev after RenameDevice heal = %d, want 4", r.Rev)
+		}
+		if res, ok, _ := s.Lookup(k1); !ok || res.Device.Name != "dev-a" || res.Node.Name != "dev-a" {
+			t.Fatalf("k1 after RenameDevice heal = %+v", res)
+		}
+
+		// Heal k2 via UpdateNode(node-b -> node-b).
+		if _, err := s.UpdateNode("split-room-01", "node-b", "node-b"); err != nil {
+			t.Fatalf("UpdateNode heal: %v", err)
+		}
+		r, _, _ = s.Room("split-room-01")
+		if r.Rev != 5 {
+			t.Fatalf("Rev after UpdateNode heal = %d, want 5", r.Rev)
+		}
+		if res, ok, _ := s.Lookup(k2); !ok || res.Device.Name != "node-b" || res.Node.Name != "node-b" {
+			t.Fatalf("k2 after UpdateNode heal = %+v", res)
+		}
+	})
+}
+
+func TestNodeMutationsCloneExpiresAt(t *testing.T) {
+	t.Parallel()
+	s := memStore(t)
+	owner, k1, k2 := newKey(t), newKey(t), newKey(t)
+	room, err := s.CreateRoomWithName(owner, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origExp := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+	poison := origExp.Add(48 * time.Hour)
+
+	if _, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{
+		Name:      "ephemeral",
+		ExpiresAt: &origExp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertIntact := func(step string, got Node) {
+		t.Helper()
+		if got.ExpiresAt == nil || !got.ExpiresAt.Equal(origExp) {
+			t.Fatalf("%s: returned ExpiresAt = %v, want %v", step, got.ExpiresAt, origExp)
+		}
+		*got.ExpiresAt = poison
+		r, ok, err := s.Room(room.ID)
+		if err != nil || !ok {
+			t.Fatalf("%s: Room = (%v, %v)", step, ok, err)
+		}
+		stored, found := r.Node(got.Name)
+		if !found || stored.ExpiresAt == nil || !stored.ExpiresAt.Equal(origExp) {
+			t.Fatalf("%s: mutating returned ExpiresAt aliased stored node: got %v, want %v", step, stored.ExpiresAt, origExp)
+		}
+	}
+
+	// UpdateNode (no-op and changed)
+	n, err := s.UpdateNode(room.ID, "ephemeral", "ephemeral")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntact("UpdateNode(no-op)", n)
+	n, err = s.UpdateNode(room.ID, "ephemeral", "eph-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntact("UpdateNode(changed)", n)
+
+	// EditNode (no-op and changed)
+	same := "eph-1"
+	er, err := s.EditNode(room.ID, "eph-1", EditNodeOptions{NewName: &same})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntact("EditNode(no-op)", er.Node)
+	renamed := "eph-2"
+	er, err = s.EditNode(room.ID, "eph-1", EditNodeOptions{NewName: &renamed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntact("EditNode(changed)", er.Node)
+
+	// SetNodeRestricted (no-op and changed)
+	n, err = s.SetNodeRestricted(room.ID, "eph-2", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntact("SetNodeRestricted(no-op)", n)
+	n, err = s.SetNodeRestricted(room.ID, "eph-2", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntact("SetNodeRestricted(changed)", n)
+
+	// SetNodeHostKey (no-op and changed)
+	n, err = s.SetNodeHostKey(room.ID, k1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntact("SetNodeHostKey(no-op)", n)
+	n, err = s.SetNodeHostKey(room.ID, k1, "ssh-ed25519 AAAA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntact("SetNodeHostKey(changed)", n)
+
+	// RotateNodeKey (no-op and changed)
+	n, err = s.RotateNodeKey(room.ID, k1, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntact("RotateNodeKey(no-op)", n)
+	n, err = s.RotateNodeKey(room.ID, k1, k2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntact("RotateNodeKey(changed)", n)
+}
