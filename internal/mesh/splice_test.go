@@ -333,7 +333,11 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	if _, err := b.m.AddDevice(f.room, ops, "ops"); err != nil {
 		t.Fatal(err)
 	}
-	connectLeased(t, b.m, key)
+	n := connectLeased(t, b.m, key)
+	nodeStreams(n, func(_ string, st net.Conn) {
+		_, _ = io.Copy(io.Discard, st)
+		st.Close()
+	})
 	tg, err := a.m.Resolve(ops, "gpu.tunn")
 	if err != nil {
 		t.Fatal(err)
@@ -872,7 +876,10 @@ func TestSpliceTooManyStreamsPropagatesWithoutEvictingLease(t *testing.T) {
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key := f.addNode(t, b.m, "gpu")
 	n := connectLeased(t, b.m, key)
+	var activeNodeStreams atomic.Int64
 	nodeStreams(n, func(_ string, conn net.Conn) {
+		activeNodeStreams.Add(1)
+		defer activeNodeStreams.Add(-1)
 		_, _ = io.Copy(io.Discard, conn)
 		conn.Close()
 	})
@@ -896,6 +903,15 @@ func TestSpliceTooManyStreamsPropagatesWithoutEvictingLease(t *testing.T) {
 				s.Close()
 			}
 		}
+		// Drain all spliced relays and fake-node stream handlers before
+		// t.Cleanup closes n.sess and the inter-edge yamux sessions. Closing a
+		// hashicorp/yamux v0.1.2 Session while dozens of goroutines remain
+		// blocked in Stream.Read triggers a CPU busy-spin livelock between
+		// shutdownCh and stream.forceClose (session.go:287 vs stream.go:147)
+		// that can starve parallel -race tests past interedge.OpenTimeout.
+		waitForTimeout(5*time.Second, func() bool {
+			return b.m.LiveStreams().Total() == 0 && activeNodeStreams.Load() == 0
+		})
 	}()
 
 	if _, err := a.m.Open(context.Background(), tg, proto.StreamSSH); !errors.Is(err, ErrTooManyStreams) {
