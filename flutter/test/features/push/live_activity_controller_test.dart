@@ -8,6 +8,7 @@ import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
+import 'package:tunn_app/features/push/domain/live_activity_preferences.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -67,6 +68,48 @@ NativePushRelayClient _relayClient({
         return '{"ok":true,"stdout":""}';
       },
 );
+
+class _GatedLiveActivityPreferences implements LiveActivityPreferences {
+  _GatedLiveActivityPreferences(this._inner, {this.clearGate});
+
+  final LiveActivityPreferences _inner;
+  Completer<void>? clearGate;
+
+  @override
+  Future<bool> readEnabled() => _inner.readEnabled();
+
+  @override
+  Future<void> writeEnabled(bool enabled) => _inner.writeEnabled(enabled);
+
+  @override
+  Future<void> clear() async {
+    final gate = clearGate;
+    if (gate != null) {
+      clearGate = null;
+      await gate.future;
+    }
+    await _inner.clear();
+  }
+}
+
+class _GatedEndLiveActivityPushService extends FakePushService {
+  _GatedEndLiveActivityPushService({
+    super.status,
+    this.endGate,
+  });
+
+  Completer<void>? endGate;
+
+  @override
+  Future<void> endLiveActivity({bool dismissImmediately = false}) async {
+    final gate = endGate;
+    if (gate != null) {
+      endGate = null;
+      await gate.future;
+    }
+    await super.endLiveActivity(dismissImmediately: dismissImmediately);
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -1603,6 +1646,101 @@ void main() {
           ]);
           expect(serialController.isEnabled, isFalse);
           expect(serialController.isUpdating, isFalse);
+        }
+      },
+    );
+
+    test(
+      'handleClearIdentity enqueues push live --enabled=false ahead of a new room enable while local cleanup is still pending',
+      () async {
+        for (final pendingStep in ['preferences.clear', 'endLiveActivity']) {
+          final events = <String>[];
+          var inFlight = 0;
+          var maxConcurrent = 0;
+          final disableGate = Completer<void>();
+          final localCleanupGate = Completer<void>();
+
+          final serialRelayClient = _relayClient(
+            onCmd: (cmd) async {
+              final isDisable = cmd.contains('--enabled=false');
+              final label = isDisable ? 'disable' : 'enable';
+              inFlight += 1;
+              if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+              events.add('$label:start');
+              try {
+                if (isDisable) {
+                  await disableGate.future;
+                }
+              } finally {
+                events.add('$label:end');
+                inFlight -= 1;
+              }
+            },
+          );
+
+          final localKv = MemoryKvStore();
+          final localPrefs = _GatedLiveActivityPreferences(
+            KvLiveActivityPreferences(localKv),
+            clearGate: pendingStep == 'preferences.clear'
+                ? localCleanupGate
+                : null,
+          );
+          final localPushService = _GatedEndLiveActivityPushService(
+            status: const PushStatus(
+              status: PushAuthorizationStatus.authorized,
+              env: 'sandbox',
+            ),
+            endGate: pendingStep == 'endLiveActivity' ? localCleanupGate : null,
+          );
+          addTearDown(localPushService.dispose);
+
+          final serialController = LiveActivityController(
+            pushService: localPushService,
+            relayClient: serialRelayClient,
+            roomController: roomController,
+            preferences: localPrefs,
+          );
+          addTearDown(serialController.dispose);
+
+          await roomController.init();
+          await serialController.load();
+
+          // Start unpair cleanup; local cleanup suspends at `pendingStep`,
+          // yet the outgoing room's `enabled=false` RPC must already be
+          // enqueued synchronously on `_relayRpcTail`.
+          final clearFuture = serialController.handleClearIdentity(
+            identity,
+            repo.relay,
+          );
+          await Future<void>.delayed(Duration.zero);
+          expect(
+            events,
+            ['disable:start'],
+            reason: 'disable RPC must start while $pendingStep is pending',
+          );
+
+          // While local cleanup AND the old disable RPC are still pending, the
+          // new room enables Live Activity. Its `enabled=true` RPC must queue
+          // strictly behind the old room's `enabled=false`.
+          final enableFuture = serialController.setEnabled(true);
+          await Future<void>.delayed(Duration.zero);
+          expect(events, ['disable:start']);
+          expect(maxConcurrent, 1);
+
+          disableGate.complete();
+          localCleanupGate.complete();
+          await Future.wait([clearFuture, enableFuture]);
+
+          expect(maxConcurrent, 1);
+          expect(
+            events,
+            ['disable:start', 'disable:end', 'enable:start', 'enable:end'],
+            reason:
+                'old disable must finish strictly before new enable ($pendingStep)',
+          );
+          expect(serialController.isEnabled, isTrue);
+          expect(serialController.isUpdating, isFalse);
+          expect(localPushService.liveActivityEnabledCalls.last, isTrue);
         }
       },
     );

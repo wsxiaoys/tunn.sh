@@ -1,8 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_dependencies.dart';
 import 'package:tunn_app/app/app_route_state.dart';
@@ -12,17 +13,27 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
+import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
+import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
+import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/domain/compose_draft_repository.dart';
+import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../support/core_doubles.dart';
 import '../support/mock_room_management_service.dart';
+import '../support/push_doubles.dart';
 import '../support/room_doubles.dart';
 import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
+import '../support/test_ssh_key.dart';
 import '../support/vpn_doubles.dart';
 
 class _FakeConnectivity implements NetworkConnectivity {
@@ -34,6 +45,78 @@ class _FakeConnectivity implements NetworkConnectivity {
   void emitChange() => _controller.add(null);
 
   Future<void> close() => _controller.close();
+}
+
+String _sampleEd25519HostKey(int fillByte) {
+  final wire = BytesBuilder()
+    ..add([0, 0, 0, 11])
+    ..add(ascii.encode('ssh-ed25519'))
+    ..add([0, 0, 0, 32])
+    ..add(List<int>.filled(32, fillByte));
+  return 'ssh-ed25519 ${base64Encode(wire.toBytes())}';
+}
+
+RoomIdentity _makeEd25519Identity() {
+  final generated = const TestSshKeyService().generateEd25519(
+    comment: 'tunn-ios',
+  );
+  return RoomIdentity(
+    privateKeyPem: generated.privateKeyPem,
+    publicKeyOpenSsh: generated.details.publicKeyOpenSsh,
+    fingerprintSha256: generated.details.fingerprintSha256,
+    comment: generated.details.comment,
+  );
+}
+
+class _RecordingPushService extends FakePushService {
+  _RecordingPushService({
+    super.status,
+    this.onClearKeychain,
+  });
+
+  final Future<bool> Function()? onClearKeychain;
+  final List<String> keychainEvents = <String>[];
+
+  @override
+  Future<bool> syncSharedPushKeychain({
+    required String x25519PrivHex,
+    required String roomId,
+    required Map<String, String> nodes,
+    String? hwKeyId,
+  }) async {
+    keychainEvents.add('sync:$roomId');
+    return super.syncSharedPushKeychain(
+      x25519PrivHex: x25519PrivHex,
+      roomId: roomId,
+      nodes: nodes,
+      hwKeyId: hwKeyId,
+    );
+  }
+
+  @override
+  Future<bool> clearSharedPushKeychain() async {
+    keychainEvents.add('clear');
+    final handler = onClearKeychain;
+    if (handler != null) {
+      return handler();
+    }
+    return super.clearSharedPushKeychain();
+  }
+}
+
+class _FailingDraftRepository implements ComposeDraftRepository {
+  _FailingDraftRepository(this.error);
+
+  final Object error;
+
+  @override
+  Future<Map<String, String>> load() async => const <String, String>{};
+
+  @override
+  Future<void> save(Map<String, String> drafts) async {}
+
+  @override
+  Future<void> clear() => Future<void>.error(error);
 }
 
 void main() {
@@ -272,6 +355,250 @@ void main() {
         });
         expect(afterReply, isNull);
         expect(deps.dispose, returnsNormally);
+      },
+    );
+
+    test(
+      'clearIdentityCleanup starts cleanup concurrently so hanging Live Activity disable never wipes a newly paired room push keychain or token',
+      () async {
+        final identity = _makeEd25519Identity();
+        final roomA = RoomInfo(
+          room: 'room-a',
+          self: 'phone',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              hostKey: _sampleEd25519HostKey(0xaa),
+            ),
+          ],
+        );
+        final roomB = RoomInfo(
+          room: 'room-b',
+          self: 'phone',
+          nodes: [
+            RoomNode(
+              name: 'workstation-b',
+              status: NodeStatus.online,
+              hostKey: _sampleEd25519HostKey(0xbb),
+            ),
+          ],
+        );
+
+        final repo = InMemoryRoomRepository(identity: identity, paired: true);
+        final roomClient = FakeRoomClient(info: roomA);
+        final roomController = RoomController(
+          repo,
+          roomClient,
+          agentsDecoder: const FakeRoomAgentsDecoder(),
+        );
+        final composeDraftStore = ComposeDraftStore();
+        composeDraftStore.setDraft('workstation-a:tab-1', 'stale draft');
+
+        final pushService = _RecordingPushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.authorized,
+            env: 'sandbox',
+            token: 'deadbeef01234567',
+          ),
+        );
+
+        final relayEvents = <String>[];
+        final liveDisableGate = Completer<void>();
+        final relayClient = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                if (cmd.startsWith('push register')) {
+                  relayEvents.add('register');
+                } else if (cmd == 'push unregister') {
+                  relayEvents.add('unregister');
+                } else if (cmd.startsWith('push live --enabled=false')) {
+                  relayEvents.add('live:disable:start');
+                  await liveDisableGate.future;
+                  relayEvents.add('live:disable:end');
+                } else {
+                  relayEvents.add(cmd);
+                }
+                return '{"ok":true,"stdout":""}';
+              },
+        );
+
+        final pushController = PushController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+          agentsDecoder: const FakeRoomAgentsDecoder(),
+        );
+        final liveActivityController = LiveActivityController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
+        );
+        roomController.setOnUnpair(
+          (outgoingIdentity, outgoingRelay) =>
+              AppDependencies.clearIdentityCleanup(
+                composeDraftStore: composeDraftStore,
+                liveActivityController: liveActivityController,
+                pushController: pushController,
+                identity: outgoingIdentity,
+                relay: outgoingRelay,
+              ),
+        );
+        addTearDown(() {
+          liveActivityController.dispose();
+          pushController.dispose();
+          roomController.dispose();
+          composeDraftStore.dispose();
+          pushService.dispose();
+        });
+
+        pushController.start();
+        await roomController.init();
+        await liveActivityController.load();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(liveActivityController.isEnabled, isFalse);
+        expect(pushService.keychainEvents, ['sync:room-a']);
+        expect(relayEvents, ['register']);
+
+        // Disconnect from Room A; Live Activity relay disable hangs on the
+        // unreachable/slow relay, while push cleanup must have already enqueued
+        // synchronously before disconnect() yields.
+        await roomController.disconnect();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(composeDraftStore.drafts, isEmpty);
+        expect(relayEvents, contains('live:disable:start'));
+        expect(relayEvents, isNot(contains('live:disable:end')));
+
+        // Immediately pair/connect to Room B reusing the same SSH identity
+        // while the old Live Activity disable RPC is still in flight.
+        roomClient.info = roomB;
+        await roomController.connect();
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(roomController.status, RoomStatus.ready);
+        expect(roomController.room?.room, 'room-b');
+        expect(pushService.keychainEvents, [
+          'sync:room-a',
+          'clear',
+          'sync:room-b',
+        ]);
+        expect(
+          relayEvents.where((e) => e == 'register' || e == 'unregister'),
+          ['register', 'unregister', 'register'],
+        );
+
+        // Now the hanging Live Activity RPC finally settles; Room B's shared
+        // push keychain and relay push registration must remain intact.
+        liveDisableGate.complete();
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(relayEvents, contains('live:disable:end'));
+        expect(pushService.keychainEvents, [
+          'sync:room-a',
+          'clear',
+          'sync:room-b',
+        ]);
+        expect(
+          relayEvents.where((e) => e == 'register' || e == 'unregister'),
+          ['register', 'unregister', 'register'],
+        );
+      },
+    );
+
+    test(
+      'clearIdentityCleanup waits for all cleanup futures to settle without unhandled async errors when one fails',
+      () async {
+        final identity = _makeEd25519Identity();
+        final repo = InMemoryRoomRepository(identity: identity, paired: true);
+        final roomController = RoomController(
+          repo,
+          FakeRoomClient(
+            info: const RoomInfo(room: 'room-a', self: 'phone', nodes: []),
+          ),
+        );
+        final composeDraftStore = ComposeDraftStore(
+          repository: _FailingDraftRepository(StateError('draft clear failed')),
+        );
+
+        final pushClearGate = Completer<bool>();
+        final liveDisableGate = Completer<void>();
+        final pushService = _RecordingPushService(
+          onClearKeychain: () => pushClearGate.future,
+        );
+        final relayClient = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                if (cmd.startsWith('push live --enabled=false')) {
+                  await liveDisableGate.future;
+                }
+                return '{"ok":true,"stdout":""}';
+              },
+        );
+        final pushController = PushController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+        );
+        final liveActivityController = LiveActivityController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
+        );
+        addTearDown(() {
+          liveActivityController.dispose();
+          pushController.dispose();
+          roomController.dispose();
+          composeDraftStore.dispose();
+          pushService.dispose();
+        });
+
+        var settled = false;
+        Object? caughtError;
+        final cleanupFuture = AppDependencies.clearIdentityCleanup(
+          composeDraftStore: composeDraftStore,
+          liveActivityController: liveActivityController,
+          pushController: pushController,
+          identity: identity,
+          relay: repo.relay,
+        ).then<void>(
+          (_) {
+            settled = true;
+          },
+          onError: (Object error, StackTrace _) {
+            settled = true;
+            caughtError = error;
+          },
+        );
+
+        // Even though composeDraftStore.clear() rejected immediately, cleanup
+        // must wait until both liveActivityController and pushController settle.
+        await Future<void>.delayed(Duration.zero);
+        expect(settled, isFalse);
+
+        pushClearGate.complete(true);
+        await Future<void>.delayed(Duration.zero);
+        expect(settled, isFalse);
+
+        liveDisableGate.complete();
+        await cleanupFuture;
+        expect(settled, isTrue);
+        expect(caughtError, isA<StateError>());
       },
     );
   });
