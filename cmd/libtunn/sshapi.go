@@ -357,6 +357,7 @@ type sshSession struct {
 	mu       sync.Mutex
 	closed   bool
 	client   *ssh.Client
+	rawConn  net.Conn
 	pty      *ssh.Session
 	cleanups map[uint64]func()
 	cleanSeq uint64
@@ -699,6 +700,7 @@ func (s *sshSession) run(p sshRunParams) {
 	s.mu.Lock()
 	s.closed = true
 	s.client = nil
+	s.rawConn = nil
 	s.pty = nil
 	s.mu.Unlock()
 
@@ -733,6 +735,14 @@ func (s *sshSession) runLifecycle(dcfg dial.Config, p sshRunParams) error {
 		return &sshTransportError{err: err}
 	}
 	defer func() { _ = rawConn.Close() }()
+
+	s.mu.Lock()
+	if s.closed || s.stopped.Load() {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	s.rawConn = rawConn
+	s.mu.Unlock()
 
 	if s.mode == sshModeProbe {
 		stopLifetime := context.AfterFunc(s.ctx, func() { _ = rawConn.Close() })
@@ -869,7 +879,13 @@ func (s *sshSession) runTerminal(
 		}
 		return err
 	}
-	defer func() { _ = ptySess.Close() }()
+	// Close sshClient and rawConn before ptySess so a stalled transport write
+	// holding x/crypto/ssh handshakeTransport.mu cannot deadlock ptySess.Close().
+	defer func() {
+		_ = sshClient.Close()
+		_ = rawConn.Close()
+		_ = ptySess.Close()
+	}()
 
 	initialTabAccepted, err := applyTerminalSessionEnv(ptySess, p.initialTab, p.keepSize)
 	if err != nil {
@@ -915,10 +931,15 @@ func (s *sshSession) runTerminal(
 		return &sshTransportError{err: err}
 	}
 
+	// Close sshClient and rawConn first to unblock any stalled write holding
+	// handshakeTransport.mu before closing ptySess and child channels. Never
+	// call stdinPipe.Close() here (x/crypto/ssh mutates channel.sentEOF
+	// unsynchronized against concurrent writes; stdinDone owns stdinPipe.Close).
 	stopLifetime := context.AfterFunc(s.ctx, func() {
-		_ = ptySess.Close()
 		_ = sshClient.Close()
 		_ = rawConn.Close()
+		_ = ptySess.Close()
+		s.runCleanups()
 	})
 	defer stopLifetime()
 	if !stopConnect() {
@@ -1003,6 +1024,10 @@ func (s *sshSession) runTerminal(
 	close(ptyDone)
 	<-stdoutDone
 	<-stderrDone
+	_ = sshClient.Close()
+	_ = rawConn.Close()
+	_ = ptySess.Close()
+	s.runCleanups()
 	<-stdinDone
 	<-resizeDone
 
@@ -1186,17 +1211,25 @@ func sshClose(id uint64) {
 		_ = sess.stdin.Close()
 	}
 	go func() {
-		sess.runCleanups()
 		sess.mu.Lock()
-		pty := sess.pty
 		cl := sess.client
+		rawConn := sess.rawConn
+		pty := sess.pty
 		sess.mu.Unlock()
-		if pty != nil {
-			_ = pty.Close()
-		}
+		// Close sshClient and rawConn first to unblock any stalled transport
+		// write holding x/crypto/ssh handshakeTransport.mu, then close pty and
+		// run child cleanups so sftpHandles/sshCtrls unregister and emit closed
+		// events promptly without deadlocking. Never close pty stdinPipe here.
 		if cl != nil {
 			_ = cl.Close()
 		}
+		if rawConn != nil {
+			_ = rawConn.Close()
+		}
+		if pty != nil {
+			_ = pty.Close()
+		}
+		sess.runCleanups()
 	}()
 }
 

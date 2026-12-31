@@ -1119,3 +1119,382 @@ type staticFileInfoWithSys struct {
 }
 
 func (f staticFileInfoWithSys) Sys() any { return f.sys }
+
+type slowClosingReaderAt struct {
+	data       []byte
+	chunkDelay time.Duration
+	reads      atomic.Int32
+	closedCh   chan struct{}
+	closeOnce  sync.Once
+}
+
+func (r *slowClosingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off >= int64(len(r.data)) {
+		return 0, io.EOF
+	}
+	count := r.reads.Add(1)
+	if count > 1 && r.chunkDelay > 0 {
+		time.Sleep(r.chunkDelay)
+	}
+	n := copy(p, r.data[off:])
+	if off+int64(n) >= int64(len(r.data)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (r *slowClosingReaderAt) Close() error {
+	r.closeOnce.Do(func() {
+		if r.closedCh != nil {
+			close(r.closedCh)
+		}
+	})
+	return nil
+}
+
+// TestSFTPOpTimeoutAndSharedTerminalIsolation verifies that sshSftpOp enforces
+// both explicit timeout_ms and default timeouts, rejects negative timeout_ms,
+// returns code="timeout" promptly, and leaves the parent terminal session
+// completely healthy.
+func TestSFTPOpTimeoutAndSharedTerminalIsolation(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+	keyPEM, _ := testKeyPEM(t)
+
+	statStarted := make(chan struct{}, 8)
+	releaseStat := make(chan struct{})
+	t.Cleanup(func() { close(releaseStat) })
+
+	srv := newFakeSFTPSSHServer(t, t.TempDir(), parsePublicKeyFromPEM(t, keyPEM))
+	handler := &customSFTPHandler{
+		statFn: func(p string) (os.FileInfo, error) {
+			if p == "/hung" {
+				select {
+				case statStarted <- struct{}{}:
+				default:
+				}
+				<-releaseStat
+				return staticFileInfo{name: "hung", size: 1, mode: 0o644}, nil
+			}
+			return staticFileInfo{name: sftpBaseName(p), size: 7, mode: 0o644}, nil
+		},
+	}
+	srv.handlers = &sftp.Handlers{
+		FileGet:  handler,
+		FilePut:  handler,
+		FileCmd:  handler,
+		FileList: handler,
+	}
+
+	sessID, termEv, _ := connectTestSFTPSession(t, srv, keyPEM, sshModeTerminal)
+	sftpID := decodeSftpID(t, decodeReply(t, sshSftpOpen(sessID)))
+	defer sshSftpClose(sftpID)
+
+	// Negative timeout_ms fails validation synchronously.
+	badRep := decodeReply(t, sshSftpOp(sftpID, mustSftpJSON(t, sshSftpOpRequest{
+		Op:        "stat",
+		Path:      "/ok",
+		TimeoutMs: -5,
+	})))
+	if badRep["code"] != sshErrInvalidRequest {
+		t.Fatalf("negative timeout_ms = %v, want code=%s", badRep, sshErrInvalidRequest)
+	}
+
+	// Explicit timeout_ms bounds a hung stat op.
+	start := time.Now()
+	rep := decodeReply(t, sshSftpOp(sftpID, mustSftpJSON(t, sshSftpOpRequest{
+		Op:        "stat",
+		Path:      "/hung",
+		TimeoutMs: 80,
+	})))
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("hung sshSftpOp took %v, want prompt ~80ms timeout", elapsed)
+	}
+	if rep["code"] != sshErrTimeout {
+		t.Fatalf("hung sshSftpOp = %v, want code=%s", rep, sshErrTimeout)
+	}
+	select {
+	case <-statStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server never observed /hung stat request")
+	}
+
+	// Default timeout also bounds ops when timeout_ms is omitted.
+	origDefault := sshSftpOpDefaultTimeout
+	sshSftpOpDefaultTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { sshSftpOpDefaultTimeout = origDefault })
+
+	start = time.Now()
+	repDefault := decodeReply(t, sshSftpOp(sftpID, mustSftpJSON(t, sshSftpOpRequest{
+		Op:   "stat",
+		Path: "/hung",
+	})))
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("default-timeout sshSftpOp took %v, want prompt ~80ms timeout", elapsed)
+	}
+	if repDefault["code"] != sshErrTimeout {
+		t.Fatalf("default-timeout sshSftpOp = %v, want code=%s", repDefault, sshErrTimeout)
+	}
+
+	// Parent terminal PTY remains completely healthy after SFTP op timeouts.
+	if rc := sshWrite(sessID, []byte("terminal-healthy-after-op-timeout\n")); rc != 0 {
+		t.Fatalf("sshWrite on parent terminal = %d, want 0", rc)
+	}
+	termEv.waitFor(t, 2*time.Second, func(_ []sshTestEvent) bool {
+		return bytes.Contains([]byte(termEv.allStdout()), []byte("terminal-healthy-after-op-timeout\n"))
+	})
+}
+
+// TestSFTPOpCloseUnblocksInFlight verifies that sshSftpClose immediately
+// unblocks an in-flight sshSftpOp via h.ctx.Done() with code="session_closed"
+// well before its timeout_ms expires.
+func TestSFTPOpCloseUnblocksInFlight(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+	keyPEM, _ := testKeyPEM(t)
+
+	statStarted := make(chan struct{}, 1)
+	releaseStat := make(chan struct{})
+	t.Cleanup(func() { close(releaseStat) })
+
+	srv := newFakeSFTPSSHServer(t, t.TempDir(), parsePublicKeyFromPEM(t, keyPEM))
+	handler := &customSFTPHandler{
+		statFn: func(p string) (os.FileInfo, error) {
+			select {
+			case statStarted <- struct{}{}:
+			default:
+			}
+			<-releaseStat
+			return staticFileInfo{name: sftpBaseName(p), size: 1, mode: 0o644}, nil
+		},
+	}
+	srv.handlers = &sftp.Handlers{
+		FileGet:  handler,
+		FilePut:  handler,
+		FileCmd:  handler,
+		FileList: handler,
+	}
+
+	sessID, _, _ := connectTestSFTPSession(t, srv, keyPEM, sshModeTerminal)
+	sftpID := decodeSftpID(t, decodeReply(t, sshSftpOpen(sessID)))
+
+	resCh := make(chan map[string]any, 1)
+	go func() {
+		resCh <- decodeReply(t, sshSftpOp(sftpID, mustSftpJSON(t, sshSftpOpRequest{
+			Op:        "stat",
+			Path:      "/hung",
+			TimeoutMs: 15000,
+		})))
+	}()
+
+	select {
+	case <-statStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server to receive stat op")
+	}
+
+	start := time.Now()
+	sshSftpClose(sftpID)
+
+	select {
+	case rep := <-resCh:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("sshSftpOp took %v to unblock after sshSftpClose", elapsed)
+		}
+		if rep["code"] != sshErrSessionClosed {
+			t.Fatalf("in-flight sshSftpOp after sshSftpClose = %v, want code=%s", rep, sshErrSessionClosed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sshSftpOp to unblock on sshSftpClose")
+	}
+}
+
+// TestSFTPOpReadChunkedTimeoutClosesFile verifies chunked op=="read" handles
+// multi-chunk files normally, aborts promptly on timeout without reading the
+// entire file into memory, and closes the remote *sftp.File on abort.
+func TestSFTPOpReadChunkedTimeoutClosesFile(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+	keyPEM, _ := testKeyPEM(t)
+
+	// 1. Happy multi-chunk read (200 KiB > 64 KiB chunk size).
+	rootDir := t.TempDir()
+	bigPayload := bytes.Repeat([]byte("0123456789ABCDEF"), 12*1024+512) // 200 KiB
+	bigPath := filepath.Join(rootDir, "big.bin")
+	if err := os.WriteFile(bigPath, bigPayload, 0o644); err != nil {
+		t.Fatalf("write big.bin: %v", err)
+	}
+	srvFast := newFakeSFTPSSHServer(t, rootDir, parsePublicKeyFromPEM(t, keyPEM))
+	_, _, readyFast := connectTestSFTPSession(t, srvFast, keyPEM, sshModeSFTP)
+	sftpFast := decodeSftpID(t, readyFast)
+
+	okRep := decodeReply(t, sshSftpOp(sftpFast, mustSftpJSON(t, sshSftpOpRequest{
+		Op:   "read",
+		Path: bigPath,
+	})))
+	decoded, err := base64.StdEncoding.DecodeString(okRep["data_b64"].(string))
+	if err != nil || !bytes.Equal(decoded, bigPayload) {
+		t.Fatalf("multi-chunk read mismatch: len=%d err=%v", len(decoded), err)
+	}
+
+	// 2. Slow multi-chunk file aborts on timeout and closes remote *sftp.File.
+	slowData := bytes.Repeat([]byte("Z"), 2*1024*1024) // 2 MiB (32 chunks of 64 KiB)
+	slowReader := &slowClosingReaderAt{
+		data:       slowData,
+		chunkDelay: 45 * time.Millisecond,
+		closedCh:   make(chan struct{}),
+	}
+	srvSlow := newFakeSFTPSSHServer(t, t.TempDir(), parsePublicKeyFromPEM(t, keyPEM))
+	handler := &customSFTPHandler{
+		statFn: func(p string) (os.FileInfo, error) {
+			return staticFileInfo{name: "slow.bin", size: int64(len(slowData)), mode: 0o644}, nil
+		},
+		readFn: func(p string) (io.ReaderAt, error) {
+			return slowReader, nil
+		},
+	}
+	srvSlow.handlers = &sftp.Handlers{
+		FileGet:  handler,
+		FilePut:  handler,
+		FileCmd:  handler,
+		FileList: handler,
+	}
+	_, _, readySlow := connectTestSFTPSession(t, srvSlow, keyPEM, sshModeSFTP)
+	sftpSlow := decodeSftpID(t, readySlow)
+
+	start := time.Now()
+	timeoutRep := decodeReply(t, sshSftpOp(sftpSlow, mustSftpJSON(t, sshSftpOpRequest{
+		Op:        "read",
+		Path:      "/slow.bin",
+		TimeoutMs: 90,
+	})))
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("slow chunked read took %v, want prompt ~90ms timeout", elapsed)
+	}
+	if timeoutRep["code"] != sshErrTimeout {
+		t.Fatalf("slow chunked read = %v, want code=%s", timeoutRep, sshErrTimeout)
+	}
+
+	select {
+	case <-slowReader.closedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for aborted chunked read to close remote *sftp.File")
+	}
+
+	// Confirm the reader stopped early rather than draining all 2 MiB (~64+ 32KiB SFTP packets).
+	if gotReads := slowReader.reads.Load(); gotReads > 16 {
+		t.Fatalf("aborted chunked read issued %d ReadAt calls, expected early stop", gotReads)
+	}
+}
+
+// TestSFTPOpAbandonedCapClosesOnlySFTPHandle verifies that when repeated
+// timed-out sshSftpOp calls reach sshSftpMaxAbandonedOps on one SFTP handle,
+// ONLY that handle's *sftp.Client is closed — unblocking stuck RPCs and
+// rejecting further ops on that handle fast with session_closed — while
+// sibling SFTP handles and the parent terminal PTY remain completely healthy.
+func TestSFTPOpAbandonedCapClosesOnlySFTPHandle(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+	origCap := sshSftpMaxAbandonedOps
+	sshSftpMaxAbandonedOps = 3
+	t.Cleanup(func() { sshSftpMaxAbandonedOps = origCap })
+
+	keyPEM, _ := testKeyPEM(t)
+	releaseHung := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseHung) }) }
+	t.Cleanup(release)
+
+	srv := newFakeSFTPSSHServer(t, t.TempDir(), parsePublicKeyFromPEM(t, keyPEM))
+	handler := &customSFTPHandler{
+		statFn: func(p string) (os.FileInfo, error) {
+			if p == "/hung" {
+				<-releaseHung
+				return staticFileInfo{name: "hung", size: 1, mode: 0o644}, nil
+			}
+			return staticFileInfo{name: sftpBaseName(p), size: 123, mode: 0o644}, nil
+		},
+	}
+	srv.handlers = &sftp.Handlers{
+		FileGet:  handler,
+		FilePut:  handler,
+		FileCmd:  handler,
+		FileList: handler,
+	}
+
+	sessID, termEv, _ := connectTestSFTPSession(t, srv, keyPEM, sshModeTerminal)
+	sftpHung := decodeSftpID(t, decodeReply(t, sshSftpOpen(sessID)))
+	sftpSibling := decodeSftpID(t, decodeReply(t, sshSftpOpen(sessID)))
+	defer sshSftpClose(sftpHung)
+	defer sshSftpClose(sftpSibling)
+
+	sftpMu.Lock()
+	hungHandle := sftpHandles[sftpHung]
+	sftpMu.Unlock()
+	if hungHandle == nil {
+		t.Fatal("expected sftpHung handle in registry")
+	}
+
+	// Trigger 3 consecutive timeouts on sftpHung to hit the abandoned-op cap.
+	for i := 0; i < 3; i++ {
+		rep := decodeReply(t, sshSftpOp(sftpHung, mustSftpJSON(t, sshSftpOpRequest{
+			Op:        "stat",
+			Path:      "/hung",
+			TimeoutMs: 40,
+		})))
+		if rep["code"] != sshErrTimeout {
+			t.Fatalf("timeout #%d = %v, want code=%s", i+1, rep, sshErrTimeout)
+		}
+	}
+
+	// Even while the remote /hung handler is still blocked, closing h.client
+	// must unblock all 3 abandoned client pkg/sftp goroutines (abandonedOps -> 0).
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if hungHandle.isClosed() && hungHandle.abandonedOps.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !hungHandle.isClosed() || hungHandle.abandonedOps.Load() != 0 {
+		t.Fatalf("abandoned handle did not close and unblock stuck ops: closed=%v abandoned=%d",
+			hungHandle.isClosed(), hungHandle.abandonedOps.Load())
+	}
+
+	// Subsequent ops on sftpHung fail immediately with session_closed.
+	fastFail := decodeReply(t, sshSftpOp(sftpHung, mustSftpJSON(t, sshSftpOpRequest{
+		Op:        "stat",
+		Path:      "/ok",
+		TimeoutMs: 5000,
+	})))
+	if fastFail["code"] != sshErrSessionClosed {
+		t.Fatalf("op on abandoned sftpHung = %v, want code=%s", fastFail, sshErrSessionClosed)
+	}
+
+	// Sibling SFTP handle on the same terminal session must remain healthy.
+	sibRep := decodeReply(t, sshSftpOp(sftpSibling, mustSftpJSON(t, sshSftpOpRequest{
+		Op:        "stat",
+		Path:      "/ok",
+		TimeoutMs: 3000,
+	})))
+	entry, ok := sibRep["entry"].(map[string]any)
+	if !ok || entry["size"] != float64(123) {
+		t.Fatalf("sibling sftp handle stat(/ok) = %v, want size=123", sibRep)
+	}
+
+	// Parent terminal PTY must remain completely unaffected.
+	if rc := sshWrite(sessID, []byte("parent-terminal-isolated\n")); rc != 0 {
+		t.Fatalf("sshWrite on parent terminal = %d, want 0", rc)
+	}
+	termEv.waitFor(t, 2*time.Second, func(_ []sshTestEvent) bool {
+		return bytes.Contains([]byte(termEv.allStdout()), []byte("parent-terminal-isolated\n"))
+	})
+
+	// Release the server's blocked /hung handler so RequestServer.Serve's
+	// worker WaitGroup can finish, and confirm ONLY sftpHung closed on the server.
+	release()
+	select {
+	case <-srv.sftpClosedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not observe sftpHung subsystem close")
+	}
+	if got := srv.closedSftp.Load(); got != 1 {
+		t.Fatalf("server closedSftp = %d, want 1 (only sftpHung)", got)
+	}
+}
