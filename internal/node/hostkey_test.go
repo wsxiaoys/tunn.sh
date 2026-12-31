@@ -897,6 +897,94 @@ func TestRunOnceCapturesPermissionDeniedStderr(t *testing.T) {
 	})
 }
 
+// TestSSHPipeConnConcurrentWriteAndClose is a regression test for the
+// x/crypto/ssh channel.sentEOF data race when yamux closes sshPipeConn
+// concurrently with sendLoop writing to ssh.Session.StdinPipe().
+func TestSSHPipeConnConcurrentWriteAndClose(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	addr := startFakeNodeRelaySSH(t, nil, func(_ ssh.PublicKey, _ string, ch ssh.Channel) uint32 {
+		_, _ = io.Copy(io.Discard, ch)
+		return 0
+	}, nil)
+
+	payload := bytes.Repeat([]byte("a"), 1024)
+	for i := 0; i < 16; i++ {
+		client, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+			User:            "tunn",
+			Auth:            []ssh.AuthMethod{ssh.PublicKeys(clientSigner)},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		})
+		if err != nil {
+			t.Fatalf("iter %d: ssh.Dial: %v", i, err)
+		}
+		sshSess, err := client.NewSession()
+		if err != nil {
+			_ = client.Close()
+			t.Fatalf("iter %d: NewSession: %v", i, err)
+		}
+		stdin, err := sshSess.StdinPipe()
+		if err != nil {
+			_ = sshSess.Close()
+			_ = client.Close()
+			t.Fatalf("iter %d: StdinPipe: %v", i, err)
+		}
+		stdout, err := sshSess.StdoutPipe()
+		if err != nil {
+			_ = sshSess.Close()
+			_ = client.Close()
+			t.Fatalf("iter %d: StdoutPipe: %v", i, err)
+		}
+		if err := sshSess.Start("drain"); err != nil {
+			_ = sshSess.Close()
+			_ = client.Close()
+			t.Fatalf("iter %d: Start: %v", i, err)
+		}
+
+		conn := &sshPipeConn{
+			Reader: stdout,
+			Writer: stdin,
+			closeFn: func() error {
+				_ = sshSess.Close()
+				return client.Close()
+			},
+		}
+
+		started := make(chan struct{})
+		writeDone := make(chan error, 1)
+		go func() {
+			var once sync.Once
+			for {
+				_, werr := conn.Write(payload)
+				once.Do(func() { close(started) })
+				if werr != nil {
+					writeDone <- werr
+					return
+				}
+			}
+		}()
+
+		<-started
+		_ = conn.Close()
+
+		select {
+		case werr := <-writeDone:
+			if werr == nil {
+				t.Fatalf("iter %d: writer exited with nil error after Close", i)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d: writer did not unblock after conn.Close()", i)
+		}
+	}
+}
+
 func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 	boolPtr := func(v bool) *bool { return &v }
 
