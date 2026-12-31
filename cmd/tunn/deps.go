@@ -19,6 +19,7 @@ import (
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sysproxy"
+	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
 )
 
@@ -45,6 +46,9 @@ type daemonDeps struct {
 	ExposeStart     exposeStarter
 	ExposeNetmon    func(ctx context.Context) (<-chan netmon.Change, func())
 	NodeStopTimeout time.Duration
+	RefreshInstall  func(cfg node.Config, spec usersvc.Spec)
+	ExecSelf        func(argv0 string, argv []string, envv []string) error
+	ReapChildren    func(timeout time.Duration)
 }
 
 func (d daemonDeps) resolve() daemonDeps {
@@ -143,6 +147,27 @@ func (d daemonDeps) resolve() daemonDeps {
 			d.NodeStopTimeout = def.NodeStopTimeout
 		} else {
 			d.NodeStopTimeout = 5 * time.Second
+		}
+	}
+	if d.RefreshInstall == nil {
+		if def.RefreshInstall != nil {
+			d.RefreshInstall = def.RefreshInstall
+		} else {
+			d.RefreshInstall = node.RefreshInstall
+		}
+	}
+	if d.ExecSelf == nil {
+		if def.ExecSelf != nil {
+			d.ExecSelf = def.ExecSelf
+		} else {
+			d.ExecSelf = node.ExecSelf
+		}
+	}
+	if d.ReapChildren == nil {
+		if def.ReapChildren != nil {
+			d.ReapChildren = def.ReapChildren
+		} else {
+			d.ReapChildren = node.ReapChildren
 		}
 	}
 	return d
@@ -254,6 +279,9 @@ func defaultCLIDeps() cliDeps {
 			LoadPACState:    sysproxy.LoadState,
 			PingRun:         runInProcessPing,
 			NodeStopTimeout: 5 * time.Second,
+			RefreshInstall:  node.RefreshInstall,
+			ExecSelf:        node.ExecSelf,
+			ReapChildren:    node.ReapChildren,
 		},
 		ExitSigner: defaultExitSignerDeps(),
 	}

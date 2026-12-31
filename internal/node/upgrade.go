@@ -410,12 +410,15 @@ func eligible(cfg Config) bool {
 }
 
 // upgradeAvailable reports whether this process should replace itself with the
-// client the server serves: only when we are the update-managed $cache/tunn
-// binary — so any official install (systemd, launchd, the detached fallback,
-// Docker CMD, --foreground) upgrades uniformly, while dev/test/package binaries
-// are left alone — only when the server names a different build, and never when
-// it names the build this node just left (isUpgradeLeft).
+// client the server serves: never in foreground mode (`tunn connect -f`,
+// Docker CMD, or ephemeral CI OIDC runners), only when auto-update is enabled
+// in prefs, only when we are the update-managed $cache/tunn binary (leaving
+// dev/test/package binaries alone), only when the server names a different
+// build, and never when it names the build this node just left (isUpgradeLeft).
 func upgradeAvailable(cfg Config, build string) bool {
+	if cfg.Foreground {
+		return false
+	}
 	p, _ := prefs.Load(cfg.DataDir)
 	return p.AutoUpdate && build != "" && build != cfg.hooks.build() && eligible(cfg) && !isUpgradeLeft(cfg, build)
 }
@@ -618,21 +621,43 @@ func upgrade(ctx context.Context, cfg Config, build string, abort func() bool) e
 	if abort != nil && abort() {
 		return errUpgradeAborted
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Record the build being left before the exec: the new image cannot know
 	// it, and upgradeAvailable uses it to refuse a return to it.
 	recordUpgradeLeftWithLog(cfg.Log, cfg.StateDir, cfg.hooks.build())
-	// Reap the daemon's children before replacing the image: none of them
-	// survives the exec (it closes their descriptors), and a child the new image
-	// has no *exec.Cmd for would stay an unreaped zombie of this pid forever.
-	cfg.hooks.reap()(5 * time.Second)
-	// Refresh the persisted launch contract from the same spec the installer
-	// writes, so the image that comes back is running the verb its own on-disk
-	// unit names. Best effort: the node must upgrade even when the unit cannot be
-	// rewritten.
 	bin := filepath.Join(cfg.CacheDir, selfupdate.BinaryNameFor(goos))
+	if cfg.OnUpgradeReady != nil {
+		return cfg.OnUpgradeReady(bin)
+	}
+	// Fallback for standalone callers without a supervisor handoff: reap tracked
+	// children, refresh the persisted launch unit, and exec in place.
+	cfg.hooks.reap()(5 * time.Second)
 	spec := daemonSpec(cfg, bin)
 	refreshInstall(cfg, spec)
 	return cfg.hooks.exec()(bin, spec.Argv, upgradeEnv(os.Environ(), cfg.DirectPort))
+}
+
+// ReapChildren kills and reaps any outstanding child processes tracked by
+// internal/node (relay ssh, PTY/exec children) up to timeout. Called by the
+// unified daemon supervisor after subsystem teardown and before ExecSelf.
+func ReapChildren(timeout time.Duration) {
+	reapChildren(timeout)
+}
+
+// UpgradeEnv reconciles base with directPort for self-upgrade re-exec: pins
+// TUNN_DIRECT_PORT when directPort > 0 and strips any inherited
+// TUNN_DIRECT_PORT when directPort == 0.
+func UpgradeEnv(base []string, directPort int) []string {
+	return upgradeEnv(base, directPort)
+}
+
+// ExecSelf replaces the current daemon process with argv0/argv/envv using the
+// platform mechanism (syscall.Exec on Unix; Task Scheduler / detached relaunch
+// on Windows).
+func ExecSelf(argv0 string, argv []string, envv []string) error {
+	return defaultExecSelf(argv0, argv, envv)
 }
 
 // upgradeEnv reconciles the inherited process environment for the self-upgrade

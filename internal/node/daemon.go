@@ -404,6 +404,20 @@ func taskXMLIsSystem(path string) bool {
 	return strings.Contains(string(raw), "<BootTrigger>")
 }
 
+// DaemonSpec returns the persisted user-service spec for `tunn _daemon` built
+// from cfg and bin. Callers such as the unified daemon supervisor may append
+// supervisor-specific flags to spec.Argv before calling RefreshInstall/ExecSelf.
+func DaemonSpec(cfg Config, bin string) usersvc.Spec {
+	return daemonSpec(cfg, bin)
+}
+
+// RefreshInstall best-effort rewrites this node's persisted user service unit
+// from spec when the unit on disk has drifted. Called by the unified daemon
+// supervisor after teardown and before ExecSelf.
+func RefreshInstall(cfg Config, spec usersvc.Spec) {
+	refreshInstall(cfg, spec)
+}
+
 // daemonSpec is the user service `tunn connect` installs: `tunn _daemon --relay
 // … [--shell …]` with the installing user's TUNN_SSH / TUNN_CACHE / TUNN_STATE /
 // TUNN_DATA / PATH.
@@ -1117,9 +1131,6 @@ func daemonArgs(cfg Config, bin string) []string {
 	}
 	if cfg.NoMDNS {
 		args = append(args, "--mdns=false")
-	}
-	if len(cfg.ExtraDaemonArgs) > 0 {
-		args = append(args, cfg.ExtraDaemonArgs...)
 	}
 	return args
 }
