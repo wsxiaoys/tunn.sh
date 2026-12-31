@@ -52,9 +52,24 @@ func TestRedisDirectoryNoLocalOfflineDeadWrites(t *testing.T) {
 	})
 	assertLocalOfflineEmpty("after TypeNote")
 
+	waitServeDone := func(what string, n *fakeNode) {
+		t.Helper()
+		select {
+		case <-n.done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s Serve to exit", what)
+		}
+	}
+
 	// Clean disconnect writes :seen in Redis, never into d.local.seenAt.
+	// Wait for Serve (and its deferred unregister -> redisDirectory.remove
+	// TxPipelined) to finish rather than !HoldsNode, which flips before the
+	// Redis :seen write commits.
 	_ = fn.sess.Close()
-	waitFor(t, "gpu offline", func() bool { return !m.HoldsNode(f.room, gpu) })
+	waitServeDone("gpu", fn)
+	if m.HoldsNode(f.room, gpu) {
+		t.Fatal("gpu still held after Serve exit")
+	}
 	if _, ok := m.nodes.lastSeen(gpu); !ok {
 		t.Fatal("redis lastSeen(gpu) = false after clean disconnect")
 	}
@@ -76,7 +91,10 @@ func TestRedisDirectoryNoLocalOfflineDeadWrites(t *testing.T) {
 	// RemoveNode deletes :seen and :note in Redis without touching d.local.
 	fn2 := connectLeased(t, m, rotated)
 	_ = fn2.sess.Close()
-	waitFor(t, "rotated offline", func() bool { return !m.HoldsNode(f.room, rotated) })
+	waitServeDone("rotated", fn2)
+	if m.HoldsNode(f.room, rotated) {
+		t.Fatal("rotated still held after Serve exit")
+	}
 	if _, ok := m.nodes.lastSeen(rotated); !ok {
 		t.Fatal("redis lastSeen(rotated) = false after clean disconnect")
 	}
