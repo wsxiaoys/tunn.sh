@@ -511,6 +511,7 @@ func TestSFTPOpsFullMatrix(t *testing.T) {
 // lying Stat sizes, and deterministic mid-transfer cancellation.
 type customSFTPHandler struct {
 	statFn  func(path string) (os.FileInfo, error)
+	listFn  func(path string) ([]os.FileInfo, error)
 	readFn  func(path string) (io.ReaderAt, error)
 	writeFn func(path string) (io.WriterAt, error)
 }
@@ -542,6 +543,13 @@ func (l listerAt) ListAt(ls []os.FileInfo, offset int64) (int, error) {
 }
 
 func (h *customSFTPHandler) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	if r.Method == "List" && h.listFn != nil {
+		infos, err := h.listFn(r.Filepath)
+		if err != nil {
+			return nil, err
+		}
+		return listerAt(infos), nil
+	}
 	if h.statFn != nil {
 		fi, err := h.statFn(r.Filepath)
 		if err != nil {
@@ -1496,5 +1504,132 @@ func TestSFTPOpAbandonedCapClosesOnlySFTPHandle(t *testing.T) {
 	}
 	if got := srv.closedSftp.Load(); got != 1 {
 		t.Fatalf("server closedSftp = %d, want 1 (only sftpHung)", got)
+	}
+}
+
+func TestSFTPJoinPathAndBaseName(t *testing.T) {
+	joinCases := []struct {
+		name   string
+		parent string
+		child  string
+		want   string
+	}{
+		// Windows native drive paths normalized to canonical SFTP /X:/...
+		{name: "win_backslash_dir", parent: `C:\Users\Alice\repo`, child: "README.md", want: "/C:/Users/Alice/repo/README.md"},
+		{name: "win_backslash_trailing", parent: `C:\Users\Alice\repo\`, child: "README.md", want: "/C:/Users/Alice/repo/README.md"},
+		{name: "win_forward_dir", parent: "C:/Users/Alice/repo", child: "README.md", want: "/C:/Users/Alice/repo/README.md"},
+		{name: "win_lowercase_drive", parent: `c:\Users\Alice\repo`, child: "README.md", want: "/C:/Users/Alice/repo/README.md"},
+		{name: "win_drive_root_backslash", parent: `C:\`, child: "Users", want: "/C:/Users"},
+		{name: "win_drive_root_forward", parent: "C:/", child: "Users", want: "/C:/Users"},
+		{name: "win_drive_root_bare", parent: "C:", child: "Users", want: "/C:/Users"},
+		{name: "win_sftp_drive_root_bare", parent: "/C:", child: "Users", want: "/C:/Users"},
+		{name: "win_sftp_drive_root_slash", parent: "/D:/", child: "file.txt", want: "/D:/file.txt"},
+		{name: "win_sftp_drive_root_backslash", parent: `/D:\`, child: "file.txt", want: "/D:/file.txt"},
+		{name: "win_sftp_drive_dir", parent: "/D:/work/repo/", child: "main.go", want: "/D:/work/repo/main.go"},
+		{name: "win_sftp_lowercase_drive", parent: `/d:\work`, child: "main.go", want: "/D:/work/main.go"},
+
+		// POSIX paths remain completely unchanged
+		{name: "posix_root", parent: "/", child: "etc", want: "/etc"},
+		{name: "posix_empty", parent: "", child: "etc", want: "/etc"},
+		{name: "posix_home", parent: "/home/dev", child: "repo", want: "/home/dev/repo"},
+		{name: "posix_home_trailing", parent: "/home/dev/", child: "repo", want: "/home/dev/repo"},
+		{name: "posix_literal_backslash", parent: `/home/dev/dir\name`, child: "file.txt", want: `/home/dev/dir\name/file.txt`},
+		// Non-drive paths are not mangled into drive paths
+		{name: "drive_relative_not_mangled", parent: "C:rel", child: "a.txt", want: "C:rel/a.txt"},
+		{name: "unc_not_mangled_into_drive", parent: `\\server\share`, child: "a.txt", want: `\\server\share/a.txt`},
+	}
+	for _, tc := range joinCases {
+		t.Run("join/"+tc.name, func(t *testing.T) {
+			if got := sftpJoinPath(tc.parent, tc.child); got != tc.want {
+				t.Fatalf("sftpJoinPath(%q, %q) = %q, want %q", tc.parent, tc.child, got, tc.want)
+			}
+		})
+	}
+
+	baseCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "win_backslash_dir", in: `C:\Users\Alice\repo`, want: "repo"},
+		{name: "win_backslash_trailing", in: `C:\Users\Alice\repo\`, want: "repo"},
+		{name: "win_forward_dir", in: "C:/Users/Alice/README.md", want: "README.md"},
+		{name: "win_sftp_dir", in: "/C:/Users/Alice/repo", want: "repo"},
+		{name: "win_drive_root_backslash", in: `C:\`, want: "C:"},
+		{name: "win_drive_root_forward", in: "C:/", want: "C:"},
+		{name: "win_drive_root_bare", in: "C:", want: "C:"},
+		{name: "win_sftp_drive_root_bare", in: "/C:", want: "C:"},
+		{name: "win_sftp_drive_root_slash", in: "/D:/", want: "D:"},
+		{name: "win_lowercase_drive_root", in: `d:\`, want: "D:"},
+		{name: "posix_root", in: "/", want: "/"},
+		{name: "posix_multi_root", in: "///", want: "/"},
+		{name: "posix_home", in: "/home/dev", want: "dev"},
+		{name: "posix_home_trailing", in: "/home/dev/", want: "dev"},
+		{name: "posix_literal_backslash", in: `/home/dev/foo\bar`, want: `foo\bar`},
+		{name: "plain_name", in: "notes.txt", want: "notes.txt"},
+		{name: "empty", in: "", want: ""},
+	}
+	for _, tc := range baseCases {
+		t.Run("base/"+tc.name, func(t *testing.T) {
+			if got := sftpBaseName(tc.in); got != tc.want {
+				t.Fatalf("sftpBaseName(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSFTPListNormalizesWindowsDrivePaths(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+
+	keyPEM, _ := testKeyPEM(t)
+	srv := newFakeSFTPSSHServer(t, t.TempDir(), parsePublicKeyFromPEM(t, keyPEM))
+	handler := &customSFTPHandler{
+		listFn: func(p string) ([]os.FileInfo, error) {
+			switch p {
+			case `/C:\Users\Alice\repo`, `C:\Users\Alice\repo`, "/C:/Users/Alice/repo":
+				return []os.FileInfo{
+					staticFileInfo{name: "README.md", size: 12, mode: 0o644},
+				}, nil
+			case `/C:\`, `C:\`, "/C:/", "/C:":
+				return []os.FileInfo{
+					staticFileInfo{name: "Users", size: 0, mode: os.ModeDir | 0o755},
+				}, nil
+			case "/D:", "/D:/":
+				return []os.FileInfo{
+					staticFileInfo{name: "file.txt", size: 4, mode: 0o644},
+				}, nil
+			default:
+				return nil, sftp.ErrSSHFxNoSuchFile
+			}
+		},
+	}
+	srv.handlers = &sftp.Handlers{
+		FileGet:  handler,
+		FilePut:  handler,
+		FileCmd:  handler,
+		FileList: handler,
+	}
+
+	_, _, ready := connectTestSFTPSession(t, srv, keyPEM, sshModeSFTP)
+	sftpID := decodeSftpID(t, ready)
+
+	cases := []struct {
+		reqPath  string
+		wantName string
+		wantPath string
+	}{
+		{reqPath: `C:\Users\Alice\repo`, wantName: "README.md", wantPath: "/C:/Users/Alice/repo/README.md"},
+		{reqPath: `C:\`, wantName: "Users", wantPath: "/C:/Users"},
+		{reqPath: "/D:/", wantName: "file.txt", wantPath: "/D:/file.txt"},
+	}
+	for _, tc := range cases {
+		var rep sshSftpListReply
+		raw := sshSftpOp(sftpID, mustSftpJSON(t, sshSftpOpRequest{Op: "list", Path: tc.reqPath}))
+		if err := json.Unmarshal([]byte(raw), &rep); err != nil {
+			t.Fatalf("list(%q) unmarshal %q: %v", tc.reqPath, raw, err)
+		}
+		if len(rep.Entries) != 1 || rep.Entries[0].Name != tc.wantName || rep.Entries[0].Path != tc.wantPath {
+			t.Fatalf("list(%q) = %+v, want [{Name:%q Path:%q}]", tc.reqPath, rep.Entries, tc.wantName, tc.wantPath)
+		}
 	}
 }

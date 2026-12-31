@@ -1487,3 +1487,142 @@ func TestStatusAccumulator(t *testing.T) {
 		}
 	})
 }
+
+func TestNormalizeDirInput(t *testing.T) {
+	t.Parallel()
+
+	t.Run("windows", func(t *testing.T) {
+		const home = `C:\Users\Alice`
+		cases := []struct {
+			name   string
+			path   string
+			home   string
+			want   string
+			wantOK bool
+		}{
+			// Canonical SFTP drive paths
+			{name: "sftp_drive_path", path: "/C:/Users/Alice/repo", home: home, want: `C:\Users\Alice\repo`, wantOK: true},
+			{name: "sftp_secondary_drive", path: "/D:/work/repo", home: home, want: `D:\work\repo`, wantOK: true},
+			{name: "sftp_lowercase_drive", path: "/c:/Users/Alice/repo", home: home, want: `C:\Users\Alice\repo`, wantOK: true},
+			{name: "sftp_mixed_slashes", path: `/C:\Users\Alice/repo/`, home: home, want: `C:\Users\Alice\repo`, wantOK: true},
+			{name: "sftp_dotdot_clamps_at_root", path: "/C:/Users/Alice/../../../repo", home: home, want: `C:\repo`, wantOK: true},
+
+			// Drive root canonicalization
+			{name: "root_sftp_bare", path: "/C:", home: home, want: `C:\`, wantOK: true},
+			{name: "root_sftp_slash", path: "/C:/", home: home, want: `C:\`, wantOK: true},
+			{name: "root_sftp_backslash", path: `/C:\`, home: home, want: `C:\`, wantOK: true},
+			{name: "root_sftp_d_bare", path: "/D:", home: home, want: `D:\`, wantOK: true},
+			{name: "root_sftp_d_slash", path: "/D:/", home: home, want: `D:\`, wantOK: true},
+			{name: "root_native_bare", path: "C:", home: home, want: `C:\`, wantOK: true},
+			{name: "root_native_slash", path: "C:/", home: home, want: `C:\`, wantOK: true},
+			{name: "root_native_backslash", path: `C:\`, home: home, want: `C:\`, wantOK: true},
+			{name: "root_native_d_bare", path: "D:", home: home, want: `D:\`, wantOK: true},
+			{name: "root_native_lowercase", path: "d:", home: home, want: `D:\`, wantOK: true},
+
+			// Native Windows paths
+			{name: "native_backslash", path: `C:\Users\Alice\repo`, home: home, want: `C:\Users\Alice\repo`, wantOK: true},
+			{name: "native_forward_slash", path: "C:/Users/Alice/repo", home: home, want: `C:\Users\Alice\repo`, wantOK: true},
+			{name: "native_trailing_slash", path: `C:\Users\Alice\repo\`, home: home, want: `C:\Users\Alice\repo`, wantOK: true},
+
+			// Tilde expansion (~, ~/..., ~\...)
+			{name: "tilde_home", path: "~", home: home, want: `C:\Users\Alice`, wantOK: true},
+			{name: "tilde_forward_root", path: "~/", home: home, want: `C:\Users\Alice`, wantOK: true},
+			{name: "tilde_backslash_root", path: `~\`, home: home, want: `C:\Users\Alice`, wantOK: true},
+			{name: "tilde_forward_sub", path: "~/proj", home: home, want: `C:\Users\Alice\proj`, wantOK: true},
+			{name: "tilde_backslash_sub", path: `~\proj`, home: home, want: `C:\Users\Alice\proj`, wantOK: true},
+			{name: "tilde_nested_mixed", path: `~/Projects\api/`, home: home, want: `C:\Users\Alice\Projects\api`, wantOK: true},
+			{name: "tilde_parent_clamps_to_drive_root", path: `~\..\..\..\repo`, home: home, want: `C:\repo`, wantOK: true},
+			{name: "tilde_home_drive_root", path: `~\proj`, home: `C:\`, want: `C:\proj`, wantOK: true},
+			{name: "tilde_home_sftp_form", path: "~/proj", home: "/C:/Users/Alice", want: `C:\Users\Alice\proj`, wantOK: true},
+			{name: "tilde_empty_home_rejected", path: "~/proj", home: "", want: "", wantOK: false},
+			{name: "tilde_unc_home_rejected", path: "~", home: `\\server\share`, want: "", wantOK: false},
+			{name: "tilde_posix_home_rejected", path: "~/proj", home: "/home/alice", want: "", wantOK: false},
+			{name: "tilde_otheruser_forward_rejected", path: "~otheruser/proj", home: home, want: "", wantOK: false},
+			{name: "tilde_otheruser_backslash_rejected", path: `~otheruser\proj`, home: home, want: "", wantOK: false},
+
+			// Generic POSIX and relative paths rejected (preserves muxer_tuios_test.go:104)
+			{name: "empty_rejected", path: "", home: home, want: "", wantOK: false},
+			{name: "posix_tmp_rejected", path: "/tmp", home: home, want: "", wantOK: false},
+			{name: "posix_root_rejected", path: "/", home: home, want: "", wantOK: false},
+			{name: "posix_abs_rejected", path: "/Users/Alice", home: home, want: "", wantOK: false},
+			{name: "root_backslash_rejected", path: `\tmp`, home: home, want: "", wantOK: false},
+			{name: "leading_backslash_drive_rejected", path: `\C:\Users\Alice`, home: home, want: "", wantOK: false},
+			{name: "relative_rejected", path: "relative/path", home: home, want: "", wantOK: false},
+			{name: "drive_relative_rejected", path: "C:foo", home: home, want: "", wantOK: false},
+			{name: "sftp_drive_relative_rejected", path: "/C:foo", home: home, want: "", wantOK: false},
+			{name: "nul_byte_rejected", path: "/C:/Users/Alice\x00repo", home: home, want: "", wantOK: false},
+
+			// UNC and Win32/NT device paths rejected before os.Stat
+			{name: "unc_backslash", path: `\\server\share`, home: home, want: "", wantOK: false},
+			{name: "unc_backslash_sub", path: `\\server\share\dir`, home: home, want: "", wantOK: false},
+			{name: "unc_forward", path: "//server/share", home: home, want: "", wantOK: false},
+			{name: "unc_forward_sub", path: "//server/share/dir", home: home, want: "", wantOK: false},
+			{name: "unc_slash_two_backslashes", path: `/\\server\share`, home: home, want: "", wantOK: false},
+			{name: "unc_slash_backslash", path: `/\server\share`, home: home, want: "", wantOK: false},
+			{name: "unc_backslash_slash", path: `\/server/share`, home: home, want: "", wantOK: false},
+			{name: "unc_bare_double_backslash", path: `\\`, home: home, want: "", wantOK: false},
+			{name: "unc_bare_double_slash", path: "//", home: home, want: "", wantOK: false},
+			{name: "device_extended_backslash", path: `\\?\C:\foo`, home: home, want: "", wantOK: false},
+			{name: "device_extended_unc", path: `\\?\UNC\server\share`, home: home, want: "", wantOK: false},
+			{name: "device_dot_pipe", path: `\\.\pipe\foo`, home: home, want: "", wantOK: false},
+			{name: "device_forward_extended", path: "//?/C:/foo", home: home, want: "", wantOK: false},
+			{name: "device_forward_dot", path: "//./NUL", home: home, want: "", wantOK: false},
+			{name: "device_mixed_extended", path: `/\?\C:\foo`, home: home, want: "", wantOK: false},
+			{name: "nt_object_backslash", path: `\??\C:\foo`, home: home, want: "", wantOK: false},
+			{name: "nt_object_forward", path: "/??/C:/foo", home: home, want: "", wantOK: false},
+			{name: "nt_object_bare", path: `\??`, home: home, want: "", wantOK: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := normalizeDirInput(tc.path, tc.home, true)
+				if ok != tc.wantOK || got != tc.want {
+					t.Fatalf("normalizeDirInput(%q, %q, true) = (%q, %v), want (%q, %v)",
+						tc.path, tc.home, got, ok, tc.want, tc.wantOK)
+				}
+			})
+		}
+	})
+
+	t.Run("posix", func(t *testing.T) {
+		const home = "/home/alice"
+		cases := []struct {
+			name   string
+			path   string
+			home   string
+			want   string
+			wantOK bool
+		}{
+			{name: "tmp", path: "/tmp", home: home, want: "/tmp", wantOK: true},
+			{name: "root", path: "/", home: home, want: "/", wantOK: true},
+			{name: "trailing_slash_preserved", path: "/tmp/", home: home, want: "/tmp/", wantOK: true},
+			// Leading slash on drive-like paths MUST NOT be stripped on POSIX.
+			{name: "literal_drive_like_path", path: "/C:/Users/Alice/repo", home: home, want: "/C:/Users/Alice/repo", wantOK: true},
+			{name: "literal_drive_root_like", path: "/C:", home: home, want: "/C:", wantOK: true},
+			// Backslash is a valid literal filename character on POSIX.
+			{name: "literal_backslash_in_path", path: `/tmp/foo\bar`, home: home, want: `/tmp/foo\bar`, wantOK: true},
+			// Tilde expansion works for ~ and ~/... only.
+			{name: "tilde_home", path: "~", home: home, want: "/home/alice", wantOK: true},
+			{name: "tilde_slash_only", path: "~/", home: home, want: "/home/alice", wantOK: true},
+			{name: "tilde_sub", path: "~/Projects/api", home: home, want: "/home/alice/Projects/api", wantOK: true},
+			// ~\ MUST NOT be treated as tilde expansion on POSIX.
+			{name: "tilde_backslash_not_expanded", path: `~\Projects\api`, home: home, want: "", wantOK: false},
+			{name: "tilde_otheruser_rejected", path: "~otheruser/proj", home: home, want: "", wantOK: false},
+			{name: "tilde_empty_home_rejected", path: "~", home: "", want: "", wantOK: false},
+			{name: "tilde_relative_home_rejected", path: "~/proj", home: "relative/home", want: "", wantOK: false},
+			// Native Windows drive paths and relative paths are not absolute on POSIX.
+			{name: "windows_drive_not_abs", path: `C:\Users\Alice\repo`, home: home, want: "", wantOK: false},
+			{name: "relative_rejected", path: "relative/path", home: home, want: "", wantOK: false},
+			{name: "empty_rejected", path: "", home: home, want: "", wantOK: false},
+			{name: "nul_byte_rejected", path: "/tmp/foo\x00bar", home: home, want: "", wantOK: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := normalizeDirInput(tc.path, tc.home, false)
+				if ok != tc.wantOK || got != tc.want {
+					t.Fatalf("normalizeDirInput(%q, %q, false) = (%q, %v), want (%q, %v)",
+						tc.path, tc.home, got, ok, tc.want, tc.wantOK)
+				}
+			})
+		}
+	})
+}

@@ -17,6 +17,7 @@ import (
 	"io"
 	"net"
 	"os"
+	posixpath "path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -714,9 +715,58 @@ func sftpEntryKind(mode os.FileMode) string {
 	}
 }
 
+func sftpIsWinSlash(c byte) bool {
+	return c == '/' || c == '\\'
+}
+
+func sftpIsASCIILetter(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func sftpUpperDrive(c byte) byte {
+	if c >= 'a' && c <= 'z' {
+		return c - ('a' - 'A')
+	}
+	return c
+}
+
+// sftpNormalizeDrivePath converts an explicit Windows drive path — native
+// ("C:\Users\Alice\repo", "C:/Users/Alice/repo", "C:\", "C:") or leading-
+// slash SFTP ("/C:/Users/Alice/repo", "/C:\", "/C:/", "/C:") — into canonical
+// SFTP form ("/C:/Users/Alice/repo", or "/C:/" for a drive root). Non-drive
+// paths (including POSIX paths like "/" or "/home/dev", UNC/device paths, and
+// drive-relative "C:foo") return (p, false) unchanged.
+func sftpNormalizeDrivePath(p string) (string, bool) {
+	var (
+		drive byte
+		rest  string
+	)
+	switch {
+	case len(p) >= 3 && p[0] == '/' && sftpIsASCIILetter(p[1]) && p[2] == ':':
+		if len(p) > 3 && !sftpIsWinSlash(p[3]) {
+			return p, false
+		}
+		drive = p[1]
+		rest = p[3:]
+	case len(p) >= 2 && sftpIsASCIILetter(p[0]) && p[1] == ':':
+		if len(p) > 2 && !sftpIsWinSlash(p[2]) {
+			return p, false
+		}
+		drive = p[0]
+		rest = p[2:]
+	default:
+		return p, false
+	}
+	cleaned := posixpath.Clean("/" + strings.ReplaceAll(rest, "\\", "/"))
+	return "/" + string(sftpUpperDrive(drive)) + ":" + cleaned, true
+}
+
 func sftpBaseName(p string) string {
 	if p == "" {
 		return ""
+	}
+	if norm, ok := sftpNormalizeDrivePath(p); ok {
+		p = norm
 	}
 	trimmed := p
 	for len(trimmed) > 1 && strings.HasSuffix(trimmed, "/") {
@@ -732,6 +782,9 @@ func sftpBaseName(p string) string {
 }
 
 func sftpJoinPath(parent, name string) string {
+	if norm, ok := sftpNormalizeDrivePath(parent); ok {
+		parent = norm
+	}
 	if parent == "" || parent == "/" {
 		return "/" + name
 	}
