@@ -165,7 +165,7 @@ func tunn_socks_set_rewrite_hosts(cAddr, cOriginsJSON *C.char) *C.char {
 // used for outbound public traffic on the proxy whose address tunn_socks_start
 // returned. It is BLOCKING (up to 15s while dialing the exit node's QUIC
 // transport), so callers must run it off their UI thread. It returns
-// {"ok":true,"node":"<name>","status":"<status>","policy":"<policy>"} or {"error":"..."}. The
+// {"ok":true,"node":"<name>","status":"<status>"} or {"error":"..."}. The
 // caller owns the returned string and frees it with tunn_dial_free.
 //
 //export tunn_socks_set_exit
@@ -775,8 +775,9 @@ func tunn_tun_update_nodes(id, nodesJSON *C.char) *C.char {
 // tunn_tun_set_exit selects (or clears, when nodeName is empty) the exit node
 // on the running TUN engine identified by id. Blocking (up to 15s while dialing
 // the exit node's QUIC transport). Returns
-// {"ok":true,"node":"<name>","status":"<status>"} or {"error":"..."}. The caller
-// owns the returned string and frees it with tunn_dial_free.
+// {"ok":true,"node":"<name>","status":"<status>","policy":"<policy>"} or
+// {"error":"..."}. The caller owns the returned string and frees it with
+// tunn_dial_free.
 //
 //export tunn_tun_set_exit
 func tunn_tun_set_exit(id, nodeName *C.char) *C.char {

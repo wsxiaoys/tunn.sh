@@ -177,10 +177,10 @@ func TestTunAPILifecycle(t *testing.T) {
 	start := decodeReply(t, testTunStartJSON(t, 9, 1360, "127.0.0.1:2222", key, hostKey1, nodes1, "", "bypass:86", "1.1.1.1:53"))
 	id, _ := start["id"].(string)
 	if !strings.HasPrefix(id, "tun-") {
-		t.Fatalf("tunStart reply = %v, want id with tun- prefix", start)
+		t.Fatalf("tunStartJSON reply = %v, want id with tun- prefix", start)
 	}
 	if start["node"] != "" || start["status"] != "idle" {
-		t.Fatalf("tunStart reply = %v, want node:'' status:'idle'", start)
+		t.Fatalf("tunStartJSON reply = %v, want node:'' status:'idle'", start)
 	}
 	t.Cleanup(func() { _ = tunStop(id) })
 
@@ -397,11 +397,11 @@ func TestTunStartClosesOwnedFDOnValidationError(t *testing.T) {
 	if err := syscall.Pipe(fds[:]); err != nil {
 		t.Fatalf("syscall.Pipe: %v", err)
 	}
-	// Record which fds tunStart hands to closeOwnedTUNFD instead of probing the
+	// Record which fds tunStartJSON hands to closeOwnedTUNFD instead of probing the
 	// process-wide fd table with a second close+EBADF: anything in the test
 	// binary that opens a file/socket/pipe between the defer's close and the
 	// probe can reuse the freed number, making the probe return nil even though
-	// tunStart did close the fd (observed on macOS).
+	// tunStartJSON did close the fd (observed on macOS).
 	origClose := closeOwnedTUNFD
 	var closed []int
 	closeOwnedTUNFD = func(fd int) {
@@ -414,7 +414,7 @@ func TestTunStartClosesOwnedFDOnValidationError(t *testing.T) {
 		_ = syscall.Close(fds[1])
 	})
 
-	// Pass fds[0] to tunStart with an invalid private key; tunStart must close
+	// Pass fds[0] to tunStartJSON with an invalid private key; tunStartJSON must close
 	// fds[0] unconditionally on error so callers never leak it.
 	if got := decodeReply(t, testTunStartJSON(t, fds[0], 1360, "127.0.0.1:2222", "not-a-key", "", "", "", "", "")); got["error"] == nil {
 		t.Fatalf("testTunStartJSON(t, bad key) = %v, want error", got)
@@ -438,7 +438,7 @@ func TestTunProtectCallbackDispatchOrder(t *testing.T) {
 	reply := decodeReply(t, testTunStartJSON(t, 9, 1360, "127.0.0.1:2222", key, "", "[]", "", "all", ""))
 	id, _ := reply["id"].(string)
 	if id == "" {
-		t.Fatalf("tunStart failed: %v", reply)
+		t.Fatalf("tunStartJSON failed: %v", reply)
 	}
 	defer tunStop(id)
 
@@ -508,7 +508,7 @@ func TestTunAPIDebugLogging(t *testing.T) {
 	reply := decodeReply(t, testTunStartJSON(t, 9, 1360, "127.0.0.1:2222", key, "", nodes, "", "bypass:86", ""))
 	id, _ := reply["id"].(string)
 	if id == "" {
-		t.Fatalf("tunStart failed: %v", reply)
+		t.Fatalf("tunStartJSON failed: %v", reply)
 	}
 
 	_ = tunSetDefaultInterface(id, 7)
@@ -637,7 +637,7 @@ func TestTunSetDefaultInterfaceDoesNotStallBehindInFlightNodeDial(t *testing.T) 
 	start := decodeReply(t, testTunStartJSON(t, 9, 1360, "127.0.0.1:2222", key, "", nodes, "tokyo-vps", "all", ""))
 	id, _ := start["id"].(string)
 	if id == "" {
-		t.Fatalf("tunStart failed: %v", start)
+		t.Fatalf("tunStartJSON failed: %v", start)
 	}
 	t.Cleanup(func() { _ = tunStop(id) })
 
@@ -885,7 +885,7 @@ func TestTunSessionDialNodePort22VsDirectTCPIP(t *testing.T) {
 	start := decodeReply(t, testTunStartJSON(t, 9, 1360, "127.0.0.1:2222", key, "", nodes, "", "all", ""))
 	id, _ := start["id"].(string)
 	if id == "" {
-		t.Fatalf("tunStart failed: %v", start)
+		t.Fatalf("tunStartJSON failed: %v", start)
 	}
 	t.Cleanup(func() { _ = tunStop(id) })
 
@@ -971,14 +971,14 @@ func TestTunStatusCallbackAndStop(t *testing.T) {
 	start := decodeReply(t, testTunStartJSON(t, 11, 1360, "127.0.0.1:2222", key, "", nodes, "exit-1", "all", ""))
 	id, _ := start["id"].(string)
 	if id == "" {
-		t.Fatalf("tunStart failed: %v", start)
+		t.Fatalf("tunStartJSON failed: %v", start)
 	}
 	t.Cleanup(func() { _ = tunStop(id) })
 
 	// Start with exit-1 notifies (id, "exit-1", "direct-wan").
 	got := takeCalls()
 	if len(got) != 1 || got[0] != (statusCall{id: id, node: "exit-1", status: "direct-wan"}) {
-		t.Fatalf("after tunStart calls = %+v, want [{%s exit-1 direct-wan}]", got, id)
+		t.Fatalf("after tunStartJSON calls = %+v, want [{%s exit-1 direct-wan}]", got, id)
 	}
 
 	// Switching exit node notifies (id, "relay-node", "peer-relay").
@@ -1062,7 +1062,7 @@ func TestTunStartStatusCallbackSeesRegisteredInstance(t *testing.T) {
 	start := decodeReply(t, testTunStartJSON(t, 12, 1360, "127.0.0.1:2222", key, "", nodes, "exit-1", "bypass:86", ""))
 	id, _ := start["id"].(string)
 	if id == "" {
-		t.Fatalf("tunStart failed: %v", start)
+		t.Fatalf("tunStartJSON failed: %v", start)
 	}
 	t.Cleanup(func() { _ = tunStop(id) })
 
@@ -1075,10 +1075,10 @@ func TestTunStartStatusCallbackSeesRegisteredInstance(t *testing.T) {
 		t.Fatalf("callbackCount = %d, want 1", gotCount)
 	}
 	if !gotRegistered {
-		t.Fatal("lookupTUN(id) returned nil inside tunStart status callback")
+		t.Fatal("lookupTUN(id) returned nil inside tunStartJSON status callback")
 	}
 	if gotStatus["ok"] != true || gotStatus["node"] != "exit-1" || gotStatus["status"] != "direct-wan" || gotStatus["policy"] != "bypass:86" {
-		t.Fatalf("tunStatus(id) inside tunStart callback = %v, want ok:true node:exit-1 status:direct-wan policy:bypass:86", gotStatus)
+		t.Fatalf("tunStatus(id) inside tunStartJSON callback = %v, want ok:true node:exit-1 status:direct-wan policy:bypass:86", gotStatus)
 	}
 
 	// 2. Failed start (initial exit dial fails): status callback must NOT fire.
@@ -1091,10 +1091,10 @@ func TestTunStartStatusCallbackSeesRegisteredInstance(t *testing.T) {
 		t.Fatalf("testTunStartJSON(t, blocked) = %v, want error", failRep)
 	}
 	if got := failCallbackCount.Load(); got != 0 {
-		t.Fatalf("status callback fired %d times on failed tunStart, want 0", got)
+		t.Fatalf("status callback fired %d times on failed tunStartJSON, want 0", got)
 	}
 
-	// 3. Re-entrant tunStop(id) inside tunStart status callback must succeed without deadlock.
+	// 3. Re-entrant tunStop(id) inside tunStartJSON status callback must succeed without deadlock.
 	var stopReplyInCB map[string]any
 	setTunStatusCallback(func(cbID, node, status string) {
 		stopReplyInCB = decodeReply(t, tunStop(cbID))
@@ -1102,10 +1102,10 @@ func TestTunStartStatusCallbackSeesRegisteredInstance(t *testing.T) {
 	stopStart := decodeReply(t, testTunStartJSON(t, 14, 1360, "127.0.0.1:2222", key, "", nodes, "exit-1", "all", ""))
 	stopID, _ := stopStart["id"].(string)
 	if stopID == "" {
-		t.Fatalf("tunStart (re-entrant stop) failed: %v", stopStart)
+		t.Fatalf("tunStartJSON (re-entrant stop) failed: %v", stopStart)
 	}
 	if stopReplyInCB["ok"] != true {
-		t.Fatalf("tunStop(id) inside tunStart callback = %v, want ok:true", stopReplyInCB)
+		t.Fatalf("tunStop(id) inside tunStartJSON callback = %v, want ok:true", stopReplyInCB)
 	}
 	if lookupTUN(stopID) != nil {
 		t.Fatalf("instance %s still registered after re-entrant tunStop", stopID)
@@ -1139,7 +1139,7 @@ func TestTunNotifyNetworkChange(t *testing.T) {
 	start := decodeReply(t, testTunStartJSON(t, 9, 1360, "127.0.0.1:2222", key, "", nodes, "tokyo-vps", "all", ""))
 	id, _ := start["id"].(string)
 	if id == "" {
-		t.Fatalf("tunStart failed: %v", start)
+		t.Fatalf("tunStartJSON failed: %v", start)
 	}
 	t.Cleanup(func() { _ = tunStop(id) })
 
@@ -1297,7 +1297,7 @@ func TestSanitizeOSUpstreamDNS(t *testing.T) {
 			in: strings.Join([]string{
 				"198.18.0.1:53",
 				"192.168.1.1",
-				"::ffff:192.168.1.1:53",
+				"[::ffff:192.168.1.1]:53",
 				"::ffff:8.8.8.8",
 				"[::ffff:8.8.4.4]:5353",
 				"2606:4700:4700::1111%en0",

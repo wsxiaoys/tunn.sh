@@ -449,11 +449,11 @@ class TunnVpnRuntimePbtTest {
         }
 
     @Test
-    fun nativeStartThrowingRuntimeExceptionFailsCallbackOnceAndCleansUp() =
+    fun startJsonThrowingRuntimeExceptionFailsCallbackOnceAndCleansUp() =
         withVpnRuntimeHarness(queued = true) {
             val svc = makeService(fd = 99)
             nativeApi.onStartJson = { _, _, _ ->
-                throw RuntimeException("JNI nativeStart failed")
+                throw RuntimeException("JNI startJson failed")
             }
 
             val emitted = mutableListOf<TunnVpnSnapshot>()
@@ -470,7 +470,7 @@ class TunnVpnRuntimePbtTest {
 
             assertEquals(1, startCalls)
             assertTrue(startResult?.isFailure == true)
-            assertEquals("JNI nativeStart failed", startResult?.exceptionOrNull()?.message)
+            assertEquals("JNI startJson failed", startResult?.exceptionOrNull()?.message)
             assertEquals(1, nativeApi.clearProtectCalls)
             assertEquals(1, nativeApi.clearStatusCalls)
             verify(svc).stopForegroundAndSelf()
@@ -479,8 +479,8 @@ class TunnVpnRuntimePbtTest {
             assertEquals(TunnVpnStatus.DISCONNECTED, snap.status)
             assertNull(snap.exitNode)
             assertEquals("", snap.exitStatus)
-            assertEquals("JNI nativeStart failed", snap.lastError)
-            assertTrue(emitted.any { it.status == TunnVpnStatus.DISCONNECTED && it.lastError == "JNI nativeStart failed" })
+            assertEquals("JNI startJson failed", snap.lastError)
+            assertTrue(emitted.any { it.status == TunnVpnStatus.DISCONNECTED && it.lastError == "JNI startJson failed" })
         }
 
     @Test
