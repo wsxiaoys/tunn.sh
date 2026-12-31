@@ -115,7 +115,15 @@ func (c *wsConn) Read(p []byte) (int, error) {
 			}
 			return 0, io.EOF
 		}
-		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || websocket.CloseStatus(err) != -1 {
+		if errors.Is(err, io.EOF) {
+			c.stopKeepalive()
+			// coder/websocket's NetConn wraps a raw peer TCP EOF (without a WS
+			// Close frame, e.g. from CloseNow or NetConn.Close canceling its
+			// readCtx) as "failed to get reader: failed to read frame header: EOF".
+			// Normalize to bare io.EOF so io.Copy and SSH callers see clean EOF.
+			return n, io.EOF
+		}
+		if errors.Is(err, net.ErrClosed) || websocket.CloseStatus(err) != -1 {
 			c.stopKeepalive()
 		}
 	}

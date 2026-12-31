@@ -225,6 +225,34 @@ func TestConnIdlePingKeepalive(t *testing.T) {
 	})
 }
 
+// TestConnPeerCloseWithoutCloseFrameReturnsEOF verifies that when the peer
+// closes the underlying transport at a frame boundary without sending a
+// WebSocket Close frame (e.g. CloseNow or a server NetConn.Close that cancels
+// its readCtx before writing a Close frame), wsConn.Read returns bare io.EOF
+// (not coder/websocket's wrapped EOF error), io.Copy finishes cleanly, and
+// keepaliveLoop exits promptly.
+func TestConnPeerCloseWithoutCloseFrameReturnsEOF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, cleanup := dialPipeWSConn(t, nil, func(ctx context.Context, srvWS *websocket.Conn) {
+			_ = srvWS.Write(ctx, websocket.MessageBinary, []byte("hello-before-eof\n"))
+			_ = srvWS.CloseNow()
+		}, nil)
+		defer cleanup()
+
+		var out bytes.Buffer
+		if _, err := io.Copy(&out, c); err != nil {
+			t.Fatalf("io.Copy after peer CloseNow = %v, want nil (bare io.EOF)", err)
+		}
+		if out.String() != "hello-before-eof\n" {
+			t.Fatalf("io.Copy output = %q, want %q", out.String(), "hello-before-eof\n")
+		}
+		if _, err := c.Read(make([]byte, 16)); err != io.EOF {
+			t.Fatalf("post-EOF Read = %v, want bare io.EOF", err)
+		}
+		<-c.pingDone
+	})
+}
+
 // blockingWriteConn wraps a net.Conn and, once armed, blocks Write until Close
 // is called (modeling a half-open :443 socket with a full OS TCP send buffer).
 type blockingWriteConn struct {
