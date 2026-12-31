@@ -929,16 +929,21 @@ func TestZellijNewTabCwd(t *testing.T) {
 }
 
 func TestNewTabPromptHerdrAndZellij(t *testing.T) {
-	herdrReply := func(string, []string) ([]byte, error) {
-		return []byte(`{"result":{"root_pane":{"pane_id":"w1F:p9"}}}`), nil
+	herdrReplyFor := func(shell string) func(string, []string) ([]byte, error) {
+		return func(string, []string) ([]byte, error) {
+			if shell == "" {
+				return []byte(`{"result":{"root_pane":{"pane_id":"w1F:p9"}}}`), nil
+			}
+			return []byte(`{"result":{"root_pane":{"pane_id":"w1F:p9","shell":` + strconv.Quote(shell) + `}}}`), nil
+		}
 	}
 
-	t.Run("herdr shell-quotes prompt safely with cwd", func(t *testing.T) {
+	t.Run("herdr posix shell-quotes prompt safely with cwd", func(t *testing.T) {
 		work := t.TempDir()
 		var gotArgs [][]string
 		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 			gotArgs = append(gotArgs, append([]string{name}, args...))
-			return herdrReply(name, args)
+			return herdrReplyFor("/bin/sh")(name, args)
 		})
 		if _, err := DoTabAction(context.Background(), Query{Shell: "herdr"}, TabRequest{
 			Action:  "new",
@@ -960,7 +965,7 @@ func TestNewTabPromptHerdrAndZellij(t *testing.T) {
 		}
 		wantCreate1 := []string{"herdr", "tab", "create", "--focus", "--cwd", work}
 		wantRun1 := []string{"herdr", "pane", "run", "w1F:p9", "claude -- 'it'\\''s a --flag\nline 2'"}
-		wantRun2 := []string{"herdr", "pane", "run", "w1F:p9", "agy --prompt-interactive 'review PR'"}
+		wantRun2 := []string{"herdr", "pane", "run", "w1F:p9", "agy '--prompt-interactive=review PR'"}
 		if !slices.Equal(gotArgs[0], wantCreate1) {
 			t.Errorf("call[0] = %#v, want %#v", gotArgs[0], wantCreate1)
 		}
@@ -969,6 +974,66 @@ func TestNewTabPromptHerdrAndZellij(t *testing.T) {
 		}
 		if !slices.Equal(gotArgs[3], wantRun2) {
 			t.Errorf("call[3] = %#v, want %#v", gotArgs[3], wantRun2)
+		}
+	})
+
+	t.Run("herdr powershell quotes apostrophes and smart quotes safely", func(t *testing.T) {
+		var gotArgs [][]string
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			gotArgs = append(gotArgs, append([]string{name}, args...))
+			return herdrReplyFor("powershell.exe")(name, args)
+		})
+		if _, err := DoTabAction(context.Background(), Query{Shell: "herdr"}, TabRequest{
+			Action:  "new",
+			Harness: "claude",
+			Prompt:  "x'; Write-Output RCE #",
+		}); err != nil {
+			t.Fatalf("herdr ps claude prompt: %v", err)
+		}
+		wantRun := []string{"herdr", "pane", "run", "w1F:p9", "claude '--' 'x''; Write-Output RCE #'"}
+		if len(gotArgs) != 2 || !slices.Equal(gotArgs[1], wantRun) {
+			t.Fatalf("calls = %#v, want pane run %#v", gotArgs, wantRun)
+		}
+	})
+
+	t.Run("herdr cmd.exe fails closed without calling pane run on metacharacters", func(t *testing.T) {
+		var gotArgs [][]string
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			gotArgs = append(gotArgs, append([]string{name}, args...))
+			return herdrReplyFor(`C:\Windows\system32\cmd.exe`)(name, args)
+		})
+		if _, err := DoTabAction(context.Background(), Query{Shell: "herdr"}, TabRequest{
+			Action:  "new",
+			Harness: "claude",
+			Prompt:  "fix build & echo RCE",
+		}); err == nil {
+			t.Fatal("expected cmd.exe metacharacter prompt to fail closed")
+		}
+		if len(gotArgs) != 1 {
+			t.Fatalf("calls = %#v, must not invoke herdr pane run after quoting failure", gotArgs)
+		}
+	})
+
+	t.Run("herdr windows defaults to COMSPEC fail-closed when pane shell omitted", func(t *testing.T) {
+		prevGOOS := hostGOOS
+		hostGOOS = "windows"
+		t.Cleanup(func() { hostGOOS = prevGOOS })
+		withEnviron(t, []string{`COMSPEC=C:\Windows\system32\cmd.exe`})
+
+		var gotArgs [][]string
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			gotArgs = append(gotArgs, append([]string{name}, args...))
+			return herdrReplyFor("")(name, args)
+		})
+		if _, err := DoTabAction(context.Background(), Query{Shell: "herdr"}, TabRequest{
+			Action:  "new",
+			Harness: "claude",
+			Prompt:  "fix build & echo RCE",
+		}); err == nil {
+			t.Fatal("expected windows COMSPEC cmd.exe fallback to fail closed")
+		}
+		if len(gotArgs) != 1 {
+			t.Fatalf("calls = %#v, must not invoke herdr pane run after quoting failure", gotArgs)
 		}
 	})
 
@@ -995,7 +1060,7 @@ func TestNewTabPromptHerdrAndZellij(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("zellij pi prompt: %v", err)
 		}
-		want0 := []string{"zellij", "-s", "tunn", "action", "new-tab", "--cwd", work, "--", "opencode", "--prompt", "check 'quotes' & spaces"}
+		want0 := []string{"zellij", "-s", "tunn", "action", "new-tab", "--cwd", work, "--", "opencode", "--prompt=check 'quotes' & spaces"}
 		want1 := []string{"zellij", "-s", "tunn", "action", "new-tab", "--", "pi", "--", "--weird-prompt"}
 		if len(gotArgs) != 2 || !slices.Equal(gotArgs[0], want0) || !slices.Equal(gotArgs[1], want1) {
 			t.Fatalf("calls = %#v, want [%#v, %#v]", gotArgs, want0, want1)

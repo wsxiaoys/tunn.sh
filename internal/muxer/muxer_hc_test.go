@@ -201,8 +201,8 @@ func TestHCTabActionsViaHub(t *testing.T) {
 	if _, hasArgv := r1["argv"]; hasArgv {
 		t.Errorf("run[1] unexpectedly set argv = %#v", r1["argv"])
 	}
-	if argv, ok := r2["argv"].([]any); !ok || len(argv) != 3 || argv[0] != "opencode" || argv[1] != "--prompt" || argv[2] != "summarize recent commits" {
-		t.Errorf("run[2].argv = %#v, want [opencode --prompt summarize recent commits]", r2["argv"])
+	if argv, ok := r2["argv"].([]any); !ok || len(argv) != 2 || argv[0] != "opencode" || argv[1] != "--prompt=summarize recent commits" {
+		t.Errorf("run[2].argv = %#v, want [opencode --prompt=summarize recent commits]", r2["argv"])
 	}
 
 	// CloseTab of non-active preserves q.unit.

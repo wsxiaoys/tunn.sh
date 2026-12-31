@@ -1146,7 +1146,7 @@ func TestRexNewTabCwd(t *testing.T) {
 			want    []string
 		}{
 			{"claude", "fix the failing test", []string{"claude", "--", "fix the failing test"}},
-			{"antigravity", "--help\nsecond line", []string{"agy", "--prompt-interactive", "--help\nsecond line"}},
+			{"antigravity", "--help\nsecond line", []string{"agy", "--prompt-interactive=--help\nsecond line"}},
 		}
 		for _, tc := range cases {
 			fs.ClearCalls()

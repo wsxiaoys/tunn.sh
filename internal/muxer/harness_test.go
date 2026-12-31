@@ -110,15 +110,21 @@ func TestHarnessCommandAllowlist(t *testing.T) {
 		{"opencode", "", []string{"opencode"}, false},
 		{"pi", "", []string{"pi"}, false},
 		{"claude", "  explain main.go  ", []string{"claude", "--", "explain main.go"}, false},
-		{"antigravity", "explain main.go", []string{"agy", "--prompt-interactive", "explain main.go"}, false},
+		{"antigravity", "explain main.go", []string{"agy", "--prompt-interactive=explain main.go"}, false},
 		{"codex", "explain main.go", []string{"codex", "--", "explain main.go"}, false},
-		{"opencode", "explain main.go", []string{"opencode", "--prompt", "explain main.go"}, false},
+		{"opencode", "explain main.go", []string{"opencode", "--prompt=explain main.go"}, false},
 		{"pi", "explain main.go", []string{"pi", "--", "explain main.go"}, false},
 		{"claude", "--help", []string{"claude", "--", "--help"}, false},
-		{"antigravity", "-v it's \"quoted\"\nline two", []string{"agy", "--prompt-interactive", "-v it's \"quoted\"\nline two"}, false},
+		{"antigravity", "--help", []string{"agy", "--prompt-interactive=--help"}, false},
+		{"antigravity", "-v it's \"quoted\"\nline two", []string{"agy", "--prompt-interactive=-v it's \"quoted\"\nline two"}, false},
+		{"antigravity", "a=b c\nd", []string{"agy", "--prompt-interactive=a=b c\nd"}, false},
 		{"codex", "line 1\nline 2", []string{"codex", "--", "line 1\nline 2"}, false},
-		{"opencode", "-p 'hello'", []string{"opencode", "--prompt", "-p 'hello'"}, false},
+		{"opencode", "--help", []string{"opencode", "--prompt=--help"}, false},
+		{"opencode", "-p 'hello'", []string{"opencode", "--prompt=-p 'hello'"}, false},
 		{"pi", "--model foo", []string{"pi", "--", "--model foo"}, false},
+		{"claude", "bad\x00prompt", nil, true},
+		{"opencode", "\x00", nil, true},
+		{"", " \x00 ", nil, true},
 		{"agy", "", nil, true},
 		{"claude-code", "", nil, true},
 		{"cursor", "", nil, true},
@@ -137,26 +143,68 @@ func TestHarnessCommandAllowlist(t *testing.T) {
 	}
 }
 
-func TestShellJoin(t *testing.T) {
+func TestShellJoinFor(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		argv []string
-		want string
+		name    string
+		shell   string
+		argv    []string
+		want    string
+		wantErr bool
 	}{
-		{nil, ""},
-		{[]string{}, ""},
-		{[]string{"claude"}, "claude"},
-		{[]string{"claude", "--", "simple_arg@1%+:=,./-"}, "claude -- simple_arg@1%+:=,./-"},
-		{[]string{"claude", "--", "fix the tests"}, "claude -- 'fix the tests'"},
-		{[]string{"agy", "--prompt-interactive", "it's broken"}, `agy --prompt-interactive 'it'\''s broken'`},
-		{[]string{"opencode", "--prompt", "a \"b\" $HOME `id`"}, `opencode --prompt 'a "b" $HOME ` + "`id`" + `'`},
-		{[]string{"codex", "--", "line 1\nline 2"}, "codex -- 'line 1\nline 2'"},
-		{[]string{"pi", "--", ""}, "pi -- ''"},
+		{"empty_argv", "/bin/sh", nil, "", false},
+		{"empty_slice", "powershell.exe", []string{}, "", false},
+		{"nul_rejected_posix", "/bin/sh", []string{"claude", "--", "a\x00b"}, "", true},
+		{"nul_rejected_ps", "powershell.exe", []string{"claude", "--", "a\x00b"}, "", true},
+
+		// POSIX shells.
+		{"posix_bare", "/bin/zsh", []string{"claude"}, "claude", false},
+		{"posix_safe_chars", "/bin/bash", []string{"claude", "--", "simple_arg@1%+:=,./-"}, "claude -- simple_arg@1%+:=,./-", false},
+		{"posix_spaces", "sh", []string{"claude", "--", "fix the tests"}, "claude -- 'fix the tests'", false},
+		{"posix_apostrophe", "/bin/zsh", []string{"agy", "--prompt-interactive=it's broken"}, `agy '--prompt-interactive=it'\''s broken'`, false},
+		{"posix_git_bash_windows_path", `C:\Program Files\Git\usr\bin\bash.exe`, []string{"opencode", "--prompt=a \"b\" $HOME `id`"}, `opencode '--prompt=a "b" $HOME ` + "`id`" + `'`, false},
+		{"posix_multiline", "sh", []string{"codex", "--", "line 1\nline 2"}, "codex -- 'line 1\nline 2'", false},
+		{"posix_empty_arg", "sh", []string{"pi", "--", ""}, "pi -- ''", false},
+
+		// PowerShell (5.1 and 7+).
+		{"ps_bare", "powershell.exe", []string{"claude"}, "claude", false},
+		{"ps_full_path_with_spaces", `C:\Program Files\PowerShell\7\pwsh.exe -NoLogo`, []string{"claude", "--", "it's broken"}, "claude '--' 'it''s broken'", false},
+		{"ps_quoted_path", `"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile`, []string{"claude", "--", "x'; Write-Output CANARY #"}, "claude '--' 'x''; Write-Output CANARY #'", false},
+		{"ps_smart_quotes", "powershell", []string{"claude", "--", "a\u2018b\u2019c\u201ad\u201be"}, "claude '--' 'a\u2018\u2018b\u2019\u2019c\u201a\u201ad\u201b\u201be'", false},
+		{"ps_flag_with_comma_and_at", "pwsh", []string{"opencode", "--prompt=@foo,bar"}, "opencode '--prompt=@foo,bar'", false},
+		{"ps_non_bare_cmd", "pwsh", []string{`C:\my dir\claude.exe`, "--", "hi"}, `& 'C:\my dir\claude.exe' '--' hi`, false},
+
+		// Windows cmd.exe: bare safe words and benign spaces allowed; metacharacters fail closed.
+		{"cmd_bare", `C:\Windows\system32\cmd.exe`, []string{"claude"}, "claude", false},
+		{"cmd_benign_spaces_apostrophe", "cmd.exe", []string{"claude", "--", "it's broken"}, `claude -- "it's broken"`, false},
+		{"cmd_reject_amp", "cmd.exe", []string{"claude", "--", "fix build & echo CANARY"}, "", true},
+		{"cmd_reject_pipe", "cmd.exe", []string{"claude", "--", "a | b"}, "", true},
+		{"cmd_reject_redir_gt", "cmd.exe", []string{"claude", "--", "a > out"}, "", true},
+		{"cmd_reject_redir_lt", "cmd.exe", []string{"claude", "--", "a < in"}, "", true},
+		{"cmd_reject_caret", "cmd.exe", []string{"claude", "--", "a^b"}, "", true},
+		{"cmd_reject_percent", "cmd.exe", []string{"claude", "--", "%USERPROFILE%"}, "", true},
+		{"cmd_reject_bang", "cmd.exe", []string{"claude", "--", "!PATH!"}, "", true},
+		{"cmd_reject_dquote", "cmd.exe", []string{"claude", "--", `say "hi"`}, "", true},
+		{"cmd_reject_backslash", "cmd.exe", []string{"claude", "--", `a\b`}, "", true},
+		{"cmd_reject_newline", "cmd.exe", []string{"claude", "--", "line 1\nline 2"}, "", true},
+		{"cmd_reject_cr", "cmd.exe", []string{"claude", "--", "line 1\rline 2"}, "", true},
+
+		// Unknown shells: allow bare harness only, fail closed on anything needing quoting.
+		{"unknown_empty_bare", "", []string{"claude"}, "claude", false},
+		{"unknown_empty_with_space_fails_closed", "", []string{"claude", "--", "fix build"}, "", true},
+		{"unknown_nu_bare", "nu.exe", []string{"claude"}, "claude", false},
+		{"unknown_nu_with_prompt_fails_closed", "nu.exe", []string{"claude", "--", "it's broken"}, "", true},
 	}
 	for _, tc := range cases {
-		if got := shellJoin(tc.argv); got != tc.want {
-			t.Errorf("shellJoin(%#v) = %q, want %q", tc.argv, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := shellJoinFor(tc.argv, tc.shell)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("shellJoinFor(%#v, %q) err = %v, wantErr %v", tc.argv, tc.shell, err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("shellJoinFor(%#v, %q) = %q, want %q", tc.argv, tc.shell, got, tc.want)
+			}
+		})
 	}
 }
 
