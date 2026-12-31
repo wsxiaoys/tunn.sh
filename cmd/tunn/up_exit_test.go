@@ -1404,3 +1404,120 @@ func TestUpExitRoomInfoEvictsIdleDirectOnOfflineOrSinceChange(t *testing.T) {
 		t.Fatal("idle StatusDirect session 2 was not closed when node since timestamp changed")
 	}
 }
+
+func TestRoomInfoCacheRelaySwitchRetryAndStaleError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retries_on_mid_fetch_relay_switch", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu            sync.Mutex
+			activeRelay   = "relay-a.example"
+			fetchedRelays []string
+		)
+		cache := newRoomInfoCache(
+			nil,
+			func() string {
+				mu.Lock()
+				defer mu.Unlock()
+				return activeRelay
+			},
+			func(_ context.Context, relay string) (roomInfo, error) {
+				mu.Lock()
+				fetchedRelays = append(fetchedRelays, relay)
+				if relay == "relay-a.example" {
+					activeRelay = "relay-b.example"
+					mu.Unlock()
+					return roomInfo{Nodes: []exitNodeInfo{{Name: "old-exit", Status: "online", Relay: true}}}, nil
+				}
+				mu.Unlock()
+				return roomInfo{Nodes: []exitNodeInfo{{Name: "new-exit", Status: "online", Relay: true}}}, nil
+			},
+			func() string { return "workstation" },
+		)
+
+		nodes, errStr := cache.refreshNodes(context.Background(), "relay-a.example", true)
+		if errStr != "" {
+			t.Fatalf("refreshNodes err = %q, want empty", errStr)
+		}
+		if len(nodes) != 1 || nodes[0].Name != "new-exit" {
+			t.Fatalf("refreshNodes nodes = %+v, want [new-exit]", nodes)
+		}
+		mu.Lock()
+		got := append([]string(nil), fetchedRelays...)
+		mu.Unlock()
+		if len(got) != 2 || got[0] != "relay-a.example" || got[1] != "relay-b.example" {
+			t.Fatalf("fetchedRelays = %v, want [relay-a.example relay-b.example]", got)
+		}
+	})
+
+	t.Run("returns_error_when_relay_flaps_beyond_retry_limit", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu          sync.Mutex
+			step        int
+			activeRelay = "relay-0.example"
+		)
+		cache := newRoomInfoCache(
+			nil,
+			func() string {
+				mu.Lock()
+				defer mu.Unlock()
+				return activeRelay
+			},
+			func(_ context.Context, relay string) (roomInfo, error) {
+				mu.Lock()
+				step++
+				activeRelay = fmt.Sprintf("relay-%d.example", step)
+				mu.Unlock()
+				return roomInfo{Nodes: []exitNodeInfo{{Name: "flap-exit", Status: "online", Relay: true}}}, nil
+			},
+			func() string { return "workstation" },
+		)
+
+		nodes, errStr := cache.refreshNodes(context.Background(), "relay-0.example", true)
+		if len(nodes) != 0 {
+			t.Fatalf("refreshNodes nodes = %+v, want empty", nodes)
+		}
+		if !strings.Contains(errStr, "relay changed during fetch") {
+			t.Fatalf("refreshNodes err = %q, want relay changed during fetch", errStr)
+		}
+		mu.Lock()
+		gotStep := step
+		mu.Unlock()
+		if gotStep != maxRoomInfoRelayRetries+1 {
+			t.Fatalf("fetch attempts = %d, want %d", gotStep, maxRoomInfoRelayRetries+1)
+		}
+	})
+
+	t.Run("returns_error_when_relay_cleared_mid_fetch", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu          sync.Mutex
+			activeRelay = "relay-a.example"
+		)
+		cache := newRoomInfoCache(
+			nil,
+			func() string {
+				mu.Lock()
+				defer mu.Unlock()
+				return activeRelay
+			},
+			func(_ context.Context, _ string) (roomInfo, error) {
+				mu.Lock()
+				activeRelay = ""
+				mu.Unlock()
+				return roomInfo{Nodes: []exitNodeInfo{{Name: "stale-exit", Status: "online", Relay: true}}}, nil
+			},
+			func() string { return "workstation" },
+		)
+
+		nodes, errStr := cache.refreshNodes(context.Background(), "relay-a.example", true)
+		if len(nodes) != 0 {
+			t.Fatalf("refreshNodes nodes = %+v, want empty", nodes)
+		}
+		if !strings.Contains(errStr, "relay cleared during fetch") {
+			t.Fatalf("refreshNodes err = %q, want relay cleared during fetch", errStr)
+		}
+	})
+}

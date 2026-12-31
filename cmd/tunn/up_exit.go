@@ -471,10 +471,11 @@ func defaultExitNode(nodes []exitNodeInfo, local string) (exitNodeInfo, bool) {
 }
 
 type roomInfoFetchCall struct {
-	relay string
-	done  chan struct{}
-	nodes []exitNodeInfo
-	err   string
+	relay      string
+	done       chan struct{}
+	nodes      []exitNodeInfo
+	err        string
+	staleRelay bool
 }
 
 // roomInfoCache caches both caller room roles and room exit nodes from a single
@@ -555,13 +556,21 @@ func (c *roomInfoCache) startFetchLocked(ctx context.Context, relay string) *roo
 		defer cancel()
 
 		info, err := fetchFn(fetchCtx, relay)
-		if currentRelay != nil && currentRelay() != relay {
-			c.mu.Lock()
-			if c.inFlight == call {
-				c.inFlight = nil
+		if currentRelay != nil {
+			if active := currentRelay(); active != relay {
+				c.mu.Lock()
+				call.staleRelay = true
+				if active == "" {
+					call.err = fmt.Sprintf("relay cleared during fetch (%s)", relay)
+				} else {
+					call.err = fmt.Sprintf("relay changed during fetch (%s -> %s)", relay, active)
+				}
+				if c.inFlight == call {
+					c.inFlight = nil
+				}
+				c.mu.Unlock()
+				return
 			}
-			c.mu.Unlock()
-			return
 		}
 
 		now := time.Now()
@@ -663,48 +672,61 @@ func (c *roomInfoCache) refreshAsync(ctx context.Context, relay string) {
 	c.mu.Unlock()
 }
 
+const maxRoomInfoRelayRetries = 2
+
 func (c *roomInfoCache) refreshNodes(ctx context.Context, relay string, force bool) ([]exitNodeInfo, string) {
-	c.mu.Lock()
-	relayChanged := c.relay != relay
-	if !force && !relayChanged && !c.nodesFetchedAt.IsZero() && time.Since(c.nodesFetchedAt) < exitNodesCacheTTL {
-		nodes := append([]exitNodeInfo(nil), c.nodes...)
-		errStr := c.nodesErr
-		c.mu.Unlock()
-		return nodes, errStr
-	}
-	call := c.inFlight
-	if call == nil || call.relay != relay {
-		if ctx != nil && ctx.Err() != nil {
-			var nodes []exitNodeInfo
-			var errStr string
-			if !relayChanged {
-				nodes = append([]exitNodeInfo(nil), c.nodes...)
-				errStr = c.nodesErr
-			}
+	for attempt := 0; ; attempt++ {
+		c.mu.Lock()
+		relayChanged := c.relay != relay
+		if !force && !relayChanged && !c.nodesFetchedAt.IsZero() && time.Since(c.nodesFetchedAt) < exitNodesCacheTTL {
+			nodes := append([]exitNodeInfo(nil), c.nodes...)
+			errStr := c.nodesErr
 			c.mu.Unlock()
 			return nodes, errStr
 		}
-		call = c.startFetchLocked(ctx, relay)
-	}
-	c.mu.Unlock()
-
-	if ctx == nil {
-		<-call.done
-		return append([]exitNodeInfo(nil), call.nodes...), call.err
-	}
-	select {
-	case <-call.done:
-		return append([]exitNodeInfo(nil), call.nodes...), call.err
-	case <-ctx.Done():
-		c.mu.Lock()
-		var nodes []exitNodeInfo
-		var errStr string
-		if c.relay == relay {
-			nodes = append([]exitNodeInfo(nil), c.nodes...)
-			errStr = c.nodesErr
+		call := c.inFlight
+		if call == nil || call.relay != relay {
+			if ctx != nil && ctx.Err() != nil {
+				var nodes []exitNodeInfo
+				var errStr string
+				if !relayChanged {
+					nodes = append([]exitNodeInfo(nil), c.nodes...)
+					errStr = c.nodesErr
+				}
+				c.mu.Unlock()
+				return nodes, errStr
+			}
+			call = c.startFetchLocked(ctx, relay)
 		}
 		c.mu.Unlock()
-		return nodes, errStr
+
+		if ctx == nil {
+			<-call.done
+		} else {
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				c.mu.Lock()
+				var nodes []exitNodeInfo
+				var errStr string
+				if c.relay == relay {
+					nodes = append([]exitNodeInfo(nil), c.nodes...)
+					errStr = c.nodesErr
+				}
+				c.mu.Unlock()
+				return nodes, errStr
+			}
+		}
+		if call.staleRelay {
+			if attempt < maxRoomInfoRelayRetries && c.currentRelay != nil {
+				if next := c.currentRelay(); next != "" && (ctx == nil || ctx.Err() == nil) {
+					relay = next
+					continue
+				}
+			}
+			return nil, call.err
+		}
+		return append([]exitNodeInfo(nil), call.nodes...), call.err
 	}
 }
 
