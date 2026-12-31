@@ -30,6 +30,7 @@ enum ShareStaging {
   static let manifestFileName = "manifest.json"
   static let maxFileBytes: Int64 = 100 * 1024 * 1024 // 100 MiB
   static let maxFileNameLength = 120
+  static let orphanBatchMaxAge: TimeInterval = 24 * 60 * 60
 
   /// Resolves the shared App Group identifier for both the host app and
   /// `TunnShareExtension` via `TunnAppIdentity`.
@@ -39,6 +40,87 @@ enum ShareStaging {
 
   static func appGroupID(forBundleIdentifier bundleID: String?) -> String {
     TunnAppIdentity.appGroupID(forBundleIdentifier: bundleID)
+  }
+
+  /// Creates `rootURL` (creating intermediate directories as needed) and
+  /// best-effort marks it `isExcludedFromBackup = true` so transient Share
+  /// Extension payloads are never backed up to iCloud.
+  static func ensureSharedIncomingDirectory(
+    at rootURL: URL,
+    fileManager: FileManager = .default
+  ) throws {
+    try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
+    excludeFromBackup(at: rootURL)
+  }
+
+  /// Best-effort marks an existing file or directory `isExcludedFromBackup = true`.
+  static func excludeFromBackup(at url: URL) {
+    var targetURL = url
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? targetURL.setResourceValues(values)
+  }
+
+  /// Loads and decodes `manifest.json` inside `batchDir`.
+  /// When `manifest.json` exists on disk but reading or decoding fails, removes
+  /// the unreachable `batchDir` so corrupt batches do not leak storage. When
+  /// `manifest.json` does not exist, returns `nil` without modifying disk.
+  static func loadManifest(
+    in batchDir: URL,
+    fileManager: FileManager = .default
+  ) -> ShareManifest? {
+    let manifestURL = batchDir.appendingPathComponent(manifestFileName)
+    guard fileManager.fileExists(atPath: manifestURL.path) else {
+      return nil
+    }
+    guard let data = try? Data(contentsOf: manifestURL),
+      let manifest = try? JSONDecoder().decode(ShareManifest.self, from: data)
+    else {
+      try? fileManager.removeItem(at: batchDir)
+      return nil
+    }
+    return manifest
+  }
+
+  /// Removes orphaned staging entries directly under `rootURL` whose last
+  /// modification (or creation) timestamp is older than `maxAge`, preserving
+  /// any entry whose `lastPathComponent` is in `excludingBatchIds` and
+  /// conservatively skipping any entry whose timestamp cannot be read.
+  static func pruneStaleBatches(
+    in rootURL: URL,
+    olderThan maxAge: TimeInterval = orphanBatchMaxAge,
+    excludingBatchIds: Set<String> = [],
+    now: Date = Date(),
+    fileManager: FileManager = .default
+  ) {
+    var isDirectory: ObjCBool = false
+    guard fileManager.fileExists(atPath: rootURL.path, isDirectory: &isDirectory),
+      isDirectory.boolValue
+    else {
+      return
+    }
+    let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey, .creationDateKey]
+    guard let children = try? fileManager.contentsOfDirectory(
+      at: rootURL,
+      includingPropertiesForKeys: Array(resourceKeys),
+      options: [.skipsSubdirectoryDescendants]
+    ) else {
+      return
+    }
+
+    for childURL in children {
+      if excludingBatchIds.contains(childURL.lastPathComponent) {
+        continue
+      }
+      guard let values = try? childURL.resourceValues(forKeys: resourceKeys),
+        let timestamp = values.contentModificationDate ?? values.creationDate
+      else {
+        continue
+      }
+      if now.timeIntervalSince(timestamp) > maxAge {
+        try? fileManager.removeItem(at: childURL)
+      }
+    }
   }
 
   /// Returns `true` when `bytes` exceeds the per-file staging cap (accepts `<= cap`, rejects `> cap`).
