@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -511,127 +512,143 @@ func TestSFTPDisconnectBriefBlipResumes(t *testing.T) {
 
 func TestSFTPDisconnectWatchStoppedIgnoresOnTransport(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var aborted atomic.Int32
+		w := newSFTPDisconnectWatch(20*time.Millisecond, func() {
+			aborted.Add(1)
+		})
+		t.Cleanup(w.stop)
 
-	var aborted atomic.Int32
-	w := newSFTPDisconnectWatch(20*time.Millisecond, func() {
-		aborted.Add(1)
+		w.stop()
+		w.mu.Lock()
+		genAfterStop := w.gen
+		w.mu.Unlock()
+
+		// Calling onTransport(false) after stop() must NOT arm a timer or bump gen.
+		w.onTransport(false)
+		w.mu.Lock()
+		timerAfter := w.timer
+		genAfter := w.gen
+		w.mu.Unlock()
+		if timerAfter != nil {
+			t.Fatal("onTransport(false) after stop() armed a timer")
+		}
+		if genAfter != genAfterStop {
+			t.Fatalf("onTransport(false) after stop() mutated gen: got %d, want %d", genAfter, genAfterStop)
+		}
+
+		time.Sleep(40 * time.Millisecond)
+		synctest.Wait()
+		if got := aborted.Load(); got != 0 {
+			t.Fatalf("abort called %d times after stop(), want 0", got)
+		}
 	})
-	t.Cleanup(w.stop)
-
-	w.stop()
-	w.mu.Lock()
-	genAfterStop := w.gen
-	w.mu.Unlock()
-
-	// Calling onTransport(false) after stop() must NOT arm a timer or bump gen.
-	w.onTransport(false)
-	w.mu.Lock()
-	timerAfter := w.timer
-	genAfter := w.gen
-	w.mu.Unlock()
-	if timerAfter != nil {
-		t.Fatal("onTransport(false) after stop() armed a timer")
-	}
-	if genAfter != genAfterStop {
-		t.Fatalf("onTransport(false) after stop() mutated gen: got %d, want %d", genAfter, genAfterStop)
-	}
-
-	time.Sleep(40 * time.Millisecond)
-	if got := aborted.Load(); got != 0 {
-		t.Fatalf("abort called %d times after stop(), want 0", got)
-	}
 }
 
 func TestSFTPDisconnectWatchRepeatedDisconnectDoesNotResetTimer(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		aborted := make(chan struct{}, 2)
+		w := newSFTPDisconnectWatch(50*time.Millisecond, func() {
+			aborted <- struct{}{}
+		})
+		t.Cleanup(w.stop)
 
-	aborted := make(chan struct{}, 2)
-	w := newSFTPDisconnectWatch(50*time.Millisecond, func() {
-		aborted <- struct{}{}
-	})
-	t.Cleanup(w.stop)
-
-	w.onTransport(false)
-	w.mu.Lock()
-	origTimer := w.timer
-	origGen := w.gen
-	w.mu.Unlock()
-	if origTimer == nil {
-		t.Fatal("first onTransport(false) did not arm timer")
-	}
-
-	// Second onTransport(false) must be a no-op (must not replace timer or bump gen).
-	w.onTransport(false)
-	w.mu.Lock()
-	sameTimer := w.timer == origTimer
-	sameGen := w.gen == origGen
-	w.mu.Unlock()
-	if !sameTimer || !sameGen {
-		t.Fatalf("repeated onTransport(false) reset timer/gen (sameTimer=%v, sameGen=%v)", sameTimer, sameGen)
-	}
-
-	// Repeated onTransport(false) pulses faster than grace must still allow the
-	// original grace timer to fire promptly rather than extending the deadline.
-	ticker := time.NewTicker(15 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.NewTimer(300 * time.Millisecond)
-	defer deadline.Stop()
-	for {
-		select {
-		case <-aborted:
-			return
-		case <-ticker.C:
-			w.onTransport(false)
-		case <-deadline.C:
-			t.Fatal("repeated onTransport(false) delayed/prevented abort beyond grace window")
+		start := time.Now()
+		w.onTransport(false)
+		w.mu.Lock()
+		origTimer := w.timer
+		origGen := w.gen
+		w.mu.Unlock()
+		if origTimer == nil {
+			t.Fatal("first onTransport(false) did not arm timer")
 		}
-	}
+
+		// Second onTransport(false) must be a no-op (must not replace timer or bump gen).
+		w.onTransport(false)
+		w.mu.Lock()
+		sameTimer := w.timer == origTimer
+		sameGen := w.gen == origGen
+		w.mu.Unlock()
+		if !sameTimer || !sameGen {
+			t.Fatalf("repeated onTransport(false) reset timer/gen (sameTimer=%v, sameGen=%v)", sameTimer, sameGen)
+		}
+
+		// Repeated onTransport(false) pulses faster than grace must still allow the
+		// original grace timer to fire promptly rather than extending the deadline.
+		ticker := time.NewTicker(15 * time.Millisecond)
+		defer ticker.Stop()
+		deadline := time.NewTimer(300 * time.Millisecond)
+		defer deadline.Stop()
+		for {
+			select {
+			case <-aborted:
+				if elapsed := time.Since(start); elapsed != 50*time.Millisecond {
+					t.Fatalf("abort fired after %v, want exact grace 50ms", elapsed)
+				}
+				return
+			case <-ticker.C:
+				w.onTransport(false)
+			case <-deadline.C:
+				t.Fatal("repeated onTransport(false) delayed/prevented abort beyond grace window")
+			}
+		}
+	})
 }
 
 func TestSFTPDisconnectWatchStaleGenerationDoesNotAbort(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var aborted atomic.Int32
+		w := newSFTPDisconnectWatch(5*time.Millisecond, func() {
+			aborted.Add(1)
+		})
+		t.Cleanup(w.stop)
 
-	var aborted atomic.Int32
-	w := newSFTPDisconnectWatch(5*time.Millisecond, func() {
-		aborted.Add(1)
-	})
-	t.Cleanup(w.stop)
-
-	// Deterministically trigger the stale-generation race: hold w.mu across
-	// timer expiration so the AfterFunc goroutine is launched and blocked on
-	// w.mu.Lock(), then advance w.gen (as onTransport(true) does) while keeping
-	// w.stopped == false, and release w.mu.
-	firedWhileLocked := false
-	for attempt := 0; attempt < 5; attempt++ {
-		w.onTransport(false)
-		w.mu.Lock()
-		time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
-		if w.timer != nil && !w.timer.Stop() {
-			// Timer already fired; its callback goroutine is now parked on w.mu.Lock().
-			w.gen++
+		// Deterministically trigger the stale-generation race inside the
+		// synctest bubble: hold w.mu across timer expiration so the AfterFunc
+		// goroutine is launched and parked on w.mu.Lock(), then advance w.gen
+		// (as onTransport(true) does) while keeping w.stopped == false, and
+		// release w.mu.
+		//
+		// Because sync.Mutex.Lock is not durably blocking in synctest, fake
+		// time cannot advance past grace while the callback is blocked on
+		// w.mu.Lock(), so the sleep shares the exact grace deadline. Go's
+		// synctest runtime randomizes equal-deadline timer order, so if the
+		// sleep wakes before timers.check pops w.timer, stop cleanly and
+		// re-arm on the virtual clock (zero wall-clock wait).
+		firedWhileLocked := false
+		for range 64 {
+			w.onTransport(false)
+			w.mu.Lock()
+			time.Sleep(5 * time.Millisecond)
+			if w.timer != nil && !w.timer.Stop() {
+				// Timer already fired; its callback goroutine is now parked on w.mu.Lock().
+				w.gen++
+				w.timer = nil
+				firedWhileLocked = true
+				w.mu.Unlock()
+				break
+			}
 			w.timer = nil
-			firedWhileLocked = true
 			w.mu.Unlock()
-			break
 		}
-		w.timer = nil
-		w.mu.Unlock()
-	}
-	if !firedWhileLocked {
-		t.Fatal("failed to observe timer expiration while holding w.mu")
-	}
+		if !firedWhileLocked {
+			t.Fatal("failed to observe timer expiration while holding w.mu")
+		}
 
-	// Give the parked callback goroutine a brief moment to acquire w.mu and exit.
-	time.Sleep(30 * time.Millisecond)
-	if got := aborted.Load(); got != 0 {
-		t.Fatalf("stale-generation timer callback invoked abort %d times, want 0", got)
-	}
-	w.mu.Lock()
-	stopped := w.stopped
-	w.mu.Unlock()
-	if stopped {
-		t.Fatal("stale-generation timer callback marked watch as stopped")
-	}
+		// Wait deterministically for the parked callback goroutine to acquire w.mu and exit.
+		synctest.Wait()
+		if got := aborted.Load(); got != 0 {
+			t.Fatalf("stale-generation timer callback invoked abort %d times, want 0", got)
+		}
+		w.mu.Lock()
+		stopped := w.stopped
+		w.mu.Unlock()
+		if stopped {
+			t.Fatal("stale-generation timer callback marked watch as stopped")
+		}
+	})
 }
 
 type stalledSSHChannel struct {

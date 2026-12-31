@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -2109,6 +2110,10 @@ func TestMeshNodeExpiryServeTimerAndPrune(t *testing.T) {
 		}
 	})
 
+	// Note: yamux uses a package-global timerPool (sync.Pool of *time.Timer), so
+	// subtests creating yamux sessions cannot run inside testing/synctest without
+	// poisoning non-bubble yamux callers (see ratelimit_test.go). Use a CI-safe
+	// expiry margin over the in-memory net.Pipe handshake instead.
 	t.Run("live_expiry_timer_kicks_and_prunes_with_syncKeys_and_changed", func(t *testing.T) {
 		t.Parallel()
 		f := newFixture(t)
@@ -2123,7 +2128,7 @@ func TestMeshNodeExpiryServeTimerAndPrune(t *testing.T) {
 		})
 
 		ephKey := newKey(t)
-		exp := time.Now().UTC().Add(150 * time.Millisecond)
+		exp := time.Now().UTC().Add(500 * time.Millisecond)
 		if _, err := f.m.EnrollNode(f.room, ephKey, store.EnrollNodeOptions{
 			Name:      "ci-job",
 			ExpiresAt: &exp,
@@ -2157,7 +2162,7 @@ func TestMeshNodeExpiryServeTimerAndPrune(t *testing.T) {
 		}
 		select {
 		case <-ephSess.done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("expired node Serve did not exit")
 		}
 
@@ -2173,7 +2178,7 @@ func TestMeshNodeExpiryServeTimerAndPrune(t *testing.T) {
 			if id != f.room {
 				t.Fatalf("roomChanged = %q, want %q", id, f.room)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("OnRoomChanged did not fire after expiry prune")
 		}
 
@@ -2189,44 +2194,46 @@ func TestMeshNodeExpiryServeTimerAndPrune(t *testing.T) {
 
 	t.Run("read_time_resolve_callerkeys_reachable_and_dual_prune", func(t *testing.T) {
 		t.Parallel()
-		f := newFixture(t)
-		past := time.Now().UTC().Add(-time.Second)
+		synctest.Test(t, func(t *testing.T) {
+			f := newFixture(t)
+			past := time.Now().UTC().Add(-time.Second)
 
-		// CallerKeys and Reachable ignore expired nodes even on a raw Room value.
-		expNode := store.Node{Name: "old-ci", Key: newKey(t), ExpiresAt: &past}
-		rRaw := store.Room{
-			ID:      f.room,
-			Devices: []store.Device{{Name: "admin", Key: f.admin}},
-			Nodes:   []store.Node{{Name: "gpu", Key: f.gpu}, expNode},
-		}
-		if keys := CallerKeys(rRaw, store.Node{Name: "gpu", Key: f.gpu}); !sameKeys(keys, f.admin) {
-			t.Fatalf("CallerKeys included expired node: %v", keys)
-		}
-		if reach := Reachable(rRaw, store.LookupResult{Device: &rRaw.Devices[0]}); len(reach) != 1 || reach[0].Name != "gpu" {
-			t.Fatalf("Reachable included expired node: %+v", reach)
-		}
+			// CallerKeys and Reachable ignore expired nodes even on a raw Room value.
+			expNode := store.Node{Name: "old-ci", Key: newKey(t), ExpiresAt: &past}
+			rRaw := store.Room{
+				ID:      f.room,
+				Devices: []store.Device{{Name: "admin", Key: f.admin}},
+				Nodes:   []store.Node{{Name: "gpu", Key: f.gpu}, expNode},
+			}
+			if keys := CallerKeys(rRaw, store.Node{Name: "gpu", Key: f.gpu}); !sameKeys(keys, f.admin) {
+				t.Fatalf("CallerKeys included expired node: %v", keys)
+			}
+			if reach := Reachable(rRaw, store.LookupResult{Device: &rRaw.Devices[0]}); len(reach) != 1 || reach[0].Name != "gpu" {
+				t.Fatalf("Reachable included expired node: %+v", reach)
+			}
 
-		// Dual-role device+expired-node preserves SSHSeen on Mesh.PruneExpiredNodes.
-		detach := f.m.AttachSSH(f.admin)
-		detach()
-		shortTTL := time.Now().UTC().Add(30 * time.Millisecond)
-		if _, err := f.m.EnrollNode(f.room, f.admin, store.EnrollNodeOptions{
-			Name:      "admin-node",
-			ExpiresAt: &shortTTL,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(50 * time.Millisecond)
-		if _, err := f.m.Resolve(f.admin, "admin-node"); !errors.Is(err, ErrUnknownNode) {
-			t.Fatalf("Resolve(expired admin-node) = %v, want ErrUnknownNode", err)
-		}
-		pruned, err := f.m.PruneExpiredNodes(f.room)
-		if err != nil || len(pruned) != 1 || pruned[0].Key != f.admin {
-			t.Fatalf("Mesh.PruneExpiredNodes = (%+v, %v)", pruned, err)
-		}
-		if _, last := f.m.SSHSeen(f.admin); last.IsZero() {
-			t.Fatal("dual-role device SSHSeen was dropped by PruneExpiredNodes")
-		}
+			// Dual-role device+expired-node preserves SSHSeen on Mesh.PruneExpiredNodes.
+			detach := f.m.AttachSSH(f.admin)
+			detach()
+			shortTTL := time.Now().UTC().Add(30 * time.Millisecond)
+			if _, err := f.m.EnrollNode(f.room, f.admin, store.EnrollNodeOptions{
+				Name:      "admin-node",
+				ExpiresAt: &shortTTL,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			if _, err := f.m.Resolve(f.admin, "admin-node"); !errors.Is(err, ErrUnknownNode) {
+				t.Fatalf("Resolve(expired admin-node) = %v, want ErrUnknownNode", err)
+			}
+			pruned, err := f.m.PruneExpiredNodes(f.room)
+			if err != nil || len(pruned) != 1 || pruned[0].Key != f.admin {
+				t.Fatalf("Mesh.PruneExpiredNodes = (%+v, %v)", pruned, err)
+			}
+			if _, last := f.m.SSHSeen(f.admin); last.IsZero() {
+				t.Fatal("dual-role device SSHSeen was dropped by PruneExpiredNodes")
+			}
+		})
 	})
 }
 

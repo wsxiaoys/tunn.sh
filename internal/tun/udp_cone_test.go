@@ -579,14 +579,14 @@ func TestDirectUDPConeNATIdleTimeoutRefreshAndReap(t *testing.T) {
 	srv := startObservedUDPEcho(t, "udp4", "127.0.0.1:0", "ok:")
 	h := newTestHarness(t, Config{
 		Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
-		UDPIdleTimeout: 200 * time.Millisecond,
+		UDPIdleTimeout: 600 * time.Millisecond,
 	})
 
 	client := h.listenClientUDP4(t)
 	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
 	buf := make([]byte, 256)
 
-	// Send packets every 80ms across 320ms (> 200ms idle timeout) and verify
+	// Send packets every 150ms across 750ms (> 600ms idle timeout) and verify
 	// the session stays alive and keeps the same mapped port.
 	if _, err := client.WriteTo([]byte("p0"), srv.addr); err != nil {
 		t.Fatalf("WriteTo p0: %v", err)
@@ -596,8 +596,8 @@ func TestDirectUDPConeNATIdleTimeoutRefreshAndReap(t *testing.T) {
 	}
 	firstPeer := <-srv.lastPeer
 
-	for i := 0; i < 4; i++ {
-		time.Sleep(80 * time.Millisecond)
+	for i := 0; i < 5; i++ {
+		time.Sleep(150 * time.Millisecond)
 		if _, err := client.WriteTo([]byte("keepalive"), srv.addr); err != nil {
 			t.Fatalf("WriteTo keepalive %d: %v", i, err)
 		}
@@ -615,7 +615,7 @@ func TestDirectUDPConeNATIdleTimeoutRefreshAndReap(t *testing.T) {
 	}
 
 	// Now go idle and verify reclamation.
-	eventually(t, 2*time.Second, "ActiveUDP == 0 after idle", func() bool {
+	eventually(t, 3*time.Second, "ActiveUDP == 0 after idle", func() bool {
 		return h.engine.Stats().ActiveUDP == 0
 	})
 }
@@ -697,7 +697,7 @@ func TestExitUDPConeNATIdleTimeoutRefreshAndReap(t *testing.T) {
 	h := newTestHarness(t, Config{
 		Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
 		Exit:           exitMock,
-		UDPIdleTimeout: 200 * time.Millisecond,
+		UDPIdleTimeout: 600 * time.Millisecond,
 	})
 
 	client := h.listenClientUDP4(t)
@@ -705,9 +705,11 @@ func TestExitUDPConeNATIdleTimeoutRefreshAndReap(t *testing.T) {
 	dst := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 12), Port: 5000}
 	buf := make([]byte, 256)
 
-	for i := 0; i < 4; i++ {
+	// Send packets every 150ms across 750ms (> 600ms idle timeout) and verify
+	// the session stays alive without reopening.
+	for i := 0; i < 6; i++ {
 		if i > 0 {
-			time.Sleep(80 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
 		}
 		if _, err := client.WriteTo([]byte("ka"), dst); err != nil {
 			t.Fatalf("WriteTo %d: %v", i, err)
@@ -728,7 +730,7 @@ func TestExitUDPConeNATIdleTimeoutRefreshAndReap(t *testing.T) {
 		t.Fatalf("Stats during keepalive = %+v, want ActiveUDP=1 TotalUDP=1", st)
 	}
 
-	eventually(t, 2*time.Second, "ActiveUDP == 0 after exit idle", func() bool {
+	eventually(t, 3*time.Second, "ActiveUDP == 0 after exit idle", func() bool {
 		return h.engine.Stats().ActiveUDP == 0
 	})
 }

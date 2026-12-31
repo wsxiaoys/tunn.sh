@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
@@ -1754,159 +1755,161 @@ func TestNodeExpiresAtCloneAndJSON(t *testing.T) {
 func TestLocalNodeExpiryFilterReEnrollRollbackAndPrune(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	s, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	loc := s.(*Local)
+	synctest.Test(t, func(t *testing.T) {
+		s, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loc := s.(*Local)
 
-	admin := newKey(t)
-	dualKey := newKey(t)
-	permKey := newKey(t)
-	ephKey := newKey(t)
+		admin := newKey(t)
+		dualKey := newKey(t)
+		permKey := newKey(t)
+		ephKey := newKey(t)
 
-	room, err := s.CreateRoom(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.AddDevice(room.ID, dualKey, "laptop"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.AddNode(room.ID, permKey, "perm"); err != nil {
-		t.Fatal(err)
-	}
+		room, err := s.CreateRoom(admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddDevice(room.ID, dualKey, "laptop"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddNode(room.ID, permKey, "perm"); err != nil {
+			t.Fatal(err)
+		}
 
-	past := time.Now().UTC().Add(-time.Minute)
-	future := time.Now().UTC().Add(time.Hour)
+		past := time.Now().UTC().Add(-time.Minute)
+		future := time.Now().UTC().Add(time.Hour)
 
-	// Enroll ephemeral node (already past ExpiresAt) and dual-role expired node.
-	_, err = s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
-		Name:      "ci-eph",
-		ExpiresAt: &past,
+		// Enroll ephemeral node (already past ExpiresAt) and dual-role expired node.
+		_, err = s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
+			Name:      "ci-eph",
+			ExpiresAt: &past,
+		})
+		if err != nil {
+			t.Fatalf("EnrollNode(eph): %v", err)
+		}
+		// Note: second EnrollNode prunes earlier expired nodes, so test read-time filtering
+		// on ephKey first before mutating again.
+		if res, ok, err := s.Lookup(ephKey); err != nil || ok {
+			t.Fatalf("Lookup(expired ephKey) = (%+v, %v, %v), want miss", res, ok, err)
+		}
+		rSnap, ok, err := s.Room(room.ID)
+		if err != nil || !ok {
+			t.Fatalf("Room: (%v, %v)", ok, err)
+		}
+		if _, found := rSnap.Node("ci-eph"); found {
+			t.Fatalf("Room snapshot still exposed expired node: %+v", rSnap.Nodes)
+		}
+		if res, ok, err := s.Lookup(admin); err != nil || !ok {
+			t.Fatalf("Lookup(admin): (%+v, %v, %v)", res, ok, err)
+		} else if _, found := res.Room.Node("ci-eph"); found {
+			t.Fatalf("Lookup(admin).Room still exposed expired node: %+v", res.Room.Nodes)
+		}
+
+		// Local.mutateLocal rollback: failing fn after pruneExpiredNodes MUST leave
+		// s.rooms[roomID], s.byKey, and disk consistent.
+		loc.mu.Lock()
+		revBeforeFail := loc.rooms[room.ID].Rev
+		rawNodesBeforeFail := len(loc.rooms[room.ID].Nodes)
+		loc.mu.Unlock()
+		if _, err := s.AddNode(room.ID, newKey(t), "perm"); !errors.Is(err, ErrNameTaken) {
+			t.Fatalf("AddNode(duplicate name) = %v, want ErrNameTaken", err)
+		}
+		loc.mu.Lock()
+		rawAfterFail := loc.rooms[room.ID]
+		if rawAfterFail.Rev != revBeforeFail || len(rawAfterFail.Nodes) != rawNodesBeforeFail {
+			loc.mu.Unlock()
+			t.Fatalf("mutateLocal rollback failed: rev=%d (want %d), rawNodes=%d (want %d)",
+				rawAfterFail.Rev, revBeforeFail, len(rawAfterFail.Nodes), rawNodesBeforeFail)
+		}
+		if loc.byKey[ephKey] != room.ID {
+			loc.mu.Unlock()
+			t.Fatalf("mutateLocal rollback corrupted byKey[ephKey] = %q", loc.byKey[ephKey])
+		}
+		loc.mu.Unlock()
+
+		// Same-room re-enroll of expired ephKey keeps its key index intact.
+		reEnrolled, err := s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
+			Name:      "ci-eph",
+			ExpiresAt: &future,
+		})
+		if err != nil {
+			t.Fatalf("same-room re-enroll expired ephKey: %v", err)
+		}
+		if reEnrolled.Node.ExpiresAt == nil || !reEnrolled.Node.ExpiresAt.Equal(future) {
+			t.Fatalf("re-enrolled ExpiresAt = %v, want %v", reEnrolled.Node.ExpiresAt, future)
+		}
+		if res, ok, err := s.Lookup(ephKey); err != nil || !ok || !res.IsNode() || res.Node.Name != "ci-eph" {
+			t.Fatalf("Lookup(re-enrolled ephKey) = (%+v, %v, %v)", res, ok, err)
+		}
+		// Same-room re-enroll updating ExpiresAt on a live node updates TTL.
+		longer := future.Add(time.Hour)
+		updated, err := s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
+			Name:      "ci-eph",
+			ExpiresAt: &longer,
+		})
+		if err != nil || updated.Node.ExpiresAt == nil || !updated.Node.ExpiresAt.Equal(longer) {
+			t.Fatalf("update live ExpiresAt = (%+v, %v)", updated, err)
+		}
+
+		// Test PruneExpiredNodes with both a non-device expired node and a dual-role expired node.
+		shortTTL := time.Now().UTC().Add(40 * time.Millisecond)
+		if _, err := s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
+			Name:      "ci-eph",
+			ExpiresAt: &shortTTL,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.EnrollNode(room.ID, dualKey, EnrollNodeOptions{
+			Name:      "laptop",
+			ExpiresAt: &shortTTL,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(60 * time.Millisecond)
+
+		// Dual-role lookup before prune: returns Device with Node == nil.
+		dualRes, dualOK, err := s.Lookup(dualKey)
+		if err != nil || !dualOK || !dualRes.IsDevice() || dualRes.IsNode() {
+			t.Fatalf("Lookup(dual expired node) = (%+v, %v, %v), want Device-only", dualRes, dualOK, err)
+		}
+
+		rPrePrune, _, _ := s.Room(room.ID)
+		pruned, err := s.PruneExpiredNodes(room.ID)
+		if err != nil {
+			t.Fatalf("PruneExpiredNodes: %v", err)
+		}
+		if len(pruned) != 2 {
+			t.Fatalf("PruneExpiredNodes len = %d, want 2: %+v", len(pruned), pruned)
+		}
+		rPostPrune, _, _ := s.Room(room.ID)
+		if rPostPrune.Rev != rPrePrune.Rev+1 {
+			t.Fatalf("PruneExpiredNodes Rev = %d, want %d", rPostPrune.Rev, rPrePrune.Rev+1)
+		}
+		// Non-device key released from s.byKey; dual-role key preserved.
+		loc.mu.Lock()
+		if _, stillIndexed := loc.byKey[ephKey]; stillIndexed {
+			loc.mu.Unlock()
+			t.Fatalf("non-device expired key still in byKey after prune")
+		}
+		if loc.byKey[dualKey] != room.ID {
+			loc.mu.Unlock()
+			t.Fatalf("dual-role key missing from byKey after prune")
+		}
+		loc.mu.Unlock()
+
+		// Idempotent: second PruneExpiredNodes prunes nothing and does not bump Rev.
+		pruned2, err := s.PruneExpiredNodes(room.ID)
+		if err != nil || len(pruned2) != 0 {
+			t.Fatalf("second PruneExpiredNodes = (%+v, %v), want empty", pruned2, err)
+		}
+		rPostPrune2, _, _ := s.Room(room.ID)
+		if rPostPrune2.Rev != rPostPrune.Rev {
+			t.Fatalf("second PruneExpiredNodes bumped Rev from %d to %d", rPostPrune.Rev, rPostPrune2.Rev)
+		}
+		if _, err := s.PruneExpiredNodes("no-such-room"); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("PruneExpiredNodes(missing) = %v, want ErrNoRoom", err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("EnrollNode(eph): %v", err)
-	}
-	// Note: second EnrollNode prunes earlier expired nodes, so test read-time filtering
-	// on ephKey first before mutating again.
-	if res, ok, err := s.Lookup(ephKey); err != nil || ok {
-		t.Fatalf("Lookup(expired ephKey) = (%+v, %v, %v), want miss", res, ok, err)
-	}
-	rSnap, ok, err := s.Room(room.ID)
-	if err != nil || !ok {
-		t.Fatalf("Room: (%v, %v)", ok, err)
-	}
-	if _, found := rSnap.Node("ci-eph"); found {
-		t.Fatalf("Room snapshot still exposed expired node: %+v", rSnap.Nodes)
-	}
-	if res, ok, err := s.Lookup(admin); err != nil || !ok {
-		t.Fatalf("Lookup(admin): (%+v, %v, %v)", res, ok, err)
-	} else if _, found := res.Room.Node("ci-eph"); found {
-		t.Fatalf("Lookup(admin).Room still exposed expired node: %+v", res.Room.Nodes)
-	}
-
-	// Local.mutateLocal rollback: failing fn after pruneExpiredNodes MUST leave
-	// s.rooms[roomID], s.byKey, and disk consistent.
-	loc.mu.Lock()
-	revBeforeFail := loc.rooms[room.ID].Rev
-	rawNodesBeforeFail := len(loc.rooms[room.ID].Nodes)
-	loc.mu.Unlock()
-	if _, err := s.AddNode(room.ID, newKey(t), "perm"); !errors.Is(err, ErrNameTaken) {
-		t.Fatalf("AddNode(duplicate name) = %v, want ErrNameTaken", err)
-	}
-	loc.mu.Lock()
-	rawAfterFail := loc.rooms[room.ID]
-	if rawAfterFail.Rev != revBeforeFail || len(rawAfterFail.Nodes) != rawNodesBeforeFail {
-		loc.mu.Unlock()
-		t.Fatalf("mutateLocal rollback failed: rev=%d (want %d), rawNodes=%d (want %d)",
-			rawAfterFail.Rev, revBeforeFail, len(rawAfterFail.Nodes), rawNodesBeforeFail)
-	}
-	if loc.byKey[ephKey] != room.ID {
-		loc.mu.Unlock()
-		t.Fatalf("mutateLocal rollback corrupted byKey[ephKey] = %q", loc.byKey[ephKey])
-	}
-	loc.mu.Unlock()
-
-	// Same-room re-enroll of expired ephKey keeps its key index intact.
-	reEnrolled, err := s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
-		Name:      "ci-eph",
-		ExpiresAt: &future,
-	})
-	if err != nil {
-		t.Fatalf("same-room re-enroll expired ephKey: %v", err)
-	}
-	if reEnrolled.Node.ExpiresAt == nil || !reEnrolled.Node.ExpiresAt.Equal(future) {
-		t.Fatalf("re-enrolled ExpiresAt = %v, want %v", reEnrolled.Node.ExpiresAt, future)
-	}
-	if res, ok, err := s.Lookup(ephKey); err != nil || !ok || !res.IsNode() || res.Node.Name != "ci-eph" {
-		t.Fatalf("Lookup(re-enrolled ephKey) = (%+v, %v, %v)", res, ok, err)
-	}
-	// Same-room re-enroll updating ExpiresAt on a live node updates TTL.
-	longer := future.Add(time.Hour)
-	updated, err := s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
-		Name:      "ci-eph",
-		ExpiresAt: &longer,
-	})
-	if err != nil || updated.Node.ExpiresAt == nil || !updated.Node.ExpiresAt.Equal(longer) {
-		t.Fatalf("update live ExpiresAt = (%+v, %v)", updated, err)
-	}
-
-	// Test PruneExpiredNodes with both a non-device expired node and a dual-role expired node.
-	shortTTL := time.Now().UTC().Add(40 * time.Millisecond)
-	if _, err := s.EnrollNode(room.ID, ephKey, EnrollNodeOptions{
-		Name:      "ci-eph",
-		ExpiresAt: &shortTTL,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.EnrollNode(room.ID, dualKey, EnrollNodeOptions{
-		Name:      "laptop",
-		ExpiresAt: &shortTTL,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(60 * time.Millisecond)
-
-	// Dual-role lookup before prune: returns Device with Node == nil.
-	dualRes, dualOK, err := s.Lookup(dualKey)
-	if err != nil || !dualOK || !dualRes.IsDevice() || dualRes.IsNode() {
-		t.Fatalf("Lookup(dual expired node) = (%+v, %v, %v), want Device-only", dualRes, dualOK, err)
-	}
-
-	rPrePrune, _, _ := s.Room(room.ID)
-	pruned, err := s.PruneExpiredNodes(room.ID)
-	if err != nil {
-		t.Fatalf("PruneExpiredNodes: %v", err)
-	}
-	if len(pruned) != 2 {
-		t.Fatalf("PruneExpiredNodes len = %d, want 2: %+v", len(pruned), pruned)
-	}
-	rPostPrune, _, _ := s.Room(room.ID)
-	if rPostPrune.Rev != rPrePrune.Rev+1 {
-		t.Fatalf("PruneExpiredNodes Rev = %d, want %d", rPostPrune.Rev, rPrePrune.Rev+1)
-	}
-	// Non-device key released from s.byKey; dual-role key preserved.
-	loc.mu.Lock()
-	if _, stillIndexed := loc.byKey[ephKey]; stillIndexed {
-		loc.mu.Unlock()
-		t.Fatalf("non-device expired key still in byKey after prune")
-	}
-	if loc.byKey[dualKey] != room.ID {
-		loc.mu.Unlock()
-		t.Fatalf("dual-role key missing from byKey after prune")
-	}
-	loc.mu.Unlock()
-
-	// Idempotent: second PruneExpiredNodes prunes nothing and does not bump Rev.
-	pruned2, err := s.PruneExpiredNodes(room.ID)
-	if err != nil || len(pruned2) != 0 {
-		t.Fatalf("second PruneExpiredNodes = (%+v, %v), want empty", pruned2, err)
-	}
-	rPostPrune2, _, _ := s.Room(room.ID)
-	if rPostPrune2.Rev != rPostPrune.Rev {
-		t.Fatalf("second PruneExpiredNodes bumped Rev from %d to %d", rPostPrune.Rev, rPostPrune2.Rev)
-	}
-	if _, err := s.PruneExpiredNodes("no-such-room"); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("PruneExpiredNodes(missing) = %v, want ErrNoRoom", err)
-	}
 }

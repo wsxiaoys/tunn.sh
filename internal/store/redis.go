@@ -50,6 +50,15 @@ type Redis struct {
 	committed func(r Room, closed bool)
 	// roomIDGen overrides randomRoomID in tests.
 	roomIDGen func() string
+	// now overrides time.Now in tests.
+	now func() time.Time
+}
+
+func (s *Redis) nowTime() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 const (
@@ -379,7 +388,7 @@ func (s *Redis) Lookup(key string) (LookupResult, bool, error) {
 	if err != nil || r == nil {
 		return LookupResult{}, false, err
 	}
-	res, ok := lookupInRoom(*r, key, time.Now())
+	res, ok := lookupInRoom(*r, key, s.nowTime())
 	if !ok {
 		return LookupResult{}, false, nil
 	}
@@ -409,7 +418,7 @@ func (s *Redis) Room(id string) (Room, bool, error) {
 	if err != nil || !ok {
 		return Room{}, false, err
 	}
-	filtered, _ := r.filterExpiredNodes(time.Now())
+	filtered, _ := r.filterExpiredNodes(s.nowTime())
 	return filtered, true, nil
 }
 
@@ -441,7 +450,7 @@ func writeRoomWithPrune[T any](s *Redis, ctx context.Context, roomID, lookupKey 
 				return err
 			}
 		}
-		pruned, pruneDelta := r.pruneExpiredNodes(time.Now())
+		pruned, pruneDelta := r.pruneExpiredNodes(s.nowTime())
 		if lookupKey != "" && slices.Contains(pruneDelta.release, lookupKey) {
 			keyOwner = ""
 		}
@@ -504,7 +513,7 @@ func (s *Redis) CreateRoomWithName(keyLine, deviceName string) (Room, error) {
 			} else if n > 0 {
 				return errRoomIDTaken
 			}
-			r = newRoom(id, key, comment, deviceName, time.Now().UTC())
+			r = newRoom(id, key, comment, deviceName, s.nowTime().UTC())
 			return s.commitRoom(ctx, tx, &r, []string{key}, nil, nil)
 		}, redisKeyKey(key), redisRoomKey(id))
 		if errors.Is(err, errRoomIDTaken) {
@@ -527,7 +536,7 @@ func (s *Redis) AddDevice(roomID, keyLine, name string) (Device, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
 	return writeRoom(s, ctx, roomID, in.key, func(r *Room, keyOwner string) (Device, roomDelta, error) {
-		return r.addDevice(in, keyOwner, time.Now().UTC())
+		return r.addDevice(in, keyOwner, s.nowTime().UTC())
 	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }
 
@@ -542,7 +551,7 @@ func (s *Redis) EnrollDevice(roomID, keyLine, label string) (Device, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
 	return writeRoom(s, ctx, roomID, in.key, func(r *Room, keyOwner string) (Device, roomDelta, error) {
-		return r.enrollDevice(in, keyOwner, time.Now().UTC())
+		return r.enrollDevice(in, keyOwner, s.nowTime().UTC())
 	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }
 
@@ -584,7 +593,7 @@ func (s *Redis) AddNodeWithOptions(roomID, keyLine string, opts AddNodeOptions) 
 	ctx, cancel := redisCtx()
 	defer cancel()
 	return writeRoom(s, ctx, roomID, in.key, func(r *Room, keyOwner string) (Node, roomDelta, error) {
-		return r.addNode(in, keyOwner, time.Now().UTC())
+		return r.addNode(in, keyOwner, s.nowTime().UTC())
 	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }
 
@@ -678,7 +687,7 @@ func (s *Redis) EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Enro
 	ctx, cancel := redisCtx()
 	defer cancel()
 	return writeRoom(s, ctx, roomID, in.key, func(r *Room, keyOwner string) (EnrollNodeResult, roomDelta, error) {
-		return r.enrollNodeAtRev(in, opts.ExpectedRev, keyOwner, time.Now().UTC())
+		return r.enrollNodeAtRev(in, opts.ExpectedRev, keyOwner, s.nowTime().UTC())
 	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }
 
@@ -697,7 +706,7 @@ func (s *Redis) PruneExpiredNodes(roomID string) ([]Node, error) {
 // If an identical rule (same Issuer and Claims) is already present, it commits
 // nothing and does not advance Room.Rev.
 func (s *Redis) EnsureOIDCRule(roomID string, rule OIDCRule) error {
-	in, err := prepareOIDCRule(rule, time.Now().UTC())
+	in, err := prepareOIDCRule(rule, s.nowTime().UTC())
 	if err != nil {
 		return err
 	}
@@ -713,7 +722,7 @@ func (s *Redis) EnsureOIDCRule(roomID string, rule OIDCRule) error {
 // AddOIDCRule strictly adds rule to roomID's OIDC trust rules, validating Name
 // and Issuer and rejecting duplicate rule names with ErrNameTaken.
 func (s *Redis) AddOIDCRule(roomID string, rule OIDCRule) (OIDCRule, error) {
-	in, err := prepareAddOIDCRule(rule, time.Now().UTC())
+	in, err := prepareAddOIDCRule(rule, s.nowTime().UTC())
 	if err != nil {
 		return OIDCRule{}, err
 	}
@@ -777,7 +786,7 @@ func (s *Redis) CloseRoom(roomID string) (Room, error) {
 		}
 		var tombstone Room
 		var delta roomDelta
-		closed, tombstone, delta = r.close(time.Now().UTC())
+		closed, tombstone, delta = r.close(s.nowTime().UTC())
 		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
 			if err := setRoom(ctx, p, &tombstone); err != nil {
 				return err

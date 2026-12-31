@@ -64,6 +64,18 @@ type Cache struct {
 	// (compare-and-apply has nothing left to compare against), and the cache
 	// is stuck behind the room it serves keys from.
 	floor map[string]uint64
+	// now overrides time.Now in tests (falls back to Redis.nowTime, then time.Now).
+	now func() time.Time
+}
+
+func (c *Cache) nowTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	if c != nil && c.Redis != nil {
+		return c.Redis.nowTime()
+	}
+	return time.Now()
 }
 
 // floorClosed is the floor recorded for a room that no longer exists: no
@@ -95,7 +107,7 @@ func (c *Cache) Room(id string) (Room, bool, error) {
 		return Room{}, false, err
 	}
 	c.warm(raw, seq)
-	filtered, _ := raw.filterExpiredNodes(time.Now())
+	filtered, _ := raw.filterExpiredNodes(c.nowTime())
 	return filtered, true, nil
 }
 
@@ -104,7 +116,7 @@ func (c *Cache) Room(id string) (Room, bool, error) {
 // index) or any call when the cache is not live reads through to Redis, so
 // it fails closed with store.ErrUnavailable while Redis is down.
 func (c *Cache) Lookup(key string) (LookupResult, bool, error) {
-	now := time.Now()
+	now := c.nowTime()
 	c.mu.Lock()
 	if c.live {
 		if id, ok := c.keys[key]; ok {
@@ -128,7 +140,7 @@ func (c *Cache) Lookup(key string) (LookupResult, bool, error) {
 	if err != nil || raw == nil {
 		return LookupResult{}, false, err
 	}
-	res, ok := lookupInRoom(*raw, key, time.Now())
+	res, ok := lookupInRoom(*raw, key, c.nowTime())
 	if ok || raw.HasKey(key) {
 		c.warm(*raw, seq)
 	}
@@ -306,7 +318,7 @@ func (c *Cache) warm(r Room, seq uint64) {
 // get returns a copy of cached room id with expired nodes filtered out and
 // marks it recently used.
 func (c *Cache) get(id string) (Room, bool) {
-	return c.getAt(id, time.Now())
+	return c.getAt(id, c.nowTime())
 }
 
 func (c *Cache) getAt(id string, now time.Time) (Room, bool) {
