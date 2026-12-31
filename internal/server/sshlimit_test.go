@@ -1076,3 +1076,104 @@ func TestNodeRateFromConfig(t *testing.T) {
 		t.Fatalf("neither stream delivered full stream B payload (%d, %d; want %d)", gotA, gotB, payload/2)
 	}
 }
+
+func TestSSHUnauthSubCapProtectsKnownAndWS443(t *testing.T) {
+	t.Parallel()
+
+	s := newSSHTestServer(t, Config{
+		Addr:              "127.0.0.1:0",
+		WebAddr:           "127.0.0.1:0",
+		MetricsAddr:       "127.0.0.1:0",
+		sshMaxUnauthConns: 3,
+	})
+	if s.sshLimiter.maxUnauthConns != 3 {
+		t.Fatalf("maxUnauthConns = %d, want 3", s.sshLimiter.maxUnauthConns)
+	}
+	s.sshLimiter = newSSHConnLimiter(sshConnLimitConfig{
+		maxConns:       10,
+		maxUnauthConns: 3,
+		maxConnsPerIP:  10,
+		ratePerIP:      rate.Limit(100),
+		burstPerIP:     100,
+		maxEntries:     100,
+		exemptLoopback: true,
+	})
+
+	addr := listenSSHTest(t, s, true).Addr().String()
+	webSrv := httptest.NewServer(s.Web.Handler)
+	t.Cleanup(webSrv.Close)
+
+	knownSigner, knownKey := mintSigner(t)
+	room := mustCreateRoom(t, s, knownKey)
+
+	// Fill all 3 unauth sub-cap slots with a mix of keyless and unknown-key conns.
+	u1 := dialKeylessSSH(t, addr)
+	u2 := dialKeylessSSH(t, addr)
+	unkSigner1, _ := mintSigner(t)
+	u3 := dialSSH(t, addr, unkSigner1)
+	if got := s.sshLimiter.unauthCount(); got != 3 {
+		t.Fatalf("unauthCount = %d, want 3", got)
+	}
+
+	// Further keyless and unknown-key connections must be rejected by unauth_cap
+	// without polluting auth_failed.
+	if c, err := gossh.Dial("tcp", addr, keylessClientConfig("tunn", nil)); err == nil {
+		_ = c.Close()
+		t.Fatal("4th keyless conn succeeded past unauth sub-cap")
+	}
+	unkSigner2, _ := mintSigner(t)
+	if c, err := gossh.Dial("tcp", addr, sshClientConfig(unkSigner2)); err == nil {
+		_ = c.Close()
+		t.Fatal("4th unknown-key conn succeeded past unauth sub-cap")
+	}
+	if got := waitMetric(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "unauth_cap"}, 2*time.Second, func(v float64) bool { return v >= 2 }); got < 2 {
+		t.Fatalf("unauth_cap rejections = %v, want >= 2", got)
+	}
+	if got := gatherMetricValue(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "auth_failed"}); got != 0 {
+		t.Fatalf("auth_failed = %v, want 0 (unauth_cap must not double-count)", got)
+	}
+
+	// Known-key :22 TCP connection MUST still succeed while unauth sub-cap is full.
+	knownTCP := dialSSH(t, addr, knownSigner)
+	if out := mustRunSSH(t, knownTCP, "info"); !strings.Contains(out, room.ID) {
+		t.Fatalf("known :22 info = %q, want room %s", out, room.ID)
+	}
+
+	// Known-key :443 WebSocket SSH connection MUST still succeed while unauth sub-cap is full.
+	wsAddr := strings.TrimPrefix(webSrv.URL, "http://")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsConn, err := ssh443.DialWS(ctx, wsAddr, knownSigner)
+	if err != nil {
+		t.Fatalf("ssh443.DialWS while unauth cap full: %v", err)
+	}
+	t.Cleanup(func() { _ = wsConn.Close() })
+	cc, chans, reqs, err := gossh.NewClientConn(wsConn, wsAddr, sshClientConfig(knownSigner))
+	if err != nil {
+		t.Fatalf("gossh.NewClientConn over :443 while unauth cap full: %v", err)
+	}
+	knownWS := gossh.NewClient(cc, chans, reqs)
+	t.Cleanup(func() { _ = knownWS.Close() })
+	if out := mustRunSSH(t, knownWS, "info"); !strings.Contains(out, room.ID) {
+		t.Fatalf("known :443 info = %q, want room %s", out, room.ID)
+	}
+
+	// Closing 1 unauth conn frees a slot so a new unauth conn succeeds.
+	_ = u1.Close()
+	waitFor(t, "unauth slot released after u1 close", func() bool {
+		return s.sshLimiter.unauthCount() == 2
+	})
+	u4 := dialKeylessSSH(t, addr)
+
+	// Clean up everything and verify zero leaked slots.
+	_ = u2.Close()
+	_ = u3.Close()
+	_ = u4.Close()
+	_ = knownTCP.Close()
+	_ = knownWS.Close()
+	waitFor(t, "all sshLimiter slots drained", func() bool {
+		s.sshLimiter.mu.Lock()
+		defer s.sshLimiter.mu.Unlock()
+		return s.sshLimiter.unauthActive == 0 && s.sshLimiter.active == 0
+	})
+}

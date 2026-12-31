@@ -20,11 +20,12 @@ const (
 	defaultSSHHandshakeTimeout = 15 * time.Second
 
 	// Pre-handshake TCP connection limits for the SSH front door.
-	defaultSSHMaxConns      = 1024
-	defaultSSHMaxConnsPerIP = 32
-	defaultSSHRatePerIP     = rate.Limit(4) // 4 new connections/sec per IP bucket
-	defaultSSHBurstPerIP    = 8
-	defaultSSHMaxIPs        = 16384
+	defaultSSHMaxConns       = 1024
+	defaultSSHMaxUnauthConns = 256
+	defaultSSHMaxConnsPerIP  = 32
+	defaultSSHRatePerIP      = rate.Limit(4) // 4 new connections/sec per IP bucket
+	defaultSSHBurstPerIP     = 8
+	defaultSSHMaxIPs         = 16384
 
 	// defaultProxyHeaderTimeout bounds reading the HAProxy PROXY header when
 	// Config.SSHProxyProtocol is enabled.
@@ -107,6 +108,7 @@ func ipBucket(addr net.Addr) (netip.Prefix, bool, bool) {
 
 type sshConnLimitConfig struct {
 	maxConns       int
+	maxUnauthConns int
 	maxConnsPerIP  int
 	ratePerIP      rate.Limit
 	burstPerIP     int
@@ -124,6 +126,7 @@ type sshIPEntry struct {
 type sshConnLimiter struct {
 	mu             sync.Mutex
 	maxConns       int
+	maxUnauthConns int
 	maxConnsPerIP  int
 	ratePerIP      rate.Limit
 	burstPerIP     int
@@ -131,14 +134,18 @@ type sshConnLimiter struct {
 	exemptLoopback bool
 	now            func() time.Time
 
-	active  int
-	entries map[netip.Prefix]*list.Element
-	lru     *list.List // front = most recently used, back = least recently used
+	active       int
+	unauthActive int
+	entries      map[netip.Prefix]*list.Element
+	lru          *list.List // front = most recently used, back = least recently used
 }
 
 func newSSHConnLimiter(cfg sshConnLimitConfig) *sshConnLimiter {
 	if cfg.maxConns <= 0 {
 		cfg.maxConns = defaultSSHMaxConns
+	}
+	if cfg.maxUnauthConns <= 0 {
+		cfg.maxUnauthConns = defaultSSHMaxUnauthConns
 	}
 	if cfg.maxConnsPerIP <= 0 {
 		cfg.maxConnsPerIP = defaultSSHMaxConnsPerIP
@@ -157,6 +164,7 @@ func newSSHConnLimiter(cfg sshConnLimitConfig) *sshConnLimiter {
 	}
 	return &sshConnLimiter{
 		maxConns:       cfg.maxConns,
+		maxUnauthConns: cfg.maxUnauthConns,
 		maxConnsPerIP:  cfg.maxConnsPerIP,
 		ratePerIP:      cfg.ratePerIP,
 		burstPerIP:     cfg.burstPerIP,
@@ -171,12 +179,46 @@ func newSSHConnLimiter(cfg sshConnLimitConfig) *sshConnLimiter {
 func defaultSSHConnLimiter() *sshConnLimiter {
 	return newSSHConnLimiter(sshConnLimitConfig{
 		maxConns:       defaultSSHMaxConns,
+		maxUnauthConns: defaultSSHMaxUnauthConns,
 		maxConnsPerIP:  defaultSSHMaxConnsPerIP,
 		ratePerIP:      defaultSSHRatePerIP,
 		burstPerIP:     defaultSSHBurstPerIP,
 		maxEntries:     defaultSSHMaxIPs,
 		exemptLoopback: true,
 	})
+}
+
+func (l *sshConnLimiter) admitUnauth() bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.unauthActive >= l.maxUnauthConns {
+		return false
+	}
+	l.unauthActive++
+	return true
+}
+
+func (l *sshConnLimiter) releaseUnauth() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.unauthActive > 0 {
+		l.unauthActive--
+	}
+}
+
+func (l *sshConnLimiter) unauthCount() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.unauthActive
 }
 
 func (l *sshConnLimiter) admitGlobal() bool {

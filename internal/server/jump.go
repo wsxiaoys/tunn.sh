@@ -24,31 +24,45 @@ type forwardData struct {
 }
 
 func (s *Server) handleDirectTCPIP(_ *ssh.Server, conn *gossh.ServerConn, nc gossh.NewChannel, ctx ssh.Context) {
+	guard := connGuardFromContext(ctx)
+	closer := serverConnCloser(conn)
 	if s.shutdownCtx != nil && s.shutdownCtx.Err() != nil {
-		_ = nc.Reject(gossh.ConnectionFailed, "server shutting down")
-		if conn != nil {
-			_ = conn.Close()
-		}
+		rejectChannelBounded(guard, closer, nc, gossh.ConnectionFailed, "server shutting down")
+		guard.closeUnderlying(closer)
 		return
 	}
 	key := contextKey(ctx)
 	if key == "" {
 		s.metrics.IncRelayStreamRejected("unauthorized")
-		_ = nc.Reject(gossh.Prohibited, "SSH public key required")
+		rejectChannelBounded(guard, closer, nc, gossh.Prohibited, "SSH public key required")
 		return
 	}
+	if !guard.acquireDirectTCPIP() {
+		s.metrics.IncRelayStreamRejected("stream_cap")
+		rejectChannelBounded(guard, closer, nc, gossh.ResourceShortage, "too many open forwards")
+		return
+	}
+	defer guard.releaseDirectTCPIP()
+
 	var d forwardData
 	if err := gossh.Unmarshal(nc.ExtraData(), &d); err != nil {
 		s.metrics.IncRelayStreamRejected("error")
-		_ = nc.Reject(gossh.ConnectionFailed, "bad forward request")
+		rejectChannelBounded(guard, closer, nc, gossh.ConnectionFailed, "bad forward request")
 		return
 	}
-	if _, _, err := s.Mesh.Store.Lookup(key); err != nil {
+	_, ok, err := s.Mesh.Store.Lookup(key)
+	if err != nil {
 		s.metrics.IncRelayStreamRejected("unavailable")
 		slog.Warn("ssh -J lookup failed", "err", err)
-		_ = nc.Reject(gossh.ConnectionFailed, store.ErrUnavailable.Error())
+		rejectChannelBounded(guard, closer, nc, gossh.ConnectionFailed, store.ErrUnavailable.Error())
 		return
 	}
+	if !ok {
+		s.metrics.IncRelayStreamRejected("unauthorized")
+		rejectChannelBounded(guard, closer, nc, gossh.Prohibited, mesh.ErrDenied.Error())
+		return
+	}
+	guard.promoteToKnown()
 	// A paired device reaches every node of its room, as through the relay:
 	// openTarget's Mesh.Resolve applies mesh.Allowed.
 	// Resolve, then open and confirm the stream before accepting the
@@ -69,7 +83,7 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, conn *gossh.ServerConn, nc gos
 		if errors.Is(err, mesh.ErrDenied) {
 			reason = gossh.Prohibited
 		}
-		_ = nc.Reject(reason, err.Error())
+		rejectChannelBounded(guard, closer, nc, reason, err.Error())
 		return
 	}
 	ch, reqs, err := nc.Accept()
@@ -77,6 +91,8 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, conn *gossh.ServerConn, nc gos
 		stream.Close()
 		return
 	}
+	guard.channelOpened()
+	defer guard.channelClosed()
 	go gossh.DiscardRequests(reqs)
 	// This edge granted the session, so it ends it when a room change
 	// revokes the grant.
