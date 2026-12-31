@@ -1314,9 +1314,12 @@ func TestRedisBusWatchdogFailsClosedOnSilentRedis(t *testing.T) {
 	p := newBlackHoleProxy(t, mr.Addr())
 	c := newMiniredisStoreClient(t, p.addr)
 
-	subscribed, unsubscribed := make(chan struct{}), make(chan struct{})
+	// Buffered(1): onResync/onUnsubscribed use non-blocking sends so a signal
+	// arriving before the test enters select (e.g. under CI -race preemption
+	// between `go b.run(ctx)` and `select`) is never dropped.
+	subscribed, unsubscribed := make(chan struct{}, 1), make(chan struct{}, 1)
 	b := newRedisBus(c, "a")
-	b.pingInterval, b.pingTimeout = 30*time.Millisecond, 30*time.Millisecond
+	b.pingInterval, b.pingTimeout = 100*time.Millisecond, 100*time.Millisecond
 	b.onResync = func() {
 		select {
 		case subscribed <- struct{}{}:
@@ -1324,6 +1327,9 @@ func TestRedisBusWatchdogFailsClosedOnSilentRedis(t *testing.T) {
 		}
 	}
 	b.onUnsubscribed = func() {
+		if !p.swallow.Load() {
+			return
+		}
 		select {
 		case unsubscribed <- struct{}{}:
 		default:
@@ -1331,12 +1337,19 @@ func TestRedisBusWatchdogFailsClosedOnSilentRedis(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go b.run(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		b.run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-runDone
+	}()
 
 	select {
 	case <-subscribed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("the bus never subscribed")
 	}
 
