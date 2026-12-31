@@ -389,6 +389,15 @@ func (m *Mesh) nodeRestricted(roomID, key string) bool {
 // goroutine indefinitely. Overridable in tests.
 var handshakeTimeout = 10 * time.Second
 
+// refusalTimeout bounds how long an unauthorized/non-node key may hold a
+// minimal refusal yamux session open to receive proto.TypeError(ErrNotNodeKey)
+// before the edge closes it. Overridable in tests.
+var refusalTimeout = 2 * time.Second
+
+// refusalMaxHelloBytes bounds the control-stream hello read on the refusal
+// path so an unauthenticated peer cannot buffer a large control line.
+const refusalMaxHelloBytes = 64 << 10
+
 // streamHeaderTimeout bounds how long a client-initiated yamux stream may take
 // to send its one-line StreamHeader before the edge closes it.
 var streamHeaderTimeout = 5 * time.Second
@@ -398,13 +407,116 @@ var streamHeaderTimeout = 5 * time.Second
 // goroutines.
 const maxNodeSignalStreams = 4
 
+// refusalYamuxConfig returns a minimal yamux configuration used exclusively to
+// deliver proto.TypeError(ErrNotNodeKey) on stream 1 for unauthorized/revoked
+// keys without allocating a 256-stream backlog or 4 MiB stream windows.
+func refusalYamuxConfig(timeout time.Duration) *yamux.Config {
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	cfg.AcceptBacklog = 1
+	cfg.EnableKeepAlive = false
+	cfg.MaxStreamWindowSize = 256 * 1024 // yamux minimum (initialStreamWindow)
+	if timeout > 0 {
+		cfg.ConnectionWriteTimeout = timeout
+	} else {
+		cfg.ConnectionWriteTimeout = 2 * time.Second
+	}
+	return cfg
+}
+
+type limitedReadWriteCloser struct {
+	io.Reader
+	io.Writer
+	io.Closer
+}
+
+// serveRefusal delivers a fatal proto.TypeError on yamux stream 1 using a
+// minimal single-stream yamux configuration so legitimately revoked nodes stop
+// reconnecting while capping per-session memory for unauthenticated peers.
+func (m *Mesh) serveRefusal(conn io.ReadWriteCloser, reason error) error {
+	rt := refusalTimeout
+	sess, err := yamux.Server(conn, refusalYamuxConfig(rt))
+	if err != nil {
+		_ = conn.Close()
+		return err
+	}
+	defer sess.Close()
+
+	var deadline time.Time
+	if rt > 0 {
+		deadline = time.Now().Add(rt)
+		timer := time.AfterFunc(rt, func() { _ = sess.Close() })
+		defer timer.Stop()
+	}
+
+	st, err := sess.AcceptStream()
+	if err != nil {
+		return fmt.Errorf("accept control stream: %w", err)
+	}
+	// Reject any additional streams immediately with RST/GOAWAY rather than
+	// queuing them while reading the initial hello.
+	_ = sess.GoAway()
+
+	if !deadline.IsZero() {
+		_ = st.SetReadDeadline(deadline)
+	}
+	ctrl := proto.NewConn(limitedReadWriteCloser{
+		Reader: io.LimitReader(st, refusalMaxHelloBytes),
+		Writer: st,
+		Closer: st,
+	})
+	hello, err := ctrl.Recv()
+	if err != nil || hello.Type != proto.TypeHello {
+		return fmt.Errorf("expected hello: %v", err)
+	}
+	if !deadline.IsZero() {
+		_ = st.SetWriteDeadline(deadline)
+	}
+	_ = ctrl.Send(proto.Msg{Type: proto.TypeError, Error: reason.Error()})
+	_ = st.Close()
+
+	// Give the error frame a brief moment to flush before tearing down yamux,
+	// returning early once the peer closes its side.
+	flush := 100 * time.Millisecond
+	if rt > 0 && rt < flush {
+		flush = rt
+	}
+	flushTimer := time.NewTimer(flush)
+	defer flushTimer.Stop()
+	select {
+	case <-sess.CloseChan():
+	case <-flushTimer.C:
+	}
+	return reason
+}
+
 // Serve runs a node tunnel on conn (the node's `tunn.sh` subsystem channel)
 // for the caller's key. publicIP is the node's observed TCP source IP at this
 // edge ("" when unknown); it is recorded on the node and its lease so a
 // peer-relay pick can detect co-located nodes. It returns when the tunnel ends.
 func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
+	res, ok, err := m.Store.Lookup(key)
+	if err != nil {
+		// No answer about the key: end the tunnel without yamux or an error
+		// message, which the node would take as a refusal and stay down; it
+		// retries.
+		_ = conn.Close()
+		return err
+	}
+	return m.ServeWithLookup(conn, key, publicIP, res, ok)
+}
+
+// ServeWithLookup runs a node tunnel using a pre-fetched Store.Lookup result
+// for key so callers that already checked store availability at the SSH door
+// avoid a duplicate lookup.
+func (m *Mesh) ServeWithLookup(conn io.ReadWriteCloser, key, publicIP string, res store.LookupResult, ok bool) error {
+	if !ok || !res.IsNode() {
+		return m.serveRefusal(conn, ErrNotNodeKey)
+	}
+
 	sess, err := yamux.Server(conn, yamuxcfg.Config())
 	if err != nil {
+		_ = conn.Close()
 		return err
 	}
 	defer sess.Close()
@@ -438,16 +550,6 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		_ = ctrl.Send(proto.Msg{Type: proto.TypeError, Error: e.Error()})
 		time.Sleep(100 * time.Millisecond)
 		return e
-	}
-
-	res, ok, err := m.Store.Lookup(key)
-	if err != nil {
-		// No answer about the key: end the tunnel without an error message,
-		// which the node would take as a refusal and stay down; it retries.
-		return err
-	}
-	if !ok || !res.IsNode() {
-		return fail(ErrNotNodeKey)
 	}
 	room, nd := res.Room, *res.Node
 	if hk := strings.TrimSpace(hello.HostKey); hk != "" && hk != nd.HostKey {
