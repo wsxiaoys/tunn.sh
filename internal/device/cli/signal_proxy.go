@@ -37,9 +37,6 @@ const (
 	// until the process exits or its context is cancelled. A plain `tunn
 	// _signal` keeps SignalIdleDefault.
 	PersistentSignalIdle = time.Duration(-1)
-	// healthyUpstreamWindow is how long an upstream must stay alive before a
-	// subsequent failure resets the reconnect backoff schedule.
-	healthyUpstreamWindow = 10 * time.Second
 )
 
 // defaultSignalReconnectBackoff is the bounded exponential backoff schedule
@@ -60,17 +57,17 @@ type SignalProxyConfig struct {
 	SSH   []string      // ssh command prefix (default $TUNN_SSH or ["ssh"])
 	Log   io.Writer     // diagnostics (nil = discard)
 
-	// Optional pluggable uplink stream opener (e.g. node.SignalOpener).
-	// When OpenUplink is nil, RunSignalProxy unconditionally spawns the
-	// standalone `ssh -T <relay> signal` child (preserving `tunn _signal`).
-	// When OpenUplink is non-nil:
+	// Pluggable uplink stream opener (e.g. node.SignalOpener) used by
+	// RunSignalProxyPersistent (required there; unused by standalone
+	// RunSignalProxy):
 	// - If UplinkReady == nil || UplinkReady(), the proxy binds its Unix socket
 	//   and lazily opens an uplink stream via OpenUplink(ctx) on the first
 	//   signal request (zero extra SSH connections, zero idle goroutines).
 	// - If OpenUplink fails or UplinkReady() is false, it falls back to
 	//   `ssh -T <relay> signal` only when AllowSSHFallback is true.
-	// - If neither uplink is ready nor AllowSSHFallback is true, RunSignalProxy
-	//   returns ErrSignalNoUpstream without binding the Unix socket.
+	// - If neither uplink is ready nor AllowSSHFallback is true,
+	//   RunSignalProxyPersistent waits before binding the Unix socket (or fails
+	//   lazy opens with ErrSignalNoUpstream once bound).
 	OpenUplink       func(ctx context.Context) (io.ReadWriteCloser, error)
 	UplinkReady      func() bool
 	AllowSSHFallback bool
@@ -149,14 +146,13 @@ func (cfg SignalProxyConfig) socketIdentityFn() func(string) (socketIdentity, er
 	return statSocketIdentity
 }
 
-func (cfg SignalProxyConfig) muxOptions(persistent bool, onUpEnded func(error), onRetireWake func()) signalMuxOptions {
+func (cfg SignalProxyConfig) muxOptions(persistent bool, onRetireWake func()) signalMuxOptions {
 	return signalMuxOptions{
 		persistent:        persistent,
 		pingThreshold:     cfg.pingThreshold,
 		idlePingThreshold: cfg.idlePingThreshold,
 		pingTimeout:       cfg.pingTimeout,
 		now:               cfg.now,
-		onUpstreamEnded:   onUpEnded,
 		onRetireWake:      onRetireWake,
 	}
 }
@@ -188,9 +184,9 @@ var ErrSignalRetired = errors.New("signal: retired")
 // poisoned indefinitely.
 var ErrSignalDenied = errors.New("signal: permission denied")
 
-// ErrSignalNoUpstream is returned by RunSignalProxy when OpenUplink is
-// configured, UplinkReady reports false, and AllowSSHFallback is false. The
-// Unix socket is not bound so on-demand `tunn _signal` can take over cleanly.
+// ErrSignalNoUpstream indicates that no upstream stream is currently usable
+// (e.g. UplinkReady reports false with AllowSSHFallback disabled, or reconnect
+// backoff is active in RunSignalProxyPersistent).
 var ErrSignalNoUpstream = errors.New("signal: no upstream available")
 
 // acquireSignalLock acquires cfg.lockPath() exclusively, polling briefly so
@@ -348,17 +344,15 @@ func bindSignalListener(ctx context.Context, cfg SignalProxyConfig, requireLock 
 	return ln, cleanup, nil
 }
 
-// RunSignalProxy runs the `tunn _signal` proxy: it binds the Unix socket
-// immediately (so a caller can connect within milliseconds), starts one
-// persistent `ssh -T <relay> signal` child, and multiplexes local callers'
-// requests onto it until the child ends or the proxy goes idle. Either way it
-// removes its socket and returns, so the next call respawns a fresh stream.
+// RunSignalProxy runs the standalone `tunn _signal` SSH proxy: it binds the
+// Unix socket immediately (so a caller can connect within milliseconds), starts
+// one persistent `ssh -T <relay> signal` child, and multiplexes local callers'
+// requests onto it until the child ends, a network change/retire occurs, or the
+// proxy goes idle. Either way it removes its socket and returns, so the next
+// call respawns a fresh stream.
 func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	if err := normalizeSignalProxyConfig(&cfg, SignalIdleDefault); err != nil {
 		return err
-	}
-	if cfg.OpenUplink != nil && cfg.UplinkReady != nil && !cfg.UplinkReady() && !cfg.AllowSSHFallback {
-		return ErrSignalNoUpstream
 	}
 	ln, cleanup, err := bindSignalListener(ctx, cfg, false)
 	if err != nil {
@@ -374,61 +368,42 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	if unsubNetmon != nil {
 		defer unsubNetmon()
 	}
-	opts := cfg.muxOptions(false, nil, nil)
-	if cfg.OpenUplink == nil {
-		cmd, up, err := startSignalUpstream(ctx, cfg)
-		if err != nil {
-			return err
-		}
-		err = serveSignalMuxWithOpts(ctx, ln, up, nil, cfg.Idle, changes, opts)
-		// The upstream ssh is our child: reap it (killing it via up.Close if it is
-		// still running) so the proxy process exits promptly.
-		go func() { _ = cmd.Wait() }()
+	cmd, up, err := startSignalUpstream(ctx, cfg)
+	if err != nil {
 		return err
 	}
-	openUpstream := func(openCtx context.Context) (signalUpstream, func(), error) {
-		if cfg.UplinkReady == nil || cfg.UplinkReady() {
-			st, err := cfg.OpenUplink(openCtx)
-			if err == nil {
-				return st, nil, nil
-			}
-			if !cfg.AllowSSHFallback {
-				return nil, nil, err
-			}
-			fmt.Fprintf(cfg.Log, "signal: uplink stream failed (%v); falling back to ssh\n", err)
-		} else if !cfg.AllowSSHFallback {
-			return nil, nil, ErrSignalNoUpstream
-		}
-		cmd, up, err := startSignalUpstream(openCtx, cfg)
-		if err != nil {
-			return nil, nil, err
-		}
-		return up, func() { go func() { _ = cmd.Wait() }() }, nil
-	}
-	return serveSignalMuxWithOpts(ctx, ln, nil, openUpstream, cfg.Idle, changes, opts)
+	err = serveSignalMuxWithOpts(ctx, ln, up, cfg.Idle, changes, cfg.muxOptions(false, nil))
+	// The upstream ssh is our child: reap it (killing it via up.Close if it is
+	// still running) so the proxy process exits promptly.
+	go func() { _ = cmd.Wait() }()
+	return err
 }
 
 // RunSignalProxyPersistent binds cfg.Sock once under cfg.lockPath() (retiring
 // any pre-existing proxy cleanly) and keeps the listener persistently bound
-// across upstream reconnects for the process lifetime until ctx is done. It is
-// what the long-lived `tunn _daemon` supervisor hosts: `tunn dial` keeps
+// across lazy upstream reconnects for the process lifetime until ctx is done.
+// It is what the long-lived `tunn _daemon` supervisor hosts: `tunn dial` keeps
 // finding a warm `_signal` socket without on-demand respawns or orphaned
 // `tunn _signal` processes during reconnect gaps.
 //
-// Deliberate teardowns (ErrSignalNetChanged, ErrSignalRetired) and Wake
-// notifications reset backoff and rebuild immediately; genuine upstream
-// failures use bounded exponential backoff (100ms -> 250ms -> 500ms -> 1s ->
-// 5s). The socket is removed only when ctx is cancelled (or a takeover
-// Shutdown retire arrives).
+// cfg.OpenUplink is required; when AllowSSHFallback is true, RunSignalProxyPersistent
+// lazily falls back to `ssh -T <relay> signal` if OpenUplink fails or
+// UplinkReady reports false. Deliberate teardowns (ErrSignalNetChanged,
+// ErrSignalRetired) and Wake notifications reset backoff immediately; genuine
+// upstream open failures use bounded exponential backoff (100ms -> 250ms ->
+// 500ms -> 1s -> 5s). The socket is removed only when ctx is cancelled (or a
+// takeover Shutdown retire arrives).
 func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error {
+	if cfg.OpenUplink == nil {
+		return errors.New("signal: RunSignalProxyPersistent requires OpenUplink")
+	}
 	if err := normalizeSignalProxyConfig(&cfg, PersistentSignalIdle); err != nil {
 		return err
 	}
 
-	// If OpenUplink is configured without SSH fallback and the uplink is not
-	// yet ready, wait before binding so an on-demand `tunn _signal` is not
-	// blocked by a socket with no usable upstream.
-	if cfg.OpenUplink != nil && cfg.UplinkReady != nil && !cfg.AllowSSHFallback {
+	// Without SSH fallback, wait for UplinkReady before binding so an on-demand
+	// `tunn _signal` is not blocked by a socket with no usable upstream.
+	if cfg.UplinkReady != nil && !cfg.AllowSSHFallback {
 		attempt := 0
 		for !cfg.UplinkReady() {
 			if ctx.Err() != nil {
@@ -463,173 +438,67 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 		defer unsubNetmon()
 	}
 
-	if cfg.OpenUplink != nil {
-		var (
-			backoffMu    sync.Mutex
-			failCount    int
-			blockedUntil time.Time
-		)
-		resetBackoff := func() {
-			backoffMu.Lock()
-			failCount = 0
-			blockedUntil = time.Time{}
-			backoffMu.Unlock()
+	var (
+		backoffMu    sync.Mutex
+		failCount    int
+		blockedUntil time.Time
+	)
+	resetBackoff := func() {
+		backoffMu.Lock()
+		failCount = 0
+		blockedUntil = time.Time{}
+		backoffMu.Unlock()
+	}
+	noteFailure := func() {
+		backoffMu.Lock()
+		delay := cfg.backoffFor(failCount)
+		failCount++
+		blockedUntil = time.Now().Add(delay)
+		backoffMu.Unlock()
+	}
+	openUpstream := func(openCtx context.Context) (signalUpstream, func(), error) {
+		backoffMu.Lock()
+		blocked := !blockedUntil.IsZero() && time.Now().Before(blockedUntil)
+		backoffMu.Unlock()
+		if blocked {
+			return nil, nil, ErrSignalNoUpstream
 		}
-		noteFailure := func() {
-			backoffMu.Lock()
-			delay := cfg.backoffFor(failCount)
-			failCount++
-			blockedUntil = time.Now().Add(delay)
-			backoffMu.Unlock()
-		}
-		openUpstream := func(openCtx context.Context) (signalUpstream, func(), error) {
-			backoffMu.Lock()
-			blocked := !blockedUntil.IsZero() && time.Now().Before(blockedUntil)
-			backoffMu.Unlock()
-			if blocked {
-				return nil, nil, ErrSignalNoUpstream
+		if cfg.UplinkReady == nil || cfg.UplinkReady() {
+			st, err := cfg.OpenUplink(openCtx)
+			if err == nil {
+				resetBackoff()
+				return st, nil, nil
 			}
-			if cfg.UplinkReady == nil || cfg.UplinkReady() {
-				st, err := cfg.OpenUplink(openCtx)
-				if err == nil {
-					resetBackoff()
-					return st, nil, nil
-				}
-				if !cfg.AllowSSHFallback {
-					noteFailure()
-					return nil, nil, err
-				}
-				fmt.Fprintf(cfg.Log, "signal: uplink stream failed (%v); falling back to ssh\n", err)
-			} else if !cfg.AllowSSHFallback {
-				noteFailure()
-				return nil, nil, ErrSignalNoUpstream
-			}
-			cmd, up, err := startSignalUpstream(openCtx, cfg)
-			if err != nil {
+			if !cfg.AllowSSHFallback {
 				noteFailure()
 				return nil, nil, err
 			}
-			resetBackoff()
-			return up, func() { go func() { _ = cmd.Wait() }() }, nil
+			fmt.Fprintf(cfg.Log, "signal: uplink stream failed (%v); falling back to ssh\n", err)
+		} else if !cfg.AllowSSHFallback {
+			noteFailure()
+			return nil, nil, ErrSignalNoUpstream
 		}
-		p := newSignalMux(ctx, ln, nil, openUpstream, cfg.Idle, cfg.muxOptions(true, nil, resetBackoff))
-		for {
-			select {
-			case <-p.done:
-				return p.stopErr
-			case <-ctx.Done():
-				return p.stop(ctx.Err())
-			case <-changes:
-				fmt.Fprintf(cfg.Log, "signal: network changed; resetting upstream now\n")
-				resetBackoff()
-				p.dropUpstream(nil, ErrSignalNetChanged)
-			case <-cfg.Wake:
-				resetBackoff()
-			}
+		cmd, up, err := startSignalUpstream(openCtx, cfg)
+		if err != nil {
+			noteFailure()
+			return nil, nil, err
 		}
+		resetBackoff()
+		return up, func() { go func() { _ = cmd.Wait() }() }, nil
 	}
-
-	// Eager SSH mode: keep ln persistently bound while supervising and
-	// reconnecting the upstream `ssh -T <relay> signal` stream.
-	upEnded := make(chan error, 1)
-	retireWake := make(chan struct{}, 1)
-	onUpEnded := func(err error) {
-		select {
-		case upEnded <- err:
-		default:
-		}
-	}
-	onRetireWake := func() {
-		select {
-		case retireWake <- struct{}{}:
-		default:
-		}
-	}
-	p := newSignalMux(ctx, ln, nil, nil, cfg.Idle, cfg.muxOptions(true, onUpEnded, onRetireWake))
-	backoffAttempt := 0
+	p := newSignalMux(ctx, ln, nil, openUpstream, cfg.Idle, cfg.muxOptions(true, resetBackoff))
 	for {
-		if ctx.Err() != nil {
-			return p.stop(ctx.Err())
-		}
 		select {
 		case <-p.done:
 			return p.stopErr
-		default:
-		}
-
-		select {
-		case <-retireWake:
-		default:
-		}
-		startedAt := time.Now()
-		cmd, up, err := startSignalUpstream(p.muxCtx, cfg)
-		if err == nil {
-			select {
-			case <-upEnded:
-			default:
-			}
-			select {
-			case <-retireWake:
-			default:
-			}
-			reap := func() { go func() { _ = cmd.Wait() }() }
-			if !p.setUpstream(up, reap) {
-				return p.stopErr
-			}
-			var endErr error
-			select {
-			case endErr = <-upEnded:
-			case <-changes:
-				fmt.Fprintf(cfg.Log, "signal: network changed; rebuilding upstream now\n")
-				p.dropUpstream(up, ErrSignalNetChanged)
-				backoffAttempt = 0
-				continue
-			case <-p.done:
-				return p.stopErr
-			case <-ctx.Done():
-				return p.stop(ctx.Err())
-			}
-			if ctx.Err() != nil {
-				return p.stop(ctx.Err())
-			}
-			if errors.Is(endErr, ErrSignalNetChanged) || errors.Is(endErr, ErrSignalRetired) {
-				if errors.Is(endErr, ErrSignalRetired) {
-					fmt.Fprintf(cfg.Log, "signal: retired; rebuilding upstream now\n")
-				} else {
-					fmt.Fprintf(cfg.Log, "signal: network changed; rebuilding upstream now\n")
-				}
-				backoffAttempt = 0
-				continue
-			}
-			if time.Since(startedAt) >= healthyUpstreamWindow {
-				backoffAttempt = 0
-			}
-			err = endErr
-		}
-		if ctx.Err() != nil {
-			return p.stop(ctx.Err())
-		}
-		delay := cfg.backoffFor(backoffAttempt)
-		backoffAttempt++
-		fmt.Fprintf(cfg.Log, "signal: upstream ended (%v); reconnecting in %s\n", err, delay)
-		timer := time.NewTimer(delay)
-		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return p.stop(ctx.Err())
-		case <-p.done:
-			timer.Stop()
-			return p.stopErr
 		case <-changes:
-			timer.Stop()
-			backoffAttempt = 0
+			fmt.Fprintf(cfg.Log, "signal: network changed; resetting upstream now\n")
+			resetBackoff()
+			p.dropUpstream(nil)
 		case <-cfg.Wake:
-			timer.Stop()
-			backoffAttempt = 0
-		case <-retireWake:
-			timer.Stop()
-			backoffAttempt = 0
-		case <-timer.C:
+			resetBackoff()
 		}
 	}
 }

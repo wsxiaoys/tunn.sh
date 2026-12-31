@@ -173,40 +173,6 @@ func runDialCLIArgHelper(mode string, args []string) int {
 		}
 		time.Sleep(d)
 		return 0
-	case "signal-blackhole-then-ok":
-		if len(params) < 1 {
-			return 2
-		}
-		if err := appendFileLine(params[0], "start"); err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			return 2
-		}
-		b, err := os.ReadFile(params[0])
-		if err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			return 2
-		}
-		runNum := strings.Count(strings.TrimSpace(string(b)), "\n") + 1
-		br := bufio.NewReader(os.Stdin)
-		for {
-			var req proto.SignalReq
-			if err := proto.ReadSignalReq(br, &req); err != nil {
-				return 0
-			}
-			if runNum == 1 {
-				continue // Blackhole everything on invocation 1 (including SignalOpPing).
-			}
-			switch req.Op {
-			case proto.SignalOpPing:
-				_ = proto.WriteSignalResp(os.Stdout, proto.SignalResp{ID: req.ID, OK: true})
-			case proto.SignalOpResolve:
-				payload, _ := json.Marshal(proto.ResolveInfo{
-					Name:       fmt.Sprintf("gpu-run-%d", runNum),
-					Candidates: []link.Candidate{},
-				})
-				_ = proto.WriteSignalResp(os.Stdout, proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
-			}
-		}
 	case "signal-denied-then-ok":
 		if len(params) < 1 {
 			return 2
@@ -391,7 +357,7 @@ func startMuxOnListener(t *testing.T, ln net.Listener, up signalUpstream, upRemo
 	go func() {
 		defer close(exited)
 		if opts != nil {
-			done <- serveSignalMuxWithOpts(ctx, ln, up, nil, idle, netCh, *opts)
+			done <- serveSignalMuxWithOpts(ctx, ln, up, idle, netCh, *opts)
 		} else {
 			done <- serveSignalMux(ctx, ln, up, idle, netCh)
 		}
