@@ -462,14 +462,15 @@ class _TerminalPageState extends State<TerminalPage>
     }
     _exitingForLastTabClosed = false;
     final cwd = active.cwd;
-    if (cwd != null && cwd.startsWith('/')) {
-      final folderKey = '${active.host.id}:$cwd';
+    final normalizedCwd = cwd == null ? '' : normalizeFolderPath(cwd);
+    if (normalizedCwd.isNotEmpty) {
+      final folderKey = '${active.host.id}:$normalizedCwd';
       if (folderKey != _lastRecordedFolderKey) {
         _lastRecordedFolderKey = folderKey;
         unawaited(
           widget.themeController.recordTerminalRecentFolder(
             active.host.id,
-            cwd,
+            normalizedCwd,
           ),
         );
       }

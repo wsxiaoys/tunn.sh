@@ -990,6 +990,115 @@ void main() {
         });
       },
     );
+
+    test(
+      'native Windows TermState cwd prefetches under canonical /C:/... so all peeks and peekFreshEntry hit with zero duplicate RPCs',
+      () {
+        fakeAsync((async) {
+          const nativeCwd = r'C:\Users\Alice\repo';
+          const canonicalCwd = '/C:/Users/Alice/repo';
+          final sftp = _FakeSftp(
+            home: '/C:/Users/Alice',
+            tree: {
+              canonicalCwd: [
+                sftpFile('$canonicalCwd/README.md', 'README.md'),
+              ],
+            },
+          );
+          final session = auxSession(sftp, nativeCwd);
+          final winStatus = statusCmd(canonicalCwd, isWindows: true);
+          final winLsFiles = gitCmd(
+            canonicalCwd,
+            'ls-files -z -co --exclude-standard',
+            isWindows: true,
+          );
+          final winBranch = gitCmd(
+            canonicalCwd,
+            'rev-parse --abbrev-ref HEAD',
+            isWindows: true,
+          );
+          session.execResults[winStatus] = const ExecOutput(
+            stdout: 'C:/Users/Alice/repo\u0000## main\u0000 M README.md\u0000',
+            stderr: '',
+            exitCode: 0,
+          );
+          session.execResults[winLsFiles] = const ExecOutput(
+            stdout: 'README.md\u0000',
+            stderr: '',
+            exitCode: 0,
+          );
+          session.execResults[winBranch] = const ExecOutput(
+            stdout: 'main\r\n',
+            stderr: '',
+            exitCode: 0,
+          );
+          final controller = _controllerFor(
+            session,
+            debounce: const Duration(milliseconds: 30),
+            platform: 'windows/amd64',
+          );
+          try {
+            unawaited(controller.connect());
+            async.flushMicrotasks();
+            async.elapse(const Duration(milliseconds: 120));
+            async.flushMicrotasks();
+
+            // Live cwd normalized to canonical SFTP form.
+            expect(controller.cwd, canonicalCwd);
+            expect(sftp.listCalls[canonicalCwd], 1);
+            expect(sftp.listCalls[nativeCwd], isNull);
+
+            // All peeks hit under both canonical and native Windows keys.
+            final cache = controller.filesCache;
+            expect(cache.peekEntries(canonicalCwd)?.entries.single.name, 'README.md');
+            expect(cache.peekEntries(nativeCwd)?.entries.single.name, 'README.md');
+            expect(cache.peekGitStatus(canonicalCwd)?.repo, canonicalCwd);
+            expect(cache.peekGitStatus(nativeCwd)?.repo, canonicalCwd);
+            expect(cache.peekDocs(canonicalCwd)?.docs.single.name, 'README.md');
+            expect(cache.peekDocs(nativeCwd)?.docs.single.name, 'README.md');
+            expect(
+              cache.peekFreshEntry('$canonicalCwd/README.md')?.name,
+              'README.md',
+            );
+            expect(
+              cache.peekFreshEntry(r'C:\Users\Alice\repo\README.md')?.name,
+              'README.md',
+            );
+
+            // Subsequent panel loads hit the fresh cache with zero duplicate RPCs.
+            final statusBefore = session.commands
+                .where((c) => c == winStatus)
+                .length;
+            final lsFilesBefore = session.commands
+                .where((c) => c == winLsFiles)
+                .length;
+            unawaited(cache.loadEntries(canonicalCwd));
+            unawaited(cache.loadGitStatus(canonicalCwd));
+            unawaited(cache.loadDocs(canonicalCwd));
+            unawaited(cache.isDirectory(nativeCwd));
+            async.flushMicrotasks();
+
+            expect(sftp.listCalls[canonicalCwd], 1);
+            expect(
+              session.commands.where((c) => c == winStatus).length,
+              statusBefore,
+            );
+            expect(
+              session.commands.where((c) => c == winLsFiles).length,
+              lsFilesBefore,
+            );
+
+            // Disallowed UNC paths never touch SFTP or git exec.
+            unawaited(cache.prefetch(r'\\server\share'));
+            async.flushMicrotasks();
+            expect(sftp.listCalls[r'\\server\share'], isNull);
+          } finally {
+            controller.dispose();
+            async.flushMicrotasks();
+          }
+        });
+      },
+    );
   });
 }
 

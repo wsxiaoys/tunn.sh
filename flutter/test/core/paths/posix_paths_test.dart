@@ -188,5 +188,225 @@ void main() {
       expect(tildePath('/C:/Users', '/C:/'), '/C:/Users');
       expect(tildePath('/home/dev', '/'), '/home/dev');
     });
+
+    test('normalizeFolderPath canonicalizes native Windows drive paths and rejects UNC/device paths', () {
+      expect(normalizeFolderPath(r'C:\Users\Alice\repo'), '/C:/Users/Alice/repo');
+      expect(normalizeFolderPath(r'c:\Users\Alice\repo\'), '/C:/Users/Alice/repo');
+      expect(normalizeFolderPath('C:/Users/Alice/repo/'), '/C:/Users/Alice/repo');
+      expect(normalizeFolderPath('C:'), '/C:/');
+      expect(normalizeFolderPath('c:/'), '/C:/');
+      expect(normalizeFolderPath(r'C:\'), '/C:/');
+      expect(normalizeFolderPath('/c:/Users/Alice/repo/'), '/C:/Users/Alice/repo');
+      expect(normalizeFolderPath('/C:/Users/Alice/../Bob/'), '/C:/Users/Bob');
+
+      // Disallowed UNC & Win32/NT device namespace paths are rejected.
+      expect(normalizeFolderPath(r'\\server\share'), '');
+      expect(normalizeFolderPath(r'\\server\share\dir'), '');
+      expect(normalizeFolderPath('//server/share'), '');
+      expect(normalizeFolderPath(r'\\?\C:\Users\Alice'), '');
+      expect(normalizeFolderPath(r'\\.\pipe\demo'), '');
+      expect(normalizeFolderPath(r'\??\C:\Users\Alice'), '');
+      expect(normalizeFolderPath('/??/C:/Users/Alice'), '');
+      expect(normalizeFolderPath(r'/\server\share'), '');
+      expect(normalizeFolderPath(r'\/server/share'), '');
+
+      // Drive-relative paths without slash are rejected.
+      expect(normalizeFolderPath('C:relative'), '');
+
+      // POSIX pure-root slashes remain preserved.
+      expect(normalizeFolderPath('///'), '/');
+      expect(normalizeFolderPath('/'), '/');
+      expect(normalizeFolderPath('/home/dev/'), '/home/dev');
+    });
+
+    test('baseName handles both POSIX / and Windows \\ separators cleanly', () {
+      expect(baseName(r'C:\Users\Alice\repo'), 'repo');
+      expect(baseName(r'C:\Users\Alice\repo\'), 'repo');
+      expect(baseName('C:/Users/Alice/repo/'), 'repo');
+      expect(baseName('/C:/Users/Alice/repo'), 'repo');
+      expect(baseName('/C:/Users/Alice/repo/'), 'repo');
+      expect(baseName(r'~\my-repo'), 'my-repo');
+      expect(baseName(r'~\my-repo\'), 'my-repo');
+      expect(baseName('~/my-repo/'), 'my-repo');
+      expect(baseName('~/'), '~');
+      expect(baseName(r'~\'), '~');
+      expect(baseName('/C:/'), 'C:');
+      expect(baseName('/C:'), 'C:');
+      expect(baseName(r'C:\'), 'C:');
+      expect(baseName('C:/'), 'C:');
+      expect(baseName('C:'), 'C:');
+      expect(baseName('/'), '/');
+      expect(baseName('~'), '~');
+      expect(baseName(''), '');
+    });
+
+    test('expandTildePath supports ~\\..., ~/..., ~, native Windows paths, and rejects UNC', () {
+      expect(expandTildePath('~', '/C:/Users/Alice'), '/C:/Users/Alice');
+      expect(expandTildePath('~/', '/C:/Users/Alice'), '/C:/Users/Alice');
+      expect(expandTildePath(r'~\', '/C:/Users/Alice'), '/C:/Users/Alice');
+      expect(
+        expandTildePath(r'~\work\api\', '/C:/Users/Alice'),
+        '/C:/Users/Alice/work/api',
+      );
+      expect(
+        expandTildePath(r'~\work\api', r'C:\Users\Alice'),
+        '/C:/Users/Alice/work/api',
+      );
+      expect(
+        expandTildePath('~/work/api', r'C:\Users\Alice'),
+        '/C:/Users/Alice/work/api',
+      );
+      expect(
+        expandTildePath(r'D:\work\api\', '/C:/Users/Alice'),
+        '/D:/work/api',
+      );
+      expect(expandTildePath(r'\\server\share', '/C:/Users/Alice'), '');
+      expect(expandTildePath('//server/share', '/C:/Users/Alice'), '');
+      expect(expandTildePath(r'~\repo', null), r'~\repo');
+      expect(expandTildePath('~/repo', '/home/dev'), '/home/dev/repo');
+      expect(expandTildePath('///', '/home/dev'), '/');
+    });
+
+    test('collectRecentFolderSuggestions normalizes Windows paths and expands tilde with home', () {
+      final result = collectRecentFolderSuggestions(
+        const [
+          r'C:\Users\Alice\my-repo',
+          r'~\my-repo',
+          '/C:/Users/Alice/my-repo/',
+          r'~\work\api',
+          '~/docs',
+          r'D:\scratch\tool',
+          r'C:\Users\Alice\.herdr\worktrees\feat',
+          r'\\server\share\dir',
+          '/C:/Users/Alice',
+        ],
+        home: r'C:\Users\Alice',
+      );
+      expect(result, [
+        '/C:/Users/Alice/my-repo',
+        '/C:/Users/Alice/work/api',
+        '/C:/Users/Alice/docs',
+        '/D:/scratch/tool',
+        '/C:/Users/Alice',
+      ]);
+
+      final posix = collectRecentFolderSuggestions(
+        const ['~/proj', '/home/dev/proj/', '/tmp/scratch', '/home/dev'],
+        home: '/home/dev',
+      );
+      expect(posix, ['/home/dev/proj', '/home/dev']);
+    });
+
+    test('formatRemotePathForAgentPrompt uses toWindowsGitPath without PowerShell quotes', () {
+      expect(
+        formatRemotePathForAgentPrompt(
+          '/C:/Users/Alice Smith/.cache/tunn.sh/uploads/2026-12-26/screenshot.png',
+          isWindows: true,
+        ),
+        'C:/Users/Alice Smith/.cache/tunn.sh/uploads/2026-12-26/screenshot.png',
+      );
+      expect(
+        formatRemotePathForAgentPrompt(
+          '/D:/repo/lib/app.dart',
+          isWindows: true,
+          home: '/C:/Users/Alice',
+        ),
+        'D:/repo/lib/app.dart',
+      );
+      expect(
+        formatRemotePathForAgentPrompt(
+          '/C:/Users/Alice/my repo/lib/app.dart',
+          isWindows: true,
+          home: '/C:/Users/Alice',
+        ),
+        'C:/Users/Alice/my repo/lib/app.dart',
+      );
+      expect(
+        formatRemotePathForAgentPrompt(
+          r'~\my repo\lib\app.dart',
+          isWindows: true,
+          home: '/C:/Users/Alice',
+        ),
+        'C:/Users/Alice/my repo/lib/app.dart',
+      );
+      expect(
+        formatRemotePathForAgentPrompt(
+          'lib/app.dart',
+          isWindows: true,
+          home: '/C:/Users/Alice',
+        ),
+        'lib/app.dart',
+      );
+      // POSIX behavior unchanged.
+      expect(
+        formatRemotePathForAgentPrompt(
+          '/home/u/repo/main.dart',
+          isWindows: false,
+          home: '/home/u',
+        ),
+        '~/repo/main.dart',
+      );
+      expect(
+        formatRemotePathForAgentPrompt(
+          '/home/u/my repo/screenshot.png',
+          isWindows: false,
+        ),
+        '/home/u/my repo/screenshot.png',
+      );
+    });
+
+    test('formatRemotePathForDisplayOrCopy never emits /C:/... on Windows', () {
+      expect(
+        formatRemotePathForDisplayOrCopy(
+          '/C:/Users/Alice/repo',
+          isWindows: true,
+        ),
+        'C:/Users/Alice/repo',
+      );
+      expect(
+        formatRemotePathForDisplayOrCopy(
+          r'C:\Users\Alice\repo',
+          isWindows: true,
+        ),
+        'C:/Users/Alice/repo',
+      );
+      expect(
+        formatRemotePathForDisplayOrCopy('/C:/', isWindows: true),
+        'C:/',
+      );
+      expect(
+        formatRemotePathForDisplayOrCopy(
+          '/home/dev/repo',
+          isWindows: false,
+        ),
+        '/home/dev/repo',
+      );
+    });
+
+    test('formatRemotePathForWireCwd converts /C:/... to C:/... on Windows and leaves POSIX untouched', () {
+      expect(
+        formatRemotePathForWireCwd('/D:/work/repo', isWindows: true),
+        'D:/work/repo',
+      );
+      expect(
+        formatRemotePathForWireCwd('/C:/', isWindows: true),
+        'C:/',
+      );
+      expect(
+        formatRemotePathForWireCwd(
+          r'C:\Users\Alice\my repo',
+          isWindows: true,
+        ),
+        'C:/Users/Alice/my repo',
+      );
+      expect(
+        formatRemotePathForWireCwd('/home/dev/repo', isWindows: false),
+        '/home/dev/repo',
+      );
+      expect(
+        formatRemotePathForWireCwd('~/repo', isWindows: false),
+        '~/repo',
+      );
+    });
   });
 }

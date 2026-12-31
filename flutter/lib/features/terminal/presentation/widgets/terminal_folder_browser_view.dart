@@ -7,7 +7,6 @@ import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 /// The in-sheet folder browser view.
@@ -88,18 +87,7 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
 
   TerminalFilesCache get _cache => widget.session.filesCache;
 
-  String _normalizeBrowserPath(String path) {
-    final trimmed = path.trim();
-    if (trimmed.isEmpty) {
-      return '';
-    }
-    final sftpPath =
-        isWindowsPlatform(widget.session.host.platform) ||
-            isWindowsDrivePath(trimmed)
-        ? toSftpWindowsPath(trimmed)
-        : trimmed;
-    return normalizeFolderPath(sftpPath);
-  }
+  String _normalizeBrowserPath(String path) => normalizeFolderPath(path);
 
   @override
   void initState() {

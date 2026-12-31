@@ -1,13 +1,19 @@
-/// POSIX path helpers shared by the files cache, files panel, and theme
-/// preferences. Paths are the node's slash-separated SFTP view (including
-/// canonical Windows drive paths such as `/C:/Users/Alice` and drive root
-/// `/C:/`).
+/// Remote path helpers shared by the files cache, files panel, terminal
+/// controllers, and theme preferences.
+///
+/// Internal paths use one canonical SFTP slash-separated representation:
+/// POSIX `/...` on Unix nodes and `/C:/...` (uppercase drive letter, `/`
+/// separators, drive root `/C:/`) on Windows nodes. Explicit egress formatters
+/// convert canonical paths at UI display/copy, agent prompt, and daemon wire
+/// `cwd` boundaries.
 library;
 
 final RegExp _sftpDriveRootRe = RegExp(r'^/[A-Za-z]:/?$');
 final RegExp _sftpDrivePrefixRe = RegExp(r'^/([A-Za-z]):($|/.*)$');
+final RegExp _nativeDrivePrefixRe = RegExp(r'^([A-Za-z]):($|/.*)$');
 final RegExp _windowsDrivePathRe = RegExp(r'^/?[A-Za-z]:($|[/\\].*)$');
 final RegExp _ntObjectNamespaceRe = RegExp(r'^[/\\]\?\?(?:$|[/\\])');
+final RegExp _onlyForwardSlashesRe = RegExp(r'^/+$');
 
 /// Whether [path] is a filesystem root: POSIX `/` or a canonical SFTP Windows
 /// drive root (`/C:/` or `/C:`).
@@ -34,21 +40,87 @@ bool isDisallowedWindowsUncOrDevicePath(String path) {
   return _ntObjectNamespaceRe.hasMatch(path);
 }
 
-/// The final path segment, or the path itself when it has none. A trailing
-/// slash is ignored and `/` is its own name.
+/// Converts a canonical SFTP Windows path (e.g. `/C:/Users/Alice/repo`, `/C:`)
+/// or native Win32 path (`C:\Users\Alice\repo`, `C:`) into a forward-slash
+/// Win32 path suitable for `git -C`, Win32 APIs, and agent prompts on Windows.
+///
+/// Drive roots (`/C:` and `C:`) always become `C:/` so Win32 never treats them
+/// as drive-relative current directories.
+String toWindowsGitPath(String path) {
+  final normalized = path.replaceAll('\\', '/');
+  final leading = _sftpDrivePrefixRe.firstMatch(normalized);
+  if (leading != null) {
+    final drive = leading.group(1)!.toUpperCase();
+    final rest = leading.group(2)!;
+    return rest.isEmpty ? '$drive:/' : '$drive:$rest';
+  }
+  final native = _nativeDrivePrefixRe.firstMatch(normalized);
+  if (native != null) {
+    final drive = native.group(1)!.toUpperCase();
+    final rest = native.group(2)!;
+    return rest.isEmpty ? '$drive:/' : '$drive:$rest';
+  }
+  return normalized;
+}
+
+String _cleanDriveRest(String rest) {
+  final segments = <String>[];
+  for (final segment in rest.split('/')) {
+    if (segment.isEmpty || segment == '.') {
+      continue;
+    }
+    if (segment == '..') {
+      if (segments.isNotEmpty) {
+        segments.removeLast();
+      }
+      continue;
+    }
+    segments.add(segment);
+  }
+  return segments.isEmpty ? '/' : '/${segments.join('/')}';
+}
+
+/// Converts a Windows path (`C:/Users/Alice/repo`, `c:/users/a`,
+/// `C:\Users\Alice\repo`, `C:/`, `/c:/users/a`, etc.) into canonical SFTP
+/// drive-path form (`/C:/Users/Alice/repo`, `/C:/`) matching the node's
+/// `formatWinDrivePath`.
+String toSftpWindowsPath(String path) {
+  final trimmed = path.replaceAll(RegExp(r'[\r\n]+$'), '');
+  final normalized = trimmed.replaceAll('\\', '/');
+  final leading = _sftpDrivePrefixRe.firstMatch(normalized);
+  if (leading != null) {
+    final drive = leading.group(1)!.toUpperCase();
+    final rest = leading.group(2)!;
+    return '/$drive:${_cleanDriveRest(rest)}';
+  }
+  final native = _nativeDrivePrefixRe.firstMatch(normalized);
+  if (native != null) {
+    final drive = native.group(1)!.toUpperCase();
+    final rest = native.group(2)!;
+    return '/$drive:${_cleanDriveRest(rest)}';
+  }
+  return normalized;
+}
+
+/// The final path segment, or the path itself when it has none. Trailing `/`
+/// and `\` separators are ignored, `/` is its own name, and both `/` and `\`
+/// act as path separators.
 String baseName(String path) {
   if (path.isEmpty) {
     return path;
   }
   var trimmed = path;
-  while (trimmed.length > 1 && trimmed.endsWith('/')) {
+  while (trimmed.length > 1 &&
+      (trimmed.endsWith('/') || trimmed.endsWith('\\'))) {
     trimmed = trimmed.substring(0, trimmed.length - 1);
   }
-  if (trimmed == '/') {
-    return '/';
+  if (trimmed == '/' || trimmed == '\\') {
+    return trimmed;
   }
   final slash = trimmed.lastIndexOf('/');
-  return slash == -1 ? trimmed : trimmed.substring(slash + 1);
+  final backslash = trimmed.lastIndexOf('\\');
+  final sep = slash > backslash ? slash : backslash;
+  return sep == -1 ? trimmed : trimmed.substring(sep + 1);
 }
 
 /// The folder holding [path]: `/` for a top-level POSIX entry, `/C:/` for a
@@ -122,13 +194,27 @@ String tildePath(String path, String home) {
   return path;
 }
 
-/// Normalizes an absolute POSIX or canonical SFTP Windows directory [path]:
-/// trims whitespace and strips trailing slashes while preserving `/` and
-/// canonicalizing Windows drive roots (`/C:` / `/C:/`) to `/C:/`.
-/// Returns `''` when [path] is not absolute.
+/// Normalizes an absolute POSIX or Windows directory [path] to canonical SFTP
+/// form (`/...` or `/C:/...`): trims whitespace, preserves pure POSIX roots
+/// (`'///'` -> `'/'`), rejects Windows UNC/device paths (`''`), canonicalizes
+/// native or SFTP Windows drive paths (`C:\...`, `C:/...`, `C:`, `/c:/...`) to
+/// `/C:/...`, and strips trailing slashes while keeping drive roots as `/C:/`.
+/// Returns `''` when [path] is not absolute or is disallowed.
 String normalizeFolderPath(String path) {
   var trimmed = path.trim();
-  if (trimmed.isEmpty || !trimmed.startsWith('/')) {
+  if (trimmed.isEmpty) {
+    return '';
+  }
+  if (_onlyForwardSlashesRe.hasMatch(trimmed)) {
+    return '/';
+  }
+  if (isDisallowedWindowsUncOrDevicePath(trimmed)) {
+    return '';
+  }
+  if (isWindowsDrivePath(trimmed)) {
+    return toSftpWindowsPath(trimmed);
+  }
+  if (!trimmed.startsWith('/')) {
     return '';
   }
   while (trimmed.length > 1 && trimmed.endsWith('/')) {
@@ -140,27 +226,31 @@ String normalizeFolderPath(String path) {
   return trimmed;
 }
 
-/// Normalizes an absolute POSIX or canonical SFTP Windows [path]: trims
-/// whitespace, collapses repeated slashes and `.` segments, and resolves `..`
+/// Normalizes an absolute POSIX or Windows [path] to canonical SFTP form:
+/// trims whitespace, preserves pure POSIX roots (`'///'` -> `'/'`), rejects
+/// Windows UNC/device paths (`''`), canonicalizes native or SFTP Windows drive
+/// paths, collapses repeated slashes and `.` segments, and resolves `..`
 /// segments (clamping at `/` or `/C:/` without ever popping the drive letter).
-/// Returns `''` when [path] is empty or does not start with `/`.
+/// Returns `''` when [path] is empty, relative, or disallowed.
 String normalizePosixPath(String path) {
   final trimmed = path.trim();
-  if (trimmed.isEmpty || !trimmed.startsWith('/')) {
+  if (trimmed.isEmpty) {
     return '';
   }
-  final driveMatch = _sftpDrivePrefixRe.firstMatch(trimmed);
-  final String prefix;
-  final String body;
-  if (driveMatch != null) {
-    prefix = '/${driveMatch.group(1)!}:';
-    body = driveMatch.group(2)!;
-  } else {
-    prefix = '';
-    body = trimmed;
+  if (_onlyForwardSlashesRe.hasMatch(trimmed)) {
+    return '/';
+  }
+  if (isDisallowedWindowsUncOrDevicePath(trimmed)) {
+    return '';
+  }
+  if (isWindowsDrivePath(trimmed)) {
+    return toSftpWindowsPath(trimmed);
+  }
+  if (!trimmed.startsWith('/')) {
+    return '';
   }
   final segments = <String>[];
-  for (final segment in body.split('/')) {
+  for (final segment in trimmed.split('/')) {
     if (segment.isEmpty || segment == '.') {
       continue;
     }
@@ -172,31 +262,112 @@ String normalizePosixPath(String path) {
     }
     segments.add(segment);
   }
-  if (prefix.isNotEmpty) {
-    return segments.isEmpty ? '$prefix/' : '$prefix/${segments.join('/')}';
-  }
   return segments.isEmpty ? '/' : '/${segments.join('/')}';
 }
 
-/// Expands a leading `~` or `~/` using [home] and normalizes trailing slashes.
-/// Returns the trimmed input unchanged when [home] is empty or [input] does not
-/// start with `~`.
+/// Expands a leading `~`, `~/`, or `~\` using [home] and normalizes absolute
+/// POSIX or Windows drive paths to canonical SFTP form. Rejects Windows
+/// UNC/device paths (`''`). Returns the trimmed input unchanged when [home] is
+/// empty or [input] is a non-absolute relative path.
 String expandTildePath(String input, String? home) {
   final trimmed = input.trim();
   if (trimmed.isEmpty) {
     return '';
   }
+  if (_onlyForwardSlashesRe.hasMatch(trimmed)) {
+    return '/';
+  }
+  if (isDisallowedWindowsUncOrDevicePath(trimmed)) {
+    return '';
+  }
   final resolvedHome = home == null ? '' : normalizeFolderPath(home);
   if (resolvedHome.isNotEmpty) {
-    if (trimmed == '~') {
+    if (trimmed == '~' || trimmed == '~/' || trimmed == r'~\') {
       return resolvedHome;
     }
-    if (trimmed.startsWith('~/')) {
-      return normalizeFolderPath(joinPath(resolvedHome, trimmed.substring(2)));
+    if (trimmed.startsWith('~/') || trimmed.startsWith(r'~\')) {
+      final rawRel = trimmed.substring(2);
+      final rel =
+          trimmed.startsWith(r'~\') || isWindowsDrivePath(resolvedHome)
+          ? rawRel.replaceAll('\\', '/')
+          : rawRel;
+      return normalizeFolderPath(joinPath(resolvedHome, rel));
     }
   }
-  if (trimmed.startsWith('/')) {
+  if (isWindowsDrivePath(trimmed) || trimmed.startsWith('/')) {
     return normalizeFolderPath(trimmed);
+  }
+  return trimmed;
+}
+
+/// Formats a remote path for prose sent to a coding agent (browser annotated
+/// screenshot `Image: <path>` lines, file/diff inline comment headers).
+///
+/// Uses [toWindowsGitPath] — NEVER PowerShell quotes — when [isWindows] is
+/// true or [path] (or [home]) is a Windows drive path, emitting clean
+/// `C:/Users/...` or `D:/repo/lib/app.dart` paths that Win32/Node agents open
+/// directly. Leaves POSIX paths unchanged (shortening [home] with [tildePath]
+/// when provided).
+String formatRemotePathForAgentPrompt(
+  String path, {
+  required bool isWindows,
+  String? home,
+}) {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty) {
+    return '';
+  }
+  final resolvedHome = home == null ? '' : normalizeFolderPath(home);
+  if (isWindows ||
+      isWindowsDrivePath(trimmed) ||
+      (resolvedHome.isNotEmpty && isWindowsDrivePath(resolvedHome))) {
+    final expanded =
+        (trimmed == '~' ||
+                trimmed.startsWith('~/') ||
+                trimmed.startsWith(r'~\')) &&
+            resolvedHome.isNotEmpty
+        ? expandTildePath(trimmed, resolvedHome)
+        : trimmed;
+    return toWindowsGitPath(expanded);
+  }
+  if (resolvedHome.isNotEmpty) {
+    return tildePath(trimmed, resolvedHome);
+  }
+  return trimmed;
+}
+
+/// Formats a remote path for UI tooltips, full-path display, or clipboard
+/// copy. On Windows (or for any Windows drive path), converts canonical SFTP
+/// `/C:/...` to a valid Win32 path (`C:/...`) so users never copy `/C:/...`.
+/// Leaves POSIX paths unchanged.
+String formatRemotePathForDisplayOrCopy(
+  String path, {
+  required bool isWindows,
+}) {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty) {
+    return '';
+  }
+  if (isWindows || isWindowsDrivePath(trimmed)) {
+    return toWindowsGitPath(trimmed);
+  }
+  return trimmed;
+}
+
+/// Formats a directory path for the daemon's `tabAction(new)` wire `cwd`
+/// field. On Windows hosts (or for any Windows drive path), converts canonical
+/// SFTP `/C:/...` to `C:/...` via [toWindowsGitPath] for compatibility with
+/// both upgraded and un-upgraded Windows daemons while leaving POSIX untouched.
+String formatRemotePathForWireCwd(
+  String path, {
+  required bool isWindows,
+}) {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty) {
+    return '';
+  }
+  if (isWindows || isWindowsDrivePath(trimmed)) {
+    return toWindowsGitPath(trimmed);
   }
   return trimmed;
 }
@@ -225,19 +396,25 @@ bool isTransientFolderPath(String path) {
   return false;
 }
 
-/// Normalizes, filters out empty/transient paths, deduplicates, and caps
-/// recent-directory [candidates] to at most [maxCount] entries.
+/// Normalizes (expanding leading `~`/`~/`/`~\` when [home] is provided),
+/// filters out empty/transient paths, deduplicates, and caps recent-directory
+/// [candidates] to at most [maxCount] entries.
 List<String> collectRecentFolderSuggestions(
   Iterable<String?> candidates, {
+  String? home,
   int maxCount = 10,
 }) {
+  final resolvedHome = home == null ? '' : normalizeFolderPath(home);
   final seen = <String>{};
   final out = <String>[];
   for (final raw in candidates) {
     if (raw == null || raw.isEmpty) {
       continue;
     }
-    final normalized = normalizeFolderPath(raw);
+    final expanded = resolvedHome.isNotEmpty
+        ? expandTildePath(raw, resolvedHome)
+        : raw;
+    final normalized = normalizeFolderPath(expanded);
     if (normalized.isEmpty ||
         isTransientFolderPath(normalized) ||
         !seen.add(normalized)) {

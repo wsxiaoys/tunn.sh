@@ -448,6 +448,102 @@ void main() {
       expect(find.text('feat/optimistic'), findsOneWidget);
     });
 
+    testWidgets(
+      'Windows TerminalHeader shows baseName and copies Win32 path (never /C:/...)',
+      (tester) async {
+        final calls = mockClipboard(tester);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TerminalHeader(
+                session: _StubStatusController(
+                  platform: 'windows/amd64',
+                  cwdValue: '/C:/Users/Alice/my-repo',
+                  branchValue: 'main',
+                ),
+                palette: AppPalette.tunn,
+                brightness: Brightness.dark,
+                onBack: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('my-repo'), findsOneWidget);
+        await tester.tap(find.byIcon(Icons.folder_outlined));
+        await tester.pump();
+
+        expect(calls, hasLength(1));
+        expect(
+          (calls.single.arguments as Map)['text'],
+          'C:/Users/Alice/my-repo',
+        );
+        expect(find.text('Copied path'), findsOneWidget);
+      },
+    );
+
+    test(
+      'Windows session normalizes native C:\\ cwd, handles ~\\ optimistic tab switch, and formats wire newTab cwd',
+      () {
+        fakeAsync((async) {
+          final session = _aux(
+            cwd: r'C:\Users\Alice\my-repo',
+            muxer: 'herdr',
+            tabs: const [
+              TerminalTab(
+                id: 't1',
+                title: 'shell',
+                active: true,
+                cwd: r'~\my-repo',
+              ),
+              TerminalTab(
+                id: 't2',
+                title: 'agent',
+                cwd: r'~\other-repo',
+              ),
+              TerminalTab(
+                id: 't3',
+                title: 'api',
+                cwd: r'D:\work\api',
+              ),
+            ],
+          );
+          final c = TerminalSessionController(
+            host: buildHost('win-status', platform: 'windows/amd64'),
+            repository: FakeTerminalRepository.immediate(session),
+            pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+              Duration(milliseconds: 3000),
+            ),
+          );
+          try {
+            unawaited(c.connect());
+            async.flushMicrotasks();
+            expect(c.cwd, '/C:/Users/Alice/my-repo');
+
+            // Optimistic switch to ~\other-repo extracts basename placeholder.
+            c.beginTabSwitch('t2');
+            expect(c.cwd, isNull);
+            expect(c.cwdPlaceholder, 'other-repo');
+
+            // Optimistic switch to native D:\work\api canonicalizes to /D:/work/api.
+            c.beginTabSwitch('t3');
+            expect(c.cwd, '/D:/work/api');
+            expect(c.cwdPlaceholder, isNull);
+
+            // newTab sends backwards-compatible Win32 D:/work/repo on wire.
+            unawaited(c.newTab(cwd: '/D:/work/repo', harness: 'claude'));
+            async.flushMicrotasks();
+            expect(session.tabActionCalls.last.action, TerminalTabAction.newTab);
+            expect(session.tabActionCalls.last.cwd, 'D:/work/repo');
+          } finally {
+            c.dispose();
+            async.flushMicrotasks();
+          }
+        });
+      },
+    );
+
     test('baseName returns the folder name', () {
       expect(baseName('/home/user/project'), 'project');
       expect(baseName('/home/user/project/'), 'project');
@@ -530,7 +626,11 @@ class _StubStatusController extends TerminalSessionController {
     this.branchValue,
     this.statsValue,
     this.switchingTab = false,
-  }) : super(host: buildHost('stub'), repository: FakeTerminalRepository.noNetwork());
+    String platform = '',
+  }) : super(
+         host: buildHost('stub', platform: platform),
+         repository: FakeTerminalRepository.noNetwork(),
+       );
 
   final bool connected;
   final String? cwdValue, cwdPlaceholderValue, branchValue;

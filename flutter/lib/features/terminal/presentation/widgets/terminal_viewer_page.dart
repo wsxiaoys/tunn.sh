@@ -331,12 +331,17 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage>
       );
     }
 
+    final isWindows = isWindowsPlatform(widget.session.host.platform);
     final restore = widget.initialFloatingItem;
     return TerminalFileViewer(
       sftp: _sftp,
       file: TerminalFileViewerTarget(
         path: widget.path,
-        displayPath: tildePath(widget.path, _home ?? ''),
+        displayPath: formatRemotePathForAgentPrompt(
+          widget.path,
+          isWindows: isWindows,
+          home: _home,
+        ),
         name: baseName(widget.path),
         subtitle: subtitle,
       ),
@@ -416,17 +421,26 @@ Future<bool> showTerminalDiffViewer({
 }
 
 String _relativePathFromRepo({required String path, required String repo}) {
-  final normalizedRepo = repo.endsWith('/') && repo.length > 1
-      ? repo.substring(0, repo.length - 1)
-      : repo;
-  if (normalizedRepo == '/') {
-    return path.startsWith('/') ? path.substring(1) : path;
+  final normalizedPath = normalizeFolderPath(path);
+  final normalizedRepo = normalizeFolderPath(repo);
+  final effectivePath = normalizedPath.isNotEmpty ? normalizedPath : path;
+  final effectiveRepo = normalizedRepo.isNotEmpty
+      ? normalizedRepo
+      : (repo.endsWith('/') && repo.length > 1
+            ? repo.substring(0, repo.length - 1)
+            : repo);
+  if (effectiveRepo == '/') {
+    return effectivePath.startsWith('/')
+        ? effectivePath.substring(1)
+        : effectivePath;
   }
-  final prefix = '$normalizedRepo/';
-  if (path.startsWith(prefix)) {
-    return path.substring(prefix.length);
+  final prefix = effectiveRepo.endsWith('/')
+      ? effectiveRepo
+      : '$effectiveRepo/';
+  if (effectivePath.startsWith(prefix)) {
+    return effectivePath.substring(prefix.length);
   }
-  return path;
+  return effectivePath;
 }
 
 /// Standalone full-screen route hosting [TerminalDiffView].
@@ -590,12 +604,18 @@ class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage>
 
   @override
   Widget build(BuildContext context) {
+    final isWindows = isWindowsPlatform(widget.session.host.platform);
+    final rawDisplayPath = widget.relativePath.isNotEmpty
+        ? widget.relativePath
+        : widget.path;
     final restore = widget.initialFloatingItem;
     return TerminalDiffView(
       path: widget.path,
-      displayPath: widget.relativePath.isNotEmpty
-          ? widget.relativePath
-          : widget.path,
+      displayPath: formatRemotePathForAgentPrompt(
+        rawDisplayPath,
+        isWindows: isWindows,
+        home: _home,
+      ),
       name: baseName(widget.path),
       subtitle: _subtitle,
       staged: widget.staged,

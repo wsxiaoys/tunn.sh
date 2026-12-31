@@ -43,6 +43,7 @@ class TerminalCtrlCoordinator {
     bool Function()? isVtGround,
     this._isFocused = _defaultIsFocused,
     this._clock = DateTime.now,
+    this.nodePlatform = '',
     List<RoomAgent> snapshotAgents = const [],
   }) {
     _snapshotTabs = snapshotTabsFromRoomAgents(snapshotAgents);
@@ -75,6 +76,7 @@ class TerminalCtrlCoordinator {
           getStatusEpoch: () => _statusEpoch,
           getMuxer: () => _muxer,
           isCtrlDegraded: () => _ctrlDegraded,
+          isWindows: () => isWindowsPlatform(nodePlatform),
         ),
         tabs: TerminalTabActionTabs(
           isUsingSnapshotTabs: () => isUsingSnapshotTabs,
@@ -111,6 +113,7 @@ class TerminalCtrlCoordinator {
   final Duration switchResetGrace;
   final Duration switchSyncOutputGrace;
   final RemoteGitBranchResolver branchResolver;
+  final String nodePlatform;
 
   final bool Function() _isConnected;
   final SshSessionAux? Function() _getAux;

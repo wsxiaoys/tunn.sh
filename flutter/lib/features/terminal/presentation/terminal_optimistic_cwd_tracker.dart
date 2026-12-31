@@ -226,30 +226,44 @@ class TerminalOptimisticCwdTracker {
   }
 
   void recordLiveTabCwd(String tabId, String cwd) {
-    _tabCwds[tabId] = cwd;
+    final normalized = normalizeAbsolutePath(cwd);
+    if (normalized != null) {
+      _tabCwds[tabId] = normalized;
+    } else {
+      final trimmed = cwd.trim();
+      if (trimmed.isNotEmpty && !isDisallowedWindowsUncOrDevicePath(trimmed)) {
+        _tabCwds[tabId] = trimmed;
+      }
+    }
   }
 
-  /// Applies a live [cwd] reported by `TermState`, returning whether any
-  /// visible directory or branch state changed.
+  /// Applies a live [cwd] reported by `TermState`, normalizing native Windows
+  /// drive paths (`C:\...`) to canonical SFTP `/C:/...` and returning whether
+  /// any visible directory or branch state changed.
   bool applyLiveCwd(String cwd) {
+    final trimmed = cwd.trim();
+    final normalized = normalizeAbsolutePath(trimmed);
+    final effective =
+        normalized ??
+        (isDisallowedWindowsUncOrDevicePath(trimmed) ? '' : trimmed);
     var changed = false;
-    if (cwd.isNotEmpty) {
+    if (effective.isNotEmpty) {
       _preserveOptimisticCwdOnEmpty = false;
       if (_cwdPlaceholder != null) {
         _cwdPlaceholder = null;
         changed = true;
       }
-      if (cwd != _cwd) {
-        _cwd = cwd;
+      if (effective != _cwd) {
+        _cwd = effective;
         resetBranch();
         changed = true;
       }
-      if (_branchResolvedForCwd != cwd) {
-        resolveBranchFor(cwd);
+      if (_branchResolvedForCwd != effective) {
+        resolveBranchFor(effective);
       }
-      if (_lastNotifiedCwd != cwd) {
-        _lastNotifiedCwd = cwd;
-        _onCwdChanged(cwd);
+      if (_lastNotifiedCwd != effective) {
+        _lastNotifiedCwd = effective;
+        _onCwdChanged(effective);
       }
     } else if (!_preserveOptimisticCwdOnEmpty) {
       if (_cwd != null ||

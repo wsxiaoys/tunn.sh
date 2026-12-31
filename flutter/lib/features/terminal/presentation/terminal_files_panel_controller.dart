@@ -4,7 +4,6 @@ import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
@@ -308,16 +307,8 @@ class TerminalFilesPanelController extends ChangeNotifier {
   }
 
   String _normalizePanelPath(String path) {
-    final trimmed = path.trim();
-    if (trimmed.isEmpty) {
-      return '';
-    }
-    final sftpPath =
-        isWindowsPlatform(session.host.platform) || isWindowsDrivePath(trimmed)
-        ? toSftpWindowsPath(trimmed)
-        : trimmed;
-    final normalized = normalizeFolderPath(sftpPath);
-    return normalized.isNotEmpty ? normalized : sftpPath;
+    final normalized = normalizeFolderPath(path);
+    return normalized;
   }
 
   Future<void> navigate(String path) async {

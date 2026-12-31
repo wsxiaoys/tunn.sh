@@ -4,6 +4,8 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_optimistic_cwd_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 
+bool _defaultIsWindows() => false;
+
 /// Session connectivity, control-channel, and lifecycle readers for
 /// [TerminalTabActionDeps].
 @immutable
@@ -15,6 +17,7 @@ class TerminalTabActionSession {
     required this.getStatusEpoch,
     required this.getMuxer,
     required this.isCtrlDegraded,
+    this.isWindows = _defaultIsWindows,
   });
 
   final bool Function() isConnected;
@@ -23,6 +26,7 @@ class TerminalTabActionSession {
   final int Function() getStatusEpoch;
   final String Function() getMuxer;
   final bool Function() isCtrlDegraded;
+  final bool Function() isWindows;
 }
 
 /// Tab-list and optimistic-tab state accessors for [TerminalTabActionDeps].

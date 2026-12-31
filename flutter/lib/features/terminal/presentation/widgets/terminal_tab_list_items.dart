@@ -305,7 +305,8 @@ List<TerminalTabGroup> groupTerminalTabsByFolder(List<TerminalTab> tabs) {
       folderLabel = tab.cwdLabel.isNotEmpty
           ? tab.cwdLabel
           : (tab.cwd == '~' ? '~' : baseName(tab.cwd));
-    } else if (tab.workspace.startsWith('/')) {
+    } else if (tab.workspace.startsWith('/') ||
+        isWindowsDrivePath(tab.workspace)) {
       folderKey = tab.workspace;
       folderLabel = tab.workspaceLabel.isNotEmpty
           ? tab.workspaceLabel

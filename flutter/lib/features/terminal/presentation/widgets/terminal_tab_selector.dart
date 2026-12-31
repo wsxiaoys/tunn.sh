@@ -248,8 +248,9 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
         _home = normalized;
         if (!_userEditedDir) {
           final current = expandTildePath(_dirController.text, normalized);
-          if (current.isNotEmpty && current.startsWith('/')) {
-            _setDirectoryText(tildePath(current, normalized));
+          final normalizedCurrent = normalizeFolderPath(current);
+          if (normalizedCurrent.isNotEmpty) {
+            _setDirectoryText(tildePath(normalizedCurrent, normalized));
           }
         }
       });
@@ -266,8 +267,18 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     );
   }
 
-  static bool _isFolderPathLike(String value) =>
-      value.startsWith('/') || value == '~' || value.startsWith('~/');
+  static bool _isFolderPathLike(String value) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) {
+      return false;
+    }
+    if (trimmed == '~' ||
+        trimmed.startsWith('~/') ||
+        trimmed.startsWith(r'~\')) {
+      return true;
+    }
+    return normalizeFolderPath(trimmed).isNotEmpty;
+  }
 
   TerminalTabWorkspace? _resolvedSelectedWorkspace(
     List<TerminalTabWorkspace> workspaces,
@@ -298,24 +309,20 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     if (targetWorkspace != null && !targetWorkspace.hasActive) {
       for (final tab in targetWorkspace.tabs) {
         if (tab.cwd.isNotEmpty && _isFolderPathLike(tab.cwd)) {
-          return tab.cwd.startsWith('/')
-              ? normalizeFolderPath(tab.cwd)
-              : tab.cwd;
+          final expanded = expandTildePath(tab.cwd, _home);
+          final normalized = normalizeFolderPath(expanded);
+          return normalized.isNotEmpty ? normalized : tab.cwd.trim();
         }
-        if (tab.workspace.startsWith('/')) {
-          final normalized = normalizeFolderPath(tab.workspace);
-          if (normalized.isNotEmpty) {
-            return normalized;
-          }
+        final normalizedWs = normalizeFolderPath(tab.workspace);
+        if (normalizedWs.isNotEmpty) {
+          return normalizedWs;
         }
       }
     }
     final cwd = widget.session.cwd ?? '';
-    if (cwd.startsWith('/')) {
-      final normalized = normalizeFolderPath(cwd);
-      if (normalized.isNotEmpty) {
-        return normalized;
-      }
+    final normalized = normalizeFolderPath(expandTildePath(cwd, _home));
+    if (normalized.isNotEmpty) {
+      return normalized;
     }
     return null;
   }
@@ -332,15 +339,18 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
       _ensureHomeResolved();
       final String initialDir;
       if (cwd != null && _isFolderPathLike(cwd)) {
-        initialDir = cwd.startsWith('/') ? normalizeFolderPath(cwd) : cwd;
+        final expanded = expandTildePath(cwd, _home);
+        final normalized = normalizeFolderPath(expanded);
+        initialDir = normalized.isNotEmpty ? normalized : cwd.trim();
       } else {
         initialDir = _quickLaunchCwd(targetWorkspace: targetWorkspace) ?? '';
       }
+      final normalizedInitial = normalizeFolderPath(initialDir);
       _setDirectoryText(
         initialDir.isEmpty
             ? ''
-            : (initialDir.startsWith('/')
-                  ? tildePath(initialDir, _home ?? '')
+            : (normalizedInitial.isNotEmpty
+                  ? tildePath(normalizedInitial, _home ?? '')
                   : initialDir),
       );
     }
@@ -384,8 +394,8 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     if (harness.isNotEmpty) {
       widget.onHarnessSelected?.call(harness);
     }
-    if (_supportsCwd && cwd != null && cwd.startsWith('/')) {
-      final normalized = normalizeFolderPath(cwd);
+    if (_supportsCwd && cwd != null) {
+      final normalized = normalizeFolderPath(expandTildePath(cwd, _home));
       if (normalized.isNotEmpty) {
         widget.onDirectorySelected?.call(normalized);
       }
@@ -484,7 +494,13 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
   }
 
   List<String> _recentFolderSuggestions() => collectRecentFolderSuggestions(
-    <String?>[...widget.recentFolders, widget.session.cwd, _home],
+    <String?>[
+      ...widget.recentFolders,
+      widget.session.cwd,
+      for (final tab in widget.session.tabs) tab.cwd,
+      _home,
+    ],
+    home: _home,
   );
 
   @override

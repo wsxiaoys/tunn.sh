@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:tunn_app/core/domain/inline_comment.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart'
     show TerminalSendCommentsPrompt;
@@ -371,11 +373,13 @@ class FloatingBrowserCoordinator {
       if (_disposed || uploader.phase == TerminalUploadPhase.cancelled) {
         return null;
       }
+      final isWindows = isWindowsPlatform(session.host.platform);
       for (var i = 0; i < screenshotComments.length; i++) {
         final uploaded = uploader.items[i];
         final remotePath = uploaded.remotePath;
         if (uploaded.done && remotePath != null && remotePath.isNotEmpty) {
-          uploadedPaths[screenshotComments[i].id] = remotePath;
+          uploadedPaths[screenshotComments[i].id] =
+              formatRemotePathForAgentPrompt(remotePath, isWindows: isWindows);
         }
       }
       if (uploader.phase == TerminalUploadPhase.failed ||
