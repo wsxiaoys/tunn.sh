@@ -86,12 +86,13 @@ final class ShareViewController: UIViewController {
     }
 
     let batchId = UUID().uuidString
-    let batchDir = containerURL
+    let rootURL = containerURL
       .appendingPathComponent(ShareStaging.sharedIncomingDirName, isDirectory: true)
-      .appendingPathComponent(batchId, isDirectory: true)
+    let batchDir = rootURL.appendingPathComponent(batchId, isDirectory: true)
 
     let fm = FileManager.default
     do {
+      try ShareStaging.ensureSharedIncomingDirectory(at: rootURL, fileManager: fm)
       try fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
     } catch {
       finishWithCancel()

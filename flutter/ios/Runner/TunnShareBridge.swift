@@ -29,6 +29,7 @@ final class TunnShareBridge: IncomingSharesStreamHandler, TunnShareHostApi {
       streamHandler: self
     )
     TunnShareHostApiSetup.setUp(binaryMessenger: messenger, api: self)
+    scheduleStartupMaintenance()
   }
 
   override func onListen(
@@ -65,15 +66,11 @@ final class TunnShareBridge: IncomingSharesStreamHandler, TunnShareHostApi {
     else {
       return
     }
+    let fm = FileManager.default
     let batchDir = rootURL.appendingPathComponent(batchId, isDirectory: true)
-    let manifestURL = batchDir.appendingPathComponent(ShareStaging.manifestFileName)
-    guard let data = try? Data(contentsOf: manifestURL),
-      let manifest = try? JSONDecoder().decode(ShareManifest.self, from: data)
-    else {
+    guard let manifest = ShareStaging.loadManifest(in: batchDir, fileManager: fm) else {
       return
     }
-
-    let fm = FileManager.default
     var attachments: [BridgeSharedAttachment] = []
     for item in manifest.attachments {
       guard let resolved = ShareStaging.resolveStagedAttachmentURL(
@@ -137,13 +134,43 @@ final class TunnShareBridge: IncomingSharesStreamHandler, TunnShareHostApi {
 
   // MARK: - Helpers
 
+  private func scheduleStartupMaintenance() {
+    let startSweep = { [weak self] in
+      guard let self = self, let rootURL = self.sharedIncomingRootURL else {
+        return
+      }
+      let excluded = Set([self.pendingPayload?.batchId].compactMap { $0 })
+      DispatchQueue.global(qos: .utility).async {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: rootURL.path) {
+          ShareStaging.excludeFromBackup(at: rootURL)
+        }
+        ShareStaging.pruneStaleBatches(
+          in: rootURL,
+          olderThan: ShareStaging.orphanBatchMaxAge,
+          excludingBatchIds: excluded,
+          fileManager: fm
+        )
+      }
+    }
+    if Thread.isMainThread {
+      startSweep()
+    } else {
+      DispatchQueue.main.async(execute: startSweep)
+    }
+  }
+
   private func deliverPayload(_ payload: BridgeSharePayload) {
     let dispatch = { [weak self] in
       guard let self = self else { return }
       if let sink = self.eventSink {
         sink.success(payload)
       } else {
+        let oldPending = self.pendingPayload
         self.pendingPayload = payload
+        if let oldBatchId = oldPending?.batchId, oldBatchId != payload.batchId {
+          try? self.cleanupShareBatch(batchId: oldBatchId)
+        }
       }
     }
     if Thread.isMainThread {

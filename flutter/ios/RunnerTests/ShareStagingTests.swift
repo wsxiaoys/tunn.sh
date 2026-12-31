@@ -679,4 +679,132 @@ final class ShareStagingTests: XCTestCase {
       )
     )
   }
+
+  func testEnsureSharedIncomingDirectoryCreatesAndExcludesFromBackup() throws {
+    let fm = FileManager.default
+    let containerDir = try makeTempDirectory()
+    let rootURL = containerDir.appendingPathComponent(
+      ShareStaging.sharedIncomingDirName,
+      isDirectory: true
+    )
+
+    XCTAssertFalse(fm.fileExists(atPath: rootURL.path))
+    try ShareStaging.ensureSharedIncomingDirectory(at: rootURL, fileManager: fm)
+
+    var isDir: ObjCBool = false
+    XCTAssertTrue(fm.fileExists(atPath: rootURL.path, isDirectory: &isDir))
+    XCTAssertTrue(isDir.boolValue)
+
+    let freshRootURL = URL(fileURLWithPath: rootURL.path, isDirectory: true)
+    let values = try freshRootURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+    XCTAssertEqual(values.isExcludedFromBackup, true)
+
+    // Pre-existing directory without backup exclusion also gets marked on exclude.
+    var mutableExisting = containerDir.appendingPathComponent("preexisting_incoming", isDirectory: true)
+    try fm.createDirectory(at: mutableExisting, withIntermediateDirectories: true)
+    var reset = URLResourceValues()
+    reset.isExcludedFromBackup = false
+    try mutableExisting.setResourceValues(reset)
+    XCTAssertEqual(
+      try URL(fileURLWithPath: mutableExisting.path, isDirectory: true)
+        .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup,
+      false
+    )
+
+    ShareStaging.excludeFromBackup(at: mutableExisting)
+    XCTAssertEqual(
+      try URL(fileURLWithPath: mutableExisting.path, isDirectory: true)
+        .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup,
+      true
+    )
+  }
+
+  func testPruneStaleBatchesRemovesStaleAndPreservesFreshBoundaryAndExcluded() throws {
+    let fm = FileManager.default
+    let containerDir = try makeTempDirectory()
+    let rootURL = containerDir.appendingPathComponent(
+      ShareStaging.sharedIncomingDirName,
+      isDirectory: true
+    )
+    try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
+
+    let now = Date(timeIntervalSince1970: 1_700_000_000)
+    let maxAge: TimeInterval = 24 * 60 * 60
+
+    func makeBatch(_ name: String, ageSeconds: TimeInterval) throws -> URL {
+      let dir = rootURL.appendingPathComponent(name, isDirectory: true)
+      try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+      try Data("{}".utf8).write(to: dir.appendingPathComponent(ShareStaging.manifestFileName))
+      try Data("payload".utf8).write(to: dir.appendingPathComponent("photo.png"))
+      let mtime = now.addingTimeInterval(-ageSeconds)
+      try fm.setAttributes([.modificationDate: mtime], ofItemAtPath: dir.path)
+      return dir
+    }
+
+    let staleDir = try makeBatch("stale-batch", ageSeconds: 25 * 60 * 60)
+    let boundaryDir = try makeBatch("boundary-batch", ageSeconds: maxAge)
+    let freshDir = try makeBatch("fresh-batch", ageSeconds: 2 * 60 * 60)
+    let excludedStaleDir = try makeBatch("excluded-stale-batch", ageSeconds: 48 * 60 * 60)
+
+    ShareStaging.pruneStaleBatches(
+      in: rootURL,
+      olderThan: maxAge,
+      excludingBatchIds: ["excluded-stale-batch"],
+      now: now,
+      fileManager: fm
+    )
+
+    XCTAssertFalse(fm.fileExists(atPath: staleDir.path), "batch older than 24h must be removed")
+    XCTAssertTrue(fm.fileExists(atPath: boundaryDir.path), "batch at exact 24h boundary must be preserved")
+    XCTAssertTrue(fm.fileExists(atPath: freshDir.path), "fresh batch (<24h) must be preserved")
+    XCTAssertTrue(
+      fm.fileExists(atPath: excludedStaleDir.path),
+      "excluded batch must be preserved even when older than 24h"
+    )
+  }
+
+  func testPruneStaleBatchesIsSafeNoOpWhenRootDoesNotExist() throws {
+    let fm = FileManager.default
+    let containerDir = try makeTempDirectory()
+    let missingRoot = containerDir.appendingPathComponent("does_not_exist", isDirectory: true)
+
+    ShareStaging.pruneStaleBatches(in: missingRoot, fileManager: fm)
+    XCTAssertFalse(fm.fileExists(atPath: missingRoot.path))
+  }
+
+  func testLoadManifestDecodesValidCleansCorruptAndIgnoresMissing() throws {
+    let fm = FileManager.default
+    let rootURL = try makeTempDirectory()
+
+    // Valid manifest decodes and keeps batchDir intact.
+    let validDir = rootURL.appendingPathComponent("valid-batch", isDirectory: true)
+    try fm.createDirectory(at: validDir, withIntermediateDirectories: true)
+    let expected = ShareManifest(
+      batchId: "valid-batch",
+      sharedText: "hello",
+      sharedUrl: nil,
+      attachments: []
+    )
+    try JSONEncoder().encode(expected).write(
+      to: validDir.appendingPathComponent(ShareStaging.manifestFileName)
+    )
+    XCTAssertEqual(ShareStaging.loadManifest(in: validDir, fileManager: fm), expected)
+    XCTAssertTrue(fm.fileExists(atPath: validDir.path))
+
+    // Corrupt manifest.json removes the unreachable batchDir.
+    let corruptDir = rootURL.appendingPathComponent("corrupt-batch", isDirectory: true)
+    try fm.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+    try Data("{not valid json".utf8).write(
+      to: corruptDir.appendingPathComponent(ShareStaging.manifestFileName)
+    )
+    try Data("orphan".utf8).write(to: corruptDir.appendingPathComponent("file.bin"))
+    XCTAssertNil(ShareStaging.loadManifest(in: corruptDir, fileManager: fm))
+    XCTAssertFalse(fm.fileExists(atPath: corruptDir.path))
+
+    // Missing manifest.json is a no-op and does not remove batchDir.
+    let missingManifestDir = rootURL.appendingPathComponent("missing-manifest", isDirectory: true)
+    try fm.createDirectory(at: missingManifestDir, withIntermediateDirectories: true)
+    XCTAssertNil(ShareStaging.loadManifest(in: missingManifestDir, fileManager: fm))
+    XCTAssertTrue(fm.fileExists(atPath: missingManifestDir.path))
+  }
 }
