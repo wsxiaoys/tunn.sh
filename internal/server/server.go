@@ -95,9 +95,13 @@ type Config struct {
 	exposeSessionForwardWait time.Duration
 	exposeBeforeRegisterHook func(roomID, bindName string)
 
-	// Unexported per-server test overrides for SSH session ingress guard.
+	// Unexported per-server test overrides for SSH session/connection guards.
 	sessionPreExecTimeout  time.Duration
 	sessionCloseAckTimeout time.Duration
+	sessionCloseGrace      time.Duration
+	sshUnauthIdleTimeout   time.Duration
+	sshKeylessMaxLifetime  time.Duration
+	sshMaxUnauthConns      int
 }
 
 // The hosted page and relay. A pairing link names the relay only when it
@@ -160,6 +164,9 @@ type Server struct {
 	sessionTracker         connSessionTracker
 	sessionPreExecTimeout  time.Duration
 	sessionCloseAckTimeout time.Duration
+	sessionCloseGrace      time.Duration
+	sshUnauthIdleTimeout   time.Duration
+	sshKeylessMaxLifetime  time.Duration
 	proxyProtocol          bool
 	sshLimiter             *sshConnLimiter
 	roomCreateLimiter      *roomCreateLimiter
@@ -204,6 +211,10 @@ func New(cfg Config) (*Server, error) {
 	if len(oidcIssuers) > 0 {
 		jwks = newJWKSCache(execClient)
 	}
+	sshLimiter := defaultSSHConnLimiter()
+	if cfg.sshMaxUnauthConns > 0 {
+		sshLimiter.maxUnauthConns = cfg.sshMaxUnauthConns
+	}
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	s := &Server{
 		Public:            pub,
@@ -213,7 +224,7 @@ func New(cfg Config) (*Server, error) {
 		shutdownCtx:       shutdownCtx,
 		shutdownCancel:    shutdownCancel,
 		proxyProtocol:     cfg.SSHProxyProtocol,
-		sshLimiter:        defaultSSHConnLimiter(),
+		sshLimiter:        sshLimiter,
 		roomCreateLimiter: defaultRoomCreateLimiter(),
 		oidcLimiter:       defaultOIDCLimiter(),
 		metrics:           m,
@@ -264,6 +275,9 @@ func New(cfg Config) (*Server, error) {
 	s.exposeGraceWindow = cfg.exposeGraceWindow
 	s.sessionPreExecTimeout = cfg.sessionPreExecTimeout
 	s.sessionCloseAckTimeout = cfg.sessionCloseAckTimeout
+	s.sessionCloseGrace = cfg.sessionCloseGrace
+	s.sshUnauthIdleTimeout = cfg.sshUnauthIdleTimeout
+	s.sshKeylessMaxLifetime = cfg.sshKeylessMaxLifetime
 	if cfg.exposeSessionForwardWait > 0 {
 		s.exposeSessionForwardWait.Store(int64(cfg.exposeSessionForwardWait))
 	}
@@ -427,8 +441,11 @@ func (s *Server) initSSH(cfg Config) error {
 		// fall through to keyboard-interactive without prompting and enter with
 		// sess.PublicKey() == nil. Never enable NoClientAuth, which would bypass
 		// publickey for keyed clients.
-		wish.WithKeyboardInteractiveAuth(func(_ ssh.Context, _ gossh.KeyboardInteractiveChallenge) bool {
-			return s.shutdownCtx == nil || s.shutdownCtx.Err() == nil
+		wish.WithKeyboardInteractiveAuth(func(ctx ssh.Context, _ gossh.KeyboardInteractiveChallenge) bool {
+			if s.shutdownCtx != nil && s.shutdownCtx.Err() != nil {
+				return false
+			}
+			return connGuardFromContext(ctx).armKeyless()
 		}),
 		wish.WithMiddleware(func(ssh.Handler) ssh.Handler { return s.handleSession }),
 		wish.WithSubsystem(proto.Subsystem, s.handleNode),
@@ -478,7 +495,7 @@ func (s *Server) initSSH(cfg Config) error {
 	srv.ServerConfigCallback = func(ctx ssh.Context) *gossh.ServerConfig {
 		return &gossh.ServerConfig{
 			AuthLogCallback: func(_ gossh.ConnMetadata, method string, err error) {
-				if err != nil && method != "none" {
+				if err != nil && method != "none" && !connGuardFromContext(ctx).isUnauthCapRejected() {
 					s.metrics.IncSSHConnRejected("auth_failed")
 				}
 			},
@@ -486,11 +503,15 @@ func (s *Server) initSSH(cfg Config) error {
 				if s.shutdownCtx != nil && s.shutdownCtx.Err() != nil {
 					return nil, errors.New("server shutting down")
 				}
+				guard := connGuardFromContext(ctx)
 				if pk != nil {
 					key := store.KeyString(pk)
 					if _, ok, err := s.Mesh.Store.Lookup(key); err == nil && ok {
+						guard.markKnown()
 						detach := s.Mesh.AttachSSH(key)
 						go func() { <-ctx.Done(); detach() }()
+					} else if !guard.armUnknownKey(key) {
+						return nil, errUnauthCapReached
 					}
 				}
 				return perms, nil
@@ -501,6 +522,7 @@ func (s *Server) initSSH(cfg Config) error {
 	srv.ChannelHandlers = map[string]ssh.ChannelHandler{
 		"session":      s.handleSessionChannel,
 		"direct-tcpip": s.handleDirectTCPIP,
+		"default":      s.handleUnknownChannel,
 	}
 	srv.RequestHandlers = map[string]ssh.RequestHandler{
 		"tcpip-forward":        s.handleExposeTCPIPForward,
@@ -787,15 +809,20 @@ func (s *Server) ListenAndServeSSH() error {
 	return s.SSH.Serve(s.WrapSSHListener(ln))
 }
 
-func (s *Server) sshConnCallback(_ ssh.Context, conn net.Conn) net.Conn {
+func (s *Server) sshConnCallback(ctx ssh.Context, conn net.Conn) net.Conn {
 	tc := unwrapTrackedConn(conn)
-	if tc == nil || !tc.needsDeferredIP() {
-		return conn
+	if tc != nil && tc.needsDeferredIP() {
+		if !tc.admitDeferredIP(conn.RemoteAddr()) {
+			s.metrics.IncSSHConnRejected("sshlimit")
+			return nil
+		}
 	}
-	if !tc.admitDeferredIP(conn.RemoteAddr()) {
-		s.metrics.IncSSHConnRejected("sshlimit")
-		return nil
-	}
+	g := newSSHConnGuard(s, conn)
+	ctx.SetValue(sshConnGuardKey{}, g)
+	go func() {
+		<-ctx.Done()
+		g.cleanup()
+	}()
 	return conn
 }
 

@@ -2,8 +2,11 @@ package server
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
+	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"charm.land/ssh"
@@ -37,9 +40,400 @@ const (
 	// SSH_MSG_CHANNEL_CLOSE on a timed-out idle channel before closing the
 	// underlying SSH connection if the peer ignores channel close.
 	defaultCloseAckTimeout = 2 * time.Second
+
+	// defaultSessionCloseGrace is the grace period after the server exits or
+	// closes a handled session channel before closing the underlying SSH
+	// connection if the peer ignores SSH_MSG_CHANNEL_CLOSE.
+	defaultSessionCloseGrace = 10 * time.Second
+
+	// Per-*gossh.ServerConn concurrent "direct-tcpip" channel caps.
+	// Initially-unknown connections get a tight limit until promoted to known
+	// (e.g. a ControlMaster after room creation/enrollment), while known
+	// connections get a generous cap matching maxKeyedSessionsPerConn.
+	maxDirectTCPIPPerConn        = 64
+	maxUnknownDirectTCPIPPerConn = 8
+
+	// maxInFlightRejectsPerConn bounds concurrent nc.Reject() calls across all
+	// channel handlers on one SSH connection. Exceeding it indicates a stalled
+	// zero-window TCP peer blocking handshakeTransport.writePacket, so the
+	// server closes the underlying net.Conn directly (without acquiring
+	// handshakeTransport.mu) to release stuck goroutines and ExtraData buffers.
+	maxInFlightRejectsPerConn = 16
+
+	// defaultUnauthIdleTimeout closes keyless and unknown-key SSH connections
+	// that remain at 0 live channels (both right after authentication and after
+	// their last live channel closes).
+	defaultUnauthIdleTimeout = 15 * time.Second
+
+	// defaultKeylessMaxLifetime enforces a hard ceiling on keyless SSH
+	// connections (every keyless command returns an immediate bootstrap or
+	// error response).
+	defaultKeylessMaxLifetime = 60 * time.Second
 )
 
-type sessionChannelStateKey struct{}
+var errUnauthCapReached = errors.New("too many unauthenticated connections")
+
+type (
+	sessionChannelStateKey struct{}
+	sshConnGuardKey        struct{}
+)
+
+type connAuthKind int
+
+const (
+	connAuthPending connAuthKind = iota
+	connAuthKnown
+	connAuthUnknown
+	connAuthKeyless
+)
+
+// sshConnGuard enforces per-connection channel and idle/lifetime defenses
+// across the entire lifecycle of an SSH connection (from ConnCallback through
+// authentication, session/direct-tcpip channels, and close).
+type sshConnGuard struct {
+	server    *Server
+	closeConn func()
+	closeOnce sync.Once
+	closed    atomic.Bool
+
+	inFlightRejects atomic.Int32
+
+	mu                sync.Mutex
+	done              bool
+	authKind          connAuthKind
+	key               string
+	unauthSlotHeld    bool
+	unauthCapRejected bool
+	activeChannels    int
+	hadChannel        bool
+	directTCPIPActive int
+	idleTimer         *time.Timer
+	idleGen           uint64
+	maxLifetimeTimer  *time.Timer
+}
+
+func newSSHConnGuard(s *Server, conn net.Conn) *sshConnGuard {
+	return &sshConnGuard{
+		server: s,
+		closeConn: func() {
+			if conn != nil {
+				_ = conn.Close()
+			}
+		},
+	}
+}
+
+func connGuardFromContext(ctx ssh.Context) *sshConnGuard {
+	if ctx == nil {
+		return nil
+	}
+	g, _ := ctx.Value(sshConnGuardKey{}).(*sshConnGuard)
+	return g
+}
+
+func (g *sshConnGuard) closeUnderlying(fallback io.Closer) {
+	if g != nil {
+		g.closed.Store(true)
+		g.closeOnce.Do(func() {
+			if g.closeConn != nil {
+				g.closeConn()
+			} else if fallback != nil {
+				_ = fallback.Close()
+			}
+		})
+		return
+	}
+	if fallback != nil {
+		_ = fallback.Close()
+	}
+}
+
+func (g *sshConnGuard) isUnauthCapRejected() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.unauthCapRejected
+}
+
+func (g *sshConnGuard) markKnown() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.done {
+		g.authKind = connAuthKnown
+	}
+}
+
+func serverConnCloser(conn *gossh.ServerConn) io.Closer {
+	if conn == nil {
+		return nil
+	}
+	return conn
+}
+
+func (g *sshConnGuard) armKeyless() bool {
+	if g == nil {
+		return true
+	}
+	if g.server != nil && !g.server.sshLimiter.admitUnauth() {
+		g.mu.Lock()
+		g.unauthCapRejected = true
+		g.mu.Unlock()
+		g.server.metrics.IncSSHConnRejected("unauth_cap")
+		g.closeUnderlying(nil)
+		return false
+	}
+
+	g.mu.Lock()
+	if g.done {
+		g.mu.Unlock()
+		if g.server != nil {
+			g.server.sshLimiter.releaseUnauth()
+		}
+		return false
+	}
+	if g.unauthSlotHeld {
+		g.mu.Unlock()
+		if g.server != nil {
+			g.server.sshLimiter.releaseUnauth()
+		}
+		return true
+	}
+	g.authKind = connAuthKeyless
+	g.unauthSlotHeld = g.server != nil
+	if g.activeChannels == 0 {
+		g.armIdleTimerLocked()
+	}
+	if maxLife := g.server.keylessMaxLifetime(); maxLife > 0 {
+		g.maxLifetimeTimer = time.AfterFunc(maxLife, g.onMaxLifetime)
+	}
+	g.mu.Unlock()
+	return true
+}
+
+func (g *sshConnGuard) armUnknownKey(key string) bool {
+	if g == nil {
+		return true
+	}
+	if g.server != nil && !g.server.sshLimiter.admitUnauth() {
+		g.mu.Lock()
+		g.unauthCapRejected = true
+		g.mu.Unlock()
+		g.server.metrics.IncSSHConnRejected("unauth_cap")
+		g.closeUnderlying(nil)
+		return false
+	}
+
+	g.mu.Lock()
+	if g.done {
+		g.mu.Unlock()
+		if g.server != nil {
+			g.server.sshLimiter.releaseUnauth()
+		}
+		return false
+	}
+	if g.unauthSlotHeld {
+		g.mu.Unlock()
+		if g.server != nil {
+			g.server.sshLimiter.releaseUnauth()
+		}
+		return true
+	}
+	g.authKind = connAuthUnknown
+	g.key = key
+	g.unauthSlotHeld = g.server != nil
+	if g.activeChannels == 0 {
+		g.armIdleTimerLocked()
+	}
+	g.mu.Unlock()
+	return true
+}
+
+func (g *sshConnGuard) promoteToKnown() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.done || g.authKind == connAuthKnown {
+		g.mu.Unlock()
+		return
+	}
+	g.authKind = connAuthKnown
+	g.idleGen++
+	if g.idleTimer != nil {
+		g.idleTimer.Stop()
+		g.idleTimer = nil
+	}
+	releaseSlot := g.unauthSlotHeld
+	g.unauthSlotHeld = false
+	g.mu.Unlock()
+
+	if releaseSlot && g.server != nil {
+		g.server.sshLimiter.releaseUnauth()
+	}
+}
+
+func (g *sshConnGuard) armIdleTimerLocked() {
+	if g.done || (g.authKind != connAuthKeyless && g.authKind != connAuthUnknown) {
+		return
+	}
+	timeout := g.server.unauthIdleTimeout()
+	if timeout <= 0 {
+		return
+	}
+	if g.idleTimer != nil {
+		g.idleTimer.Stop()
+		g.idleTimer = nil
+	}
+	g.idleGen++
+	gen := g.idleGen
+	g.idleTimer = time.AfterFunc(timeout, func() {
+		g.onIdleTimeout(gen)
+	})
+}
+
+func (g *sshConnGuard) onIdleTimeout(gen uint64) {
+	g.mu.Lock()
+	if g.done || g.idleGen != gen || g.activeChannels > 0 {
+		g.mu.Unlock()
+		return
+	}
+	authKind := g.authKind
+	hadChannel := g.hadChannel
+	key := g.key
+	g.mu.Unlock()
+
+	if authKind == connAuthUnknown && hadChannel && key != "" && g.server != nil && g.server.Mesh != nil && g.server.Mesh.Store != nil {
+		if _, ok, err := g.server.Mesh.Store.Lookup(key); err == nil && ok {
+			g.promoteToKnown()
+			return
+		}
+	}
+
+	g.mu.Lock()
+	stillIdle := !g.done && g.idleGen == gen && g.activeChannels == 0 && g.authKind != connAuthKnown
+	g.mu.Unlock()
+	if stillIdle {
+		g.closeUnderlying(nil)
+	}
+}
+
+func (g *sshConnGuard) onMaxLifetime() {
+	g.mu.Lock()
+	shouldClose := !g.done && g.authKind == connAuthKeyless
+	g.mu.Unlock()
+	if shouldClose {
+		g.closeUnderlying(nil)
+	}
+}
+
+func (g *sshConnGuard) channelOpened() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.done {
+		return
+	}
+	g.activeChannels++
+	g.hadChannel = true
+	g.idleGen++
+	if g.idleTimer != nil {
+		g.idleTimer.Stop()
+		g.idleTimer = nil
+	}
+}
+
+func (g *sshConnGuard) channelClosed() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.activeChannels > 0 {
+		g.activeChannels--
+	}
+	if g.activeChannels == 0 && !g.done && (g.authKind == connAuthKeyless || g.authKind == connAuthUnknown) {
+		g.armIdleTimerLocked()
+	}
+}
+
+func (g *sshConnGuard) acquireDirectTCPIP() bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	limit := maxDirectTCPIPPerConn
+	if g.authKind == connAuthUnknown {
+		limit = maxUnknownDirectTCPIPPerConn
+	}
+	if g.directTCPIPActive >= limit {
+		return false
+	}
+	g.directTCPIPActive++
+	return true
+}
+
+func (g *sshConnGuard) releaseDirectTCPIP() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.directTCPIPActive > 0 {
+		g.directTCPIPActive--
+	}
+}
+
+func (g *sshConnGuard) cleanup() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.done = true
+	g.idleGen++
+	if g.idleTimer != nil {
+		g.idleTimer.Stop()
+		g.idleTimer = nil
+	}
+	if g.maxLifetimeTimer != nil {
+		g.maxLifetimeTimer.Stop()
+		g.maxLifetimeTimer = nil
+	}
+	releaseSlot := g.unauthSlotHeld
+	g.unauthSlotHeld = false
+	g.mu.Unlock()
+
+	if releaseSlot && g.server != nil {
+		g.server.sshLimiter.releaseUnauth()
+	}
+}
+
+// rejectChannelBounded rejects nc while enforcing the per-connection
+// inFlightRejects circuit-breaker. Once too many rejections are blocked
+// concurrently (e.g. against a zero-window TCP peer stalling
+// handshakeTransport.writePacket), it closes the underlying connection
+// immediately instead of calling nc.Reject.
+func rejectChannelBounded(g *sshConnGuard, conn io.Closer, nc gossh.NewChannel, reason gossh.RejectionReason, msg string) {
+	if g != nil {
+		if g.closed.Load() {
+			return
+		}
+		n := g.inFlightRejects.Add(1)
+		defer g.inFlightRejects.Add(-1)
+		if n > maxInFlightRejectsPerConn {
+			g.closeUnderlying(conn)
+			return
+		}
+	}
+	_ = nc.Reject(reason, msg)
+}
 
 // connSessionTracker counts live "session" channels per *gossh.ServerConn.
 // Entries are deleted as soon as the last session channel on a connection
@@ -234,17 +628,42 @@ func (c *sessionChannelContext) Value(key any) any {
 	return c.Context.Value(key)
 }
 
+type closeAckSessionChannel struct {
+	gossh.Channel
+	onClose func()
+}
+
+func (c *closeAckSessionChannel) SendRequest(name string, wantReply bool, payload []byte) (bool, error) {
+	if name == "exit-status" && c.onClose != nil {
+		c.onClose()
+	}
+	return c.Channel.SendRequest(name, wantReply, payload)
+}
+
+func (c *closeAckSessionChannel) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return c.Channel.Close()
+}
+
 type filteredSessionNewChannel struct {
 	gossh.NewChannel
 	srv             *ssh.Server
 	conn            io.Closer
+	guard           *sshConnGuard
 	state           *sessionChannelState
 	done            <-chan struct{}
 	preExecTimeout  time.Duration
 	closeAckTimeout time.Duration
+	closeGrace      time.Duration
 
-	ch       gossh.Channel
-	pumpDone chan struct{}
+	ch             gossh.Channel
+	pumpDone       chan struct{}
+	opened         bool
+	closeMu        sync.Mutex
+	pumpExited     bool
+	postCloseTimer *time.Timer
 }
 
 func (f *filteredSessionNewChannel) Accept() (gossh.Channel, <-chan *gossh.Request, error) {
@@ -253,6 +672,10 @@ func (f *filteredSessionNewChannel) Accept() (gossh.Channel, <-chan *gossh.Reque
 		return nil, nil, err
 	}
 	f.ch = ch
+	if f.guard != nil {
+		f.guard.channelOpened()
+		f.opened = true
+	}
 	filteredReqs := make(chan *gossh.Request)
 	pumpDone := make(chan struct{})
 	f.pumpDone = pumpDone
@@ -260,7 +683,48 @@ func (f *filteredSessionNewChannel) Accept() (gossh.Channel, <-chan *gossh.Reque
 		defer close(pumpDone)
 		f.pumpRequests(rawReqs, filteredReqs)
 	}()
-	return ch, filteredReqs, nil
+	return &closeAckSessionChannel{
+		Channel: ch,
+		onClose: f.armPostCloseGrace,
+	}, filteredReqs, nil
+}
+
+func (f *filteredSessionNewChannel) effectivePostCloseGrace() time.Duration {
+	if f.closeGrace > 0 {
+		return f.closeGrace
+	}
+	return defaultSessionCloseGrace
+}
+
+func (f *filteredSessionNewChannel) closeUnderlying() {
+	if f.guard != nil {
+		f.guard.closeUnderlying(f.conn)
+		return
+	}
+	if f.conn != nil {
+		_ = f.conn.Close()
+	}
+}
+
+func (f *filteredSessionNewChannel) armPostCloseGrace() {
+	f.closeMu.Lock()
+	defer f.closeMu.Unlock()
+	if f.pumpExited || f.postCloseTimer != nil {
+		return
+	}
+	wait := f.effectivePostCloseGrace()
+	if wait <= 0 {
+		return
+	}
+	f.postCloseTimer = time.AfterFunc(wait, func() {
+		f.closeMu.Lock()
+		exited := f.pumpExited
+		f.closeMu.Unlock()
+		if exited {
+			return
+		}
+		f.closeUnderlying()
+	})
 }
 
 func (f *filteredSessionNewChannel) waitPump() {
@@ -339,15 +803,21 @@ func (f *filteredSessionNewChannel) pumpRequests(rawReqs <-chan *gossh.Request, 
 					return
 				}
 				timerMu.Unlock()
-				if f.conn != nil {
-					_ = f.conn.Close()
-				}
+				f.closeUnderlying()
 			})
 			timerMu.Unlock()
 		})
 	}
 
 	defer func() {
+		f.closeMu.Lock()
+		f.pumpExited = true
+		if f.postCloseTimer != nil {
+			f.postCloseTimer.Stop()
+			f.postCloseTimer = nil
+		}
+		f.closeMu.Unlock()
+
 		timerMu.Lock()
 		exited = true
 		if preExecTimer != nil {
@@ -365,9 +835,7 @@ func (f *filteredSessionNewChannel) pumpRequests(rawReqs <-chan *gossh.Request, 
 			select {
 			case <-cd:
 			case <-time.After(f.effectiveCloseAckTimeout()):
-				if f.conn != nil {
-					_ = f.conn.Close()
-				}
+				f.closeUnderlying()
 				<-cd
 			}
 		}
@@ -577,14 +1045,37 @@ func (s *Server) closeAckTimeout() time.Duration {
 	return defaultCloseAckTimeout
 }
 
+func (s *Server) sessionCloseGraceTimeout() time.Duration {
+	if s != nil && s.sessionCloseGrace > 0 {
+		return s.sessionCloseGrace
+	}
+	return defaultSessionCloseGrace
+}
+
+func (s *Server) unauthIdleTimeout() time.Duration {
+	if s != nil && s.sshUnauthIdleTimeout > 0 {
+		return s.sshUnauthIdleTimeout
+	}
+	return defaultUnauthIdleTimeout
+}
+
+func (s *Server) keylessMaxLifetime() time.Duration {
+	if s != nil && s.sshKeylessMaxLifetime > 0 {
+		return s.sshKeylessMaxLifetime
+	}
+	return defaultKeylessMaxLifetime
+}
+
 // handleSessionChannel wraps ssh.DefaultSessionHandler with the per-connection
 // concurrent session channel cap, per-channel PTY/signal state, bounded "env"
-// filtering, pre-exec idle timeout, and non-blocking "window-change"/"signal"
-// handling.
+// filtering, pre-exec idle timeout, post-close ACK grace timer, and
+// non-blocking "window-change"/"signal" handling.
 func (s *Server) handleSessionChannel(srv *ssh.Server, conn *gossh.ServerConn, newChan gossh.NewChannel, ctx ssh.Context) {
+	guard := connGuardFromContext(ctx)
+	closer := serverConnCloser(conn)
 	limit := sessionLimitForContext(ctx)
 	if !s.sessionTracker.acquire(conn, limit) {
-		_ = newChan.Reject(gossh.ResourceShortage, "too many open sessions")
+		rejectChannelBounded(guard, closer, newChan, gossh.ResourceShortage, "too many open sessions")
 		return
 	}
 	defer s.sessionTracker.release(conn)
@@ -598,17 +1089,26 @@ func (s *Server) handleSessionChannel(srv *ssh.Server, conn *gossh.ServerConn, n
 	wrapped := &filteredSessionNewChannel{
 		NewChannel:      newChan,
 		srv:             srv,
-		conn:            conn,
+		conn:            closer,
+		guard:           guard,
 		state:           state,
 		done:            done,
 		preExecTimeout:  s.preExecTimeout(),
 		closeAckTimeout: s.closeAckTimeout(),
+		closeGrace:      s.sessionCloseGraceTimeout(),
 	}
 	defer func() {
 		close(done)
 		wrapped.waitPump()
+		if wrapped.opened {
+			guard.channelClosed()
+		}
 	}()
 	ssh.DefaultSessionHandler(srv, conn, wrapped, chanCtx)
+}
+
+func (s *Server) handleUnknownChannel(_ *ssh.Server, conn *gossh.ServerConn, nc gossh.NewChannel, ctx ssh.Context) {
+	rejectChannelBounded(connGuardFromContext(ctx), serverConnCloser(conn), nc, gossh.UnknownChannelType, "unsupported channel type")
 }
 
 // parseSignalRequest validates an RFC 4254 §6.9 "signal" payload (single SSH

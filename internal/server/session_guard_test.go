@@ -919,3 +919,268 @@ func (s *signalCaptureSession) Signals(c chan<- ssh.Signal) {
 		s.onSignals(c)
 	}
 }
+
+// Not t.Parallel(): asserts zero goroutine leaks on idle/lifetime/close-ack reaping.
+func TestConnGuard_IdleLifetimePromotionAndPostExitCloseGrace(t *testing.T) {
+	t.Run("keyless_zero_channel_idle_reaped", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout:  80 * time.Millisecond,
+			sshKeylessMaxLifetime: 5 * time.Second,
+		})
+		cs := &countingStore{Store: s.Mesh.Store}
+		s.Mesh.Store = cs
+		addr := listenSSHTest(t, s, false).Addr().String()
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeylessSSH(t, addr, "tunn")
+		assertClientClosedPromptly(t, cc, 2*time.Second)
+		_ = cc.Close()
+
+		waitForTimeout(t, "keyless unauth slot released", 2*time.Second, func() bool {
+			return s.sshLimiter.unauthCount() == 0
+		})
+		if got := cs.lookups.Load(); got != 0 {
+			t.Fatalf("keyless idle reap Store.Lookup calls = %d, want 0", got)
+		}
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("unknown_key_zero_channel_idle_reaped_zero_lookups", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout: 80 * time.Millisecond,
+		})
+		cs := &countingStore{Store: s.Mesh.Store}
+		s.Mesh.Store = cs
+		addr := listenSSHTest(t, s, false).Addr().String()
+		signer, _ := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeyedSSH(t, addr, "tunn", signer)
+		// Reset after VerifiedPublicKeyCallback's single lookup.
+		cs.lookups.Store(0)
+
+		assertClientClosedPromptly(t, cc, 2*time.Second)
+		_ = cc.Close()
+
+		waitForTimeout(t, "unknown-key unauth slot released", 2*time.Second, func() bool {
+			return s.sshLimiter.unauthCount() == 0
+		})
+		if got := cs.lookups.Load(); got != 0 {
+			t.Fatalf("0-channel unknown-key idle reap Store.Lookup calls = %d, want 0", got)
+		}
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("rearm_idle_after_session_exits", func(t *testing.T) {
+		for _, keyless := range []bool{true, false} {
+			name := "unknown_key"
+			if keyless {
+				name = "keyless"
+			}
+			t.Run(name, func(t *testing.T) {
+				s := newSSHTestServer(t, Config{
+					sshUnauthIdleTimeout:  100 * time.Millisecond,
+					sshKeylessMaxLifetime: 5 * time.Second,
+				})
+				addr := listenSSHTest(t, s, false).Addr().String()
+				settleGoroutines()
+				base := runtime.NumGoroutine()
+
+				var cc *gossh.Client
+				if keyless {
+					cc = dialWinchKeylessSSH(t, addr, "tunn")
+				} else {
+					signer, _ := mintSigner(t)
+					cc = dialWinchKeyedSSH(t, addr, "tunn", signer)
+				}
+
+				// Run one short command so activeChannels goes 0 -> 1 -> 0.
+				_, _, _ = runSSH(t, cc, "help")
+
+				// Idle timer must re-arm when activeChannels drops back to 0.
+				assertClientClosedPromptly(t, cc, 2*time.Second)
+				_ = cc.Close()
+
+				waitForTimeout(t, "re-armed unauth slot released", 2*time.Second, func() bool {
+					return s.sshLimiter.unauthCount() == 0 && s.sessionTracker.total() == 0
+				})
+				assertNoSessionGoroutineLeak(t, base)
+			})
+		}
+	})
+
+	t.Run("keyless_hard_max_lifetime_closes_active_session", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout:  5 * time.Second,
+			sshKeylessMaxLifetime: 120 * time.Millisecond,
+		})
+		started := make(chan struct{})
+		s.SSH.Handler = func(sess ssh.Session) {
+			close(started)
+			<-sess.Context().Done()
+		}
+		addr := listenSSHTest(t, s, false).Addr().String()
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeylessSSH(t, addr, "tunn")
+		sess, err := cc.NewSession()
+		if err != nil {
+			_ = cc.Close()
+			t.Fatalf("NewSession: %v", err)
+		}
+		if err := sess.Start("hold"); err != nil {
+			_ = cc.Close()
+			t.Fatalf("Start: %v", err)
+		}
+		<-started
+
+		// Even with an active session channel (idle timer disarmed), the hard
+		// keyless max-lifetime must terminate the connection.
+		assertClientClosedPromptly(t, cc, 2*time.Second)
+		_ = sess.Close()
+		_ = cc.Close()
+
+		waitForTimeout(t, "keyless max-lifetime drained", 2*time.Second, func() bool {
+			return s.sshLimiter.unauthCount() == 0 && s.sessionTracker.total() == 0
+		})
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("unknown_key_long_lived_session_and_controlmaster_promotion", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout: 100 * time.Millisecond,
+		})
+		origHandler := s.SSH.Handler
+		releaseHold := make(chan struct{})
+		holdStarted := make(chan struct{})
+		s.SSH.Handler = func(sess ssh.Session) {
+			if len(sess.Command()) == 1 && sess.Command()[0] == "hold-and-create" {
+				close(holdStarted)
+				<-releaseHold
+				_ = sess.Exit(0)
+				return
+			}
+			origHandler(sess)
+		}
+		addr := listenSSHTest(t, s, false).Addr().String()
+		signer, key := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeyedSSH(t, addr, "tunn", signer)
+		if got := s.sshLimiter.unauthCount(); got != 1 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount before promotion = %d, want 1", got)
+		}
+
+		// 1. Open a session that stays active for 250ms (> 100ms idle timeout):
+		// must NOT be prematurely cut (preserves TUI & connect --code flows).
+		sess, err := cc.NewSession()
+		if err != nil {
+			_ = cc.Close()
+			t.Fatalf("NewSession: %v", err)
+		}
+		if err := sess.Start("hold-and-create"); err != nil {
+			_ = cc.Close()
+			t.Fatalf("Start: %v", err)
+		}
+		<-holdStarted
+		time.Sleep(250 * time.Millisecond)
+
+		// Create a room for this key during the session (simulating TUI/enroll).
+		room := mustCreateRoom(t, s, key)
+		close(releaseHold)
+		if err := sess.Wait(); err != nil {
+			_ = cc.Close()
+			t.Fatalf("hold session Wait: %v", err)
+		}
+		_ = sess.Close()
+
+		// 2. Now connection sits at 0 channels past sshUnauthIdleTimeout (100ms).
+		// Idle timer fires, checks Store.Lookup(key) -> ok == true -> promotes
+		// to known, releases unauth slot, and keeps ControlMaster alive!
+		waitForTimeout(t, "promoted connection released unauth slot", 2*time.Second, func() bool {
+			return s.sshLimiter.unauthCount() == 0
+		})
+		time.Sleep(150 * time.Millisecond)
+
+		if out := mustRunSSH(t, cc, "info"); !strings.Contains(out, room.ID) {
+			_ = cc.Close()
+			t.Fatalf("ControlMaster info after promotion = %q, want room %s", out, room.ID)
+		}
+
+		_ = cc.Close()
+		waitForTimeout(t, "session tracker drained", 2*time.Second, func() bool {
+			return s.sessionTracker.total() == 0
+		})
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("known_key_zero_channel_idle_not_reaped", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout: 80 * time.Millisecond,
+		})
+		addr := listenSSHTest(t, s, false).Addr().String()
+		signer, key := mintSigner(t)
+		room := mustCreateRoom(t, s, key)
+
+		cc := dialWinchKeyedSSH(t, addr, "tunn", signer)
+		defer cc.Close()
+		if got := s.sshLimiter.unauthCount(); got != 0 {
+			t.Fatalf("known-key unauthCount = %d, want 0", got)
+		}
+		time.Sleep(220 * time.Millisecond)
+		if out := mustRunSSH(t, cc, "info"); !strings.Contains(out, room.ID) {
+			t.Fatalf("known-key info after idle = %q, want room %s", out, room.ID)
+		}
+	})
+
+	t.Run("post_exit_ignored_channel_close_reaped", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sessionCloseGrace:     100 * time.Millisecond,
+			sshUnauthIdleTimeout:  5 * time.Second,
+			sshKeylessMaxLifetime: 5 * time.Second,
+		})
+		exiting := make(chan struct{})
+		s.SSH.Handler = func(sess ssh.Session) {
+			close(exiting)
+			_ = sess.Exit(0)
+		}
+		addr := listenSSHTest(t, s, false).Addr().String()
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc, pconn := dialPausedKeylessSSH(t, addr, "tunn")
+		ch, reqs, err := cc.OpenChannel("session", nil)
+		if err != nil {
+			_ = cc.Close()
+			t.Fatalf("OpenChannel: %v", err)
+		}
+		go gossh.DiscardRequests(reqs)
+
+		// Pause reads right before sending exec (WantReply=false) so the client
+		// never receives or acknowledges the server's SSH_MSG_CHANNEL_CLOSE
+		// sent by sess.Exit(0).
+		pconn.pauseReads()
+		if _, err := ch.SendRequest("exec", false, gossh.Marshal(struct{ Value string }{"quick"})); err != nil {
+			pconn.resumeReads()
+			_ = cc.Close()
+			t.Fatalf("SendRequest exec: %v", err)
+		}
+		<-exiting
+
+		// Post-Exit close-ack grace timer must tear down the unresponsive
+		// connection and release session + unauth slots cleanly.
+		waitForTimeout(t, "post-Exit ignored channel close reaped", 3*time.Second, func() bool {
+			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+		})
+
+		pconn.resumeReads()
+		_ = ch.Close()
+		_ = cc.Close()
+		assertNoSessionGoroutineLeak(t, base)
+	})
+}
