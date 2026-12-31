@@ -94,6 +94,10 @@ type Config struct {
 	exposeGraceWindow        time.Duration
 	exposeSessionForwardWait time.Duration
 	exposeBeforeRegisterHook func(roomID, bindName string)
+
+	// Unexported per-server test overrides for SSH session ingress guard.
+	sessionPreExecTimeout  time.Duration
+	sessionCloseAckTimeout time.Duration
 }
 
 // The hosted page and relay. A pairing link names the relay only when it
@@ -148,16 +152,19 @@ type Server struct {
 	sshListenersMu           sync.Mutex
 	sshListeners             []net.Listener
 
-	clients           *clientSet
-	callers           *callerSessions // the live ssh -J sessions this edge granted
-	tea               ssh.Handler
-	ptySnapshots      sync.Map     // ssh.Session -> ptySnapshot (charmbracelet/ssh#58 mitigation)
-	ptySnapshotCount  atomic.Int64 // pending entries in ptySnapshots
-	proxyProtocol     bool
-	sshLimiter        *sshConnLimiter
-	roomCreateLimiter *roomCreateLimiter
-	oidcLimiter       *roomCreateLimiter
-	metrics           *metrics.Metrics
+	clients                *clientSet
+	callers                *callerSessions // the live ssh -J sessions this edge granted
+	tea                    ssh.Handler
+	ptySnapshots           sync.Map     // ssh.Session -> ptySnapshot (charmbracelet/ssh#58 mitigation)
+	ptySnapshotCount       atomic.Int64 // pending entries in ptySnapshots
+	sessionTracker         connSessionTracker
+	sessionPreExecTimeout  time.Duration
+	sessionCloseAckTimeout time.Duration
+	proxyProtocol          bool
+	sshLimiter             *sshConnLimiter
+	roomCreateLimiter      *roomCreateLimiter
+	oidcLimiter            *roomCreateLimiter
+	metrics                *metrics.Metrics
 
 	execUpstreams map[string]*ExecUpstream
 	oidcIssuers   map[string]oidcIssuer
@@ -255,6 +262,8 @@ func New(cfg Config) (*Server, error) {
 	lvAttached = true
 	s.DownloadBaseURL = dlBaseURL
 	s.exposeGraceWindow = cfg.exposeGraceWindow
+	s.sessionPreExecTimeout = cfg.sessionPreExecTimeout
+	s.sessionCloseAckTimeout = cfg.sessionCloseAckTimeout
 	if cfg.exposeSessionForwardWait > 0 {
 		s.exposeSessionForwardWait.Store(int64(cfg.exposeSessionForwardWait))
 	}
@@ -844,7 +853,7 @@ func (s *Server) snapshotSessionPty(sess ssh.Session, requestType string) bool {
 	}
 	pty, winch, isPty := sess.Pty()
 	if isPty {
-		if st, ok := sess.Context().Value(sessionPtyStateKey{}).(*sessionPtyState); ok && st != nil {
+		if st, ok := sess.Context().Value(sessionChannelStateKey{}).(*sessionChannelState); ok && st != nil {
 			if win, ownWinch, hasPty := st.snapshot(); hasPty {
 				pty.Window = win
 				winch = ownWinch

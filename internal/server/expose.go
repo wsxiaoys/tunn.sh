@@ -1614,8 +1614,7 @@ func (s *Server) handleExposeSession(sess ssh.Session, res store.LookupResult, o
 
 	multiRoute := len(labels) > 1
 
-	sigCh := make(chan ssh.Signal, 4)
-	sess.Signals(sigCh)
+	sigCh := sessionSignals(sess)
 
 	var ctrlCCh chan struct{}
 	if isPty {
