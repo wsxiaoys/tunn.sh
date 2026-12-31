@@ -27,9 +27,11 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
 
   private var flutterApi: TunnVpnFlutterApi?
   private var statusObserver: NSObjectProtocol?
+  private var configObserver: NSObjectProtocol?
   private var darwinStatusObserverRegistered = false
 
   private var activeManager: TunnVpnManagerHandle?
+  private var configReloadGeneration: UInt64 = 0
   private var state = TunnVpnBridgeState()
 
   override convenience init() {
@@ -63,8 +65,16 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     TunnVpnHostApiSetup.setUp(binaryMessenger: messenger, api: self)
     flutterApi = TunnVpnFlutterApi(binaryMessenger: messenger)
     startObservingStatus()
-    managerStore.loadManager { [weak self] manager, _ in
+    let reloadGen = configReloadGeneration
+    let cmdGen = state.commandGeneration
+    managerStore.loadManager { [weak self] manager, loadError in
       guard let self = self else { return }
+      guard self.configReloadGeneration == reloadGen,
+            self.state.commandGeneration == cmdGen,
+            loadError == nil
+      else {
+        return
+      }
       self.activeManager = manager
     }
   }
@@ -89,6 +99,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           return
         }
         self.activeManager = manager
+        self.configReloadGeneration &+= 1
         guard let manager = manager else {
           self.reconcileStateForGetState(status: .invalid, profileInstalled: false)
           continuation.resume(
@@ -164,6 +175,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         }
         if let existing = existing {
           self.activeManager = existing
+          self.configReloadGeneration &+= 1
           continuation.resume(returning: .alreadyInstalled)
           return
         }
@@ -204,6 +216,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
                   return
                 }
                 self.activeManager = manager
+                self.configReloadGeneration &+= 1
                 self.emitCurrentState()
                 continuation.resume(returning: .installed)
               }
@@ -278,6 +291,9 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           return
         }
         guard let manager = manager else {
+          self.activeManager = nil
+          self.configReloadGeneration &+= 1
+          self.emitCurrentState()
           continuation.resume(
             throwing: VpnBridgeError(
               code: "not_installed",
@@ -316,6 +332,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         }
 
         self.activeManager = manager
+        self.configReloadGeneration &+= 1
         self.state.lastExitNode = exitNode.isEmpty ? nil : exitNode
         self.state.lastRoutePolicy = routePolicy
         self.state.lastExitStatus = ""
@@ -442,6 +459,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           return
         }
         self.activeManager = manager
+        self.configReloadGeneration &+= 1
         self.state.lastExitNode = nil
         self.state.lastExitStatus = ""
         let status = manager?.session.status ?? .invalid
@@ -719,23 +737,21 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
 
   // MARK: - Status observation
 
-  private func startObservingStatus() {
+  func startObservingStatus() {
     stopObservingStatus()
     statusObserver = NotificationCenter.default.addObserver(
       forName: .NEVPNStatusDidChange,
       object: nil,
       queue: .main
     ) { [weak self] notification in
-      guard let self = self else { return }
-      if let connection = notification.object as? NEVPNConnection {
-        if let active = self.activeManager, !active.matches(connection: connection) {
-          return
-        }
-        let session = self.activeManager?.session ?? SystemVpnManagerSession(connection: connection)
-        self.handleStatusChange(session: session, profileInstalled: self.activeManager != nil)
-        return
-      }
-      self.emitCurrentState()
+      self?.handleStatusNotification(connection: notification.object as? NEVPNConnection)
+    }
+    configObserver = NotificationCenter.default.addObserver(
+      forName: .NEVPNConfigurationChange,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      self?.handleConfigurationChange()
     }
     let center = CFNotificationCenterGetDarwinNotifyCenter()
     let observer = Unmanaged.passUnretained(self).toOpaque()
@@ -749,6 +765,77 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
       .deliverImmediately
     )
     darwinStatusObserverRegistered = true
+  }
+
+  func handleStatusNotification(connection: NEVPNConnection?) {
+    if let connection = connection {
+      if let active = activeManager {
+        guard active.matches(connection: connection) else {
+          return
+        }
+        handleStatusChange(session: active.session, profileInstalled: true)
+        return
+      }
+      // activeManager is nil (e.g. cold-start race before initial loadManager
+      // completes): reload via managerStore instead of blindly emitting
+      // profileInstalled: false for an unverified connection.
+      configReloadGeneration &+= 1
+      let reloadGen = configReloadGeneration
+      let cmdGen = state.commandGeneration
+      managerStore.loadManager { [weak self] manager, loadError in
+        guard let self = self else { return }
+        guard self.configReloadGeneration == reloadGen,
+              self.state.commandGeneration == cmdGen,
+              loadError == nil
+        else {
+          return
+        }
+        self.activeManager = manager
+        guard let manager = manager else {
+          self.emitCurrentState()
+          return
+        }
+        guard manager.matches(connection: connection) else {
+          return
+        }
+        self.handleStatusChange(session: manager.session, profileInstalled: true)
+      }
+      return
+    }
+    if activeManager == nil {
+      handleConfigurationChange()
+      return
+    }
+    emitCurrentState()
+  }
+
+  func handleConfigurationChange() {
+    configReloadGeneration &+= 1
+    let reloadGen = configReloadGeneration
+    let cmdGen = state.commandGeneration
+    managerStore.loadManager { [weak self] manager, loadError in
+      guard let self = self else { return }
+      guard self.configReloadGeneration == reloadGen,
+            self.state.commandGeneration == cmdGen,
+            loadError == nil
+      else {
+        return
+      }
+      self.activeManager = manager
+      guard let manager = manager else {
+        self.emitCurrentState()
+        return
+      }
+      if manager.session.status == .invalid {
+        self.activeManager = nil
+        self.emitCurrentState()
+        return
+      }
+      if self.state.startPending && manager.session.status == .disconnected {
+        return
+      }
+      self.emitCurrentState()
+    }
   }
 
   func handleDarwinLiveStatusNotification() {
@@ -775,11 +862,19 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     let gen = state.nextStatusGeneration()
     state.startPending = false
     let status = session.status
+    let effectiveInstalled: Bool
+    if status == .invalid {
+      activeManager = nil
+      configReloadGeneration &+= 1
+      effectiveInstalled = false
+    } else {
+      effectiveInstalled = profileInstalled
+    }
     let shouldFetchDisconnectError = state.reconcile(
       status: status,
-      profileInstalled: profileInstalled
+      profileInstalled: effectiveInstalled
     )
-    if profileInstalled && status == .connected,
+    if effectiveInstalled && status == .connected,
        let liveStatus = TunnVpnShared.readLiveStatus()
     {
       _ = state.applyLiveStatus(liveStatus)
@@ -800,20 +895,33 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
               self.state.lastError = desc
             }
           }
+          let finalStatus = session.status
+          let finalInstalled: Bool
+          if finalStatus == .invalid {
+            self.activeManager = nil
+            self.configReloadGeneration &+= 1
+            finalInstalled = false
+          } else {
+            finalInstalled = effectiveInstalled
+          }
           self.pushSnapshot(
-            self.snapshot(status: session.status, profileInstalled: profileInstalled)
+            self.snapshot(status: finalStatus, profileInstalled: finalInstalled)
           )
         }
       }
       return
     }
-    pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
+    pushSnapshot(snapshot(status: status, profileInstalled: effectiveInstalled))
   }
 
-  private func stopObservingStatus() {
+  func stopObservingStatus() {
     if let observer = statusObserver {
       NotificationCenter.default.removeObserver(observer)
       statusObserver = nil
+    }
+    if let observer = configObserver {
+      NotificationCenter.default.removeObserver(observer)
+      configObserver = nil
     }
     if darwinStatusObserverRegistered {
       let center = CFNotificationCenterGetDarwinNotifyCenter()
@@ -836,8 +944,11 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
   }
 
   private func emitCurrentState() {
-    let profileInstalled = activeManager != nil
     let status = activeManager?.session.status ?? .invalid
+    let profileInstalled = activeManager != nil && status != .invalid
+    if !profileInstalled {
+      activeManager = nil
+    }
     reconcileStateForGetState(status: status, profileInstalled: profileInstalled)
     pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
   }

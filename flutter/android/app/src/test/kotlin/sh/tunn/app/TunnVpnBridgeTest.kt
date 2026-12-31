@@ -1148,4 +1148,51 @@ class TunnVpnBridgeTest {
         assertEquals("", snap.routePolicy)
         assertEquals("libtunn.so unavailable", snap.lastError)
     }
+
+    @Test
+    fun startNotInstalledAfterIdlePreemptionEmitsProfileInstalledFalseSnapshot() = runBlocking {
+        val controller = FakeVpnController()
+        var installed = true
+        val events = mutableListOf<BridgeVpnSnapshot>()
+        val bridge = TunnVpnBridge(
+            prepareVpn = { if (installed) null else mock(Intent::class.java) },
+            launchPrepareIntent = { _, _ -> },
+            controller = controller,
+            postMain = { it() },
+            onStateChangedOverride = { events.add(it) },
+        )
+
+        val cfg = BridgeVpnStartConfig(
+            relay = "tunn.sh:22",
+            keyPem = "PEM",
+            hostKeyLine = "",
+            nodes = emptyList(),
+            exitNode = "tokyo",
+            routePolicy = "",
+            rewriteHosts = emptyList(),
+        )
+
+        // Start and stop while permission is granted.
+        val started = bridge.start(cfg)
+        assertEquals(BridgeVpnStatus.CONNECTED, started.status)
+        assertEquals(true, started.profileInstalled)
+        bridge.stop()
+        events.clear()
+
+        // Another VPN app preempts VPN permission while tunn.sh is idle.
+        installed = false
+
+        try {
+            bridge.start(cfg)
+            fail("Expected VpnBridgeError(not_installed)")
+        } catch (err: VpnBridgeError) {
+            assertEquals("not_installed", err.code)
+        }
+
+        assertEquals(1, events.size)
+        assertEquals(BridgeVpnStatus.DISCONNECTED, events[0].status)
+        assertEquals(false, events[0].profileInstalled)
+
+        bridge.detach()
+    }
 }

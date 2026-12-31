@@ -72,9 +72,10 @@ private final class FakeVpnManager: TunnVpnManagerHandle {
   var pendingSaveCallbacks: [((Error?) -> Void)] = []
   var deferReload: Bool = false
   var pendingReloadCallbacks: [((Error?) -> Void)] = []
+  var matchedConnection: NEVPNConnection?
 
   func matches(connection: NEVPNConnection) -> Bool {
-    false
+    matchedConnection === connection
   }
 
   func saveToPreferences(completionHandler: @escaping (Error?) -> Void) {
@@ -2359,5 +2360,154 @@ final class TunnVpnBridgeTests: XCTestCase {
         XCTAssertEqual(resp.error, wireObj["error"] as? String, "ok/\(name)")
       }
     }
+  }
+
+  // MARK: - Profile Deletion, Configuration Change & Startup Race
+
+  @MainActor
+  func testStartNotInstalledClearsActiveManagerAndEmitsProfileNotInstalledSnapshot() async throws {
+    let f = BridgeFixture(status: .disconnected)
+
+    // Prime activeManager with an installed profile.
+    let initial = try await f.bridge.getState()
+    XCTAssertTrue(initial.profileInstalled)
+    f.events.removeAll()
+
+    // User deletes the VPN profile in iOS Settings while tunnel is OFF.
+    f.store.manager = nil
+    do {
+      _ = try await f.bridge.start(config: makeStartConfig())
+      XCTFail("Expected not_installed error")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "not_installed")
+    }
+
+    // Must emit profileInstalled: false and clear activeManager.
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertEqual(f.events[0].status, .invalid)
+    XCTAssertFalse(f.events[0].profileInstalled)
+
+    // Verify activeManager was cleared: refreshLiveStatus on a connected fake session is a no-op.
+    f.session.status = .connected
+    TunnVpnShared.writeLiveStatus(
+      TunnVpnLiveStatus(
+        launchID: "launch-deleted",
+        tunID: "tun-1",
+        seq: 1,
+        node: "tokyo",
+        status: "direct-wan"
+      )
+    )
+    f.bridge.refreshLiveStatus()
+    XCTAssertEqual(f.events.count, 1)
+  }
+
+  @MainActor
+  func testConfigurationChangeReloadsManagerAndEmitsProfileDeletedWithoutClobberingStartPending() async throws {
+    let f = BridgeFixture(status: .disconnected)
+    f.bridge.startObservingStatus()
+    defer { f.bridge.stopObservingStatus() }
+
+    // Prime activeManager via getState().
+    let initial = try await f.bridge.getState()
+    XCTAssertTrue(initial.profileInstalled)
+    f.events.removeAll()
+
+    // 1. Settings deletes profile -> .NEVPNConfigurationChange reloads nil and pushes profileInstalled: false.
+    f.store.manager = nil
+    NotificationCenter.default.post(name: .NEVPNConfigurationChange, object: nil)
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+      DispatchQueue.main.async { cont.resume() }
+    }
+
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertEqual(f.events[0].status, .invalid)
+    XCTAssertFalse(f.events[0].profileInstalled)
+
+    // 2. While startPending is true (session still .disconnected after startVPNTunnel),
+    // a .NEVPNConfigurationChange from saveToPreferences must NOT push a spurious .disconnected snapshot.
+    f.store.manager = f.manager
+    f.session.status = .disconnected
+    f.session.keepDisconnectedOnStart = true
+    let startSnap = try await f.bridge.start(config: makeStartConfig())
+    XCTAssertEqual(startSnap.status, .connecting)
+    f.events.removeAll()
+
+    f.bridge.handleConfigurationChange()
+    XCTAssertTrue(f.events.isEmpty)
+
+    // 3. If profile is actually deleted while startPending is true, still emit profileInstalled: false.
+    f.store.manager = nil
+    f.bridge.handleConfigurationChange()
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertEqual(f.events[0].status, .invalid)
+    XCTAssertFalse(f.events[0].profileInstalled)
+  }
+
+  @MainActor
+  func testStartupRaceStatusNotificationBeforeActiveManagerLoadsReloadsInsteadOfEmittingFalse() async throws {
+    let f = BridgeFixture(status: .connected, deferLoad: true)
+    let connection = NETunnelProviderManager().connection
+    f.manager.matchedConnection = connection
+
+    // Cold-start race: activeManager is nil, .NEVPNStatusDidChange fires before loadManager finishes.
+    f.bridge.handleStatusNotification(connection: connection)
+    XCTAssertTrue(f.events.isEmpty, "Must not blindly emit profileInstalled: false before loadManager completes")
+    XCTAssertEqual(f.store.pendingLoadCallbacks.count, 1)
+
+    // Resolve loadManager with the installed matching manager -> emits profileInstalled: true.
+    f.store.pendingLoadCallbacks.removeFirst()(f.manager, nil)
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertTrue(f.events[0].profileInstalled)
+    XCTAssertEqual(f.events[0].status, .connected)
+
+    // Unrelated NEVPNConnection when activeManager is nil must not emit after loadManager returns our manager.
+    let f2 = BridgeFixture(status: .disconnected, deferLoad: true)
+    let otherConnection = NETunnelProviderManager().connection
+    f2.manager.matchedConnection = nil
+    f2.bridge.handleStatusNotification(connection: otherConnection)
+    XCTAssertTrue(f2.events.isEmpty)
+    XCTAssertEqual(f2.store.pendingLoadCallbacks.count, 1)
+    f2.store.pendingLoadCallbacks.removeFirst()(f2.manager, nil)
+    XCTAssertTrue(f2.events.isEmpty)
+
+    // Confirmed missing profile (loadManager returns nil, no error) emits profileInstalled: false.
+    let f3 = BridgeFixture(installed: false, deferLoad: true)
+    f3.bridge.handleStatusNotification(connection: otherConnection)
+    XCTAssertTrue(f3.events.isEmpty)
+    XCTAssertEqual(f3.store.pendingLoadCallbacks.count, 1)
+    f3.store.pendingLoadCallbacks.removeFirst()(nil, nil)
+    XCTAssertEqual(f3.events.count, 1)
+    XCTAssertFalse(f3.events[0].profileInstalled)
+    XCTAssertEqual(f3.events[0].status, .invalid)
+  }
+
+  @MainActor
+  func testHandleStatusChangeInvalidClearsActiveManagerAndReportsProfileNotInstalled() async throws {
+    let f = BridgeFixture(status: .connected)
+    let initial = try await f.bridge.getState()
+    XCTAssertTrue(initial.profileInstalled)
+    f.events.removeAll()
+
+    // Session transitions to .invalid -> must clear activeManager and report profileInstalled: false.
+    f.session.status = .invalid
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertEqual(f.events[0].status, .invalid)
+    XCTAssertFalse(f.events[0].profileInstalled)
+
+    // Subsequent refreshLiveStatus on a connected session is a no-op because activeManager was cleared.
+    f.session.status = .connected
+    TunnVpnShared.writeLiveStatus(
+      TunnVpnLiveStatus(
+        launchID: "launch-invalid",
+        tunID: "tun-1",
+        seq: 1,
+        node: "tokyo",
+        status: "direct-wan"
+      )
+    )
+    f.bridge.refreshLiveStatus()
+    XCTAssertEqual(f.events.count, 1)
   }
 }

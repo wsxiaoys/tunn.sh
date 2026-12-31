@@ -957,4 +957,314 @@ void main() {
       },
     );
   });
+
+  group('ExitNetworkCoordinator VPN revocation & profile-deletion recovery', () {
+    test(
+      'active revocation snapshot (profileInstalled: false) clears latched profileInstalled and prompts install on next toggle',
+      () {
+        fakeAsync((async) {
+          final vpn = FakeSystemVpnService(
+            currentState: const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+              exitNodeName: 'tokyo',
+              exitStatus: 'direct-wan',
+            ),
+          );
+          final proxyState = BrowserProxyState();
+          final coordinator = ExitNetworkCoordinator(
+            proxyState: proxyState,
+            tabState: BrowserTabState(),
+            libraryState: BrowserLibraryState(),
+            systemVpn: vpn,
+            buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+              relay: 'tunn.sh',
+              keyPem: 'KEY',
+              relayHostKey: 'HK',
+              nodes: const [],
+              exitNode: exitNode,
+            ),
+          );
+          async.flushMicrotasks();
+
+          expect(proxyState.vpnModeEnabled, isTrue);
+          expect(proxyState.vpnProfileInstalled, isTrue);
+
+          // Native revokes VPN permission (Android onRevoke / iOS profile deleted).
+          vpn.emit(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.disconnected,
+              profileInstalled: false,
+            ),
+          );
+          async.flushMicrotasks();
+
+          expect(proxyState.vpnModeEnabled, isFalse);
+          expect(proxyState.vpnProfileInstalled, isFalse);
+          expect(proxyState.exitNodeName, isNull);
+
+          // Next user toggle must run installProfile() before start().
+          String? err = 'unset';
+          unawaited(coordinator.toggleVpnMode(true).then((v) => err = v));
+          async.flushMicrotasks();
+
+          expect(err, isNull);
+          expect(vpn.installCalls, 1);
+          expect(vpn.startCalls, hasLength(1));
+          expect(proxyState.vpnModeEnabled, isTrue);
+          expect(proxyState.vpnProfileInstalled, isTrue);
+          expect(proxyState.observed.isVpnConnected, isTrue);
+
+          coordinator.dispose();
+          unawaited(vpn.close());
+          async.flushMicrotasks();
+        });
+      },
+    );
+
+    test(
+      'idle preemption (start throws not_installed) auto-reinstalls and connects in a single tap',
+      () {
+        fakeAsync((async) {
+          final vpn = FakeSystemVpnService(
+            currentState: const SystemVpnSnapshot(
+              status: SystemVpnStatus.disconnected,
+              profileInstalled: true,
+            ),
+          );
+          var firstStart = true;
+          vpn.onStart = (config) async {
+            if (firstStart) {
+              firstStart = false;
+              vpn.emit(
+                const SystemVpnSnapshot(
+                  status: SystemVpnStatus.disconnected,
+                  profileInstalled: false,
+                ),
+              );
+              throw const SystemVpnProfileNotInstalledException(
+                'VPN permission has not been granted.',
+              );
+            }
+            return SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+              exitNodeName: config.exitNode.isEmpty ? null : config.exitNode,
+              exitStatus: config.exitNode.isEmpty ? '' : 'direct-wan',
+              routePolicy: config.routePolicy,
+            );
+          };
+
+          final proxyState = BrowserProxyState();
+          final coordinator = ExitNetworkCoordinator(
+            proxyState: proxyState,
+            tabState: BrowserTabState(),
+            libraryState: BrowserLibraryState(),
+            systemVpn: vpn,
+            buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+              relay: 'tunn.sh',
+              keyPem: 'KEY',
+              relayHostKey: 'HK',
+              nodes: const [],
+              exitNode: exitNode,
+            ),
+          );
+          async.flushMicrotasks();
+
+          expect(proxyState.vpnProfileInstalled, isTrue);
+          expect(proxyState.vpnModeEnabled, isFalse);
+
+          String? err = 'unset';
+          unawaited(coordinator.toggleVpnMode(true).then((v) => err = v));
+          async.flushMicrotasks();
+
+          expect(err, isNull);
+          expect(vpn.installCalls, 1);
+          expect(vpn.startCalls, hasLength(2));
+          expect(proxyState.vpnModeEnabled, isTrue);
+          expect(proxyState.vpnProfileInstalled, isTrue);
+          expect(proxyState.observed.isVpnConnected, isTrue);
+          expect(proxyState.observed.vpnLastError, isNull);
+
+          coordinator.dispose();
+          unawaited(vpn.close());
+          async.flushMicrotasks();
+        });
+      },
+    );
+
+    test(
+      'idle preemption stops cleanly without looping when user declines OS VPN consent',
+      () {
+        fakeAsync((async) {
+          final vpn = FakeSystemVpnService(
+            currentState: const SystemVpnSnapshot(
+              status: SystemVpnStatus.disconnected,
+              profileInstalled: true,
+            ),
+            installResult: SystemVpnInstallResult.denied,
+          );
+          vpn.onStart = (_) async {
+            throw const SystemVpnProfileNotInstalledException(
+              'VPN permission has not been granted.',
+            );
+          };
+
+          final proxyState = BrowserProxyState();
+          final coordinator = ExitNetworkCoordinator(
+            proxyState: proxyState,
+            tabState: BrowserTabState(),
+            libraryState: BrowserLibraryState(),
+            systemVpn: vpn,
+            buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+              relay: 'tunn.sh',
+              keyPem: 'KEY',
+              relayHostKey: 'HK',
+              nodes: const [],
+              exitNode: exitNode,
+            ),
+          );
+          async.flushMicrotasks();
+
+          String? err = 'unset';
+          unawaited(coordinator.toggleVpnMode(true).then((v) => err = v));
+          async.flushMicrotasks();
+
+          expect(err, isNull);
+          expect(vpn.startCalls, hasLength(1));
+          expect(vpn.installCalls, 1);
+          expect(proxyState.vpnModeEnabled, isFalse);
+          expect(proxyState.vpnProfileInstalled, isFalse);
+          expect(proxyState.observed.vpnPermissionDenied, isTrue);
+
+          coordinator.dispose();
+          unawaited(vpn.close());
+          async.flushMicrotasks();
+        });
+      },
+    );
+
+    test(
+      'repeated not_installed within one toggle intent is bounded to 1 reinstall attempt and allows fresh retry on next toggle',
+      () {
+        fakeAsync((async) {
+          final vpn = FakeSystemVpnService(
+            currentState: const SystemVpnSnapshot(
+              status: SystemVpnStatus.disconnected,
+              profileInstalled: true,
+            ),
+          );
+          var failNotInstalled = true;
+          vpn.onStart = (config) async {
+            if (failNotInstalled) {
+              throw const SystemVpnProfileNotInstalledException(
+                'VPN profile is not installed.',
+              );
+            }
+            return const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+            );
+          };
+
+          final proxyState = BrowserProxyState();
+          final coordinator = ExitNetworkCoordinator(
+            proxyState: proxyState,
+            tabState: BrowserTabState(),
+            libraryState: BrowserLibraryState(),
+            systemVpn: vpn,
+            buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+              relay: 'tunn.sh',
+              keyPem: 'KEY',
+              relayHostKey: 'HK',
+              nodes: const [],
+              exitNode: exitNode,
+            ),
+          );
+          async.flushMicrotasks();
+
+          // First toggle: start (not_installed) -> installProfile (1) -> start (not_installed) -> rollback.
+          String? err1 = 'unset';
+          unawaited(coordinator.toggleVpnMode(true).then((v) => err1 = v));
+          async.flushMicrotasks();
+
+          expect(err1, contains('VPN profile is not installed.'));
+          expect(vpn.installCalls, 1);
+          expect(vpn.startCalls, hasLength(2));
+          expect(proxyState.vpnModeEnabled, isFalse);
+          expect(proxyState.vpnProfileInstalled, isFalse);
+
+          // Second toggle (new intent version) gets a fresh install + start attempt and succeeds.
+          failNotInstalled = false;
+          String? err2 = 'unset';
+          unawaited(coordinator.toggleVpnMode(true).then((v) => err2 = v));
+          async.flushMicrotasks();
+
+          expect(err2, isNull);
+          expect(vpn.installCalls, 2);
+          expect(vpn.startCalls, hasLength(3));
+          expect(proxyState.vpnModeEnabled, isTrue);
+          expect(proxyState.vpnProfileInstalled, isTrue);
+          expect(proxyState.observed.isVpnConnected, isTrue);
+
+          coordinator.dispose();
+          unawaited(vpn.close());
+          async.flushMicrotasks();
+        });
+      },
+    );
+
+    test(
+      'stale initial _hydrateVpnState(profileInstalled: false) does not clobber user-initiated installProfile()',
+      () {
+        fakeAsync((async) {
+          final pendingHydrate = Completer<SystemVpnSnapshot>();
+          final vpn = FakeSystemVpnService()..pendingGetState = pendingHydrate;
+
+          final proxyState = BrowserProxyState();
+          final coordinator = ExitNetworkCoordinator(
+            proxyState: proxyState,
+            tabState: BrowserTabState(),
+            libraryState: BrowserLibraryState(),
+            systemVpn: vpn,
+            buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+              relay: 'tunn.sh',
+              keyPem: 'KEY',
+              relayHostKey: 'HK',
+              nodes: const [],
+              exitNode: exitNode,
+            ),
+          );
+          async.flushMicrotasks();
+
+          // User toggles VPN ON before initial getState() resolves.
+          String? err = 'unset';
+          unawaited(coordinator.toggleVpnMode(true).then((v) => err = v));
+          async.flushMicrotasks();
+
+          expect(err, isNull);
+          expect(vpn.installCalls, 1);
+          expect(proxyState.vpnProfileInstalled, isTrue);
+          expect(proxyState.observed.isVpnConnected, isTrue);
+
+          // Now the stale constructor getState() resolves with profileInstalled: false.
+          pendingHydrate.complete(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.disconnected,
+              profileInstalled: false,
+            ),
+          );
+          async.flushMicrotasks();
+
+          // Must preserve vpnProfileInstalled: true (Trap 1 invariant).
+          expect(proxyState.vpnProfileInstalled, isTrue);
+          expect(proxyState.observed.vpnHydrated, isTrue);
+
+          coordinator.dispose();
+          unawaited(vpn.close());
+          async.flushMicrotasks();
+        });
+      },
+    );
+  });
 }

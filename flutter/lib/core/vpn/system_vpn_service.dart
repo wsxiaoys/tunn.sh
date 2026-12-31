@@ -5,6 +5,15 @@ import 'package:flutter/services.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/platform/vpn_bridge.g.dart';
 
+/// Thrown when the OS VPN profile or permission is missing or has been revoked
+/// (native `PlatformException(code: 'not_installed')`).
+class SystemVpnProfileNotInstalledException extends AppFailure {
+  const SystemVpnProfileNotInstalledException([
+    super.message = 'System VPN profile is not installed.',
+    super.cause,
+  ]);
+}
+
 /// Lifecycle status of the OS-level System VPN (iOS NEPacketTunnelProvider /
 /// Android VpnService).
 enum SystemVpnStatus {
@@ -88,12 +97,14 @@ class SystemVpnSnapshot {
     return SystemVpnSnapshot(
       status: SystemVpnStatus.fromBridge(snapshot.status),
       profileInstalled: snapshot.profileInstalled,
-      exitNodeName:
-          (trimmedNode == null || trimmedNode.isEmpty) ? null : trimmedNode,
+      exitNodeName: (trimmedNode == null || trimmedNode.isEmpty)
+          ? null
+          : trimmedNode,
       exitStatus: snapshot.exitStatus.trim(),
       routePolicy: snapshot.routePolicy.trim(),
-      lastError:
-          (trimmedError == null || trimmedError.isEmpty) ? null : trimmedError,
+      lastError: (trimmedError == null || trimmedError.isEmpty)
+          ? null
+          : trimmedError,
     );
   }
 
@@ -272,8 +283,15 @@ class PigeonSystemVpnService implements SystemVpnService {
     } on UnsupportedError {
       throw _unavailableFailure;
     } on PlatformException catch (error) {
-      if (error.code == 'channel-error') {
+      final code = error.code.trim().toLowerCase();
+      if (code == 'channel-error') {
         throw _unavailableFailure;
+      }
+      if (code == 'not_installed') {
+        throw SystemVpnProfileNotInstalledException(
+          error.message ?? fallbackMessage,
+          error.message ?? error.code,
+        );
       }
       throw AppFailure(
         error.message ?? fallbackMessage,
