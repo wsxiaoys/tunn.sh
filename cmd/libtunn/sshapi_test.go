@@ -1766,3 +1766,194 @@ func TestSSHByteQueueCoalesceRead(t *testing.T) {
 		t.Fatalf("Read(nil) after Close = (%d, %v), want (0, io.EOF)", n, err)
 	}
 }
+
+type sshBlackholeConn struct {
+	net.Conn
+	armed        atomic.Bool
+	writeBlocked chan struct{}
+	blockedOnce  sync.Once
+	closed       chan struct{}
+	closeOnce    sync.Once
+}
+
+func newSSHBlackholeConn(c net.Conn) *sshBlackholeConn {
+	return &sshBlackholeConn{
+		Conn:         c,
+		writeBlocked: make(chan struct{}),
+		closed:       make(chan struct{}),
+	}
+}
+
+func (c *sshBlackholeConn) Write(p []byte) (int, error) {
+	if c.armed.Load() {
+		c.blockedOnce.Do(func() { close(c.writeBlocked) })
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *sshBlackholeConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// TestSSHCloseUnblocksBlackholedTransport verifies that closing a terminal
+// session (via sshClose or via stopLifetime on consumer-port cancellation)
+// closes sshClient and rawConn BEFORE ptySess.Close() and sess.runCleanups(),
+// preventing deadlock when a blocked transport write holds x/crypto/ssh's
+// handshakeTransport.mu, while still unregistering child channels and emitting
+// their closed events.
+func TestSSHCloseUnblocksBlackholedTransport(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+	keyPEM, _ := testKeyPEM(t)
+	pub := parsePublicKeyFromPEM(t, keyPEM)
+
+	waitSessionRemoved := func(t *testing.T, id uint64) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			sshMu.Lock()
+			_, exists := sshSessions[id]
+			sshMu.Unlock()
+			if !exists {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("session %d remained in sshSessions after blackholed teardown", id)
+	}
+
+	t.Run("sshClose", func(t *testing.T) {
+		srv := newFakeSSHServer(t, pub)
+		var bh *sshBlackholeConn
+		origDial := sshDialTransport
+		t.Cleanup(func() { sshDialTransport = origDial })
+		sshDialTransport = func(_ context.Context, _ dial.Config) (net.Conn, error) {
+			bh = newSSHBlackholeConn(srv.dialPair())
+			return bh, nil
+		}
+
+		ev := newSSHEventCollector()
+		id := decodeSSHID(t, decodeReply(t, sshConnect(mustSSHConnectReq(t, sshConnectRequest{
+			Mode:      sshModeTerminal,
+			Relay:     "127.0.0.1:2222",
+			Target:    "workstation-a.tunn",
+			KeySpec:   keyPEM,
+			HostKeys:  []string{srv.hostKeyLine},
+			TimeoutMs: 5000,
+		}), ev.postBytes, ev.postString)))
+		t.Cleanup(func() { sshClose(id) })
+		ev.waitForEventName(t, "ready", 3*time.Second)
+
+		// Open a child ctrl channel to verify runCleanups() still runs after
+		// cl.Close()/rawConn.Close() and never deadlocks before them.
+		ctrlEv := newSSHEventCollector()
+		openRes := decodeReply(t, sshCtrlOpen(id, ctrlEv.postBytes, ctrlEv.postString))
+		ctrlID := uint64(openRes["ctrl_id"].(float64))
+		if ctrlID == 0 {
+			t.Fatalf("expected non-zero ctrl_id, got %v", openRes)
+		}
+
+		// Arm blackhole and enqueue PTY stdin so x/crypto/ssh acquires
+		// handshakeTransport.mu and blocks inside bh.Write.
+		bh.armed.Store(true)
+		if rc := sshWrite(id, []byte("stall-handshake-transport-write\n")); rc != 0 {
+			t.Fatalf("sshWrite = %d, want 0", rc)
+		}
+		select {
+		case <-bh.writeBlocked:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for SSH write to block on blackholed transport")
+		}
+
+		start := time.Now()
+		sshClose(id)
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("sshClose blocked for %v, must be non-blocking", elapsed)
+		}
+
+		select {
+		case <-bh.closed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("blackholed transport was not closed promptly by sshClose (close-order deadlock)")
+		}
+
+		// Child ctrl channel must still unregister and emit closed promptly.
+		ctrlEv.waitForEventName(t, "closed", 3*time.Second)
+		if rc := sshCtrlWrite(ctrlID, []byte("{}\n")); rc != -1 {
+			t.Fatalf("sshCtrlWrite after parent close = %d, want -1", rc)
+		}
+		waitSessionRemoved(t, id)
+	})
+
+	t.Run("stopLifetime_consumer_closed", func(t *testing.T) {
+		srv := newFakeSSHServer(t, pub)
+		var bh *sshBlackholeConn
+		cfgCh := make(chan dial.Config, 1)
+		origDial := sshDialTransport
+		t.Cleanup(func() { sshDialTransport = origDial })
+		sshDialTransport = func(_ context.Context, cfg dial.Config) (net.Conn, error) {
+			bh = newSSHBlackholeConn(srv.dialPair())
+			cfgCh <- cfg
+			return bh, nil
+		}
+
+		ev := newSSHEventCollector()
+		var portDead atomic.Bool
+		postString := func(s string) bool {
+			if portDead.Load() {
+				return false
+			}
+			return ev.postString(s)
+		}
+
+		id := decodeSSHID(t, decodeReply(t, sshConnect(mustSSHConnectReq(t, sshConnectRequest{
+			Mode:      sshModeTerminal,
+			Relay:     "127.0.0.1:2222",
+			Target:    "workstation-a.tunn",
+			KeySpec:   keyPEM,
+			HostKeys:  []string{srv.hostKeyLine},
+			TimeoutMs: 5000,
+		}), ev.postBytes, postString)))
+		t.Cleanup(func() { sshClose(id) })
+		ev.waitForEventName(t, "ready", 3*time.Second)
+
+		var dcfg dial.Config
+		select {
+		case dcfg = <-cfgCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for dial.Config")
+		}
+
+		ctrlEv := newSSHEventCollector()
+		openRes := decodeReply(t, sshCtrlOpen(id, ctrlEv.postBytes, ctrlEv.postString))
+		ctrlID := uint64(openRes["ctrl_id"].(float64))
+
+		bh.armed.Store(true)
+		if rc := sshWrite(id, []byte("stall-stop-lifetime-write\n")); rc != 0 {
+			t.Fatalf("sshWrite = %d, want 0", rc)
+		}
+		select {
+		case <-bh.writeBlocked:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for SSH write to block on blackholed transport")
+		}
+
+		// Trigger s.cancel() via dead consumer port (drives runTerminal
+		// stopLifetime + runTerminal teardown directly without sshClose).
+		portDead.Store(true)
+		dcfg.OnLink(false)
+
+		select {
+		case <-bh.closed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("blackholed transport was not closed promptly by stopLifetime")
+		}
+		ctrlEv.waitForEventName(t, "closed", 3*time.Second)
+		if rc := sshCtrlWrite(ctrlID, []byte("{}\n")); rc != -1 {
+			t.Fatalf("sshCtrlWrite after stopLifetime teardown = %d, want -1", rc)
+		}
+		waitSessionRemoved(t, id)
+	})
+}

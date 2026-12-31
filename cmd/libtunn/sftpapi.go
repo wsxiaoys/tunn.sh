@@ -8,6 +8,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -30,8 +31,21 @@ import (
 const (
 	sftpDefaultOpenTimeout = 10 * time.Second
 
+	// sftpDefaultOpTimeout bounds synchronous metadata/mutation SFTP RPCs
+	// (list, stat, resolve, mkdir, rename, delete) when timeout_ms is omitted.
+	sftpDefaultOpTimeout = 15 * time.Second
+
+	// sftpDefaultReadOpTimeout bounds synchronous small-file read ops when
+	// timeout_ms is omitted.
+	sftpDefaultReadOpTimeout = 30 * time.Second
+
+	// sftpMaxAbandonedOps caps timed-out (still-blocked) sshSftpOp goroutines
+	// per sshSftpHandle before closing ONLY h.client.Close() to unblock stuck
+	// pkg/sftp RPCs without affecting the parent SSH session.
+	sftpMaxAbandonedOps = 4
+
 	// sftpTransferChunkBytes bounds in-memory chunk size for disk-streaming
-	// download_to_file / upload_from_file transfers.
+	// download_to_file / upload_from_file transfers and chunked sshSftpOp reads.
 	sftpTransferChunkBytes = 64 * 1024
 
 	// sftpProgressMinBytes and sftpProgressInterval throttle progress event
@@ -75,10 +89,72 @@ func (e *sftpLocalIOError) Unwrap() error { return e.err }
 // shorten it to verify timeout and abandonment cleanup deterministically.
 var sshSftpOpenTimeout = sftpDefaultOpenTimeout
 
+// sshSftpOpDefaultTimeout bounds non-read sshSftpOp calls when timeout_ms is
+// omitted; tests can shorten it.
+var sshSftpOpDefaultTimeout = sftpDefaultOpTimeout
+
+// sshSftpReadOpDefaultTimeout bounds read sshSftpOp calls when timeout_ms is
+// omitted; tests can shorten it.
+var sshSftpReadOpDefaultTimeout = sftpDefaultReadOpTimeout
+
+// sshSftpMaxAbandonedOps is the per-handle abandoned-op threshold that closes
+// ONLY h.client.Close(); tests can lower it.
+var sshSftpMaxAbandonedOps = sftpMaxAbandonedOps
+
+// sftpSessionWriteCloser binds an *sftp.Client's outbound pipe to its
+// underlying *ssh.Session so Close() closes the SFTP subsystem channel
+// (SSH_MSG_CHANNEL_CLOSE + local stdout EOF) rather than merely half-closing
+// stdin (SSH_MSG_CHANNEL_EOF). This ensures h.client.Close() immediately
+// unblocks stuck pkg/sftp RPCs even when the remote sftp-server is wedged
+// (e.g. hung NFS mount), without affecting the parent *ssh.Client.
+type sftpSessionWriteCloser struct {
+	w    io.Writer
+	sess *ssh.Session
+}
+
+func (s *sftpSessionWriteCloser) Write(p []byte) (int, error) {
+	return s.w.Write(p)
+}
+
+func (s *sftpSessionWriteCloser) Close() error {
+	return s.sess.Close()
+}
+
 // sftpNewClient constructs an *sftp.Client over an existing *ssh.Client; tests
 // can swap it to inject stalled or failing channel opens.
 var sftpNewClient = func(c *ssh.Client) (*sftp.Client, error) {
-	return sftp.NewClient(c)
+	s, err := c.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	pw, err := s.StdinPipe()
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	pr, err := s.StdoutPipe()
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	perr, err := s.StderrPipe()
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err := s.RequestSubsystem("sftp"); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	go func() {
+		_, _ = io.Copy(io.Discard, perr)
+	}()
+	sc, err := sftp.NewClientPipe(pr, &sftpSessionWriteCloser{w: pw, sess: s})
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	return sc, nil
 }
 
 type sshSftpOpenReply struct {
@@ -102,12 +178,13 @@ type sshSftpEntry struct {
 }
 
 type sshSftpOpRequest struct {
-	Op       string `json:"op"`
-	Path     string `json:"path,omitempty"`
-	From     string `json:"from,omitempty"`
-	To       string `json:"to,omitempty"`
-	IsDir    bool   `json:"is_dir,omitempty"`
-	MaxBytes int64  `json:"max_bytes,omitempty"`
+	Op        string `json:"op"`
+	Path      string `json:"path,omitempty"`
+	From      string `json:"from,omitempty"`
+	To        string `json:"to,omitempty"`
+	IsDir     bool   `json:"is_dir,omitempty"`
+	MaxBytes  int64  `json:"max_bytes,omitempty"`
+	TimeoutMs int    `json:"timeout_ms,omitempty"`
 }
 
 type sshSftpListReply struct {
@@ -333,8 +410,9 @@ type sshSftpHandle struct {
 	cancel     context.CancelFunc
 	unregister func()
 
-	stopped   atomic.Bool
-	closeOnce sync.Once
+	stopped      atomic.Bool
+	abandonedOps atomic.Int32
+	closeOnce    sync.Once
 
 	mu        sync.Mutex
 	closed    bool
@@ -383,6 +461,23 @@ func (h *sshSftpHandle) closeInternal() {
 			_ = h.client.Close()
 		}
 	})
+}
+
+// closeAbandoned unregisters h and asynchronously closes ONLY h.client (never
+// the parent terminal session's *ssh.Client) when repeated timed-out ops pile
+// up on a dead/wedged SFTP subsystem.
+func (h *sshSftpHandle) closeAbandoned() {
+	h.stopped.Store(true)
+	sftpMu.Lock()
+	if sftpHandles[h.id] == h {
+		delete(sftpHandles, h.id)
+	}
+	sftpMu.Unlock()
+	if h.unregister != nil {
+		h.unregister()
+	}
+	h.cancel()
+	go h.closeInternal()
 }
 
 type sshSftpTransferJob struct {
@@ -675,8 +770,38 @@ func sftpEntryFromFileInfo(name, fullPath string, fi os.FileInfo) sshSftpEntry {
 	return entry
 }
 
+type sftpCancellableFile struct {
+	mu     sync.Mutex
+	file   *sftp.File
+	closed bool
+}
+
+func (cf *sftpCancellableFile) set(f *sftp.File) bool {
+	cf.mu.Lock()
+	if cf.closed {
+		cf.mu.Unlock()
+		_ = f.Close()
+		return false
+	}
+	cf.file = f
+	cf.mu.Unlock()
+	return true
+}
+
+func (cf *sftpCancellableFile) close() {
+	cf.mu.Lock()
+	cf.closed = true
+	f := cf.file
+	cf.file = nil
+	cf.mu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
 // sshSftpOp executes one synchronous metadata or small-file operation on the
-// live *sftp.Client identified by sftpID. Intended to run on TunnFfiWorkerPool.
+// live *sftp.Client identified by sftpID with a bounded timeout and immediate
+// unblock on handle close. Intended to run on TunnFfiWorkerPool.
 func sshSftpOp(sftpID uint64, opJSON string) string {
 	trimmed := strings.TrimSpace(opJSON)
 	if trimmed == "" {
@@ -688,6 +813,9 @@ func sshSftpOp(sftpID uint64, opJSON string) string {
 	}
 	if req.MaxBytes < 0 {
 		return sshSftpErrorJSON(sshErrInvalidRequest, errors.New("sftp op: max_bytes must be >= 0"))
+	}
+	if req.TimeoutMs < 0 {
+		return sshSftpErrorJSON(sshErrInvalidRequest, errors.New("sftp op: timeout_ms must be >= 0"))
 	}
 
 	// Validate op parameters before handle lookup only for clearly malformed ops,
@@ -709,7 +837,73 @@ func sshSftpOp(sftpID uint64, opJSON string) string {
 	if err != nil {
 		return sshSftpErrorJSON(classifySFTPOpError(nil, err), err)
 	}
+	if h.ctx.Err() != nil {
+		return sshSftpErrorJSON(sshErrSessionClosed, errSSHSessionClosed)
+	}
 
+	timeout := sshSftpOpDefaultTimeout
+	if req.Op == "read" {
+		timeout = sshSftpReadOpDefaultTimeout
+	}
+	if timeout <= 0 {
+		if req.Op == "read" {
+			timeout = sftpDefaultReadOpTimeout
+		} else {
+			timeout = sftpDefaultOpTimeout
+		}
+	}
+	if req.TimeoutMs > 0 {
+		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
+	}
+	maxAbandoned := sshSftpMaxAbandonedOps
+	if maxAbandoned <= 0 {
+		maxAbandoned = sftpMaxAbandonedOps
+	}
+
+	const (
+		sftpOpRunning   int32 = 0
+		sftpOpFinished  int32 = 1
+		sftpOpAbandoned int32 = 2
+	)
+
+	opCtx, opCancel := context.WithCancel(h.ctx)
+	done := make(chan string, 1)
+	var opState atomic.Int32
+
+	go func() {
+		defer func() {
+			if !opState.CompareAndSwap(sftpOpRunning, sftpOpFinished) {
+				h.abandonedOps.Add(-1)
+			}
+		}()
+		done <- executeSFTPOp(opCtx, h, req)
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case reply := <-done:
+		opCancel()
+		return reply
+	case <-h.ctx.Done():
+		opCancel()
+		return sshSftpErrorJSON(sshErrSessionClosed, errSSHSessionClosed)
+	case <-timer.C:
+		opCancel()
+		if h.ctx.Err() != nil || h.isClosed() {
+			return sshSftpErrorJSON(sshErrSessionClosed, errSSHSessionClosed)
+		}
+		if opState.CompareAndSwap(sftpOpRunning, sftpOpAbandoned) {
+			if int(h.abandonedOps.Add(1)) >= maxAbandoned {
+				h.closeAbandoned()
+			}
+		}
+		return sshSftpErrorJSON(sshErrTimeout, context.DeadlineExceeded)
+	}
+}
+
+func executeSFTPOp(opCtx context.Context, h *sshSftpHandle, req sshSftpOpRequest) string {
 	switch req.Op {
 	case "list":
 		infos, err := h.client.ReadDir(req.Path)
@@ -755,37 +949,7 @@ func sshSftpOp(sftpID uint64, opJSON string) string {
 		return jsonString(sshSftpResolveReply{Path: resolved})
 
 	case "read":
-		f, err := h.client.Open(req.Path)
-		if err != nil {
-			return sshSftpErrorJSON(classifySFTPOpError(h, err), err)
-		}
-		defer func() { _ = f.Close() }()
-
-		if req.MaxBytes > 0 {
-			if fi, serr := f.Stat(); serr == nil && fi.Size() > req.MaxBytes {
-				return sshSftpErrorJSON(sftpErrTooLarge, &sftpTooLargeError{
-					bytesRead: fi.Size(),
-					maxBytes:  req.MaxBytes,
-				})
-			}
-			data, err := io.ReadAll(io.LimitReader(f, req.MaxBytes+1))
-			if err != nil {
-				return sshSftpErrorJSON(classifySFTPOpError(h, err), err)
-			}
-			if int64(len(data)) > req.MaxBytes {
-				return sshSftpErrorJSON(sftpErrTooLarge, &sftpTooLargeError{
-					bytesRead: int64(len(data)),
-					maxBytes:  req.MaxBytes,
-				})
-			}
-			return jsonString(sshSftpReadReply{DataB64: base64.StdEncoding.EncodeToString(data)})
-		}
-
-		data, err := io.ReadAll(f)
-		if err != nil {
-			return sshSftpErrorJSON(classifySFTPOpError(h, err), err)
-		}
-		return jsonString(sshSftpReadReply{DataB64: base64.StdEncoding.EncodeToString(data)})
+		return executeSFTPReadOp(opCtx, h, req)
 
 	case "mkdir":
 		if err := h.client.Mkdir(req.Path); err != nil {
@@ -814,6 +978,85 @@ func sshSftpOp(sftpID uint64, opJSON string) string {
 	default:
 		return sshSftpErrorJSON(sshErrInvalidRequest, fmt.Errorf("sftp op: unsupported op %q", req.Op))
 	}
+}
+
+func executeSFTPReadOp(opCtx context.Context, h *sshSftpHandle, req sshSftpOpRequest) string {
+	if err := opCtx.Err(); err != nil {
+		return sshSftpErrorJSON(classifySFTPOpError(h, err), err)
+	}
+
+	var cf sftpCancellableFile
+	stopClose := context.AfterFunc(opCtx, cf.close)
+	defer stopClose()
+	defer cf.close()
+
+	f, err := h.client.Open(req.Path)
+	if err != nil {
+		return sshSftpErrorJSON(classifySFTPOpError(h, err), err)
+	}
+	if !cf.set(f) {
+		err := opCtx.Err()
+		if err == nil {
+			err = context.Canceled
+		}
+		return sshSftpErrorJSON(classifySFTPOpError(h, err), err)
+	}
+
+	if req.MaxBytes > 0 {
+		if err := opCtx.Err(); err != nil {
+			return sshSftpErrorJSON(classifySFTPOpError(h, err), err)
+		}
+		if fi, serr := f.Stat(); serr == nil && fi.Size() > req.MaxBytes {
+			return sshSftpErrorJSON(sftpErrTooLarge, &sftpTooLargeError{
+				bytesRead: fi.Size(),
+				maxBytes:  req.MaxBytes,
+			})
+		}
+	}
+
+	buf := make([]byte, sftpTransferChunkBytes)
+	var out bytes.Buffer
+	for {
+		if err := opCtx.Err(); err != nil {
+			return sshSftpErrorJSON(classifySFTPOpError(h, err), err)
+		}
+		chunk := buf
+		if req.MaxBytes > 0 {
+			rem := req.MaxBytes + 1 - int64(out.Len())
+			if rem <= 0 {
+				return sshSftpErrorJSON(sftpErrTooLarge, &sftpTooLargeError{
+					bytesRead: int64(out.Len()),
+					maxBytes:  req.MaxBytes,
+				})
+			}
+			if rem < int64(len(chunk)) {
+				chunk = chunk[:rem]
+			}
+		}
+		n, rerr := f.Read(chunk)
+		if n > 0 {
+			if err := opCtx.Err(); err != nil {
+				return sshSftpErrorJSON(classifySFTPOpError(h, err), err)
+			}
+			out.Write(chunk[:n])
+			if req.MaxBytes > 0 && int64(out.Len()) > req.MaxBytes {
+				return sshSftpErrorJSON(sftpErrTooLarge, &sftpTooLargeError{
+					bytesRead: int64(out.Len()),
+					maxBytes:  req.MaxBytes,
+				})
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if err := opCtx.Err(); err != nil {
+				return sshSftpErrorJSON(classifySFTPOpError(h, err), err)
+			}
+			return sshSftpErrorJSON(classifySFTPOpError(h, rerr), rerr)
+		}
+	}
+	return jsonString(sshSftpReadReply{DataB64: base64.StdEncoding.EncodeToString(out.Bytes())})
 }
 
 // sshSftpTransfer validates reqJSON synchronously, registers a non-zero
