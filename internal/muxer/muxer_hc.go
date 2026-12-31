@@ -29,11 +29,9 @@ func (hcMuxer) AttachCmd() string { return "hc attach" }
 // HC_SOCKET is unset) and has at least one live terminal before interactive
 // proto attach. Always returns "" because hc attaches in-process.
 func (hcMuxer) ensureAttachUnit(ctx context.Context, q Query) (string, error) {
-	sock, err := hcEnsureSocket(ctx)
-	if err != nil {
-		return "", nil
-	}
-	_ = hcHubFor(sock).EnsureAttachUnit(ctx, q)
+	_ = hcWithSocket(ctx, true, func(sock string) error {
+		return hcHubFor(sock).EnsureAttachUnit(ctx, q)
+	})
 	return "", nil
 }
 
@@ -52,67 +50,81 @@ func (hcMuxer) ChildEnv() []string { return nil }
 // background workers. Because hc has no shared focus, Active simply follows the
 // session's remembered pick (q.Unit).
 func (hcMuxer) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
-	sock, err := hcSocketPath()
+	var (
+		tabs []Tab
+		cwd  string
+	)
+	err := hcWithSocket(ctx, false, func(sock string) error {
+		var err error
+		tabs, cwd, err = hcHubFor(sock).Tabs(ctx, q)
+		return err
+	})
 	if err != nil {
 		return nil, "", err
 	}
-	return hcHubFor(sock).Tabs(ctx, q)
+	return tabs, cwd, nil
 }
 
 // source implements protoSource: opens an in-process framed terminal stream
 // for unit id (or q.Unit, $HC_TERMINAL_ID, or the first live terminal) over
 // hc's local Unix socket.
 func (hcMuxer) Source(ctx context.Context, q Query, id string) (ProtoStream, error) {
-	sock, err := hcSocketPath()
-	if err != nil {
-		return nil, err
-	}
-	hub := hcHubFor(sock)
-	want := firstNonEmpty(id, q.Unit, envLookup("HC_TERMINAL_ID"))
-	usedDefault := false
-	if want == "" {
-		want, err = hub.DefaultAttachID(ctx)
-		if err != nil {
-			return nil, err
-		}
+	var stream *hcStream
+	err := hcWithSocket(ctx, false, func(sock string) error {
+		hub := hcHubFor(sock)
+		want := firstNonEmpty(id, q.Unit, envLookup("HC_TERMINAL_ID"))
+		usedDefault := false
 		if want == "" {
-			return nil, errors.New("hc: no live terminals to attach")
-		}
-		usedDefault = true
-	}
-	openFor := func(target string) (*hcStream, error) {
-		cols, rows, cellW, cellH := q.Cols, q.Rows, q.CellW, q.CellH
-		if q.KeepSize {
-			if c, r := hub.TerminalSize(ctx, target); c > 0 && r > 0 {
-				cols, rows = c, r
+			var err error
+			want, err = hub.DefaultAttachID(ctx)
+			if err != nil {
+				return err
 			}
-			cellW, cellH = 0, 0
+			if want == "" {
+				return errors.New("hc: no live terminals to attach")
+			}
+			usedDefault = true
 		}
-		return openHCStreamWithKeepSize(ctx, sock, target, cols, rows, cellW, cellH, q.KeepSize)
-	}
-	stream, err := openFor(want)
-	if err != nil && usedDefault {
-		fallback, ferr := hub.FirstLiveID(ctx)
-		if ferr == nil && fallback != "" && fallback != want {
-			want = fallback
-			stream, err = openFor(want)
+		openFor := func(target string) (*hcStream, error) {
+			cols, rows, cellW, cellH := q.Cols, q.Rows, q.CellW, q.CellH
+			if q.KeepSize {
+				if c, r := hub.TerminalSize(ctx, target); c > 0 && r > 0 {
+					cols, rows = c, r
+				}
+				cellW, cellH = 0, 0
+			}
+			return openHCStreamWithKeepSize(ctx, sock, target, cols, rows, cellW, cellH, q.KeepSize)
 		}
-	}
+		s, err := openFor(want)
+		if err != nil && usedDefault {
+			fallback, ferr := hub.FirstLiveID(ctx)
+			if ferr == nil && fallback != "" && fallback != want {
+				want = fallback
+				s, err = openFor(want)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		hub.NoteActive(want)
+		stream = s
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	hub.NoteActive(want)
 	return stream, nil
 }
 
 // SelectTab is the identity: hc has no shared focus verb, so the session
 // remembers the client's picked terminal address and retargets any active
 // protoSource stream to it.
-func (hcMuxer) SelectTab(_ context.Context, _ Query, id string) (string, error) {
+func (hcMuxer) SelectTab(ctx context.Context, _ Query, id string) (string, error) {
 	if id != "" {
-		if sock, err := hcSocketPath(); err == nil {
+		_ = hcWithSocket(ctx, false, func(sock string) error {
 			hcHubFor(sock).NoteActive(id)
-		}
+			return nil
+		})
 	}
 	return id, nil
 }
@@ -128,11 +140,19 @@ func (hcMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, er
 	if _, err := harnessCommand(opts.Harness, opts.Prompt); err != nil {
 		return q.Unit, err
 	}
-	sock, err := hcEnsureSocket(ctx)
+	next := q.Unit
+	err := hcWithSocket(ctx, true, func(sock string) error {
+		id, err := hcHubFor(sock).NewTab(ctx, q, opts)
+		if err != nil {
+			return err
+		}
+		next = id
+		return nil
+	})
 	if err != nil {
 		return q.Unit, err
 	}
-	return hcHubFor(sock).NewTab(ctx, q, opts)
+	return next, nil
 }
 
 // CloseTab ends the terminal's program via hcHub (`terminal.kill` RPC).
@@ -140,30 +160,44 @@ func (hcMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, er
 // returns the surviving neighbour address (or "" when none remain) so
 // session.tabAction retargets runProto instead of dropping the SSH session.
 func (hcMuxer) CloseTab(ctx context.Context, q Query, id string) (string, error) {
-	sock, err := hcSocketPath()
+	next := q.Unit
+	err := hcWithSocket(ctx, false, func(sock string) error {
+		var err error
+		next, err = hcHubFor(sock).CloseTab(ctx, q, id)
+		return err
+	})
 	if err != nil {
 		return q.Unit, err
 	}
-	return hcHubFor(sock).CloseTab(ctx, q, id)
+	return next, nil
 }
 
 // fallbackUnit implements unitFallbacker: picks a surviving hc terminal via
 // hcHub when the attached terminal exits so runProto stays alive while other
 // tabs remain.
 func (hcMuxer) FallbackUnit(ctx context.Context, q Query, closedUnit string) string {
-	sock, err := hcSocketPath()
-	if err != nil {
+	var next string
+	if err := hcWithSocket(ctx, false, func(sock string) error {
+		var err error
+		next, err = hcHubFor(sock).fallbackUnit(ctx, q, closedUnit)
+		return err
+	}); err != nil {
 		return ""
 	}
-	return hcHubFor(sock).FallbackUnit(ctx, q, closedUnit)
+	return next
 }
 
 // CaptureScreen implements ScreenCapturer via hcHub's persistent OpenRPC
 // connection (`terminal.read` with `lines: 0`).
 func (hcMuxer) CaptureScreen(ctx context.Context, _ Query, id string) (string, error) {
-	sock, err := hcSocketPath()
+	var text string
+	err := hcWithSocket(ctx, false, func(sock string) error {
+		var err error
+		text, err = hcHubFor(sock).ReadScreen(ctx, id)
+		return err
+	})
 	if err != nil {
 		return "", err
 	}
-	return hcHubFor(sock).ReadScreen(ctx, id)
+	return text, nil
 }

@@ -15,8 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -61,9 +59,6 @@ func isRexBadRequest(err error) bool {
 }
 
 var (
-	rexStartMu  sync.Mutex
-	rexStartGen atomic.Uint64
-
 	// rexGOOS is runtime.GOOS, overridden in tests so macOS socket discovery
 	// is exercised deterministically on every platform.
 	rexGOOS = runtime.GOOS
@@ -73,6 +68,16 @@ var (
 	// cold-start tests never probe a host's live rex server.
 	rexRunUserDir = func() string {
 		return fmt.Sprintf("/run/user/%d", os.Getuid())
+	}
+
+	rexSockets = &localSocketResolver{
+		envVar:      "REX_SERVER",
+		parseEnv:    parseRexSocketEnv,
+		candidates:  rexSocketCandidates,
+		startName:   "rex",
+		startArgs:   []string{"server", "start"},
+		notFoundErr: errors.New("rex: no local server socket found"),
+		onSwitch:    closeRexHub,
 	}
 )
 
@@ -87,13 +92,6 @@ var (
 // `ssh://[USER@]HOST[:PORT][/SOCKET]` with no jump component, so a remote rex
 // client can only reach the server through tunn.sh via the managed ssh-config
 // block. The node-local protoSource always attaches over the local Unix socket.
-type rexResolvedSocket struct {
-	path     string
-	explicit bool
-	linfo    os.FileInfo
-	gen      uint64
-}
-
 func rexSocketCandidates() []string {
 	var candidates []string
 	addCandidate := func(p string) {
@@ -121,51 +119,8 @@ func rexSocketCandidates() []string {
 	return candidates
 }
 
-func rexResolveAutoSocket(skip map[string]struct{}) (rexResolvedSocket, error) {
-	gen := rexStartGen.Load()
-	for _, p := range rexSocketCandidates() {
-		if _, ignored := skip[p]; ignored {
-			continue
-		}
-		linfo, err := os.Lstat(p)
-		if err != nil {
-			continue
-		}
-		if linfo.Mode()&os.ModeSocket == 0 {
-			if linfo.Mode()&os.ModeSymlink == 0 {
-				continue
-			}
-			info, serr := os.Stat(p)
-			if serr != nil || info.Mode()&os.ModeSocket == 0 {
-				continue
-			}
-		}
-		return rexResolvedSocket{
-			path:  p,
-			linfo: linfo,
-			gen:   gen,
-		}, nil
-	}
-	return rexResolvedSocket{}, errors.New("rex: no local server socket found")
-}
-
-func rexResolveSocket(skip map[string]struct{}) (rexResolvedSocket, error) {
-	if raw := envLookup("REX_SERVER"); raw != "" {
-		p, err := parseRexSocketEnv(raw)
-		if err != nil {
-			return rexResolvedSocket{}, err
-		}
-		return rexResolvedSocket{path: p, explicit: true}, nil
-	}
-	return rexResolveAutoSocket(skip)
-}
-
 func rexSocketPath() (string, error) {
-	res, err := rexResolveSocket(nil)
-	if err != nil {
-		return "", err
-	}
-	return res.path, nil
+	return rexSockets.socketPath()
 }
 
 // rexEnsureSocket returns the local rex Unix socket path, starting the local
@@ -174,149 +129,14 @@ func rexSocketPath() (string, error) {
 // AbandonProcessGroup (launchd), so rex — whether cold-started by tunn or
 // restarted manually over SSH — survives node restarts.
 func rexEnsureSocket(ctx context.Context) (string, error) {
-	res, _, err := rexEnsureSocketResolved(ctx)
-	if err != nil {
-		return "", err
-	}
-	return res.path, nil
-}
-
-func rexEnsureSocketResolved(ctx context.Context) (rexResolvedSocket, bool, error) {
-	if res, err := rexResolveSocket(nil); err == nil {
-		return res, false, nil
-	} else if envLookup("REX_SERVER") != "" {
-		return rexResolvedSocket{}, false, err
-	}
-	rexStartMu.Lock()
-	defer rexStartMu.Unlock()
-	if res, err := rexResolveSocket(nil); err == nil {
-		return res, false, nil
-	} else if envLookup("REX_SERVER") != "" {
-		return rexResolvedSocket{}, false, err
-	}
-	if err := runMuxer(ctx, "rex", "server", "start"); err != nil {
-		return rexResolvedSocket{}, true, err
-	}
-	rexStartGen.Add(1)
-	res, err := rexResolveSocket(nil)
-	return res, true, err
-}
-
-// isRexStaleSocketErr reports whether a dial to an auto-discovered rex Unix
-// socket failed in a way that means the socket we resolved is gone: either a
-// dead socket left behind (ECONNREFUSED) or a socket another goroutine/process
-// already cleaned up or replaced (ENOENT). Both are recoverable by re-resolving
-// the candidates under rexStartMu and, when allowed, starting the server once.
-func isRexStaleSocketErr(err error) bool {
-	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT)
-}
-
-// rexRecoverStaleSocket handles ECONNREFUSED on an auto-discovered Unix socket
-// path. Under rexStartMu it verifies stale.path is still the same Unix socket
-// inode (never unlinking regular files, symlinks, or a socket replaced by
-// another goroutine or process), removes the stale socket, and re-checks
-// candidate paths. When no candidate remains and allowStart && !alreadyStarted,
-// it runs `rex server start` once and re-resolves the socket path.
-func rexRecoverStaleSocket(
-	ctx context.Context,
-	stale rexResolvedSocket,
-	skip map[string]struct{},
-	allowStart bool,
-	alreadyStarted bool,
-) (next rexResolvedSocket, startedNow bool, ok bool, err error) {
-	if stale.explicit || envLookup("REX_SERVER") != "" {
-		return rexResolvedSocket{}, false, false, nil
-	}
-
-	rexStartMu.Lock()
-	defer rexStartMu.Unlock()
-
-	if envLookup("REX_SERVER") != "" {
-		return rexResolvedSocket{}, false, false, nil
-	}
-
-	if stale.gen == rexStartGen.Load() {
-		if curInfo, lerr := os.Lstat(stale.path); lerr == nil {
-			if curInfo.Mode()&os.ModeSocket != 0 && stale.linfo != nil && os.SameFile(stale.linfo, curInfo) {
-				if rerr := os.Remove(stale.path); rerr == nil || errors.Is(rerr, os.ErrNotExist) {
-					rexStartGen.Add(1)
-				} else {
-					skip[stale.path] = struct{}{}
-				}
-			} else if curInfo.Mode()&os.ModeSocket == 0 {
-				// Never unlink a regular file or symlink; skip this candidate for
-				// the remainder of this operation.
-				skip[stale.path] = struct{}{}
-			}
-		}
-	}
-
-	if res, rerr := rexResolveAutoSocket(skip); rerr == nil {
-		return res, false, true, nil
-	}
-
-	if !allowStart || alreadyStarted {
-		return rexResolvedSocket{}, false, false, nil
-	}
-
-	if serr := runMuxer(ctx, "rex", "server", "start"); serr != nil {
-		return rexResolvedSocket{}, true, false, serr
-	}
-	rexStartGen.Add(1)
-	res, rerr := rexResolveAutoSocket(skip)
-	if rerr != nil {
-		return rexResolvedSocket{}, true, false, rerr
-	}
-	return res, true, true, nil
+	return rexSockets.ensureSocket(ctx)
 }
 
 // rexWithSocket resolves the local rex socket (starting rex when allowStart is
-// true and no socket exists) and invokes fn. When REX_SERVER is unset and fn
-// fails with ECONNREFUSED on a stale auto-discovered Unix socket, it cleans up
-// the stale socket, falls through to any remaining live candidate, and (when
-// allowStart is true) runs `rex server start` at most once before retrying fn.
-// Live sockets are never dial-probed ahead of fn.
+// true and no socket exists) and invokes fn, recovering from stale
+// auto-discovered sockets via rexSockets without dial-probing live sockets.
 func rexWithSocket(ctx context.Context, allowStart bool, fn func(sockPath string) error) error {
-	var (
-		res     rexResolvedSocket
-		started bool
-		err     error
-	)
-	if allowStart {
-		res, started, err = rexEnsureSocketResolved(ctx)
-	} else {
-		res, err = rexResolveSocket(nil)
-	}
-	if err != nil {
-		return err
-	}
-
-	var skip map[string]struct{}
-	maxRecoveries := len(rexSocketCandidates()) + 2
-	for attempt := 0; ; attempt++ {
-		err = fn(res.path)
-		if err == nil || started || res.explicit || !isRexStaleSocketErr(err) || attempt >= maxRecoveries {
-			return err
-		}
-		if skip == nil {
-			skip = map[string]struct{}{}
-		}
-		prevPath := res.path
-		next, startedNow, ok, recErr := rexRecoverStaleSocket(ctx, res, skip, allowStart, started)
-		if recErr != nil {
-			return recErr
-		}
-		if !ok {
-			return err
-		}
-		if prevPath != next.path {
-			closeRexHub(prevPath)
-		}
-		res = next
-		if startedNow {
-			started = true
-		}
-	}
+	return rexSockets.withSocket(ctx, allowStart, fn)
 }
 
 // parseRexSocketEnv decodes $REX_SERVER as an absolute path or a (possibly

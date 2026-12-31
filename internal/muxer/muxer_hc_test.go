@@ -8,8 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -362,7 +367,14 @@ func TestHCSocketSwitchAcrossCandidates(t *testing.T) {
 
 	// Phase 3: srv2 stops leaving stale runSock; srv3 restarts at stateSock
 	// (reusing the previously cached hcHub key for stateSock).
+	runHub := hcHubFor(runSock)
+	runHub.mu.Lock()
+	runConn := runHub.conn
+	runHub.mu.Unlock()
 	srv2.Close()
+	if runConn != nil {
+		waitClosed(t, runConn.done, "runSock hub to observe srv2 close")
+	}
 	_ = os.Remove(runSock)
 	createStaleSocket(t, runSock)
 
@@ -377,7 +389,14 @@ func TestHCSocketSwitchAcrossCandidates(t *testing.T) {
 	}
 
 	// Phase 4: srv3 stops leaving only stale sockets; NewTab auto-starts srv4.
+	stateHub := hcHubFor(stateSock)
+	stateHub.mu.Lock()
+	stateConn := stateHub.conn
+	stateHub.mu.Unlock()
 	srv3.Close()
+	if stateConn != nil {
+		waitClosed(t, stateConn.done, "stateSock hub to observe srv3 close")
+	}
 	_ = os.Remove(stateSock)
 	createStaleSocket(t, stateSock)
 	var started []string
@@ -1661,25 +1680,25 @@ func TestHCLiveStaleSocketAutostart(t *testing.T) {
 		return cmd.Output()
 	})
 
-	// Before autostart, hcSocketPath must ignore the stale state socket.
-	if got, err := hcSocketPath(); err == nil {
-		t.Fatalf("hcSocketPath() before start = %q, want error", got)
+	// Before autostart, hcSocketPath discovers the stale state socket without
+	// dial-probing; recovery happens on actual dial via hcWithSocket.
+	if got, err := hcSocketPath(); err != nil || got != staleStateSock {
+		t.Fatalf("hcSocketPath() before recovery = (%q, %v), want (%q, nil)", got, err, staleStateSock)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	sock, err := hcEnsureSocket(ctx)
-	if err != nil {
-		t.Fatalf("hcEnsureSocket() error = %v", err)
-	}
-	if sock != wantRunSock {
-		t.Fatalf("hcEnsureSocket() = %q, want %q", sock, wantRunSock)
-	}
-
-	// Repeated liveness probes and hub operations succeed cleanly on real herdr-core.
+	// ensureAttachUnit recovers from staleStateSock (ECONNREFUSED), unlinks it,
+	// starts real herdr-core, and creates an initial live terminal.
 	if got, err := (hcMuxer{}).ensureAttachUnit(ctx, Query{Shell: "hc attach"}); err != nil || got != "" {
 		t.Fatalf("ensureAttachUnit = (%q, %v)", got, err)
+	}
+	if _, err := os.Lstat(staleStateSock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale state socket %s still present after recovery (err=%v)", staleStateSock, err)
+	}
+	if sock, err := hcSocketPath(); err != nil || sock != wantRunSock {
+		t.Fatalf("hcSocketPath() after recovery = (%q, %v), want (%q, nil)", sock, err, wantRunSock)
 	}
 	tabs, _, err := (hcMuxer{}).Tabs(ctx, Query{Shell: "hc attach"})
 	if err != nil || len(tabs) == 0 {
@@ -1687,7 +1706,557 @@ func TestHCLiveStaleSocketAutostart(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		if p, err := hcSocketPath(); err != nil || p != wantRunSock {
-			t.Fatalf("probe %d hcSocketPath() = (%q, %v), want (%q, nil)", i, p, err, wantRunSock)
+			t.Fatalf("resolve %d hcSocketPath() = (%q, %v), want (%q, nil)", i, p, err, wantRunSock)
 		}
 	}
+}
+
+func newColdHCEnv(t *testing.T) (xdgDir, runSock, stateSock string) {
+	t.Helper()
+	xdgDir = shortTempDir(t, "hc-cold-*")
+	withHCRunUserDir(t, "")
+	withEnviron(t, []string{
+		"XDG_RUNTIME_DIR=" + xdgDir,
+		"XDG_STATE_HOME=" + filepath.Join(xdgDir, "state"),
+		"HOME=" + filepath.Join(xdgDir, "home"),
+		"HC_SESSION=cold",
+	})
+	return xdgDir,
+		filepath.Join(xdgDir, "herdr-core", "cold.sock"),
+		filepath.Join(xdgDir, "state", "herdr-core", "cold", "cold.sock")
+}
+
+func TestHCStaleSocketRecovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("herdr-core Unix domain socket server requires Unix")
+	}
+	sp := map[string]string{"herdr.space": "sp1"}
+
+	t.Run("EnsureAttachUnit recovers from stale auto-discovered socket", func(t *testing.T) {
+		_, sockPath, _ := newColdHCEnv(t)
+		createStaleSocket(t, sockPath)
+
+		var (
+			srv  *muxertest.FakeHCServer
+			cmds [][]string
+		)
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			if _, err := os.Lstat(sockPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stale socket %s still present before hc server start (err=%v)", sockPath, err)
+			}
+			srv = startFakeHCServerAt(t, sockPath)
+			return nil, nil
+		})
+
+		got, err := (hcMuxer{}).ensureAttachUnit(context.Background(), Query{Shell: "hc attach"})
+		if err != nil || got != "" {
+			t.Fatalf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		if !reflect.DeepEqual(cmds, [][]string{{"hc", "server", "start"}}) {
+			t.Fatalf("commands = %#v, want [[hc server start]]", cmds)
+		}
+		if srv == nil || len(srv.RunReqs()) != 1 {
+			t.Fatalf("expected 1 terminal.run on recovered server; srv=%v", srv)
+		}
+	})
+
+	t.Run("NewTab recovers from stale auto-discovered socket", func(t *testing.T) {
+		_, sockPath, _ := newColdHCEnv(t)
+		createStaleSocket(t, sockPath)
+		workDir := t.TempDir()
+
+		var (
+			srv  *muxertest.FakeHCServer
+			cmds [][]string
+		)
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			if _, err := os.Lstat(sockPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stale socket %s still present before hc server start (err=%v)", sockPath, err)
+			}
+			srv = startFakeHCServerAt(t, sockPath)
+			return nil, nil
+		})
+
+		got, err := (hcMuxer{}).NewTab(context.Background(), Query{Shell: "hc attach"}, NewTabOpts{
+			Cwd: workDir,
+		})
+		if err != nil || got == "" {
+			t.Fatalf("NewTab = (%q, %v), want non-empty terminal id", got, err)
+		}
+		if !reflect.DeepEqual(cmds, [][]string{{"hc", "server", "start"}}) {
+			t.Fatalf("commands = %#v, want [[hc server start]]", cmds)
+		}
+		if srv == nil || len(srv.RunReqs()) != 1 {
+			t.Fatalf("expected 1 terminal.run on recovered server; srv=%v", srv)
+		}
+	})
+
+	t.Run("stale earlier candidate falls through to live later candidate without autostart", func(t *testing.T) {
+		_, staleSock, liveSock := newColdHCEnv(t)
+		srv := startFakeHCServerAt(t, liveSock,
+			muxertest.HCTerminal{Address: "t-live-1", Argv: []string{"sh"}, State: "live", Labels: sp},
+			muxertest.HCTerminal{Address: "t-live-2", Argv: []string{"sh"}, State: "live", Labels: sp},
+		)
+		srv.SetScreen("t-live-1", "captured-screen")
+
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command when later candidate is live: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		ctx := context.Background()
+		q := Query{Shell: "hc attach", Cols: 80, Rows: 24}
+
+		// Tabs removes stale candidate #1 and connects to live candidate #2.
+		createStaleSocket(t, staleSock)
+		tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+		if err != nil || len(tabs) != 2 || tabs[0].ID != "t-live-1" {
+			t.Fatalf("Tabs = (%+v, %v), want [t-live-1 t-live-2]", tabs, err)
+		}
+		if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected stale candidate %s to be removed after Tabs, err=%v", staleSock, err)
+		}
+
+		// Source falls through stale candidate #1 to live candidate #2.
+		createStaleSocket(t, staleSock)
+		stream, err := (hcMuxer{}).Source(ctx, q, "t-live-1")
+		if err != nil {
+			t.Fatalf("Source: %v", err)
+		}
+		_ = stream.Close()
+		if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected stale candidate %s to be removed after Source, err=%v", staleSock, err)
+		}
+
+		// CaptureScreen falls through stale candidate #1 to live candidate #2.
+		createStaleSocket(t, staleSock)
+		text, err := (hcMuxer{}).CaptureScreen(ctx, q, "t-live-1")
+		if err != nil || text != "captured-screen" {
+			t.Fatalf("CaptureScreen = (%q, %v), want (captured-screen, nil)", text, err)
+		}
+		if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected stale candidate %s to be removed after CaptureScreen, err=%v", staleSock, err)
+		}
+
+		// FallbackUnit falls through stale candidate #1 to live candidate #2.
+		createStaleSocket(t, staleSock)
+		if fb := (hcMuxer{}).FallbackUnit(ctx, q, "t-live-1"); fb != "t-live-2" {
+			t.Fatalf("FallbackUnit = %q, want t-live-2", fb)
+		}
+		if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected stale candidate %s to be removed after FallbackUnit, err=%v", staleSock, err)
+		}
+
+		// NewTab falls through stale candidate #1 to live candidate #2 without autostart.
+		createStaleSocket(t, staleSock)
+		newID, err := (hcMuxer{}).NewTab(ctx, q, NewTabOpts{})
+		if err != nil || newID == "" {
+			t.Fatalf("NewTab = (%q, %v), want created terminal id", newID, err)
+		}
+		if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected stale candidate %s to be removed after NewTab, err=%v", staleSock, err)
+		}
+
+		// CloseTab falls through stale candidate #1 to live candidate #2.
+		createStaleSocket(t, staleSock)
+		if next, err := (hcMuxer{}).CloseTab(ctx, Query{Shell: "hc attach", Unit: "t-live-1"}, newID); err != nil || next != "t-live-1" {
+			t.Fatalf("CloseTab = (%q, %v), want (t-live-1, nil)", next, err)
+		}
+		if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected stale candidate %s to be removed after CloseTab, err=%v", staleSock, err)
+		}
+	})
+
+	t.Run("multiple stale candidates cleaned before single hc server start", func(t *testing.T) {
+		_, firstSock, secondSock := newColdHCEnv(t)
+		createStaleSocket(t, firstSock)
+		createStaleSocket(t, secondSock)
+
+		var cmds [][]string
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			if _, err := os.Lstat(firstSock); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("first stale socket %s still present before start (err=%v)", firstSock, err)
+			}
+			if _, err := os.Lstat(secondSock); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("second stale socket %s still present before start (err=%v)", secondSock, err)
+			}
+			_ = startFakeHCServerAt(t, firstSock)
+			return nil, nil
+		})
+
+		got, err := (hcMuxer{}).NewTab(context.Background(), Query{Shell: "hc attach"}, NewTabOpts{})
+		if err != nil || got == "" {
+			t.Fatalf("NewTab = (%q, %v), want non-empty terminal id", got, err)
+		}
+		if !reflect.DeepEqual(cmds, [][]string{{"hc", "server", "start"}}) {
+			t.Fatalf("commands = %#v, want [[hc server start]]", cmds)
+		}
+	})
+
+	t.Run("explicit HC_SOCKET stale socket is never unlinked or autostarted", func(t *testing.T) {
+		xdgDir, _, _ := newColdHCEnv(t)
+		deadSock := filepath.Join(xdgDir, "explicit.sock")
+		createStaleSocket(t, deadSock)
+
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command with explicit HC_SOCKET: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+		withEnviron(t, []string{"HC_SOCKET=" + deadSock})
+
+		if _, err := (hcMuxer{}).NewTab(context.Background(), Query{Shell: "hc attach"}, NewTabOpts{}); !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("NewTab(HC_SOCKET) err = %v, want ECONNREFUSED", err)
+		}
+		if _, _, err := (hcMuxer{}).Tabs(context.Background(), Query{Shell: "hc attach"}); !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("Tabs(HC_SOCKET) err = %v, want ECONNREFUSED", err)
+		}
+		if got, err := (hcMuxer{}).ensureAttachUnit(context.Background(), Query{Shell: "hc attach"}); err != nil || got != "" {
+			t.Fatalf("ensureAttachUnit(HC_SOCKET) = (%q, %v), want (\"\", nil)", got, err)
+		}
+		info, err := os.Lstat(deadSock)
+		if err != nil || info.Mode()&os.ModeSocket == 0 {
+			t.Fatalf("explicit HC_SOCKET %s was modified/removed: info=%v err=%v", deadSock, info, err)
+		}
+	})
+
+	t.Run("symlink to stale socket is never unlinked", func(t *testing.T) {
+		xdgDir, linkPath, _ := newColdHCEnv(t)
+		targetSock := filepath.Join(xdgDir, "elsewhere", "dead.sock")
+		createStaleSocket(t, targetSock)
+		if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.Symlink(targetSock, linkPath); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command for Tabs: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		if _, _, err := (hcMuxer{}).Tabs(context.Background(), Query{Shell: "hc attach"}); !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("Tabs(symlink) err = %v, want ECONNREFUSED", err)
+		}
+		if linfo, err := os.Lstat(linkPath); err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink %s was modified/removed: info=%v err=%v", linkPath, linfo, err)
+		}
+		if tinfo, err := os.Lstat(targetSock); err != nil || tinfo.Mode()&os.ModeSocket == 0 {
+			t.Fatalf("symlink target %s was modified/removed: info=%v err=%v", targetSock, tinfo, err)
+		}
+	})
+
+	t.Run("os.SameFile guard never unlinks concurrently recreated socket", func(t *testing.T) {
+		_, sockPath, _ := newColdHCEnv(t)
+		createStaleSocket(t, sockPath)
+		oldInfo, err := os.Lstat(sockPath)
+		if err != nil {
+			t.Fatalf("Lstat stale socket: %v", err)
+		}
+		// Keep the old inode pinned via a hard link so ext4/tmpfs cannot
+		// immediately recycle the exact same inode number on bind.
+		holdInode := sockPath + ".old-inode"
+		if err := os.Link(sockPath, holdInode); err != nil {
+			t.Fatalf("Link old inode: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(holdInode) })
+
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command when socket was recreated: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		var (
+			attempts int
+			newInfo  os.FileInfo
+			tabs     []Tab
+		)
+		err = hcWithSocket(context.Background(), false, func(sock string) error {
+			attempts++
+			if attempts == 1 {
+				// Simulate another process removing the stale inode and binding
+				// a fresh live hc server (new inode) at the exact same path before recovery runs.
+				if err := os.Remove(sockPath); err != nil {
+					return err
+				}
+				_ = startFakeHCServerAt(t, sockPath, muxertest.HCTerminal{
+					Address: "t-recreated", Argv: []string{"sh"}, State: "live", Labels: sp,
+				})
+				var lerr error
+				newInfo, lerr = os.Lstat(sockPath)
+				if lerr != nil {
+					return lerr
+				}
+				if os.SameFile(oldInfo, newInfo) {
+					t.Fatalf("expected distinct inode for recreated socket")
+				}
+				return syscall.ECONNREFUSED
+			}
+			var err error
+			tabs, _, err = hcHubFor(sock).Tabs(context.Background(), Query{Shell: "hc attach"})
+			return err
+		})
+		if err != nil {
+			t.Fatalf("hcWithSocket after concurrent recreate failed: %v", err)
+		}
+		if attempts != 2 || len(tabs) != 1 || tabs[0].ID != "t-recreated" {
+			t.Fatalf("attempts=%d tabs=%+v, want attempts=2 tabs=[t-recreated]", attempts, tabs)
+		}
+		curInfo, lerr := os.Lstat(sockPath)
+		if lerr != nil || !os.SameFile(newInfo, curInfo) {
+			t.Fatalf("recreated socket was unlinked or replaced: lerr=%v sameFile=%v", lerr, lerr == nil && os.SameFile(newInfo, curInfo))
+		}
+	})
+
+	t.Run("concurrent ENOENT is treated as recoverable", func(t *testing.T) {
+		// Sub-case 1: ENOENT falls through to a remaining live candidate without autostart.
+		_, firstSock, liveSock := newColdHCEnv(t)
+		createStaleSocket(t, firstSock)
+		_ = startFakeHCServerAt(t, liveSock, muxertest.HCTerminal{
+			Address: "t-enoent-fb", Argv: []string{"sh"}, State: "live", Labels: sp,
+		})
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command on ENOENT fallback: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		var (
+			removed bool
+			tabs    []Tab
+		)
+		err := hcWithSocket(context.Background(), false, func(sock string) error {
+			if !removed && sock == firstSock {
+				// Simulate a concurrent cleanup unlinking firstSock before dial.
+				removed = true
+				_ = os.Remove(firstSock)
+			}
+			var err error
+			tabs, _, err = hcHubFor(sock).Tabs(context.Background(), Query{Shell: "hc attach"})
+			return err
+		})
+		if err != nil || len(tabs) != 1 || tabs[0].ID != "t-enoent-fb" {
+			t.Fatalf("ENOENT fallback = (%+v, %v), want [t-enoent-fb]", tabs, err)
+		}
+
+		// Sub-case 2: ENOENT with no remaining candidate triggers single cold-start when allowStart=true.
+		_, soloSock, _ := newColdHCEnv(t)
+		createStaleSocket(t, soloSock)
+		var starts atomic.Int32
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			starts.Add(1)
+			_ = startFakeHCServerAt(t, soloSock, muxertest.HCTerminal{
+				Address: "t-enoent-start", Argv: []string{"sh"}, State: "live", Labels: sp,
+			})
+			return nil, nil
+		})
+		removed = false
+		tabs = nil
+		err = hcWithSocket(context.Background(), true, func(sock string) error {
+			if !removed {
+				removed = true
+				_ = os.Remove(sock)
+			}
+			var err error
+			tabs, _, err = hcHubFor(sock).Tabs(context.Background(), Query{Shell: "hc attach"})
+			return err
+		})
+		if err != nil || len(tabs) != 1 || tabs[0].ID != "t-enoent-start" {
+			t.Fatalf("ENOENT cold-start = (%+v, %v), want [t-enoent-start]", tabs, err)
+		}
+		if got := starts.Load(); got != 1 {
+			t.Fatalf("hc server start count after ENOENT = %d, want 1", got)
+		}
+	})
+
+	t.Run("switching hc socket candidate paths evicts previous hub via closeHCHub", func(t *testing.T) {
+		_, runSock, stateSock := newColdHCEnv(t)
+		srv1 := startFakeHCServerAt(t, runSock, muxertest.HCTerminal{
+			Address: "t-old", Argv: []string{"sh"}, State: "live", Labels: sp,
+		})
+		ctx := context.Background()
+		q := Query{Shell: "hc attach"}
+
+		tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+		if err != nil || len(tabs) != 1 || tabs[0].ID != "t-old" {
+			t.Fatalf("phase 1 Tabs = (%+v, %v), want [t-old]", tabs, err)
+		}
+		hcHubs.mu.Lock()
+		oldHub, ok := hcHubs.hubs[runSock]
+		hcHubs.mu.Unlock()
+		if !ok || oldHub == nil {
+			t.Fatalf("expected cached hcHub for %s", runSock)
+		}
+		oldHub.mu.Lock()
+		oldConn := oldHub.conn
+		oldHub.mu.Unlock()
+
+		// srv1 stops leaving a stale runSock; srv2 runs at stateSock.
+		srv1.Close()
+		if oldConn != nil {
+			waitClosed(t, oldConn.done, "old hcHub to observe srv1 close")
+		}
+		createStaleSocket(t, runSock)
+		_ = startFakeHCServerAt(t, stateSock, muxertest.HCTerminal{
+			Address: "t-new", Argv: []string{"sh"}, State: "live", Labels: sp,
+		})
+
+		tabs, _, err = (hcMuxer{}).Tabs(ctx, q)
+		if err != nil || len(tabs) != 1 || tabs[0].ID != "t-new" {
+			t.Fatalf("phase 2 Tabs = (%+v, %v), want [t-new]", tabs, err)
+		}
+
+		hcHubs.mu.Lock()
+		_, oldStillCached := hcHubs.hubs[runSock]
+		_, newCached := hcHubs.hubs[stateSock]
+		hcHubs.mu.Unlock()
+		if oldStillCached {
+			t.Fatalf("stale socket hub %s was not evicted from hcHubs on path switch", runSock)
+		}
+		if !newCached {
+			t.Fatalf("new socket hub %s missing from hcHubs after path switch", stateSock)
+		}
+	})
+
+	t.Run("no infinite loop when hc server start still leaves refusing socket", func(t *testing.T) {
+		_, sockPath, _ := newColdHCEnv(t)
+		createStaleSocket(t, sockPath)
+
+		var starts atomic.Int32
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			starts.Add(1)
+			createStaleSocket(t, sockPath)
+			return nil, nil
+		})
+
+		_, err := (hcMuxer{}).NewTab(context.Background(), Query{Shell: "hc attach"}, NewTabOpts{})
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("NewTab err = %v, want ECONNREFUSED", err)
+		}
+		if got := starts.Load(); got != 1 {
+			t.Fatalf("hc server start count = %d, want 1", got)
+		}
+	})
+
+	t.Run("no infinite loop when hc server start fails", func(t *testing.T) {
+		_, sockPath, _ := newColdHCEnv(t)
+		createStaleSocket(t, sockPath)
+
+		var starts atomic.Int32
+		startErr := errors.New("hc start failed")
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			starts.Add(1)
+			return nil, startErr
+		})
+
+		_, err := (hcMuxer{}).NewTab(context.Background(), Query{Shell: "hc attach"}, NewTabOpts{})
+		if !errors.Is(err, startErr) {
+			t.Fatalf("NewTab err = %v, want %v", err, startErr)
+		}
+		if got := starts.Load(); got != 1 {
+			t.Fatalf("hc server start count = %d, want 1", got)
+		}
+	})
+
+	t.Run("concurrent stale socket recovery serializes single start", func(t *testing.T) {
+		_, sockPath, _ := newColdHCEnv(t)
+		createStaleSocket(t, sockPath)
+
+		var starts atomic.Int32
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			starts.Add(1)
+			_ = startFakeHCServerAt(t, sockPath)
+			return nil, nil
+		})
+
+		const workers = 6
+		errs := make(chan error, workers)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				id, err := (hcMuxer{}).NewTab(context.Background(), Query{Shell: "hc attach"}, NewTabOpts{})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if id == "" {
+					errs <- errors.New("empty terminal id")
+					return
+				}
+				errs <- nil
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent NewTab failed: %v", err)
+			}
+		}
+		if got := starts.Load(); got != 1 {
+			t.Fatalf("hc server start count = %d, want 1", got)
+		}
+	})
+
+	t.Run("steady-state live server performs zero throwaway probe dials", func(t *testing.T) {
+		_, sockPath, _ := newColdHCEnv(t)
+		srv := startFakeHCServerAt(t, sockPath, muxertest.HCTerminal{
+			Address: "t-steady-1", Argv: []string{"sh"}, State: "live", Labels: sp,
+		})
+		srv.SetScreen("t-steady-1", "steady-screen")
+
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command on live server: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		ctx := context.Background()
+		q := Query{Shell: "hc attach", Cols: 80, Rows: 24}
+
+		if got, err := hcEnsureSocket(ctx); err != nil || got != sockPath {
+			t.Fatalf("hcEnsureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
+		}
+		if n := srv.AcceptedConns(); n != 0 {
+			t.Fatalf("AcceptedConns after hcEnsureSocket = %d, want 0 (no probe dial)", n)
+		}
+
+		for i := range 5 {
+			tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+			if err != nil || len(tabs) != 1 || tabs[0].ID != "t-steady-1" {
+				t.Fatalf("Tabs[%d] = (%+v, %v), want [t-steady-1]", i, tabs, err)
+			}
+		}
+		if n := srv.AcceptedConns(); n != 1 {
+			t.Fatalf("AcceptedConns after 5 Tabs calls = %d, want 1 (single persistent hub, zero probe dials)", n)
+		}
+
+		if got, err := (hcMuxer{}).ensureAttachUnit(ctx, q); err != nil || got != "" {
+			t.Fatalf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		if got, err := (hcMuxer{}).SelectTab(ctx, q, "t-steady-1"); err != nil || got != "t-steady-1" {
+			t.Fatalf("SelectTab = (%q, %v), want (t-steady-1, nil)", got, err)
+		}
+		if text, err := (hcMuxer{}).CaptureScreen(ctx, q, "t-steady-1"); err != nil || text != "steady-screen" {
+			t.Fatalf("CaptureScreen = (%q, %v), want (steady-screen, nil)", text, err)
+		}
+		if got, err := (hcMuxer{}).NewTab(ctx, q, NewTabOpts{}); err != nil || got == "" {
+			t.Fatalf("NewTab = (%q, %v), want non-empty terminal id", got, err)
+		}
+		if n := srv.AcceptedConns(); n != 1 {
+			t.Fatalf("AcceptedConns after EnsureAttachUnit+SelectTab+CaptureScreen+NewTab = %d, want 1", n)
+		}
+
+		stream, err := (hcMuxer{}).Source(ctx, q, "t-steady-1")
+		if err != nil {
+			t.Fatalf("Source: %v", err)
+		}
+		_ = stream.Close()
+		if n := srv.AcceptedConns(); n != 2 {
+			t.Fatalf("AcceptedConns after Source = %d, want 2 (1 hub + 1 stream, zero probe dials)", n)
+		}
+	})
 }
