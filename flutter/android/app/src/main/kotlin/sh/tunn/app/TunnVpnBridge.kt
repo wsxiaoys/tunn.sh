@@ -232,6 +232,7 @@ class TunnVpnBridge internal constructor(
             throw VpnBridgeError("bad_args", "Missing VPN SSH key.")
         }
         if (!isProfileInstalled()) {
+            emitCurrentState(profileInstalled = false)
             throw VpnBridgeError("not_installed", "VPN permission has not been granted.")
         }
         val params = TunnVpnStartParams.fromBridge(config)

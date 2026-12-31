@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/platform/vpn_bridge.g.dart';
@@ -371,6 +372,67 @@ void main() {
             profileInstalled: true,
           ),
         ]);
+      },
+    );
+
+    test(
+      'preserves PlatformException(code: not_installed) as SystemVpnProfileNotInstalledException',
+      () async {
+        final fakeHost = _FakeVpnHostApi();
+        final service = PigeonSystemVpnService(
+          hostApi: fakeHost,
+          messageChannelSuffix: 'test_not_installed',
+        );
+        addTearDown(service.dispose);
+
+        const cfg = SystemVpnStartConfig(
+          relay: 'tunn.sh',
+          keyPem: 'PEM',
+          relayHostKey: '',
+          nodes: [],
+          exitNode: 'tokyo-vps',
+        );
+
+        fakeHost.errorToThrow = PlatformException(
+          code: 'not_installed',
+          message: 'VPN permission has not been granted.',
+        );
+        await expectLater(
+          service.start(cfg),
+          throwsA(
+            isA<SystemVpnProfileNotInstalledException>()
+                .having(
+                  (e) => e.message,
+                  'message',
+                  'VPN permission has not been granted.',
+                )
+                .having((e) => e, 'is AppFailure', isA<AppFailure>()),
+          ),
+        );
+
+        fakeHost.errorToThrow = PlatformException(
+          code: ' NOT_INSTALLED ',
+          message: 'VPN profile is not installed.',
+        );
+        await expectLater(
+          service.setExit('tokyo-vps'),
+          throwsA(isA<SystemVpnProfileNotInstalledException>()),
+        );
+
+        fakeHost.errorToThrow = PlatformException(
+          code: 'start_failed',
+          message: 'dial timeout',
+        );
+        await expectLater(
+          service.start(cfg),
+          throwsA(
+            isA<AppFailure>().having(
+              (e) => e is SystemVpnProfileNotInstalledException,
+              'isNotInstalled',
+              isFalse,
+            ),
+          ),
+        );
       },
     );
   });

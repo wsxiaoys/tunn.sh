@@ -96,6 +96,7 @@ class ExitNetworkCoordinator {
   String? _idleHoldNode;
   bool _reconciling = false;
   int _intentVersion = 0;
+  int? _vpnInstallAttemptedVersion;
   int _rewriteHostsVersion = 0;
   int _proxyGeneration = 0;
   Future<void>? _ensureProxyFuture;
@@ -549,6 +550,7 @@ class ExitNetworkCoordinator {
   };
 
   Future<String?> _executeInstallVpnProfile(int version) async {
+    _vpnInstallAttemptedVersion = version;
     proxyState.updateState(vpnBusy: true);
     try {
       final result = await _systemVpn!.installProfile();
@@ -559,6 +561,7 @@ class ExitNetworkCoordinator {
           observed: _observed.copyWith(vpnPermissionDenied: true),
         );
         _persistVpnEnabled(false);
+        _restoreSocksProxyOnTabs();
         return null;
       }
       if (result == SystemVpnInstallResult.unavailable) {
@@ -568,6 +571,7 @@ class ExitNetworkCoordinator {
           observed: _observed.copyWith(vpnLastError: msg),
         );
         _persistVpnEnabled(false);
+        _restoreSocksProxyOnTabs();
         return msg;
       }
       proxyState.updateState(
@@ -587,6 +591,7 @@ class ExitNetworkCoordinator {
           observed: _observed.copyWith(vpnLastError: errMsg),
         );
         _persistVpnEnabled(false);
+        _restoreSocksProxyOnTabs();
       }
       return errMsg;
     }
@@ -639,7 +644,11 @@ class ExitNetworkCoordinator {
       if (_disposed) return null;
       if (!snapshot.status.isActive) {
         final errMsg = snapshot.lastError ?? 'System VPN failed to start.';
-        _rollbackVpnDisconnect(version: version, errMsg: errMsg);
+        _rollbackVpnDisconnect(
+          version: version,
+          errMsg: errMsg,
+          profileInstalled: snapshot.profileInstalled,
+        );
         return errMsg;
       }
       if (startTarget != null && startTarget.identityKey.isNotEmpty) {
@@ -654,6 +663,30 @@ class ExitNetworkCoordinator {
         resetRewriteSync: true,
       );
       return null;
+    } on SystemVpnProfileNotInstalledException catch (error) {
+      if (_disposed) return null;
+      if (_intentVersion == version &&
+          _intent.vpnEnabled &&
+          _vpnInstallAttemptedVersion != version) {
+        _vpnInstallAttemptedVersion = version;
+        _cancelIdleHold();
+        _startedVpnTarget = null;
+        _vpnNodesSynced = null;
+        proxyState.updateState(
+          observed: _disconnectedVpnObserved(
+            profileInstalled: false,
+          ).copyWith(vpnLastError: null),
+          vpnStarting: false,
+        );
+        return null;
+      }
+      final errMsg = _formatError(error);
+      _rollbackVpnDisconnect(
+        version: version,
+        errMsg: errMsg,
+        profileInstalled: false,
+      );
+      return errMsg;
     } catch (error) {
       if (_disposed) return null;
       final errMsg = _formatError(error);
@@ -696,17 +729,24 @@ class ExitNetworkCoordinator {
     );
   }
 
-  NetworkObserved _disconnectedVpnObserved({String? lastError}) =>
-      _observed.copyWith(
-        vpnStatus: SystemVpnStatus.disconnected,
-        vpnActiveExit: null,
-        vpnExitStatus: BrowserExitStatus.off,
-        vpnRoutePolicy: '',
-        vpnLastError: lastError ?? _observed.vpnLastError,
-        rewriteHostsSyncedForVpn: false,
-      );
+  NetworkObserved _disconnectedVpnObserved({
+    String? lastError,
+    bool? profileInstalled,
+  }) => _observed.copyWith(
+    vpnProfileInstalled: profileInstalled ?? _observed.vpnProfileInstalled,
+    vpnStatus: SystemVpnStatus.disconnected,
+    vpnActiveExit: null,
+    vpnExitStatus: BrowserExitStatus.off,
+    vpnRoutePolicy: '',
+    vpnLastError: lastError ?? _observed.vpnLastError,
+    rewriteHostsSyncedForVpn: false,
+  );
 
-  void _rollbackVpnDisconnect({required int version, String? errMsg}) {
+  void _rollbackVpnDisconnect({
+    required int version,
+    String? errMsg,
+    bool? profileInstalled,
+  }) {
     _cancelIdleHold();
     _startedVpnTarget = null;
     _vpnNodesSynced = null;
@@ -721,6 +761,7 @@ class ExitNetworkCoordinator {
           : null,
       observed: _disconnectedVpnObserved(
         lastError: currentVersion ? errMsg : null,
+        profileInstalled: profileInstalled,
       ),
       vpnStarting: false,
     );
@@ -758,7 +799,11 @@ class ExitNetworkCoordinator {
       if (_disposed) return null;
       if (!snapshot.status.isActive) {
         final errMsg = snapshot.lastError ?? 'System VPN disconnected.';
-        _rollbackVpnDisconnect(version: version, errMsg: errMsg);
+        _rollbackVpnDisconnect(
+          version: version,
+          errMsg: errMsg,
+          profileInstalled: snapshot.profileInstalled,
+        );
         return errMsg;
       }
       _applyActiveVpnSnapshot(
@@ -1142,8 +1187,7 @@ class ExitNetworkCoordinator {
     }
 
     final nextObserved = _observed.copyWith(
-      vpnProfileInstalled:
-          snapshot.profileInstalled || _observed.vpnProfileInstalled,
+      vpnProfileInstalled: snapshot.profileInstalled,
       vpnStatus: snapshot.status,
       vpnActiveExit: nextActiveExit,
       vpnExitStatus: nextExitStatus,
