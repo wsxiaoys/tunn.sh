@@ -603,6 +603,47 @@ func mutateLocal[T any](s *Local, roomID, lookupKey string, fn func(r *Room, key
 	})
 }
 
+// prepareForeignExpiredPruneLocked checks whether ownerID holds key solely as
+// an expired node (not as a device). If so, it returns owner plus a cloned room
+// with expired nodes pruned and its key-release delta without mutating s.rooms
+// or s.byKey yet. Caller holds s.mu.
+func (s *Local) prepareForeignExpiredPruneLocked(ownerID, key string, now time.Time) (*Room, Room, roomDelta, bool) {
+	owner, ok := s.rooms[ownerID]
+	if !ok {
+		return nil, Room{}, roomDelta{}, false
+	}
+	if _, isDev := owner.DeviceByKey(key); isDev {
+		return nil, Room{}, roomDelta{}, false
+	}
+	n, isNode := owner.NodeByKey(key)
+	if !isNode || !n.Expired(now) {
+		return nil, Room{}, roomDelta{}, false
+	}
+	work := owner.clone()
+	_, delta := work.pruneExpiredNodes(now)
+	if !slices.Contains(delta.release, key) {
+		return nil, Room{}, roomDelta{}, false
+	}
+	return owner, work, delta, true
+}
+
+// commitLocalLocked persists work, swaps it into r, and applies delta to
+// s.byKey. If the disk write fails, r and s.byKey are left untouched. Caller
+// holds s.mu.
+func (s *Local) commitLocalLocked(r *Room, work Room, delta roomDelta) error {
+	if err := s.saveLocked(&work); err != nil {
+		return err
+	}
+	*r = work
+	for _, k := range delta.release {
+		delete(s.byKey, k)
+	}
+	for _, k := range delta.claim {
+		s.byKey[k] = r.ID
+	}
+	return nil
+}
+
 func mutateLocalWithPrune[T any](s *Local, roomID, lookupKey string, fn func(r *Room, keyOwner string, pruned []Node) (T, roomDelta, error)) (T, error) {
 	var zero T
 	s.mu.Lock()
@@ -611,12 +652,24 @@ func mutateLocalWithPrune[T any](s *Local, roomID, lookupKey string, fn func(r *
 	if !ok {
 		return zero, ErrNoRoom
 	}
+	now := time.Now()
 	keyOwner := ""
+	var foreignOwner *Room
+	var foreignWork Room
+	var foreignDelta roomDelta
 	if lookupKey != "" {
 		keyOwner = s.byKey[lookupKey]
+		if keyOwner != "" && keyOwner != roomID {
+			if owner, fWork, fDelta, canRelease := s.prepareForeignExpiredPruneLocked(keyOwner, lookupKey, now); canRelease {
+				foreignOwner = owner
+				foreignWork = fWork
+				foreignDelta = fDelta
+				keyOwner = ""
+			}
+		}
 	}
 	work := r.clone()
-	pruned, pruneDelta := work.pruneExpiredNodes(time.Now())
+	pruned, pruneDelta := work.pruneExpiredNodes(now)
 	if lookupKey != "" && slices.Contains(pruneDelta.release, lookupKey) {
 		keyOwner = ""
 	}
@@ -628,15 +681,13 @@ func mutateLocalWithPrune[T any](s *Local, roomID, lookupKey string, fn func(r *
 	if !delta.changed {
 		return out, nil
 	}
-	if err := s.saveLocked(&work); err != nil {
+	if foreignOwner != nil {
+		if err := s.commitLocalLocked(foreignOwner, foreignWork, foreignDelta); err != nil {
+			return zero, err
+		}
+	}
+	if err := s.commitLocalLocked(r, work, delta); err != nil {
 		return zero, err
-	}
-	*r = work
-	for _, k := range delta.release {
-		delete(s.byKey, k)
-	}
-	for _, k := range delta.claim {
-		s.byKey[k] = r.ID
 	}
 	return out, nil
 }
@@ -669,8 +720,18 @@ func (s *Local) CreateRoomWithName(keyLine, deviceName string) (Room, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.byKey[key]; ok {
-		return Room{}, ErrRoomCreated
+	now := time.Now()
+	var foreignOwner *Room
+	var foreignWork Room
+	var foreignDelta roomDelta
+	if ownerID, ok := s.byKey[key]; ok {
+		owner, fWork, fDelta, canRelease := s.prepareForeignExpiredPruneLocked(ownerID, key, now)
+		if !canRelease {
+			return Room{}, ErrRoomCreated
+		}
+		foreignOwner = owner
+		foreignWork = fWork
+		foreignDelta = fDelta
 	}
 	var id string
 	for range maxRoomIDAttempts {
@@ -687,14 +748,17 @@ func (s *Local) CreateRoomWithName(keyLine, deviceName string) (Room, error) {
 	if id == "" {
 		return Room{}, fmt.Errorf("store: could not allocate unique room id after %d attempts", maxRoomIDAttempts)
 	}
-	r := newRoom(id, key, KeyComment(keyLine), deviceName, time.Now().UTC())
-	s.rooms[id] = &r
-	s.byKey[key] = id
+	if foreignOwner != nil {
+		if err := s.commitLocalLocked(foreignOwner, foreignWork, foreignDelta); err != nil {
+			return Room{}, err
+		}
+	}
+	r := newRoom(id, key, KeyComment(keyLine), deviceName, now.UTC())
 	if err := s.saveLocked(&r); err != nil {
-		delete(s.rooms, id)
-		delete(s.byKey, key)
 		return Room{}, err
 	}
+	s.rooms[id] = &r
+	s.byKey[key] = id
 	return r.clone(), nil
 }
 

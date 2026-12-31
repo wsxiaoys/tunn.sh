@@ -725,3 +725,140 @@ func TestCacheExpiryFilteringAndNoRedisHammer(t *testing.T) {
 		t.Fatal("tunn:key:<ephKey> not deleted after PruneExpiredNodes")
 	}
 }
+
+func TestCacheForeignExpiredNodePruneCoherence(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
+
+	var clockMu sync.Mutex
+	now := time.Now().UTC()
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	a.Redis.now, a.now = clock, clock
+	b.Redis.now, b.now = clock, clock
+
+	adminA, adminB := newKey(t), newKey(t)
+	kCreate, kMove, kDual := newKey(t), newKey(t), newKey(t)
+
+	roomA, err := a.CreateRoom(adminA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roomB, err := a.CreateRoom(adminB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddDevice(roomA.ID, kDual, "dual-dev"); err != nil {
+		t.Fatal(err)
+	}
+	exp := now.Add(time.Minute)
+	if _, err := a.EnrollNode(roomA.ID, kCreate, EnrollNodeOptions{Name: "ci-create", ExpiresAt: &exp}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.EnrollNode(roomA.ID, kDual, EnrollNodeOptions{Name: "dual-dev", ExpiresAt: &exp}); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		b.deliver(t)
+	}
+	// Warm edge B cache for both rooms before expiry.
+	if _, ok, err := b.Lookup(kCreate); err != nil || !ok {
+		t.Fatalf("B warm Lookup(kCreate): ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := b.Lookup(adminB); err != nil || !ok {
+		t.Fatalf("B warm Lookup(adminB): ok=%v err=%v", ok, err)
+	}
+	rAPreRev := b.cached(roomA.ID)
+
+	// Advance past expiry.
+	clockMu.Lock()
+	now = exp.Add(time.Second)
+	clockMu.Unlock()
+
+	// 1. CreateRoomWithName on edge A prunes room A through commitRoom, updating edge A cache
+	// and publishing room.changed for room A and the new room C to edge B.
+	roomC, err := a.CreateRoomWithName(kCreate, "fresh")
+	if err != nil {
+		t.Fatalf("A CreateRoomWithName(expired): %v", err)
+	}
+	if res, ok, err := a.Lookup(kCreate); err != nil || !ok || res.Room.ID != roomC.ID || !res.IsDevice() {
+		t.Fatalf("A Lookup(kCreate) = (%+v, %v, %v)", res, ok, err)
+	}
+	if a.cached(roomA.ID) != rAPreRev+1 {
+		t.Fatalf("A cached rev(roomA) = %d, want %d", a.cached(roomA.ID), rAPreRev+1)
+	}
+
+	ev1 := b.deliver(t)
+	ev2 := b.deliver(t)
+	if ev1.Room != roomA.ID || ev1.Rev != rAPreRev+1 {
+		t.Fatalf("B event 1 = %+v, want roomA rev %d", ev1, rAPreRev+1)
+	}
+	if ev2.Room != roomC.ID || ev2.Rev != 1 {
+		t.Fatalf("B event 2 = %+v, want roomC rev 1", ev2)
+	}
+	if res, ok, err := b.Lookup(kCreate); err != nil || !ok || res.Room.ID != roomC.ID || !res.IsDevice() {
+		t.Fatalf("B Lookup(kCreate) = (%+v, %v, %v)", res, ok, err)
+	}
+	if rA, ok, err := b.Room(roomA.ID); err != nil || !ok || rA.Rev != rAPreRev+1 {
+		t.Fatalf("B Room(roomA) = (rev=%d, %v, %v), want rev %d", rA.Rev, ok, err, rAPreRev+1)
+	}
+
+	// 2. Dual-role key in room A remains protected across both edges.
+	if _, err := a.CreateRoomWithName(kDual, "steal"); !errors.Is(err, ErrRoomCreated) {
+		t.Fatalf("A CreateRoomWithName(dual) = %v, want ErrRoomCreated", err)
+	}
+	if _, err := a.AddNode(roomB.ID, kDual, "steal"); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("A AddNode(dual) = %v, want ErrKeyTaken", err)
+	}
+	if res, ok, err := a.Lookup(kDual); err != nil || !ok || res.Room.ID != roomA.ID || !res.IsDevice() {
+		t.Fatalf("A Lookup(kDual) = (%+v, %v, %v)", res, ok, err)
+	}
+	if res, ok, err := b.Lookup(kDual); err != nil || !ok || res.Room.ID != roomA.ID || !res.IsDevice() {
+		t.Fatalf("B Lookup(kDual) = (%+v, %v, %v)", res, ok, err)
+	}
+
+	// 3. Cross-room EnrollNode from room A into room B prunes room A and stays coherent across edges.
+	exp2 := clock().Add(time.Minute)
+	if _, err := a.EnrollNode(roomA.ID, kMove, EnrollNodeOptions{Name: "ci-move", ExpiresAt: &exp2}); err != nil {
+		t.Fatal(err)
+	}
+	b.deliver(t)
+	if _, ok, err := b.Lookup(kMove); err != nil || !ok {
+		t.Fatalf("B warm Lookup(kMove): ok=%v err=%v", ok, err)
+	}
+	rAMovePreRev := b.cached(roomA.ID)
+	rBMovePreRev := b.cached(roomB.ID)
+
+	clockMu.Lock()
+	now = exp2.Add(time.Second)
+	clockMu.Unlock()
+
+	if _, err := a.EnrollNode(roomB.ID, kMove, EnrollNodeOptions{Name: "moved-ci"}); err != nil {
+		t.Fatalf("A EnrollNode(roomB, expired in roomA): %v", err)
+	}
+	if res, ok, err := a.Lookup(kMove); err != nil || !ok || res.Room.ID != roomB.ID || !res.IsNode() || res.Node.Name != "moved-ci" {
+		t.Fatalf("A Lookup(kMove) = (%+v, %v, %v)", res, ok, err)
+	}
+	if a.cached(roomA.ID) != rAMovePreRev+1 {
+		t.Fatalf("A cached rev(roomA) after move = %d, want %d", a.cached(roomA.ID), rAMovePreRev+1)
+	}
+
+	evA := b.deliver(t)
+	evB := b.deliver(t)
+	if evA.Room != roomA.ID || evA.Rev != rAMovePreRev+1 {
+		t.Fatalf("B move event 1 = %+v, want roomA rev %d", evA, rAMovePreRev+1)
+	}
+	if evB.Room != roomB.ID || evB.Rev != rBMovePreRev+1 {
+		t.Fatalf("B move event 2 = %+v, want roomB rev %d", evB, rBMovePreRev+1)
+	}
+	if res, ok, err := b.Lookup(kMove); err != nil || !ok || res.Room.ID != roomB.ID || !res.IsNode() || res.Node.Name != "moved-ci" {
+		t.Fatalf("B Lookup(kMove) = (%+v, %v, %v)", res, ok, err)
+	}
+	if rA, ok, err := b.Room(roomA.ID); err != nil || !ok || rA.Rev != rAMovePreRev+1 {
+		t.Fatalf("B Room(roomA) after move = (rev=%d, %v, %v), want rev %d", rA.Rev, ok, err, rAMovePreRev+1)
+	}
+}
