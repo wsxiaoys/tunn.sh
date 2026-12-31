@@ -126,16 +126,23 @@ func TestExitSimDirectDegradeHotSwapAndRecover(t *testing.T) {
 	stableTicker.Stop()
 	stableTimer.Stop()
 
+	// Drain any in-flight client teardown datagrams (CONNECTION_CLOSE /
+	// GeneveUnbind) to the retiring AMP-1 leg before resetting stats, then
+	// assert client traffic flows strictly over direct-wan (not AMP-1).
+	// Use clientStatsTo rather than wan.StatsTo so server-side QUIC PTO probes
+	// from exit-a (which can occur if GeneveUnbind overtakes CONNECTION_CLOSE
+	// at AMP-1) do not masquerade as client traffic.
 	stopPump()
+	sim.waitClientQuietTo(sim.amp1.EP.PublicAddr(), 100*time.Millisecond)
 	sim.wan.ResetStats()
 	if err := sim.echoTCP(ctx, "direct-recovered"); err != nil {
 		t.Fatalf("echoTCP after direct recovery: %v", err)
 	}
-	if st := sim.wan.StatsTo(sim.exitA.EP.PublicAddr()); st.DeliveredPackets == 0 {
-		t.Fatalf("expected direct traffic to exit-a after recovery, got %+v", st)
+	if st := sim.clientStatsTo(sim.exitA.EP.PublicAddr()); st.DeliveredPackets == 0 {
+		t.Fatalf("expected client direct traffic to exit-a after recovery, got %+v", st)
 	}
-	if st := sim.wan.StatsTo(sim.amp1.EP.PublicAddr()); st.DeliveredPackets != 0 {
-		t.Fatalf("expected zero AMP-1 traffic after direct recovery, got %+v", st)
+	if st := sim.clientStatsTo(sim.amp1.EP.PublicAddr()); st.DeliveredPackets != 0 {
+		t.Fatalf("expected zero client AMP-1 traffic after direct recovery, got %+v", st)
 	}
 	if directIP := sim.exitA.EP.PublicAddr().Addr(); sim.hasBypassIP(directIP) {
 		t.Fatalf("active direct exit-a IP %v was erroneously reported via OnBypassIP (all=%v)", directIP, sim.bypassIPList())
@@ -210,17 +217,7 @@ func TestExitSimAMPLateralSwitchAndExclude(t *testing.T) {
 	// delayed in-flight CONNECTION_CLOSE packets (150ms latency) on the
 	// retiring AMP-1 leg stop arriving for a quiet window before resetting stats.
 	stopPump()
-	lastAmp1Pkts := sim.clientStatsTo(sim.amp1.EP.PublicAddr()).DeliveredPackets
-	quietSince := time.Now()
-	simutil.WaitUntil(t, 3*time.Second, "retiring AMP-1 in-flight packets to drain", func() bool {
-		cur := sim.clientStatsTo(sim.amp1.EP.PublicAddr()).DeliveredPackets
-		if cur != lastAmp1Pkts {
-			lastAmp1Pkts = cur
-			quietSince = time.Now()
-			return false
-		}
-		return time.Since(quietSince) >= 250*time.Millisecond
-	})
+	sim.waitClientQuietTo(sim.amp1.EP.PublicAddr(), 250*time.Millisecond)
 	sim.wan.ResetStats()
 	if err := sim.echoTCP(ctx, "on-amp2-tcp"); err != nil {
 		t.Fatalf("echoTCP on AMP-2: %v", err)

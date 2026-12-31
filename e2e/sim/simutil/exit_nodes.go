@@ -417,6 +417,7 @@ func StartExitTrafficPumper(ctx context.Context, client *exit.Client, targetIP n
 					u = nil
 				}
 				if u == nil {
+					remoteBefore := client.RemoteIP()
 					dctx, dcancel := context.WithTimeout(pctx, 500*time.Millisecond)
 					sess, err := client.OpenUDP(dctx)
 					dcancel()
@@ -424,7 +425,10 @@ func StartExitTrafficPumper(ctx context.Context, client *exit.Client, targetIP n
 						continue
 					}
 					u = sess
-					uRemoteIP = client.RemoteIP()
+					uRemoteIP = remoteBefore
+					if !uRemoteIP.IsValid() {
+						uRemoteIP = client.RemoteIP()
+					}
 					// Drain replies in background so UDP buffers never stall.
 					go func(us exit.ExitUDPSession) {
 						for {
