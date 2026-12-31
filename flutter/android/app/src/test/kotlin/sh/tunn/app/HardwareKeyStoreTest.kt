@@ -81,6 +81,7 @@ class HardwareKeyStoreTest {
         var ecdhCryptoExecutions = 0
         var signError: Throwable? = null
         var ecdhError: Throwable? = null
+        var signSignatureOverride: ByteArray? = null
         var ecdhSharedSecretOverride: ByteArray? = null
 
         fun putStoredKey(alias: String, securityLevel: Int): ByteArray {
@@ -127,6 +128,7 @@ class HardwareKeyStoreTest {
             val entry = entries[alias] ?: return null
             validateSecurityLevel(entry.securityLevel)
             signCryptoExecutions += 1
+            signSignatureOverride?.let { return it.copyOf() }
             val sig = Signature.getInstance("SHA256withECDSA")
             sig.initSign(entry.keyPair.private)
             sig.update(payload)
@@ -208,57 +210,6 @@ class HardwareKeyStoreTest {
                 fail("Expected invalid_key_id for '${bad.take(16)}'")
             } catch (e: HardwareKeyStoreException) {
                 assertEquals(HardwareKeyStoreException.CODE_INVALID_KEY_ID, e.code)
-            }
-        }
-    }
-
-    // MARK: - ASN.1 DER ECDSA Signature Encoding & Validation
-
-    @Test
-    fun derSignatureEncodeParseAndCanonicalizeRoundTrip() {
-        // High-bit set (needs 0x00 DER prefix) + leading zeros (trimmed in DER).
-        val r = ByteArray(32) { 0x11 }.apply { this[0] = 0x80.toByte() }
-        val s = ByteArray(32).apply {
-            this[30] = 0x01
-            this[31] = 0x23
-        }
-
-        val der = HardwareKeyStore.encodeECDSAP256SignatureDER(r, s)
-        val (parsedR, parsedS) = HardwareKeyStore.parseECDSAP256SignatureDER(der)
-        assertArrayEquals(r, parsedR)
-        assertArrayEquals(s, parsedS)
-
-        val canonical = HardwareKeyStore.canonicalizeECDSAP256SignatureDER(der)
-        assertArrayEquals(der, canonical)
-    }
-
-    @Test
-    fun derSignatureRejectsMalformedAndNonCanonicalInputs() {
-        val validR = ByteArray(32).apply { this[31] = 0x01 }
-        val validS = ByteArray(32).apply { this[31] = 0x02 }
-        val validDer = HardwareKeyStore.encodeECDSAP256SignatureDER(validR, validS)
-
-        val invalidDers = listOf(
-            ByteArray(0), // empty
-            ByteArray(129) { 0x30 }, // exceeds max
-            validDer + byteArrayOf(0x00), // trailing byte
-            byteArrayOf(0x31, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02), // wrong SEQUENCE tag
-            byteArrayOf(0x30, 0x81.toByte(), 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02), // long-form len
-            byteArrayOf(0x30, 0x06, 0x02, 0x01, 0x80.toByte(), 0x02, 0x01, 0x02), // negative r
-            byteArrayOf(0x30, 0x07, 0x02, 0x02, 0x00, 0x7f, 0x02, 0x01, 0x02), // non-minimal leading zero
-            byteArrayOf(0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x02), // r == 0
-            // r == N (curve order)
-            byteArrayOf(0x30, 0x26, 0x02, 0x21, 0x00) +
-                HardwareKeyStore.P256_GROUP_ORDER_BYTES +
-                byteArrayOf(0x02, 0x01, 0x01),
-        )
-
-        for ((idx, bad) in invalidDers.withIndex()) {
-            try {
-                HardwareKeyStore.parseECDSAP256SignatureDER(bad)
-                fail("Expected invalid_signature for DER case $idx")
-            } catch (e: HardwareKeyStoreException) {
-                assertEquals("case $idx", HardwareKeyStoreException.CODE_INVALID_SIGNATURE, e.code)
             }
         }
     }
@@ -475,6 +426,22 @@ class HardwareKeyStoreTest {
             assertEquals(HardwareKeyStoreException.CODE_CRYPTO_ERROR, e.code)
         }
         fake.ecdhError = null
+
+        // Empty or oversized raw DER signatures are rejected fail-closed in both HardwareKeyStore and JNI callback.
+        for (badSig in listOf(
+            ByteArray(0),
+            ByteArray(HardwareKeyStore.P256_MAX_DER_SIGNATURE_BYTE_LENGTH + 1) { 0x30 },
+        )) {
+            fake.signSignatureOverride = badSig
+            try {
+                HardwareKeyStore.signHardwareKey("single-load", payload)
+                fail("Expected invalid_signature for signature length ${badSig.size}")
+            } catch (e: HardwareKeyStoreException) {
+                assertEquals(HardwareKeyStoreException.CODE_INVALID_SIGNATURE, e.code)
+            }
+            assertNull(TunnHardwareLibtunnCallbacks.callback.sign("single-load", payload))
+        }
+        fake.signSignatureOverride = null
 
         // All-zero ECDH shared secret is rejected fail-closed in both HardwareKeyStore and JNI callback.
         fake.ecdhSharedSecretOverride = ByteArray(HardwareKeyStore.P256_SHARED_SECRET_BYTE_LENGTH)

@@ -93,17 +93,16 @@ enum TunnHardwareLibtunnCallbacks {
     }
 
     do {
-      let rawSig = try signHandler(keyId, payload)
-      let canonicalDER = try HardwareKeyStore.canonicalizeECDSAP256SignatureDER(rawSig)
-      guard !canonicalDER.isEmpty, size_t(canonicalDER.count) <= outSigCap else {
+      let sig = try signHandler(keyId, payload)
+      guard !sig.isEmpty, size_t(sig.count) <= outSigCap else {
         return -1
       }
-      canonicalDER.withUnsafeBytes { src in
+      sig.withUnsafeBytes { src in
         if let base = src.baseAddress {
-          memcpy(outSigPtr, base, canonicalDER.count)
+          memcpy(outSigPtr, base, sig.count)
         }
       }
-      outSigLenPtr.pointee = size_t(canonicalDER.count)
+      outSigLenPtr.pointee = size_t(sig.count)
       return 0
     } catch {
       outSigLenPtr.pointee = 0

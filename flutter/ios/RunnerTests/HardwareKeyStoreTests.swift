@@ -197,59 +197,6 @@ final class HardwareKeyStoreTests: XCTestCase {
     )
   }
 
-  // MARK: - ECDSA P-256 DER Canonicalization & Validation
-
-  func testECDSASignatureDERCanonicalizationAndRoundTrip() throws {
-    // 1. Real CryptoKit signatures verify after DER canonicalization.
-    let key = P256.Signing.PrivateKey()
-    let message = Data("tunn-hardware-key-sign-test".utf8)
-    for _ in 0..<8 {
-      let sig = try key.signature(for: message)
-      let der = sig.derRepresentation
-      let canonical = try HardwareKeyStore.canonicalizeECDSAP256SignatureDER(der)
-      XCTAssertEqual(canonical, der)
-
-      let parsedSig = try P256.Signing.ECDSASignature(derRepresentation: canonical)
-      XCTAssertTrue(key.publicKey.isValidSignature(parsedSig, for: message))
-    }
-
-    // 2. High-bit (0x80+) r and leading-zero s edge case.
-    var highBitR = [UInt8](repeating: 0x11, count: 32)
-    highBitR[0] = 0x8F
-    var leadingZeroS = [UInt8](repeating: 0x22, count: 32)
-    leadingZeroS[0] = 0x00
-    leadingZeroS[1] = 0x00
-    leadingZeroS[2] = 0x7A
-
-    let derEdge = try HardwareKeyStore.encodeECDSAP256SignatureDER(
-      r: Data(highBitR),
-      s: Data(leadingZeroS)
-    )
-    // r must have 0x00 prefix (33 bytes), s must strip the 2 leading zeros (30 bytes).
-    let (parsedR, parsedS) = try HardwareKeyStore.parseECDSAP256SignatureDER(derEdge)
-    XCTAssertEqual(parsedR, Data(highBitR))
-    XCTAssertEqual(parsedS, Data(leadingZeroS))
-  }
-
-  func testECDSASignatureDERRejectsMalformedAndOutOfRangeInputs() {
-    // Empty & truncated.
-    XCTAssertThrowsError(try HardwareKeyStore.parseECDSAP256SignatureDER(Data()))
-    XCTAssertThrowsError(try HardwareKeyStore.parseECDSAP256SignatureDER(Data([0x30, 0x06, 0x02, 0x01, 0x01])))
-    // Trailing garbage byte.
-    XCTAssertThrowsError(try HardwareKeyStore.parseECDSAP256SignatureDER(Data([0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01, 0xFF])))
-    // Negative integer (high bit set without 0x00 prefix).
-    XCTAssertThrowsError(try HardwareKeyStore.parseECDSAP256SignatureDER(Data([0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x01])))
-    // Non-canonical leading zero (next byte < 0x80).
-    XCTAssertThrowsError(try HardwareKeyStore.parseECDSAP256SignatureDER(Data([0x30, 0x07, 0x02, 0x02, 0x00, 0x7F, 0x02, 0x01, 0x01])))
-    // Zero r.
-    XCTAssertThrowsError(try HardwareKeyStore.parseECDSAP256SignatureDER(Data([0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x01])))
-    // r == N (curve order).
-    let orderData = Data(HardwareKeyStore.p256GroupOrderBytes)
-    let oneData = Data([UInt8](repeating: 0, count: 31) + [1])
-    XCTAssertThrowsError(try HardwareKeyStore.encodeECDSAP256SignatureDER(r: orderData, s: oneData))
-    XCTAssertThrowsError(try HardwareKeyStore.encodeECDSAP256SignatureDER(r: oneData, s: orderData))
-  }
-
   // MARK: - Key ID Validation & Fail-Closed Entitlements
 
   func testKeyIdValidation() throws {
