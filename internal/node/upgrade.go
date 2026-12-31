@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,7 +12,10 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
@@ -579,7 +583,7 @@ func reapChildren(timeout time.Duration) {
 	live := append([]*trackedChild(nil), children.list...)
 	children.mu.Unlock()
 	for _, tc := range live {
-		_ = killRelayProcessGroup(tc.cmd)
+		_ = killProcessGroup(tc.cmd)
 		select {
 		case <-tc.done:
 		case <-time.After(timeout):
@@ -686,20 +690,108 @@ func replaceClientFile(h *nodeHooks, src, dst string) error {
 	return selfupdate.ReplaceFileWith(src, dst, h.rename())
 }
 
-func downloadCommand(cfg Config) []string {
-	sshCmd := effectiveSSH(cfg)
+type sshDownloadStream struct {
+	r      io.Reader
+	client *ssh.Client
+	sess   *ssh.Session
+	stderr *bytes.Buffer
+	stop   func() bool
+	eof    atomic.Bool
+	once   sync.Once
+	err    error
+}
+
+func (s *sshDownloadStream) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if errors.Is(err, io.EOF) {
+		s.eof.Store(true)
+	}
+	return n, err
+}
+
+func (s *sshDownloadStream) Close() error {
+	s.once.Do(func() {
+		hitEOF := s.eof.Load()
+		if !hitEOF {
+			_ = s.sess.Close()
+			_ = s.client.Close()
+		}
+		waitErr := s.sess.Wait()
+		_ = s.sess.Close()
+		_ = s.client.Close()
+		s.stop()
+		if waitErr != nil && hitEOF {
+			if msg := strings.TrimSpace(s.stderr.String()); msg != "" {
+				s.err = fmt.Errorf("%v: %s", waitErr, msg)
+			} else {
+				s.err = waitErr
+			}
+		}
+	})
+	return s.err
+}
+
+func downloadSelfStream(ctx context.Context, cfg Config) (io.ReadCloser, error) {
+	var hostSigner ssh.Signer
+	if useHostKeyActive(cfg) {
+		priv, err := loadOrCreateHostKey(cfg.DataDir)
+		if err != nil {
+			return nil, fmt.Errorf("download host key: %w", err)
+		}
+		sg, err := ssh.NewSignerFromKey(priv)
+		if err != nil {
+			return nil, fmt.Errorf("download host key signer: %w", err)
+		}
+		hostSigner = sg
+	}
 	fallback := cfg.sshFallback || (cfg.hooks.ssh443Policy(cfg.DataDir) == "always" && ssh443Applies(cfg))
-	return append([]string{sshCmd[0]}, sshDialArgs(cfg, fallback,
-		[]string{"-o", "ConnectTimeout=10", "-o", "BatchMode=yes"},
-		[]string{"download", runtime.GOOS + "/" + runtime.GOARCH},
-	)...)
+	dialOpts := nodeRelayDialOptions(cfg, hostSigner, fallback, 10*time.Second, false)
+	client, _, err := cfg.hooks.dial()(ctx, dialOpts)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
+	sess, err := client.NewSession()
+	if err != nil {
+		stop()
+		_ = client.Close()
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	sess.Stderr = &stderr
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		stop()
+		_ = sess.Close()
+		_ = client.Close()
+		return nil, err
+	}
+	if err := sess.Start("download " + runtime.GOOS + "/" + runtime.GOARCH); err != nil {
+		stop()
+		_ = sess.Close()
+		_ = client.Close()
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
+		}
+		return nil, err
+	}
+	return &sshDownloadStream{
+		r:      stdout,
+		client: client,
+		sess:   sess,
+		stderr: &stderr,
+		stop:   stop,
+	}, nil
 }
 
 // downloadSelf fetches the client binary (over HTTPS when cfg.downloadURL is
-// set, else via `ssh <server> download <platform>`) into a unique temp file in
-// cfg.CacheDir, verifies its sha256 equals want, chmods it 0755, runs the
-// `tmp version` pre-flight check, and only then replaces <cache>/tunn. On any
-// failure it removes the temp file and leaves the existing binary untouched.
+// set, else in-process over SSH `download <platform>` via DialRelaySSH) into a
+// unique temp file in cfg.CacheDir, verifies its sha256 equals want, chmods it
+// 0755, runs the `tmp version` pre-flight check, and only then replaces
+// <cache>/tunn. On any failure it removes the temp file and leaves the existing
+// binary untouched.
 func downloadSelf(ctx context.Context, cfg Config, want string) error {
 	dlCfg := selfupdate.DownloadConfig{
 		CacheDir:  cfg.CacheDir,
@@ -712,7 +804,9 @@ func downloadSelf(ctx context.Context, cfg Config, want string) error {
 	if cfg.downloadURL != "" {
 		dlCfg.URL = cfg.downloadURL
 	} else {
-		dlCfg.Command = downloadCommand(cfg)
+		dlCfg.DownloadStream = func(dctx context.Context) (io.ReadCloser, error) {
+			return downloadSelfStream(dctx, cfg)
+		}
 	}
 	return selfupdate.Download(ctx, dlCfg)
 }

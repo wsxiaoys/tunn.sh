@@ -1,10 +1,12 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -932,3 +934,87 @@ func TestCleanupStaleBackups(t *testing.T) {
 		}
 	}
 }
+
+func TestDownloadStream(t *testing.T) {
+	oldPrefix := AllowedURLPrefix
+	AllowedURLPrefix = ""
+	t.Cleanup(func() { AllowedURLPrefix = oldPrefix })
+
+	t.Run("success_replaces_binary", func(t *testing.T) {
+		dir := t.TempDir()
+		dst := filepath.Join(dir, BinaryName())
+		if err := os.WriteFile(dst, []byte("OLD"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := []byte("NEW-INPROCESS-BINARY")
+		sum := sha256.Sum256(body)
+		wantSHA := hex.EncodeToString(sum[:])
+
+		err := Download(context.Background(), DownloadConfig{
+			CacheDir: dir,
+			WantSHA:  wantSHA,
+			DownloadStream: func(context.Context) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(body)), nil
+			},
+			Preflight: func(context.Context, string) error { return nil },
+		})
+		if err != nil {
+			t.Fatalf("Download(DownloadStream) = %v", err)
+		}
+		got, err := os.ReadFile(dst)
+		if err != nil || !bytes.Equal(got, body) {
+			t.Fatalf("dst = %q (err=%v), want %q", got, err, body)
+		}
+	})
+
+	t.Run("close_error_aborts_and_preserves_old_binary", func(t *testing.T) {
+		dir := t.TempDir()
+		dst := filepath.Join(dir, BinaryName())
+		if err := os.WriteFile(dst, []byte("OLD"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := []byte("PARTIAL")
+		sum := sha256.Sum256(body)
+		wantSHA := hex.EncodeToString(sum[:])
+
+		err := Download(context.Background(), DownloadConfig{
+			CacheDir: dir,
+			WantSHA:  wantSHA,
+			DownloadStream: func(context.Context) (io.ReadCloser, error) {
+				return &errCloseReader{r: bytes.NewReader(body), err: errors.New("remote exit 1")}, nil
+			},
+			Preflight: func(context.Context, string) error { return nil },
+		})
+		if err == nil || !strings.Contains(err.Error(), "remote exit 1") {
+			t.Fatalf("err = %v, want remote exit 1", err)
+		}
+		got, _ := os.ReadFile(dst)
+		if string(got) != "OLD" {
+			t.Fatalf("dst = %q, want OLD untouched", got)
+		}
+	})
+
+	t.Run("allowed_prefix_refuses_download_stream_without_url", func(t *testing.T) {
+		AllowedURLPrefix = DefaultAllowedURLPrefix
+		t.Cleanup(func() { AllowedURLPrefix = "" })
+		err := Download(context.Background(), DownloadConfig{
+			CacheDir: t.TempDir(),
+			WantSHA:  "deadbeef",
+			DownloadStream: func(context.Context) (io.ReadCloser, error) {
+				t.Fatal("DownloadStream must not be called when AllowedURLPrefix requires URL")
+				return nil, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "refusing download without URL") {
+			t.Fatalf("err = %v, want refusing download without URL", err)
+		}
+	})
+}
+
+type errCloseReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errCloseReader) Read(p []byte) (int, error) { return e.r.Read(p) }
+func (e *errCloseReader) Close() error               { return e.err }

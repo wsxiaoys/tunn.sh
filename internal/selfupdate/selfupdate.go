@@ -342,7 +342,13 @@ type DownloadConfig struct {
 	// When nil, a default client with a 5-minute timeout and redirect policy
 	// (up to 10 redirects, http/https only, no https->http downgrade) is used.
 	HTTPClient *http.Client
-	// Command is the full argv used to stream the binary to stdout when URL is empty.
+	// DownloadStream, when non-nil and URL is empty, opens an in-process byte
+	// stream for the binary instead of spawning Command. The returned
+	// ReadCloser is copied to the temp file and closed before SHA-256
+	// verification; any close error aborts the download.
+	DownloadStream func(ctx context.Context) (io.ReadCloser, error)
+	// Command is the full argv used to stream the binary to stdout when URL and
+	// DownloadStream are empty.
 	Command []string
 	// CacheDir holds both the temporary download file and the final "tunn" binary.
 	CacheDir string
@@ -427,7 +433,7 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 	if AllowedURLPrefix != "" && cfg.URL == "" {
 		return fmt.Errorf("selfupdate: refusing download without URL under allowed prefix %q", AllowedURLPrefix)
 	}
-	if cfg.URL == "" && len(cfg.Command) == 0 {
+	if cfg.URL == "" && cfg.DownloadStream == nil && len(cfg.Command) == 0 {
 		return errors.New("selfupdate: empty download command")
 	}
 	if cfg.URL != "" {
@@ -455,6 +461,25 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 	var dlErr error
 	if cfg.URL != "" {
 		dlErr = downloadHTTP(ctx, cfg.URL, cfg.HTTPClient, f)
+		if cerr := f.Close(); dlErr == nil {
+			dlErr = cerr
+		}
+	} else if cfg.DownloadStream != nil {
+		rc, serr := cfg.DownloadStream(ctx)
+		if serr != nil {
+			dlErr = serr
+		} else {
+			limit := maxDownloadBytes
+			n, copyErr := io.Copy(f, io.LimitReader(rc, limit+1))
+			closeErr := rc.Close()
+			if copyErr != nil {
+				dlErr = copyErr
+			} else if n > limit {
+				dlErr = fmt.Errorf("selfupdate: download exceeds %d bytes", limit)
+			} else if closeErr != nil {
+				dlErr = closeErr
+			}
+		}
 		if cerr := f.Close(); dlErr == nil {
 			dlErr = cerr
 		}

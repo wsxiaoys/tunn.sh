@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +17,7 @@ import (
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/x/link/listener"
 )
 
@@ -35,9 +35,9 @@ func TestSSH443Mode(t *testing.T) {
 		{"TRUE", "always"},
 		{"garbage", "auto"},
 	} {
-		t.Setenv(ssh443Env, tc.val)
-		if got := ssh443Mode(""); got != tc.want {
-			t.Errorf("ssh443Mode(%q) = %q, want %q", tc.val, got, tc.want)
+		t.Setenv(ssh443.SSH443Env, tc.val)
+		if got := ssh443.SSH443ModeForDir(""); got != tc.want {
+			t.Errorf("ssh443.SSH443ModeForDir(%q) = %q, want %q", tc.val, got, tc.want)
 		}
 	}
 }
@@ -45,8 +45,8 @@ func TestSSH443Mode(t *testing.T) {
 // The fallback applies to a default-port relay, is disabled by "off", and is
 // enabled for any relay when an explicit endpoint is configured.
 func TestSSH443Applies(t *testing.T) {
-	t.Setenv(ssh443Env, "auto")
-	t.Setenv(ssh443URLEnv, "")
+	t.Setenv(ssh443.SSH443Env, "auto")
+	t.Setenv(ssh443.SSH443URLEnv, "")
 	if !ssh443Applies(Config{Server: "tunn.sh"}) {
 		t.Error("default-port relay should allow the fallback")
 	}
@@ -57,115 +57,48 @@ func TestSSH443Applies(t *testing.T) {
 		t.Error("a custom-port relay should not fall back to tunn.sh:443")
 	}
 
-	t.Setenv(ssh443URLEnv, "ws://127.0.0.1:8080")
+	t.Setenv(ssh443.SSH443URLEnv, "ws://127.0.0.1:8080")
 	if !ssh443Applies(Config{Server: "127.0.0.1:2222"}) {
 		t.Error("an explicit endpoint should allow the fallback on any relay")
 	}
 
-	t.Setenv(ssh443Env, "off")
+	t.Setenv(ssh443.SSH443Env, "off")
 	if ssh443Applies(Config{Server: "tunn.sh"}) {
 		t.Error("\"off\" must disable the fallback")
 	}
 }
 
-// The :443 URL defaults to the relay host on 443 and honors the override.
-func TestSSH443URL(t *testing.T) {
-	t.Setenv(ssh443URLEnv, "")
-	if got := ssh443URL(Config{Server: "tunn.sh:22"}); got != "wss://tunn.sh:443" {
-		t.Errorf("ssh443URL = %q, want wss://tunn.sh:443", got)
-	}
-	t.Setenv(ssh443URLEnv, "wss://relay.example:8443")
-	if got := ssh443URL(Config{Server: "tunn.sh"}); got != "wss://relay.example:8443" {
-		t.Errorf("ssh443URL override = %q", got)
-	}
-}
+// TestNodeRelayDialOptions verifies in-process RelayDialOptions selection:
+// fallback=true forces "always", otherwise the policy hook/env decides
+// ("auto"/"always"/"off"), keepalive is enabled for the uplink, and
+// caller-supplied hostSigner is preserved cleanly.
+func TestNodeRelayDialOptions(t *testing.T) {
+	t.Setenv(ssh443.SSH443URLEnv, "")
+	sg := signer(t)
+	cfg := Config{Server: "tunn.sh", SSH: []string{"ssh"}, DataDir: t.TempDir()}
 
-// sshArgs passes ProxyCommand=none when direct (so ~/.ssh/config's Host <relay>
-// ProxyCommand does not nest) and ProxyCommand=<_ssh443 ...> when the fallback
-// is active, preserving the node's own ssh options plus the subsystem request.
-func TestSSHArgsFallback(t *testing.T) {
-	t.Setenv(ssh443Env, "always")
-	t.Setenv(ssh443URLEnv, "")
-	cfg := Config{Server: "tunn.sh", SSH: []string{"ssh", "-i", "/keys/node"}}
-
-	direct := sshArgs(cfg, false)
-	if !slices.Contains(direct, "ProxyCommand=none") {
-		t.Fatalf("direct ssh args missing ProxyCommand=none: %v", direct)
+	t.Setenv(ssh443.SSH443Env, "auto")
+	autoOpts := nodeRelayDialOptions(cfg, sg, false, 15*time.Second, true)
+	if autoOpts.Mode != "auto" || autoOpts.Relay != "tunn.sh" {
+		t.Fatalf("autoOpts = %+v", autoOpts)
 	}
-	if slices.ContainsFunc(direct, func(s string) bool { return strings.Contains(s, "_ssh443") }) {
-		t.Fatalf("direct ssh args carry _ssh443: %v", direct)
+	if len(autoOpts.Signers) != 1 || autoOpts.Signers[0] != sg {
+		t.Fatalf("autoOpts.Signers = %v, want [sg]", autoOpts.Signers)
+	}
+	if autoOpts.KeepAliveInterval != relayKeepAliveInterval || autoOpts.KeepAliveMaxMisses != relayKeepAliveMaxMisses {
+		t.Fatalf("keepalive = (%v, %d), want (%v, %d)",
+			autoOpts.KeepAliveInterval, autoOpts.KeepAliveMaxMisses, relayKeepAliveInterval, relayKeepAliveMaxMisses)
 	}
 
-	fb := sshArgs(cfg, true)
-	i := slices.IndexFunc(fb, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
-	if i < 0 {
-		t.Fatalf("fallback ssh args lack a ProxyCommand: %v", fb)
-	}
-	pc := strings.TrimPrefix(fb[i], "ProxyCommand=")
-	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "--relay tunn.sh") ||
-		!strings.Contains(pc, "-i /keys/node") || !strings.Contains(pc, "wss://tunn.sh:443") {
-		t.Fatalf("ProxyCommand = %q; want the bridge, --relay, the identity and the :443 url", pc)
+	fbOpts := nodeRelayDialOptions(cfg, sg, true, 15*time.Second, true)
+	if fbOpts.Mode != "always" {
+		t.Fatalf("fallback opts Mode = %q, want always", fbOpts.Mode)
 	}
 
-	// Without an explicit -i on cfg.SSH, ProxyCommand must pass --relay and
-	// omit -i so _ssh443 does not lock into strict -i mode and block IdentityAgent.
-	noIDFB := sshArgs(Config{Server: "tunn.sh", SSH: []string{"ssh"}}, true)
-	j := slices.IndexFunc(noIDFB, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
-	if j < 0 {
-		t.Fatalf("no-id fallback ssh args lack a ProxyCommand: %v", noIDFB)
-	}
-	noIDPC := strings.TrimPrefix(noIDFB[j], "ProxyCommand=")
-	if !strings.Contains(noIDPC, "--relay tunn.sh") || strings.Contains(noIDPC, " -i ") {
-		t.Fatalf("no-id fallback ProxyCommand = %q; want --relay tunn.sh without injected -i", noIDPC)
-	}
-	// The direct identity options and the subsystem request are still present.
-	if !strings.Contains(strings.Join(fb, " "), "-i /keys/node") || fb[len(fb)-1] != "tunn.sh" {
-		t.Fatalf("fallback ssh args lost identity/subsystem: %v", fb)
-	}
-}
-
-// downloadCommand shares the :443 ProxyCommand fallback with sshArgs when the
-// connection is riding :443 or TUNN_SSH_443=always, and omits it when direct.
-func TestDownloadCommandFallback(t *testing.T) {
-	t.Setenv(ssh443URLEnv, "")
-	base := Config{Server: "tunn.sh", SSH: []string{"ssh", "-i", "/keys/node"}}
-
-	t.Setenv(ssh443Env, "auto")
-	direct := downloadCommand(base)
-	if !slices.Contains(direct, "ProxyCommand=none") {
-		t.Fatalf("direct downloadCommand missing ProxyCommand=none: %v", direct)
-	}
-	if slices.ContainsFunc(direct, func(s string) bool { return strings.Contains(s, "_ssh443") }) {
-		t.Fatalf("direct downloadCommand carries _ssh443: %v", direct)
-	}
-	wantTail := []string{"tunn.sh", "download", runtime.GOOS + "/" + runtime.GOARCH}
-	if !slices.Equal(direct[len(direct)-3:], wantTail) {
-		t.Fatalf("direct downloadCommand tail = %v, want %v", direct[len(direct)-3:], wantTail)
-	}
-
-	assertFallback := func(t *testing.T, cmd []string) {
-		t.Helper()
-		i := slices.IndexFunc(cmd, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
-		if i <= 0 || cmd[i-1] != "-o" {
-			t.Fatalf("downloadCommand missing -o ProxyCommand=...: %v", cmd)
-		}
-		pc := strings.TrimPrefix(cmd[i], "ProxyCommand=")
-		if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "-i /keys/node") ||
-			!strings.Contains(pc, "wss://tunn.sh:443") {
-			t.Fatalf("ProxyCommand = %q; want _ssh443, identity, and :443 URL", pc)
-		}
-	}
-
-	fbCfg := base
-	fbCfg.sshFallback = true
-	assertFallback(t, downloadCommand(fbCfg))
-
-	t.Setenv(ssh443Env, "always")
-	assertFallback(t, downloadCommand(base))
-
-	custom := Config{Server: "127.0.0.1:2222", SSH: []string{"ssh"}}
-	if got := downloadCommand(custom); !slices.Contains(got, "ProxyCommand=none") || slices.ContainsFunc(got, func(s string) bool { return strings.Contains(s, "_ssh443") }) {
-		t.Fatalf("custom-port relay under always should use ProxyCommand=none, got: %v", got)
+	t.Setenv(ssh443.SSH443Env, "off")
+	offOpts := nodeRelayDialOptions(cfg, nil, false, 10*time.Second, false)
+	if offOpts.Mode != "off" || len(offOpts.Signers) != 0 || offOpts.KeepAliveInterval != 0 {
+		t.Fatalf("offOpts = %+v", offOpts)
 	}
 }
 
@@ -492,8 +425,8 @@ func TestNodeSSH443ModePrefs(t *testing.T) {
 	dataDir := t.TempDir()
 
 	// Missing prefs.json + env unset -> "auto".
-	t.Setenv(ssh443Env, "")
-	if got := ssh443Mode(dataDir); got != "auto" {
+	t.Setenv(ssh443.SSH443Env, "")
+	if got := ssh443.SSH443ModeForDir(dataDir); got != "auto" {
 		t.Fatalf("missing prefs, env unset = %q, want auto", got)
 	}
 
@@ -501,7 +434,7 @@ func TestNodeSSH443ModePrefs(t *testing.T) {
 	if err := prefs.Save(dataDir, prefs.Default()); err != nil {
 		t.Fatal(err)
 	}
-	if got := ssh443Mode(dataDir); got != "auto" {
+	if got := ssh443.SSH443ModeForDir(dataDir); got != "auto" {
 		t.Fatalf("ssh_443=false, env unset = %q, want auto", got)
 	}
 
@@ -511,78 +444,20 @@ func TestNodeSSH443ModePrefs(t *testing.T) {
 	if err := prefs.Save(dataDir, p); err != nil {
 		t.Fatal(err)
 	}
-	if got := ssh443Mode(dataDir); got != "always" {
+	if got := ssh443.SSH443ModeForDir(dataDir); got != "always" {
 		t.Fatalf("ssh_443=true, env unset = %q, want always", got)
 	}
 
 	// TUNN_SSH_443=off overrides prefs.json ssh_443: true -> "off".
-	t.Setenv(ssh443Env, "off")
-	if got := ssh443Mode(dataDir); got != "off" {
+	t.Setenv(ssh443.SSH443Env, "off")
+	if got := ssh443.SSH443ModeForDir(dataDir); got != "off" {
 		t.Fatalf("ssh_443=true, env=off = %q, want off", got)
 	}
 
 	// TUNN_SSH_443=auto overrides prefs.json ssh_443: true -> "auto".
-	t.Setenv(ssh443Env, "auto")
-	if got := ssh443Mode(dataDir); got != "auto" {
+	t.Setenv(ssh443.SSH443Env, "auto")
+	if got := ssh443.SSH443ModeForDir(dataDir); got != "auto" {
 		t.Fatalf("ssh_443=true, env=auto = %q, want auto", got)
-	}
-}
-
-// TestSSHArgsConnectTimeoutAndAutoHappyEyeballs verifies:
-//  1. sshArgs always passes -o ConnectTimeout=5 as a hard ceiling.
-//  2. In auto mode (fallback=false) for a :443-eligible relay, sshArgs routes
-//     through the Happy Eyeballs helper (`_ssh443 --tcp <host:port> ... <url>`).
-//  3. With fallback=true (forced or remembered :443), sshArgs uses direct
-//     `:443` (`_ssh443` without `--tcp`).
-//  4. In off mode or for custom non-22 relays without TUNN_SSH_443_URL,
-//     sshArgs uses ProxyCommand=none.
-func TestSSHArgsConnectTimeoutAndAutoHappyEyeballs(t *testing.T) {
-	t.Setenv(ssh443URLEnv, "")
-	cfg := Config{Server: "tunn.sh", SSH: []string{"ssh", "-i", "/keys/node"}}
-
-	// auto mode, fallback=false -> Happy Eyeballs (--tcp tunn.sh:22) + ConnectTimeout=5.
-	t.Setenv(ssh443Env, "auto")
-	autoArgs := sshArgs(cfg, false)
-	if !slices.Contains(autoArgs, "ConnectTimeout=5") {
-		t.Fatalf("auto sshArgs missing ConnectTimeout=5: %v", autoArgs)
-	}
-	i := slices.IndexFunc(autoArgs, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
-	if i < 0 {
-		t.Fatalf("auto sshArgs missing ProxyCommand: %v", autoArgs)
-	}
-	pc := strings.TrimPrefix(autoArgs[i], "ProxyCommand=")
-	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "--tcp-host") || !strings.Contains(pc, "%h") ||
-		!strings.Contains(pc, "--tcp-port") || !strings.Contains(pc, "%p") ||
-		!strings.Contains(pc, "-i /keys/node") || !strings.Contains(pc, "wss://tunn.sh:443") {
-		t.Fatalf("auto ProxyCommand = %q, want _ssh443 --tcp-host %%h --tcp-port %%p -i /keys/node wss://tunn.sh:443", pc)
-	}
-
-	// auto mode, fallback=true -> pure :443 (no --tcp) + ConnectTimeout=5.
-	fbArgs := sshArgs(cfg, true)
-	if !slices.Contains(fbArgs, "ConnectTimeout=5") {
-		t.Fatalf("fallback sshArgs missing ConnectTimeout=5: %v", fbArgs)
-	}
-	i = slices.IndexFunc(fbArgs, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
-	if i < 0 {
-		t.Fatalf("fallback sshArgs missing ProxyCommand: %v", fbArgs)
-	}
-	fbPC := strings.TrimPrefix(fbArgs[i], "ProxyCommand=")
-	if strings.Contains(fbPC, "--tcp-host") {
-		t.Fatalf("fallback ProxyCommand must not include --tcp: %q", fbPC)
-	}
-
-	// off mode -> ProxyCommand=none + ConnectTimeout=5.
-	t.Setenv(ssh443Env, "off")
-	offArgs := sshArgs(cfg, false)
-	if !slices.Contains(offArgs, "ConnectTimeout=5") || !slices.Contains(offArgs, "ProxyCommand=none") {
-		t.Fatalf("off sshArgs = %v, want ConnectTimeout=5 and ProxyCommand=none", offArgs)
-	}
-
-	// Custom non-22 relay in auto mode without TUNN_SSH_443_URL -> ProxyCommand=none.
-	t.Setenv(ssh443Env, "auto")
-	customArgs := sshArgs(Config{Server: "127.0.0.1:2222", SSH: []string{"ssh"}}, false)
-	if !slices.Contains(customArgs, "ConnectTimeout=5") || !slices.Contains(customArgs, "ProxyCommand=none") {
-		t.Fatalf("custom relay sshArgs = %v, want ConnectTimeout=5 and ProxyCommand=none", customArgs)
 	}
 }
 

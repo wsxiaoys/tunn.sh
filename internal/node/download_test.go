@@ -5,48 +5,147 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"slices"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/yamux"
-
-	"tunn.sh/internal/netwin/yamuxcfg"
+	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/buildinfo"
+	"tunn.sh/internal/netwin/yamuxcfg"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/selfupdate"
+	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
 )
 
-// stageDownload writes a payload and a stand-in `ssh` that cats it to stdout,
+func startDownloadSSHServer(t *testing.T, wantCmd, body string) (string, *sync.WaitGroup) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				srvCfg := &ssh.ServerConfig{
+					PublicKeyCallback: func(_ ssh.ConnMetadata, _ ssh.PublicKey) (*ssh.Permissions, error) {
+						return &ssh.Permissions{}, nil
+					},
+				}
+				srvCfg.AddHostKey(hostSigner)
+				sc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if nc.ChannelType() != "session" {
+						_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						continue
+					}
+					go func() {
+						defer ch.Close()
+						for req := range creqs {
+							if req.Type == "exec" {
+								var payload struct{ Cmd string }
+								_ = ssh.Unmarshal(req.Payload, &payload)
+								if req.WantReply {
+									_ = req.Reply(true, nil)
+								}
+								if wantCmd != "" && payload.Cmd != wantCmd {
+									_, _ = io.WriteString(ch.Stderr(), "unexpected cmd: "+payload.Cmd+"\n")
+									_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
+									return
+								}
+								_, _ = io.WriteString(ch, body)
+								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+								return
+							}
+							if req.WantReply {
+								_ = req.Reply(false, nil)
+							}
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), &wg
+}
+
+// stageDownload starts an in-process SSH server serving body for `download <os>/<arch>`,
 // returning a Config whose CacheDir is seeded with an existing $cache/tunn so a
 // test can prove a rejected update leaves it untouched.
 func stageDownload(t *testing.T, body string) (Config, string) {
 	t.Helper()
 	dir := t.TempDir()
-	payload := filepath.Join(dir, "payload")
-	if err := os.WriteFile(payload, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	ssh := filepath.Join(dir, "ssh")
-	if err := os.WriteFile(ssh, []byte("cat "+shQuote(payload)+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	dataDir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD-CACHE-BINARY"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return Config{Server: "tunn.sh", SSH: []string{"/bin/sh", ssh}, CacheDir: dir}, bin
+	addr, _ := startDownloadSSHServer(t, "download "+runtime.GOOS+"/"+runtime.GOARCH, body)
+	cfg := Config{
+		Server:   addr,
+		SSH:      []string{"ssh"},
+		CacheDir: dir,
+		DataDir:  dataDir,
+		hooks: &nodeHooks{
+			ssh443Mode: func() string { return "off" },
+			dialRelay: func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				opts.UserHome = func() (string, error) { return dir, nil }
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) {
+					return nil, exec.ErrNotFound
+				}
+				return sshresolve.DialRelaySSH(ctx, opts)
+			},
+		},
+	}
+	return cfg, bin
 }
 
 // shaOf is the hex sha256 of a payload's bytes.
@@ -112,63 +211,65 @@ func TestDownloadSelfPreflight(t *testing.T) {
 	}
 }
 
-// TestDownloadSelfPassesFallbackProxyCommand verifies that downloadSelf passes
-// the :443 ProxyCommand option when cfg.sshFallback is set (or TUNN_SSH_443=always).
-func TestDownloadSelfPassesFallbackProxyCommand(t *testing.T) {
+// TestDownloadSelfUsesFallbackMode verifies that downloadSelf passes Mode="always"
+// to DialRelaySSH when cfg.sshFallback is set (or TUNN_SSH_443=always) and
+// downloads in-process without spawning ssh.
+func TestDownloadSelfUsesFallbackMode(t *testing.T) {
 	oldPrefix := selfupdate.AllowedURLPrefix
 	selfupdate.AllowedURLPrefix = ""
 	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
 
-	t.Setenv(ssh443Env, "auto")
-	t.Setenv(ssh443URLEnv, "")
+	t.Setenv(ssh443.SSH443Env, "auto")
+	t.Setenv(ssh443.SSH443URLEnv, "")
 
 	dir := t.TempDir()
+	dataDir := t.TempDir()
 	body := "#!/bin/sh\nexit 0\n"
-	payload := filepath.Join(dir, "payload")
-	if err := os.WriteFile(payload, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	argsFile := filepath.Join(dir, "ssh.args")
-	sshScript := filepath.Join(dir, "ssh")
-	script := "printf '%s\\n' \"$@\" > " + shQuote(argsFile) + "\ncat " + shQuote(payload) + "\n"
-	if err := os.WriteFile(sshScript, []byte(script), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	addr, _ := startDownloadSSHServer(t, "download "+runtime.GOOS+"/"+runtime.GOARCH, body)
 
+	var gotOpts sshresolve.RelayDialOptions
 	cfg := Config{
 		Server:      "tunn.sh",
-		SSH:         []string{"/bin/sh", sshScript},
+		SSH:         []string{"ssh"},
 		CacheDir:    dir,
+		DataDir:     dataDir,
 		sshFallback: true,
+		hooks: &nodeHooks{
+			dialRelay: func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				gotOpts = opts
+				opts.UserHome = func() (string, error) { return dir, nil }
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) {
+					return nil, exec.ErrNotFound
+				}
+				opts.WSURLFn = func(string) (string, bool) { return "ws://mock-443", true }
+				opts.DialWS = func(ctx context.Context, _ string, _ ssh.Signer) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+				}
+				return sshresolve.DialRelaySSH(ctx, opts)
+			},
+		},
 	}
 	if err := downloadSelf(context.Background(), cfg, shaOf(body)); err != nil {
 		t.Fatalf("downloadSelf = %v", err)
 	}
-	raw, err := os.ReadFile(argsFile)
-	if err != nil {
-		t.Fatalf("read ssh args: %v", err)
+	if gotOpts.Mode != "always" {
+		t.Fatalf("downloadSelf DialRelaySSH Mode = %q, want always", gotOpts.Mode)
 	}
-	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	i := slices.IndexFunc(lines, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
-	if i <= 0 || lines[i-1] != "-o" {
-		t.Fatalf("downloadSelf ssh args missing -o ProxyCommand=...: %v", lines)
-	}
-	pc := strings.TrimPrefix(lines[i], "ProxyCommand=")
-	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "wss://tunn.sh:443") {
-		t.Fatalf("ProxyCommand = %q; want _ssh443 and wss://tunn.sh:443", pc)
+	if len(gotOpts.Signers) != 1 {
+		t.Fatalf("downloadSelf Signers len = %d, want 1 (host_ed25519)", len(gotOpts.Signers))
 	}
 }
 
 // TestHandshakePropagatesFallbackToUpgrade verifies that handshake(..., fallback=true)
 // propagates cfg.sshFallback = true into upgradeOnWelcome -> downloadClient so
-// self-upgrade downloads use the :443 ProxyCommand fallback.
+// self-upgrade downloads ride :443.
 func TestHandshakePropagatesFallbackToUpgrade(t *testing.T) {
-	t.Setenv(ssh443Env, "auto")
-	t.Setenv(ssh443URLEnv, "")
+	t.Setenv(ssh443.SSH443Env, "auto")
+	t.Setenv(ssh443.SSH443URLEnv, "")
 
 	cacheDir := t.TempDir()
 	bin := filepath.Join(cacheDir, "tunn")
@@ -261,14 +362,9 @@ func TestHandshakePropagatesFallbackToUpgrade(t *testing.T) {
 	if gotCfg.downloadURL != "https://releases.example.com/prod/tunn-linux-amd64" {
 		t.Fatalf("gotCfg.downloadURL = %q, want %q", gotCfg.downloadURL, "https://releases.example.com/prod/tunn-linux-amd64")
 	}
-	cmd := downloadCommand(gotCfg)
-	i := slices.IndexFunc(cmd, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
-	if i <= 0 || cmd[i-1] != "-o" {
-		t.Fatalf("downloadCommand(gotCfg) missing -o ProxyCommand=...: %v", cmd)
-	}
-	pc := strings.TrimPrefix(cmd[i], "ProxyCommand=")
-	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "wss://tunn.sh:443") {
-		t.Fatalf("ProxyCommand = %q; want _ssh443 and wss://tunn.sh:443", pc)
+	dialOpts := nodeRelayDialOptions(gotCfg, nil, gotCfg.sshFallback, 10*time.Second, false)
+	if dialOpts.Mode != "always" {
+		t.Fatalf("nodeRelayDialOptions(gotCfg).Mode = %q, want always", dialOpts.Mode)
 	}
 }
 
@@ -373,12 +469,6 @@ func TestHandshakeHelloCarriesClientBuild(t *testing.T) {
 	}
 }
 
-// The hello's Client must carry the RELEASE-identifying Version and the VCS
-// Commit, not just a sha256. Nothing else pins those two: the handshake test
-// runs in an environment with no stamped Version and no revision override, so
-// it compares "" to "" and a hardcoded-empty Version would still pass. This is
-// deliberately NOT parallel — it stamps the buildinfo package vars and restores
-// them (sequential tests finish before any parallel test resumes).
 // Not parallel: mutates package-global buildinfo.Version/Commit.
 func TestClientBuildFields(t *testing.T) {
 	prevVersion, prevRevision := buildinfo.Version, buildinfo.Revision

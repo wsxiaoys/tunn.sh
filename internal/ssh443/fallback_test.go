@@ -10,8 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -198,10 +196,10 @@ func TestDialAutoWithOptionsPrefers22WhenPrompt(t *testing.T) {
 	}
 }
 
-// TestProxyAutoWithOptionsReportsTransportAndSplices verifies that
-// ProxyAutoWithOptions records "443" in TransportReportEnv when :443 wins over
-// a blackholed :22 and splices the SSH byte stream through stdin/stdout.
-func TestProxyAutoWithOptionsReportsTransportAndSplices(t *testing.T) {
+// TestProxyAutoWithOptionsSplicesOver443Fallback verifies that
+// ProxyAutoWithOptions falls back promptly to :443 when :22 is blackholed and
+// splices the SSH byte stream through stdin/stdout.
+func TestProxyAutoWithOptionsSplicesOver443Fallback(t *testing.T) {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -244,9 +242,6 @@ func TestProxyAutoWithOptionsReportsTransportAndSplices(t *testing.T) {
 	}
 	t.Cleanup(func() { dialTCPAuto = origDialTCP })
 
-	reportFile := filepath.Join(t.TempDir(), "transport")
-	t.Setenv(TransportReportEnv, reportFile)
-
 	pr, pw := io.Pipe()
 	defer pw.Close()
 	var stdout bytes.Buffer
@@ -264,13 +259,6 @@ func TestProxyAutoWithOptionsReportsTransportAndSplices(t *testing.T) {
 	}
 	if got := stdout.String(); got != "SSH-2.0-spliced\r\n" {
 		t.Fatalf("stdout = %q, want SSH-2.0-spliced", got)
-	}
-	b, err := os.ReadFile(reportFile)
-	if err != nil {
-		t.Fatalf("read transport report file: %v", err)
-	}
-	if got := strings.TrimSpace(string(b)); got != "443" {
-		t.Fatalf("transport report = %q, want 443", got)
 	}
 }
 

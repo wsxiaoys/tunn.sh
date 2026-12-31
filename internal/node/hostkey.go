@@ -61,23 +61,6 @@ func UseHostKeyActive(cfg Config) bool {
 
 func useHostKeyActive(cfg Config) bool { return UseHostKeyActive(cfg) }
 
-// effectiveSSH returns the ssh argv prefix to invoke for cfg: isolated
-// HostKeySSHArgs when useHostKeyActive(cfg), otherwise cfg.SSH (defaulting to
-// ["ssh"]).
-func effectiveSSH(cfg Config) []string {
-	if useHostKeyActive(cfg) {
-		bin := "ssh"
-		if len(cfg.SSH) > 0 && strings.TrimSpace(cfg.SSH[0]) != "" {
-			bin = cfg.SSH[0]
-		}
-		return HostKeySSHArgs(bin, HostKeyPath(cfg.DataDir))
-	}
-	if len(cfg.SSH) == 0 {
-		return []string{"ssh"}
-	}
-	return cfg.SSH
-}
-
 // EnrollOptions configures a one-shot `connect --enroll-only` call using the
 // node's isolated <DataDir>/host_ed25519 identity.
 type EnrollOptions struct {
@@ -143,22 +126,46 @@ func Enroll(ctx context.Context, cfg Config, opts EnrollOptions) (EnrollResult, 
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return EnrollResult{}, errors.New("enroll: no data dir ($TUNN_DATA, $XDG_DATA_HOME and $HOME all unset)")
 	}
-	hostKeyPath, _, _, err := EnsureHostKey(cfg.DataDir)
+	_, priv, _, err := EnsureHostKey(cfg.DataDir)
 	if err != nil {
 		return EnrollResult{}, fmt.Errorf("enroll host key: %w", err)
 	}
+	hostSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		return EnrollResult{}, fmt.Errorf("enroll host key signer: %w", err)
+	}
+
+	dialOpts := nodeRelayDialOptions(cfg, hostSigner, false, 10*time.Second, true)
+	client, _, err := cfg.hooks.dial()(ctx, dialOpts)
+	if err != nil {
+		return EnrollResult{}, wrapEnrollErr("", err)
+	}
+	defer client.Close()
+
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
+	defer stop()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		return EnrollResult{}, wrapEnrollErr("", err)
+	}
+	defer sess.Close()
+
+	var stdout, errBuf bytes.Buffer
+	sess.Stdout = &stdout
+	if opts.Stderr != nil {
+		sess.Stderr = io.MultiWriter(opts.Stderr, &errBuf)
+	} else {
+		sess.Stderr = &errBuf
+	}
 
 	remote := enrollRemoteArgs(code, oidc, name)
-	policy := cfg.hooks.ssh443Policy(cfg.DataDir)
-	can443 := ssh443Applies(cfg)
-
-	res, errText, err := runWithSSH443Fallback(ctx, policy, can443, func(use443 bool) (EnrollResult, string, error) {
-		var wsIDs []string
-		if use443 {
-			wsIDs = []string{hostKeyPath}
-		}
-		return runEnrollOnce(ctx, cfg, hostKeyPath, use443, wsIDs, remote, opts.Stderr)
-	})
+	if err := sess.Run(strings.Join(remote, " ")); err != nil {
+		return EnrollResult{}, wrapEnrollErr(errBuf.String(), err)
+	}
+	res, errText, err := parseEnrollResult(stdout.Bytes(), errBuf.String())
 	if err != nil {
 		return EnrollResult{}, wrapEnrollErr(errText, err)
 	}
@@ -198,7 +205,7 @@ func SelfEnroll(ctx context.Context, cfg Config, opts SelfEnrollOptions) (Enroll
 	//    explicit rename was requested.
 	if name == "" {
 		if _, statErr := os.Stat(hostKeyPath); statErr == nil {
-			if probeHostKeyEnrolled(ctx, cfg, hostKeyPath, policy, can443) {
+			if probeHostKeyEnrolled(ctx, cfg, hostKeyPath) {
 				return EnrollResult{}, false, nil
 			}
 			if ctx.Err() != nil {
@@ -247,23 +254,36 @@ func runWithSSH443Fallback[T any](
 	return res, errText, err
 }
 
-func probeHostKeyEnrolled(ctx context.Context, cfg Config, hostKeyPath, policy string, can443 bool) bool {
-	_, _, err := runWithSSH443Fallback(ctx, policy, can443, func(use443 bool) (struct{}, string, error) {
-		var wsIDs []string
-		if use443 {
-			wsIDs = []string{hostKeyPath}
-		}
-		bin, args := hostKeyDialArgs(cfg, hostKeyPath, use443, wsIDs, true, []string{"info", "--json"})
-		cmd := exec.CommandContext(ctx, bin, args...)
-		cmd.Env = env.SubprocessEnv()
-		winconsole.HideWindow(cmd)
-		var errBuf bytes.Buffer
-		cmd.Stdout = io.Discard
-		cmd.Stderr = &errBuf
-		err := cmd.Run()
-		return struct{}{}, errBuf.String(), err
+func probeHostKeyEnrolled(ctx context.Context, cfg Config, hostKeyPath string) bool {
+	raw, err := os.ReadFile(hostKeyPath)
+	if err != nil {
+		return false
+	}
+	hostSigner, err := ssh.ParsePrivateKey(raw)
+	if err != nil {
+		return false
+	}
+	dialOpts := nodeRelayDialOptions(cfg, hostSigner, false, 10*time.Second, true)
+	client, _, err := cfg.hooks.dial()(ctx, dialOpts)
+	if err != nil {
+		return false
+	}
+	defer client.Close()
+
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
 	})
-	return err == nil
+	defer stop()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		return false
+	}
+	defer sess.Close()
+
+	sess.Stdout = io.Discard
+	sess.Stderr = io.Discard
+	return sess.Run("info --json") == nil
 }
 
 func selfEnrollRemoteArgs(name string) []string {
@@ -351,74 +371,6 @@ func shQuoteSafeToken(s string) string {
 		}
 	}
 	return s
-}
-
-func enrollSSHPrefix(cfg Config, hostKeyPath string) []string {
-	bin := "ssh"
-	if len(cfg.SSH) > 0 && strings.TrimSpace(cfg.SSH[0]) != "" {
-		bin = cfg.SSH[0]
-	}
-	out := HostKeySSHArgs(bin, hostKeyPath)
-	for i := 1; i < len(cfg.SSH); i++ {
-		arg := cfg.SSH[i]
-		switch {
-		case arg == "-i" || arg == "-identity":
-			i++ // skip custom identity operand
-		case strings.HasPrefix(arg, "-i") && len(arg) > 2:
-			// skip glued -i<path>
-		default:
-			out = append(out, arg)
-		}
-	}
-	return out
-}
-
-func hostKeyDialArgs(cfg Config, hostKeyPath string, use443 bool, wsIdentities []string, batchMode bool, remote []string) (string, []string) {
-	prefix := enrollSSHPrefix(cfg, hostKeyPath)
-	host, port := splitServer(cfg.Server)
-	args := append([]string(nil), prefix[1:]...)
-	if batchMode {
-		args = append(args, "-o", "BatchMode=yes")
-	}
-	args = append(args, "-T", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
-	if use443 {
-		pc, _ := ssh443.ResolveProxyCommand(ssh443.ProxyCommandOptions{
-			Mode:       "always",
-			Relay:      cfg.Server,
-			Identities: wsIdentities,
-			OmitRelay:  true,
-			ForceURL:   true,
-		})
-		args = append(args, "-o", "ProxyCommand="+pc)
-	} else {
-		args = append(args, "-o", "ProxyCommand=none")
-	}
-	if port != "" {
-		args = append(args, "-p", port)
-	}
-	args = append(args, host)
-	args = append(args, remote...)
-	return prefix[0], args
-}
-
-func runEnrollOnce(ctx context.Context, cfg Config, hostKeyPath string, use443 bool, wsIdentities, remote []string, stderr io.Writer) (EnrollResult, string, error) {
-	bin, args := hostKeyDialArgs(cfg, hostKeyPath, use443, wsIdentities, false, remote)
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = env.SubprocessEnv()
-	winconsole.HideWindow(cmd)
-
-	var stdout, errBuf bytes.Buffer
-	cmd.Stdout = &stdout
-	if stderr != nil {
-		cmd.Stderr = io.MultiWriter(stderr, &errBuf)
-	} else {
-		cmd.Stderr = &errBuf
-	}
-
-	if err := cmd.Run(); err != nil {
-		return EnrollResult{}, errBuf.String(), err
-	}
-	return parseEnrollResult(stdout.Bytes(), errBuf.String())
 }
 
 func parseEnrollResult(rawBytes []byte, errText string) (EnrollResult, string, error) {

@@ -6,16 +6,16 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"os"
 	"strings"
 	"sync/atomic"
 )
 
-// TransportReportEnv names an optional file path where ProxyAutoWithOptions records which
-// transport won ("443" or "22") before splicing, so a parent process (such as
-// the node daemon) can preserve the working transport across reconnects and
-// report accurate transport status.
-const TransportReportEnv = "TUNN_SSH443_TRANSPORT_FILE"
+// IsUnauthorized reports whether err indicates the relay rejected the :443
+// WebSocket upgrade credential (HTTP 401/403), so callers holding multiple
+// identities can try the next signer.
+func IsUnauthorized(err error) bool {
+	return errors.Is(err, errUnauthorized)
+}
 
 // dialTCPAuto is the direct TCP dialer used by DialAutoWithOptions. Exposed
 // as a package var so tests can simulate a silently blackholed :22.
@@ -158,16 +158,9 @@ func ProxyWithOptions(ctx context.Context, raw string, opts DialOptions, stdin i
 // and the :443 WebSocket endpoint (wsURL) via DialAutoWithOptions, then splices
 // the winning socket between stdin and stdout for use as an SSH ProxyCommand.
 func ProxyAutoWithOptions(ctx context.Context, tcpAddr, wsURL string, opts DialOptions, stdin io.Reader, stdout io.Writer) error {
-	conn, usedWS, err := DialAutoWithOptions(ctx, tcpAddr, wsURL, opts)
+	conn, _, err := DialAutoWithOptions(ctx, tcpAddr, wsURL, opts)
 	if err != nil {
 		return err
-	}
-	if path := os.Getenv(TransportReportEnv); path != "" {
-		label := "22"
-		if usedWS {
-			label = "443"
-		}
-		_ = os.WriteFile(path, []byte(label), 0o600)
 	}
 	return Splice(ctx, conn, stdin, stdout)
 }
