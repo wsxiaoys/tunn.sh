@@ -47,20 +47,30 @@ class TerminalImageLayer {
   bool containsImage(int imageId, int imageGeneration) =>
       _cache.containsKey((imageId, imageGeneration));
 
-  /// Computes the destination rectangle for [placement] given [cellSize] and
-  /// [offset].
+  /// Computes the destination rectangle for [placement] in logical pixels given
+  /// [cellSize], [offset], and optional physical-to-logical scale factors
+  /// [scaleX] and [scaleY].
+  ///
+  /// [VtImagePlacement.cellOffsetX], [VtImagePlacement.cellOffsetY],
+  /// [VtImagePlacement.pixelWidth], and [VtImagePlacement.pixelHeight] are in
+  /// the terminal engine's physical pixel grid; multiplying by [scaleX] /
+  /// [scaleY] converts them to Flutter logical pixels.
   static Rect destinationRectFor(
     VtImagePlacement placement, {
     required Size cellSize,
     Offset offset = Offset.zero,
+    double scaleX = 1.0,
+    double scaleY = 1.0,
   }) {
     return Rect.fromLTWH(
-      offset.dx + placement.viewportCol * cellSize.width + placement.cellOffsetX,
+      offset.dx +
+          placement.viewportCol * cellSize.width +
+          placement.cellOffsetX * scaleX,
       offset.dy +
           placement.viewportRow * cellSize.height +
-          placement.cellOffsetY,
-      placement.pixelWidth.toDouble(),
-      placement.pixelHeight.toDouble(),
+          placement.cellOffsetY * scaleY,
+      placement.pixelWidth * scaleX,
+      placement.pixelHeight * scaleY,
     );
   }
 
@@ -158,8 +168,9 @@ class TerminalImageLayer {
     final matching = <VtImagePlacement>[];
     for (final p in frame.imagePlacements) {
       if (p.protocol != ImageProtocol.kitty) continue;
-      final effectiveLayer =
-          p.layer == ImageLayer.unknown ? ImageLayer.aboveText : p.layer;
+      final effectiveLayer = p.layer == ImageLayer.unknown
+          ? ImageLayer.aboveText
+          : p.layer;
       if (effectiveLayer != targetLayer) continue;
       matching.add(p);
     }
@@ -168,6 +179,23 @@ class TerminalImageLayer {
     if (matching.length > 1) {
       matching.sort((a, b) => a.z.compareTo(b.z));
     }
+
+    final scaleX =
+        (frame.widthPx > 0 &&
+            frame.widthPx.isFinite &&
+            frame.cols > 0 &&
+            cellSize.width > 0 &&
+            cellSize.width.isFinite)
+        ? (frame.cols * cellSize.width) / frame.widthPx
+        : 1.0;
+    final scaleY =
+        (frame.heightPx > 0 &&
+            frame.heightPx.isFinite &&
+            frame.rows > 0 &&
+            cellSize.height > 0 &&
+            cellSize.height.isFinite)
+        ? (frame.rows * cellSize.height) / frame.heightPx
+        : 1.0;
 
     for (final p in matching) {
       if (p.pixelWidth <= 0 ||
@@ -180,7 +208,13 @@ class TerminalImageLayer {
       if (image == null) continue;
 
       final src = sourceRectFor(p);
-      final dst = destinationRectFor(p, cellSize: cellSize, offset: offset);
+      final dst = destinationRectFor(
+        p,
+        cellSize: cellSize,
+        offset: offset,
+        scaleX: scaleX,
+        scaleY: scaleY,
+      );
       canvas.drawImageRect(image, src, dst, _imagePaint);
     }
   }
@@ -242,11 +276,7 @@ class TerminalImageLayer {
     onImageReady?.call();
   }
 
-  static Future<Image> _decodeRgbaImage(
-    Uint8List rgba,
-    int width,
-    int height,
-  ) {
+  static Future<Image> _decodeRgbaImage(Uint8List rgba, int width, int height) {
     final completer = Completer<Image>();
     decodeImageFromPixels(
       rgba,
