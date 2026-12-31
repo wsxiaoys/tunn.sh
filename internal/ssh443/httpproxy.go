@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/http/httpproxy"
+
 	"tunn.sh/internal/proxyutil"
 )
 
@@ -67,28 +69,24 @@ var proxyTLSConfig = func(host string) *tls.Config {
 // and targetAddr (host:port) from the current process environment, honoring
 // HTTPS_PROXY/https_proxy, HTTP_PROXY/http_proxy, and NO_PROXY/no_proxy.
 //
-// Unlike net/http.ProxyFromEnvironment, this reads os.Getenv on each call
-// rather than caching behind sync.Once, so tests and callers that update the
-// environment see the change immediately.
+// Unlike net/http.ProxyFromEnvironment, httpproxy.FromEnvironment reads
+// os.Getenv on each call rather than caching behind sync.Once, so tests and
+// callers that update the environment see the change immediately.
 func proxyFromEnv(scheme, targetAddr string) (*url.URL, error) {
-	var raw string
+	var proxyScheme string
 	switch scheme {
 	case "wss":
-		raw = getEnvAny("HTTPS_PROXY", "https_proxy")
+		proxyScheme = "https"
 	case "ws":
-		raw = getEnvAny("HTTP_PROXY", "http_proxy")
+		proxyScheme = "http"
 	default:
 		return nil, nil
 	}
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	if !shouldUseProxy(targetAddr, getEnvAny("NO_PROXY", "no_proxy")) {
-		return nil, nil
-	}
-	u, err := parseProxyURL(raw)
-	if err != nil {
+	u, err := httpproxy.FromEnvironment().ProxyFunc()(&url.URL{
+		Scheme: proxyScheme,
+		Host:   strings.ToLower(targetAddr),
+	})
+	if err != nil || u == nil {
 		return nil, err
 	}
 	if isExcludedProxy(u) {
@@ -164,87 +162,6 @@ func proxyMatchesExcluded(u *url.URL, excluded string) bool {
 		}
 	}
 	return pHost == eHost
-}
-
-func getEnvAny(names ...string) string {
-	for _, n := range names {
-		if v := os.Getenv(n); v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-func parseProxyURL(raw string) (*url.URL, error) {
-	if !strings.Contains(raw, "://") {
-		raw = "http://" + raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("ssh443: invalid proxy URL: %w", err)
-	}
-	return u, nil
-}
-
-// shouldUseProxy reports whether targetAddr should traverse a proxy given
-// noProxy. Matching Go's http.ProxyFromEnvironment, localhost and loopback IPs
-// always bypass the proxy.
-func shouldUseProxy(targetAddr, noProxy string) bool {
-	host, port, err := net.SplitHostPort(targetAddr)
-	if err != nil {
-		host = targetAddr
-	}
-	host = strings.ToLower(strings.Trim(host, "[]"))
-	if host == "localhost" {
-		return false
-	}
-	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
-		return false
-	}
-	if noProxy == "" {
-		return true
-	}
-	hostNoDot := strings.TrimSuffix(host, ".")
-	for _, entry := range strings.Split(noProxy, ",") {
-		entry = strings.ToLower(strings.TrimSpace(entry))
-		if entry == "" {
-			continue
-		}
-		if entry == "*" {
-			return false
-		}
-		if strings.Contains(entry, "/") {
-			if _, cidr, err := net.ParseCIDR(entry); err == nil && ip != nil && cidr.Contains(ip) {
-				return false
-			}
-			continue
-		}
-		eHost, ePort, err := net.SplitHostPort(entry)
-		if err != nil {
-			eHost = entry
-			ePort = ""
-		}
-		eHost = strings.Trim(eHost, "[]")
-		if ePort != "" && ePort != port {
-			continue
-		}
-		if ip != nil {
-			if eIP := net.ParseIP(eHost); eIP != nil && ip.Equal(eIP) {
-				return false
-			}
-			continue
-		}
-		eHost = strings.TrimSuffix(eHost, ".")
-		if strings.HasPrefix(eHost, ".") {
-			if strings.HasSuffix(hostNoDot, eHost) {
-				return false
-			}
-		} else if hostNoDot == eHost || strings.HasSuffix(hostNoDot, "."+eHost) {
-			return false
-		}
-	}
-	return true
 }
 
 // dialViaHTTPProxy establishes a tunnel to targetAddr through an HTTP or HTTPS

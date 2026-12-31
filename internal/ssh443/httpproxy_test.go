@@ -453,35 +453,65 @@ func TestBufferedConnPreservesReadAhead(t *testing.T) {
 	}
 }
 
-func TestShouldUseProxy(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		target  string
-		noProxy string
-		want    bool
-	}{
-		{"tunn.sh:443", "", true},
-		{"localhost:443", "", false},
-		{"127.0.0.1:443", "", false},
-		{"[::1]:443", "", false},
-		{"tunn.sh:443", "*", false},
-		{"tunn.sh:443", "tunn.sh", false},
-		{"edge.tunn.sh:443", "tunn.sh", false},
-		{"edge.tunn.sh:443", ".tunn.sh", false},
-		{"tunn.sh:443", ".tunn.sh", true},
-		{"nottunn.sh:443", "tunn.sh", true},
-		{"tunn.sh:443", "tunn.sh:443", false},
-		{"tunn.sh:443", "tunn.sh:80", true},
-		{"10.0.0.5:443", "10.0.0.0/8", false},
-		{"192.168.1.5:443", "10.0.0.0/8", true},
-		{"203.0.113.10:443", "203.0.113.10", false},
-		{"203.0.113.10:443", "203.0.113.10:80", true},
-	}
-	for _, tc := range cases {
-		if got := shouldUseProxy(tc.target, tc.noProxy); got != tc.want {
-			t.Errorf("shouldUseProxy(%q, %q) = %v, want %v", tc.target, tc.noProxy, got, tc.want)
+func TestProxyFromEnvNoProxyAndSchemeMapping(t *testing.T) {
+	t.Run("scheme_mapping", func(t *testing.T) {
+		clearProxyEnv(t)
+		t.Setenv("HTTPS_PROXY", "http://https-proxy.example:8443")
+		t.Setenv("HTTP_PROXY", "http://http-proxy.example:8080")
+
+		u, err := proxyFromEnv("wss", "tunn.sh:443")
+		if err != nil || u == nil || u.Host != "https-proxy.example:8443" {
+			t.Fatalf("proxyFromEnv(wss) = (%v, %v), want https-proxy.example:8443", u, err)
 		}
-	}
+		u, err = proxyFromEnv("ws", "tunn.sh:80")
+		if err != nil || u == nil || u.Host != "http-proxy.example:8080" {
+			t.Fatalf("proxyFromEnv(ws) = (%v, %v), want http-proxy.example:8080", u, err)
+		}
+		// wss must NOT fall back to HTTP_PROXY when HTTPS_PROXY is unset.
+		t.Setenv("HTTPS_PROXY", "")
+		if u, err := proxyFromEnv("wss", "tunn.sh:443"); err != nil || u != nil {
+			t.Fatalf("proxyFromEnv(wss without HTTPS_PROXY) = (%v, %v), want (nil, nil)", u, err)
+		}
+	})
+
+	t.Run("no_proxy_rules", func(t *testing.T) {
+		clearProxyEnv(t)
+		t.Setenv("HTTPS_PROXY", "http://proxy.corp.example:8080")
+		cases := []struct {
+			target  string
+			noProxy string
+			want    bool
+		}{
+			{"tunn.sh:443", "", true},
+			{"localhost:443", "", false},
+			{"LOCALHOST:443", "", false},
+			{"127.0.0.1:443", "", false},
+			{"[::1]:443", "", false},
+			{"tunn.sh:443", "*", false},
+			{"tunn.sh:443", "tunn.sh", false},
+			{"edge.tunn.sh:443", "tunn.sh", false},
+			{"edge.tunn.sh:443", ".tunn.sh", false},
+			{"tunn.sh:443", ".tunn.sh", true},
+			{"nottunn.sh:443", "tunn.sh", true},
+			{"tunn.sh:443", "tunn.sh:443", false},
+			{"tunn.sh:443", "tunn.sh:80", true},
+			{"10.0.0.5:443", "10.0.0.0/8", false},
+			{"192.168.1.5:443", "10.0.0.0/8", true},
+			{"203.0.113.10:443", "203.0.113.10", false},
+			{"203.0.113.10:443", "203.0.113.10:80", true},
+		}
+		for _, tc := range cases {
+			t.Setenv("NO_PROXY", tc.noProxy)
+			u, err := proxyFromEnv("wss", tc.target)
+			if err != nil {
+				t.Errorf("proxyFromEnv(%q, NO_PROXY=%q) err = %v", tc.target, tc.noProxy, err)
+				continue
+			}
+			if got := u != nil; got != tc.want {
+				t.Errorf("proxyFromEnv(%q, NO_PROXY=%q) useProxy = %v, want %v", tc.target, tc.noProxy, got, tc.want)
+			}
+		}
+	})
 }
 
 func TestExcludeProxyAddrLoopbackAliasesAndCleanup(t *testing.T) {

@@ -1,311 +1,235 @@
 package ssh443
 
 import (
-	"bufio"
 	"bytes"
-	"encoding/binary"
+	"context"
 	"errors"
 	"io"
 	"net"
-	"runtime"
+	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
-// tcpPair returns a connected loopback pair (server, client) with kernel
-// buffering in both directions, so a scripted peer can write frames without
-// deadlocking against the client's control reply.
-func tcpPair(t *testing.T) (net.Conn, net.Conn) {
+// pipeListener is a one-shot net.Listener that hands a single net.Pipe server
+// conn to http.Server and then exits Accept cleanly with net.ErrClosed.
+type pipeListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener(srv net.Conn) *pipeListener {
+	ch := make(chan net.Conn, 1)
+	ch <- srv
+	return &pipeListener{ch: ch, closed: make(chan struct{})}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c, ok := <-l.ch:
+		if !ok {
+			return nil, net.ErrClosed
+		}
+		close(l.ch)
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
+}
+
+// dialPipeWSConn establishes a real coder/websocket handshake over an
+// in-memory net.Pipe (compatible with testing/synctest and deterministic
+// backpressure tests). wrapClient, when non-nil, wraps the client pipe conn
+// before HTTP upgrade. The returned cleanup closes the client conn and waits
+// for the server handler goroutine to finish.
+func dialPipeWSConn(
+	t *testing.T,
+	acceptOpts *websocket.AcceptOptions,
+	serve func(ctx context.Context, srvWS *websocket.Conn),
+	wrapClient func(net.Conn) net.Conn,
+) (*wsConn, func()) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	srvPipe, cliPipe := net.Pipe()
+	clientTransportConn := cliPipe
+	if wrapClient != nil {
+		clientTransportConn = wrapClient(cliPipe)
 	}
-	defer ln.Close()
-	type res struct {
-		c   net.Conn
-		err error
+
+	ln := newPipeListener(srvPipe)
+	srvDone := make(chan struct{})
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			opts := &websocket.AcceptOptions{InsecureSkipVerify: true}
+			if acceptOpts != nil {
+				cp := *acceptOpts
+				cp.InsecureSkipVerify = true
+				opts = &cp
+			}
+			ws, err := websocket.Accept(w, r, opts)
+			if err != nil {
+				return
+			}
+			defer ws.CloseNow()
+			serve(r.Context(), ws)
+		}),
 	}
-	ch := make(chan res, 1)
 	go func() {
-		c, err := ln.Accept()
-		ch <- res{c, err}
-	}()
-	cli, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := <-ch
-	if r.err != nil {
-		t.Fatal(r.err)
-	}
-	t.Cleanup(func() { _ = cli.Close(); _ = r.c.Close() })
-	_ = cli.SetDeadline(time.Now().Add(10 * time.Second))
-	_ = r.c.SetDeadline(time.Now().Add(10 * time.Second))
-	return r.c, cli
-}
-
-// writeRawFrame writes an unmasked server frame (the peer never masks).
-func writeRawFrame(t *testing.T, w io.Writer, opcode byte, fin bool, payload []byte) {
-	t.Helper()
-	b0 := opcode
-	if fin {
-		b0 |= 0x80
-	}
-	hdr := []byte{b0}
-	n := len(payload)
-	switch {
-	case n < 126:
-		hdr = append(hdr, byte(n))
-	case n < 1<<16:
-		hdr = append(hdr, 126, byte(n>>8), byte(n))
-	default:
-		hdr = append(hdr, 127)
-		var e [8]byte
-		binary.BigEndian.PutUint64(e[:], uint64(n))
-		hdr = append(hdr, e[:]...)
-	}
-	if _, err := w.Write(append(hdr, payload...)); err != nil {
-		t.Errorf("write frame: %v", err)
-	}
-}
-
-// readRaw reads one frame, unmasking its payload when the MASK bit is set.
-func readRaw(t *testing.T, r io.Reader) (opcode byte, fin, masked bool, payload []byte) {
-	t.Helper()
-	var h [2]byte
-	if _, err := io.ReadFull(r, h[:]); err != nil {
-		t.Fatalf("read frame header: %v", err)
-	}
-	opcode = h[0] & 0x0f
-	fin = h[0]&0x80 != 0
-	masked = h[1]&0x80 != 0
-	n := int64(h[1] & 0x7f)
-	switch n {
-	case 126:
-		var e [2]byte
-		if _, err := io.ReadFull(r, e[:]); err != nil {
-			t.Fatal(err)
-		}
-		n = int64(binary.BigEndian.Uint16(e[:]))
-	case 127:
-		var e [8]byte
-		if _, err := io.ReadFull(r, e[:]); err != nil {
-			t.Fatal(err)
-		}
-		n = int64(binary.BigEndian.Uint64(e[:]))
-	}
-	var mask [4]byte
-	if masked {
-		if _, err := io.ReadFull(r, mask[:]); err != nil {
-			t.Fatal(err)
-		}
-	}
-	payload = make([]byte, n)
-	if _, err := io.ReadFull(r, payload); err != nil {
-		t.Fatal(err)
-	}
-	if masked {
-		for i := range payload {
-			payload[i] ^= mask[i%4]
-		}
-	}
-	return opcode, fin, masked, payload
-}
-
-// The client masks its frames (RFC 6455 §5.3) and picks the right payload-length
-// encoding: 7-bit, 16-bit and 64-bit.
-func TestConnMasksAndEncodesLengths(t *testing.T) {
-	t.Parallel()
-	peer, cli := tcpPair(t)
-	c := newConn(cli, bufio.NewReader(cli))
-
-	for _, size := range []int{5, 200, 70000} {
-		want := bytes.Repeat([]byte{0xAB}, size)
-		if _, err := c.Write(want); err != nil {
-			t.Fatalf("size %d: write: %v", size, err)
-		}
-		op, fin, masked, got := readRaw(t, peer)
-		if op != opBinary || !fin {
-			t.Fatalf("size %d: opcode %#x fin=%v, want binary fin", size, op, fin)
-		}
-		if !masked {
-			t.Fatalf("size %d: client frame is not masked", size)
-		}
-		if !bytes.Equal(got, want) {
-			t.Fatalf("size %d: round trip mismatch (%d bytes)", size, len(got))
-		}
-	}
-}
-
-// Read reassembles a fragmented message, answers Ping with Pong, and reports
-// Close as EOF.
-func TestConnFragmentPingClose(t *testing.T) {
-	t.Parallel()
-	peer, cli := tcpPair(t)
-	c := newConn(cli, bufio.NewReader(cli))
-
-	go func() {
-		writeRawFrame(t, peer, opPing, true, []byte("pi"))
-		writeRawFrame(t, peer, opBinary, false, []byte("hello"))
-		writeRawFrame(t, peer, opContinuation, true, []byte(" world"))
-		writeRawFrame(t, peer, opClose, true, []byte{0x03, 0xE8})
+		defer close(srvDone)
+		_ = srv.Serve(ln)
 	}()
 
-	got := make([]byte, 64)
-	n, err := c.Read(got)
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return clientTransportConn, nil
+		},
+	}
+	ws, _, err := websocket.Dial(context.Background(), "ws://pipe.test/", &websocket.DialOptions{
+		HTTPClient: &http.Client{Transport: tr},
+	})
 	if err != nil {
-		t.Fatalf("read: %v", err)
+		_ = ln.Close()
+		_ = srvPipe.Close()
+		_ = cliPipe.Close()
+		<-srvDone
+		t.Fatalf("websocket.Dial over pipe: %v", err)
 	}
-	if string(got[:n]) != "hello world" {
-		t.Fatalf("reassembled %q, want %q", got[:n], "hello world")
+	c := newWSConn(ws, clientTransportConn.LocalAddr(), clientTransportConn.RemoteAddr())
+	cleanup := func() {
+		_ = c.Close()
+		_ = ln.Close()
+		_ = srvPipe.Close()
+		<-c.pingDone
+		<-srvDone
 	}
-	// The Ping was answered with a Pong carrying the same payload.
-	op, _, _, p := readRaw(t, peer)
-	if op != opPong || string(p) != "pi" {
-		t.Fatalf("control reply = opcode %#x %q, want pong %q", op, p, "pi")
-	}
-	// The Close ends the stream, and is answered.
-	if _, err := c.Read(got); err != io.EOF {
-		t.Fatalf("read after close = %v, want EOF", err)
-	}
-	op, _, _, _ = readRaw(t, peer)
-	if op != opClose {
-		t.Fatalf("close reply opcode %#x, want %#x", op, opClose)
-	}
-}
-
-// A 64-bit-length server frame arrives intact.
-func TestConnReadsLargeFrame(t *testing.T) {
-	t.Parallel()
-	peer, cli := tcpPair(t)
-	c := newConn(cli, bufio.NewReader(cli))
-
-	payload := bytes.Repeat([]byte{0x5A}, 100000) // forces a 64-bit length
-	go writeRawFrame(t, peer, opBinary, true, payload)
-	got, err := io.ReadAll(io.LimitReader(c, int64(len(payload))))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, payload) {
-		t.Fatalf("large frame mismatch: got %d bytes", len(got))
-	}
+	return c, cleanup
 }
 
 // TestConnIdlePingKeepalive verifies:
-//  1. An idle Conn sends a masked opPing frame after pingIdleInterval.
-//  2. An active Conn sending/receiving data does NOT send spurious Pings.
-//  3. Both local Close() and remote opClose promptly terminate keepaliveLoop.
+//  1. An idle wsConn sends a WebSocket Ping after pingIdleInterval.
+//  2. An active wsConn sending/receiving data does NOT send spurious Pings.
+//  3. Both local Close() and remote StatusNormalClosure promptly terminate keepaliveLoop.
 func TestConnIdlePingKeepalive(t *testing.T) {
-	t.Run("idle_sends_masked_ping_and_local_close_stops_loop", func(t *testing.T) {
+	t.Run("idle_sends_ping_and_local_close_stops_loop", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			peer, cli := net.Pipe()
-			defer peer.Close()
-			c := newConn(cli, bufio.NewReader(cli))
+			pinged := make(chan struct{}, 1)
+			c, cleanup := dialPipeWSConn(t, &websocket.AcceptOptions{
+				OnPingReceived: func(context.Context, []byte) bool {
+					select {
+					case pinged <- struct{}{}:
+					default:
+					}
+					return true
+				},
+			}, func(ctx context.Context, srvWS *websocket.Conn) {
+				for {
+					if _, _, err := srvWS.Read(ctx); err != nil {
+						return
+					}
+				}
+			}, nil)
 
-			op, fin, masked, payload := readRaw(t, peer)
-			if op != opPing || !fin || !masked || len(payload) != 0 {
-				t.Fatalf("idle frame = (op=%#x fin=%v masked=%v len=%d), want masked empty opPing", op, fin, masked, len(payload))
-			}
+			// Pump reads on the client side (as SSH/Splice does) so coder/websocket
+			// processes the server's Pong reply.
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				_, _ = io.Copy(io.Discard, c)
+			}()
 
-			_ = c.Close()
-			<-c.pingDone
+			<-pinged
+			cleanup()
+			<-readDone
 		})
 	})
 
 	t.Run("active_conn_no_spurious_pings", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			peer, cli := net.Pipe()
-			defer peer.Close()
-			c := newConn(cli, bufio.NewReader(cli))
-			defer func() {
-				_ = c.Close()
-				<-c.pingDone
-			}()
-
-			step := pingIdleInterval / 3
+			var pings atomic.Int32
 			const writes = 6
-			done := make(chan error, 1)
-			go func() {
+			srvErr := make(chan error, 1)
+			c, cleanup := dialPipeWSConn(t, &websocket.AcceptOptions{
+				OnPingReceived: func(context.Context, []byte) bool {
+					pings.Add(1)
+					return true
+				},
+			}, func(ctx context.Context, srvWS *websocket.Conn) {
 				for range writes {
-					time.Sleep(step)
-					if _, err := c.Write([]byte("hi")); err != nil {
-						done <- err
+					typ, data, err := srvWS.Read(ctx)
+					if err != nil {
+						srvErr <- err
+						return
+					}
+					if typ != websocket.MessageBinary || string(data) != "hi" {
+						srvErr <- errors.New("unexpected payload")
 						return
 					}
 				}
-				done <- nil
-			}()
+				srvErr <- nil
+				for {
+					if _, _, err := srvWS.Read(ctx); err != nil {
+						return
+					}
+				}
+			}, nil)
 
-			for i := range writes {
-				op, _, _, payload := readRaw(t, peer)
-				if op != opBinary || string(payload) != "hi" {
-					t.Fatalf("frame %d = (op=%#x payload=%q), want opBinary %q (spurious ping?)", i, op, payload, "hi")
+			step := pingIdleInterval / 3
+			for range writes {
+				time.Sleep(step)
+				if _, err := c.Write([]byte("hi")); err != nil {
+					cleanup()
+					t.Fatalf("write: %v", err)
 				}
 			}
-			if err := <-done; err != nil {
-				t.Fatalf("write loop: %v", err)
+			if err := <-srvErr; err != nil {
+				cleanup()
+				t.Fatalf("server read: %v", err)
 			}
+			if got := pings.Load(); got != 0 {
+				cleanup()
+				t.Fatalf("active conn sent %d pings, want 0", got)
+			}
+			cleanup()
 		})
 	})
 
 	t.Run("remote_close_stops_loop", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			peer, cli := net.Pipe()
-			defer peer.Close()
-			c := newConn(cli, bufio.NewReader(cli))
-			defer func() {
-				_ = c.Close()
-				<-c.pingDone
-			}()
+			c, cleanup := dialPipeWSConn(t, nil, func(ctx context.Context, srvWS *websocket.Conn) {
+				_ = srvWS.Close(websocket.StatusNormalClosure, "")
+			}, nil)
 
-			writeDone := make(chan struct{})
-			go func() {
-				defer close(writeDone)
-				writeRawFrame(t, peer, opClose, true, []byte{0x03, 0xE8})
-			}()
 			buf := make([]byte, 16)
 			if _, err := c.Read(buf); err != io.EOF {
+				cleanup()
 				t.Fatalf("Read after remote close = %v, want io.EOF", err)
 			}
-			<-writeDone
 			<-c.pingDone
+			cleanup()
 		})
 	})
 }
 
-func TestConnRejectsOversizedFragmentedMessage(t *testing.T) {
-	t.Parallel()
-	peer, cli := tcpPair(t)
-	c := newConn(cli, bufio.NewReader(cli))
-	defer c.Close()
-
-	go func() {
-		// First fragment: 1 byte, FIN=false.
-		writeRawFrame(t, peer, opBinary, false, []byte{'a'})
-		// Continuation frame header claiming maxFramePayload bytes (so total > maxFramePayload).
-		// We only need to send the header; nextMessage rejects it before reading the payload.
-		hdr := []byte{0x80 | opContinuation, 127}
-		var e [8]byte
-		binary.BigEndian.PutUint64(e[:], uint64(maxFramePayload))
-		hdr = append(hdr, e[:]...)
-		_, _ = peer.Write(hdr)
-	}()
-
-	buf := make([]byte, 16)
-	_, err := c.Read(buf)
-	if err == nil {
-		t.Fatal("Read on oversized fragmented message returned nil, want error")
-	}
-}
-
-// blockingWriteConn wraps a net.Conn and blocks Write until Close is called,
-// signaling enteredWrite as soon as Write is in progress (modeling a half-open
-// :443 socket with a full OS TCP send buffer).
+// blockingWriteConn wraps a net.Conn and, once armed, blocks Write until Close
+// is called (modeling a half-open :443 socket with a full OS TCP send buffer).
 type blockingWriteConn struct {
 	net.Conn
+	armed        atomic.Bool
 	enteredWrite chan struct{}
 	closed       chan struct{}
 	enterOnce    sync.Once
@@ -313,6 +237,9 @@ type blockingWriteConn struct {
 }
 
 func (b *blockingWriteConn) Write(p []byte) (int, error) {
+	if !b.armed.Load() {
+		return b.Conn.Write(p)
+	}
 	b.enterOnce.Do(func() { close(b.enteredWrite) })
 	<-b.closed
 	return 0, net.ErrClosed
@@ -323,23 +250,32 @@ func (b *blockingWriteConn) Close() error {
 	return b.Conn.Close()
 }
 
-// TestConnCloseUnblocksBlockedWritePromptly verifies that Conn.Close() does not
-// deadlock behind a goroutine stuck inside Write() on an un-drained conn,
+// TestConnCloseUnblocksBlockedWritePromptly verifies that wsConn.Close() does
+// not stall behind a goroutine stuck inside Write() on a backpressured conn,
 // returns in <100ms, and immediately unblocks the stalled writer.
 func TestConnCloseUnblocksBlockedWritePromptly(t *testing.T) {
 	orig := pingIdleInterval
 	pingIdleInterval = 0
 	t.Cleanup(func() { pingIdleInterval = orig })
 
-	server, client := net.Pipe()
-	defer server.Close()
+	var bw *blockingWriteConn
+	c, cleanup := dialPipeWSConn(t, nil, func(ctx context.Context, srvWS *websocket.Conn) {
+		for {
+			if _, _, err := srvWS.Read(ctx); err != nil {
+				return
+			}
+		}
+	}, func(raw net.Conn) net.Conn {
+		bw = &blockingWriteConn{
+			Conn:         raw,
+			enteredWrite: make(chan struct{}),
+			closed:       make(chan struct{}),
+		}
+		return bw
+	})
+	defer cleanup()
 
-	bw := &blockingWriteConn{
-		Conn:         client,
-		enteredWrite: make(chan struct{}),
-		closed:       make(chan struct{}),
-	}
-	c := newConn(bw, bufio.NewReader(bw))
+	bw.armed.Store(true)
 
 	writeErr := make(chan error, 1)
 	go func() {
@@ -355,8 +291,7 @@ func TestConnCloseUnblocksBlockedWritePromptly(t *testing.T) {
 
 	start := time.Now()
 	_ = c.Close()
-	closeElapsed := time.Since(start)
-	if closeElapsed >= 100*time.Millisecond {
+	if closeElapsed := time.Since(start); closeElapsed >= 100*time.Millisecond {
 		t.Fatalf("Close() blocked for %v while Write() was stuck, want <100ms", closeElapsed)
 	}
 
@@ -370,22 +305,137 @@ func TestConnCloseUnblocksBlockedWritePromptly(t *testing.T) {
 	}
 }
 
-// TestConnCloseUnDrainedPipeBounded verifies that even when writeMu is
-// uncontended on an un-drained net.Pipe(), the best-effort Close frame is
-// bounded by closeWriteDeadline and Close() still returns in <100ms.
+// TestConnCloseUnDrainedPipeBounded verifies that Close() uses CloseNow()
+// rather than a blocking close handshake, returning in <100ms even when the
+// peer stops draining an unbuffered net.Pipe().
 func TestConnCloseUnDrainedPipeBounded(t *testing.T) {
 	orig := pingIdleInterval
 	pingIdleInterval = 0
 	t.Cleanup(func() { pingIdleInterval = orig })
 
-	server, client := net.Pipe()
-	defer server.Close()
-	c := newConn(client, bufio.NewReader(client))
+	releaseSrv := make(chan struct{})
+	c, cleanup := dialPipeWSConn(t, nil, func(ctx context.Context, srvWS *websocket.Conn) {
+		// Deliberately do not read from srvWS so the pipe is un-drained.
+		<-releaseSrv
+	}, nil)
+	defer func() {
+		close(releaseSrv)
+		cleanup()
+	}()
 
 	start := time.Now()
 	_ = c.Close()
 	if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
 		t.Fatalf("Close() on un-drained pipe took %v, want <100ms", elapsed)
+	}
+}
+
+// TestConnPostCloseReadReturnsEOF verifies both post-Close Read and an
+// in-flight blocked Read return io.EOF cleanly when the conn is closed locally.
+func TestConnPostCloseReadReturnsEOF(t *testing.T) {
+	orig := pingIdleInterval
+	pingIdleInterval = 0
+	t.Cleanup(func() { pingIdleInterval = orig })
+
+	c, cleanup := dialPipeWSConn(t, nil, func(ctx context.Context, srvWS *websocket.Conn) {
+		for {
+			if _, _, err := srvWS.Read(ctx); err != nil {
+				return
+			}
+		}
+	}, nil)
+	defer cleanup()
+
+	readErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, err := c.Read(buf)
+		readErr <- err
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	_ = c.Close()
+
+	select {
+	case err := <-readErr:
+		if err != io.EOF {
+			t.Fatalf("in-flight Read after Close = %v, want io.EOF", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("in-flight Read did not unblock after Close()")
+	}
+
+	if _, err := c.Read(make([]byte, 16)); err != io.EOF {
+		t.Fatalf("post-Close Read = %v, want io.EOF", err)
+	}
+}
+
+// TestConnLargeWriteAndReadLimit verifies wsConn accepts messages well above
+// coder/websocket's 32 KiB default (e.g. 96 KiB) while rejecting messages
+// larger than maxFramePayload (1 MiB).
+func TestConnLargeWriteAndReadLimit(t *testing.T) {
+	orig := pingIdleInterval
+	pingIdleInterval = 0
+	t.Cleanup(func() { pingIdleInterval = orig })
+
+	c, cleanup := dialPipeWSConn(t, nil, func(ctx context.Context, srvWS *websocket.Conn) {
+		srvWS.SetReadLimit(maxFramePayload * 2)
+		for {
+			typ, data, err := srvWS.Read(ctx)
+			if err != nil {
+				return
+			}
+			if string(data) == "send-oversized" {
+				_ = srvWS.Write(ctx, websocket.MessageBinary, make([]byte, maxFramePayload+1))
+				return
+			}
+			if err := srvWS.Write(ctx, typ, data); err != nil {
+				return
+			}
+		}
+	}, nil)
+	defer cleanup()
+
+	payload := bytes.Repeat([]byte{0x5A}, 96<<10) // 96 KiB (> 32 KiB default)
+	if n, err := c.Write(payload); err != nil || n != len(payload) {
+		t.Fatalf("Write(96 KiB) = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(c, got); err != nil {
+		t.Fatalf("ReadFull(96 KiB): %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("96 KiB round-trip mismatch")
+	}
+
+	if _, err := c.Write([]byte("send-oversized")); err != nil {
+		t.Fatalf("Write(trigger): %v", err)
+	}
+	_, err := io.Copy(io.Discard, c)
+	if err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("oversized (>1 MiB) message read err = %v, want non-EOF read-limit error", err)
+	}
+}
+
+// TestDialPreservesRealLocalAndRemoteAddr verifies DialWS surfaces the real
+// underlying TCP LocalAddr and RemoteAddr rather than coder/websocket's
+// synthetic "websocket/unknown-addr".
+func TestDialPreservesRealLocalAndRemoteAddr(t *testing.T) {
+	t.Parallel()
+	key := testSigner(t)
+	addr, _ := startRelay(t, key)
+
+	conn, err := DialWS(context.Background(), addr, key)
+	if err != nil {
+		t.Fatalf("DialWS: %v", err)
+	}
+	defer conn.Close()
+
+	if got := conn.LocalAddr(); got == nil || got.Network() != "tcp" || got.String() == "websocket/unknown-addr" {
+		t.Fatalf("LocalAddr = %v (%s), want real tcp addr", got, got.Network())
+	}
+	if got := conn.RemoteAddr(); got == nil || got.Network() != "tcp" || got.String() != addr {
+		t.Fatalf("RemoteAddr = %v (%s), want tcp %s", got, got.Network(), addr)
 	}
 }
 
@@ -399,40 +449,3 @@ func (stubNetConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
 func (stubNetConn) SetDeadline(time.Time) error      { return nil }
 func (stubNetConn) SetReadDeadline(time.Time) error  { return nil }
 func (stubNetConn) SetWriteDeadline(time.Time) error { return nil }
-
-func TestConnReadPayloadTruncatedLargeFrameBoundedAlloc(t *testing.T) {
-	// Do not run t.Parallel() so runtime.MemStats reflects only this test.
-	// 10-byte WebSocket header declaring maxFramePayload (128 MiB) binary frame.
-	hdr := make([]byte, 10)
-	hdr[0] = 0x80 | opBinary
-	hdr[1] = 127
-	binary.BigEndian.PutUint64(hdr[2:10], maxFramePayload)
-
-	for _, tc := range []struct {
-		name     string
-		trailing []byte
-	}{
-		{"zero_payload_bytes", nil},
-		{"sixteen_payload_bytes", bytes.Repeat([]byte{'x'}, 16)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			wire := append(append([]byte(nil), hdr...), tc.trailing...)
-			c := &Conn{Conn: stubNetConn{}, br: bufio.NewReader(bytes.NewReader(wire))}
-
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			buf := make([]byte, 64)
-			_, err := c.Read(buf)
-			runtime.ReadMemStats(&after)
-
-			if !errors.Is(err, io.ErrUnexpectedEOF) {
-				t.Fatalf("Read err = %v, want io.ErrUnexpectedEOF", err)
-			}
-			allocBytes := after.TotalAlloc - before.TotalAlloc
-			const maxAllowedAlloc = 2 << 20 // 2 MiB (buggy code allocates 128 MiB)
-			if allocBytes > maxAllowedAlloc {
-				t.Fatalf("truncated 128 MiB frame allocated %d bytes (> %d)", allocBytes, maxAllowedAlloc)
-			}
-		})
-	}
-}
