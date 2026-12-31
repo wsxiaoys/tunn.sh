@@ -69,10 +69,13 @@ func (m Model) openPair() (tea.Model, tea.Cmd) {
 		m.setFlash("error: device pairing is off on this server (no --web-addr)")
 		return m, nil
 	}
-	if m.link != nil {
-		m.link.Cancel()
+	if !m.requireDeviceAuth() {
+		if m.mode != modeClosed && m.mode != modePair {
+			m.mode = modeNormal
+		}
+		return m, nil
 	}
-	m.link = m.pairReg.Create(m.roomID, pair.KindDevice)
+	m.setLink(m.pairReg.Create(m.roomID, pair.KindDevice))
 	m.mode = modePair
 	return m, nil
 }
@@ -83,10 +86,10 @@ func (m Model) openInvite() (tea.Model, tea.Cmd) {
 		m.setFlash("error: invites are off on this server")
 		return m, nil
 	}
-	if m.link != nil {
-		m.link.Cancel()
+	if !m.requireDeviceAuth() {
+		return m, nil
 	}
-	m.link = m.pairReg.Create(m.roomID, pair.KindNode)
+	m.setLink(m.pairReg.Create(m.roomID, pair.KindNode))
 	m.inviteRestricted = true
 	m.mode = modePair
 	return m, nil
@@ -99,10 +102,7 @@ func (m Model) inviteCmd() string {
 
 // closePair cancels the link; a waiting device or machine is told.
 func (m Model) closePair() Model {
-	if m.link != nil {
-		m.link.Cancel()
-		m.link = nil
-	}
+	m.cancelLink()
 	m.mode = modeNormal
 	return m
 }
@@ -143,6 +143,9 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if !pending {
 			return m, nil
 		}
+		if !m.requireDeviceAuth() {
+			return m, nil
+		}
 		var name string
 		err := l.Approve(func(c pair.Claim) (string, error) {
 			if node {
@@ -160,12 +163,14 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		})
 		if err != nil {
 			if l.Done() {
-				m.link, m.mode = nil, modeNormal
+				m.clearLink()
+				m.mode = modeNormal
 			}
 			m.setFlash("error: " + err.Error())
 			return m, nil
 		}
-		m.link, m.mode = nil, modeNormal
+		m.clearLink()
+		m.mode = modeNormal
 		m.refresh()
 		if node {
 			m.setTab(tabNodes)
@@ -183,14 +188,19 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.setFlash(what + name + " (" + claim.Fingerprint + ")")
 	case "n", "N":
-		if pending {
-			l.Deny()
-			m.link, m.mode = nil, modeNormal
-			if node {
-				m.setFlash("denied the node " + claim.Fingerprint)
-			} else {
-				m.setFlash("denied the app " + claim.Label)
-			}
+		if !pending {
+			return m, nil
+		}
+		if !m.requireDeviceAuth() {
+			return m, nil
+		}
+		l.Deny()
+		m.clearLink()
+		m.mode = modeNormal
+		if node {
+			m.setFlash("denied the node " + claim.Fingerprint)
+		} else {
+			m.setFlash("denied the app " + claim.Label)
 		}
 	}
 	return m, nil

@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
 	"text/tabwriter"
+	"time"
 
 	"charm.land/ssh"
 	gossh "golang.org/x/crypto/ssh"
@@ -169,7 +171,57 @@ func (s *Server) shellWithLookup(sess ssh.Session, res store.LookupResult, ok bo
 		_ = sess.Exit(0)
 		return
 	}
-	s.tea(sess)
+	tuiSess, tuiCancel := withCancelableContext(sess)
+	defer tuiCancel()
+	var cs *callerSession
+	if s.callers != nil && res.Room.ID != "" {
+		cs = &callerSession{
+			caller:      key,
+			kind:        "tui",
+			deviceOnly:  true,
+			fingerprint: fingerprint(sess.PublicKey()),
+			// Off the notifying goroutine: a slow caller connection must not
+			// stall the admin's action or the event subscription.
+			close: func() {
+				tuiCancel()
+				go func() { _ = sess.Close() }()
+			},
+		}
+		remove := s.callers.add(res.Room.ID, cs)
+		defer remove()
+	}
+	s.tea(tuiSess)
+	if s.callers != nil && cs != nil {
+		s.callers.closed(res.Room.ID, cs)
+	}
+}
+
+type cancelableSession struct {
+	ssh.Session
+	ctx ssh.Context
+}
+
+func (s *cancelableSession) Context() ssh.Context { return s.ctx }
+
+type cancelableSSHContext struct {
+	ssh.Context
+	ctx context.Context
+}
+
+func (c *cancelableSSHContext) Deadline() (time.Time, bool) { return c.ctx.Deadline() }
+func (c *cancelableSSHContext) Done() <-chan struct{}       { return c.ctx.Done() }
+func (c *cancelableSSHContext) Err() error                  { return c.ctx.Err() }
+
+func withCancelableContext(sess ssh.Session) (ssh.Session, context.CancelFunc) {
+	base := sess.Context()
+	if base == nil {
+		return sess, func() {}
+	}
+	ctx, cancel := context.WithCancel(base)
+	return &cancelableSession{
+		Session: sess,
+		ctx:     &cancelableSSHContext{Context: base, ctx: ctx},
+	}, cancel
 }
 
 func (s *Server) writeHelp(w io.Writer) {

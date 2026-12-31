@@ -363,7 +363,9 @@ type authoritativeLookuper interface {
 	LookupAuthoritative(string) (store.LookupResult, bool, error)
 }
 
-func (m *Mesh) lookupAuthoritative(key string) (store.LookupResult, bool, error) {
+// LookupAuthoritative reads key from the underlying authoritative store when
+// available, bypassing any edge RAM cache (such as store.Cache on Redis).
+func (m *Mesh) LookupAuthoritative(key string) (store.LookupResult, bool, error) {
 	if auth, ok := m.Store.(authoritativeLookuper); ok {
 		return auth.LookupAuthoritative(key)
 	}
@@ -495,7 +497,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	// or node/room deletion committed before register (and thus unseen by
 	// syncKeys/kick) is observed here, while changes committed after register
 	// see n in m.nodes and queue behind TypeWelcome.
-	postRes, postOK, postErr := m.lookupAuthoritative(key)
+	postRes, postOK, postErr := m.LookupAuthoritative(key)
 	if postErr != nil {
 		return postErr
 	}

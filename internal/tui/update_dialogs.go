@@ -138,6 +138,12 @@ func (m *Model) saveEdit() bool {
 		m.formErr = ""
 		return true
 	}
+	if !m.requireDeviceAuth() {
+		if m.mode != modeClosed {
+			m.formErr = store.ErrUnavailable.Error()
+		}
+		return false
+	}
 	var (
 		newName string
 		err     error
@@ -178,6 +184,12 @@ func (m *Model) saveEdit() bool {
 func (m *Model) saveRestricted() bool {
 	if m.editing == "" || m.formTab != tabNodes {
 		return true
+	}
+	if !m.requireDeviceAuth() {
+		if m.mode != modeClosed {
+			m.formErr = store.ErrUnavailable.Error()
+		}
+		return false
 	}
 	upd, err := m.mesh.SetNodeRestricted(m.roomID, m.editing, m.restricted)
 	if err != nil {
@@ -263,6 +275,12 @@ func (m *Model) suggestName() {
 }
 
 func (m Model) submit() (tea.Model, tea.Cmd) {
+	if !m.requireDeviceAuth() {
+		if m.mode != modeClosed {
+			m.formErr = store.ErrUnavailable.Error()
+		}
+		return m, nil
+	}
 	name := strings.TrimSpace(m.inputs[fieldName].Value())
 
 	var (
@@ -350,13 +368,19 @@ func (m Model) confirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeNormal
 		return m, nil
 	}
+	if !m.requireDeviceAuth() {
+		if m.mode != modeClosed {
+			m.mode = modeNormal
+		}
+		return m, nil
+	}
 	if m.mode == modeConfirmClose {
 		if err := m.mesh.CloseRoom(m.roomID); err != nil {
 			m.mode = modeNormal
 			m.setFlash("error: " + err.Error())
 			return m, nil
 		}
-		m.mode, m.closed = modeClosed, "Room "+m.roomID+" closed. All keys were revoked."
+		m.enterClosed("Room " + m.roomID + " closed. All keys were revoked.")
 		return m, nil
 	}
 	m.mode = modeNormal

@@ -321,8 +321,8 @@ func TestCallerSessionsClosedReadsAuthoritativeRoom(t *testing.T) {
 
 	c := newCallerSessions(&staleCacheStore{Store: st, stale: preRevoke})
 	res, ok, err := c.st.Lookup(peer)
-	if err != nil || !admits(res, ok, roomID, gpu) {
-		t.Fatalf("stale Lookup sanity check: ok=%v err=%v admits=%v", ok, err, admits(res, ok, roomID, gpu))
+	if err != nil || !admits(res, ok, roomID, gpu, false) {
+		t.Fatalf("stale Lookup sanity check: ok=%v err=%v admits=%v", ok, err, admits(res, ok, roomID, gpu, false))
 	}
 
 	logCount := captureRevocationLogs(t)
@@ -521,4 +521,130 @@ func TestCallerSessionsRoomScopedRecheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("room closed", "rot", "peer", "ops", "admin", "gpu")
+}
+
+// Device-only sessions (kind: "tui", deviceOnly: true) require res.IsDevice():
+// demoting a dual-role key via RemoveDevice immediately kicks the TUI session
+// while keeping its non-deviceOnly room-scoped signal session alive.
+func TestCallerSessionsDeviceOnlyTUI(t *testing.T) {
+	st, roomID, admin, gpu, _ := setupCallerRoom(t)
+	m := mesh.New(st)
+	c := newCallerSessions(st)
+	m.OnRoomChanged(c.recheck)
+
+	dualKey, devOnlyKey := testKey(t), testKey(t)
+	if _, err := st.AddDevice(roomID, dualKey, "dual"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddNode(roomID, dualKey, "dual"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddDevice(roomID, devOnlyKey, "devonly"); err != nil {
+		t.Fatal(err)
+	}
+	_ = admin
+	_ = gpu
+
+	logCount := captureRevocationLogs(t)
+	addSession := func(caller, kind string, deviceOnly bool, fp string) *atomic.Bool {
+		closed := &atomic.Bool{}
+		c.add(roomID, &callerSession{
+			caller:      caller,
+			kind:        kind,
+			deviceOnly:  deviceOnly,
+			fingerprint: fp,
+			close:       func() { closed.Store(true) },
+		})
+		return closed
+	}
+
+	dualTUI := addSession(dualKey, "tui", true, "SHA256:dual")
+	dualSignal := addSession(dualKey, "signal", false, "SHA256:dual")
+	devOnlyTUI := addSession(devOnlyKey, "tui", true, "SHA256:devonly")
+	adminTUI := addSession(admin, "tui", true, "SHA256:admin")
+
+	// Unrelated edits keep all TUI sessions alive.
+	if _, err := m.UpdateNode(roomID, "gpu", "gpu-2"); err != nil {
+		t.Fatal(err)
+	}
+	if dualTUI.Load() || dualSignal.Load() || devOnlyTUI.Load() || adminTUI.Load() {
+		t.Fatal("unrelated node edit closed a session")
+	}
+
+	// Demoting dualKey from device to node-only kicks dualTUI immediately
+	// while keeping dualSignal alive.
+	if err := m.RemoveDevice(roomID, "dual"); err != nil {
+		t.Fatal(err)
+	}
+	if !dualTUI.Load() {
+		t.Fatal("demoting dual-role key via RemoveDevice did not kick deviceOnly TUI session")
+	}
+	if dualSignal.Load() {
+		t.Fatal("demoting dual-role key wrongly closed non-deviceOnly signal session")
+	}
+	if devOnlyTUI.Load() || adminTUI.Load() {
+		t.Fatal("demoting dual-role key closed unrelated TUI sessions")
+	}
+	if n := logCount(`msg="tui caller revoked" fp=SHA256:dual room=` + roomID); n != 1 {
+		t.Fatalf("tui revocation log count for dual = %d, want 1", n)
+	}
+
+	// Revoking a device-only key kicks its TUI session.
+	if err := m.RemoveDevice(roomID, "devonly"); err != nil {
+		t.Fatal(err)
+	}
+	if !devOnlyTUI.Load() {
+		t.Fatal("revoking device-only key did not kick its TUI session")
+	}
+	if n := logCount(`msg="tui caller revoked" fp=SHA256:devonly room=` + roomID); n != 1 {
+		t.Fatalf("tui revocation log count for devonly = %d, want 1", n)
+	}
+
+	// Closing the room kicks adminTUI and dualSignal.
+	if err := m.CloseRoom(roomID); err != nil {
+		t.Fatal(err)
+	}
+	if !adminTUI.Load() || !dualSignal.Load() {
+		t.Fatalf("CloseRoom: adminTUI=%v dualSignal=%v, want both closed", adminTUI.Load(), dualSignal.Load())
+	}
+
+	// Store outage keeps deviceOnly TUI sessions alive.
+	outageCallers := newCallerSessions(unavailableStore{})
+	outageClosed := &atomic.Bool{}
+	outageCallers.add("room", &callerSession{
+		caller:      testKey(t),
+		kind:        "tui",
+		deviceOnly:  true,
+		fingerprint: "SHA256:outage",
+		close:       func() { outageClosed.Store(true) },
+	})
+	outageCallers.recheck("room")
+	if outageClosed.Load() {
+		t.Fatal("store outage closed a live TUI session")
+	}
+
+	// closed() with stale cache detects authoritative dual-role demotion.
+	st2, room2, _, _, _ := setupCallerRoom(t)
+	d2 := testKey(t)
+	if _, err := st2.AddDevice(room2, d2, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st2.AddNode(room2, d2, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	preDemote, ok, err := st2.Lookup(d2)
+	if err != nil || !ok {
+		t.Fatalf("preDemote lookup: ok=%v err=%v", ok, err)
+	}
+	if _, err := st2.RemoveDevice(room2, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	c2 := newCallerSessions(&staleCacheStore{Store: st2, stale: preDemote})
+	s2 := &callerSession{caller: d2, kind: "tui", deviceOnly: true, fingerprint: "SHA256:d2", close: func() {}}
+	rem2 := c2.add(room2, s2)
+	c2.closed(room2, s2)
+	rem2()
+	if n := logCount(`msg="tui caller revoked" fp=SHA256:d2 room=` + room2); n != 1 {
+		t.Fatalf("stale-cache closed() log count for demoted TUI = %d, want 1", n)
+	}
 }

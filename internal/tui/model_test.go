@@ -39,7 +39,7 @@ func newTestModel(t *testing.T, w, h int) (Model, *mesh.Mesh) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	md := New(m, room.ID, room.Devices[0].Name, "ssh tunn.sh")
+	md := New(m, room.ID, room.Devices[0].Name, room.Devices[0].Key, "ssh tunn.sh")
 	md.phase = phaseMain
 	mm, _ := md.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	return mm.(Model), m

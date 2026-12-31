@@ -360,16 +360,47 @@ func (s *Server) initPush(m *metrics.Metrics) error {
 }
 
 func (s *Server) initSSH(cfg Config) error {
-	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
-		res, _, _ := s.Mesh.Store.Lookup(sessionKey(sess)) // shell() read it just now
-		m := tui.New(s.Mesh, res.Room.ID, res.Name(), s.Public.SSH())
-		m = m.WithPairing(s.Pair, s.PairLink) // invites and pairing share the registry
-		m = m.WithBrowser(s.Web != nil)       // browser pairing needs the relay
-		m = m.WithWakeable(s.nodeWakeable)    // offline exec-upstream nodes show as sleeping
-		// Bubble Tea's default SIGINT/SIGTERM handlers would trap the
-		// *server's* signals while anyone is connected.
-		return m, []tea.ProgramOption{tea.WithoutSignalHandler()}
-	})(func(ssh.Session) {})
+	s.tea = func(sess ssh.Session) {
+		var cleanup func()
+		defer func() {
+			if cleanup != nil {
+				cleanup()
+			}
+		}()
+		wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
+			key := sessionKey(sess)
+			res, ok, err := s.Mesh.LookupAuthoritative(key)
+			if err != nil {
+				slog.Warn("ssh tui lookup failed", "fp", fingerprint(sess.PublicKey()), "err", err)
+				fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\r\n", store.ErrUnavailable)
+				_ = sess.Exit(1)
+				return nil, nil
+			}
+			if !ok {
+				fmt.Fprintf(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)\r\n")
+				_ = sess.Exit(1)
+				return nil, nil
+			}
+			if !res.IsDevice() {
+				fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not a device; only a device key manages the room. Try: %s connect | sh  or  %s info\r\n",
+					res.Name(), s.Public.SSH(), s.Public.SSH())
+				_ = sess.Exit(1)
+				return nil, nil
+			}
+			m := tui.New(s.Mesh, res.Room.ID, res.Name(), key, s.Public.SSH())
+			m = m.WithPairing(s.Pair, s.PairLink) // invites and pairing share the registry
+			m = m.WithBrowser(s.Web != nil)       // browser pairing needs the relay
+			m = m.WithWakeable(s.nodeWakeable)    // offline exec-upstream nodes show as sleeping
+			cleanup = m.Cleanup
+			// Bubble Tea's default SIGINT/SIGTERM handlers would trap the
+			// *server's* signals while anyone is connected.
+			opts := []tea.ProgramOption{tea.WithoutSignalHandler()}
+			if ctx := sess.Context(); ctx != nil {
+				opts = append(opts, tea.WithContext(ctx))
+			}
+			return m, opts
+		})(func(ssh.Session) {})(sess)
+	}
 
 	opts := []ssh.Option{
 		wish.WithAddress(cfg.Addr),
