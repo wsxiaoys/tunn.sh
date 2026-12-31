@@ -3630,7 +3630,12 @@ func TestRetireControlMasterOnNetmonChange(t *testing.T) {
 	}
 	t.Parallel()
 
-	const validHex40 = "0123456789abcdef0123456789abcdef01234567"
+	const (
+		validHex40 = "0123456789abcdef0123456789abcdef01234567"
+		// Distinct from validHex40 so it does not collide with the regular
+		// validHex40 file on case-insensitive filesystems (macOS APFS).
+		upperHex40 = "FEDCBA9876543210FEDCBA9876543210FEDCBA98"
+	)
 
 	t.Run("no_socket_spawns_zero_subprocesses", func(t *testing.T) {
 		t.Parallel()
@@ -3645,7 +3650,7 @@ func TestRetireControlMasterOnNetmonChange(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer lnShort.Close()
-		lnUpper, err := net.Listen("unix", filepath.Join(rtDir, strings.ToUpper(validHex40)))
+		lnUpper, err := net.Listen("unix", filepath.Join(rtDir, upperHex40))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3743,4 +3748,24 @@ func TestRetireControlMasterOnNetmonChange(t *testing.T) {
 			t.Fatalf("stat argv log: %v", err)
 		}
 	})
+}
+
+// TestShortTempDirFitsSunPathWithLongTMPDIR verifies shortTempDir keeps a
+// 40-char hex ControlMaster socket path well under macOS's 104-byte sun_path
+// limit even when $TMPDIR is a long /var/folders/... path.
+func TestShortTempDirFitsSunPathWithLongTMPDIR(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix sun_path limit does not apply on Windows")
+	}
+	t.Setenv("TMPDIR", "/var/folders/td/609dj45d7gl546wl1mn7dsbh0000gn/T/")
+	rtDir := shortTempDir(t, "sigcm0")
+	sock := filepath.Join(rtDir, "0123456789abcdef0123456789abcdef01234567")
+	if len(sock) > 80 {
+		t.Fatalf("shortTempDir socket path %q is %d bytes (> 80)", sock, len(sock))
+	}
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix %q (%d bytes): %v", sock, len(sock), err)
+	}
+	_ = ln.Close()
 }

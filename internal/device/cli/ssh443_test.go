@@ -509,11 +509,7 @@ func TestSSH443AlwaysModeUsesIdentityAgentWithoutStrictIdentityFile(t *testing.T
 	if err := kr.Add(agent.AddedKey{PrivateKey: priv}); err != nil {
 		t.Fatal(err)
 	}
-	sockDir, err := os.MkdirTemp("", "tsock")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockDir := shortTempDir(t, "tsock")
 	sock := filepath.Join(sockDir, "a.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {

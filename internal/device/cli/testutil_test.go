@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -211,11 +212,20 @@ func eventually(t *testing.T, timeout time.Duration, desc string, cond func() bo
 	}
 }
 
-// shortTempDir creates a short temp dir (Unix sun_path is capped near 108 bytes)
-// without touching process env vars.
+// shortTempDir creates a short temp dir (macOS sun_path is capped at 104 bytes,
+// including NUL) without touching process env vars. On Unix it prefers /tmp so
+// long $TMPDIR paths (such as macOS /var/folders/.../T) cannot push Unix socket
+// paths (including 40-char hex ControlMaster sockets) past sun_path's limit.
 func shortTempDir(t *testing.T, prefix string) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", prefix)
+	base := ""
+	if runtime.GOOS != "windows" {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, prefix)
+	if err != nil && base != "" {
+		dir, err = os.MkdirTemp("", prefix)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

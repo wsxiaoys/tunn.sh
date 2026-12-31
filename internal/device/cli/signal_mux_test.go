@@ -205,8 +205,9 @@ func TestSignalMuxCancelInFlightOpenOnRetire(t *testing.T) {
 
 		c1, _ := ln.dial()
 		defer c1.Close()
+		resp1Ch := make(chan proto.SignalResp, 1)
 		go func() {
-			_ = roundTripConn(t, c1, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"})
+			resp1Ch <- roundTripConn(t, c1, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"})
 		}()
 		<-openEntered
 
@@ -225,6 +226,10 @@ func TestSignalMuxCancelInFlightOpenOnRetire(t *testing.T) {
 		}
 		if wakeCalls.Load() != 1 {
 			t.Fatalf("onRetireWake calls = %d, want 1", wakeCalls.Load())
+		}
+		resp1 := <-resp1Ch
+		if resp1.OK {
+			t.Fatalf("canceled caller unexpectedly succeeded: %+v", resp1)
 		}
 	})
 
