@@ -115,13 +115,27 @@ func nodeRelayDialOptions(cfg Config, hostSigner ssh.Signer, fallback bool, time
 }
 
 // sshPipeConn joins an in-process ssh.Session stdout/stdin into one stream for
-// yamux. Close tears down the session/client via closeFn rather than calling
-// stdin.Close(): in x/crypto/ssh, sessionStdin.Close mutates channel.sentEOF
-// without synchronization against concurrent Write calls from yamux.sendLoop.
+// yamux. Close tears down the client before the session via closeFn (so a
+// blackholed socket never blocks sshSess.Close waiting on x/crypto/ssh's
+// handshakeTransport.mu) rather than calling stdin.Close(): in x/crypto/ssh,
+// sessionStdin.Close mutates channel.sentEOF without synchronization against
+// concurrent Write calls from yamux.sendLoop.
 type sshPipeConn struct {
 	io.Reader
 	io.Writer
 	closeFn func() error
+}
+
+func newSSHPipeConn(client *ssh.Client, sshSess *ssh.Session, stdout io.Reader, stdin io.Writer) *sshPipeConn {
+	return &sshPipeConn{
+		Reader: stdout,
+		Writer: stdin,
+		closeFn: func() error {
+			err := client.Close()
+			_ = sshSess.Close()
+			return err
+		},
+	}
 }
 
 func (p *sshPipeConn) Close() error {
@@ -141,13 +155,21 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 	if err != nil {
 		return err
 	}
-	defer client.Close()
+	var sshSess *ssh.Session
+	defer func() {
+		// Close client before sshSess so a blackholed socket never blocks
+		// sshSess.Close waiting on x/crypto/ssh's handshakeTransport.mu.
+		_ = client.Close()
+		if sshSess != nil {
+			_ = sshSess.Close()
+		}
+	}()
 
 	// Bound session creation and subsystem request so a post-auth blackhole
 	// cannot stall runOnce indefinitely.
 	setupCtx, setupCancel := context.WithTimeout(ctx, relaySetupTimeout)
 	stopSetup := context.AfterFunc(setupCtx, func() { _ = client.Close() })
-	sshSess, err := client.NewSession()
+	sshSess, err = client.NewSession()
 	if err != nil {
 		stopSetup()
 		setupCancel()
@@ -157,21 +179,18 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 	if err != nil {
 		stopSetup()
 		setupCancel()
-		_ = sshSess.Close()
 		return err
 	}
 	stdout, err := sshSess.StdoutPipe()
 	if err != nil {
 		stopSetup()
 		setupCancel()
-		_ = sshSess.Close()
 		return err
 	}
 	stderrPipe, err := sshSess.StderrPipe()
 	if err != nil {
 		stopSetup()
 		setupCancel()
-		_ = sshSess.Close()
 		return err
 	}
 	stderrTail := newStderrTailWriter(cfg.Log, 4096)
@@ -183,8 +202,8 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 	if err := sshSess.RequestSubsystem(proto.Subsystem); err != nil {
 		stopSetup()
 		setupCancel()
-		_ = sshSess.Close()
 		_ = client.Close()
+		_ = sshSess.Close()
 		<-stderrDone
 		if summary := stderrTail.summary(); summary != "" {
 			return fmt.Errorf("ssh subsystem: %w (%s)", err, summary)
@@ -193,8 +212,8 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 	}
 	if !stopSetup() {
 		setupCancel()
-		_ = sshSess.Close()
 		_ = client.Close()
+		_ = sshSess.Close()
 		<-stderrDone
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -202,7 +221,6 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 		return fmt.Errorf("ssh subsystem: %w", setupCtx.Err())
 	}
 	setupCancel()
-	defer sshSess.Close()
 
 	stopCtx := context.AfterFunc(ctx, func() {
 		_ = client.Close()
@@ -214,14 +232,7 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 		fmt.Fprintf(cfg.Log, "tunn.sh: reached %s over :443 fallback\n", cfg.Server)
 	}
 
-	conn := &sshPipeConn{
-		Reader: stdout,
-		Writer: stdin,
-		closeFn: func() error {
-			_ = sshSess.Close()
-			return client.Close()
-		},
-	}
+	conn := newSSHPipeConn(client, sshSess, stdout, stdin)
 
 	sess, err := yamux.Client(conn, yamuxcfg.Config())
 	if err != nil {
@@ -232,22 +243,23 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 	defer sess.Close()
 
 	// Probe the live tunnel on every local network change: a session that
-	// stops answering is torn down at once — closing both yamux and the
-	// underlying SSH client — so this function returns and Run reconnects
-	// immediately instead of waiting out keepalive.
+	// stops answering is torn down at once — closing the underlying SSH
+	// client before yamux so a blackholed socket never blocks teardown —
+	// so this function returns and Run reconnects immediately instead of
+	// waiting out keepalive.
 	tunnelDone := make(chan struct{})
 	defer close(tunnelDone)
 	var netChanged atomic.Bool
 	go watchTunnel(ctx, sess, srv.watch, cfg.hooks.pingTimeout(), cfg.Log, func() {
 		netChanged.Store(true)
-		_ = sess.Close()
 		_ = client.Close()
+		_ = sess.Close()
 	}, tunnelDone)
 
 	err = handshake(sess, cfg, srv, direct, connected, effectiveFallback)
+	_ = client.Close()
 	_ = sess.Close()
 	_ = sshSess.Close()
-	_ = client.Close()
 	<-stderrDone
 	if netChanged.Load() {
 		return errTunnelNetChanged

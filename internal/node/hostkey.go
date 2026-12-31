@@ -35,24 +35,6 @@ func IsDefaultSSH(sshCmd []string) bool {
 	return base == "" || base == "ssh" || base == "ssh.exe"
 }
 
-// HostKeySSHArgs builds the isolated ssh argv prefix that authenticates
-// exclusively with hostKeyPath (<dataDir>/host_ed25519), bypassing
-// ~/.ssh/config IdentityAgent / Secretive / YubiKey / default user keys.
-// Arguments are kept as an argv slice (never shell-split) so paths containing
-// spaces (such as Windows user profile paths) work verbatim.
-func HostKeySSHArgs(sshBin, hostKeyPath string) []string {
-	bin := strings.TrimSpace(sshBin)
-	if bin == "" {
-		bin = "ssh"
-	}
-	return []string{
-		bin,
-		"-i", hostKeyPath,
-		"-o", "IdentitiesOnly=yes",
-		"-o", "IdentityAgent=none",
-	}
-}
-
 // UseHostKeyActive reports whether cfg should dial the relay using the
 // isolated <DataDir>/host_ed25519 identity (always active when DataDir is set
 // and no custom cfg.SSH override is configured).

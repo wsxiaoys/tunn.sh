@@ -417,11 +417,11 @@ func (t *Transport) DialRelay(ctx context.Context) (link.Duplex, error) {
 // short-lived ControlMaster socket on Unix so repeated relay fallbacks reuse
 // one SSH handshake. Win32-OpenSSH does not support ControlMaster, so those
 // flags are omitted on Windows.
-func (t *Transport) baseArgs(batch bool, proxyCmd string) []string {
-	return t.baseArgsFor(runtime.GOOS, batch, proxyCmd)
+func (t *Transport) baseArgs(proxyCmd string) []string {
+	return t.baseArgsFor(runtime.GOOS, proxyCmd)
 }
 
-func (t *Transport) baseArgsFor(goos string, batch bool, proxyCmd string) []string {
+func (t *Transport) baseArgsFor(goos, proxyCmd string) []string {
 	args := []string{
 		"-T",
 		"-o", "ConnectTimeout=5",
@@ -439,9 +439,6 @@ func (t *Transport) baseArgsFor(goos string, batch bool, proxyCmd string) []stri
 		args = append(args, "-o", "ProxyCommand="+proxyCmd)
 	} else {
 		args = append(args, "-o", "ProxyCommand=none")
-	}
-	if batch {
-		args = append(args, "-o", "BatchMode=yes")
 	}
 	_, port := ssh443.SplitRelay(t.relay)
 	if port != "" && port != "22" {
@@ -461,7 +458,7 @@ func (t *Transport) relayArgs(proxyCmd string) []string {
 	if t.resumeFallback.Load() {
 		dest = proto.ResumeTargetPrefix + dest
 	}
-	return append(t.baseArgs(false, proxyCmd), "-W", dest+":"+t.port, host)
+	return append(t.baseArgs(proxyCmd), "-W", dest+":"+t.port, host)
 }
 
 func (t *Transport) shouldHideRelayWindow() bool {

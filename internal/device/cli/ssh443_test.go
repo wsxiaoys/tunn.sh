@@ -143,8 +143,8 @@ func TestBaseArgsCarriesProxy(t *testing.T) {
 		args         []string
 		want, forbid string
 	}{
-		{"baseArgs_proxied", tc.baseArgs(true, pc), "ProxyCommand=" + pc, ""},
-		{"baseArgs_direct", tc.baseArgs(true, ""), "ProxyCommand=none", "_ssh443"},
+		{"baseArgs_proxied", tc.baseArgs(pc), "ProxyCommand=" + pc, ""},
+		{"baseArgs_direct", tc.baseArgs(""), "ProxyCommand=none", "_ssh443"},
 		{"relayArgs_proxied", tc.relayArgs(pc), "ProxyCommand=" + pc, ""},
 		{"relayArgs_direct", tc.relayArgs(""), "ProxyCommand=none", "_ssh443"},
 	} {
