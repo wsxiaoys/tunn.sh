@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -128,7 +129,7 @@ func CheckFile(path, addr string, key ssh.PublicKey, strictParse bool) (CheckRes
 	if err := validateFileArgs(path, addr, key); err != nil {
 		return CheckResult{}, err
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := atomicfile.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) || (!strictParse && os.IsPermission(err)) {
 			return CheckResult{Status: CheckUnknown}, nil
@@ -152,19 +153,22 @@ func CheckFile(path, addr string, key ssh.PublicKey, strictParse bool) (CheckRes
 
 func checkStripped(path string, content []byte, hadUTF8BOM bool, addr string, key ssh.PublicKey, strictParse bool, tempDir string) (CheckResult, error) {
 	verifyPath := path
-	if hadUTF8BOM {
-		tmp, err := os.CreateTemp(tempDir, "known_hosts.bom-*.tmp")
+	// On Windows, verify the already-read snapshot via a private temp file so
+	// xknownhosts.New does not re-open path (avoiding ERROR_SHARING_VIOLATION
+	// against concurrent atomicfile.Write renames and FILE_SHARE_DELETE stalls).
+	if hadUTF8BOM || runtime.GOOS == "windows" {
+		tmp, err := os.CreateTemp(tempDir, "known_hosts.verify-*.tmp")
 		if err != nil {
-			return CheckResult{}, fmt.Errorf("knownhosts: create temp for BOM verification: %w", err)
+			return CheckResult{}, fmt.Errorf("knownhosts: create temp for verification: %w", err)
 		}
 		tmpName := tmp.Name()
 		defer os.Remove(tmpName)
 		if _, err := tmp.Write(content); err != nil {
 			_ = tmp.Close()
-			return CheckResult{}, fmt.Errorf("knownhosts: write temp for BOM verification: %w", err)
+			return CheckResult{}, fmt.Errorf("knownhosts: write temp for verification: %w", err)
 		}
 		if err := tmp.Close(); err != nil {
-			return CheckResult{}, fmt.Errorf("knownhosts: close temp for BOM verification: %w", err)
+			return CheckResult{}, fmt.Errorf("knownhosts: close temp for verification: %w", err)
 		}
 		verifyPath = tmpName
 	}
@@ -184,7 +188,7 @@ func checkStripped(path string, content []byte, hadUTF8BOM bool, addr string, ke
 	}
 	var revErr *xknownhosts.RevokedError
 	if errors.As(err, &revErr) {
-		if hadUTF8BOM && revErr.Revoked.Filename == verifyPath {
+		if verifyPath != path && revErr.Revoked.Filename == verifyPath {
 			revErr.Revoked.Filename = path
 		}
 		return CheckResult{Status: CheckRevoked, Revoked: revErr}, nil
@@ -192,7 +196,7 @@ func checkStripped(path string, content []byte, hadUTF8BOM bool, addr string, ke
 	var ke *xknownhosts.KeyError
 	if errors.As(err, &ke) {
 		if len(ke.Want) > 0 {
-			if hadUTF8BOM {
+			if verifyPath != path {
 				for i := range ke.Want {
 					if ke.Want[i].Filename == verifyPath {
 						ke.Want[i].Filename = path
@@ -249,7 +253,7 @@ func PinFile(path, lockName, tmpPattern, addr string, key ssh.PublicKey) error {
 	}
 	defer guard.Release()
 
-	existing, err := os.ReadFile(path)
+	existing, err := atomicfile.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("knownhosts: read %s: %w", path, err)
 	}

@@ -741,3 +741,59 @@ func TestPinFilePolicyNeutral(t *testing.T) {
 		t.Fatalf("CheckFile after PinFile = (%+v, %v), want (CheckMatched, nil)", res, err)
 	}
 }
+
+func TestCheckFileAndPinFileConcurrent(t *testing.T) {
+	t.Parallel()
+	path := Path(t.TempDir())
+
+	const hosts = 8
+	pubs := make([]ssh.PublicKey, hosts)
+	for i := range hosts {
+		pubs[i], _ = genEd25519Key(t)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, hosts*6)
+	for i := range hosts {
+		addr := fmt.Sprintf("relay-%d.example:22", i)
+		pub := pubs[i]
+		// Interleave unlocked CheckFile readers and locked PinFile writers
+		// concurrently against the same file (mirroring concurrent TOFU).
+		for range 3 {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				if _, err := CheckFile(path, addr, pub, true); err != nil {
+					errs <- fmt.Errorf("CheckFile(%s): %w", addr, err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if err := PinFile(path, "known_hosts.lock", "known_hosts.*.tmp", addr, pub); err != nil {
+					errs <- fmt.Errorf("PinFile(%s): %w", addr, err)
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent CheckFile/PinFile error: %v", err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != hosts {
+		t.Fatalf("got %d lines, want %d:\n%s", len(lines), hosts, string(data))
+	}
+	for i := range hosts {
+		addr := fmt.Sprintf("relay-%d.example:22", i)
+		res, err := CheckFile(path, addr, pubs[i], true)
+		if err != nil || res.Status != CheckMatched {
+			t.Fatalf("CheckFile(%s) = (%+v, %v), want (CheckMatched, nil)", addr, res, err)
+		}
+	}
+}
