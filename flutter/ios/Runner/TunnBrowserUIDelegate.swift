@@ -27,9 +27,7 @@ extension TunnBrowserPlatformView: WKUIDelegate {
     case .allowInWebView:
       emitOpenNewTab(url.absoluteString)
     case .openExternally:
-      DispatchQueue.main.async {
-        UIApplication.shared.open(url, options: [:], completionHandler: nil)
-      }
+      externalUrlOpener(url)
     case .block:
       break
     }

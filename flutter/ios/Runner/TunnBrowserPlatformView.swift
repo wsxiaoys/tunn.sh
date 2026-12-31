@@ -4,40 +4,56 @@ import WebKit
 
 /// Owns one `WKWebView` and the Pigeon channels that drive it.
 final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowserViewOwner {
+  static func defaultExternalUrlOpener(_ url: URL) {
+    DispatchQueue.main.async {
+      UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+  }
+
   init(
     frame: CGRect,
     viewId: Int64,
     arguments: Any?,
-    messenger: FlutterBinaryMessenger
+    messenger: FlutterBinaryMessenger,
+    dataStore defaultDataStore: WKWebsiteDataStore = .default(),
+    externalUrlOpener: @escaping (URL) -> Void = TunnBrowserPlatformView.defaultExternalUrlOpener
   ) {
     let params = arguments as? [String: Any] ?? [:]
     let rawTabId = params["tabId"] as? String
     let stableTabId = (rawTabId?.isEmpty == false) ? rawTabId : nil
+    let proxyDecision = BrowserProxyConfig.initialProxyDecision(from: params)
 
     let acquisition: TunnBrowserViewPool.AcquisitionResult =
       stableTabId.map { TunnBrowserViewPool.shared.acquire(tabId: $0) } ?? .miss
 
     let resolvedWebView: WKWebView
     let resolvedStore: WKWebsiteDataStore
+    let resolvedProxyReady: Bool
     switch acquisition {
     case .reused(let pooledWebView, let pooledStore, _):
-      if let proxy = BrowserProxyConfig.socksProxy(from: params) {
-        pooledStore.proxyConfigurations = [proxy]
-      } else {
-        pooledStore.proxyConfigurations = []
-      }
+      resolvedProxyReady = BrowserProxyConfig.applyInitialProxyDecision(
+        proxyDecision,
+        to: pooledStore
+      )
       pooledWebView.removeFromSuperview()
       pooledWebView.frame = frame
       resolvedWebView = pooledWebView
       resolvedStore = pooledStore
     case .recreateFromDead, .miss:
-      let created = Self.makeWebView(frame: frame, params: params)
+      let created = Self.makeWebView(
+        frame: frame,
+        dataStore: defaultDataStore,
+        proxyDecision: proxyDecision
+      )
       resolvedWebView = created.webView
       resolvedStore = created.dataStore
+      resolvedProxyReady = created.isProxyReady
     }
 
     webView = resolvedWebView
     dataStore = resolvedStore
+    isProxyReady = resolvedProxyReady
+    self.externalUrlOpener = externalUrlOpener
     tabId = stableTabId
     self.messenger = messenger
     self.viewId = viewId
@@ -113,10 +129,13 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       ) {
       case .restoreInteractionState(let savedState, let requestedURL):
         lastRequestedURL = requestedURL
-        webView.interactionState = savedState
+        if isProxyReady {
+          webView.interactionState = savedState
+        } else {
+          pendingInteractionState = savedState
+        }
       case .loadURL(let url, let urlString):
-        lastRequestedURL = urlString
-        webView.load(URLRequest(url: url))
+        routeLoadURL(url, urlString: urlString, resetReloadGuard: false)
       case .none:
         break
       }
@@ -124,8 +143,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       if let initialUrl = initialUrl,
         let url = BrowserNavigationPolicy.validLoadUrl(initialUrl)
       {
-        lastRequestedURL = initialUrl
-        webView.load(URLRequest(url: url))
+        routeLoadURL(url, urlString: initialUrl, resetReloadGuard: false)
       }
     }
   }
@@ -194,6 +212,24 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   /// (rather than on `webView.configuration`, which is a copy) is what makes a
   /// changed loopback port take effect on the next navigation.
   let dataStore: WKWebsiteDataStore
+
+  /// Whether a valid proxy (or explicit direct mode) has been applied to
+  /// `dataStore`. Starts `false` when `creationParams` supply malformed proxy
+  /// parameters so the view stays fail-closed until a valid `updateProxy` call.
+  var isProxyReady: Bool
+
+  /// Queued in-WebView URL waiting for `updateProxy` to succeed after
+  /// fail-closed initialization.
+  var pendingLoadURL: URL?
+
+  /// Queued session snapshot from a dead pooled view waiting for `updateProxy`
+  /// to succeed after fail-closed initialization.
+  var pendingInteractionState: Any?
+
+  /// External-app handoff closure (`UIApplication.shared.open` in production,
+  /// injectable in unit tests).
+  let externalUrlOpener: (URL) -> Void
+
   private var observations: [NSKeyValueObservation] = []
 
   /// The last URL this view was asked to load. A provisional failure frequently
@@ -237,6 +273,8 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       return nil
     }
     lifetime.handedOff = true
+    pendingLoadURL = nil
+    pendingInteractionState = nil
     navigationGeneration += 1
     TunnBrowserHostApiSetup.setUp(
       binaryMessenger: messenger,
@@ -254,27 +292,70 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     return (webView, dataStore, webView.url?.absoluteString ?? lastRequestedURL)
   }
 
-  /// Creates a fresh `WKWebView` bound to the default `WKWebsiteDataStore` and
-  /// configured with the SOCKS5 proxy from [params] when supplied.
+  /// Creates a fresh `WKWebView` bound to `dataStore` (defaulting to
+  /// `WKWebsiteDataStore.default()`) and applies `proxyDecision` without
+  /// touching `proxyConfigurations` on `.invalid`.
   private static func makeWebView(
     frame: CGRect,
-    params: [String: Any]
-  ) -> (webView: WKWebView, dataStore: WKWebsiteDataStore) {
+    dataStore store: WKWebsiteDataStore,
+    proxyDecision: BrowserInitialProxyDecision
+  ) -> (webView: WKWebView, dataStore: WKWebsiteDataStore, isProxyReady: Bool) {
     let configuration = WKWebViewConfiguration()
     // The default data store keeps cookies and logins on internal dev apps
     // across visits; route its requests through the room's SOCKS5 proxy. The
     // proxy is only configurable from iOS 17 (the deployment target).
-    let store = WKWebsiteDataStore.default()
-    if let proxy = BrowserProxyConfig.socksProxy(from: params) {
-      store.proxyConfigurations = [proxy]
-    } else {
-      store.proxyConfigurations = []
-    }
+    let isProxyReady = BrowserProxyConfig.applyInitialProxyDecision(proxyDecision, to: store)
     configuration.websiteDataStore = store
     // Play embedded HTML5 media in place instead of jumping to the system
     // fullscreen player, the way iOS Safari does for a non-fullscreen video.
     configuration.allowsInlineMediaPlayback = true
-    return (WKWebView(frame: frame, configuration: configuration), store)
+    return (WKWebView(frame: frame, configuration: configuration), store, isProxyReady)
+  }
+
+  /// Routes a syntactically valid URL through `BrowserNavigationPolicy` before
+  /// modifying `terminationReloadGuard`, `lastRequestedURL`, or `pendingLoadURL`.
+  @discardableResult
+  func routeLoadURL(
+    _ url: URL,
+    urlString: String,
+    resetReloadGuard: Bool
+  ) -> BrowserSchemeDecision {
+    let decision = BrowserNavigationPolicy.schemeDecision(forScheme: url.scheme)
+    switch decision {
+    case .allowInWebView:
+      if resetReloadGuard {
+        // An explicit navigation to an allowed in-WebView URL starts with a
+        // fresh WebContent termination reload budget so an earlier crash loop
+        // on another page does not suppress automatic recovery here.
+        terminationReloadGuard.reset()
+      }
+      lastRequestedURL = urlString
+      pendingInteractionState = nil
+      if isProxyReady {
+        pendingLoadURL = nil
+        webView.load(URLRequest(url: url))
+      } else {
+        pendingLoadURL = url
+      }
+    case .openExternally:
+      externalUrlOpener(url)
+    case .block:
+      break
+    }
+    return decision
+  }
+
+  /// Flushes any URL or restored session state queued while `!isProxyReady`.
+  func flushPendingLoadIfReady() {
+    guard isProxyReady else { return }
+    if let queuedURL = pendingLoadURL {
+      pendingLoadURL = nil
+      pendingInteractionState = nil
+      webView.load(URLRequest(url: queuedURL))
+    } else if let queuedState = pendingInteractionState {
+      pendingInteractionState = nil
+      webView.interactionState = queuedState
+    }
   }
 
   /// Coalesces every navigation-relevant `WKWebView` property into one
@@ -325,9 +406,19 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   /// provisional load failure).
   func requestReload() {
     terminationReloadGuard.reset()
+    guard isProxyReady else {
+      if let url = webView.url ?? BrowserNavigationPolicy.validLoadUrl(lastRequestedURL),
+        BrowserNavigationPolicy.schemeDecision(forScheme: url.scheme) == .allowInWebView
+      {
+        pendingLoadURL = url
+      }
+      return
+    }
     if webView.url != nil {
       webView.reload()
-    } else if let url = BrowserNavigationPolicy.validLoadUrl(lastRequestedURL) {
+    } else if let url = BrowserNavigationPolicy.validLoadUrl(lastRequestedURL),
+      BrowserNavigationPolicy.schemeDecision(forScheme: url.scheme) == .allowInWebView
+    {
       webView.load(URLRequest(url: url))
     }
   }

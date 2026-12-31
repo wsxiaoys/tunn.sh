@@ -70,18 +70,52 @@ object TunnBrowserWebView {
         parseUri: (String) -> Uri? = { runCatching { Uri.parse(it) }.getOrNull() },
         onAllowInWebView: (String) -> Unit,
         requestLoadOrQueue: (String) -> Unit,
+        openExternal: (Uri) -> Unit,
     ): BrowserSchemeDecision {
-        val uri = parseUri(url)
-        val decision = if (uri != null) {
-            TunnBrowserPolicies.schemeDecision(uri.scheme)
-        } else {
-            BrowserSchemeDecision.BLOCK
+        val uri = parseUri(url) ?: return BrowserSchemeDecision.BLOCK
+        val decision = TunnBrowserPolicies.schemeDecision(uri.scheme)
+        when (decision) {
+            BrowserSchemeDecision.ALLOW_IN_WEBVIEW -> {
+                onAllowInWebView(url)
+                requestLoadOrQueue(url)
+            }
+            BrowserSchemeDecision.OPEN_EXTERNALLY -> openExternal(uri)
+            BrowserSchemeDecision.BLOCK -> Unit
         }
-        if (decision == BrowserSchemeDecision.ALLOW_IN_WEBVIEW) {
-            onAllowInWebView(url)
-        }
-        requestLoadOrQueue(url)
         return decision
+    }
+
+    internal fun allowedInWebViewInitialUrl(
+        url: String?,
+        parseUri: (String) -> Uri? = { runCatching { Uri.parse(it) }.getOrNull() },
+    ): String? {
+        val candidate = url?.takeIf { it.isNotEmpty() } ?: return null
+        if (!TunnBrowserPolicies.isValidLoadUrl(candidate)) return null
+        val uri = parseUri(candidate) ?: return null
+        return if (TunnBrowserPolicies.schemeDecision(uri.scheme) == BrowserSchemeDecision.ALLOW_IN_WEBVIEW) {
+            candidate
+        } else {
+            null
+        }
+    }
+
+    internal fun handleInitialUrl(
+        url: String?,
+        parseUri: (String) -> Uri? = { runCatching { Uri.parse(it) }.getOrNull() },
+        onAllowInWebView: (String) -> Unit,
+        openExternal: (Uri) -> Unit,
+    ): BrowserSchemeDecision? {
+        val candidate = url?.takeIf { it.isNotEmpty() } ?: return null
+        if (!TunnBrowserPolicies.isValidLoadUrl(candidate)) {
+            return BrowserSchemeDecision.BLOCK
+        }
+        return handleRequestLoadUrl(
+            url = candidate,
+            parseUri = parseUri,
+            onAllowInWebView = onAllowInWebView,
+            requestLoadOrQueue = {},
+            openExternal = openExternal,
+        )
     }
 
     internal fun dispatchOpenNewTab(
@@ -351,18 +385,26 @@ private class TunnBrowserPlatformView(
 
     init {
         val initialUrl = (params["initialUrl"] as? String)?.takeIf { it.isNotEmpty() }
+        val allowedInitialUrl = TunnBrowserWebView.allowedInWebViewInitialUrl(initialUrl)
         val reused: Boolean
         if (tabId == null) {
             webView = createWebView()
             installClients(webView)
-            proxyController.pendingLoadUrl = initialUrl
             reused = false
+            TunnBrowserWebView.handleInitialUrl(
+                url = initialUrl,
+                onAllowInWebView = { allowedUrl ->
+                    proxyController.pendingLoadUrl = allowedUrl
+                    lastRequestedUrl = allowedUrl
+                },
+                openExternal = ::openExternalUri,
+            )
         } else {
             val acquired = TunnBrowserViewPool.acquire(
                 tabId = tabId,
                 context = context,
                 owner = this,
-                initialUrl = initialUrl,
+                initialUrl = allowedInitialUrl,
                 createWebView = ::createWebView,
             )
             poolEntry = acquired.entry
@@ -378,13 +420,15 @@ private class TunnBrowserPlatformView(
                 currentProgress = TunnBrowserPolicies.normalizeProgress(progress)
                 isLoadingPage = progress in 1..99
             } else {
-                proxyController.pendingLoadUrl = acquired.loadUrl
-                lastRequestedUrl = acquired.loadUrl
+                TunnBrowserWebView.handleInitialUrl(
+                    url = acquired.loadUrl ?: initialUrl,
+                    onAllowInWebView = { allowedUrl ->
+                        proxyController.pendingLoadUrl = allowedUrl
+                        recordLastUrl(allowedUrl)
+                    },
+                    openExternal = ::openExternalUri,
+                )
             }
-        }
-
-        if (tabId == null) {
-            lastRequestedUrl = proxyController.pendingLoadUrl
         }
 
         swipeRefreshLayout.apply {
@@ -615,6 +659,7 @@ private class TunnBrowserPlatformView(
                 recordLastUrl(allowedUrl)
             },
             requestLoadOrQueue = proxyController::requestLoadOrQueue,
+            openExternal = ::openExternalUri,
         )
     }
 

@@ -1,29 +1,107 @@
+import CoreFoundation
 import Foundation
 import Network
 import UIKit
 import WebKit
 
+/// Tri-state decision for proxy parameters supplied at platform-view creation
+/// or updated over the host bridge.
+enum BrowserInitialProxyDecision {
+  /// Explicit direct mode (no proxy supplied, or empty host with port 0).
+  case direct
+  /// Valid SOCKS5 proxy configuration to install on `WKWebsiteDataStore`.
+  case proxy(ProxyConfiguration)
+  /// Malformed proxy parameters; callers must fail closed without touching
+  /// shared `WKWebsiteDataStore.default().proxyConfigurations`.
+  case invalid
+}
+
 /// Builds the SOCKS5 `ProxyConfiguration` used by `WKWebsiteDataStore`.
 enum BrowserProxyConfig {
+  /// Parses platform-view creation params into `.direct`, `.proxy`, or
+  /// `.invalid` (mirroring Android's `TunnBrowserWebView.parseInitialProxyParams`).
+  ///
+  /// Rejects non-string hosts, non-integer or `CFBoolean`/`Bool` ports bridged
+  /// from `NSNumber`, interior whitespace in the host, and half-specified or
+  /// out-of-range host/port pairs.
+  static func initialProxyDecision(from params: [String: Any]) -> BrowserInitialProxyDecision {
+    let host: String
+    if let rawHost = params["proxyHost"], !(rawHost is NSNull) {
+      guard let stringHost = rawHost as? String else {
+        return .invalid
+      }
+      host = stringHost
+    } else {
+      host = ""
+    }
+
+    let portNumber: Int
+    if let rawPort = params["proxyPort"], !(rawPort is NSNull) {
+      guard let parsedPort = parsePortNumber(rawPort) else {
+        return .invalid
+      }
+      portNumber = parsedPort
+    } else {
+      portNumber = 0
+    }
+
+    return proxyDecision(host: host, portNumber: portNumber)
+  }
+
+  /// Classifies an explicit `(host, portNumber)` pair (from `creationParams`
+  /// or `updateProxy`) into `.direct`, `.proxy`, or `.invalid`.
+  static func proxyDecision(
+    host: String,
+    portNumber: Int
+  ) -> BrowserInitialProxyDecision {
+    let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmedHost.isEmpty && portNumber == 0 {
+      return .direct
+    }
+    guard let config = socksProxy(host: trimmedHost, portNumber: portNumber) else {
+      return .invalid
+    }
+    return .proxy(config)
+  }
+
+  /// Applies an initial proxy decision to `store` and returns whether the view
+  /// is proxy-ready. On `.invalid`, `store.proxyConfigurations` is left
+  /// untouched so malformed params on one tab never strip the SOCKS5 proxy from
+  /// other active tabs sharing `WKWebsiteDataStore.default()`.
+  static func applyInitialProxyDecision(
+    _ decision: BrowserInitialProxyDecision,
+    to store: WKWebsiteDataStore
+  ) -> Bool {
+    switch decision {
+    case .direct:
+      store.proxyConfigurations = []
+      return true
+    case .proxy(let config):
+      store.proxyConfigurations = [config]
+      return true
+    case .invalid:
+      return false
+    }
+  }
+
   /// Builds the SOCKS5 `ProxyConfiguration` from the creation params, or nil
-  /// when no proxy was supplied (the view then dials directly).
+  /// when no proxy was supplied or the params are invalid.
   static func socksProxy(from params: [String: Any]) -> ProxyConfiguration? {
-    guard let host = params["proxyHost"] as? String,
-      let portNumber = params["proxyPort"] as? Int
-    else {
+    switch initialProxyDecision(from: params) {
+    case .proxy(let config):
+      return config
+    case .direct, .invalid:
       return nil
     }
-    return socksProxy(
-      host: host,
-      portNumber: portNumber
-    )
   }
 
   static func socksProxy(
     host: String,
     portNumber: Int
   ) -> ProxyConfiguration? {
-    guard !host.isEmpty,
+    let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedHost.isEmpty,
+      trimmedHost.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
       let rawPort = UInt16(exactly: portNumber),
       rawPort > 0,
       let port = NWEndpoint.Port(rawValue: rawPort)
@@ -31,8 +109,23 @@ enum BrowserProxyConfig {
       return nil
     }
     return ProxyConfiguration(
-      socksv5Proxy: NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: port)
+      socksv5Proxy: NWEndpoint.hostPort(host: NWEndpoint.Host(trimmedHost), port: port)
     )
+  }
+
+  /// Parses an integer port value from Flutter's `StandardMessageCodec`,
+  /// explicitly rejecting `Bool` / `CFBoolean` (`NSNumber(value: true)` would
+  /// otherwise bridge as `Int(1)`) and floating-point numbers.
+  private static func parsePortNumber(_ raw: Any) -> Int? {
+    guard let num = raw as? NSNumber else {
+      return nil
+    }
+    guard CFGetTypeID(num) != CFBooleanGetTypeID(),
+      !CFNumberIsFloatType(num)
+    else {
+      return nil
+    }
+    return Int(exactly: num)
   }
 }
 
@@ -240,9 +333,7 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
       // `LSApplicationQueriesSchemes` entries (unlike `canOpenURL`), so this
       // works for `mailto:`/`tel:`/`sms:` without an Info.plist allowlist.
       decisionHandler(.cancel)
-      DispatchQueue.main.async {
-        UIApplication.shared.open(url, options: [:], completionHandler: nil)
-      }
+      externalUrlOpener(url)
     case .block:
       decisionHandler(.cancel)
     }
@@ -305,7 +396,9 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
   /// the same page has terminated `maxConsecutiveTerminationReloads` times
   /// inside `processTerminationReloadWindow`, leave it to a manual reload.
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-    guard terminationReloadGuard.shouldReload(hasURL: webView.url != nil) else {
+    guard isProxyReady,
+      terminationReloadGuard.shouldReload(hasURL: webView.url != nil)
+    else {
       return
     }
     webView.reload()
