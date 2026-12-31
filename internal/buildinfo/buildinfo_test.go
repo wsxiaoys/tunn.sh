@@ -204,3 +204,39 @@ func TestVersionAndCommit(t *testing.T) {
 		t.Fatalf("Commit() = %q, want 0123456789ab", got)
 	}
 }
+
+func TestBuildTimestamp(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want int64
+	}{
+		{name: "empty", raw: "", want: 0},
+		{name: "whitespace", raw: "   \t ", want: 0},
+		{name: "valid", raw: "1767150000", want: 1767150000},
+		{name: "trimmed", raw: "  1767150000\n", want: 1767150000},
+		{name: "zero", raw: "0", want: 0},
+		{name: "negative", raw: "-100", want: 0},
+		{name: "non_numeric", raw: "2026-12-31T00:00:00Z", want: 0},
+		{name: "overflow", raw: "99999999999999999999999999999", want: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseBuildTimestamp(tc.raw); got != tc.want {
+				t.Errorf("parseBuildTimestamp(%q) = %d, want %d", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	orig := BuildTime
+	t.Cleanup(func() { BuildTime = orig })
+
+	BuildTime = ""
+	if got := BuildTimestamp(); got != 0 {
+		t.Fatalf("BuildTimestamp() with empty BuildTime = %d, want 0", got)
+	}
+	BuildTime = "1767150000"
+	if got := BuildTimestamp(); got != 1767150000 {
+		t.Fatalf("BuildTimestamp() = %d, want 1767150000", got)
+	}
+}

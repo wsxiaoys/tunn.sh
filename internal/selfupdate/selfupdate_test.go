@@ -223,12 +223,20 @@ func withAllowedURLPrefix(t *testing.T, prefix string) {
 	t.Cleanup(func() { AllowedURLPrefix = old })
 }
 
+func withReleasePubKeys(t *testing.T, keys string) {
+	t.Helper()
+	old := ReleasePubKeys
+	ReleasePubKeys = keys
+	t.Cleanup(func() { ReleasePubKeys = old })
+}
+
 func TestDownloadRemovesTempOnReplaceFailure(t *testing.T) {
 	// Keep sequential: Download writes and directly execs a temp binary (ETXTBSY).
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
 	withAllowedURLPrefix(t, "")
+	withReleasePubKeys(t, "")
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
@@ -264,6 +272,7 @@ func TestDownloadSuccessAndMismatch(t *testing.T) {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
 	withAllowedURLPrefix(t, "")
+	withReleasePubKeys(t, "")
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
@@ -357,6 +366,7 @@ func TestDownloadCleansStaleOld(t *testing.T) {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
 	withAllowedURLPrefix(t, "")
+	withReleasePubKeys(t, "")
 	dir := t.TempDir()
 	bin := filepath.Join(dir, BinaryName())
 	bak := bin + ".old"
@@ -404,6 +414,7 @@ func TestDownloadHTTP(t *testing.T) {
 		t.Skip("uses POSIX #!/bin/sh preflight payload")
 	}
 	withAllowedURLPrefix(t, "")
+	withReleasePubKeys(t, "")
 	payload := []byte("#!/bin/sh\nexit 0\n")
 	wantSHA := shaOf(payload)
 
@@ -941,6 +952,7 @@ func TestDownloadStream(t *testing.T) {
 	t.Cleanup(func() { AllowedURLPrefix = oldPrefix })
 
 	t.Run("success_replaces_binary", func(t *testing.T) {
+		withReleasePubKeys(t, "")
 		dir := t.TempDir()
 		dst := filepath.Join(dir, BinaryName())
 		if err := os.WriteFile(dst, []byte("OLD"), 0o755); err != nil {
@@ -968,6 +980,7 @@ func TestDownloadStream(t *testing.T) {
 	})
 
 	t.Run("close_error_aborts_and_preserves_old_binary", func(t *testing.T) {
+		withReleasePubKeys(t, "")
 		dir := t.TempDir()
 		dst := filepath.Join(dir, BinaryName())
 		if err := os.WriteFile(dst, []byte("OLD"), 0o755); err != nil {
@@ -1007,6 +1020,21 @@ func TestDownloadStream(t *testing.T) {
 		})
 		if err == nil || !strings.Contains(err.Error(), "refusing download without URL") {
 			t.Fatalf("err = %v, want refusing download without URL", err)
+		}
+	})
+
+	t.Run("release_pubkeys_refuses_download_stream_without_url", func(t *testing.T) {
+		withReleasePubKeys(t, DefaultReleasePubKeys)
+		err := Download(context.Background(), DownloadConfig{
+			CacheDir: t.TempDir(),
+			WantSHA:  "deadbeef",
+			DownloadStream: func(context.Context) (io.ReadCloser, error) {
+				t.Fatal("DownloadStream must not be called when ReleasePubKeys requires manifest verification")
+				return nil, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "refusing unsigned download") {
+			t.Fatalf("err = %v, want refusing unsigned download", err)
 		}
 	})
 }

@@ -515,17 +515,40 @@ content:
 
 ### Client Self-Update & Local Agent Skill Rendering
 
-- **Pinned self-update download origin (`AllowedURLPrefix`):** Automatic binary
-  updates (node `TypeWelcome` and caller `tunn _sync`) pin the HTTPS download
-  URL to `DefaultAllowedURLPrefix`
-  (`https://github.com/wsxiaoys/tunn.sh/releases/download/`, overridable at
-  link time for self-hosted builds via `-ldflags`). `ValidateDownloadURL`
-  enforces exact case-insensitive scheme and host matching, requires a non-empty
-  asset path beneath the prefix, and rejects userinfo, query strings, fragments,
-  backslashes, `..` traversal segments, and percent-encoded `.`, `/`, or `\`
-  characters. When `AllowedURLPrefix` is non-empty, `selfupdate.Download` also
-  refuses empty-URL `ssh download` fallbacks—failing closed before creating temp
-  files, opening any HTTP connection, or executing `Preflight`.
+- **PQ-signed release `manifest.json` (`ssh-mldsa44-ed25519`), anti-rollback, &
+  pinned download origin (`AllowedURLPrefix`):** Automatic binary updates (node
+  `TypeWelcome` and caller `tunn _sync`) enforce three independent layers before
+  downloading or executing a replacement binary:
+  1. **URL-prefix pinning (`AllowedURLPrefix`):** `ValidateDownloadURL` pins
+     HTTPS downloads to `DefaultAllowedURLPrefix`
+     (`https://github.com/wsxiaoys/tunn.sh/releases/download/`, overridable at
+     link time for self-hosted builds via `-ldflags`), enforcing exact
+     case-insensitive scheme/host matching, a non-empty asset path beneath the
+     prefix, and rejecting userinfo, query strings, fragments, backslashes, `..`
+     traversal segments, and percent-encoded `.`, `/`, or `\` characters. When
+     `AllowedURLPrefix` or `ReleasePubKeys` is non-empty, `selfupdate.Download`
+     also refuses empty-URL `ssh download` fallbacks.
+  2. **Post-quantum release manifest signature (`ReleasePubKeys`):** Every
+     official release publishes a sibling `manifest.json` (`v: 1`, `release_ts`,
+     per-platform SHA-256 map, and base64-encoded SSH signature over the
+     deterministic `tunn-release-v1` canonical payload) signed in CI by an
+     offline-backed composite post-quantum **`ssh-mldsa44-ed25519`** key (hybrid
+     ML-DSA-44 + Ed25519) whose private key is never deployed to relay edges.
+     Clients embed both the active CI primary public key and an offline
+     cold-reserve backup public key (`DefaultReleasePubKeys`, overridable or
+     disableable with `""` via `-ldflags` for self-hosted builds) and verify
+     `manifest.json` via algorithm-agnostic `ssh.PublicKey.Verify` (capped at
+     64 KiB) **before** fetching the client binary.
+  3. **Monotonic anti-rollback (`buildinfo.BuildTime`):** Release client
+     binaries stamp their compile-time Unix timestamp (`RELEASE_TS`) into
+     `buildinfo.BuildTime`—matching the signed `release_ts` in `manifest.json`.
+     Before fetching the binary, `selfupdate.Download` verifies
+     `manifest.clients[platform] == WantSHA` and rejects any older release
+     (`manifest.release_ts < buildinfo.BuildTimestamp()`, skipped only on local
+     unstamped `go build` binaries where `BuildTimestamp() == 0`), preventing a
+     compromised relay from rolling clients back to an older signed release.
+     After download, the binary's on-disk SHA-256 is still verified against
+     `WantSHA` before `chmod`, `Preflight`, and atomic replacement.
 - **Locally rendered built-in `SKILL.md`:** Connected nodes and caller sync
   never accept raw agent-skill markdown over the control plane. The server
   supplies only the room ID (`TypeWelcome.Room` / `cmdSync` `room`), and the
@@ -585,16 +608,16 @@ We prefer to be explicit about where trust still exists today:
    intentionally shares room-level aggregate agent counts (`working`, `blocked`,
    `error`, `done`) with the relay and APNs/FCM. Leaving the feature disabled
    avoids sending these counts.
-5. **Self-update rollback & initial bootstrap scripts:** Pinning self-update
-   downloads to `DefaultAllowedURLPrefix` prevents a compromised relay from
-   serving an arbitrary binary, but a compromised relay could still advertise an
-   older official GitHub Release asset (rollback) until Ed25519 release signing
-   with a monotonic timestamp/version floor is added. Separately, the manual
-   zero-install shell helpers (`curl ... | sh`, `ssh tunn.sh connect | sh`,
-   `ssh tunn.sh install | sh`) execute scripts fetched
-   from the relay at bootstrap time; users who prefer not to pipe remote scripts
-   to a shell can install the `tunn` binary directly from GitHub Releases and
-   run `tunn install` / `tunn connect`.
+5. **Initial bootstrap scripts (`| sh`):** Automatic self-updates are protected
+   by `AllowedURLPrefix`, PQ `ssh-mldsa44-ed25519` `manifest.json` signatures,
+   and monotonic `buildinfo.BuildTime` anti-rollback, so a compromised relay
+   cannot serve an arbitrary binary or roll back an installed client to an older
+   release. Separately, the manual zero-install shell helpers (`curl ... | sh`,
+   `ssh tunn.sh connect | sh`, `ssh tunn.sh install | sh`) still execute scripts
+   fetched from the relay at initial bootstrap time; users who prefer not to
+   pipe remote scripts to a shell can install the `tunn` binary directly from
+   GitHub Releases (verifying `manifest.json`) and run `tunn install` /
+   `tunn connect`.
 6. **Local loopback boundary for `tunn up`:** While `tunn up` is running, the
    LocalAPI (`127.0.0.1:22879`) and unified Mixed proxy (`127.0.0.1:22880`) bind
    to loopback without per-request client authentication. Browser-originated
@@ -646,7 +669,7 @@ We prefer to be explicit about where trust still exists today:
 | `tunn up` loopback binding, `*.tunn` PAC scope, `BatchMode=yes` host-key enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pac.go](../internal/webproxy/pac.go), [internal/webproxy/pool.go](../internal/webproxy/pool.go) |
 | Exit Node (`tunn-exit/1` Stream 0 SSH auth, 1-key fast path, `exitRegistry` revocation, public-only egress guard, `:22880` Mixed proxy & bypass routing) | [internal/exit/proto.go](../internal/exit/proto.go), [internal/exit/client.go](../internal/exit/client.go), [internal/exit/server.go](../internal/exit/server.go), [internal/exit/guard.go](../internal/exit/guard.go), [internal/exit/registry.go](../internal/exit/registry.go), [internal/exit/mixed.go](../internal/exit/mixed.go), [internal/exit/mixed_udp.go](../internal/exit/mixed_udp.go), [internal/exitroute/router.go](../internal/exitroute/router.go) |
 | Mobile System VPN (gVisor userspace netstack, Fake-IP DNS, OS TUN fd bridge) | [internal/tun/engine.go](../internal/tun/engine.go), [internal/tun/stack.go](../internal/tun/stack.go), [internal/tun/dns.go](../internal/tun/dns.go), [internal/tun/device.go](../internal/tun/device.go) |
-| Self-update URL prefix pinning (`DefaultAllowedURLPrefix`, `ValidateDownloadURL`, SSH fallback refusal) | [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go) |
+| Self-update PQ `ssh-mldsa44-ed25519` `manifest.json` verification (`DefaultReleasePubKeys`), `BuildTime` anti-rollback, & URL prefix pinning (`DefaultAllowedURLPrefix`) | [internal/selfupdate/manifest.go](../internal/selfupdate/manifest.go), [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go), [internal/buildinfo/buildinfo.go](../internal/buildinfo/buildinfo.go), [internal/selfupdate/cmd/signmanifest/main.go](../internal/selfupdate/cmd/signmanifest/main.go) |
 | Locally rendered built-in `SKILL.md` & room ID validation (`ValidRoom`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |
 | Opt-in public web expose (`ssh -R` edge forwarding, HMAC hostname derivation, route leases & revocation, Host-isolated `edgehttp` proxy, `X-Tunn-*` stripping, `interedge` HTTP/WS/SSE forwarding) | [internal/expose/hostname.go](../internal/expose/hostname.go), [internal/expose/registry.go](../internal/expose/registry.go), [internal/server/hostkey.go](../internal/server/hostkey.go), [internal/server/expose.go](../internal/server/expose.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go), [internal/edgehttp/expose.go](../internal/edgehttp/expose.go), [internal/interedge/splice.go](../internal/interedge/splice.go) |
 | External OIDC allowlist (`--oidc-issuers`), verify-time claim policy, `ssh tunn.sh oidc` CLI, & hard node TTL (`Node.ExpiresAt`) | [cmd/tunn.sh/main.go](../cmd/tunn.sh/main.go), [internal/server/oidc.go](../internal/server/oidc.go), [internal/server/oidc_mgmt.go](../internal/server/oidc_mgmt.go), [internal/server/connect.go](../internal/server/connect.go), [internal/store/room_mutation.go](../internal/store/room_mutation.go), [internal/mesh/mesh.go](../internal/mesh/mesh.go) |

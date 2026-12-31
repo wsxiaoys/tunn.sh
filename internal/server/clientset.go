@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -61,12 +62,12 @@ func (p Public) SkillSCP() string {
 // ── client binaries ────────────────────────────────────────────────────────
 
 // client is one `tunn` binary known to this server, either present on disk
-// (path != "") or referenced by checksum from SHA256SUMS (path == "").
+// (path != "") or referenced by checksum from manifest.json / SHA256SUMS (path == "").
 type client struct {
 	path      string
 	filename  string // e.g. "tunn-linux-amd64", "tunn-windows-amd64.exe"
 	platform  string // "darwin/arm64"
-	fixedHash string // sha256 from SHA256SUMS when path == ""
+	fixedHash string // sha256 from manifest.json or SHA256SUMS when path == ""
 
 	mu   sync.Mutex
 	size int64
@@ -232,9 +233,41 @@ func parseSHA256SUMS(cs *clientSet, data []byte) error {
 	return nil
 }
 
-// loadClientSet builds the set from a directory of tunn-<os>-<arch> files
-// and/or a SHA256SUMS manifest, or from a single client binary for the server's
-// own platform. On-disk binaries take precedence over SHA256SUMS entries.
+type clientManifest struct {
+	V       int               `json:"v"`
+	Clients map[string]string `json:"clients"`
+}
+
+// parseManifestJSON merges checksum entries from a release manifest.json into
+// cs. Existing entries (e.g. on-disk binaries) take precedence.
+func parseManifestJSON(cs *clientSet, data []byte) error {
+	var m clientManifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return fmt.Errorf("clients: parse manifest.json: %w", err)
+	}
+	if m.V != 1 {
+		return fmt.Errorf("clients: unsupported manifest.json version %d", m.V)
+	}
+	for platform, rawSum := range m.Clients {
+		name, ok := clientFilename(platform)
+		if !ok {
+			continue
+		}
+		sum := strings.ToLower(strings.TrimSpace(rawSum))
+		if !isValidSHA256(sum) {
+			return fmt.Errorf("clients: invalid sha256 for %s in manifest.json", platform)
+		}
+		if _, exists := cs.byPlatform[platform]; !exists {
+			cs.addSum(platform, name, sum)
+		}
+	}
+	return nil
+}
+
+// loadClientSet builds the set from a directory of tunn-<os>-<arch> files,
+// a release manifest.json, and/or a legacy SHA256SUMS file, or from a single
+// client binary for the server's own platform. Precedence is: on-disk binaries
+// > manifest.json > SHA256SUMS.
 func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
 	cs := newClientSet()
 	if clientsDir != "" {
@@ -252,6 +285,16 @@ func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
 			}
 			cs.add(platform, filepath.Join(clientsDir, e.Name()))
 		}
+		manifestPath := filepath.Join(clientsDir, "manifest.json")
+		mdata, merr := os.ReadFile(manifestPath)
+		if merr != nil && !os.IsNotExist(merr) {
+			return nil, fmt.Errorf("clients: %w", merr)
+		}
+		if merr == nil {
+			if err := parseManifestJSON(cs, mdata); err != nil {
+				return nil, err
+			}
+		}
 		sumsPath := filepath.Join(clientsDir, "SHA256SUMS")
 		data, err := os.ReadFile(sumsPath)
 		if err != nil && !os.IsNotExist(err) {
@@ -263,7 +306,7 @@ func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
 			}
 		}
 		if cs.empty() {
-			return nil, fmt.Errorf("clients: no tunn-<os>-<arch> binaries or SHA256SUMS entries in %s", clientsDir)
+			return nil, fmt.Errorf("clients: no tunn-<os>-<arch> binaries, manifest.json, or SHA256SUMS entries in %s", clientsDir)
 		}
 		return cs, nil
 	}
