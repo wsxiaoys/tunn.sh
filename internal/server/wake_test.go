@@ -39,6 +39,14 @@ func connectEchoNode(t *testing.T, s *Server, nodeKey string) {
 // connectNodeErr opens an in-memory node tunnel without calling any testing.T
 // methods, so it is safe to invoke synchronously from an httptest handler.
 func connectNodeErr(s *Server, key string, hello proto.Msg) (*yamux.Session, error) {
+	return connectNodeWithHandlerErr(s, key, hello, nil)
+}
+
+// connectNodeWithHandlerErr is like connectNodeErr, but invokes onSess right
+// after yamux.Client is created (before sending TypeHello) so server-opened
+// streams are accepted immediately once Mesh.Serve publishes the node lease,
+// without waiting for lookupAuthoritative + TypeWelcome + goroutine startup.
+func connectNodeWithHandlerErr(s *Server, key string, hello proto.Msg, onSess func(*yamux.Session)) (*yamux.Session, error) {
 	hello.Type = proto.TypeHello
 	a, b := net.Pipe()
 	go func() { _ = s.Mesh.Serve(a, key, "") }()
@@ -48,6 +56,9 @@ func connectNodeErr(s *Server, key string, hello proto.Msg) (*yamux.Session, err
 	if err != nil {
 		_ = b.Close()
 		return nil, fmt.Errorf("yamux.Client: %w", err)
+	}
+	if onSess != nil {
+		onSess(sess)
 	}
 	st, err := sess.OpenStream()
 	if err != nil {
@@ -113,12 +124,9 @@ func newWakeAttachHandler(t *testing.T, targetSrv func() *Server, nodeKey func()
 		body, _ := io.ReadAll(r.Body)
 		var req execRequest
 		_ = json.Unmarshal(body, &req)
-		sess, err := connectNodeErr(targetSrv(), nodeKey(), proto.Msg{
+		sess, err := connectNodeWithHandlerErr(targetSrv(), nodeKey(), proto.Msg{
 			Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: streams,
-		})
-		if err == nil && onSess != nil {
-			onSess(sess)
-		}
+		}, onSess)
 		cap.mu.Lock()
 		cap.calls++
 		cap.req = req
@@ -1039,9 +1047,13 @@ func TestWakeStaleLeaseInterEdgeSplice(t *testing.T) {
 	})
 
 	t.Run("relay_exceeds_open_timeout", func(t *testing.T) {
+		// Give each openRelay attempt and post-open ack read a CI-safe 1s
+		// budget (matching relay_recheck_serves_after_wake) under -race CPU
+		// contention, while keeping wakeDelay > openRelayTimeout and
+		// ackDelay > 0 so both wake decoupling and fresh read windows are proven.
 		const (
-			openRelayTimeout = 200 * time.Millisecond
-			wakeDelay        = 350 * time.Millisecond
+			openRelayTimeout = time.Second
+			wakeDelay        = 1200 * time.Millisecond
 			ackDelay         = 40 * time.Millisecond
 		)
 		ctrls := make(chan link.RelayControl, 4)
@@ -1067,13 +1079,12 @@ func TestWakeStaleLeaseInterEdgeSplice(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				time.Sleep(wakeDelay)
-				sess, err := connectNodeErr(f.b, f.nodeKey, proto.Msg{
+				sess, err := connectNodeWithHandlerErr(f.b, f.nodeKey, proto.Msg{
 					Platform: "linux/amd64", HostKey: fakeNodeHostKey,
 					Streams: []string{proto.StreamSSH, proto.StreamRelay},
-				})
-				if err == nil {
+				}, func(sess *yamux.Session) {
 					serveRelayNodeHook(sess, ctrls, ackAfter(ackDelay))
-				}
+				})
 				mu.Lock()
 				if err != nil {
 					attachErr = err
@@ -1113,6 +1124,7 @@ func TestWakeStaleLeaseInterEdgeSplice(t *testing.T) {
 		if c := mustRecvRelayCtrl(t, ctrls, "relay control"); c.Role != "relay" || c.VNI != 77 || c.TokenA != "tokA" || c.TokenB != "tokB" {
 			t.Fatalf("relay control = %+v", c)
 		}
+		wg.Wait()
 		mu.Lock()
 		aErr, gotCalls, args := attachErr, calls, gotReq.Args
 		mu.Unlock()
