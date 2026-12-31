@@ -73,10 +73,11 @@ var (
 	daemonLockTries = 3
 
 	// killPID stops a daemon pid (Disconnect's detached path and Windows
-	// detached replacement fallback). On Windows, expectedBin is verified
-	// against QueryFullProcessImageName before TerminateProcess. A seam so a
-	// test never signals a real process.
-	killPID = defaultKillPID
+	// detached replacement fallback). Nil in production, which delegates to
+	// defaultKillDaemonPID (verifying Windows CreationTime, image path, and
+	// daemon.pid flock liveness before TerminateProcess). Overridden in tests
+	// so they never signal a real process.
+	killPID func(pid int, expectedBin string) error
 
 	// disconnectWait bounds how long Disconnect waits for a SIGTERM'd daemon to
 	// exit, and disconnectPoll is the check interval. Seams so a test does not
@@ -129,14 +130,30 @@ func serviceCmd(name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-func expectedDaemonBinary(cacheDir, bin string) string {
-	if bin != "" {
-		return bin
+func resolveExpectedDaemonBinary(cacheDir, explicitBin string, meta pidMeta) string {
+	if meta.exe != "" {
+		return meta.exe
+	}
+	if explicitBin != "" {
+		return explicitBin
 	}
 	if cacheDir != "" {
-		return filepath.Join(cacheDir, selfupdate.BinaryNameFor(goos))
+		cacheBin := filepath.Join(cacheDir, selfupdate.BinaryNameFor(goos))
+		if usersvc.FileExists(cacheBin) {
+			return cacheBin
+		}
+	}
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		return exe
 	}
 	return ""
+}
+
+func stopDaemonPID(stateDir string, meta pidMeta, expectedBin string) error {
+	if killPID != nil {
+		return killPID(meta.pid, expectedBin)
+	}
+	return defaultKillDaemonPID(stateDir, meta, expectedBin)
 }
 
 func defaultCurrentUserID() (string, error) {
@@ -221,7 +238,7 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 	case "linux":
 		if usersvc.SystemdReachable(runService) {
 			if cfg.ForceRestart && !usersvc.FileExists(usersvc.UnitPath(home, spec.UnitName)) {
-				stopDetachedForUpgrade(cfg.StateDir, bin)
+				stopDetachedForUpgrade(cfg.StateDir, cfg.CacheDir, bin)
 			}
 			if path, err := usersvc.InstallSystemd(home, spec, opt); err == nil {
 				st := usersvc.EnsureLinger(runService, log, currentUsername())
@@ -239,7 +256,7 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 	case "darwin":
 		if usersvc.LaunchdReachable(runService) {
 			if cfg.ForceRestart && !usersvc.FileExists(usersvc.PlistPath(home, spec.LaunchLabel)) {
-				stopDetachedForUpgrade(cfg.StateDir, bin)
+				stopDetachedForUpgrade(cfg.StateDir, cfg.CacheDir, bin)
 			}
 			if path, err := usersvc.InstallLaunchd(home, spec, opt); err == nil {
 				return InstallResult{Path: path}, nil
@@ -310,7 +327,7 @@ func installWindowsDaemon(cfg Config, bin string, spec usersvc.Spec, opt usersvc
 	}
 	if cfg.ForceRestart {
 		if !taskExisted {
-			stopDetachedForUpgrade(cfg.StateDir, expectedDaemonBinary(cfg.CacheDir, bin))
+			stopDetachedForUpgrade(cfg.StateDir, cfg.CacheDir, bin)
 		} else if isDaemonRunning(cfg.StateDir) {
 			if pid := readPID(pidFilePath(cfg.StateDir)); pid > 0 && pid != os.Getpid() && signalStopEvent(cfg.StateDir) {
 				deadline := time.Now().Add(disconnectWait)
@@ -320,7 +337,7 @@ func installWindowsDaemon(cfg Config, bin string, spec usersvc.Spec, opt usersvc
 			}
 		}
 	} else if !taskExisted && prevPID > 0 {
-		stopDetachedForUpgrade(cfg.StateDir, expectedDaemonBinary(cfg.CacheDir, bin))
+		stopDetachedForUpgrade(cfg.StateDir, cfg.CacheDir, bin)
 	}
 
 	winOpt := opt
@@ -472,26 +489,27 @@ func daemonInstallOptions(log io.Writer, forceRestart bool) usersvc.Options {
 // stopDetachedForUpgrade gracefully stops an unmanaged detached daemon before a
 // first-time OS service install so the newly registered service can acquire
 // $state/daemon.pid cleanly.
-func stopDetachedForUpgrade(stateDir, expectedBin string) {
+func stopDetachedForUpgrade(stateDir, cacheDir, explicitBin string) {
 	if stateDir == "" || !isDaemonRunning(stateDir) {
 		return
 	}
-	pid := readPID(pidFilePath(stateDir))
-	if pid <= 0 || pid == os.Getpid() {
+	meta := readPIDMeta(pidFilePath(stateDir))
+	if meta.pid <= 0 || meta.pid == os.Getpid() {
 		return
 	}
 	if signalStopEvent(stateDir) {
 		deadline := time.Now().Add(disconnectWait)
-		for pidAlive(pid) && isDaemonRunning(stateDir) && time.Now().Before(deadline) {
+		for pidAlive(meta.pid) && isDaemonRunning(stateDir) && time.Now().Before(deadline) {
 			time.Sleep(disconnectPoll)
 		}
-		if !pidAlive(pid) || !isDaemonRunning(stateDir) {
+		if !pidAlive(meta.pid) || !isDaemonRunning(stateDir) {
 			return
 		}
 	}
-	if err := killPID(pid, expectedBin); err == nil {
+	expectedBin := resolveExpectedDaemonBinary(cacheDir, explicitBin, meta)
+	if err := stopDaemonPID(stateDir, meta, expectedBin); err == nil {
 		deadline := time.Now().Add(disconnectWait)
-		for pidAlive(pid) && isDaemonRunning(stateDir) && time.Now().Before(deadline) {
+		for pidAlive(meta.pid) && isDaemonRunning(stateDir) && time.Now().Before(deadline) {
 			time.Sleep(disconnectPoll)
 		}
 	}
@@ -622,7 +640,12 @@ func installDetachedWindows(cfg Config, bin string, old int, log io.Writer) (Ins
 			}
 		}
 		if pidAlive(old) && isDaemonRunning(cfg.StateDir) {
-			if err := killPID(old, expectedDaemonBinary(cfg.CacheDir, bin)); err != nil && !isNoSuchProcess(err) {
+			oldMeta := readPIDMeta(pidPath)
+			if oldMeta.pid != old {
+				oldMeta = pidMeta{pid: old}
+			}
+			expectedBin := resolveExpectedDaemonBinary(cfg.CacheDir, bin, oldMeta)
+			if err := stopDaemonPID(cfg.StateDir, oldMeta, expectedBin); err != nil && !isNoSuchProcess(err) {
 				return InstallResult{}, fmt.Errorf("stopping previous daemon (pid %d): %w", old, err)
 			}
 			deadline := time.Now().Add(disconnectWait)
@@ -865,7 +888,7 @@ func lockDaemon(state string) (*daemonLock, error) {
 		if err == nil {
 			f := g.File()
 			_ = f.Truncate(0)
-			if _, werr := f.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0); werr != nil {
+			if _, werr := f.WriteAt([]byte(formatPIDMeta()), 0); werr != nil {
 				_ = g.Release()
 				return nil, werr
 			}
@@ -886,17 +909,67 @@ func lockDaemon(state string) (*daemonLock, error) {
 	}
 }
 
-// readPID reads a pid from path, returning 0 when it is absent or malformed.
-func readPID(path string) int {
+// pidMeta holds the daemon identity recorded under the $state/daemon.pid flock.
+// Line 1 is strictly `<pid>\n` so single-line readers stay compatible; optional
+// subsequent lines record `start_time_ft=<uint64>` (Windows CreationTime
+// FILETIME) and `exe=<resolved os.Executable()>` so Disconnect and detached
+// upgrades verify the exact daemon process across non-cache install paths and
+// resist same-image PID-reuse TOCTOU.
+type pidMeta struct {
+	pid         int
+	startTimeFT uint64
+	exe         string
+}
+
+func formatPIDMeta() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d\n", os.Getpid())
+	if ft := currentProcessStartTimeFT(); ft != 0 {
+		fmt.Fprintf(&b, "start_time_ft=%d\n", ft)
+	}
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		fmt.Fprintf(&b, "exe=%s\n", exe)
+	}
+	return b.String()
+}
+
+func parsePIDMeta(raw []byte) pidMeta {
+	// Strip optional leading UTF-8 BOM (e.g. PowerShell 5.1 / Notepad).
+	s := strings.TrimPrefix(string(raw), "\xef\xbb\xbf")
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	if len(lines) == 0 {
+		return pidMeta{}
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	if err != nil || pid <= 0 {
+		return pidMeta{}
+	}
+	meta := pidMeta{pid: pid}
+	for _, line := range lines[1:] {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, "start_time_ft="); ok {
+			if ft, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64); err == nil && ft != 0 {
+				meta.startTimeFT = ft
+			}
+		} else if v, ok := strings.CutPrefix(line, "exe="); ok {
+			meta.exe = strings.TrimSpace(v)
+		}
+	}
+	return meta
+}
+
+func readPIDMeta(path string) pidMeta {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return 0
+		return pidMeta{}
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil || pid <= 0 {
-		return 0
-	}
-	return pid
+	return parsePIDMeta(b)
+}
+
+// readPID reads a pid from line 1 of path (stripping any leading UTF-8 BOM),
+// returning 0 when it is absent or malformed.
+func readPID(path string) int {
+	return readPIDMeta(path).pid
 }
 
 // daemonRunning reports whether a node daemon currently holds the single
@@ -1088,13 +1161,14 @@ func Disconnect(cfg Config) ([]string, error) {
 	// teardown), so stop it directly. isDaemonRunning guards against signalling a
 	// stale pid that has since been reused by an unrelated process.
 	if isDaemonRunning(cfg.StateDir) {
-		if pid := readPID(pidFilePath(cfg.StateDir)); pid > 0 {
-			if err := killPID(pid, expectedDaemonBinary(cfg.CacheDir, "")); err != nil && !isNoSuchProcess(err) {
+		if meta := readPIDMeta(pidFilePath(cfg.StateDir)); meta.pid > 0 {
+			expectedBin := resolveExpectedDaemonBinary(cfg.CacheDir, "", meta)
+			if err := stopDaemonPID(cfg.StateDir, meta, expectedBin); err != nil && !isNoSuchProcess(err) {
 				return actions, err
 			}
-			actions = append(actions, fmt.Sprintf("stopped the node daemon (pid %d)", pid))
+			actions = append(actions, fmt.Sprintf("stopped the node daemon (pid %d)", meta.pid))
 			deadline := time.Now().Add(disconnectWait)
-			for pidAlive(pid) && time.Now().Before(deadline) {
+			for pidAlive(meta.pid) && time.Now().Before(deadline) {
 				time.Sleep(disconnectPoll)
 			}
 		}

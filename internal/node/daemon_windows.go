@@ -18,7 +18,11 @@ import (
 
 const winStillActive = 259 // STILL_ACTIVE (STATUS_PENDING)
 
-var errPIDImageMismatch = errors.New("refusing to terminate process: executable image does not match tunn.exe")
+var (
+	errPIDImageMismatch     = errors.New("refusing to terminate process: executable image does not match tunn.exe")
+	errPIDStartTimeMismatch = errors.New("refusing to terminate process: process creation time does not match daemon.pid")
+	errPIDLockNotHeld       = errors.New("refusing to terminate process: daemon.pid lock is no longer held")
+)
 
 func startDetachedCmd(line string) *exec.Cmd {
 	sh, isPS := resolveWindowsShell()
@@ -179,7 +183,23 @@ func matchesDaemonImagePath(actualPath, expectedBin string) bool {
 	return base == "tunn.exe" || strings.HasPrefix(base, "tunn.exe.old")
 }
 
-func defaultKillPID(pid int, expectedBin string) error {
+func queryProcessStartTimeFT(h windows.Handle) (uint64, error) {
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return 0, err
+	}
+	return uint64(creation.HighDateTime)<<32 | uint64(creation.LowDateTime), nil
+}
+
+func currentProcessStartTimeFT() uint64 {
+	ft, err := queryProcessStartTimeFT(windows.CurrentProcess())
+	if err != nil {
+		return 0
+	}
+	return ft
+}
+
+func killWinPIDVerified(pid int, expectedBin string, expectedStartFT uint64, stateDir string) error {
 	if pid <= 0 {
 		return windows.ERROR_INVALID_PARAMETER
 	}
@@ -188,6 +208,17 @@ func defaultKillPID(pid int, expectedBin string) error {
 		return err
 	}
 	defer windows.CloseHandle(h)
+
+	if expectedStartFT != 0 {
+		actualFT, err := queryProcessStartTimeFT(h)
+		if err != nil {
+			return fmt.Errorf("verify pid %d start time: %w", pid, err)
+		}
+		if actualFT != expectedStartFT {
+			return fmt.Errorf("%w: pid %d start_time_ft=%d, want %d", errPIDStartTimeMismatch, pid, actualFT, expectedStartFT)
+		}
+	}
+
 	actualPath, err := queryProcessImagePath(h)
 	if err != nil {
 		return fmt.Errorf("verify pid %d image: %w", pid, err)
@@ -195,7 +226,24 @@ func defaultKillPID(pid int, expectedBin string) error {
 	if !matchesDaemonImagePath(actualPath, expectedBin) {
 		return fmt.Errorf("%w: pid %d is %q", errPIDImageMismatch, pid, actualPath)
 	}
+
+	if stateDir != "" {
+		// Re-verify the daemon.pid flock is still held for this exact PID
+		// immediately before TerminateProcess so a legacy single-line daemon.pid
+		// (without start_time_ft) cannot kill a reused PID after daemon exit.
+		if !isDaemonRunning(stateDir) || readPID(pidFilePath(stateDir)) != pid {
+			return fmt.Errorf("%w: pid %d", errPIDLockNotHeld, pid)
+		}
+	}
 	return windows.TerminateProcess(h, 1)
+}
+
+func defaultKillPID(pid int, expectedBin string) error {
+	return killWinPIDVerified(pid, expectedBin, 0, "")
+}
+
+func defaultKillDaemonPID(stateDir string, meta pidMeta, expectedBin string) error {
+	return killWinPIDVerified(meta.pid, expectedBin, meta.startTimeFT, stateDir)
 }
 
 func isNoSuchProcess(err error) bool {

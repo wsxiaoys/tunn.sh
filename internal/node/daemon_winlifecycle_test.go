@@ -599,7 +599,13 @@ func TestDisconnectWindowsGracefulStopAndFallback(t *testing.T) {
 		if _, err := Disconnect(Config{StateDir: stateDir, CacheDir: cacheDir}); err != nil {
 			t.Fatalf("Disconnect: %v", err)
 		}
-		wantBin := filepath.Join(cacheDir, "tunn.exe")
+		// lockDaemon recorded the running process's executable path in daemon.pid
+		// so Disconnect targets the actual locked binary rather than fabricating a
+		// non-existent <cacheDir>\tunn.exe.
+		wantBin, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
 		if killedBin != wantBin {
 			t.Errorf("killPID expectedBin = %q, want %q", killedBin, wantBin)
 		}
