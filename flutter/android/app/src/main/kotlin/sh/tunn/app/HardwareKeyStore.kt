@@ -161,8 +161,9 @@ internal interface HardwareKeyStoreBackend {
  * `cmd/libtunn`'s `tunn_set_hardware_signer_callback` /
  * `tunn_set_hardware_ecdh_callback` from T-124):
  * - [signHardwareKey] hashes `payload` with SHA-256 and signs with NIST P-256
- *   ECDSA, returning a canonical ASN.1 DER X9.62 signature
- *   (`SEQUENCE { INTEGER r, INTEGER s }`).
+ *   ECDSA, returning the raw ASN.1 DER X9.62 signature
+ *   (`SEQUENCE { INTEGER r, INTEGER s }`) produced by JCA; strict DER
+ *   validation and OpenSSH encoding happen in Go (`cmd/libtunn/hwsigner.go`).
  * - [ecdhHardwareKey] validates the 65-byte uncompressed SEC1 peer public key
  *   (`0x04 || X(32) || Y(32)`) on NIST P-256 and returns the 32-byte raw ECDH
  *   shared secret (X coordinate).
@@ -188,21 +189,6 @@ object HardwareKeyStore : HardwareKeyStoreApi {
 
     private const val SSH_KEY_TYPE_ECDSA_P256 = "ecdsa-sha2-nistp256"
     private const val SSH_CURVE_NAME_P256 = "nistp256"
-
-    /**
-     * NIST P-256 curve group order N in big-endian bytes:
-     * `0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551`.
-     */
-    val P256_GROUP_ORDER_BYTES: ByteArray = byteArrayOf(
-        0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
-        0x00, 0x00, 0x00, 0x00,
-        0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
-        0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
-        0xBC.toByte(), 0xE6.toByte(), 0xFA.toByte(), 0xAD.toByte(),
-        0xA7.toByte(), 0x17, 0x9E.toByte(), 0x84.toByte(),
-        0xF3.toByte(), 0xB9.toByte(), 0xCA.toByte(), 0xC2.toByte(),
-        0xFC.toByte(), 0x63, 0x25, 0x51,
-    )
 
     private val p256CurveParams by lazy {
         SECNamedCurves.getByName("secp256r1")
@@ -327,8 +313,10 @@ object HardwareKeyStore : HardwareKeyStoreApi {
 
     /**
      * Hashes [payload] with SHA-256 and signs it with the hardware P-256 key
-     * identified by [keyId], returning a verified canonical ASN.1 DER X9.62
-     * signature (`SEQUENCE { INTEGER r, INTEGER s }`).
+     * identified by [keyId], returning the raw ASN.1 DER X9.62 signature
+     * (`SEQUENCE { INTEGER r, INTEGER s }`) produced by JCA. Strict canonical
+     * DER parsing and range validation happen in Go
+     * (`cmd/libtunn/hwsigner.go`).
      */
     fun signHardwareKey(keyId: String, payload: ByteArray): ByteArray {
         val alias = keystoreAlias(keyId)
@@ -339,7 +327,12 @@ object HardwareKeyStore : HardwareKeyStoreApi {
                 requireHardwareBacking(level, "Refusing to sign with non-hardware-backed key")
             }
         } ?: throw HardwareKeyStoreException.keyNotFound(keyId)
-        return canonicalizeECDSAP256SignatureDER(rawDer)
+        if (rawDer.isEmpty() || rawDer.size > P256_MAX_DER_SIGNATURE_BYTE_LENGTH) {
+            throw HardwareKeyStoreException.invalidSignature(
+                "Invalid ASN.1 DER signature length: ${rawDer.size}",
+            )
+        }
+        return rawDer
     }
 
     /**
@@ -366,7 +359,7 @@ object HardwareKeyStore : HardwareKeyStoreApi {
         return shared
     }
 
-    // MARK: - OpenSSH & Signature Encoding Helpers (Pure / Unit-Testable)
+    // MARK: - OpenSSH Encoding Helpers (Pure / Unit-Testable)
 
     /**
      * Validates [keyId] and returns its namespaced AndroidKeyStore alias.
@@ -480,83 +473,6 @@ object HardwareKeyStore : HardwareKeyStoreApi {
         return publicKeyOpenSSH to "SHA256:$fpB64"
     }
 
-    /**
-     * Strictly decodes an ASN.1 DER X9.62 ECDSA-P256 signature
-     * (`SEQUENCE { INTEGER r, INTEGER s }`), rejecting non-canonical DER,
-     * trailing bytes, negative integers, or components outside `0 < r, s < N`.
-     * Returns `(r, s)` as fixed 32-byte big-endian arrays.
-     */
-    fun parseECDSAP256SignatureDER(der: ByteArray): Pair<ByteArray, ByteArray> {
-        if (der.isEmpty() || der.size > P256_MAX_DER_SIGNATURE_BYTE_LENGTH) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "Invalid ASN.1 DER signature length: ${der.size}",
-            )
-        }
-        val cursor = IntArray(1)
-        if (der[cursor[0]] != 0x30.toByte()) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "Expected ASN.1 SEQUENCE tag (0x30).",
-            )
-        }
-        cursor[0] += 1
-        val seqLen = readDERShortLength(der, cursor)
-        if (cursor[0] + seqLen != der.size) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "ASN.1 SEQUENCE length does not match input length.",
-            )
-        }
-
-        val r = readDERPositiveP256Integer(der, cursor, der.size)
-        val s = readDERPositiveP256Integer(der, cursor, der.size)
-        if (cursor[0] != der.size) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "Unexpected trailing bytes in ASN.1 DER signature.",
-            )
-        }
-        return r to s
-    }
-
-    /**
-     * Encodes fixed 32-byte big-endian `(r, s)` into canonical ASN.1 DER X9.62
-     * (`SEQUENCE { INTEGER r, INTEGER s }`), enforcing `0 < r, s < N`.
-     */
-    fun encodeECDSAP256SignatureDER(r: ByteArray, s: ByteArray): ByteArray {
-        if (r.size != P256_COORDINATE_BYTE_LENGTH || s.size != P256_COORDINATE_BYTE_LENGTH) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "ECDSA P-256 r and s must each be 32 bytes.",
-            )
-        }
-        if (!isValidP256Scalar(r) || !isValidP256Scalar(s)) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "ECDSA P-256 signature component out of range (0, N).",
-            )
-        }
-
-        val rEncoded = encodeDERUnsignedInteger(r)
-        val sEncoded = encodeDERUnsignedInteger(s)
-        val bodyLen = rEncoded.size + sEncoded.size
-        if (bodyLen >= 0x80) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "DER SEQUENCE body unexpectedly exceeded 127 bytes.",
-            )
-        }
-
-        val out = ByteArray(2 + bodyLen)
-        out[0] = 0x30
-        out[1] = bodyLen.toByte()
-        System.arraycopy(rEncoded, 0, out, 2, rEncoded.size)
-        System.arraycopy(sEncoded, 0, out, 2 + rEncoded.size, sEncoded.size)
-        return out
-    }
-
-    /**
-     * Validates and canonicalizes an ASN.1 DER X9.62 ECDSA-P256 signature.
-     */
-    fun canonicalizeECDSAP256SignatureDER(der: ByteArray): ByteArray {
-        val (r, s) = parseECDSAP256SignatureDER(der)
-        return encodeECDSAP256SignatureDER(r, s)
-    }
-
     // MARK: - Private Helpers
 
     private fun requireSupportedApi(currentBackend: HardwareKeyStoreBackend) {
@@ -642,114 +558,6 @@ object HardwareKeyStore : HardwareKeyStoreApi {
         out.write((len ushr 8) and 0xff)
         out.write(len and 0xff)
         out.write(data)
-    }
-
-    private fun readDERShortLength(bytes: ByteArray, cursor: IntArray): Int {
-        val idx = cursor[0]
-        if (idx >= bytes.size) {
-            throw HardwareKeyStoreException.invalidSignature("Truncated ASN.1 DER length.")
-        }
-        val lenByte = bytes[idx].toInt() and 0xff
-        cursor[0] = idx + 1
-        // P-256 DER signatures are at most 72 bytes, so canonical DER always uses short-form length (< 0x80).
-        if ((lenByte and 0x80) != 0) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "Non-canonical long-form ASN.1 DER length.",
-            )
-        }
-        return lenByte
-    }
-
-    private fun readDERPositiveP256Integer(
-        bytes: ByteArray,
-        cursor: IntArray,
-        end: Int,
-    ): ByteArray {
-        val idx = cursor[0]
-        if (idx >= end || bytes[idx] != 0x02.toByte()) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "Expected ASN.1 INTEGER tag (0x02).",
-            )
-        }
-        cursor[0] = idx + 1
-        val len = readDERShortLength(bytes, cursor)
-        val start = cursor[0]
-        if (len <= 0 || start + len > end) {
-            throw HardwareKeyStoreException.invalidSignature("Invalid ASN.1 INTEGER length.")
-        }
-        cursor[0] = start + len
-
-        val first = bytes[start].toInt() and 0xff
-        if ((first and 0x80) != 0) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "Negative ASN.1 INTEGER in ECDSA signature.",
-            )
-        }
-
-        // Enforce minimal DER integer encoding: a leading 0x00 is only valid if
-        // length > 1 and the following byte has its high bit (0x80) set.
-        val magStart: Int
-        val magLen: Int
-        if (first == 0x00) {
-            if (len <= 1 || ((bytes[start + 1].toInt() and 0x80) == 0)) {
-                throw HardwareKeyStoreException.invalidSignature(
-                    "Non-canonical leading zero in ASN.1 INTEGER.",
-                )
-            }
-            magStart = start + 1
-            magLen = len - 1
-        } else {
-            magStart = start
-            magLen = len
-        }
-
-        if (magLen > P256_COORDINATE_BYTE_LENGTH) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "ASN.1 INTEGER exceeds 32 bytes for NIST P-256.",
-            )
-        }
-
-        val fixed = ByteArray(P256_COORDINATE_BYTE_LENGTH)
-        System.arraycopy(bytes, magStart, fixed, P256_COORDINATE_BYTE_LENGTH - magLen, magLen)
-        if (!isValidP256Scalar(fixed)) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "ECDSA P-256 signature component out of range (0, N).",
-            )
-        }
-        return fixed
-    }
-
-    private fun encodeDERUnsignedInteger(fixed32: ByteArray): ByteArray {
-        var start = 0
-        while (start < fixed32.size - 1 && fixed32[start] == 0.toByte()) {
-            start += 1
-        }
-        val magLen = fixed32.size - start
-        val needsZeroPrefix = (fixed32[start].toInt() and 0x80) != 0
-        val totalLen = magLen + if (needsZeroPrefix) 1 else 0
-        val encoded = ByteArray(2 + totalLen)
-        encoded[0] = 0x02
-        encoded[1] = totalLen.toByte()
-        var offset = 2
-        if (needsZeroPrefix) {
-            encoded[offset] = 0x00
-            offset += 1
-        }
-        System.arraycopy(fixed32, start, encoded, offset, magLen)
-        return encoded
-    }
-
-    private fun isValidP256Scalar(bytes: ByteArray): Boolean {
-        if (bytes.size != P256_COORDINATE_BYTE_LENGTH) return false
-        if (isAllZeroBytes(bytes)) return false
-        for (i in 0 until P256_COORDINATE_BYTE_LENGTH) {
-            val a = bytes[i].toInt() and 0xff
-            val b = P256_GROUP_ORDER_BYTES[i].toInt() and 0xff
-            if (a < b) return true
-            if (a > b) return false
-        }
-        // Equal to N is invalid.
-        return false
     }
 
     internal fun isAllZeroBytes(bytes: ByteArray): Boolean {

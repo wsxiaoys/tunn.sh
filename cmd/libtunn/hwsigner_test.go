@@ -321,6 +321,7 @@ func TestHardwareSignerVerifyAndDEREdgeCases(t *testing.T) {
 	}
 	order := elliptic.P256().Params().N
 	orderBytes := append([]byte{0x00}, order.Bytes()...)
+	orderPlusOneBytes := append([]byte{0x00}, new(big.Int).Add(order, big.NewInt(1)).Bytes()...)
 	validDER := makeDER([]byte{0x01}, []byte{0x02})
 
 	badDERs := []struct {
@@ -329,6 +330,8 @@ func TestHardwareSignerVerifyAndDEREdgeCases(t *testing.T) {
 	}{
 		{"empty", nil},
 		{"raw_64_r_s_not_der", bytes.Repeat([]byte{0x11}, 64)},
+		{"wrong_sequence_tag", []byte{0x31, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02}},
+		{"long_form_length", []byte{0x30, 0x81, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02}},
 		{"truncated", validDER[:len(validDER)-1]},
 		{"trailing_byte", append(append([]byte(nil), validDER...), 0x00)},
 		{"extra_integer", func() []byte {
@@ -348,6 +351,8 @@ func TestHardwareSignerVerifyAndDEREdgeCases(t *testing.T) {
 		{"zero_s", makeDER([]byte{0x01}, []byte{0x00})},
 		{"r_equals_n", makeDER(orderBytes, []byte{0x02})},
 		{"s_equals_n", makeDER([]byte{0x01}, orderBytes)},
+		{"r_gt_n", makeDER(orderPlusOneBytes, []byte{0x02})},
+		{"s_gt_n", makeDER([]byte{0x01}, orderPlusOneBytes)},
 		{"oversized", bytes.Repeat([]byte{0x30}, hwMaxSignatureDERBytes+1)},
 	}
 	for _, tc := range badDERs {

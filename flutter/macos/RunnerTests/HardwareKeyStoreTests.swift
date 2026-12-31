@@ -115,48 +115,6 @@ struct HardwareKeyStoreTests {
     }
   }
 
-  @Test func derSignatureCanonicalizationAndRoundTrip() throws {
-    let key = P256.Signing.PrivateKey()
-    let message = Data("macos-hwkey-sign-test".utf8)
-    for _ in 0..<8 {
-      let sig = try key.signature(for: message)
-      let canonical = try HardwareKeyStore.canonicalizeECDSAP256SignatureDER(sig.derRepresentation)
-      #expect(canonical == sig.derRepresentation)
-
-      let verified = try P256.Signing.ECDSASignature(derRepresentation: canonical)
-      #expect(key.publicKey.isValidSignature(verified, for: message))
-    }
-
-    // High-bit r (needs 0x00 prefix in DER) + leading-zero s (strips leading zeros in DER).
-    var highBitR = [UInt8](repeating: 0x11, count: 32)
-    highBitR[0] = 0x8F
-    var leadingZeroS = [UInt8](repeating: 0x22, count: 32)
-    leadingZeroS[0] = 0x00
-    leadingZeroS[1] = 0x00
-    leadingZeroS[2] = 0x7A
-
-    let der = try HardwareKeyStore.encodeECDSAP256SignatureDER(
-      r: Data(highBitR),
-      s: Data(leadingZeroS)
-    )
-    let (r, s) = try HardwareKeyStore.parseECDSAP256SignatureDER(der)
-    #expect(r == Data(highBitR))
-    #expect(s == Data(leadingZeroS))
-
-    // Reject non-canonical / malformed / out-of-range DER.
-    #expect(throws: HardwareKeyStoreError.self) {
-      _ = try HardwareKeyStore.parseECDSAP256SignatureDER(Data([0x30, 0x07, 0x02, 0x02, 0x00, 0x7F, 0x02, 0x01, 0x01]))
-    }
-    #expect(throws: HardwareKeyStoreError.self) {
-      _ = try HardwareKeyStore.parseECDSAP256SignatureDER(Data([0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x01]))
-    }
-    #expect(throws: HardwareKeyStoreError.self) {
-      let order = Data(HardwareKeyStore.p256GroupOrderBytes)
-      let one = Data([UInt8](repeating: 0, count: 31) + [1])
-      _ = try HardwareKeyStore.encodeECDSAP256SignatureDER(r: order, s: one)
-    }
-  }
-
   @Test func keyIdValidationAndAvailabilityProbeDoNotCrash() throws {
     #expect(throws: HardwareKeyStoreError.self) {
       _ = try HardwareKeyStore.applicationTag(for: "")

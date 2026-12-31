@@ -78,8 +78,9 @@ struct HardwareKeyRecord: Equatable {
 /// Canonical ABI contract (matching `cmd/libtunn`'s `tunn_set_hardware_signer_callback`
 /// and `tunn_set_hardware_ecdh_callback` from T-124):
 /// - `signHardwareKey(keyId:payload:)` hashes `payload` with SHA-256 and signs
-///   with NIST P-256 ECDSA, returning a canonical ASN.1 DER X9.62 signature
-///   (`SEQUENCE { INTEGER r, INTEGER s }`).
+///   with NIST P-256 ECDSA, returning the raw ASN.1 DER X9.62 signature
+///   (`SEQUENCE { INTEGER r, INTEGER s }`) produced by Security.framework;
+///   strict DER validation and OpenSSH encoding happen in Go (`cmd/libtunn/hwsigner.go`).
 /// - `ecdhHardwareKey(keyId:peerUncompressedPub65:)` validates the 65-byte
 ///   uncompressed SEC1 peer point (`0x04 || X(32) || Y(32)`) on NIST P-256 and
 ///   returns the 32-byte raw ECDH shared secret (X coordinate).
@@ -95,15 +96,6 @@ enum HardwareKeyStore {
 
   private static let sshKeyTypeECDSAP256 = "ecdsa-sha2-nistp256"
   private static let sshCurveNameP256 = "nistp256"
-
-  /// NIST P-256 curve group order N in big-endian bytes:
-  /// `0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551`.
-  static let p256GroupOrderBytes: [UInt8] = [
-    0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84,
-    0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
-  ]
 
   // MARK: - Availability
 
@@ -278,8 +270,10 @@ enum HardwareKeyStore {
   // MARK: - Signing & ECDH
 
   /// Hashes `payload` with SHA-256 and signs it in Secure Enclave with NIST
-  /// P-256 ECDSA, returning a verified canonical ASN.1 DER X9.62 signature
+  /// P-256 ECDSA, returning the raw ASN.1 DER X9.62 signature
   /// (`SEQUENCE { INTEGER r, INTEGER s }`) matching `T-124`'s C callback ABI.
+  /// Strict canonical DER parsing and range validation happen in Go
+  /// (`cmd/libtunn/hwsigner.go`).
   static func signHardwareKey(keyId: String, payload: Data) throws -> Data {
     let tag = try applicationTag(for: keyId)
     let accessGroup = try requiredAccessGroup()
@@ -302,7 +296,12 @@ enum HardwareKeyStore {
       throw mapCFError(cfError?.takeRetainedValue(), fallback: "SecKeyCreateSignature failed.")
     }
 
-    return try canonicalizeECDSAP256SignatureDER(signature)
+    guard !signature.isEmpty, signature.count <= p256MaxDERSignatureByteLength else {
+      throw HardwareKeyStoreError.invalidSignature(
+        "Invalid ASN.1 DER signature length: \(signature.count)"
+      )
+    }
+    return signature
   }
 
   /// Computes a 32-byte raw NIST P-256 ECDH shared secret in Secure Enclave
@@ -357,7 +356,7 @@ enum HardwareKeyStore {
     return sharedSecret
   }
 
-  // MARK: - OpenSSH & Signature Encoding Helpers (Pure / Unit-Testable)
+  // MARK: - OpenSSH Encoding Helpers (Pure / Unit-Testable)
 
   /// Validates `keyId` and returns its unique Keychain `kSecAttrApplicationTag`.
   static func applicationTag(for keyId: String) throws -> Data {
@@ -420,64 +419,6 @@ enum HardwareKeyStore {
     let digest = Data(SHA256.hash(data: blob))
     let fpB64 = digest.base64EncodedString().replacingOccurrences(of: "=", with: "")
     return (publicKeyOpenSSH, "SHA256:\(fpB64)")
-  }
-
-  /// Strictly decodes an ASN.1 DER X9.62 ECDSA-P256 signature
-  /// (`SEQUENCE { INTEGER r, INTEGER s }`), rejecting non-canonical DER,
-  /// trailing bytes, negative integers, or components outside `0 < r, s < N`.
-  /// Returns `(r, s)` as fixed 32-byte big-endian `Data` values.
-  static func parseECDSAP256SignatureDER(_ der: Data) throws -> (r: Data, s: Data) {
-    let bytes = Array(der)
-    guard !bytes.isEmpty, bytes.count <= p256MaxDERSignatureByteLength else {
-      throw HardwareKeyStoreError.invalidSignature("Invalid ASN.1 DER signature length: \(bytes.count)")
-    }
-    var idx = 0
-    guard bytes[idx] == 0x30 else {
-      throw HardwareKeyStoreError.invalidSignature("Expected ASN.1 SEQUENCE tag (0x30).")
-    }
-    idx += 1
-    let seqLen = try readDERShortLength(bytes, index: &idx)
-    guard idx + seqLen == bytes.count else {
-      throw HardwareKeyStoreError.invalidSignature("ASN.1 SEQUENCE length does not match input length.")
-    }
-
-    let r = try readDERPositiveP256Integer(bytes, index: &idx, end: bytes.count)
-    let s = try readDERPositiveP256Integer(bytes, index: &idx, end: bytes.count)
-    guard idx == bytes.count else {
-      throw HardwareKeyStoreError.invalidSignature("Unexpected trailing bytes in ASN.1 DER signature.")
-    }
-    return (r, s)
-  }
-
-  /// Encodes fixed 32-byte big-endian `(r, s)` into canonical ASN.1 DER X9.62
-  /// (`SEQUENCE { INTEGER r, INTEGER s }`), enforcing `0 < r, s < N`.
-  static func encodeECDSAP256SignatureDER(r: Data, s: Data) throws -> Data {
-    guard r.count == p256CoordinateByteLength, s.count == p256CoordinateByteLength else {
-      throw HardwareKeyStoreError.invalidSignature("ECDSA P-256 r and s must each be 32 bytes.")
-    }
-    guard isValidP256Scalar(Array(r)), isValidP256Scalar(Array(s)) else {
-      throw HardwareKeyStoreError.invalidSignature("ECDSA P-256 signature component out of range (0, N).")
-    }
-
-    let rEncoded = encodeDERUnsignedInteger(Array(r))
-    let sEncoded = encodeDERUnsignedInteger(Array(s))
-    let bodyLen = rEncoded.count + sEncoded.count
-    guard bodyLen < 0x80 else {
-      throw HardwareKeyStoreError.invalidSignature("DER SEQUENCE body unexpectedly exceeded 127 bytes.")
-    }
-
-    var out = Data(capacity: 2 + bodyLen)
-    out.append(0x30)
-    out.append(UInt8(bodyLen))
-    out.append(contentsOf: rEncoded)
-    out.append(contentsOf: sEncoded)
-    return out
-  }
-
-  /// Validates and canonicalizes an ASN.1 DER X9.62 ECDSA-P256 signature.
-  static func canonicalizeECDSAP256SignatureDER(_ der: Data) throws -> Data {
-    let (r, s) = try parseECDSAP256SignatureDER(der)
-    return try encodeECDSAP256SignatureDER(r: r, s: s)
   }
 
   // MARK: - Private Keychain Helpers
@@ -593,102 +534,5 @@ enum HardwareKeyStore {
     var length = UInt32(data.count).bigEndian
     withUnsafeBytes(of: &length) { buffer.append(contentsOf: $0) }
     buffer.append(data)
-  }
-
-  private static func readDERShortLength(_ bytes: [UInt8], index: inout Int) throws -> Int {
-    guard index < bytes.count else {
-      throw HardwareKeyStoreError.invalidSignature("Truncated ASN.1 DER length.")
-    }
-    let lenByte = bytes[index]
-    index += 1
-    // P-256 DER signatures are at most 72 bytes, so canonical DER always uses short-form length (< 0x80).
-    guard (lenByte & 0x80) == 0 else {
-      throw HardwareKeyStoreError.invalidSignature("Non-canonical long-form ASN.1 DER length.")
-    }
-    return Int(lenByte)
-  }
-
-  private static func readDERPositiveP256Integer(
-    _ bytes: [UInt8],
-    index: inout Int,
-    end: Int
-  ) throws -> Data {
-    guard index < end, bytes[index] == 0x02 else {
-      throw HardwareKeyStoreError.invalidSignature("Expected ASN.1 INTEGER tag (0x02).")
-    }
-    index += 1
-    let len = try readDERShortLength(bytes, index: &index)
-    guard len > 0, index + len <= end else {
-      throw HardwareKeyStoreError.invalidSignature("Invalid ASN.1 INTEGER length.")
-    }
-    let slice = Array(bytes[index..<(index + len)])
-    index += len
-
-    // Reject negative integers.
-    guard (slice[0] & 0x80) == 0 else {
-      throw HardwareKeyStoreError.invalidSignature("Negative ASN.1 INTEGER in ECDSA signature.")
-    }
-
-    // Enforce minimal DER integer encoding: a leading 0x00 is only valid if
-    // length > 1 and the following byte has its high bit (0x80) set.
-    let magnitude: ArraySlice<UInt8>
-    if slice[0] == 0x00 {
-      guard slice.count > 1, (slice[1] & 0x80) != 0 else {
-        throw HardwareKeyStoreError.invalidSignature("Non-canonical leading zero in ASN.1 INTEGER.")
-      }
-      magnitude = slice.dropFirst()
-    } else {
-      magnitude = slice[...]
-    }
-
-    guard magnitude.count <= p256CoordinateByteLength else {
-      throw HardwareKeyStoreError.invalidSignature("ASN.1 INTEGER exceeds 32 bytes for NIST P-256.")
-    }
-
-    var fixed = [UInt8](repeating: 0, count: p256CoordinateByteLength)
-    let offset = p256CoordinateByteLength - magnitude.count
-    for (i, b) in magnitude.enumerated() {
-      fixed[offset + i] = b
-    }
-
-    guard isValidP256Scalar(fixed) else {
-      throw HardwareKeyStoreError.invalidSignature("ECDSA P-256 signature component out of range (0, N).")
-    }
-    return Data(fixed)
-  }
-
-  private static func encodeDERUnsignedInteger(_ fixed32: [UInt8]) -> [UInt8] {
-    var start = 0
-    while start < fixed32.count - 1 && fixed32[start] == 0 {
-      start += 1
-    }
-    let trimmed = Array(fixed32[start...])
-    let needsZeroPrefix = (trimmed[0] & 0x80) != 0
-    var encoded: [UInt8] = [0x02, UInt8(trimmed.count + (needsZeroPrefix ? 1 : 0))]
-    if needsZeroPrefix {
-      encoded.append(0x00)
-    }
-    encoded.append(contentsOf: trimmed)
-    return encoded
-  }
-
-  /// Checks `0 < x < N` for a 32-byte big-endian unsigned integer `x`.
-  private static func isValidP256Scalar(_ bytes: [UInt8]) -> Bool {
-    guard bytes.count == p256CoordinateByteLength else {
-      return false
-    }
-    guard bytes.contains(where: { $0 != 0 }) else {
-      return false
-    }
-    for i in 0..<p256CoordinateByteLength {
-      if bytes[i] < p256GroupOrderBytes[i] {
-        return true
-      }
-      if bytes[i] > p256GroupOrderBytes[i] {
-        return false
-      }
-    }
-    // Equal to N is invalid.
-    return false
   }
 }
