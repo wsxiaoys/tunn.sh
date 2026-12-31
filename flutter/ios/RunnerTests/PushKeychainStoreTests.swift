@@ -220,10 +220,91 @@ final class PushKeychainStoreTests: XCTestCase {
     XCTAssertEqual(legacyDecoded.snippet, "")
   }
 
+  func testInboxQueueMixedTimestampSortingAndPruning() throws {
+    guard let group = PushKeychainStore.defaultAccessGroupForTesting() else {
+      throw XCTSkip("no entitled keychain access group available in this environment")
+    }
+    PushKeychainStore.accessGroupResolver = { group }
+    _ = PushInboxQueueStore.clear()
+    defer { _ = PushInboxQueueStore.clear() }
+
+    // Enqueue scrambled mix of malformed, non-fractional, and fractional timestamps,
+    // including two distinct formats representing the exact same instant to verify
+    // deterministic ID tie-breaking.
+    let scrambled = [
+      makeAlert(id: "t-1250", receivedAtRaw: "2026-12-06T12:00:01.250Z"),
+      makeAlert(id: "t-1000-b", receivedAtRaw: "2026-12-06T12:00:01.000Z"),
+      makeAlert(id: "bad-z", receivedAtRaw: ""),
+      makeAlert(id: "t-0500", receivedAtRaw: "2026-12-06T12:00:00.500Z"),
+      makeAlert(id: "t-1000-a", receivedAtRaw: "2026-12-06T12:00:01Z"),
+      makeAlert(id: "bad-a", receivedAtRaw: "not-a-timestamp"),
+    ]
+    for alert in scrambled {
+      XCTAssertEqual(PushInboxQueueStore.enqueue(alert, maxItems: 0), errSecSuccess)
+    }
+
+    let drained = PushInboxQueueStore.drainAll()
+    XCTAssertEqual(
+      drained.map { $0.id },
+      ["bad-a", "bad-z", "t-0500", "t-1000-a", "t-1000-b", "t-1250"]
+    )
+
+    // Verify pruneExcess drops malformed (.distantPast) and oldest valid items first,
+    // using account tie-breaking on equal timestamps.
+    for alert in scrambled {
+      XCTAssertEqual(PushInboxQueueStore.enqueue(alert, maxItems: 0), errSecSuccess)
+    }
+    // Enqueue a newer item with maxItems: 3 -> retains t-1000-b, t-1250, t-2000.
+    let newest = makeAlert(id: "t-2000", receivedAtRaw: "2026-12-06T12:00:02Z")
+    XCTAssertEqual(PushInboxQueueStore.enqueue(newest, maxItems: 3), errSecSuccess)
+    let pruned = PushInboxQueueStore.drainAll()
+    XCTAssertEqual(pruned.map { $0.id }, ["t-1000-b", "t-1250", "t-2000"])
+  }
+
+  func testTimestampFormatAndParseThreadSafety() {
+    let baseDate = Date(timeIntervalSince1970: 1_700_000_001.250)
+    let formatted = DeliveredPushAlert.formatTimestamp(baseDate)
+    XCTAssertEqual(formatted, "2023-11-14T22:13:21.250Z")
+    XCTAssertEqual(DeliveredPushAlert.parseTimestamp(formatted), baseDate)
+    XCTAssertEqual(
+      DeliveredPushAlert.parseTimestamp("2023-11-14T22:13:21Z"),
+      Date(timeIntervalSince1970: 1_700_000_001)
+    )
+    XCTAssertNil(DeliveredPushAlert.parseTimestamp("not-a-timestamp"))
+    XCTAssertNil(DeliveredPushAlert.parseTimestamp(""))
+
+    let lock = NSLock()
+    var mismatches = 0
+    DispatchQueue.concurrentPerform(iterations: 64) { i in
+      let date = Date(timeIntervalSince1970: 1_700_000_000 + Double(i) * 0.125)
+      let text = DeliveredPushAlert.formatTimestamp(date)
+      let parsed = DeliveredPushAlert.parseTimestamp(text)
+      let plainParsed = DeliveredPushAlert.parseTimestamp("2026-12-06T12:00:01Z")
+      if parsed != date || plainParsed == nil {
+        lock.lock()
+        mismatches += 1
+        lock.unlock()
+      }
+    }
+    XCTAssertEqual(mismatches, 0)
+  }
+
   private func makeAlert(
     id: String,
     snippet: String = "",
     receivedAt: Date
+  ) -> DeliveredPushAlert {
+    makeAlert(
+      id: id,
+      snippet: snippet,
+      receivedAtRaw: DeliveredPushAlert.formatTimestamp(receivedAt)
+    )
+  }
+
+  private func makeAlert(
+    id: String,
+    snippet: String = "",
+    receivedAtRaw: String
   ) -> DeliveredPushAlert {
     DeliveredPushAlert(
       id: id,
@@ -241,7 +322,7 @@ final class PushKeychainStoreTests: XCTestCase {
       msg: "Approve tool call",
       snippet: snippet,
       since: "2026-12-06T12:00:00Z",
-      receivedAt: DeliveredPushAlert.formatTimestamp(receivedAt)
+      receivedAt: receivedAtRaw
     )
   }
 }

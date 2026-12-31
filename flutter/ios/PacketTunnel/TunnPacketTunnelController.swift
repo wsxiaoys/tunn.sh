@@ -25,11 +25,22 @@ final class TunnPacketTunnelController {
   private(set) var tunID: String?
   private(set) var lastBoundInterfaceIndex: UInt32 = 0
   private(set) var debugLogEnabled: Bool = false
+  private(set) var startGeneration: UInt64 = 0
 
   var onDebugLogStateChanged: ((Bool) -> Void)?
 
   init(engine: TunnPacketTunnelEngine) {
     self.engine = engine
+  }
+
+  @discardableResult
+  func beginStart() -> UInt64 {
+    startGeneration &+= 1
+    return startGeneration
+  }
+
+  func isStartGenerationCurrent(_ generation: UInt64) -> Bool {
+    startGeneration == generation
   }
 
   func activateTunnel(id: String, initialInterfaceIndex: UInt32?) {
@@ -45,15 +56,12 @@ final class TunnPacketTunnelController {
 
   @discardableResult
   func deactivateTunnel() -> String? {
+    startGeneration &+= 1
     let previous = tunID
     tunID = nil
     lastBoundInterfaceIndex = 0
     onDebugLogStateChanged?(debugLogEnabled)
     return previous
-  }
-
-  func resetInterfaceBinding() {
-    lastBoundInterfaceIndex = 0
   }
 
   /// Updates the bound physical interface index when it changes.

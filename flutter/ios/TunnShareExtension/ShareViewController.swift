@@ -5,6 +5,12 @@ import UniformTypeIdentifiers
 /// images, and files into the shared App Group container and hands off to the
 /// host app via `tunn://share?batch=<batchId>`.
 final class ShareViewController: UIViewController {
+  private enum FileStageOutcome {
+    case staged(ShareManifestAttachment)
+    case rejected
+    case unavailable
+  }
+
   private static let maxAttachments = 10
 
   private var didStartHandling = false
@@ -121,7 +127,7 @@ final class ShareViewController: UIViewController {
       } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
         if let url = await loadURL(from: provider) {
           if url.isFileURL {
-            if let staged = stageLocalFileURL(
+            if case .staged(let staged) = stageLocalFileURL(
               url,
               batchDir: batchDir,
               index: index,
@@ -230,17 +236,23 @@ final class ShareViewController: UIViewController {
     let preferredUTType = ShareStaging.preferredUTType(for: provider.registeredTypeIdentifiers)
 
     if let fileURL = await loadURL(from: provider, typeIdentifier: UTType.fileURL.identifier),
-      fileURL.isFileURL,
-      let staged = stageLocalFileURL(
+      fileURL.isFileURL
+    {
+      switch stageLocalFileURL(
         fileURL,
         batchDir: batchDir,
         index: index,
         preferredType: preferredUTType,
         forceImage: false,
         usedNames: &usedNames
-      )
-    {
-      return staged
+      ) {
+      case .staged(let staged):
+        return staged
+      case .rejected:
+        return nil
+      case .unavailable:
+        break
+      }
     }
 
     if let contentTypeID = ShareStaging.preferredContentTypeIdentifier(
@@ -277,8 +289,8 @@ final class ShareViewController: UIViewController {
     // First try file representation (zero-copy / streaming friendly for large files).
     // Never request file representation for URL-reference types (`public.file-url`, `public.url`):
     // iOS serializes the NSURL reference itself as a binary plist named "file URL".
-    if !isURLReferenceType,
-      let tempFileCopy = await loadFileRepresentationCopy(
+    if !isURLReferenceType {
+      switch await loadFileRepresentationCopy(
         provider: provider,
         typeIdentifier: typeIdentifier,
         batchDir: batchDir,
@@ -286,9 +298,14 @@ final class ShareViewController: UIViewController {
         preferredType: preferredUTType,
         forceImage: forceImage,
         usedNames: &usedNames
-      )
-    {
-      return tempFileCopy
+      ) {
+      case .staged(let staged):
+        return staged
+      case .rejected:
+        return nil
+      case .unavailable:
+        break
+      }
     }
 
     // Fallback: loadItem for UIImage or Data or URL.
@@ -301,58 +318,67 @@ final class ShareViewController: UIViewController {
     if let fileURL = (isURLReferenceType ? ShareStaging.extractURL(from: loaded) : loaded as? URL),
       fileURL.isFileURL
     {
-      return stageLocalFileURL(
+      switch stageLocalFileURL(
         fileURL,
         batchDir: batchDir,
         index: index,
         preferredType: preferredUTType,
         forceImage: forceImage,
         usedNames: &usedNames
-      )
+      ) {
+      case .staged(let staged):
+        return staged
+      case .rejected, .unavailable:
+        return nil
+      }
     }
 
     if let image = loaded as? UIImage {
-      let data: Data
-      let ext: String
-      let mime: String
-      if let png = image.pngData() {
-        data = png
-        ext = "png"
-        mime = "image/png"
-      } else if let jpg = image.jpegData(compressionQuality: 0.9) {
-        data = jpg
-        ext = "jpg"
-        mime = "image/jpeg"
-      } else {
-        return nil
+      return autoreleasepool {
+        let data: Data
+        let ext: String
+        let mime: String
+        if let png = image.pngData() {
+          data = png
+          ext = "png"
+          mime = "image/png"
+        } else if let jpg = image.jpegData(compressionQuality: 0.9) {
+          data = jpg
+          ext = "jpg"
+          mime = "image/jpeg"
+        } else {
+          return nil
+        }
+        let baseName = provider.suggestedName.map { "\($0).\(ext)" } ?? "image_\(index + 1).\(ext)"
+        return stageData(
+          data,
+          rawName: baseName,
+          batchDir: batchDir,
+          index: index,
+          mimeType: mime,
+          isImage: true,
+          usedNames: &usedNames
+        )
       }
-      let baseName = provider.suggestedName.map { "\($0).\(ext)" } ?? "image_\(index + 1).\(ext)"
-      return stageData(
-        data,
-        rawName: baseName,
-        batchDir: batchDir,
-        index: index,
-        mimeType: mime,
-        isImage: true,
-        usedNames: &usedNames
-      )
     }
 
     if let data = loaded as? Data {
-      let ext = preferredUTType?.preferredFilenameExtension ?? (forceImage ? "png" : "bin")
-      let baseName = provider.suggestedName.map { Self.ensureExtension($0, ext: ext) }
-        ?? "shared_\(index + 1).\(ext)"
-      let mime = preferredUTType?.preferredMIMEType
-      let isImg = forceImage || (mime?.hasPrefix("image/") == true)
-      return stageData(
-        data,
-        rawName: baseName,
-        batchDir: batchDir,
-        index: index,
-        mimeType: mime,
-        isImage: isImg,
-        usedNames: &usedNames
-      )
+      return autoreleasepool {
+        let ext = preferredUTType?.preferredFilenameExtension ?? (forceImage ? "png" : "bin")
+        let baseName = provider.suggestedName.map { Self.ensureExtension($0, ext: ext) }
+          ?? "shared_\(index + 1).\(ext)"
+        let mime = preferredUTType?.preferredMIMEType
+        let isImg = forceImage || (mime?.hasPrefix("image/") == true)
+        return stageData(
+          data,
+          rawName: baseName,
+          batchDir: batchDir,
+          index: index,
+          mimeType: mime,
+          isImage: isImg,
+          usedNames: &usedNames
+        )
+      }
     }
 
     return nil
@@ -366,69 +392,46 @@ final class ShareViewController: UIViewController {
     preferredType: UTType?,
     forceImage: Bool,
     usedNames: inout Set<String>
-  ) async -> ShareManifestAttachment? {
+  ) async -> FileStageOutcome {
     // Capture a copy synchronously inside the completion handler because iOS
     // deletes the temporary file as soon as the closure returns.
     let suggestedName = provider.suggestedName
-    let copiedInfo: (tempURL: URL, originalName: String, sizeBytes: Int64)? =
+    let copyOutcome: (result: ShareStaging.RegularFileCopyResult, originalName: String?) =
       await withCheckedContinuation { continuation in
         provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, _ in
           guard let sourceURL = url else {
-            continuation.resume(returning: nil)
+            continuation.resume(returning: (.unavailable, nil))
             return
           }
-          let fm = FileManager.default
-          var isDir: ObjCBool = false
-          guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir), !isDir.boolValue else {
-            continuation.resume(returning: nil)
-            return
-          }
-          let size = (try? fm.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-          if ShareStaging.exceedsSizeCap(size) {
-            continuation.resume(returning: nil)
-            return
-          }
-          let stagingURL = batchDir.appendingPathComponent(".tmp_\(UUID().uuidString)")
-          do {
-            try fm.copyItem(at: sourceURL, to: stagingURL)
-            let originalName = sourceURL.lastPathComponent.isEmpty
-              ? (suggestedName ?? "shared_\(index + 1)")
-              : sourceURL.lastPathComponent
-            let actualSize = (try? fm.attributesOfItem(atPath: stagingURL.path)[.size] as? NSNumber)?.int64Value ?? size
-            continuation.resume(returning: (stagingURL, originalName, actualSize))
-          } catch {
-            try? fm.removeItem(at: stagingURL)
-            continuation.resume(returning: nil)
-          }
+          let originalName = sourceURL.lastPathComponent.isEmpty
+            ? (suggestedName ?? "shared_\(index + 1)")
+            : sourceURL.lastPathComponent
+          let result = ShareStaging.copyRegularFileToTemp(from: sourceURL, into: batchDir)
+          continuation.resume(returning: (result, originalName))
         }
       }
 
-    guard let info = copiedInfo else { return nil }
-    let safeName = ShareStaging.deduplicateFileName(
-      ShareStaging.sanitizeFileName(info.originalName, index: index, fallbackExt: preferredType?.preferredFilenameExtension),
-      usedNames: &usedNames
-    )
-    let destURL = batchDir.appendingPathComponent(safeName)
-    do {
-      try FileManager.default.moveItem(at: info.tempURL, to: destURL)
-    } catch {
-      try? FileManager.default.removeItem(at: info.tempURL)
-      return nil
+    switch copyOutcome.result {
+    case .unavailable:
+      return .unavailable
+    case .rejected:
+      return .rejected
+    case .copied(let tempURL, let sizeBytes):
+      let rawName = copyOutcome.originalName ?? (suggestedName ?? "shared_\(index + 1)")
+      guard let attachment = ShareStaging.finalizeStagedFile(
+        tempURL: tempURL,
+        rawName: rawName,
+        sizeBytes: sizeBytes,
+        batchDir: batchDir,
+        index: index,
+        preferredType: preferredType,
+        forceImage: forceImage,
+        usedNames: &usedNames
+      ) else {
+        return .rejected
+      }
+      return .staged(attachment)
     }
-    let resolvedType = UTType(filenameExtension: destURL.pathExtension) ?? preferredType
-    let mime = resolvedType?.preferredMIMEType
-    let isImage = forceImage
-      || (resolvedType?.conforms(to: .image) == true)
-      || (mime?.hasPrefix("image/") == true)
-
-    return ShareManifestAttachment(
-      id: UUID().uuidString,
-      fileName: safeName,
-      relativePath: safeName,
-      sizeBytes: info.sizeBytes,
-      mimeType: mime,
-      isImage: isImage
-    )
   }
 
   private func stageLocalFileURL(
@@ -438,49 +441,37 @@ final class ShareViewController: UIViewController {
     preferredType: UTType?,
     forceImage: Bool,
     usedNames: inout Set<String>
-  ) -> ShareManifestAttachment? {
+  ) -> FileStageOutcome {
     let accessed = sourceURL.startAccessingSecurityScopedResource()
     defer {
       if accessed {
         sourceURL.stopAccessingSecurityScopedResource()
       }
     }
-    let fm = FileManager.default
-    var isDir: ObjCBool = false
-    guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir), !isDir.boolValue else {
-      return nil
-    }
-    let size = (try? fm.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-    guard !ShareStaging.exceedsSizeCap(size) else { return nil }
 
-    let rawName = sourceURL.lastPathComponent.isEmpty
-      ? "shared_\(index + 1)"
-      : sourceURL.lastPathComponent
-    let safeName = ShareStaging.deduplicateFileName(
-      ShareStaging.sanitizeFileName(rawName, index: index, fallbackExt: preferredType?.preferredFilenameExtension),
-      usedNames: &usedNames
-    )
-    let destURL = batchDir.appendingPathComponent(safeName)
-    do {
-      try fm.copyItem(at: sourceURL, to: destURL)
-    } catch {
-      return nil
+    switch ShareStaging.copyRegularFileToTemp(from: sourceURL, into: batchDir) {
+    case .unavailable:
+      return .unavailable
+    case .rejected:
+      return .rejected
+    case .copied(let tempURL, let sizeBytes):
+      let rawName = sourceURL.lastPathComponent.isEmpty
+        ? "shared_\(index + 1)"
+        : sourceURL.lastPathComponent
+      guard let attachment = ShareStaging.finalizeStagedFile(
+        tempURL: tempURL,
+        rawName: rawName,
+        sizeBytes: sizeBytes,
+        batchDir: batchDir,
+        index: index,
+        preferredType: preferredType,
+        forceImage: forceImage,
+        usedNames: &usedNames
+      ) else {
+        return .rejected
+      }
+      return .staged(attachment)
     }
-    let actualSize = (try? fm.attributesOfItem(atPath: destURL.path)[.size] as? NSNumber)?.int64Value ?? size
-    let resolvedType = UTType(filenameExtension: destURL.pathExtension) ?? preferredType
-    let mime = resolvedType?.preferredMIMEType
-    let isImage = forceImage
-      || (resolvedType?.conforms(to: .image) == true)
-      || (mime?.hasPrefix("image/") == true)
-
-    return ShareManifestAttachment(
-      id: UUID().uuidString,
-      fileName: safeName,
-      relativePath: safeName,
-      sizeBytes: actualSize,
-      mimeType: mime,
-      isImage: isImage
-    )
   }
 
   private func stageData(

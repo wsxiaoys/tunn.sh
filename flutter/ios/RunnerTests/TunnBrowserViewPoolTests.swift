@@ -3,6 +3,7 @@ import WebKit
 import XCTest
 
 private final class FakePooledBrowserViewOwner: PooledBrowserViewOwner {
+  let lifetime = PooledBrowserViewLifetime()
   var markReleasedCallCount = 0
   var detachForHandoffCallCount = 0
   var handoffPayload: (webView: WKWebView, dataStore: WKWebsiteDataStore, lastURL: String)?
@@ -14,6 +15,7 @@ private final class FakePooledBrowserViewOwner: PooledBrowserViewOwner {
   }
 
   func markReleased() {
+    lifetime.isReleased = true
     markReleasedCallCount += 1
   }
 
@@ -29,6 +31,23 @@ private final class FakePooledBrowserViewOwner: PooledBrowserViewOwner {
 
 private final class DummyNavigationDelegate: NSObject, WKNavigationDelegate {}
 private final class DummyUIDelegate: NSObject, WKUIDelegate {}
+
+private final class FakeNavigationAction: WKNavigationAction {
+  private let _request: URLRequest
+
+  init(url: URL?) {
+    if let url = url {
+      _request = URLRequest(url: url)
+    } else {
+      _request = NSURLRequest() as URLRequest
+    }
+    super.init()
+  }
+
+  override var request: URLRequest {
+    _request
+  }
+}
 
 @MainActor
 final class TunnBrowserViewPoolTests: XCTestCase {
@@ -288,5 +307,218 @@ final class TunnBrowserViewPoolTests: XCTestCase {
     XCTAssertNil(webView.uiDelegate)
     XCTAssertNil(webView.scrollView.refreshControl)
     XCTAssertNil(webView.superview)
+  }
+
+  func testReleaseViewMarksLifetimeReleasedEvenAfterOwnerWeakRefZeroes() async throws {
+    let pool = TunnBrowserViewPool()
+    weak var weakOwner: FakePooledBrowserViewOwner?
+    let capturedLifetime: PooledBrowserViewLifetime
+
+    do {
+      let owner = FakePooledBrowserViewOwner()
+      weakOwner = owner
+      capturedLifetime = owner.lifetime
+      pool.registerActive(owner, for: "tab-deinit-race")
+    }
+
+    XCTAssertNil(weakOwner, "Pool must not strongly retain active owner")
+    XCTAssertFalse(capturedLifetime.isReleased)
+
+    try await pool.releaseView(tabId: "tab-deinit-race")
+
+    XCTAssertTrue(
+      capturedLifetime.isReleased,
+      "releaseView must mark lifetime released even after owner weak ref zeroes"
+    )
+    switch pool.acquire(tabId: "tab-deinit-race") {
+    case .miss:
+      break
+    default:
+      XCTFail("Expected .miss after releaseView")
+    }
+  }
+
+  func testReleaseAllViewsMarksLifetimeReleasedEvenAfterOwnerWeakRefZeroes() async throws {
+    let pool = TunnBrowserViewPool()
+    weak var weakOwnerA: FakePooledBrowserViewOwner?
+    weak var weakOwnerB: FakePooledBrowserViewOwner?
+    let lifetimeA: PooledBrowserViewLifetime
+    let lifetimeB: PooledBrowserViewLifetime
+
+    do {
+      let ownerA = FakePooledBrowserViewOwner()
+      let ownerB = FakePooledBrowserViewOwner()
+      weakOwnerA = ownerA
+      weakOwnerB = ownerB
+      lifetimeA = ownerA.lifetime
+      lifetimeB = ownerB.lifetime
+      pool.registerActive(ownerA, for: "tab-race-a")
+      pool.registerActive(ownerB, for: "tab-race-b")
+    }
+
+    let aliveOwner = FakePooledBrowserViewOwner()
+    pool.registerActive(aliveOwner, for: "tab-alive")
+
+    XCTAssertNil(weakOwnerA, "Pool must not strongly retain active owner A")
+    XCTAssertNil(weakOwnerB, "Pool must not strongly retain active owner B")
+    XCTAssertFalse(lifetimeA.isReleased)
+    XCTAssertFalse(lifetimeB.isReleased)
+    XCTAssertFalse(aliveOwner.lifetime.isReleased)
+
+    try await pool.releaseAllViews()
+
+    XCTAssertTrue(
+      lifetimeA.isReleased,
+      "releaseAllViews must mark lifetime A released even after owner weak ref zeroes"
+    )
+    XCTAssertTrue(
+      lifetimeB.isReleased,
+      "releaseAllViews must mark lifetime B released even after owner weak ref zeroes"
+    )
+    XCTAssertTrue(aliveOwner.lifetime.isReleased)
+    XCTAssertEqual(aliveOwner.markReleasedCallCount, 1)
+  }
+
+  func testRegisterActiveOverwritingExistingOwnerMarksPreviousLifetimeReleased() {
+    let pool = TunnBrowserViewPool()
+    let firstOwner = FakePooledBrowserViewOwner()
+    pool.registerActive(firstOwner, for: "tab-overwrite")
+
+    // Re-registering the same owner must not mark it released.
+    pool.registerActive(firstOwner, for: "tab-overwrite")
+    XCTAssertFalse(firstOwner.lifetime.isReleased)
+    XCTAssertEqual(firstOwner.markReleasedCallCount, 0)
+
+    // Registering a different owner for the same tabId marks the previous owner released.
+    let secondOwner = FakePooledBrowserViewOwner()
+    pool.registerActive(secondOwner, for: "tab-overwrite")
+    XCTAssertTrue(firstOwner.lifetime.isReleased)
+    XCTAssertEqual(firstOwner.markReleasedCallCount, 1)
+    XCTAssertFalse(secondOwner.lifetime.isReleased)
+    XCTAssertEqual(secondOwner.markReleasedCallCount, 0)
+
+    // Overwriting an already-deallocated owner still marks its lifetime released.
+    weak var weakPrevious: FakePooledBrowserViewOwner?
+    let previousLifetime: PooledBrowserViewLifetime
+    do {
+      let expiringOwner = FakePooledBrowserViewOwner()
+      weakPrevious = expiringOwner
+      previousLifetime = expiringOwner.lifetime
+      pool.registerActive(expiringOwner, for: "tab-overwrite-weak")
+    }
+    XCTAssertNil(weakPrevious)
+    XCTAssertFalse(previousLifetime.isReleased)
+
+    let replacementOwner = FakePooledBrowserViewOwner()
+    pool.registerActive(replacementOwner, for: "tab-overwrite-weak")
+    XCTAssertTrue(previousLifetime.isReleased)
+    XCTAssertFalse(replacementOwner.lifetime.isReleased)
+  }
+
+  func testParkedNavigationPolicyAllowsWebSchemesAndNilUrl() {
+    XCTAssertEqual(TunnBrowserViewPool.parkedNavigationPolicy(for: nil), .allow)
+
+    let allowedURLs = [
+      "http://example.test/page",
+      "https://example.test/dashboard",
+      "HTTPS://EXAMPLE.TEST/UPPER",
+      "about:blank",
+      "data:text/html,<h1>hi</h1>",
+      "blob:https://example.test/1234",
+      "javascript:void(0)",
+      "/relative/path",
+    ]
+    for raw in allowedURLs {
+      let url = URL(string: raw)
+      XCTAssertNotNil(url, "Expected valid URL for \(raw)")
+      XCTAssertEqual(
+        TunnBrowserViewPool.parkedNavigationPolicy(for: url),
+        .allow,
+        "Expected .allow for parked URL \(raw)"
+      )
+    }
+
+    // Exercise the actual ParkedWebViewLivenessDelegate installed on a parked WKWebView.
+    let pool = TunnBrowserViewPool()
+    let (webView, store) = makeWebView()
+    pool.park(
+      tabId: "tab-parked-allow",
+      webView: webView,
+      dataStore: store,
+      lastURL: "https://example.test/original"
+    )
+    guard let delegate = webView.navigationDelegate else {
+      XCTFail("Expected parked liveness delegate")
+      return
+    }
+
+    for candidate in [nil, URL(string: "https://example.test/next")] {
+      var received: WKNavigationActionPolicy?
+      delegate.webView?(
+        webView,
+        decidePolicyFor: FakeNavigationAction(url: candidate),
+        decisionHandler: { policy in
+          received = policy
+        }
+      )
+      XCTAssertEqual(received, .allow, "Delegate should allow \(String(describing: candidate))")
+    }
+  }
+
+  func testParkedNavigationPolicyCancelsExternalAndBlockedSchemes() {
+    let cancelledURLs = [
+      "mailto:user@example.test",
+      "MAILTO:USER@EXAMPLE.TEST",
+      "tel:+15551234567",
+      "sms:+15551234567",
+      "file:///etc/passwd",
+      "itms-apps://itunes.apple.com/app/id123",
+      "myapp://callback?token=abc",
+      "facetime://user@example.test",
+      "ftp://example.test/archive.tar",
+    ]
+    for raw in cancelledURLs {
+      let url = URL(string: raw)
+      XCTAssertNotNil(url, "Expected valid URL for \(raw)")
+      XCTAssertEqual(
+        TunnBrowserViewPool.parkedNavigationPolicy(for: url),
+        .cancel,
+        "Expected .cancel for parked URL \(raw)"
+      )
+    }
+
+    // Verify ParkedWebViewLivenessDelegate cancels external and blocked schemes
+    // without mutating ParkedEntry.lastURL.
+    let pool = TunnBrowserViewPool()
+    let (webView, store) = makeWebView()
+    pool.park(
+      tabId: "tab-parked-cancel",
+      webView: webView,
+      dataStore: store,
+      lastURL: "https://example.test/original"
+    )
+    guard let delegate = webView.navigationDelegate else {
+      XCTFail("Expected parked liveness delegate")
+      return
+    }
+
+    for raw in cancelledURLs {
+      var received: WKNavigationActionPolicy?
+      delegate.webView?(
+        webView,
+        decidePolicyFor: FakeNavigationAction(url: URL(string: raw)),
+        decisionHandler: { policy in
+          received = policy
+        }
+      )
+      XCTAssertEqual(received, .cancel, "Delegate should cancel \(raw)")
+    }
+
+    switch pool.acquire(tabId: "tab-parked-cancel") {
+    case .reused(_, _, let lastURL):
+      XCTAssertEqual(lastURL, "https://example.test/original")
+    default:
+      XCTFail("Expected .reused with unchanged lastURL")
+    }
   }
 }

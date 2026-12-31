@@ -120,7 +120,7 @@ func verifyAlertDismiss(
   return hostPubKey.isValidSignature(sigBytes, for: sigMsg)
 }
 
-private func tunnDictionary(from userInfo: [AnyHashable: Any]) -> [String: Any]? {
+func tunnDictionary(from userInfo: [AnyHashable: Any]) -> [String: Any]? {
   guard let raw = userInfo["tunn"] else { return nil }
   if let dict = raw as? [String: Any] {
     return dict
@@ -137,40 +137,28 @@ private func tunnDictionary(from userInfo: [AnyHashable: Any]) -> [String: Any]?
   return nil
 }
 
-func extractAlertID(from userInfo: [AnyHashable: Any]) -> String? {
+private func extractAlertField(_ key: String, from userInfo: [AnyHashable: Any]) -> String? {
   if let tunn = tunnDictionary(from: userInfo),
-     let id = nonEmpty(tunn["id"] as? String) {
-    return id
+     let value = nonEmpty(tunn[key] as? String) {
+    return value
   }
   if let target = userInfo["tunn_target"] as? [String: Any],
-     let id = nonEmpty(target["id"] as? String) {
-    return id
+     let value = nonEmpty(target[key] as? String) {
+    return value
   }
   return nil
+}
+
+func extractAlertID(from userInfo: [AnyHashable: Any]) -> String? {
+  extractAlertField("id", from: userInfo)
 }
 
 func extractAlertRoom(from userInfo: [AnyHashable: Any]) -> String? {
-  if let tunn = tunnDictionary(from: userInfo),
-     let room = nonEmpty(tunn["room"] as? String) {
-    return room
-  }
-  if let target = userInfo["tunn_target"] as? [String: Any],
-     let room = nonEmpty(target["room"] as? String) {
-    return room
-  }
-  return nil
+  extractAlertField("room", from: userInfo)
 }
 
 func extractAlertNode(from userInfo: [AnyHashable: Any]) -> String? {
-  if let tunn = tunnDictionary(from: userInfo),
-     let node = nonEmpty(tunn["node"] as? String) {
-    return node
-  }
-  if let target = userInfo["tunn_target"] as? [String: Any],
-     let node = nonEmpty(target["node"] as? String) {
-    return node
-  }
-  return nil
+  extractAlertField("node", from: userInfo)
 }
 
 func deliveredNotificationMatchesDismiss(

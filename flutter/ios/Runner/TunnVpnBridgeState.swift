@@ -37,8 +37,13 @@ struct TunnVpnBridgeState {
   ///
   /// Consumes `TunnVpnShared.readLastError()` once (clearing the shared file)
   /// when disconnected without a pending stop, and clears stale errors when the
-  /// tunnel is active or no profile is installed.
-  mutating func reconcile(status: NEVPNStatus, profileInstalled: Bool) {
+  /// tunnel is active or no profile is installed. Does not clear `startPending`
+  /// on `.disconnected`/`.disconnecting` so `getState()` polling preserves the
+  /// pending-start window until a real `.NEVPNStatusDidChange` arrives.
+  ///
+  /// Returns `true` when the caller should query `fetchLastDisconnectError`.
+  @discardableResult
+  mutating func reconcile(status: NEVPNStatus, profileInstalled: Bool) -> Bool {
     guard profileInstalled else {
       stopRequested = false
       startPending = false
@@ -48,7 +53,7 @@ struct TunnVpnBridgeState {
       lastLiveLaunchID = nil
       lastLiveSeq = 0
       TunnVpnShared.clearLastError()
-      return
+      return false
     }
     switch status {
     case .connected:
@@ -56,9 +61,14 @@ struct TunnVpnBridgeState {
       startPending = false
       lastError = nil
       TunnVpnShared.clearLastError()
+      return false
     case .connecting, .reasserting:
+      // Do not clear stopRequested here: a queued .connecting notification
+      // from before stop() must not erase an explicit stop request
+      // before the resulting .disconnected arrives.
       startPending = false
       lastError = nil
+      return false
     case .disconnected, .invalid:
       lastExitNode = nil
       lastExitStatus = ""
@@ -68,14 +78,18 @@ struct TunnVpnBridgeState {
         stopRequested = false
         lastError = nil
         TunnVpnShared.clearLastError()
-      } else if let sharedErr = TunnVpnShared.readLastError() {
+        return false
+      }
+      if let sharedErr = TunnVpnShared.readLastError() {
         lastError = sharedErr
         TunnVpnShared.clearLastError()
+        return false
       }
+      return true
     case .disconnecting:
-      break
+      return false
     @unknown default:
-      break
+      return false
     }
   }
 

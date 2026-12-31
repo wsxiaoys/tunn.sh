@@ -90,34 +90,36 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
         }
         return
       }
+      if kind == .start {
+        self.pendingStartTokenEvent = nil
+      } else {
+        self.pendingUpdateTokenEvent = nil
+      }
       self.invokeLiveActivityToken(on: api, kind: kind, token: token)
     }
   }
 
   private func flushPendingLiveActivityTokens(on api: TunnPushFlutterApi) {
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self else { return }
-      let startEvent = self.pendingStartTokenEvent
-      let updateEvent = self.pendingUpdateTokenEvent
-      self.pendingStartTokenEvent = nil
-      self.pendingUpdateTokenEvent = nil
-      if startEvent != nil || updateEvent != nil {
-        self.beginTokenSyncBackgroundTaskIfNeeded()
-      }
-      if let startEvent = startEvent {
-        self.invokeLiveActivityToken(
-          on: api,
-          kind: startEvent.kind,
-          token: startEvent.token
-        )
-      }
-      if let updateEvent = updateEvent {
-        self.invokeLiveActivityToken(
-          on: api,
-          kind: updateEvent.kind,
-          token: updateEvent.token
-        )
-      }
+    let startEvent = pendingStartTokenEvent
+    let updateEvent = pendingUpdateTokenEvent
+    pendingStartTokenEvent = nil
+    pendingUpdateTokenEvent = nil
+    if startEvent != nil || updateEvent != nil {
+      beginTokenSyncBackgroundTaskIfNeeded()
+    }
+    if let startEvent = startEvent {
+      invokeLiveActivityToken(
+        on: api,
+        kind: startEvent.kind,
+        token: startEvent.token
+      )
+    }
+    if let updateEvent = updateEvent {
+      invokeLiveActivityToken(
+        on: api,
+        kind: updateEvent.kind,
+        token: updateEvent.token
+      )
     }
   }
 
@@ -163,8 +165,16 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
     let messenger = registrar.messenger()
     TunnPushHostApiSetup.setUp(binaryMessenger: messenger, api: self)
     let api = TunnPushFlutterApi(binaryMessenger: messenger)
-    self.flutterApi = api
-    flushPendingLiveActivityTokens(on: api)
+    if Thread.isMainThread {
+      self.flutterApi = api
+      self.flushPendingLiveActivityTokens(on: api)
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.flutterApi = api
+        self.flushPendingLiveActivityTokens(on: api)
+      }
+    }
   }
 
   func handleDeviceToken(_ deviceToken: Data) {
@@ -584,7 +594,7 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
         id: target["id"] as? String
       )
     }
-    if let tunn = userInfo["tunn"] as? [String: Any] {
+    if let tunn = tunnDictionary(from: userInfo) {
       let room = tunn["room"] as? String
       let node = tunn["node"] as? String
       let id = tunn["id"] as? String
