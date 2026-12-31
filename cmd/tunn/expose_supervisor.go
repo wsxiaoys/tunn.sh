@@ -205,9 +205,9 @@ func startSSHExposeProcessWithDial(ctx context.Context, spec exposeRunSpec, dial
 		return nil, err
 	}
 
-	// Guard setup requests (tcpip-forward, NewSession, Start/Shell) against
-	// context cancellation so a stalled relay never hangs Start.
-	setupStop := context.AfterFunc(ctx, func() {
+	// Guard tcpip-forward against context cancellation so a stalled relay never
+	// hangs Start before a forward is registered.
+	fwdSetupStop := context.AfterFunc(ctx, func() {
 		_ = client.Close()
 	})
 
@@ -215,7 +215,7 @@ func startSSHExposeProcessWithDial(ctx context.Context, spec exposeRunSpec, dial
 	// channel can race ahead of handler registration.
 	fwdChans := client.HandleChannelOpen("forwarded-tcpip")
 	if fwdChans == nil {
-		setupStop()
+		fwdSetupStop()
 		_ = client.Close()
 		return nil, errors.New("expose: failed to register forwarded-tcpip handler")
 	}
@@ -248,8 +248,7 @@ func startSSHExposeProcessWithDial(ctx context.Context, spec exposeRunSpec, dial
 		BindPort: 80,
 	})
 	fwdOK, _, err := client.SendRequest("tcpip-forward", true, fwdPayload)
-	if err != nil {
-		setupStop()
+	if !fwdSetupStop() || err != nil {
 		fwdCancel()
 		_ = client.Close()
 		fwdWG.Wait()
@@ -277,6 +276,10 @@ func startSSHExposeProcessWithDial(ctx context.Context, spec exposeRunSpec, dial
 			_ = client.Close()
 		})
 	}
+
+	// Guard NewSession and Start/Shell via teardown so cancellation after
+	// tcpip-forward sends cancel-tcpip-forward before closing client.
+	setupStop := context.AfterFunc(ctx, teardown)
 
 	sess, err := client.NewSession()
 	if err != nil {
