@@ -54,6 +54,41 @@ void main() {
     });
 
     test(
+      'alive session handleAppResumed gates both notifyFocus and forceResize on isActive',
+      () async {
+        final aux = ControllableAuxSession(
+          state: const TermState(muxer: 'rex', cwd: '/repo'),
+        );
+        final controller = TerminalSessionController(
+          host: buildHost('resume-alive-gated'),
+          repository: FakeTerminalRepository.immediate(aux),
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await Future<void>.delayed(Duration.zero);
+        controller.handleAppPaused();
+        await Future<void>.delayed(Duration.zero);
+
+        aux.resizes.clear();
+        final focusBefore = aux.focusCalls;
+        final resetBefore = aux.resetBackoffCalls;
+
+        await controller.handleAppResumed(isActive: false);
+        await Future<void>.delayed(Duration.zero);
+        expect(aux.resetBackoffCalls, resetBefore + 1);
+        expect(aux.focusCalls, focusBefore);
+        expect(aux.resizes, isEmpty);
+
+        await controller.handleAppResumed();
+        await Future<void>.delayed(Duration.zero);
+        expect(aux.resetBackoffCalls, resetBefore + 2);
+        expect(aux.focusCalls, focusBefore + 1);
+        expect(aux.resizes, hasLength(1));
+      },
+    );
+
+    test(
       'a dead session reconnects silently without a banner or replay',
       () async {
         final dead = FakeTerminalSession()..alive = false;

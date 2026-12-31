@@ -168,6 +168,7 @@ class _AppShellState extends State<AppShell> {
         onBackground: _handleAppBackground,
         onResumedAfterReset: _handleAppResumedAfterReset,
         onForegroundNetworkReset: _handleForegroundNetworkReset,
+        isTerminalVisible: _isTerminalVisible,
       );
 
     _watchCoordinator = RoomWatchCoordinator(
@@ -249,6 +250,7 @@ class _AppShellState extends State<AppShell> {
     _browserWorkspace.syncRoom();
     _syncTerminalSnapshots();
     _attachWorkspaceTabCloseHooks(_workspaceController);
+    _workspaceController.setTerminalVisibility(_isTerminalVisible);
     unawaited(_browserWorkspace.loadPersisted());
     widget.deps.pushController?.attachTapHandler(
       _navigationCoordinator.handlePushTap,
@@ -302,6 +304,7 @@ class _AppShellState extends State<AppShell> {
           onBackground: _handleAppBackground,
           onResumedAfterReset: _handleAppResumedAfterReset,
           onForegroundNetworkReset: _handleForegroundNetworkReset,
+          isTerminalVisible: _isTerminalVisible,
         )
         ..stopObservingLifecycle();
       newDeps.resumeCoordinator
@@ -310,6 +313,7 @@ class _AppShellState extends State<AppShell> {
           onBackground: _handleAppBackground,
           onResumedAfterReset: _handleAppResumedAfterReset,
           onForegroundNetworkReset: _handleForegroundNetworkReset,
+          isTerminalVisible: _isTerminalVisible,
         );
     }
 
@@ -328,8 +332,10 @@ class _AppShellState extends State<AppShell> {
 
     if (oldDeps.workspaceController != newDeps.workspaceController) {
       oldDeps.workspaceController.setTabCloseHooks();
+      oldDeps.workspaceController.setTerminalVisibility(null);
       oldDeps.workspaceController.removeListener(_onWorkspaceControllerChanged);
       _attachWorkspaceTabCloseHooks(newDeps.workspaceController);
+      newDeps.workspaceController.setTerminalVisibility(_isTerminalVisible);
       newDeps.workspaceController.addListener(_onWorkspaceControllerChanged);
     }
 
@@ -430,6 +436,7 @@ class _AppShellState extends State<AppShell> {
         onBackground: _handleAppBackground,
         onResumedAfterReset: _handleAppResumedAfterReset,
         onForegroundNetworkReset: _handleForegroundNetworkReset,
+        isTerminalVisible: _isTerminalVisible,
       )
       ..stopObservingLifecycle();
     widget.deps.pushController?.detachTapHandler(
@@ -443,6 +450,7 @@ class _AppShellState extends State<AppShell> {
     _alertOverlayEntry = null;
     _roomController.removeListener(_onRoomControllerChanged);
     _workspaceController.setTabCloseHooks();
+    _workspaceController.setTerminalVisibility(null);
     _workspaceController.removeListener(_onWorkspaceControllerChanged);
     final workspace = _browserWorkspace;
     final floatingWindows = _workspaceController.floatingWindows;
@@ -471,6 +479,8 @@ class _AppShellState extends State<AppShell> {
     }
     super.dispose();
   }
+
+  bool _isTerminalVisible() => _routeState.isTerminalTopmost;
 
   void _handleAppBackground() {
     _composeDraftStore.flush().ignore();

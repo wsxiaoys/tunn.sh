@@ -21,6 +21,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     this._resetRelayTimeout =
         TerminalSessionController.defaultResetRelayTimeout,
     Future<void> Function()? resetRelay,
+    this._isTerminalVisible,
   }) : _resetRelay = resetRelay;
 
   final SshTerminalRepository _repository;
@@ -64,6 +65,21 @@ class TerminalWorkspaceController extends ChangeNotifier {
   void Function(String nodeName, String tabId)? _onTabCloseStarted;
   void Function(String nodeName, String tabId)? _onTabCloseRolledBack;
   void Function(TerminalSessionController session)? _onLastTabCloseRolledBack;
+  bool Function()? _isTerminalVisible;
+
+  /// Registers a predicate reporting whether `TerminalPage` is currently
+  /// visible (topmost). Defaults to `true` when unset so standalone tests keep
+  /// working.
+  void setTerminalVisibility(bool Function()? isTerminalVisible) {
+    _isTerminalVisible = isTerminalVisible;
+  }
+
+  bool get _isTerminalCurrentlyVisible => _isTerminalVisible?.call() ?? true;
+
+  /// Whether [session] was opened purely for background control-channel work
+  /// (e.g. `closeAgentTab`) and has not been activated by the user.
+  bool isBackgroundOnly(TerminalSessionController session) =>
+      _backgroundOnlySessions.contains(session);
 
   List<TerminalSessionController> get sessions => List.unmodifiable(_sessions);
 
@@ -153,15 +169,25 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
   }
 
-  /// Foreground-resume hook: resume the active session immediately so it never
-  /// waits behind inactive sessions, give it a brief head start
-  /// ([_inactiveResumeHeadStart]), and then resume all remaining sessions
-  /// concurrently.
-  Future<void> handleAppResumed() async {
+  /// Foreground-resume hook: when `TerminalPage` is visible
+  /// ([isTerminalVisible]) and the active session is not background-only,
+  /// resume it immediately as active so it never waits behind inactive
+  /// sessions, give it a brief head start ([_inactiveResumeHeadStart]), and
+  /// then resume all remaining sessions concurrently. When the terminal is
+  /// hidden (or the active session is background-only), resume every session
+  /// with `isActive: false` so dead connected sessions still silently reconnect
+  /// without stealing focus or sending `forceResize`.
+  Future<void> handleAppResumed({bool isTerminalVisible = true}) async {
     if (_disposed || _sessions.isEmpty) {
       return;
     }
-    final active = activeSession;
+    final currentActive = activeSession;
+    final active =
+        isTerminalVisible &&
+            currentActive != null &&
+            !_backgroundOnlySessions.contains(currentActive)
+        ? currentActive
+        : null;
     final others = [
       for (final session in List<TerminalSessionController>.of(_sessions))
         if (!identical(session, active)) session,
@@ -176,40 +202,47 @@ class TerminalWorkspaceController extends ChangeNotifier {
       return;
     }
 
-    final gate = Completer<void>();
-    Timer? timer;
-    late final VoidCallback openGate;
-    openGate = () {
-      timer?.cancel();
-      timer = null;
-      _cancelResumeGates.remove(openGate);
-      if (!gate.isCompleted) {
-        gate.complete();
+    if (active != null) {
+      final gate = Completer<void>();
+      Timer? timer;
+      late final VoidCallback openGate;
+      openGate = () {
+        timer?.cancel();
+        timer = null;
+        _cancelResumeGates.remove(openGate);
+        if (!gate.isCompleted) {
+          gate.complete();
+        }
+      };
+
+      if (_inactiveResumeHeadStart <= Duration.zero) {
+        openGate();
+      } else {
+        _cancelResumeGates.add(openGate);
+        timer = Timer(_inactiveResumeHeadStart, openGate);
       }
-    };
+      unawaited(
+        activeFuture.then<void>(
+          (_) => openGate(),
+          onError: (Object _, StackTrace _) => openGate(),
+        ),
+      );
 
-    if (_inactiveResumeHeadStart <= Duration.zero) {
-      openGate();
-    } else {
-      _cancelResumeGates.add(openGate);
-      timer = Timer(_inactiveResumeHeadStart, openGate);
-    }
-    unawaited(
-      activeFuture.then<void>(
-        (_) => openGate(),
-        onError: (Object _, StackTrace _) => openGate(),
-      ),
-    );
-
-    await gate.future;
-    if (_disposed) {
-      return;
+      await gate.future;
+      if (_disposed) {
+        return;
+      }
     }
 
     final othersFuture = Future.wait<void>([
       for (final session in others)
         if (_sessions.contains(session))
-          session.handleAppResumed(isActive: identical(session, activeSession)),
+          session.handleAppResumed(
+            isActive:
+                isTerminalVisible &&
+                identical(session, activeSession) &&
+                !_backgroundOnlySessions.contains(session),
+          ),
     ]);
 
     await Future.wait<void>([activeFuture, othersFuture]);
@@ -499,7 +532,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
 
     _pendingRouteClose.remove(session);
-    _backgroundOnlySessions.remove(session);
+    final wasBackgroundOnly = _backgroundOnlySessions.remove(session);
     _pendingConnectForClose.remove(session);
     final wasActive = identical(session, activeSession);
     session.notifyBlur();
@@ -511,8 +544,13 @@ class TerminalWorkspaceController extends ChangeNotifier {
     } else if (index < _activeIndex) {
       _activeIndex -= 1;
     }
-    if (wasActive) {
-      activeSession?.notifyFocus();
+    final nextActive = activeSession;
+    if (wasActive &&
+        !wasBackgroundOnly &&
+        _isTerminalCurrentlyVisible &&
+        nextActive != null &&
+        !_backgroundOnlySessions.contains(nextActive)) {
+      nextActive.notifyFocus();
     }
     notifyListeners();
 
@@ -559,6 +597,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     _onTabCloseStarted = null;
     _onTabCloseRolledBack = null;
     _onLastTabCloseRolledBack = null;
+    _isTerminalVisible = null;
     _pendingRouteClose.clear();
     _backgroundOnlySessions.clear();
     _pendingConnectForClose.clear();

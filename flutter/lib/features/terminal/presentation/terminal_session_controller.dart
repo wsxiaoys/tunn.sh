@@ -790,8 +790,8 @@ class TerminalSessionController extends ChangeNotifier {
     _ctrl.onResumeAliveSession();
     if (isActive) {
       notifyFocus();
+      forceResize();
     }
-    forceResize();
   }
 
   /// Called when the app moves to the background or becomes inactive.
@@ -810,8 +810,8 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// Called when the app returns to the foreground. On iOS the OS suspends
   /// sockets while backgrounded, so a session that was connected may have
-  /// quietly died. If it is still alive, re-assert the pty size, clear any
-  /// control-channel retry backoff, and re-assert focus when [isActive]; if it
+  /// quietly died. If it is still alive, clear any control-channel retry
+  /// backoff and, when [isActive], re-assert focus and the pty size; if it
   /// dropped, reconnect silently — keeping the on-screen buffer (the
   /// reconnect does not clear it), showing no "Connecting…"/"Disconnected"
   /// banner, and re-sending nothing the user had already typed.

@@ -725,4 +725,145 @@ void main() {
       },
     );
   });
+
+  group('hidden terminal visibility and background-only guards', () {
+    test(
+      'close() skips notifyFocus when TerminalPage is hidden or newly exposed activeSession is background-only, and focuses when visible',
+      () async {
+        var terminalVisible = false;
+        final auxA = ControllableAuxSession(state: const TermState(cwd: '/a'));
+        final auxB = ControllableAuxSession(state: const TermState(cwd: '/b'));
+        final auxBg = ControllableAuxSession(state: const TermState(cwd: '/bg'));
+        final auxC = ControllableAuxSession(state: const TermState(cwd: '/c'));
+
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.callback((host, _, _) {
+            switch (host.id) {
+              case 'node-a':
+                return auxA;
+              case 'node-b':
+                return auxB;
+              case 'node-bg':
+                return auxBg;
+              default:
+                return auxC;
+            }
+          }),
+          isTerminalVisible: () => terminalVisible,
+        );
+        addTearDown(workspace.dispose);
+
+        final sessionA = workspace.open(buildHost('node-a'));
+        final sessionB = workspace.open(buildHost('node-b'));
+        await sessionA.connect();
+        await sessionB.connect();
+        await pumpEventQueue();
+        sessionB.notifyBlur();
+        final focusABefore = auxA.focusCalls;
+
+        // Hidden terminal: closing active sessionB must NOT focus sessionA.
+        await workspace.close(sessionB);
+        await pumpEventQueue();
+        expect(workspace.activeSession, same(sessionA));
+        expect(auxA.focusCalls, focusABefore);
+
+        // Visible terminal: closing active sessionA when the next exposed
+        // session is background-only must NOT focus the background-only session.
+        terminalVisible = true;
+        final sessionBg = workspace.open(buildHost('node-bg'), activate: false);
+        await sessionBg.connect(forceKeepSize: true);
+        await pumpEventQueue();
+        final focusBgBefore = auxBg.focusCalls;
+
+        await workspace.close(sessionA);
+        await pumpEventQueue();
+        expect(workspace.activeSession, same(sessionBg));
+        expect(auxBg.focusCalls, focusBgBefore);
+
+        // Visible terminal with two normal sessions: closing active DOES focus
+        // the newly exposed normal session.
+        final sessionC = workspace.open(buildHost('node-c'));
+        await sessionC.connect();
+        await pumpEventQueue();
+        // Activate sessionBg so it is no longer background-only, then re-open
+        // a normal active session and close it.
+        workspace.activate(sessionBg);
+        await pumpEventQueue();
+        final focusBgAfterActivate = auxBg.focusCalls;
+        workspace.activate(sessionC);
+        await pumpEventQueue();
+
+        await workspace.close(sessionC);
+        await pumpEventQueue();
+        expect(workspace.activeSession, same(sessionBg));
+        expect(auxBg.focusCalls, focusBgAfterActivate + 1);
+      },
+    );
+
+    test(
+      'handleAppResumed(isTerminalVisible: false) passes isActive: false to all sessions (no focus/resize on alive, parks disconnected, silently reconnects dead connected)',
+      () async {
+        final aliveAux = ControllableAuxSession(
+          state: const TermState(muxer: 'rex', cwd: '/alive'),
+        );
+        final deadInitial = ControllableAuxSession(
+          state: const TermState(muxer: 'rex', cwd: '/dead'),
+        );
+        final deadFresh = ControllableAuxSession(
+          state: const TermState(muxer: 'rex', cwd: '/dead'),
+        );
+        final discInitial = ControllableAuxSession(
+          state: const TermState(muxer: 'rex', cwd: '/disc'),
+        );
+        var deadAttempts = 0;
+        var discAttempts = 0;
+
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.callback((host, _, _) {
+            switch (host.id) {
+              case 'alive':
+                return aliveAux;
+              case 'dead':
+                deadAttempts += 1;
+                return deadAttempts == 1 ? deadInitial : deadFresh;
+              default:
+                discAttempts += 1;
+                return discInitial;
+            }
+          }),
+          inactiveResumeHeadStart: Duration.zero,
+        );
+        workspace.setAutoResize(true);
+        addTearDown(workspace.dispose);
+
+        final alive = workspace.open(buildHost('alive'));
+        final dead = workspace.open(buildHost('dead'));
+        final disc = workspace.open(buildHost('disc'));
+        await alive.connect();
+        await dead.connect();
+        await disc.connect();
+        workspace.activate(alive);
+        await pumpEventQueue();
+
+        // Simulate app paused + hidden terminal.
+        workspace.handleAppPaused();
+        await discInitial.close();
+        await pumpEventQueue();
+        deadInitial.alive = false;
+        aliveAux.resizes.clear();
+        final aliveFocusBefore = aliveAux.focusCalls;
+
+        await workspace.handleAppResumed(isTerminalVisible: false);
+        await pumpEventQueue();
+
+        expect(aliveAux.focusCalls, aliveFocusBefore);
+        expect(aliveAux.resizes, isEmpty);
+        expect(discAttempts, 1);
+        expect(disc.status, TerminalConnectionStatus.disconnected);
+        expect(deadAttempts, 2);
+        expect(dead.status, TerminalConnectionStatus.connected);
+        expect(deadFresh.focusCalls, 0);
+      },
+    );
+  });
 }

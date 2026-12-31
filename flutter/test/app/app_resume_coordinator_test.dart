@@ -1,15 +1,19 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/app/room_watch_coordinator.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../support/core_doubles.dart';
@@ -39,13 +43,15 @@ class _CountingWorkspaceController extends TerminalWorkspaceController {
   _CountingWorkspaceController(super.repository);
 
   int handleAppResumedCount = 0;
+  bool? lastIsTerminalVisible;
   void Function()? onResumed;
 
   @override
-  Future<void> handleAppResumed() {
+  Future<void> handleAppResumed({bool isTerminalVisible = true}) {
     handleAppResumedCount += 1;
+    lastIsTerminalVisible = isTerminalVisible;
     onResumed?.call();
-    return super.handleAppResumed();
+    return super.handleAppResumed(isTerminalVisible: isTerminalVisible);
   }
 }
 
@@ -827,6 +833,401 @@ void main() {
           await seedDone.future;
           expect(uncaughtErrors, isEmpty, reason: 'Seed $seed: $uncaughtErrors');
         }
+      },
+    );
+  });
+
+  group('AppResumeCoordinator terminal visibility gating', () {
+    const workingState = TermState(
+      muxer: 'rex',
+      cwd: '/work/repo',
+      tabs: [
+        TerminalTab(
+          id: 'tab-1',
+          title: 'agent',
+          status: AgentStatus(state: AgentState.working),
+          active: true,
+        ),
+      ],
+    );
+
+    test(
+      'hidden terminal (isTerminalVisible: false) never focuses, resizes, or reconnects disconnected sessions on inactive -> resumed, paused -> resumed, or roam, while still silently reconnecting dead connected sessions',
+      () async {
+        final room = await makeRoom(init: true);
+        final aliveAux = ControllableAuxSession(state: workingState);
+        final deadInitialAux = ControllableAuxSession(state: workingState);
+        final deadFreshAux = ControllableAuxSession(state: workingState);
+        final disconnectedAux = ControllableAuxSession(state: workingState);
+        var deadConnects = 0;
+        var disconnectedConnects = 0;
+
+        final workspace = _CountingWorkspaceController(
+          FakeTerminalRepository.callback((host, _, _) {
+            switch (host.id) {
+              case 'alive-node':
+                return aliveAux;
+              case 'dead-node':
+                deadConnects += 1;
+                return deadConnects == 1 ? deadInitialAux : deadFreshAux;
+              case 'disconnected-node':
+                disconnectedConnects += 1;
+                return disconnectedAux;
+              default:
+                return FakeTerminalSession();
+            }
+          }),
+        );
+        workspace.setAutoResize(true);
+        addTearDown(workspace.dispose);
+
+        final aliveCtrl = workspace.open(buildHost('alive-node'));
+        final deadCtrl = workspace.open(buildHost('dead-node'));
+        final disconnectedCtrl = workspace.open(buildHost('disconnected-node'));
+        await aliveCtrl.connect();
+        await deadCtrl.connect();
+        await disconnectedCtrl.connect();
+        await _pumpMicrotasks();
+
+        // Simulate TerminalPage popped back to Room/Inbox: active session is
+        // blurred and sessions remain warm.
+        workspace.activate(aliveCtrl);
+        await _pumpMicrotasks();
+        aliveCtrl.notifyBlur();
+        deadCtrl.notifyBlur();
+        disconnectedCtrl.notifyBlur();
+        await disconnectedAux.close();
+        await _pumpMicrotasks();
+        expect(disconnectedCtrl.status, TerminalConnectionStatus.disconnected);
+
+        aliveAux.resizes.clear();
+        deadInitialAux.resizes.clear();
+        final aliveFocusBefore = aliveAux.focusCalls;
+        final deadFocusBefore = deadInitialAux.focusCalls;
+
+        final connectivity = _FakeConnectivity();
+        addTearDown(connectivity.close);
+        final coordinator = AppResumeCoordinator(
+          roomController: room.controller,
+          workspaceController: workspace,
+          resetRelay: () async {},
+          connectivity: connectivity,
+          initialState: AppLifecycleState.resumed,
+        );
+        addTearDown(coordinator.dispose);
+        coordinator.attachShell(
+          onBackground: () {},
+          onResumedAfterReset: () {},
+          isTerminalVisible: () => false,
+        );
+
+        // 1. Transient inactive -> resumed (Face ID / Control Center while on Room):
+        // must NOT focus, resize, or reconnect disconnected sessions.
+        coordinator.handleLifecycleState(AppLifecycleState.inactive);
+        coordinator.handleLifecycleState(AppLifecycleState.resumed);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(aliveAux.focusCalls, aliveFocusBefore);
+        expect(aliveAux.resizes, isEmpty);
+        expect(deadInitialAux.focusCalls, deadFocusBefore);
+        expect(deadInitialAux.resizes, isEmpty);
+        expect(disconnectedConnects, 1);
+        expect(disconnectedCtrl.status, TerminalConnectionStatus.disconnected);
+
+        // 2. Real background paused -> resumed with a dead connected session:
+        // alive session must NOT focus/resize, disconnected session stays
+        // parked, and dead connected session silently reconnects without focus.
+        deadInitialAux.alive = false;
+        coordinator.handleLifecycleState(AppLifecycleState.paused);
+        coordinator.handleLifecycleState(AppLifecycleState.inactive);
+        coordinator.handleLifecycleState(AppLifecycleState.resumed);
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(workspace.lastIsTerminalVisible, isFalse);
+        expect(aliveAux.focusCalls, aliveFocusBefore);
+        expect(aliveAux.resizes, isEmpty);
+        expect(disconnectedConnects, 1);
+        expect(disconnectedCtrl.status, TerminalConnectionStatus.disconnected);
+        expect(deadConnects, 2);
+        expect(deadCtrl.status, TerminalConnectionStatus.connected);
+        expect(deadFreshAux.focusCalls, 0);
+
+        // 3. Foreground network roam while hidden:
+        // still no focus/resize on alive sessions, disconnected stays parked,
+        // and a dead connected session silently reconnects without focus.
+        final roamAliveAux = ControllableAuxSession(state: workingState);
+        final roamDeadInitialAux = ControllableAuxSession(state: workingState);
+        final roamDeadFreshAux = ControllableAuxSession(state: workingState);
+        final roamDiscAux = ControllableAuxSession(state: workingState);
+        var roamDeadConnects = 0;
+        var roamDiscConnects = 0;
+        final roamWorkspace = _CountingWorkspaceController(
+          FakeTerminalRepository.callback((host, _, _) {
+            switch (host.id) {
+              case 'alive-roam':
+                return roamAliveAux;
+              case 'dead-roam':
+                roamDeadConnects += 1;
+                return roamDeadConnects == 1
+                    ? roamDeadInitialAux
+                    : roamDeadFreshAux;
+              case 'disc-roam':
+                roamDiscConnects += 1;
+                return roamDiscAux;
+              default:
+                return FakeTerminalSession();
+            }
+          }),
+        );
+        roamWorkspace.setAutoResize(true);
+        addTearDown(roamWorkspace.dispose);
+        final roamAlive = roamWorkspace.open(buildHost('alive-roam'));
+        final roamDead = roamWorkspace.open(buildHost('dead-roam'));
+        final roamDisc = roamWorkspace.open(buildHost('disc-roam'));
+        await roamAlive.connect();
+        await roamDead.connect();
+        await roamDisc.connect();
+        roamWorkspace.activate(roamAlive);
+        roamAlive.notifyBlur();
+        roamDead.notifyBlur();
+        roamDisc.notifyBlur();
+        await roamDiscAux.close();
+        await _pumpMicrotasks();
+        expect(roamDisc.status, TerminalConnectionStatus.disconnected);
+
+        roamAliveAux.resizes.clear();
+        final roamAliveFocusBefore = roamAliveAux.focusCalls;
+        roamDeadInitialAux.alive = false;
+
+        final roamConn = _FakeConnectivity();
+        addTearDown(roamConn.close);
+        final roamCoord = AppResumeCoordinator(
+          roomController: room.controller,
+          workspaceController: roamWorkspace,
+          resetRelay: () async {},
+          connectivity: roamConn,
+          initialState: AppLifecycleState.resumed,
+        );
+        addTearDown(roamCoord.dispose);
+        roamCoord.attachShell(
+          onBackground: () {},
+          onResumedAfterReset: () {},
+          isTerminalVisible: () => false,
+        );
+
+        roamConn.emitChange();
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(roamWorkspace.lastIsTerminalVisible, isFalse);
+        expect(roamAliveAux.focusCalls, roamAliveFocusBefore);
+        expect(roamAliveAux.resizes, isEmpty);
+        expect(roamDiscConnects, 1);
+        expect(roamDisc.status, TerminalConnectionStatus.disconnected);
+        expect(roamDeadConnects, 2);
+        expect(roamDead.status, TerminalConnectionStatus.connected);
+        expect(roamDeadFreshAux.focusCalls, 0);
+      },
+    );
+
+    test(
+      'hidden terminal keeps unfocused 8s polling and does not run focused git-branch refreshes on inactive -> resumed',
+      () {
+        fakeAsync((async) {
+          final aux = ControllableAuxSession(state: workingState);
+          final workspace = TerminalWorkspaceController(
+            FakeTerminalRepository.immediate(aux),
+          );
+          workspace.setAutoResize(true);
+          addTearDown(workspace.dispose);
+
+          final roomController = RoomController(
+            InMemoryRoomRepository(paired: true),
+            FakeRoomClient(info: const RoomInfo(room: 'r1', self: 'ios', nodes: [])),
+          );
+          addTearDown(roomController.dispose);
+
+          final coordinator = AppResumeCoordinator(
+            roomController: roomController,
+            workspaceController: workspace,
+            initialState: AppLifecycleState.resumed,
+          );
+          addTearDown(coordinator.dispose);
+          coordinator.attachShell(
+            onBackground: () {},
+            onResumedAfterReset: () {},
+            isTerminalVisible: () => false,
+          );
+
+          final session = workspace.open(buildHost('hidden-poll'));
+          unawaited(session.connect());
+          async.flushMicrotasks();
+          session.notifyBlur();
+          async.flushMicrotasks();
+
+          final pollsBefore = aux.fetchStateCalls;
+          final focusBefore = aux.focusCalls;
+          int gitCalls() => aux.commands
+              .where((cmd) => cmd.contains('rev-parse --abbrev-ref HEAD'))
+              .length;
+          final gitBefore = gitCalls();
+          aux.resizes.clear();
+
+          coordinator.handleLifecycleState(AppLifecycleState.inactive);
+          async.elapse(const Duration(seconds: 15));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsBefore);
+
+          coordinator.handleLifecycleState(AppLifecycleState.resumed);
+          async.flushMicrotasks();
+          expect(aux.focusCalls, focusBefore);
+          expect(aux.resizes, isEmpty);
+          expect(aux.fetchStateCalls, pollsBefore);
+
+          // Must NOT poll at 1.5s focused cadence; must resume at 8s unfocused cadence.
+          async.elapse(const Duration(milliseconds: 7999));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsBefore);
+
+          async.elapse(const Duration(milliseconds: 1));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsBefore + 1);
+
+          // Periodic 9s git-branch refresh must NOT fire while unfocused.
+          async.elapse(const Duration(seconds: 15));
+          async.flushMicrotasks();
+          expect(gitCalls(), gitBefore);
+        });
+      },
+    );
+
+    test(
+      'visible terminal (isTerminalVisible: true) focuses and resizes ONLY the visible active session, never hidden sibling or background-only sessions',
+      () async {
+        final room = await makeRoom(init: true);
+        final siblingAux = ControllableAuxSession(state: workingState);
+        final activeAux = ControllableAuxSession(state: workingState);
+        final bgOnlyAux = ControllableAuxSession(state: workingState);
+
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.callback((host, _, _) {
+            switch (host.id) {
+              case 'sibling-node':
+                return siblingAux;
+              case 'active-node':
+                return activeAux;
+              case 'bg-only-node':
+                return bgOnlyAux;
+              default:
+                return FakeTerminalSession();
+            }
+          }),
+          inactiveResumeHeadStart: Duration.zero,
+        );
+        workspace.setAutoResize(true);
+        addTearDown(workspace.dispose);
+
+        final sibling = workspace.open(buildHost('sibling-node'));
+        final active = workspace.open(buildHost('active-node'));
+        final bgOnly = workspace.open(buildHost('bg-only-node'), activate: false);
+        await sibling.connect();
+        await active.connect();
+        await bgOnly.connect(forceKeepSize: true);
+        await _pumpMicrotasks();
+
+        siblingAux.resizes.clear();
+        activeAux.resizes.clear();
+        bgOnlyAux.resizes.clear();
+        final siblingFocusBefore = siblingAux.focusCalls;
+        final activeFocusBefore = activeAux.focusCalls;
+        final bgOnlyFocusBefore = bgOnlyAux.focusCalls;
+
+        final connectivity = _FakeConnectivity();
+        addTearDown(connectivity.close);
+        final coordinator = AppResumeCoordinator(
+          roomController: room.controller,
+          workspaceController: workspace,
+          resetRelay: () async {},
+          connectivity: connectivity,
+          initialState: AppLifecycleState.resumed,
+        );
+        addTearDown(coordinator.dispose);
+        coordinator.attachShell(
+          onBackground: () {},
+          onResumedAfterReset: () {},
+          isTerminalVisible: () => true,
+        );
+
+        // 1. inactive -> resumed: only visible active gets focus + forceResize.
+        coordinator.handleLifecycleState(AppLifecycleState.inactive);
+        coordinator.handleLifecycleState(AppLifecycleState.resumed);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(activeAux.focusCalls, activeFocusBefore + 1);
+        expect(activeAux.resizes, hasLength(1));
+        expect(siblingAux.focusCalls, siblingFocusBefore);
+        expect(siblingAux.resizes, isEmpty);
+        expect(bgOnlyAux.focusCalls, bgOnlyFocusBefore);
+        expect(bgOnlyAux.resizes, isEmpty);
+
+        // 2. paused -> resumed: only visible active gets focus + forceResize.
+        activeAux.resizes.clear();
+        coordinator.handleLifecycleState(AppLifecycleState.paused);
+        coordinator.handleLifecycleState(AppLifecycleState.resumed);
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(activeAux.focusCalls, activeFocusBefore + 2);
+        expect(activeAux.resizes, isNotEmpty);
+        expect(siblingAux.focusCalls, siblingFocusBefore);
+        expect(siblingAux.resizes, isEmpty);
+        expect(bgOnlyAux.focusCalls, bgOnlyFocusBefore);
+        expect(bgOnlyAux.resizes, isEmpty);
+
+        // 3. Background-only session at index 0 (e.g. from closeAgentTab):
+        // even when isTerminalVisible is true, must NOT receive focus or forceResize.
+        final bgOnlyWorkspace = TerminalWorkspaceController(
+          FakeTerminalRepository.immediate(bgOnlyAux),
+          inactiveResumeHeadStart: Duration.zero,
+        );
+        bgOnlyWorkspace.setAutoResize(true);
+        addTearDown(bgOnlyWorkspace.dispose);
+        final onlyBg = bgOnlyWorkspace.open(
+          buildHost('bg-only-solo'),
+          activate: false,
+        );
+        await onlyBg.connect(forceKeepSize: true);
+        await _pumpMicrotasks();
+        bgOnlyAux.resizes.clear();
+        final soloBgFocusBefore = bgOnlyAux.focusCalls;
+
+        final bgCoord = AppResumeCoordinator(
+          roomController: room.controller,
+          workspaceController: bgOnlyWorkspace,
+          resetRelay: () async {},
+          connectivity: connectivity,
+          initialState: AppLifecycleState.resumed,
+        );
+        addTearDown(bgCoord.dispose);
+        bgCoord.attachShell(
+          onBackground: () {},
+          onResumedAfterReset: () {},
+          isTerminalVisible: () => true,
+        );
+
+        bgCoord.handleLifecycleState(AppLifecycleState.inactive);
+        bgCoord.handleLifecycleState(AppLifecycleState.resumed);
+        await Future<void>.delayed(Duration.zero);
+        expect(bgOnlyAux.focusCalls, soloBgFocusBefore);
+        expect(bgOnlyAux.resizes, isEmpty);
+
+        bgCoord.handleLifecycleState(AppLifecycleState.paused);
+        bgCoord.handleLifecycleState(AppLifecycleState.resumed);
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(bgOnlyAux.focusCalls, soloBgFocusBefore);
+        expect(bgOnlyAux.resizes, isEmpty);
       },
     );
   });
