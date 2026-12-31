@@ -1086,6 +1086,7 @@ func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
 
 	proxyHandler, err := d.deps.NewProxyHandler(webproxy.Config{
 		Addr:           actualAddr,
+		Dialer:         d.deps.NodeDialer(relay, d.deviceLog, onBypassIP),
 		Log:            d.deviceLog,
 		RewriteRules:   initialPrefs.Web.Rewrite,
 		OnHostRejected: rt.recordRewritePrompt,

@@ -412,9 +412,9 @@ func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	statusEnv(t)
 	withAppDeps(t)
-	// Snapshot a nonexistent ssh binary before serveUp constructs webproxy.NewHandler,
-	// so *.tunn requests fail fast and return the webproxy 502 page.
-	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
+	// Inject a fast-failing NodeDialer so *.tunn requests fail immediately
+	// and return the webproxy 502 page without touching the network.
+	appDeps.Daemon.NodeDialer = failingTestNodeDialer
 
 	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 		return roomInfo{Nodes: []exitNodeInfo{

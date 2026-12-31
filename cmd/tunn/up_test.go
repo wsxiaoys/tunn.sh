@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -26,7 +27,10 @@ import (
 	"testing/fstest"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
@@ -336,9 +340,9 @@ func assertUnifiedRoutesTunn(t *testing.T, exitAddr, stage string) {
 func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 	statusEnv(t)
 	withAppDeps(t)
-	// Snapshot a nonexistent ssh binary before serveUp constructs webproxy.NewHandler,
-	// so *.tunn requests fail fast and return the webproxy 502 page.
-	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
+	// Inject a fast-failing NodeDialer so *.tunn requests fail immediately
+	// and return the webproxy 502 page without touching the network.
+	appDeps.Daemon.NodeDialer = failingTestNodeDialer
 
 	var applied, restored atomic.Int32
 	appDeps.Daemon.ApplyPAC = func(pacURL, statePath string) (sysproxy.ApplyResult, error) {
@@ -577,9 +581,9 @@ func TestUpConflictReportsConflicts(t *testing.T) {
 func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
 	statusEnv(t)
 	withAppDeps(t)
-	// Snapshot a nonexistent ssh binary before serveUp constructs webproxy.NewHandler,
-	// so *.tunn requests fail fast and return the webproxy 502 page.
-	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
+	// Inject a fast-failing NodeDialer so *.tunn requests fail immediately
+	// and return the webproxy 502 page without touching the network.
+	appDeps.Daemon.NodeDialer = failingTestNodeDialer
 
 	var applyErr error
 	var restoreErr error
@@ -2266,4 +2270,14 @@ func TestPanelIPv6CompanionListenerAndShutdown(t *testing.T) {
 			t.Fatalf("expected IPv6 EADDRINUSE warning in log, got:\n%s", logs)
 		}
 	})
+}
+
+type failingNodeDialer struct{}
+
+func (failingNodeDialer) Dial(context.Context, string, ssh.PublicKey) (*ssh.Client, func(), error) {
+	return nil, nil, errors.New("test node unreachable")
+}
+
+func failingTestNodeDialer(string, io.Writer, func(netip.Addr)) exitdial.NodeDialer {
+	return failingNodeDialer{}
 }
