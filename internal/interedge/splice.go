@@ -1,11 +1,14 @@
 package interedge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -50,6 +53,166 @@ const OpenTimeout = 10 * time.Second
 // maxLine bounds an Open or Result line. Member keys are authorized_keys
 // lines, so an RSA caller and target take most of it.
 const maxLine = 8192
+
+// SpliceRequest describes an outbound inter-edge splice stream to open on a
+// pooled session.
+type SpliceRequest struct {
+	EdgeAddr string
+	EdgeID   string // optional expected peer edge ID; if set, mismatches evict & retry once
+	Open     Open
+	Payload  []byte        // optional initial payload written via OpenAndWriteBounded
+	Control  bool          // true -> ControlSession, false -> DataSession
+	Timeout  time.Duration // <= 0 defaults to OpenTimeout
+}
+
+// AbortStream ends c in both directions at once. hashicorp/yamux v0.1.2 has no
+// stream reset: Close only sends a FIN (and wakes a blocked Write), while a
+// Read blocked on the stream keeps waiting for the far side's FIN. Expiring
+// deadlines before Close wakes any blocked Read immediately even if yamux
+// sendClose stalls on ConnectionWriteTimeout (hashicorp/yamux#192).
+func AbortStream(c io.Closer) {
+	if c == nil {
+		return
+	}
+	if d, ok := c.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = d.SetDeadline(time.Unix(1, 0))
+	} else if d, ok := c.(interface{ SetReadDeadline(time.Time) error }); ok {
+		_ = d.SetReadDeadline(time.Unix(1, 0))
+	}
+	_ = c.Close()
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, yamux.ErrTimeout) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func isSessionError(sess *yamux.Session, err error) bool {
+	if sess.IsClosed() {
+		return true
+	}
+	return errors.Is(err, yamux.ErrSessionShutdown) ||
+		errors.Is(err, yamux.ErrRemoteGoAway) ||
+		errors.Is(err, yamux.ErrConnectionReset) ||
+		errors.Is(err, yamux.ErrStreamsExhausted) ||
+		errors.Is(err, net.ErrClosed)
+}
+
+// DialSplice opens a splice stream to req.EdgeAddr, writes req.Open (plus any
+// optional pipelined req.Payload), and reads the holding edge's Result line.
+//
+// It retries once if the pooled session identifies a different peer EdgeID than
+// req.EdgeID (evicting the stale session first) or if a non-timeout session
+// error occurs. Per-stream deadline expirations and caller cancellations abort
+// only the single stream and never close the shared inter-edge yamux session.
+//
+// On ResultOK, DialSplice clears the stream deadline and returns
+// (st, edgeID, ResultOK, nil). On any non-ResultOK remote answer, DialSplice
+// aborts the stream and returns (nil, edgeID, result, nil).
+func (p *Pool) DialSplice(ctx context.Context, req SpliceRequest) (st *yamux.Stream, edgeID, result string, err error) {
+	if p == nil {
+		return nil, "", "", errors.New("inter-edge pool unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = OpenTimeout
+	}
+	payload := bytes.Clone(req.Payload)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, "", "", err
+		}
+		var sess *Session
+		if req.Control {
+			sess, err = p.ControlSession(ctx, req.EdgeAddr)
+		} else {
+			sess, err = p.DataSession(ctx, req.EdgeAddr)
+		}
+		if err != nil {
+			return nil, "", "", err
+		}
+		// If the pooled session points to a different (e.g. draining) edge ID
+		// that previously bound req.EdgeAddr, close it so the next Pool call
+		// redials the new edge holding the lease instead of routing to the old edge.
+		if req.EdgeID != "" && sess.Edge != req.EdgeID {
+			_ = sess.Close()
+			if attempt == 0 {
+				continue
+			}
+			return nil, "", "", fmt.Errorf("inter-edge peer mismatch at %s: got %s, want %s", req.EdgeAddr, sess.Edge, req.EdgeID)
+		}
+
+		// Apply only the stream-level timeout as the yamux deadline and let
+		// OpenAndWriteBounded / context.AfterFunc enforce ctx cancellation and
+		// deadline. Clamping the yamux deadline to ctx.Deadline() races yamux's
+		// timer against ctx's own timer, allowing ReadResult to return
+		// yamux.ErrTimeout before ctx.Err() becomes context.DeadlineExceeded.
+		deadline := time.Now().Add(timeout)
+		st, err = OpenAndWriteBounded(ctx, sess.Session, deadline, func(st *yamux.Stream) error {
+			if err := WriteOpen(st, req.Open); err != nil {
+				return err
+			}
+			if len(payload) > 0 {
+				_, err := st.Write(payload)
+				return err
+			}
+			return nil
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, "", "", ctx.Err()
+			}
+			if !isTimeoutError(err) && isSessionError(sess.Session, err) {
+				_ = sess.Close()
+				if attempt == 0 {
+					continue
+				}
+			}
+			return nil, "", "", err
+		}
+
+		_ = st.SetReadDeadline(deadline)
+		stopCancel := context.AfterFunc(ctx, func() {
+			AbortStream(st)
+		})
+		result, err = ReadResult(st)
+		if err != nil {
+			if stopCancel() {
+				AbortStream(st)
+			} else {
+				_ = st.SetDeadline(time.Unix(1, 0))
+			}
+			if ctx.Err() != nil {
+				return nil, "", "", ctx.Err()
+			}
+			if !isTimeoutError(err) && isSessionError(sess.Session, err) {
+				_ = sess.Close()
+				if attempt == 0 {
+					continue
+				}
+			}
+			return nil, "", "", err
+		}
+		if !stopCancel() {
+			_ = st.SetDeadline(time.Unix(1, 0))
+			return nil, "", "", ctx.Err()
+		}
+		if result != ResultOK {
+			AbortStream(st)
+			return nil, sess.Edge, result, nil
+		}
+		_ = st.SetDeadline(time.Time{})
+		return st, sess.Edge, result, nil
+	}
+	return nil, "", "", errors.New("inter-edge splice failed")
+}
 
 // OpenAndWriteBounded opens a yamux stream on sess and runs writeFn(st) while
 // enforcing both ctx cancellation and deadline even when hashicorp/yamux#192

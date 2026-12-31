@@ -285,7 +285,7 @@ func TestDialInterEdgeExposeCancelAndTimeoutIsolation(t *testing.T) {
 	ln, addr := listenInterEdgeTest(t, "edge-b", func(st *yamux.Stream, _ string) {
 		open, err := interedge.ReadOpen(st)
 		if err != nil {
-			abortInterEdgeStream(st)
+			interedge.AbortStream(st)
 			return
 		}
 		seenMu.Lock()
@@ -298,13 +298,13 @@ func TestDialInterEdgeExposeCancelAndTimeoutIsolation(t *testing.T) {
 			default:
 			}
 			<-releaseStall
-			abortInterEdgeStream(st)
+			interedge.AbortStream(st)
 		case "stall-timeout":
 			<-releaseStall
-			abortInterEdgeStream(st)
+			interedge.AbortStream(st)
 		default:
 			if err := interedge.WriteResult(st, interedge.ResultOK); err != nil {
-				abortInterEdgeStream(st)
+				interedge.AbortStream(st)
 				return
 			}
 			_, _ = io.Copy(st, st)
@@ -464,7 +464,7 @@ func TestDialInterEdgeExposeCancelAndTimeoutIsolation(t *testing.T) {
 		assertSessionPreserved(t, "after-ctx-timeout")
 
 		// 2b. Stream deadline (exposeInterEdgeOpenTimeout) expires with a
-		// non-deadline context, exercising the isInterEdgeTimeoutError guard.
+		// non-deadline context, exercising the stream timeout no-retry guard.
 		oldTimeout := exposeInterEdgeOpenTimeout
 		exposeInterEdgeOpenTimeout = 80 * time.Millisecond
 		defer func() { exposeInterEdgeOpenTimeout = oldTimeout }()
@@ -473,8 +473,11 @@ func TestDialInterEdgeExposeCancelAndTimeoutIsolation(t *testing.T) {
 		if c, err := dialInterEdgeExpose(context.Background(), peers, addr, lease, "stall-timeout"); err == nil {
 			_ = c.Close()
 			t.Fatal("stalled dial with stream deadline unexpectedly succeeded")
-		} else if !isInterEdgeTimeoutError(err) {
-			t.Fatalf("stream timeout err = %v, want timeout error", err)
+		} else if !errors.Is(err, yamux.ErrTimeout) {
+			var ne net.Error
+			if !errors.As(err, &ne) || !ne.Timeout() {
+				t.Fatalf("stream timeout err = %v, want timeout error", err)
+			}
 		}
 		if elapsed := time.Since(start); elapsed > time.Second {
 			t.Fatalf("stream timeout took %v, want ~80ms", elapsed)
@@ -525,7 +528,7 @@ func TestInterEdgeExposeWebSocketBackendClosesFirstNoLeak(t *testing.T) {
 	lnB, addrB := listenInterEdgeTest(t, "edge-b", func(st *yamux.Stream, _ string) {
 		open, err := interedge.ReadOpen(st)
 		if err != nil {
-			abortInterEdgeStream(st)
+			interedge.AbortStream(st)
 			return
 		}
 		ServeInterEdgeExpose(edgeCtx, st, open.Target, regB, metrics.New(""), nil)
@@ -658,7 +661,7 @@ func (c *stallEdgeWriteConn) Write(b []byte) (int, error) {
 }
 
 // TestAbortInterEdgeStreamWakesReadWhenWriteStalled verifies that
-// abortInterEdgeStream expires deadlines before calling Close so a stalled
+// interedge.AbortStream expires deadlines before calling Close so a stalled
 // yamux sendClose (hashicorp/yamux#192) cannot delay waking a blocked Read.
 func TestAbortInterEdgeStreamWakesReadWhenWriteStalled(t *testing.T) {
 	t.Parallel()
@@ -710,15 +713,15 @@ func TestAbortInterEdgeStreamWakesReadWhenWriteStalled(t *testing.T) {
 	}()
 	<-readStarted
 
-	go abortInterEdgeStream(st)
+	go interedge.AbortStream(st)
 
 	select {
 	case rerr := <-readDone:
 		if !errors.Is(rerr, yamux.ErrTimeout) {
-			t.Fatalf("Read after abortInterEdgeStream = %v, want yamux.ErrTimeout", rerr)
+			t.Fatalf("Read after interedge.AbortStream = %v, want yamux.ErrTimeout", rerr)
 		}
 	case <-time.After(500 * time.Millisecond):
-		t.Fatal("abortInterEdgeStream did not wake blocked Read while transport write was stalled")
+		t.Fatal("interedge.AbortStream did not wake blocked Read while transport write was stalled")
 	}
 }
 
@@ -989,7 +992,7 @@ func TestServeRemoteExposeStripsXTunnHeaders(t *testing.T) {
 	// (without passing through serveLocalExpose) so this test specifically guards
 	// serveRemoteExpose header stripping before crossing the inter-edge link.
 	lnB, addrB := listenInterEdgeTest(t, "edge-b", func(st *yamux.Stream, _ string) {
-		defer abortInterEdgeStream(st)
+		defer interedge.AbortStream(st)
 		if _, err := interedge.ReadOpen(st); err != nil {
 			return
 		}
@@ -1078,7 +1081,7 @@ func TestDialInterEdgeExposeRejectsPeerEdgeIDMismatch(t *testing.T) {
 	t.Parallel()
 
 	ln, addr := listenInterEdgeTest(t, "edge-wrong", func(st *yamux.Stream, _ string) {
-		defer abortInterEdgeStream(st)
+		defer interedge.AbortStream(st)
 		if _, err := interedge.ReadOpen(st); err != nil {
 			return
 		}
@@ -1112,7 +1115,7 @@ func TestDialInterEdgeExposeRejectsNonOKResult(t *testing.T) {
 		t.Run(resCode, func(t *testing.T) {
 			t.Parallel()
 			ln, addr := listenInterEdgeTest(t, "edge-b", func(st *yamux.Stream, _ string) {
-				defer abortInterEdgeStream(st)
+				defer interedge.AbortStream(st)
 				if _, err := interedge.ReadOpen(st); err != nil {
 					return
 				}

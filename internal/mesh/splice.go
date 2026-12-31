@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
-	"os"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -344,124 +342,23 @@ func (m *Mesh) openNode(ctx context.Context, n *Node, kind string, payload []byt
 	return &trackedStream{st: shapeWithLimiterMetrics(st, lim, slice, m.Metrics), node: n}, nil
 }
 
-func isSpliceTimeoutError(err error) bool {
-	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, yamux.ErrTimeout) {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
-}
-
-func isSpliceSessionError(sess *yamux.Session, err error) bool {
-	if sess.IsClosed() {
-		return true
-	}
-	return errors.Is(err, yamux.ErrSessionShutdown) ||
-		errors.Is(err, yamux.ErrRemoteGoAway) ||
-		errors.Is(err, yamux.ErrConnectionReset) ||
-		errors.Is(err, yamux.ErrStreamsExhausted) ||
-		errors.Is(err, net.ErrClosed)
-}
-
 // splice opens a stream to the edge holding l's node and asks it for the
 // node: the result is B's answer, err a failure to reach B at all. payload, if
 // set, is written right behind the open, so B forwards it to the node as soon
 // as it has opened the node stream (one inter-edge round trip, not two).
-//
-// Per-stream deadline expirations and caller cancellations only abort the
-// single stream; they never close the shared inter-edge yamux session, which
-// is closed only on actual session/transport errors, peer mismatch, or yamux
-// keepalive failure.
 func (m *Mesh) splice(ctx context.Context, l nodeLease, t *Target, kind string, payload []byte) (*yamux.Stream, string, error) {
-	if ctx == nil {
-		ctx = context.Background()
+	st, edgeID, result, err := m.peers.DialSplice(ctx, interedge.SpliceRequest{
+		EdgeAddr: l.EdgeAddr,
+		EdgeID:   l.EdgeID,
+		Open:     interedge.Open{Room: t.room, Target: t.key, Kind: kind, Caller: t.caller},
+		Payload:  payload,
+		Control:  !isDataStream(kind),
+	})
+	if err != nil {
+		return nil, "", err
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
-		var (
-			sess *interedge.Session
-			err  error
-		)
-		if isDataStream(kind) {
-			sess, err = m.peers.DataSession(ctx, l.EdgeAddr)
-		} else {
-			sess, err = m.peers.ControlSession(ctx, l.EdgeAddr)
-		}
-		if err != nil {
-			return nil, "", err
-		}
-		// If the pooled session points to a different (e.g. draining) edge ID
-		// that previously bound l.EdgeAddr, close it so Pool.Session redials
-		// the new edge holding the lease instead of routing to the old edge.
-		if l.EdgeID != "" && sess.Edge != l.EdgeID {
-			_ = sess.Close()
-			if attempt == 0 {
-				continue
-			}
-			return nil, "", fmt.Errorf("inter-edge peer mismatch at %s: got %s, want %s", l.EdgeAddr, sess.Edge, l.EdgeID)
-		}
-		deadline := time.Now().Add(interedge.OpenTimeout)
-		open := interedge.Open{Room: t.room, Target: t.key, Kind: kind, Caller: t.caller}
-		payloadCopy := bytes.Clone(payload)
-		st, err := interedge.OpenAndWriteBounded(ctx, sess.Session, deadline, func(st *yamux.Stream) error {
-			if err := interedge.WriteOpen(st, open); err != nil {
-				return err
-			}
-			if len(payloadCopy) > 0 {
-				_, err := st.Write(payloadCopy)
-				return err
-			}
-			return nil
-		})
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, "", ctx.Err()
-			}
-			if !isSpliceTimeoutError(err) && isSpliceSessionError(sess.Session, err) {
-				_ = sess.Close()
-				if attempt == 0 {
-					continue
-				}
-			}
-			return nil, "", err
-		}
-		_ = st.SetReadDeadline(deadline)
-		stopCancel := context.AfterFunc(ctx, func() {
-			abort(st)
-		})
-		result, err := interedge.ReadResult(st)
-		if err != nil {
-			if stopCancel() {
-				abort(st)
-			} else {
-				_ = st.SetDeadline(time.Now())
-			}
-			if ctx.Err() != nil {
-				return nil, "", ctx.Err()
-			}
-			if !isSpliceTimeoutError(err) && isSpliceSessionError(sess.Session, err) {
-				_ = sess.Close()
-				if attempt == 0 {
-					continue
-				}
-			}
-			return nil, "", err
-		}
-		if !stopCancel() {
-			_ = st.SetDeadline(time.Now())
-			return nil, "", ctx.Err()
-		}
-		slog.Info("inter-edge splice out", "edge", sess.Edge, "kind", kind, "node", t.host, "result", result)
-		if result != interedge.ResultOK {
-			abort(st)
-			return nil, result, nil
-		}
-		_ = st.SetDeadline(time.Time{})
-		return st, result, nil
-	}
-	return nil, "", errors.New("inter-edge splice failed")
+	slog.Info("inter-edge splice out", "edge", edgeID, "kind", kind, "node", t.host, "result", result)
+	return st, result, nil
 }
 
 // ServeSpliceOpen serves a splice stream whose Open header has already been
@@ -626,13 +523,5 @@ func abort(c io.Closer) {
 		s.cancel()
 		c = s.st
 	}
-	// Expire deadlines BEFORE Close so a stalled yamux sendClose (which waits
-	// on ConnectionWriteTimeout under hashicorp/yamux#192) cannot delay waking
-	// a goroutine blocked in Read.
-	if d, ok := c.(interface{ SetDeadline(time.Time) error }); ok {
-		_ = d.SetDeadline(time.Now())
-	} else if d, ok := c.(interface{ SetReadDeadline(time.Time) error }); ok {
-		_ = d.SetReadDeadline(time.Now())
-	}
-	_ = c.Close()
+	interedge.AbortStream(c)
 }
