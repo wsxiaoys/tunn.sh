@@ -383,7 +383,7 @@ func (s *Session) syncExit() {
 		return
 	}
 	entry, pub, ok := s.lookupNode(sel.Name)
-	if !ok || pub == nil || strings.TrimSpace(entry.HostKey) == "" || entry.HostKey != sel.HostKey {
+	if !ok || pub == nil || strings.TrimSpace(entry.HostKey) == "" || strings.TrimSpace(entry.HostKey) != strings.TrimSpace(sel.HostKey) {
 		s.exitClient.ClearIfSelected(sel)
 	}
 }

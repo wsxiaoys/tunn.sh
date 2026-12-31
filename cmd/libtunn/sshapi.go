@@ -546,12 +546,7 @@ func sshConnect(
 		}
 	}
 
-	normalizedRelay := normalizeRelay(req.Relay)
-	cfg, err := relayConfig(normalizedRelay, req.KeySpec, req.RelayHostKey)
-	if err != nil {
-		return sshErrorJSON(sshErrInvalidRequest, err)
-	}
-	tnetClient, err := libtunnClient(normalizedRelay, req.KeySpec, req.RelayHostKey)
+	tnetClient, cfg, err := libtunnClientWithConfig(req.Relay, req.KeySpec, req.RelayHostKey)
 	if err != nil {
 		return sshErrorJSON(sshErrInvalidRequest, err)
 	}

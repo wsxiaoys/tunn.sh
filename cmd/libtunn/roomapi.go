@@ -56,12 +56,7 @@ func relayConfig(relay, keyPEM, hostKeyLine string) (relayssh.RelayClientConfig,
 // Ed25519 private key; hostKeyLine is the relay's public key in authorized_keys
 // form (the pin), or "" for TOFU.
 func roomInfo(relay, keyPEM, hostKeyLine string) string {
-	normalizedRelay := normalizeRelay(relay)
-	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
-	if err != nil {
-		return errorJSON(err)
-	}
-	cfg, err := relayConfig(normalizedRelay, keyPEM, hostKeyLine)
+	client, cfg, err := libtunnClientWithConfig(relay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -92,12 +87,7 @@ func relayExec(relay, keyPEM, hostKeyLine, cmd string) string {
 	if strings.TrimSpace(cmd) == "" {
 		return jsonString(map[string]any{"ok": false, "error": "relay: empty command"})
 	}
-	normalizedRelay := normalizeRelay(relay)
-	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
-	if err != nil {
-		return jsonString(map[string]any{"ok": false, "error": err.Error()})
-	}
-	cfg, err := relayConfig(normalizedRelay, keyPEM, hostKeyLine)
+	client, cfg, err := libtunnClientWithConfig(relay, keyPEM, hostKeyLine)
 	if err != nil {
 		return jsonString(map[string]any{"ok": false, "error": err.Error()})
 	}

@@ -17,6 +17,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/httprewrite"
+	"tunn.sh/internal/proxyutil"
 )
 
 // Stats holds a point-in-time snapshot of Engine counters.
@@ -41,8 +42,7 @@ type Engine struct {
 	realIPs *realIPCache
 	dns     *dnsHandler
 
-	bypassMu  sync.RWMutex
-	bypassIPs map[netip.Addr]struct{}
+	bypassIPs *proxyutil.BypassIPSet
 
 	rewriteMu    sync.Mutex
 	rewriteHosts map[string]struct{}
@@ -129,7 +129,6 @@ func Start(cfg Config) (*Engine, error) {
 		router:       cfg.Router,
 		fakeIPs:      fakeIPs,
 		realIPs:      realIPs,
-		bypassIPs:    make(map[netip.Addr]struct{}),
 		rewriteHosts: make(map[string]struct{}),
 		nodeConns:    make(map[*trackedNodeConn]struct{}),
 		tcpSem:       make(chan struct{}, cfg.MaxInFlightTCP),
@@ -163,6 +162,9 @@ func Start(cfg Config) (*Engine, error) {
 		fakeAllocs:      &e.fakeAllocs,
 		logf:            e.logf,
 	}
+	e.bypassIPs = proxyutil.NewBypassIPSet(func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return e.DirectResolver().LookupNetIP(ctx, "ip", host)
+	})
 
 	linkEP := newTUNLinkEndpoint(dev, cfg.MTU, &e.rxBytes, &e.txBytes)
 	s, err := e.buildStack(linkEP)
@@ -225,41 +227,28 @@ func (e *Engine) exitActive() bool {
 // consulting region tables (e.g. pre-seeded relay/STUN IPs or the active exit
 // node's own remote IP to prevent routing loops).
 func (e *Engine) isBypassIP(dstIP netip.Addr) bool {
-	if !dstIP.IsValid() {
+	if !dstIP.IsValid() || dstIP.Zone() != "" {
 		return false
 	}
 	ip := dstIP.Unmap()
 	if e.cfg.Exit != nil {
 		if rp, ok := e.cfg.Exit.(interface{ RemoteIP() netip.Addr }); ok {
-			if rip := rp.RemoteIP(); rip.IsValid() && rip.Unmap() == ip {
+			if rip := rp.RemoteIP(); rip.IsValid() && rip.Zone() == "" && rip.Unmap() == ip {
 				return true
 			}
 		}
 	}
-	e.bypassMu.RLock()
-	_, ok := e.bypassIPs[ip]
-	e.bypassMu.RUnlock()
-	return ok
-}
-
-func (e *Engine) addBypassIP(ip netip.Addr) {
-	if !ip.IsValid() {
-		return
-	}
-	u := ip.Unmap()
-	e.bypassMu.Lock()
-	e.bypassIPs[u] = struct{}{}
-	e.bypassMu.Unlock()
+	return e.bypassIPs != nil && e.bypassIPs.Contains(ip)
 }
 
 // AddBypassIP adds ip to the engine's always-direct bypass set so traffic to
 // tunnel endpoints (central relay, external peer relays, exit candidates)
 // leaves the physical interface directly instead of entering the exit tunnel.
 func (e *Engine) AddBypassIP(ip netip.Addr) {
-	if e == nil {
+	if e == nil || e.bypassIPs == nil {
 		return
 	}
-	e.addBypassIP(ip)
+	e.bypassIPs.AddIP(ip)
 }
 
 // IsBypassIP reports whether dstIP is currently in the engine's always-direct
@@ -349,54 +338,19 @@ func (e *Engine) RefreshDirectHosts() {
 }
 
 func (e *Engine) seedDirectHosts(hosts []string) {
-	if len(hosts) == 0 {
+	if len(hosts) == 0 || e.bypassIPs == nil || !e.tryAddWorker() {
 		return
 	}
-	var toResolve []string
-	seen := make(map[string]struct{}, len(hosts))
-	for _, raw := range hosts {
-		h := strings.TrimSpace(raw)
-		if hostOnly, _, err := net.SplitHostPort(h); err == nil {
-			h = hostOnly
-		}
-		if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
-			h = h[1 : len(h)-1]
-		}
-		h = strings.ToLower(strings.TrimRight(h, "."))
-		if h == "" {
-			continue
-		}
-		if ip, err := netip.ParseAddr(h); err == nil {
-			e.addBypassIP(ip)
-			continue
-		}
-		if _, dup := seen[h]; dup {
-			continue
-		}
-		seen[h] = struct{}{}
-		toResolve = append(toResolve, h)
+	done := e.bypassIPs.SeedHosts(e.ctx, hosts)
+	select {
+	case <-done:
+		e.wg.Done()
+	default:
+		go func() {
+			defer e.wg.Done()
+			<-done
+		}()
 	}
-	if len(toResolve) == 0 || !e.tryAddWorker() {
-		return
-	}
-	go func() {
-		defer e.wg.Done()
-		resolver := e.DirectResolver()
-		for _, host := range toResolve {
-			if e.ctx.Err() != nil {
-				return
-			}
-			rctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
-			addrs, err := resolver.LookupNetIP(rctx, "ip", host)
-			cancel()
-			if err != nil {
-				continue
-			}
-			for _, ip := range addrs {
-				e.addBypassIP(ip)
-			}
-		}
-	}()
 }
 
 // SetRoutePolicy atomically updates the routing policy without restarting Engine.

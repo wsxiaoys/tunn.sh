@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/tnet"
@@ -456,4 +458,62 @@ func TestSocksStartRaceWithClientReplacementAndReset(t *testing.T) {
 
 type stubRelayTransport struct {
 	link.RelayTransport
+}
+
+// Not parallel: mutates process-global libtunnClient singleton.
+func TestLibtunnClientWithConfig(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+
+	keyPEM, hostKey := testKeyPEM(t)
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hostKey))
+	if err != nil {
+		t.Fatalf("ParseAuthorizedKey: %v", err)
+	}
+	wantPin := ssh.FingerprintSHA256(pub)
+
+	c1, cfg1, err := libtunnClientWithConfig(" TUNN.SH ", keyPEM, "  "+hostKey+" comment\n")
+	if err != nil {
+		t.Fatalf("libtunnClientWithConfig(1): %v", err)
+	}
+	if c1 == nil {
+		t.Fatal("libtunnClientWithConfig(1) returned nil client")
+	}
+	if cfg1.Relay != "tunn.sh:22" {
+		t.Fatalf("cfg1.Relay = %q, want %q", cfg1.Relay, "tunn.sh:22")
+	}
+	if cfg1.User != "tunn" {
+		t.Fatalf("cfg1.User = %q, want %q", cfg1.User, "tunn")
+	}
+	if cfg1.Signer == nil {
+		t.Fatal("cfg1.Signer = nil, want parsed signer")
+	}
+	if cfg1.HostKey == nil {
+		t.Fatal("cfg1.HostKey = nil, want fixed host key callback")
+	}
+	if cfg1.HostKeyPin != wantPin {
+		t.Fatalf("cfg1.HostKeyPin = %q, want %q", cfg1.HostKeyPin, wantPin)
+	}
+
+	// Canonical equivalent reuses the same *tnet.Client and returns an equivalent config.
+	c2, cfg2, err := libtunnClientWithConfig("tunn.sh:22", keyPEM, hostKey)
+	if err != nil {
+		t.Fatalf("libtunnClientWithConfig(2): %v", err)
+	}
+	if c2 != c1 {
+		t.Fatalf("libtunnClientWithConfig(2) returned new client %p, want %p", c2, c1)
+	}
+	if cfg2.Relay != "tunn.sh:22" || cfg2.HostKeyPin != wantPin || cfg2.Signer == nil {
+		t.Fatalf("cfg2 = %+v, want relay=tunn.sh:22 pin=%q non-nil signer", cfg2, wantPin)
+	}
+
+	// Invalid credentials fail without evicting the existing client.
+	if _, _, err := libtunnClientWithConfig("tunn.sh:22", "bad-pem", hostKey); err == nil {
+		t.Fatal("libtunnClientWithConfig(bad key) succeeded, want error")
+	}
+	if _, _, err := libtunnClientWithConfig("tunn.sh:22", keyPEM, "not-a-host-key"); err == nil {
+		t.Fatal("libtunnClientWithConfig(bad hostKey) succeeded, want error")
+	}
+	if libtunnCurrentClient() != c1 {
+		t.Fatalf("libtunnCurrentClient() = %p after error, want %p", libtunnCurrentClient(), c1)
+	}
 }
