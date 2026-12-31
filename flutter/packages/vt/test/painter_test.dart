@@ -194,68 +194,74 @@ VtFrame _makeFrame(
 }
 
 void main() {
-  test('paints wide cell once, skips spacerTail, and applies default fallback', () {
-    final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
-    addTearDown(painter.dispose);
+  test(
+    'paints wide cell once, skips spacerTail, and applies default fallback',
+    () {
+      final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+      addTearDown(painter.dispose);
 
-    const defaultFg = Color(0xFFCCCCCC);
-    const defaultBg = Color(0xFF181818);
-    const customFg = Color(0xFF00FF00);
-    const customBg = Color(0xFF223344);
+      const defaultFg = Color(0xFFCCCCCC);
+      const defaultBg = Color(0xFF181818);
+      const customFg = Color(0xFF00FF00);
+      const customBg = Color(0xFF223344);
 
-    // 4 columns: 'A' (narrow, default), '中' (wide, custom fg/bg), '' (spacerTail), 'B' (narrow, default).
-    final row = _makeRow(
-      viewportY: 0,
-      cells: const ['A', '\u4e2d', '', 'B'],
-      widths: const [
-        CellWidth.narrow,
-        CellWidth.wide,
-        CellWidth.spacerTail,
-        CellWidth.narrow,
-      ],
-      foregrounds: const [null, customFg, null, null],
-      backgrounds: const [null, customBg, null, null],
-    );
+      // 4 columns: 'A' (narrow, default), '中' (wide, custom fg/bg), '' (spacerTail), 'B' (narrow, default).
+      final row = _makeRow(
+        viewportY: 0,
+        cells: const ['A', '\u4e2d', '', 'B'],
+        widths: const [
+          CellWidth.narrow,
+          CellWidth.wide,
+          CellWidth.spacerTail,
+          CellWidth.narrow,
+        ],
+        foregrounds: const [null, customFg, null, null],
+        backgrounds: const [null, customBg, null, null],
+      );
 
-    final frame = _makeFrame(
-      painter,
-      [row],
-      defaultForeground: defaultFg,
-      defaultBackground: defaultBg,
-    );
+      final frame = _makeFrame(
+        painter,
+        [row],
+        defaultForeground: defaultFg,
+        defaultBackground: defaultBg,
+      );
 
-    final (:canvas, :painted) = _paintFrame(painter, frame);
-    expect(painted, isTrue);
+      final (:canvas, :painted) = _paintFrame(painter, frame);
+      expect(painted, isTrue);
 
-    // 3 non-spacer cells -> exactly 3 background rects and 3 paragraphs.
-    // The spacerTail at column 2 produced zero draws.
-    expect(canvas.drawnRects.length, 3);
-    expect(canvas.drawnParagraphOffsets.length, 3);
+      // 3 non-spacer cells -> exactly 3 background rects and 3 paragraphs.
+      // The spacerTail at column 2 produced zero draws.
+      expect(canvas.drawnRects.length, 3);
+      expect(canvas.drawnParagraphOffsets.length, 3);
 
-    final cellW = painter.cellSize.width;
-    final cellH = painter.cellSize.height;
+      final cellW = painter.cellSize.width;
+      final cellH = painter.cellSize.height;
 
-    // Paint stores RGBA channels internally as 32-bit floats, so reading
-    // paint.color back introduces float32 rounding relative to a float64
-    // Color constant; comparing toARGB32() checks the exact 8-bit colour.
-    // Column 0: narrow, default background fallback.
-    expect(canvas.drawnRects[0].$1, Rect.fromLTWH(0, 0, cellW, cellH));
-    expect(canvas.drawnRects[0].$2.toARGB32(), defaultBg.toARGB32());
-    expect(canvas.drawnParagraphOffsets[0], Offset.zero);
+      // Paint stores RGBA channels internally as 32-bit floats, so reading
+      // paint.color back introduces float32 rounding relative to a float64
+      // Color constant; comparing toARGB32() checks the exact 8-bit colour.
+      // Column 0: narrow, default background fallback.
+      expect(canvas.drawnRects[0].$1, Rect.fromLTWH(0, 0, cellW, cellH));
+      expect(canvas.drawnRects[0].$2.toARGB32(), defaultBg.toARGB32());
+      expect(canvas.drawnParagraphOffsets[0], Offset.zero);
 
-    // Column 1: wide cell spans 2 * cellW with customBg, painted once.
-    expect(canvas.drawnRects[1].$1, Rect.fromLTWH(cellW, 0, cellW * 2, cellH));
-    expect(canvas.drawnRects[1].$2.toARGB32(), customBg.toARGB32());
-    expect(canvas.drawnParagraphOffsets[1], Offset(cellW, 0));
+      // Column 1: wide cell spans 2 * cellW with customBg, painted once.
+      expect(
+        canvas.drawnRects[1].$1,
+        Rect.fromLTWH(cellW, 0, cellW * 2, cellH),
+      );
+      expect(canvas.drawnRects[1].$2.toARGB32(), customBg.toARGB32());
+      expect(canvas.drawnParagraphOffsets[1], Offset(cellW, 0));
 
-    // Column 3: narrow cell after skipped spacerTail at column 2.
-    expect(
-      canvas.drawnRects[2].$1,
-      Rect.fromLTWH(cellW * 3, 0, cellW, cellH),
-    );
-    expect(canvas.drawnRects[2].$2.toARGB32(), defaultBg.toARGB32());
-    expect(canvas.drawnParagraphOffsets[2], Offset(cellW * 3, 0));
-  });
+      // Column 3: narrow cell after skipped spacerTail at column 2.
+      expect(
+        canvas.drawnRects[2].$1,
+        Rect.fromLTWH(cellW * 3, 0, cellW, cellH),
+      );
+      expect(canvas.drawnRects[2].$2.toARGB32(), defaultBg.toARGB32());
+      expect(canvas.drawnParagraphOffsets[2], Offset(cellW * 3, 0));
+    },
+  );
 
   test('clean frame returns early without issuing any draw calls', () {
     final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
@@ -334,159 +340,161 @@ void main() {
     expect(canvas.drawnLines.length, 1);
   });
 
-  test('block cursor on wide cell head or tail aligns to head and spans two cells', () {
-    final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
-    addTearDown(painter.dispose);
+  test(
+    'block cursor on wide cell head or tail aligns to head and spans two cells',
+    () {
+      final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+      addTearDown(painter.dispose);
 
-    final cellW = painter.cellSize.width;
-    final cellH = painter.cellSize.height;
+      final cellW = painter.cellSize.width;
+      final cellH = painter.cellSize.height;
 
-    // 3 columns: 'A' (narrow), '中' (wide head at col 1), '' (spacerTail at col 2).
-    final row = _makeRow(
-      viewportY: 0,
-      cells: const ['A', '\u4e2d', ''],
-      widths: const [
-        CellWidth.narrow,
-        CellWidth.wide,
-        CellWidth.spacerTail,
-      ],
-    );
+      // 3 columns: 'A' (narrow), '中' (wide head at col 1), '' (spacerTail at col 2).
+      final row = _makeRow(
+        viewportY: 0,
+        cells: const ['A', '\u4e2d', ''],
+        widths: const [CellWidth.narrow, CellWidth.wide, CellWidth.spacerTail],
+      );
 
-    const cursors = [
-      RenderCursor(
-        style: VtCursorStyle.block,
-        isVisible: true,
-        isBlinking: false,
-        isPasswordInput: false,
-        position: GridPoint.viewport(1, 0),
-      ),
-      RenderCursor(
-        style: VtCursorStyle.block,
-        isVisible: true,
-        isBlinking: false,
-        isPasswordInput: false,
-        position: GridPoint.viewport(2, 0),
-        isOnWideTail: true,
-      ),
-    ];
+      const cursors = [
+        RenderCursor(
+          style: VtCursorStyle.block,
+          isVisible: true,
+          isBlinking: false,
+          isPasswordInput: false,
+          position: GridPoint.viewport(1, 0),
+        ),
+        RenderCursor(
+          style: VtCursorStyle.block,
+          isVisible: true,
+          isBlinking: false,
+          isPasswordInput: false,
+          position: GridPoint.viewport(2, 0),
+          isOnWideTail: true,
+        ),
+      ];
 
-    for (final cursor in cursors) {
-      final frame = _makeFrame(painter, [row], cursor: cursor);
+      for (final cursor in cursors) {
+        final frame = _makeFrame(painter, [row], cursor: cursor);
+        final (:canvas, :painted) = _paintFrame(painter, frame);
+        expect(painted, isTrue);
+
+        final cursorRects = [
+          for (final (rect, color) in canvas.drawnRects)
+            if (color.toARGB32() == _kTheme.cursor.toARGB32()) rect,
+        ];
+        expect(cursorRects, [Rect.fromLTWH(cellW, 0, cellW * 2, cellH)]);
+      }
+    },
+  );
+
+  test(
+    'paints bold, italic, underline, strikethrough, faint, inverse, and invisible',
+    () async {
+      final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+      addTearDown(painter.dispose);
+
+      const defaultFg = Color(0xFFEEEEEE);
+      const defaultBg = Color(0xFF112233);
+      const ulColor = Color(0xFFFF4422);
+
+      const styledAttrs = VtCellAttributes(
+        bold: true,
+        italic: true,
+        underline: UnderlineStyle.single,
+        strikethrough: true,
+        underlineColor: ulColor,
+      );
+      const boldOnly = VtCellAttributes(bold: true);
+      const faintOnly = VtCellAttributes(faint: true);
+      const inverseOnly = VtCellAttributes(inverse: true);
+      const invisibleOnly = VtCellAttributes(invisible: true);
+
+      // Same glyph 'A' across columns to also verify cache-key separation.
+      final row = _makeRow(
+        viewportY: 0,
+        cells: const ['A', 'A', 'A', 'A', 'A', 'A'],
+        widths: List<CellWidth>.filled(6, CellWidth.narrow),
+        attributes: const [
+          VtCellAttributes.none,
+          styledAttrs,
+          boldOnly,
+          faintOnly,
+          inverseOnly,
+          invisibleOnly,
+        ],
+      );
+
+      final frame = _makeFrame(
+        painter,
+        [row],
+        defaultForeground: defaultFg,
+        defaultBackground: defaultBg,
+      );
+
       final (:canvas, :painted) = _paintFrame(painter, frame);
       expect(painted, isTrue);
 
-      final cursorRects = [
-        for (final (rect, color) in canvas.drawnRects)
-          if (color.toARGB32() == _kTheme.cursor.toARGB32()) rect,
+      // All 6 columns paint a background rect; invisible (col 5) skips glyph
+      // so only 5 paragraphs are drawn.
+      expect(canvas.drawnRects.length, 6);
+      expect(canvas.drawnParagraphs.length, 5);
+
+      // Inverse cell (col 4) swapped defaultFg and defaultBg for background.
+      expect(canvas.drawnRects[0].$2.toARGB32(), defaultBg.toARGB32());
+      expect(canvas.drawnRects[4].$2.toARGB32(), defaultFg.toARGB32());
+      // Invisible cell (col 5) still painted its background.
+      expect(canvas.drawnRects[5].$2.toARGB32(), defaultBg.toARGB32());
+
+      // Expected styles are raw literals, NOT `_kStyle.toTextStyle(...)`, so a
+      // bug inside the builder cannot make actual and expected agree.
+      final expectedDefaultStyle = _rawTextStyle(color: defaultFg);
+      final expectedStyledStyle = _rawTextStyle(
+        color: defaultFg,
+        weight: FontWeight.bold,
+        fontStyle: FontStyle.italic,
+        decoration: TextDecoration.combine(const [
+          TextDecoration.underline,
+          TextDecoration.lineThrough,
+        ]),
+        decorationColor: ulColor,
+      );
+      final expectedBoldStyle = _rawTextStyle(
+        color: defaultFg,
+        weight: FontWeight.bold,
+      );
+      final expectedFaintStyle = _rawTextStyle(
+        color: defaultFg.withValues(alpha: 0.5),
+      );
+      final expectedInverseStyle = _rawTextStyle(color: defaultBg);
+
+      // Compare rasterized bytes of each drawn Paragraph against independently
+      // built expected Paragraphs.
+      final expectedStyles = [
+        expectedDefaultStyle,
+        expectedStyledStyle,
+        expectedBoldStyle,
+        expectedFaintStyle,
+        expectedInverseStyle,
       ];
-      expect(cursorRects, [Rect.fromLTWH(cellW, 0, cellW * 2, cellH)]);
-    }
-  });
+      final actualBytes = <Uint8List>[];
+      for (var i = 0; i < expectedStyles.length; i++) {
+        final actual = await _rasterizeParagraph(canvas.drawnParagraphs[i].$1);
+        final expected = await _rasterizeStyled('A', expectedStyles[i]);
+        actualBytes.add(actual);
+        expect(actual, expected, reason: 'column $i raster mismatch');
+      }
 
-  test('paints bold, italic, underline, strikethrough, faint, inverse, and invisible', () async {
-    final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
-    addTearDown(painter.dispose);
-
-    const defaultFg = Color(0xFFEEEEEE);
-    const defaultBg = Color(0xFF112233);
-    const ulColor = Color(0xFFFF4422);
-
-    const styledAttrs = VtCellAttributes(
-      bold: true,
-      italic: true,
-      underline: UnderlineStyle.single,
-      strikethrough: true,
-      underlineColor: ulColor,
-    );
-    const boldOnly = VtCellAttributes(bold: true);
-    const faintOnly = VtCellAttributes(faint: true);
-    const inverseOnly = VtCellAttributes(inverse: true);
-    const invisibleOnly = VtCellAttributes(invisible: true);
-
-    // Same glyph 'A' across columns to also verify cache-key separation.
-    final row = _makeRow(
-      viewportY: 0,
-      cells: const ['A', 'A', 'A', 'A', 'A', 'A'],
-      widths: List<CellWidth>.filled(6, CellWidth.narrow),
-      attributes: const [
-        VtCellAttributes.none,
-        styledAttrs,
-        boldOnly,
-        faintOnly,
-        inverseOnly,
-        invisibleOnly,
-      ],
-    );
-
-    final frame = _makeFrame(
-      painter,
-      [row],
-      defaultForeground: defaultFg,
-      defaultBackground: defaultBg,
-    );
-
-    final (:canvas, :painted) = _paintFrame(painter, frame);
-    expect(painted, isTrue);
-
-    // All 6 columns paint a background rect; invisible (col 5) skips glyph
-    // so only 5 paragraphs are drawn.
-    expect(canvas.drawnRects.length, 6);
-    expect(canvas.drawnParagraphs.length, 5);
-
-    // Inverse cell (col 4) swapped defaultFg and defaultBg for background.
-    expect(canvas.drawnRects[0].$2.toARGB32(), defaultBg.toARGB32());
-    expect(canvas.drawnRects[4].$2.toARGB32(), defaultFg.toARGB32());
-    // Invisible cell (col 5) still painted its background.
-    expect(canvas.drawnRects[5].$2.toARGB32(), defaultBg.toARGB32());
-
-    // Expected styles are raw literals, NOT `_kStyle.toTextStyle(...)`, so a
-    // bug inside the builder cannot make actual and expected agree.
-    final expectedDefaultStyle = _rawTextStyle(color: defaultFg);
-    final expectedStyledStyle = _rawTextStyle(
-      color: defaultFg,
-      weight: FontWeight.bold,
-      fontStyle: FontStyle.italic,
-      decoration: TextDecoration.combine(const [
-        TextDecoration.underline,
-        TextDecoration.lineThrough,
-      ]),
-      decorationColor: ulColor,
-    );
-    final expectedBoldStyle = _rawTextStyle(
-      color: defaultFg,
-      weight: FontWeight.bold,
-    );
-    final expectedFaintStyle = _rawTextStyle(
-      color: defaultFg.withValues(alpha: 0.5),
-    );
-    final expectedInverseStyle = _rawTextStyle(color: defaultBg);
-
-    // Compare rasterized bytes of each drawn Paragraph against independently
-    // built expected Paragraphs.
-    final expectedStyles = [
-      expectedDefaultStyle,
-      expectedStyledStyle,
-      expectedBoldStyle,
-      expectedFaintStyle,
-      expectedInverseStyle,
-    ];
-    final actualBytes = <Uint8List>[];
-    for (var i = 0; i < expectedStyles.length; i++) {
-      final actual = await _rasterizeParagraph(canvas.drawnParagraphs[i].$1);
-      final expected = await _rasterizeStyled('A', expectedStyles[i]);
-      actualBytes.add(actual);
-      expect(actual, expected, reason: 'column $i raster mismatch');
-    }
-
-    // Styled, bold, faint, and inverse must each render differently from
-    // the default cell (verifies the style genuinely changes pixels and
-    // cache keys do not collide).
-    expect(actualBytes[1], isNot(actualBytes[0]));
-    expect(actualBytes[2], isNot(actualBytes[0]));
-    expect(actualBytes[3], isNot(actualBytes[0]));
-    expect(actualBytes[4], isNot(actualBytes[0]));
-    expect(actualBytes[1], isNot(actualBytes[2]));
-  });
+      // Styled, bold, faint, and inverse must each render differently from
+      // the default cell (verifies the style genuinely changes pixels and
+      // cache keys do not collide).
+      expect(actualBytes[1], isNot(actualBytes[0]));
+      expect(actualBytes[2], isNot(actualBytes[0]));
+      expect(actualBytes[3], isNot(actualBytes[0]));
+      expect(actualBytes[4], isNot(actualBytes[0]));
+      expect(actualBytes[1], isNot(actualBytes[2]));
+    },
+  );
 
   test(
     'toTextStyle maps each attribute flag to the raw TextStyle (independent oracle)',
@@ -497,11 +505,7 @@ void main() {
 
       // (flag args, expected raw TextStyle, human label)
       final cases = <(String, TextStyle Function(), TextStyle)>[
-        (
-          'plain',
-          () => style.toTextStyle(color: fg),
-          _rawTextStyle(color: fg),
-        ),
+        ('plain', () => style.toTextStyle(color: fg), _rawTextStyle(color: fg)),
         (
           'bold',
           () => style.toTextStyle(color: fg, bold: true),
@@ -544,11 +548,7 @@ void main() {
         ),
         (
           'underline+overline',
-          () => style.toTextStyle(
-            color: fg,
-            underline: true,
-            overline: true,
-          ),
+          () => style.toTextStyle(color: fg, underline: true, overline: true),
           _rawTextStyle(
             color: fg,
             decoration: TextDecoration.combine(const [
@@ -559,11 +559,8 @@ void main() {
         ),
         (
           'strikethrough+overline',
-          () => style.toTextStyle(
-            color: fg,
-            strikethrough: true,
-            overline: true,
-          ),
+          () =>
+              style.toTextStyle(color: fg, strikethrough: true, overline: true),
           _rawTextStyle(
             color: fg,
             decoration: TextDecoration.combine(const [
@@ -628,74 +625,78 @@ void main() {
         isNull,
       );
       expect(
-        style.toTextStyle(color: fg, underline: true, decorationColor: ul)
+        style
+            .toTextStyle(color: fg, underline: true, decorationColor: ul)
             .decorationColor,
         ul,
       );
     },
   );
 
-  test(
-    'painter drops underlineColor when cell is not underlined',
-    () async {
-      final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
-      addTearDown(painter.dispose);
+  test('painter drops underlineColor when cell is not underlined', () async {
+    final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+    addTearDown(painter.dispose);
 
-      const defaultFg = Color(0xFFEEEEEE);
-      const defaultBg = Color(0xFF112233);
-      const ulColor = Color(0xFF00FF00);
+    const defaultFg = Color(0xFFEEEEEE);
+    const defaultBg = Color(0xFF112233);
+    const ulColor = Color(0xFF00FF00);
 
-      final row = _makeRow(
-        viewportY: 0,
-        cells: const ['A'],
-        widths: const [CellWidth.narrow],
-        attributes: const [
-          VtCellAttributes(
-            strikethrough: true,
-            underlineColor: ulColor,
-          ),
-        ],
-      );
-      final frame = _makeFrame(
-        painter,
-        [row],
-        defaultForeground: defaultFg,
-        defaultBackground: defaultBg,
-      );
+    final row = _makeRow(
+      viewportY: 0,
+      cells: const ['A'],
+      widths: const [CellWidth.narrow],
+      attributes: const [
+        VtCellAttributes(strikethrough: true, underlineColor: ulColor),
+      ],
+    );
+    final frame = _makeFrame(
+      painter,
+      [row],
+      defaultForeground: defaultFg,
+      defaultBackground: defaultBg,
+    );
 
-      final (:canvas, :painted) = _paintFrame(painter, frame);
-      expect(painted, isTrue);
-      expect(canvas.drawnParagraphs.length, 1);
+    final (:canvas, :painted) = _paintFrame(painter, frame);
+    expect(painted, isTrue);
+    expect(canvas.drawnParagraphs.length, 1);
 
-      final actual = await _rasterizeParagraph(canvas.drawnParagraphs[0].$1);
-      final expected = await _rasterizeStyled(
-        'A',
-        _rawTextStyle(
-          color: defaultFg,
-          decoration: TextDecoration.lineThrough,
-        ),
-      );
-      final wrong = await _rasterizeStyled(
-        'A',
-        _rawTextStyle(
-          color: defaultFg,
-          decoration: TextDecoration.lineThrough,
-          decorationColor: ulColor,
-        ),
-      );
-      expect(actual, expected);
-      expect(actual, isNot(wrong));
-    },
-  );
+    final actual = await _rasterizeParagraph(canvas.drawnParagraphs[0].$1);
+    final expected = await _rasterizeStyled(
+      'A',
+      _rawTextStyle(color: defaultFg, decoration: TextDecoration.lineThrough),
+    );
+    final wrong = await _rasterizeStyled(
+      'A',
+      _rawTextStyle(
+        color: defaultFg,
+        decoration: TextDecoration.lineThrough,
+        decorationColor: ulColor,
+      ),
+    );
+    expect(actual, expected);
+    expect(actual, isNot(wrong));
+  });
 
   test(
     'paints Kitty image placement at expected rect and ImageLayer z-order, and evicts on generation bump',
     () async {
       final rgba2x2 = Uint8List.fromList([
-        0xFF, 0x00, 0x00, 0xFF,
-        0x00, 0xFF, 0x00, 0xFF,
-        0x00, 0x00, 0xFF, 0xFF,
-        0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF,
+        0x00,
+        0x00,
+        0xFF,
+        0x00,
+        0xFF,
+        0x00,
+        0xFF,
+        0x00,
+        0x00,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
       ]);
 
       final imageLayer = TerminalImageLayer(
@@ -724,11 +725,7 @@ void main() {
       final row = _makeRow(
         viewportY: 0,
         cells: const ['A', 'B', 'C'],
-        widths: const [
-          CellWidth.narrow,
-          CellWidth.narrow,
-          CellWidth.narrow,
-        ],
+        widths: const [CellWidth.narrow, CellWidth.narrow, CellWidth.narrow],
       );
 
       // Single placement in belowText layer at cell (1, 0) + offset (3, 4),
@@ -776,16 +773,15 @@ void main() {
       expect(canvas1.drawnImageRects.length, 1);
       final (drawnImage1, src1, dst1) = canvas1.drawnImageRects.single;
       expect(src1, const Rect.fromLTWH(0, 0, 2, 2));
-      expect(
-        dst1,
-        Rect.fromLTWH(5 + cellW + 3, 7 + 4, 12, 10),
-      );
+      expect(dst1, Rect.fromLTWH(5 + cellW + 3, 7 + 4, 12, 10));
 
       // Verify ImageLayer.belowText z-order:
       // cell backgrounds (3 rects) -> image -> glyphs (3 paragraphs) -> cursor (1 rect).
       final bgHex = _kTheme.background.toARGB32().toRadixString(16);
       final cursorHex = _kTheme.cursor.toARGB32().toRadixString(16);
-      final imgIdx = canvas1.drawOrder.indexWhere((e) => e.startsWith('image:'));
+      final imgIdx = canvas1.drawOrder.indexWhere(
+        (e) => e.startsWith('image:'),
+      );
       final lastBgIdx = canvas1.drawOrder.lastIndexOf('rect:$bgHex');
       final firstParaIdx = canvas1.drawOrder.indexOf('paragraph');
       final cursorIdx = canvas1.drawOrder.indexOf('rect:$cursorHex');
@@ -826,16 +822,14 @@ void main() {
       expect(painted2, isTrue);
       expect(canvas2.drawnImageRects.length, 1);
       final (drawnImage2, _, _) = canvas2.drawnImageRects.single;
-      final imgIdx2 = canvas2.drawOrder.indexWhere((e) => e.startsWith('image:'));
+      final imgIdx2 = canvas2.drawOrder.indexWhere(
+        (e) => e.startsWith('image:'),
+      );
       final lastParaIdx2 = canvas2.drawOrder.lastIndexOf('paragraph');
       expect(imgIdx2, greaterThan(lastParaIdx2));
 
       // Removing placements on a generation bump evicts and disposes image 2.
-      final frame3 = _makeFrame(
-        painter,
-        [row],
-        imagePlacementsGeneration: 3,
-      );
+      final frame3 = _makeFrame(painter, [row], imagePlacementsGeneration: 3);
       final (canvas: canvas3, painted: painted3) = _paintFrame(painter, frame3);
       expect(painted3, isTrue);
       expect(canvas3.drawnImageRects, isEmpty);
@@ -988,10 +982,10 @@ void main() {
 
       expect(canvas.drawnImageRects.length, 2);
       // lowZ (z=2, offset x=2) must be painted before highZ (z=10, offset x=10).
-      expect(
-        canvas.drawnImageRects.map((entry) => entry.$3.left).toList(),
-        [2.0, 10.0],
-      );
+      expect(canvas.drawnImageRects.map((entry) => entry.$3.left).toList(), [
+        2.0,
+        10.0,
+      ]);
       final imageDraws = canvas.drawOrder
           .where((entry) => entry.startsWith('image:'))
           .toList();
@@ -1097,8 +1091,6 @@ void main() {
       final frame = _makeFrame(
         painter,
         [row],
-        widthPx: 40,
-        heightPx: 20,
         cursor: const RenderCursor(
           style: VtCursorStyle.block,
           isVisible: true,
@@ -1159,7 +1151,9 @@ void main() {
       final painter = TerminalPainter(theme: theme, textStyle: _kStyle);
       addTearDown(painter.dispose);
 
-      terminal.write(Uint8List.fromList('hello world\r\nsecond line'.codeUnits));
+      terminal.write(
+        Uint8List.fromList('hello world\r\nsecond line'.codeUnits),
+      );
       terminal.selection = terminal.selectRange(
         const GridPoint.viewport(6, 0),
         const GridPoint.viewport(10, 0),
@@ -1177,8 +1171,14 @@ void main() {
           .where((entry) => entry.$2.toARGB32() == selectionColor.toARGB32())
           .toList();
       expect(selRects.length, 1);
-      expect(selRects.single.$1.left, closeTo(6 * painter.cellSize.width, 0.01));
-      expect(selRects.single.$1.width, closeTo(5 * painter.cellSize.width, 0.01));
+      expect(
+        selRects.single.$1.left,
+        closeTo(6 * painter.cellSize.width, 0.01),
+      );
+      expect(
+        selRects.single.$1.width,
+        closeTo(5 * painter.cellSize.width, 0.01),
+      );
     },
   );
 
@@ -1287,11 +1287,7 @@ void main() {
         final row = _makeRow(
           viewportY: 0,
           cells: const ['\u2500', '\u2500', '\u2500'],
-          widths: const [
-            CellWidth.narrow,
-            CellWidth.narrow,
-            CellWidth.narrow,
-          ],
+          widths: const [CellWidth.narrow, CellWidth.narrow, CellWidth.narrow],
           foregrounds: const [darkLineGray, null, blueInk],
           backgrounds: const [null, null, null],
         );
@@ -1299,15 +1295,9 @@ void main() {
 
         final (:canvas, painted: _) = _paintFrame(painter, frame);
 
-        final actual0 = await _rasterizeParagraph(
-          canvas.drawnParagraphs[0].$1,
-        );
-        final actual1 = await _rasterizeParagraph(
-          canvas.drawnParagraphs[1].$1,
-        );
-        final actual2 = await _rasterizeParagraph(
-          canvas.drawnParagraphs[2].$1,
-        );
+        final actual0 = await _rasterizeParagraph(canvas.drawnParagraphs[0].$1);
+        final actual1 = await _rasterizeParagraph(canvas.drawnParagraphs[1].$1);
+        final actual2 = await _rasterizeParagraph(canvas.drawnParagraphs[2].$1);
 
         expect(
           actual0,
@@ -1381,86 +1371,94 @@ void main() {
       },
     );
 
-    test('minimumContrastRatio: 1 disables contrast adjustment and panel flip', () async {
-      const boxBg = Color(0xFF282C34);
-      const darkInk = Color(0xFF1F1F1F);
+    test(
+      'minimumContrastRatio: 1 disables contrast adjustment and panel flip',
+      () async {
+        const boxBg = Color(0xFF282C34);
+        const darkInk = Color(0xFF1F1F1F);
 
-      final painter = TerminalPainter(
-        theme: lightTheme,
-        textStyle: _kStyle,
-        minimumContrastRatio: 1.0,
-      );
-      addTearDown(painter.dispose);
+        final painter = TerminalPainter(
+          theme: lightTheme,
+          textStyle: _kStyle,
+          minimumContrastRatio: 1.0,
+        );
+        addTearDown(painter.dispose);
 
-      final row = _makeRow(
-        viewportY: 0,
-        cells: const ['A'],
-        widths: const [CellWidth.narrow],
-        foregrounds: const [darkInk],
-        backgrounds: const [boxBg],
-      );
-      final frame = _makeFrame(painter, [row], theme: lightTheme);
+        final row = _makeRow(
+          viewportY: 0,
+          cells: const ['A'],
+          widths: const [CellWidth.narrow],
+          foregrounds: const [darkInk],
+          backgrounds: const [boxBg],
+        );
+        final frame = _makeFrame(painter, [row], theme: lightTheme);
 
-      final (:canvas, painted: _) = _paintFrame(painter, frame);
-      // Neither panel flip nor contrast push occurred.
-      expect(canvas.drawnRects.single.$2.toARGB32(), boxBg.toARGB32());
+        final (:canvas, painted: _) = _paintFrame(painter, frame);
+        // Neither panel flip nor contrast push occurred.
+        expect(canvas.drawnRects.single.$2.toARGB32(), boxBg.toARGB32());
 
-      final actual = await _rasterizeParagraph(
-        canvas.drawnParagraphs.single.$1,
-      );
-      expect(
-        actual,
-        await _rasterizeStyled('A', _rawTextStyle(color: darkInk)),
-      );
+        final actual = await _rasterizeParagraph(
+          canvas.drawnParagraphs.single.$1,
+        );
+        expect(
+          actual,
+          await _rasterizeStyled('A', _rawTextStyle(color: darkInk)),
+        );
 
-      // Raising minimumContrastRatio via setter clears caches and enables
-      // panel flip + contrast adjustment.
-      painter.minimumContrastRatio = kDefaultMinimumContrastRatio;
-      final (canvas: canvas2, painted: _) = _paintFrame(painter, frame);
-      final expectedFlippedBg = flipPanel(boxBg, lightTheme.background)!;
-      expect(
-        canvas2.drawnRects.single.$2.toARGB32(),
-        expectedFlippedBg.toARGB32(),
-      );
-    });
+        // Raising minimumContrastRatio via setter clears caches and enables
+        // panel flip + contrast adjustment.
+        painter.minimumContrastRatio = kDefaultMinimumContrastRatio;
+        final (canvas: canvas2, painted: _) = _paintFrame(painter, frame);
+        final expectedFlippedBg = flipPanel(boxBg, lightTheme.background)!;
+        expect(
+          canvas2.drawnRects.single.$2.toARGB32(),
+          expectedFlippedBg.toARGB32(),
+        );
+      },
+    );
 
-    test('bounds contrast and line-flip caches under 24-bit truecolor churn', () {
-      final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
-      addTearDown(painter.dispose);
+    test(
+      'bounds contrast and line-flip caches under 24-bit truecolor churn',
+      () {
+        final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+        addTearDown(painter.dispose);
 
-      final recorder = PictureRecorder();
-      final canvas = RecordingCanvas(Canvas(recorder));
-      try {
-        // Paint more than maxColorCacheEntries unique (fg, bg) pairs with own
-        // background and unique box-drawing foreground colors.
-        const total = TerminalPainter.maxColorCacheEntries + 128;
-        for (var i = 0; i < total; i++) {
-          final color = Color(0xFF000000 | (i + 1));
-          final row = _makeRow(
-            viewportY: 0,
-            cells: const <String>['A', '─'],
-            widths: const <CellWidth>[CellWidth.narrow, CellWidth.narrow],
-            foregrounds: <Color?>[color, color],
-            backgrounds: const <Color?>[Color(0xFF202020), null],
-          );
-          final frame = _makeFrame(painter, <VtFrameRow>[row], theme: _kTheme);
-          painter.paint(canvas, frame, offset: Offset.zero, paintAll: true);
+        final recorder = PictureRecorder();
+        final canvas = RecordingCanvas(Canvas(recorder));
+        try {
+          // Paint more than maxColorCacheEntries unique (fg, bg) pairs with own
+          // background and unique box-drawing foreground colors.
+          const total = TerminalPainter.maxColorCacheEntries + 128;
+          for (var i = 0; i < total; i++) {
+            final color = Color(0xFF000000 | (i + 1));
+            final row = _makeRow(
+              viewportY: 0,
+              cells: const <String>['A', '─'],
+              widths: const <CellWidth>[CellWidth.narrow, CellWidth.narrow],
+              foregrounds: <Color?>[color, color],
+              backgrounds: const <Color?>[Color(0xFF202020), null],
+            );
+            final frame = _makeFrame(painter, <VtFrameRow>[
+              row,
+            ], theme: _kTheme);
+            painter.paint(canvas, frame, offset: Offset.zero, paintAll: true);
+          }
+        } finally {
+          recorder.endRecording().dispose();
         }
-      } finally {
-        recorder.endRecording().dispose();
-      }
 
-      expect(
-        painter.contrastCacheLength,
-        lessThanOrEqualTo(TerminalPainter.maxColorCacheEntries),
-      );
-      expect(
-        painter.lineFlipCacheLength,
-        lessThanOrEqualTo(TerminalPainter.maxColorCacheEntries),
-      );
-      expect(painter.contrastCacheLength, greaterThan(0));
-      expect(painter.lineFlipCacheLength, greaterThan(0));
-    });
+        expect(
+          painter.contrastCacheLength,
+          lessThanOrEqualTo(TerminalPainter.maxColorCacheEntries),
+        );
+        expect(
+          painter.lineFlipCacheLength,
+          lessThanOrEqualTo(TerminalPainter.maxColorCacheEntries),
+        );
+        expect(painter.contrastCacheLength, greaterThan(0));
+        expect(painter.lineFlipCacheLength, greaterThan(0));
+      },
+    );
 
     test('paragraph cache distinguishes cells by value-typed record keys', () {
       final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
@@ -1505,5 +1503,367 @@ void main() {
         recorder.endRecording().dispose();
       }
     });
+  });
+
+  group('Kitty graphics HiDPI scaling', () {
+    test(
+      'destinationRectFor defaults to 1.0 scale, applies explicit scaleX/scaleY, and leaves sourceRectFor unscaled',
+      () {
+        final placement = _placement(
+          imageId: 1,
+          layer: ImageLayer.aboveText,
+          z: 0,
+          viewportCol: 3,
+          viewportRow: 2,
+          gridCols: 4,
+          gridRows: 2,
+          cellOffsetX: 6,
+          cellOffsetY: 9,
+          pixelWidth: 80,
+          pixelHeight: 60,
+          sourceX: 12,
+          sourceY: 18,
+          sourceWidth: 128,
+          sourceHeight: 96,
+        );
+        const cellSize = Size(10, 20);
+        const offset = Offset(5, 7);
+
+        expect(
+          TerminalImageLayer.destinationRectFor(
+            placement,
+            cellSize: cellSize,
+            offset: offset,
+          ),
+          const Rect.fromLTWH(5 + 30 + 6, 7 + 40 + 9, 80, 60),
+        );
+
+        expect(
+          TerminalImageLayer.destinationRectFor(
+            placement,
+            cellSize: cellSize,
+            offset: offset,
+            scaleX: 0.5,
+            scaleY: 1 / 3,
+          ),
+          const Rect.fromLTWH(5 + 30 + 3, 7 + 40 + 3, 40, 20),
+        );
+
+        // sourceRectFor stays strictly in decoded ui.Image source texels.
+        expect(
+          TerminalImageLayer.sourceRectFor(placement),
+          const Rect.fromLTWH(12, 18, 128, 96),
+        );
+      },
+    );
+
+    test(
+      'paintLayer preserves 1x behavior and scales 2x and 3x HiDPI placements to exact logical cell bounds',
+      () async {
+        final rgba4x4 = Uint8List(4 * 4 * 4)..fillRange(0, 4 * 4 * 4, 0xFF);
+        final imageLayer = TerminalImageLayer(
+          pixelResolver: (_) => VtImagePixels(
+            bytes: rgba4x4,
+            width: 4,
+            height: 4,
+            format: KittyImageFormat.rgba,
+          ),
+        );
+        addTearDown(imageLayer.dispose);
+
+        final painter = TerminalPainter(
+          theme: _kTheme,
+          textStyle: _kStyle,
+          imageLayer: imageLayer,
+        );
+        addTearDown(painter.dispose);
+
+        const cols = 10;
+        const rows = 4;
+        const imgCols = 4;
+        const imgRows = 2;
+        const viewportCol = 2;
+        const viewportRow = 1;
+        const offset = Offset(11, 13);
+        final cell = painter.cellSize;
+
+        final viewportRows = [
+          for (var y = 0; y < rows; y++)
+            _makeRow(
+              viewportY: y,
+              cells: List<String>.filled(cols, 'a'),
+              widths: List<CellWidth>.filled(cols, CellWidth.narrow),
+            ),
+        ];
+
+        for (final dpr in [1.0, 2.0, 3.0]) {
+          final cellWidthPx = (cell.width * dpr).round();
+          final cellHeightPx = (cell.height * dpr).round();
+          final frameWidthPx = (cols * cellWidthPx).toDouble();
+          final frameHeightPx = (rows * cellHeightPx).toDouble();
+          final expectedScaleX = (cols * cell.width) / frameWidthPx;
+          final expectedScaleY = (rows * cell.height) / frameHeightPx;
+          const cellOffsetX = 6;
+          const cellOffsetY = 9;
+
+          final placement = _placement(
+            imageId: 42,
+            layer: ImageLayer.aboveText,
+            z: 1,
+            viewportCol: viewportCol,
+            viewportRow: viewportRow,
+            gridCols: imgCols,
+            gridRows: imgRows,
+            cellOffsetX: cellOffsetX,
+            cellOffsetY: cellOffsetY,
+            pixelWidth: imgCols * cellWidthPx,
+            pixelHeight: imgRows * cellHeightPx,
+            sourceX: 1,
+            sourceY: 1,
+            sourceWidth: 3,
+            sourceHeight: 2,
+          );
+
+          final frame = _makeFrame(
+            painter,
+            viewportRows,
+            cols: cols,
+            widthPx: frameWidthPx,
+            heightPx: frameHeightPx,
+            imagePlacements: [placement],
+            imagePlacementsGeneration: dpr.toInt(),
+          );
+
+          await imageLayer.prime(frame);
+          final (:canvas, :painted) = _paintFrame(
+            painter,
+            frame,
+            offset: offset,
+            paintAll: true,
+          );
+          expect(painted, isTrue);
+          expect(canvas.drawnImageRects.length, 1);
+
+          final (_, src, dst) = canvas.drawnImageRects.single;
+          // Source rect stays unscaled in decoded ui.Image texels.
+          expect(src, const Rect.fromLTWH(1, 1, 3, 2));
+          // Destination rect matches exact logical cell dimensions and scaled offsets.
+          expect(
+            dst.left,
+            closeTo(
+              offset.dx +
+                  viewportCol * cell.width +
+                  cellOffsetX * expectedScaleX,
+              1e-6,
+            ),
+            reason: 'dpr=$dpr left',
+          );
+          expect(
+            dst.top,
+            closeTo(
+              offset.dy +
+                  viewportRow * cell.height +
+                  cellOffsetY * expectedScaleY,
+              1e-6,
+            ),
+            reason: 'dpr=$dpr top',
+          );
+          expect(
+            dst.width,
+            closeTo(imgCols * cell.width, 1e-6),
+            reason: 'dpr=$dpr width',
+          );
+          expect(
+            dst.height,
+            closeTo(imgRows * cell.height, 1e-6),
+            reason: 'dpr=$dpr height',
+          );
+        }
+      },
+    );
+
+    test(
+      'paintLayer cancels fractional DPR integer cell-rounding error (e.g. 8.4x17.3 at 2.625x)',
+      () async {
+        final rgba8x6 = Uint8List(8 * 6 * 4)..fillRange(0, 8 * 6 * 4, 0xFF);
+        final imageLayer = TerminalImageLayer(
+          pixelResolver: (_) => VtImagePixels(
+            bytes: rgba8x6,
+            width: 8,
+            height: 6,
+            format: KittyImageFormat.rgba,
+          ),
+        );
+        addTearDown(imageLayer.dispose);
+
+        const cellSize = Size(8.4, 17.3);
+        const dpr = 2.625;
+        const cols = 80;
+        const rows = 24;
+        final cellWidthPx = (cellSize.width * dpr)
+            .round(); // 22 (22.05 rounded)
+        final cellHeightPx = (cellSize.height * dpr)
+            .round(); // 45 (45.4125 rounded)
+
+        const imgCols = 12;
+        const imgRows = 5;
+        const viewportCol = 10;
+        const viewportRow = 3;
+        const cellOffsetX = 7;
+        const cellOffsetY = 11;
+        const offset = Offset(4.5, 6.25);
+
+        final placement = _placement(
+          imageId: 7,
+          layer: ImageLayer.belowText,
+          z: -1,
+          viewportCol: viewportCol,
+          viewportRow: viewportRow,
+          gridCols: imgCols,
+          gridRows: imgRows,
+          cellOffsetX: cellOffsetX,
+          cellOffsetY: cellOffsetY,
+          pixelWidth: imgCols * cellWidthPx,
+          pixelHeight: imgRows * cellHeightPx,
+          sourceX: 2,
+          sourceY: 1,
+          sourceWidth: 6,
+          sourceHeight: 5,
+        );
+
+        final frame = VtFrame(
+          cols: cols,
+          rows: rows,
+          widthPx: (cols * cellWidthPx).toDouble(),
+          heightPx: (rows * cellHeightPx).toDouble(),
+          viewportRows: const [],
+          cursor: null,
+          defaultForeground: _kTheme.foreground,
+          defaultBackground: _kTheme.background,
+          dirty: RenderDirtyState.full,
+          dirtyRowIndices: const [],
+          imagePlacements: [placement],
+          imagePlacementsGeneration: 1,
+        );
+
+        await imageLayer.prime(frame);
+
+        final recorder = PictureRecorder();
+        final canvas = RecordingCanvas(Canvas(recorder));
+        try {
+          imageLayer.paintLayer(
+            canvas,
+            frame,
+            ImageLayer.belowText,
+            cellSize: cellSize,
+            offset: offset,
+          );
+        } finally {
+          recorder.endRecording().dispose();
+        }
+
+        expect(canvas.drawnImageRects.length, 1);
+        final (_, src, dst) = canvas.drawnImageRects.single;
+        final expectedScaleX = cellSize.width / cellWidthPx;
+        final expectedScaleY = cellSize.height / cellHeightPx;
+
+        expect(src, const Rect.fromLTWH(2, 1, 6, 5));
+        expect(
+          dst.left,
+          closeTo(
+            offset.dx +
+                viewportCol * cellSize.width +
+                cellOffsetX * expectedScaleX,
+            1e-9,
+          ),
+        );
+        expect(
+          dst.top,
+          closeTo(
+            offset.dy +
+                viewportRow * cellSize.height +
+                cellOffsetY * expectedScaleY,
+            1e-9,
+          ),
+        );
+        expect(dst.width, closeTo(imgCols * cellSize.width, 1e-9));
+        expect(dst.height, closeTo(imgRows * cellSize.height, 1e-9));
+      },
+    );
+
+    test(
+      'paintLayer falls back to 1.0 scale without NaN/Infinity when frame widthPx/heightPx is zero or invalid',
+      () async {
+        final rgba2x2 = Uint8List(2 * 2 * 4)..fillRange(0, 2 * 2 * 4, 0xFF);
+        final imageLayer = TerminalImageLayer(
+          pixelResolver: (_) => VtImagePixels(
+            bytes: rgba2x2,
+            width: 2,
+            height: 2,
+            format: KittyImageFormat.rgba,
+          ),
+        );
+        addTearDown(imageLayer.dispose);
+
+        const cellSize = Size(10, 20);
+        final placement = _placement(
+          imageId: 9,
+          layer: ImageLayer.aboveText,
+          z: 0,
+          viewportCol: 1,
+          viewportRow: 2,
+          cellOffsetX: 3,
+          cellOffsetY: 4,
+          pixelWidth: 24,
+          pixelHeight: 16,
+          sourceWidth: 2,
+          sourceHeight: 2,
+        );
+
+        for (final dims in const [
+          (0.0, 0.0),
+          (-10.0, -20.0),
+          (double.nan, double.infinity),
+        ]) {
+          final frame = VtFrame(
+            cols: 10,
+            rows: 5,
+            widthPx: dims.$1,
+            heightPx: dims.$2,
+            viewportRows: const [],
+            cursor: null,
+            defaultForeground: _kTheme.foreground,
+            defaultBackground: _kTheme.background,
+            dirty: RenderDirtyState.full,
+            dirtyRowIndices: const [],
+            imagePlacements: [placement],
+            imagePlacementsGeneration: 1,
+          );
+
+          await imageLayer.prime(frame);
+
+          final recorder = PictureRecorder();
+          final canvas = RecordingCanvas(Canvas(recorder));
+          try {
+            imageLayer.paintLayer(
+              canvas,
+              frame,
+              ImageLayer.aboveText,
+              cellSize: cellSize,
+            );
+          } finally {
+            recorder.endRecording().dispose();
+          }
+
+          expect(canvas.drawnImageRects.length, 1);
+          final (_, _, dst) = canvas.drawnImageRects.single;
+          expect(dst.left.isFinite, isTrue);
+          expect(dst.top.isFinite, isTrue);
+          expect(dst.width.isFinite, isTrue);
+          expect(dst.height.isFinite, isTrue);
+          expect(dst, const Rect.fromLTWH(10 + 3, 40 + 4, 24, 16));
+        }
+      },
+    );
   });
 }
