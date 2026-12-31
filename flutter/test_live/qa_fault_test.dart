@@ -19,6 +19,49 @@ const qaFaultScenarios = <String>[
   'chaos',
 ];
 
+/// Waits for an L1 drop (either an abrupt `stream_error` that schedules
+/// automatic L2 reconnect via `isReconnecting`, or a clean `stream_closed`
+/// parked at `disconnected` that resumes on user intent) and then waits for
+/// the L2 reconnect to settle (connected with live ctrl state and tabs, or
+/// terminally failed once auto-reconnect is no longer in flight).
+Future<void> _waitForL2Reconnect(
+  QaSessionHarness harness, {
+  required String after,
+}) async {
+  final session = harness.session;
+  await qaWaitUntil(
+    () =>
+        session.status == TerminalConnectionStatus.disconnected ||
+        session.status == TerminalConnectionStatus.failed ||
+        (harness.disconnectCount >= 1 &&
+            session.isConnected &&
+            !session.isCtrlDegraded &&
+            session.tabs.isNotEmpty),
+    timeout: const Duration(seconds: 35),
+    description: 'L1 disconnect after $after',
+  );
+  if (session.status == TerminalConnectionStatus.disconnected &&
+      !session.isReconnecting) {
+    expect(
+      session.reconnectOnUserIntent(),
+      isTrue,
+      reason: 'user-intent L2 reconnect must start from disconnected',
+    );
+  }
+
+  await qaWaitUntil(
+    () =>
+        !session.isReconnecting &&
+        (session.status == TerminalConnectionStatus.failed ||
+            (harness.disconnectCount >= 1 &&
+                session.isConnected &&
+                !session.isCtrlDegraded &&
+                session.tabs.isNotEmpty)),
+    timeout: const Duration(seconds: 35),
+    description: 'L2 reconnect after $after',
+  );
+}
+
 void main() {
   qaMain(
     <String, Future<void> Function(QaEnv env)>{
@@ -949,38 +992,7 @@ void main() {
           );
           await qaPostFaultJson(env.faultCtrlUrl, '/node/restart');
 
-          // Clean L1 termination (stream_closed) parks at disconnected without
-          // waking a sleeping node in the background; user intent triggers L2
-          // reconnect (PR #1232).
-          await qaWaitUntil(
-            () =>
-                session.status == TerminalConnectionStatus.disconnected ||
-                session.status == TerminalConnectionStatus.failed ||
-                (harness.disconnectCount >= 1 &&
-                    session.isConnected &&
-                    !session.isCtrlDegraded &&
-                    session.tabs.isNotEmpty),
-            timeout: const Duration(seconds: 35),
-            description: 'L1 disconnect after /node/restart',
-          );
-          if (session.status == TerminalConnectionStatus.disconnected) {
-            expect(
-              session.reconnectOnUserIntent(),
-              isTrue,
-              reason: 'user-intent L2 reconnect must start from disconnected',
-            );
-          }
-
-          await qaWaitUntil(
-            () =>
-                session.status == TerminalConnectionStatus.failed ||
-                (harness.disconnectCount >= 1 &&
-                    session.isConnected &&
-                    !session.isCtrlDegraded &&
-                    session.tabs.isNotEmpty),
-            timeout: const Duration(seconds: 35),
-            description: 'L2 reconnect after /node/restart',
-          );
+          await _waitForL2Reconnect(harness, after: '/node/restart');
 
           expect(harness.disconnectCount, greaterThanOrEqualTo(1));
           expect(session.isConnected, isTrue);
@@ -1044,35 +1056,7 @@ void main() {
           );
           await qaPostFaultJson(env.faultCtrlUrl, '/node/restart');
 
-          await qaWaitUntil(
-            () =>
-                session.status == TerminalConnectionStatus.disconnected ||
-                session.status == TerminalConnectionStatus.failed ||
-                (harness.disconnectCount >= 1 &&
-                    session.isConnected &&
-                    !session.isCtrlDegraded &&
-                    session.tabs.isNotEmpty),
-            timeout: const Duration(seconds: 35),
-            description: 'L1 disconnect after /node/restart',
-          );
-          if (session.status == TerminalConnectionStatus.disconnected) {
-            expect(
-              session.reconnectOnUserIntent(),
-              isTrue,
-              reason: 'user-intent L2 reconnect must start from disconnected',
-            );
-          }
-
-          await qaWaitUntil(
-            () =>
-                session.status == TerminalConnectionStatus.failed ||
-                (harness.disconnectCount >= 1 &&
-                    session.isConnected &&
-                    !session.isCtrlDegraded &&
-                    session.tabs.isNotEmpty),
-            timeout: const Duration(seconds: 35),
-            description: 'L2 reconnect after /node/restart',
-          );
+          await _waitForL2Reconnect(harness, after: '/node/restart');
           expect(harness.disconnectCount, greaterThanOrEqualTo(1));
           expect(session.isConnected, isTrue);
           expect(session.status, isNot(TerminalConnectionStatus.failed));
@@ -1302,36 +1286,7 @@ void main() {
               <String, Object?>{'profile': baseProfile},
             );
 
-            await qaWaitUntil(
-              () =>
-                  session.status == TerminalConnectionStatus.disconnected ||
-                  session.status == TerminalConnectionStatus.failed ||
-                  (harness.disconnectCount >= 1 &&
-                      session.isConnected &&
-                      !session.isCtrlDegraded &&
-                      session.tabs.isNotEmpty),
-              timeout: const Duration(seconds: 35),
-              description: 'L1 disconnect after GraceTTL expiry',
-            );
-            if (session.status == TerminalConnectionStatus.disconnected) {
-              expect(
-                session.reconnectOnUserIntent(),
-                isTrue,
-                reason:
-                    'user-intent L2 reconnect must start from disconnected',
-              );
-            }
-
-            await qaWaitUntil(
-              () =>
-                  session.status == TerminalConnectionStatus.failed ||
-                  (harness.disconnectCount >= 1 &&
-                      session.isConnected &&
-                      !session.isCtrlDegraded &&
-                      session.tabs.isNotEmpty),
-              timeout: const Duration(seconds: 35),
-              description: 'L2 reconnect after GraceTTL expiry',
-            );
+            await _waitForL2Reconnect(harness, after: 'GraceTTL expiry');
 
             expect(harness.disconnectCount, greaterThanOrEqualTo(1));
             expect(session.isConnected, isTrue);
