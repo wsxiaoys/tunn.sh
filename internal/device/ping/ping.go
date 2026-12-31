@@ -219,7 +219,6 @@ func newPinger(cfg PingConfig) (*pinger, error) {
 			NetMonitor:      netMon,
 			Disable0RTT:     !env.Bool("TUNN_0RTT", true),
 			DisableNATCache: !env.Bool("TUNN_NAT_CACHE", true),
-			ListenUDP:       device.ListenUDPWithControl(cfg.SocketControl),
 			SocketControl:   cfg.SocketControl,
 			NewSocket:       cfg.NewSocket,
 			HasPublicV6:     cfg.HasPublicV6,

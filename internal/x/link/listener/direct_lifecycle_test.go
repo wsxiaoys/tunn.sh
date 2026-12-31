@@ -476,3 +476,63 @@ func TestFormatSSHAuthorizedEd25519Guard(t *testing.T) {
 		t.Fatalf("round-trip key mismatch")
 	}
 }
+
+type fakeBufTrackingPacketConn struct {
+	addr          *net.UDPAddr
+	setReadCalls  int
+	setWriteCalls int
+}
+
+func (f *fakeBufTrackingPacketConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, io.EOF }
+func (f *fakeBufTrackingPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return len(p), nil
+}
+func (f *fakeBufTrackingPacketConn) Close() error                     { return nil }
+func (f *fakeBufTrackingPacketConn) LocalAddr() net.Addr              { return f.addr }
+func (f *fakeBufTrackingPacketConn) SetDeadline(time.Time) error      { return nil }
+func (f *fakeBufTrackingPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (f *fakeBufTrackingPacketConn) SetWriteDeadline(time.Time) error { return nil }
+func (f *fakeBufTrackingPacketConn) SetReadBuffer(int) error          { f.setReadCalls++; return nil }
+func (f *fakeBufTrackingPacketConn) SetWriteBuffer(int) error         { f.setWriteCalls++; return nil }
+
+func TestBindUDPPortTuning(t *testing.T) {
+	t.Parallel()
+
+	t.Run("default nil ListenUDP tunes socket", func(t *testing.T) {
+		t.Parallel()
+		var tunedPC net.PacketConn
+		var tuneCalls int
+		pc, port, err := bindUDPPortWith(0, nil, func(c net.PacketConn) (int, int) {
+			tunedPC = c
+			tuneCalls++
+			return 1, 1
+		})
+		if err != nil {
+			t.Fatalf("bindUDPPortWith(0, nil): %v", err)
+		}
+		defer pc.Close()
+		if port <= 0 {
+			t.Fatalf("port = %d, want > 0", port)
+		}
+		if tuneCalls != 1 || tunedPC != pc {
+			t.Fatalf("tune called %d times with %v, want 1 call with bound conn %v", tuneCalls, tunedPC, pc)
+		}
+	})
+
+	t.Run("custom ListenUDP is left untouched", func(t *testing.T) {
+		t.Parallel()
+		fake := &fakeBufTrackingPacketConn{addr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4242}}
+		pc, port, err := bindUDPPort(0, func(network, address string) (net.PacketConn, error) {
+			return fake, nil
+		})
+		if err != nil {
+			t.Fatalf("bindUDPPort(0, custom): %v", err)
+		}
+		if pc != fake || port != 4242 {
+			t.Fatalf("got (%v, %d), want (%v, 4242)", pc, port, fake)
+		}
+		if fake.setReadCalls != 0 || fake.setWriteCalls != 0 {
+			t.Fatalf("custom ListenUDP socket was tuned: SetReadBuffer=%d SetWriteBuffer=%d, want 0/0", fake.setReadCalls, fake.setWriteCalls)
+		}
+	})
+}
