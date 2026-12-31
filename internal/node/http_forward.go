@@ -35,7 +35,7 @@ func (s *innerServer) forwardConn(ch ssh.Channel, c net.Conn, host string, port 
 
 // serveHTTPForward proxies HTTP/1.x traffic arriving on ch (with peeked bytes
 // in br) to the loopback target (reusing the already-dialed c for the first
-// backend connection). Every request has incoming X-Tunn-* headers stripped,
+// backend connection). Every request has incoming X-Tunn-* headers and trailers stripped,
 // verified caller identity headers injected, and Host preserved untouched.
 func (s *innerServer) serveHTTPForward(ch ssh.Channel, br *bufio.Reader, c net.Conn, host string, port int, fp string) {
 	cc := newChannelConn(ch, br)
@@ -83,11 +83,7 @@ func (s *innerServer) serveHTTPForward(ch ssh.Channel, br *bufio.Reader, c net.C
 			pr.Out.URL.Host = targetHost
 			pr.Out.Host = pr.In.Host
 
-			for k := range pr.Out.Header {
-				if strings.HasPrefix(strings.ToLower(k), "x-tunn-") {
-					delete(pr.Out.Header, k)
-				}
-			}
+			httprewrite.StripXTunn(pr.Out)
 
 			name, room, key := s.callerIdentity(fp)
 			if key != "" {

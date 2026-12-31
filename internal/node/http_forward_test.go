@@ -813,3 +813,99 @@ func TestForwardHTTPIPv6Loopback(t *testing.T) {
 		assertIdentityHeaders(t, host, capReq.Header, fp, "workstation-a", "amber-fox-42")
 	}
 }
+
+func TestForwardHTTPStripsXTunnTrailers(t *testing.T) {
+	t.Parallel()
+
+	type observed struct {
+		body            string
+		header          http.Header
+		leakedTrailers  []string
+		safeTrailerSeen bool
+	}
+	obsCh := make(chan observed, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		var leaked []string
+		for k := range r.Trailer {
+			if strings.HasPrefix(strings.ToLower(k), "x-tunn-") {
+				leaked = append(leaked, k)
+			}
+		}
+		for _, v := range r.Header.Values("Trailer") {
+			if strings.Contains(strings.ToLower(v), "x-tunn-") {
+				leaked = append(leaked, "Trailer:"+v)
+			}
+		}
+		_, safeOK := r.Trailer["X-Safe-Trailer"]
+		obsCh <- observed{
+			body:            string(bodyBytes),
+			header:          r.Header.Clone(),
+			leakedTrailers:  leaked,
+			safeTrailerSeen: safeOK,
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(backend.Close)
+	port := backend.Listener.Addr().(*net.TCPAddr).Port
+
+	_, cl, _, fp := newIdentityForwardTestEnv(t, proto.PeerIdentity{
+		Node: "workstation-a",
+	}, "amber-fox-42")
+
+	conn, err := cl.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatalf("dial forwarded port: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	rawReq := "POST /upload HTTP/1.1\r\n" +
+		"Host: workstation-a.tunn:8765\r\n" +
+		"Transfer-Encoding: chunked\r\n" +
+		"Trailer: X-Tunn-Key, X-Tunn-Name, X-Tunn-Room, x-tunn-extra, X-Safe-Trailer\r\n" +
+		"X-Tunn-Foo: spoofed-header\r\n" +
+		"Connection: close\r\n" +
+		"\r\n" +
+		"5\r\nhello\r\n" +
+		"0\r\n" +
+		"X-Tunn-Key: SHA256:spoofed-trailer\r\n" +
+		"X-Tunn-Name: spoofed-name\r\n" +
+		"X-Tunn-Room: spoofed-room\r\n" +
+		"x-tunn-extra: sneaky\r\n" +
+		"X-Safe-Trailer: benign-value\r\n" +
+		"\r\n"
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		t.Fatalf("write raw chunked request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	select {
+	case obs := <-obsCh:
+		if obs.body != "hello" {
+			t.Fatalf("backend body = %q, want hello", obs.body)
+		}
+		assertIdentityHeaders(t, "chunked-trailer", obs.header, fp, "workstation-a", "amber-fox-42")
+		assertNoExtraXTunnHeaders(t, "chunked-trailer", obs.header)
+		if len(obs.leakedTrailers) != 0 {
+			t.Fatalf("backend saw spoofed X-Tunn-* trailers: %v", obs.leakedTrailers)
+		}
+		if !obs.safeTrailerSeen {
+			t.Fatal("expected non-X-Tunn trailer X-Safe-Trailer to be preserved")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for backend to observe chunked request")
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/expose"
+	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/metrics"
 )
@@ -32,17 +33,6 @@ var errExposeRemoteNotFound = errors.New("expose: remote route not found")
 
 func normalizeExposeDomain(raw string) string {
 	return strings.Trim(strings.ToLower(strings.TrimSpace(raw)), ".")
-}
-
-// stripXTunnHeaders deletes every header key starting with "x-tunn-"
-// (case-insensitive) so public HTTP callers can never spoof caller identity
-// headers (X-Tunn-Key, X-Tunn-Name, X-Tunn-Room, etc.).
-func stripXTunnHeaders(h http.Header) {
-	for k := range h {
-		if len(k) >= 7 && strings.EqualFold(k[:7], "x-tunn-") {
-			delete(h, k)
-		}
-	}
 }
 
 func (s *Server) serveExpose(w http.ResponseWriter, r *http.Request, label string) {
@@ -133,8 +123,7 @@ func serveLocalExpose(
 	if rt.Transport == nil {
 		if rt.Handler != nil {
 			out := r.Clone(r.Context())
-			stripXTunnHeaders(out.Header)
-			stripXTunnHeaders(out.Trailer)
+			httprewrite.StripXTunn(out)
 			origHost := r.Host
 			if rcfg.PreserveHost {
 				out.Host = origHost
@@ -154,8 +143,7 @@ func serveLocalExpose(
 		Transport:     rt.Transport,
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			stripXTunnHeaders(pr.Out.Header)
-			stripXTunnHeaders(pr.Out.Trailer)
+			httprewrite.StripXTunn(pr.Out)
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "localhost"
 			if rcfg.PreserveHost {
@@ -233,8 +221,7 @@ func (s *Server) serveRemoteExpose(w http.ResponseWriter, r *http.Request, label
 		Transport:     tr,
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			stripXTunnHeaders(pr.Out.Header)
-			stripXTunnHeaders(pr.Out.Trailer)
+			httprewrite.StripXTunn(pr.Out)
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "interedge"
 			// Preserve the original public Host so the holding edge can apply
