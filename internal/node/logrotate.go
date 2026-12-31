@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 )
 
 // DefaultMaxLogBytes bounds $state/daemon.log. Two install shapes hand the node
@@ -16,6 +17,20 @@ import (
 // without a cap the file grows until the disk fills. A systemd --user install
 // does not need this: journald owns the unit's output and rotates it itself.
 const DefaultMaxLogBytes int64 = 5 << 20 // 5 MiB
+
+const (
+	// Exponential backoff after a failed rotation (Sync, copyFile, or Truncate)
+	// so a locked or read-only log/backup file never triggers a per-write
+	// full-file copy + fsync storm.
+	rotateRetryInitial = time.Second
+	rotateRetryMax     = 30 * time.Second
+
+	// Periodic l.f.Stat() refresh cadence so external writers sharing
+	// daemon.log (os.Stderr, quic-go, panic traces) cannot grow it unboundedly
+	// past maxBytes without triggering rotation.
+	statRefreshWrites   = 64
+	statRefreshInterval = 5 * time.Second
+)
 
 // Test seams, overridden in logrotate_test.go.
 var (
@@ -45,6 +60,9 @@ func backupPath(path string) string { return path + ".1" }
 // This one renames, because it runs before the node opens the log and so has
 // the file to itself. The running-daemon case cannot rename — see RotatingLog.
 func RotateLogIfNeeded(path string, maxBytes int64) error {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxLogBytes
+	}
 	fi, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -55,7 +73,7 @@ func RotateLogIfNeeded(path string, maxBytes int64) error {
 	if fi.Size() < maxBytes {
 		return nil
 	}
-	return os.Rename(path, backupPath(path))
+	return rotateLogFile(path, backupPath(path))
 }
 
 // RotatingLog is a size-bounded log file: writes append to path until the file
@@ -80,17 +98,41 @@ type RotatingLog struct {
 	maxBytes int64
 	f        *os.File
 	size     int64
+
+	rotateBackoff     time.Duration
+	nextRotateAttempt time.Time
+
+	writesSinceStat int
+	lastStatAt      time.Time
+
+	// now returns the current time; defaults to time.Now and is injectable in tests.
+	now func() time.Time
 }
 
 // OpenRotatingLog opens path for appending and returns a writer that keeps it
-// under maxBytes. Whatever the file already holds counts toward the bound: a
-// writer that inherits an oversized file rotates it on its first write.
+// under maxBytes (defaulting to DefaultMaxLogBytes when maxBytes <= 0).
+// Whatever the file already holds counts toward the bound: a writer that
+// inherits an oversized file rotates it on its first write.
 func OpenRotatingLog(path string, maxBytes int64) (*RotatingLog, error) {
-	l := &RotatingLog{path: path, maxBytes: maxBytes}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxLogBytes
+	}
+	l := &RotatingLog{
+		path:     path,
+		maxBytes: maxBytes,
+		now:      time.Now,
+	}
 	if err := l.reopenLocked(); err != nil {
 		return nil, err
 	}
 	return l, nil
+}
+
+func (l *RotatingLog) nowTime() time.Time {
+	if l.now != nil {
+		return l.now()
+	}
+	return time.Now()
 }
 
 // Write appends p, rotating first when p would push the file past maxBytes. A
@@ -104,12 +146,30 @@ func (l *RotatingLog) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
+	now := l.nowTime()
+	l.refreshSizeLocked(now)
 	if l.size > 0 && l.size+int64(len(p)) > l.maxBytes {
-		l.rotateLocked()
+		if l.nextRotateAttempt.IsZero() || !now.Before(l.nextRotateAttempt) {
+			l.rotateLocked(now)
+		}
 	}
 	n, err := l.f.Write(p)
 	l.size += int64(n)
+	l.writesSinceStat++
 	return n, err
+}
+
+// refreshSizeLocked periodically re-stats the open file so external writers
+// sharing daemon.log (e.g. os.Stderr / quic-go) are accounted for in l.size.
+func (l *RotatingLog) refreshSizeLocked(now time.Time) {
+	if l.writesSinceStat < statRefreshWrites && now.Sub(l.lastStatAt) < statRefreshInterval {
+		return
+	}
+	l.writesSinceStat = 0
+	l.lastStatAt = now
+	if fi, err := l.f.Stat(); err == nil {
+		l.size = fi.Size()
+	}
 }
 
 // Close closes the underlying file. Writing after Close reopens it, so the
@@ -129,16 +189,34 @@ func (l *RotatingLog) Close() error {
 // rotateLocked copies the log's current contents aside and empties it, so the
 // next write starts a fresh generation. The caller holds the mutex.
 //
-// Rotation is best effort: a state dir with no room for the copy, or a
-// read-only one, leaves the log growing for now. That is the right trade —
-// reporting the failure here would drop the caller's log line, and a daemon
-// going silent is worse than the cap being late.
-func (l *RotatingLog) rotateLocked() {
-	if err := l.f.Sync(); err != nil {
+// Rotation is best effort and fail-open: a state dir with no room for the copy,
+// or a locked/read-only file, leaves the log growing for now while backing off
+// exponentially (1s -> 30s) so retries never cause an O(N^2) rewrite/fsync
+// storm. Reporting the failure here would drop the caller's log line, and a
+// daemon going silent is worse than the cap being late.
+func (l *RotatingLog) rotateLocked(now time.Time) {
+	if err := l.doRotateLocked(); err != nil {
+		if l.rotateBackoff <= 0 {
+			l.rotateBackoff = rotateRetryInitial
+		} else {
+			l.rotateBackoff = min(l.rotateBackoff*2, rotateRetryMax)
+		}
+		l.nextRotateAttempt = now.Add(l.rotateBackoff)
 		return
 	}
+	l.size = 0
+	l.writesSinceStat = 0
+	l.lastStatAt = now
+	l.rotateBackoff = 0
+	l.nextRotateAttempt = time.Time{}
+}
+
+func (l *RotatingLog) doRotateLocked() error {
+	if err := l.f.Sync(); err != nil {
+		return err
+	}
 	if err := copyFile(l.path, backupPath(l.path)); err != nil {
-		return
+		return err
 	}
 	// O_APPEND seeks to the end on every write, so an emptied file is a fresh
 	// one: no seek is needed and the handle stays valid for every writer that
@@ -148,12 +226,12 @@ func (l *RotatingLog) rotateLocked() {
 	// to truncate the same file in place while keeping open append handles valid.
 	if runtime.GOOS == "windows" {
 		if err := os.Truncate(l.path, 0); err != nil {
-			return
+			return err
 		}
 	} else if err := l.f.Truncate(0); err != nil {
-		return
+		return err
 	}
-	l.size = 0
+	return nil
 }
 
 // reopenLocked opens path and counts what is already in it, so the writer knows
@@ -169,6 +247,8 @@ func (l *RotatingLog) reopenLocked() error {
 		return err
 	}
 	l.f, l.size = f, fi.Size()
+	l.writesSinceStat = 0
+	l.lastStatAt = l.nowTime()
 	return nil
 }
 
@@ -178,29 +258,42 @@ func openLogAppend(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 }
 
-// copyFile replaces dst with a copy of src's current contents, read through its
-// own handle so the writer's append handle is left alone. The copy is flushed
-// before it returns, so a rotation never leaves an emptied live log next to a
-// half-written backup.
+// copyFile replaces dst with a copy of src's current contents, written first to
+// a sibling temp file and synced before replacing dst so a mid-copy failure
+// never destroys an existing backup generation.
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	tmp, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp.*")
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if err := out.Sync(); err != nil {
-		out.Close()
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	return out.Close()
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := replaceBackupFile(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
 }
 
 // stderrIsDaemonLog reports whether this process's stderr is already
