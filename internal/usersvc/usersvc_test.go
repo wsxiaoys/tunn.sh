@@ -1397,3 +1397,115 @@ func TestInstallSchtasksReadyPolling(t *testing.T) {
 		}
 	})
 }
+
+func TestUninstallNoStopHelpers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("systemd_no_stop", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		path := UnitPath(home, "tunn")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run := &fakeRun{}
+		actions, err := UninstallSystemdNoStop(home, "tunn", run.run)
+		if err != nil {
+			t.Fatalf("UninstallSystemdNoStop: %v", err)
+		}
+		wantCalls := []string{
+			"systemctl --user show-environment",
+			"systemctl --user disable tunn",
+			"systemctl --user show-environment",
+			"systemctl --user daemon-reload",
+		}
+		if !reflect.DeepEqual(run.calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", run.calls, wantCalls)
+		}
+		for _, c := range run.calls {
+			if strings.Contains(c, "--now") {
+				t.Fatalf("UninstallSystemdNoStop must never pass --now: %v", run.calls)
+			}
+		}
+		if FileExists(path) {
+			t.Fatal("unit file still present")
+		}
+		if len(actions) == 0 {
+			t.Fatal("expected non-empty actions")
+		}
+		// Idempotent when absent.
+		run.calls = nil
+		if acts, err := UninstallSystemdNoStop(home, "tunn", run.run); err != nil || acts != nil || len(run.calls) != 0 {
+			t.Fatalf("second call = (%v, %v, calls=%v), want (nil, nil, [])", acts, err, run.calls)
+		}
+	})
+
+	t.Run("launchd_no_stop", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		path := PlistPath(home, "sh.tunn.client")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("<plist/>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run := &fakeRun{}
+		actions, err := UninstallLaunchdNoStop(home, "sh.tunn.client", run.run)
+		if err != nil {
+			t.Fatalf("UninstallLaunchdNoStop: %v", err)
+		}
+		if len(run.calls) != 0 {
+			t.Fatalf("UninstallLaunchdNoStop must not invoke launchctl bootout, got %v", run.calls)
+		}
+		if FileExists(path) {
+			t.Fatal("plist still present")
+		}
+		if want := []string{"removed " + path}; !reflect.DeepEqual(actions, want) {
+			t.Fatalf("actions = %v, want %v", actions, want)
+		}
+		if acts, err := UninstallLaunchdNoStop(home, "sh.tunn.client", run.run); err != nil || acts != nil {
+			t.Fatalf("second call = (%v, %v), want (nil, nil)", acts, err)
+		}
+	})
+
+	t.Run("schtasks_no_stop", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		path := TaskXMLPath(stateDir, "tunn-node")
+		if err := os.WriteFile(path, []byte("xml"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run := &fakeRun{}
+		actions, err := UninstallSchtasksNoStop(stateDir, "tunn-node", run.run)
+		if err != nil {
+			t.Fatalf("UninstallSchtasksNoStop: %v", err)
+		}
+		wantCalls := []string{
+			"schtasks /?",
+			"schtasks /Query /TN tunn-node",
+			"schtasks /Delete /TN tunn-node /F",
+		}
+		if !reflect.DeepEqual(run.calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", run.calls, wantCalls)
+		}
+		for _, c := range run.calls {
+			if strings.Contains(c, "/End") {
+				t.Fatalf("UninstallSchtasksNoStop must never invoke /End: %v", run.calls)
+			}
+		}
+		if FileExists(path) {
+			t.Fatal("XML file still present")
+		}
+		if want := []string{"deleted scheduled task tunn-node", "removed " + path}; !reflect.DeepEqual(actions, want) {
+			t.Fatalf("actions = %v, want %v", actions, want)
+		}
+		run.calls = nil
+		if acts, err := UninstallSchtasksNoStop(stateDir, "tunn-node", run.run); err != nil || acts != nil || len(run.calls) != 0 {
+			t.Fatalf("second call = (%v, %v, calls=%v), want (nil, nil, [])", acts, err, run.calls)
+		}
+	})
+}

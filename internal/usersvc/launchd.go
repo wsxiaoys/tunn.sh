@@ -162,12 +162,25 @@ launchctl kickstart -k %s
 // it took for the caller to report. It is idempotent: with no plist on disk it
 // returns no actions and a nil error.
 func UninstallLaunchd(home, label string, run Runner) ([]string, error) {
+	return uninstallLaunchd(home, label, run, true)
+}
+
+// UninstallLaunchdNoStop removes label's LaunchAgent plist without calling
+// `launchctl bootout` synchronously (which would SIGTERM the running agent
+// before graceful shutdown completes). Combined with a clean exit(0) under
+// KeepAlive{SuccessfulExit: false}, launchd will not restart the agent or load
+// it on the next login/reboot.
+func UninstallLaunchdNoStop(home, label string, run Runner) ([]string, error) {
+	return uninstallLaunchd(home, label, run, false)
+}
+
+func uninstallLaunchd(home, label string, run Runner, bootout bool) ([]string, error) {
 	path := PlistPath(home, label)
 	if !FileExists(path) {
 		return nil, nil
 	}
 	var actions []string
-	if LaunchdReachable(run) {
+	if bootout && LaunchdReachable(run) {
 		job := LaunchdDomain() + "/" + label
 		if err := verb(run, "launchctl", "bootout", job); err != nil {
 			return actions, err

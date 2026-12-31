@@ -248,6 +248,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		if relaySet {
 			cur.Relay = strings.TrimSpace(*relay)
 		}
+		cur.DaemonManaged = true
 		cur.Node.Enabled = true
 		cur.Node.Shell = cfg.Shell
 		cur.Node.PeerRelay = !cfg.NoRelay

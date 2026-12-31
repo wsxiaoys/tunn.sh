@@ -225,6 +225,17 @@ func InstallSchtasks(stateDir, userID string, spec Spec, opt Options) (string, e
 // XML file, returning the actions it took for the caller to report. It is
 // idempotent: with no XML file on disk it returns no actions and a nil error.
 func UninstallSchtasks(stateDir, taskName string, run Runner) ([]string, error) {
+	return uninstallSchtasks(stateDir, taskName, run, true)
+}
+
+// UninstallSchtasksNoStop deletes taskName's scheduled task and XML file
+// without running `schtasks /End`, so a running task-managed daemon can remove
+// its own autostart registration before exiting cleanly.
+func UninstallSchtasksNoStop(stateDir, taskName string, run Runner) ([]string, error) {
+	return uninstallSchtasks(stateDir, taskName, run, false)
+}
+
+func uninstallSchtasks(stateDir, taskName string, run Runner, endTask bool) ([]string, error) {
 	path := TaskXMLPath(stateDir, taskName)
 	if !FileExists(path) {
 		return nil, nil
@@ -232,7 +243,9 @@ func UninstallSchtasks(stateDir, taskName string, run Runner) ([]string, error) 
 	var actions []string
 	if SchtasksReachable(run) {
 		if _, qerr := run("schtasks", "/Query", "/TN", taskName); qerr == nil {
-			_, _ = run("schtasks", "/End", "/TN", taskName)
+			if endTask {
+				_, _ = run("schtasks", "/End", "/TN", taskName)
+			}
 			if err := verb(run, "schtasks", "/Delete", "/TN", taskName, "/F"); err != nil {
 				return actions, err
 			}

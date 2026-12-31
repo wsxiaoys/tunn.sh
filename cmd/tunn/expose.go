@@ -133,6 +133,7 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 				if uerr != nil {
 					return uerr
 				}
+				cur.DaemonManaged = true
 				cur.Expose = next
 				if relaySet {
 					cur.Relay = effRelay
@@ -171,8 +172,11 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 
 	if st.State == exposeStateError && isDeterministicExposeError(st.ErrorCode) && !ready.AlreadyRunning {
 		curPrefs, _ := prefs.Load(dataDir)
-		if !curPrefs.Node.Enabled && !curPrefs.Device.Enabled && len(curPrefs.Expose) == 0 {
+		if !curPrefs.HasActiveSubsystems() {
 			ready.Client.shutdownAndWait(context.Background())
+			if _, derr := appDeps.effectiveDisconnectNode()(statusConfig()); derr != nil {
+				fmt.Fprintf(stderr, "tunn.sh: warning: uninstall daemon service: %v\n", derr)
+			}
 		}
 	}
 
@@ -490,6 +494,9 @@ func runExposeRemove(args []string, stdout, stderr io.Writer) int {
 			updated, err := prefs.Update(dataDir, func(p *prefs.Prefs) error {
 				if *all {
 					removed = len(p.Expose)
+					if removed > 0 {
+						p.DaemonManaged = true
+					}
 					p.Expose = nil
 					return nil
 				}
@@ -497,6 +504,7 @@ func runExposeRemove(args []string, stdout, stderr io.Writer) int {
 				p.Expose, ok = prefs.RemoveExposeRule(p.Expose, name)
 				if ok {
 					removed = 1
+					p.DaemonManaged = true
 				}
 				return nil
 			})

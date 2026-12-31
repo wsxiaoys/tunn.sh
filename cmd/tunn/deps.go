@@ -33,25 +33,26 @@ func upExitPort(port int) int { return port + 1 }
 // upRuntime. Nil/zero fields fall back to appDeps (and production defaults)
 // via resolve().
 type daemonDeps struct {
-	RunNode         func(ctx context.Context, cfg node.Config) error
-	RunSignal       func(ctx context.Context, cfg cli.SignalProxyConfig) error
-	NewProxyHandler func(cfg webproxy.Config, next http.Handler) (*webproxy.Handler, error)
-	NewExitServer   func(cfg exit.MixedConfig) (*exit.MixedServer, error)
-	ExitListenAddr  func(port int) string
-	ExitDial        func(relay string, logw io.Writer) exit.DialFunc
-	NodeDialer      func(relay string, logw io.Writer, onBypassIP func(netip.Addr)) exitdial.NodeDialer
-	FetchRoomInfo   func(ctx context.Context, relay string) (roomInfo, error)
-	LocalNodeName   func() string
-	ApplyPAC        func(pacURL, statePath string) (sysproxy.ApplyResult, error)
-	RestorePAC      func(statePath string) ([]string, []string, error)
-	LoadPACState    func(statePath string) (sysproxy.State, bool, error)
-	PingRun         func(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error)
-	ExposeStart     exposeStarter
-	ExposeNetmon    func(ctx context.Context) (<-chan netmon.Change, func())
-	NodeStopTimeout time.Duration
-	RefreshInstall  func(cfg node.Config, spec usersvc.Spec)
-	ExecSelf        func(argv0 string, argv []string, envv []string) error
-	ReapChildren    func(timeout time.Duration)
+	RunNode          func(ctx context.Context, cfg node.Config) error
+	RunSignal        func(ctx context.Context, cfg cli.SignalProxyConfig) error
+	NewProxyHandler  func(cfg webproxy.Config, next http.Handler) (*webproxy.Handler, error)
+	NewExitServer    func(cfg exit.MixedConfig) (*exit.MixedServer, error)
+	ExitListenAddr   func(port int) string
+	ExitDial         func(relay string, logw io.Writer) exit.DialFunc
+	NodeDialer       func(relay string, logw io.Writer, onBypassIP func(netip.Addr)) exitdial.NodeDialer
+	FetchRoomInfo    func(ctx context.Context, relay string) (roomInfo, error)
+	LocalNodeName    func() string
+	ApplyPAC         func(pacURL, statePath string) (sysproxy.ApplyResult, error)
+	RestorePAC       func(statePath string) ([]string, []string, error)
+	LoadPACState     func(statePath string) (sysproxy.State, bool, error)
+	PingRun          func(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error)
+	ExposeStart      exposeStarter
+	ExposeNetmon     func(ctx context.Context) (<-chan netmon.Change, func())
+	NodeStopTimeout  time.Duration
+	RefreshInstall   func(cfg node.Config, spec usersvc.Spec)
+	UninstallService func(cfg node.Config) ([]string, error)
+	ExecSelf         func(argv0 string, argv []string, envv []string) error
+	ReapChildren     func(timeout time.Duration)
 }
 
 func (d daemonDeps) resolve() daemonDeps {
@@ -161,6 +162,13 @@ func (d daemonDeps) resolve() daemonDeps {
 			d.RefreshInstall = def.RefreshInstall
 		} else {
 			d.RefreshInstall = node.RefreshInstall
+		}
+	}
+	if d.UninstallService == nil {
+		if def.UninstallService != nil {
+			d.UninstallService = def.UninstallService
+		} else {
+			d.UninstallService = node.UninstallService
 		}
 	}
 	if d.ExecSelf == nil {
@@ -277,21 +285,22 @@ func defaultCLIDeps() cliDeps {
 		ExposeForegroundSignalCtx: defaultExposeForegroundSignalCtx,
 		FetchRoomExposes:          defaultFetchRoomExposes,
 		Daemon: daemonDeps{
-			RunNode:         node.Run,
-			RunSignal:       cli.RunSignalProxyPersistent,
-			NewProxyHandler: webproxy.NewHandler,
-			NodeDialer:      newDesktopNodeDialer,
-			NewExitServer:   exit.NewMixedServer,
-			ExitListenAddr:  defaultExitListenAddr,
-			LocalNodeName:   defaultLocalNodeName,
-			ApplyPAC:        sysproxy.ApplyPAC,
-			RestorePAC:      sysproxy.RestorePAC,
-			LoadPACState:    sysproxy.LoadState,
-			PingRun:         runInProcessPing,
-			NodeStopTimeout: 5 * time.Second,
-			RefreshInstall:  node.RefreshInstall,
-			ExecSelf:        node.ExecSelf,
-			ReapChildren:    node.ReapChildren,
+			RunNode:          node.Run,
+			RunSignal:        cli.RunSignalProxyPersistent,
+			NewProxyHandler:  webproxy.NewHandler,
+			NodeDialer:       newDesktopNodeDialer,
+			NewExitServer:    exit.NewMixedServer,
+			ExitListenAddr:   defaultExitListenAddr,
+			LocalNodeName:    defaultLocalNodeName,
+			ApplyPAC:         sysproxy.ApplyPAC,
+			RestorePAC:       sysproxy.RestorePAC,
+			LoadPACState:     sysproxy.LoadState,
+			PingRun:          runInProcessPing,
+			NodeStopTimeout:  5 * time.Second,
+			RefreshInstall:   node.RefreshInstall,
+			UninstallService: node.UninstallService,
+			ExecSelf:         node.ExecSelf,
+			ReapChildren:     node.ReapChildren,
 		},
 		ExitSigner: defaultExitSignerDeps(),
 	}

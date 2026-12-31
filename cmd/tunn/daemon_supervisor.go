@@ -52,6 +52,8 @@ const (
 	panelUnavailableErr    = "device/PAC cannot be enabled because the panel port was unavailable at daemon startup; restart the daemon with an available --port"
 )
 
+var errDaemonShuttingDown = errors.New("daemon is shutting down")
+
 // daemonRoleMode selects which subsystems and control-plane endpoints
 // daemonSupervisor hosts.
 type daemonRoleMode uint8
@@ -130,6 +132,10 @@ type daemonSupervisor struct {
 	// Leaf lock: never acquire subsystem locks (nodeOpMu/nodeMu/devOpMu/devMu/
 	// exposeOpMu/exposeSup.mu) while holding prefsMu.
 	prefsMu sync.Mutex
+
+	// Subsystem operation locks. Total lock order across subsystems when
+	// multiple op locks are held (e.g. zero-subsystem teardown):
+	//   nodeOpMu -> devOpMu -> exposeOpMu -> {nodeMu, devMu, exposeSup.mu, prefsMu}.
 
 	// Node subsystem state. Lock order: nodeOpMu -> nodeMu / prefsMu.
 	nodeOpMu     sync.Mutex
@@ -343,6 +349,42 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		d.syncSignalMux()
 	})
 
+	var legacyMigrated bool
+	if cfg.Mode == daemonModeUnified && !cfg.NoPanel {
+		legacyMigrated = cleanupLegacyUpService(d.panelLog)
+	}
+
+	// Determine initial subsystems for the active role mode.
+	var wantNode, wantDevice, backfillNodePrefs bool
+	var initExpose []prefs.ExposeRule
+	switch cfg.Mode {
+	case daemonModeForegroundDevice:
+		wantDevice = true
+	case daemonModeForegroundNode:
+		wantNode = true
+	default:
+		p, _ := prefs.Load(env.DataDir())
+		wantNode = p.Node.Enabled
+		wantDevice = p.Device.Enabled
+		initExpose = p.Expose
+		if !wantNode && !wantDevice && len(initExpose) == 0 {
+			if p.DaemonManaged {
+				// Explicitly emptied unified prefs: all subsystems were
+				// disabled/removed. Never backfill node.enabled=true; remove
+				// any lingering OS autostart service (without signalling self)
+				// and exit cleanly (0) so systemd Restart=on-failure / launchd
+				// KeepAlive{SuccessfulExit:false} do not loop.
+				fmt.Fprintf(d.panelLog, "no active subsystems in daemon-managed prefs; uninstalling service and exiting cleanly\n")
+				if _, uerr := d.uninstallService(); uerr != nil {
+					fmt.Fprintf(d.panelLog, "uninstall service on idle startup failed: %v\n", uerr)
+				}
+				return 0
+			}
+			wantNode = true
+			backfillNodePrefs = true
+		}
+	}
+
 	// Bind Unix control socket ($TUNN_STATE/daemon.sock, mode 0600) in unified mode.
 	var unixLn net.Listener
 	var removeSockOnce sync.Once
@@ -377,30 +419,6 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			return exitErr
 		}
 		defer removeSock()
-	}
-
-	var legacyMigrated bool
-	if cfg.Mode == daemonModeUnified && !cfg.NoPanel {
-		legacyMigrated = cleanupLegacyUpService(d.panelLog)
-	}
-
-	// Determine initial subsystems for the active role mode.
-	var wantNode, wantDevice, backfillNodePrefs bool
-	var initExpose []prefs.ExposeRule
-	switch cfg.Mode {
-	case daemonModeForegroundDevice:
-		wantDevice = true
-	case daemonModeForegroundNode:
-		wantNode = true
-	default:
-		p, _ := prefs.Load(env.DataDir())
-		wantNode = p.Node.Enabled
-		wantDevice = p.Device.Enabled
-		initExpose = p.Expose
-		if !wantNode && !wantDevice && len(initExpose) == 0 {
-			wantNode = true
-			backfillNodePrefs = true
-		}
 	}
 
 	// Optionally bind TCP panel listener (127.0.0.1:<panel_port>).
@@ -1036,11 +1054,17 @@ func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
 
 	d.devOpMu.Lock()
 	defer d.devOpMu.Unlock()
+	if d.ctx.Err() != nil {
+		return "", errDaemonShuttingDown
+	}
 
 	d.devMu.Lock()
 	if d.devRunning {
 		if persist {
-			if err := d.persistPrefs(func(p *prefs.Prefs) { p.Device.Enabled = true }); err != nil {
+			if err := d.persistPrefs(func(p *prefs.Prefs) {
+				p.DaemonManaged = true
+				p.Device.Enabled = true
+			}); err != nil {
 				fmt.Fprintf(d.deviceLog, "save prefs on device start failed: %v\n", err)
 			}
 		}
@@ -1141,7 +1165,10 @@ func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
 	d.devRestoreExclude = restoreExclude
 	d.devExitErrDone = exitErrDone
 	if persist {
-		if err := d.persistPrefs(func(p *prefs.Prefs) { p.Device.Enabled = true }); err != nil {
+		if err := d.persistPrefs(func(p *prefs.Prefs) {
+			p.DaemonManaged = true
+			p.Device.Enabled = true
+		}); err != nil {
 			fmt.Fprintf(d.deviceLog, "save prefs on device start failed: %v\n", err)
 		}
 	}
@@ -1161,7 +1188,10 @@ func (d *daemonSupervisor) stopDevice(restorePAC, persist bool) (restored, skipp
 	d.devMu.Lock()
 	if !d.devRunning {
 		if persist {
-			if perr := d.persistPrefs(func(p *prefs.Prefs) { p.Device.Enabled = false }); perr != nil {
+			if perr := d.persistPrefs(func(p *prefs.Prefs) {
+				p.DaemonManaged = true
+				p.Device.Enabled = false
+			}); perr != nil {
 				fmt.Fprintf(d.deviceLog, "save prefs on device stop failed: %v\n", perr)
 			}
 		}
@@ -1186,7 +1216,10 @@ func (d *daemonSupervisor) stopDevice(restorePAC, persist bool) (restored, skipp
 	d.devRestoreExclude = nil
 	d.devExitErrDone = nil
 	if persist {
-		if perr := d.persistPrefs(func(p *prefs.Prefs) { p.Device.Enabled = false }); perr != nil {
+		if perr := d.persistPrefs(func(p *prefs.Prefs) {
+			p.DaemonManaged = true
+			p.Device.Enabled = false
+		}); perr != nil {
 			fmt.Fprintf(d.deviceLog, "save prefs on device stop failed: %v\n", perr)
 		}
 	}
@@ -1538,15 +1571,24 @@ func (d *daemonSupervisor) persistPrefs(mutate func(*prefs.Prefs)) error {
 // backfillLegacyNodePrefs persists Node.Enabled=true (and any legacy CLI node
 // flags) into prefs.json when a persistent unified daemon starts via the
 // pre-unified fallback (neither Node, Device, nor Expose enabled in prefs yet).
+func (d *daemonSupervisor) uninstallService() ([]string, error) {
+	fn := d.deps.UninstallService
+	if fn == nil {
+		fn = appDeps.Daemon.resolve().UninstallService
+	}
+	return fn(statusConfig())
+}
+
 func (d *daemonSupervisor) backfillLegacyNodePrefs() {
 	if env.DataDir() == "" {
 		return
 	}
 	errNoChange := errors.New("no change")
 	err := d.updatePrefs(func(p *prefs.Prefs) error {
-		if p.Node.Enabled || p.Device.Enabled || len(p.Expose) > 0 {
+		if p.HasActiveSubsystems() || p.DaemonManaged {
 			return errNoChange
 		}
+		p.DaemonManaged = true
 		p.Node.Enabled = true
 		if d.cfg.ShellSet && strings.TrimSpace(p.Node.Shell) == "" && strings.TrimSpace(d.cfg.ShellOverride) != "" {
 			p.Node.Shell = strings.TrimSpace(d.cfg.ShellOverride)
@@ -1575,7 +1617,15 @@ func (d *daemonSupervisor) handleNodeStart(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	d.nodeOpMu.Lock()
-	if err := d.persistPrefs(func(p *prefs.Prefs) { p.Node.Enabled = true }); err != nil {
+	if d.ctx.Err() != nil {
+		d.nodeOpMu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, errDaemonShuttingDown.Error())
+		return
+	}
+	if err := d.persistPrefs(func(p *prefs.Prefs) {
+		p.DaemonManaged = true
+		p.Node.Enabled = true
+	}); err != nil {
 		fmt.Fprintf(d.nodeLog, "save prefs on node start failed: %v\n", err)
 	}
 	d.startNodeLocked(false)
@@ -1588,7 +1638,10 @@ func (d *daemonSupervisor) handleNodeStop(w http.ResponseWriter, r *http.Request
 		return
 	}
 	d.nodeOpMu.Lock()
-	if err := d.persistPrefs(func(p *prefs.Prefs) { p.Node.Enabled = false }); err != nil {
+	if err := d.persistPrefs(func(p *prefs.Prefs) {
+		p.DaemonManaged = true
+		p.Node.Enabled = false
+	}); err != nil {
 		fmt.Fprintf(d.nodeLog, "save prefs on node stop failed: %v\n", err)
 	}
 	d.stopNodeLocked()
@@ -1614,7 +1667,9 @@ func (d *daemonSupervisor) handleDeviceStart(w http.ResponseWriter, r *http.Requ
 	exitAddr, err := d.startDevice(true)
 	if err != nil {
 		code := http.StatusInternalServerError
-		if err.Error() == windowsSystemDeviceErr || err.Error() == noPanelDeviceErr || err.Error() == panelUnavailableErr {
+		if errors.Is(err, errDaemonShuttingDown) {
+			code = http.StatusServiceUnavailable
+		} else if err.Error() == windowsSystemDeviceErr || err.Error() == noPanelDeviceErr || err.Error() == panelUnavailableErr {
 			code = http.StatusConflict
 		}
 		writeJSONError(w, code, err.Error())
@@ -1680,12 +1735,25 @@ func (d *daemonSupervisor) stopExpose() {
 }
 
 // handleExposeRevoked cleans a remotely revoked expose rule out of prefs.json
-// without disturbing node or device subsystems.
+// without disturbing active node, device, or sibling expose subsystems. When
+// revoking the sole expose rule leaves zero active subsystems, it uninstalls
+// the OS autostart service (without signalling self) and triggers graceful
+// daemon shutdown (exit 0).
 func (d *daemonSupervisor) handleExposeRevoked(name string) {
 	normName, err := prefs.NormalizeExposeName(name)
 	if err != nil {
 		return
 	}
+	// Lock order: nodeOpMu -> devOpMu -> exposeOpMu -> {nodeMu, devMu, exposeSup.mu, prefsMu}.
+	// Holding all three subsystem operation locks serializes zero-subsystem
+	// teardown against concurrent /v1/node/start, /v1/device/start, and
+	// /v1/expose/add calls so an enable racing with revoke either completes
+	// first (keeping the daemon alive) or observes d.ctx.Err() != nil and
+	// returns 503.
+	d.nodeOpMu.Lock()
+	defer d.nodeOpMu.Unlock()
+	d.devOpMu.Lock()
+	defer d.devOpMu.Unlock()
 	d.exposeOpMu.Lock()
 	defer d.exposeOpMu.Unlock()
 	if d.ctx.Err() != nil || d.exposeSup == nil || d.exposeSup.isClosed() {
@@ -1694,13 +1762,30 @@ func (d *daemonSupervisor) handleExposeRevoked(name string) {
 	if _, active := d.exposeSup.ruleByName(normName); active {
 		return
 	}
-	if perr := d.persistPrefs(func(p *prefs.Prefs) {
+	var updatedPrefs prefs.Prefs
+	if perr := d.updatePrefs(func(p *prefs.Prefs) error {
+		p.DaemonManaged = true
 		p.Expose, _ = prefs.RemoveExposeRule(p.Expose, normName)
+		updatedPrefs = p.Clone()
+		return nil
 	}); perr != nil {
 		fmt.Fprintf(d.exposeLog, "remove revoked rule %q from prefs failed: %v\n", normName, perr)
 		return
 	}
 	fmt.Fprintf(d.exposeLog, "removed revoked rule %q from prefs.json\n", normName)
+
+	if d.isNodeRunning() || d.isDeviceRunning() || d.exposeCount() > 0 || updatedPrefs.HasActiveSubsystems() {
+		return
+	}
+	fmt.Fprintf(d.exposeLog, "no active subsystems remain after revoking %q; uninstalling service and shutting down\n", normName)
+	if _, uerr := d.uninstallService(); uerr != nil {
+		fmt.Fprintf(d.exposeLog, "uninstall service after revoke failed: %v\n", uerr)
+	}
+	d.upgradeMu.Lock()
+	d.explicitShutdown = true
+	d.pendingUpgradeBin = ""
+	d.upgradeMu.Unlock()
+	d.cancel()
 }
 
 type exposeAddReq struct {
@@ -1738,6 +1823,7 @@ func (d *daemonSupervisor) handleExposeList(w http.ResponseWriter, r *http.Reque
 // Callers must hold d.exposeOpMu so lock ordering stays exposeOpMu -> prefsMu.
 func (d *daemonSupervisor) rollbackExposePref(name string, hadPrev bool, prev prefs.ExposeRule) {
 	_ = d.updatePrefs(func(p *prefs.Prefs) error {
+		p.DaemonManaged = true
 		if hadPrev {
 			updated, _, uerr := prefs.UpsertExposeRule(p.Expose, prev)
 			if uerr != nil {
@@ -1808,6 +1894,7 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 		if uerr != nil {
 			return uerr
 		}
+		p.DaemonManaged = true
 		p.Expose = updated
 		return nil
 	})
@@ -1892,6 +1979,7 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 		d.exposeOpMu.Lock()
 		var had int
 		persistErr := d.persistPrefs(func(p *prefs.Prefs) {
+			p.DaemonManaged = true
 			had = len(p.Expose)
 			p.Expose = nil
 		})
@@ -1912,6 +2000,7 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 		var removedPref bool
 		d.exposeOpMu.Lock()
 		persistErr := d.persistPrefs(func(p *prefs.Prefs) {
+			p.DaemonManaged = true
 			p.Expose, removedPref = prefs.RemoveExposeRule(p.Expose, normName)
 		})
 		if persistErr != nil {

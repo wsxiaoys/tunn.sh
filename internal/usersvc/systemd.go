@@ -143,16 +143,34 @@ func restartSystemdScript(unitName string, delaySeconds int) string {
 // `systemctl --user` is unreachable — the container/sandbox case — is only
 // removed: there is no user manager to disable it in.
 func UninstallSystemd(home, unitName string, run Runner) ([]string, error) {
+	return uninstallSystemd(home, unitName, run, true)
+}
+
+// UninstallSystemdNoStop disables autostart and removes unitName's unit file
+// without passing `--now`, so a running service can tear down its own unit
+// cleanly before exiting 0 instead of being SIGTERM'd mid-handler.
+func UninstallSystemdNoStop(home, unitName string, run Runner) ([]string, error) {
+	return uninstallSystemd(home, unitName, run, false)
+}
+
+func uninstallSystemd(home, unitName string, run Runner, stopNow bool) ([]string, error) {
 	path := UnitPath(home, unitName)
 	if !FileExists(path) {
 		return nil, nil
 	}
 	var actions []string
 	if SystemdReachable(run) {
-		if err := verb(run, "systemctl", "--user", "disable", "--now", unitName); err != nil {
-			return actions, err
+		if stopNow {
+			if err := verb(run, "systemctl", "--user", "disable", "--now", unitName); err != nil {
+				return actions, err
+			}
+			actions = append(actions, "stopped and disabled "+unitName+".service")
+		} else {
+			if err := verb(run, "systemctl", "--user", "disable", unitName); err != nil {
+				return actions, err
+			}
+			actions = append(actions, "disabled "+unitName+".service")
 		}
-		actions = append(actions, "stopped and disabled "+unitName+".service")
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return actions, err
