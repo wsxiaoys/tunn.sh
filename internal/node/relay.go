@@ -115,15 +115,16 @@ func nodeRelayDialOptions(cfg Config, hostSigner ssh.Signer, fallback bool, time
 }
 
 // sshPipeConn joins an in-process ssh.Session stdout/stdin into one stream for
-// yamux.
+// yamux. Close tears down the session/client via closeFn rather than calling
+// stdin.Close(): in x/crypto/ssh, sessionStdin.Close mutates channel.sentEOF
+// without synchronization against concurrent Write calls from yamux.sendLoop.
 type sshPipeConn struct {
 	io.Reader
-	io.WriteCloser
+	io.Writer
 	closeFn func() error
 }
 
 func (p *sshPipeConn) Close() error {
-	_ = p.WriteCloser.Close()
 	if p.closeFn != nil {
 		return p.closeFn()
 	}
@@ -214,8 +215,8 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 	}
 
 	conn := &sshPipeConn{
-		Reader:      stdout,
-		WriteCloser: stdin,
+		Reader: stdout,
+		Writer: stdin,
 		closeFn: func() error {
 			_ = sshSess.Close()
 			return client.Close()
