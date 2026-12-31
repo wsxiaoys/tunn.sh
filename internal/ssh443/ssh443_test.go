@@ -1,8 +1,6 @@
 package ssh443
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -564,6 +562,37 @@ func TestUpgradeNonAuthStatusNotUnauthorized(t *testing.T) {
 		})
 	}
 
+	// Confirm stealth HTTP 200 responses from edgehttp (relay pointer and
+	// landing page) classify as errUnauthorized and try all 3 agent keys.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"stealth_200_relay_pointer", "tunn.sh relay — open https://tunn.sh\n"},
+		{"stealth_200_landing_page", "<!doctype html><html><head><title>tunn.sh</title></head></html>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, err := DialWithOptions(ctx, wsURL, DialOptions{})
+			if !errors.Is(err, errUnauthorized) {
+				t.Fatalf("%s: err = %v, want errUnauthorized", tc.name, err)
+			}
+			if got := hits.Load(); got != 3 {
+				t.Fatalf("%s: server received %d attempts, want 3 (all agent keys tried)", tc.name, got)
+			}
+		})
+	}
+
 	// Confirm 401 and 403 still classify as errUnauthorized and try all 3 keys.
 	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(code), func(t *testing.T) {
@@ -679,88 +708,6 @@ func TestResolveProxyCommand(t *testing.T) {
 		wantOmit := `'/opt/my dir/tunn' _ssh443 -i /data/host_ed25519 wss://tunn.sh:443`
 		if !ok || alwaysOmitRelay != wantOmit {
 			t.Fatalf("ResolveProxyCommand(OmitRelay) =\n%s\nwant\n%s", alwaysOmitRelay, wantOmit)
-		}
-	})
-}
-
-func TestReadResponseHeadBoundedAndPreservesRemainder(t *testing.T) {
-	t.Parallel()
-
-	t.Run("oversized_status_line_fails_closed", func(t *testing.T) {
-		t.Parallel()
-		raw := "HTTP/1.1 101 " + strings.Repeat("A", maxResponseHeadBytes) + "\r\n\r\n"
-		if _, _, err := readResponseHead(bufio.NewReader(strings.NewReader(raw))); err == nil {
-			t.Fatal("expected error for oversized status line, got nil")
-		}
-	})
-
-	t.Run("oversized_unterminated_status_line_fails_closed", func(t *testing.T) {
-		t.Parallel()
-		raw := "HTTP/1.1 101 " + strings.Repeat("B", maxResponseHeadBytes+8192)
-		_, _, err := readResponseHead(bufio.NewReader(strings.NewReader(raw)))
-		if err == nil || errors.Is(err, io.EOF) {
-			t.Fatalf("err = %v, want non-EOF header limit error", err)
-		}
-	})
-
-	t.Run("oversized_headers_fail_closed", func(t *testing.T) {
-		t.Parallel()
-		var sb strings.Builder
-		sb.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
-		for sb.Len() <= maxResponseHeadBytes {
-			sb.WriteString("X-Pad: " + strings.Repeat("v", 200) + "\r\n")
-		}
-		sb.WriteString("\r\n")
-		if _, _, err := readResponseHead(bufio.NewReader(strings.NewReader(sb.String()))); err == nil {
-			t.Fatal("expected error for oversized headers, got nil")
-		}
-	})
-
-	t.Run("exact_limit_succeeds_and_leaves_remainder", func(t *testing.T) {
-		t.Parallel()
-		prefix := "HTTP/1.1 101 Switching Protocols\r\nX-Pad: "
-		suffix := "\r\n\r\n"
-		padLen := maxResponseHeadBytes - len(prefix) - len(suffix)
-		tail := []byte{0x82, 0x02, 'O', 'K'}
-		raw := append([]byte(prefix+strings.Repeat("p", padLen)+suffix), tail...)
-		br := bufio.NewReader(bytes.NewReader(raw))
-		status, _, err := readResponseHead(br)
-		if err != nil {
-			t.Fatalf("exact limit failed: %v", err)
-		}
-		if status != "101" {
-			t.Fatalf("status = %q, want 101", status)
-		}
-		rem, err := io.ReadAll(br)
-		if err != nil || !bytes.Equal(rem, tail) {
-			t.Fatalf("remainder = (%x, %v), want %x", rem, err, tail)
-		}
-	})
-
-	t.Run("valid_101_preserves_following_websocket_frame", func(t *testing.T) {
-		t.Parallel()
-		wsPayload := []byte("SSH-2.0-OpenSSH_9.9\r\n")
-		wsFrame := append([]byte{0x80 | opBinary, byte(len(wsPayload))}, wsPayload...)
-		head := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Large: " +
-			strings.Repeat("k", 5000) + "\r\n\r\n"
-		stream := append([]byte(head), wsFrame...)
-
-		br := bufio.NewReader(bytes.NewReader(stream))
-		status, headers, err := readResponseHead(br)
-		if err != nil {
-			t.Fatalf("readResponseHead: %v", err)
-		}
-		if status != "101" || !headerHasToken(headers, "Upgrade", "websocket") {
-			t.Fatalf("unexpected status=%q headers=%v", status, headers)
-		}
-		// Read the WebSocket frame directly from the same br via Conn.
-		c := &Conn{Conn: stubNetConn{}, br: br}
-		got := make([]byte, len(wsPayload))
-		if _, err := io.ReadFull(c, got); err != nil {
-			t.Fatalf("Conn.Read after readResponseHead: %v", err)
-		}
-		if !bytes.Equal(got, wsPayload) {
-			t.Fatalf("ws payload = %q, want %q", got, wsPayload)
 		}
 	})
 }
