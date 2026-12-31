@@ -168,6 +168,7 @@ type daemonSupervisor struct {
 	sigClosed   bool
 	sigRunning  bool
 	sigAllowSSH bool
+	sigRelay    string
 	sigCancel   context.CancelFunc
 	sigDone     chan struct{}
 	sigWake     chan struct{}
@@ -706,8 +707,15 @@ func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC boo
 	_, _, _ = d.stopDevice(restorePAC, false)
 }
 
+func (d *daemonSupervisor) prefsAuthoritative(p prefs.Prefs) bool {
+	return d.cfg.Mode == daemonModeUnified && (p.DaemonManaged || p.HasActiveSubsystems())
+}
+
 func (d *daemonSupervisor) effectiveRelay() string {
 	p, _ := prefs.Load(env.DataDir())
+	if d.prefsAuthoritative(p) {
+		return p.EffectiveRelay()
+	}
 	if d.cfg.RelaySet && strings.TrimSpace(d.cfg.RelayOverride) != "" {
 		return strings.TrimSpace(d.cfg.RelayOverride)
 	}
@@ -796,7 +804,7 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool, nodeCtx context.
 	noMDNS := !p.Node.MDNS
 	directPort := p.Node.DirectPort
 
-	if applyOverrides {
+	if applyOverrides && !d.prefsAuthoritative(p) {
 		if d.cfg.RelaySet || (strings.TrimSpace(p.Relay) == "" && strings.TrimSpace(d.cfg.RelayOverride) != "") {
 			relay = d.cfg.RelayOverride
 		}
@@ -971,9 +979,10 @@ func (d *daemonSupervisor) stopNodeLocked() {
 
 func (d *daemonSupervisor) reloadNode() {
 	d.nodeOpMu.Lock()
-	defer d.nodeOpMu.Unlock()
 	d.stopNodeLocked()
 	d.startNodeLocked(false)
+	d.nodeOpMu.Unlock()
+	d.syncSignalMux()
 }
 
 // ── Device Subsystem ────────────────────────────────────────────────────────
@@ -1058,26 +1067,35 @@ func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
 		return "", errDaemonShuttingDown
 	}
 
+	relay := d.effectiveRelay()
+
 	d.devMu.Lock()
 	if d.devRunning {
-		if persist {
-			if err := d.persistPrefs(func(p *prefs.Prefs) {
-				p.DaemonManaged = true
-				p.Device.Enabled = true
-			}); err != nil {
-				fmt.Fprintf(d.deviceLog, "save prefs on device start failed: %v\n", err)
+		if d.devRT != nil && d.devRT.relay == relay {
+			if persist {
+				if err := d.persistPrefs(func(p *prefs.Prefs) {
+					p.DaemonManaged = true
+					p.Device.Enabled = true
+				}); err != nil {
+					fmt.Fprintf(d.deviceLog, "save prefs on device start failed: %v\n", err)
+				}
 			}
+			exitAddr := d.devRT.exitAddr
+			d.devMu.Unlock()
+			return exitAddr, nil
 		}
-		var exitAddr string
-		if d.devRT != nil {
-			exitAddr = d.devRT.exitAddr
-		}
+		// Relay changed while Device is running: restart in-place without
+		// calling RestorePAC so OS PAC stays intact across the switch.
 		d.devMu.Unlock()
-		return exitAddr, nil
+		_, _, _ = d.stopDeviceLocked(false, false)
+		if d.ctx.Err() != nil {
+			return "", errDaemonShuttingDown
+		}
+		relay = d.effectiveRelay()
+		d.devMu.Lock()
 	}
 
 	initialPrefs, _ := prefs.Load(env.DataDir())
-	relay := d.effectiveRelay()
 	actualPort := d.panelPort
 	actualAddr := d.panelAddr
 	if actualAddr == "" {
@@ -1184,7 +1202,10 @@ func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
 func (d *daemonSupervisor) stopDevice(restorePAC, persist bool) (restored, skipped []string, err error) {
 	d.devOpMu.Lock()
 	defer d.devOpMu.Unlock()
+	return d.stopDeviceLocked(restorePAC, persist)
+}
 
+func (d *daemonSupervisor) stopDeviceLocked(restorePAC, persist bool) (restored, skipped []string, err error) {
 	d.devMu.Lock()
 	if !d.devRunning {
 		if persist {
@@ -1275,6 +1296,7 @@ func (d *daemonSupervisor) syncSignalMux() {
 		allowSSH := d.isDeviceRunning()
 		uplinkReady := d.signalOpener.Available()
 		wantActive := allowSSH || uplinkReady
+		relay := d.effectiveRelay()
 
 		d.sigMu.Lock()
 		if d.sigClosed {
@@ -1292,10 +1314,10 @@ func (d *daemonSupervisor) syncSignalMux() {
 			continue
 		}
 
-		// Already running with matching AllowSSHFallback mode -> keep running.
+		// Already running with matching AllowSSHFallback mode and relay -> keep running.
 		// If the node uplink is available, nudge the persistent proxy so any
 		// reconnect backoff wakes up immediately.
-		if d.sigRunning && d.sigAllowSSH == allowSSH {
+		if d.sigRunning && d.sigAllowSSH == allowSSH && d.sigRelay == relay {
 			wake := d.sigWake
 			d.sigMu.Unlock()
 			if uplinkReady && wake != nil {
@@ -1320,12 +1342,11 @@ func (d *daemonSupervisor) syncSignalMux() {
 		sigWake := make(chan struct{}, 1)
 		d.sigRunning = true
 		d.sigAllowSSH = allowSSH
+		d.sigRelay = relay
 		d.sigCancel = sigCancel
 		d.sigDone = sigDone
 		d.sigWake = sigWake
 		d.sigMu.Unlock()
-
-		relay := d.effectiveRelay()
 		go func() {
 			defer close(sigDone)
 			_ = d.deps.RunSignal(sigCtx, cli.SignalProxyConfig{
@@ -1351,6 +1372,7 @@ func (d *daemonSupervisor) takeSignalLocked() (context.CancelFunc, <-chan struct
 	cancel := d.sigCancel
 	done := d.sigDone
 	d.sigRunning = false
+	d.sigRelay = ""
 	d.sigCancel = nil
 	d.sigDone = nil
 	d.sigWake = nil
@@ -1590,7 +1612,7 @@ func (d *daemonSupervisor) backfillLegacyNodePrefs() {
 		}
 		p.DaemonManaged = true
 		p.Node.Enabled = true
-		if d.cfg.ShellSet && strings.TrimSpace(p.Node.Shell) == "" && strings.TrimSpace(d.cfg.ShellOverride) != "" {
+		if strings.TrimSpace(p.Node.Shell) == "" && strings.TrimSpace(d.cfg.ShellOverride) != "" {
 			p.Node.Shell = strings.TrimSpace(d.cfg.ShellOverride)
 		}
 		if d.cfg.RelaySet && strings.TrimSpace(p.Relay) == "" && strings.TrimSpace(d.cfg.RelayOverride) != "" && strings.TrimSpace(d.cfg.RelayOverride) != prefs.DefaultRelay {
@@ -1602,7 +1624,7 @@ func (d *daemonSupervisor) backfillLegacyNodePrefs() {
 		if d.cfg.MDNSSet {
 			p.Node.MDNS = d.cfg.MDNSOverride
 		}
-		if d.cfg.DirectPortSet && p.Node.DirectPort == 0 && d.cfg.DirectPortOverride > 0 {
+		if p.Node.DirectPort == 0 && d.cfg.DirectPortOverride > 0 {
 			p.Node.DirectPort = d.cfg.DirectPortOverride
 		}
 		return nil

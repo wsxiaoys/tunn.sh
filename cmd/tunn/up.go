@@ -149,8 +149,8 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 				return nil
 			}
 			updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+				cur.DaemonManaged = true
 				if !matched {
-					cur.DaemonManaged = true
 					cur.Device.Enabled = true
 				}
 				if relaySet {
