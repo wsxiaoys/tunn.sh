@@ -801,5 +801,280 @@ void main() {
         expect(submitted?.harness, 'codex');
       },
     );
+
+    testWidgets(
+      'showShareToAgentSheet updates live via nodesListenable and nodesBuilder from empty to online',
+      (tester) async {
+        ShareToAgentSubmission? result;
+        final nodesNotifier = ValueNotifier<List<ShareToAgentNodeOption>>(
+          const [],
+        );
+        addTearDown(nodesNotifier.dispose);
+
+        await pumpTerminalApp(
+          tester,
+          Builder(
+            builder: (context) => ElevatedButton(
+              onPressed: () async {
+                result = await showShareToAgentSheet(
+                  context: context,
+                  palette: AppPalette.tunn,
+                  brightness: Brightness.dark,
+                  payload: const ShareToAgentPayload(
+                    sharedText: 'Warm resume share',
+                  ),
+                  nodes: nodesNotifier.value,
+                  nodesListenable: nodesNotifier,
+                  nodesBuilder: () => nodesNotifier.value,
+                  clock: _fixedClock,
+                );
+              },
+              child: const Text('Open'),
+            ),
+          ),
+          theme: ThemeData.dark(),
+        );
+
+        await tester.tap(find.text('Open'));
+        await pumpTransition(tester);
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsOneWidget);
+        expect(_submitOnPressed(tester), isNull);
+
+        nodesNotifier.value = [
+          _node(
+            'workstation-a',
+            harnesses: const ['claude', 'codex'],
+            recentDirs: const ['/home/dev/project'],
+            home: '/home/dev',
+          ),
+        ];
+        await tester.pump();
+
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsNothing);
+        expect(find.text('Start Claude Code'), findsOneWidget);
+        expect(_submitOnPressed(tester), isNotNull);
+
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await pumpTransition(tester);
+        expect(result?.nodeName, 'workstation-a');
+        expect(result?.harness, 'claude');
+        expect(result?.cwd, isNull);
+      },
+    );
+
+    testWidgets(
+      'didUpdateWidget guards active upload against live node mutation and reconciles after upload failure without clearing error',
+      (tester) async {
+        ShareToAgentSubmission? submitted;
+        var currentNodes = [
+          _node(
+            'workstation-a',
+            recent: true,
+            harnesses: const ['claude', 'codex'],
+            recentDirs: const ['/home/dev/project'],
+            home: '/home/dev',
+          ),
+          _node(
+            'build-box',
+            harnesses: const ['opencode'],
+            recentDirs: const ['/srv/builds/app'],
+            home: '/home/builder',
+          ),
+        ];
+        late StateSetter rebuildParent;
+        late Completer<String?> attemptCompleter;
+
+        await pumpTerminalApp(
+          tester,
+          StatefulBuilder(
+            builder: (_, setState) {
+              rebuildParent = setState;
+              return _sheetContainer(
+                ShareToAgentSheet(
+                  palette: AppPalette.tunn,
+                  brightness: Brightness.dark,
+                  payload: const ShareToAgentPayload(
+                    sharedText: 'Upload while room refreshes',
+                  ),
+                  nodes: currentNodes,
+                  onExecuteSubmit: (_, _) =>
+                      (attemptCompleter = Completer<String?>()).future,
+                  onSubmit: (s) => submitted = s,
+                  clock: _fixedClock,
+                ),
+              );
+            },
+          ),
+          theme: ThemeData.dark(),
+        );
+
+        await _tapKey(tester, shareToAgentHarnessKey('codex'));
+        await _tapKey(tester, shareToAgentDirectoryPillKey);
+        await tester.enterText(
+          find.byKey(shareToAgentDirectoryFieldKey),
+          '~/custom-work',
+        );
+        await tester.pump();
+        await _tapKey(tester, shareToAgentSubmitKey);
+
+        expect(find.byKey(shareToAgentUploadingBannerKey), findsOneWidget);
+
+        // Live room update takes workstation-a offline mid-upload.
+        rebuildParent(() {
+          currentNodes = [
+            _node(
+              'workstation-a',
+              online: false,
+              harnesses: const ['claude', 'codex'],
+              home: '/home/dev',
+            ),
+            _node(
+              'build-box',
+              harnesses: const ['opencode'],
+              recentDirs: const ['/srv/builds/app'],
+              home: '/home/builder',
+            ),
+          ];
+        });
+        await tester.pump();
+
+        // While uploading, selected node, harness, and directory must stay intact.
+        expect(find.byKey(shareToAgentUploadingBannerKey), findsOneWidget);
+        expect(find.text('Starting Codex…'), findsOneWidget);
+        expect(find.text('~/custom-work'), findsOneWidget);
+        expect(find.byKey(shareToAgentHarnessKey('codex')), findsOneWidget);
+
+        // Upload fails -> error is preserved AND deferred reconcile switches to build-box.
+        attemptCompleter.complete('Connection lost to workstation-a');
+        await tester.pump();
+
+        expect(submitted, isNull);
+        expect(find.byKey(shareToAgentUploadingBannerKey), findsNothing);
+        expect(find.byKey(shareToAgentErrorBannerKey), findsOneWidget);
+        expect(find.text('Connection lost to workstation-a'), findsOneWidget);
+        expect(find.text('Start OpenCode'), findsOneWidget);
+        expect(
+          find.byKey(shareToAgentRecentDirKey('/srv/builds/app')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'live node refresh preserves user node, harness, and custom directory and clears stale submitError on node switch',
+      (tester) async {
+        ShareToAgentSubmission? submitted;
+        var currentNodes = [
+          _node(
+            'workstation-a',
+            recent: true,
+            harnesses: const ['claude', 'codex'],
+            recentDirs: const ['/home/dev/project'],
+            home: '/home/dev',
+          ),
+          _node(
+            'build-box',
+            harnesses: const ['opencode', 'codex'],
+            recentDirs: const ['/srv/builds/app'],
+            home: '/home/builder',
+          ),
+        ];
+        late StateSetter rebuildParent;
+        var failNext = true;
+
+        await pumpTerminalApp(
+          tester,
+          StatefulBuilder(
+            builder: (_, setState) {
+              rebuildParent = setState;
+              return _sheetContainer(
+                ShareToAgentSheet(
+                  palette: AppPalette.tunn,
+                  brightness: Brightness.dark,
+                  payload: const ShareToAgentPayload(
+                    sharedText: 'Keep selections',
+                  ),
+                  nodes: currentNodes,
+                  onExecuteSubmit: (_, _) async =>
+                      failNext ? 'Workstation timed out' : null,
+                  onSubmit: (s) => submitted = s,
+                  clock: _fixedClock,
+                ),
+              );
+            },
+          ),
+          theme: ThemeData.dark(),
+        );
+
+        await _tapKey(tester, shareToAgentHarnessKey('codex'));
+        await _tapKey(tester, shareToAgentDirectoryPillKey);
+        await tester.enterText(
+          find.byKey(shareToAgentDirectoryFieldKey),
+          '~/my-feature',
+        );
+        await tester.pump();
+
+        // Trigger a submit error on workstation-a.
+        await _tapKey(tester, shareToAgentSubmitKey);
+        expect(find.byKey(shareToAgentErrorBannerKey), findsOneWidget);
+        expect(find.text('Workstation timed out'), findsOneWidget);
+
+        // Same node refreshed -> selections, custom dir, and current node error preserved.
+        rebuildParent(() {
+          currentNodes = [
+            _node(
+              'workstation-a',
+              recent: true,
+              harnesses: const ['claude', 'codex', 'pi'],
+              recentDirs: const ['/home/dev/project', '/home/dev/new-dir'],
+              home: '/home/dev',
+            ),
+            _node(
+              'build-box',
+              harnesses: const ['opencode', 'codex'],
+              recentDirs: const ['/srv/builds/app'],
+              home: '/home/builder',
+            ),
+          ];
+        });
+        await tester.pump();
+
+        expect(find.text('Start Codex'), findsOneWidget);
+        expect(find.text('~/my-feature'), findsOneWidget);
+        expect(
+          find.byKey(shareToAgentRecentDirKey('/home/dev/new-dir')),
+          findsOneWidget,
+        );
+        expect(find.byKey(shareToAgentErrorBannerKey), findsOneWidget);
+
+        // Switching to a different node via live refresh clears stale submitError.
+        rebuildParent(() {
+          currentNodes = [
+            _node(
+              'workstation-a',
+              online: false,
+              harnesses: const ['claude', 'codex'],
+              home: '/home/dev',
+            ),
+            _node(
+              'build-box',
+              harnesses: const ['opencode', 'codex'],
+              recentDirs: const ['/srv/builds/app'],
+              home: '/home/builder',
+            ),
+          ];
+        });
+        await tester.pump();
+
+        expect(find.byKey(shareToAgentErrorBannerKey), findsNothing);
+        expect(find.text('Start Codex'), findsOneWidget);
+
+        failNext = false;
+        await _tapKey(tester, shareToAgentSubmitKey);
+        expect(submitted?.nodeName, 'build-box');
+        expect(submitted?.harness, 'codex');
+        expect(submitted?.cwd, isNull);
+      },
+    );
   });
 }

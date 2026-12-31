@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/platform/share_handoff_service.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
@@ -67,6 +68,9 @@ class ShareToAgentCoordinator {
   final Queue<BridgeSharePayload> _queue = Queue<BridgeSharePayload>();
   final Set<String> _seenBatchIds = <String>{};
   final Set<VoidCallback> _activeWaitCancels = <VoidCallback>{};
+  final _ForwardingListenable _nodesListenable = _ForwardingListenable();
+  RoomController? _attachedRoomController;
+  TerminalWorkspaceController? _attachedWorkspaceController;
   bool _started = false;
   bool _presenting = false;
   bool _disposed = false;
@@ -95,18 +99,76 @@ class ShareToAgentCoordinator {
       _shareHandoffService,
       shareHandoffService,
     );
+    final nodeSourcesChanged =
+        !identical(_roomController, roomController) ||
+        !identical(_workspaceController, workspaceController);
+    final wasListeningToNodes = _hasAttachedNodeListeners;
+    if (wasListeningToNodes && nodeSourcesChanged) {
+      _detachNodeListeners();
+    }
     _shareHandoffService = shareHandoffService;
     _roomController = roomController;
     _workspaceController = workspaceController;
     _sftpRepository = sftpRepository;
     _themeController = themeController;
     _clock = clock;
+    if (wasListeningToNodes && nodeSourcesChanged && !_disposed) {
+      _attachNodeListeners();
+      _scheduleNodesNotification();
+    }
     if (serviceChanged && _started && !_disposed) {
       unawaited(_subscription?.cancel());
       _subscription = null;
       _subscribe();
       unawaited(_drainInitialPendingShare());
     }
+  }
+
+  bool get _hasAttachedNodeListeners =>
+      _attachedRoomController != null || _attachedWorkspaceController != null;
+
+  void _attachNodeListeners() {
+    if (_disposed) {
+      return;
+    }
+    _detachNodeListeners();
+    _attachedRoomController = _roomController;
+    _attachedWorkspaceController = _workspaceController;
+    _roomController.addListener(_onNodesSourceChanged);
+    _workspaceController.addListener(_onNodesSourceChanged);
+  }
+
+  void _detachNodeListeners() {
+    final room = _attachedRoomController;
+    _attachedRoomController = null;
+    if (room != null) {
+      room.removeListener(_onNodesSourceChanged);
+    }
+    final workspace = _attachedWorkspaceController;
+    _attachedWorkspaceController = null;
+    if (workspace != null) {
+      workspace.removeListener(_onNodesSourceChanged);
+    }
+  }
+
+  void _onNodesSourceChanged() {
+    if (_disposed) {
+      return;
+    }
+    _scheduleNodesNotification();
+  }
+
+  void _scheduleNodesNotification() {
+    final phase = WidgetsBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed && _hasAttachedNodeListeners) {
+          _nodesListenable.notify();
+        }
+      });
+      return;
+    }
+    _nodesListenable.notify();
   }
 
   void _subscribe() {
@@ -178,23 +240,32 @@ class ShareToAgentCoordinator {
       final brightness = Theme.of(context).brightness;
       RoomNode? submittedNode;
 
-      final submission = await showShareToAgentSheet(
-        context: context,
-        palette: _themeController.palette,
-        brightness: brightness,
-        payload: payload,
-        nodes: nodes,
-        clock: _clock,
-        onAnnotateAttachment: _handleAnnotateAttachment,
-        onExecuteSubmit: (submission, onProgress) async {
-          final result = await _executeSubmit(submission, onProgress);
-          if (result.error != null) {
-            return result.error;
-          }
-          submittedNode = result.node;
-          return null;
-        },
-      );
+      _attachNodeListeners();
+      final ShareToAgentSubmission? submission;
+      try {
+        submission = await showShareToAgentSheet(
+          context: context,
+          palette: _themeController.palette,
+          brightness: brightness,
+          payload: payload,
+          nodes: nodes,
+          nodesListenable: _nodesListenable,
+          nodesBuilder: () =>
+              _disposed ? const <ShareToAgentNodeOption>[] : buildNodeOptions(),
+          clock: _clock,
+          onAnnotateAttachment: _handleAnnotateAttachment,
+          onExecuteSubmit: (submission, onProgress) async {
+            final result = await _executeSubmit(submission, onProgress);
+            if (result.error != null) {
+              return result.error;
+            }
+            submittedNode = result.node;
+            return null;
+          },
+        );
+      } finally {
+        _detachNodeListeners();
+      }
 
       if (!_disposed && submission != null && submittedNode != null) {
         await _openTerminalForNode(submittedNode!);
@@ -206,19 +277,23 @@ class ShareToAgentCoordinator {
     }
   }
 
+  static bool _shouldWaitForRoom(RoomController controller) =>
+      controller.status == RoomStatus.loading ||
+      (controller.status == RoomStatus.connecting && controller.room == null);
+
   Future<void> _waitForRoomLoad() async {
-    if (_roomController.status != RoomStatus.loading) {
+    final roomController = _roomController;
+    if (!_shouldWaitForRoom(roomController)) {
       return;
     }
     final completer = Completer<void>();
     void listener() {
-      if (_roomController.status != RoomStatus.loading &&
-          !completer.isCompleted) {
+      if (!_shouldWaitForRoom(roomController) && !completer.isCompleted) {
         completer.complete();
       }
     }
 
-    _roomController.addListener(listener);
+    roomController.addListener(listener);
     final timer = Timer(_roomLoadTimeout, () {
       if (!completer.isCompleted) {
         completer.complete();
@@ -238,7 +313,7 @@ class ShareToAgentCoordinator {
     } finally {
       _activeWaitCancels.remove(cancelWait);
       timer.cancel();
-      _roomController.removeListener(listener);
+      roomController.removeListener(listener);
     }
   }
 
@@ -733,6 +808,7 @@ class ShareToAgentCoordinator {
 
   void dispose() {
     _disposed = true;
+    _detachNodeListeners();
     _queue.clear();
     for (final cancel in List<VoidCallback>.of(_activeWaitCancels)) {
       cancel();
@@ -742,6 +818,31 @@ class ShareToAgentCoordinator {
     _subscription = null;
     if (sub != null) {
       unawaited(sub.cancel());
+    }
+  }
+}
+
+class _ForwardingListenable implements Listenable {
+  final Set<VoidCallback> _listeners = <VoidCallback>{};
+
+  @override
+  void addListener(VoidCallback listener) {
+    _listeners.add(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    _listeners.remove(listener);
+  }
+
+  void notify() {
+    if (_listeners.isEmpty) {
+      return;
+    }
+    for (final listener in List<VoidCallback>.of(_listeners)) {
+      if (_listeners.contains(listener)) {
+        listener();
+      }
     }
   }
 }
