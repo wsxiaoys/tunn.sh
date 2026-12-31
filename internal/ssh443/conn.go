@@ -115,7 +115,17 @@ func (c *wsConn) Read(p []byte) (int, error) {
 			}
 			return 0, io.EOF
 		}
-		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || websocket.CloseStatus(err) != -1 {
+		// coder/websocket reports a peer TCP close that carries no WebSocket
+		// close frame as a wrapped io.EOF ("failed to get reader: failed to
+		// read frame header: EOF"); normalize it to the clean io.EOF contract.
+		if errors.Is(err, io.EOF) {
+			c.stopKeepalive()
+			if n > 0 {
+				return n, nil
+			}
+			return 0, io.EOF
+		}
+		if errors.Is(err, net.ErrClosed) || websocket.CloseStatus(err) != -1 {
 			c.stopKeepalive()
 		}
 	}
