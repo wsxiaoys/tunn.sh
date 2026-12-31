@@ -9,6 +9,7 @@ import 'package:tunn_app/features/push/presentation/live_activity_controller.dar
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 /// Triggers an off-UI-thread SOCKS5 proxy reset if a proxy is currently
@@ -34,8 +35,10 @@ bool isBackgroundedLifecycleState(AppLifecycleState state) =>
 /// so one OS network-change event triggers exactly one `ssh.probe(0)` across
 /// all active sessions):
 ///
-/// - Transient `inactive -> resumed` transitions resize terminals but do NOT
-///   drop pooled relay/SOCKS5 sockets or stop/restart the room watch.
+/// - Transient `inactive -> resumed` transitions resume paused terminal
+///   control-channel polling (and re-focus/resize only the visible active
+///   terminal when `TerminalPage` is topmost) without dropping pooled
+///   relay/SOCKS5 sockets or stopping/restarting the room watch.
 /// - Real background (`paused`/`hidden`/`detached`) `-> resumed` transitions:
 ///   1. Reset the pooled relay (`tunn_relay_reset`) off the UI isolate and
 ///      await completion, while delegating any running SOCKS5 proxy reset
@@ -91,6 +94,20 @@ class AppResumeCoordinator with WidgetsBindingObserver {
   VoidCallback? _onBackground;
   VoidCallback? _onResumedAfterReset;
   VoidCallback? _onForegroundNetworkReset;
+  bool Function()? _isTerminalVisible;
+
+  bool get _isTerminalCurrentlyVisible => _isTerminalVisible?.call() ?? true;
+
+  TerminalSessionController? _visibleActiveSession() {
+    if (!_isTerminalCurrentlyVisible) {
+      return null;
+    }
+    final active = workspaceController.activeSession;
+    if (active == null || workspaceController.isBackgroundOnly(active)) {
+      return null;
+    }
+    return active;
+  }
 
   /// Whether the app is currently foregrounded and past any post-background
   /// socket reset, so live room watching may run.
@@ -258,28 +275,37 @@ class AppResumeCoordinator with WidgetsBindingObserver {
     }
 
     unawaited(roomController.refreshSilently());
-    unawaited(workspaceController.handleAppResumed());
+    unawaited(
+      workspaceController.handleAppResumed(
+        isTerminalVisible: _isTerminalCurrentlyVisible,
+      ),
+    );
     (_onForegroundNetworkReset ?? _onResumedAfterReset)?.call();
   }
 
-  /// Attaches shell hooks so `AppShell` stops its watch on background and
-  /// restarts its watch after Phase 1 resets complete.
+  /// Attaches shell hooks so `AppShell` stops its watch on background,
+  /// restarts its watch after Phase 1 resets complete, and reports whether
+  /// `TerminalPage` is currently visible (topmost).
   void attachShell({
     required VoidCallback onBackground,
     required VoidCallback onResumedAfterReset,
     VoidCallback? onForegroundNetworkReset,
+    bool Function()? isTerminalVisible,
   }) {
     _onBackground = onBackground;
     _onResumedAfterReset = onResumedAfterReset;
     _onForegroundNetworkReset = onForegroundNetworkReset;
+    _isTerminalVisible = isTerminalVisible;
   }
 
   void detachShell({
     required VoidCallback onBackground,
     required VoidCallback onResumedAfterReset,
     VoidCallback? onForegroundNetworkReset,
+    bool Function()? isTerminalVisible,
   }) {
-    if (identical(_onBackground, onBackground)) {
+    final detachingOwner = identical(_onBackground, onBackground);
+    if (detachingOwner) {
       _onBackground = null;
     }
     if (identical(_onResumedAfterReset, onResumedAfterReset)) {
@@ -287,6 +313,10 @@ class AppResumeCoordinator with WidgetsBindingObserver {
     }
     if (identical(_onForegroundNetworkReset, onForegroundNetworkReset)) {
       _onForegroundNetworkReset = null;
+    }
+    if (identical(_isTerminalVisible, isTerminalVisible) ||
+        (isTerminalVisible == null && detachingOwner)) {
+      _isTerminalVisible = null;
     }
   }
 
@@ -313,14 +343,15 @@ class AppResumeCoordinator with WidgetsBindingObserver {
     }
 
     if (state == AppLifecycleState.resumed) {
-      for (final session in workspaceController.sessions) {
-        session.forceResize();
+      final visibleActive = _visibleActiveSession();
+      if (visibleActive != null) {
+        visibleActive.forceResize();
       }
       // Track backgrounding with a latch instead of checking the immediately
       // preceding state: on iOS the resume sequence is paused -> inactive ->
       // resumed, so the previous state at resumed is always inactive.
       if (!_wasBackgrounded) {
-        workspaceController.activeSession?.notifyFocus();
+        visibleActive?.notifyFocus();
         workspaceController.handleAppResumedFromInactive();
         return;
       }
@@ -375,7 +406,11 @@ class AppResumeCoordinator with WidgetsBindingObserver {
 
     _isForeground = true;
     unawaited(roomController.refreshSilently());
-    unawaited(workspaceController.handleAppResumed());
+    unawaited(
+      workspaceController.handleAppResumed(
+        isTerminalVisible: _isTerminalCurrentlyVisible,
+      ),
+    );
     final push = pushController;
     if (push != null) {
       unawaited(push.handleForegroundResume());
@@ -410,6 +445,7 @@ class AppResumeCoordinator with WidgetsBindingObserver {
     _onBackground = null;
     _onResumedAfterReset = null;
     _onForegroundNetworkReset = null;
+    _isTerminalVisible = null;
   }
 }
 

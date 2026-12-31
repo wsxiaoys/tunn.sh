@@ -11,6 +11,7 @@ import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/main.dart';
 
@@ -440,6 +441,102 @@ void main() {
       final probeIdx = dialEvents.indexOf('ssh_probe:0');
       expect(resetIdx, greaterThanOrEqualTo(0));
       expect(probeIdx, greaterThan(resetIdx));
+    },
+  );
+
+  testWidgets(
+    'AppShell on Root (TerminalPage hidden) does not focus or resize warm sessions on inactive/paused resume or close()',
+    (tester) async {
+      final auxA = ControllableAuxSession(
+        state: const TermState(muxer: 'rex', cwd: '/repo-a'),
+      );
+      final auxB = ControllableAuxSession(
+        state: const TermState(muxer: 'rex', cwd: '/repo-b'),
+      );
+      final repo = FakeTerminalRepository.callback((host, _, _) {
+        return host.id == 'node-a' ? auxA : auxB;
+      });
+      final workspaceController = TerminalWorkspaceController(repo)
+        ..setAutoResize(true);
+      addTearDown(workspaceController.dispose);
+
+      final sessionA = workspaceController.open(buildHost('node-a'));
+      final sessionB = workspaceController.open(buildHost('node-b'));
+      await sessionA.connect();
+      await sessionB.connect();
+      // Simulate TerminalPage popped back to Room: active session blurred.
+      sessionB.notifyBlur();
+      auxA.resizes.clear();
+      auxB.resizes.clear();
+      final focusABefore = auxA.focusCalls;
+      final focusBBefore = auxB.focusCalls;
+
+      final roomClient = FakeRoomClient(info: testRoom);
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        roomClient,
+      );
+      addTearDown(roomController.dispose);
+      final watchSource = FakeRoomWatchSource();
+      final themeController = ThemeController(InMemoryThemePreferences());
+      addTearDown(themeController.dispose);
+      final deps = AppDependencies.create(
+        themeController: themeController,
+        roomController: roomController,
+        terminalRepository: repo,
+        workspaceController: workspaceController,
+        sftpRepository: NoNetworkSftpRepository(),
+        browserStorage: BrowserStorageRepository(MemoryKvStore()),
+        resetRelay: () async {},
+        roomWatch: watchSource,
+      );
+      addTearDown(deps.dispose);
+
+      await tester.pumpWidget(TunnApp(deps: deps));
+      await pumpUntilCondition(
+        tester,
+        () => roomClient.fetchCount >= 1 && watchSource.handles.isNotEmpty,
+        checkFirst: true,
+        pollInterval: Duration.zero,
+        reason: 'initial room load and RoomWatch startup',
+      );
+
+      // 1. inactive -> resumed on Root must NOT focus or resize either session.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await drainAsync(tester);
+
+      expect(auxA.focusCalls, focusABefore);
+      expect(auxB.focusCalls, focusBBefore);
+      expect(auxA.resizes, isEmpty);
+      expect(auxB.resizes, isEmpty);
+
+      // 2. paused -> inactive -> resumed on Root must NOT focus or resize.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await pumpUntilCondition(
+        tester,
+        () => roomClient.fetchCount >= 2 && watchSource.handles.length >= 2,
+        checkFirst: true,
+        pollInterval: Duration.zero,
+        reason: 'Phase 2 resume on Root',
+      );
+      await drainAsync(tester);
+
+      expect(auxA.focusCalls, focusABefore);
+      expect(auxB.focusCalls, focusBBefore);
+      expect(auxA.resizes, isEmpty);
+      expect(auxB.resizes, isEmpty);
+
+      // 3. Closing active sessionB while TerminalPage is hidden must NOT focus sessionA.
+      unawaited(workspaceController.close(sessionB));
+      await drainAsync(tester);
+      expect(workspaceController.activeSession, same(sessionA));
+      expect(auxA.focusCalls, focusABefore);
     },
   );
 }
