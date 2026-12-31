@@ -1,8 +1,11 @@
 package sh.tunn.app
 
 import android.content.Context
+import android.content.Intent
 import android.content.MutableContextWrapper
+import android.net.Uri
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import io.flutter.plugin.common.BinaryMessenger
@@ -21,6 +24,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.ArgumentCaptor
+import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
@@ -458,5 +462,89 @@ class TunnBrowserViewPoolTest {
         assertFalse(secondJob.isCancelled)
         assertEquals(listOf(onViewDeadChannel to listOf("tab-after-reattach")), secondMessages)
         assertEquals(1, firstMessages.size)
+    }
+
+    private fun requestWithScheme(scheme: String?): WebResourceRequest {
+        val uri = mock(Uri::class.java)
+        whenever(uri.scheme).thenReturn(scheme)
+        val req = mock(WebResourceRequest::class.java)
+        whenever(req.url).thenReturn(uri)
+        return req
+    }
+
+    @Test
+    fun parkedNavigationShouldCancelAllowsWebSchemesAndNull() {
+        val allowed = listOf(null, "http", "https", "HTTP", "HTTPS", "about", "data", "blob", "javascript")
+        for (scheme in allowed) {
+            assertFalse(
+                "Expected parked navigation with scheme=$scheme to be allowed",
+                TunnBrowserViewPool.parkedNavigationShouldCancel(scheme),
+            )
+        }
+    }
+
+    @Test
+    fun parkedNavigationShouldCancelBlocksExternalAndDisallowedSchemes() {
+        val cancelled = listOf("mailto", "MAILTO", "tel", "sms", "file", "intent", "market", "facetime", "custom", "")
+        for (scheme in cancelled) {
+            assertTrue(
+                "Expected parked navigation with scheme=$scheme to be cancelled",
+                TunnBrowserViewPool.parkedNavigationShouldCancel(scheme),
+            )
+        }
+    }
+
+    @Test
+    fun parkedLivenessClientEnforcesSchemePolicyWithoutOpeningExternalOrMutatingLastUrl() {
+        val tabId = "tab-parked-scheme-policy"
+        val wv = fakeWebView("http://localhost:3000/original")
+        val context = mock(Context::class.java)
+        val owner = FakeOwner()
+
+        val first = TunnBrowserViewPool.acquire(
+            tabId = tabId,
+            context = context,
+            owner = owner,
+            initialUrl = "http://localhost:3000/original",
+            createWebView = { wv },
+        )
+        first.entry.hasLoadedOnce = true
+        TunnBrowserViewPool.park(first.entry, owner)
+
+        val clientCaptor = ArgumentCaptor.forClass(WebViewClient::class.java)
+        verify(wv).setWebViewClient(clientCaptor.capture())
+        val client = clientCaptor.value
+
+        // Null request, null URL, and allowed web schemes are permitted (return false).
+        assertFalse(client.shouldOverrideUrlLoading(wv, null as WebResourceRequest?))
+        val nullUrlReq = mock(WebResourceRequest::class.java)
+        whenever(nullUrlReq.url).thenReturn(null)
+        assertFalse(client.shouldOverrideUrlLoading(wv, nullUrlReq))
+        for (scheme in listOf(null, "http", "https", "HTTPS", "about", "data", "blob", "javascript")) {
+            assertFalse(
+                "Parked client should allow scheme=$scheme",
+                client.shouldOverrideUrlLoading(wv, requestWithScheme(scheme)),
+            )
+        }
+
+        // External schemes and blocked schemes are silently cancelled (return true) without firing intents.
+        for (scheme in listOf("mailto", "MAILTO", "tel", "sms", "file", "intent", "market", "facetime", "custom", "")) {
+            assertTrue(
+                "Parked client should cancel scheme=$scheme",
+                client.shouldOverrideUrlLoading(wv, requestWithScheme(scheme)),
+            )
+        }
+        verify(context, never()).startActivity(any(Intent::class.java))
+
+        // Re-acquiring preserves the original lastUrl unchanged.
+        val second = TunnBrowserViewPool.acquire(
+            tabId = tabId,
+            context = context,
+            owner = FakeOwner(),
+            initialUrl = null,
+            createWebView = { throw AssertionError("createWebView must not be called on reuse") },
+        )
+        assertTrue(second.reused)
+        assertEquals("http://localhost:3000/original", second.entry.lastUrl)
     }
 }

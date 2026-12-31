@@ -10,6 +10,7 @@ internal object ShareStaging {
     const val COPY_BUFFER_BYTES = 64 * 1024
     const val MAX_FILE_BYTES = 100L * 1024L * 1024L // 100 MiB
     const val MAX_FILENAME_LENGTH = 120
+    const val ORPHAN_BATCH_MAX_AGE_MS = 24L * 60L * 60L * 1000L // 24 hours
 
     /**
      * True when [target] resolves inside [root]; the containment check that guards
@@ -17,6 +18,41 @@ internal object ShareStaging {
      */
     fun isWithinBatchRoot(root: File, target: File): Boolean =
         target.canonicalPath.startsWith(root.canonicalPath + File.separator)
+
+    /**
+     * Removes orphaned staging entries directly under [root] whose last
+     * modification timestamp is strictly older than [maxAgeMs], preserving any
+     * entry whose name is in [excludingBatchIds], verifying containment via
+     * [isWithinBatchRoot], and conservatively skipping entries whose
+     * `lastModified()` timestamp cannot be read (`<= 0L`).
+     */
+    fun pruneStaleBatches(
+        root: File,
+        maxAgeMs: Long = ORPHAN_BATCH_MAX_AGE_MS,
+        excludingBatchIds: Set<String> = emptySet(),
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (!root.exists() || !root.isDirectory) {
+            return
+        }
+        val children = root.listFiles() ?: return
+        for (child in children) {
+            if (child.name in excludingBatchIds) {
+                continue
+            }
+            val withinRoot = runCatching { isWithinBatchRoot(root, child) }.getOrDefault(false)
+            if (!withinRoot) {
+                continue
+            }
+            val modifiedMs = runCatching { child.lastModified() }.getOrDefault(0L)
+            if (modifiedMs <= 0L) {
+                continue
+            }
+            if (nowMs - modifiedMs > maxAgeMs) {
+                runCatching { child.deleteRecursively() }
+            }
+        }
+    }
 
     /**
      * Copies [input] to [dest] but abandons the copy (null) once more than [maxBytes]

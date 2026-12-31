@@ -65,6 +65,25 @@ object TunnBrowserWebView {
         return decision
     }
 
+    internal fun handleRequestLoadUrl(
+        url: String,
+        parseUri: (String) -> Uri? = { runCatching { Uri.parse(it) }.getOrNull() },
+        onAllowInWebView: (String) -> Unit,
+        requestLoadOrQueue: (String) -> Unit,
+    ): BrowserSchemeDecision {
+        val uri = parseUri(url)
+        val decision = if (uri != null) {
+            TunnBrowserPolicies.schemeDecision(uri.scheme)
+        } else {
+            BrowserSchemeDecision.BLOCK
+        }
+        if (decision == BrowserSchemeDecision.ALLOW_IN_WEBVIEW) {
+            onAllowInWebView(url)
+        }
+        requestLoadOrQueue(url)
+        return decision
+    }
+
     internal fun dispatchOpenNewTab(
         url: String,
         parseUri: (String) -> Uri? = { runCatching { Uri.parse(it) }.getOrNull() },
@@ -585,11 +604,18 @@ private class TunnBrowserPlatformView(
     // MARK: - TunnBrowserBridgeTarget
 
     override fun requestLoadUrl(url: String) {
-        val uri = runCatching { Uri.parse(url) }.getOrNull()
-        if (uri != null && TunnBrowserPolicies.schemeDecision(uri.scheme) == BrowserSchemeDecision.ALLOW_IN_WEBVIEW) {
-            recordLastUrl(url)
-        }
-        proxyController.requestLoadOrQueue(url)
+        TunnBrowserWebView.handleRequestLoadUrl(
+            url = url,
+            onAllowInWebView = { allowedUrl ->
+                // An explicit navigation to an allowed in-WebView URL starts with a
+                // fresh render-process reload budget so an earlier crash loop on
+                // another page does not suppress automatic recovery here.
+                consecutiveRenderReloads = 0
+                lastRenderReloadElapsedMs = 0L
+                recordLastUrl(allowedUrl)
+            },
+            requestLoadOrQueue = proxyController::requestLoadOrQueue,
+        )
     }
 
     override fun requestReload() {

@@ -523,4 +523,109 @@ class TunnBrowserWebViewTest {
         assertFalse(controller.isProxyReady)
         assertTrue(loadedUrls.isEmpty())
     }
+
+    @Test
+    fun handleRequestLoadUrlResetsRenderReloadBudgetOnlyForAllowedInWebViewSchemes() {
+        fun parseFake(url: String): Uri? {
+            if (url == "invalid://unparseable") return null
+            val uri = mock(Uri::class.java)
+            val scheme = url.substringBefore(":", missingDelimiterValue = "")
+            whenever(uri.scheme).thenReturn(scheme.ifEmpty { null })
+            whenever(uri.toString()).thenReturn(url)
+            return uri
+        }
+
+        // Simulate an exhausted crash-loop reload budget (2 crashes within 30s).
+        var consecutiveReloads = 0
+        var lastReloadElapsedMs = 0L
+        var lastRecordedUrl: String? = "https://example.com/crashy"
+        val queuedUrls = mutableListOf<String>()
+
+        val firstCrash = TunnBrowserPolicies.evaluateRenderProcessReload(
+            nowElapsedMs = 1_000L,
+            lastReloadElapsedMs = lastReloadElapsedMs,
+            consecutiveReloads = consecutiveReloads,
+        )
+        assertTrue(firstCrash.shouldReload)
+        consecutiveReloads = firstCrash.nextConsecutiveReloads
+        lastReloadElapsedMs = firstCrash.nextLastReloadElapsedMs
+
+        val secondCrash = TunnBrowserPolicies.evaluateRenderProcessReload(
+            nowElapsedMs = 5_000L,
+            lastReloadElapsedMs = lastReloadElapsedMs,
+            consecutiveReloads = consecutiveReloads,
+        )
+        assertTrue(secondCrash.shouldReload)
+        consecutiveReloads = secondCrash.nextConsecutiveReloads
+        lastReloadElapsedMs = secondCrash.nextLastReloadElapsedMs
+
+        val suppressedCrash = TunnBrowserPolicies.evaluateRenderProcessReload(
+            nowElapsedMs = 6_000L,
+            lastReloadElapsedMs = lastReloadElapsedMs,
+            consecutiveReloads = consecutiveReloads,
+        )
+        assertFalse(suppressedCrash.shouldReload)
+
+        // External, blocked, and unparseable URLs must NOT reset the reload budget or lastRecordedUrl.
+        val nonResetCases = listOf(
+            "mailto:dev@example.com" to BrowserSchemeDecision.OPEN_EXTERNALLY,
+            "tel:+15551234567" to BrowserSchemeDecision.OPEN_EXTERNALLY,
+            "sms:+15551234567" to BrowserSchemeDecision.OPEN_EXTERNALLY,
+            "file:///etc/hosts" to BrowserSchemeDecision.BLOCK,
+            "intent://scan/#Intent;end" to BrowserSchemeDecision.BLOCK,
+            "custom://action" to BrowserSchemeDecision.BLOCK,
+            "invalid://unparseable" to BrowserSchemeDecision.BLOCK,
+        )
+        for ((url, expectedDecision) in nonResetCases) {
+            val decision = TunnBrowserWebView.handleRequestLoadUrl(
+                url = url,
+                parseUri = ::parseFake,
+                onAllowInWebView = { allowedUrl ->
+                    consecutiveReloads = 0
+                    lastReloadElapsedMs = 0L
+                    lastRecordedUrl = allowedUrl
+                },
+                requestLoadOrQueue = queuedUrls::add,
+            )
+            assertEquals("Unexpected decision for $url", expectedDecision, decision)
+            assertEquals("Budget count must stay exhausted for $url", 2, consecutiveReloads)
+            assertEquals("Budget timestamp must stay untouched for $url", 5_000L, lastReloadElapsedMs)
+            assertEquals("https://example.com/crashy", lastRecordedUrl)
+        }
+        assertEquals(nonResetCases.map { it.first }, queuedUrls)
+        assertFalse(
+            TunnBrowserPolicies.evaluateRenderProcessReload(
+                nowElapsedMs = 6_500L,
+                lastReloadElapsedMs = lastReloadElapsedMs,
+                consecutiveReloads = consecutiveReloads,
+            ).shouldReload,
+        )
+
+        // Explicit navigation to an allowed in-WebView URL resets the reload budget immediately.
+        val allowDecision = TunnBrowserWebView.handleRequestLoadUrl(
+            url = "https://workstation-a.tunn:8080/fresh",
+            parseUri = ::parseFake,
+            onAllowInWebView = { allowedUrl ->
+                consecutiveReloads = 0
+                lastReloadElapsedMs = 0L
+                lastRecordedUrl = allowedUrl
+            },
+            requestLoadOrQueue = queuedUrls::add,
+        )
+        assertEquals(BrowserSchemeDecision.ALLOW_IN_WEBVIEW, allowDecision)
+        assertEquals(0, consecutiveReloads)
+        assertEquals(0L, lastReloadElapsedMs)
+        assertEquals("https://workstation-a.tunn:8080/fresh", lastRecordedUrl)
+        assertEquals("https://workstation-a.tunn:8080/fresh", queuedUrls.last())
+
+        // Recovery reload is allowed again immediately after navigating to the new page.
+        val recoveredCrash = TunnBrowserPolicies.evaluateRenderProcessReload(
+            nowElapsedMs = 7_000L,
+            lastReloadElapsedMs = lastReloadElapsedMs,
+            consecutiveReloads = consecutiveReloads,
+        )
+        assertTrue(recoveredCrash.shouldReload)
+        assertEquals(1, recoveredCrash.nextConsecutiveReloads)
+        assertEquals(7_000L, recoveredCrash.nextLastReloadElapsedMs)
+    }
 }

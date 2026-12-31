@@ -140,4 +140,81 @@ class ShareStagingTest {
         assertEquals("readme", ShareStaging.deduplicateFileName("readme", used))
         assertEquals("readme_2", ShareStaging.deduplicateFileName("readme", used))
     }
+
+    @Test
+    fun orphanBatchMaxAgeMatches24Hours() {
+        assertEquals(24L * 60L * 60L * 1000L, ShareStaging.ORPHAN_BATCH_MAX_AGE_MS)
+    }
+
+    @Test
+    fun pruneStaleBatchesRemovesStaleAndPreservesFreshBoundaryExcludedAndEscapingSymlinks() {
+        val tempParent = Files.createTempDirectory("share-staging-prune-").toFile()
+        try {
+            val root = File(tempParent, "shared_incoming").apply { mkdirs() }
+            val nowMs = 1_700_000_000_000L
+            val maxAgeMs = ShareStaging.ORPHAN_BATCH_MAX_AGE_MS
+
+            fun makeBatch(name: String, ageMs: Long): File {
+                val dir = File(root, name).apply { mkdirs() }
+                File(dir, "photo.png").writeText("payload")
+                assertTrue(dir.setLastModified(nowMs - ageMs))
+                return dir
+            }
+
+            val staleDir = makeBatch("stale-batch", ageMs = 25L * 60L * 60L * 1000L)
+            val boundaryDir = makeBatch("boundary-batch", ageMs = maxAgeMs)
+            val freshDir = makeBatch("fresh-batch", ageMs = 2L * 60L * 60L * 1000L)
+            val excludedStaleDir = makeBatch("excluded-stale-batch", ageMs = 48L * 60L * 60L * 1000L)
+
+            // Symlink escaping outside root must be rejected by isWithinBatchRoot and left untouched.
+            val outsideDir = File(tempParent, "outside-batch").apply {
+                mkdirs()
+                File(this, "keep.txt").writeText("important")
+                assertTrue(setLastModified(nowMs - 48L * 60L * 60L * 1000L))
+            }
+            val escapingLink = File(root, "escape-link")
+            Files.createSymbolicLink(escapingLink.toPath(), outsideDir.toPath())
+
+            // Entry with lastModified <= 0L must be conservatively skipped.
+            val zeroMtimeDir = File(root, "zero-mtime-batch").apply {
+                mkdirs()
+                File(this, "file.txt").writeText("unknown-age")
+            }
+            assertTrue(zeroMtimeDir.setLastModified(0L))
+            assertEquals(0L, zeroMtimeDir.lastModified())
+
+            ShareStaging.pruneStaleBatches(
+                root = root,
+                maxAgeMs = maxAgeMs,
+                excludingBatchIds = setOf("excluded-stale-batch"),
+                nowMs = nowMs,
+            )
+
+            assertFalse("batch strictly older than 24h must be removed", staleDir.exists())
+            assertTrue("batch at exact 24h boundary must be preserved", boundaryDir.exists())
+            assertTrue("fresh batch (<24h) must be preserved", freshDir.exists())
+            assertTrue("excluded batch must be preserved even when older than 24h", excludedStaleDir.exists())
+            assertTrue("escaping symlink must not be deleted", Files.isSymbolicLink(escapingLink.toPath()))
+            assertTrue("outside target must remain untouched", File(outsideDir, "keep.txt").exists())
+            assertTrue("entry with lastModified <= 0L must be conservatively preserved", zeroMtimeDir.exists())
+        } finally {
+            tempParent.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pruneStaleBatchesIsSafeNoOpWhenRootDoesNotExistOrIsFile() {
+        val tempParent = Files.createTempDirectory("share-staging-prune-noop-").toFile()
+        try {
+            val missingRoot = File(tempParent, "does_not_exist")
+            ShareStaging.pruneStaleBatches(root = missingRoot)
+            assertFalse(missingRoot.exists())
+
+            val regularFile = File(tempParent, "not_a_dir").apply { writeText("hi") }
+            ShareStaging.pruneStaleBatches(root = regularFile)
+            assertTrue(regularFile.exists())
+        } finally {
+            tempParent.deleteRecursively()
+        }
+    }
 }
