@@ -145,6 +145,34 @@ class AppDependencies {
     this.pushService,
   });
 
+  /// Runs all identity-clear cleanup tasks concurrently, kicking off every
+  /// task synchronously before awaiting so both [PushController] and
+  /// [LiveActivityController] bump their epochs and enqueue their serialized
+  /// RPC tails before `RoomController.disconnect()` yields to the event loop.
+  ///
+  /// Uses `Future.wait` (default `eagerError: false`) so error listeners are
+  /// attached to all three futures immediately (avoiding unhandled async
+  /// errors) while still waiting for every cleanup future to settle (so
+  /// `RoomController.regenerateIdentity()` never deletes an outgoing hardware
+  /// key while an unpair RPC is still in flight).
+  @visibleForTesting
+  static Future<void> clearIdentityCleanup({
+    required ComposeDraftStore composeDraftStore,
+    required LiveActivityController liveActivityController,
+    required PushController pushController,
+    required RoomIdentity? identity,
+    required RelayConfig relay,
+  }) async {
+    final draftFuture = Future<void>.sync(composeDraftStore.clear);
+    final liveFuture = Future<void>.sync(
+      () => liveActivityController.handleClearIdentity(identity, relay),
+    );
+    final pushFuture = Future<void>.sync(
+      () => pushController.handleClearIdentity(identity, relay),
+    );
+    await Future.wait<void>([draftFuture, liveFuture, pushFuture]);
+  }
+
   /// Production composition root used by `main()`.
   factory AppDependencies.production({required Directory appSupportDir}) {
     final disposers = <void Function()>[];
@@ -178,17 +206,13 @@ class AppDependencies {
     Future<void> handleClearIdentity(
       RoomIdentity? identity,
       RelayConfig relay,
-    ) async {
-      try {
-        await composeDraftStore.clear();
-      } finally {
-        try {
-          await liveActivityController.handleClearIdentity(identity, relay);
-        } finally {
-          await pushController.handleClearIdentity(identity, relay);
-        }
-      }
-    }
+    ) => AppDependencies.clearIdentityCleanup(
+      composeDraftStore: composeDraftStore,
+      liveActivityController: liveActivityController,
+      pushController: pushController,
+      identity: identity,
+      relay: relay,
+    );
 
     // The embedded Go engine (`libtunn`), probed once so the dial bridge,
     // SOCKS5 bridge, room-watch bridge, and RoomAgentsBlob decoder all share

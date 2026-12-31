@@ -346,7 +346,7 @@ class LiveActivityController extends ChangeNotifier {
   ) async {
     final wasEnabled = _enabled;
     final wasUpdating = _updating;
-    _mutationEpoch += 1;
+    final clearEpoch = ++_mutationEpoch;
     _enabled = false;
     _updating = false;
     _pushToStartArmed = false;
@@ -359,6 +359,20 @@ class LiveActivityController extends ChangeNotifier {
     _lastRelaySyncKey = null;
     _startToken = null;
     _updateToken = null;
+
+    // Enqueue the relay disable synchronously before any await (and before
+    // notifying listeners) so it is strictly ordered ahead of any subsequent
+    // room's enable RPC on `_relayRpcTail`.
+    Future<void>? disableRelayFuture;
+    if (identity != null && relay.isValid) {
+      disableRelayFuture = _disableOnRelay(
+        identity,
+        relay,
+        logContext: 'relay disable on unpair',
+        expectedEpoch: null,
+      );
+    }
+
     if (wasEnabled || wasUpdating) {
       _notify();
     }
@@ -367,23 +381,24 @@ class LiveActivityController extends ChangeNotifier {
     } catch (error) {
       debugPrint('live_activity: preferences clear failed: $error');
     }
-    try {
-      await _pushService.endLiveActivity(dismissImmediately: true);
-    } catch (error) {
-      debugPrint('live_activity: endLiveActivity on unpair failed: $error');
+    if (clearEpoch == _mutationEpoch) {
+      try {
+        await _pushService.endLiveActivity(dismissImmediately: true);
+      } catch (error) {
+        debugPrint('live_activity: endLiveActivity on unpair failed: $error');
+      }
     }
-    try {
-      await _pushService.setLiveActivityEnabled(false);
-    } catch (error) {
-      debugPrint('live_activity: setLiveActivityEnabled(false) on unpair failed: $error');
+    if (clearEpoch == _mutationEpoch) {
+      try {
+        await _pushService.setLiveActivityEnabled(false);
+      } catch (error) {
+        debugPrint(
+          'live_activity: setLiveActivityEnabled(false) on unpair failed: $error',
+        );
+      }
     }
-    if (identity != null && relay.isValid) {
-      await _disableOnRelay(
-        identity,
-        relay,
-        logContext: 'relay disable on unpair',
-        expectedEpoch: null,
-      );
+    if (disableRelayFuture != null) {
+      await disableRelayFuture;
     }
   }
 
