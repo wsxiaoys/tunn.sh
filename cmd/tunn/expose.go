@@ -239,6 +239,12 @@ func writeExposeAddSummary(st exposeStatus, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "  options: %s\n", strings.Join(opts, ", "))
 		}
 		fmt.Fprintf(stdout, "  state:   %s\n", st.State)
+		if st.HasAuth {
+			fmt.Fprintln(stdout, "  notice:  public HTTPS (edge terminates TLS, protected by basic-auth)")
+		} else {
+			fmt.Fprintln(stdout, "  notice:  public HTTPS (edge terminates TLS, no auth — pass --auth user:pass to protect)")
+		}
+		fmt.Fprintf(stdout, "  stop:    tunn expose rm %s\n", st.Name)
 		return 0
 	case st.State == exposeStateError:
 		fmt.Fprintf(stderr, "tunn.sh: expose (%s -> %s): %s\n", st.Name, st.Target, st.LastError)

@@ -57,6 +57,9 @@ done
 
 const unixBestEffortVerify = `      got=$(sha256_of "$tmp")
       if [ -z "$got" ] || [ "$got" = "$sum" ]; then
+        if [ -n "$got" ]; then
+          echo "tunn.sh: verified tunn client ($platform, sha256 $(printf '%.12s' "$sum")…)" >&2
+        fi
         chmod 755 "$tmp"; mv -f "$tmp" "$bin"
       else
         echo "tunn.sh: checksum mismatch for tunn client; keeping the relay path" >&2
@@ -121,7 +124,7 @@ if [ -n "$sum" ]; then
   }
   bin="$cache/tunn"
   if [ -x "$bin" ] && [ ! -L "$bin" ] && [ "$(sha256_of "$bin")" = "$sum" ]; then
-    :
+    echo "tunn.sh: using cached tunn client ($platform, sha256 $(printf '%.12s' "$sum")…)" >&2
   else
     mkdir -p "$cache"
     tmp="$bin.tmp.$$"
@@ -221,6 +224,7 @@ bin="$cache/tunn"
 need=1
 if [ -x "$bin" ] && [ ! -L "$bin" ] && [ "$(sha256_of "$bin")" = "$sum" ]; then
   need=0
+  echo "tunn.sh: using cached tunn client ($platform, sha256 $(printf '%.12s' "$sum")…)" >&2
 fi
 if [ "$need" = 1 ]; then
   mkdir -p "$cache"
@@ -230,6 +234,9 @@ if [ "$need" = 1 ]; then
   got=$(sha256_of "$tmp")
   if [ -n "$got" ] && [ "$got" != "$sum" ]; then
     echo "tunn.sh: checksum mismatch for tunn client" >&2; exit 1
+  fi
+  if [ -n "$got" ]; then
+    echo "tunn.sh: verified tunn client ($platform, sha256 $(printf '%.12s' "$sum")…)" >&2
   fi
   chmod 755 "$tmp"
   mv -f "$tmp" "$bin"

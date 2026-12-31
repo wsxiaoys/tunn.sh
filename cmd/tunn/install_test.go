@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -328,4 +329,161 @@ func TestFetchRoomIDProxyCommandModes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunInstallSummaryAndGitHubStar(t *testing.T) {
+	setupEnv := func(t *testing.T) string {
+		t.Helper()
+		home := t.TempDir()
+		cacheDir := filepath.Join(home, ".cache", "tunn.sh")
+		dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("TUNN_CACHE", cacheDir)
+		t.Setenv("TUNN_DATA", dataDir)
+		return dataDir
+	}
+
+	t.Run("non_interactive_never_stars", func(t *testing.T) {
+		dataDir := setupEnv(t)
+		orig := appDeps
+		t.Cleanup(func() { appDeps = orig })
+
+		starCalls := 0
+		appDeps.ChooseSetup = func(_ prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+			return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: true, GitHubStarred: true}, false, false, nil
+		}
+		appDeps.WarmSignal = func(context.Context, string) error { return nil }
+		appDeps.StarGitHubRepo = func(context.Context) error {
+			starCalls++
+			return nil
+		}
+
+		var stderr bytes.Buffer
+		if code := runInstall(nil, &stderr); code != 0 {
+			t.Fatalf("runInstall = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if starCalls != 0 {
+			t.Fatalf("StarGitHubRepo called %d times in non-interactive mode, want 0", starCalls)
+		}
+		out := stderr.String()
+		if strings.Contains(out, "github star") {
+			t.Errorf("non-interactive summary should omit github star:\n%s", out)
+		}
+		if !strings.Contains(out, "  phone        https://app.tunn.sh (native iOS/Android app — no VPN needed)\n") {
+			t.Errorf("summary missing phone line:\n%s", out)
+		}
+		saved, err := prefs.Load(dataDir)
+		if err != nil || saved.GitHubStarred {
+			t.Fatalf("saved prefs = (%+v, %v), want GitHubStarred=false", saved, err)
+		}
+	})
+
+	t.Run("interactive_checked_success_persists_marker", func(t *testing.T) {
+		dataDir := setupEnv(t)
+		orig := appDeps
+		t.Cleanup(func() { appDeps = orig })
+
+		starCalls := 0
+		appDeps.ChooseSetup = func(_ prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+			return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: true, GitHubStarred: true}, true, false, nil
+		}
+		appDeps.WarmSignal = func(context.Context, string) error { return nil }
+		appDeps.StarGitHubRepo = func(context.Context) error {
+			starCalls++
+			return nil
+		}
+
+		var stderr bytes.Buffer
+		if code := runInstall(nil, &stderr); code != 0 {
+			t.Fatalf("runInstall = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if starCalls != 1 {
+			t.Fatalf("StarGitHubRepo calls = %d, want 1", starCalls)
+		}
+		out := stderr.String()
+		for _, want := range []string{
+			"  github star  starred wsxiaoys/tunn.sh\n",
+			"  phone        https://app.tunn.sh (native iOS/Android app — no VPN needed)\n",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("stderr missing %q:\n%s", want, out)
+			}
+		}
+		saved, err := prefs.Load(dataDir)
+		if err != nil || !saved.GitHubStarred {
+			t.Fatalf("saved prefs = (%+v, %v), want GitHubStarred=true", saved, err)
+		}
+
+		// Re-run after already starred: must NOT call StarGitHubRepo or print github star.
+		stderr.Reset()
+		if code := runInstall(nil, &stderr); code != 0 {
+			t.Fatalf("re-run install = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if starCalls != 1 {
+			t.Fatalf("StarGitHubRepo called again on already-starred machine (%d)", starCalls)
+		}
+		if strings.Contains(stderr.String(), "github star") {
+			t.Errorf("already-starred re-run should omit github star line:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("interactive_checked_failure_is_best_effort", func(t *testing.T) {
+		dataDir := setupEnv(t)
+		orig := appDeps
+		t.Cleanup(func() { appDeps = orig })
+
+		starCalls := 0
+		appDeps.ChooseSetup = func(_ prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+			return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: true, GitHubStarred: true}, true, false, nil
+		}
+		appDeps.WarmSignal = func(context.Context, string) error { return nil }
+		appDeps.StarGitHubRepo = func(context.Context) error {
+			starCalls++
+			return errors.New("gh api failed")
+		}
+
+		var stderr bytes.Buffer
+		if code := runInstall(nil, &stderr); code != 0 {
+			t.Fatalf("runInstall on star failure = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if starCalls != 1 {
+			t.Fatalf("StarGitHubRepo calls = %d, want 1", starCalls)
+		}
+		out := stderr.String()
+		if !strings.Contains(out, "  github star  skipped (failed)\n") {
+			t.Errorf("stderr missing skipped (failed) line:\n%s", out)
+		}
+		saved, err := prefs.Load(dataDir)
+		if err != nil || saved.GitHubStarred {
+			t.Fatalf("saved prefs after failed star = (%+v, %v), want GitHubStarred=false", saved, err)
+		}
+	})
+
+	t.Run("interactive_unchecked_skips_star", func(t *testing.T) {
+		_ = setupEnv(t)
+		orig := appDeps
+		t.Cleanup(func() { appDeps = orig })
+
+		starCalls := 0
+		appDeps.ChooseSetup = func(_ prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+			return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: true, GitHubStarred: false}, true, false, nil
+		}
+		appDeps.WarmSignal = func(context.Context, string) error { return nil }
+		appDeps.StarGitHubRepo = func(context.Context) error {
+			starCalls++
+			return nil
+		}
+
+		var stderr bytes.Buffer
+		if code := runInstall(nil, &stderr); code != 0 {
+			t.Fatalf("runInstall = %d, want 0", code)
+		}
+		if starCalls != 0 {
+			t.Fatalf("StarGitHubRepo calls = %d, want 0", starCalls)
+		}
+		if strings.Contains(stderr.String(), "github star") {
+			t.Errorf("unchecked run should omit github star:\n%s", stderr.String())
+		}
+	})
 }

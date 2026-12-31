@@ -103,6 +103,7 @@ func ps1PlatformSums(clients *clientSet) string {
 func ps1VerifyAndInstall(ind string) string {
 	return ind + `$got = Get-TunnSha256 $tmp` + "\n" +
 		ind + `if ($got -eq $sum) {` + "\n" +
+		ind + `  [Console]::Error.WriteLine("tunn.sh: verified tunn client ($platform, sha256 $sum12$([char]0x2026))")` + "\n" +
 		ind + `  try {` + "\n" +
 		ind + `    Move-Item -LiteralPath $tmp -Destination $bin -Force` + "\n" +
 		ind + `  } catch {` + "\n" +
@@ -170,11 +171,18 @@ $need = $false
 if (-not $sum) {
   [Console]::Error.WriteLine("tunn.sh: no tunn client for $platform; $fallbackMsg")
 } else {
+  $sum12 = if ($sum.Length -gt 12) { $sum.Substring(0, 12) } else { $sum }
   $need = $true
   if (Test-Path -LiteralPath $bin) {
     try {
-      $cur = Get-TunnSha256 $bin
-      if ($cur -eq $sum) { $need = $false }
+      $fi = Get-Item -LiteralPath $bin -Force
+      if (-not ($fi.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        $cur = Get-TunnSha256 $bin
+        if ($cur -eq $sum) {
+          $need = $false
+          [Console]::Error.WriteLine("tunn.sh: using cached tunn client ($platform, sha256 $sum12$([char]0x2026))")
+        }
+      }
     } catch {}
   }
   if ($need) {

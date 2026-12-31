@@ -90,7 +90,7 @@ func TestDownloadBinaryPreflight(t *testing.T) {
 				}
 			}
 			sshCmd, dir, bin := stageBinary(t, []byte(tc.body))
-			err := downloadBinary(context.Background(), sshCmd, "tunn.sh", platform, dir, shaOf([]byte(tc.body)), "")
+			err := downloadBinary(context.Background(), sshCmd, "tunn.sh", platform, dir, shaOf([]byte(tc.body)), "", nil)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("downloadBinary accepted a binary that fails the pre-flight check")
@@ -140,7 +140,7 @@ func TestDownloadBinaryHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Passing a nonexistent ssh command proves downloadBinary uses HTTP when downloadURL is set.
-	if err := downloadBinary(context.Background(), []string{"/nonexistent-ssh"}, "tunn.sh", runtime.GOOS+"/"+runtime.GOARCH, dir, shaOf(body), ts.URL+"/tunn"); err != nil {
+	if err := downloadBinary(context.Background(), []string{"/nonexistent-ssh"}, "tunn.sh", runtime.GOOS+"/"+runtime.GOARCH, dir, shaOf(body), ts.URL+"/tunn", nil); err != nil {
 		t.Fatalf("downloadBinary(HTTP) = %v, want nil", err)
 	}
 	got, err := os.ReadFile(bin)

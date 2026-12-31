@@ -368,6 +368,9 @@ type DownloadConfig struct {
 	// ReleasePubKeys overrides package-level ReleasePubKeys for manifest
 	// verification (optional test seam). When nil, ReleasePubKeys is used.
 	ReleasePubKeys *string
+	// Log receives concise verification log lines (signed manifest + SHA-256
+	// confirmation) when non-nil. Never writes to stdout when nil.
+	Log io.Writer
 }
 
 func defaultHTTPClient() *http.Client {
@@ -463,6 +466,11 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 			return err
 		}
 	}
+	var (
+		verifiedManifest  bool
+		verifiedKeyAlgo   string
+		verifiedReleaseTS int64
+	)
 	if pubKeys != "" {
 		platform := cfg.Platform
 		if platform == "" {
@@ -476,7 +484,7 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 		if err != nil {
 			return err
 		}
-		m, err := ParseAndVerifyManifest(rawManifest, pubKeys)
+		m, keyAlgo, err := parseAndVerifyManifestWithKey(rawManifest, pubKeys)
 		if err != nil {
 			return err
 		}
@@ -494,6 +502,9 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 		if currentBuildTime > 0 && m.ReleaseTS < currentBuildTime {
 			return fmt.Errorf("selfupdate: refusing rollback from build %d to older release %d", currentBuildTime, m.ReleaseTS)
 		}
+		verifiedManifest = true
+		verifiedKeyAlgo = keyAlgo
+		verifiedReleaseTS = m.ReleaseTS
 	}
 	preflight := cfg.Preflight
 	if preflight == nil {
@@ -563,6 +574,10 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 	if got != cfg.WantSHA {
 		os.Remove(tmp)
 		return fmt.Errorf("checksum mismatch for tunn client (got %s…, want %s…)", shaPrefix(got), shaPrefix(cfg.WantSHA))
+	}
+	if verifiedManifest && cfg.Log != nil {
+		fmt.Fprintf(cfg.Log, "tunn.sh: verified manifest.json (%s, release_ts %d) and sha256 %s…\n",
+			verifiedKeyAlgo, verifiedReleaseTS, shaPrefix(got))
 	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
 		os.Remove(tmp)

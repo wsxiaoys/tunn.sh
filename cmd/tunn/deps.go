@@ -224,6 +224,7 @@ type cliDeps struct {
 
 	ChooseShell       func(current string) (string, bool, error)
 	ChooseSetup       func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error)
+	StarGitHubRepo    func(ctx context.Context) error
 	InstallDaemon     func(cfg node.Config, bin string) (node.InstallResult, error)
 	DisconnectNode    func(cfg node.Config) ([]string, error)
 	EnrollNode        func(ctx context.Context, cfg node.Config, opts node.EnrollOptions) (node.EnrollResult, error)
@@ -261,6 +262,7 @@ func defaultCLIDeps() cliDeps {
 		LookPath:                  exec.LookPath,
 		ChooseShell:               ChooseShell,
 		ChooseSetup:               ChooseSetup,
+		StarGitHubRepo:            defaultStarGitHubRepo,
 		InstallDaemon:             node.InstallDaemon,
 		DisconnectNode:            node.Disconnect,
 		EnrollNode:                node.Enroll,

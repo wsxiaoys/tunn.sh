@@ -340,16 +340,17 @@ func NormalizeRewrite(rules map[string]bool) map[string]bool {
 // Prefs records what tunn.sh is allowed to manage on this machine and
 // persistent connection preferences.
 type Prefs struct {
-	Relay      string       `json:"relay,omitempty"`
-	PanelPort  int          `json:"panel_port,omitempty"`
-	SSHConfig  bool         `json:"ssh_config"`
-	Skill      bool         `json:"skill"`
-	AutoUpdate bool         `json:"auto_update"`
-	SSH443     bool         `json:"ssh_443,omitempty"`
-	Web        WebPrefs     `json:"web,omitzero"`
-	Node       NodePrefs    `json:"node"`
-	Device     DevicePrefs  `json:"device,omitzero"`
-	Expose     []ExposeRule `json:"expose,omitempty"`
+	Relay         string       `json:"relay,omitempty"`
+	PanelPort     int          `json:"panel_port,omitempty"`
+	SSHConfig     bool         `json:"ssh_config"`
+	Skill         bool         `json:"skill"`
+	AutoUpdate    bool         `json:"auto_update"`
+	SSH443        bool         `json:"ssh_443,omitempty"`
+	GitHubStarred bool         `json:"github_starred,omitempty"`
+	Web           WebPrefs     `json:"web,omitzero"`
+	Node          NodePrefs    `json:"node"`
+	Device        DevicePrefs  `json:"device,omitzero"`
+	Expose        []ExposeRule `json:"expose,omitempty"`
 }
 
 // Default returns the default preferences (setup items enabled, SSH443 false,

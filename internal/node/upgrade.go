@@ -800,6 +800,7 @@ func downloadSelf(ctx context.Context, cfg Config, want string) error {
 		Replace: func(src, dst string) error {
 			return replaceClientFile(cfg.hooks, src, dst)
 		},
+		Log: cfg.Log,
 	}
 	if cfg.downloadURL != "" {
 		dlCfg.URL = cfg.downloadURL

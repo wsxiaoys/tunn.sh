@@ -4,7 +4,10 @@ package main
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -775,5 +778,128 @@ func TestSetupPreviewWindowResize(t *testing.T) {
 	m, _ = sendSetupMsg(t, m, tea.WindowSizeMsg{Width: 0, Height: 0})
 	if m.View().Content == "" {
 		t.Error("expected non-empty view on 0x0 terminal")
+	}
+}
+
+func TestCanOfferGitHubStar(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("GH_CONFIG_DIR", "")
+
+	withAppDeps(t)
+	ghFound := true
+	appDeps.LookPath = func(file string) (string, error) {
+		if file == "gh" && ghFound {
+			return "/usr/bin/gh", nil
+		}
+		return "", errors.New("not found")
+	}
+
+	// 1. Missing hosts.yml -> false.
+	if canOfferGitHubStar(prefs.Default()) {
+		t.Fatal("canOfferGitHubStar = true without hosts.yml, want false")
+	}
+
+	// 2. Empty / whitespace-only hosts.yml -> false.
+	ghDir := filepath.Join(home, ".config", "gh")
+	if err := os.MkdirAll(ghDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostsFile := filepath.Join(ghDir, "hosts.yml")
+	if err := os.WriteFile(hostsFile, []byte("   \n\t\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if canOfferGitHubStar(prefs.Default()) {
+		t.Fatal("canOfferGitHubStar = true with whitespace-only hosts.yml, want false")
+	}
+
+	// 3. Non-empty ~/.config/gh/hosts.yml + gh on PATH + not starred -> true.
+	if err := os.WriteFile(hostsFile, []byte("github.com:\n  user: dev\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !canOfferGitHubStar(prefs.Default()) {
+		t.Fatal("canOfferGitHubStar = false with gh + hosts.yml, want true")
+	}
+
+	// 4. Already starred -> false.
+	starred := prefs.Default()
+	starred.GitHubStarred = true
+	if canOfferGitHubStar(starred) {
+		t.Fatal("canOfferGitHubStar = true when already starred, want false")
+	}
+
+	// 5. Missing gh binary -> false.
+	ghFound = false
+	if canOfferGitHubStar(prefs.Default()) {
+		t.Fatal("canOfferGitHubStar = true when gh missing from PATH, want false")
+	}
+	ghFound = true
+
+	// 6. GH_CONFIG_DIR overrides ~/.config/gh.
+	customGH := t.TempDir()
+	t.Setenv("GH_CONFIG_DIR", customGH)
+	if canOfferGitHubStar(prefs.Default()) {
+		t.Fatal("canOfferGitHubStar = true when GH_CONFIG_DIR has no hosts.yml, want false")
+	}
+	if err := os.WriteFile(filepath.Join(customGH, "hosts.yml"), []byte("github.com:\n  user: dev\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !canOfferGitHubStar(prefs.Default()) {
+		t.Fatal("canOfferGitHubStar = false with GH_CONFIG_DIR/hosts.yml, want true")
+	}
+}
+
+func TestSetupModelGitHubStarItem(t *testing.T) {
+	t.Parallel()
+
+	// Hidden when OfferGitHubStar is false.
+	hidden := newSetupModel(prefs.Default(), false, setupContext{})
+	if len(hidden.items) != 3 {
+		t.Fatalf("hidden items len = %d, want 3", len(hidden.items))
+	}
+	if strings.Contains(hidden.View().Content, "github star") {
+		t.Fatalf("hidden view unexpectedly rendered github star:\n%s", hidden.View().Content)
+	}
+
+	// Hidden when already starred even if OfferGitHubStar is true.
+	already := prefs.Default()
+	already.GitHubStarred = true
+	alreadyM := newSetupModel(already, false, setupContext{OfferGitHubStar: true})
+	if len(alreadyM.items) != 3 {
+		t.Fatalf("already-starred items len = %d, want 3", len(alreadyM.items))
+	}
+
+	// Shown as 4th item, default checked, Space toggles off, no preview box.
+	m := newSetupModel(prefs.Default(), false, setupContext{OfferGitHubStar: true})
+	if len(m.items) != 4 {
+		t.Fatalf("offered items len = %d, want 4", len(m.items))
+	}
+	if !m.prefs().GitHubStarred {
+		t.Fatal("github star should default checked (GitHubStarred=true)")
+	}
+	ansiRe := regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	view := ansiRe.ReplaceAllString(m.View().Content, "")
+	for _, want := range []string{
+		"[✓] github star  wsxiaoys/tunn.sh",
+		"star via gh — helps other developers discover tunn.sh",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("view missing %q:\n%s", want, view)
+		}
+	}
+
+	// Navigate to 4th item (up wraps from 0 to 3): no preview box, space toggles off.
+	m, _ = pressSetup(t, m, "up")
+	if m.cursor != 3 {
+		t.Fatalf("cursor after up = %d, want 3", m.cursor)
+	}
+	v3 := m.View().Content
+	if strings.Contains(v3, "╭") {
+		t.Errorf("github star should not render preview box:\n%s", v3)
+	}
+	m, _ = pressSetup(t, m, "space")
+	if m.prefs().GitHubStarred {
+		t.Fatal("github star should be unchecked after space")
 	}
 }

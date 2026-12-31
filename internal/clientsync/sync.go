@@ -142,7 +142,7 @@ func Run(ctx context.Context, cfg Config) error {
 	replaced := false
 	if p.AutoUpdate && resp.Build != "" && eligible(dir) {
 		if cur, _ := selfupdate.FileSHA256(bin); cur != resp.Build {
-			if err := downloadBinary(ctx, sshCmd, cfg.Relay, platform, dir, resp.Build, resp.DownloadURL); err != nil {
+			if err := downloadBinary(ctx, sshCmd, cfg.Relay, platform, dir, resp.Build, resp.DownloadURL, cfg.Log); err != nil {
 				return fail(fmt.Errorf("sync: binary: %w", err))
 			}
 			replaced = true
@@ -265,11 +265,12 @@ var preflightCheck = selfupdate.Preflight
 // in dir, verifies its sha256 equals want, chmods it 0755, runs the
 // `tmp version` pre-flight check, and only then replaces <dir>/tunn. On any
 // failure it removes the temp file and leaves the existing binary untouched.
-func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, want, downloadURL string) error {
+func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, want, downloadURL string, logw io.Writer) error {
 	dlCfg := selfupdate.DownloadConfig{
 		CacheDir:  dir,
 		WantSHA:   want,
 		Preflight: preflightCheck,
+		Log:       logw,
 	}
 	if downloadURL != "" {
 		dlCfg.URL = downloadURL
