@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/muxer"
@@ -158,10 +160,6 @@ type Config struct {
 	// :443 WebSocket bridge so self-upgrade downloads take the same fallback.
 	sshFallback bool
 
-	// transportFile is an internal per-attempt temp file populated by the
-	// Happy Eyeballs `_ssh443 --tcp` ProxyCommand ("443" or "22").
-	transportFile string
-
 	// downloadURL is the HTTPS client binary URL advertised in TypeWelcome.
 	// When non-empty, downloadSelf fetches over HTTPS instead of SSH download.
 	downloadURL string
@@ -175,11 +173,6 @@ const (
 	// defaultNetmonPingTimeout bounds the liveness probe a network change
 	// triggers on the live relay tunnel.
 	defaultNetmonPingTimeout = 2 * time.Second
-
-	// defaultRelayWaitDelay bounds how long cmd.Wait waits for stdout/stderr
-	// pipe copy goroutines after the relay ssh child exits (e.g. if an
-	// orphaned ProxyCommand grandchild still holds stderr open).
-	defaultRelayWaitDelay = 2 * time.Second
 )
 
 // nodeHooks holds optional test seams injected through Config.hooks. A nil
@@ -190,7 +183,7 @@ type nodeHooks struct {
 	connectOnce       func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error
 	subscribeNetmon   func(context.Context) (<-chan netmon.Change, func())
 	netmonPingTimeout time.Duration
-	relayWaitDelay    time.Duration
+	dialRelay         func(context.Context, sshresolve.RelayDialOptions) (*ssh.Client, bool, error)
 	ssh443Mode        func() string
 	selfBuild         func() string
 	execPath          func() (string, error)
@@ -230,18 +223,18 @@ func (h *nodeHooks) pingTimeout() time.Duration {
 	return defaultNetmonPingTimeout
 }
 
-func (h *nodeHooks) waitDelay() time.Duration {
-	if h != nil && h.relayWaitDelay > 0 {
-		return h.relayWaitDelay
+func (h *nodeHooks) dial() func(context.Context, sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+	if h != nil && h.dialRelay != nil {
+		return h.dialRelay
 	}
-	return defaultRelayWaitDelay
+	return sshresolve.DialRelaySSH
 }
 
 func (h *nodeHooks) ssh443Policy(dataDir string) string {
 	if h != nil && h.ssh443Mode != nil {
 		return h.ssh443Mode()
 	}
-	return ssh443Mode(dataDir)
+	return ssh443.SSH443ModeForDir(dataDir)
 }
 
 func (h *nodeHooks) build() string {
@@ -567,6 +560,15 @@ func Run(ctx context.Context, cfg Config) error {
 			useFallback, triedFallback = resetSSH443(cfg)
 		}
 	}
+}
+
+// ssh443Applies reports whether the :443 fallback is usable for this relay.
+func ssh443Applies(cfg Config) bool {
+	if cfg.hooks.ssh443Policy(cfg.DataDir) == "off" {
+		return false
+	}
+	_, ok := ssh443.SSH443URL(cfg.Server)
+	return ok
 }
 
 func resetSSH443(cfg Config) (useFallback, triedFallback bool) {

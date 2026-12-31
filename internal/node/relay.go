@@ -5,22 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/buildinfo"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin/yamuxcfg"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/ssh443"
-	"tunn.sh/internal/winconsole"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/x/link/listener"
 )
 
@@ -30,11 +28,17 @@ import (
 // backoff and reconnect at once — rather than a relay outage to back off from.
 var errTunnelNetChanged = errors.New("relay tunnel torn down after a network change")
 
+const (
+	relayKeepAliveInterval  = 15 * time.Second
+	relayKeepAliveMaxMisses = 3
+	relaySetupTimeout       = 10 * time.Second
+)
+
 // probeSession reports whether the yamux session answers a Ping within timeout
 // (defaulting to defaultNetmonPingTimeout when <= 0). A half-open SSH pipe — a
 // laptop that slept, or a Wi-Fi switch the relay leg did not ride out — never
-// answers, which is exactly the dead link OpenSSH's ServerAlive would otherwise
-// take up to 45s to notice.
+// answers, which is exactly the dead link keepalive would otherwise take up to
+// 45s to notice.
 func probeSession(sess *yamux.Session, timeout time.Duration) bool {
 	if timeout <= 0 {
 		timeout = defaultNetmonPingTimeout
@@ -55,7 +59,7 @@ func probeSession(sess *yamux.Session, timeout time.Duration) bool {
 // each netmon event it pings the session: a tunnel that answers is left
 // undisturbed (a roam the relay leg already rode out), one that does not is
 // torn down via teardown, so runOnce returns at once and Run reconnects
-// immediately instead of waiting out ServerAlive. changes is the shared netmon
+// immediately instead of waiting out SSH keepalive. changes is the shared netmon
 // change stream (nil disables the watcher); done ends the watcher when runOnce
 // returns for any other reason.
 func watchTunnel(ctx context.Context, sess *yamux.Session, changes <-chan netmon.Change, pingTimeout time.Duration, log io.Writer, teardown func(), done <-chan struct{}) {
@@ -82,243 +86,185 @@ func watchTunnel(ctx context.Context, sess *yamux.Session, changes <-chan netmon
 	}
 }
 
-type sshProxyMode int
-
-const (
-	sshProxyDirect sshProxyMode = iota // -o ProxyCommand=none
-	sshProxyAuto                       // Happy Eyeballs: -o ProxyCommand=<exe> _ssh443 --tcp ...
-	sshProxy443                        // :443 only: -o ProxyCommand=<exe> _ssh443 ...
-)
-
-func sshArgsMode(cfg Config, fallback bool) sshProxyMode {
+// nodeRelayDialOptions builds RelayDialOptions for an in-process relay
+// connection. When hostSigner is non-nil, authentication is pinned strictly to
+// that in-memory signer (host_ed25519); when nil (custom cfg.SSH overrides),
+// DialRelaySSH resolves signers via ResolveCallerSigners using cfg.SSH.
+func nodeRelayDialOptions(cfg Config, hostSigner ssh.Signer, fallback bool, timeout time.Duration, keepAlive bool) sshresolve.RelayDialOptions {
+	mode := cfg.hooks.ssh443Policy(cfg.DataDir)
 	if fallback {
-		return sshProxy443
+		mode = "always"
 	}
-	if cfg.hooks.ssh443Policy(cfg.DataDir) == "auto" && ssh443Applies(cfg) {
-		return sshProxyAuto
+	var signers []ssh.Signer
+	if hostSigner != nil {
+		signers = []ssh.Signer{hostSigner}
 	}
-	return sshProxyDirect
+	opts := sshresolve.RelayDialOptions{
+		Relay:            cfg.Server,
+		SSH:              cfg.SSH,
+		DataDir:          cfg.DataDir,
+		Signers:          signers,
+		Mode:             mode,
+		HandshakeTimeout: timeout,
+	}
+	if keepAlive {
+		opts.KeepAliveInterval = relayKeepAliveInterval
+		opts.KeepAliveMaxMisses = relayKeepAliveMaxMisses
+	}
+	return opts
 }
 
-// sshDialArgs builds the ssh argument vector (excluding argv[0]) for dialing
-// the relay, sharing identity flags, fallback ProxyCommand, port, and host
-// between the long-lived tunnel and one-shot client downloads.
-func sshDialArgs(cfg Config, fallback bool, opts, remote []string) []string {
-	mode := sshProxyDirect
-	if fallback {
-		mode = sshProxy443
-	}
-	return sshDialArgsWithMode(cfg, mode, opts, remote)
-}
-
-func sshDialArgsWithMode(cfg Config, mode sshProxyMode, opts, remote []string) []string {
-	host, port := splitServer(cfg.Server)
-	sshCmd := effectiveSSH(cfg)
-	var args []string
-	if len(sshCmd) > 1 {
-		args = append(args, sshCmd[1:]...)
-	}
-	args = append(args, "-T")
-	args = append(args, opts...)
-	switch mode {
-	case sshProxy443:
-		args = append(args, "-o", "ProxyCommand="+ssh443ProxyCommand(cfg))
-	case sshProxyAuto:
-		args = append(args, "-o", "ProxyCommand="+ssh443AutoProxyCommand(cfg))
-	default:
-		args = append(args, "-o", "ProxyCommand=none")
-	}
-	if port != "" {
-		args = append(args, "-p", port)
-	}
-	args = append(args, host)
-	return append(args, remote...)
-}
-
-// sshArgs builds the stock ssh invocation opening the node subsystem. When
-// fallback is set, ssh reaches the relay through the :443 WebSocket bridge;
-// in auto mode (when :443 applies and fallback is false), ssh dials through
-// the Happy Eyeballs helper (`_ssh443 --tcp`) racing direct :22 against :443.
-func sshArgs(cfg Config, fallback bool) []string {
-	return sshDialArgsWithMode(cfg, sshArgsMode(cfg, fallback),
-		[]string{"-s", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"},
-		[]string{proto.Subsystem},
-	)
-}
-
-func setEnvVar(env []string, key, val string) []string {
-	prefix := key + "="
-	out := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		if strings.HasPrefix(kv, prefix) {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return append(out, prefix+val)
-}
-
-// pipeConn joins an ssh subprocess's stdout/stdin into one stream.
-type pipeConn struct {
+// sshPipeConn joins an in-process ssh.Session stdout/stdin into one stream for
+// yamux.
+type sshPipeConn struct {
 	io.Reader
 	io.WriteCloser
-	kill func() error
+	closeFn func() error
 }
 
-func (p *pipeConn) Close() error {
+func (p *sshPipeConn) Close() error {
 	_ = p.WriteCloser.Close()
-	if p.kill != nil {
-		_ = p.kill()
+	if p.closeFn != nil {
+		return p.closeFn()
 	}
 	return nil
 }
 
-func newRelayCmd(ctx context.Context, cfg Config, fallback bool) *exec.Cmd {
-	sshCmd := effectiveSSH(cfg)
-	cmd := exec.CommandContext(ctx, sshCmd[0], sshArgs(cfg, fallback)...)
-	configureRelayCmd(cmd, cfg.hooks.waitDelay())
-	winconsole.HideWindow(cmd)
-	return cmd
-}
-
 func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
-	cmd := newRelayCmd(ctx, cfg, fallback)
-	rp := prepareRelayProc(cmd)
-	if sshArgsMode(cfg, fallback) == sshProxyAuto {
-		if tf, err := os.CreateTemp("", "tunn-transport-*"); err == nil {
-			path := tf.Name()
-			_ = tf.Close()
-			defer os.Remove(path)
-			cfg.transportFile = path
-			cmd.Env = setEnvVar(os.Environ(), ssh443.TransportReportEnv, path)
-		}
+	var hostSigner ssh.Signer
+	if useHostKeyActive(cfg) {
+		hostSigner = srv.hostKey
+	}
+	dialOpts := nodeRelayDialOptions(cfg, hostSigner, fallback, 15*time.Second, true)
+	client, usedWS, err := cfg.hooks.dial()(ctx, dialOpts)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	// Bound session creation and subsystem request so a post-auth blackhole
+	// cannot stall runOnce indefinitely.
+	setupCtx, setupCancel := context.WithTimeout(ctx, relaySetupTimeout)
+	stopSetup := context.AfterFunc(setupCtx, func() { _ = client.Close() })
+	sshSess, err := client.NewSession()
+	if err != nil {
+		stopSetup()
+		setupCancel()
+		return fmt.Errorf("ssh session: %w", err)
+	}
+	stdin, err := sshSess.StdinPipe()
+	if err != nil {
+		stopSetup()
+		setupCancel()
+		_ = sshSess.Close()
+		return err
+	}
+	stdout, err := sshSess.StdoutPipe()
+	if err != nil {
+		stopSetup()
+		setupCancel()
+		_ = sshSess.Close()
+		return err
+	}
+	stderrPipe, err := sshSess.StderrPipe()
+	if err != nil {
+		stopSetup()
+		setupCancel()
+		_ = sshSess.Close()
+		return err
 	}
 	stderrTail := newStderrTailWriter(cfg.Log, 4096)
-	cmd.Stderr = stderrTail
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start ssh: %w", err)
-	}
-	rp.Attach()
-	trackChild(cmd)
-	waitErr := make(chan error, 1)
+	stderrDone := make(chan struct{})
 	go func() {
-		err := cmd.Wait()
-		rp.Finish()
-		untrackChild(cmd)
-		waitErr <- err
+		_, _ = io.Copy(stderrTail, stderrPipe)
+		close(stderrDone)
 	}()
-	conn := &pipeConn{Reader: stdout, WriteCloser: stdin, kill: rp.Kill}
+	if err := sshSess.RequestSubsystem(proto.Subsystem); err != nil {
+		stopSetup()
+		setupCancel()
+		_ = sshSess.Close()
+		_ = client.Close()
+		<-stderrDone
+		if summary := stderrTail.summary(); summary != "" {
+			return fmt.Errorf("ssh subsystem: %w (%s)", err, summary)
+		}
+		return fmt.Errorf("ssh subsystem: %w", err)
+	}
+	if !stopSetup() {
+		setupCancel()
+		_ = sshSess.Close()
+		_ = client.Close()
+		<-stderrDone
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("ssh subsystem: %w", setupCtx.Err())
+	}
+	setupCancel()
+	defer sshSess.Close()
+
+	stopCtx := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
+	defer stopCtx()
+
+	effectiveFallback := fallback || usedWS
+	if !fallback && usedWS {
+		fmt.Fprintf(cfg.Log, "tunn.sh: reached %s over :443 fallback\n", cfg.Server)
+	}
+
+	conn := &sshPipeConn{
+		Reader:      stdout,
+		WriteCloser: stdin,
+		closeFn: func() error {
+			_ = sshSess.Close()
+			return client.Close()
+		},
+	}
 
 	sess, err := yamux.Client(conn, yamuxcfg.Config())
 	if err != nil {
-		conn.Close()
-		<-waitErr
+		_ = conn.Close()
+		<-stderrDone
 		return err
 	}
 	defer sess.Close()
 
 	// Probe the live tunnel on every local network change: a session that
-	// stops answering is torn down at once — the yamux session closed and the
-	// ssh child killed — so this function returns and Run reconnects
-	// immediately, instead of the node serving nothing on a half-open socket
-	// until OpenSSH's ServerAlive fires 45s later. netChanged marks that the
-	// teardown was this watcher's doing, so the sentinel below lets Run skip
-	// the reconnect backoff.
+	// stops answering is torn down at once — closing both yamux and the
+	// underlying SSH client — so this function returns and Run reconnects
+	// immediately instead of waiting out keepalive.
 	tunnelDone := make(chan struct{})
 	defer close(tunnelDone)
 	var netChanged atomic.Bool
 	go watchTunnel(ctx, sess, srv.watch, cfg.hooks.pingTimeout(), cfg.Log, func() {
 		netChanged.Store(true)
-		_ = conn.Close()
 		_ = sess.Close()
+		_ = client.Close()
 	}, tunnelDone)
 
-	result := make(chan error, 1)
-	go func() {
-		result <- handshake(sess, cfg, srv, direct, connected, fallback)
-	}()
-
-	formatWaitErr := func(werr error) error {
-		if werr == nil {
-			return errors.New("ssh exited")
-		}
-		if summary := stderrTail.summary(); summary != "" {
-			return fmt.Errorf("ssh: %w (%s)", werr, summary)
-		}
-		return fmt.Errorf("ssh: %w", werr)
+	err = handshake(sess, cfg, srv, direct, connected, effectiveFallback)
+	_ = sess.Close()
+	_ = sshSess.Close()
+	_ = client.Close()
+	<-stderrDone
+	if netChanged.Load() {
+		return errTunnelNetChanged
 	}
-
-	select {
-	case err := <-result:
-		if netChanged.Load() {
-			sess.Close()
-			<-waitErr
-			return errTunnelNetChanged
-		}
-		if err != nil {
-			var fatal *FatalError
-			if errors.As(err, &fatal) {
-				sess.Close()
-				<-waitErr
-				return err
-			}
-		}
-		// Handshake or yamux saw EOF/broken pipe/session shutdown, which often
-		// races slightly ahead of cmd.Wait when ssh exits on an auth/connect
-		// failure. Close stdin without killing the child yet and give cmd.Wait
-		// a brief grace window to reap an already-exiting ssh process and drain
-		// stderrTail so OpenSSH/ssh443 diagnostics are preserved.
-		_ = stdin.Close()
-		grace := time.NewTimer(500 * time.Millisecond)
-		defer grace.Stop()
-		select {
-		case werr := <-waitErr:
-			sess.Close()
-			if werr != nil {
-				return formatWaitErr(werr)
-			}
-			if err != nil {
-				return err
-			}
-			return errors.New("ssh exited")
-		case <-ctx.Done():
-			sess.Close()
-			<-waitErr
-			return err
-		case <-grace.C:
-			sess.Close()
-			werr := <-waitErr
-			if werr != nil && stderrTail.summary() != "" {
-				return formatWaitErr(werr)
-			}
+	if err != nil {
+		var fatal *FatalError
+		if errors.As(err, &fatal) {
 			return err
 		}
-	case err := <-waitErr:
-		// ssh exited (network / auth failure, or the server hung up).
-		// Close the yamux session so handshake unblocks and joins before
-		// runOnce returns, ensuring any write to *connected happens-before
-		// Run reads attemptConnected.
-		sess.Close()
-		herr := <-result
-		if netChanged.Load() {
-			return errTunnelNetChanged
+		if summary := stderrTail.summary(); summary != "" && !strings.Contains(err.Error(), summary) {
+			return fmt.Errorf("%w (%s)", err, summary)
 		}
-		if herr != nil {
-			var fatal *FatalError
-			if errors.As(herr, &fatal) {
-				return herr
-			}
-		}
-		return formatWaitErr(err)
+		return err
 	}
+	if summary := stderrTail.summary(); summary != "" {
+		return fmt.Errorf("ssh exited (%s)", summary)
+	}
+	return errors.New("ssh exited")
 }
 
 // handshake runs the control stream and the accept loop.
@@ -389,14 +335,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 		return ctrl.Send(proto.Msg{Type: proto.TypeNote, Note: note})
 	}, notesDone)
 
-	effectiveFallback := fallback
-	if !effectiveFallback && cfg.transportFile != "" {
-		if b, rerr := os.ReadFile(cfg.transportFile); rerr == nil && strings.TrimSpace(string(b)) == "443" {
-			effectiveFallback = true
-			fmt.Fprintf(cfg.Log, "tunn.sh: reached %s over :443 fallback\n", cfg.Server)
-		}
-	}
-	srv.lastConnectedFallback.Store(effectiveFallback)
+	srv.lastConnectedFallback.Store(fallback)
 
 	// Record the live connection for `tunn status` (best-effort; the writer
 	// drops any error). The direct fields are re-refreshed later by the STUN
@@ -408,7 +347,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 			Room:       w.Room,
 			Node:       w.Name,
 			Relay:      cfg.Server,
-			Transport:  transportLabel(effectiveFallback),
+			Transport:  transportLabel(fallback),
 			NAT:        nat,
 			DirectPort: port,
 			Candidates: cands,
@@ -438,7 +377,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s\n", verb, w.Room, w.Name, detail)
 
 	if upgradeAvailable(cfg, w.Build) {
-		cfg.sshFallback = effectiveFallback
+		cfg.sshFallback = fallback
 		cfg.downloadURL = w.DownloadURL
 		srv.upgradeOnWelcome(cfg, w.Build)
 	} else if isUpgradeLeft(cfg, w.Build) {

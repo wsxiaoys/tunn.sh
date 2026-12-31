@@ -30,16 +30,22 @@ func (e *PassphraseProtectedError) Error() string {
 	)
 }
 
-// SSHGConfig holds the identity-related directives parsed from `ssh -G <relay>`.
+// SSHGConfig holds the identity, endpoint, and host-key directives parsed from
+// `ssh -G <relay>`.
 type SSHGConfig struct {
-	IdentityAgent    string
-	IdentityAgentSet bool
-	IdentityFiles    []string
-	IdentitiesOnly   bool
+	IdentityAgent         string
+	IdentityAgentSet      bool
+	IdentityFiles         []string
+	IdentitiesOnly        bool
+	HostName              string
+	Port                  string
+	UserKnownHostsFiles   []string
+	GlobalKnownHostsFiles []string
+	StrictHostKeyChecking string
 }
 
-// ParseSSHGOutput extracts IdentityAgent, IdentityFile, and IdentitiesOnly
-// directives from `ssh -G <host>` output. Keys are matched case-insensitively.
+// ParseSSHGOutput extracts identity, HostName/Port, and known_hosts directives
+// from `ssh -G <host>` output. Keys are matched case-insensitively.
 func ParseSSHGOutput(out string) SSHGConfig {
 	var (
 		cfg               SSHGConfig
@@ -71,9 +77,70 @@ func ParseSSHGOutput(out string) SSHGConfig {
 				cfg.IdentitiesOnly = strings.EqualFold(v, "yes") || strings.EqualFold(v, "true")
 				identitiesOnlySet = true
 			}
+		case "hostname":
+			if cfg.HostName == "" {
+				cfg.HostName = trimMatchingQuotes(val)
+			}
+		case "port":
+			if cfg.Port == "" {
+				cfg.Port = trimMatchingQuotes(val)
+			}
+		case "userknownhostsfile":
+			cfg.UserKnownHostsFiles = append(cfg.UserKnownHostsFiles, splitSSHGPathList(val)...)
+		case "globalknownhostsfile":
+			cfg.GlobalKnownHostsFiles = append(cfg.GlobalKnownHostsFiles, splitSSHGPathList(val)...)
+		case "stricthostkeychecking":
+			if cfg.StrictHostKeyChecking == "" {
+				cfg.StrictHostKeyChecking = strings.ToLower(trimMatchingQuotes(val))
+			}
 		}
 	}
 	return cfg
+}
+
+// splitSSHGPathList splits a whitespace-separated path list emitted by `ssh -G`
+// (e.g. UserKnownHostsFile / GlobalKnownHostsFile), honoring single- or
+// double-quoted paths containing spaces while keeping Windows backslashes intact.
+func splitSSHGPathList(val string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote byte
+	inTok := false
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && i+1 < len(val) && val[i+1] == '"' {
+				cur.WriteByte('"')
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if c == ' ' || c == '\t' {
+			if inTok {
+				out = append(out, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			inTok = true
+			continue
+		}
+		inTok = true
+		cur.WriteByte(c)
+	}
+	if inTok {
+		out = append(out, cur.String())
+	}
+	return out
 }
 
 func splitSSHGLine(line string) (key, val string, ok bool) {
@@ -185,6 +252,69 @@ func expandBracedEnv(s string, getenv func(string) string) string {
 		}
 		b.WriteByte(s[i])
 		i++
+	}
+	return b.String()
+}
+
+// ExpandSSHPathTokens expands OpenSSH path tokens commonly used in
+// IdentityFile, UserKnownHostsFile, and GlobalKnownHostsFile: leading ~,
+// %d (home), %h (remote hostname), %p (remote port, defaulting to 22), and
+// %% -> %. It intentionally does NOT expand $VAR or ${ENV}.
+func ExpandSSHPathTokens(raw, home, host, port string) string {
+	if raw == "" {
+		return ""
+	}
+	if port == "" {
+		port = "22"
+	}
+	var b strings.Builder
+	rest := raw
+	switch {
+	case raw == "~":
+		if home != "" {
+			return home
+		}
+		return raw
+	case strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`):
+		if home != "" {
+			b.WriteString(home)
+			b.WriteByte(filepath.Separator)
+			rest = filepath.FromSlash(strings.ReplaceAll(raw[2:], `\`, "/"))
+		} else {
+			b.WriteString(raw[:2])
+			rest = raw[2:]
+		}
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '%' && i+1 < len(rest) {
+			switch rest[i+1] {
+			case '%':
+				b.WriteByte('%')
+				i++
+				continue
+			case 'd':
+				if home != "" {
+					b.WriteString(home)
+				} else {
+					b.WriteString("%d")
+				}
+				i++
+				continue
+			case 'h':
+				if host != "" {
+					b.WriteString(host)
+				} else {
+					b.WriteString("%h")
+				}
+				i++
+				continue
+			case 'p':
+				b.WriteString(port)
+				i++
+				continue
+			}
+		}
+		b.WriteByte(rest[i])
 	}
 	return b.String()
 }
