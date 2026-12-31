@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -264,6 +265,70 @@ func (s *Server) writeHelp(w io.Writer) {
 	mtw.Flush()
 }
 
+// maxNodeSubsystemsPerConn caps concurrent `tunn.sh` node subsystems on a
+// single SSH connection. A real node opens 1 subsystem per connection; allowing
+// 2 accommodates brief reconnect overlap while capping worst-case unauthorized
+// refusal yamux memory per connection to <=512 KiB.
+const maxNodeSubsystemsPerConn = 2
+
+// connNodeSubsystemTracker tracks active `tunn.sh` subsystem handlers per
+// *gossh.ServerConn. Entries are removed as soon as the last subsystem on a
+// connection returns so closed connections leave no residual state.
+type connNodeSubsystemTracker struct {
+	mu     sync.Mutex
+	active map[*gossh.ServerConn]int
+}
+
+func (t *connNodeSubsystemTracker) acquire(conn *gossh.ServerConn, limit int) bool {
+	if conn == nil || limit <= 0 {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active == nil {
+		t.active = make(map[*gossh.ServerConn]int)
+	}
+	if t.active[conn] >= limit {
+		return false
+	}
+	t.active[conn]++
+	return true
+}
+
+func (t *connNodeSubsystemTracker) release(conn *gossh.ServerConn) {
+	if conn == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if n := t.active[conn]; n <= 1 {
+		delete(t.active, conn)
+	} else {
+		t.active[conn] = n - 1
+	}
+}
+
+func (t *connNodeSubsystemTracker) total() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := 0
+	for _, c := range t.active {
+		n += c
+	}
+	return n
+}
+
+var activeNodeSubsystems connNodeSubsystemTracker
+
+func sessionServerConn(sess ssh.Session) *gossh.ServerConn {
+	if ctx := sess.Context(); ctx != nil {
+		if conn, ok := ctx.Value(ssh.ContextKeyConn).(*gossh.ServerConn); ok {
+			return conn
+		}
+	}
+	return nil
+}
+
 // handleNode serves the outbound tunnel of a node.
 func (s *Server) handleNode(sess ssh.Session) {
 	if sess.PublicKey() == nil {
@@ -271,13 +336,22 @@ func (s *Server) handleNode(sess ssh.Session) {
 		_ = sess.Exit(1)
 		return
 	}
-	if _, _, refused := s.refusedAtDoor(sess); refused {
+	conn := sessionServerConn(sess)
+	if !activeNodeSubsystems.acquire(conn, maxNodeSubsystemsPerConn) {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: too many concurrent node subsystems")
+		_ = sess.Exit(1)
+		return
+	}
+	defer activeNodeSubsystems.release(conn)
+
+	res, ok, refused := s.refusedAtDoor(sess)
+	if refused {
 		return
 	}
 	key := sessionKey(sess)
 	fp := fingerprint(sess.PublicKey())
 	slog.Info("node tunnel up", "fp", fp)
-	err := s.Mesh.Serve(sess, key, clientIP(sess.RemoteAddr()))
+	err := s.Mesh.ServeWithLookup(sess, key, clientIP(sess.RemoteAddr()), res, ok)
 	if err != nil {
 		slog.Warn("node tunnel error", "fp", fp, "err", err)
 	}

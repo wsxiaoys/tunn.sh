@@ -760,16 +760,16 @@ func TestRedisOutageNeverRefusesANode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sess.Close()
-	st, err := sess.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctrl := proto.NewConn(st)
-	if err := ctrl.Send(proto.Msg{Type: proto.TypeHello}); err != nil {
-		t.Fatal(err)
-	}
-	if m, err := ctrl.Recv(); err == nil {
-		t.Fatalf("a node connecting with Redis down was sent %+v; want the tunnel closed", m)
+	// Serve closes the tunnel before yamux when the store is unavailable, so
+	// OpenStream, Send, or Recv may observe the closed pipe; in no case may a
+	// protocol message (especially TypeError) be delivered.
+	if st, err := sess.OpenStream(); err == nil {
+		ctrl := proto.NewConn(st)
+		if err := ctrl.Send(proto.Msg{Type: proto.TypeHello}); err == nil {
+			if m, err := ctrl.Recv(); err == nil {
+				t.Fatalf("a node connecting with Redis down was sent %+v; want the tunnel closed", m)
+			}
+		}
 	}
 	if err := <-done; !errors.Is(err, store.ErrUnavailable) {
 		t.Fatalf("Serve with Redis down = %v; want %v", err, store.ErrUnavailable)
