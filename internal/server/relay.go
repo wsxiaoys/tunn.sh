@@ -537,12 +537,14 @@ func (s *Server) setupRelay(bCtx, rCtx context.Context, caller, hostB string, tB
 // behind the open (Mesh.OpenWithPayload), so a cross-edge stream pays one
 // inter-edge round trip, not two, and awaits the node's confirmation. If the
 // open fails with mesh.ErrOffline (for example after an inter-edge splice hit
-// a stale lease), it attempts one wake, re-resolves, and re-opens once within
-// the same timeout bound. The wait is bounded by timeout: on the timer it
-// closes the stream, which unblocks the read.
+// a stale lease), it attempts one wake under ctx, re-resolves, and re-opens
+// once with a fresh timeout; the post-open confirmation read gets its own
+// fresh timeout window (on the timer it closes the stream, which unblocks the
+// read).
 func (s *Server) openRelay(ctx context.Context, caller, host string, t *mesh.Target, ctrl link.RelayControl, timeout time.Duration) (*mesh.Stream, error) {
-	if ctrl.Role == "relay" && !t.Serves(proto.StreamRelay) {
-		return nil, mesh.Unsupported(proto.StreamRelay)
+	var requireServes string
+	if ctrl.Role == "relay" {
+		requireServes = proto.StreamRelay
 	}
 	var buf bytes.Buffer
 	if err := proto.WriteRelayLine(&buf, ctrl); err != nil {
@@ -551,29 +553,11 @@ func (s *Server) openRelay(ctx context.Context, caller, host string, t *mesh.Tar
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	payload := buf.Bytes()
-	deadline := time.Now().Add(timeout)
-	openCtx, cancelOpen := context.WithDeadline(ctx, deadline)
-	defer cancelOpen()
-	st, err := s.Mesh.OpenWithPayload(openCtx, t, proto.StreamRelay, payload)
-	if err != nil && errors.Is(err, mesh.ErrOffline) {
-		stale := t.LeaseEpoch()
-		werr := s.wakeIfOffline(openCtx, caller, host, err, stale, stale != "")
-		if werr != nil {
-			return nil, werr
-		}
-		t, err = s.Mesh.Resolve(caller, host)
-		if err != nil {
-			return nil, err
-		}
-		if ctrl.Role == "relay" && !t.Serves(proto.StreamRelay) {
-			return nil, mesh.Unsupported(proto.StreamRelay)
-		}
-		st, err = s.Mesh.OpenWithPayload(openCtx, t, proto.StreamRelay, payload)
-	}
+	_, st, err := s.openStreamWithStaleWake(ctx, caller, host, t, proto.StreamRelay, buf.Bytes(), requireServes, timeout)
 	if err != nil {
 		return nil, err
 	}
+	deadline := time.Now().Add(timeout)
 	rem := time.Until(deadline)
 	if rem <= 0 {
 		st.Close()
