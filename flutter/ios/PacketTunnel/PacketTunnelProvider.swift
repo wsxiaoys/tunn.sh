@@ -38,6 +38,14 @@ private let tunnStatusCallbackTrampoline: TunnTunStatusCallback = { rawID, rawNo
 }
 
 private struct CFFIPacketTunnelEngine: TunnPacketTunnelEngine {
+  func networkConfig() -> String {
+    consumeCString(c_tunn_tun_network_config())
+  }
+
+  func startJSON(fd: Int32, keyPEM: String, configJSON: String) -> String {
+    consumeCString(c_tunn_tun_start_json(fd, keyPEM, configJSON))
+  }
+
   func setExit(tunID: String, nodeName: String) -> String {
     consumeCString(c_tunn_tun_set_exit(tunID, nodeName))
   }
@@ -74,10 +82,6 @@ private struct CFFIPacketTunnelEngine: TunnPacketTunnelEngine {
 // MARK: - PacketTunnelProvider
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
-  // Local utun MTU between the iOS kernel and in-process gVisor netstack.
-  // Traffic is terminated at L4 and re-originated over QUIC/TCP (never
-  // forwarded as raw IP), so 4064 cuts utun syscalls and packet allocs by ~3x.
-  private static let tunnelMTU: Int32 = 4064
   private static let memLogIntervalSeconds: Int = 60
   private static let afSysControl: UInt16 = 2 // AF_SYS_CONTROL (<sys/sys_domain.h>)
   private static let sysprotoControl: Int32 = 2 // SYSPROTO_CONTROL (<sys/sys_domain.h>)
@@ -103,6 +107,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     let ctrl = TunnPacketTunnelController(engine: engine)
     ctrl.onDebugLogStateChanged = { [weak self] _ in
       self?.syncMemLogTimer()
+    }
+    ctrl.onRegisterLiveStatusCallback = { [weak self] in
+      self?.registerLiveStatusCallback()
+    }
+    ctrl.onClearLiveStatusCallback = { [weak self] in
+      self?.clearLiveStatusCallback()
     }
     return ctrl
   }()
@@ -196,14 +206,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       }
 
       // Read physical-network DNS servers BEFORE applying tunnel DNS settings
-      // (198.18.0.1) so libresolv returns the underlying Wi-Fi/Cellular resolvers
-      // (including IPv6 DNS64 servers on IPv6-only cellular networks).
+      // so libresolv returns the underlying Wi-Fi/Cellular resolvers (including
+      // IPv6 DNS64 servers on IPv6-only cellular networks). Go sanitizes and
+      // filters the raw CSV inside tunn_tun_start_json.
       let upstreamDNS = Self.detectSystemUpstreamDNS()
       TunnVpnShared.appendDebugLog(
         "startTunnel exit=\(config.exitNode) policy=\(config.routePolicy) dns=\(upstreamDNS.isEmpty ? "default" : upstreamDNS) \(Self.formatMemorySummary())"
       )
 
-      let settings = self.buildNetworkSettings()
+      guard let netConfig = self.controller.networkConfig() else {
+        self.failStart(
+          self.makeError(code: 1005, message: "tunn_tun_network_config returned invalid configuration."),
+          completionHandler: completionHandler
+        )
+        return
+      }
+      let settings = TunnPacketTunnelController.buildNetworkSettings(from: netConfig)
       self.setTunnelNetworkSettings(settings) { [weak self] settingsError in
         guard let self = self else {
           completionHandler(nil)
@@ -219,6 +237,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.failStart(settingsError, completionHandler: completionHandler)
             return
           }
+          let initialIfIndex = Self.detectInitialPhysicalInterfaceIndex()
+          guard let configJSON = TunnPacketTunnelController.encodeStartConfigJSON(
+            config: config,
+            mtu: netConfig.mtu,
+            upstreamDNS: upstreamDNS,
+            initialInterfaceIndex: initialIfIndex
+          ) else {
+            self.failStart(
+              self.makeError(code: 1005, message: "Failed to encode TUN start configuration JSON."),
+              completionHandler: completionHandler
+            )
+            return
+          }
           guard let rawFd = self.resolveUtunFileDescriptor() else {
             self.failStart(
               self.makeError(code: 1002, message: "Could not locate utun file descriptor."),
@@ -228,8 +259,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           }
 
           // Duplicate the utun descriptor and transfer ownership unconditionally
-          // to tunn_tun_start: Go closes dupFd on every error path as well as on
-          // tunn_tun_stop, leaving NEPacketTunnelFlow's original fd untouched.
+          // to tunn_tun_start_json: Go closes dupFd on every error path as well
+          // as on tunn_tun_stop, leaving NEPacketTunnelFlow's original fd untouched.
           let dupFd = dup(rawFd)
           guard dupFd >= 0 else {
             self.failStart(
@@ -239,80 +270,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
           }
 
-          // Register Apple Secure Enclave callbacks before tunn_tun_start
+          // Register Apple Secure Enclave callbacks before tunn_tun_start_json
           // parses any hardware key specifier.
           TunnHardwareLibtunnCallbacks.register()
 
-          // Start the engine with exitNode="" first so we can bind Darwin's
-          // physical interface (IP_BOUND_IF) BEFORE dialing the initial exit node
-          // over QUIC.
-          let startReply = consumeCString(
-            c_tunn_tun_start(
-              dupFd,
-              Self.tunnelMTU,
-              config.relay,
-              keyPEM,
-              config.hostKeyLine,
-              config.nodesJSON,
-              "",
-              config.routePolicy,
-              upstreamDNS
-            )
+          // Atomic single-shot start: controller registers live status callback
+          // BEFORE tunn_tun_start_json (and clears it on error), binds
+          // initial_if_index / rewrite_hosts / exit_node inside Go, and records
+          // lastBoundInterfaceIndex without a redundant setDefaultInterface call.
+          let startResp = self.controller.startJSON(
+            fd: dupFd,
+            keyPEM: keyPEM,
+            configJSON: configJSON,
+            initialInterfaceIndex: initialIfIndex
           )
-          guard let dict = TunnPacketTunnelController.parseJSONDict(startReply) else {
+          guard startResp.ok else {
             self.failStart(
-              self.makeError(code: 1005, message: "tunn_tun_start returned invalid JSON."),
-              completionHandler: completionHandler
-            )
-            return
-          }
-          if let errMsg = dict["error"] as? String, !errMsg.isEmpty {
-            self.failStart(
-              self.makeError(code: 1004, message: errMsg),
-              completionHandler: completionHandler
-            )
-            return
-          }
-          guard let id = dict["id"] as? String, !id.isEmpty else {
-            self.failStart(
-              self.makeError(code: 1005, message: "tunn_tun_start returned no tunnel id."),
+              self.makeError(
+                code: 1004,
+                message: startResp.error ?? "tunn_tun_start_json failed."
+              ),
               completionHandler: completionHandler
             )
             return
           }
 
-          if !config.rewriteHosts.isEmpty,
-             let rewriteData = try? JSONEncoder().encode(config.rewriteHosts),
-             let rewriteJSON = String(data: rewriteData, encoding: .utf8)
-          {
-            _ = self.engine.setRewriteHosts(tunID: id, originsJSON: rewriteJSON)
-          }
-          self.controller.activateTunnel(
-            id: id,
-            initialInterfaceIndex: Self.detectInitialPhysicalInterfaceIndex()
-          )
-          self.registerLiveStatusCallback()
           self.startPathMonitor()
-
-          let trimmedExit = config.exitNode.trimmingCharacters(in: .whitespacesAndNewlines)
-          if !trimmedExit.isEmpty {
-            let exitReply = self.engine.setExit(tunID: id, nodeName: trimmedExit)
-            let exitResp = TunnPacketTunnelController.decodeEngineResponse(exitReply)
-            if !exitResp.ok {
-              self.teardownActiveTunnel()
-              if let launchID = self.activeLaunchID {
-                TunnVpnShared.clearLiveStatus(matchingLaunchID: launchID)
-              }
-              self.failStart(
-                self.makeError(
-                  code: 1006,
-                  message: exitResp.error ?? "Failed to select exit node."
-                ),
-                completionHandler: completionHandler
-              )
-              return
-            }
-          }
           completionHandler(nil)
         }
       }
@@ -377,9 +360,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   // MARK: - System upstream DNS discovery
 
   /// Queries Darwin's `libresolv` (`res_9_ninit` / `res_9_getservers`) for the
-  /// active physical network's DNS resolvers (both IPv4 and IPv6), filtering
-  /// out the TUN virtual DNS IP (`198.18.0.1`), loopback, link-local, and
-  /// unspecified addresses.
+  /// active physical network's raw DNS resolvers (IPv4 and IPv6) and returns
+  /// them comma-joined for Go's `sanitizeOSUpstreamDNS`.
   private static func detectSystemUpstreamDNS() -> String {
     // sizeof(struct __res_9_state) is 552 bytes on 64-bit Darwin; allocate a
     // generously padded zeroed 16-byte-aligned buffer.
@@ -449,31 +431,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       }
     }
 
-    return TunnPacketTunnelController.formatUpstreamDNS(rawServers, tunnelDNSIP: "198.18.0.1")
-  }
-
-  // MARK: - Network settings
-
-  private func buildNetworkSettings() -> NEPacketTunnelNetworkSettings {
-    let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
-
-    let ipv4 = NEIPv4Settings(addresses: ["198.18.0.2"], subnetMasks: ["255.254.0.0"])
-    ipv4.includedRoutes = [NEIPv4Route.default()]
-    ipv4.excludedRoutes = [
-      NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
-      NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
-      NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
-      NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
-      NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
-    ]
-    settings.ipv4Settings = ipv4
-
-    let dns = NEDNSSettings(servers: ["198.18.0.1"])
-    dns.matchDomains = [""]
-    settings.dnsSettings = dns
-
-    settings.mtu = NSNumber(value: Self.tunnelMTU)
-    return settings
+    return rawServers.joined(separator: ",")
   }
 
   // MARK: - Start configuration loading

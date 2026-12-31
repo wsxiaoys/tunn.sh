@@ -10,6 +10,7 @@ import (
 
 	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/tun"
 )
 
 // updateTunContractVectors rewrites testdata/contracts/tun_ffi.json;
@@ -19,15 +20,32 @@ var updateTunContractVectors = flag.Bool("update", false, "rewrite testdata/cont
 const tunFFIContractPath = "../../testdata/contracts/tun_ffi.json"
 
 type tunFFIContractDoc struct {
-	Version           int                       `json:"version"`
-	Contract          string                    `json:"contract"`
-	ValidExitStatuses []string                  `json:"valid_exit_statuses"`
-	NodesJSON         []tunFFINodesJSONContract `json:"nodes_json"`
-	Start             []tunFFIContractRow       `json:"start"`
-	SetExit           []tunFFIContractRow       `json:"set_exit"`
-	SetRoutePolicy    []tunFFIContractRow       `json:"set_route_policy"`
-	Status            []tunFFIContractRow       `json:"status"`
-	Ok                []tunFFIContractRow       `json:"ok"`
+	Version             int                         `json:"version"`
+	Contract            string                      `json:"contract"`
+	ValidExitStatuses   []string                    `json:"valid_exit_statuses"`
+	NetworkConfig       []tunFFIContractRow         `json:"network_config"`
+	StartConfigJSON     []tunFFIStartConfigContract `json:"start_config_json"`
+	UpstreamDNSSanitize []tunFFIUpstreamDNSContract `json:"upstream_dns_sanitize"`
+	NodesJSON           []tunFFINodesJSONContract   `json:"nodes_json"`
+	Start               []tunFFIContractRow         `json:"start"`
+	SetExit             []tunFFIContractRow         `json:"set_exit"`
+	SetRoutePolicy      []tunFFIContractRow         `json:"set_route_policy"`
+	Status              []tunFFIContractRow         `json:"status"`
+	Ok                  []tunFFIContractRow         `json:"ok"`
+}
+
+type tunFFIStartConfigContract struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Config      tunStartConfig  `json:"config"`
+	Wire        json.RawMessage `json:"wire"`
+}
+
+type tunFFIUpstreamDNSContract struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	RawCSV      string `json:"raw_csv"`
+	Want        string `json:"want"`
 }
 
 type tunFFINodesJSONContract struct {
@@ -55,6 +73,19 @@ func mustRawJSON(t *testing.T, v any) json.RawMessage {
 
 func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 	t.Helper()
+	sampleStartCfg := tunStartConfig{
+		MTU:     iosTUNMTU,
+		Relay:   "tunn.sh",
+		HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRelayHostKey",
+		Nodes: []exitdial.NodeEntry{
+			{Name: "tokyo", HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestTokyoHostKey"},
+		},
+		ExitNode:              "tokyo",
+		RoutePolicy:           "bypass:86",
+		UpstreamDNS:           "192.168.1.1,2606:4700:4700::1111",
+		InitialInterfaceIndex: 7,
+		RewriteHosts:          []string{"laptop.tunn:22879"},
+	}
 	return tunFFIContractDoc{
 		Version:  1,
 		Contract: "tun_ffi",
@@ -65,10 +96,46 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 			string(exit.StatusPeerRelay),
 			string(exit.StatusUDPBlocked),
 		},
+		NetworkConfig: []tunFFIContractRow{
+			{
+				Name:        "default",
+				Description: "tunn_tun_network_config on non-iOS platforms (Android/desktop, MTU 1360)",
+				ExpectOK:    true,
+				Wire:        mustRawJSON(t, tunNetworkConfigForMTU(tun.DefaultMTU)),
+			},
+			{
+				Name:        "ios",
+				Description: "tunn_tun_network_config on iOS PacketTunnel (MTU 4064)",
+				ExpectOK:    true,
+				Wire:        mustRawJSON(t, tunNetworkConfigForMTU(iosTUNMTU)),
+			},
+		},
+		StartConfigJSON: []tunFFIStartConfigContract{
+			{
+				Name:        "full_ios_atomic_start",
+				Description: "tunn_tun_start_json configJSON payload (keyPEM passed separately)",
+				Config:      sampleStartCfg,
+				Wire:        mustRawJSON(t, sampleStartCfg),
+			},
+		},
+		UpstreamDNSSanitize: []tunFFIUpstreamDNSContract{
+			{
+				Name:        "mixed_loop_and_dual_stack",
+				Description: "filters loop/unusable ranges, unmaps ::ffff:, preserves order and custom ports, appends default",
+				RawCSV:      "198.18.0.1:53,198.18.0.2,198.19.10.20,::ffff:198.18.0.1,127.0.0.1,::1,0.0.0.0,::,fe80::1%en0,169.254.1.1,224.0.0.251,ff02::fb,192.168.1.1,::ffff:8.8.8.8,2606:4700:4700::1111,[2001:4860:4860::8888]:5353,192.168.1.1:53,not-an-ip",
+				Want:        "192.168.1.1:53,8.8.8.8:53,[2606:4700:4700::1111]:53,[2001:4860:4860::8888]:5353,default",
+			},
+			{
+				Name:        "only_unusable_returns_empty",
+				Description: "returns empty string when all OS DNS entries are loop/unusable",
+				RawCSV:      "198.18.0.1,127.0.0.1,::1,fe80::1",
+				Want:        "",
+			},
+		},
 		NodesJSON: []tunFFINodesJSONContract{
 			{
 				Name:        "multiple_nodes",
-				Description: "tunn_tun_start and tunn_tun_update_nodes nodesJSON input array",
+				Description: "tunn_tun_update_nodes nodesJSON input array",
 				Nodes: []exitdial.NodeEntry{
 					{Name: "tokyo", HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestTokyoHostKey"},
 					{Name: "london", HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestLondonHostKey"},
@@ -88,27 +155,31 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 		Start: []tunFFIContractRow{
 			{
 				Name:        "connected_direct_wan",
-				Description: "tunn_tun_start succeeded with exit node over direct-wan",
+				Description: "tunn_tun_start_json succeeded with exit node over direct-wan",
 				ExpectOK:    true,
 				Wire: mustRawJSON(t, tunStartReply{
+					OK:     true,
 					ID:     "tun-1",
 					Node:   "tokyo",
 					Status: string(exit.StatusDirectWAN),
+					Policy: "bypass:86",
 				}),
 			},
 			{
 				Name:        "idle_without_exit",
-				Description: "tunn_tun_start succeeded with no exit node selected yet",
+				Description: "tunn_tun_start_json succeeded with no exit node selected yet",
 				ExpectOK:    true,
 				Wire: mustRawJSON(t, tunStartReply{
+					OK:     true,
 					ID:     "tun-2",
 					Node:   "",
 					Status: string(exit.StatusIdle),
+					Policy: "",
 				}),
 			},
 			{
 				Name:        "error_dial_failed",
-				Description: "tunn_tun_start returned an error envelope",
+				Description: "tunn_tun_start_json returned an error envelope",
 				ExpectOK:    false,
 				Wire:        mustRawJSON(t, errorReply{Error: "dial failed"}),
 			},
@@ -122,6 +193,7 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 					OK:     true,
 					Node:   "london",
 					Status: string(exit.StatusPeerRelay),
+					Policy: "bypass:86",
 				}),
 			},
 			{
@@ -132,6 +204,7 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 					OK:     true,
 					Node:   "tokyo",
 					Status: string(exit.StatusDirect),
+					Policy: "",
 				}),
 			},
 			{
@@ -142,6 +215,7 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 					OK:     true,
 					Node:   "",
 					Status: string(exit.StatusIdle),
+					Policy: "",
 				}),
 			},
 			{
@@ -296,6 +370,37 @@ func TestTunFFIContractGolden(t *testing.T) {
 			if parsed[i] != row.Nodes[i] {
 				t.Fatalf("parseNodes(%s)[%d] = %+v, want %+v", row.Name, i, parsed[i], row.Nodes[i])
 			}
+		}
+	}
+
+	// Verify start_config_json wire vectors unmarshal cleanly and never carry private key fields.
+	for _, row := range doc.StartConfigJSON {
+		var rawMap map[string]any
+		if err := json.Unmarshal(row.Wire, &rawMap); err != nil {
+			t.Fatalf("unmarshal start_config_json(%s) map: %v", row.Name, err)
+		}
+		for _, forbidden := range []string{"key", "key_pem", "keyPEM", "private_key", "private_key_pem"} {
+			if _, exists := rawMap[forbidden]; exists {
+				t.Fatalf("start_config_json(%s) must never embed private key field %q", row.Name, forbidden)
+			}
+		}
+		var decoded tunStartConfig
+		if err := json.Unmarshal(row.Wire, &decoded); err != nil {
+			t.Fatalf("unmarshal start_config_json(%s): %v", row.Name, err)
+		}
+		if decoded.MTU != row.Config.MTU || decoded.Relay != row.Config.Relay ||
+			decoded.HostKey != row.Config.HostKey || decoded.ExitNode != row.Config.ExitNode ||
+			decoded.RoutePolicy != row.Config.RoutePolicy || decoded.UpstreamDNS != row.Config.UpstreamDNS ||
+			decoded.InitialInterfaceIndex != row.Config.InitialInterfaceIndex ||
+			len(decoded.Nodes) != len(row.Config.Nodes) || len(decoded.RewriteHosts) != len(row.Config.RewriteHosts) {
+			t.Fatalf("start_config_json(%s) round-trip mismatch: got %+v, want %+v", row.Name, decoded, row.Config)
+		}
+	}
+
+	// Verify sanitizeOSUpstreamDNS matches every golden vector.
+	for _, row := range doc.UpstreamDNSSanitize {
+		if got := sanitizeOSUpstreamDNS(row.RawCSV); got != row.Want {
+			t.Fatalf("sanitizeOSUpstreamDNS(%s) = %q, want %q", row.Name, got, row.Want)
 		}
 	}
 }

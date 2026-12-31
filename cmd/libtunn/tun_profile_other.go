@@ -3,5 +3,5 @@
 package main
 
 func platformTUNProfile() tunProfile {
-	return tunProfile{}
+	return defaultTUNProfile()
 }

@@ -8,7 +8,7 @@ import android.util.Log
  * `tunn_set_hardware_ecdh_callback` from T-124) via JNI (`TunnVpnNative`).
  *
  * Called from both [MainActivity] (before Flutter/Dart makes any `libtunn` FFI
- * call) and [TunnVpnRuntime] (before `tunn_tun_start` parses any hardware key
+ * call) and [TunnVpnRuntime] (before `tunn_tun_start_json` parses any hardware key
  * specifier) so Go `libtunn` invokes [HardwareKeyStore] directly from arbitrary
  * Go OS threads without ever touching the Dart isolate.
  */

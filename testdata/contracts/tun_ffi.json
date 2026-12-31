@@ -8,10 +8,202 @@
     "peer-relay",
     "UDP blocked"
   ],
+  "network_config": [
+    {
+      "name": "default",
+      "description": "tunn_tun_network_config on non-iOS platforms (Android/desktop, MTU 1360)",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "mtu": 1360,
+        "local_address": "198.18.0.2",
+        "prefix_length": 15,
+        "subnet_mask": "255.254.0.0",
+        "dns_address": "198.18.0.1",
+        "excluded_ipv4_cidrs": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "127.0.0.0/8",
+          "169.254.0.0/16"
+        ],
+        "included_ipv4_cidrs": [
+          "0.0.0.0/5",
+          "8.0.0.0/7",
+          "11.0.0.0/8",
+          "12.0.0.0/6",
+          "16.0.0.0/4",
+          "32.0.0.0/3",
+          "64.0.0.0/3",
+          "96.0.0.0/4",
+          "112.0.0.0/5",
+          "120.0.0.0/6",
+          "124.0.0.0/7",
+          "126.0.0.0/8",
+          "128.0.0.0/3",
+          "160.0.0.0/5",
+          "168.0.0.0/8",
+          "169.0.0.0/9",
+          "169.128.0.0/10",
+          "169.192.0.0/11",
+          "169.224.0.0/12",
+          "169.240.0.0/13",
+          "169.248.0.0/14",
+          "169.252.0.0/15",
+          "169.255.0.0/16",
+          "170.0.0.0/7",
+          "172.0.0.0/12",
+          "172.32.0.0/11",
+          "172.64.0.0/10",
+          "172.128.0.0/9",
+          "173.0.0.0/8",
+          "174.0.0.0/7",
+          "176.0.0.0/4",
+          "192.0.0.0/9",
+          "192.128.0.0/11",
+          "192.160.0.0/13",
+          "192.169.0.0/16",
+          "192.170.0.0/15",
+          "192.172.0.0/14",
+          "192.176.0.0/12",
+          "192.192.0.0/10",
+          "193.0.0.0/8",
+          "194.0.0.0/7",
+          "196.0.0.0/6",
+          "200.0.0.0/5",
+          "208.0.0.0/4",
+          "224.0.0.0/3"
+        ]
+      }
+    },
+    {
+      "name": "ios",
+      "description": "tunn_tun_network_config on iOS PacketTunnel (MTU 4064)",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "mtu": 4064,
+        "local_address": "198.18.0.2",
+        "prefix_length": 15,
+        "subnet_mask": "255.254.0.0",
+        "dns_address": "198.18.0.1",
+        "excluded_ipv4_cidrs": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "127.0.0.0/8",
+          "169.254.0.0/16"
+        ],
+        "included_ipv4_cidrs": [
+          "0.0.0.0/5",
+          "8.0.0.0/7",
+          "11.0.0.0/8",
+          "12.0.0.0/6",
+          "16.0.0.0/4",
+          "32.0.0.0/3",
+          "64.0.0.0/3",
+          "96.0.0.0/4",
+          "112.0.0.0/5",
+          "120.0.0.0/6",
+          "124.0.0.0/7",
+          "126.0.0.0/8",
+          "128.0.0.0/3",
+          "160.0.0.0/5",
+          "168.0.0.0/8",
+          "169.0.0.0/9",
+          "169.128.0.0/10",
+          "169.192.0.0/11",
+          "169.224.0.0/12",
+          "169.240.0.0/13",
+          "169.248.0.0/14",
+          "169.252.0.0/15",
+          "169.255.0.0/16",
+          "170.0.0.0/7",
+          "172.0.0.0/12",
+          "172.32.0.0/11",
+          "172.64.0.0/10",
+          "172.128.0.0/9",
+          "173.0.0.0/8",
+          "174.0.0.0/7",
+          "176.0.0.0/4",
+          "192.0.0.0/9",
+          "192.128.0.0/11",
+          "192.160.0.0/13",
+          "192.169.0.0/16",
+          "192.170.0.0/15",
+          "192.172.0.0/14",
+          "192.176.0.0/12",
+          "192.192.0.0/10",
+          "193.0.0.0/8",
+          "194.0.0.0/7",
+          "196.0.0.0/6",
+          "200.0.0.0/5",
+          "208.0.0.0/4",
+          "224.0.0.0/3"
+        ]
+      }
+    }
+  ],
+  "start_config_json": [
+    {
+      "name": "full_ios_atomic_start",
+      "description": "tunn_tun_start_json configJSON payload (keyPEM passed separately)",
+      "config": {
+        "mtu": 4064,
+        "relay": "tunn.sh",
+        "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRelayHostKey",
+        "nodes": [
+          {
+            "name": "tokyo",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestTokyoHostKey"
+          }
+        ],
+        "exit_node": "tokyo",
+        "route_policy": "bypass:86",
+        "upstream_dns": "192.168.1.1,2606:4700:4700::1111",
+        "initial_if_index": 7,
+        "rewrite_hosts": [
+          "laptop.tunn:22879"
+        ]
+      },
+      "wire": {
+        "mtu": 4064,
+        "relay": "tunn.sh",
+        "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRelayHostKey",
+        "nodes": [
+          {
+            "name": "tokyo",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestTokyoHostKey"
+          }
+        ],
+        "exit_node": "tokyo",
+        "route_policy": "bypass:86",
+        "upstream_dns": "192.168.1.1,2606:4700:4700::1111",
+        "initial_if_index": 7,
+        "rewrite_hosts": [
+          "laptop.tunn:22879"
+        ]
+      }
+    }
+  ],
+  "upstream_dns_sanitize": [
+    {
+      "name": "mixed_loop_and_dual_stack",
+      "description": "filters loop/unusable ranges, unmaps ::ffff:, preserves order and custom ports, appends default",
+      "raw_csv": "198.18.0.1:53,198.18.0.2,198.19.10.20,::ffff:198.18.0.1,127.0.0.1,::1,0.0.0.0,::,fe80::1%en0,169.254.1.1,224.0.0.251,ff02::fb,192.168.1.1,::ffff:8.8.8.8,2606:4700:4700::1111,[2001:4860:4860::8888]:5353,192.168.1.1:53,not-an-ip",
+      "want": "192.168.1.1:53,8.8.8.8:53,[2606:4700:4700::1111]:53,[2001:4860:4860::8888]:5353,default"
+    },
+    {
+      "name": "only_unusable_returns_empty",
+      "description": "returns empty string when all OS DNS entries are loop/unusable",
+      "raw_csv": "198.18.0.1,127.0.0.1,::1,fe80::1",
+      "want": ""
+    }
+  ],
   "nodes_json": [
     {
       "name": "multiple_nodes",
-      "description": "tunn_tun_start and tunn_tun_update_nodes nodesJSON input array",
+      "description": "tunn_tun_update_nodes nodesJSON input array",
       "nodes": [
         {
           "name": "tokyo",
@@ -43,27 +235,31 @@
   "start": [
     {
       "name": "connected_direct_wan",
-      "description": "tunn_tun_start succeeded with exit node over direct-wan",
+      "description": "tunn_tun_start_json succeeded with exit node over direct-wan",
       "expect_ok": true,
       "wire": {
+        "ok": true,
         "id": "tun-1",
         "node": "tokyo",
-        "status": "direct-wan"
+        "status": "direct-wan",
+        "policy": "bypass:86"
       }
     },
     {
       "name": "idle_without_exit",
-      "description": "tunn_tun_start succeeded with no exit node selected yet",
+      "description": "tunn_tun_start_json succeeded with no exit node selected yet",
       "expect_ok": true,
       "wire": {
+        "ok": true,
         "id": "tun-2",
         "node": "",
-        "status": "idle"
+        "status": "idle",
+        "policy": ""
       }
     },
     {
       "name": "error_dial_failed",
-      "description": "tunn_tun_start returned an error envelope",
+      "description": "tunn_tun_start_json returned an error envelope",
       "expect_ok": false,
       "wire": {
         "error": "dial failed"
@@ -78,7 +274,8 @@
       "wire": {
         "ok": true,
         "node": "london",
-        "status": "peer-relay"
+        "status": "peer-relay",
+        "policy": "bypass:86"
       }
     },
     {
@@ -88,7 +285,8 @@
       "wire": {
         "ok": true,
         "node": "tokyo",
-        "status": "direct"
+        "status": "direct",
+        "policy": ""
       }
     },
     {
@@ -98,7 +296,8 @@
       "wire": {
         "ok": true,
         "node": "",
-        "status": "idle"
+        "status": "idle",
+        "policy": ""
       }
     },
     {

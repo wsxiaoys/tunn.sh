@@ -27,7 +27,9 @@ class FakeSystemVpnService implements SystemVpnService {
 
   Future<SystemVpnSnapshot> Function(SystemVpnStartConfig config)? onStart;
   Future<SystemVpnSnapshot> Function(String nodeName)? onSetExit;
+  Future<void> Function(List<Map<String, String>> nodes)? onUpdateNodes;
   Future<void> Function(String policy)? onSetRoutePolicy;
+  Future<void> Function(List<String> origins)? onSetRewriteHosts;
 
   int getStateCalls = 0;
   int installCalls = 0;
@@ -125,6 +127,10 @@ class FakeSystemVpnService implements SystemVpnService {
   @override
   Future<void> updateNodes(List<Map<String, String>> nodes) async {
     updateNodesCalls.add(nodes);
+    final handler = onUpdateNodes;
+    if (handler != null) {
+      await handler(nodes);
+    }
   }
 
   @override
@@ -170,7 +176,12 @@ class FakeSystemVpnService implements SystemVpnService {
 
   @override
   Future<void> setRewriteHosts(List<String> origins) async {
-    setRewriteHostsCalls.add(List<String>.of(origins));
+    final copy = List<String>.of(origins);
+    setRewriteHostsCalls.add(copy);
+    final handler = onSetRewriteHosts;
+    if (handler != null) {
+      await handler(copy);
+    }
   }
 
   @override
@@ -229,11 +240,7 @@ class FakeSocksProxy implements BrowserSocksProxy {
     lastRelay = relay;
     lastRelayHostKey = relayHostKey;
     lastKeyPem = keyPem;
-    startArgs.add((
-      relay: relay,
-      relayHostKey: relayHostKey,
-      keyPem: keyPem,
-    ));
+    startArgs.add((relay: relay, relayHostKey: relayHostKey, keyPem: keyPem));
     final error = startError;
     if (error != null) {
       throw error;

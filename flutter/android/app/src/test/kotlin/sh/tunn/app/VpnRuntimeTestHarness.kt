@@ -3,10 +3,20 @@ package sh.tunn.app
 import android.content.Context
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
+import org.json.JSONObject
 import org.junit.Assert.assertTrue
+import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.`when`
 import java.util.ArrayDeque
+
+internal const val DEFAULT_TEST_NETWORK_CONFIG_JSON = """{"ok":true,"mtu":1360,"local_address":"198.18.0.2","prefix_length":15,"subnet_mask":"255.254.0.0","dns_address":"198.18.0.1","excluded_ipv4_cidrs":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","127.0.0.0/8","169.254.0.0/16"],"included_ipv4_cidrs":["0.0.0.0/5","8.0.0.0/7","11.0.0.0/8"]}"""
+
+internal val DEFAULT_TEST_NETWORK_CONFIG: TunnVpnNetworkConfig =
+    TunnVpnJson.parseNetworkConfig(DEFAULT_TEST_NETWORK_CONFIG_JSON).getOrThrow()
+
+internal fun anyNetworkConfig(): TunnVpnNetworkConfig =
+    any(TunnVpnNetworkConfig::class.java) ?: DEFAULT_TEST_NETWORK_CONFIG
 
 internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
     var registeredStatusCallback: TunnVpnStatusCallback? = null
@@ -17,24 +27,29 @@ internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
     var clearHardwareCallbackCalls: Int = 0
     val stoppedIds = mutableListOf<String>()
     val notifiedNetworkChangeIds = mutableListOf<String>()
+    val setRewriteHostsCalls = mutableListOf<Pair<String, String>>()
 
     var onRegisterProtect: (VpnService) -> Boolean = { true }
     var onClearProtect: () -> Unit = {}
     var onRegisterStatusCallback: (TunnVpnStatusCallback) -> Boolean = { true }
     var onClearStatusCallback: () -> Unit = {}
-    var onStart: (
+    var onNetworkConfig: () -> String = { DEFAULT_TEST_NETWORK_CONFIG_JSON }
+    var onStartJson: (
         fd: Int,
-        mtu: Int,
-        relay: String,
         keyPEM: String,
-        hostKeyLine: String,
-        nodesJSON: String,
-        exitNode: String,
-        routePolicy: String,
-        upstreamDNS: String,
-    ) -> String = { _, _, _, _, _, _, exitNode, _, _ ->
-        val st = if (exitNode.isEmpty()) "" else "direct-wan"
-        """{"id":"tun-1","node":"$exitNode","status":"$st"}"""
+        configJSON: String,
+    ) -> String = { _, _, configJSON ->
+        val cfg = runCatching { JSONObject(configJSON) }.getOrNull()
+        val exitNode = cfg?.optString("exit_node", "").orEmpty()
+        val policy = cfg?.optString("route_policy", "").orEmpty()
+        val st = if (exitNode.isEmpty()) "idle" else "direct-wan"
+        JSONObject()
+            .put("ok", true)
+            .put("id", "tun-1")
+            .put("node", exitNode)
+            .put("status", st)
+            .put("policy", policy)
+            .toString()
     }
     var onStop: (id: String) -> String = { """{"ok":true}""" }
     var onUpdateNodes: (id: String, nodesJSON: String) -> String = { _, _ -> """{"ok":true}""" }
@@ -73,17 +88,10 @@ internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
         registeredHardwareCallback = null
     }
 
-    override fun start(
-        fd: Int,
-        mtu: Int,
-        relay: String,
-        keyPEM: String,
-        hostKeyLine: String,
-        nodesJSON: String,
-        exitNode: String,
-        routePolicy: String,
-        upstreamDNS: String,
-    ): String = onStart(fd, mtu, relay, keyPEM, hostKeyLine, nodesJSON, exitNode, routePolicy, upstreamDNS)
+    override fun networkConfig(): String = onNetworkConfig()
+
+    override fun startJson(fd: Int, keyPEM: String, configJSON: String): String =
+        onStartJson(fd, keyPEM, configJSON)
 
     override fun stop(id: String): String {
         synchronized(stoppedIds) { stoppedIds.add(id) }
@@ -96,7 +104,10 @@ internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
 
     override fun setRoutePolicy(id: String, policy: String): String = onSetRoutePolicy(id, policy)
 
-    override fun setRewriteHosts(id: String, originsJSON: String): String = onSetRewriteHosts(id, originsJSON)
+    override fun setRewriteHosts(id: String, originsJSON: String): String {
+        synchronized(setRewriteHostsCalls) { setRewriteHostsCalls.add(id to originsJSON) }
+        return onSetRewriteHosts(id, originsJSON)
+    }
 
     override fun notifyNetworkChange(id: String): String {
         synchronized(notifiedNetworkChangeIds) { notifiedNetworkChangeIds.add(id) }
@@ -130,16 +141,18 @@ internal class VpnRuntimeHarness(queued: Boolean = false) {
 
     fun makeService(
         fd: Int = 42,
-        establish: (() -> ParcelFileDescriptor?)? = null,
+        establish: ((TunnVpnNetworkConfig) -> ParcelFileDescriptor?)? = null,
     ): TunnVpnService {
         val svc = mock(TunnVpnService::class.java)
         `when`(svc.applicationContext).thenReturn(context)
         if (establish != null) {
-            `when`(svc.establishTun()).thenAnswer { establish() }
+            `when`(svc.establishTun(anyNetworkConfig())).thenAnswer { inv ->
+                establish(inv.getArgument(0))
+            }
         } else {
             val pfd = mock(ParcelFileDescriptor::class.java)
             `when`(pfd.detachFd()).thenReturn(fd)
-            `when`(svc.establishTun()).thenReturn(pfd)
+            `when`(svc.establishTun(anyNetworkConfig())).thenReturn(pfd)
         }
         return svc
     }
@@ -162,13 +175,16 @@ internal class VpnRuntimeHarness(queued: Boolean = false) {
         exitNode: String = "tokyo",
         routePolicy: String = "",
         keyPEM: String = "KEY",
+        nodesJSON: String = "[]",
+        rewriteHostsJSON: String = "[]",
     ): TunnVpnStartParams = TunnVpnStartParams(
         relay = "tunn.sh:22",
         keyPEM = keyPEM,
         hostKeyLine = "ssh-ed25519 AAAA",
-        nodesJSON = "[]",
+        nodesJSON = nodesJSON,
         exitNode = exitNode,
         routePolicy = routePolicy,
+        rewriteHostsJSON = rewriteHostsJSON,
     )
 }
 
