@@ -164,38 +164,43 @@ func parseReleasePubKeys(raw string) ([]ssh.PublicKey, error) {
 // ParseAndVerifyManifest parses raw JSON into a Manifest and cryptographically
 // verifies its SSH signature against at least one public key in pubKeysRaw.
 func ParseAndVerifyManifest(raw []byte, pubKeysRaw string) (Manifest, error) {
+	m, _, err := parseAndVerifyManifestWithKey(raw, pubKeysRaw)
+	return m, err
+}
+
+func parseAndVerifyManifestWithKey(raw []byte, pubKeysRaw string) (Manifest, string, error) {
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return Manifest{}, fmt.Errorf("selfupdate: parse manifest: %w", err)
+		return Manifest{}, "", fmt.Errorf("selfupdate: parse manifest: %w", err)
 	}
 	payload, err := CanonicalManifestPayload(m)
 	if err != nil {
-		return Manifest{}, err
+		return Manifest{}, "", err
 	}
 	if strings.TrimSpace(m.Sig) == "" {
-		return Manifest{}, errors.New("selfupdate: manifest missing signature")
+		return Manifest{}, "", errors.New("selfupdate: manifest missing signature")
 	}
 	keys, err := parseReleasePubKeys(pubKeysRaw)
 	if err != nil {
-		return Manifest{}, err
+		return Manifest{}, "", err
 	}
 	sigBytes, err := base64.StdEncoding.DecodeString(m.Sig)
 	if err != nil {
-		return Manifest{}, fmt.Errorf("selfupdate: decode manifest signature: %w", err)
+		return Manifest{}, "", fmt.Errorf("selfupdate: decode manifest signature: %w", err)
 	}
 	var sig ssh.Signature
 	if err := ssh.Unmarshal(sigBytes, &sig); err != nil {
-		return Manifest{}, fmt.Errorf("selfupdate: unmarshal manifest signature: %w", err)
+		return Manifest{}, "", fmt.Errorf("selfupdate: unmarshal manifest signature: %w", err)
 	}
 	if sig.Format == "" || len(sig.Blob) == 0 || len(sig.Rest) != 0 {
-		return Manifest{}, errors.New("selfupdate: malformed manifest signature")
+		return Manifest{}, "", errors.New("selfupdate: malformed manifest signature")
 	}
 	for _, pub := range keys {
 		if err := pub.Verify(payload, &sig); err == nil {
-			return m, nil
+			return m, pub.Type(), nil
 		}
 	}
-	return Manifest{}, errors.New("selfupdate: manifest signature verification failed")
+	return Manifest{}, "", errors.New("selfupdate: manifest signature verification failed")
 }
 
 // ManifestURLFor derives the sibling manifest.json URL for binaryURL by

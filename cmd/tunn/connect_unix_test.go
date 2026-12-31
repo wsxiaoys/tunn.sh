@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/flock"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
@@ -1282,4 +1283,197 @@ func TestConnectOIDCFlagForwardsTokenAndSetsRestrictedNode(t *testing.T) {
 		t.Fatalf("RunNode cfg = {NoSSHIdentity:%v HasLocalDevice:%v Foreground:%v}, want {true false true}",
 			gotCfg.NoSSHIdentity, gotCfg.HasLocalDevice, gotCfg.Foreground)
 	}
+}
+
+func TestConnectSummaryBranchesAccessAndGitHubStar(t *testing.T) {
+	const (
+		wantRestricted = "  access       restricted (inbound only — cannot SSH to other nodes; change in `ssh tunn.sh`)\n"
+		wantFullPeer   = "  access       full peer (can SSH to other nodes via host_ed25519)\n"
+		wantManage     = "  manage       tunn status · tunn logs · tunn disconnect\n"
+		wantPhone      = "  phone        https://app.tunn.sh (native iOS/Android app — no VPN needed)\n"
+		wantReinstall  = "  re-install   ssh tunn.sh connect --shell 'zsh' | sh\n"
+	)
+
+	t.Run("service_full_peer_and_star_success", func(t *testing.T) {
+		home, _ := statusEnv(t)
+		dataDir := filepath.Join(home, "data")
+		withAppDeps(t)
+		appDeps.SelfEnrollNode = func(_ context.Context, cfg node.Config, _ node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
+			if _, _, _, err := node.EnsureHostKey(cfg.DataDir); err != nil {
+				return node.EnrollResult{}, false, err
+			}
+			return node.EnrollResult{Name: "workstation-a", Room: "amber-fox-42", Restricted: false}, true, nil
+		}
+		appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
+		appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+			p.SSHConfig = false
+			p.Skill = false
+			p.AutoUpdate = true
+			p.GitHubStarred = true
+			return p, true, false, nil
+		}
+		appDeps.InstallDaemon = func(node.Config, string) (node.InstallResult, error) {
+			return node.InstallResult{Path: "/tmp/tunn.service"}, nil
+		}
+		starCalls := 0
+		appDeps.StarGitHubRepo = func(context.Context) error {
+			starCalls++
+			return nil
+		}
+
+		var out, errb strings.Builder
+		if code := run([]string{"connect", "--shell", "zsh"}, &out, &errb); code != 0 {
+			t.Fatalf("connect exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		if starCalls != 1 {
+			t.Fatalf("StarGitHubRepo calls = %d, want 1", starCalls)
+		}
+		got := errb.String()
+		for _, want := range []string{
+			"✔ installed /tmp/tunn.service\n",
+			"  github star  starred wsxiaoys/tunn.sh\n",
+			wantFullPeer,
+			wantManage,
+			wantPhone,
+			wantReinstall,
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("service summary missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "re-install without prompts:") {
+			t.Errorf("summary still contains old re-install label:\n%s", got)
+		}
+		saved, err := prefs.Load(dataDir)
+		if err != nil || !saved.GitHubStarred {
+			t.Fatalf("saved prefs = (%+v, %v), want GitHubStarred=true", saved, err)
+		}
+	})
+
+	t.Run("background_install_restricted_and_star_failure_best_effort", func(t *testing.T) {
+		home, _ := statusEnv(t)
+		dataDir := filepath.Join(home, "data")
+		withAppDeps(t)
+		appDeps.EnrollNode = func(_ context.Context, cfg node.Config, _ node.EnrollOptions) (node.EnrollResult, error) {
+			if _, _, _, err := node.EnsureHostKey(cfg.DataDir); err != nil {
+				return node.EnrollResult{}, err
+			}
+			return node.EnrollResult{Name: "srv-1", Room: "amber-fox-42", Restricted: true}, nil
+		}
+		appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
+		appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+			p.SSHConfig = false
+			p.Skill = false
+			p.GitHubStarred = true
+			return p, true, false, nil
+		}
+		appDeps.InstallDaemon = func(node.Config, string) (node.InstallResult, error) {
+			return node.InstallResult{Fallback: true, Command: "/cache/tunn _daemon"}, nil
+		}
+		appDeps.StarGitHubRepo = func(context.Context) error { return errors.New("network error") }
+
+		var out, errb strings.Builder
+		if code := run([]string{"connect", "--code", "ABCD-EFGH", "--shell", "zsh"}, &out, &errb); code != 0 {
+			t.Fatalf("connect exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		got := errb.String()
+		for _, want := range []string{
+			"✔ installed (background mode)\n",
+			"  github star  skipped (failed)\n",
+			wantRestricted,
+			wantManage,
+			wantPhone,
+			wantReinstall,
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("background install summary missing %q:\n%s", want, got)
+			}
+		}
+		saved, err := prefs.Load(dataDir)
+		if err != nil || saved.GitHubStarred {
+			t.Fatalf("saved prefs after star failure = (%+v, %v), want GitHubStarred=false", saved, err)
+		}
+	})
+
+	t.Run("background_reload_restricted_and_non_interactive_no_star", func(t *testing.T) {
+		home, state := statusEnv(t)
+		pidGuard, err := flock.Lock(filepath.Join(state, "daemon.pid"), 0o600)
+		if err != nil {
+			t.Fatalf("lock daemon.pid: %v", err)
+		}
+		t.Cleanup(func() { _ = pidGuard.Release() })
+		binPath := filepath.Join(home, "cache", "tunn")
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binPath, []byte("current-tunn-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sum, err := selfupdate.FileSHA256(binPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		startFakeDaemonSockServer(t, `{"running":true,"mode":"background","binary_sha256":"`+sum+`"}`)
+
+		withAppDeps(t)
+		appDeps.EnrollNode = func(_ context.Context, cfg node.Config, _ node.EnrollOptions) (node.EnrollResult, error) {
+			if _, _, _, err := node.EnsureHostKey(cfg.DataDir); err != nil {
+				return node.EnrollResult{}, err
+			}
+			return node.EnrollResult{Name: "srv-1", Room: "amber-fox-42", Restricted: true}, nil
+		}
+		appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
+		appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+			p.SSHConfig = false
+			p.Skill = false
+			p.GitHubStarred = true
+			return p, false, false, nil // non-interactive must never star
+		}
+		starCalls := 0
+		appDeps.StarGitHubRepo = func(context.Context) error {
+			starCalls++
+			return nil
+		}
+
+		var out, errb strings.Builder
+		if code := run([]string{"connect", "--code", "ABCD-EFGH", "--shell", "zsh"}, &out, &errb); code != 0 {
+			t.Fatalf("connect reload exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		if starCalls != 0 {
+			t.Fatalf("StarGitHubRepo called %d times in non-interactive connect, want 0", starCalls)
+		}
+		got := errb.String()
+		for _, want := range []string{
+			"✔ reloaded node (background mode)\n",
+			wantRestricted,
+			wantManage,
+			wantPhone,
+			wantReinstall,
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("background reload summary missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "github star") {
+			t.Errorf("non-interactive reload should omit github star:\n%s", got)
+		}
+	})
+
+	t.Run("already_enrolled_omits_unknown_access", func(t *testing.T) {
+		statusEnv(t)
+		_ = stubConnectNoop(t)
+		var out, errb strings.Builder
+		if code := run([]string{"connect", "--shell", "zsh"}, &out, &errb); code != 0 {
+			t.Fatalf("connect exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		got := errb.String()
+		if strings.Contains(got, "  access       ") {
+			t.Errorf("already-enrolled connect should omit access when unknown:\n%s", got)
+		}
+		for _, want := range []string{wantManage, wantPhone, wantReinstall} {
+			if !strings.Contains(got, want) {
+				t.Errorf("summary missing %q:\n%s", want, got)
+			}
+		}
+	})
 }

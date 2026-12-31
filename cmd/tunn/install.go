@@ -27,9 +27,10 @@ import (
 // interactive setup checklist to render live previews of the ssh config block
 // and agent skill before writing them.
 type setupContext struct {
-	Relay string
-	Port  string
-	Room  string
+	Relay           string
+	Port            string
+	Room            string
+	OfferGitHubStar bool
 }
 
 // runInstall implements `tunn install [--relay <host[:port]>]`: asks the user
@@ -52,7 +53,7 @@ func runInstall(args []string, stderr io.Writer) int {
 	dataDir := env.DataDir()
 	initial, _ := prefs.Load(dataDir)
 	applySSH443Env(&initial)
-	chosen, _, cancelled, err := appDeps.ChooseSetup(initial, setupContext{Relay: host, Port: port})
+	chosen, interactive, cancelled, err := appDeps.ChooseSetup(initial, setupContext{Relay: host, Port: port})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh:", err)
 		return exitErr
@@ -162,14 +163,16 @@ func runInstall(args []string, stderr io.Writer) int {
 	if chosen.SSH443 {
 		ssh443Line = "  ssh 443      always\n"
 	}
+	githubStarLine := maybeStarGitHubRepo(dataDir, initial, chosen, interactive)
 
 	fmt.Fprintf(stderr, "✔ installed tunn\n"+
 		"  binary       %s\n"+
 		"  ssh config   %s\n"+
 		"  agent skill  %s\n"+
 		"  auto update  %s\n"+
-		"%s",
-		binStatus, sshStatus, skillStatus, autoStatus, ssh443Line)
+		"%s%s"+
+		"  phone        %s\n",
+		binStatus, sshStatus, skillStatus, autoStatus, ssh443Line, githubStarLine, phoneAppSummaryLine)
 	return 0
 }
 

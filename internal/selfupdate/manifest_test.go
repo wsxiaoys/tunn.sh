@@ -1,6 +1,7 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -666,6 +667,167 @@ func TestDownloadManifestVerification(t *testing.T) {
 		}
 		if manifestHits.Load() != 0 {
 			t.Fatalf("manifestHits = %d when ReleasePubKeys is empty, want 0", manifestHits.Load())
+		}
+	})
+}
+
+func TestDownloadManifestVerificationLog(t *testing.T) {
+	pqSigner, pqPub := genPQSigner(t)
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edSigner, err := ssh.NewSignerFromKey(edPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(edSigner.PublicKey())))
+
+	payload := []byte("verified-client-binary-log-test")
+	payloadSHA := shaOf(payload)
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+
+	signFor := func(t *testing.T, signer ssh.Signer, ts int64) []byte {
+		t.Helper()
+		m, err := SignManifest(Manifest{
+			V:         1,
+			ReleaseTS: ts,
+			Clients:   map[string]string{platform: payloadSHA},
+		}, signer)
+		if err != nil {
+			t.Fatalf("SignManifest: %v", err)
+		}
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	t.Run("logs_pq_manifest_and_sha256", func(t *testing.T) {
+		manifestRaw := signFor(t, pqSigner, 1767150000)
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/prod/manifest.json":
+				_, _ = w.Write(manifestRaw)
+			case "/prod/tunn-bin":
+				_, _ = w.Write(payload)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+		withAllowedURLPrefix(t, ts.URL+"/")
+
+		var logBuf bytes.Buffer
+		err := Download(context.Background(), DownloadConfig{
+			URL:              ts.URL + "/prod/tunn-bin",
+			CacheDir:         t.TempDir(),
+			WantSHA:          payloadSHA,
+			Platform:         platform,
+			CurrentBuildTime: ptrInt64(1000),
+			ReleasePubKeys:   ptrString(pqPub),
+			Preflight:        func(context.Context, string) error { return nil },
+			Log:              &logBuf,
+		})
+		if err != nil {
+			t.Fatalf("Download: %v", err)
+		}
+		want := "tunn.sh: verified manifest.json (ssh-mldsa44-ed25519, release_ts 1767150000) and sha256 " + payloadSHA[:12] + "…\n"
+		if logBuf.String() != want {
+			t.Fatalf("Log =\n%q\nwant:\n%q", logBuf.String(), want)
+		}
+	})
+
+	t.Run("logs_ed25519_key_algo", func(t *testing.T) {
+		manifestRaw := signFor(t, edSigner, 2000)
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/prod/manifest.json":
+				_, _ = w.Write(manifestRaw)
+			case "/prod/tunn-bin":
+				_, _ = w.Write(payload)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+		withAllowedURLPrefix(t, ts.URL+"/")
+
+		var logBuf bytes.Buffer
+		err := Download(context.Background(), DownloadConfig{
+			URL:              ts.URL + "/prod/tunn-bin",
+			CacheDir:         t.TempDir(),
+			WantSHA:          payloadSHA,
+			Platform:         platform,
+			CurrentBuildTime: ptrInt64(1000),
+			ReleasePubKeys:   ptrString(pqPub + "\n" + edPub),
+			Preflight:        func(context.Context, string) error { return nil },
+			Log:              &logBuf,
+		})
+		if err != nil {
+			t.Fatalf("Download: %v", err)
+		}
+		want := "tunn.sh: verified manifest.json (ssh-ed25519, release_ts 2000) and sha256 " + payloadSHA[:12] + "…\n"
+		if logBuf.String() != want {
+			t.Fatalf("Log =\n%q\nwant:\n%q", logBuf.String(), want)
+		}
+	})
+
+	t.Run("no_log_on_binary_sha_mismatch", func(t *testing.T) {
+		manifestRaw := signFor(t, pqSigner, 2000)
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/prod/manifest.json":
+				_, _ = w.Write(manifestRaw)
+			case "/prod/tunn-bin":
+				_, _ = w.Write([]byte("tampered-binary"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+		withAllowedURLPrefix(t, ts.URL+"/")
+
+		var logBuf bytes.Buffer
+		err := Download(context.Background(), DownloadConfig{
+			URL:              ts.URL + "/prod/tunn-bin",
+			CacheDir:         t.TempDir(),
+			WantSHA:          payloadSHA,
+			Platform:         platform,
+			CurrentBuildTime: ptrInt64(1000),
+			ReleasePubKeys:   ptrString(pqPub),
+			Preflight:        func(context.Context, string) error { return nil },
+			Log:              &logBuf,
+		})
+		if err == nil {
+			t.Fatal("Download succeeded on tampered binary")
+		}
+		if logBuf.Len() != 0 {
+			t.Fatalf("Log on checksum mismatch = %q, want empty", logBuf.String())
+		}
+	})
+
+	t.Run("no_manifest_log_when_pubkeys_empty_or_log_nil", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(payload)
+		}))
+		defer ts.Close()
+		withAllowedURLPrefix(t, ts.URL+"/")
+
+		var logBuf bytes.Buffer
+		if err := Download(context.Background(), DownloadConfig{
+			URL:            ts.URL + "/prod/tunn-bin",
+			CacheDir:       t.TempDir(),
+			WantSHA:        payloadSHA,
+			ReleasePubKeys: ptrString(""),
+			Preflight:      func(context.Context, string) error { return nil },
+			Log:            &logBuf,
+		}); err != nil {
+			t.Fatalf("Download: %v", err)
+		}
+		if logBuf.Len() != 0 {
+			t.Fatalf("Log with empty pubkeys = %q, want empty", logBuf.String())
 		}
 	})
 }

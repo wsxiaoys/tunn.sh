@@ -1415,3 +1415,74 @@ func TestExposeSupervisorConcurrentUpsertNoWorkerLeak(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteExposeAddSummaryNoticeAndStop(t *testing.T) {
+	t.Parallel()
+
+	t.Run("connected_without_auth", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := writeExposeAddSummary(exposeStatus{
+			Name:   "web",
+			URL:    "https://web-room.expose.example.com",
+			Target: "127.0.0.1:3000",
+			State:  exposeStateConnected,
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("code = %d, want 0", code)
+		}
+		want := "✔ tunn expose\n" +
+			"  name:    web\n" +
+			"  url:     https://web-room.expose.example.com\n" +
+			"  target:  127.0.0.1:3000\n" +
+			"  state:   connected\n" +
+			"  notice:  public HTTPS (edge terminates TLS, no auth — pass --auth user:pass to protect)\n" +
+			"  stop:    tunn expose rm web\n"
+		if stdout.String() != want {
+			t.Fatalf("stdout =\n%s\nwant:\n%s", stdout.String(), want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("stderr = %q, want empty", stderr.String())
+		}
+	})
+
+	t.Run("connected_with_auth", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := writeExposeAddSummary(exposeStatus{
+			Name:         "api",
+			URL:          "https://api-room.expose.example.com",
+			Target:       "127.0.0.1:8080",
+			PreserveHost: true,
+			HasAuth:      true,
+			State:        exposeStateConnected,
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("code = %d, want 0", code)
+		}
+		want := "✔ tunn expose\n" +
+			"  name:    api\n" +
+			"  url:     https://api-room.expose.example.com\n" +
+			"  target:  127.0.0.1:8080\n" +
+			"  options: preserve-host, basic-auth\n" +
+			"  state:   connected\n" +
+			"  notice:  public HTTPS (edge terminates TLS, protected by basic-auth)\n" +
+			"  stop:    tunn expose rm api\n"
+		if stdout.String() != want {
+			t.Fatalf("stdout =\n%s\nwant:\n%s", stdout.String(), want)
+		}
+	})
+
+	t.Run("connecting_state_omits_notice_and_stop", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := writeExposeAddSummary(exposeStatus{
+			Name:   "web",
+			Target: "127.0.0.1:3000",
+			State:  exposeStateStarting,
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("code = %d, want 0", code)
+		}
+		if strings.Contains(stdout.String(), "notice:") || strings.Contains(stdout.String(), "stop:") {
+			t.Fatalf("non-connected summary should omit notice/stop:\n%s", stdout.String())
+		}
+	})
+}

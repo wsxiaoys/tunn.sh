@@ -231,7 +231,7 @@ func runConnect(args []string, stderr io.Writer) int {
 	initial, _ := prefs.Load(cfg.DataDir)
 	applySSH443Env(&initial)
 	host, port := link.SplitRelayHostPort(cfg.Server)
-	chosen, _, cancelled, err := appDeps.ChooseSetup(initial, setupContext{Relay: host, Port: port})
+	chosen, interactive, cancelled, err := appDeps.ChooseSetup(initial, setupContext{Relay: host, Port: port})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh:", err)
 		return exitErr
@@ -343,10 +343,29 @@ func runConnect(args []string, stderr io.Writer) int {
 			reinstall = "ssh tunn.sh connect --shell '" + cfg.Shell + "' | sh"
 		}
 	}
-	ssh443Line := ""
+	githubStarLine := maybeStarGitHubRepo(cfg.DataDir, initial, chosen, interactive)
+	var tail strings.Builder
+	fmt.Fprintf(&tail, "  `ssh <node>.tunn` runs: %s\n", what)
+	fmt.Fprintf(&tail, "  ssh config   %s\n", sshStatus)
+	fmt.Fprintf(&tail, "  agent skill  %s\n", skillStatus)
+	fmt.Fprintf(&tail, "  auto update  %s\n", autoStatus)
 	if chosen.SSH443 {
-		ssh443Line = "  ssh 443      always\n"
+		tail.WriteString("  ssh 443      always\n")
 	}
+	if githubStarLine != "" {
+		tail.WriteString(githubStarLine)
+	}
+	if enrolling || cfg.NoSSHIdentity {
+		if cfg.NoSSHIdentity {
+			tail.WriteString("  access       restricted (inbound only — cannot SSH to other nodes; change in `ssh tunn.sh`)\n")
+		} else {
+			tail.WriteString("  access       full peer (can SSH to other nodes via host_ed25519)\n")
+		}
+	}
+	tail.WriteString("  manage       tunn status · tunn logs · tunn disconnect\n")
+	tail.WriteString("  phone        " + phoneAppSummaryLine + "\n")
+	fmt.Fprintf(&tail, "  re-install   %s\n", reinstall)
+
 	if res.Fallback {
 		noMgr := "no systemd --user / launchd here"
 		if appDeps.GOOS == "windows" {
@@ -358,13 +377,8 @@ func runConnect(args []string, stderr io.Writer) int {
 		if alreadyRunning {
 			fmt.Fprintf(stderr, "✔ reloaded node (background mode)\n"+
 				"  %s, so the daemon runs detached (log: %s)\n"+
-				"  `ssh <node>.tunn` runs: %s\n"+
-				"  ssh config   %s\n"+
-				"  agent skill  %s\n"+
-				"  auto update  %s\n"+
-				"%s"+
-				"  re-install without prompts: %s\n",
-				noMgr, filepath.Join(cfg.StateDir, "daemon.log"), what, sshStatus, skillStatus, autoStatus, ssh443Line, reinstall)
+				"%s",
+				noMgr, filepath.Join(cfg.StateDir, "daemon.log"), tail.String())
 			return 0
 		}
 		fmt.Fprintf(stderr, "✔ installed (background mode)\n"+
@@ -372,13 +386,8 @@ func runConnect(args []string, stderr io.Writer) int {
 			"  survives this shell/logout · does NOT survive a container restart\n"+
 			"  to also survive a restart, start it from your entrypoint / startup hook:\n"+
 			"    %s\n"+
-			"  `ssh <node>.tunn` runs: %s\n"+
-			"  ssh config   %s\n"+
-			"  agent skill  %s\n"+
-			"  auto update  %s\n"+
-			"%s"+
-			"  re-install without prompts: %s\n",
-			noMgr, filepath.Join(cfg.StateDir, "daemon.log"), res.Command, what, sshStatus, skillStatus, autoStatus, ssh443Line, reinstall)
+			"%s",
+			noMgr, filepath.Join(cfg.StateDir, "daemon.log"), res.Command, tail.String())
 		return 0
 	}
 	startDesc := "starts at login · reconnects automatically"
@@ -390,13 +399,8 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stderr, "✔ installed %s\n"+
 		"  %s\n"+
-		"  `ssh <node>.tunn` runs: %s\n"+
-		"  ssh config   %s\n"+
-		"  agent skill  %s\n"+
-		"  auto update  %s\n"+
-		"%s"+
-		"  re-install without prompts: %s\n",
-		res.Path, startDesc, what, sshStatus, skillStatus, autoStatus, ssh443Line, reinstall)
+		"%s",
+		res.Path, startDesc, tail.String())
 	return 0
 }
 

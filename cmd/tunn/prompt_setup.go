@@ -65,6 +65,9 @@ func ChooseSetup(initial prefs.Prefs, ctx setupContext) (chosen prefs.Prefs, int
 	}
 	defer tty.Close()
 
+	if !ctx.OfferGitHubStar {
+		ctx.OfferGitHubStar = canOfferGitHubStar(initial)
+	}
 	final, err := tea.NewProgram(newSetupModel(initial, claudeDirExists(), ctx),
 		tea.WithInput(tty), tea.WithOutput(tty)).Run()
 	if err != nil {
@@ -146,6 +149,14 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool, ctx setupContext) setupM
 			},
 		},
 	}
+	if ctx.OfferGitHubStar && !initial.GitHubStarred {
+		m.items = append(m.items, setupItem{
+			label:   "github star",
+			path:    githubStarRepo,
+			desc:    "star via gh — helps other developers discover tunn.sh",
+			checked: true,
+		})
+	}
 	m.syncPreviewContent(true)
 	return m
 }
@@ -155,6 +166,9 @@ func (m setupModel) prefs() prefs.Prefs {
 	out.SSHConfig = m.items[0].checked
 	out.Skill = m.items[1].checked
 	out.AutoUpdate = m.items[2].checked
+	if len(m.items) > 3 {
+		out.GitHubStarred = m.items[3].checked
+	}
 	return out
 }
 

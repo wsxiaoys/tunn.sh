@@ -952,3 +952,48 @@ func TestUpdateDoesNotQuarantineOnReadIOError(t *testing.T) {
 		t.Fatalf("read I/O error triggered quarantine: %v", matches)
 	}
 }
+
+func TestGitHubStarredDefaultAndRoundTrip(t *testing.T) {
+	t.Parallel()
+	if Default().GitHubStarred {
+		t.Fatal("Default().GitHubStarred = true, want false")
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(Path(dir), []byte(`{"ssh_config":true,"skill":true,"auto_update":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if got.GitHubStarred {
+		t.Fatalf("Load legacy JSON: GitHubStarred = true, want false")
+	}
+
+	// Default false is omitted from serialized JSON.
+	if err := Save(dir, Default()); err != nil {
+		t.Fatalf("Save default: %v", err)
+	}
+	raw, err := os.ReadFile(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "github_starred") {
+		t.Fatalf("default prefs JSON should omit github_starred:\n%s", raw)
+	}
+
+	// True round-trips cleanly.
+	want := Default()
+	want.GitHubStarred = true
+	if err := Save(dir, want); err != nil {
+		t.Fatalf("Save starred: %v", err)
+	}
+	got, err = Load(dir)
+	if err != nil {
+		t.Fatalf("Load starred: %v", err)
+	}
+	if !got.GitHubStarred {
+		t.Fatalf("Load starred: GitHubStarred = false, want true")
+	}
+}

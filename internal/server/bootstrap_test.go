@@ -432,10 +432,17 @@ func TestInstallSnippetPS1AndUpgradeStructure(t *testing.T) {
 				"could not replace tunn.exe",
 				"could not fetch the tunn client",
 				"$got = Get-TunnSha256 $tmp",
+				"$sum12 = if ($sum.Length -gt 12)",
+				"[IO.FileAttributes]::ReparsePoint",
+				"tunn.sh: using cached tunn client ($platform, sha256 $sum12$([char]0x2026))",
+				"tunn.sh: verified tunn client ($platform, sha256 $sum12$([char]0x2026))",
 				"$need = $false",
 				"failed to upgrade tunn.exe",
 				"checksum mismatch for tunn client; $fallbackMsg",
 			)
+			if strings.Contains(tc.script, "gh api") {
+				t.Errorf("%s must never invoke gh", tc.name)
+			}
 			fetchErrIdx := strings.Index(tc.script, "could not fetch the tunn client")
 			installIdx := strings.Index(tc.script, "$got = Get-TunnSha256 $tmp")
 			replaceErrIdx := strings.Index(tc.script, "could not replace tunn.exe")
@@ -1065,5 +1072,171 @@ func TestCmdSyncAndDownload(t *testing.T) {
 	authSess := &testSSHSession{pk: strangerPK}
 	if code := s.cmdSync(authSess, []string{"linux/amd64"}); code == 0 || !strings.Contains(authSess.err.String(), "not in a room") {
 		t.Errorf("cmdSync(stranger) = (%d, %q), want non-zero not in a room", code, authSess.err.String())
+	}
+}
+
+func TestBootstrapAndInstallVerificationAndCacheHit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh execution test")
+	}
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	fn, ok := clientFilename(platform)
+	if !ok {
+		t.Skipf("unsupported host platform %s", platform)
+	}
+
+	payload := []byte("#!/bin/sh\nexit 0\n")
+	sum := sha256Hex(payload)
+	sum12 := sum[:12]
+	wantFetch := "tunn.sh: fetching tunn client (" + platform + ")"
+	wantVerified := "tunn.sh: verified tunn client (" + platform + ", sha256 " + sum12 + "…)"
+	wantCached := "tunn.sh: using cached tunn client (" + platform + ", sha256 " + sum12 + "…)"
+
+	var dlHits int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+fn || r.URL.Path == "/dl/"+platform {
+			dlHits++
+			_, _ = w.Write(payload)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	cs := newClientSet()
+	cs.addSum(platform, fn, sum)
+	pub := ParsePublic("tunn.sh")
+
+	// Also verify SSH-download strict & best-effort scripts with a fake ssh.
+	clientBin := filepath.Join(t.TempDir(), "client")
+	if err := os.WriteFile(clientBin, payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	csLocal := newClientSet()
+	csLocal.add(platform, clientBin)
+	sshHitsFile := filepath.Join(t.TempDir(), "ssh-hits")
+	fakeSSH := filepath.Join(t.TempDir(), "fake-ssh.sh")
+	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\necho hit >> "+shq(sshHitsFile)+"\ncat "+shq(clientBin)+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		script    string
+		useHTTP   bool
+		sshEnv    string
+		resetHits func()
+		getHits   func() int
+	}{
+		{
+			name:      "strict_connect_ssh",
+			script:    bootstrapScript(pub, csLocal, "", connectOpts{}),
+			sshEnv:    fakeSSH,
+			resetHits: func() { _ = os.Remove(sshHitsFile) },
+			getHits: func() int {
+				b, err := os.ReadFile(sshHitsFile)
+				if err != nil {
+					return 0
+				}
+				return strings.Count(string(b), "hit")
+			},
+		},
+		{
+			name:      "strict_connect_https",
+			script:    bootstrapScript(pub, cs, ts.URL, connectOpts{}),
+			useHTTP:   true,
+			resetHits: func() { dlHits = 0 },
+			getHits:   func() int { return dlHits },
+		},
+		{
+			name:      "best_effort_install_ssh",
+			script:    installSnippet(pub, csLocal, ""),
+			sshEnv:    fakeSSH,
+			resetHits: func() { _ = os.Remove(sshHitsFile) },
+			getHits: func() int {
+				b, err := os.ReadFile(sshHitsFile)
+				if err != nil {
+					return 0
+				}
+				return strings.Count(string(b), "hit")
+			},
+		},
+		{
+			name:      "best_effort_install_https",
+			script:    installSnippetHTTP(pub, csLocal, "", ts.URL),
+			useHTTP:   true,
+			resetHits: func() { dlHits = 0 },
+			getHits:   func() int { return dlHits },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertShSyntax(t, tc.name, tc.script)
+			if strings.Contains(tc.script, "gh api") {
+				t.Fatalf("%s must never invoke gh", tc.name)
+			}
+			if tc.useHTTP {
+				if _, err := exec.LookPath("curl"); err != nil {
+					if _, werr := exec.LookPath("wget"); werr != nil {
+						t.Skip("neither curl nor wget installed")
+					}
+				}
+			}
+
+			home := t.TempDir()
+			cache := filepath.Join(home, "cache")
+			runOnce := func() (stdout, stderr string) {
+				t.Helper()
+				cmd := exec.Command("sh")
+				cmd.Stdin = strings.NewReader(tc.script)
+				env := append(os.Environ(), "HOME="+home, "TUNN_CACHE="+cache)
+				if tc.sshEnv != "" {
+					env = append(env, "TUNN_SSH="+tc.sshEnv)
+				}
+				cmd.Env = env
+				var outBuf, errBuf bytes.Buffer
+				cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
+				if err := cmd.Run(); err != nil {
+					t.Fatalf("script failed: %v\nstdout:\n%s\nstderr:\n%s", err, outBuf.String(), errBuf.String())
+				}
+				return outBuf.String(), errBuf.String()
+			}
+
+			// 1. Fresh download: emits fetching + verified with 12-hex prefix on stderr.
+			tc.resetHits()
+			out1, err1 := runOnce()
+			if out1 != "" {
+				t.Errorf("fresh run polluted stdout: %q", out1)
+			}
+			if !strings.Contains(err1, wantFetch) {
+				t.Errorf("fresh stderr missing %q:\n%s", wantFetch, err1)
+			}
+			if !strings.Contains(err1, wantVerified) {
+				t.Errorf("fresh stderr missing %q:\n%s", wantVerified, err1)
+			}
+			if strings.Contains(err1, "using cached tunn client") {
+				t.Errorf("fresh stderr unexpectedly reported cache hit:\n%s", err1)
+			}
+			if tc.getHits() != 1 {
+				t.Errorf("fresh run fetch hits = %d, want 1", tc.getHits())
+			}
+
+			// 2. Cache hit: emits using cached tunn client on stderr and skips fetch.
+			tc.resetHits()
+			out2, err2 := runOnce()
+			if out2 != "" {
+				t.Errorf("cached run polluted stdout: %q", out2)
+			}
+			if !strings.Contains(err2, wantCached) {
+				t.Errorf("cached stderr missing %q:\n%s", wantCached, err2)
+			}
+			if strings.Contains(err2, "fetching tunn client") || strings.Contains(err2, "verified tunn client") {
+				t.Errorf("cached stderr unexpectedly fetched/verified:\n%s", err2)
+			}
+			if tc.getHits() != 0 {
+				t.Errorf("cached run fetch hits = %d, want 0", tc.getHits())
+			}
+		})
 	}
 }
