@@ -31,8 +31,8 @@ func ensureRuntimeDir() (string, error) {
 }
 
 // ControlSocketPath is the shared ControlMaster socket path pattern (ssh's
-// %C), under runtimeDir(). `tunn _sync` reuses it so its background ssh reuses
-// the dial agent's warm master instead of opening a new handshake.
+// %C), under runtimeDir(). DialRelay uses it so interactive `ssh -W` relay
+// fallbacks can reuse a short-lived OpenSSH ControlMaster socket.
 func ControlSocketPath() string {
 	dir, err := ensureRuntimeDir()
 	if err != nil {
@@ -45,9 +45,10 @@ func ControlSocketPath() string {
 
 // SpawnSync starts `tunn _sync` in its own session (detached), so it survives
 // the caller closing this ProxyCommand and never blocks or writes to the
-// caller's stdout/stderr — this process is OpenSSH's byte pipe. It reuses the
-// warm relay ControlMaster to refresh the client, the ssh config block and the
-// room skill. Best effort: any failure is silent. TUNN_SYNC=false disables it.
+// caller's stdout/stderr — this process is OpenSSH's byte pipe. `tunn _sync`
+// connects in-process via DialRelaySSH to refresh the client, the ssh config
+// block and the room skill. Best effort: any failure is silent.
+// TUNN_SYNC=false disables it.
 func SpawnSync(relay, cacheDir, stateDir string) {
 	SpawnSyncWithSSH(relay, cacheDir, stateDir, nil)
 }

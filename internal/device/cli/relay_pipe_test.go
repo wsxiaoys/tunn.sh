@@ -271,6 +271,116 @@ func TestDialDiagInProcess(t *testing.T) {
 		}()
 		wg.Wait()
 	})
+
+	t.Run("blackhole_write_close_does_not_deadlock", func(t *testing.T) {
+		t.Parallel()
+		addr, signer, _ := startDiagTestSSHServer(t, func(_ string, ch ssh.Channel) {
+			_, _ = io.Copy(io.Discard, ch)
+		})
+		var bwConn atomic.Pointer[blackholeWriteConn]
+		tr := &Transport{
+			sshCmd: []string{"/nonexistent-ssh"},
+			relay:  addr,
+			target: "gpu.tunn",
+			port:   "22",
+			dialRelay: func(ctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", opts.Relay)
+				if err != nil {
+					return nil, false, err
+				}
+				bw := newBlackholeWriteConn(raw)
+				bwConn.Store(bw)
+				cfg := &ssh.ClientConfig{
+					User:            opts.User,
+					Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+					HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+					Timeout:         5 * time.Second,
+				}
+				c, chans, reqs, err := ssh.NewClientConn(bw, opts.Relay, cfg)
+				if err != nil {
+					_ = bw.Close()
+					return nil, false, err
+				}
+				return ssh.NewClient(c, chans, reqs), false, nil
+			},
+		}
+
+		ds, err := tr.DialDiag(context.Background())
+		if err != nil {
+			t.Fatalf("DialDiag: %v", err)
+		}
+		bw := bwConn.Load()
+		if bw == nil {
+			t.Fatal("expected blackholeWriteConn to be installed")
+		}
+		bw.block.Store(true)
+
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, err := ds.Write([]byte("blocked-diag-frame\n"))
+			writeErrCh <- err
+		}()
+
+		select {
+		case <-bw.blocked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Write to block on blackhole socket")
+		}
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- ds.Close()
+		}()
+
+		select {
+		case err := <-closeErrCh:
+			if err != nil {
+				t.Fatalf("Close returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("diagSession.Close deadlocked while concurrent Write held handshakeTransport.mu")
+		}
+
+		select {
+		case err := <-writeErrCh:
+			if err == nil {
+				t.Fatal("blocked Write succeeded unexpectedly after Close")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked Write did not unblock after diagSession.Close")
+		}
+	})
+}
+
+type blackholeWriteConn struct {
+	net.Conn
+	block     atomic.Bool
+	blocked   chan struct{}
+	blockOnce sync.Once
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newBlackholeWriteConn(c net.Conn) *blackholeWriteConn {
+	return &blackholeWriteConn{
+		Conn:    c,
+		blocked: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+}
+
+func (b *blackholeWriteConn) Write(p []byte) (int, error) {
+	if b.block.Load() {
+		b.blockOnce.Do(func() { close(b.blocked) })
+		<-b.closed
+		return 0, net.ErrClosed
+	}
+	return b.Conn.Write(p)
+}
+
+func (b *blackholeWriteConn) Close() error {
+	b.closeOnce.Do(func() { close(b.closed) })
+	return b.Conn.Close()
 }
 
 // TestDialRelaySurfacesStderrOnReadinessEOF pins that a refused `ssh -W`

@@ -60,11 +60,11 @@ type TransportConfig struct {
 	HideWindow bool
 }
 
-// Transport is the desktop link.RelayTransport and diagnostic transport: it runs
-// stock ssh as a child process, so the caller's existing SSH identity (agent,
-// Keychain, FIDO2) and their ~/.ssh/config keep working with zero extra
-// handshake — the punch connection and the relay fallback share one
-// short-lived ControlMaster socket.
+// Transport is the desktop link.RelayTransport and diagnostic transport:
+// DialRelay runs stock ssh (`ssh -W`) as a child process so interactive
+// callers' SSH identity (agent, Keychain, FIDO2, passphrase prompts) and
+// ~/.ssh/config keep working with a short-lived ControlMaster socket, while
+// DialDiag runs in-process over sshresolve.DialRelaySSH.
 type Transport struct {
 	sshCmd     []string
 	relay      string
@@ -413,10 +413,10 @@ func (t *Transport) DialRelay(ctx context.Context) (link.Duplex, error) {
 	return &relayPipe{br: br, w: stdin, rd: pr, proc: p, waited: waited}, nil
 }
 
-// baseArgs builds the common ssh flags shared by punch and the relay fallback,
-// including the short-lived ControlMaster socket on Unix so the fallback reuses
-// the punch connection with no extra SSH handshake. Win32-OpenSSH does not
-// support ControlMaster, so those flags are omitted on Windows.
+// baseArgs builds the common ssh flags for DialRelay (`ssh -W`), including the
+// short-lived ControlMaster socket on Unix so repeated relay fallbacks reuse
+// one SSH handshake. Win32-OpenSSH does not support ControlMaster, so those
+// flags are omitted on Windows.
 func (t *Transport) baseArgs(batch bool, proxyCmd string) []string {
 	return t.baseArgsFor(runtime.GOOS, batch, proxyCmd)
 }
@@ -604,8 +604,8 @@ func (t *Transport) DialDiag(ctx context.Context) (diag.Stream, error) {
 	stdin, err := sess.StdinPipe()
 	if err != nil {
 		stop()
-		_ = sess.Close()
 		_ = client.Close()
+		_ = sess.Close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -614,8 +614,8 @@ func (t *Transport) DialDiag(ctx context.Context) (diag.Stream, error) {
 	stdout, err := sess.StdoutPipe()
 	if err != nil {
 		stop()
-		_ = sess.Close()
 		_ = client.Close()
+		_ = sess.Close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -625,8 +625,8 @@ func (t *Transport) DialDiag(ctx context.Context) (diag.Stream, error) {
 	sess.Stderr = errb
 	if err := sess.Start("diag " + t.target); err != nil {
 		stop()
-		_ = sess.Close()
 		_ = client.Close()
+		_ = sess.Close()
 		if msg := strings.TrimSpace(errb.String()); msg != "" {
 			return nil, errors.New(msg)
 		}
@@ -636,8 +636,8 @@ func (t *Transport) DialDiag(ctx context.Context) (diag.Stream, error) {
 		return nil, err
 	}
 	if !stop() {
-		_ = sess.Close()
 		_ = client.Close()
+		_ = sess.Close()
 		return nil, ctx.Err()
 	}
 	return &diagSession{
@@ -650,10 +650,12 @@ func (t *Transport) DialDiag(ctx context.Context) (diag.Stream, error) {
 }
 
 // diagSession is the desktop central-relay diagnostic stream backed by an
-// in-process SSH `diag <target>` session. Close tears down sess and client
-// directly without calling stdin.Close() (which mutates x/crypto/ssh's
-// channel.sentEOF without synchronization against concurrent Write calls; only
-// CloseWrite calls stdin.Close()).
+// in-process SSH `diag <target>` session. Close tears down client before sess
+// (closing client closes the underlying net.Conn without acquiring
+// x/crypto/ssh's handshakeTransport.mu, unblocking any concurrent blocked Write
+// instead of deadlocking in sess.Close) and never calls stdin.Close() (which
+// mutates x/crypto/ssh's channel.sentEOF without synchronization against
+// concurrent Write calls; only CloseWrite calls stdin.Close()).
 type diagSession struct {
 	client    *ssh.Client
 	sess      *ssh.Session
@@ -668,11 +670,11 @@ func (d *diagSession) Write(b []byte) (int, error) { return d.stdin.Write(b) }
 func (d *diagSession) CloseWrite() error           { return d.stdin.Close() }
 func (d *diagSession) Close() error {
 	d.closeOnce.Do(func() {
-		if d.sess != nil {
-			_ = d.sess.Close()
-		}
 		if d.client != nil {
 			_ = d.client.Close()
+		}
+		if d.sess != nil {
+			_ = d.sess.Close()
 		}
 	})
 	return nil

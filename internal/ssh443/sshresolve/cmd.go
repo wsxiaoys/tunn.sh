@@ -64,21 +64,28 @@ func RunRelayCommandWithDial(
 	if err != nil {
 		return nil, err
 	}
-	defer client.Close()
+	var sess *ssh.Session
+	defer func() {
+		// Close client before sess so a blackholed socket never blocks
+		// sess.Close waiting on x/crypto/ssh's handshakeTransport.mu.
+		_ = client.Close()
+		if sess != nil {
+			_ = sess.Close()
+		}
+	}()
 
 	stop := context.AfterFunc(ctx, func() {
 		_ = client.Close()
 	})
 	defer stop()
 
-	sess, err := client.NewSession()
+	sess, err = client.NewSession()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, err
 	}
-	defer sess.Close()
 
 	var stdoutBuf, stderrBuf bytes.Buffer
 	sess.Stdout = &stdoutBuf
@@ -144,8 +151,8 @@ func OpenRelayCommandStreamWithDial(
 	stdout, err := sess.StdoutPipe()
 	if err != nil {
 		stop()
-		_ = sess.Close()
 		_ = client.Close()
+		_ = sess.Close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -153,8 +160,8 @@ func OpenRelayCommandStreamWithDial(
 	}
 	if err := sess.Start(command); err != nil {
 		stop()
-		_ = sess.Close()
 		_ = client.Close()
+		_ = sess.Close()
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
 			return nil, &RelayCommandError{Stderr: msg, Err: err}
 		}
@@ -197,12 +204,15 @@ func (s *relayCommandStream) Close() error {
 	s.once.Do(func() {
 		hitEOF := s.eof.Load()
 		if !hitEOF {
-			_ = s.sess.Close()
+			// Close client before sess so a blackholed socket (e.g. a concurrent
+			// Read window-adjust holding x/crypto/ssh's handshakeTransport.mu)
+			// tears down the underlying net.Conn instead of deadlocking in sess.Close.
 			_ = s.client.Close()
+			_ = s.sess.Close()
 		}
 		waitErr := s.sess.Wait()
-		_ = s.sess.Close()
 		_ = s.client.Close()
+		_ = s.sess.Close()
 		s.stop()
 		if waitErr != nil && hitEOF {
 			if msg := strings.TrimSpace(s.stderr.String()); msg != "" {
