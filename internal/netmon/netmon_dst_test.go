@@ -119,7 +119,7 @@ func (nw *dstNetWorld) snapshot() string {
 	addrs := slices.Clone(nw.addrs)
 	route := nw.route
 	nw.mu.Unlock()
-	return fingerprintWithRoute(addrs, route)
+	return netiface.FingerprintFor(addrs, route)
 }
 
 func (nw *dstNetWorld) currentFP() string {
@@ -127,7 +127,7 @@ func (nw *dstNetWorld) currentFP() string {
 	addrs := slices.Clone(nw.addrs)
 	route := nw.route
 	nw.mu.Unlock()
-	return fingerprintWithRoute(addrs, route)
+	return netiface.FingerprintFor(addrs, route)
 }
 
 func (nw *dstNetWorld) set(addrs []netiface.Addr, route netiface.DefaultRoute) {
@@ -441,7 +441,7 @@ func runDSTSeed(t *testing.T, seed uint64, numSteps int) {
 			addrs := slices.Clone(world.addrs)
 			route := world.route
 			world.mu.Unlock()
-			oldFP := fingerprintWithRoute(addrs, route)
+			oldFP := netiface.FingerprintFor(addrs, route)
 
 			switch subRoll {
 			case 0:
@@ -489,7 +489,7 @@ func runDSTSeed(t *testing.T, seed uint64, numSteps int) {
 					world.set(addrs, route)
 					logAction("step=%d mutate:add-ipv6", step)
 				} else {
-					newFP := fingerprintWithRoute(addrs, route)
+					newFP := netiface.FingerprintFor(addrs, route)
 					if newFP != oldFP {
 						failf("step=%d: IPv6 same-/64 rotation changed fingerprint: %q -> %q", step, oldFP, newFP)
 					}
@@ -504,7 +504,7 @@ func runDSTSeed(t *testing.T, seed uint64, numSteps int) {
 			case 4:
 				// NOISE-ONLY: Permute slice order.
 				rng.Shuffle(len(addrs), func(i, j int) { addrs[i], addrs[j] = addrs[j], addrs[i] })
-				newFP := fingerprintWithRoute(addrs, route)
+				newFP := netiface.FingerprintFor(addrs, route)
 				if newFP != oldFP {
 					failf("step=%d: slice permutation changed fingerprint: %q -> %q", step, oldFP, newFP)
 				}
@@ -525,7 +525,7 @@ func runDSTSeed(t *testing.T, seed uint64, numSteps int) {
 					if !removed {
 						addrs = append(addrs, randNoisyAddr(rng, noisyIface))
 					}
-					newFP := fingerprintWithRoute(addrs, route)
+					newFP := netiface.FingerprintFor(addrs, route)
 					if newFP != oldFP {
 						failf("step=%d: noisy non-default iface %s changed fingerprint: %q -> %q",
 							step, noisyIface, oldFP, newFP)
@@ -839,7 +839,7 @@ func TestNetmonDSTNoiseOnlyNeverEmits(t *testing.T) {
 						r.Gateway6 = r.Gateway6.WithZone("en0")
 					}
 
-					if gotFP := fingerprintWithRoute(cur, r); gotFP != baseFP {
+					if gotFP := netiface.FingerprintFor(cur, r); gotFP != baseFP {
 						t.Fatalf("seed=%d step=%d: noise-only mutation changed fingerprint: %q -> %q",
 							seed, step, baseFP, gotFP)
 					}

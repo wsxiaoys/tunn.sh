@@ -1,6 +1,6 @@
 //go:build linux
 
-package netwin
+package netiface
 
 import (
 	"syscall"

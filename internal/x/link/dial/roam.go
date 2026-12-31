@@ -20,7 +20,7 @@ func (r *runner) snapshotFP() string {
 			return r.cfg.NetMonitor.Fingerprint()
 		}
 	}
-	return ifaceFingerprint()
+	return netiface.Fingerprint()
 }
 
 // handleRoamEvent consults pathController.onRoamEvent under its leaf lock and

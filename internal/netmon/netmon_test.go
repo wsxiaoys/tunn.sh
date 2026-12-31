@@ -223,22 +223,22 @@ func TestWatcherCoalescesWithoutReader(t *testing.T) {
 func TestFingerprint(t *testing.T) {
 	t.Parallel()
 	// The empty set is the empty fingerprint.
-	if got := fingerprint(nil); got != "" {
+	if got := netiface.FingerprintFor(nil, netiface.DefaultRoute{}); got != "" {
 		t.Fatalf("empty fingerprint = %q", got)
 	}
 	a := []netiface.Addr{{
 		IP:     netip.MustParseAddr("192.168.1.5"),
 		Prefix: netip.MustParsePrefix("192.168.1.0/24"),
 	}}
-	if fingerprint(a) != "192.168.1.5/24;" {
-		t.Fatalf("fingerprint = %q", fingerprint(a))
+	if netiface.FingerprintFor(a, netiface.DefaultRoute{}) != "192.168.1.5/24;" {
+		t.Fatalf("fingerprint = %q", netiface.FingerprintFor(a, netiface.DefaultRoute{}))
 	}
 	// A prefix-length change is a change (a subnet move), even for the same IP.
 	b := []netiface.Addr{{
 		IP:     netip.MustParseAddr("192.168.1.5"),
 		Prefix: netip.MustParsePrefix("192.168.1.0/16"),
 	}}
-	if fingerprint(a) == fingerprint(b) {
+	if netiface.FingerprintFor(a, netiface.DefaultRoute{}) == netiface.FingerprintFor(b, netiface.DefaultRoute{}) {
 		t.Fatal("prefix-length change must change the fingerprint")
 	}
 	// Interface name is included when non-empty, so moving the same IP/prefix
@@ -253,10 +253,10 @@ func TestFingerprint(t *testing.T) {
 		IP:     netip.MustParseAddr("192.168.1.5"),
 		Prefix: netip.MustParsePrefix("192.168.1.0/24"),
 	}}
-	if got := fingerprint(en0); got != "en0:192.168.1.5/24;" {
+	if got := netiface.FingerprintFor(en0, netiface.DefaultRoute{}); got != "en0:192.168.1.5/24;" {
 		t.Fatalf("en0 fingerprint = %q, want %q", got, "en0:192.168.1.5/24;")
 	}
-	if fingerprint(en0) == fingerprint(en1) {
+	if netiface.FingerprintFor(en0, netiface.DefaultRoute{}) == netiface.FingerprintFor(en1, netiface.DefaultRoute{}) {
 		t.Fatal("interface name change must change the fingerprint")
 	}
 	// CGNAT/VPN interface coming up changes the fingerprint.
@@ -265,7 +265,7 @@ func TestFingerprint(t *testing.T) {
 		IP:     netip.MustParseAddr("100.64.0.5"),
 		Prefix: netip.MustParsePrefix("100.64.0.0/10"),
 	})
-	if fingerprint(en0) == fingerprint(withVPN) {
+	if netiface.FingerprintFor(en0, netiface.DefaultRoute{}) == netiface.FingerprintFor(withVPN, netiface.DefaultRoute{}) {
 		t.Fatal("adding CGNAT/VPN address must change the fingerprint")
 	}
 }
@@ -301,8 +301,8 @@ func TestFingerprintIPv6PrefixDedup(t *testing.T) {
 			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
 		},
 	}
-	if fingerprint(base) != fingerprint(rotated) {
-		t.Fatalf("same-/64 SLAAC rotation changed fingerprint: %q vs %q", fingerprint(base), fingerprint(rotated))
+	if netiface.FingerprintFor(base, netiface.DefaultRoute{}) != netiface.FingerprintFor(rotated, netiface.DefaultRoute{}) {
+		t.Fatalf("same-/64 SLAAC rotation changed fingerprint: %q vs %q", netiface.FingerprintFor(base, netiface.DefaultRoute{}), netiface.FingerprintFor(rotated, netiface.DefaultRoute{}))
 	}
 
 	// Accumulating multiple SLAAC temporary addresses on the same (iface, /64)
@@ -319,8 +319,8 @@ func TestFingerprintIPv6PrefixDedup(t *testing.T) {
 			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
 		},
 	)
-	if fingerprint(base) != fingerprint(multiTemp) {
-		t.Fatalf("extra same-/64 SLAAC addresses changed fingerprint: %q vs %q", fingerprint(base), fingerprint(multiTemp))
+	if netiface.FingerprintFor(base, netiface.DefaultRoute{}) != netiface.FingerprintFor(multiTemp, netiface.DefaultRoute{}) {
+		t.Fatalf("extra same-/64 SLAAC addresses changed fingerprint: %q vs %q", netiface.FingerprintFor(base, netiface.DefaultRoute{}), netiface.FingerprintFor(multiTemp, netiface.DefaultRoute{}))
 	}
 
 	// A different /64 prefix must change the fingerprint.
@@ -336,8 +336,8 @@ func TestFingerprintIPv6PrefixDedup(t *testing.T) {
 			Prefix: netip.MustParsePrefix("2001:db8:2::/64"),
 		},
 	}
-	if fingerprint(base) == fingerprint(diffPrefix) {
-		t.Fatalf("different /64 prefix kept same fingerprint %q", fingerprint(base))
+	if netiface.FingerprintFor(base, netiface.DefaultRoute{}) == netiface.FingerprintFor(diffPrefix, netiface.DefaultRoute{}) {
+		t.Fatalf("different /64 prefix kept same fingerprint %q", netiface.FingerprintFor(base, netiface.DefaultRoute{}))
 	}
 
 	// Same /64 prefix on a different interface must change the fingerprint.
@@ -353,8 +353,8 @@ func TestFingerprintIPv6PrefixDedup(t *testing.T) {
 			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
 		},
 	}
-	if fingerprint(base) == fingerprint(diffIface) {
-		t.Fatalf("different interface kept same fingerprint %q", fingerprint(base))
+	if netiface.FingerprintFor(base, netiface.DefaultRoute{}) == netiface.FingerprintFor(diffIface, netiface.DefaultRoute{}) {
+		t.Fatalf("different interface kept same fingerprint %q", netiface.FingerprintFor(base, netiface.DefaultRoute{}))
 	}
 
 	// Different prefix length on the same IP must change the fingerprint.
@@ -370,8 +370,8 @@ func TestFingerprintIPv6PrefixDedup(t *testing.T) {
 			Prefix: netip.MustParsePrefix("2001:db8:1::/48"),
 		},
 	}
-	if fingerprint(base) == fingerprint(diffBits) {
-		t.Fatalf("different prefix length kept same fingerprint %q", fingerprint(base))
+	if netiface.FingerprintFor(base, netiface.DefaultRoute{}) == netiface.FingerprintFor(diffBits, netiface.DefaultRoute{}) {
+		t.Fatalf("different prefix length kept same fingerprint %q", netiface.FingerprintFor(base, netiface.DefaultRoute{}))
 	}
 }
 
@@ -733,9 +733,9 @@ func TestFingerprintWithRoute(t *testing.T) {
 		Gateway4: netip.MustParseAddr("192.168.1.254"),
 	}
 
-	fpWiFi := fingerprintWithRoute(dualNIC, rWiFi)
-	fpEth := fingerprintWithRoute(dualNIC, rEth)
-	fpWiFiNewGW := fingerprintWithRoute(dualNIC, rWiFiNewGW)
+	fpWiFi := netiface.FingerprintFor(dualNIC, rWiFi)
+	fpEth := netiface.FingerprintFor(dualNIC, rEth)
+	fpWiFiNewGW := netiface.FingerprintFor(dualNIC, rWiFiNewGW)
 
 	if fpWiFi == fpEth {
 		t.Fatalf("dual-NIC default route switch produced identical fingerprint %q", fpWiFi)
@@ -757,20 +757,20 @@ func TestFingerprintWithRoute(t *testing.T) {
 		Iface6:   "en1",
 		Gateway6: netip.MustParseAddr("fe80::2"),
 	}
-	fpV6A := fingerprintWithRoute(dualNIC, rV6A)
-	fpV6B := fingerprintWithRoute(dualNIC, rV6B)
+	fpV6A := netiface.FingerprintFor(dualNIC, rV6A)
+	fpV6B := netiface.FingerprintFor(dualNIC, rV6B)
 	if fpV6A == fpV6B {
 		t.Fatalf("IPv6 default route switch produced identical fingerprint %q", fpV6A)
 	}
 	// IPv6 gateway zone must be stripped so zone formatting cannot cause churn.
 	rV6ANoZone := rV6A
 	rV6ANoZone.Gateway6 = netip.MustParseAddr("fe80::1")
-	if fpV6A != fingerprintWithRoute(dualNIC, rV6ANoZone) {
-		t.Fatalf("IPv6 gateway zone was not stripped: %q vs %q", fpV6A, fingerprintWithRoute(dualNIC, rV6ANoZone))
+	if fpV6A != netiface.FingerprintFor(dualNIC, rV6ANoZone) {
+		t.Fatalf("IPv6 gateway zone was not stripped: %q vs %q", fpV6A, netiface.FingerprintFor(dualNIC, rV6ANoZone))
 	}
 
 	// Offline empty addrs must always produce "" even if a stale route is passed.
-	if got := fingerprintWithRoute(nil, rWiFi); got != "" {
+	if got := netiface.FingerprintFor(nil, rWiFi); got != "" {
 		t.Fatalf("offline fingerprint with non-zero route = %q, want empty", got)
 	}
 }
@@ -793,7 +793,7 @@ func TestFingerprintFiltersNoisyIfaces(t *testing.T) {
 		Iface4:   "en0",
 		Gateway4: netip.MustParseAddr("192.168.1.1"),
 	}
-	baseFP := fingerprintWithRoute(base, route)
+	baseFP := netiface.FingerprintFor(base, route)
 
 	noisy := []netiface.Addr{
 		{Iface: "awdl0", IP: netip.MustParseAddr("fd00:1::1"), Prefix: netip.MustParsePrefix("fd00:1::/64")},
@@ -805,12 +805,12 @@ func TestFingerprintFiltersNoisyIfaces(t *testing.T) {
 		{Iface: "lo0", IP: netip.MustParseAddr("127.0.0.1"), Prefix: netip.MustParsePrefix("127.0.0.0/8")},
 	}
 	withNoisy := append(append([]netiface.Addr(nil), base...), noisy...)
-	if got := fingerprintWithRoute(withNoisy, route); got != baseFP {
+	if got := netiface.FingerprintFor(withNoisy, route); got != baseFP {
 		t.Fatalf("noisy interfaces changed fingerprint: got %q, want %q", got, baseFP)
 	}
 
 	// Only noisy interfaces present -> treated as offline ("").
-	if got := fingerprintWithRoute(noisy, route); got != "" {
+	if got := netiface.FingerprintFor(noisy, route); got != "" {
 		t.Fatalf("noisy-only fingerprint = %q, want empty", got)
 	}
 
@@ -820,7 +820,7 @@ func TestFingerprintFiltersNoisyIfaces(t *testing.T) {
 		{Iface: "utun3", IP: netip.MustParseAddr("100.64.0.5"), Prefix: netip.MustParsePrefix("100.64.0.0/10")},
 	} {
 		withReal := append(append([]netiface.Addr(nil), base...), realAddr)
-		if got := fingerprintWithRoute(withReal, route); got == baseFP {
+		if got := netiface.FingerprintFor(withReal, route); got == baseFP {
 			t.Fatalf("adding %s did not change fingerprint %q", realAddr.Iface, baseFP)
 		}
 	}
@@ -835,14 +835,14 @@ func TestFingerprintFiltersNoisyIfaces(t *testing.T) {
 		Iface4:   "bridge0",
 		Gateway4: netip.MustParseAddr("192.168.64.1"),
 	}
-	bridgeFP := fingerprintWithRoute(bridgeOnly, bridgeRoute)
+	bridgeFP := netiface.FingerprintFor(bridgeOnly, bridgeRoute)
 	if bridgeFP == "" {
 		t.Fatal("default-route bridge0 was filtered out to empty fingerprint")
 	}
 	bridgeChanged := []netiface.Addr{
 		{Iface: "bridge0", IP: netip.MustParseAddr("192.168.64.20"), Prefix: netip.MustParsePrefix("192.168.64.0/24")},
 	}
-	if got := fingerprintWithRoute(bridgeChanged, bridgeRoute); got == bridgeFP {
+	if got := netiface.FingerprintFor(bridgeChanged, bridgeRoute); got == bridgeFP {
 		t.Fatalf("IP change on default-route bridge0 kept identical fingerprint %q", bridgeFP)
 	}
 
@@ -853,7 +853,7 @@ func TestFingerprintFiltersNoisyIfaces(t *testing.T) {
 		Iface6:   "ipsec0",
 		Gateway6: netip.MustParseAddr("fe80::1"),
 	}
-	if got := fingerprintWithRoute(ipsecOnly, ipsecRoute); got == "" {
+	if got := netiface.FingerprintFor(ipsecOnly, ipsecRoute); got == "" {
 		t.Fatal("default-route ipsec0 was filtered out to empty fingerprint")
 	}
 }
@@ -1127,9 +1127,9 @@ func TestFingerprintWithRouteOrderIndependent(t *testing.T) {
 		Prefix: netip.MustParsePrefix("100.64.0.0/10"),
 	}
 
-	fp1 := fingerprintWithRoute([]netiface.Addr{a, b, c}, route)
-	fp2 := fingerprintWithRoute([]netiface.Addr{c, a, b}, route)
-	fp3 := fingerprintWithRoute([]netiface.Addr{b, c, a}, route)
+	fp1 := netiface.FingerprintFor([]netiface.Addr{a, b, c}, route)
+	fp2 := netiface.FingerprintFor([]netiface.Addr{c, a, b}, route)
+	fp3 := netiface.FingerprintFor([]netiface.Addr{b, c, a}, route)
 
 	if fp1 == "" {
 		t.Fatal("expected non-empty fingerprint")
@@ -1183,7 +1183,7 @@ func TestFingerprintWindowsVirtualSwitchChurnAndHyperVVMDefaultRoute(t *testing.
 		Iface4:   "Wi-Fi",
 		Gateway4: netip.MustParseAddr("192.168.1.1"),
 	}
-	baseFP := fingerprintWithRoute(base, route)
+	baseFP := netiface.FingerprintFor(base, route)
 
 	// Virtual switch IP churn (WSL2 restart, Default Switch re-DHCP, VMware/VirtualBox
 	// host-only adapters) must not alter the host fingerprint when Wi-Fi is default.
@@ -1193,7 +1193,7 @@ func TestFingerprintWindowsVirtualSwitchChurnAndHyperVVMDefaultRoute(t *testing.
 		netiface.Addr{Iface: "VMware Network Adapter VMnet1", IP: netip.MustParseAddr("192.168.152.1"), Prefix: netip.MustParsePrefix("192.168.152.0/24")},
 		netiface.Addr{Iface: "VirtualBox Host-Only Network", IP: netip.MustParseAddr("192.168.56.1"), Prefix: netip.MustParsePrefix("192.168.56.0/24")},
 	)
-	if got := fingerprintWithRoute(withSwitchesA, route); got != baseFP {
+	if got := netiface.FingerprintFor(withSwitchesA, route); got != baseFP {
 		t.Fatalf("Windows virtual switches changed fingerprint: got %q, want %q", got, baseFP)
 	}
 
@@ -1201,7 +1201,7 @@ func TestFingerprintWindowsVirtualSwitchChurnAndHyperVVMDefaultRoute(t *testing.
 		netiface.Addr{Iface: "vEthernet (WSL (Hyper-V firewall))", IP: netip.MustParseAddr("172.30.112.1"), Prefix: netip.MustParsePrefix("172.30.112.0/20")},
 		netiface.Addr{Iface: "vEthernet (Default Switch)", IP: netip.MustParseAddr("172.31.64.1"), Prefix: netip.MustParsePrefix("172.31.64.0/20")},
 	)
-	if got := fingerprintWithRoute(withSwitchesB, route); got != baseFP {
+	if got := netiface.FingerprintFor(withSwitchesB, route); got != baseFP {
 		t.Fatalf("WSL/Default Switch IP change altered fingerprint: got %q, want %q", got, baseFP)
 	}
 
@@ -1211,7 +1211,7 @@ func TestFingerprintWindowsVirtualSwitchChurnAndHyperVVMDefaultRoute(t *testing.
 		{Iface: "WireGuard Tunnel", IP: netip.MustParseAddr("10.66.66.2"), Prefix: netip.MustParsePrefix("10.66.66.2/32")},
 	} {
 		withVPN := append(append([]netiface.Addr(nil), base...), vpn)
-		if got := fingerprintWithRoute(withVPN, route); got == baseFP {
+		if got := netiface.FingerprintFor(withVPN, route); got == baseFP {
 			t.Fatalf("adding VPN %q did not change fingerprint %q", vpn.Iface, baseFP)
 		}
 	}
@@ -1225,14 +1225,14 @@ func TestFingerprintWindowsVirtualSwitchChurnAndHyperVVMDefaultRoute(t *testing.
 		Iface4:   "vEthernet (External)",
 		Gateway4: netip.MustParseAddr("192.168.10.1"),
 	}
-	vmFPA := fingerprintWithRoute(vmA, vmRoute)
+	vmFPA := netiface.FingerprintFor(vmA, vmRoute)
 	if vmFPA == "" {
 		t.Fatal("default-route vEthernet (External) was filtered out to empty fingerprint")
 	}
 	vmB := []netiface.Addr{
 		{Iface: "vEthernet (External)", IP: netip.MustParseAddr("192.168.10.21"), Prefix: netip.MustParsePrefix("192.168.10.0/24")},
 	}
-	if got := fingerprintWithRoute(vmB, vmRoute); got == vmFPA {
+	if got := netiface.FingerprintFor(vmB, vmRoute); got == vmFPA {
 		t.Fatalf("IP change on default-route vEthernet (External) kept identical fingerprint %q", vmFPA)
 	}
 }
@@ -1310,4 +1310,20 @@ func TestSubscribeDoesNotHoldLockDuringStop(t *testing.T) {
 		t.Fatal("first release did not finish after unblocking Close()")
 	}
 	unsub2()
+}
+
+func TestFingerprintDelegatesToNetiface(t *testing.T) {
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "en0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("192.168.1.5/24")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+	if got, want := Fingerprint(), netiface.Fingerprint(); got != want || got == "" {
+		t.Fatalf("Fingerprint() = %q, netiface.Fingerprint() = %q", got, want)
+	}
 }

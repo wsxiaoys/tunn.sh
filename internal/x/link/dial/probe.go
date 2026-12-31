@@ -16,6 +16,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/geneve"
+	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -129,7 +130,7 @@ func (p *Prober) natFingerprint() string {
 	if p != nil && p.cfg.NetMonitor != nil {
 		return p.cfg.NetMonitor.Fingerprint()
 	}
-	return ifaceFingerprint()
+	return netiface.Fingerprint()
 }
 
 func (p *Prober) resolveStunLegs() (primary string, secondaries []string) {

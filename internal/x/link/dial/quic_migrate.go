@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/x/netiface"
 )
 
 var (
@@ -111,7 +113,7 @@ func quicActiveMigrateTimeout(qconn *quic.Conn, override, lastRTT time.Duration)
 func bindDefaultUDP() (net.PacketConn, error) {
 	pc, err := net.ListenPacket("udp", ":0")
 	if err == nil {
-		tuneUDPSocketBuffers(pc)
+		netiface.TuneUDPBuffers(pc)
 	}
 	return pc, err
 }

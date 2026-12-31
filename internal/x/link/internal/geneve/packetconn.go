@@ -284,7 +284,7 @@ func (c *PacketConn) SetWriteDeadline(time.Time) error {
 
 // SetReadBuffer is a no-op because PacketConn is a virtual muxed view over an
 // underlying shared UDP socket whose OS receive buffer is tuned independently
-// (via tuneUDPSocketBuffers and the direct quic.Transport). Implementing this
+// (via netiface.TuneUDPBuffers and the direct quic.Transport). Implementing this
 // method keeps quic-go from logging a spurious non-*net.UDPConn warning and
 // consuming its process-global setBufferWarningOnce.
 func (c *PacketConn) SetReadBuffer(int) error {
@@ -293,7 +293,7 @@ func (c *PacketConn) SetReadBuffer(int) error {
 
 // SetWriteBuffer is a no-op because PacketConn is a virtual muxed view over an
 // underlying shared UDP socket whose OS send buffer is tuned independently
-// (via tuneUDPSocketBuffers and the direct quic.Transport). Implementing this
+// (via netiface.TuneUDPBuffers and the direct quic.Transport). Implementing this
 // method keeps quic-go from logging a spurious non-*net.UDPConn warning and
 // consuming its process-global setBufferWarningOnce.
 func (c *PacketConn) SetWriteBuffer(int) error {

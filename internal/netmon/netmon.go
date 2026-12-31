@@ -9,9 +9,6 @@ package netmon
 
 import (
 	"context"
-	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -431,89 +428,5 @@ func (w *Watcher) emit(c Change) {
 // Fingerprint returns the canonical, order-stable fingerprint of the host's
 // current local network interfaces, addresses, and default-route egress.
 func Fingerprint() string {
-	return fingerprintWithRoute(netiface.ListMonitor(), netiface.LookupDefaultRoute())
-}
-
-// fingerprint is a canonical, order-stable string for a set of local addresses:
-// IPv4 addresses keep their full IP and prefix length, while IPv6 addresses are
-// fingerprinted by their masked network prefix (deduplicated per interface) so
-// OS SLAAC temporary privacy address rotations on the same /64 do not emit
-// spurious ReasonIface events. It is pure so the change detector can be tested
-// without a real host.
-func fingerprint(addrs []netiface.Addr) string {
-	return fingerprintWithRoute(addrs, netiface.DefaultRoute{})
-}
-
-func fingerprintWithRoute(addrs []netiface.Addr, route netiface.DefaultRoute) string {
-	if len(addrs) == 0 {
-		return ""
-	}
-	entries := make([]string, 0, len(addrs))
-	var seenV6 map[string]struct{}
-	for _, a := range addrs {
-		isDefault := a.Iface != "" && (a.Iface == route.Iface4 || a.Iface == route.Iface6)
-		if !isDefault && netiface.IsNoisyRoamIface(a.Iface) {
-			continue
-		}
-		ip := a.IP.Unmap()
-		if ip.Is6() {
-			var pfxStr string
-			if a.Prefix.IsValid() {
-				pfxStr = a.Prefix.Masked().String()
-			} else {
-				pfxStr = ip.String() + "/0"
-			}
-			key := a.Iface + ":" + pfxStr
-			if seenV6 == nil {
-				seenV6 = make(map[string]struct{})
-			}
-			if _, dup := seenV6[key]; dup {
-				continue
-			}
-			seenV6[key] = struct{}{}
-			if a.Iface != "" {
-				entries = append(entries, key)
-			} else {
-				entries = append(entries, pfxStr)
-			}
-			continue
-		}
-		var entry strings.Builder
-		if a.Iface != "" {
-			entry.WriteString(a.Iface)
-			entry.WriteByte(':')
-		}
-		entry.WriteString(a.IP.String())
-		entry.WriteByte('/')
-		entry.WriteString(strconv.Itoa(a.Prefix.Bits()))
-		entries = append(entries, entry.String())
-	}
-	if len(entries) == 0 {
-		return ""
-	}
-	slices.Sort(entries)
-	var b strings.Builder
-	for _, e := range entries {
-		b.WriteString(e)
-		b.WriteByte(';')
-	}
-	if route.Iface4 != "" || route.Gateway4.IsValid() {
-		b.WriteString("def4=")
-		b.WriteString(route.Iface4)
-		if route.Gateway4.IsValid() {
-			b.WriteByte('/')
-			b.WriteString(route.Gateway4.Unmap().String())
-		}
-		b.WriteByte(';')
-	}
-	if route.Iface6 != "" || route.Gateway6.IsValid() {
-		b.WriteString("def6=")
-		b.WriteString(route.Iface6)
-		if route.Gateway6.IsValid() {
-			b.WriteByte('/')
-			b.WriteString(route.Gateway6.Unmap().WithZone("").String())
-		}
-		b.WriteByte(';')
-	}
-	return b.String()
+	return netiface.Fingerprint()
 }

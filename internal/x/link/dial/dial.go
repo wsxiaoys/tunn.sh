@@ -159,11 +159,10 @@ type Config struct {
 	Cache link.CacheStore
 	// NetMonitor observes local network changes and computes interface
 	// fingerprints. Nil disables network-change monitoring (natcache falls
-	// back to netiface.ListMonitor()).
+	// back to netiface.Fingerprint()).
 	NetMonitor link.NetMonitor
-	// ListenUDP binds a local UDP socket (defaults to net.ListenPacket).
-	// Callers outside internal/x typically wrap net.ListenPacket with
-	// internal/netwin.TuneUDPBuffers.
+	// ListenUDP binds a local UDP socket (defaults to net.ListenPacket with
+	// netiface.TuneUDPBuffers).
 	ListenUDP func(network, addr string) (net.PacketConn, error)
 	// SocketControl, when non-nil, is passed to net.ListenConfig.Control when
 	// binding local UDP sockets (when ListenUDP is nil). Intended for mobile
@@ -448,7 +447,7 @@ type runner struct {
 	dialFn func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error)
 	// now, newTimer, snapshotFn, localAddrsFn, directRemoteAddrFn,
 	// onStunGather, and invalidateNAT64 are optional test seams (default
-	// time.Now, time.NewTimer, netmon.Fingerprint, netiface.ListMonitor, nil,
+	// time.Now, time.NewTimer, netiface.Fingerprint, netiface.ListMonitor, nil,
 	// nil, netiface.InvalidateNAT64).
 	now                func() time.Time
 	newTimer           func(time.Duration) (<-chan time.Time, func() bool)
