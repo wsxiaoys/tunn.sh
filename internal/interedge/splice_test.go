@@ -3,6 +3,7 @@ package interedge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -972,5 +973,124 @@ func TestPoolDialSplice(t *testing.T) {
 			t.Fatalf("post-stale healthy DialSplice = (edge=%q, res=%q, err=%v), want (edge-new, %q, nil)", edgeOK, resOK, err, ResultOK)
 		}
 		AbortStream(stOK)
+	})
+
+	t.Run("ctx_cancel_racing_read_result_no_nil_panic_or_leak", func(t *testing.T) {
+		t.Parallel()
+		// Regression test for DialSplice capturing its named return variable st
+		// in context.AfterFunc: when ctx cancels concurrently with ReadResult
+		// finishing, returning (nil, ..., ctx.Err()) overwrote st with nil while
+		// the AfterFunc goroutine read st and passed (*yamux.Stream)(nil) to
+		// AbortStream, causing a data race, nil-pointer panic, and stream leak.
+		const (
+			workers    = 4
+			iterations = 32
+		)
+		var (
+			mu         sync.Mutex
+			cancels    = map[string]context.CancelFunc{}
+			serverDone = map[string]chan error{}
+			nextTarget atomic.Int64
+		)
+
+		ln := listenWithHandler(t, freeAddr(t), "edge-b", func(st *yamux.Stream, _ string) {
+			defer AbortStream(st)
+			open, err := ReadOpen(st)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			cancel := cancels[open.Target]
+			doneCh := serverDone[open.Target]
+			delete(cancels, open.Target)
+			delete(serverDone, open.Target)
+			mu.Unlock()
+			if cancel == nil {
+				_ = WriteResult(st, ResultOK)
+				return
+			}
+			switch {
+			case strings.HasPrefix(open.Target, "eof-"):
+				go cancel()
+				_ = st.Close()
+			case strings.HasPrefix(open.Target, "ok-after-"):
+				_ = WriteResult(st, ResultOK)
+				cancel()
+			default:
+				go cancel()
+				_ = WriteResult(st, ResultOK)
+			}
+			_, rerr := st.Read(make([]byte, 1))
+			doneCh <- rerr
+		})
+		addr := ln.Addr().String()
+		p := NewPool("edge-a")
+		defer p.Close()
+
+		if _, err := p.ControlSession(context.Background(), addr); err != nil {
+			t.Fatalf("ControlSession: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		for w := range workers {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				for i := range iterations {
+					id := nextTarget.Add(1)
+					prefix := "ok-race-"
+					switch i % 3 {
+					case 1:
+						prefix = "ok-after-"
+					case 2:
+						prefix = "eof-"
+					}
+					target := fmt.Sprintf("%s%d-%d", prefix, workerID, id)
+					ctx, cancel := context.WithCancel(context.Background())
+					doneCh := make(chan error, 1)
+					mu.Lock()
+					cancels[target] = cancel
+					serverDone[target] = doneCh
+					mu.Unlock()
+
+					st, _, res, err := p.DialSplice(ctx, SpliceRequest{
+						EdgeAddr: addr,
+						EdgeID:   "edge-b",
+						Open:     Open{Room: "r", Target: target, Kind: "punch", Caller: "c"},
+						Control:  true,
+					})
+					cancel()
+
+					if st != nil {
+						if res != ResultOK || err != nil {
+							AbortStream(st)
+							errCh <- fmt.Errorf("worker %d iter %d: non-nil stream with res=%q err=%v", workerID, i, res, err)
+							return
+						}
+						AbortStream(st)
+					} else if err == nil || (prefix != "eof-" && !errors.Is(err, context.Canceled)) {
+						errCh <- fmt.Errorf("worker %d iter %d: unexpected DialSplice result with nil stream: res=%q err=%v", workerID, i, res, err)
+						return
+					}
+
+					select {
+					case rerr := <-doneCh:
+						if rerr == nil {
+							errCh <- fmt.Errorf("worker %d iter %d: server Read unexpectedly succeeded", workerID, i)
+							return
+						}
+					case <-time.After(2 * time.Second):
+						errCh <- fmt.Errorf("worker %d iter %d: server did not observe stream close (leaked stream)", workerID, i)
+						return
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
 	})
 }

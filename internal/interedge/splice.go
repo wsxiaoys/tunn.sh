@@ -205,8 +205,12 @@ func (p *Pool) DialSplice(ctx context.Context, req SpliceRequest) (st *yamux.Str
 		}
 
 		_ = st.SetReadDeadline(deadline)
+		// Bind a loop-local variable for the AfterFunc closure; capturing the
+		// named return parameter st races with returning nil on ctx cancel and
+		// can pass (*yamux.Stream)(nil) to AbortStream.
+		stream := st
 		stopCancel := context.AfterFunc(ctx, func() {
-			AbortStream(st)
+			AbortStream(stream)
 		})
 		result, err = ReadResult(st)
 		if err != nil {
