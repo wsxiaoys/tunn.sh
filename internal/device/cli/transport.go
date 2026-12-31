@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/env"
@@ -33,6 +35,7 @@ import (
 	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/netiface"
 )
 
 const (
@@ -44,6 +47,10 @@ const (
 	// controlMasterProbeTimeout bounds each best-effort ControlMaster probe
 	// (`ssh -O check` / `ssh -O stop`) so a hung socket can never stall a dial.
 	controlMasterProbeTimeout = 5 * time.Second
+	// controlMasterFingerprintFile stores the last observed netiface.Fingerprint()
+	// alongside the shared ControlMaster socket (<dir>/.cm-fp) so a network
+	// change across process invocations forces `ssh -O stop`.
+	controlMasterFingerprintFile = ".cm-fp"
 )
 
 // TransportConfig configures the desktop stock-ssh Transport.
@@ -102,11 +109,14 @@ type Transport struct {
 	// production defaults.
 	signal signalClient
 
-	// Test seams for DialRelay readiness timeout handling and DialDiag.
+	// Test seams for DialRelay readiness timeout handling, ControlMaster
+	// sidecar testing, and DialDiag.
 	startTimeout     time.Duration
 	skipPipeDeadline bool
 	stderrSeen       chan struct{}
 	dialRelay        sshresolve.RelayDialFunc
+	controlDir       string
+	netFingerprint   func() string
 }
 
 var (
@@ -342,7 +352,8 @@ func (t *Transport) DialRelay(ctx context.Context) (link.Duplex, error) {
 	go func() { _ = cmd.Wait(); close(waited) }()
 	p := &process{cmd: cmd}
 	br := bufio.NewReader(pr)
-	if !t.resumeFallback.Load() {
+	resumeFallback := t.resumeFallback.Load()
+	if !resumeFallback {
 		// Test seam: when set, the readiness countdown is armed only after the
 		// child's first complete stderr line has landed in errb, so a test can
 		// order the child's diagnostic before the timer instead of racing a
@@ -410,7 +421,13 @@ func (t *Transport) DialRelay(ctx context.Context) (link.Duplex, error) {
 			_ = pr.SetReadDeadline(time.Time{})
 		}
 	}
-	return &relayPipe{br: br, w: stdin, rd: pr, proc: p, waited: waited}, nil
+	rp := &relayPipe{br: br, w: stdin, rd: pr, proc: p, waited: waited}
+	if resumeFallback {
+		rp.onFirstReadTimeout = func() {
+			t.stopControlMaster(context.Background())
+		}
+	}
+	return rp, nil
 }
 
 // baseArgs builds the common ssh flags for DialRelay (`ssh -W`), including the
@@ -483,7 +500,19 @@ func (t *Transport) dialRelayCmd(ctx context.Context, proxyCmd string) *exec.Cmd
 }
 
 // controlPath is the ControlMaster socket ssh invocations share.
-func (t *Transport) controlPath() string { return ControlSocketPath() }
+func (t *Transport) controlPath() string {
+	if t.controlDir != "" {
+		return filepath.Join(t.controlDir, "%C")
+	}
+	return ControlSocketPath()
+}
+
+func (t *Transport) currentFingerprint() string {
+	if t.netFingerprint != nil {
+		return t.netFingerprint()
+	}
+	return netiface.Fingerprint()
+}
 
 // ensureControlMaster probes the shared ControlMaster socket and tears it down
 // if it is dead so the following ssh invocation builds a fresh master instead
@@ -493,25 +522,31 @@ func (t *Transport) ensureControlMaster(ctx context.Context) {
 	t.ensureControlMasterFor(runtime.GOOS, ctx)
 }
 
-func (t *Transport) runControlMasterOp(goos string, ctx context.Context, op string) error {
-	if goos == "windows" || len(t.sshCmd) == 0 {
+func runControlMasterOpWith(goos string, ctx context.Context, sshCmd []string, ctrlPath, relay, op string) error {
+	if goos == "windows" || len(sshCmd) == 0 {
 		return nil
 	}
-	ctrlPath := t.controlPath()
-	host, port := ssh443.SplitRelay(t.relay)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	host, port := ssh443.SplitRelay(relay)
 	pctx, cancel := context.WithTimeout(ctx, controlMasterProbeTimeout)
 	defer cancel()
-	args := make([]string, 0, len(t.sshCmd)-1+7)
-	args = append(args, t.sshCmd[1:]...)
+	args := make([]string, 0, len(sshCmd)-1+7)
+	args = append(args, sshCmd[1:]...)
 	args = append(args, "-O", op, "-o", "ControlPath="+ctrlPath)
 	if port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}
 	args = append(args, host)
-	cmd := exec.CommandContext(pctx, t.sshCmd[0], args...)
+	cmd := exec.CommandContext(pctx, sshCmd[0], args...)
 	cmd.Env = env.SubprocessEnv()
 	winconsole.HideWindow(cmd)
 	return cmd.Run()
+}
+
+func (t *Transport) runControlMasterOp(goos string, ctx context.Context, op string) error {
+	return runControlMasterOpWith(goos, ctx, t.sshCmd, t.controlPath(), t.relay, op)
 }
 
 func (t *Transport) stopControlMaster(ctx context.Context) {
@@ -528,20 +563,38 @@ func (t *Transport) ensureControlMasterFor(goos string, ctx context.Context) {
 	if goos == "windows" || len(t.sshCmd) == 0 {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	t.proxyMu.Lock()
 	forceReset := t.resetControlMaster
 	t.resetControlMaster = false
 	t.proxyMu.Unlock()
+
+	ctrlPath := t.controlPath()
+	fpPath := filepath.Join(filepath.Dir(ctrlPath), controlMasterFingerprintFile)
+	curFP := strings.TrimSpace(t.currentFingerprint())
+	var prevFP string
+	if curFP != "" {
+		if b, err := atomicfile.ReadFile(fpPath); err == nil {
+			prevFP = strings.TrimSpace(string(b))
+			if prevFP != "" && prevFP != curFP {
+				forceReset = true
+			}
+		}
+	}
 
 	// Always use `-O stop` (MUX_C_STOP_LISTENING), never `-O exit`, so retiring
 	// a stale master unlinks the socket for new callers without killing
 	// unrelated live SSH/SCP/SFTP/diag sessions sharing the master.
 	if forceReset {
 		_ = t.runControlMasterOp(goos, ctx, "stop")
-		return
-	}
-	if err := t.runControlMasterOp(goos, ctx, "check"); err != nil {
+	} else if err := t.runControlMasterOp(goos, ctx, "check"); err != nil {
 		_ = t.runControlMasterOp(goos, ctx, "stop")
+	}
+
+	if curFP != "" && prevFP != curFP && ctx.Err() == nil {
+		_ = atomicfile.Write(fpPath, ".cm-fp.*", []byte(curFP), 0o600)
 	}
 }
 
@@ -696,12 +749,26 @@ type relayPipe struct {
 	rdMu         sync.Mutex
 	rdTimer      *time.Timer
 	readTimedOut atomic.Bool
+
+	// First-read-timeout hook: when DialRelay skipped the readiness peek
+	// (resumeFallback), an initial Read that hits os.ErrDeadlineExceeded before
+	// any byte has arrived retires the shared ControlMaster once so a silent
+	// zombie master cannot poison a subsequent dial.
+	gotByte                atomic.Bool
+	onFirstReadTimeout     func()
+	onFirstReadTimeoutOnce sync.Once
 }
 
 func (p *relayPipe) Read(b []byte) (int, error) {
 	n, err := p.br.Read(b)
+	if n > 0 {
+		p.gotByte.Store(true)
+	}
 	if n == 0 && err != nil && p.readTimedOut.Load() {
-		return 0, os.ErrDeadlineExceeded
+		err = os.ErrDeadlineExceeded
+	}
+	if n == 0 && errors.Is(err, os.ErrDeadlineExceeded) && !p.gotByte.Load() && p.onFirstReadTimeout != nil {
+		p.onFirstReadTimeoutOnce.Do(p.onFirstReadTimeout)
 	}
 	return n, err
 }

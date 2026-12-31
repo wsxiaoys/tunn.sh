@@ -3154,3 +3154,593 @@ func TestWaitForSocketRetired(t *testing.T) {
 		}
 	})
 }
+
+// TestRunSignalProxyPersistentCancelInFlightOpenNoBackoffPoisonOrSSHFallback
+// verifies that netmon changes, Wake, and signalOpRetire cancel an in-flight
+// openUpstream without calling noteFailure() or triggering a spurious SSH
+// fallback, and that Wake preserves an already-live upstream.
+func TestRunSignalProxyPersistentCancelInFlightOpenNoBackoffPoisonOrSSHFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("netmon_change", func(t *testing.T) {
+		t.Parallel()
+		fw := newFakeSignalNetWatch()
+		openEntered := make(chan struct{})
+		openCanceled := make(chan struct{})
+		var uplinkCalls, fallbackCalls atomic.Int32
+
+		sock, cancel, done := launchSignalProxy(t, true, SignalProxyConfig{
+			Relay:            "127.0.0.1:9",
+			runtimeDir:       shortTempDir(t, "signmcan"),
+			reconnectDelay:   10 * time.Second,
+			subscribeNetmon:  fw.subscribe,
+			UplinkReady:      func() bool { return true },
+			AllowSSHFallback: true,
+			openUpstream: func(context.Context) (signalUpstream, error) {
+				fallbackCalls.Add(1)
+				return nil, errors.New("spurious ssh fallback")
+			},
+			OpenUplink: func(ctx context.Context) (io.ReadWriteCloser, error) {
+				n := uplinkCalls.Add(1)
+				if n == 1 {
+					close(openEntered)
+					<-ctx.Done()
+					close(openCanceled)
+					return nil, ctx.Err()
+				}
+				return openFakeResolveUplink(t, "gpu-after-roam", nil), nil
+			},
+		})
+
+		req1Err := make(chan error, 1)
+		go func() {
+			_, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"})
+			req1Err <- err
+		}()
+		select {
+		case <-openEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("OpenUplink never entered")
+		}
+
+		fw.fire(netmon.ReasonIface)
+
+		select {
+		case <-openCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight OpenUplink was not canceled on netmon change")
+		}
+		select {
+		case <-req1Err:
+		case <-time.After(2 * time.Second):
+			t.Fatal("caller 1 did not unwind after netmon cancel")
+		}
+		if got := fallbackCalls.Load(); got != 0 {
+			t.Fatalf("SSH fallback called %d times after canceled OpenUplink, want 0", got)
+		}
+
+		// Backoff must NOT be poisoned (reconnectDelay is 10s): next call must
+		// succeed immediately via OpenUplink.
+		start := time.Now()
+		resp2, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu"})
+		if err != nil || !resp2.OK || !strings.Contains(string(resp2.Payload), "gpu-after-roam") {
+			t.Fatalf("post-roam request = (%+v, %v), want OK gpu-after-roam", resp2, err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("post-roam request took %v (backoff poisoned?)", elapsed)
+		}
+		if got := fallbackCalls.Load(); got != 0 {
+			t.Fatalf("SSH fallback calls = %d, want 0", got)
+		}
+
+		cancel()
+		_ = waitSignalErr(t, done, 5*time.Second)
+	})
+
+	t.Run("wake_cancels_in_flight_ssh_fallback_and_uses_uplink", func(t *testing.T) {
+		t.Parallel()
+		wake := make(chan struct{}, 1)
+		var ready atomic.Bool
+		fallbackEntered := make(chan struct{})
+		fallbackCanceled := make(chan struct{})
+		var uplinkCalls, fallbackCalls atomic.Int32
+
+		sock, cancel, done := launchSignalProxy(t, true, SignalProxyConfig{
+			Relay:            "127.0.0.1:9",
+			runtimeDir:       shortTempDir(t, "sigwakecan"),
+			reconnectDelay:   10 * time.Second,
+			Wake:             wake,
+			UplinkReady:      ready.Load,
+			AllowSSHFallback: true,
+			openUpstream: func(ctx context.Context) (signalUpstream, error) {
+				fallbackCalls.Add(1)
+				close(fallbackEntered)
+				<-ctx.Done()
+				close(fallbackCanceled)
+				return nil, ctx.Err()
+			},
+			OpenUplink: func(context.Context) (io.ReadWriteCloser, error) {
+				uplinkCalls.Add(1)
+				return openFakeResolveUplink(t, "gpu-uplink-ready", nil), nil
+			},
+		})
+
+		req1Err := make(chan error, 1)
+		go func() {
+			_, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"})
+			req1Err <- err
+		}()
+		select {
+		case <-fallbackEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SSH fallback never entered")
+		}
+
+		ready.Store(true)
+		wake <- struct{}{}
+
+		select {
+		case <-fallbackCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight SSH fallback was not canceled by Wake")
+		}
+		<-req1Err
+
+		// Next request must immediately use the newly ready uplink with no backoff.
+		start := time.Now()
+		resp2, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu"})
+		if err != nil || !resp2.OK || !strings.Contains(string(resp2.Payload), "gpu-uplink-ready") {
+			t.Fatalf("post-wake request = (%+v, %v), want OK gpu-uplink-ready", resp2, err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("post-wake request took %v (backoff poisoned?)", elapsed)
+		}
+		if uplinkCalls.Load() != 1 || fallbackCalls.Load() != 1 {
+			t.Fatalf("uplinkCalls=%d fallbackCalls=%d, want 1/1", uplinkCalls.Load(), fallbackCalls.Load())
+		}
+
+		// Sending Wake while p.up is already live must NOT drop the live upstream.
+		wake <- struct{}{}
+		time.Sleep(30 * time.Millisecond)
+		resp3, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 3, Op: proto.SignalOpResolve, Target: "gpu"})
+		if err != nil || !resp3.OK || !strings.Contains(string(resp3.Payload), "gpu-uplink-ready") {
+			t.Fatalf("request after Wake on live upstream = (%+v, %v), want OK", resp3, err)
+		}
+		if got := uplinkCalls.Load(); got != 1 {
+			t.Fatalf("uplinkCalls after Wake on live upstream = %d, want 1 (must not drop live upstream)", got)
+		}
+
+		cancel()
+		_ = waitSignalErr(t, done, 5*time.Second)
+	})
+
+	t.Run("retire_cancels_in_flight_open_without_backoff_poison", func(t *testing.T) {
+		t.Parallel()
+		openEntered := make(chan struct{})
+		openCanceled := make(chan struct{})
+		var uplinkCalls, fallbackCalls atomic.Int32
+
+		sock, cancel, done := launchSignalProxy(t, true, SignalProxyConfig{
+			Relay:            "127.0.0.1:9",
+			runtimeDir:       shortTempDir(t, "sigretcan"),
+			reconnectDelay:   10 * time.Second,
+			UplinkReady:      func() bool { return true },
+			AllowSSHFallback: true,
+			openUpstream: func(context.Context) (signalUpstream, error) {
+				fallbackCalls.Add(1)
+				return nil, errors.New("spurious ssh fallback")
+			},
+			OpenUplink: func(ctx context.Context) (io.ReadWriteCloser, error) {
+				if uplinkCalls.Add(1) == 1 {
+					close(openEntered)
+					<-ctx.Done()
+					close(openCanceled)
+					return nil, ctx.Err()
+				}
+				return openFakeResolveUplink(t, "gpu-after-retire", nil), nil
+			},
+		})
+
+		req1Err := make(chan error, 1)
+		go func() {
+			_, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"})
+			req1Err <- err
+		}()
+		<-openEntered
+
+		raw, _ := json.Marshal(signalRetireReq{})
+		rresp, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 1, Op: signalOpRetire, Payload: raw})
+		var parsed signalRetireResp
+		if err != nil || !rresp.OK || json.Unmarshal(rresp.Payload, &parsed) != nil || !parsed.Retired || !parsed.Persistent {
+			t.Fatalf("retire = (%+v, %v) parsed=%+v, want OK Retired=true Persistent=true", rresp, err, parsed)
+		}
+		select {
+		case <-openCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight OpenUplink not canceled by retire")
+		}
+		<-req1Err
+
+		resp2, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu"})
+		if err != nil || !resp2.OK || !strings.Contains(string(resp2.Payload), "gpu-after-retire") {
+			t.Fatalf("post-retire request = (%+v, %v), want OK gpu-after-retire", resp2, err)
+		}
+		if fallbackCalls.Load() != 0 {
+			t.Fatalf("SSH fallback calls = %d, want 0", fallbackCalls.Load())
+		}
+
+		cancel()
+		_ = waitSignalErr(t, done, 5*time.Second)
+	})
+}
+
+// TestStartSignalUpstreamSessionSetupTimeout verifies that startSignalUpstream
+// bounds NewSession..sess.Start("signal") with signalSessionSetupTimeout and
+// that the success path disarms AfterFunc before calling setupCancel so the
+// live *ssh.Client stays open.
+func TestStartSignalUpstreamSessionSetupTimeout(t *testing.T) {
+	t.Parallel()
+
+	startSSHServer := func(t *testing.T, hangExec bool) (string, ssh.Signer) {
+		t.Helper()
+		_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clientSigner, err := ssh.NewSignerFromKey(clientPriv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srvCfg := &ssh.ServerConfig{
+			PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+				if string(key.Marshal()) == string(clientSigner.PublicKey().Marshal()) {
+					return &ssh.Permissions{}, nil
+				}
+				return nil, errors.New("unauthorized")
+			},
+		}
+		srvCfg.AddHostKey(hostSigner)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					ssc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+					if err != nil {
+						return
+					}
+					defer ssc.Close()
+					go ssh.DiscardRequests(reqs)
+					for newChan := range chans {
+						if newChan.ChannelType() != "session" {
+							_ = newChan.Reject(ssh.UnknownChannelType, "unsupported")
+							continue
+						}
+						ch, chReqs, err := newChan.Accept()
+						if err != nil {
+							return
+						}
+						go func() {
+							defer ch.Close()
+							for req := range chReqs {
+								if req.Type == "exec" {
+									if hangExec {
+										// Never reply; wait for client disconnect.
+										_, _ = io.Copy(io.Discard, ch)
+										return
+									}
+									if req.WantReply {
+										_ = req.Reply(true, nil)
+									}
+									serveFakeSignalUpstream(ch, func(sreq proto.SignalReq, write func(proto.SignalResp)) {
+										write(proto.SignalResp{ID: sreq.ID, OK: true})
+									})
+									return
+								}
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+							}
+						}()
+					}
+				}(c)
+			}
+		}()
+		return ln.Addr().String(), clientSigner
+	}
+
+	dialTo := func(addr string, signer ssh.Signer) func(context.Context, sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+		return func(ctx context.Context, _ sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+			raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return nil, false, err
+			}
+			sc, chans, reqs, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{
+				User:            "tunn",
+				Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+				HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			})
+			if err != nil {
+				_ = raw.Close()
+				return nil, false, err
+			}
+			return ssh.NewClient(sc, chans, reqs), false, nil
+		}
+	}
+
+	t.Run("hang_exec_times_out_promptly", func(t *testing.T) {
+		t.Parallel()
+		addr, signer := startSSHServer(t, true)
+		start := time.Now()
+		up, err := startSignalUpstream(context.Background(), SignalProxyConfig{
+			Relay:               addr,
+			disableSSH443:       true,
+			sessionSetupTimeout: 150 * time.Millisecond,
+			dialRelay:           dialTo(addr, signer),
+		})
+		elapsed := time.Since(start)
+		if up != nil {
+			_ = up.Close()
+			t.Fatal("startSignalUpstream returned non-nil upstream on timeout")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("startSignalUpstream err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("startSignalUpstream hung for %v, want prompt timeout", elapsed)
+		}
+	})
+
+	t.Run("success_keeps_client_alive", func(t *testing.T) {
+		t.Parallel()
+		addr, signer := startSSHServer(t, false)
+		up, err := startSignalUpstream(context.Background(), SignalProxyConfig{
+			Relay:               addr,
+			disableSSH443:       true,
+			sessionSetupTimeout: 2 * time.Second,
+			dialRelay:           dialTo(addr, signer),
+		})
+		if err != nil {
+			t.Fatalf("startSignalUpstream: %v", err)
+		}
+		defer up.Close()
+
+		// Confirm live client was NOT closed when setupCancel() ran.
+		if err := proto.WriteSignalReq(up, proto.SignalReq{ID: 7, Op: proto.SignalOpPing}); err != nil {
+			t.Fatalf("WriteSignalReq: %v", err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(bufio.NewReader(up), &resp); err != nil {
+			t.Fatalf("ReadSignalResp: %v", err)
+		}
+		if !resp.OK || resp.ID != 7 {
+			t.Fatalf("resp = %+v, want OK id=7", resp)
+		}
+	})
+}
+
+// TestRunSignalProxyStandaloneNetChangeDuringStartup verifies that standalone
+// RunSignalProxy watches <-changes while initial startSignalUpstream is in
+// flight, canceling startup (or closing a racing upstream) and returning
+// ErrSignalNetChanged cleanly.
+func TestRunSignalProxyStandaloneNetChangeDuringStartup(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cancels_blocked_startup", func(t *testing.T) {
+		t.Parallel()
+		fw := newFakeSignalNetWatch()
+		startEntered := make(chan struct{})
+		startCanceled := make(chan struct{})
+		cfg := SignalProxyConfig{
+			Relay:           "127.0.0.1:9",
+			runtimeDir:      shortTempDir(t, "sigstnet"),
+			subscribeNetmon: fw.subscribe,
+			openUpstream: func(ctx context.Context) (signalUpstream, error) {
+				close(startEntered)
+				<-ctx.Done()
+				close(startCanceled)
+				return nil, ctx.Err()
+			},
+		}
+		sock := cfg.socketPath()
+		done := make(chan error, 1)
+		go func() { done <- RunSignalProxy(context.Background(), cfg) }()
+
+		select {
+		case <-startEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("startSignalUpstream never entered")
+		}
+		fw.fire(netmon.ReasonWake)
+
+		select {
+		case <-startCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("startSignalUpstream ctx not canceled on netmon change")
+		}
+		if err := waitSignalErr(t, done, 3*time.Second); !errors.Is(err, ErrSignalNetChanged) {
+			t.Fatalf("RunSignalProxy returned %v, want ErrSignalNetChanged", err)
+		}
+		if _, err := os.Stat(sock); !os.IsNotExist(err) {
+			t.Fatalf("socket %s not cleaned up (err=%v)", sock, err)
+		}
+	})
+
+	t.Run("closes_racing_upstream_when_net_changed", func(t *testing.T) {
+		t.Parallel()
+		fw := newFakeSignalNetWatch()
+		startEntered := make(chan struct{})
+		allowReturn := make(chan struct{})
+		var closed atomic.Bool
+
+		cfg := SignalProxyConfig{
+			Relay:           "127.0.0.1:9",
+			runtimeDir:      shortTempDir(t, "sigstrace"),
+			subscribeNetmon: fw.subscribe,
+			openUpstream: func(ctx context.Context) (signalUpstream, error) {
+				close(startEntered)
+				<-ctx.Done()
+				<-allowReturn
+				local, remote := net.Pipe()
+				go func() {
+					var buf [1]byte
+					_, _ = remote.Read(buf[:])
+					closed.Store(true)
+					_ = remote.Close()
+				}()
+				return local, nil
+			},
+		}
+		done := make(chan error, 1)
+		go func() { done <- RunSignalProxy(context.Background(), cfg) }()
+
+		<-startEntered
+		fw.fire(netmon.ReasonIface)
+		close(allowReturn)
+
+		if err := waitSignalErr(t, done, 3*time.Second); !errors.Is(err, ErrSignalNetChanged) {
+			t.Fatalf("RunSignalProxy returned %v, want ErrSignalNetChanged", err)
+		}
+		eventually(t, 2*time.Second, "racing upstream closed", closed.Load)
+	})
+}
+
+// TestRetireControlMasterOnNetmonChange verifies Layer 1 proactive ControlMaster
+// retirement on <-changes: zero subprocesses when cfg.dir() lacks a 40-char
+// lowercase hex Unix socket, and `ssh -O stop` (never `-O exit`) when one exists.
+func TestRetireControlMasterOnNetmonChange(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ControlMaster is not used on Windows")
+	}
+	t.Parallel()
+
+	const validHex40 = "0123456789abcdef0123456789abcdef01234567"
+
+	t.Run("no_socket_spawns_zero_subprocesses", func(t *testing.T) {
+		t.Parallel()
+		rtDir := shortTempDir(t, "sigcm0")
+		// Populate non-matching entries: regular 40-hex file, 39-hex socket,
+		// uppercase 40-hex socket, and a normal s-<12hex> signal socket.
+		if err := os.WriteFile(filepath.Join(rtDir, validHex40), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lnShort, err := net.Listen("unix", filepath.Join(rtDir, validHex40[:39]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lnShort.Close()
+		lnUpper, err := net.Listen("unix", filepath.Join(rtDir, strings.ToUpper(validHex40)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lnUpper.Close()
+
+		ssh, logPath := recordControlMasterFakeSSH(t, 0)
+		fw := newFakeSignalNetWatch()
+		cfg := SignalProxyConfig{
+			Relay:           "tunn.sh:2222",
+			SSH:             ssh,
+			runtimeDir:      rtDir,
+			subscribeNetmon: fw.subscribe,
+			openUpstream:    blockingSignalUpstream(t),
+		}
+		_, _, done := launchSignalProxy(t, false, cfg)
+		fw.fire(netmon.ReasonIface)
+		if err := waitSignalErr(t, done, 3*time.Second); !errors.Is(err, ErrSignalNetChanged) {
+			t.Fatalf("RunSignalProxy returned %v, want ErrSignalNetChanged", err)
+		}
+		if b, err := os.ReadFile(logPath); err == nil {
+			t.Fatalf("unexpected ssh subprocess spawned without 40-hex socket: %q", string(b))
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("stat argv log: %v", err)
+		}
+	})
+
+	t.Run("matching_socket_runs_stop_standalone_and_persistent", func(t *testing.T) {
+		t.Parallel()
+		for _, persistent := range []bool{false, true} {
+			name := "standalone"
+			if persistent {
+				name = "persistent"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				rtDir := shortTempDir(t, "sigcm1")
+				lnCM, err := net.Listen("unix", filepath.Join(rtDir, validHex40))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lnCM.Close()
+
+				ssh, logPath := recordControlMasterFakeSSH(t, 0)
+				fw := newFakeSignalNetWatch()
+				cfg := SignalProxyConfig{
+					Relay:            "tunn.sh:2222",
+					SSH:              ssh,
+					runtimeDir:       rtDir,
+					subscribeNetmon:  fw.subscribe,
+					UplinkReady:      func() bool { return true },
+					AllowSSHFallback: false,
+					openUpstream:     blockingSignalUpstream(t),
+					OpenUplink: func(context.Context) (io.ReadWriteCloser, error) {
+						return openFakeResolveUplink(t, "gpu", nil), nil
+					},
+				}
+				_, cancel, done := launchSignalProxy(t, persistent, cfg)
+				fw.fire(netmon.ReasonWake)
+				if !persistent {
+					if err := waitSignalErr(t, done, 3*time.Second); !errors.Is(err, ErrSignalNetChanged) {
+						t.Fatalf("RunSignalProxy returned %v, want ErrSignalNetChanged", err)
+					}
+				}
+				eventually(t, 3*time.Second, "ssh -O stop logged", func() bool {
+					b, err := os.ReadFile(logPath)
+					return err == nil && strings.TrimSpace(string(b)) != ""
+				})
+				lines := readArgvLog(t, logPath)
+				if len(lines) != 1 {
+					t.Fatalf("got %d ssh invocations (%q), want 1 (-O stop)", len(lines), lines)
+				}
+				wantCtrl := "ControlPath=" + filepath.Join(rtDir, "%C")
+				assertArgsFlags(t, "retireControlMaster", lines[0], []string{"-O stop", wantCtrl, "-p 2222", "tunn.sh"}, []string{"-O exit"})
+				if persistent {
+					cancel()
+					_ = waitSignalErr(t, done, 3*time.Second)
+				}
+			})
+		}
+	})
+
+	t.Run("windows_noop", func(t *testing.T) {
+		t.Parallel()
+		rtDir := shortTempDir(t, "sigcmw")
+		lnCM, err := net.Listen("unix", filepath.Join(rtDir, validHex40))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lnCM.Close()
+		ssh, logPath := recordControlMasterFakeSSH(t, 0)
+		<-retireControlMasterFor("windows", rtDir, ssh, "tunn.sh")
+		if b, err := os.ReadFile(logPath); err == nil {
+			t.Fatalf("windows retireControlMasterFor spawned ssh: %q", string(b))
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("stat argv log: %v", err)
+		}
+	})
+}

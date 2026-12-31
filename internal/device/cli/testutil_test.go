@@ -145,6 +145,9 @@ func runDialCLIArgHelper(mode string, args []string) int {
 		// logging argv so slow helper startup cannot race startTimeout, while
 		// strings.TrimSpace(errb) stays empty and DialRelay still returns
 		// context.DeadlineExceeded.
+		if len(params) >= 2 && params[1] != "" {
+			_, _ = os.Stdout.WriteString(params[1])
+		}
 		_, _ = os.Stderr.WriteString("\n")
 		time.Sleep(30 * time.Second)
 		return 0

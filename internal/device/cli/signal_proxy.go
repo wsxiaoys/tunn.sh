@@ -7,7 +7,10 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -77,17 +80,18 @@ type SignalProxyConfig struct {
 	Wake <-chan struct{}
 
 	// Test seams (zero values fall back to production defaults).
-	reconnectDelay    time.Duration
-	subscribeNetmon   func(context.Context) (<-chan netmon.Change, func())
-	runtimeDir        string
-	disableSSH443     bool
-	openUpstream      func(context.Context) (signalUpstream, error)
-	dialRelay         func(context.Context, sshresolve.RelayDialOptions) (*ssh.Client, bool, error)
-	socketIDFn        func(string) (socketIdentity, error)
-	pingThreshold     time.Duration
-	idlePingThreshold time.Duration
-	pingTimeout       time.Duration
-	now               func() time.Time
+	reconnectDelay      time.Duration
+	subscribeNetmon     func(context.Context) (<-chan netmon.Change, func())
+	runtimeDir          string
+	disableSSH443       bool
+	openUpstream        func(context.Context) (signalUpstream, error)
+	dialRelay           func(context.Context, sshresolve.RelayDialOptions) (*ssh.Client, bool, error)
+	socketIDFn          func(string) (socketIdentity, error)
+	pingThreshold       time.Duration
+	idlePingThreshold   time.Duration
+	pingTimeout         time.Duration
+	sessionSetupTimeout time.Duration
+	now                 func() time.Time
 }
 
 func (cfg SignalProxyConfig) dir() string {
@@ -145,6 +149,13 @@ func (cfg SignalProxyConfig) socketIdentityFn() func(string) (socketIdentity, er
 		return cfg.socketIDFn
 	}
 	return statSocketIdentity
+}
+
+func (cfg SignalProxyConfig) effectiveSessionSetupTimeout() time.Duration {
+	if cfg.sessionSetupTimeout > 0 {
+		return cfg.sessionSetupTimeout
+	}
+	return signalSessionSetupTimeout
 }
 
 func (cfg SignalProxyConfig) muxOptions(persistent bool, onRetireWake func()) signalMuxOptions {
@@ -349,7 +360,9 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	if err != nil {
 		return err
 	}
-	defer cleanup()
+	var cleanupOnce sync.Once
+	doCleanup := func() { cleanupOnce.Do(cleanup) }
+	defer doCleanup()
 
 	sub := cfg.subscribeNetmon
 	if sub == nil {
@@ -359,11 +372,56 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	if unsubNetmon != nil {
 		defer unsubNetmon()
 	}
-	up, err := startSignalUpstream(ctx, cfg)
+
+	// Watch netmon changes while startSignalUpstream is in flight via a single
+	// reader goroutine that is stopped and joined before serveSignalMuxWithOpts
+	// starts reading from changes.
+	startCtx, cancelStart := context.WithCancel(ctx)
+	var netChanged atomic.Bool
+	watchStop := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		if changes == nil {
+			return
+		}
+		select {
+		case <-changes:
+			netChanged.Store(true)
+			cancelStart()
+		case <-watchStop:
+		case <-ctx.Done():
+		}
+	}()
+	up, err := startSignalUpstream(startCtx, cfg)
+	close(watchStop)
+	<-watchDone
+	cancelStart()
+	if netChanged.Load() {
+		if up != nil {
+			_ = up.Close()
+		}
+		doCleanup()
+		done := retireControlMaster(cfg.dir(), cfg.resolvedSSH(), cfg.Relay)
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+		return ErrSignalNetChanged
+	}
 	if err != nil {
 		return err
 	}
-	return serveSignalMuxWithOpts(ctx, ln, up, cfg.Idle, changes, cfg.muxOptions(false, nil))
+	err = serveSignalMuxWithOpts(ctx, ln, up, cfg.Idle, changes, cfg.muxOptions(false, nil))
+	if errors.Is(err, ErrSignalNetChanged) {
+		doCleanup()
+		done := retireControlMaster(cfg.dir(), cfg.resolvedSSH(), cfg.Relay)
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	return err
 }
 
 // RunSignalProxyPersistent binds cfg.Sock once under cfg.lockPath() (retiring
@@ -444,6 +502,9 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 		backoffMu.Unlock()
 	}
 	openUpstream := func(openCtx context.Context) (signalUpstream, func(), error) {
+		if err := openCtx.Err(); err != nil {
+			return nil, nil, err
+		}
 		backoffMu.Lock()
 		blocked := !blockedUntil.IsZero() && time.Now().Before(blockedUntil)
 		backoffMu.Unlock()
@@ -453,8 +514,15 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 		if cfg.UplinkReady == nil || cfg.UplinkReady() {
 			st, err := cfg.OpenUplink(openCtx)
 			if err == nil {
+				if cerr := openCtx.Err(); cerr != nil {
+					_ = st.Close()
+					return nil, nil, cerr
+				}
 				resetBackoff()
 				return st, nil, nil
+			}
+			if cerr := openCtx.Err(); cerr != nil {
+				return nil, nil, cerr
 			}
 			if !cfg.AllowSSHFallback {
 				noteFailure()
@@ -467,8 +535,15 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 		}
 		up, err := startSignalUpstream(openCtx, cfg)
 		if err != nil {
+			if cerr := openCtx.Err(); cerr != nil {
+				return nil, nil, cerr
+			}
 			noteFailure()
 			return nil, nil, err
+		}
+		if cerr := openCtx.Err(); cerr != nil {
+			_ = up.Close()
+			return nil, nil, cerr
 		}
 		resetBackoff()
 		return up, nil, nil
@@ -484,16 +559,87 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 			fmt.Fprintf(cfg.Log, "signal: network changed; resetting upstream now\n")
 			resetBackoff()
 			p.dropUpstream(nil)
+			retireControlMaster(cfg.dir(), cfg.resolvedSSH(), cfg.Relay)
 		case <-cfg.Wake:
 			resetBackoff()
+			p.cancelInFlightOpen()
 		}
 	}
 }
 
 const (
-	signalKeepAliveInterval  = 15 * time.Second
-	signalKeepAliveMaxMisses = 3
+	signalKeepAliveInterval   = 15 * time.Second
+	signalKeepAliveMaxMisses  = 3
+	signalSessionSetupTimeout = 10 * time.Second
 )
+
+var closedRetireDone = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+// retireControlMaster proactively retires any zombie OpenSSH ControlMaster in
+// dir via `ssh -O stop` (never `-O exit`) in a bounded non-blocking goroutine.
+// It first scans dir for an existing 40-char lowercase hex Unix socket (%C)
+// and spawns zero goroutines or subprocesses when none is present.
+func retireControlMaster(dir string, sshCmd []string, relay string) <-chan struct{} {
+	return retireControlMasterFor(runtime.GOOS, dir, sshCmd, relay)
+}
+
+func retireControlMasterFor(goos, dir string, sshCmd []string, relay string) <-chan struct{} {
+	if goos == "windows" || dir == "" || len(sshCmd) == 0 || relay == "" || !hasControlMasterSocket(dir) {
+		return closedRetireDone
+	}
+	cmdCopy := append([]string(nil), sshCmd...)
+	ctrlPath := filepath.Join(dir, "%C")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(context.Background(), controlMasterProbeTimeout)
+		defer cancel()
+		_ = runControlMasterOpWith(goos, ctx, cmdCopy, ctrlPath, relay, "stop")
+	}()
+	return done
+}
+
+// hasControlMasterSocket reports whether dir contains at least one Unix domain
+// socket whose filename is OpenSSH's 40-char lowercase hex %C digest.
+func hasControlMasterSocket(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !isControlMasterSocketName(e.Name()) {
+			continue
+		}
+		if e.Type()&os.ModeSocket != 0 {
+			return true
+		}
+		// Filesystems that report DT_UNKNOWN return 0 for e.Type(); fall back
+		// to Lstat without following symlinks.
+		if e.Type() == 0 {
+			if fi, err := os.Lstat(filepath.Join(dir, e.Name())); err == nil && fi.Mode()&os.ModeSocket != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isControlMasterSocketName(name string) bool {
+	if len(name) != 40 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
 
 // signalUpstream is the read/write half of the persistent relay `signal`
 // stream: the proxy writes SignalReq lines to it and reads SignalResp lines.
@@ -534,43 +680,54 @@ func startSignalUpstream(ctx context.Context, cfg SignalProxyConfig) (signalUpst
 		return nil, err
 	}
 
-	stop := context.AfterFunc(ctx, func() {
+	setupCtx, setupCancel := context.WithTimeout(ctx, cfg.effectiveSessionSetupTimeout())
+	stop := context.AfterFunc(setupCtx, func() {
 		_ = client.Close()
 	})
+	failSetup := func(sess *ssh.Session, err error) (signalUpstream, error) {
+		stop()
+		setupErr := setupCtx.Err()
+		setupCancel()
+		_ = client.Close()
+		if sess != nil {
+			_ = sess.Close()
+		}
+		if setupErr != nil {
+			return nil, setupErr
+		}
+		return nil, err
+	}
 	sess, err := client.NewSession()
 	if err != nil {
-		stop()
-		_ = client.Close()
-		return nil, err
+		return failSetup(nil, err)
 	}
 	stdin, err := sess.StdinPipe()
 	if err != nil {
-		stop()
-		_ = client.Close()
-		_ = sess.Close()
-		return nil, err
+		return failSetup(sess, err)
 	}
 	stdout, err := sess.StdoutPipe()
 	if err != nil {
-		stop()
-		_ = client.Close()
-		_ = sess.Close()
-		return nil, err
+		return failSetup(sess, err)
 	}
 	// Leave sess.Stderr nil so remote stderr is discarded without allocating
 	// extra pipes or copy goroutines.
 	sess.Stderr = nil
 	if err := sess.Start("signal"); err != nil {
-		stop()
-		_ = client.Close()
-		_ = sess.Close()
-		return nil, err
+		return failSetup(sess, err)
 	}
+	// Call stop() BEFORE setupCancel() so setupCancel() cannot fire AfterFunc
+	// and close the live *ssh.Client.
 	if !stop() {
+		setupErr := setupCtx.Err()
+		setupCancel()
 		_ = client.Close()
 		_ = sess.Close()
-		return nil, ctx.Err()
+		if setupErr != nil {
+			return nil, setupErr
+		}
+		return nil, context.Canceled
 	}
+	setupCancel()
 	return &sshSignalUpstream{
 		r:      stdout,
 		w:      stdin,

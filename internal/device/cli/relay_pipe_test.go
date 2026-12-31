@@ -866,3 +866,249 @@ func TestRelayPipeSetReadDeadlineFallback(t *testing.T) {
 		})
 	})
 }
+
+// TestEnsureControlMasterFingerprintSidecar verifies Layer 2:
+//   - ControlSocketPath() remains <runtimeDir>/%C unchanged;
+//   - missing or empty .cm-fp does NOT trigger -O stop (runs normal -O check and records fp);
+//   - matching .cm-fp runs normal -O check;
+//   - present non-empty mismatched .cm-fp forces -O stop (never -O exit) and updates .cm-fp.
+func TestEnsureControlMasterFingerprintSidecar(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
+	}
+	t.Parallel()
+
+	t.Run("control_socket_path_unchanged", func(t *testing.T) {
+		t.Parallel()
+		got := ControlSocketPath()
+		if filepath.Base(got) != "%C" {
+			t.Fatalf("ControlSocketPath() = %q, want base %%C", got)
+		}
+	})
+
+	t.Run("missing_then_matching_then_mismatched", func(t *testing.T) {
+		t.Parallel()
+		ctrlDir := t.TempDir()
+		fpPath := filepath.Join(ctrlDir, controlMasterFingerprintFile)
+		var curFP atomic.Value
+		curFP.Store("en0:192.168.1.5/24;")
+
+		ssh, logPath := recordControlMasterFakeSSH(t, 0)
+		cli := &Transport{
+			sshCmd:         ssh,
+			relay:          "tunn.sh:2222",
+			target:         "gpu.tunn",
+			port:           "22",
+			controlDir:     ctrlDir,
+			netFingerprint: func() string { return curFP.Load().(string) },
+		}
+		ctx := context.Background()
+
+		// 1. Missing .cm-fp -> must run -O check (NO -O stop) and record fp.
+		rw, err := cli.DialRelay(ctx)
+		if err != nil {
+			t.Fatalf("dial 1 (missing .cm-fp): %v", err)
+		}
+		_ = rw.Close()
+		b, err := os.ReadFile(fpPath)
+		if err != nil || string(b) != "en0:192.168.1.5/24;" {
+			t.Fatalf(".cm-fp after dial 1 = (%q, %v), want %q", string(b), err, "en0:192.168.1.5/24;")
+		}
+
+		// 2. Matching .cm-fp -> must run -O check (NO -O stop).
+		rw, err = cli.DialRelay(ctx)
+		if err != nil {
+			t.Fatalf("dial 2 (matching .cm-fp): %v", err)
+		}
+		_ = rw.Close()
+
+		// 3. Mismatched .cm-fp -> must force -O stop (never -O exit) and update .cm-fp.
+		curFP.Store("en0:172.20.10.2/28;")
+		rw, err = cli.DialRelay(ctx)
+		if err != nil {
+			t.Fatalf("dial 3 (mismatched .cm-fp): %v", err)
+		}
+		_ = rw.Close()
+		b, err = os.ReadFile(fpPath)
+		if err != nil || string(b) != "en0:172.20.10.2/28;" {
+			t.Fatalf(".cm-fp after dial 3 = (%q, %v), want %q", string(b), err, "en0:172.20.10.2/28;")
+		}
+
+		// 4. Subsequent dial on same new fp -> back to -O check.
+		rw, err = cli.DialRelay(ctx)
+		if err != nil {
+			t.Fatalf("dial 4 (steady new fp): %v", err)
+		}
+		_ = rw.Close()
+
+		lines := readArgvLog(t, logPath)
+		wantOps := []string{"-O check", "-W", "-O check", "-W", "-O stop", "-W", "-O check", "-W"}
+		if len(lines) != len(wantOps) {
+			t.Fatalf("got %d ssh invocations (%q), want %d (%v)", len(lines), lines, len(wantOps), wantOps)
+		}
+		for i, op := range wantOps {
+			assertArgsFlags(t, "invocation "+strconv.Itoa(i), lines[i], []string{op}, []string{"-O exit"})
+		}
+	})
+
+	t.Run("empty_sidecar_does_not_force_stop", func(t *testing.T) {
+		t.Parallel()
+		ctrlDir := t.TempDir()
+		fpPath := filepath.Join(ctrlDir, controlMasterFingerprintFile)
+		if err := os.WriteFile(fpPath, []byte("   \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ssh, logPath := recordControlMasterFakeSSH(t, 0)
+		cli := &Transport{
+			sshCmd:         ssh,
+			relay:          "relay",
+			target:         "gpu.tunn",
+			port:           "22",
+			controlDir:     ctrlDir,
+			netFingerprint: func() string { return "en0:192.168.1.5/24;" },
+		}
+		rw, err := cli.DialRelay(context.Background())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		_ = rw.Close()
+
+		lines := readArgvLog(t, logPath)
+		wantOps := []string{"-O check", "-W"}
+		if len(lines) != len(wantOps) {
+			t.Fatalf("got %d ssh invocations (%q), want %d (%v)", len(lines), lines, len(wantOps), wantOps)
+		}
+		for i, op := range wantOps {
+			assertArgsFlags(t, "invocation "+strconv.Itoa(i), lines[i], []string{op}, []string{"-O stop", "-O exit"})
+		}
+		b, err := os.ReadFile(fpPath)
+		if err != nil || string(b) != "en0:192.168.1.5/24;" {
+			t.Fatalf(".cm-fp = (%q, %v), want updated fp", string(b), err)
+		}
+	})
+}
+
+// TestRelayPipeFirstReadTimeoutStopsControlMasterOnce verifies Layer 3:
+// when resumeFallback is true, hitting os.ErrDeadlineExceeded before any byte
+// arrives invokes stopControlMaster once; a timeout after receiving at least
+// one byte does not stop the ControlMaster.
+func TestRelayPipeFirstReadTimeoutStopsControlMasterOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
+	}
+	t.Parallel()
+
+	t.Run("resume_fallback_timeout_before_first_byte_stops_once", func(t *testing.T) {
+		t.Parallel()
+		ctrlDir := t.TempDir()
+		logPath := filepath.Join(t.TempDir(), "argv.log")
+		cli := &Transport{
+			sshCmd:         fakeSSH(t, "controlmaster-stall", logPath),
+			relay:          "tunn.sh:2222",
+			target:         "gpu.tunn",
+			port:           "22",
+			controlDir:     ctrlDir,
+			netFingerprint: func() string { return "en0:192.168.1.5/24;" },
+		}
+		cli.SetResumeFallback(true)
+
+		rw, err := cli.DialRelay(context.Background())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer rw.Close()
+
+		rp := rw.(*relayPipe)
+		if err := rp.SetReadDeadline(time.Now().Add(80 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline 1: %v", err)
+		}
+		var buf [16]byte
+		if _, err := rp.Read(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Read 1 err = %v, want os.ErrDeadlineExceeded", err)
+		}
+
+		// Second timeout before any byte must NOT invoke -O stop a second time.
+		if err := rp.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline 2: %v", err)
+		}
+		if _, err := rp.Read(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Read 2 err = %v, want os.ErrDeadlineExceeded", err)
+		}
+
+		lines := readArgvLog(t, logPath)
+		if len(lines) != 3 {
+			t.Fatalf("got %d ssh invocations (%q), want 3 (-O check, -W, -O stop)", len(lines), lines)
+		}
+		assertArgsFlags(t, "invocation 0", lines[0], []string{"-O check"}, []string{"-O exit"})
+		assertArgsFlags(t, "invocation 1", lines[1], []string{"-W"}, []string{"-O exit"})
+		assertArgsFlags(t, "invocation 2", lines[2], []string{"-O stop", "ControlPath=" + cli.controlPath(), "-p 2222"}, []string{"-O exit"})
+	})
+
+	t.Run("resume_fallback_timeout_after_first_byte_does_not_stop", func(t *testing.T) {
+		t.Parallel()
+		ctrlDir := t.TempDir()
+		logPath := filepath.Join(t.TempDir(), "argv.log")
+		cli := &Transport{
+			sshCmd:         fakeSSH(t, "controlmaster-stall", logPath, "ok\n"),
+			relay:          "tunn.sh:2222",
+			target:         "gpu.tunn",
+			port:           "22",
+			controlDir:     ctrlDir,
+			netFingerprint: func() string { return "en0:192.168.1.5/24;" },
+		}
+		cli.SetResumeFallback(true)
+
+		rw, err := cli.DialRelay(context.Background())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer rw.Close()
+
+		rp := rw.(*relayPipe)
+		var buf [16]byte
+		if err := rp.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatalf("SetReadDeadline 1: %v", err)
+		}
+		n, err := rp.Read(buf[:])
+		if err != nil || string(buf[:n]) != "ok\n" {
+			t.Fatalf("Read 1 = (%q, %v), want (%q, nil)", string(buf[:n]), err, "ok\n")
+		}
+
+		// Subsequent read timeout after gotByte == true must NOT call -O stop.
+		if err := rp.SetReadDeadline(time.Now().Add(80 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline 2: %v", err)
+		}
+		if _, err := rp.Read(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Read 2 err = %v, want os.ErrDeadlineExceeded", err)
+		}
+
+		lines := readArgvLog(t, logPath)
+		if len(lines) != 2 {
+			t.Fatalf("got %d ssh invocations (%q), want 2 (-O check, -W; no -O stop after first byte)", len(lines), lines)
+		}
+		assertArgsFlags(t, "invocation 0", lines[0], []string{"-O check"}, []string{"-O stop", "-O exit"})
+		assertArgsFlags(t, "invocation 1", lines[1], []string{"-W"}, []string{"-O stop", "-O exit"})
+	})
+
+	t.Run("no_deadline_reader_triggers_hook_once", func(t *testing.T) {
+		t.Parallel()
+		rp, _, _ := newNoDeadlineRelayPipe(t)
+		var calls atomic.Int32
+		rp.onFirstReadTimeout = func() { calls.Add(1) }
+
+		if err := rp.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		var buf [16]byte
+		if _, err := rp.Read(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if _, err := rp.Read(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Read 2 err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("onFirstReadTimeout calls = %d, want 1", got)
+		}
+	})
+}
