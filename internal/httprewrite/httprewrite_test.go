@@ -3,6 +3,8 @@ package httprewrite
 import (
 	"bufio"
 	"bytes"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -931,5 +933,355 @@ func TestSpliceStreamsFastPathSkipsPool(t *testing.T) {
 				t.Fatalf("WriterTo/ReaderFrom fast path allocated %d bytes (want < %d; must not borrow 32 KiB pool buffer)", delta, spliceCopyBufSize)
 			}
 		}
+	})
+}
+
+func TestStripXTunn(t *testing.T) {
+	t.Run("headers_and_trailers", func(t *testing.T) {
+		StripXTunn(nil)
+		StripXTunnHeaders(nil)
+
+		req, err := http.NewRequest(http.MethodPost, "http://example.com/upload", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Tunn-Key", "SHA256:spoof")
+		req.Header["x-tunn-name"] = []string{"spoof-name"}
+		req.Header["X-TUNN-ROOM"] = []string{"spoof-room"}
+		req.Header["X-Tunn-"] = []string{"exact-prefix"}
+		req.Header.Set("X-Tunn", "keep-short")
+		req.Header.Set("X-Safe-Header", "keep-me")
+
+		req.Trailer = http.Header{
+			"X-Tunn-Key":     {"SHA256:spoof-trailer"},
+			"x-tunn-extra":   {"sneaky"},
+			"X-TUNN-ROOM":    {"spoof-room"},
+			"X-Tunn":         {"keep-short-trailer"},
+			"X-Safe-Trailer": {"benign"},
+		}
+
+		StripXTunn(req)
+
+		for _, h := range []http.Header{req.Header, req.Trailer} {
+			for k := range h {
+				if strings.HasPrefix(strings.ToLower(k), "x-tunn-") {
+					t.Fatalf("leaked X-Tunn-* key %q", k)
+				}
+			}
+		}
+		if got := req.Header.Get("X-Tunn"); got != "keep-short" {
+			t.Fatalf("Header X-Tunn = %q, want keep-short", got)
+		}
+		if got := req.Header.Get("X-Safe-Header"); got != "keep-me" {
+			t.Fatalf("Header X-Safe-Header = %q, want keep-me", got)
+		}
+		if got := req.Trailer.Get("X-Tunn"); got != "keep-short-trailer" {
+			t.Fatalf("Trailer X-Tunn = %q, want keep-short-trailer", got)
+		}
+		if got := req.Trailer.Get("X-Safe-Trailer"); got != "benign" {
+			t.Fatalf("Trailer X-Safe-Trailer = %q, want benign", got)
+		}
+	})
+
+	t.Run("zero_alloc", func(t *testing.T) {
+		if raceDetectorEnabled() {
+			t.Skip("skipping alloc count under -race")
+		}
+		clean := http.Header{
+			"Host":            {"app.tunn:8080"},
+			"User-Agent":      {"tunn-test/1.0"},
+			"Accept":          {"*/*"},
+			"X-Safe-Header":   {"ok"},
+			"X-Tunn":          {"not-a-prefix"},
+			"Accept-Encoding": {"gzip"},
+		}
+		if allocs := testing.AllocsPerRun(200, func() {
+			StripXTunnHeaders(clean)
+		}); allocs != 0 {
+			t.Fatalf("StripXTunnHeaders(clean) allocs/run = %.2f, want 0", allocs)
+		}
+
+		dirty := make(http.Header, 8)
+		dirty["Host"] = []string{"app.tunn:8080"}
+		dirty["X-Safe-Header"] = []string{"ok"}
+		vals := []string{"spoof"}
+		if allocs := testing.AllocsPerRun(200, func() {
+			dirty["X-Tunn-Key"] = vals
+			dirty["x-tunn-name"] = vals
+			StripXTunnHeaders(dirty)
+		}); allocs != 0 {
+			t.Fatalf("StripXTunnHeaders(dirty) allocs/run = %.2f, want 0", allocs)
+		}
+	})
+}
+
+type trackingFlushWriter struct {
+	bw      *bufio.Writer
+	flushes int
+}
+
+func (w *trackingFlushWriter) Write(p []byte) (int, error) { return w.bw.Write(p) }
+
+func (w *trackingFlushWriter) Flush() error {
+	w.flushes++
+	return w.bw.Flush()
+}
+
+func TestReadFinalResponse(t *testing.T) {
+	t.Parallel()
+
+	t.Run("forwards_multiple_1xx_and_flushes", func(t *testing.T) {
+		t.Parallel()
+		raw := "HTTP/1.1 100 Continue\r\n\r\n" +
+			"HTTP/1.1 102 Processing\r\n\r\n" +
+			"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\n" +
+			"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+		req, _ := http.NewRequest(http.MethodGet, "http://app.tunn/", nil)
+		var out bytes.Buffer
+		fw := &trackingFlushWriter{bw: bufio.NewWriter(&out)}
+
+		resp, err := ReadFinalResponse(bufio.NewReader(strings.NewReader(raw)), req, fw)
+		if err != nil {
+			t.Fatalf("ReadFinalResponse: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+			t.Fatalf("final = (%d, %q), want (200, ok)", resp.StatusCode, string(body))
+		}
+		if fw.flushes != 3 {
+			t.Fatalf("Flush() count = %d, want 3", fw.flushes)
+		}
+
+		ob := bufio.NewReader(&out)
+		for _, wantCode := range []int{http.StatusContinue, http.StatusProcessing, http.StatusEarlyHints} {
+			r, err := http.ReadResponse(ob, req)
+			if err != nil {
+				t.Fatalf("read forwarded %d: %v", wantCode, err)
+			}
+			_ = r.Body.Close()
+			if r.StatusCode != wantCode {
+				t.Fatalf("forwarded status = %d, want %d", r.StatusCode, wantCode)
+			}
+			if wantCode == http.StatusEarlyHints && r.Header.Get("Link") != "</app.css>; rel=preload" {
+				t.Fatalf("103 Link = %q", r.Header.Get("Link"))
+			}
+		}
+	})
+
+	t.Run("stops_at_101_after_103_preserving_buffered_bytes", func(t *testing.T) {
+		t.Parallel()
+		raw := "HTTP/1.1 103 Early Hints\r\nLink: </ws>; rel=preconnect\r\n\r\n" +
+			"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" +
+			"ws-frame-bytes"
+		req, _ := http.NewRequest(http.MethodGet, "http://app.tunn/ws", nil)
+		rbr := bufio.NewReader(strings.NewReader(raw))
+		var out bytes.Buffer
+		bw := bufio.NewWriter(&out)
+
+		resp, err := ReadFinalResponse(rbr, req, bw)
+		if err != nil {
+			t.Fatalf("ReadFinalResponse: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("status = %d, want 101", resp.StatusCode)
+		}
+		// 103 must have been flushed into out without calling bw.Flush() externally.
+		r103, err := http.ReadResponse(bufio.NewReader(&out), req)
+		if err != nil || r103.StatusCode != http.StatusEarlyHints {
+			t.Fatalf("forwarded 103 = (%v, %v)", r103, err)
+		}
+		_ = r103.Body.Close()
+		// Remaining WebSocket frame bytes must still sit untouched in rbr.
+		rem, err := io.ReadAll(rbr)
+		if err != nil || string(rem) != "ws-frame-bytes" {
+			t.Fatalf("remaining rbr = (%q, %v), want ws-frame-bytes", string(rem), err)
+		}
+	})
+
+	t.Run("http10_suppresses_1xx", func(t *testing.T) {
+		t.Parallel()
+		raw := "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n" +
+			"HTTP/1.1 102 Processing\r\n\r\n" +
+			"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone"
+		req := &http.Request{Method: http.MethodGet, Proto: "HTTP/1.0", ProtoMajor: 1, ProtoMinor: 0}
+		var out bytes.Buffer
+		fw := &trackingFlushWriter{bw: bufio.NewWriter(&out)}
+
+		resp, err := ReadFinalResponse(bufio.NewReader(strings.NewReader(raw)), req, fw)
+		if err != nil {
+			t.Fatalf("ReadFinalResponse: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "done" {
+			t.Fatalf("final = (%d, %q), want (200, done)", resp.StatusCode, string(body))
+		}
+		if out.Len() != 0 || fw.flushes != 0 {
+			t.Fatalf("HTTP/1.0 forwarded %d bytes (%d flushes), want 0", out.Len(), fw.flushes)
+		}
+	})
+
+	t.Run("nil_interim_dst_discards_1xx", func(t *testing.T) {
+		t.Parallel()
+		raw := "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+		req, _ := http.NewRequest(http.MethodGet, "http://app.tunn/", nil)
+		resp, err := ReadFinalResponse(bufio.NewReader(strings.NewReader(raw)), req, nil)
+		if err != nil {
+			t.Fatalf("ReadFinalResponse: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+			t.Fatalf("final = (%d, %q), want (200, ok)", resp.StatusCode, string(body))
+		}
+	})
+
+	t.Run("max_interim_cap", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name       string
+			protoMinor int
+		}{
+			{"http11", 1},
+			{"http10", 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				req := &http.Request{
+					Method:     http.MethodGet,
+					Proto:      fmt.Sprintf("HTTP/1.%d", tc.protoMinor),
+					ProtoMajor: 1,
+					ProtoMinor: tc.protoMinor,
+				}
+				hint := "HTTP/1.1 103 Early Hints\r\nLink: </x.css>; rel=preload\r\n\r\n"
+				finalOK := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+				// Exactly MaxInterimResponses must succeed.
+				var out bytes.Buffer
+				resp, err := ReadFinalResponse(
+					bufio.NewReader(strings.NewReader(strings.Repeat(hint, MaxInterimResponses)+finalOK)),
+					req,
+					bufio.NewWriter(&out),
+				)
+				if err != nil {
+					t.Fatalf("at cap (%d): %v", MaxInterimResponses, err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("at cap status = %d, want 200", resp.StatusCode)
+				}
+
+				// Exceeding MaxInterimResponses must fail with ErrTooManyInterimResponses.
+				out.Reset()
+				resp, err = ReadFinalResponse(
+					bufio.NewReader(strings.NewReader(strings.Repeat(hint, MaxInterimResponses+1)+finalOK)),
+					req,
+					bufio.NewWriter(&out),
+				)
+				if !errors.Is(err, ErrTooManyInterimResponses) {
+					t.Fatalf("over cap err = %v (resp=%v), want ErrTooManyInterimResponses", err, resp)
+				}
+			})
+		}
+	})
+}
+
+func TestSpliceOrRewriteHTTPInterim1xxHTTP10AndCap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("http10_suppresses_103", func(t *testing.T) {
+		t.Parallel()
+		clientSide, proxyClient := net.Pipe()
+		proxyRemote, serverSide := net.Pipe()
+		t.Cleanup(func() {
+			_ = clientSide.Close()
+			_ = proxyClient.Close()
+			_ = proxyRemote.Close()
+			_ = serverSide.Close()
+		})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			SpliceOrRewriteHTTP(proxyClient, nil, proxyRemote, "hel1.tunn", "6420")
+		}()
+
+		go func() {
+			req, err := http.ReadRequest(bufio.NewReader(serverSide))
+			if err != nil {
+				return
+			}
+			_ = req.Body.Close()
+			_, _ = io.WriteString(serverSide, "HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+			_ = serverSide.Close()
+		}()
+
+		_ = clientSide.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.WriteString(clientSide, "GET / HTTP/1.0\r\nHost: hel1.tunn:6420\r\n\r\n"); err != nil {
+			t.Fatalf("write HTTP/1.0 req: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(clientSide), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+			t.Fatalf("got (%d, %q), want (200, ok) with 103 suppressed", resp.StatusCode, string(body))
+		}
+		<-done
+	})
+
+	t.Run("cap_closes_stream", func(t *testing.T) {
+		t.Parallel()
+		clientSide, proxyClient := net.Pipe()
+		proxyRemote, serverSide := net.Pipe()
+		t.Cleanup(func() {
+			_ = clientSide.Close()
+			_ = proxyClient.Close()
+			_ = proxyRemote.Close()
+			_ = serverSide.Close()
+		})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			SpliceOrRewriteHTTP(proxyClient, nil, proxyRemote, "hel1.tunn", "6420")
+		}()
+
+		go func() {
+			req, err := http.ReadRequest(bufio.NewReader(serverSide))
+			if err != nil {
+				return
+			}
+			_ = req.Body.Close()
+			for range MaxInterimResponses + 2 {
+				if _, err := io.WriteString(serverSide, "HTTP/1.1 103 Early Hints\r\n\r\n"); err != nil {
+					return
+				}
+			}
+			_, _ = io.WriteString(serverSide, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+		}()
+
+		_ = clientSide.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.WriteString(clientSide, "GET / HTTP/1.1\r\nHost: hel1.tunn:6420\r\n\r\n"); err != nil {
+			t.Fatalf("write req: %v", err)
+		}
+		br := bufio.NewReader(clientSide)
+		for i := range MaxInterimResponses {
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil || resp.StatusCode != http.StatusEarlyHints {
+				t.Fatalf("interim #%d = (%v, %v), want 103", i+1, resp, err)
+			}
+			_ = resp.Body.Close()
+		}
+		// Next read must fail with EOF because the proxy terminated on cap overflow.
+		if resp, err := http.ReadResponse(br, nil); err == nil {
+			_ = resp.Body.Close()
+			t.Fatalf("expected EOF after %d interim responses, got status %d", MaxInterimResponses, resp.StatusCode)
+		}
+		<-done
 	})
 }

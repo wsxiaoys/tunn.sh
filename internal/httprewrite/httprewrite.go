@@ -1,7 +1,7 @@
 // Package httprewrite provides shared HTTP Host, Origin, Referer, and Location
-// header rewriting and canonical <node>.tunn:<port> origin normalization for
-// the mobile SOCKS/HTTP proxy (internal/tnet), the system VPN TUN engine
-// (internal/tun), and the desktop browser proxy (internal/webproxy).
+// header rewriting, X-Tunn-* header/trailer stripping, interim 1xx response
+// handling, and canonical <node>.tunn:<port> origin normalization across
+// tunn.sh HTTP proxy and forwarding paths.
 package httprewrite
 
 import (
@@ -104,6 +104,84 @@ func NormalizeHost(host string) string { return normalizeHost(host) }
 
 func normalizeHost(host string) string {
 	return strings.ToLower(strings.TrimRight(host, "."))
+}
+
+const xTunnHeaderPrefix = "x-tunn-"
+
+// StripXTunnHeaders deletes every header key starting with "x-tunn-"
+// (case-insensitive) without allocating, so untrusted HTTP callers can never
+// spoof tunn.sh identity headers (X-Tunn-Key, X-Tunn-Name, X-Tunn-Room, etc.).
+func StripXTunnHeaders(h http.Header) {
+	for k := range h {
+		if len(k) >= len(xTunnHeaderPrefix) && strings.EqualFold(k[:len(xTunnHeaderPrefix)], xTunnHeaderPrefix) {
+			delete(h, k)
+		}
+	}
+}
+
+// StripXTunn removes all X-Tunn-* keys from both req.Header and req.Trailer.
+// It is a no-op when req is nil.
+func StripXTunn(req *http.Request) {
+	if req == nil {
+		return
+	}
+	StripXTunnHeaders(req.Header)
+	StripXTunnHeaders(req.Trailer)
+}
+
+// MaxInterimResponses bounds the number of consecutive HTTP/1.1 interim 1xx
+// responses (excluding 101 Switching Protocols) accepted before a final
+// response, preventing a malicious upstream from looping a proxy forever.
+const MaxInterimResponses = 8
+
+// ErrTooManyInterimResponses is returned by ReadFinalResponse when an upstream
+// emits more than MaxInterimResponses consecutive interim 1xx responses.
+var ErrTooManyInterimResponses = errors.New("httprewrite: too many interim 1xx responses")
+
+// ReadFinalResponse reads HTTP responses from rbr for req until a final
+// response (status < 100, >= 200, or 101 Switching Protocols) arrives.
+//
+// Per RFC 9110 §15.2, interim 1xx responses (other than 101) are forwarded to
+// interimDst only when interimDst != nil and the client request is HTTP/1.1 or
+// newer (req == nil || req.ProtoAtLeast(1, 1)); for HTTP/1.0 clients they are
+// consumed and discarded. If interimDst implements Flush() error (such as
+// *bufio.Writer), it is flushed after each forwarded 1xx response.
+//
+// At most MaxInterimResponses consecutive interim 1xx responses are accepted;
+// exceeding the cap returns ErrTooManyInterimResponses.
+func ReadFinalResponse(rbr *bufio.Reader, req *http.Request, interimDst io.Writer) (*http.Response, error) {
+	forwardInterim := interimDst != nil && (req == nil || req.ProtoAtLeast(1, 1))
+	flusher, _ := interimDst.(interface{ Flush() error })
+
+	for interim := 0; ; {
+		resp, err := http.ReadResponse(rbr, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode < 100 || resp.StatusCode >= 200 || resp.StatusCode == http.StatusSwitchingProtocols {
+			return resp, nil
+		}
+		interim++
+		if interim > MaxInterimResponses {
+			_ = resp.Body.Close()
+			return nil, ErrTooManyInterimResponses
+		}
+		if forwardInterim {
+			resp.Close = false
+			writeErr := resp.Write(interimDst)
+			_ = resp.Body.Close()
+			if writeErr != nil {
+				return nil, writeErr
+			}
+			if flusher != nil {
+				if flushErr := flusher.Flush(); flushErr != nil {
+					return nil, flushErr
+				}
+			}
+		} else {
+			_ = resp.Body.Close()
+		}
+	}
 }
 
 // IsUpgrade reports whether the header set requests a protocol upgrade
@@ -417,25 +495,7 @@ func rewriteHTTPStream(c net.Conn, br *bufio.Reader, wrappedRemote io.ReadWriteC
 		}
 		_ = req.Body.Close()
 
-		var resp *http.Response
-		for {
-			resp, err = http.ReadResponse(rbr, req)
-			if err != nil {
-				break
-			}
-			// Forward interim 1xx responses (other than 101 Switching Protocols)
-			// and keep reading the final response for this request.
-			if resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != http.StatusSwitchingProtocols {
-				writeErr := resp.Write(c)
-				_ = resp.Body.Close()
-				if writeErr != nil {
-					err = writeErr
-					break
-				}
-				continue
-			}
-			break
-		}
+		resp, err := ReadFinalResponse(rbr, req, c)
 		if err != nil {
 			break
 		}

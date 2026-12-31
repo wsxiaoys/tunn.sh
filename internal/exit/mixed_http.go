@@ -180,7 +180,8 @@ func (s *MixedServer) handleHTTPTunn(bw *bufio.Writer, req *http.Request, node s
 		s.writeTunnHTTPError(bw, node, port, err)
 		return false
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(upstream), outReq)
+	rbr := bufio.NewReader(upstream)
+	resp, err := httprewrite.ReadFinalResponse(rbr, outReq, bw)
 	if err != nil {
 		s.writeTunnHTTPError(bw, node, port, err)
 		return false
@@ -269,7 +270,7 @@ func (s *MixedServer) handleHTTPUpgrade(conn net.Conn, br *bufio.Reader, bw *buf
 		return
 	}
 	rbr := bufio.NewReader(upstream)
-	resp, err := http.ReadResponse(rbr, outReq)
+	resp, err := httprewrite.ReadFinalResponse(rbr, outReq, bw)
 	if err != nil {
 		if isTunn {
 			s.writeTunnHTTPError(bw, node, port, err)
