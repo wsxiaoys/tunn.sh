@@ -266,8 +266,11 @@ type innerServer struct {
 	now func() time.Time
 
 	// log narrates node-side events worth a line but with no other channel. nil
-	// is silent, which is what the unit tests use.
-	log io.Writer
+	// is silent, which is what the unit tests use. logMu serializes writes so
+	// concurrent goroutines (welcome/deferred upgrades, candidate refreshes)
+	// never race on an unsynchronized writer.
+	logMu sync.Mutex
+	log   io.Writer
 
 	cfg *ssh.ServerConfig
 }
@@ -281,6 +284,8 @@ func (s *innerServer) nowUTC() time.Time {
 
 // logf writes one node log line, or nothing when no log is wired.
 func (s *innerServer) logf(format string, args ...any) {
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
 	if s.log == nil {
 		return
 	}

@@ -3,7 +3,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -306,9 +305,12 @@ func TestHandshakePropagatesFallbackToUpgrade(t *testing.T) {
 	}
 	defer serverSess.Close()
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	gotCfgCh := make(chan Config, 1)
 	srv := newInnerServer(hostKey(t), "")
-	srv.log = &bytes.Buffer{}
+	srv.ctx = ctx
+	srv.log = &lockedBuf{}
 
 	cfg := Config{
 		Server:   "tunn.sh",
@@ -414,7 +416,7 @@ func TestHandshakeHelloCarriesClientBuild(t *testing.T) {
 			defer serverSess.Close()
 
 			srv := newInnerServer(hostKey(t), "")
-			srv.log = &bytes.Buffer{}
+			srv.log = &lockedBuf{}
 
 			cfg := Config{
 				Server:   "tunn.sh",

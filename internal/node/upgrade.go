@@ -309,8 +309,8 @@ func (s *innerServer) scheduleUpgradeRetryLocked(parentCtx context.Context, buil
 	}()
 }
 
-// finishUpgradeAttempt unifies post-attempt handling across both the immediate
-// (upgradeOnWelcome) and deferred (runUpgrade) upgrade paths.
+// finishUpgradeAttempt handles post-attempt state transitions for the async
+// upgrade lifecycle (runUpgrade), whether triggered on welcome or deferred.
 //
 // On errUpgradeAborted the build stays armed without consuming a retry attempt
 // and quiet-watch is started so an open session that later falls quiet retries
@@ -329,6 +329,8 @@ func (s *innerServer) finishUpgradeAttempt(build string, err error) {
 		s.mu.Unlock()
 		if startQuiet {
 			s.startQuietWatch()
+			// Re-check once in case the busy session ended concurrently.
+			s.upgradeIfIdle()
 		}
 		return
 	}
@@ -486,10 +488,12 @@ func isUpgradeLeft(cfg Config, build string) bool {
 
 // upgradeOnWelcome acts on a welcome advertising a newer client build. When the
 // node is quiet (no session with a live transport that carried traffic within
-// quietWindow) it installs the build at once; when it is busy it arms the build
-// and starts the quiet-watch ticker (startQuietWatch) so upgradeIfIdle installs
-// it once every active session ends or falls quiet — without waiting for the
-// next relay disconnect, which may be weeks away.
+// quietWindow) it launches the upgrade asynchronously on runUpgrade so
+// handshake() immediately runs ctrl.Recv() and sess.AcceptStream() without
+// blocking on selfupdate.Download; when it is busy it arms the build and starts
+// the quiet-watch ticker (startQuietWatch) so upgradeIfIdle installs it once
+// every active session ends or falls quiet — without waiting for the next relay
+// disconnect, which may be weeks away.
 //
 // The build is armed BEFORE the busy check, so a session that opens between the
 // check and the re-exec still leaves it pending: the abort inside upgrade()
@@ -519,9 +523,14 @@ func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
 		s.startQuietWatch()
 		return
 	}
+	if s.upgradeCtx().Err() != nil {
+		s.mu.Lock()
+		s.upgrading = false
+		s.mu.Unlock()
+		return
+	}
 	s.logf("the server serves a newer client (%s…); upgrading (quiet for %s)", sumPrefix(build), s.quietFor())
-	err := upgrade(s.upgradeCtx(), cfg, build, func() bool { return !s.idle() })
-	s.finishUpgradeAttempt(build, err)
+	go s.runUpgrade(cfg, build)
 }
 
 // children is the daemon's table of started-but-not-yet-reaped child processes.
@@ -617,6 +626,9 @@ func selfUpgrade(cfg Config, build string) error {
 func upgrade(ctx context.Context, cfg Config, build string, abort func() bool) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := cfg.hooks.download()(ctx, cfg, build); err != nil {
 		return err

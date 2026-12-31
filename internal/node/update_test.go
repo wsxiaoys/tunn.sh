@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,10 +21,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/hashicorp/yamux"
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/netwin/yamuxcfg"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/usersvc"
 )
 
@@ -441,7 +445,7 @@ func (p *upgradeProbe) downloaded() []string {
 }
 
 // server builds a bare inner server with a log sink the tests can read.
-func (p *upgradeProbe) server(t *testing.T, log *bytes.Buffer) *innerServer {
+func (p *upgradeProbe) server(t *testing.T, log *lockedBuf) *innerServer {
 	t.Helper()
 	srv := newInnerServer(hostKey(t), "")
 	srv.log = log
@@ -499,7 +503,7 @@ func disarm(t *testing.T, srv *innerServer) {
 func TestDeferredUpgradeArmsWhileBusyAtWelcome(t *testing.T) {
 	t.Parallel()
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv := p.server(t, &log)
 	srv.quietCheck = 10 * time.Millisecond
 	trackBusy(srv)
@@ -526,7 +530,7 @@ func TestDeferredUpgradeArmsWhileBusyAtWelcome(t *testing.T) {
 func TestDeferredUpgradeFiresWhenLastSessionEnds(t *testing.T) {
 	t.Parallel()
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv := p.server(t, &log)
 	sc := trackBusy(srv)
 
@@ -548,7 +552,7 @@ func TestDeferredUpgradeFiresWhenLastSessionEnds(t *testing.T) {
 func TestDeferredUpgradeAbortsWhenSessionOpensDuringDownload(t *testing.T) {
 	t.Parallel()
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv := p.server(t, &log)
 	sc := trackBusy(srv)
 
@@ -588,21 +592,27 @@ func TestDeferredUpgradeAbortsWhenSessionOpensDuringDownload(t *testing.T) {
 	eventually(t, 5*time.Second, "the retried upgrade did not re-exec", func() bool { return p.execCount() == 1 })
 }
 
-// The pre-existing behaviour must survive: an idle node still upgrades at once,
-// synchronously, before the handshake returns.
+// An idle node starts upgrading immediately on welcome, asynchronously on
+// runUpgrade so handshake() never blocks on selfupdate.Download.
 func TestUpgradeAtWelcomeWhenIdle(t *testing.T) {
 	t.Parallel()
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv := p.server(t, &log)
 
 	srv.upgradeOnWelcome(p.config(t), "bbbb")
 
-	if n := p.execCount(); n != 1 {
-		t.Fatalf("exec ran %d times on an idle node; want 1 (immediately)", n)
-	}
+	eventually(t, 5*time.Second, "the idle welcome upgrade did not re-exec", func() bool {
+		srv.mu.RLock()
+		upgrading := srv.upgrading
+		srv.mu.RUnlock()
+		return p.execCount() == 1 && !upgrading
+	})
 	if got := p.downloaded(); !slices.Equal(got, []string{"bbbb"}) {
 		t.Errorf("downloaded %v, want [bbbb]", got)
+	}
+	if got := pending(srv); got != "" {
+		t.Errorf("pendingBuild = %q after welcome upgrade finished, want cleared", got)
 	}
 }
 
@@ -844,7 +854,7 @@ func TestReplaceClientFileFallback(t *testing.T) {
 func TestUpgradeOnWelcomeSerializesWithDeferred(t *testing.T) {
 	t.Parallel()
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv := p.server(t, &log)
 
 	started, release := make(chan struct{}), make(chan struct{})
@@ -865,12 +875,11 @@ func TestUpgradeOnWelcomeSerializesWithDeferred(t *testing.T) {
 		return errors.New("simulated failure")
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv.ctx = ctx
 	cfg := p.config(t)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		srv.upgradeOnWelcome(cfg, "bbbb")
-	}()
+	srv.upgradeOnWelcome(cfg, "bbbb")
 
 	select {
 	case <-started:
@@ -883,11 +892,11 @@ func TestUpgradeOnWelcomeSerializesWithDeferred(t *testing.T) {
 	srv.upgradeIfIdle()
 	close(release)
 
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("upgradeOnWelcome never finished")
-	}
+	eventually(t, 5*time.Second, "upgradeOnWelcome never finished", func() bool {
+		srv.mu.RLock()
+		defer srv.mu.RUnlock()
+		return !srv.upgrading
+	})
 	if got := maxConcurrent.Load(); got != 1 {
 		t.Errorf("max concurrent downloads = %d, want 1", got)
 	}
@@ -900,7 +909,7 @@ func TestUpgradeOnWelcomeSerializesWithDeferred(t *testing.T) {
 func TestDeferredUpgradeFiresWhenSessionFallsQuiet(t *testing.T) {
 	t.Parallel()
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv := p.server(t, &log)
 	srv.quietWindow = 40 * time.Millisecond
 	srv.quietCheck = 10 * time.Millisecond
@@ -923,7 +932,7 @@ func TestDeferredUpgradeStaysArmedWhileSessionActive(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := newUpgradeProbe(t)
-		var log bytes.Buffer
+		var log lockedBuf
 		srv := p.server(t, &log)
 		srv.quietWindow = 5 * time.Second
 		srv.quietCheck = 10 * time.Millisecond
@@ -953,7 +962,7 @@ func TestDeferredUpgradeFiresWithOnlyDetachedResumeSession(t *testing.T) {
 	startNodeListener(t, srv)
 	srv.quietCheck = 10 * time.Millisecond
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv.log = &log
 
 	k := signer(t)
@@ -967,7 +976,12 @@ func TestDeferredUpgradeFiresWithOnlyDetachedResumeSession(t *testing.T) {
 	eventually(t, 5*time.Second, "the detached resume session is still counted busy", func() bool { return srv.idle() })
 
 	srv.upgradeOnWelcome(p.config(t), "bbbb")
-	eventually(t, 5*time.Second, "the upgrade did not fire with only a detached resume session", func() bool { return p.execCount() == 1 })
+	eventually(t, 5*time.Second, "the upgrade did not fire with only a detached resume session", func() bool {
+		srv.mu.RLock()
+		upgrading := srv.upgrading
+		srv.mu.RUnlock()
+		return p.execCount() == 1 && !upgrading
+	})
 	// Clear the armed build so teardown does not start a second upgrade against
 	// the restored test seams.
 	disarm(t, srv)
@@ -983,7 +997,7 @@ func TestDeferredUpgradeFiresWhenConnectedResumeSessionFallsQuiet(t *testing.T) 
 	srv.quietWindow = 400 * time.Millisecond
 	srv.quietCheck = 20 * time.Millisecond
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv.log = &log
 
 	k := signer(t)
@@ -1036,19 +1050,32 @@ func TestDeferredUpgradeFiresWhenConnectedResumeSessionFallsQuiet(t *testing.T) 
 func TestWelcomeUpgradeAbortedMidDownloadStartsQuietWatch(t *testing.T) {
 	t.Parallel()
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv := p.server(t, &log)
 	srv.quietWindow = 40 * time.Millisecond
 	srv.quietCheck = 10 * time.Millisecond
 
+	aborted := make(chan struct{})
 	var once sync.Once
-	var sc *ssh.ServerConn
 	p.download = func(string) error {
-		once.Do(func() { sc = trackBusy(srv) })
+		once.Do(func() {
+			trackBusy(srv)
+			close(aborted)
+		})
 		return nil
 	}
 
 	srv.upgradeOnWelcome(p.config(t), "bbbb")
+	select {
+	case <-aborted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("welcome-path upgrade never started download")
+	}
+	eventually(t, 5*time.Second, "mid-download abort did not start quiet watch", func() bool {
+		srv.mu.RLock()
+		defer srv.mu.RUnlock()
+		return !srv.upgrading && srv.quietWatch
+	})
 	if n := p.execCount(); n != 0 {
 		t.Fatalf("exec ran %d times after mid-download abort; want 0", n)
 	}
@@ -1058,12 +1085,19 @@ func TestWelcomeUpgradeAbortedMidDownloadStartsQuietWatch(t *testing.T) {
 
 	// No teardown: once the session that aborted the download falls quiet,
 	// the quiet-watch ticker started on errUpgradeAborted must fire the upgrade.
-	eventually(t, 5*time.Second, "welcome-path aborted upgrade did not fire once the session fell quiet", func() bool { return p.execCount() == 1 })
+	eventually(t, 5*time.Second, "welcome-path aborted upgrade did not fire once the session fell quiet", func() bool {
+		srv.mu.RLock()
+		upgrading := srv.upgrading
+		srv.mu.RUnlock()
+		return p.execCount() == 1 && !upgrading
+	})
 	if got := pending(srv); got != "" {
 		t.Errorf("pendingBuild = %q after the upgrade fired, want cleared", got)
 	}
+	if got := len(p.downloaded()); got != 2 {
+		t.Errorf("downloads = %d, want 2 (1 aborted + 1 retried)", got)
+	}
 	disarm(t, srv)
-	_ = sc
 }
 
 // TestStartQuietWatchStopsOnContextCancel verifies that cancelling srv.ctx
@@ -1072,7 +1106,7 @@ func TestWelcomeUpgradeAbortedMidDownloadStartsQuietWatch(t *testing.T) {
 func TestStartQuietWatchStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv := p.server(t, &log)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1338,7 +1372,7 @@ func TestSelfUpgradeRefreshFailureDoesNotAbort(t *testing.T) {
 func TestUpgradeDeferredWhileExitInboundActive(t *testing.T) {
 	t.Parallel()
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv := p.server(t, &log)
 	srv.quietWindow = 5 * time.Second
 	srv.quietCheck = 0 // rely on untrackExitConn triggering upgradeIfIdle
@@ -1376,7 +1410,7 @@ func TestUpgradeDeferredWhileExitInboundActive(t *testing.T) {
 func TestUpgradeDeferredWhileBusyCheckActive(t *testing.T) {
 	t.Parallel()
 	p := newUpgradeProbe(t)
-	var log bytes.Buffer
+	var log lockedBuf
 	srv := p.server(t, &log)
 	srv.quietWindow = 50 * time.Millisecond
 	srv.quietCheck = 15 * time.Millisecond
@@ -1565,7 +1599,7 @@ func TestUpgradeRetryImmediatePathBackoffAndSucceed(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := newUpgradeProbe(t)
-		var log bytes.Buffer
+		var log lockedBuf
 		srv := p.server(t, &log)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1584,6 +1618,7 @@ func TestUpgradeRetryImmediatePathBackoffAndSucceed(t *testing.T) {
 		if elapsed := time.Since(start); elapsed != 0 {
 			t.Fatalf("upgradeOnWelcome blocked for %v; must return immediately on failure", elapsed)
 		}
+		synctest.Wait()
 		if got := len(p.downloaded()); got != 1 {
 			t.Fatalf("downloads after welcome = %d, want 1", got)
 		}
@@ -1639,7 +1674,7 @@ func TestUpgradeRetryDeferredPathBackoffAndSucceed(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := newUpgradeProbe(t)
-		var log bytes.Buffer
+		var log lockedBuf
 		srv := p.server(t, &log)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1700,7 +1735,7 @@ func TestUpgradeRetryExhaustedClearsPendingBuild(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := newUpgradeProbe(t)
-		var log bytes.Buffer
+		var log lockedBuf
 		srv := p.server(t, &log)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1751,7 +1786,7 @@ func TestUpgradeRetryCancelledByNewerWelcome(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := newUpgradeProbe(t)
-		var log bytes.Buffer
+		var log lockedBuf
 		srv := p.server(t, &log)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1771,6 +1806,7 @@ func TestUpgradeRetryCancelledByNewerWelcome(t *testing.T) {
 
 		// bbbb fails initially and on retry #1 (10s), scheduling retry #2 in 30s.
 		srv.upgradeOnWelcome(p.config(t), "bbbb")
+		synctest.Wait()
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
 		if got := p.downloaded(); !slices.Equal(got, []string{"bbbb", "bbbb"}) {
@@ -1810,7 +1846,7 @@ func TestUpgradeRetryCancelledByContext(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := newUpgradeProbe(t)
-		var log bytes.Buffer
+		var log lockedBuf
 		srv := p.server(t, &log)
 		ctx, cancel := context.WithCancel(context.Background())
 		srv.ctx = ctx
@@ -1854,7 +1890,7 @@ func TestUpgradeRetryDefersToQuietWatchWhenBusy(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := newUpgradeProbe(t)
-		var log bytes.Buffer
+		var log lockedBuf
 		srv := p.server(t, &log)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1935,5 +1971,397 @@ func TestUpgradeRetryDefersToQuietWatchWhenBusy(t *testing.T) {
 		// Let quietWatch observe cleared pendingBuild and exit cleanly before synctest returns.
 		time.Sleep(srv.quietCheck)
 		synctest.Wait()
+	})
+}
+
+// TestHandshakeWelcomeUpgradeDoesNotBlockAcceptOrRevocation proves that a
+// stalled welcome-triggered self-upgrade download runs asynchronously on
+// runUpgrade and does not block handshake() from running ctrl.Recv() or
+// sess.AcceptStream():
+//  1. While downloadClient is blocked, handshake() immediately accepts
+//     incoming relayed SSH streams and enforces proto.TypeKeys revocations.
+//  2. An active relayed session opened during the stalled download triggers
+//     abort (!s.idle()) when the download finishes, keeping the build armed
+//     without re-execing or recording upgrade.left until the session ends.
+//  3. Cancelling daemon context (s.upgradeCtx()) cleanly aborts an in-flight
+//     stalled download with zero leaked goroutines.
+func TestHandshakeWelcomeUpgradeDoesNotBlockAcceptOrRevocation(t *testing.T) {
+	t.Run("stalled download allows AcceptStream, TypeKeys revocation, and aborts when busy", func(t *testing.T) {
+		t.Setenv("TUNN_SYNC", "")
+
+		cacheDir, bin := eligibleCache(t)
+		dataDir := t.TempDir()
+		stateDir := t.TempDir()
+		if err := prefs.Save(dataDir, prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: true}); err != nil {
+			t.Fatal(err)
+		}
+
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		clientSess, err := yamux.Client(c1, yamuxcfg.Config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clientSess.Close()
+		serverSess, err := yamux.Server(c2, yamuxcfg.Config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer serverSess.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		srv := newInnerServer(hostKey(t), "")
+		srv.ctx = ctx
+		srv.log = &lockedBuf{}
+		srv.quietCheck = 10 * time.Millisecond
+
+		key1, key2 := signer(t), signer(t)
+		authKey1 := string(ssh.MarshalAuthorizedKey(key1.PublicKey()))
+		authKey2 := string(ssh.MarshalAuthorizedKey(key2.PublicKey()))
+
+		dlStarted := make(chan struct{})
+		dlRelease := make(chan struct{})
+		var dlCalls, execCalls atomic.Int32
+
+		cfg := Config{
+			Server:   "tunn.sh",
+			SSH:      []string{"ssh"},
+			CacheDir: cacheDir,
+			StateDir: stateDir,
+			DataDir:  dataDir,
+			Log:      &lockedBuf{},
+			hooks: &nodeHooks{
+				selfBuild: func() string { return "aaaa" },
+				execPath:  func() (string, error) { return bin, nil },
+				downloadClient: func(dctx context.Context, _ Config, _ string) error {
+					if dlCalls.Add(1) == 1 {
+						close(dlStarted)
+						select {
+						case <-dlRelease:
+							return nil
+						case <-dctx.Done():
+							return dctx.Err()
+						}
+					}
+					return nil
+				},
+				execSelf: func(string, []string, []string) error {
+					execCalls.Add(1)
+					return nil
+				},
+				reapChildren: func(time.Duration) {},
+			},
+		}
+
+		var connected bool
+		hsDone := make(chan error, 1)
+		go func() {
+			hsDone <- handshake(clientSess, cfg, srv, nil, &connected, false)
+		}()
+
+		ctrlSt, err := serverSess.AcceptStream()
+		if err != nil {
+			t.Fatalf("relay AcceptStream (ctrl): %v", err)
+		}
+		ctrl := proto.NewConn(ctrlSt)
+		if _, err := ctrl.Recv(); err != nil {
+			t.Fatalf("relay Recv(hello): %v", err)
+		}
+		if err := ctrl.Send(proto.Msg{
+			Type:           proto.TypeWelcome,
+			Room:           "r1",
+			Name:           "node1",
+			Build:          "bbbb",
+			AuthorizedKeys: []string{authKey1, authKey2},
+		}); err != nil {
+			t.Fatalf("relay Send(welcome): %v", err)
+		}
+
+		select {
+		case <-dlStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("welcome upgrade never started its download")
+		}
+
+		dialRelayedSSH := func(k ssh.Signer) *ssh.Client {
+			t.Helper()
+			st, err := serverSess.OpenStream()
+			if err != nil {
+				t.Fatalf("relay OpenStream: %v", err)
+			}
+			if err := proto.WriteStreamHeader(st, proto.StreamSSH); err != nil {
+				_ = st.Close()
+				t.Fatalf("WriteStreamHeader: %v", err)
+			}
+			cc, chans, reqs, err := ssh.NewClientConn(st, "tunn.sh", &ssh.ClientConfig{
+				User:            "dev",
+				Auth:            []ssh.AuthMethod{ssh.PublicKeys(k)},
+				HostKeyCallback: ssh.FixedHostKey(srv.hostKey.PublicKey()),
+				Timeout:         5 * time.Second,
+			})
+			if err != nil {
+				_ = st.Close()
+				t.Fatalf("relayed SSH handshake while download stalled: %v", err)
+			}
+			return ssh.NewClient(cc, chans, reqs)
+		}
+
+		// While the welcome download is still stalled, handshake() must already
+		// accept incoming relayed streams.
+		cl1 := dialRelayedSSH(key1)
+		defer cl1.Close()
+		cl2 := dialRelayedSSH(key2)
+		defer cl2.Close()
+
+		eventually(t, 5*time.Second, "both relayed SSH sessions to be tracked busy", func() bool {
+			n, _ := srv.busySessions()
+			return n == 2
+		})
+
+		// While the download is still stalled, ctrl.Recv() must process
+		// TypeKeys revocations immediately: revoke key2 while keeping key1.
+		cl2Done := make(chan error, 1)
+		go func() { cl2Done <- cl2.Wait() }()
+		if err := ctrl.Send(proto.Msg{
+			Type:           proto.TypeKeys,
+			AuthorizedKeys: []string{authKey1},
+		}); err != nil {
+			t.Fatalf("relay Send(TypeKeys): %v", err)
+		}
+		select {
+		case <-cl2Done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("revoked relayed SSH session stayed open while welcome download was stalled")
+		}
+
+		// cl1 is still open and busy; unblocking the stalled download must
+		// observe abort (!s.idle()) and defer the upgrade rather than re-execing.
+		close(dlRelease)
+		eventually(t, 5*time.Second, "aborted welcome upgrade did not settle", func() bool {
+			srv.mu.RLock()
+			defer srv.mu.RUnlock()
+			return !srv.upgrading && srv.quietWatch
+		})
+		if n := execCalls.Load(); n != 0 {
+			t.Fatalf("execSelf ran %d times while relayed session was active; want 0", n)
+		}
+		if got := pending(srv); got != "bbbb" {
+			t.Fatalf("pendingBuild = %q after abort, want %q", got, "bbbb")
+		}
+		if got := upgradeLeft(stateDir); got != "" {
+			t.Fatalf("upgrade.left = %q after abort, want empty", got)
+		}
+
+		// Closing the last active session lets the deferred upgrade complete.
+		_ = cl1.Close()
+		eventually(t, 5*time.Second, "deferred upgrade did not complete after session closed", func() bool {
+			srv.mu.RLock()
+			upgrading := srv.upgrading
+			srv.mu.RUnlock()
+			return execCalls.Load() == 1 && !upgrading
+		})
+		if got := pending(srv); got != "" {
+			t.Errorf("pendingBuild = %q after upgrade completed, want cleared", got)
+		}
+		if got := dlCalls.Load(); got != 2 {
+			t.Errorf("download calls = %d, want 2 (1 aborted + 1 after idle)", got)
+		}
+		if got := upgradeLeft(stateDir); got != "aaaa" {
+			t.Errorf("upgrade.left = %q after upgrade completed, want %q", got, "aaaa")
+		}
+
+		cancel()
+		_ = serverSess.Close()
+		_ = clientSess.Close()
+		select {
+		case <-hsDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("handshake did not exit after closing yamux session")
+		}
+		disarm(t, srv)
+	})
+
+	t.Run("cancelling daemon ctx aborts stalled download cleanly with zero leaked goroutines", func(t *testing.T) {
+		t.Setenv("TUNN_SYNC", "")
+
+		// Part 1: synctest bubble enforces zero leaked goroutines on return.
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			srv := newInnerServer(hostKey(t), "")
+			srv.ctx = ctx
+			srv.log = &lockedBuf{}
+
+			dlStarted := make(chan struct{})
+			dlErrCh := make(chan error, 1)
+			var execCalls atomic.Int32
+
+			cfg := Config{
+				CacheDir: t.TempDir(),
+				Server:   "tunn.sh",
+				hooks: &nodeHooks{
+					downloadClient: func(dctx context.Context, _ Config, _ string) error {
+						close(dlStarted)
+						<-dctx.Done()
+						dlErrCh <- dctx.Err()
+						return dctx.Err()
+					},
+					execSelf: func(string, []string, []string) error {
+						execCalls.Add(1)
+						return nil
+					},
+					reapChildren: func(time.Duration) {},
+				},
+			}
+
+			start := time.Now()
+			srv.upgradeOnWelcome(cfg, "bbbb")
+			if elapsed := time.Since(start); elapsed != 0 {
+				t.Fatalf("upgradeOnWelcome blocked for %v; want immediate return", elapsed)
+			}
+
+			<-dlStarted
+			cancel()
+			if err := <-dlErrCh; !errors.Is(err, context.Canceled) {
+				t.Fatalf("download ctx err = %v, want context.Canceled", err)
+			}
+			synctest.Wait()
+
+			srv.mu.RLock()
+			upgrading := srv.upgrading
+			retryPending := srv.upgradeRetryPending
+			quietWatch := srv.quietWatch
+			srv.mu.RUnlock()
+			if upgrading || retryPending || quietWatch {
+				t.Fatalf("state after ctx cancel: upgrading=%v retryPending=%v quietWatch=%v, want all false",
+					upgrading, retryPending, quietWatch)
+			}
+			if n := execCalls.Load(); n != 0 {
+				t.Fatalf("execSelf ran %d times after ctx cancel, want 0", n)
+			}
+		})
+
+		// Part 2: end-to-end handshake() with an unsynchronized bytes.Buffer as
+		// cfg.Log verifies syncLogWriter thread safety and ctx cancellation.
+		cacheDir, bin := eligibleCache(t)
+		dataDir := t.TempDir()
+		if err := prefs.Save(dataDir, prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: true}); err != nil {
+			t.Fatal(err)
+		}
+
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		clientSess, err := yamux.Client(c1, yamuxcfg.Config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clientSess.Close()
+		serverSess, err := yamux.Server(c2, yamuxcfg.Config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer serverSess.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		srv := newInnerServer(hostKey(t), "")
+		srv.ctx = ctx
+		srv.log = &lockedBuf{}
+
+		dlStarted := make(chan struct{})
+		dlErrCh := make(chan error, 1)
+		var execCalls atomic.Int32
+		var rawLog bytes.Buffer
+
+		cfg := Config{
+			Server:   "tunn.sh",
+			SSH:      []string{"ssh"},
+			CacheDir: cacheDir,
+			StateDir: t.TempDir(),
+			DataDir:  dataDir,
+			Log:      &rawLog,
+			hooks: &nodeHooks{
+				selfBuild: func() string { return "aaaa" },
+				execPath:  func() (string, error) { return bin, nil },
+				downloadClient: func(dctx context.Context, _ Config, _ string) error {
+					close(dlStarted)
+					<-dctx.Done()
+					dlErrCh <- dctx.Err()
+					return dctx.Err()
+				},
+				execSelf: func(string, []string, []string) error {
+					execCalls.Add(1)
+					return nil
+				},
+				reapChildren: func(time.Duration) {},
+			},
+		}
+
+		var connected bool
+		hsDone := make(chan error, 1)
+		go func() {
+			hsDone <- handshake(clientSess, cfg, srv, nil, &connected, false)
+		}()
+
+		ctrlSt, err := serverSess.AcceptStream()
+		if err != nil {
+			t.Fatalf("relay AcceptStream (ctrl): %v", err)
+		}
+		ctrl := proto.NewConn(ctrlSt)
+		if _, err := ctrl.Recv(); err != nil {
+			t.Fatalf("relay Recv(hello): %v", err)
+		}
+		if err := ctrl.Send(proto.Msg{
+			Type:  proto.TypeWelcome,
+			Room:  "r1",
+			Name:  "node1",
+			Build: "bbbb",
+		}); err != nil {
+			t.Fatalf("relay Send(welcome): %v", err)
+		}
+
+		select {
+		case <-dlStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("welcome upgrade never started its download")
+		}
+
+		cancel()
+		select {
+		case err := <-dlErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("download ctx err = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("stalled welcome download did not observe ctx cancellation")
+		}
+
+		eventually(t, 5*time.Second, "upgrade state did not clear after ctx cancel", func() bool {
+			srv.mu.RLock()
+			defer srv.mu.RUnlock()
+			return !srv.upgrading && !srv.upgradeRetryPending && !srv.quietWatch
+		})
+
+		_ = serverSess.Close()
+		_ = clientSess.Close()
+		select {
+		case <-hsDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("handshake did not exit after closing yamux session")
+		}
+		if n := execCalls.Load(); n != 0 {
+			t.Fatalf("execSelf ran %d times after ctx cancel, want 0", n)
+		}
+		if !strings.Contains(rawLog.String(), "connected to r1 as node1") {
+			t.Errorf("handshake log missing welcome line: %q", rawLog.String())
+		}
 	})
 }
