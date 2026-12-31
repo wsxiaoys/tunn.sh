@@ -1306,3 +1306,103 @@ func TestPeerRelayNotBannedDuringMinDwell(t *testing.T) {
 		}
 	})
 }
+
+// TestCarryoverSwapAcceptsDirectWANAfterInitialPTOBlackhole verifies that when
+// a direct-wan QUIC dial loses its first Initial packet (e.g. pre-pinhole NAT
+// drop or brief initial UDP blackhole) and succeeds after QUIC Initial PTO,
+// dialWinner reports the true QUIC RTT from ConnectionStats rather than the
+// PTO-inflated wall-clock dial duration, so carryoverSwap accepts the healthy
+// direct-wan path instead of falsely rejecting it against a faster-than-PTO
+// live relay.
+func TestCarryoverSwapAcceptsDirectWANAfterInitialPTOBlackhole(t *testing.T) {
+	t.Parallel()
+	// Live relay RTT ~60ms (slowConn 30ms one-way). A PTO-inflated wall-clock
+	// sample (>= 200ms) fails canCarryoverTo against 60ms, whereas the true
+	// direct-wan wire RTT (~20ms from 10ms one-way delay) easily passes.
+	cl, mgr := loopbackResumeClientDelayed(t, 30*time.Millisecond)
+	sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+	liveRTT, ok := cl.SampleRTT(sctx)
+	scancel()
+	if !ok {
+		t.Fatal("failed to sample initial relay RTT")
+	}
+
+	key := testHostKey(t)
+	sim := startSimV3(t, key, "tok-pto-carry", true, 10*time.Millisecond, 5*time.Second, func(c net.Conn) {
+		if err := mgr.Serve(c); err != nil {
+			_ = c.Close()
+		}
+	}, nil)
+
+	// Blackhole the entire first Initial flight (100ms, shorter than Initial PTO
+	// so only one flight is lost and handshakeLost stays below
+	// minHandshakeLossDegraded) so quic-go waits for Initial PTO (~200ms+) before
+	// retransmitting, matching a real pre-pinhole NAT drop.
+	rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var droppedFirst atomic.Int32
+	var blackholeUntil atomic.Int64
+	dpc := &dropPacketConn{
+		PacketConn: rawPC,
+		dropPktFn: func(_ int64, _ []byte, _ net.Addr) bool {
+			if until := blackholeUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+				droppedFirst.Add(1)
+				return true
+			}
+			return false
+		},
+	}
+	qt := &quic.Transport{Conn: dpc}
+	t.Cleanup(func() {
+		_ = qt.Close()
+		_ = rawPC.Close()
+	})
+
+	r := &runner{
+		cfg:         Config{Log: io.Discard, CarryoverSwapDelay: -1},
+		upgradeKick: make(chan struct{}, 1),
+		degradeWake: make(chan struct{}, 1),
+	}
+	r.setPathTier(pathRelay)
+	r.setRouteKind("relay")
+	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		return qt.Dial(ctx, addr, tlsCfg, qc)
+	}
+
+	pub := key.Public().(ed25519.PublicKey)
+	tlsx := pinTLSDirect(pub, "tok-pto-carry", link.DirectFlagResume)
+	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.Port}
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	dialStart := time.Now()
+	blackholeUntil.Store(dialStart.Add(100 * time.Millisecond).UnixNano())
+	w, err := r.dialWinner(dialCtx, cand, "direct-wan", "tok-pto-carry", tlsx, nil, false)
+	dialElapsed := time.Since(dialStart)
+	if err != nil {
+		t.Fatalf("dialWinner: %v", err)
+	}
+	if droppedFirst.Load() < 1 {
+		t.Fatalf("droppedFirst = %d, want >= 1", droppedFirst.Load())
+	}
+	if dialElapsed < 150*time.Millisecond {
+		t.Fatalf("dialElapsed = %v, want >= 150ms (Initial PTO retransmission must have occurred)", dialElapsed)
+	}
+	if w.rtt >= dialElapsed/2 {
+		t.Fatalf("w.rtt = %v looks PTO-inflated (dialElapsed=%v, liveRTT=%v); want true QUIC RTT from ConnectionStats", w.rtt, dialElapsed, liveRTT)
+	}
+
+	carry := make(chan *winner, 1)
+	carry <- w
+	close(carry)
+
+	swapCtx, swapCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer swapCancel()
+	r.carryoverSwap(swapCtx, cl, carry)
+
+	if got := r.currentTier(); got != pathDirect {
+		t.Fatalf("tier = %v, want pathDirect after initial-PTO carryover (w.rtt=%v, dialElapsed=%v, liveRTT=%v)", got, w.rtt, dialElapsed, liveRTT)
+	}
+}

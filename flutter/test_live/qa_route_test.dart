@@ -742,9 +742,9 @@ void main() {
         final baseProfile = qaBaseNetProfile(env.netProfile);
         final wanDelayMs = baseProfile == 'slow' ? 60 : 0;
         late int flowsBefore;
+        final observedRoutes = <String>[];
         var wanUnblocked = false;
         Future<void>? wanUnblockFuture;
-        final transportRoutes = <String>[];
         Future<void> unblockWanUdp() async {
           await qaPostFaultJson(env.faultCtrlUrl, '/wan_udp/clean');
           if (wanDelayMs > 0) {
@@ -770,13 +770,13 @@ void main() {
               '/wan_node/start',
             );
             final wanNodeName = wanInfo['node_name'] as String;
-            // Hold WAN UDP blackholed until libtunn pushes the winning relay
-            // transport status (onTransportRoute), then unblock immediately
-            // (with wanDelayMs impairment applied on slow). Waiting for the
-            // higher-level TerminalEvent(link) would stall until inner SSH +
-            // PTY + Shell finish (~2.6s on slow), outliving both
-            // DefaultCarryoverTimeout (2s) and the start of upgradeLoop's first
-            // probe so the mid-probe blackhole triggers a 30s upgrade backoff.
+            // Hold WAN UDP blackholed indefinitely until Relay TCP wins the
+            // initial Relay-First race, then unblock on the first relay link
+            // event (with wanDelayMs impairment applied on slow) so the
+            // post-unblock RTT (~2ms on clean, ~120ms on slow) comfortably
+            // beats the live relay under pathscore.ShouldSwitch
+            // (TierBonusDirectWAN -45ms, HysteresisMinGain 25ms) regardless of
+            // cold vs warm RelayPool startup timing.
             await qaPostFaultJson(env.faultCtrlUrl, '/wan_udp/clean');
             await qaPostFaultJson(
               env.faultCtrlUrl,
@@ -790,10 +790,12 @@ void main() {
             flowsBefore = qaUdpTotalFlows(udpBefore);
             return wanNodeName;
           },
-          onTransportRoute: (route) {
-            if (transportRoutes.isEmpty || transportRoutes.last != route.kind) {
-              transportRoutes.add(route.kind);
-            }
+          // Unblock WAN UDP as soon as Go's dial engine emits OnRoute("relay")
+          // (before SSH KEX/auth finishes), so Track B settles well inside
+          // DefaultCarryoverTimeout (2s) even on slow networks where SSH
+          // handshake + PTY startup exceeds 2s.
+          onStatusRoute: (route) {
+            observedRoutes.add(route.kind);
             if (!wanUnblocked && route.kind == TunnelRouteKind.relay) {
               wanUnblocked = true;
               wanUnblockFuture = unblockWanUdp().catchError((_) {});
@@ -808,20 +810,20 @@ void main() {
           body: (harness) async {
             final session = harness.session;
             final log = harness.log;
-            final linkRoutes = log.events
-                .where((e) => e.kind == 'link' && e.fields['route'] is String)
-                .map((e) => e.fields['route'] as String)
-                .toList();
-            final observedRoutes = transportRoutes.isNotEmpty
-                ? transportRoutes
-                : linkRoutes;
+            final linkRoutes = observedRoutes.isNotEmpty
+                ? observedRoutes
+                : log.events
+                      .where(
+                        (e) => e.kind == 'link' && e.fields['route'] is String,
+                      )
+                      .map((e) => e.fields['route'] as String)
+                      .toList();
             expect(
-              observedRoutes.isNotEmpty &&
-                  observedRoutes.first == TunnelRouteKind.relay,
+              linkRoutes.isNotEmpty && linkRoutes.first == TunnelRouteKind.relay,
               isTrue,
               reason:
                   'Relay-First race must land on relay first before WAN punch carryover '
-                  '(observed transport routes: $transportRoutes, link routes: $linkRoutes)',
+                  '(observed link routes: $linkRoutes)',
             );
 
             await qaEchoAndWait(
@@ -864,13 +866,13 @@ void main() {
 
             log.log(
               'summary',
-              '[relay-first-punch-carryover] initial=${observedRoutes.first} '
+              '[relay-first-punch-carryover] initial=${linkRoutes.first} '
                   'final=${session.tunnelRoute?.kind} wanFlows=$flowsBefore->$flowsAfter '
                   'disconnectCount=${harness.disconnectCount} '
                   'isCtrlDegraded=${session.isCtrlDegraded}',
               extra: {
                 'scenario': 'relay-first-punch-carryover',
-                'initial_route': observedRoutes.first,
+                'initial_route': linkRoutes.first,
                 'final_route': session.tunnelRoute?.kind,
                 'wan_flows_before': flowsBefore,
                 'wan_flows_after': flowsAfter,

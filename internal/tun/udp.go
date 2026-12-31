@@ -127,6 +127,13 @@ func copyPacketData(pkt *stack.PacketBuffer, dst []byte) int {
 	return off
 }
 
+type udpSession interface {
+	comparable
+	sendChan() chan udpOutboundPkt
+	touch()
+	removeOncePtr() *sync.Once
+}
+
 type directUDPSession struct {
 	key        directUDPKey
 	sendCh     chan udpOutboundPkt
@@ -138,9 +145,9 @@ type directUDPSession struct {
 	realToFake map[netip.AddrPort]netip.Addr
 }
 
-func (s *directUDPSession) touch() {
-	s.lastActive.Store(time.Now().UnixNano())
-}
+func (s *directUDPSession) touch()                        { s.lastActive.Store(time.Now().UnixNano()) }
+func (s *directUDPSession) sendChan() chan udpOutboundPkt { return s.sendCh }
+func (s *directUDPSession) removeOncePtr() *sync.Once     { return &s.removeOnce }
 
 type exitUDPSession struct {
 	key        exitUDPKey
@@ -157,9 +164,9 @@ type exitUDPSession struct {
 	realToFake        map[netip.AddrPort]netip.Addr
 }
 
-func (s *exitUDPSession) touch() {
-	s.lastActive.Store(time.Now().UnixNano())
-}
+func (s *exitUDPSession) touch()                        { s.lastActive.Store(time.Now().UnixNano()) }
+func (s *exitUDPSession) sendChan() chan udpOutboundPkt { return s.sendCh }
+func (s *exitUDPSession) removeOncePtr() *sync.Once     { return &s.removeOnce }
 
 func (s *exitUDPSession) recordOutbound(pkt udpOutboundPkt) {
 	s.fakeMu.Lock()
@@ -473,18 +480,12 @@ func (e *Engine) handleUDPPacket(id stack.TransportEndpointID, pkt *stack.Packet
 	return e.dispatchUDPDirect(srcIP, srcPort, outPkt)
 }
 
-func (e *Engine) dispatchUDPDirect(srcIP netip.Addr, srcPort uint16, pkt udpOutboundPkt) bool {
-	key := directUDPKey{
-		srcIP:   srcIP,
-		srcPort: srcPort,
-		isV6:    pkt.dstIP.Is6(),
-	}
-
+func dispatchUDPSession[K comparable, S udpSession](e *Engine, sessions map[K]S, key K, pkt udpOutboundPkt, newSess func(K) S, run func(*Engine, S)) bool {
 	e.udpMu.Lock()
-	if sess, ok := e.directUDPSessions[key]; ok {
+	if sess, ok := sessions[key]; ok {
 		dropped := false
 		select {
-		case sess.sendCh <- pkt:
+		case sess.sendChan() <- pkt:
 			sess.touch()
 		default:
 			dropped = true
@@ -515,43 +516,97 @@ func (e *Engine) dispatchUDPDirect(srcIP netip.Addr, srcPort uint16, pkt udpOutb
 		return false
 	}
 
-	sess := &directUDPSession{
-		key:        key,
-		sendCh:     make(chan udpOutboundPkt, udpSessionSendQueueSize),
-		fakeToReal: make(map[netip.Addr]netip.Addr),
-		realToFake: make(map[netip.AddrPort]netip.Addr),
-	}
+	sess := newSess(key)
 	sess.touch()
-	sess.sendCh <- pkt
-	e.directUDPSessions[key] = sess
+	sess.sendChan() <- pkt
+	sessions[key] = sess
 	e.udpMu.Unlock()
 
 	go func() {
 		defer e.wg.Done()
-		e.runDirectUDPSession(sess)
+		run(e, sess)
 	}()
 	return true
 }
 
-func (e *Engine) removeDirectUDPSession(sess *directUDPSession) {
-	sess.removeOnce.Do(func() {
+func removeUDPSession[K comparable, S udpSession](e *Engine, sessions map[K]S, key K, sess S) {
+	sess.removeOncePtr().Do(func() {
 		e.udpMu.Lock()
-		if e.directUDPSessions[sess.key] == sess {
-			delete(e.directUDPSessions, sess.key)
+		if sessions[key] == sess {
+			delete(sessions, key)
 		}
 		e.udpMu.Unlock()
 	})
 }
 
+func (e *Engine) runUDPSessionIO(sessCtx context.Context, sessCancel context.CancelFunc, sendCh <-chan udpOutboundPkt, lastActive *atomic.Int64, onCancel func(), sendFn func(udpOutboundPkt) bool, recvLoop func()) {
+	e.activeUDP.Add(1)
+	defer e.activeUDP.Add(-1)
+	e.totalUDP.Add(1)
+
+	stopCancel := context.AfterFunc(sessCtx, onCancel)
+	defer stopCancel()
+
+	idleTimeout := e.cfg.UDPIdleTimeout
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Client -> Remote
+	go func() {
+		defer wg.Done()
+		defer sessCancel()
+		timer := time.NewTimer(idleTimeout)
+		defer timer.Stop()
+
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case <-timer.C:
+				elapsed := time.Since(time.Unix(0, lastActive.Load()))
+				if elapsed >= idleTimeout {
+					return
+				}
+				timer.Reset(idleTimeout - elapsed)
+			case pkt := <-sendCh:
+				ok := sendFn(pkt)
+				pkt.release()
+				if !ok {
+					return
+				}
+			}
+		}
+	}()
+
+	// Remote -> Client
+	go func() {
+		defer wg.Done()
+		defer sessCancel()
+		recvLoop()
+	}()
+
+	wg.Wait()
+}
+
+func newDirectUDPSession(key directUDPKey) *directUDPSession {
+	return &directUDPSession{
+		key:        key,
+		sendCh:     make(chan udpOutboundPkt, udpSessionSendQueueSize),
+		fakeToReal: make(map[netip.Addr]netip.Addr),
+		realToFake: make(map[netip.AddrPort]netip.Addr),
+	}
+}
+
+func (e *Engine) dispatchUDPDirect(srcIP netip.Addr, srcPort uint16, pkt udpOutboundPkt) bool {
+	key := directUDPKey{srcIP: srcIP, srcPort: srcPort, isV6: pkt.dstIP.Is6()}
+	return dispatchUDPSession(e, e.directUDPSessions, key, pkt, newDirectUDPSession, (*Engine).runDirectUDPSession)
+}
+
 func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
-	counted := false
 	defer func() {
-		e.removeDirectUDPSession(sess)
+		removeUDPSession(e, e.directUDPSessions, sess.key, sess)
 		drainUDPSendCh(sess.sendCh)
 		<-e.udpSem
-		if counted {
-			e.activeUDP.Add(-1)
-		}
 	}()
 
 	network := "udp4"
@@ -575,49 +630,12 @@ func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
 	}
 	defer pc.Close()
 
-	e.activeUDP.Add(1)
-	e.totalUDP.Add(1)
-	counted = true
-
-	stopClose := context.AfterFunc(sessCtx, func() {
-		e.removeDirectUDPSession(sess)
+	e.runUDPSessionIO(sessCtx, sessCancel, sess.sendCh, &sess.lastActive, func() {
+		removeUDPSession(e, e.directUDPSessions, sess.key, sess)
 		_ = pc.Close()
-	})
-	defer stopClose()
-
-	idleTimeout := e.cfg.UDPIdleTimeout
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// Client -> Direct
-	go func() {
-		defer wg.Done()
-		defer sessCancel()
-		timer := time.NewTimer(idleTimeout)
-		defer timer.Stop()
-
-		for {
-			select {
-			case <-sessCtx.Done():
-				return
-			case <-timer.C:
-				elapsed := time.Since(time.Unix(0, sess.lastActive.Load()))
-				if elapsed >= idleTimeout {
-					return
-				}
-				timer.Reset(idleTimeout - elapsed)
-			case pkt := <-sess.sendCh:
-				if !e.sendDirectUDPPacket(sessCtx, sess, pc, idleTimeout, pkt) {
-					return
-				}
-			}
-		}
-	}()
-
-	// Direct -> Client
-	go func() {
-		defer wg.Done()
-		defer sessCancel()
+	}, func(pkt udpOutboundPkt) bool {
+		return e.sendDirectUDPPacket(sessCtx, sess, pc, pkt)
+	}, func() {
 		bp := udpCopyBufPool.Get().(*[]byte)
 		defer udpCopyBufPool.Put(bp)
 		buf := *bp
@@ -646,13 +664,10 @@ func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
 
 			_ = e.writeUDPReply(replyIP, replyPort, sess.key.srcIP, sess.key.srcPort, buf[:n])
 		}
-	}()
-
-	wg.Wait()
+	})
 }
 
-func (e *Engine) sendDirectUDPPacket(sessCtx context.Context, sess *directUDPSession, pc net.PacketConn, idleTimeout time.Duration, pkt udpOutboundPkt) bool {
-	defer pkt.release()
+func (e *Engine) sendDirectUDPPacket(sessCtx context.Context, sess *directUDPSession, pc net.PacketConn, pkt udpOutboundPkt) bool {
 	sess.touch()
 	dstIP := pkt.dstIP
 	if pkt.isFakeIP {
@@ -682,7 +697,7 @@ func (e *Engine) sendDirectUDPPacket(sessCtx context.Context, sess *directUDPSes
 	}
 
 	dstUDP := net.UDPAddrFromAddrPort(netip.AddrPortFrom(dstIP, pkt.dstPort))
-	_ = pc.SetWriteDeadline(time.Now().Add(idleTimeout))
+	_ = pc.SetWriteDeadline(time.Now().Add(e.cfg.UDPIdleTimeout))
 	if _, err := pc.WriteTo(pkt.payload, dstUDP); err != nil {
 		// Oversized UDP datagrams (e.g. QUIC DPLPMTUD probes exceeding
 		// physical WAN MTU when local utun MTU is 4064) trigger
@@ -695,48 +710,8 @@ func (e *Engine) sendDirectUDPPacket(sessCtx context.Context, sess *directUDPSes
 	return true
 }
 
-func (e *Engine) dispatchUDPExit(srcIP netip.Addr, srcPort uint16, pkt udpOutboundPkt) bool {
-	key := exitUDPKey{
-		srcIP:   srcIP,
-		srcPort: srcPort,
-	}
-
-	e.udpMu.Lock()
-	if sess, ok := e.exitUDPSessions[key]; ok {
-		dropped := false
-		select {
-		case sess.sendCh <- pkt:
-			sess.touch()
-		default:
-			dropped = true
-		}
-		e.udpMu.Unlock()
-		if dropped {
-			pkt.release()
-		}
-		return true
-	}
-
-	select {
-	case e.udpSem <- struct{}{}:
-	default:
-		e.udpMu.Unlock()
-		pkt.release()
-		e.logfRateLimited(&e.lastUDPLimitLogNS, limitLogInterval, "udp session limit (%d) reached; dropping %s:%d", e.cfg.MaxInFlightUDP, pkt.dstIP, pkt.dstPort)
-		// Return true to consume/drop the packet silently so gVisor does not
-		// synthesize an ICMP port-unreachable (which surfaces as ECONNREFUSED on
-		// the client's connected UDP endpoint).
-		return true
-	}
-
-	if !e.tryAddWorker() {
-		<-e.udpSem
-		e.udpMu.Unlock()
-		pkt.release()
-		return false
-	}
-
-	sess := &exitUDPSession{
+func newExitUDPSession(key exitUDPKey) *exitUDPSession {
+	return &exitUDPSession{
 		key:               key,
 		sendCh:            make(chan udpOutboundPkt, udpSessionSendQueueSize),
 		domainToFake:      make(map[string]netip.Addr),
@@ -746,43 +721,20 @@ func (e *Engine) dispatchUDPExit(srcIP netip.Addr, srcPort uint16, pkt udpOutbou
 		realSent:          make(map[netip.AddrPort]struct{}),
 		realToFake:        make(map[netip.AddrPort]netip.Addr),
 	}
-	sess.touch()
-	sess.sendCh <- pkt
-	e.exitUDPSessions[key] = sess
-	e.udpMu.Unlock()
-
-	go func() {
-		defer e.wg.Done()
-		e.runExitUDPSession(sess)
-	}()
-	return true
 }
 
-func (e *Engine) removeExitUDPSession(sess *exitUDPSession) {
-	sess.removeOnce.Do(func() {
-		e.udpMu.Lock()
-		if e.exitUDPSessions[sess.key] == sess {
-			delete(e.exitUDPSessions, sess.key)
-		}
-		e.udpMu.Unlock()
-	})
+func (e *Engine) dispatchUDPExit(srcIP netip.Addr, srcPort uint16, pkt udpOutboundPkt) bool {
+	key := exitUDPKey{srcIP: srcIP, srcPort: srcPort}
+	return dispatchUDPSession(e, e.exitUDPSessions, key, pkt, newExitUDPSession, (*Engine).runExitUDPSession)
 }
 
 func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
-	counted := false
 	semReleased := false
-	releaseSem := func() {
-		if !semReleased {
-			semReleased = true
-			<-e.udpSem
-		}
-	}
 	defer func() {
-		e.removeExitUDPSession(sess)
+		removeUDPSession(e, e.exitUDPSessions, sess.key, sess)
 		drainUDPSendCh(sess.sendCh)
-		releaseSem()
-		if counted {
-			e.activeUDP.Add(-1)
+		if !semReleased {
+			<-e.udpSem
 		}
 	}()
 
@@ -795,8 +747,9 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 			// Exit node was cleared between exitActive() and OpenUDP().
 			// Remove the exit session and release the semaphore slot before
 			// re-dispatching any queued real-IP datagrams directly.
-			e.removeExitUDPSession(sess)
-			releaseSem()
+			removeUDPSession(e, e.exitUDPSessions, sess.key, sess)
+			semReleased = true
+			<-e.udpSem
 			for {
 				select {
 				case pkt := <-sess.sendCh:
@@ -817,49 +770,12 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 	}
 	defer udpSess.Close()
 
-	e.activeUDP.Add(1)
-	e.totalUDP.Add(1)
-	counted = true
-
-	stopClose := context.AfterFunc(sessCtx, func() {
-		e.removeExitUDPSession(sess)
+	e.runUDPSessionIO(sessCtx, sessCancel, sess.sendCh, &sess.lastActive, func() {
+		removeUDPSession(e, e.exitUDPSessions, sess.key, sess)
 		_ = udpSess.Close()
-	})
-	defer stopClose()
-
-	idleTimeout := e.cfg.UDPIdleTimeout
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// Client -> Exit
-	go func() {
-		defer wg.Done()
-		defer sessCancel()
-		timer := time.NewTimer(idleTimeout)
-		defer timer.Stop()
-
-		for {
-			select {
-			case <-sessCtx.Done():
-				return
-			case <-timer.C:
-				elapsed := time.Since(time.Unix(0, sess.lastActive.Load()))
-				if elapsed >= idleTimeout {
-					return
-				}
-				timer.Reset(idleTimeout - elapsed)
-			case pkt := <-sess.sendCh:
-				if !e.sendExitUDPPacket(sess, udpSess, pkt) {
-					return
-				}
-			}
-		}
-	}()
-
-	// Exit -> Client
-	go func() {
-		defer wg.Done()
-		defer sessCancel()
+	}, func(pkt udpOutboundPkt) bool {
+		return e.sendExitUDPPacket(sess, udpSess, pkt)
+	}, func() {
 		for {
 			srcTarget, payload, err := udpSess.Receive(sessCtx)
 			if err != nil {
@@ -872,13 +788,10 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 			}
 			_ = e.writeUDPReply(replyIP, replyPort, sess.key.srcIP, sess.key.srcPort, payload)
 		}
-	}()
-
-	wg.Wait()
+	})
 }
 
 func (e *Engine) sendExitUDPPacket(sess *exitUDPSession, udpSess exit.ExitUDPSession, pkt udpOutboundPkt) bool {
-	defer pkt.release()
 	sess.touch()
 	targetAddr, err := exit.TargetAddrFromHostPort(pkt.target, pkt.dstPort)
 	if err != nil {

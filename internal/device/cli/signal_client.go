@@ -387,11 +387,14 @@ func (c signalClient) retire(relay string, before time.Time) {
 		return
 	}
 	sock := c.socketPath(relay)
-	fi, err := os.Stat(sock)
-	if err != nil {
-		return
+	if !before.IsZero() {
+		fi, err := os.Stat(sock)
+		if err != nil || !fi.ModTime().Before(before) {
+			return
+		}
 	}
-	if !before.IsZero() && !fi.ModTime().Before(before) {
+	origID, err := statSocketIdentity(sock)
+	if err != nil {
 		return
 	}
 	raw, err := signalPayload(signalRetireReq{Before: before})
@@ -418,18 +421,32 @@ func (c signalClient) retire(relay string, before time.Time) {
 	// Wait until the retired standalone proxy has actually closed its listener
 	// or been replaced by a fresh socket, so the next request cannot race back
 	// onto the dying proxy.
+	waitForSocketRetired(ctx, sock, origID)
+}
+
+func waitForSocketRetired(ctx context.Context, sock string, origID socketIdentity) {
+	retired := func() bool {
+		if origID.valid() {
+			curID, err := statSocketIdentity(sock)
+			if err != nil || !origID.same(curID) {
+				return true
+			}
+		}
+		return !signalDialable(sock)
+	}
+	if retired() {
+		return
+	}
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
 	for {
-		cur, err := os.Stat(sock)
-		if err != nil || !os.SameFile(fi, cur) {
-			return
-		}
-		if !signalDialable(sock) {
-			return
-		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(2 * time.Millisecond):
+		case <-ticker.C:
+			if retired() {
+				return
+			}
 		}
 	}
 }

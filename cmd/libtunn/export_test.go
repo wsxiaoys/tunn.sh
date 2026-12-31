@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -296,19 +298,32 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 	}
 }
 
-// startTestSSHExecServer starts a local SSH server on 127.0.0.1:0 that accepts
-// any client auth and delegates "exec" requests on session channels to onExec.
-// Returning true from onExec closes the session channel; false continues reading
-// requests on it.
-func startTestSSHExecServer(t *testing.T, hostSigner ssh.Signer, onExec func(cmd string, ch ssh.Channel, req *ssh.Request) bool) string {
+// startTestSSHExecServer starts a local SSH server on 127.0.0.1:0 that
+// delegates "exec" requests on session channels to onExec. When wantClientPub
+// is nil, any client auth is accepted; otherwise only user "tunn" presenting
+// wantClientPub is allowed. Returning true from onExec closes the session
+// channel; false continues reading requests on it.
+func startTestSSHExecServer(t *testing.T, hostSigner ssh.Signer, wantClientPub ssh.PublicKey, onExec func(cmd string, ch ssh.Channel, req *ssh.Request) bool) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg := &ssh.ServerConfig{NoClientAuth: wantClientPub == nil}
+	if wantClientPub != nil {
+		wantWire := wantClientPub.Marshal()
+		srvCfg.PublicKeyCallback = func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if conn.User() != "tunn" {
+				return nil, fmt.Errorf("unexpected user %q", conn.User())
+			}
+			if key.Type() != wantClientPub.Type() || !bytes.Equal(key.Marshal(), wantWire) {
+				return nil, fmt.Errorf("unexpected client key %s", ssh.FingerprintSHA256(key))
+			}
+			return &ssh.Permissions{}, nil
+		}
+	}
 	srvCfg.AddHostKey(hostSigner)
 
 	go func() {
@@ -342,7 +357,10 @@ func startTestSSHExecServer(t *testing.T, hostSigner ssh.Signer, onExec func(cmd
 								continue
 							}
 							var p struct{ Command string }
-							_ = ssh.Unmarshal(r.Payload, &p)
+							if err := ssh.Unmarshal(r.Payload, &p); err != nil {
+								_ = r.Reply(false, nil)
+								return
+							}
 							if onExec(p.Command, ch, r) {
 								return
 							}
@@ -370,7 +388,7 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 	_, wrongHostKey := testKeyPEM(t)
 	callerKeyPEM, _ := testKeyPEM(t)
 
-	addr := startTestSSHExecServer(t, hostSigner, func(cmd string, ch ssh.Channel, r *ssh.Request) bool {
+	addr := startTestSSHExecServer(t, hostSigner, nil, func(cmd string, ch ssh.Channel, r *ssh.Request) bool {
 		if cmd != "info --json" {
 			_ = r.Reply(false, nil)
 			return false
@@ -431,7 +449,7 @@ func TestRelayExec(t *testing.T) {
 		t.Fatalf("bad key relayExec = %v, want ok:false with error", got)
 	}
 
-	addr := startTestSSHExecServer(t, hostSigner, func(cmd string, ch ssh.Channel, r *ssh.Request) bool {
+	addr := startTestSSHExecServer(t, hostSigner, nil, func(cmd string, ch ssh.Channel, r *ssh.Request) bool {
 		_ = r.Reply(true, nil)
 		if strings.HasPrefix(cmd, "push register ") {
 			_, _ = ch.Write([]byte("registered\n"))

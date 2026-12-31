@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/linktest"
@@ -1313,6 +1314,666 @@ func TestRelayExecSetupTimeoutDropsStalledConnAndRetries(t *testing.T) {
 			}
 		})
 	}
+}
+
+type blackholeWriteConn struct {
+	net.Conn
+	block   atomic.Bool
+	blocked chan struct{}
+	once    sync.Once
+	release chan struct{}
+	relOnce sync.Once
+}
+
+func (c *blackholeWriteConn) Write(p []byte) (int, error) {
+	if c.block.Load() {
+		c.once.Do(func() { close(c.blocked) })
+		<-c.release
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blackholeWriteConn) Close() error {
+	c.relOnce.Do(func() { close(c.release) })
+	return c.Conn.Close()
+}
+
+// TestRelayExecStartTimeoutBlackholeWithActiveSiblingDoesNotStall proves that
+// when startPooledCmd hits watchSetupTimeout on a blackholed pooled connection
+// kept open by an active sibling stream (activeRefs > 0, ctx.Err() == nil),
+// relayExecWithHostKey closes sess asynchronously instead of stalling
+// synchronously on sess.Close(), retires the stalled connection without
+// dropping the sibling stream, and retries cleanly on a fresh connection.
+func TestRelayExecStartTimeoutBlackholeWithActiveSiblingDoesNotStall(t *testing.T) {
+	t.Parallel()
+
+	var conn1 atomic.Pointer[blackholeWriteConn]
+	var dialCount atomic.Int32
+	testDone := t.Context().Done()
+
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		echoDirectTCPIP: true,
+		onExec: func(n int32, _ string, ch ssh.Channel, r *ssh.Request) {
+			if n == 1 {
+				if bw := conn1.Load(); bw != nil {
+					bw.block.Store(true)
+				}
+				<-testDone
+				return
+			}
+			_ = r.Reply(true, nil)
+			_, _ = ch.Write([]byte(`{"ok":true}` + "\n"))
+			writeExitStatus0(ch)
+		},
+	})
+
+	pool := newTestPoolWith(t, func(p *RelayPool) { p.watchSetupTimeout = 100 * time.Millisecond })
+	cfg := srv.cfg(t, pool)
+	cfg.dialTCP = func(ctx context.Context, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		if dialCount.Add(1) == 1 {
+			bw := &blackholeWriteConn{
+				Conn:    c,
+				blocked: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			t.Cleanup(func() { bw.relOnce.Do(func() { close(bw.release) }) })
+			conn1.Store(bw)
+			return bw, nil
+		}
+		return c, nil
+	}
+	key := relayPoolKey(cfg)
+
+	stream, err := NewRelayClient(cfg).DialRelay(t.Context())
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	defer stream.Close()
+	assertStreamEcho(t, stream, "sibling-before\n")
+
+	initialRC := pool.cached(key)
+	if initialRC == nil || srv.connNum.Load() != 1 {
+		t.Fatalf("initial state = (rc=%p, conns=%d), want non-nil + 1", initialRC, srv.connNum.Load())
+	}
+
+	type execRes struct {
+		out []byte
+		err error
+	}
+	resCh := make(chan execRes, 1)
+	go func() {
+		out, _, err := RoomInfoWithHostKey(t.Context(), cfg)
+		resCh <- execRes{out: out, err: err}
+	}()
+
+	res := waitChan(t, resCh, 3*time.Second, "RoomInfoWithHostKey retry past blackholed sess.Close")
+	if res.err != nil || strings.TrimSpace(string(res.out)) != `{"ok":true}` {
+		t.Fatalf("RoomInfoWithHostKey = (%q, %v), want ok", res.out, res.err)
+	}
+	if got := srv.connNum.Load(); got != 2 {
+		t.Fatalf("connections = %d, want 2", got)
+	}
+	if afterRC := pool.cached(key); afterRC == nil || afterRC == initialRC {
+		t.Fatalf("pool.cached(key) = %p, want fresh connection != %p", afterRC, initialRC)
+	}
+
+	bw := conn1.Load()
+	if bw == nil {
+		t.Fatal("expected blackholeWriteConn on conn 1")
+	}
+	waitClosed(t, bw.blocked, 2*time.Second, "async sess.Close hitting blocked Write on conn 1")
+
+	retired, refs, closed := rcState(initialRC)
+	if !retired || refs != 1 || closed {
+		t.Fatalf("initialRC state = (retired=%v, activeRefs=%d, closed=%v), want (true, 1, false)", retired, refs, closed)
+	}
+
+	if err := stream.Close(); err != nil {
+		t.Fatalf("stream.Close: %v", err)
+	}
+	if _, refs, closed := rcState(initialRC); refs != 0 || !closed {
+		t.Fatalf("after stream.Close, initialRC state = (activeRefs=%d, closed=%v), want (0, true)", refs, closed)
+	}
+}
+
+func wrapFirstConnBlackhole(t *testing.T, cfg *RelayClientConfig) *atomic.Pointer[blackholeWriteConn] {
+	t.Helper()
+	var conn1 atomic.Pointer[blackholeWriteConn]
+	var dialCount atomic.Int32
+	cfg.dialTCP = func(ctx context.Context, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		if dialCount.Add(1) == 1 {
+			bw := &blackholeWriteConn{
+				Conn:    c,
+				blocked: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			t.Cleanup(func() { bw.relOnce.Do(func() { close(bw.release) }) })
+			conn1.Store(bw)
+			return bw, nil
+		}
+		return c, nil
+	}
+	return &conn1
+}
+
+type blockingTestCloser struct {
+	started chan struct{}
+	start1  sync.Once
+	release <-chan struct{}
+}
+
+func (c *blockingTestCloser) Close() error {
+	c.start1.Do(func() { close(c.started) })
+	<-c.release
+	return nil
+}
+
+// TestRelaySignalMuxBlackholeStallResetAndClose proves that relaySignalMux.stall,
+// RelayPool.Reset, and RelayPool.Close complete promptly instead of deadlocking
+// on synchronous m.sess.Close() when the underlying socket write is blackholed.
+func TestRelaySignalMuxBlackholeStallResetAndClose(t *testing.T) {
+	t.Parallel()
+
+	startSignalRelay := func(t *testing.T) *testSSHRelay {
+		t.Helper()
+		return startTestSSHRelay(t, testSSHRelayOpts{
+			echoDirectTCPIP: true,
+			onExec: func(n int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+				if cmd != "signal" {
+					_ = r.Reply(false, nil)
+					_ = ch.Close()
+					return
+				}
+				_ = r.Reply(true, nil)
+				serveSignalLoop(ch, func(req proto.SignalReq, write func(proto.SignalResp)) bool {
+					switch req.Op {
+					case proto.SignalOpPing:
+						write(signalRespOK(req.ID, false, nil))
+					case proto.SignalOpResolve:
+						name := "warm"
+						if n > 1 {
+							name = "fresh"
+						}
+						write(signalRespOK(req.ID, false, proto.ResolveInfo{Name: name, Candidates: []link.Candidate{}}))
+					}
+					return true
+				})
+			},
+		})
+	}
+
+	t.Run("stall_completes_and_retires_with_active_sibling", func(t *testing.T) {
+		t.Parallel()
+		srv := startSignalRelay(t)
+		pool := newTestPool(t)
+		cfg := srv.cfg(t, pool)
+		conn1 := wrapFirstConnBlackhole(t, &cfg)
+		key := relayPoolKey(cfg)
+		c := NewRelayClient(cfg)
+
+		stream, err := c.DialRelay(t.Context())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer stream.Close()
+		assertStreamEcho(t, stream, "sibling-before\n")
+
+		info1, err := c.Resolve(t.Context())
+		if err != nil || info1.Name != "warm" {
+			t.Fatalf("Resolve #1 = (%+v, %v), want warm", info1, err)
+		}
+
+		initialRC := pool.cached(key)
+		if initialRC == nil {
+			t.Fatal("expected cached relayConn")
+		}
+		initialRC.mu.Lock()
+		mux := initialRC.mux
+		initialRC.mu.Unlock()
+		if mux == nil {
+			t.Fatal("expected active signal mux on initialRC")
+		}
+
+		bw := conn1.Load()
+		if bw == nil {
+			t.Fatal("expected blackholeWriteConn on conn 1")
+		}
+		bw.block.Store(true)
+
+		stallDone := make(chan struct{})
+		go func() {
+			mux.stall(errRelayConnStalled)
+			close(stallDone)
+		}()
+
+		waitClosed(t, stallDone, 2*time.Second, "relaySignalMux.stall over blackholed socket")
+		waitClosed(t, bw.blocked, 2*time.Second, "async signalMux sess.Close hitting blocked Write")
+
+		retired, refs, closed := rcState(initialRC)
+		if !retired || refs != 1 || closed {
+			t.Fatalf("initialRC state = (retired=%v, activeRefs=%d, closed=%v), want (true, 1, false)", retired, refs, closed)
+		}
+		if got := pool.cached(key); got != nil {
+			t.Fatalf("pool.cached(key) = %p after stall, want nil", got)
+		}
+
+		info2, err := c.Resolve(t.Context())
+		if err != nil || info2.Name != "fresh" {
+			t.Fatalf("Resolve #2 = (%+v, %v), want fresh", info2, err)
+		}
+		if got := srv.connNum.Load(); got != 2 {
+			t.Fatalf("connNum = %d, want 2", got)
+		}
+
+		if err := stream.Close(); err != nil {
+			t.Fatalf("stream.Close: %v", err)
+		}
+		if _, refs, closed := rcState(initialRC); refs != 0 || !closed {
+			t.Fatalf("after stream.Close, initialRC state = (activeRefs=%d, closed=%v), want (0, true)", refs, closed)
+		}
+	})
+
+	t.Run("reset_completes_with_active_mux_on_blackholed_socket", func(t *testing.T) {
+		t.Parallel()
+		srv := startSignalRelay(t)
+		pool := newTestPool(t)
+		cfg := srv.cfg(t, pool)
+		conn1 := wrapFirstConnBlackhole(t, &cfg)
+		key := relayPoolKey(cfg)
+		c := NewRelayClient(cfg)
+
+		info, err := c.Resolve(t.Context())
+		if err != nil || info.Name != "warm" {
+			t.Fatalf("Resolve = (%+v, %v), want warm", info, err)
+		}
+		initialRC := pool.cached(key)
+		if initialRC == nil {
+			t.Fatal("expected cached relayConn")
+		}
+		bw := conn1.Load()
+		if bw == nil {
+			t.Fatal("expected blackholeWriteConn on conn 1")
+		}
+		bw.block.Store(true)
+
+		resetDone := make(chan struct{})
+		go func() {
+			pool.Reset()
+			close(resetDone)
+		}()
+		waitClosed(t, resetDone, 2*time.Second, "RelayPool.Reset with blackholed signalMux")
+
+		if got := pool.cached(key); got != nil {
+			t.Fatalf("pool.cached(key) = %p after Reset, want nil", got)
+		}
+		if _, refs, closed := rcState(initialRC); refs != 0 || !closed {
+			t.Fatalf("initialRC state after Reset = (activeRefs=%d, closed=%v), want (0, true)", refs, closed)
+		}
+	})
+
+	t.Run("close_completes_with_active_mux_on_blackholed_socket", func(t *testing.T) {
+		t.Parallel()
+		srv := startSignalRelay(t)
+		pool := newTestPool(t)
+		cfg := srv.cfg(t, pool)
+		conn1 := wrapFirstConnBlackhole(t, &cfg)
+		key := relayPoolKey(cfg)
+		c := NewRelayClient(cfg)
+
+		info, err := c.Resolve(t.Context())
+		if err != nil || info.Name != "warm" {
+			t.Fatalf("Resolve = (%+v, %v), want warm", info, err)
+		}
+		initialRC := pool.cached(key)
+		if initialRC == nil {
+			t.Fatal("expected cached relayConn")
+		}
+		bw := conn1.Load()
+		if bw == nil {
+			t.Fatal("expected blackholeWriteConn on conn 1")
+		}
+		bw.block.Store(true)
+
+		closeDone := make(chan struct{})
+		go func() {
+			pool.Close()
+			close(closeDone)
+		}()
+		waitClosed(t, closeDone, 2*time.Second, "RelayPool.Close with blackholed signalMux")
+
+		if _, refs, closed := rcState(initialRC); refs != 0 || !closed {
+			t.Fatalf("initialRC state after Close = (activeRefs=%d, closed=%v), want (0, true)", refs, closed)
+		}
+	})
+}
+
+// TestDialDiagBlackholeSetupTimeoutAndClose proves that DialDiag setup timeout
+// and sessionDiag.Close complete promptly and release the pooled relayConn when
+// the underlying socket write is blackholed.
+func TestDialDiagBlackholeSetupTimeoutAndClose(t *testing.T) {
+	t.Parallel()
+
+	t.Run("setup_timeout_retires_releases_and_retries_past_blackholed_sess_close", func(t *testing.T) {
+		t.Parallel()
+		var conn1 *atomic.Pointer[blackholeWriteConn]
+		testDone := t.Context().Done()
+
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			echoDirectTCPIP: true,
+			onExec: func(n int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+				if !strings.HasPrefix(cmd, "diag ") {
+					_ = r.Reply(false, nil)
+					_ = ch.Close()
+					return
+				}
+				if n == 1 {
+					if bw := conn1.Load(); bw != nil {
+						bw.block.Store(true)
+					}
+					<-testDone
+					return
+				}
+				_ = r.Reply(true, nil)
+				_, _ = ch.Write([]byte("diag-ok\n"))
+				<-testDone
+			},
+		})
+
+		pool := newTestPoolWith(t, func(p *RelayPool) { p.setupTimeout = 100 * time.Millisecond })
+		cfg := srv.cfg(t, pool)
+		conn1 = wrapFirstConnBlackhole(t, &cfg)
+		key := relayPoolKey(cfg)
+		c := NewRelayClient(cfg)
+
+		stream, err := c.DialRelay(t.Context())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer stream.Close()
+		assertStreamEcho(t, stream, "sibling-before\n")
+
+		initialRC := pool.cached(key)
+		if initialRC == nil || srv.connNum.Load() != 1 {
+			t.Fatalf("initial state = (rc=%p, conns=%d), want non-nil + 1", initialRC, srv.connNum.Load())
+		}
+
+		type diagRes struct {
+			s   diag.Stream
+			err error
+		}
+		resCh := make(chan diagRes, 1)
+		go func() {
+			s, err := c.DialDiag(t.Context())
+			resCh <- diagRes{s: s, err: err}
+		}()
+
+		res := waitChan(t, resCh, 3*time.Second, "DialDiag retry past blackholed sess.Close")
+		if res.err != nil {
+			t.Fatalf("DialDiag: %v", res.err)
+		}
+		defer res.s.Close()
+
+		if got := srv.connNum.Load(); got != 2 {
+			t.Fatalf("connections = %d, want 2", got)
+		}
+		if afterRC := pool.cached(key); afterRC == nil || afterRC == initialRC {
+			t.Fatalf("pool.cached(key) = %p, want fresh connection != %p", afterRC, initialRC)
+		}
+
+		bw := conn1.Load()
+		if bw == nil {
+			t.Fatal("expected blackholeWriteConn on conn 1")
+		}
+		waitClosed(t, bw.blocked, 2*time.Second, "async DialDiag sess.Close hitting blocked Write")
+
+		retired, refs, closed := rcState(initialRC)
+		if !retired || refs != 1 || closed {
+			t.Fatalf("initialRC state = (retired=%v, activeRefs=%d, closed=%v), want (true, 1, false)", retired, refs, closed)
+		}
+
+		buf := make([]byte, len("diag-ok\n"))
+		if _, err := io.ReadFull(res.s, buf); err != nil || string(buf) != "diag-ok\n" {
+			t.Fatalf("diag read = (%q, %v), want diag-ok\n", buf, err)
+		}
+
+		if err := stream.Close(); err != nil {
+			t.Fatalf("stream.Close: %v", err)
+		}
+		if _, refs, closed := rcState(initialRC); refs != 0 || !closed {
+			t.Fatalf("after stream.Close, initialRC state = (activeRefs=%d, closed=%v), want (0, true)", refs, closed)
+		}
+	})
+
+	t.Run("session_diag_close_releases_conn_past_blackholed_write", func(t *testing.T) {
+		t.Parallel()
+		testDone := t.Context().Done()
+
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			echoDirectTCPIP: true,
+			onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+				if !strings.HasPrefix(cmd, "diag ") {
+					_ = r.Reply(false, nil)
+					_ = ch.Close()
+					return
+				}
+				_ = r.Reply(true, nil)
+				<-testDone
+			},
+		})
+
+		pool := newTestPool(t)
+		cfg := srv.cfg(t, pool)
+		conn1 := wrapFirstConnBlackhole(t, &cfg)
+		key := relayPoolKey(cfg)
+		c := NewRelayClient(cfg)
+
+		stream, err := c.DialRelay(t.Context())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer stream.Close()
+
+		diagStream, err := c.DialDiag(t.Context())
+		if err != nil {
+			t.Fatalf("DialDiag: %v", err)
+		}
+		initialRC := pool.cached(key)
+		if initialRC == nil {
+			t.Fatal("expected cached relayConn")
+		}
+		if _, refs, closed := rcState(initialRC); refs != 2 || closed {
+			t.Fatalf("before Close, initialRC state = (activeRefs=%d, closed=%v), want (2, false)", refs, closed)
+		}
+
+		bw := conn1.Load()
+		if bw == nil {
+			t.Fatal("expected blackholeWriteConn on conn 1")
+		}
+		bw.block.Store(true)
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- diagStream.Close()
+		}()
+		if err := waitChan(t, closeErrCh, 2*time.Second, "sessionDiag.Close over blackholed socket"); err != nil {
+			t.Fatalf("sessionDiag.Close: %v", err)
+		}
+		waitClosed(t, bw.blocked, 2*time.Second, "async sessionDiag sess.Close hitting blocked Write")
+
+		if retired, refs, closed := rcState(initialRC); retired || refs != 1 || closed {
+			t.Fatalf("after diag Close, initialRC state = (retired=%v, activeRefs=%d, closed=%v), want (false, 1, false)", retired, refs, closed)
+		}
+		// Second Close must be idempotent and non-blocking.
+		if err := diagStream.Close(); err != nil {
+			t.Fatalf("second sessionDiag.Close: %v", err)
+		}
+		if _, refs, _ := rcState(initialRC); refs != 1 {
+			t.Fatalf("after second diag Close, activeRefs = %d, want 1", refs)
+		}
+
+		pool.Reset()
+		if err := stream.Close(); err != nil {
+			t.Fatalf("stream.Close: %v", err)
+		}
+		if _, refs, closed := rcState(initialRC); refs != 0 || !closed {
+			t.Fatalf("after stream.Close, initialRC state = (activeRefs=%d, closed=%v), want (0, true)", refs, closed)
+		}
+	})
+
+	t.Run("session_diag_close_sole_retired_ref_closes_blackholed_conn", func(t *testing.T) {
+		t.Parallel()
+		testDone := t.Context().Done()
+
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+				if !strings.HasPrefix(cmd, "diag ") {
+					_ = r.Reply(false, nil)
+					_ = ch.Close()
+					return
+				}
+				_ = r.Reply(true, nil)
+				<-testDone
+			},
+		})
+
+		pool := newTestPool(t)
+		cfg := srv.cfg(t, pool)
+		conn1 := wrapFirstConnBlackhole(t, &cfg)
+		key := relayPoolKey(cfg)
+		c := NewRelayClient(cfg)
+
+		diagStream, err := c.DialDiag(t.Context())
+		if err != nil {
+			t.Fatalf("DialDiag: %v", err)
+		}
+		initialRC := pool.cached(key)
+		if initialRC == nil {
+			t.Fatal("expected cached relayConn")
+		}
+		pool.Reset()
+		if retired, refs, closed := rcState(initialRC); !retired || refs != 1 || closed {
+			t.Fatalf("after Reset, initialRC state = (retired=%v, activeRefs=%d, closed=%v), want (true, 1, false)", retired, refs, closed)
+		}
+
+		bw := conn1.Load()
+		if bw == nil {
+			t.Fatal("expected blackholeWriteConn on conn 1")
+		}
+		bw.block.Store(true)
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- diagStream.Close()
+		}()
+		if err := waitChan(t, closeErrCh, 2*time.Second, "sessionDiag.Close retiring sole ref on blackholed socket"); err != nil {
+			t.Fatalf("sessionDiag.Close: %v", err)
+		}
+		if retired, refs, closed := rcState(initialRC); !retired || refs != 0 || !closed {
+			t.Fatalf("after sole diag Close, initialRC state = (retired=%v, activeRefs=%d, closed=%v), want (true, 0, true)", retired, refs, closed)
+		}
+	})
+}
+
+// TestPooledWatchSetupAndRelayExecBlackholeCloseDoesNotStall proves that
+// pooledWatchSetups cancelled-ctx race branch and relayExecWithHostKeys
+// completion branch close their closer/session asynchronously without stalling
+// the caller on a blackholed socket.
+func TestPooledWatchSetupAndRelayExecBlackholeCloseDoesNotStall(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pooled_watch_setup_cancelled_race_closes_async", func(t *testing.T) {
+		t.Parallel()
+		pool := newTestPool(t)
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		for range 20 {
+			ctx, cancel := context.WithCancel(t.Context())
+			cl := &blockingTestCloser{started: make(chan struct{}), release: release}
+			done := make(chan error, 1)
+			go func() {
+				_, err := pooledWatchSetup(ctx, pool, nil, func() (*blockingTestCloser, error) {
+					cancel()
+					return cl, nil
+				})
+				done <- err
+			}()
+			err := waitChan(t, done, 2*time.Second, "pooledWatchSetup cancelled race past blocking Close")
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("pooledWatchSetup err = %v, want context.Canceled", err)
+			}
+			waitClosed(t, cl.started, 2*time.Second, "async closeIfCloser invocation")
+		}
+	})
+
+	t.Run("relay_exec_done_blackhole_does_not_stall", func(t *testing.T) {
+		t.Parallel()
+		testDone := t.Context().Done()
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			echoDirectTCPIP: true,
+			onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
+				_ = r.Reply(true, nil)
+				// Wait for the client session's automatic stdin EOF so sess.Wait()
+				// cannot block on CloseWrite() once onExecStdout blackholes writes.
+				_, _ = io.Copy(io.Discard, ch)
+				_, _ = ch.Write([]byte(`{"ok":true}` + "\n"))
+				_ = ch.CloseWrite()
+				// Send a malformed exit-status without closing the channel so
+				// sess.Wait() returns early while the client's sess.Close() still
+				// has to transmit SSH_MSG_CHANNEL_CLOSE into the blackholed socket.
+				_, _ = ch.SendRequest("exit-status", false, nil)
+				<-testDone
+			},
+		})
+
+		var conn1 *atomic.Pointer[blackholeWriteConn]
+		pool := newTestPoolWith(t, func(p *RelayPool) {
+			p.onExecStdout = func(int) {
+				if conn1 != nil {
+					if bw := conn1.Load(); bw != nil {
+						bw.block.Store(true)
+					}
+				}
+			}
+		})
+		cfg := srv.cfg(t, pool)
+		conn1 = wrapFirstConnBlackhole(t, &cfg)
+
+		stream, err := NewRelayClient(cfg).DialRelay(t.Context())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer stream.Close()
+
+		type execRes struct {
+			out []byte
+			err error
+		}
+		resCh := make(chan execRes, 1)
+		go func() {
+			out, _, err := RoomInfoWithHostKey(t.Context(), cfg)
+			resCh <- execRes{out: out, err: err}
+		}()
+
+		res := waitChan(t, resCh, 2*time.Second, "RoomInfoWithHostKey completion past blackholed sess.Close")
+		if res.err == nil || !strings.Contains(res.err.Error(), "malformed exit-status") {
+			t.Fatalf("RoomInfoWithHostKey = (%q, %v), want malformed exit-status error", res.out, res.err)
+		}
+		bw := conn1.Load()
+		if bw == nil {
+			t.Fatal("expected blackholeWriteConn on conn 1")
+		}
+		waitClosed(t, bw.blocked, 2*time.Second, "async relayExec sess.Close hitting blocked Write")
+	})
 }
 
 // TestRelayExecSurvivesIdleReap verifies that an in-flight RelayExec pins its

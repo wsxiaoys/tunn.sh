@@ -12,6 +12,25 @@ import (
 	"tunn.sh/internal/store"
 )
 
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock(start time.Time) *fakeClock { return &fakeClock{t: start} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
 func TestLocalApproveConcurrencyRaces(t *testing.T) {
 	t.Parallel()
 
@@ -263,6 +282,269 @@ func TestLocalApproveConcurrencyRaces(t *testing.T) {
 				if st == StateApproved || res.err == nil {
 					t.Fatalf("iter %d: enrolled=0 but state=%q claim=%+v", i, st, res)
 				}
+			}
+		}
+	})
+
+	t.Run("expired_claimed_link_gc_after_claimer_cancel_and_recoverable_error", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"name_taken", fmt.Errorf("dup: %w", store.ErrNameTaken)},
+			{"unavailable", fmt.Errorf("down: %w", store.ErrUnavailable)},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				clk := newFakeClock(time.Now())
+				r := New()
+				r.now = clk.Now
+				ll := r.links.(*localLinks)
+
+				l := r.Create("room-1", KindNode)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				pending := make(chan struct{})
+				claimCh := make(chan claimed, 1)
+				go func() {
+					room, name, err := r.Claim(ctx, l.Secret, Claim{Kind: KindNode, Key: "k1"}, func(string) { close(pending) })
+					claimCh <- claimed{room, name, err}
+				}()
+				<-pending
+
+				inAdd := make(chan struct{})
+				releaseAdd := make(chan struct{})
+				approveErr := make(chan error, 1)
+				go func() {
+					approveErr <- l.Approve(func(Claim) (string, error) {
+						close(inAdd)
+						<-releaseAdd
+						return "", tc.err
+					})
+				}()
+				<-inAdd
+
+				// Claimer disconnects while Approve holds l.approving, so claim()
+				// exits without calling finishLocked and drops its expire timer.
+				cancel()
+				if res := recvClaim(t, claimCh); !errors.Is(res.err, context.Canceled) {
+					t.Fatalf("canceled claimer got %+v, want context.Canceled", res)
+				}
+
+				// Approve rolls back on recoverable error before expiry.
+				close(releaseAdd)
+				if err := <-approveErr; !errors.Is(err, tc.err) {
+					t.Fatalf("Approve err = %v, want %v", err, tc.err)
+				}
+				if l.Done() {
+					t.Fatal("unexpired rolled-back link reported Done")
+				}
+
+				// Advance past Expires: Done() and State() must agree it is expired.
+				clk.Advance(NodeTTL + time.Second)
+				if !l.Done() {
+					t.Fatal("expired claimed link reported Done() == false")
+				}
+				if st, _, hasClaim, _ := l.State(); st != StateExpired || hasClaim {
+					t.Fatalf("State = (%q, hasClaim=%v), want (%q, false)", st, hasClaim, StateExpired)
+				}
+				if _, ok := l.Pending(); ok {
+					t.Fatal("expired claimed link still reported Pending")
+				}
+
+				// First GC marks the expired claimed link done via finishLocked(ErrInvalid)
+				// and keeps it for decidedTTL.
+				_ = r.Create("room-1", KindNode)
+				ll.mu.Lock()
+				done, hasResult, resErr := l.done, l.hasResult, l.res.Err
+				_, keptDuringDecidedTTL := ll.links[l.Secret]
+				ll.mu.Unlock()
+				if !done || !hasResult || !errors.Is(resErr, ErrInvalid) {
+					t.Fatalf("after GC: done=%v hasResult=%v resErr=%v, want (true, true, ErrInvalid)", done, hasResult, resErr)
+				}
+				if !keptDuringDecidedTTL {
+					t.Fatal("expired claimed link deleted before decidedTTL elapsed")
+				}
+
+				// After decidedTTL + GC, the entry must be deleted from localLinks.links.
+				clk.Advance(decidedTTL + time.Second)
+				_ = r.Create("room-1", KindNode)
+				ll.mu.Lock()
+				_, leaked := ll.links[l.Secret]
+				ll.mu.Unlock()
+				if leaked {
+					t.Fatal("expired claimed link leaked in localLinks.links after decidedTTL + gcLocked")
+				}
+			})
+		}
+	})
+
+	t.Run("approve_rollback_after_expiry_finishes_and_wakes_claimer", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			addErr  error
+			doPanic bool
+		}{
+			{"name_taken", store.ErrNameTaken, false},
+			{"unavailable", store.ErrUnavailable, false},
+			{"panic", nil, true},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				clk := newFakeClock(time.Now())
+				r := New()
+				r.now = clk.Now
+				ll := r.links.(*localLinks)
+
+				l := r.Create("room-1", KindNode)
+				pending := make(chan struct{})
+				claimCh := make(chan claimed, 1)
+				go func() {
+					room, name, err := r.Claim(context.Background(), l.Secret, Claim{Kind: KindNode, Key: "k1"}, func(string) { close(pending) })
+					claimCh <- claimed{room, name, err}
+				}()
+				<-pending
+
+				inAdd := make(chan struct{})
+				releaseAdd := make(chan struct{})
+				approveDone := make(chan error, 1)
+				panicked := make(chan any, 1)
+				go func() {
+					defer func() {
+						if v := recover(); v != nil {
+							panicked <- v
+						}
+					}()
+					approveDone <- l.Approve(func(Claim) (string, error) {
+						close(inAdd)
+						<-releaseAdd
+						if tc.doPanic {
+							panic("boom")
+						}
+						return "", tc.addErr
+					})
+				}()
+				<-inAdd
+
+				// Advance past Expires while Approve is active: active approval stays immune.
+				clk.Advance(NodeTTL + time.Second)
+				if l.Done() {
+					t.Fatal("link reported Done while Approve was active")
+				}
+
+				close(releaseAdd)
+				if tc.doPanic {
+					if v := <-panicked; v != "boom" {
+						t.Fatalf("panic = %v, want boom", v)
+					}
+				} else {
+					if err := <-approveDone; !errors.Is(err, tc.addErr) {
+						t.Fatalf("Approve err = %v, want %v", err, tc.addErr)
+					}
+				}
+
+				// Rollback defer must have immediately run finishLocked(ErrInvalid).
+				ll.mu.Lock()
+				done, hasResult, resErr := l.done, l.hasResult, l.res.Err
+				ll.mu.Unlock()
+				if !done || !hasResult || !errors.Is(resErr, ErrInvalid) {
+					t.Fatalf("after rollback: done=%v hasResult=%v resErr=%v, want (true, true, ErrInvalid)", done, hasResult, resErr)
+				}
+				if !l.Done() {
+					t.Fatal("link not Done after post-expiry Approve rollback")
+				}
+				if st, _, _, _ := l.State(); st != StateExpired {
+					t.Fatalf("State = %q, want %q", st, StateExpired)
+				}
+				res := recvClaim(t, claimCh)
+				if !errors.Is(res.err, ErrInvalid) || res.name != "" {
+					t.Fatalf("waiting claimer got %+v, want ErrInvalid", res)
+				}
+
+				// After decidedTTL + GC, entry is removed.
+				clk.Advance(decidedTTL + time.Second)
+				_ = r.Create("room-1", KindNode)
+				ll.mu.Lock()
+				_, leaked := ll.links[l.Secret]
+				ll.mu.Unlock()
+				if leaked {
+					t.Fatal("rolled-back expired link leaked after decidedTTL + gcLocked")
+				}
+			})
+		}
+	})
+
+	t.Run("gc_racing_live_claimer_at_expiry_returns_err_invalid", func(t *testing.T) {
+		t.Parallel()
+
+		// Deterministic path: gcLocked runs while a live claimer is waiting past Expires.
+		clk := newFakeClock(time.Now())
+		r := New()
+		r.now = clk.Now
+		l := r.Create("room-1", KindNode)
+		pending := make(chan struct{})
+		claimCh := make(chan claimed, 1)
+		go func() {
+			room, name, err := r.Claim(context.Background(), l.Secret, Claim{Kind: KindNode, Key: "k1"}, func(string) { close(pending) })
+			claimCh <- claimed{room, name, err}
+		}()
+		<-pending
+
+		clk.Advance(NodeTTL + time.Second)
+		_ = r.Create("room-1", KindNode) // triggers gcLocked
+
+		res := recvClaim(t, claimCh)
+		if !errors.Is(res.err, ErrInvalid) || res.name != "" {
+			t.Fatalf("live claimer after gcLocked got %+v, want ErrInvalid (never nil)", res)
+		}
+		if !l.Done() {
+			t.Fatal("expired link not Done after gcLocked")
+		}
+		if st, _, _, _ := l.State(); st != StateExpired {
+			t.Fatalf("State = %q, want %q", st, StateExpired)
+		}
+
+		// Concurrent real-timer race: gcLocked races expire.C right at expiry.
+		rReal := New()
+		llReal := rReal.links.(*localLinks)
+		for i := range 20 {
+			lr := rReal.Create("room-1", KindNode)
+			llReal.mu.Lock()
+			lr.Expires = time.Now().Add(5 * time.Millisecond)
+			llReal.mu.Unlock()
+
+			ch := make(chan claimed, 1)
+			go func() {
+				room, name, err := rReal.Claim(context.Background(), lr.Secret, Claim{Kind: KindNode, Key: fmt.Sprintf("k-%d", i)}, nil)
+				ch <- claimed{room, name, err}
+			}()
+
+			stopGC := make(chan struct{})
+			var gcWG sync.WaitGroup
+			gcWG.Add(1)
+			go func() {
+				defer gcWG.Done()
+				for {
+					select {
+					case <-stopGC:
+						return
+					default:
+						llReal.mu.Lock()
+						llReal.gcLocked()
+						llReal.mu.Unlock()
+					}
+				}
+			}()
+
+			got := recvClaim(t, ch)
+			close(stopGC)
+			gcWG.Wait()
+			if !errors.Is(got.err, ErrInvalid) || got.name != "" {
+				t.Fatalf("iter %d: live claimer racing gcLocked got %+v, want ErrInvalid (never nil)", i, got)
 			}
 		}
 	})

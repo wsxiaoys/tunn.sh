@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -313,25 +314,18 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		roomWatchFn: relayssh.RoomWatchWithHostKey,
 		nowFn:       time.Now,
 	}
-	dialer := c.newDialer(relay, signer, hostKey, hostKeyPin)
-	c.dialer = dialer
-	c.nodeDialer = dialer
-	c.dialExitFn = dialer.DialExit
-	c.dialExitPeerRelayFn = dialer.DialExitPeerRelay
-	c.dialExitDirectFn = dialer.DialExitDirect
-	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{
-		Dialer: &clientNodeDialer{c: c},
-	})
+	c.rebuildDialerLocked()
+	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: &clientNodeDialer{c: c}})
 	return c, nil
 }
 
-func (c *Client) newDialer(relay string, signer ssh.Signer, hostKey ssh.HostKeyCallback, hostKeyPin string) *exitdial.Dialer {
-	return exitdial.NewDialer(exitdial.DialerConfig{
-		Relay:           relay,
+func (c *Client) rebuildDialerLocked() {
+	d := exitdial.NewDialer(exitdial.DialerConfig{
+		Relay:           c.relay,
 		User:            defaultSSHUser,
-		Signer:          signer,
-		RelayHostKey:    hostKey,
-		RelayHostKeyPin: hostKeyPin,
+		Signer:          c.signer,
+		RelayHostKey:    c.hostKey,
+		RelayHostKeyPin: c.hostKeyPin,
 		Cache:           c.cache,
 		Pool:            c.pool,
 		SocketControl:   c.socketControl,
@@ -341,6 +335,35 @@ func (c *Client) newDialer(relay string, signer ssh.Signer, hostKey ssh.HostKeyC
 		DegradedRelays:  c.degradedRelays,
 		Log:             c.logOut,
 	})
+	c.dialer = d
+	c.nodeDialer = d
+	c.dialExitFn = d.DialExit
+	c.dialExitPeerRelayFn = d.DialExitPeerRelay
+	c.dialExitDirectFn = d.DialExitDirect
+}
+
+func (c *Client) checkPairedLocked() error {
+	if c.closed || c.ctx.Err() != nil {
+		return ErrClosed
+	}
+	if !c.paired {
+		return ErrNotPaired
+	}
+	return nil
+}
+
+func (c *Client) pairedContext(ctx, pairCtx context.Context) (context.Context, func()) {
+	opCtx, cancel := context.WithCancel(ctx)
+	stopRoot := context.AfterFunc(c.ctx, cancel)
+	stopPair := func() bool { return false }
+	if pairCtx != nil {
+		stopPair = context.AfterFunc(pairCtx, cancel)
+	}
+	return opCtx, func() {
+		cancel()
+		stopPair()
+		stopRoot()
+	}
 }
 
 func (c *Client) handleBypassIP(ip netip.Addr) {
@@ -401,13 +424,9 @@ func (c *Client) relayClientConfig(target, port string) relayssh.RelayClientConf
 // omitted. Non-".tunn" addresses are rejected without network I/O.
 func (c *Client) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	c.mu.RLock()
-	if c.closed || c.ctx.Err() != nil {
+	if err := c.checkPairedLocked(); err != nil {
 		c.mu.RUnlock()
-		return nil, ErrClosed
-	}
-	if !c.paired {
-		c.mu.RUnlock()
-		return nil, ErrNotPaired
+		return nil, err
 	}
 	nodePool := c.nodePool
 	c.mu.RUnlock()
@@ -443,27 +462,17 @@ func (c *Client) HTTPClient() *http.Client {
 // updates Status and the local node table, and returns the parsed nodes.
 func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
 	c.mu.RLock()
-	if c.closed || c.ctx.Err() != nil {
+	if err := c.checkPairedLocked(); err != nil {
 		c.mu.RUnlock()
-		return nil, ErrClosed
-	}
-	if !c.paired {
-		c.mu.RUnlock()
-		return nil, ErrNotPaired
+		return nil, err
 	}
 	gen := c.authGen
 	pairCtx := c.pairCtx
 	roomInfoFn := c.roomInfoFn
 	c.mu.RUnlock()
 
-	reqCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer stop()
-	if pairCtx != nil {
-		stopPair := context.AfterFunc(pairCtx, cancel)
-		defer stopPair()
-	}
-	defer cancel()
+	reqCtx, cleanup := c.pairedContext(ctx, pairCtx)
+	defer cleanup()
 
 	out, observedHostKey, err := roomInfoFn(reqCtx, c.relayClientConfig("", ""))
 	if err != nil {
@@ -498,27 +507,17 @@ func (c *Client) SetNodes(nodes []Node) {
 // nil when ctx is canceled, or the stream error otherwise.
 func (c *Client) WatchNodes(ctx context.Context, fn func([]byte)) error {
 	c.mu.RLock()
-	if c.closed || c.ctx.Err() != nil {
+	if err := c.checkPairedLocked(); err != nil {
 		c.mu.RUnlock()
-		return ErrClosed
-	}
-	if !c.paired {
-		c.mu.RUnlock()
-		return ErrNotPaired
+		return err
 	}
 	gen := c.authGen
 	pairCtx := c.pairCtx
 	roomWatchFn := c.roomWatchFn
 	c.mu.RUnlock()
 
-	watchCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer stop()
-	if pairCtx != nil {
-		stopPair := context.AfterFunc(pairCtx, cancel)
-		defer stopPair()
-	}
-	defer cancel()
+	watchCtx, cleanup := c.pairedContext(ctx, pairCtx)
+	defer cleanup()
 
 	err := roomWatchFn(watchCtx, c.relayClientConfig("", ""), func(line []byte, observedHostKey string) {
 		if pairCtx != nil && pairCtx.Err() != nil {
@@ -607,29 +606,10 @@ func (c *Client) Close() error {
 		c.mu.Lock()
 		c.closed = true
 		c.cancel()
-		var activePairCancel context.CancelFunc
-		if c.activePair != nil {
-			activePairCancel = c.activePair.cancel
-			c.activePair = nil
-		}
-		pairCancel := c.pairCancel
-		c.pairCancel = nil
-		c.pairCtx = nil
-		proxies := c.takeProxiesLocked()
-		np := c.nodePool
+		td := c.takeSessionTeardownLocked(nil)
+		td.activePairCancel = c.takeActivePairCancelLocked()
 		c.mu.Unlock()
-		if activePairCancel != nil {
-			activePairCancel()
-		}
-		if pairCancel != nil {
-			pairCancel()
-		}
-		for _, p := range proxies {
-			_ = p.Close()
-		}
-		if np != nil {
-			np.Close()
-		}
+		td.run()
 		c.closeErr = c.pool.Close()
 	})
 	if c.logWriter != nil {
@@ -638,16 +618,51 @@ func (c *Client) Close() error {
 	return c.closeErr
 }
 
-func (c *Client) takeProxiesLocked() []*Proxy {
-	if len(c.proxies) == 0 {
-		return nil
+type sessionTeardown struct {
+	activePairCancel, pairCancel context.CancelFunc
+	proxies                      []*Proxy
+	nodePool                     *exitdial.NodePool
+	relayPool                    *relayssh.RelayPool
+}
+
+func (td sessionTeardown) run() {
+	if td.activePairCancel != nil {
+		td.activePairCancel()
 	}
-	out := make([]*Proxy, 0, len(c.proxies))
-	for p := range c.proxies {
-		out = append(out, p)
+	if td.pairCancel != nil {
+		td.pairCancel()
+	}
+	for _, p := range td.proxies {
+		_ = p.Close()
+	}
+	if td.relayPool != nil {
+		td.relayPool.Reset()
+	}
+	if td.nodePool != nil {
+		td.nodePool.Close()
+	}
+}
+
+func (c *Client) takeSessionTeardownLocked(relayPool *relayssh.RelayPool) sessionTeardown {
+	td := sessionTeardown{
+		pairCancel: c.pairCancel,
+		proxies:    slices.Collect(maps.Keys(c.proxies)),
+		nodePool:   c.nodePool,
+		relayPool:  relayPool,
 	}
 	clear(c.proxies)
-	return out
+	c.pairCancel = nil
+	c.pairCtx = nil
+	return td
+}
+
+func (c *Client) takeActivePairCancelLocked() context.CancelFunc {
+	if c.activePair == nil {
+		return nil
+	}
+	cancel := c.activePair.cancel
+	c.activePair = nil
+	return cancel
 }
 
 func (c *Client) applyRoomInfo(ctx context.Context, gen uint64, payload roomInfoPayload, observedHostKey string) {
@@ -725,12 +740,7 @@ func (c *Client) pinTOFUHostKeyLocked(observedHostKey string) (resetPool *exitdi
 	c.hostKeyPin = fp
 	c.hostKeyLine = line
 
-	d := c.newDialer(c.relay, c.signer, c.hostKey, c.hostKeyPin)
-	c.dialer = d
-	c.nodeDialer = d
-	c.dialExitFn = d.DialExit
-	c.dialExitPeerRelayFn = d.DialExitPeerRelay
-	c.dialExitDirectFn = d.DialExitDirect
+	c.rebuildDialerLocked()
 	resetPool = c.nodePool
 
 	if c.store != nil && c.privateKeyPEM != "" {

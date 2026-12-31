@@ -2515,3 +2515,162 @@ func TestSignalMuxSlowClientIsolation(t *testing.T) {
 		})
 	})
 }
+
+func TestWaitForSocketRetired(t *testing.T) {
+	drainAccept := func(ln net.Listener) {
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+	}
+
+	t.Run("replaced_while_both_listeners_live", func(t *testing.T) {
+		sock := filepath.Join(shortTempDir(t, "sigwrep"), "s.sock")
+		ln1, err := listenAndPlaceSignalSocket(sock)
+		if err != nil {
+			t.Fatalf("listenAndPlaceSignalSocket(1): %v", err)
+		}
+		defer ln1.Close()
+		drainAccept(ln1)
+
+		origID, err := statSocketIdentity(sock)
+		if err != nil || !origID.valid() {
+			t.Fatalf("statSocketIdentity(1) = (%v, %v), want valid", origID, err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			waitForSocketRetired(ctx, sock, origID)
+		}()
+
+		select {
+		case <-done:
+			t.Fatal("waitForSocketRetired returned while original socket was still live")
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		// Replace sock while keeping ln1 open so signalDialable(sock) stays true.
+		ln2, err := listenAndPlaceSignalSocket(sock)
+		if err != nil {
+			t.Fatalf("listenAndPlaceSignalSocket(2): %v", err)
+		}
+		defer ln2.Close()
+		drainAccept(ln2)
+		replacedAt := time.Now()
+
+		if !signalDialable(sock) {
+			t.Fatal("replacement socket is not dialable")
+		}
+
+		select {
+		case <-done:
+			if elapsed := time.Since(replacedAt); elapsed >= signalRetireTimeout/2 {
+				t.Fatalf("waitForSocketRetired took %v after replacement, want < %v", elapsed, signalRetireTimeout/2)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitForSocketRetired did not return after socket replacement")
+		}
+
+		// Immediate fast-path when sock is already replaced and dialable.
+		start := time.Now()
+		waitForSocketRetired(ctx, sock, origID)
+		if elapsed := time.Since(start); elapsed >= signalRetireTimeout/2 {
+			t.Fatalf("immediate waitForSocketRetired took %v on replaced socket, want < %v", elapsed, signalRetireTimeout/2)
+		}
+	})
+
+	t.Run("listener_closed", func(t *testing.T) {
+		sock := filepath.Join(shortTempDir(t, "sigwcls"), "s.sock")
+		ln, err := listenAndPlaceSignalSocket(sock)
+		if err != nil {
+			t.Fatalf("listenAndPlaceSignalSocket: %v", err)
+		}
+		defer ln.Close()
+		drainAccept(ln)
+
+		origID, err := statSocketIdentity(sock)
+		if err != nil || !origID.valid() {
+			t.Fatalf("statSocketIdentity = (%v, %v), want valid", origID, err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			waitForSocketRetired(ctx, sock, origID)
+		}()
+
+		select {
+		case <-done:
+			t.Fatal("waitForSocketRetired returned while listener was still open")
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		if err := ln.Close(); err != nil {
+			t.Fatalf("ln.Close: %v", err)
+		}
+		closedAt := time.Now()
+
+		select {
+		case <-done:
+			if elapsed := time.Since(closedAt); elapsed >= signalRetireTimeout/2 {
+				t.Fatalf("waitForSocketRetired took %v after listener close, want < %v", elapsed, signalRetireTimeout/2)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitForSocketRetired did not return after listener close")
+		}
+	})
+
+	t.Run("ctx_canceled", func(t *testing.T) {
+		sock := filepath.Join(shortTempDir(t, "sigwctx"), "s.sock")
+		ln, err := listenAndPlaceSignalSocket(sock)
+		if err != nil {
+			t.Fatalf("listenAndPlaceSignalSocket: %v", err)
+		}
+		defer ln.Close()
+		drainAccept(ln)
+
+		origID, err := statSocketIdentity(sock)
+		if err != nil || !origID.valid() {
+			t.Fatalf("statSocketIdentity = (%v, %v), want valid", origID, err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			waitForSocketRetired(ctx, sock, origID)
+		}()
+
+		select {
+		case <-done:
+			t.Fatal("waitForSocketRetired returned before context cancel")
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		canceledAt := time.Now()
+		cancel()
+
+		select {
+		case <-done:
+			if elapsed := time.Since(canceledAt); elapsed >= signalRetireTimeout/2 {
+				t.Fatalf("waitForSocketRetired took %v after ctx cancel, want < %v", elapsed, signalRetireTimeout/2)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitForSocketRetired did not return after ctx cancel")
+		}
+	})
+}

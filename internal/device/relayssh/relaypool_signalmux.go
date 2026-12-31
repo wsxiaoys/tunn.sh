@@ -35,7 +35,6 @@ type relaySignalMux struct {
 	sess              *ssh.Session
 	stdin             io.WriteCloser
 	stdout            *bufio.Reader
-	errb              *syncBuffer
 	pingThreshold     time.Duration
 	idlePingThreshold time.Duration
 	pingTimeout       time.Duration
@@ -152,8 +151,6 @@ func newRelaySignalMux(cl *ssh.Client, pool *RelayPool, onStall func(), onDead f
 		_ = sess.Close()
 		return nil, err
 	}
-	errb := &syncBuffer{}
-	sess.Stderr = errb
 	if err := sess.Start("signal"); err != nil {
 		_ = sess.Close()
 		return nil, err
@@ -166,7 +163,6 @@ func newRelaySignalMux(cl *ssh.Client, pool *RelayPool, onStall func(), onDead f
 		sess:              sess,
 		stdin:             stdin,
 		stdout:            bufio.NewReader(stdout),
-		errb:              errb,
 		pingThreshold:     pool.effectiveSignalPingThreshold(),
 		idlePingThreshold: pool.effectiveSignalIdlePingThreshold(),
 		pingTimeout:       pool.effectiveSignalPingTimeout(),
@@ -614,13 +610,14 @@ func (m *relaySignalMux) fail(err error) {
 // readLoop EOF (which would drop rc and kill active streams sharing it).
 func (m *relaySignalMux) stall(err error) {
 	m.fail(err)
-	m.close()
 	if m.onStall != nil {
 		m.retireOnce.Do(m.onStall)
 	}
 }
 
-// close tears down the session once.
+// close tears down the session once asynchronously so callers (stall,
+// relayConn.close, RelayPool.Reset/Close) never block on SSH_MSG_CHANNEL_CLOSE
+// over a blackholed socket before rc.client.Close() or pool.retire(rc) runs.
 func (m *relaySignalMux) close() {
 	m.closeOne.Do(func() {
 		// Close the SSH session channel directly instead of calling
@@ -629,7 +626,8 @@ func (m *relaySignalMux) close() {
 		// writeMu here could deadlock if a write is stalled on SSH flow control
 		// (remoteWin only unblocks once rc.client.Close() runs after m.close()).
 		if m.sess != nil {
-			_ = m.sess.Close()
+			sess := m.sess
+			go func() { _ = sess.Close() }()
 		}
 	})
 }

@@ -728,25 +728,6 @@ func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName strin
 	}
 }
 
-// peerRelayQUICRTT extracts the end-to-end 1-RTT sample for a completed
-// Geneve peer-relay QUIC handshake from quic-go connection stats (excluding
-// Geneve bind and pre-dial pairing latency), falling back to the bare
-// dialRelayQUIC elapsed duration only when stats have not populated yet.
-func peerRelayQUICRTT(qconn *quic.Conn, dialElapsed time.Duration) time.Duration {
-	if qconn != nil {
-		st := qconn.ConnectionStats()
-		switch {
-		case st.MinRTT > 0:
-			return st.MinRTT
-		case st.LatestRTT > 0:
-			return st.LatestRTT
-		case st.SmoothedRTT > 0:
-			return st.SmoothedRTT
-		}
-	}
-	return clampRTT(dialElapsed)
-}
-
 func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool, guard *peerRelayUnbindGuard) (*winner, error) {
 	if (r.relayQUICTransport() == nil && r.dialFn == nil) || tlsx == nil {
 		return nil, errors.New("no transport")
@@ -850,7 +831,7 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 	if onConn != nil {
 		onConn(qconn)
 	}
-	rtt := peerRelayQUICRTT(qconn, dialElapsed)
+	rtt := quicHandshakeRTT(qconn, dialElapsed)
 	if r.exitMode {
 		onClose := unbind
 		if bound && guard != nil {

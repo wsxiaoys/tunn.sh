@@ -30,6 +30,7 @@ class NativeSshTerminalRepository implements SshTerminalRepository {
     this._backend, {
     this.openSharedSftp,
     this.eventSink,
+    this.onStatusRoute,
     Pointer<Void>? dartApi,
     @visibleForTesting ReceivePort Function()? createReceivePort,
     @visibleForTesting Duration? connectTimeoutSafetyBuffer,
@@ -41,6 +42,7 @@ class NativeSshTerminalRepository implements SshTerminalRepository {
   final TunnSshBackend? _backend;
   final NativeSharedSftpOpener? openSharedSftp;
   final TerminalEventSink? eventSink;
+  final void Function(TunnelRoute route)? onStatusRoute;
   final Pointer<Void> _dartApi;
   final ReceivePort Function() _createReceivePort;
   final Duration _connectTimeoutSafetyBuffer;
@@ -100,6 +102,7 @@ class NativeSshTerminalRepository implements SshTerminalRepository {
         case TunnSshStatusEvent(route: final nextRoute):
           if (nextRoute != null && nextRoute != route.value) {
             route.value = nextRoute;
+            onStatusRoute?.call(nextRoute);
           }
         case TunnSshReadyEvent():
           if (!readyCompleter.isCompleted) {

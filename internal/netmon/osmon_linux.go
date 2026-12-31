@@ -2,22 +2,7 @@
 
 package netmon
 
-import (
-	"errors"
-	"sync"
-
-	"golang.org/x/sys/unix"
-)
-
-type linuxOSMonitor struct {
-	fd     int
-	pipeR  int
-	pipeW  int
-	events chan struct{}
-	done   chan struct{}
-
-	closeOnce sync.Once
-}
+import "golang.org/x/sys/unix"
 
 func newOSMonitor() (osMonitor, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, unix.NETLINK_ROUTE)
@@ -41,87 +26,5 @@ func newOSMonitor() (osMonitor, error) {
 		_ = unix.Close(fd)
 		return nil, err
 	}
-	m := &linuxOSMonitor{
-		fd:     fd,
-		pipeR:  p[0],
-		pipeW:  p[1],
-		events: make(chan struct{}, 1),
-		done:   make(chan struct{}),
-	}
-	go m.loop()
-	return m, nil
-}
-
-func (m *linuxOSMonitor) Events() <-chan struct{} { return m.events }
-
-func (m *linuxOSMonitor) loop() {
-	defer func() {
-		_ = unix.Close(m.fd)
-		_ = unix.Close(m.pipeR)
-		close(m.done)
-	}()
-
-	buf := make([]byte, 8192)
-	pfds := []unix.PollFd{
-		{Fd: int32(m.fd), Events: unix.POLLIN},
-		{Fd: int32(m.pipeR), Events: unix.POLLIN},
-	}
-	for {
-		pfds[0].Revents = 0
-		pfds[1].Revents = 0
-		_, err := unix.Poll(pfds, -1)
-		if err != nil {
-			if errors.Is(err, unix.EINTR) {
-				continue
-			}
-			return
-		}
-		if pfds[1].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
-			return
-		}
-		if pfds[0].Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
-			return
-		}
-		if pfds[0].Revents&unix.POLLIN != 0 {
-			got := false
-			for {
-				n, rerr := unix.Read(m.fd, buf)
-				if n > 0 {
-					got = true
-					continue
-				}
-				if rerr != nil {
-					if errors.Is(rerr, unix.EAGAIN) || errors.Is(rerr, unix.EWOULDBLOCK) {
-						break
-					}
-					if errors.Is(rerr, unix.EINTR) {
-						continue
-					}
-					if errors.Is(rerr, unix.ENOBUFS) {
-						// Kernel netlink queue overflowed: still signals a change.
-						got = true
-						break
-					}
-					return
-				}
-				break
-			}
-			if got {
-				select {
-				case m.events <- struct{}{}:
-				default:
-				}
-			}
-		}
-	}
-}
-
-func (m *linuxOSMonitor) Close() error {
-	m.closeOnce.Do(func() {
-		var b [1]byte
-		_, _ = unix.Write(m.pipeW, b[:])
-		<-m.done
-		_ = unix.Close(m.pipeW)
-	})
-	return nil
+	return newUnixOSMonitor(fd, p[0], p[1], 8192, true, nil), nil
 }

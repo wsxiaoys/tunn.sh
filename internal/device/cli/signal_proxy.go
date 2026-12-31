@@ -213,7 +213,7 @@ func acquireSignalLock(ctx context.Context, lockPath string) (*flock.Guard, erro
 // preventing a displaced standalone `tunn _signal` from lingering as an orphan
 // holding an open SSH connection.
 func retireExistingForTakeover(ctx context.Context, sock string) {
-	fi, err := os.Stat(sock)
+	origID, err := statSocketIdentity(sock)
 	if err != nil {
 		return
 	}
@@ -230,17 +230,7 @@ func retireExistingForTakeover(ctx context.Context, sock string) {
 	if err != nil || !resp.OK {
 		return
 	}
-	for {
-		cur, err := os.Stat(sock)
-		if err != nil || !os.SameFile(fi, cur) || !signalDialable(sock) {
-			return
-		}
-		select {
-		case <-rctx.Done():
-			return
-		case <-time.After(2 * time.Millisecond):
-		}
-	}
+	waitForSocketRetired(rctx, sock, origID)
 }
 
 func normalizeSignalProxyConfig(cfg *SignalProxyConfig, defaultIdle time.Duration) error {

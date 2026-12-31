@@ -38,9 +38,14 @@ type Proxy struct {
 	closeErr  error
 
 	watchMu         sync.Mutex
+	watchClosed     bool
 	stopWatch       func() bool
 	stopClientWatch func() bool
 }
+
+// beforeProxyWatchHook is an unexported test seam invoked in ListenProxy
+// between registering p in c.proxies and acquiring p.watchMu.
+var beforeProxyWatchHook func(*Proxy)
 
 // clientNodeDialer delegates node dials to the parent Client's current
 // nodeDialer under Client.mu so TOFU host-key pin updates take effect on live
@@ -57,11 +62,8 @@ var (
 func (d *clientNodeDialer) current() (exitdial.NodeDialer, error) {
 	d.c.mu.RLock()
 	defer d.c.mu.RUnlock()
-	if d.c.closed || d.c.ctx.Err() != nil {
-		return nil, ErrClosed
-	}
-	if !d.c.paired {
-		return nil, ErrNotPaired
+	if err := d.c.checkPairedLocked(); err != nil {
+		return nil, err
 	}
 	return d.c.nodeDialer, nil
 }
@@ -106,13 +108,9 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 
 	c.mu.RLock()
-	if c.closed || c.ctx.Err() != nil {
+	if err := c.checkPairedLocked(); err != nil {
 		c.mu.RUnlock()
-		return nil, ErrClosed
-	}
-	if !c.paired {
-		c.mu.RUnlock()
-		return nil, ErrNotPaired
+		return nil, err
 	}
 	gen := c.authGen
 	pairCtx := c.pairCtx
@@ -177,15 +175,14 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}()
 
 	c.mu.Lock()
-	if c.closed || c.ctx.Err() != nil {
-		c.mu.Unlock()
-		_ = p.closeResources()
-		return nil, ErrClosed
+	err = c.checkPairedLocked()
+	if err == nil && c.authGen != gen {
+		err = ErrNotPaired
 	}
-	if !c.paired || c.authGen != gen {
+	if err != nil {
 		c.mu.Unlock()
 		_ = p.closeResources()
-		return nil, ErrNotPaired
+		return nil, err
 	}
 	for ip := range c.bypassIPs {
 		p.addBypassIP(ip)
@@ -193,26 +190,39 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	c.proxies[p] = struct{}{}
 	c.mu.Unlock()
 
-	p.watchMu.Lock()
-	if ctx != nil {
-		p.stopWatch = context.AfterFunc(ctx, func() {
-			_ = p.Close()
-		})
+	if hook := beforeProxyWatchHook; hook != nil {
+		hook(p)
 	}
-	if pairCtx != nil {
-		p.stopClientWatch = context.AfterFunc(pairCtx, func() {
-			_ = p.Close()
-		})
-	} else {
-		p.stopClientWatch = context.AfterFunc(c.ctx, func() {
-			_ = p.Close()
-		})
+
+	p.watchMu.Lock()
+	alreadyClosed := p.watchClosed
+	if !alreadyClosed && c.ctx.Err() == nil && (pairCtx == nil || pairCtx.Err() == nil) && (ctx == nil || ctx.Err() == nil) {
+		if ctx != nil {
+			p.stopWatch = context.AfterFunc(ctx, func() {
+				_ = p.Close()
+			})
+		}
+		if pairCtx != nil {
+			p.stopClientWatch = context.AfterFunc(pairCtx, func() {
+				_ = p.Close()
+			})
+		} else {
+			p.stopClientWatch = context.AfterFunc(c.ctx, func() {
+				_ = p.Close()
+			})
+		}
 	}
 	p.watchMu.Unlock()
 
-	if c.ctx.Err() != nil {
+	if alreadyClosed || c.ctx.Err() != nil || (pairCtx != nil && pairCtx.Err() != nil) || (ctx != nil && ctx.Err() != nil) {
 		_ = p.Close()
-		return nil, ErrClosed
+		if c.ctx.Err() != nil {
+			return nil, ErrClosed
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrNotPaired
 	}
 	return p, nil
 }
@@ -410,8 +420,11 @@ func (p *Proxy) Close() error {
 			p.client.mu.Unlock()
 		}
 		p.watchMu.Lock()
+		p.watchClosed = true
 		stop := p.stopWatch
 		stopClient := p.stopClientWatch
+		p.stopWatch = nil
+		p.stopClientWatch = nil
 		p.watchMu.Unlock()
 		if stop != nil {
 			stop()

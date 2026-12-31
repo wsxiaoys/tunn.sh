@@ -8,13 +8,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/native/tunn_native_library.dart';
-import 'package:tunn_app/core/ssh/tunn_ssh_protocol.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -473,7 +471,7 @@ class QaSessionHarness {
     int maxAutoReconnectAttempts = 0,
     Duration statePollInterval = const Duration(milliseconds: 500),
     void Function(TerminalEvent event)? onEvent,
-    void Function(TunnelRoute route)? onTransportRoute,
+    void Function(TunnelRoute route)? onStatusRoute,
   }) async {
     final targetNodeName = nodeName ?? env.nodeName;
     var resolvedNodeHostKey = nodeHostKey?.trim() ?? '';
@@ -527,12 +525,7 @@ class QaSessionHarness {
       nativeLib.ssh,
       openSharedSftp: sftpRepository.openShared,
       eventSink: log.recordTerminalEvent,
-      // Observe real-time transport status events pushed by libtunn during
-      // connect() before TerminalTunnelRouteTracker attaches on shell ready.
-      // ignore: invalid_use_of_visible_for_testing_member
-      createReceivePort: onTransportRoute == null
-          ? null
-          : () => _QaRouteSniffingReceivePort(ReceivePort(), onTransportRoute),
+      onStatusRoute: onStatusRoute,
     );
     final session = TerminalSessionController(
       host: nodeHost,
@@ -727,7 +720,7 @@ Future<void> qaRunScenario(
   Future<String?> Function()? beforeOpen,
   Future<void> Function()? afterCleanup,
   void Function(TerminalEvent event)? onEvent,
-  void Function(TunnelRoute route)? onTransportRoute,
+  void Function(TunnelRoute route)? onStatusRoute,
   required Future<void> Function(QaSessionHarness harness) body,
 }) async {
   final baseProfile = qaBaseNetProfile(env.netProfile);
@@ -755,7 +748,7 @@ Future<void> qaRunScenario(
       maxAutoReconnectAttempts: maxAutoReconnectAttempts,
       statePollInterval: statePollInterval,
       onEvent: onEvent,
-      onTransportRoute: onTransportRoute,
+      onStatusRoute: onStatusRoute,
     );
     await body(harness);
   } on Object catch (err) {
@@ -828,44 +821,6 @@ void qaMain(
       name,
       () => body(env),
       timeout: timeouts[name] ?? const Timeout(Duration(minutes: 2)),
-    );
-  }
-}
-
-class _QaRouteSniffingReceivePort extends StreamView<dynamic>
-    implements ReceivePort {
-  _QaRouteSniffingReceivePort(this._inner, this._onTransportRoute)
-    : super(_inner);
-
-  final ReceivePort _inner;
-  final void Function(TunnelRoute route) _onTransportRoute;
-
-  @override
-  SendPort get sendPort => _inner.sendPort;
-
-  @override
-  void close() => _inner.close();
-
-  @override
-  StreamSubscription<dynamic> listen(
-    void Function(dynamic message)? onData, {
-    Function? onError,
-    void Function()? onDone,
-    bool? cancelOnError,
-  }) {
-    return _inner.listen(
-      (message) {
-        if (message is String) {
-          final event = parseTunnSshEvent(message);
-          if (event is TunnSshStatusEvent && event.route != null) {
-            _onTransportRoute(event.route!);
-          }
-        }
-        onData?.call(message);
-      },
-      onError: onError,
-      onDone: onDone,
-      cancelOnError: cancelOnError,
     );
   }
 }
