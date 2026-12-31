@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -81,7 +82,11 @@ func runInstall(args []string, stderr io.Writer) int {
 	}
 
 	cfgPath := filepath.Join(home, ".ssh", "config")
-	binPath := filepath.Join(env.CacheDir(), selfupdate.BinaryName())
+	cacheDir := env.CacheDir()
+	goos := appDeps.effectiveGOOS()
+	cacheBin := filepath.Join(cacheDir, selfupdate.BinaryNameFor(goos))
+	binPath := resolveDaemonBinary(cacheDir, goos)
+	nonCacheBin := !samePathForGOOS(goos, binPath, cacheBin)
 
 	var sshStatus string
 	if chosen.SSHConfig {
@@ -156,7 +161,11 @@ func runInstall(args []string, stderr io.Writer) int {
 
 	autoStatus := "off"
 	if chosen.AutoUpdate {
-		autoStatus = "enabled"
+		if nonCacheBin {
+			autoStatus = fmt.Sprintf("enabled (applies only to %s)", cacheBin)
+		} else {
+			autoStatus = "enabled"
+		}
 	}
 
 	ssh443Line := ""
@@ -199,24 +208,69 @@ func fetchRoomIDArgsFor(ctx context.Context, goos, relay string, sshCmd []string
 	return append(args, host, "sync", runtime.GOOS+"/"+runtime.GOARCH)
 }
 
+const fetchRoomMaxOutputBytes = 256 * 1024 // 256 KiB cap on sync stdout/stderr
+
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.max <= 0 {
+		return len(p), nil
+	}
+	rem := c.max - c.buf.Len()
+	if rem <= 0 {
+		c.truncated = true
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = c.buf.Write(p[:rem])
+		c.truncated = true
+		return len(p), nil
+	}
+	_, _ = c.buf.Write(p)
+	return len(p), nil
+}
+
+func samePathForGOOS(goos, a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if ra, err := filepath.EvalSymlinks(ca); err == nil && ra != "" {
+		ca = ra
+	}
+	if rb, err := filepath.EvalSymlinks(cb); err == nil && rb != "" {
+		cb = rb
+	}
+	if goos == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
 func fetchRoomID(ctx context.Context, sshCmd []string, relay string) (string, error) {
 	args := fetchRoomIDArgsFor(ctx, appDeps.effectiveGOOS(), relay, sshCmd)
 
 	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
 	cmd.Env = env.SubprocessEnv()
 	winconsole.HideWindow(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+	stdout := &cappedBuffer{max: fetchRoomMaxOutputBytes}
+	stderr := &cappedBuffer{max: fetchRoomMaxOutputBytes}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	if err := runFetchRoomCmd(ctx, cmd); err != nil {
+		if msg := strings.TrimSpace(stderr.buf.String()); msg != "" {
 			return "", fmt.Errorf("%v: %s", err, msg)
 		}
 		return "", err
 	}
+	if stdout.truncated {
+		return "", errors.New("sync output exceeded size limit")
+	}
 	var resp struct {
 		Room string `json:"room"`
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
+	if err := json.Unmarshal(stdout.buf.Bytes(), &resp); err != nil {
 		return "", err
 	}
 	return resp.Room, nil

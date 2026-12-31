@@ -987,10 +987,11 @@ func normalizeConfigText(s string) string {
 // default mode). When IncludePath(path) exists it refreshes that file in place
 // and ensures path includes it; when only a legacy inline managed block exists
 // in path it migrates it to IncludePath(path) + IncludeLine. Any IdentityFile
-// and Port pinned in the previous managed block are preserved. When neither is
+// and Port pinned in the previous managed block are preserved. binPath is used
+// on Windows (defaulting to <CacheDir>/tunn.exe when empty). When neither is
 // present it is a no-op: (false, nil).
-func Refresh(path, relay string) (changed bool, err error) {
-	return refreshFor(runtime.GOOS, path, relay, defaultBinPath(true, ""))
+func Refresh(path, relay, binPath string) (changed bool, err error) {
+	return refreshFor(runtime.GOOS, path, relay, defaultBinPath(true, binPath))
 }
 
 func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
