@@ -60,10 +60,25 @@ func TestNormalizeWindowsSFTPPath(t *testing.T) {
 		{name: "secondary_drive_leading_slash", home: home, raw: "/D:/data/archive.tar", want: "/D:/data/archive.tar"},
 		{name: "secondary_drive_bare", home: home, raw: "E:", want: "/E:/"},
 
-		// Single-leading-slash root-relative paths remain single-slash.
-		{name: "single_root", home: home, raw: "/", want: "/"},
-		{name: "single_slash_path", home: home, raw: "/Windows/Temp", want: "/Windows/Temp"},
-		{name: "single_backslash_path", home: home, raw: `\Windows\Temp`, want: "/Windows/Temp"},
+		// Single-leading-slash root-relative paths resolve against home's drive
+		// letter when home is a Windows drive path (fallback to single-slash
+		// when home has no drive).
+		{name: "single_root", home: home, raw: "/", want: "/C:/"},
+		{name: "single_slash_path", home: home, raw: "/Windows/Temp", want: "/C:/Windows/Temp"},
+		{name: "single_backslash_path", home: home, raw: `\Windows\Temp`, want: "/C:/Windows/Temp"},
+		{name: "single_root_secondary_home", home: `D:\Work`, raw: "/", want: "/D:/"},
+		{name: "single_slash_secondary_home", home: `D:\Work`, raw: "/Data/file.txt", want: "/D:/Data/file.txt"},
+		{name: "single_dotfile_at_root", home: home, raw: "/.gitignore", want: "/C:/.gitignore"},
+		{name: "single_root_no_drive_home", home: "", raw: "/", want: "/"},
+		{name: "single_slash_no_drive_home", home: "", raw: "/Windows/Temp", want: "/Windows/Temp"},
+
+		// Non-reserved names similar to DOS devices must remain allowed.
+		{name: "non_reserved_null", home: home, raw: "NULL", want: "/C:/Users/Alice/NULL"},
+		{name: "non_reserved_console", home: home, raw: "CONSOLE.txt", want: "/C:/Users/Alice/CONSOLE.txt"},
+		{name: "non_reserved_com10", home: home, raw: "COM10", want: "/C:/Users/Alice/COM10"},
+		{name: "non_reserved_lpt10", home: home, raw: "LPT10.log", want: "/C:/Users/Alice/LPT10.log"},
+		{name: "non_reserved_ext_nul", home: home, raw: "file.nul", want: "/C:/Users/Alice/file.nul"},
+		{name: "non_reserved_dot_nul", home: home, raw: ".nul", want: "/C:/Users/Alice/.nul"},
 	}
 
 	for _, tc := range allowed {
@@ -107,10 +122,51 @@ func TestNormalizeWindowsSFTPPath(t *testing.T) {
 		{name: "device_mixed_slash_dot", raw: `/\.\pipe\foo`},
 		{name: "nt_object_namespace_backslash", raw: `\??\C:\foo`},
 		{name: "nt_object_namespace_forward", raw: `/??/C:/foo`},
+		{name: "nt_object_namespace_bare", raw: `/??`},
+
+		// Traversal-obfuscated NT Object Manager / UNC / Named Pipe bypasses
+		{name: "bypass_dot_nt_unc", raw: `/./??/UNC/127.0.0.1/c$/Windows/win.ini`},
+		{name: "bypass_dotdot_nt_unc", raw: `/a/../??/UNC/127.0.0.1/share/file`},
+		{name: "bypass_dot_nt_pipe", raw: `/./??/pipe/openssh-ssh-agent`},
+		{name: "bypass_dotdot_nt_pipe", raw: `/a/../??/pipe/docker_engine`},
+		{name: "bypass_dotdot_nt_globalroot", raw: `/a/../??/GLOBALROOT/Device/Null`},
+		{name: "bypass_dot_nt_drive", raw: `/./??/C:/Windows/win.ini`},
+		{name: "bypass_backslash_dot_nt_drive", raw: `\.\??\C:\Windows\win.ini`},
+		{name: "bypass_dot_single_question", raw: `/./?/C:/Windows/win.ini`},
+		{name: "bypass_dot_drive_injection", raw: `/./C:/Windows/win.ini`},
+		{name: "bypass_dotdot_drive_injection", raw: `/a/../C:/Windows/win.ini`},
+		{name: "question_mark_in_filename", raw: `C:/Temp/bad?name.txt`},
+
+		// Win32 reserved DOS device names (bare, with extension, trailing space/dot, nested)
+		{name: "dos_dev_nul", raw: `NUL`},
+		{name: "dos_dev_nul_lower", raw: `nul`},
+		{name: "dos_dev_nul_ext", raw: `NUL.txt`},
+		{name: "dos_dev_nul_space_ext", raw: `NUL .txt`},
+		{name: "dos_dev_nul_trailing_dot", raw: `NUL.`},
+		{name: "dos_dev_nul_trailing_space", raw: `NUL `},
+		{name: "dos_dev_con", raw: `C:/Temp/CON`},
+		{name: "dos_dev_prn", raw: `sub/PRN.log`},
+		{name: "dos_dev_aux", raw: `/AUX`},
+		{name: "dos_dev_com1", raw: `C:\Temp\COM1`},
+		{name: "dos_dev_com9_ext", raw: `C:/Temp/com9.bin`},
+		{name: "dos_dev_lpt1", raw: `D:/LPT1`},
+		{name: "dos_dev_lpt9_nested", raw: `C:/Temp/LPT9/file.txt`},
+		{name: "dos_dev_conin", raw: `CONIN$`},
+		{name: "dos_dev_conout", raw: `C:/Temp/conout$.txt`},
+
+		// NTFS Alternate Data Streams (':' after drive letter)
+		{name: "ads_relative", raw: `file.txt:ads`},
+		{name: "ads_data_stream", raw: `file.txt::$DATA`},
+		{name: "ads_drive_forward", raw: `C:/Temp/file.txt:stream`},
+		{name: "ads_drive_leading_slash", raw: `/C:/Temp/file.txt:stream`},
+		{name: "ads_root_relative", raw: `/Temp/file.txt:stream`},
+		{name: "ads_parent_dir", raw: `C:/Temp/dir:ads/child.txt`},
+		{name: "ads_traversal_obfuscated", raw: `C:/Temp/dir:ads/../child.txt`},
 
 		// Ambiguous drive-relative paths & NUL byte
 		{name: "drive_relative", raw: `C:foo.txt`},
 		{name: "leading_slash_drive_relative", raw: `/C:foo.txt`},
+		{name: "double_colon_drive", raw: `C::/foo.txt`},
 		{name: "nul_byte", raw: "C:/Temp/foo\x00bar"},
 	}
 

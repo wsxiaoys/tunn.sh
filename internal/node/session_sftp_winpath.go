@@ -80,16 +80,70 @@ func parseWinDrivePath(s string) (drive byte, rest string, ok bool) {
 	return 0, "", false
 }
 
+// isReservedWinDeviceName reports whether a single cleaned path segment matches
+// a Win32 reserved DOS device name (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9,
+// CONIN$, CONOUT$), mirroring Win32 RtlIsDosDeviceName_U rules (case-insensitive,
+// ignoring extensions after the first '.' and trailing spaces/dots).
+func isReservedWinDeviceName(seg string) bool {
+	stem := seg
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	stem = strings.TrimRight(stem, " .")
+	if len(stem) < 3 || len(stem) > 7 {
+		return false
+	}
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+// validateWinSFTPSubpath rejects NTFS Alternate Data Streams (':'), illegal
+// '?' characters, and Win32 reserved DOS device path segments.
+func validateWinSFTPSubpath(subpath string) error {
+	if strings.ContainsAny(subpath, ":?") {
+		return errDisallowedWinSFTPPath
+	}
+	for _, seg := range strings.Split(subpath, "/") {
+		if seg == "" {
+			continue
+		}
+		if isReservedWinDeviceName(seg) {
+			return errDisallowedWinSFTPPath
+		}
+	}
+	return nil
+}
+
+func isDisallowedCleanedRootPath(cleaned string) bool {
+	return strings.HasPrefix(cleaned, "//") ||
+		cleaned == "/??" || strings.HasPrefix(cleaned, "/??/") ||
+		cleaned == "/?" || strings.HasPrefix(cleaned, "/?/") ||
+		cleaned == "/." || strings.HasPrefix(cleaned, "/./")
+}
+
 // normalizeWindowsSFTPPath validates and normalizes an incoming SFTP path for
 // pkg/sftp on Windows before pkg/sftp applies its POSIX-only base-dir joining:
 //
 //   - UNC paths (\\server\share, //server/share, /\\..., /\..., \/...) and
 //     Win32/NT device namespace paths (\\?\..., \\.\..., //?/..., //./...,
-//     \??\..., /??/...) are explicitly rejected to prevent outbound SMB/NTLM
-//     credential leaks or device namespace access.
+//     \??\..., /??/..., including traversal-obfuscated forms like /./??/UNC/...
+//     or /a/../??/pipe/...) are explicitly rejected to prevent outbound
+//     SMB/NTLM credential leaks or device/pipe namespace access.
+//   - Win32 reserved DOS device segments (CON, PRN, AUX, NUL, COM1-COM9,
+//     LPT1-LPT9, CONIN$, CONOUT$) and NTFS Alternate Data Streams (':' after
+//     the drive letter) are rejected.
 //   - Absolute drive paths (C:/..., C:\..., /C:/..., /C:\..., C:, /C:) are
 //     canonicalized to /C:/... so pkg/sftp treats them as absolute rather than
 //     prepending the server working directory.
+//   - Single-leading-slash root-relative paths ("/", "/Windows/...") are
+//     cleaned before validation and resolved against home's drive letter when
+//     home is a Windows drive path.
 //   - Relative paths (including "" and ".") are resolved against home.
 func normalizeWindowsSFTPPath(home, raw string) (string, error) {
 	if strings.ContainsRune(raw, 0) {
@@ -102,8 +156,10 @@ func normalizeWindowsSFTPPath(home, raw string) (string, error) {
 		return "", errDisallowedWinSFTPPath
 	}
 
-	// Reject NT object manager namespace prefix (\??\ or /??/).
-	if len(raw) >= 3 && isWinSlash(raw[0]) && raw[1] == '?' && raw[2] == '?' && (len(raw) == 3 || isWinSlash(raw[3])) {
+	// '?' is illegal in Win32 filenames and is used by NT/Win32 object manager
+	// prefixes (\??\, /??/, \\?\, /./??/...). Reject up front regardless of
+	// traversal obfuscation.
+	if strings.ContainsRune(raw, '?') {
 		return "", errDisallowedWinSFTPPath
 	}
 
@@ -112,7 +168,15 @@ func normalizeWindowsSFTPPath(home, raw string) (string, error) {
 		if len(raw) > 3 && !isWinSlash(raw[3]) {
 			return "", errInvalidWinSFTPPath
 		}
-		return formatWinDrivePath(raw[1], raw[3:]), nil
+		rest := raw[3:]
+		if strings.ContainsRune(rest, ':') {
+			return "", errDisallowedWinSFTPPath
+		}
+		cleaned := path.Clean("/" + strings.ReplaceAll(rest, "\\", "/"))
+		if err := validateWinSFTPSubpath(cleaned); err != nil {
+			return "", err
+		}
+		return formatWinDrivePath(raw[1], cleaned), nil
 	}
 
 	// Native Windows drive path ("C:/...", "C:\...", or bare "C:").
@@ -120,12 +184,39 @@ func normalizeWindowsSFTPPath(home, raw string) (string, error) {
 		if len(raw) > 2 && !isWinSlash(raw[2]) {
 			return "", errInvalidWinSFTPPath
 		}
-		return formatWinDrivePath(raw[0], raw[2:]), nil
+		rest := raw[2:]
+		if strings.ContainsRune(rest, ':') {
+			return "", errDisallowedWinSFTPPath
+		}
+		cleaned := path.Clean("/" + strings.ReplaceAll(rest, "\\", "/"))
+		if err := validateWinSFTPSubpath(cleaned); err != nil {
+			return "", err
+		}
+		return formatWinDrivePath(raw[0], cleaned), nil
+	}
+
+	// Reject ':' anywhere in non-drive paths (blocks NTFS ADS like "file:ads",
+	// "/dir/file:ads", and traversal-obfuscated drive syntax like "/./C:/...").
+	if strings.ContainsRune(raw, ':') {
+		return "", errDisallowedWinSFTPPath
 	}
 
 	// Single-leading-slash root-relative path ("/", "/foo/bar", "\foo\bar").
+	// Clean before prefix checks and resolve against home's drive letter when
+	// available so \??\... can never reach pkg/sftp's toLocalPath and "/" stays
+	// consistent with home's drive.
 	if len(raw) >= 1 && isWinSlash(raw[0]) {
-		return path.Clean(strings.ReplaceAll(raw, "\\", "/")), nil
+		cleaned := path.Clean(strings.ReplaceAll(raw, "\\", "/"))
+		if isDisallowedCleanedRootPath(cleaned) {
+			return "", errDisallowedWinSFTPPath
+		}
+		if err := validateWinSFTPSubpath(cleaned); err != nil {
+			return "", err
+		}
+		if drive, _, ok := parseWinDrivePath(home); ok {
+			return formatWinDrivePath(drive, cleaned), nil
+		}
+		return cleaned, nil
 	}
 
 	// Relative path: resolve against home when home is a Windows drive path.
@@ -135,12 +226,20 @@ func normalizeWindowsSFTPPath(home, raw string) (string, error) {
 		if rel != "" && rel != "." {
 			joined = path.Join(homeRest, rel)
 		}
-		return formatWinDrivePath(drive, joined), nil
+		cleaned := path.Clean("/" + joined)
+		if err := validateWinSFTPSubpath(cleaned); err != nil {
+			return "", err
+		}
+		return formatWinDrivePath(drive, cleaned), nil
 	}
 	if rel == "" {
 		return ".", nil
 	}
-	return path.Clean(rel), nil
+	cleaned := path.Clean(rel)
+	if err := validateWinSFTPSubpath(cleaned); err != nil {
+		return "", err
+	}
+	return cleaned, nil
 }
 
 // winSFTPConn wraps an SFTP server stream on Windows to normalize drive-letter

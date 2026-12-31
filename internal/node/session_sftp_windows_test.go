@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/sys/windows"
 )
 
 func toForwardSlashDrive(p string) string {
@@ -202,7 +203,8 @@ func TestWindowsSFTPDrivePathsAndSecurityRejections(t *testing.T) {
 		exerciseDriveDir(t, mappedDrive+`\`)
 	})
 
-	// 4. UNC and Win32/NT device namespace paths must be explicitly rejected.
+	// 4. UNC, Win32/NT device namespace (including traversal-obfuscated forms),
+	// reserved DOS device names, and NTFS ADS must all be explicitly rejected.
 	t.Run("reject_unc_and_device_paths", func(t *testing.T) {
 		blocked := []string{
 			`\\server\share\file`,
@@ -214,6 +216,16 @@ func TestWindowsSFTPDrivePathsAndSecurityRejections(t *testing.T) {
 			`//./NUL`,
 			`//?/C:/foo`,
 			`\??\C:\foo`,
+			`/./??/UNC/127.0.0.1/c$/Windows/win.ini`,
+			`/a/../??/pipe/openssh-ssh-agent`,
+			`/./??/GLOBALROOT/Device/Null`,
+			`/./??/C:/Windows/win.ini`,
+			`\.\??\C:\Windows\win.ini`,
+			`NUL`,
+			`CON`,
+			`CONIN$`,
+			`sub/NUL.txt`,
+			`file.txt:ads`,
 		}
 		for _, bad := range blocked {
 			t.Run(bad, func(t *testing.T) {
@@ -250,6 +262,71 @@ func TestWindowsSFTPDrivePathsAndSecurityRejections(t *testing.T) {
 		// Confirm the SFTP session itself remains completely healthy after rejections.
 		if _, err := sc.Getwd(); err != nil {
 			t.Fatalf("Getwd after rejected paths: %v", err)
+		}
+	})
+
+	// 5. Single-leading-slash paths ("/", "/...") resolve against home's drive letter.
+	t.Run("single_root_resolves_to_home_drive", func(t *testing.T) {
+		wantDriveRoot, err := sc.RealPath(home[:2] + "/")
+		if err != nil {
+			t.Fatalf("RealPath(%s/): %v", home[:2], err)
+		}
+		rp, err := sc.RealPath("/")
+		if err != nil {
+			t.Fatalf("RealPath(/): %v", err)
+		}
+		if !strings.EqualFold(rp, wantDriveRoot) {
+			t.Fatalf("RealPath(/) = %q, want %q", rp, wantDriveRoot)
+		}
+		fi, err := sc.Stat("/")
+		if err != nil || !fi.IsDir() {
+			t.Fatalf("Stat(/) = (%v, %v), want directory", fi, err)
+		}
+		homeNoDrive := strings.ReplaceAll(home[2:], `\`, `/`)
+		rpHome, err := sc.RealPath(homeNoDrive)
+		if err != nil {
+			t.Fatalf("RealPath(%q): %v", homeNoDrive, err)
+		}
+		wantHome := toLeadingSlashDrive(home)
+		if !strings.EqualFold(rpHome, wantHome) {
+			t.Fatalf("RealPath(%q) = %q, want %q", homeNoDrive, rpHome, wantHome)
+		}
+	})
+
+	// 6. Live Named Pipe bypass check: even with an active local Win32 Named Pipe
+	// listening, traversal-obfuscated /./??/pipe/... and GLOBALROOT paths must be
+	// rejected with os.ErrPermission before reaching CreateFileW.
+	t.Run("reject_live_named_pipe_nt_bypass", func(t *testing.T) {
+		pipeName := fmt.Sprintf("tunn-sftp-sec-test-%d-%d", os.Getpid(), time.Now().UnixNano())
+		fullPipe := `\\.\pipe\` + pipeName
+		pPtr, err := windows.UTF16PtrFromString(fullPipe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := windows.CreateNamedPipe(
+			pPtr,
+			windows.PIPE_ACCESS_OUTBOUND,
+			windows.PIPE_TYPE_BYTE|windows.PIPE_NOWAIT,
+			1,
+			512,
+			512,
+			0,
+			nil,
+		)
+		if err != nil {
+			t.Skipf("CreateNamedPipe(%q) unavailable: %v", fullPipe, err)
+		}
+		t.Cleanup(func() { _ = windows.CloseHandle(h) })
+
+		for _, bypass := range []string{
+			fullPipe,
+			`/./??/pipe/` + pipeName,
+			`/a/../??/pipe/` + pipeName,
+			`/a/../??/GLOBALROOT/Device/NamedPipe/` + pipeName,
+		} {
+			if _, err := sc.Open(bypass); !errors.Is(err, os.ErrPermission) {
+				t.Errorf("Open(%q) err = %v, want os.ErrPermission", bypass, err)
+			}
 		}
 	})
 }
