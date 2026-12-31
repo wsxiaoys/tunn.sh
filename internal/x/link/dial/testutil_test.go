@@ -168,6 +168,7 @@ type roamRunHarness struct {
 	netChanges  chan link.NetChange
 	probeCh     chan struct{}
 	subscribed  chan struct{}
+	seeded      chan struct{}
 	roamHandled chan struct{}
 	migrateDone chan bool
 	pw          *io.PipeWriter
@@ -195,6 +196,7 @@ func startRoamRun(t *testing.T, opts roamRunOpts) *roamRunHarness {
 		netChanges:  make(chan link.NetChange),
 		probeCh:     make(chan struct{}),
 		subscribed:  make(chan struct{}),
+		seeded:      make(chan struct{}),
 		roamHandled: make(chan struct{}, 8),
 		migrateDone: make(chan bool, 8),
 		out:         &bufWriter{},
@@ -256,11 +258,22 @@ func startRoamRun(t *testing.T, opts roamRunOpts) *roamRunHarness {
 		onRoamHandled:   func() { h.roamHandled <- struct{}{} },
 	}
 	if opts.subscribe {
+		var subDone atomic.Bool
+		var seededOnce sync.Once
 		cfg.Subscribe = func(context.Context) (<-chan link.NetChange, func()) {
-			subOnce.Do(func() { close(h.subscribed) })
+			subOnce.Do(func() {
+				subDone.Store(true)
+				close(h.subscribed)
+			})
 			return h.netChanges, func() {}
 		}
-		cfg.snapshotFn = func() string { return h.fp.Load().(string) }
+		cfg.snapshotFn = func() string {
+			v := h.fp.Load().(string)
+			if subDone.Load() {
+				seededOnce.Do(func() { close(h.seeded) })
+			}
+			return v
+		}
 	}
 	if h.clock != nil {
 		cfg.now = h.clock.Now
@@ -325,6 +338,11 @@ func (h *roamRunHarness) waitSubscribed(t *testing.T) {
 	case <-h.subscribed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
+	}
+	select {
+	case <-h.seeded:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probeOnNetworkChange to snapshot initial fingerprint")
 	}
 }
 
