@@ -18,6 +18,8 @@ Future<ShareToAgentSubmission?> showShareToAgentSheet({
   required Brightness brightness,
   required ShareToAgentPayload payload,
   required List<ShareToAgentNodeOption> nodes,
+  Listenable? nodesListenable,
+  List<ShareToAgentNodeOption> Function()? nodesBuilder,
   String? initialHarness,
   ShareToAgentAnnotateCallback? onAnnotateAttachment,
   ShareToAgentExecuteSubmitCallback? onExecuteSubmit,
@@ -34,14 +36,12 @@ Future<ShareToAgentSubmission?> showShareToAgentSheet({
       borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
     ),
     builder: (sheetContext) {
-      final viewInsets = MediaQuery.viewInsetsOf(sheetContext);
-      return Padding(
-        padding: EdgeInsets.only(bottom: viewInsets.bottom),
-        child: ShareToAgentSheet(
+      Widget buildSheet(List<ShareToAgentNodeOption> currentNodes) {
+        return ShareToAgentSheet(
           palette: palette,
           brightness: brightness,
           payload: payload,
-          nodes: nodes,
+          nodes: currentNodes,
           initialHarness: initialHarness,
           onAnnotateAttachment: onAnnotateAttachment,
           onExecuteSubmit: onExecuteSubmit,
@@ -49,7 +49,18 @@ Future<ShareToAgentSubmission?> showShareToAgentSheet({
           clock: clock,
           onClose: () => Navigator.of(sheetContext).maybePop(),
           onSubmit: (submission) => Navigator.of(sheetContext).pop(submission),
-        ),
+        );
+      }
+
+      final viewInsets = MediaQuery.viewInsetsOf(sheetContext);
+      return Padding(
+        padding: EdgeInsets.only(bottom: viewInsets.bottom),
+        child: nodesListenable != null && nodesBuilder != null
+            ? ListenableBuilder(
+                listenable: nodesListenable,
+                builder: (context, _) => buildSheet(nodesBuilder()),
+              )
+            : buildSheet(nodes),
       );
     },
   );
@@ -99,6 +110,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
   bool _editingDir = false;
   bool _annotating = false;
   bool _uploading = false;
+  bool _pendingReconcileAfterUpload = false;
   double? _uploadFraction;
   String? _uploadStatusText;
   String? _submitError;
@@ -127,7 +139,14 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
     }
   }
 
-  void _reconcileNodes(List<ShareToAgentNodeOption> nodes) {
+  void _reconcileNodes(
+    List<ShareToAgentNodeOption> nodes, {
+    bool clearSubmitErrorOnNodeChange = true,
+  }) {
+    if (_uploading) {
+      _pendingReconcileAfterUpload = true;
+      return;
+    }
     final previousNode = _selectedNode;
     ShareToAgentNodeOption? matched;
     if (previousNode != null) {
@@ -171,6 +190,9 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
           : '';
     }
 
+    if (clearSubmitErrorOnNodeChange && nextNode?.name != previousNode?.name) {
+      _submitError = null;
+    }
     _selectedNode = nextNode;
     _selectedHarness = nextHarness;
   }
@@ -361,6 +383,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
     if (executeSubmit != null) {
       setState(() {
         _uploading = true;
+        _pendingReconcileAfterUpload = false;
         _uploadFraction = null;
         _uploadStatusText = null;
         _submitError = null;
@@ -383,14 +406,20 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
         return;
       }
       if (errorMessage != null && errorMessage.trim().isNotEmpty) {
+        final needsReconcile = _pendingReconcileAfterUpload;
+        _pendingReconcileAfterUpload = false;
         setState(() {
           _uploading = false;
           _uploadFraction = null;
           _uploadStatusText = null;
           _submitError = errorMessage!.trim();
+          if (needsReconcile) {
+            _reconcileNodes(widget.nodes, clearSubmitErrorOnNodeChange: false);
+          }
         });
         return;
       }
+      _pendingReconcileAfterUpload = false;
       setState(() {
         _uploading = false;
         _uploadFraction = null;

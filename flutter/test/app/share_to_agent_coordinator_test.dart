@@ -153,9 +153,12 @@ Future<
     ShareToAgentCoordinator coordinator,
     _FakeShareHandoffService shareService,
     RoomController roomController,
+    FakeRoomClient roomClient,
     TerminalWorkspaceController workspace,
     _RecordingAuxSession auxSession,
     FakeTerminalRepository terminalRepo,
+    SftpRepository sftpRepository,
+    ThemeController themeController,
     List<String> openedNodes,
   })
 >
@@ -169,28 +172,35 @@ _pumpCoordinatorHost(
   bool failTerminalConnect = false,
   List<RoomNode>? nodes,
   List<TermHarness>? availableHarnesses,
+  RoomInfo? cachedRoom,
+  bool initRoom = true,
+  Completer<void>? initialRoomGate,
+  Duration roomLoadTimeout = const Duration(seconds: 5),
 }) async {
   final shareService = _FakeShareHandoffService(pendingShare: pendingShare);
   addTearDown(shareService.dispose);
 
-  final roomController = RoomController(
-    InMemoryRoomRepository(paired: true),
-    FakeRoomClient(
-      info: RoomInfo(
-        room: 'test-room',
-        self: 'phone',
-        nodes:
-            nodes ??
-            const [
-              RoomNode(name: 'dev-mini', status: NodeStatus.offline),
-              RoomNode(name: 'workstation-a', status: NodeStatus.online),
-              RoomNode(name: 'build-box', status: NodeStatus.online),
-            ],
-      ),
+  final roomClient = FakeRoomClient(
+    info: RoomInfo(
+      room: 'test-room',
+      self: 'phone',
+      nodes:
+          nodes ??
+          const [
+            RoomNode(name: 'dev-mini', status: NodeStatus.offline),
+            RoomNode(name: 'workstation-a', status: NodeStatus.online),
+            RoomNode(name: 'build-box', status: NodeStatus.online),
+          ],
     ),
+  )..gate = initialRoomGate;
+  final roomController = RoomController(
+    InMemoryRoomRepository(paired: true, cachedRoom: cachedRoom),
+    roomClient,
   );
   addTearDown(roomController.dispose);
-  await roomController.init();
+  if (initRoom) {
+    await roomController.init();
+  }
 
   final auxSession = _RecordingAuxSession(
     state: TermState(
@@ -247,17 +257,19 @@ _pumpCoordinatorHost(
     ),
   );
 
+  final resolvedSftpRepository =
+      sftpRepository ??
+      FakeSftpRepository.callback((_) => FakeSftpSession(home: '/home/dev'));
   final coordinator = ShareToAgentCoordinator(
     shareHandoffService: shareService,
     roomController: roomController,
     workspaceController: workspace,
-    sftpRepository:
-        sftpRepository ??
-        FakeSftpRepository.callback((_) => FakeSftpSession(home: '/home/dev')),
+    sftpRepository: resolvedSftpRepository,
     themeController: themeController,
     contextProvider: () => hostContext,
     openTerminalForNode: (node) async => openedNodes.add(node.name),
     clock: _fixedClock,
+    roomLoadTimeout: roomLoadTimeout,
     annotateImage: annotateImage,
   );
   addTearDown(coordinator.dispose);
@@ -266,9 +278,12 @@ _pumpCoordinatorHost(
     coordinator: coordinator,
     shareService: shareService,
     roomController: roomController,
+    roomClient: roomClient,
     workspace: workspace,
     auxSession: auxSession,
     terminalRepo: terminalRepo,
+    sftpRepository: resolvedSftpRepository,
+    themeController: themeController,
     openedNodes: openedNodes,
   );
 }
@@ -719,6 +734,300 @@ void main() {
           '/D:/work/api',
           '/C:/Users/Alice',
         ]);
+      },
+    );
+
+    testWidgets(
+      'warm resume opens immediately with stale offline node and updates live as RoomController refreshes without deleting staged batch',
+      (tester) async {
+        final att = _tempAttachment(
+          id: 'att-warm',
+          fileName: 'shot.png',
+          bytes: _kOneByOnePng,
+        );
+        final h = await _pumpCoordinatorHost(
+          tester,
+          nodes: const [
+            RoomNode(name: 'workstation-a', status: NodeStatus.offline),
+          ],
+          onOpenSftp: () async =>
+              FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
+        );
+        h.coordinator.start();
+        await tester.pumpAndSettle();
+
+        // Simulate warm resume silent refresh still in flight.
+        final refreshGate = Completer<void>();
+        h.roomClient.gate = refreshGate;
+        h.roomClient.info = const RoomInfo(
+          room: 'test-room',
+          self: 'phone',
+          nodes: [
+            RoomNode(name: 'workstation-a', status: NodeStatus.online),
+          ],
+        );
+        final refreshFuture = h.roomController.refreshSilently();
+
+        // Incoming share opens immediately with stale offline node.
+        h.shareService.emitIncoming(
+          BridgeSharePayload(
+            batchId: 'batch-warm-live',
+            sharedText: 'Inspect screenshot',
+            attachments: [att],
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
+        );
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsOneWidget);
+        expect(
+          tester.widget<FilledButton>(find.byKey(shareToAgentSubmitKey)).onPressed,
+          isNull,
+        );
+        expect(h.shareService.cleanedBatchIds, isEmpty);
+
+        // Silent refresh completes bringing workstation-a online -> sheet updates live.
+        refreshGate.complete();
+        await tester.runAsync(() => refreshFuture);
+        await tester.pump();
+
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsNothing);
+        expect(find.text('Upload & Start Claude Code'), findsOneWidget);
+        expect(
+          tester.widget<FilledButton>(find.byKey(shareToAgentSubmitKey)).onPressed,
+          isNotNull,
+        );
+        expect(h.shareService.cleanedBatchIds, isEmpty);
+
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isEmpty,
+        );
+        expect(h.openedNodes, ['workstation-a']);
+        expect(h.auxSession.newTabCalls.single.harness, 'claude');
+        expect(
+          h.auxSession.newTabCalls.single.prompt,
+          'Inspect screenshot\n~/.cache/tunn.sh/uploads/2026-12-13/shot.png',
+        );
+        expect(h.shareService.cleanedBatchIds, ['batch-warm-live']);
+      },
+    );
+
+    testWidgets(
+      'cold start waits while RoomController is connecting with null room, then presents online nodes cleanly',
+      (tester) async {
+        final coldGate = Completer<void>();
+        final h = await _pumpCoordinatorHost(
+          tester,
+          initRoom: false,
+          initialRoomGate: coldGate,
+          nodes: const [
+            RoomNode(name: 'workstation-a', status: NodeStatus.online),
+          ],
+          pendingShare: BridgeSharePayload(
+            batchId: 'batch-cold-wait',
+            sharedText: 'Cold start prompt',
+            attachments: const [],
+          ),
+        );
+
+        // Start RoomController.init() so it moves from loading -> connecting with room == null.
+        final initFuture = h.roomController.init();
+        await _pumpUntil(
+          tester,
+          () => h.roomController.status == RoomStatus.connecting,
+        );
+        expect(h.roomController.room, isNull);
+
+        h.coordinator.start();
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // Sheet does not flash "No online nodes available" while initial room fetch is in flight.
+        expect(find.byKey(shareToAgentSheetKey), findsNothing);
+
+        coldGate.complete();
+        await tester.runAsync(() => initFuture);
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
+        );
+
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsNothing);
+        expect(find.text('Start Claude Code'), findsOneWidget);
+        expect(
+          tester.widget<FilledButton>(find.byKey(shareToAgentSubmitKey)).onPressed,
+          isNotNull,
+        );
+
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isEmpty,
+        );
+        expect(h.openedNodes, ['workstation-a']);
+        expect(h.shareService.cleanedBatchIds, ['batch-cold-wait']);
+      },
+    );
+
+    testWidgets(
+      'cold start room wait is bounded by roomLoadTimeout and still updates live when room finishes later',
+      (tester) async {
+        final coldGate = Completer<void>();
+        final h = await _pumpCoordinatorHost(
+          tester,
+          initRoom: false,
+          initialRoomGate: coldGate,
+          roomLoadTimeout: const Duration(milliseconds: 80),
+          nodes: const [
+            RoomNode(name: 'workstation-a', status: NodeStatus.online),
+          ],
+          pendingShare: BridgeSharePayload(
+            batchId: 'batch-cold-timeout',
+            sharedText: 'Timed out cold wait',
+            attachments: const [],
+          ),
+        );
+
+        final initFuture = h.roomController.init();
+        await _pumpUntil(
+          tester,
+          () => h.roomController.status == RoomStatus.connecting,
+        );
+        expect(h.roomController.room, isNull);
+
+        h.coordinator.start();
+        await tester.pump(const Duration(milliseconds: 120));
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
+        );
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsOneWidget);
+
+        // Late room completion updates the already-open sheet live.
+        coldGate.complete();
+        await tester.runAsync(() => initFuture);
+        await tester.pump();
+
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsNothing);
+        expect(find.text('Start Claude Code'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'coordinator.update rebinds live listeners while sheet is open and dispose guards nodesBuilder safely',
+      (tester) async {
+        final h = await _pumpCoordinatorHost(
+          tester,
+          nodes: const [
+            RoomNode(name: 'workstation-a', status: NodeStatus.offline),
+          ],
+        );
+        h.coordinator.start();
+        await tester.pumpAndSettle();
+
+        h.shareService.emitIncoming(
+          BridgeSharePayload(
+            batchId: 'batch-update-dispose',
+            sharedText: 'Rebind controllers',
+            attachments: const [],
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
+        );
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsOneWidget);
+
+        // Replace RoomController via update() while sheet is open.
+        final replacementClient = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'test-room',
+            self: 'phone',
+            nodes: [RoomNode(name: 'build-box', status: NodeStatus.online)],
+          ),
+        );
+        final replacementRoom = RoomController(
+          InMemoryRoomRepository(paired: true),
+          replacementClient,
+        );
+        addTearDown(replacementRoom.dispose);
+        await replacementRoom.init();
+
+        h.coordinator.update(
+          shareHandoffService: h.shareService,
+          roomController: replacementRoom,
+          workspaceController: h.workspace,
+          sftpRepository: h.sftpRepository,
+          themeController: h.themeController,
+          clock: _fixedClock,
+        );
+        await tester.pump();
+
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsNothing);
+        expect(find.byKey(shareToAgentNodeKey('build-box')), findsOneWidget);
+
+        // Disposing coordinator while modal sheet is open guards nodesBuilder even
+        // if the modal rebuilds afterwards (e.g. viewInsets/MediaQuery change).
+        h.coordinator.dispose();
+        tester.view.viewInsets = const FakeViewPadding(bottom: 120);
+        addTearDown(tester.view.resetViewInsets);
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'stale-while-revalidate cold start opens immediately when cached room exists and updates live when fetch completes',
+      (tester) async {
+        final coldGate = Completer<void>();
+        final h = await _pumpCoordinatorHost(
+          tester,
+          initRoom: false,
+          initialRoomGate: coldGate,
+          cachedRoom: const RoomInfo(
+            room: 'test-room',
+            self: 'phone',
+            nodes: [
+              RoomNode(name: 'workstation-a', status: NodeStatus.offline),
+            ],
+          ),
+          nodes: const [
+            RoomNode(name: 'workstation-a', status: NodeStatus.online),
+          ],
+          pendingShare: BridgeSharePayload(
+            batchId: 'batch-swr',
+            sharedText: 'Cached cold start',
+            attachments: const [],
+          ),
+        );
+
+        final initFuture = h.roomController.init();
+        await _pumpUntil(
+          tester,
+          () =>
+              h.roomController.status == RoomStatus.connecting &&
+              h.roomController.room != null,
+        );
+
+        // Must open immediately without waiting for coldGate or roomLoadTimeout.
+        h.coordinator.start();
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
+        );
+        expect(coldGate.isCompleted, isFalse);
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsOneWidget);
+
+        // Live refresh brings workstation-a online.
+        coldGate.complete();
+        await tester.runAsync(() => initFuture);
+        await tester.pump();
+
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsNothing);
+        expect(find.text('Start Claude Code'), findsOneWidget);
       },
     );
   });
