@@ -598,6 +598,7 @@ func TestDirectPortFlagAndEnv(t *testing.T) {
 	for _, verb := range verbs {
 		for _, tc := range validCases {
 			t.Run(verb.name+"/"+tc.name, func(t *testing.T) {
+				statusEnv(t)
 				t.Setenv("TUNN_DIRECT_PORT", tc.envVal)
 				var gotCfg node.Config
 				calls := 0
@@ -637,6 +638,7 @@ func TestDirectPortFlagAndEnv(t *testing.T) {
 	for _, verb := range verbs {
 		for _, tc := range invalidCases {
 			t.Run(verb.name+"/"+tc.name, func(t *testing.T) {
+				statusEnv(t)
 				t.Setenv("TUNN_DIRECT_PORT", tc.envVal)
 				called := false
 				appDeps.Daemon.RunNode = func(_ context.Context, _ node.Config) error {

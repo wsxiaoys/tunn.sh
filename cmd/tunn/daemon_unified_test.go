@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -23,8 +24,10 @@ import (
 	"time"
 
 	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
@@ -2319,6 +2322,694 @@ func TestUnifiedDaemonExplicitlyEmptiedPrefsExitsZeroWithoutBackfill(t *testing.
 		}, io.Discard)
 		if code != 0 || postDisconnectStarts.Load() != 0 {
 			t.Fatalf("post-disconnect daemon = (code=%d nodeStarts=%d), want (0, 0)", code, postDisconnectStarts.Load())
+		}
+	})
+}
+
+// TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv verifies that once
+// prefs.json is daemon-managed or has active subsystems, a unified daemon boot
+// treats prefs.json as the single source of truth over stale OS service unit
+// argv/env (including clearing Shell back to login shell, DirectPort back to 0,
+// and Relay back to default), while legacy pre-unified installs still backfill
+// TUNN_DIRECT_PORT / TUNN_SHELL env vars and foreground modes keep CLI flag
+// precedence.
+func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
+	staleUnitCfg := daemonSupervisorConfig{
+		Mode:               daemonModeUnified,
+		RelayOverride:      "stale-unit.relay:2222",
+		RelaySet:           true,
+		ShellOverride:      "tmux attach",
+		ShellSet:           true,
+		PeerRelayOverride:  false,
+		PeerRelaySet:       true,
+		MDNSOverride:       false,
+		MDNSSet:            true,
+		DirectPortOverride: 31234,
+		DirectPortSet:      true,
+	}
+
+	t.Run("daemon_managed_prefs_win_over_stale_unit_argv_including_zero_values", func(t *testing.T) {
+		statusEnv(t)
+		p := prefs.Default()
+		p.DaemonManaged = true
+		p.Relay = "prefs.relay:2222"
+		p.Node.Enabled = true
+		p.Node.Shell = ""       // cleared back to login shell
+		p.Node.PeerRelay = true // re-enabled over stale --peer-relay=false
+		p.Node.MDNS = true      // re-enabled over stale --mdns=false
+		p.Node.DirectPort = 0   // cleared back to random port
+		saveTestPrefs(t, p)
+
+		gotCfgCh := make(chan node.Config, 1)
+		_, sockPath, cancel, done := startTestUnifiedDaemon(t, staleUnitCfg, func(ctx context.Context, cfg node.Config) error {
+			select {
+			case gotCfgCh <- cfg:
+			default:
+			}
+			<-ctx.Done()
+			return nil
+		})
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		var gotCfg node.Config
+		select {
+		case gotCfg = <-gotCfgCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("RunNode was not called")
+		}
+		if gotCfg.Server != "prefs.relay:2222" {
+			t.Fatalf("cfg.Server = %q, want prefs.relay:2222", gotCfg.Server)
+		}
+		if gotCfg.Shell != "" {
+			t.Fatalf("cfg.Shell = %q, want empty (login shell)", gotCfg.Shell)
+		}
+		if gotCfg.NoRelay {
+			t.Fatal("cfg.NoRelay = true, want false (from prefs.Node.PeerRelay=true)")
+		}
+		if gotCfg.NoMDNS {
+			t.Fatal("cfg.NoMDNS = true, want false (from prefs.Node.MDNS=true)")
+		}
+		if gotCfg.DirectPort != 0 {
+			t.Fatalf("cfg.DirectPort = %d, want 0 (random)", gotCfg.DirectPort)
+		}
+
+		dc := newDaemonClient(sockPath)
+		rep := fetchDaemonStatus(t, dc)
+		if rep.DaemonStatus.Relay != "prefs.relay:2222" {
+			t.Fatalf("/v1/status relay = %q, want prefs.relay:2222", rep.DaemonStatus.Relay)
+		}
+	})
+
+	t.Run("daemon_managed_empty_relay_returns_default_relay_over_stale_unit", func(t *testing.T) {
+		statusEnv(t)
+		p := prefs.Default()
+		p.DaemonManaged = true
+		p.Relay = ""
+		p.Node.Enabled = true
+		saveTestPrefs(t, p)
+
+		gotCfgCh := make(chan node.Config, 1)
+		_, sockPath, cancel, done := startTestUnifiedDaemon(t, staleUnitCfg, func(ctx context.Context, cfg node.Config) error {
+			select {
+			case gotCfgCh <- cfg:
+			default:
+			}
+			<-ctx.Done()
+			return nil
+		})
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		var gotCfg node.Config
+		select {
+		case gotCfg = <-gotCfgCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("RunNode was not called")
+		}
+		if gotCfg.Server != prefs.DefaultRelay {
+			t.Fatalf("cfg.Server = %q, want %q", gotCfg.Server, prefs.DefaultRelay)
+		}
+		dc := newDaemonClient(sockPath)
+		if rep := fetchDaemonStatus(t, dc); rep.DaemonStatus.Relay != prefs.DefaultRelay {
+			t.Fatalf("/v1/status relay = %q, want %q", rep.DaemonStatus.Relay, prefs.DefaultRelay)
+		}
+	})
+
+	t.Run("pre_daemon_managed_active_subsystems_still_authoritative", func(t *testing.T) {
+		statusEnv(t)
+		p := prefs.Default()
+		p.DaemonManaged = false // pre-a409b5d8 install
+		p.Relay = "active-sub.relay:2222"
+		p.Node.Enabled = true
+		p.Node.Shell = "zsh"
+		p.Node.PeerRelay = true
+		p.Node.MDNS = true
+		p.Node.DirectPort = 0
+		saveTestPrefs(t, p)
+
+		gotCfgCh := make(chan node.Config, 1)
+		_, sockPath, cancel, done := startTestUnifiedDaemon(t, staleUnitCfg, func(ctx context.Context, cfg node.Config) error {
+			select {
+			case gotCfgCh <- cfg:
+			default:
+			}
+			<-ctx.Done()
+			return nil
+		})
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		var gotCfg node.Config
+		select {
+		case gotCfg = <-gotCfgCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("RunNode was not called")
+		}
+		if gotCfg.Server != "active-sub.relay:2222" || gotCfg.Shell != "zsh" || gotCfg.NoRelay || gotCfg.NoMDNS || gotCfg.DirectPort != 0 {
+			t.Fatalf("pre-DaemonManaged active prefs overridden by stale unit: %+v", gotCfg)
+		}
+		dc := newDaemonClient(sockPath)
+		if rep := fetchDaemonStatus(t, dc); rep.DaemonStatus.Relay != "active-sub.relay:2222" {
+			t.Fatalf("/v1/status relay = %q, want active-sub.relay:2222", rep.DaemonStatus.Relay)
+		}
+	})
+
+	t.Run("legacy_pre_unified_backfills_env_direct_port_and_shell", func(t *testing.T) {
+		statusEnv(t)
+		prefsFile := prefs.Path(env.DataDir())
+		if err := os.MkdirAll(filepath.Dir(prefsFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prefsFile, []byte(`{"ssh_config":true,"skill":true,"auto_update":true}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		gotCfgCh := make(chan node.Config, 1)
+		_, _, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+			Mode:               daemonModeUnified,
+			RelayOverride:      "legacy.relay:2222",
+			RelaySet:           true,
+			ShellOverride:      "fish",
+			ShellSet:           false, // from TUNN_SHELL env var
+			DirectPortOverride: 31234,
+			DirectPortSet:      false, // from TUNN_DIRECT_PORT env var
+		}, func(ctx context.Context, cfg node.Config) error {
+			select {
+			case gotCfgCh <- cfg:
+			default:
+			}
+			<-ctx.Done()
+			return nil
+		})
+
+		var gotCfg node.Config
+		select {
+		case gotCfg = <-gotCfgCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("RunNode was not called")
+		}
+		cancel()
+		<-done
+
+		if gotCfg.Server != "legacy.relay:2222" || gotCfg.Shell != "fish" || gotCfg.DirectPort != 31234 {
+			t.Fatalf("legacy env backfill cfg = {Server:%q Shell:%q DirectPort:%d}, want legacy.relay:2222 / fish / 31234",
+				gotCfg.Server, gotCfg.Shell, gotCfg.DirectPort)
+		}
+		saved, err := prefs.Load(env.DataDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !saved.DaemonManaged || !saved.Node.Enabled || saved.Relay != "legacy.relay:2222" || saved.Node.Shell != "fish" || saved.Node.DirectPort != 31234 {
+			t.Fatalf("backfilled prefs = %+v, want DaemonManaged=true Node.Enabled=true Relay=legacy.relay:2222 Shell=fish DirectPort=31234", saved)
+		}
+	})
+
+	t.Run("foreground_node_keeps_cli_flag_precedence_over_daemon_managed_prefs", func(t *testing.T) {
+		statusEnv(t)
+		withAppDeps(t)
+
+		p := prefs.Default()
+		p.DaemonManaged = true
+		p.Relay = "saved.relay:2222"
+		p.Node.Enabled = true
+		p.Node.Shell = "tmux"
+		p.Node.PeerRelay = false
+		p.Node.MDNS = false
+		p.Node.DirectPort = 31234
+		saveTestPrefs(t, p)
+
+		var gotCfg node.Config
+		appDeps.Daemon.RunNode = func(_ context.Context, cfg node.Config) error {
+			gotCfg = cfg
+			return nil
+		}
+
+		var errb bytes.Buffer
+		code := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
+			Mode:               daemonModeForegroundNode,
+			RelayOverride:      "cli.relay:2222",
+			RelaySet:           true,
+			ShellOverride:      "zsh",
+			ShellSet:           true,
+			PeerRelayOverride:  true,
+			PeerRelaySet:       true,
+			MDNSOverride:       true,
+			MDNSSet:            true,
+			DirectPortOverride: 42000,
+			DirectPortSet:      true,
+			NoPanel:            true,
+			SkipLogFile:        true,
+		}, &errb)
+		if code != 0 {
+			t.Fatalf("foreground node exit = %d, stderr = %q", code, errb.String())
+		}
+		if gotCfg.Server != "cli.relay:2222" || gotCfg.Shell != "zsh" || gotCfg.NoRelay || gotCfg.NoMDNS || gotCfg.DirectPort != 42000 {
+			t.Fatalf("foreground node cfg = %+v, want CLI overrides to win over prefs", gotCfg)
+		}
+	})
+
+	t.Run("foreground_device_keeps_cli_relay_precedence_over_daemon_managed_prefs", func(t *testing.T) {
+		statusEnv(t)
+		withAppDeps(t)
+
+		p := prefs.Default()
+		p.DaemonManaged = true
+		p.Relay = "saved.relay:2222"
+		p.Device.Enabled = true
+		saveTestPrefs(t, p)
+
+		sigRelayCh := make(chan string, 1)
+		readyCh := make(chan string, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		doneCh := make(chan int, 1)
+		go func() {
+			doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+				Mode:            daemonModeForegroundDevice,
+				PanelListenAddr: "127.0.0.1:0",
+				RelayOverride:   "cli-dev.relay:2222",
+				RelaySet:        true,
+				SkipLogFile:     true,
+				Deps: daemonDeps{
+					ExitListenAddr: func(int) string { return "127.0.0.1:0" },
+					FetchRoomInfo:  func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil },
+					RestorePAC:     func(string) ([]string, []string, error) { return nil, nil, nil },
+					RunSignal: func(sctx context.Context, cfg cli.SignalProxyConfig) error {
+						select {
+						case sigRelayCh <- cfg.Relay:
+						default:
+						}
+						<-sctx.Done()
+						return sctx.Err()
+					},
+				},
+				OnReady: func(bound, _ string) { readyCh <- bound },
+			}, io.Discard)
+		}()
+
+		var panelAddr string
+		select {
+		case panelAddr = <-readyCh:
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatal("foreground device did not become ready")
+		}
+		defer func() {
+			cancel()
+			<-doneCh
+		}()
+
+		resp, err := http.Get("http://" + panelAddr + "/v1/status")
+		if err != nil {
+			t.Fatalf("GET /v1/status: %v", err)
+		}
+		var rep statusReport
+		err = json.NewDecoder(resp.Body).Decode(&rep)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("decode /v1/status: %v", err)
+		}
+		if rep.DaemonStatus.Relay != "cli-dev.relay:2222" || rep.Device.Relay != "cli-dev.relay:2222" {
+			t.Fatalf("foreground device relays = (status=%q device=%q), want cli-dev.relay:2222", rep.DaemonStatus.Relay, rep.Device.Relay)
+		}
+		select {
+		case gotSigRelay := <-sigRelayCh:
+			if gotSigRelay != "cli-dev.relay:2222" {
+				t.Fatalf("foreground device signal relay = %q, want cli-dev.relay:2222", gotSigRelay)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("foreground device signal proxy did not start")
+		}
+	})
+}
+
+// TestUnifiedDaemonLiveRelayChangePropagatesAcrossSubsystems verifies that on
+// a running unified daemon launched with stale RelaySet=true / RelayOverride,
+// updating prefs.Relay immediately switches effectiveRelay() across /v1/status,
+// roomCache, /v1/ping, Expose, SignalMux (via /v1/node/reload), and an
+// already-running Device (via /v1/device/start, without calling RestorePAC).
+func TestUnifiedDaemonLiveRelayChangePropagatesAcrossSubsystems(t *testing.T) {
+	statusEnv(t)
+
+	p := prefs.Default()
+	p.DaemonManaged = true
+	p.Relay = "old.relay:2222"
+	p.Node.Enabled = true
+	p.Device.Enabled = true
+	p.Web.Enabled = true
+	saveTestPrefs(t, p)
+
+	var (
+		nodeRelaysCh   = make(chan string, 8)
+		sigRelaysCh    = make(chan string, 16)
+		exposeRelaysCh = make(chan string, 8)
+		pingRelaysCh   = make(chan string, 8)
+		dialerRelaysCh = make(chan string, 8)
+		exitRelaysCh   = make(chan string, 8)
+
+		roomMu       sync.Mutex
+		roomRelays   []string
+		restoreCalls atomic.Int32
+	)
+
+	_, sockPath, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		Mode:          daemonModeUnified,
+		RelayOverride: "old.relay:2222",
+		RelaySet:      true,
+		Deps: daemonDeps{
+			FetchRoomInfo: func(_ context.Context, relay string) (roomInfo, error) {
+				roomMu.Lock()
+				roomRelays = append(roomRelays, relay)
+				roomMu.Unlock()
+				return roomInfo{Roles: &roomRoles{Node: true, Device: true}}, nil
+			},
+			RunSignal: func(ctx context.Context, cfg cli.SignalProxyConfig) error {
+				select {
+				case sigRelaysCh <- cfg.Relay:
+				default:
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			PingRun: func(_ context.Context, relay, target string, _ io.Writer) (ping.PingResult, error) {
+				select {
+				case pingRelaysCh <- relay:
+				default:
+				}
+				return ping.PingResult{Target: target, Verdict: "direct-wan"}, nil
+			},
+			NodeDialer: func(relay string, _ io.Writer, _ func(netip.Addr)) exitdial.NodeDialer {
+				select {
+				case dialerRelaysCh <- relay:
+				default:
+				}
+				return failingTestNodeDialer(relay, io.Discard, nil)
+			},
+			ExitDial: func(relay string, _ io.Writer) exit.DialFunc {
+				select {
+				case exitRelaysCh <- relay:
+				default:
+				}
+				return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+					return exit.DialResult{}, errors.New("unused")
+				}
+			},
+			ExposeStart: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+				select {
+				case exposeRelaysCh <- spec.Relay:
+				default:
+				}
+				proc := newFakeExposeProc()
+				go func() {
+					proc.writeStdout(fmt.Sprintf("tunn.sh expose active:\n  https://%s-room.expose.example.com\n", spec.Rule.Name))
+					<-ctx.Done()
+					proc.finish(ctx.Err())
+				}()
+				return proc, nil
+			},
+			ExposeNetmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+			RestorePAC: func(string) ([]string, []string, error) {
+				restoreCalls.Add(1)
+				return nil, nil, nil
+			},
+		},
+	}, func(ctx context.Context, cfg node.Config) error {
+		select {
+		case nodeRelaysCh <- cfg.Server:
+		default:
+		}
+		<-ctx.Done()
+		return nil
+	})
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	waitRelay := func(t *testing.T, ch <-chan string, want, label string) {
+		t.Helper()
+		deadline := time.After(4 * time.Second)
+		for {
+			select {
+			case got := <-ch:
+				if got == want {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s relay %q", label, want)
+			}
+		}
+	}
+
+	// Confirm initial boot wired everything to old.relay:2222.
+	waitRelay(t, nodeRelaysCh, "old.relay:2222", "initial node")
+	waitRelay(t, sigRelaysCh, "old.relay:2222", "initial signal")
+	waitRelay(t, dialerRelaysCh, "old.relay:2222", "initial device dialer")
+	waitRelay(t, exitRelaysCh, "old.relay:2222", "initial device exit")
+
+	dc := newDaemonClient(sockPath)
+	rep := fetchDaemonStatus(t, dc)
+	if rep.DaemonStatus.Relay != "old.relay:2222" || rep.Device.Relay != "old.relay:2222" {
+		t.Fatalf("initial status relays = (status=%q device=%q), want old.relay:2222", rep.DaemonStatus.Relay, rep.Device.Relay)
+	}
+
+	// Mutate prefs.Relay to new.relay:2222 on the live daemon.
+	if _, err := prefs.Update(env.DataDir(), func(cur *prefs.Prefs) error {
+		cur.Relay = "new.relay:2222"
+		return nil
+	}); err != nil {
+		t.Fatalf("prefs.Update: %v", err)
+	}
+
+	// 1. /v1/status immediately reports new.relay:2222 and triggers roomCache fetch on new.relay:2222.
+	rep = fetchDaemonStatus(t, dc)
+	if rep.DaemonStatus.Relay != "new.relay:2222" {
+		t.Fatalf("/v1/status relay after prefs update = %q, want new.relay:2222", rep.DaemonStatus.Relay)
+	}
+	waitFor(t, func() bool {
+		roomMu.Lock()
+		defer roomMu.Unlock()
+		for _, r := range roomRelays {
+			if r == "new.relay:2222" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 2. /v1/ping uses new.relay:2222 immediately.
+	if code, body := postDaemonSocket(t, dc, "/v1/ping", `{"target":"peer-a"}`); code != http.StatusOK {
+		t.Fatalf("POST /v1/ping status = %d, body = %s", code, body)
+	}
+	waitRelay(t, pingRelaysCh, "new.relay:2222", "ping")
+
+	// 3. /v1/expose/add uses new.relay:2222 immediately.
+	if code, body := postDaemonSocket(t, dc, "/v1/expose/add", `{"name":"app","target":"3000","wait_ms":2000}`); code != http.StatusOK {
+		t.Fatalf("POST /v1/expose/add status = %d, body = %s", code, body)
+	}
+	waitRelay(t, exposeRelaysCh, "new.relay:2222", "expose")
+
+	// 4. /v1/node/reload restarts Node AND moves already-running SignalMux to new.relay:2222.
+	if err := dc.nodeReload(context.Background()); err != nil {
+		t.Fatalf("nodeReload: %v", err)
+	}
+	waitRelay(t, nodeRelaysCh, "new.relay:2222", "reloaded node")
+	waitRelay(t, sigRelaysCh, "new.relay:2222", "reloaded signal")
+
+	// 5. /v1/device/start restarts already-running Device in-place on new.relay:2222 without RestorePAC.
+	startResp, err := dc.deviceStart(context.Background())
+	if err != nil {
+		t.Fatalf("deviceStart on relay change: %v", err)
+	}
+	if !startResp.Running || startResp.ExitListen == "" {
+		t.Fatalf("deviceStart resp = %+v, want Running=true and ExitListen", startResp)
+	}
+	waitRelay(t, dialerRelaysCh, "new.relay:2222", "restarted device dialer")
+	waitRelay(t, exitRelaysCh, "new.relay:2222", "restarted device exit")
+
+	rep = fetchDaemonStatus(t, dc)
+	if rep.Device.Relay != "new.relay:2222" {
+		t.Fatalf("/v1/status device.relay after deviceStart = %q, want new.relay:2222", rep.Device.Relay)
+	}
+	if got := restoreCalls.Load(); got != 0 {
+		t.Fatalf("RestorePAC called %d times during in-place Device relay switch, want 0", got)
+	}
+}
+
+// TestUpAndExposeMatchedPreparePrefsSetsDaemonManaged verifies that updating
+// --relay or --port against an already-running daemon via `tunn up` or
+// `tunn expose` sets DaemonManaged=true in prefs.json so effectiveRelay()
+// immediately treats prefs.json as authoritative.
+func TestUpAndExposeMatchedPreparePrefsSetsDaemonManaged(t *testing.T) {
+	t.Run("up_matched_relay_sets_daemon_managed", func(t *testing.T) {
+		statusEnv(t)
+		p := prefs.Default()
+		p.DaemonManaged = false
+		p.Node.Enabled = true
+		saveTestPrefs(t, p)
+
+		_, _, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+			Mode:          daemonModeUnified,
+			RelayOverride: "old.relay:2222",
+			RelaySet:      true,
+		}, nil)
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		appDeps.IsHeadless = func() bool { return true }
+		var out, errb strings.Builder
+		if code := runUp([]string{"--relay", "new-up.relay:2222", "--no-open"}, &out, &errb); code != 0 {
+			t.Fatalf("runUp exit = %d, stderr = %q", code, errb.String())
+		}
+
+		saved, err := prefs.Load(env.DataDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !saved.DaemonManaged || saved.Relay != "new-up.relay:2222" || !saved.Device.Enabled {
+			t.Fatalf("after runUp --relay prefs = %+v, want DaemonManaged=true Relay=new-up.relay:2222 Device.Enabled=true", saved)
+		}
+		dc := newDaemonClient(daemonSockPath())
+		rep := fetchDaemonStatus(t, dc)
+		if rep.DaemonStatus.Relay != "new-up.relay:2222" || rep.Device.Relay != "new-up.relay:2222" {
+			t.Fatalf("after runUp --relay status relays = (status=%q device=%q), want new-up.relay:2222", rep.DaemonStatus.Relay, rep.Device.Relay)
+		}
+	})
+
+	t.Run("up_matched_relay_restarts_running_device_and_signal_without_restore_pac", func(t *testing.T) {
+		statusEnv(t)
+		p := prefs.Default()
+		p.DaemonManaged = true
+		p.Relay = "old-dev.relay:2222"
+		p.Node.Enabled = false
+		p.Device.Enabled = true
+		p.Web.Enabled = true
+		saveTestPrefs(t, p)
+
+		sigRelaysCh := make(chan string, 8)
+		var restoreCalls atomic.Int32
+		_, _, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+			Mode:          daemonModeUnified,
+			RelayOverride: "old-dev.relay:2222",
+			RelaySet:      true,
+			Deps: daemonDeps{
+				RunSignal: func(ctx context.Context, cfg cli.SignalProxyConfig) error {
+					select {
+					case sigRelaysCh <- cfg.Relay:
+					default:
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				},
+				RestorePAC: func(string) ([]string, []string, error) {
+					restoreCalls.Add(1)
+					return nil, nil, nil
+				},
+			},
+		}, nil)
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		select {
+		case got := <-sigRelaysCh:
+			if got != "old-dev.relay:2222" {
+				t.Fatalf("initial signal relay = %q, want old-dev.relay:2222", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("initial signal did not start")
+		}
+
+		appDeps.IsHeadless = func() bool { return true }
+		var out, errb strings.Builder
+		if code := runUp([]string{"--relay", "new-dev.relay:2222", "--no-open"}, &out, &errb); code != 0 {
+			t.Fatalf("runUp exit = %d, stderr = %q", code, errb.String())
+		}
+
+		deadline := time.After(4 * time.Second)
+		for {
+			select {
+			case got := <-sigRelaysCh:
+				if got == "new-dev.relay:2222" {
+					goto switched
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for SignalMux to switch to new-dev.relay:2222")
+			}
+		}
+	switched:
+		dc := newDaemonClient(daemonSockPath())
+		rep := fetchDaemonStatus(t, dc)
+		if rep.DaemonStatus.Relay != "new-dev.relay:2222" || rep.Device.Relay != "new-dev.relay:2222" {
+			t.Fatalf("after runUp --relay status relays = (status=%q device=%q), want new-dev.relay:2222", rep.DaemonStatus.Relay, rep.Device.Relay)
+		}
+		if got := restoreCalls.Load(); got != 0 {
+			t.Fatalf("RestorePAC called %d times during live relay switch, want 0", got)
+		}
+	})
+
+	t.Run("expose_matched_relay_sets_daemon_managed", func(t *testing.T) {
+		statusEnv(t)
+		p := prefs.Default()
+		p.DaemonManaged = false
+		p.Node.Enabled = true
+		saveTestPrefs(t, p)
+
+		gotRelayCh := make(chan string, 4)
+		_, _, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+			Mode:          daemonModeUnified,
+			RelayOverride: "old.relay:2222",
+			RelaySet:      true,
+			Deps: daemonDeps{
+				ExposeStart: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+					select {
+					case gotRelayCh <- spec.Relay:
+					default:
+					}
+					proc := newFakeExposeProc()
+					go func() {
+						proc.writeStdout(fmt.Sprintf("tunn.sh expose active:\n  https://%s-room.expose.example.com\n", spec.Rule.Name))
+						<-ctx.Done()
+						proc.finish(ctx.Err())
+					}()
+					return proc, nil
+				},
+				ExposeNetmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+			},
+		}, nil)
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		var out, errb strings.Builder
+		if code := runExposeAdd([]string{"3000", "--name", "web", "--relay", "new-exp.relay:2222"}, &out, &errb); code != 0 {
+			t.Fatalf("runExposeAdd exit = %d, stderr = %q", code, errb.String())
+		}
+
+		saved, err := prefs.Load(env.DataDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !saved.DaemonManaged || saved.Relay != "new-exp.relay:2222" {
+			t.Fatalf("after runExposeAdd --relay prefs = %+v, want DaemonManaged=true Relay=new-exp.relay:2222", saved)
+		}
+		select {
+		case gotRelay := <-gotRelayCh:
+			if gotRelay != "new-exp.relay:2222" {
+				t.Fatalf("expose worker relay = %q, want new-exp.relay:2222", gotRelay)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("expose worker did not start")
 		}
 	})
 }

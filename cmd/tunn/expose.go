@@ -116,6 +116,7 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 					return nil
 				}
 				updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+					cur.DaemonManaged = true
 					cur.Relay = effRelay
 					return nil
 				})
