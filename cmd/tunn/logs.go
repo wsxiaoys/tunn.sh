@@ -15,10 +15,11 @@ import (
 	"tunn.sh/internal/node"
 )
 
-// logsCmd implements `tunn logs [-f] [-n N] [--node|--device]`: prefers
+// logsCmd implements `tunn logs [-f] [-n N] [--node|--device|--expose]`: prefers
 // `GET /v1/logs` over `$TUNN_STATE/daemon.sock` when the unified daemon is
-// running, falling back to `journalctl --user -u tunn` (on systemd installs) or
-// `$TUNN_STATE/daemon.log` when the daemon is stopped.
+// running, falling back to `$TUNN_STATE/daemon.log` when the daemon is stopped
+// (or to `journalctl --user -u tunn` on systemd installs when `daemon.log` is
+// absent or empty).
 func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("logs", usageLogs, stderr)
 	follow := fs.Bool("f", false, "follow the log output until interrupted")
@@ -76,28 +77,9 @@ func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	st := node.Status(statusConfig())
-	if st.Mode == "systemd" {
-		if *follow {
-			var stop context.CancelFunc
-			ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-			defer stop()
-		}
-		out := stdout
-		if source != logSourceAll {
-			out = &sourceFilterWriter{prefix: "[" + source + "] ", dst: stdout}
-		}
-		if err := logsJournal(ctx, *n, *follow, out, stderr); err != nil {
-			// A Ctrl-C that lands mid-follow is a clean exit, not a failure.
-			if *follow && ctx.Err() != nil {
-				return 0
-			}
-			fmt.Fprintln(stderr, "tunn.sh: logs:", err)
-			return exitErr
-		}
-		return 0
-	}
-
-	if _, err := os.Stat(st.LogPath); err != nil {
+	fi, statErr := os.Stat(st.LogPath)
+	useJournal := st.Mode == "systemd" && (statErr != nil || fi.Size() == 0)
+	if !useJournal && statErr != nil {
 		fmt.Fprintf(stderr, "tunn.sh: no daemon log at %s (is the daemon installed?)\n", st.LogPath)
 		return exitErr
 	}
@@ -109,6 +91,17 @@ func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	out := stdout
 	if source != logSourceAll {
 		out = &sourceFilterWriter{prefix: "[" + source + "] ", dst: stdout}
+	}
+	if useJournal {
+		if err := logsJournal(ctx, *n, *follow, out, stderr); err != nil {
+			// A Ctrl-C that lands mid-follow is a clean exit, not a failure.
+			if *follow && ctx.Err() != nil {
+				return 0
+			}
+			fmt.Fprintln(stderr, "tunn.sh: logs:", err)
+			return exitErr
+		}
+		return 0
 	}
 	if err := tailLog(ctx, st.LogPath, *n, *follow, out); err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: logs:", err)
