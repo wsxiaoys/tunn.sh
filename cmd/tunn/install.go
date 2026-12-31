@@ -185,9 +185,19 @@ func applySSH443Env(p *prefs.Prefs) {
 	}
 }
 
-func fetchRoomID(ctx context.Context, sshCmd []string, relay string) (string, error) {
+func fetchRoomIDArgsFor(ctx context.Context, goos, relay string, sshCmd []string) []string {
+	relay = strings.TrimSpace(relay)
+	if relay == "" {
+		relay = prefs.DefaultRelay
+	}
 	host, _ := link.SplitRelayHostPort(relay)
-	args := append(cli.ControlMasterArgsFor(appDeps.GOOS, relay), host, "sync", runtime.GOOS+"/"+runtime.GOARCH)
+	args := cli.ControlMasterArgsFor(goos, relay)
+	args = append(args, cli.TargetProxyCommandArgs(ctx, relay, sshCmd)...)
+	return append(args, host, "sync", runtime.GOOS+"/"+runtime.GOARCH)
+}
+
+func fetchRoomID(ctx context.Context, sshCmd []string, relay string) (string, error) {
+	args := fetchRoomIDArgsFor(ctx, appDeps.effectiveGOOS(), relay, sshCmd)
 
 	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
 	cmd.Env = env.SubprocessEnv()

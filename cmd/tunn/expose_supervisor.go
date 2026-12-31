@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"sort"
@@ -16,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/prefs"
@@ -35,7 +37,7 @@ const (
 	defaultExposeMaxBackoff     = 30 * time.Second
 	defaultExposeHealthyReset   = 30 * time.Second
 	defaultExposeStopWait       = 3 * time.Second
-	exposeRoomListTimeout       = 3 * time.Second
+	exposeRoomListTimeout       = 10 * time.Second
 
 	exposeErrConflict    = "conflict"
 	exposeErrRestricted  = "restricted"
@@ -982,13 +984,12 @@ func (w *exposeWorker) runAttempt(spec exposeRunSpec) exposeAttemptResult {
 }
 
 // buildExposeBaseSSHArgs builds the shared OpenSSH prefix for expose@ relay
-// invocations, placing extraOpts immediately after BatchMode=yes.
+// invocations, placing extraOpts immediately after BatchMode=yes followed by
+// proxyArgs.
 func buildExposeBaseSSHArgs(
 	relay string,
 	sshCmd []string,
-	fallback bool,
-	ssh443URLFn func(string) (string, bool),
-	exeFn func() (string, error),
+	proxyArgs []string,
 	extraOpts ...string,
 ) (sshBin, host string, args []string) {
 	sshBin = "ssh"
@@ -1004,11 +1005,7 @@ func buildExposeBaseSSHArgs(
 	}
 	args = append(args, "-T", "-o", "BatchMode=yes")
 	args = append(args, extraOpts...)
-	if fallback {
-		args = append(args, "-o", "ProxyCommand="+exposeSSH443ProxyCommand(sshCmd, relay, ssh443URLFn, exeFn))
-	} else {
-		args = append(args, "-o", "ProxyCommand=none")
-	}
+	args = append(args, proxyArgs...)
 	if port != "" {
 		args = append(args, "-p", port)
 	}
@@ -1024,8 +1021,12 @@ func buildExposeSSHSpec(
 	ssh443URLFn func(string) (string, bool),
 	exeFn func() (string, error),
 ) exposeRunSpec {
+	proxyArgs := []string{"-o", "ProxyCommand=none"}
+	if fallback {
+		proxyArgs = []string{"-o", "ProxyCommand=" + exposeSSH443ProxyCommand(sshCmd, relay, ssh443URLFn, exeFn)}
+	}
 	sshBin, host, args := buildExposeBaseSSHArgs(
-		relay, sshCmd, fallback, ssh443URLFn, exeFn,
+		relay, sshCmd, proxyArgs,
 		"-o", "ServerAliveInterval=15",
 		"-o", "ServerAliveCountMax=3",
 	)
@@ -1201,23 +1202,38 @@ func classifyExposeError(stderrLines []string, waitErr error, auth string) (code
 	return exposeErrNetwork, "ssh exited", "", false
 }
 
+// buildExposeListSSHArgs builds the OpenSSH invocation for
+// `ssh expose@<relay> ls --json` using cli.TargetProxyCommandArgs (Happy
+// Eyeballs _ssh443 --tcp in auto, direct _ssh443 in always, ProxyCommand=none
+// in off). ControlMaster is intentionally omitted because expose@ uses a
+// distinct SSH username from the default relay ControlMaster socket.
 func buildExposeListSSHArgs(
+	ctx context.Context,
 	relay string,
 	sshCmd []string,
-	fallback bool,
-	ssh443URLFn func(string) (string, bool),
-	exeFn func() (string, error),
 ) (sshBin string, args []string) {
-	sshBin, host, args := buildExposeBaseSSHArgs(
-		relay, sshCmd, fallback, ssh443URLFn, exeFn,
-		"-o", "ConnectTimeout=3",
+	relay = strings.TrimSpace(relay)
+	host, port := ssh443.SplitRelay(relay)
+	if host == "" {
+		host = prefs.DefaultRelay
+		if port != "" {
+			relay = net.JoinHostPort(host, port)
+		} else {
+			relay = host
+		}
+	}
+	sshBin, host, args = buildExposeBaseSSHArgs(
+		relay, sshCmd, cli.TargetProxyCommandArgs(ctx, relay, sshCmd),
+		"-o", "ConnectTimeout=5",
 	)
 	args = append(args, "expose@"+host, "ls", "--json")
 	return sshBin, args
 }
 
-// defaultFetchRoomExposes queries `ssh expose@<relay> ls --json` using the
-// same relay/key selection and :443 fallback policy as exposeSupervisor.
+// defaultFetchRoomExposes queries `ssh expose@<relay> ls --json` in a single
+// SSH invocation using Host *.tunn identity resolution and
+// cli.TargetProxyCommandArgs (without ControlMaster, since expose@ uses a
+// distinct SSH username).
 func defaultFetchRoomExposes(ctx context.Context, relay string) ([]exposeRoomRoute, error) {
 	dataDir := env.DataDir()
 	relay = strings.TrimSpace(relay)
@@ -1229,27 +1245,15 @@ func defaultFetchRoomExposes(ctx context.Context, relay string) ([]exposeRoomRou
 	defer cancel()
 
 	sshCmd := sshresolve.ResolveTargetSSH(fetchCtx, strings.Fields(os.Getenv("TUNN_SSH")), "")
-	mode := ssh443.SSH443ModeForDir(dataDir)
-	_, applies := ssh443.SSH443URL(relay)
-
-	runOnce := func(fallback bool) ([]byte, string, error) {
-		bin, args := buildExposeListSSHArgs(relay, sshCmd, fallback, ssh443.SSH443URL, appDeps.effectiveExecutable())
-		cmd := exec.CommandContext(fetchCtx, bin, args...)
-		cmd.Env = env.SubprocessEnv()
-		winconsole.HideWindow(cmd)
-		var stderrBuf bytes.Buffer
-		cmd.Stderr = &stderrBuf
-		out, err := cmd.Output()
-		return out, strings.TrimSpace(stderrBuf.String()), err
-	}
-
-	useFallback := mode == "always" && applies
-	out, stderrMsg, err := runOnce(useFallback)
-	if err != nil && !useFallback && mode == "auto" && applies && fetchCtx.Err() == nil && !strings.Contains(stderrMsg, "tunn.sh:") {
-		out, stderrMsg, err = runOnce(true)
-	}
+	bin, args := buildExposeListSSHArgs(fetchCtx, relay, sshCmd)
+	cmd := exec.CommandContext(fetchCtx, bin, args...)
+	cmd.Env = env.SubprocessEnv()
+	winconsole.HideWindow(cmd)
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+	out, err := cmd.Output()
 	if err != nil {
-		if stderrMsg != "" {
+		if stderrMsg := strings.TrimSpace(stderrBuf.String()); stderrMsg != "" {
 			// Return the first meaningful stderr line.
 			firstLine := stderrMsg
 			if i := strings.IndexByte(firstLine, '\n'); i >= 0 {
