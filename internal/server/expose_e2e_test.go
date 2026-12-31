@@ -1165,3 +1165,314 @@ func TestExposeCrossEdgeListAndRevokeE2E(t *testing.T) {
 		t.Fatalf("post-revoke routes = %+v, want empty", emptyOut.Routes)
 	}
 }
+
+func startRouteStreamBackend(t *testing.T, ln net.Listener, prefix string) (sseRelease chan struct{}, wsClosed, sseClosed chan struct{}) {
+	t.Helper()
+	sseRelease = make(chan struct{})
+	wsClosed = make(chan struct{})
+	sseClosed = make(chan struct{})
+	var wsOnce, sseOnce sync.Once
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() {
+			c.CloseNow()
+			wsOnce.Do(func() { close(wsClosed) })
+		}()
+		for {
+			typ, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if err := c.Write(r.Context(), typ, append([]byte(prefix+":ws:"), data...)); err != nil {
+				return
+			}
+		}
+	})
+	mux.HandleFunc("/sse", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		fl, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
+		}
+		defer sseOnce.Do(func() { close(sseClosed) })
+		_, _ = fmt.Fprintf(w, "data: %s-1\n\n", prefix)
+		fl.Flush()
+		select {
+		case <-sseRelease:
+			_, _ = fmt.Fprintf(w, "data: %s-2\n\n", prefix)
+			fl.Flush()
+		case <-r.Context().Done():
+		}
+	})
+	startForwardedHTTPServer(t, ln, mux)
+	return sseRelease, wsClosed, sseClosed
+}
+
+func openActiveWSAndSSE(t *testing.T, webAddr, host, prefix string) (*websocket.Conn, *http.Response, *bufio.Reader) {
+	t.Helper()
+	dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsConn, _, err := websocket.Dial(dialCtx, "ws://"+webAddr+"/ws", &websocket.DialOptions{Host: host})
+	if err != nil {
+		t.Fatalf("websocket.Dial(%s): %v", host, err)
+	}
+	t.Cleanup(func() { _ = wsConn.CloseNow() })
+	if err := wsConn.Write(dialCtx, websocket.MessageText, []byte("init")); err != nil {
+		t.Fatalf("ws init write(%s): %v", host, err)
+	}
+	_, got, err := wsConn.Read(dialCtx)
+	if err != nil || string(got) != prefix+":ws:init" {
+		t.Fatalf("ws init echo(%s) = (%q, %v), want %q", host, string(got), err, prefix+":ws:init")
+	}
+
+	sseReq, err := http.NewRequest(http.MethodGet, "http://"+webAddr+"/sse", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseReq.Host = host
+	resp, err := (&http.Client{}).Do(sseReq)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE GET(%s) = (%v, %v)", host, resp, err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	br := bufio.NewReader(resp.Body)
+	line1, err := br.ReadString('\n')
+	if err != nil || line1 != "data: "+prefix+"-1\n" {
+		t.Fatalf("SSE(%s) line1 = (%q, %v), want data: %s-1\n", host, line1, err, prefix)
+	}
+	_, _ = br.ReadString('\n')
+	return wsConn, resp, br
+}
+
+func assertStreamsTerminated(t *testing.T, name string, wsConn *websocket.Conn, sseBR *bufio.Reader, backendWSClosed, backendSSEClosed <-chan struct{}) {
+	t.Helper()
+	readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, _, err := wsConn.Read(readCtx); err == nil {
+		t.Fatalf("%s WS unexpectedly received message instead of closing", name)
+	} else if readCtx.Err() != nil {
+		t.Fatalf("%s WS did not terminate promptly: %v", name, err)
+	}
+
+	sseErrCh := make(chan error, 1)
+	go func() {
+		_, err := sseBR.ReadString('\n')
+		sseErrCh <- err
+	}()
+	select {
+	case err := <-sseErrCh:
+		if err == nil {
+			t.Fatalf("%s SSE unexpectedly received more data instead of terminating", name)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s SSE did not terminate promptly", name)
+	}
+
+	select {
+	case <-backendWSClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s backend WS handler did not observe channel close", name)
+	}
+	select {
+	case <-backendSSEClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s backend SSE handler did not observe channel close", name)
+	}
+}
+
+func assertSiblingStreamsHealthy(t *testing.T, name string, wsConn *websocket.Conn, sseBR *bufio.Reader, sseRelease chan struct{}, prefix string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := wsConn.Write(ctx, websocket.MessageText, []byte("after-revoke")); err != nil {
+		t.Fatalf("%s sibling WS write failed: %v", name, err)
+	}
+	_, got, err := wsConn.Read(ctx)
+	if err != nil || string(got) != prefix+":ws:after-revoke" {
+		t.Fatalf("%s sibling WS echo = (%q, %v), want %q", name, string(got), err, prefix+":ws:after-revoke")
+	}
+	close(sseRelease)
+	line2, err := sseBR.ReadString('\n')
+	if err != nil || line2 != "data: "+prefix+"-2\n" {
+		t.Fatalf("%s sibling SSE line2 = (%q, %v), want data: %s-2\n", name, line2, err, prefix)
+	}
+}
+
+// 10. Revoking or canceling a single route on a multi-route ssh -R connection
+// tears down that route's active WS and SSE streams (locally and cross-edge)
+// immediately while preserving sibling routes and keeping sshConn open.
+func TestExposeE2ESingleRouteTeardownPreservesSiblingStreams(t *testing.T) {
+	t.Parallel()
+
+	t.Run("local_revoke", func(t *testing.T) {
+		t.Parallel()
+		srv, sshAddr, webAddr := startExposeE2EServer(t, Config{})
+		signer, key := mintSigner(t)
+		room := mustCreateRoom(t, srv, key)
+
+		c := dialSSHAs(t, sshAddr, "expose", signer)
+		lnWeb, err := c.Listen("tcp", "web:80")
+		if err != nil {
+			t.Fatalf("Listen web: %v", err)
+		}
+		t.Cleanup(func() { _ = lnWeb.Close() })
+		webRel, _, _ := startRouteStreamBackend(t, lnWeb, "web")
+
+		lnAdmin, err := c.Listen("tcp", "admin:80")
+		if err != nil {
+			t.Fatalf("Listen admin: %v", err)
+		}
+		t.Cleanup(func() { _ = lnAdmin.Close() })
+		_, adminWSClosed, adminSSEClosed := startRouteStreamBackend(t, lnAdmin, "admin")
+
+		webLabel := mustExposeLabel(t, srv, room.ID, "web")
+		adminLabel := mustExposeLabel(t, srv, room.ID, "admin")
+		waitForRouteActive(t, srv, webLabel)
+		waitForRouteActive(t, srv, adminLabel)
+
+		webHost := webLabel + "." + testExposeDomain
+		adminHost := adminLabel + "." + testExposeDomain
+
+		webWS, _, webSSEBR := openActiveWSAndSSE(t, webAddr, webHost, "web")
+		adminWS, _, adminSSEBR := openActiveWSAndSSE(t, webAddr, adminHost, "admin")
+
+		// Revoke only "admin".
+		found, err := srv.Expose.Revoke(context.Background(), room.ID, "admin", `device "tester"`)
+		if err != nil || !found {
+			t.Fatalf("Revoke(admin) = (%v, %v), want (true, nil)", found, err)
+		}
+
+		assertStreamsTerminated(t, "local-revoke-admin", adminWS, adminSSEBR, adminWSClosed, adminSSEClosed)
+		mustExposeGet(t, webAddr, adminHost, "/", http.StatusNotFound, "")
+
+		// Sibling "web" active WS & SSE and underlying SSH connection remain healthy.
+		assertSiblingStreamsHealthy(t, "local-revoke-web", webWS, webSSEBR, webRel, "web")
+		if _, _, err := c.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			t.Fatalf("sshConn closed after single-route revoke while web remained active: %v", err)
+		}
+	})
+
+	t.Run("local_cancel_tcpip_forward", func(t *testing.T) {
+		t.Parallel()
+		srv, sshAddr, webAddr := startExposeE2EServer(t, Config{})
+		signer, key := mintSigner(t)
+		room := mustCreateRoom(t, srv, key)
+
+		c := dialSSHAs(t, sshAddr, "expose", signer)
+		lnWeb, err := c.Listen("tcp", "web:80")
+		if err != nil {
+			t.Fatalf("Listen web: %v", err)
+		}
+		t.Cleanup(func() { _ = lnWeb.Close() })
+		webRel, _, _ := startRouteStreamBackend(t, lnWeb, "web")
+
+		lnAdmin, err := c.Listen("tcp", "admin:80")
+		if err != nil {
+			t.Fatalf("Listen admin: %v", err)
+		}
+		_, adminWSClosed, adminSSEClosed := startRouteStreamBackend(t, lnAdmin, "admin")
+
+		webLabel := mustExposeLabel(t, srv, room.ID, "web")
+		adminLabel := mustExposeLabel(t, srv, room.ID, "admin")
+		waitForRouteActive(t, srv, webLabel)
+		waitForRouteActive(t, srv, adminLabel)
+
+		webHost := webLabel + "." + testExposeDomain
+		adminHost := adminLabel + "." + testExposeDomain
+
+		webWS, _, webSSEBR := openActiveWSAndSSE(t, webAddr, webHost, "web")
+		adminWS, _, adminSSEBR := openActiveWSAndSSE(t, webAddr, adminHost, "admin")
+
+		// Cancel only "admin" via OpenSSH cancel-tcpip-forward (lnAdmin.Close()).
+		if err := lnAdmin.Close(); err != nil {
+			t.Fatalf("lnAdmin.Close(): %v", err)
+		}
+
+		assertStreamsTerminated(t, "local-cancel-admin", adminWS, adminSSEBR, adminWSClosed, adminSSEClosed)
+		mustExposeGet(t, webAddr, adminHost, "/", http.StatusNotFound, "")
+
+		assertSiblingStreamsHealthy(t, "local-cancel-web", webWS, webSSEBR, webRel, "web")
+		if _, _, err := c.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			t.Fatalf("sshConn closed after cancel-tcpip-forward while web remained active: %v", err)
+		}
+	})
+
+	t.Run("cross_edge_revoke_and_cancel", func(t *testing.T) {
+		t.Parallel()
+		p := startCrossEdgeExposePair(t)
+		signer, key := mintSigner(t)
+		room := mustCreateRoom(t, p.edgeB, key)
+
+		// Single ssh -R connection to Edge B exposes web, admin, and admin2.
+		c := dialSSHAs(t, p.sshAddrB, "expose", signer)
+		lnWeb, err := c.Listen("tcp", "web:80")
+		if err != nil {
+			t.Fatalf("Listen web: %v", err)
+		}
+		t.Cleanup(func() { _ = lnWeb.Close() })
+		webRel, _, _ := startRouteStreamBackend(t, lnWeb, "web")
+
+		lnAdmin, err := c.Listen("tcp", "admin:80")
+		if err != nil {
+			t.Fatalf("Listen admin: %v", err)
+		}
+		t.Cleanup(func() { _ = lnAdmin.Close() })
+		_, adminWSClosed, adminSSEClosed := startRouteStreamBackend(t, lnAdmin, "admin")
+
+		lnAdmin2, err := c.Listen("tcp", "admin2:80")
+		if err != nil {
+			t.Fatalf("Listen admin2: %v", err)
+		}
+		_, admin2WSClosed, admin2SSEClosed := startRouteStreamBackend(t, lnAdmin2, "admin2")
+
+		webLabel := mustExposeLabel(t, p.edgeB, room.ID, "web")
+		adminLabel := mustExposeLabel(t, p.edgeB, room.ID, "admin")
+		admin2Label := mustExposeLabel(t, p.edgeB, room.ID, "admin2")
+		waitForRouteActive(t, p.edgeB, webLabel)
+		waitForRouteActive(t, p.edgeB, adminLabel)
+		waitForRouteActive(t, p.edgeB, admin2Label)
+
+		for _, lbl := range []string{webLabel, adminLabel, admin2Label} {
+			waitForTimeout(t, "edgeA sees remote lease "+lbl, 3*time.Second, func() bool {
+				res, ok, err := p.edgeA.Expose.Lookup(lbl)
+				return err == nil && ok && res.Local == nil && res.RemoteEdgeAddr == p.edgeAddrB
+			})
+		}
+
+		webHost := webLabel + "." + testExposeDomain
+		adminHost := adminLabel + "." + testExposeDomain
+		admin2Host := admin2Label + "." + testExposeDomain
+
+		// All public clients connect to Edge A -> cross-edge interedge -> Edge B.
+		webWS, _, webSSEBR := openActiveWSAndSSE(t, p.webAddrA, webHost, "web")
+		adminWS, _, adminSSEBR := openActiveWSAndSSE(t, p.webAddrA, adminHost, "admin")
+		admin2WS, _, admin2SSEBR := openActiveWSAndSSE(t, p.webAddrA, admin2Host, "admin2")
+
+		// 1. Cross-edge revoke of admin from Edge A -> terminates Edge A active WS & SSE for admin.
+		found, err := p.edgeA.Expose.Revoke(context.Background(), room.ID, "admin", `device "remote-admin"`)
+		if err != nil || !found {
+			t.Fatalf("edgeA Revoke(admin) = (%v, %v), want (true, nil)", found, err)
+		}
+		assertStreamsTerminated(t, "cross-edge-revoke-admin", adminWS, adminSSEBR, adminWSClosed, adminSSEClosed)
+		mustExposeGet(t, p.webAddrA, adminHost, "/", http.StatusNotFound, "")
+
+		// 2. cancel-tcpip-forward for admin2 on Edge B -> terminates Edge A active WS & SSE for admin2.
+		if err := lnAdmin2.Close(); err != nil {
+			t.Fatalf("lnAdmin2.Close(): %v", err)
+		}
+		assertStreamsTerminated(t, "cross-edge-cancel-admin2", admin2WS, admin2SSEBR, admin2WSClosed, admin2SSEClosed)
+		mustExposeGet(t, p.webAddrA, admin2Host, "/", http.StatusNotFound, "")
+
+		// 3. Sibling web cross-edge WS & SSE and Edge B SSH connection remain completely unaffected.
+		assertSiblingStreamsHealthy(t, "cross-edge-web", webWS, webSSEBR, webRel, "web")
+		if _, _, err := c.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			t.Fatalf("Edge B sshConn closed after single-route revoke/cancel: %v", err)
+		}
+	})
+}

@@ -107,6 +107,8 @@ type Route struct {
 	active     atomic.Bool
 	cfg        atomic.Pointer[RouteConfig]
 	closeOnce  sync.Once
+	done       chan struct{}
+	doneOnce   sync.Once
 }
 
 // Active reports whether the route is exposed to Lookup callers. Routes
@@ -151,7 +153,30 @@ func (rt *Route) Lease() Lease {
 	}
 }
 
+// Done returns a channel that is closed when the route is removed from the
+// registry (via revocation, lease loss, takeover, registry shutdown, or
+// Unregister/UnregisterRoute). Returns nil for a nil or unregistered literal
+// Route.
+func (rt *Route) Done() <-chan struct{} {
+	if rt == nil {
+		return nil
+	}
+	return rt.done
+}
+
+func (rt *Route) markDone() {
+	if rt == nil {
+		return
+	}
+	rt.doneOnce.Do(func() {
+		if rt.done != nil {
+			close(rt.done)
+		}
+	})
+}
+
 func (rt *Route) invokeClose(reason CloseReason) {
+	rt.markDone()
 	rt.closeOnce.Do(func() {
 		if rt.OnClose != nil {
 			rt.OnClose(reason)
@@ -399,6 +424,7 @@ func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (
 		OnClose:    params.OnClose,
 		edgeID:     r.edgeID,
 		ownerToken: token,
+		done:       make(chan struct{}),
 	}
 	initCfg := params.Config
 	rt.cfg.Store(&initCfg)
@@ -494,6 +520,7 @@ func (r *Registry) Unregister(hostLabel string) bool {
 	if !ok {
 		return false
 	}
+	rt.markDone()
 	if r.redis != nil {
 		ctx, cancel := redisCtx()
 		r.deleteLease(ctx, rt.RoomID, label, rt.ownerToken)
@@ -519,6 +546,7 @@ func (r *Registry) UnregisterRoute(rt *Route) bool {
 	if !ok {
 		return false
 	}
+	rt.markDone()
 	if r.redis != nil {
 		ctx, cancel := redisCtx()
 		r.deleteLease(ctx, rt.RoomID, rt.HostLabel, rt.ownerToken)
@@ -790,6 +818,9 @@ func (r *Registry) Recheck(roomID string) {
 	if len(removed) == 0 {
 		return
 	}
+	for _, rt := range removed {
+		rt.markDone()
+	}
 	if r.redis != nil {
 		ctx, cancel := redisCtx()
 		r.deleteLeases(ctx, removed)
@@ -836,6 +867,9 @@ func (r *Registry) Close() {
 	}
 	r.mu.Unlock()
 
+	for _, rt := range routes {
+		rt.markDone()
+	}
 	if r.cancel != nil {
 		r.cancel()
 	}

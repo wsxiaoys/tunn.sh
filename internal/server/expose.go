@@ -148,6 +148,18 @@ type exposeForwardEntry struct {
 	bindPort  uint32 // effective BindPort returned to client (80 if 0 was requested)
 	route     *expose.Route
 	transport *http.Transport
+	tracker   *exposeRouteTracker
+}
+
+func (e *exposeForwardEntry) teardown() {
+	if e == nil {
+		return
+	}
+	if e.tracker != nil {
+		e.tracker.teardown()
+	} else if e.transport != nil {
+		e.transport.CloseIdleConnections()
+	}
 }
 
 // exposeConnState tracks all reverse-forwarded expose routes, session options,
@@ -500,11 +512,11 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		}
 	}()
 
-	tr := s.newExposeTransport(ctx, sshConn, st.limiter, reqPayload.BindAddr, replyPort)
+	tr, tracker := s.newExposeTransport(st.connCtx, sshConn, st.limiter, reqPayload.BindAddr, replyPort)
 	var revoked atomic.Bool
 	onClose := func(reason expose.CloseReason) {
 		revoked.Store(true)
-		tr.CloseIdleConnections()
+		tracker.teardown()
 		var (
 			shouldClose bool
 			notified    bool
@@ -559,7 +571,7 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		Config:    initCfg,
 	})
 	if err != nil {
-		tr.CloseIdleConnections()
+		tracker.teardown()
 		var rej *exposeRejectedForward
 		var ce *expose.ConflictError
 		switch {
@@ -619,8 +631,8 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	if st.closed || revoked.Load() {
 		shouldClose := !st.closed && revoked.Load() && len(st.forwards) == 0 && len(st.pendingLabels) == 0
 		st.mu.Unlock()
+		tracker.teardown()
 		s.Expose.UnregisterRoute(rt)
-		tr.CloseIdleConnections()
 		if shouldClose {
 			go func() { _ = sshConn.Close() }()
 		}
@@ -638,6 +650,7 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		bindPort:  replyPort,
 		route:     rt,
 		transport: tr,
+		tracker:   tracker,
 	}
 	st.forwards[fwdKey] = entry
 	st.order = append(st.order, fwdKey)
@@ -693,10 +706,10 @@ func (s *Server) handleExposeCancelTCPIPForward(ctx ssh.Context, _ *ssh.Server, 
 	}
 	st.mu.Unlock()
 
+	entry.teardown()
 	if s.Expose != nil {
 		s.Expose.UnregisterRoute(entry.route)
 	}
-	entry.transport.CloseIdleConnections()
 	slog.Info("expose forward canceled", "host", entry.route.HostLabel, "room", entry.route.RoomID)
 	return true, nil
 }
@@ -761,23 +774,133 @@ func (s *Server) cleanupExposeConn(st *exposeConnState) {
 	st.mu.Unlock()
 
 	for _, entry := range entries {
+		entry.teardown()
 		if s.Expose != nil {
 			s.Expose.UnregisterRoute(entry.route)
 		}
-		entry.transport.CloseIdleConnections()
 	}
 }
 
-// newExposeTransport creates an http.Transport whose DialContext opens
-// `forwarded-tcpip` channels over sshConn, bounded by mesh.MaxNodeDataStreams
-// and shaped by the shared per-connection RateLimiter.
-func (s *Server) newExposeTransport(connCtx context.Context, sshConn *gossh.ServerConn, lim *mesh.RateLimiter, bindAddr string, bindPort uint32) *http.Transport {
-	return &http.Transport{
+// exposeRouteTracker tracks active forwarded-tcpip SSH channel connections for
+// a single exposed route so revoking or canceling that route tears down all
+// in-flight HTTP, SSE, and WebSocket channels asynchronously without closing
+// sshConn or disrupting sibling routes.
+type exposeRouteTracker struct {
+	cancel context.CancelFunc
+	tr     *http.Transport
+
+	mu     sync.Mutex
+	closed bool
+	active map[*trackedExposeConn]struct{}
+}
+
+func newExposeRouteTracker(cancel context.CancelFunc) *exposeRouteTracker {
+	return &exposeRouteTracker{
+		cancel: cancel,
+		active: make(map[*trackedExposeConn]struct{}),
+	}
+}
+
+func (t *exposeRouteTracker) track(raw *sshChannelConn) (*trackedExposeConn, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return nil, false
+	}
+	c := &trackedExposeConn{
+		sshChannelConn: raw,
+		tracker:        t,
+	}
+	t.active[c] = struct{}{}
+	return c, true
+}
+
+func (t *exposeRouteTracker) remove(c *trackedExposeConn) {
+	t.mu.Lock()
+	delete(t.active, c)
+	t.mu.Unlock()
+}
+
+// teardown cancels the route context, marks the tracker closed, snapshots and
+// clears all active channel connections, and closes them (plus idle transport
+// connections) off-goroutine so revocation/pubsub callbacks never block on a
+// stalled peer TCP write buffer.
+func (t *exposeRouteTracker) teardown() {
+	if t == nil {
+		return
+	}
+	if t.cancel != nil {
+		t.cancel()
+	}
+	t.mu.Lock()
+	alreadyClosed := t.closed
+	var conns []*trackedExposeConn
+	if !alreadyClosed {
+		t.closed = true
+		if len(t.active) > 0 {
+			conns = make([]*trackedExposeConn, 0, len(t.active))
+			for c := range t.active {
+				conns = append(conns, c)
+			}
+			clear(t.active)
+		}
+	}
+	tr := t.tr
+	t.mu.Unlock()
+
+	if alreadyClosed {
+		return
+	}
+	if len(conns) > 0 {
+		go func() {
+			for _, c := range conns {
+				_ = c.closeChannel()
+			}
+			if tr != nil {
+				tr.CloseIdleConnections()
+			}
+		}()
+		return
+	}
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
+type trackedExposeConn struct {
+	*sshChannelConn
+	tracker   *exposeRouteTracker
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *trackedExposeConn) Close() error {
+	c.tracker.remove(c)
+	return c.closeChannel()
+}
+
+func (c *trackedExposeConn) closeChannel() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.sshChannelConn.Close()
+	})
+	return c.closeErr
+}
+
+// newExposeTransport creates an http.Transport and per-route tracker whose
+// DialContext opens `forwarded-tcpip` channels over sshConn, bounded by
+// mesh.MaxNodeDataStreams and shaped by the shared per-connection RateLimiter.
+func (s *Server) newExposeTransport(connCtx context.Context, sshConn *gossh.ServerConn, lim *mesh.RateLimiter, bindAddr string, bindPort uint32) (*http.Transport, *exposeRouteTracker) {
+	if connCtx == nil {
+		connCtx = context.Background()
+	}
+	routeCtx, routeCancel := context.WithCancel(connCtx)
+	tracker := newExposeRouteTracker(routeCancel)
+	tr := &http.Transport{
 		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
 			if err := dialCtx.Err(); err != nil {
 				return nil, err
 			}
-			if err := connCtx.Err(); err != nil {
+			if err := routeCtx.Err(); err != nil {
 				return nil, err
 			}
 			originPort := nextExposeOriginPort()
@@ -810,7 +933,7 @@ func (s *Server) newExposeTransport(connCtx context.Context, sshConn *gossh.Serv
 					}
 				}()
 				return nil, dialCtx.Err()
-			case <-connCtx.Done():
+			case <-routeCtx.Done():
 				go func() {
 					if late := <-resCh; late.err == nil && late.ch != nil {
 						if late.reqs != nil {
@@ -819,7 +942,7 @@ func (s *Server) newExposeTransport(connCtx context.Context, sshConn *gossh.Serv
 						_ = late.ch.Close()
 					}
 				}()
-				return nil, connCtx.Err()
+				return nil, routeCtx.Err()
 			}
 			if res.err != nil {
 				return nil, res.err
@@ -828,19 +951,40 @@ func (s *Server) newExposeTransport(connCtx context.Context, sshConn *gossh.Serv
 				if res.reqs != nil {
 					go gossh.DiscardRequests(res.reqs)
 				}
-				_ = res.ch.Close()
+				go func() { _ = res.ch.Close() }()
 				return nil, err
 			}
-			go gossh.DiscardRequests(res.reqs)
-			var conn net.Conn = &sshChannelConn{
+			if err := routeCtx.Err(); err != nil {
+				if res.reqs != nil {
+					go gossh.DiscardRequests(res.reqs)
+				}
+				go func() { _ = res.ch.Close() }()
+				return nil, err
+			}
+			raw := &sshChannelConn{
 				Channel:    res.ch,
 				localAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(originPort)},
 				remoteAddr: sshConn.RemoteAddr(),
 			}
+			tracked, ok := tracker.track(raw)
+			if !ok {
+				if res.reqs != nil {
+					go gossh.DiscardRequests(res.reqs)
+				}
+				go func() { _ = res.ch.Close() }()
+				if err := routeCtx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, net.ErrClosed
+			}
+			go gossh.DiscardRequests(res.reqs)
+			var conn net.Conn = tracked
 			if lim != nil {
-				// Use connCtx (not dialCtx) so pooled Keep-Alive connections
-				// outlive the first HTTP request that dialed them.
-				conn = lim.WrapConn(connCtx, conn)
+				// Use routeCtx (not dialCtx) so pooled Keep-Alive connections
+				// outlive the first HTTP request that dialed them, while
+				// single-route teardown still cancels this route's pending
+				// rate-limiter waits without disturbing sibling routes.
+				conn = lim.WrapConn(routeCtx, conn)
 			}
 			return conn, nil
 		},
@@ -852,6 +996,8 @@ func (s *Server) newExposeTransport(connCtx context.Context, sshConn *gossh.Serv
 		DisableCompression:    true,
 		ForceAttemptHTTP2:     false,
 	}
+	tracker.tr = tr
+	return tr, tracker
 }
 
 // sshChannelConn adapts a gossh.Channel to net.Conn for http.Transport.

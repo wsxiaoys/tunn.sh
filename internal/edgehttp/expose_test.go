@@ -1146,3 +1146,361 @@ func TestDialInterEdgeExposeRejectsNonOKResult(t *testing.T) {
 		})
 	}
 }
+
+func newExposeStreamTestBackend(t *testing.T, name string, sseNext <-chan struct{}) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ws":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nready:" + name + "\n")
+			_ = rw.Flush()
+			for {
+				line, err := rw.ReadString('\n')
+				if err != nil {
+					return
+				}
+				_, _ = rw.WriteString(name + ":" + line)
+				if err := rw.Flush(); err != nil {
+					return
+				}
+			}
+		case "/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			fl, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "no flusher", http.StatusInternalServerError)
+				return
+			}
+			_, _ = io.WriteString(w, "data: "+name+"-1\n\n")
+			fl.Flush()
+			select {
+			case <-sseNext:
+				_, _ = io.WriteString(w, "data: "+name+"-2\n\n")
+				fl.Flush()
+			case <-r.Context().Done():
+			}
+		default:
+			_, _ = io.WriteString(w, "ok:"+name)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func dialRawUpgrade(t *testing.T, addr, host string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	req := "GET /ws HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+	if _, err := io.WriteString(c, req); err != nil {
+		t.Fatalf("write upgrade: %v", err)
+	}
+	br := bufio.NewReader(c)
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101") {
+		t.Fatalf("upgrade status = (%q, %v)", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("upgrade header: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	_ = c.SetReadDeadline(time.Time{})
+	return c, br
+}
+
+func TestExposeSingleRouteRevokeAndUnregisterTerminatesLocalStreams(t *testing.T) {
+	t.Parallel()
+
+	reg := expose.New(context.Background(), expose.Options{
+		HostKey: []byte("0123456789abcdef0123456789abcdef"),
+	})
+	t.Cleanup(reg.Close)
+
+	webNext := make(chan struct{})
+	adminNext := make(chan struct{})
+	admin2Next := make(chan struct{})
+	webBackend := newExposeStreamTestBackend(t, "web", webNext)
+	adminBackend := newExposeStreamTestBackend(t, "admin", adminNext)
+	admin2Backend := newExposeStreamTestBackend(t, "admin2", admin2Next)
+
+	regRoute := func(name string, be *httptest.Server) *expose.Route {
+		rt, err := reg.Register(expose.RegisterParams{
+			RoomID:    "room-local-teardown",
+			Name:      name,
+			MemberKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestLocalTeardown",
+			Transport: &rewriteBaseTransport{base: be.URL, rt: be.Client().Transport},
+		})
+		if err != nil {
+			t.Fatalf("Register(%s): %v", name, err)
+		}
+		return rt
+	}
+	rtWeb := regRoute("web", webBackend)
+	rtAdmin := regRoute("admin", adminBackend)
+	rtAdmin2 := regRoute("admin2", admin2Backend)
+
+	front := httptest.NewServer(New(Config{
+		ExposeDomain: "expose.example.com",
+		Expose:       reg,
+	}).Handler())
+	t.Cleanup(front.Close)
+	frontAddr := front.Listener.Addr().String()
+
+	webHost := rtWeb.HostLabel + ".expose.example.com"
+	adminHost := rtAdmin.HostLabel + ".expose.example.com"
+	admin2Host := rtAdmin2.HostLabel + ".expose.example.com"
+
+	// Open active WS and SSE streams on web, admin, and admin2.
+	webWS, webWSBR := dialRawUpgrade(t, frontAddr, webHost)
+	if line, err := webWSBR.ReadString('\n'); err != nil || line != "ready:web\n" {
+		t.Fatalf("web ws ready = (%q, %v)", line, err)
+	}
+	adminWS, adminWSBR := dialRawUpgrade(t, frontAddr, adminHost)
+	if line, err := adminWSBR.ReadString('\n'); err != nil || line != "ready:admin\n" {
+		t.Fatalf("admin ws ready = (%q, %v)", line, err)
+	}
+	admin2WS, admin2WSBR := dialRawUpgrade(t, frontAddr, admin2Host)
+	if line, err := admin2WSBR.ReadString('\n'); err != nil || line != "ready:admin2\n" {
+		t.Fatalf("admin2 ws ready = (%q, %v)", line, err)
+	}
+
+	openSSE := func(host, wantFirst string) (*http.Response, *bufio.Reader) {
+		req, _ := http.NewRequest(http.MethodGet, front.URL+"/sse", nil)
+		req.Host = host
+		resp, err := (&http.Client{}).Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("SSE(%s) = (%v, %v)", host, resp, err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		br := bufio.NewReader(resp.Body)
+		line, err := br.ReadString('\n')
+		if err != nil || line != wantFirst {
+			t.Fatalf("SSE(%s) first = (%q, %v), want %q", host, line, err, wantFirst)
+		}
+		_, _ = br.ReadString('\n')
+		return resp, br
+	}
+	_, webSSEBR := openSSE(webHost, "data: web-1\n")
+	_, adminSSEBR := openSSE(adminHost, "data: admin-1\n")
+	_, admin2SSEBR := openSSE(admin2Host, "data: admin2-1\n")
+
+	// 1. Revoke admin -> admin WS and SSE terminate immediately.
+	found, err := reg.Revoke(context.Background(), "room-local-teardown", "admin", `device "tester"`)
+	if err != nil || !found {
+		t.Fatalf("Revoke(admin) = (%v, %v)", found, err)
+	}
+	_ = adminWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := adminWSBR.ReadString('\n'); err == nil {
+		t.Fatal("admin WS stayed open after Revoke")
+	}
+	adminSSEDone := make(chan error, 1)
+	go func() {
+		_, err := adminSSEBR.ReadString('\n')
+		adminSSEDone <- err
+	}()
+	select {
+	case err := <-adminSSEDone:
+		if err == nil {
+			t.Fatal("admin SSE unexpectedly received data after Revoke")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("admin SSE did not terminate promptly after Revoke")
+	}
+
+	// 2. UnregisterRoute(admin2) (no OnClose) -> admin2 WS and SSE terminate immediately.
+	if !reg.UnregisterRoute(rtAdmin2) {
+		t.Fatal("UnregisterRoute(admin2) = false")
+	}
+	_ = admin2WS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := admin2WSBR.ReadString('\n'); err == nil {
+		t.Fatal("admin2 WS stayed open after UnregisterRoute")
+	}
+	admin2SSEDone := make(chan error, 1)
+	go func() {
+		_, err := admin2SSEBR.ReadString('\n')
+		admin2SSEDone <- err
+	}()
+	select {
+	case err := <-admin2SSEDone:
+		if err == nil {
+			t.Fatal("admin2 SSE unexpectedly received data after UnregisterRoute")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("admin2 SSE did not terminate promptly after UnregisterRoute")
+	}
+
+	// 3. Sibling web WS and SSE stay alive and keep transferring data.
+	if _, err := io.WriteString(webWS, "still-alive\n"); err != nil {
+		t.Fatalf("webWS write: %v", err)
+	}
+	_ = webWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if got, err := webWSBR.ReadString('\n'); err != nil || got != "web:still-alive\n" {
+		t.Fatalf("webWS echo = (%q, %v), want web:still-alive\n", got, err)
+	}
+	close(webNext)
+	if got, err := webSSEBR.ReadString('\n'); err != nil || got != "data: web-2\n" {
+		t.Fatalf("webSSE second event = (%q, %v), want data: web-2\n", got, err)
+	}
+}
+
+func TestInterEdgeExposeSingleRouteRevokeTerminatesStreamsNoLeak(t *testing.T) {
+	t.Parallel()
+
+	regB := expose.New(context.Background(), expose.Options{
+		HostKey: []byte("0123456789abcdef0123456789abcdef"),
+	})
+	t.Cleanup(regB.Close)
+
+	webNext := make(chan struct{})
+	adminNext := make(chan struct{})
+	webBackend := newExposeStreamTestBackend(t, "web", webNext)
+	adminBackend := newExposeStreamTestBackend(t, "admin", adminNext)
+
+	rtWeb, err := regB.Register(expose.RegisterParams{
+		RoomID:    "room-ie-revoke",
+		Name:      "web",
+		MemberKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestIERevoke",
+		Transport: &rewriteBaseTransport{base: webBackend.URL, rt: webBackend.Client().Transport},
+	})
+	if err != nil {
+		t.Fatalf("Register web: %v", err)
+	}
+	rtAdmin, err := regB.Register(expose.RegisterParams{
+		RoomID:    "room-ie-revoke",
+		Name:      "admin",
+		MemberKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestIERevoke",
+		Transport: &rewriteBaseTransport{base: adminBackend.URL, rt: adminBackend.Client().Transport},
+	})
+	if err != nil {
+		t.Fatalf("Register admin: %v", err)
+	}
+
+	edgeCtx, edgeCancel := context.WithCancel(context.Background())
+	t.Cleanup(edgeCancel)
+
+	lnB, addrB := listenInterEdgeTest(t, "edge-b", func(st *yamux.Stream, _ string) {
+		open, err := interedge.ReadOpen(st)
+		if err != nil {
+			interedge.AbortStream(st)
+			return
+		}
+		ServeInterEdgeExpose(edgeCtx, st, open.Target, regB, metrics.New(""), nil)
+	})
+	t.Cleanup(func() {
+		lnB.CloseSessions()
+		_ = lnB.Close()
+	})
+
+	peersA := interedge.NewPool("edge-a")
+	t.Cleanup(peersA.Close)
+
+	// Warm up data stripes before taking baseline goroutine count.
+	for i := 0; i < interedge.DefaultDataStripes; i++ {
+		c, err := dialInterEdgeExpose(context.Background(), peersA, addrB, expose.Lease{RoomID: "room-ie-revoke", EdgeID: "edge-b"}, rtWeb.HostLabel)
+		if err != nil {
+			t.Fatalf("warmup %d: %v", i, err)
+		}
+		_ = c.Close()
+	}
+	time.Sleep(80 * time.Millisecond)
+	runtime.GC()
+	baseG := runtime.NumGoroutine()
+
+	dialWS := func(label, wantReady string) (net.Conn, *bufio.Reader) {
+		c, err := dialInterEdgeExpose(context.Background(), peersA, addrB, expose.Lease{RoomID: "room-ie-revoke", EdgeID: "edge-b"}, label)
+		if err != nil {
+			t.Fatalf("dialInterEdgeExpose(%s): %v", label, err)
+		}
+		req := "GET /ws HTTP/1.1\r\nHost: " + label + ".expose.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+		if _, err := io.WriteString(c, req); err != nil {
+			t.Fatalf("write upgrade(%s): %v", label, err)
+		}
+		br := bufio.NewReader(c)
+		status, err := br.ReadString('\n')
+		if err != nil || !strings.Contains(status, "101") {
+			t.Fatalf("upgrade(%s) status = (%q, %v)", label, status, err)
+		}
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				t.Fatalf("upgrade(%s) hdr: %v", label, err)
+			}
+			if line == "\r\n" {
+				break
+			}
+		}
+		ready, err := br.ReadString('\n')
+		if err != nil || ready != wantReady {
+			t.Fatalf("upgrade(%s) ready = (%q, %v), want %q", label, ready, err, wantReady)
+		}
+		return c, br
+	}
+
+	webWS, webBR := dialWS(rtWeb.HostLabel, "ready:web\n")
+	defer webWS.Close()
+	adminWS, adminBR := dialWS(rtAdmin.HostLabel, "ready:admin\n")
+	defer adminWS.Close()
+
+	// Revoke admin only; edgeCtx stays active.
+	found, err := regB.Revoke(context.Background(), "room-ie-revoke", "admin", `device "tester"`)
+	if err != nil || !found {
+		t.Fatalf("Revoke(admin) = (%v, %v)", found, err)
+	}
+
+	// admin cross-edge WS must terminate promptly.
+	_ = adminWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := adminBR.ReadString('\n'); err == nil {
+		t.Fatal("admin cross-edge WS stayed open after Revoke")
+	}
+
+	// web cross-edge WS must keep working uninterrupted.
+	if _, err := io.WriteString(webWS, "ping\n"); err != nil {
+		t.Fatalf("webWS write: %v", err)
+	}
+	_ = webWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if got, err := webBR.ReadString('\n'); err != nil || got != "web:ping\n" {
+		t.Fatalf("webWS echo = (%q, %v), want web:ping\n", got, err)
+	}
+	_ = webWS.Close()
+	_ = adminWS.Close()
+
+	// Verify zero leaked ReverseProxy/route-watcher goroutines after teardown.
+	deadline := time.Now().Add(2 * time.Second)
+	var afterG int
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		afterG = runtime.NumGoroutine()
+		if afterG <= baseG+3 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	buf := make([]byte, 1<<20)
+	stacks := string(buf[:runtime.Stack(buf, true)])
+	if strings.Contains(stacks, "copyToBackend") || strings.Contains(stacks, "copyFromBackend") {
+		t.Fatalf("leaked reverse-proxy copier goroutine (before=%d after=%d)", baseG, afterG)
+	}
+	if afterG > baseG+3 {
+		t.Fatalf("goroutine count did not return to baseline: before=%d after=%d (+%d)", baseG, afterG, afterG-baseG)
+	}
+}
