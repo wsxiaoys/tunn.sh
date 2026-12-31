@@ -1,3 +1,4 @@
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_action_deps.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
@@ -291,11 +292,17 @@ class TerminalTabActionRunner {
     }
     TermState? state;
     var threw = false;
+    final wireCwd = (cwd != null && cwd.isNotEmpty)
+        ? formatRemotePathForWireCwd(
+            cwd,
+            isWindows: _deps.session.isWindows(),
+          )
+        : cwd;
     try {
       state = await aux.tabAction(
         action,
         id: wireId,
-        cwd: cwd,
+        cwd: wireCwd,
         harness: harness,
         prompt: prompt,
         workspace: workspace,

@@ -222,6 +222,12 @@ class TerminalMetaRow extends StatelessWidget {
     );
     final connected = session.isConnected;
     final fullCwd = session.cwd;
+    final copyCwd = fullCwd == null
+        ? null
+        : formatRemotePathForDisplayOrCopy(
+            fullCwd,
+            isWindows: isWindowsPlatform(session.host.platform),
+          );
     final cwdLabel = fullCwd != null
         ? baseName(fullCwd)
         : session.cwdPlaceholder;
@@ -256,7 +262,7 @@ class TerminalMetaRow extends StatelessWidget {
                     if (cwdLabel != null)
                       _CwdLabel(
                         label: cwdLabel,
-                        copyPath: fullCwd,
+                        copyPath: copyCwd,
                         color: muted,
                         textStyle: textStyle,
                       ),

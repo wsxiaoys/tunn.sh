@@ -94,8 +94,10 @@ String? tabTitleForId(String id, List<TerminalTab> tabs) {
 bool isNativeTerminalWorkspace(String workspace) =>
     workspace.isNotEmpty &&
     !workspace.startsWith('/') &&
+    !isWindowsDrivePath(workspace) &&
     workspace != '~' &&
-    !workspace.startsWith('~/');
+    !workspace.startsWith('~/') &&
+    !workspace.startsWith(r'~\');
 
 /// Returns the subset of [tabs] in the active tab's native workspace/session
 /// when [tabs] spans 2+ distinct native workspaces; otherwise returns [tabs]
@@ -130,9 +132,19 @@ bool _cwdMatchesTabFolder(String candidateCwd, String existingTabCwd) {
   if (candidateCwd == existingTabCwd) {
     return true;
   }
-  return candidateCwd.startsWith('/') &&
-      existingTabCwd.startsWith('~/') &&
-      candidateCwd.endsWith(existingTabCwd.substring(1));
+  final normCandidate = normalizeFolderPath(candidateCwd);
+  final normExisting = normalizeFolderPath(existingTabCwd);
+  if (normCandidate.isNotEmpty &&
+      normExisting.isNotEmpty &&
+      normCandidate == normExisting) {
+    return true;
+  }
+  if (normCandidate.isNotEmpty &&
+      (existingTabCwd.startsWith('~/') || existingTabCwd.startsWith(r'~\'))) {
+    final suffix = existingTabCwd.substring(1).replaceAll('\\', '/');
+    return normCandidate.endsWith(suffix);
+  }
+  return false;
 }
 
 /// Builds the optimistic tab list after inserting a pending new tab.
@@ -154,8 +166,14 @@ List<TerminalTab> buildOptimisticNewTabList(
   var insertAt = currentTabs.length;
 
   if (space.isEmpty) {
-    if (targetCwd.startsWith('/') &&
-        currentTabs.any((tab) => tab.workspace == targetCwd)) {
+    final normTargetCwd = normalizeFolderPath(targetCwd);
+    if (normTargetCwd.isNotEmpty &&
+        currentTabs.any(
+          (tab) =>
+              tab.workspace == targetCwd ||
+              (tab.workspace.isNotEmpty &&
+                  normalizeFolderPath(tab.workspace) == normTargetCwd),
+        )) {
       space = targetCwd;
     } else {
       final active = activeTabIn(currentTabs);

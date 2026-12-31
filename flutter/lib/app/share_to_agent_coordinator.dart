@@ -376,14 +376,17 @@ class ShareToAgentCoordinator {
     required RoomNode node,
     required TerminalSessionController? session,
     required String? home,
-  }) => collectRecentFolderSuggestions(<String?>[
-    if (session != null) ...[
-      session.cwd,
-      for (final tab in session.tabs) tab.cwd,
+  }) => collectRecentFolderSuggestions(
+    <String?>[
+      if (session != null) ...[
+        session.cwd,
+        for (final tab in session.tabs) tab.cwd,
+      ],
+      for (final agent in node.agents) agent.cwd,
+      home,
     ],
-    for (final agent in node.agents) agent.cwd,
-    home,
-  ]);
+    home: home,
+  );
 
   Future<ShareToAgentAttachment?> _handleAnnotateAttachment(
     ShareToAgentAttachment attachment,

@@ -145,6 +145,29 @@ void main() {
       expect(await future, const TermState(muxer: 'rex'));
     });
 
+    test('tab new converts canonical SFTP Windows /D:/... cwd to D:/... on wire while leaving POSIX untouched', () async {
+      final winFuture = client.tabAction(
+        TerminalTabAction.newTab,
+        cwd: '/D:/work/repo',
+      );
+      await pumpEventQueue();
+      transport.respond('{"muxer":"herdr","tabs":[]}\n');
+      await winFuture;
+
+      final posixFuture = client.tabAction(
+        TerminalTabAction.newTab,
+        cwd: '/home/dev/repo',
+      );
+      await pumpEventQueue();
+      transport.respond('{"muxer":"herdr","tabs":[]}\n');
+      await posixFuture;
+
+      expect(transport.sentLines, [
+        jsonEncode({'op': 'tab', 'action': 'new', 'cwd': 'D:/work/repo'}),
+        jsonEncode({'op': 'tab', 'action': 'new', 'cwd': '/home/dev/repo'}),
+      ]);
+    });
+
     test('tab new sends cwd and harness together', () async {
       final future = client.tabAction(
         TerminalTabAction.newTab,

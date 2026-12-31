@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/native/tunn_ffi_isolate_ops.dart';
 import 'package:tunn_app/core/native/tunn_ssh_backend.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/ssh/tunn_ssh_protocol.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
@@ -186,12 +187,15 @@ class TunnCtrlClient {
   }) async {
     final trimmedPrompt = prompt?.trim();
     final trimmedWorkspace = workspace?.trim();
+    final wireCwd = (cwd != null && cwd.isNotEmpty)
+        ? formatRemotePathForWireCwd(cwd, isWindows: false)
+        : null;
     return _stateOf(
       await _request({
         'op': 'tab',
         'action': action.wireName,
         if (id != null && id.isNotEmpty) 'id': id,
-        if (cwd != null && cwd.isNotEmpty) 'cwd': cwd,
+        if (wireCwd != null && wireCwd.isNotEmpty) 'cwd': wireCwd,
         if (harness != null && harness.isNotEmpty) 'harness': harness,
         if (trimmedPrompt != null && trimmedPrompt.isNotEmpty)
           'prompt': trimmedPrompt,

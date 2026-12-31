@@ -1,5 +1,10 @@
 import 'dart:convert';
 
+import 'package:tunn_app/core/paths/posix_paths.dart';
+
+export 'package:tunn_app/core/paths/posix_paths.dart'
+    show toSftpWindowsPath, toWindowsGitPath;
+
 /// One node resource sample: percentages `0..100`, or `-1` when the node could
 /// not read that metric (an older node, or a platform without it). The status
 /// bar shows only the values that are `>= 0`.
@@ -67,9 +72,6 @@ class ExecOutput {
       'stderr: ${jsonEncode(stderr)})';
 }
 
-final RegExp _leadingSlashDriveRe = RegExp(r'^/([A-Za-z]):($|/.*)$');
-final RegExp _nativeDriveRe = RegExp(r'^([A-Za-z]):($|/.*)$');
-
 /// Whether [platform] (in `os/arch` form, e.g. `windows/amd64`,
 /// `windows/arm64`) identifies a Windows node.
 bool isWindowsPlatform(String? platform) {
@@ -109,67 +111,6 @@ String windowsShellQuotePath(String path) {
     return winPath;
   }
   return psQuote(winPath);
-}
-
-/// Converts a canonical SFTP Windows path (e.g. `/C:/Users/Alice/repo`, `/C:`)
-/// or native Win32 path (`C:\Users\Alice\repo`, `C:`) into a forward-slash
-/// Win32 path suitable for `git -C` on Windows.
-///
-/// Drive roots (`/C:` and `C:`) always become `C:/` so Win32 never treats them
-/// as drive-relative current directories.
-String toWindowsGitPath(String path) {
-  final normalized = path.replaceAll('\\', '/');
-  final leading = _leadingSlashDriveRe.firstMatch(normalized);
-  if (leading != null) {
-    final drive = leading.group(1)!.toUpperCase();
-    final rest = leading.group(2)!;
-    return rest.isEmpty ? '$drive:/' : '$drive:$rest';
-  }
-  final native = _nativeDriveRe.firstMatch(normalized);
-  if (native != null) {
-    final drive = native.group(1)!.toUpperCase();
-    final rest = native.group(2)!;
-    return rest.isEmpty ? '$drive:/' : '$drive:$rest';
-  }
-  return normalized;
-}
-
-String _cleanDriveRest(String rest) {
-  final segments = <String>[];
-  for (final segment in rest.split('/')) {
-    if (segment.isEmpty || segment == '.') {
-      continue;
-    }
-    if (segment == '..') {
-      if (segments.isNotEmpty) {
-        segments.removeLast();
-      }
-      continue;
-    }
-    segments.add(segment);
-  }
-  return segments.isEmpty ? '/' : '/${segments.join('/')}';
-}
-
-/// Converts a Windows `git` path (`C:/Users/Alice/repo`, `c:/users/a`,
-/// `C:\Users\Alice\repo`, `C:/`, etc.) into canonical SFTP drive-path form
-/// (`/C:/Users/Alice/repo`, `/C:/`) matching the node's `formatWinDrivePath`.
-String toSftpWindowsPath(String path) {
-  final trimmed = path.replaceAll(RegExp(r'[\r\n]+$'), '');
-  final normalized = trimmed.replaceAll('\\', '/');
-  final leading = _leadingSlashDriveRe.firstMatch(normalized);
-  if (leading != null) {
-    final drive = leading.group(1)!.toUpperCase();
-    final rest = leading.group(2)!;
-    return '/$drive:${_cleanDriveRest(rest)}';
-  }
-  final native = _nativeDriveRe.firstMatch(normalized);
-  if (native != null) {
-    final drive = native.group(1)!.toUpperCase();
-    final rest = native.group(2)!;
-    return '/$drive:${_cleanDriveRest(rest)}';
-  }
-  return normalized;
 }
 
 /// One read-only git invocation rooted at [root]. It never prompts, never

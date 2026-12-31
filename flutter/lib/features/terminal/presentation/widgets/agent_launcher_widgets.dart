@@ -118,10 +118,11 @@ class AgentLauncherDirectoryField extends StatelessWidget {
 
     final rawDirText = dirController.text.trim();
     final hasDirText = rawDirText.isNotEmpty;
+    final normalizedDirText = hasDirText ? normalizeFolderPath(rawDirText) : '';
     final dirDisplayText = !hasDirText
         ? 'Default folder'
-        : (home != null && rawDirText.startsWith('/')
-              ? tildePath(normalizeFolderPath(rawDirText), home!)
+        : (home != null && normalizedDirText.isNotEmpty
+              ? tildePath(normalizedDirText, home!)
               : rawDirText);
 
     final Widget mainField = editingDir

@@ -211,10 +211,16 @@ class TerminalFilesCache {
     return future;
   }
 
+  /// Canonicalizes [path] to the SFTP cache key (`/C:/...` on Windows,
+  /// `/...` on POSIX). Returns `''` for empty, relative, or disallowed
+  /// UNC/device paths.
+  static String _canonicalKey(String path) => normalizePosixPath(path);
+
   Future<String> _resolveHome(int generation) async {
     final sftp = await sharedSftp();
     final path = await sftp.resolve('.');
-    final home = path.isEmpty ? '/' : path;
+    final normalized = _canonicalKey(path);
+    final home = normalized.isEmpty ? '/' : normalized;
     if (_generation == generation) {
       _home = home;
     }
@@ -224,11 +230,15 @@ class TerminalFilesCache {
   /// Whether [path] is a readable directory, reusing the browse cache when it
   /// already has a listing for it (so a warm panel validates for free).
   Future<bool> isDirectory(String path) async {
-    if (_entries[path] != null) {
+    final key = _canonicalKey(path);
+    if (key.isEmpty) {
+      return false;
+    }
+    if (_entries[key] != null) {
       return true;
     }
     try {
-      await loadEntries(path);
+      await loadEntries(key);
       return true;
     } catch (_) {
       return false;
@@ -246,15 +256,19 @@ class TerminalFilesCache {
   /// Inspects [path] on the remote host via the shared SFTP session.
   /// Never caches negative results so freshly created files are always found.
   Future<SftpEntry?> stat(String path) async {
+    final key = _canonicalKey(path);
+    if (key.isEmpty) {
+      return null;
+    }
     final sftp = await sharedSftp();
-    return sftp.stat(path);
+    return sftp.stat(key);
   }
 
   /// Returns a fresh cached regular-file or directory entry for [path] from
   /// its parent directory's browse cache, or null on a miss, stale cache, root
   /// `/`, symlink, or special file. Never used to prove non-existence.
   SftpEntry? peekFreshEntry(String path) {
-    final normalized = normalizePosixPath(path);
+    final normalized = _canonicalKey(path);
     if (normalized.isEmpty || isRootPath(normalized)) {
       return null;
     }
@@ -277,36 +291,51 @@ class TerminalFilesCache {
   }
 
   /// The cached folder listing for [path], or null when none was fetched.
-  CachedEntries? peekEntries(String path) => _entries[path];
+  CachedEntries? peekEntries(String path) {
+    final key = _canonicalKey(path);
+    return key.isEmpty ? null : _entries[key];
+  }
 
   /// The cached repo status for [cwd], or null when none was fetched.
-  CachedGitStatus? peekGitStatus(String cwd) => _statuses[cwd];
+  CachedGitStatus? peekGitStatus(String cwd) {
+    final key = _canonicalKey(cwd);
+    return key.isEmpty ? null : _statuses[key];
+  }
 
   /// The cached docs scan for [cwd], or null when none was fetched.
-  CachedDocs? peekDocs(String cwd) => _docs[cwd];
+  CachedDocs? peekDocs(String cwd) {
+    final key = _canonicalKey(cwd);
+    return key.isEmpty ? null : _docs[key];
+  }
 
   // ── Loads (cache-first, deduplicated per key) ──────────────────────────────
 
   /// The folder listing for [path]: the cached one when fresh (unless [force]),
   /// else a fetch shared with any in-flight fetch for the same folder.
   Future<CachedEntries> loadEntries(String path, {bool force = false}) {
-    final cached = _entries[path];
+    final key = _canonicalKey(path);
+    if (key.isEmpty) {
+      return Future.error(
+        ArgumentError.value(path, 'path', 'Invalid remote directory path'),
+      );
+    }
+    final cached = _entries[key];
     if (!force && cached != null && _fresh(cached.fetchedAt, browseTtl)) {
       return Future.value(cached);
     }
-    final existing = _entryFetches[path];
+    final existing = _entryFetches[key];
     if (existing != null) {
       return existing;
     }
     final generation = _generation;
     late final Future<CachedEntries> future;
-    future = _fetchEntries(path, generation).whenComplete(() {
+    future = _fetchEntries(key, generation).whenComplete(() {
       if (_generation == generation &&
-          identical(_entryFetches[path], future)) {
-        unawaited(_entryFetches.remove(path));
+          identical(_entryFetches[key], future)) {
+        unawaited(_entryFetches.remove(key));
       }
     });
-    _entryFetches[path] = future;
+    _entryFetches[key] = future;
     return future;
   }
 
@@ -327,23 +356,36 @@ class TerminalFilesCache {
   /// Never throws: a failed or absent `git` becomes a non-repo status so the
   /// panel shows its calm state, matching the web client.
   Future<CachedGitStatus> loadGitStatus(String cwd, {bool force = false}) {
-    final cached = _statuses[cwd];
+    final key = _canonicalKey(cwd);
+    if (key.isEmpty) {
+      return Future.value(
+        CachedGitStatus(
+          isRepo: false,
+          repo: '',
+          branch: null,
+          changes: const [],
+          message: 'Not a git repository',
+          fetchedAt: DateTime.now(),
+        ),
+      );
+    }
+    final cached = _statuses[key];
     if (!force && cached != null && _fresh(cached.fetchedAt, gitTtl)) {
       return Future.value(cached);
     }
-    final existing = _statusFetches[cwd];
+    final existing = _statusFetches[key];
     if (existing != null) {
       return existing;
     }
     final generation = _generation;
     late final Future<CachedGitStatus> future;
-    future = _fetchGitStatus(cwd, generation).whenComplete(() {
+    future = _fetchGitStatus(key, generation).whenComplete(() {
       if (_generation == generation &&
-          identical(_statusFetches[cwd], future)) {
-        unawaited(_statusFetches.remove(cwd));
+          identical(_statusFetches[key], future)) {
+        unawaited(_statusFetches.remove(key));
       }
     });
-    _statusFetches[cwd] = future;
+    _statusFetches[key] = future;
     return future;
   }
 
@@ -419,9 +461,15 @@ class TerminalFilesCache {
     String relativePath, {
     bool staged = false,
   }) async {
+    final canonicalRepo = _canonicalKey(repo);
     final change = GitChange(x: ' ', y: 'M', path: relativePath);
     final result = await _exec(
-      diffCmd(repo, change, staged: staged, isWindows: _isWindows),
+      diffCmd(
+        canonicalRepo.isNotEmpty ? canonicalRepo : repo,
+        change,
+        staged: staged,
+        isWindows: _isWindows,
+      ),
     );
     return result.stdout.isEmpty ? '(no changes)' : result.stdout;
   }
@@ -429,22 +477,28 @@ class TerminalFilesCache {
   /// The docs scan for [cwd]: the cached one when fresh (unless [force]), else a
   /// fetch shared with any in-flight scan for the same folder.
   Future<CachedDocs> loadDocs(String cwd, {bool force = false}) {
-    final cached = _docs[cwd];
+    final key = _canonicalKey(cwd);
+    if (key.isEmpty) {
+      return Future.value(
+        CachedDocs(docs: const [], partial: false, fetchedAt: DateTime.now()),
+      );
+    }
+    final cached = _docs[key];
     if (!force && cached != null && _fresh(cached.fetchedAt, docsTtl)) {
       return Future.value(cached);
     }
-    final existing = _docFetches[cwd];
+    final existing = _docFetches[key];
     if (existing != null) {
       return existing;
     }
     final generation = _generation;
     late final Future<CachedDocs> future;
-    future = _fetchDocs(cwd, generation).whenComplete(() {
-      if (_generation == generation && identical(_docFetches[cwd], future)) {
-        unawaited(_docFetches.remove(cwd));
+    future = _fetchDocs(key, generation).whenComplete(() {
+      if (_generation == generation && identical(_docFetches[key], future)) {
+        unawaited(_docFetches.remove(key));
       }
     });
-    _docFetches[cwd] = future;
+    _docFetches[key] = future;
     return future;
   }
 
@@ -585,8 +639,12 @@ class TerminalFilesCache {
   /// skipping anything already fresh and swallowing every error so a background
   /// prefetch never surfaces to the terminal.
   Future<void> prefetch(String cwd) async {
+    final key = _canonicalKey(cwd);
+    if (key.isEmpty) {
+      return;
+    }
     try {
-      await Future.wait([warmGitStatus(cwd), warmBrowseAndDocs(cwd)]);
+      await Future.wait([warmGitStatus(key), warmBrowseAndDocs(key)]);
     } catch (_) {
       // Background prefetch never surfaces errors.
     }
@@ -594,19 +652,27 @@ class TerminalFilesCache {
 
   /// Warms the repo status for [cwd] (a no-op while it is fresh).
   Future<void> warmGitStatus(String cwd) async {
-    await loadGitStatus(cwd);
+    final key = _canonicalKey(cwd);
+    if (key.isEmpty) {
+      return;
+    }
+    await loadGitStatus(key);
   }
 
   /// Warms the shared SFTP, home, folder listing and docs scan for [cwd].
   Future<void> warmBrowseAndDocs(String cwd) async {
+    final key = _canonicalKey(cwd);
+    if (key.isEmpty) {
+      return;
+    }
     await resolveHome();
     try {
-      await loadEntries(cwd);
+      await loadEntries(key);
     } catch (_) {
       // The panel will show the browse error when it opens.
     }
     try {
-      await loadDocs(cwd);
+      await loadDocs(key);
     } catch (_) {
       // The panel will show an empty Docs tab when it opens.
     }

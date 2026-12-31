@@ -1699,5 +1699,101 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('overlay-popover-send')));
       expect(sentDraft, 1);
     });
+
+    testWidgets(
+      'Windows File and Diff viewers format inline comment displayPath via formatRemotePathForAgentPrompt (never /D:/... or PowerShell quotes)',
+      (tester) async {
+        final sftp = FakeSftpSession(
+          home: '/C:/Users/Alice Smith',
+          tree: {
+            '/D:/repo/lib': [sftpFile('/D:/repo/lib/app.dart', 'app.dart')],
+          },
+          files: {
+            '/D:/repo/lib/app.dart': Uint8List.fromList(
+              utf8.encode('void main() {\n  final x = 1;\n}\n'),
+            ),
+          },
+          listMissingAsEmpty: true,
+        );
+        final aux = ControllableAuxSession(
+          state: const TermState(cwd: '/D:/repo'),
+          sftpSession: sftp,
+        )..execResults[diffCmd(
+          '/D:/repo',
+          const GitChange(x: ' ', y: 'M', path: ''),
+          staged: false,
+          isWindows: true,
+        )] = const ExecOutput(
+          stdout: _sampleDiff,
+          stderr: '',
+          exitCode: 0,
+        );
+
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.immediate(aux),
+        );
+        addTearDown(workspace.dispose);
+        final session = workspace.open(
+          buildHost('win-box', platform: 'windows/amd64'),
+        );
+        await session.connect();
+
+        // 1. File Viewer on non-home Windows drive /D:/repo/lib/app.dart.
+        final filePrompts = <String>[];
+        await pumpTerminalApp(
+          tester,
+          TerminalFileViewerPage(
+            session: session,
+            palette: _palette,
+            brightness: Brightness.dark,
+            path: '/D:/repo/lib/app.dart',
+            onSendComments: (prompt, count) {
+              filePrompts.add(prompt);
+              return true;
+            },
+          ),
+          scaffold: false,
+        );
+        await pumpTransition(tester);
+        await _addFileLineComment(tester, 2, 'Rename x');
+        await _tapT(tester, find.byKey(TerminalFileViewer.commentsTrayTriggerKey));
+        await _tapT(tester, find.byKey(TerminalFileViewer.sendCommentsButtonKey));
+
+        expect(filePrompts, hasLength(1));
+        expect(filePrompts.single, contains('Inline comments on D:/repo/lib/app.dart:'));
+        expect(filePrompts.single, isNot(contains('/D:/repo/lib/app.dart')));
+        expect(filePrompts.single, isNot(contains("'D:/repo/lib/app.dart'")));
+
+        // 2. Diff Viewer with empty relativePath falls back to formatted D:/... (never /D:/...).
+        final diffPrompts = <String>[];
+        await pumpTerminalApp(
+          tester,
+          TerminalDiffViewerPage(
+            session: session,
+            palette: _palette,
+            brightness: Brightness.dark,
+            path: '/D:/repo/lib/app.dart',
+            repo: '/D:/repo',
+            relativePath: '',
+            onSendComments: (prompt, count) {
+              diffPrompts.add(prompt);
+              return true;
+            },
+          ),
+          scaffold: false,
+        );
+        await pumpTransition(tester);
+        final addedIndex = parseUnifiedDiffLines(_sampleDiff)
+            .firstWhere((l) => l.kind == DiffLineKind.added)
+            .rawIndex;
+        await _addDiffComment(tester, addedIndex, 'Check timeout');
+        await _tapT(tester, find.byKey(TerminalDiffView.commentsTrayTriggerKey));
+        await _tapT(tester, find.byKey(TerminalDiffView.sendCommentsButtonKey));
+
+        expect(diffPrompts, hasLength(1));
+        expect(diffPrompts.single, contains('Inline comments on D:/repo/lib/app.dart (diff):'));
+        expect(diffPrompts.single, isNot(contains('/D:/repo/lib/app.dart')));
+      },
+    );
   });
 }

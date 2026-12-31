@@ -32,6 +32,7 @@ void main() {
   })
   buildCoordinatorHarness({
     String nodeName = 'node-a',
+    String platform = '',
     FakeSftpSession? sftpSession,
   }) {
     final drivers = FakeBrowserDriverFactory();
@@ -48,7 +49,7 @@ void main() {
     final terminalWs = TerminalWorkspaceController(
       FakeTerminalRepository.immediate(termSession),
     );
-    final host = buildHost(nodeName).copyWith(name: nodeName);
+    final host = buildHost(nodeName, platform: platform).copyWith(name: nodeName);
     terminalWs.open(host);
     final effectiveSftpSession =
         sftpSession ?? FakeSftpSession(home: '/home/dev');
@@ -739,6 +740,75 @@ void main() {
         expect(await sendFuture2, isFalse);
         expect(floatedBack2, 0);
         expect(h2.termSession.sentStrings, isEmpty);
+      },
+    );
+
+    test(
+      'Windows sendComments formats annotated screenshot path as C:/... without leading slash or PowerShell quotes',
+      () {
+        fakeAsync((async) {
+          final winSftp = FakeSftpSession(
+            home: '/C:/Users/Alice Smith',
+            listMissingAsEmpty: true,
+          );
+          final h = buildCoordinatorHarness(
+            nodeName: 'win-box',
+            platform: 'windows/amd64',
+            sftpSession: winSftp,
+          );
+          unawaited(h.terminalWs.activeSession!.connect());
+          async.flushMicrotasks();
+          h.coordinator.prepareOpenTerminalUrl(
+            'http://win-box.tunn:5173/dashboard',
+            initialCommentMode: true,
+          );
+          final tab = h.browserWs.rootTabState.activeFloatingTabForNode(
+            h.nodeId,
+          )!;
+          final comments = <TerminalInlineComment>[
+            TerminalInlineComment(
+              id: 'shot-win',
+              kind: TerminalInlineCommentKind.screenshot,
+              targetLabel: 'Annotated screenshot',
+              anchor: '/dashboard',
+              comment: 'Fix alignment',
+              screenshotBytes: Uint8List.fromList(const <int>[1, 2, 3, 4]),
+            ),
+          ];
+          tab.setComments(comments);
+
+          var floatedBack = 0;
+          bool? ok;
+          unawaited(
+            h.coordinator
+                .sendComments(
+                  nodeId: h.nodeId,
+                  tab: tab,
+                  comments: comments,
+                  floatToTerminal: () async => floatedBack += 1,
+                )
+                .then((value) => ok = value),
+          );
+          async.flushMicrotasks();
+          async.elapse(const Duration(milliseconds: 120));
+          async.flushMicrotasks();
+
+          expect(ok, isTrue);
+          expect(floatedBack, 1);
+          final uploadedPath = winSftp.writtenFiles.keys.single;
+          expect(
+            uploadedPath,
+            startsWith('/C:/Users/Alice Smith/.cache/tunn.sh/uploads/'),
+          );
+          expect(uploadedPath, endsWith('/screenshot-20261226-120000.png'));
+          final expectedImage = uploadedPath.substring(1);
+          expect(expectedImage, startsWith('C:/Users/Alice Smith/'));
+
+          final sentPayload = h.termSession.sentStrings.join();
+          expect(sentPayload, contains('  Image: $expectedImage'));
+          expect(sentPayload, isNot(contains('  Image: /C:/')));
+          expect(sentPayload, isNot(contains("Image: 'C:/")));
+        });
       },
     );
 

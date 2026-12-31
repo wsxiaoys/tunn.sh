@@ -141,6 +141,40 @@ void main() {
     );
 
     test(
+      'recordTerminalRecentFolder normalizes Windows drive paths and rejects UNC/transient paths',
+      () async {
+        final controller = ThemeController(InMemoryThemePreferences());
+        addTearDown(controller.dispose);
+
+        await controller.recordTerminalRecentFolder(
+          'win-node',
+          r'C:\Users\Alice\my-repo',
+        );
+        await controller.recordTerminalRecentFolder(
+          'win-node',
+          '/C:/Users/Alice/my-repo/',
+        );
+        await controller.recordTerminalRecentFolder(
+          'win-node',
+          r'D:\work\api\',
+        );
+        await controller.recordTerminalRecentFolder(
+          'win-node',
+          r'\\server\share\repo',
+        );
+        await controller.recordTerminalRecentFolder(
+          'win-node',
+          r'C:\Users\Alice\.herdr\worktrees\feat',
+        );
+
+        expect(controller.terminalRecentFoldersFor('win-node'), [
+          '/D:/work/api',
+          '/C:/Users/Alice/my-repo',
+        ]);
+      },
+    );
+
+    test(
       'dispose() cleanly disposes internal notifier without throwing',
       () async {
         final controller = ThemeController(InMemoryThemePreferences());

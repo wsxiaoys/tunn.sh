@@ -91,6 +91,7 @@ class TerminalSessionController extends ChangeNotifier {
       switchResetGrace: switchResetGrace,
       switchSyncOutputGrace: switchSyncOutputGrace,
       branchResolver: _branchResolver,
+      nodePlatform: host.platform,
       isConnected: () => isConnected,
       getAux: () => _aux,
       onNotifyStatus: _notifyStatus,

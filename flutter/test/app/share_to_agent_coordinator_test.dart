@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/share_to_agent_coordinator.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/platform/share_handoff_service.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -652,6 +653,72 @@ void main() {
         expect(sleepH.openedNodes, ['now-sandbox']);
         expect(sleepH.auxSession.newTabCalls.single.prompt, 'Inspect logs');
         expect(sleepH.shareService.cleanedBatchIds, ['batch-sleep']);
+      },
+    );
+
+    testWidgets(
+      'buildNodeOptions collects normalized Windows recentDirs from native C:\\, ~\\, and agent cwds',
+      (tester) async {
+        final winSftp = FakeSftpSession(
+          home: '/C:/Users/Alice',
+          listMissingAsEmpty: true,
+        );
+        final h = await _pumpCoordinatorHost(
+          tester,
+          auxSftpSession: winSftp,
+          nodes: const [
+            RoomNode(
+              name: 'win-box',
+              status: NodeStatus.online,
+              platform: 'windows/amd64',
+              agents: [
+                RoomAgent(
+                  app: 'claude',
+                  tab: 't-1',
+                  status: AgentStatus(state: AgentState.idle),
+                  cwd: r'~\agent-repo',
+                ),
+                RoomAgent(
+                  app: 'codex',
+                  tab: 't-2',
+                  status: AgentStatus(state: AgentState.idle),
+                  cwd: r'D:\work\api',
+                ),
+              ],
+            ),
+          ],
+        );
+        h.auxSession.state = const TermState(
+          cwd: r'C:\Users\Alice\my-repo',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(
+              id: 't-1',
+              title: 'Claude',
+              active: true,
+              cwd: r'~\tab-repo',
+            ),
+          ],
+          harnesses: [TermHarness(id: 'claude', label: 'Claude Code')],
+        );
+
+        final node = h.roomController.room!.nodes.single;
+        final session = h.workspace.open(h.roomController.hostFor(node));
+        await tester.runAsync(session.connect);
+        await _pumpUntil(
+          tester,
+          () => session.isConnected && session.hasCtrl && session.cwd != null,
+        );
+        await tester.runAsync(session.filesCache.resolveHome);
+
+        final options = h.coordinator.buildNodeOptions();
+        expect(options.single.recentDirs, [
+          '/C:/Users/Alice/my-repo',
+          '/C:/Users/Alice/tab-repo',
+          '/C:/Users/Alice/agent-repo',
+          '/D:/work/api',
+          '/C:/Users/Alice',
+        ]);
       },
     );
   });

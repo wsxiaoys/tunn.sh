@@ -27,20 +27,8 @@ String? _normalizeBaseDir(String? dir) {
   if (dir == null) {
     return null;
   }
-  final trimmed = dir.trim();
-  if (trimmed.isEmpty || isDisallowedWindowsUncOrDevicePath(trimmed)) {
-    return null;
-  }
-  if (isWindowsDrivePath(trimmed)) {
-    final sftp = toSftpWindowsPath(trimmed);
-    final normalized = normalizePosixPath(sftp);
-    return normalized.isEmpty ? null : normalized;
-  }
-  if (trimmed.startsWith('/')) {
-    final normalized = normalizePosixPath(trimmed);
-    return normalized.isEmpty ? null : normalized;
-  }
-  return null;
+  final normalized = normalizePosixPath(dir);
+  return normalized.isEmpty ? null : normalized;
 }
 
 List<String> _buildCandidatePaths({
@@ -84,11 +72,7 @@ List<String> _buildCandidatePaths({
     final rel = isWindowsContext ? rawPath.replaceAll('\\', '/') : rawPath;
     if (normalizedCwd != null) {
       addCandidate(joinPath(normalizedCwd, rel));
-      final rawRepo =
-          filesCache.peekGitStatus(normalizedCwd)?.repo ??
-          (cwd != null && cwd != normalizedCwd
-              ? filesCache.peekGitStatus(cwd)?.repo
-              : null);
+      final rawRepo = filesCache.peekGitStatus(normalizedCwd)?.repo;
       final normalizedRepo = _normalizeBaseDir(rawRepo);
       if (normalizedRepo != null && normalizedRepo != normalizedCwd) {
         addCandidate(joinPath(normalizedRepo, rel));

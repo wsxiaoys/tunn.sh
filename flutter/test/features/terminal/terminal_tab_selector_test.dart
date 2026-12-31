@@ -1163,6 +1163,90 @@ void main() {
       expect(find.byKey(terminalTabRowKey('w3-1')), findsOneWidget);
       expect(find.byKey(terminalTabRowKey('w2-1')), findsNothing);
     });
+
+    testWidgets(
+      'Windows native C:\\ cwd and ~\\ tab cwds populate Quick Launch, New Tab prefill, and recent folder chips',
+      (tester) async {
+        final sftp = FakeSftpSession(
+          home: '/C:/Users/Alice',
+          tree: {
+            '/C:/Users/Alice': [
+              sftpDir('/C:/Users/Alice/my-repo', 'my-repo'),
+              sftpDir('/C:/Users/Alice/other-repo', 'other-repo'),
+            ],
+            '/C:/Users/Alice/my-repo': const [],
+          },
+        );
+        final recordedDirs = <String>[];
+        final session = _TabsController(
+          muxer: 'herdr',
+          platform: 'windows/amd64',
+          cwd: r'C:\Users\Alice\my-repo',
+          availableHarnesses: _sampleHarnesses,
+          sftp: sftp,
+          tabs: [
+            _tab('t1', 'claude', cwd: r'~\my-repo', active: true),
+            _tab('t2', 'codex', cwd: r'~\other-repo'),
+          ],
+        );
+        addTearDown(session.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () => showTerminalTabSelector(
+                    context: context,
+                    session: session,
+                    palette: AppPalette.tunn,
+                    brightness: Brightness.dark,
+                    recentFolders: const [r'D:\work\api'],
+                    onDirectorySelected: recordedDirs.add,
+                  ),
+                  child: const Text('Open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open'));
+        await pumpTransition(tester);
+
+        // Tab list renders basename 'my-repo' and 'other-repo', never raw ~\ paths.
+        expect(find.text('my-repo'), findsWidgets);
+        expect(find.text('other-repo'), findsWidgets);
+
+        await tapKey(tester, terminalTabSelectorQuickAgentKey);
+        expect(session.calls.single, (
+          TerminalTabAction.newTab,
+          null,
+          '/C:/Users/Alice/my-repo',
+          'claude',
+        ));
+        expect(recordedDirs, ['/C:/Users/Alice/my-repo']);
+
+        // Open New Tab view and verify normalized recent chips for D:\work\api and ~\other-repo.
+        await tester.tap(find.text('Open'));
+        await pumpTransition(tester);
+        await tapKey(tester, terminalTabSelectorNewTabKey);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(
+          find.byKey(terminalNewTabRecentDirKey('/D:/work/api')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(terminalNewTabRecentDirKey('/C:/Users/Alice/my-repo')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(terminalNewTabRecentDirKey('/C:/Users/Alice/other-repo')),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }
 
@@ -1282,12 +1366,16 @@ class _TabsController extends TerminalSessionController {
     List<TermHarness> availableHarnesses = const [],
     String? cwd,
     SftpSession? sftp,
+    String platform = '',
   }) : _muxerValue = muxer,
        _tabsValue = tabs,
        _availableHarnessesValue = availableHarnesses,
        _cwdValue = cwd,
        _sftpValue = sftp,
-       super(host: buildHost('tabs'), repository: FakeTerminalRepository.noNetwork());
+       super(
+         host: buildHost('tabs', platform: platform),
+         repository: FakeTerminalRepository.noNetwork(),
+       );
 
   final String _muxerValue;
   List<TerminalTab> _tabsValue;
