@@ -377,6 +377,11 @@ func daemonBinaryStale(runningHash, bin string) bool {
 // If the running daemon reports a different binary SHA-256 or an empty hash
 // (legacy pre-fix daemon), ensureDaemon restarts/re-installs the daemon onto
 // bin and returns alreadyRunning=false.
+//
+// If daemon.sock is not answering, ensureDaemon sets cfg.EnsureRunning = true
+// so InstallDaemon starts a stopped daemon even when its persisted OS service
+// unit is unchanged on disk (synchronously when no daemon holds daemon.pid, or
+// via detached restart if a legacy daemon still holds daemon.pid).
 func ensureDaemon(cfg node.Config, bin string) (res node.InstallResult, alreadyRunning bool, err error) {
 	cleanupLegacyUpService(cfg.Log)
 	dc := newDaemonClient(daemonSockPath())
@@ -414,6 +419,7 @@ func ensureDaemon(cfg node.Config, bin string) (res node.InstallResult, alreadyR
 			System:   node.IsSystemTask(cfg.StateDir),
 		}, true, nil
 	}
+	cfg.EnsureRunning = true
 	res, err = appDeps.InstallDaemon(cfg, bin)
 	return res, false, err
 }

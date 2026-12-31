@@ -3013,3 +3013,41 @@ func TestUpAndExposeMatchedPreparePrefsSetsDaemonManaged(t *testing.T) {
 		}
 	})
 }
+
+// TestEnsureDaemonSetsEnsureRunningWhenStopped verifies that ensureDaemon sets
+// cfg.EnsureRunning=true (and leaves cfg.ForceRestart=false) whenever
+// daemon.sock does not answer, so InstallDaemon starts a stopped daemon even
+// when its OS service unit file is unchanged on disk.
+func TestEnsureDaemonSetsEnsureRunningWhenStopped(t *testing.T) {
+	statusEnv(t)
+	withAppDeps(t)
+
+	binPath := filepath.Join(t.TempDir(), "tunn")
+	if err := os.WriteFile(binPath, []byte("daemon-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotCfg node.Config
+	var gotBin string
+	installCalls := 0
+	appDeps.InstallDaemon = func(cfg node.Config, bin string) (node.InstallResult, error) {
+		installCalls++
+		gotCfg = cfg
+		gotBin = bin
+		return node.InstallResult{Path: "/tmp/tunn.service"}, nil
+	}
+
+	cfg := statusConfig()
+	cfg.Log = io.Discard
+	res, already, err := ensureDaemon(cfg, binPath)
+	if err != nil {
+		t.Fatalf("ensureDaemon: %v", err)
+	}
+	if already {
+		t.Fatal("alreadyRunning = true, want false when daemon.sock is not answering")
+	}
+	if installCalls != 1 || !gotCfg.EnsureRunning || gotCfg.ForceRestart || gotBin != binPath || res.Path != "/tmp/tunn.service" {
+		t.Fatalf("InstallDaemon = (calls=%d EnsureRunning=%v ForceRestart=%v bin=%q res=%+v), want (1, true, false, %q, /tmp/tunn.service)",
+			installCalls, gotCfg.EnsureRunning, gotCfg.ForceRestart, gotBin, res, binPath)
+	}
+}

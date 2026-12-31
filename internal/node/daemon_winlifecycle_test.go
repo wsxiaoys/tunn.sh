@@ -697,3 +697,127 @@ func TestInstallDaemonWindowsForceRestartUnchangedTask(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallDaemonWindowsEnsureRunningUnchangedTask(t *testing.T) {
+	t.Run("stopped_task_recreates_and_runs_synchronously", func(t *testing.T) {
+		h := stubWindowsDaemonSeams(t)
+		var log bytes.Buffer
+		cfg := newWinTestConfig(t, PersistSession, &log)
+		bin := filepath.Join(cfg.CacheDir, "tunn.exe")
+
+		if _, err := InstallDaemon(cfg, bin); err != nil {
+			t.Fatalf("initial InstallDaemon: %v", err)
+		}
+		h.calls = nil
+		h.simRunning = false
+		log.Reset()
+
+		cfg.EnsureRunning = true
+		res, err := InstallDaemon(cfg, bin)
+		if err != nil {
+			t.Fatalf("EnsureRunning InstallDaemon: %v", err)
+		}
+		if res.Fallback {
+			t.Fatalf("expected schtasks start without fallback, got %+v", res)
+		}
+		if !h.simRunning {
+			t.Fatal("expected schtasks /Run to start stopped daemon")
+		}
+		if strings.Contains(log.String(), "unit unchanged") {
+			t.Fatalf("EnsureRunning must not skip unchanged task: %q", log.String())
+		}
+		if strings.Contains(log.String(), "about to restart") {
+			t.Fatalf("stopped EnsureRunning must not warn about session drop: %q", log.String())
+		}
+		joined := strings.Join(h.calls, "\n")
+		for _, want := range []string{"schtasks /Create /TN tunn-node", "schtasks /Run /TN tunn-node"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("EnsureRunning calls missing %q:\n%s", want, joined)
+			}
+		}
+	})
+
+	t.Run("stopped_task_session0_preserves_detached_fallback", func(t *testing.T) {
+		h := stubWindowsDaemonSeams(t)
+		var log bytes.Buffer
+		cfg := newWinTestConfig(t, PersistAuto, &log)
+		bin := filepath.Join(cfg.CacheDir, "tunn.exe")
+
+		if _, err := InstallDaemon(cfg, bin); err != nil {
+			t.Fatalf("initial InstallDaemon: %v", err)
+		}
+		h.calls = nil
+		h.directLaunches = nil
+		h.simRunning = false
+		h.simSchtasksStarts = false
+		log.Reset()
+
+		cfg.EnsureRunning = true
+		res, err := InstallDaemon(cfg, bin)
+		if err != nil {
+			t.Fatalf("EnsureRunning Session-0 InstallDaemon: %v", err)
+		}
+		if !res.Fallback {
+			t.Fatalf("expected Fallback=true when stopped task fails to start in Session-0, got %+v", res)
+		}
+		if len(h.directLaunches) != 1 {
+			t.Fatalf("expected 1 direct detached fallback launch, got %d", len(h.directLaunches))
+		}
+	})
+
+	t.Run("running_task_signals_stop_event_and_restarts", func(t *testing.T) {
+		h := stubWindowsDaemonSeams(t)
+		var log bytes.Buffer
+		cfg := newWinTestConfig(t, PersistSession, &log)
+		bin := filepath.Join(cfg.CacheDir, "tunn.exe")
+
+		if _, err := InstallDaemon(cfg, bin); err != nil {
+			t.Fatalf("initial InstallDaemon: %v", err)
+		}
+		h.calls = nil
+		h.simRunning = false
+		log.Reset()
+
+		lock, err := lockDaemon(cfg.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.release()
+		if err := lock.g.File().Truncate(0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lock.g.File().WriteAt([]byte("4242\n"), 0); err != nil {
+			t.Fatal(err)
+		}
+		alive := true
+		pidAlive = func(pid int) bool { return pid == 4242 && alive }
+		signaled := false
+		signalStopEvent = func(dir string) bool {
+			if dir == cfg.StateDir {
+				signaled = true
+				alive = false
+				lock.release()
+				return true
+			}
+			return false
+		}
+
+		cfg.EnsureRunning = true
+		res, err := InstallDaemon(cfg, bin)
+		if err != nil {
+			t.Fatalf("EnsureRunning running task InstallDaemon: %v", err)
+		}
+		if res.Fallback {
+			t.Fatalf("expected schtasks restart without fallback, got %+v", res)
+		}
+		if !signaled {
+			t.Fatal("expected signalStopEvent to be called when daemon holds daemon.pid")
+		}
+		joined := strings.Join(h.calls, "\n")
+		for _, want := range []string{"schtasks /End /TN tunn-node", "schtasks /Create /TN tunn-node", "schtasks /Run /TN tunn-node"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("calls missing %q:\n%s", want, joined)
+			}
+		}
+	})
+}

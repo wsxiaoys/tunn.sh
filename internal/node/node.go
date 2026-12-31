@@ -152,6 +152,15 @@ type Config struct {
 	// disk (e.g. when the cached binary was replaced in place at the same path).
 	ForceRestart bool
 
+	// EnsureRunning instructs InstallDaemon to ensure the daemon is running
+	// even when the rendered unit/plist/task XML is byte-identical on disk.
+	// When no daemon currently holds $state/daemon.pid, InstallDaemon starts
+	// the service synchronously without KeepUnchanged skipping, a detached
+	// restart delay, or a session-drop warning. When a daemon still holds
+	// $state/daemon.pid (e.g. a legacy pre-unified daemon without daemon.sock),
+	// InstallDaemon preserves the detached restart with warning.
+	EnsureRunning bool
+
 	// hooks injects test seams without mutating package-level state. Nil in
 	// production; every accessor on *nodeHooks is nil-safe.
 	hooks *nodeHooks
