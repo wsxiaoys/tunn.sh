@@ -3,9 +3,12 @@ package tun
 import (
 	"context"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"tunn.sh/internal/x/netiface"
 )
 
 const directDialTimeout = 15 * time.Second
@@ -52,12 +55,39 @@ func (b *InterfaceBinder) InterfaceIndex() uint32 {
 	return b.ifIndex.Load()
 }
 
-func dialDirectTCP(ctx context.Context, addr string, protectFD func(int) error) (net.Conn, error) {
+func resolveDirectTCPTarget(ctx context.Context, addr string) (network, dialAddr string) {
+	network = "tcp"
+	dialAddr = addr
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return network, dialAddr
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return network, dialAddr
+	}
+	ip = ip.Unmap()
+	if ip.Is4() && netiface.IsPublic(ip) {
+		if pfx, ok := netiface.NAT64(ctx); ok {
+			if v6, ok := pfx.Synthesize(ip); ok {
+				return "tcp6", net.JoinHostPort(v6.String(), port)
+			}
+		}
+	}
+	return network, dialAddr
+}
+
+func dialDirectTCPRaw(ctx context.Context, network, addr string, protectFD func(int) error) (net.Conn, error) {
 	d := net.Dialer{
 		Timeout: directDialTimeout,
 		Control: ProtectControl(protectFD),
 	}
-	return d.DialContext(ctx, "tcp", addr)
+	return d.DialContext(ctx, network, addr)
+}
+
+func dialDirectTCP(ctx context.Context, addr string, protectFD func(int) error) (net.Conn, error) {
+	network, dialAddr := resolveDirectTCPTarget(ctx, addr)
+	return dialDirectTCPRaw(ctx, network, dialAddr, protectFD)
 }
 
 func listenDirectUDP(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error) {

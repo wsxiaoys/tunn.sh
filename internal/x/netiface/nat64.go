@@ -109,6 +109,14 @@ func (p NAT64Prefix) Synthesize(v4 netip.Addr) (netip.Addr, bool) {
 	return netip.AddrFrom16(b), true
 }
 
+// ExtractNAT64Prefix extracts a validated RFC 6052 NAT64 prefix from a single
+// IPv6 address synthesized for RFC 7050's well-known IPv4 addresses
+// (192.0.0.170 or 192.0.0.171), such as an ipv4only.arpa AAAA record or a
+// Darwin NWConnection synthesized remote endpoint.
+func ExtractNAT64Prefix(ip netip.Addr) (NAT64Prefix, bool) {
+	return extractNAT64Prefix(ip)
+}
+
 // extractNAT64Prefix extracts a NAT64 prefix from a single AAAA record returned
 // for ipv4only.arpa per RFC 7050 §3 and RFC 6052 §2.2. Standard prefix lengths
 // are checked in order /96, /64, /56, /48, /40, /32, verifying that the u-octet
@@ -204,9 +212,16 @@ func HasIPv4Route() bool {
 	return ok && ip.IsValid() && ip.Unmap().Is4() && !ip.Unmap().IsLoopback()
 }
 
-// lookupNetIP queries DNS for IPv6 addresses. Injectable for tests.
-var lookupNetIP = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+func defaultLookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, network, host)
+}
+
+// lookupNetIP queries DNS for IPv6 addresses. Injectable for tests.
+var lookupNetIP = defaultLookupNetIP
+
+type nat64LookupEntry struct {
+	id uint64
+	fn func(ctx context.Context, network, host string) ([]netip.Addr, error)
 }
 
 func discoverNAT64WithLookup(ctx context.Context, lookup func(context.Context, string, string) ([]netip.Addr, error)) (NAT64Prefix, bool) {
@@ -247,16 +262,125 @@ type nat64Call struct {
 }
 
 var (
-	nat64Mu          sync.Mutex
-	nat64Cached      bool
-	nat64Prefix      NAT64Prefix
-	nat64NegUntil    time.Time
-	nat64NegFailures int
-	nat64Gen         uint64
-	nat64InFlight    *nat64Call
-	nat64OverrideSet bool
-	nat64Override    NAT64Prefix
+	nat64Mu             sync.Mutex
+	nat64Cached         bool
+	nat64Prefix         NAT64Prefix
+	nat64PlatformPrefix NAT64Prefix
+	nat64NegUntil       time.Time
+	nat64NegFailures    int
+	nat64Gen            uint64
+	nat64InFlight       *nat64Call
+	nat64LookupNextID   uint64
+	nat64LookupStack    []nat64LookupEntry
+	nat64OverrideSet    bool
+	nat64Override       NAT64Prefix
 )
+
+func currentNAT64LookupLocked() func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	if n := len(nat64LookupStack); n > 0 {
+		return nat64LookupStack[n-1].fn
+	}
+	return lookupNetIP
+}
+
+func invalidateNAT64DNSLocked() *nat64Call {
+	nat64Gen++
+	nat64Cached = false
+	nat64Prefix = NAT64Prefix{}
+	nat64NegUntil = time.Time{}
+	nat64NegFailures = 0
+	old := nat64InFlight
+	nat64InFlight = nil
+	return old
+}
+
+func invalidateNAT64FromPlatformChange() {
+	nat64Mu.Lock()
+	nat64PlatformPrefix = NAT64Prefix{}
+	old := invalidateNAT64DNSLocked()
+	nat64Mu.Unlock()
+	if old != nil && old.cancel != nil {
+		old.cancel()
+	}
+}
+
+// SetNAT64Lookup installs a custom DNS lookup function for RFC 7050
+// ipv4only.arpa discovery (for example tun.Engine.DirectResolver().LookupNetIP
+// inside a VPN TUN session so probes bypass the TUN stack) and returns an
+// idempotent restore function. Out-of-order restores from overlapping sessions
+// keep the most recent still-live lookup active. Passing nil uses
+// net.DefaultResolver.LookupNetIP.
+func SetNAT64Lookup(fn func(ctx context.Context, network, host string) ([]netip.Addr, error)) func() {
+	if fn == nil {
+		fn = defaultLookupNetIP
+	}
+	nat64Mu.Lock()
+	nat64LookupNextID++
+	id := nat64LookupNextID
+	nat64LookupStack = append(nat64LookupStack, nat64LookupEntry{id: id, fn: fn})
+	old := invalidateNAT64DNSLocked()
+	nat64Mu.Unlock()
+	if old != nil && old.cancel != nil {
+		old.cancel()
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			nat64Mu.Lock()
+			var old *nat64Call
+			for i := len(nat64LookupStack) - 1; i >= 0; i-- {
+				if nat64LookupStack[i].id == id {
+					wasTop := i == len(nat64LookupStack)-1
+					nat64LookupStack = append(nat64LookupStack[:i], nat64LookupStack[i+1:]...)
+					if wasTop {
+						old = invalidateNAT64DNSLocked()
+					}
+					break
+				}
+			}
+			nat64Mu.Unlock()
+			if old != nil && old.cancel != nil {
+				old.cancel()
+			}
+		})
+	}
+}
+
+// SetPlatformNAT64Prefix installs a platform-discovered RFC 6052 NAT64 prefix
+// (e.g. from iOS PacketTunnel's zero-packet NWConnection probe against
+// 192.0.0.170, which captures both RFC 8781 RA PREF64 and carrier DNS64
+// prefixes). Passing an invalid or zero prefix clears the platform prefix.
+// Dual-stack hosts (HasIPv4Route() == true) still return (zero, false) from
+// NAT64/NAT64Cached regardless of any installed platform prefix.
+func SetPlatformNAT64Prefix(p netip.Prefix) {
+	validated, ok := NewNAT64Prefix(p)
+	nat64Mu.Lock()
+	var old *nat64Call
+	if ok {
+		nat64PlatformPrefix = validated
+		nat64NegFailures = 0
+		nat64NegUntil = time.Time{}
+		old = nat64InFlight
+		nat64InFlight = nil
+	} else {
+		wasSet := nat64PlatformPrefix.IsValid()
+		nat64PlatformPrefix = NAT64Prefix{}
+		if wasSet {
+			old = invalidateNAT64DNSLocked()
+		}
+	}
+	nat64Mu.Unlock()
+	if old != nil && old.cancel != nil {
+		old.cancel()
+	}
+}
+
+// ClearPlatformNAT64Prefix clears any platform-discovered NAT64 prefix
+// installed via SetPlatformNAT64Prefix.
+func ClearPlatformNAT64Prefix() {
+	SetPlatformNAT64Prefix(netip.Prefix{})
+}
 
 // startNAT64ProbeLocked returns the active singleflight probe for the current
 // generation or launches a new detached bounded probe. Caller must hold nat64Mu.
@@ -264,7 +388,7 @@ func startNAT64ProbeLocked() *nat64Call {
 	if nat64InFlight != nil && nat64InFlight.gen == nat64Gen {
 		return nat64InFlight
 	}
-	lookup := lookupNetIP
+	lookup := currentNAT64LookupLocked()
 	gen := nat64Gen
 	pctx, cancel := context.WithTimeout(context.Background(), nat64ProbeTimeout)
 	call := &nat64Call{
@@ -280,7 +404,12 @@ func startNAT64ProbeLocked() *nat64Call {
 		if nat64InFlight == call {
 			nat64InFlight = nil
 		}
-		if nat64Gen == call.gen && !nat64OverrideSet {
+		if !ok && !nat64OverrideSet && nat64PlatformPrefix.IsValid() {
+			// A platform NAT64 prefix arrived (and cancelled this DNS probe)
+			// while callers were waiting; satisfy them immediately.
+			pfx = nat64PlatformPrefix
+			ok = true
+		} else if nat64Gen == call.gen && !nat64OverrideSet {
 			if ok {
 				nat64Prefix = pfx
 				nat64Cached = true
@@ -308,9 +437,9 @@ func startNAT64ProbeLocked() *nat64Call {
 	return call
 }
 
-// NAT64Cached returns the currently cached RFC 7050 NAT64 prefix without ever
-// blocking on network I/O. On dual-stack hosts or when no valid prefix is
-// cached, it returns (zero, false). Test overrides installed via
+// NAT64Cached returns the currently cached RFC 7050 or platform NAT64 prefix
+// without ever blocking on network I/O. On dual-stack hosts or when no valid
+// prefix is cached, it returns (zero, false). Test overrides installed via
 // SetNAT64ForTest are honored.
 func NAT64Cached() (NAT64Prefix, bool) {
 	nat64Mu.Lock()
@@ -327,6 +456,12 @@ func NAT64Cached() (NAT64Prefix, bool) {
 
 	nat64Mu.Lock()
 	defer nat64Mu.Unlock()
+	if nat64OverrideSet {
+		return nat64Override, nat64Override.IsValid()
+	}
+	if nat64PlatformPrefix.IsValid() {
+		return nat64PlatformPrefix, true
+	}
 	if nat64Cached && nat64Prefix.IsValid() {
 		return nat64Prefix, true
 	}
@@ -334,9 +469,10 @@ func NAT64Cached() (NAT64Prefix, bool) {
 }
 
 // WarmNAT64 asynchronously starts RFC 7050 NAT64 prefix discovery in the
-// background on IPv6-only hosts when the cache is empty or its negative TTL
-// has expired. Concurrent calls are deduplicated via singleflight, and
-// dual-stack hosts return immediately without spawning a goroutine.
+// background on IPv6-only hosts when no platform prefix is installed and the
+// cache is empty or its negative TTL has expired. Concurrent calls are
+// deduplicated via singleflight, and dual-stack hosts return immediately
+// without spawning a goroutine.
 func WarmNAT64() {
 	nat64Mu.Lock()
 	if nat64OverrideSet {
@@ -351,7 +487,7 @@ func WarmNAT64() {
 
 	nat64Mu.Lock()
 	defer nat64Mu.Unlock()
-	if nat64OverrideSet {
+	if nat64OverrideSet || nat64PlatformPrefix.IsValid() {
 		return
 	}
 	if nat64Cached && (nat64Prefix.IsValid() || nat64Now().Before(nat64NegUntil)) {
@@ -360,12 +496,13 @@ func WarmNAT64() {
 	_ = startNAT64ProbeLocked()
 }
 
-// NAT64 returns the cached RFC 7050 NAT64 prefix when this host has no local
-// IPv4 route (IPv6-only network). On dual-stack hosts with an IPv4 route it
-// returns (zero, false) immediately without issuing any DNS query. When the
-// cache is empty, expired (negative backoff TTL 5s -> 15s -> 60s), or
-// invalidated by a network change, concurrent callers share a singleflight
-// ipv4only.arpa probe bounded by nat64ProbeTimeout (1.5s).
+// NAT64 returns the active platform or cached RFC 7050 NAT64 prefix when this
+// host has no local IPv4 route (IPv6-only network). On dual-stack hosts with
+// an IPv4 route it returns (zero, false) immediately without issuing any DNS
+// query. When no platform prefix is installed and the DNS cache is empty,
+// expired (negative backoff TTL 5s -> 15s -> 60s), or invalidated by a network
+// change, concurrent callers share a singleflight ipv4only.arpa probe bounded
+// by nat64ProbeTimeout (1.5s).
 func NAT64(ctx context.Context) (NAT64Prefix, bool) {
 	nat64Mu.Lock()
 	if nat64OverrideSet {
@@ -380,6 +517,16 @@ func NAT64(ctx context.Context) (NAT64Prefix, bool) {
 	}
 
 	nat64Mu.Lock()
+	if nat64OverrideSet {
+		p := nat64Override
+		nat64Mu.Unlock()
+		return p, p.IsValid()
+	}
+	if nat64PlatformPrefix.IsValid() {
+		p := nat64PlatformPrefix
+		nat64Mu.Unlock()
+		return p, true
+	}
 	if nat64Cached {
 		if nat64Prefix.IsValid() {
 			p := nat64Prefix
@@ -410,19 +557,13 @@ func NAT64(ctx context.Context) (NAT64Prefix, bool) {
 	}
 }
 
-// InvalidateNAT64 clears the cached NAT64 discovery result, resets negative
-// backoff state, and cancels any in-flight probe so the next NAT64/WarmNAT64
-// call re-probes ipv4only.arpa. Called by internal/netmon on network changes
-// and host wakes.
+// InvalidateNAT64 clears the cached RFC 7050 NAT64 DNS discovery result,
+// resets negative backoff state, and cancels any in-flight probe so the next
+// NAT64/WarmNAT64 call re-probes ipv4only.arpa. Called by internal/netmon,
+// tunsession, and tnet on network changes and host wakes.
 func InvalidateNAT64() {
 	nat64Mu.Lock()
-	nat64Gen++
-	nat64Cached = false
-	nat64Prefix = NAT64Prefix{}
-	nat64NegUntil = time.Time{}
-	nat64NegFailures = 0
-	old := nat64InFlight
-	nat64InFlight = nil
+	old := invalidateNAT64DNSLocked()
 	nat64Mu.Unlock()
 	if old != nil && old.cancel != nil {
 		old.cancel()
@@ -457,10 +598,14 @@ func SetNAT64DiscoveryForTest(hasIPv4 func() bool, lookup func(ctx context.Conte
 	nat64Mu.Lock()
 	prevHasV4 := hasIPv4RouteHook
 	prevLookup := lookupNetIP
+	prevLookupStack := nat64LookupStack
+	prevPlatformPfx := nat64PlatformPrefix
 	prevOverrideSet := nat64OverrideSet
 	prevOverride := nat64Override
 	nat64OverrideSet = false
 	nat64Override = NAT64Prefix{}
+	nat64PlatformPrefix = NAT64Prefix{}
+	nat64LookupStack = nil
 	hasIPv4RouteHook = hasIPv4
 	if lookup != nil {
 		lookupNetIP = lookup
@@ -471,6 +616,8 @@ func SetNAT64DiscoveryForTest(hasIPv4 func() bool, lookup func(ctx context.Conte
 		nat64Mu.Lock()
 		hasIPv4RouteHook = prevHasV4
 		lookupNetIP = prevLookup
+		nat64LookupStack = prevLookupStack
+		nat64PlatformPrefix = prevPlatformPfx
 		nat64OverrideSet = prevOverrideSet
 		nat64Override = prevOverride
 		nat64Mu.Unlock()

@@ -38,6 +38,9 @@ func c_tunn_netcheck(_ cRelay: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CC
 @_silgen_name("tunn_netiface_set")
 func c_tunn_netiface_set(_ cJSON: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 
+@_silgen_name("tunn_netiface_set_nat64_prefix")
+func c_tunn_netiface_set_nat64_prefix(_ cPrefix: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+
 @_silgen_name("tunn_open_room_agents_blob")
 func c_tunn_open_room_agents_blob(
   _ cBlobJSON: UnsafePointer<CChar>?,

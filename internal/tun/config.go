@@ -224,6 +224,12 @@ type Config struct {
 	// ProtectFD is an optional socket protection hook invoked on outbound
 	// ActionDirect TCP, UDP, and DNS sockets to bypass the VPN interface.
 	ProtectFD func(fd int) error
+	// DirectTCPDialer optionally overrides the raw TCP dialer used by
+	// ActionDirect after NAT64 synthesis. Nil uses net.Dialer with ProtectFD.
+	DirectTCPDialer func(ctx context.Context, network, addr string, protectFD func(int) error) (net.Conn, error)
+	// DirectUDPListener optionally overrides the UDP PacketConn listener used
+	// by ActionDirect UDP sessions. Nil uses net.ListenConfig with ProtectFD.
+	DirectUDPListener func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error)
 	// Router decides ActionDirect / ActionExit / ActionNode per target.
 	// Defaults to exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}).
 	Router *exitroute.Router

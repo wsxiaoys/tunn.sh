@@ -26,6 +26,17 @@ type eagerExitDialer interface {
 	DialTCPEager(ctx context.Context, host string, port uint16) (net.Conn, error)
 }
 
+func (e *Engine) dialDirectTCP(ctx context.Context, addr string) (net.Conn, error) {
+	if e.dialDirectTCPFn != nil {
+		return e.dialDirectTCPFn(ctx, addr, e.cfg.ProtectFD)
+	}
+	if e.cfg.DirectTCPDialer != nil {
+		network, dialAddr := resolveDirectTCPTarget(ctx, addr)
+		return e.cfg.DirectTCPDialer(ctx, network, dialAddr, e.cfg.ProtectFD)
+	}
+	return dialDirectTCP(ctx, addr, e.cfg.ProtectFD)
+}
+
 func (e *Engine) resolveTarget(dstIP netip.Addr) (target string, ok bool) {
 	if e.fakeIPs.Contains(dstIP) {
 		dom, found := e.fakeIPs.LookupIP(dstIP)
@@ -159,11 +170,7 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 			}
 			action = exitroute.ActionDirect
 			addr := net.JoinHostPort(dstIP.String(), strconv.Itoa(int(dstPort)))
-			dialFn := e.dialDirectTCPFn
-			if dialFn == nil {
-				dialFn = dialDirectTCP
-			}
-			upstream, err = dialFn(dialCtx, addr, e.cfg.ProtectFD)
+			upstream, err = e.dialDirectTCP(dialCtx, addr)
 		}
 	case exitroute.ActionNode:
 		if e.cfg.DialNode == nil {
@@ -185,11 +192,7 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 			return
 		}
 		addr := net.JoinHostPort(dstIP.String(), strconv.Itoa(int(dstPort)))
-		dialFn := e.dialDirectTCPFn
-		if dialFn == nil {
-			dialFn = dialDirectTCP
-		}
-		upstream, err = dialFn(dialCtx, addr, e.cfg.ProtectFD)
+		upstream, err = e.dialDirectTCP(dialCtx, addr)
 	}
 	if err != nil {
 		if e.ctx.Err() == nil {

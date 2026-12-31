@@ -29,6 +29,7 @@ import (
 	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/tun"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/netiface"
 )
 
 const (
@@ -130,6 +131,8 @@ type Session struct {
 
 	nodesMu sync.Mutex
 	nodes   map[string]mirroredNode
+
+	restoreNAT64Lookup func()
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -264,6 +267,8 @@ func Start(cfg Config) (*Session, error) {
 		return nil, err
 	}
 	s.engine.Store(eng)
+	s.restoreNAT64Lookup = netiface.SetNAT64Lookup(eng.DirectResolver().LookupNetIP)
+	netiface.WarmNAT64()
 	if len(cfg.RewriteHosts) > 0 {
 		eng.SetRewriteHosts(cfg.RewriteHosts)
 		sessionLogf(logw, "tun: rewrite hosts count=%d", len(cfg.RewriteHosts))
@@ -457,6 +462,7 @@ func (s *Session) SetUpstreamDNS(raw string) {
 // node intact).
 func (s *Session) NotifyNetworkChange() {
 	sessionLogf(s.logw, "tun: notify network change")
+	netiface.InvalidateNAT64()
 	if eng := s.engine.Load(); eng != nil {
 		eng.ResetDirectUDP()
 		eng.RefreshDirectHosts()
@@ -467,6 +473,7 @@ func (s *Session) NotifyNetworkChange() {
 	if s.exitClient != nil {
 		s.exitClient.Reset()
 	}
+	netiface.WarmNAT64()
 }
 
 // SetDefaultInterface updates the Darwin InterfaceBinder physical interface
@@ -550,6 +557,9 @@ func (s *Session) Close() {
 			<-s.memLogDone
 		}
 		s.logMemStats(false)
+		if s.restoreNAT64Lookup != nil {
+			s.restoreNAT64Lookup()
+		}
 		if eng := s.engine.Load(); eng != nil {
 			_ = eng.Close()
 		}

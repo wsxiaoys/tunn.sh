@@ -42,6 +42,7 @@ _tunn_dial_free
 _tunn_ed25519_generate
 _tunn_netcheck
 _tunn_netiface_set
+_tunn_netiface_set_nat64_prefix
 _tunn_open_room_agents_blob
 _tunn_pair_start
 _tunn_pair_stop

@@ -150,6 +150,7 @@ func (r *Router) Match(host string) Action {
 	}
 
 	if h == "localhost" ||
+		h == "ipv4only.arpa" ||
 		hasLabelSuffix(h, ".localhost") ||
 		hasLabelSuffix(h, ".local") ||
 		hasLabelSuffix(h, ".lan") ||

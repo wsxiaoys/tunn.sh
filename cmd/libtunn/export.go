@@ -511,6 +511,20 @@ func tunn_netiface_set(cJSON *C.char) *C.char {
 	return C.CString(netifaceSet(cGoString(cJSON)))
 }
 
+// tunn_netiface_set_nat64_prefix installs or clears a platform-discovered
+// RFC 6052 NAT64 prefix (e.g. from iOS PacketTunnel's zero-packet UDP
+// NWConnection probe to 192.0.0.170 on an IPv6-only cellular interface).
+// cPrefix accepts either an RFC 6052 CIDR prefix ("2001:2:0:aab1::/96",
+// "64:ff9b::/96") or an IPv6 address synthesized for 192.0.0.170 / 192.0.0.171.
+// Passing NULL, "", or "null" clears the platform NAT64 prefix. Returns
+// {"ok":true,"prefix":"..."} / {"ok":true} or {"error":"..."}. The caller
+// owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_netiface_set_nat64_prefix
+func tunn_netiface_set_nat64_prefix(cPrefix *C.char) *C.char {
+	return C.CString(netifaceSetNAT64Prefix(cGoString(cPrefix)))
+}
+
 // tunn_open_room_agents_blob verifies, unseals, decrypts, and validates a
 // node's sealed AgentsBlob JSON for the given roomID, pinned OpenSSH Ed25519
 // hostKey, and standard-base64-encoded 32-byte recipient Ed25519 seed.

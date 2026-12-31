@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -996,4 +997,55 @@ func TestSocksResetConcurrency(t *testing.T) {
 		}
 	}
 	socksMu.Unlock()
+}
+
+func TestNetifaceSetNAT64Prefix(t *testing.T) {
+	t.Cleanup(func() {
+		netiface.ClearPlatformNAT64Prefix()
+		netiface.SetPlatformInterfaces(nil)
+	})
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "pdp_ip0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("2001:db8:c001::1/64")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+
+	// CIDR prefix (Apple Review custom NAT64 prefix).
+	got := decodeReply(t, netifaceSetNAT64Prefix("2001:2:0:aab1::/96"))
+	if got["ok"] != true || got["prefix"] != "2001:2:0:aab1::/96" {
+		t.Fatalf("netifaceSetNAT64Prefix(cidr) = %v, want ok:true prefix:2001:2:0:aab1::/96", got)
+	}
+	if pfx, ok := netiface.NAT64Cached(); !ok || pfx.String() != "2001:2:0:aab1::/96" {
+		t.Fatalf("NAT64Cached() = (%s, %v), want 2001:2:0:aab1::/96", pfx, ok)
+	}
+
+	// Synthesized IPv6 address from NWConnection(host: .ipv4("192.0.0.170")) with optional zone/brackets.
+	got = decodeReply(t, netifaceSetNAT64Prefix("[2001:db8:122:344:00c0:0000:aa00:0000%pdp_ip0]"))
+	if got["ok"] != true || got["prefix"] != "2001:db8:122:344::/64" {
+		t.Fatalf("netifaceSetNAT64Prefix(synth /64) = %v, want ok:true prefix:2001:db8:122:344::/64", got)
+	}
+	if pfx, ok := netiface.NAT64Cached(); !ok || pfx.String() != "2001:db8:122:344::/64" {
+		t.Fatalf("NAT64Cached(/64) = (%s, %v), want 2001:db8:122:344::/64", pfx, ok)
+	}
+
+	// Reject invalid inputs.
+	for _, bad := range []string{"not-an-ip", "2001:db8::1", "192.0.0.170", "2001:db8::/72"} {
+		if rep := decodeReply(t, netifaceSetNAT64Prefix(bad)); rep["error"] == nil {
+			t.Errorf("netifaceSetNAT64Prefix(%q) = %v, want error", bad, rep)
+		}
+	}
+
+	// Clear with "" and "null".
+	if rep := decodeReply(t, netifaceSetNAT64Prefix("")); rep["ok"] != true {
+		t.Fatalf("netifaceSetNAT64Prefix(\"\") = %v, want ok:true", rep)
+	}
+	if pfx, ok := netiface.NAT64Cached(); ok {
+		t.Fatalf("NAT64Cached() after clear = (%s, true), want false", pfx)
+	}
+	if rep := decodeReply(t, netifaceSetNAT64Prefix("null")); rep["ok"] != true {
+		t.Fatalf("netifaceSetNAT64Prefix(\"null\") = %v, want ok:true", rep)
+	}
 }

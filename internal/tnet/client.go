@@ -24,6 +24,7 @@ import (
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/netiface"
 )
 
 const (
@@ -564,6 +565,7 @@ func (c *Client) Status() Status {
 // proxy exit sessions, and degraded exit IP / peer-relay tracking so
 // subsequent dials recover cleanly after a network switch or resume.
 func (c *Client) NotifyNetworkChange() {
+	netiface.InvalidateNAT64()
 	c.pool.Reset()
 	c.mu.RLock()
 	np := c.nodePool

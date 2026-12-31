@@ -19,6 +19,7 @@ import (
 
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
+	"tunn.sh/internal/x/netiface"
 )
 
 const (
@@ -142,9 +143,9 @@ type directUDPSession struct {
 	lastActive atomic.Int64
 	removeOnce sync.Once
 
-	fakeMu     sync.Mutex
-	fakeToReal map[netip.Addr]netip.Addr
-	realToFake map[netip.AddrPort]netip.Addr
+	fakeMu       sync.Mutex
+	fakeToReal   map[netip.Addr]netip.Addr
+	realToClient map[netip.AddrPort]netip.Addr
 }
 
 func (s *directUDPSession) touch()                        { s.lastActive.Store(time.Now().UnixNano()) }
@@ -593,12 +594,12 @@ func (e *Engine) runUDPSessionIO(sessCtx context.Context, sessCancel context.Can
 func (e *Engine) newDirectUDPSession(key directUDPKey) *directUDPSession {
 	sessCtx, sessCancel := context.WithCancel(e.ctx)
 	return &directUDPSession{
-		key:        key,
-		ctx:        sessCtx,
-		cancel:     sessCancel,
-		sendCh:     make(chan udpOutboundPkt, udpSessionSendQueueSize),
-		fakeToReal: make(map[netip.Addr]netip.Addr),
-		realToFake: make(map[netip.AddrPort]netip.Addr),
+		key:          key,
+		ctx:          sessCtx,
+		cancel:       sessCancel,
+		sendCh:       make(chan udpOutboundPkt, udpSessionSendQueueSize),
+		fakeToReal:   make(map[netip.Addr]netip.Addr),
+		realToClient: make(map[netip.AddrPort]netip.Addr),
 	}
 }
 
@@ -647,11 +648,20 @@ func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
 	}
 
 	network := "udp4"
+	sockIsV6 := sess.key.isV6
+	var nat64Pfx netiface.NAT64Prefix
 	if sess.key.isV6 {
 		network = "udp6"
+	} else if pfx, ok := netiface.NAT64(sess.ctx); ok {
+		network = "udp6"
+		sockIsV6 = true
+		nat64Pfx = pfx
 	}
 
 	listenFn := e.listenDirectUDPFn
+	if listenFn == nil {
+		listenFn = e.cfg.DirectUDPListener
+	}
 	if listenFn == nil {
 		listenFn = listenDirectUDP
 	}
@@ -672,7 +682,7 @@ func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
 		removeUDPSession(e, e.directUDPSessions, sess.key, sess)
 		_ = pc.Close()
 	}, func(pkt udpOutboundPkt) bool {
-		return e.sendDirectUDPPacket(sess.ctx, sess, pc, pkt)
+		return e.sendDirectUDPPacket(sess.ctx, sess, pc, sockIsV6, nat64Pfx, pkt)
 	}, func() {
 		bp := udpCopyBufPool.Get().(*[]byte)
 		defer udpCopyBufPool.Put(bp)
@@ -695,46 +705,75 @@ func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
 			}
 
 			sess.fakeMu.Lock()
-			if fakeIP, mapped := sess.realToFake[netip.AddrPortFrom(replyIP, replyPort)]; mapped {
-				replyIP = fakeIP
+			if clientIP, mapped := sess.realToClient[netip.AddrPortFrom(replyIP, replyPort)]; mapped {
+				replyIP = clientIP
 			}
 			sess.fakeMu.Unlock()
+
+			if replyIP.Is6() != sess.key.isV6 {
+				continue
+			}
 
 			_ = e.writeUDPReply(replyIP, replyPort, sess.key.srcIP, sess.key.srcPort, buf[:n])
 		}
 	})
 }
 
-func (e *Engine) sendDirectUDPPacket(sessCtx context.Context, sess *directUDPSession, pc net.PacketConn, pkt udpOutboundPkt) bool {
+func (e *Engine) sendDirectUDPPacket(sessCtx context.Context, sess *directUDPSession, pc net.PacketConn, sockIsV6 bool, nat64Pfx netiface.NAT64Prefix, pkt udpOutboundPkt) bool {
 	sess.touch()
-	dstIP := pkt.dstIP
+	wireIP := pkt.dstIP
 	if pkt.isFakeIP {
 		sess.fakeMu.Lock()
 		resolved, cached := sess.fakeToReal[pkt.dstIP]
 		sess.fakeMu.Unlock()
 		if !cached {
 			ip, err := e.resolveDirectIP(sessCtx, pkt.target)
-			if err != nil || !ip.IsValid() || ip.Is6() != sess.key.isV6 {
+			if err != nil || !ip.IsValid() {
 				return true
 			}
-			resolved = ip
+			resolved = ip.Unmap()
+			if sockIsV6 && resolved.Is4() && netiface.IsPublic(resolved) && nat64Pfx.IsValid() {
+				if v6, ok := nat64Pfx.Synthesize(resolved); ok {
+					resolved = v6
+				}
+			}
+			if resolved.Is6() != sockIsV6 {
+				return true
+			}
 			sess.fakeMu.Lock()
 			setBoundedMap(sess.fakeToReal, pkt.dstIP, resolved, udpSessionMaxMapEntries)
-			setBoundedMap(sess.realToFake, netip.AddrPortFrom(resolved, pkt.dstPort), pkt.dstIP, udpSessionMaxMapEntries)
+			setBoundedMap(sess.realToClient, netip.AddrPortFrom(resolved, pkt.dstPort), pkt.dstIP, udpSessionMaxMapEntries)
+			sess.fakeMu.Unlock()
+		} else {
+			if resolved.Is6() != sockIsV6 {
+				return true
+			}
+			sess.fakeMu.Lock()
+			setBoundedMap(sess.realToClient, netip.AddrPortFrom(resolved, pkt.dstPort), pkt.dstIP, udpSessionMaxMapEntries)
+			sess.fakeMu.Unlock()
+		}
+		wireIP = resolved
+	} else {
+		if sockIsV6 && wireIP.Is4() && netiface.IsPublic(wireIP) && nat64Pfx.IsValid() {
+			if v6, ok := nat64Pfx.Synthesize(wireIP); ok {
+				wireIP = v6
+			}
+		}
+		if wireIP.Is6() != sockIsV6 {
+			return true
+		}
+		if wireIP != pkt.dstIP {
+			sess.fakeMu.Lock()
+			setBoundedMap(sess.realToClient, netip.AddrPortFrom(wireIP, pkt.dstPort), pkt.dstIP, udpSessionMaxMapEntries)
 			sess.fakeMu.Unlock()
 		} else {
 			sess.fakeMu.Lock()
-			setBoundedMap(sess.realToFake, netip.AddrPortFrom(resolved, pkt.dstPort), pkt.dstIP, udpSessionMaxMapEntries)
+			delete(sess.realToClient, netip.AddrPortFrom(wireIP, pkt.dstPort))
 			sess.fakeMu.Unlock()
 		}
-		dstIP = resolved
-	} else {
-		sess.fakeMu.Lock()
-		delete(sess.realToFake, netip.AddrPortFrom(dstIP, pkt.dstPort))
-		sess.fakeMu.Unlock()
 	}
 
-	dstUDP := net.UDPAddrFromAddrPort(netip.AddrPortFrom(dstIP, pkt.dstPort))
+	dstUDP := net.UDPAddrFromAddrPort(netip.AddrPortFrom(wireIP, pkt.dstPort))
 	_ = pc.SetWriteDeadline(time.Now().Add(e.cfg.UDPIdleTimeout))
 	if _, err := pc.WriteTo(pkt.payload, dstUDP); err != nil {
 		// Oversized UDP datagrams (e.g. QUIC DPLPMTUD probes exceeding

@@ -34,6 +34,7 @@ typedef void (*tunn_dial_free_fn)(char *c);
 typedef char *(*tunn_ed25519_generate_fn)(const char *cRequest);
 typedef char *(*tunn_netcheck_fn)(const char *cRelay);
 typedef char *(*tunn_netiface_set_fn)(const char *cJSON);
+typedef char *(*tunn_netiface_set_nat64_prefix_fn)(const char *cPrefix);
 typedef char *(*tunn_open_room_agents_blob_fn)(
     const char *cBlobJSON,
     const char *cRoomID,
@@ -122,6 +123,7 @@ typedef struct {
     tunn_ed25519_generate_fn tunn_ed25519_generate;
     tunn_netcheck_fn tunn_netcheck;
     tunn_netiface_set_fn tunn_netiface_set;
+    tunn_netiface_set_nat64_prefix_fn tunn_netiface_set_nat64_prefix;
     tunn_open_room_agents_blob_fn tunn_open_room_agents_blob;
     tunn_pair_start_fn tunn_pair_start;
     tunn_pair_stop_fn tunn_pair_stop;
@@ -179,6 +181,7 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
     out->tunn_ed25519_generate = (tunn_ed25519_generate_fn)dlsym(handle, "tunn_ed25519_generate");
     out->tunn_netcheck = (tunn_netcheck_fn)dlsym(handle, "tunn_netcheck");
     out->tunn_netiface_set = (tunn_netiface_set_fn)dlsym(handle, "tunn_netiface_set");
+    out->tunn_netiface_set_nat64_prefix = (tunn_netiface_set_nat64_prefix_fn)dlsym(handle, "tunn_netiface_set_nat64_prefix");
     out->tunn_open_room_agents_blob = (tunn_open_room_agents_blob_fn)dlsym(handle, "tunn_open_room_agents_blob");
     out->tunn_pair_start = (tunn_pair_start_fn)dlsym(handle, "tunn_pair_start");
     out->tunn_pair_stop = (tunn_pair_stop_fn)dlsym(handle, "tunn_pair_stop");
@@ -231,6 +234,7 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
         out->tunn_ed25519_generate != NULL &&
         out->tunn_netcheck != NULL &&
         out->tunn_netiface_set != NULL &&
+        out->tunn_netiface_set_nat64_prefix != NULL &&
         out->tunn_open_room_agents_blob != NULL &&
         out->tunn_pair_start != NULL &&
         out->tunn_pair_stop != NULL &&

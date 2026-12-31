@@ -139,6 +139,8 @@ private final class FakePacketTunnelEngine: TunnPacketTunnelEngine {
   var upstreamDNSHistory: [(String, String)] = []
   var defaultInterfaceHistory: [(String, UInt32)] = []
   var notifyNetworkChangeHistory: [String] = []
+  var platformInterfacesHistory: [String] = []
+  var platformNAT64PrefixHistory: [String] = []
   var roamEvents: [String] = []
   var debugLogConfigHistory: [(String, Bool)] = []
   var clearDebugLogCount: Int = 0
@@ -195,6 +197,16 @@ private final class FakePacketTunnelEngine: TunnPacketTunnelEngine {
   func notifyNetworkChange(tunID: String) -> String {
     notifyNetworkChangeHistory.append(tunID)
     roamEvents.append("notifyNetworkChange:\(tunID)")
+    return #"{"ok":true}"#
+  }
+
+  func setPlatformInterfaces(json: String) -> String {
+    platformInterfacesHistory.append(json)
+    return #"{"ok":true}"#
+  }
+
+  func setPlatformNAT64Prefix(prefix: String) -> String {
+    platformNAT64PrefixHistory.append(prefix)
     return #"{"ok":true}"#
   }
 
@@ -2964,5 +2976,123 @@ final class TunnVpnBridgeTests: XCTestCase {
     )
     f.bridge.refreshLiveStatus()
     XCTAssertEqual(f.events.count, 1)
+  }
+
+  // MARK: - Platform Interface Snapshot & NAT64 Prefix Lifecycle
+
+  func testPacketTunnelControllerSyncPlatformInterfacesAndNAT64Lifecycle() throws {
+    let engine = FakePacketTunnelEngine()
+    let controller = TunnPacketTunnelController(engine: engine)
+    var beforeMutateCount = 0
+    controller.onBeforePlatformInterfacesMutate = {
+      beforeMutateCount += 1
+    }
+
+    // 1. IPv6-only cellular (pdp_ip0) plus ignored utun/lo/link-local/Fake-IP entries:
+    // pushes only pdp_ip0 with its global IPv6 address and requests NAT64 probing.
+    let cellularSnapshots: [TunnPacketTunnelController.PlatformInterfaceSnapshot] = [
+      .init(
+        name: "utun3",
+        addrs: ["198.18.0.2/15"],
+        isDefault: false,
+        isUp: true,
+        isLoopback: false,
+        isPointToPoint: true
+      ),
+      .init(
+        name: "lo0",
+        addrs: ["127.0.0.1/8", "::1/128"],
+        isDefault: false,
+        isUp: true,
+        isLoopback: true,
+        isPointToPoint: false
+      ),
+      .init(
+        name: "pdp_ip0",
+        addrs: ["fe80::1/64", "2001:db8:c001::5/64", "198.18.0.99/32"],
+        isDefault: true,
+        isUp: true,
+        isLoopback: false,
+        isPointToPoint: true
+      ),
+    ]
+    let res1 = controller.syncPlatformInterfaces(cellularSnapshots)
+    XCTAssertEqual(res1, .updated(hasIPv4: false, needsNAT64Probe: true))
+    XCTAssertEqual(beforeMutateCount, 1)
+    XCTAssertEqual(engine.platformInterfacesHistory.count, 1)
+    XCTAssertEqual(engine.platformNAT64PrefixHistory, [""])
+
+    let pushedData = try XCTUnwrap(engine.platformInterfacesHistory.last?.data(using: .utf8))
+    let pushedArr = try XCTUnwrap(try JSONSerialization.jsonObject(with: pushedData) as? [[String: Any]])
+    XCTAssertEqual(pushedArr.count, 1)
+    XCTAssertEqual(pushedArr[0]["name"] as? String, "pdp_ip0")
+    XCTAssertEqual(pushedArr[0]["addrs"] as? [String], ["2001:db8:c001::5/64"])
+    XCTAssertEqual(pushedArr[0]["is_default"] as? Bool, true)
+    XCTAssertEqual(pushedArr[0]["is_point_to_point"] as? Bool, true)
+
+    // 2. Apply discovered custom Apple Review NAT64 synthesized IPv6 address.
+    XCTAssertTrue(controller.applyProbedNAT64Prefix("2001:2:0:aab1::c000:aa"))
+    XCTAssertEqual(engine.platformNAT64PrefixHistory, ["", "2001:2:0:aab1::c000:aa"])
+
+    // 3. Duplicate benign path update for identical snapshot is deduplicated (does NOT
+    // re-push interfaces, clear NAT64 prefix, or trigger onBeforePlatformInterfacesMutate).
+    let resDup = controller.syncPlatformInterfaces(cellularSnapshots)
+    XCTAssertEqual(resDup, .unchanged)
+    XCTAssertEqual(beforeMutateCount, 1)
+    XCTAssertEqual(engine.platformInterfacesHistory.count, 1)
+    XCTAssertEqual(engine.platformNAT64PrefixHistory, ["", "2001:2:0:aab1::c000:aa"])
+
+    // 4. Switch to dual-stack Wi-Fi (en0): clears NAT64 prefix, needsNAT64Probe == false,
+    // and rejects late stale NAT64 probe results.
+    let wifiSnapshots: [TunnPacketTunnelController.PlatformInterfaceSnapshot] = [
+      .init(
+        name: "en0",
+        addrs: ["192.168.1.42/24", "2001:db8:f1f1::42/64", "fe80::2/64"],
+        isDefault: true,
+        isUp: true,
+        isLoopback: false,
+        isPointToPoint: false
+      ),
+    ]
+    let resWifi = controller.syncPlatformInterfaces(wifiSnapshots)
+    XCTAssertEqual(resWifi, .updated(hasIPv4: true, needsNAT64Probe: false))
+    XCTAssertEqual(beforeMutateCount, 2)
+    XCTAssertEqual(engine.platformInterfacesHistory.count, 2)
+    XCTAssertEqual(engine.platformNAT64PrefixHistory, ["", "2001:2:0:aab1::c000:aa", ""])
+    XCTAssertFalse(controller.applyProbedNAT64Prefix("64:ff9b::c000:aa"))
+    XCTAssertEqual(engine.platformNAT64PrefixHistory.count, 3)
+
+    // 5. Offline (empty interfaces) pushes "[]" (not "") so Go stays in offline snapshot mode
+    // instead of falling back to OS enumeration / utunN.
+    let resOffline = controller.syncPlatformInterfaces([])
+    XCTAssertEqual(resOffline, .updated(hasIPv4: false, needsNAT64Probe: false))
+    XCTAssertEqual(engine.platformInterfacesHistory.last, "[]")
+    XCTAssertFalse(controller.applyProbedNAT64Prefix("64:ff9b::c000:aa"))
+
+    // 6. Tunnel teardown via deactivateTunnel() clears both NAT64 prefix and platform
+    // interfaces back to "" (OS enumeration).
+    controller.activateTunnel(id: "tun-99", initialInterfaceIndex: 5)
+    let stoppedID = controller.deactivateTunnel()
+    XCTAssertEqual(stoppedID, "tun-99")
+    XCTAssertEqual(engine.platformInterfacesHistory.last, "")
+    XCTAssertEqual(engine.platformNAT64PrefixHistory.last, "")
+    XCTAssertNil(controller.lastPlatformInterfacesJSON)
+    XCTAssertNil(controller.lastPlatformHasIPv4)
+  }
+
+  func testPacketTunnelControllerCGNATCellularCountsAsIPv4AndSkipsNAT64Probe() {
+    let engine = FakePacketTunnelEngine()
+    let controller = TunnPacketTunnelController(engine: engine)
+    let res = controller.syncPlatformInterfaces([
+      .init(
+        name: "pdp_ip0",
+        addrs: ["100.64.5.6/10", "2001:db8:c001::8/64"],
+        isDefault: true,
+        isUp: true,
+        isLoopback: false,
+        isPointToPoint: true
+      ),
+    ])
+    XCTAssertEqual(res, .updated(hasIPv4: true, needsNAT64Probe: false))
   }
 }

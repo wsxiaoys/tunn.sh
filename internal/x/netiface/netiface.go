@@ -19,6 +19,7 @@ package netiface
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -61,26 +62,49 @@ var (
 	platformIfaces []PlatformInterface // nil means enumerate via OS net.Interfaces()
 )
 
-// SetPlatformInterfaces installs a platform-supplied interface snapshot (e.g.
-// from Android's ConnectivityManager.LinkProperties) that List and ListMonitor
-// use in place of OS net.Interfaces(). Passing nil clears the snapshot and
-// restores OS enumeration; passing a non-nil empty slice represents "currently
-// offline" without falling back to OS enumeration.
-func SetPlatformInterfaces(ifaces []PlatformInterface) {
-	platformMu.Lock()
-	defer platformMu.Unlock()
-	if ifaces == nil {
-		platformIfaces = nil
-		return
+func platformInterfacesEqual(a, b []PlatformInterface) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
 	}
-	cp := make([]PlatformInterface, len(ifaces))
-	for i, ifc := range ifaces {
-		cp[i] = ifc
-		if len(ifc.Addrs) > 0 {
-			cp[i].Addrs = append([]netip.Prefix(nil), ifc.Addrs...)
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			a[i].IsDefault != b[i].IsDefault ||
+			a[i].IsUp != b[i].IsUp ||
+			a[i].IsLoopback != b[i].IsLoopback ||
+			a[i].IsPointToPoint != b[i].IsPointToPoint ||
+			!slices.Equal(a[i].Addrs, b[i].Addrs) {
+			return false
 		}
 	}
+	return true
+}
+
+// SetPlatformInterfaces installs a platform-supplied interface snapshot (e.g.
+// from Android's ConnectivityManager.LinkProperties or iOS PacketTunnel
+// getifaddrs) that List, ListMonitor, and HasIPv4Route use in place of OS
+// net.Interfaces(). Passing nil clears the snapshot and restores OS
+// enumeration; passing a non-nil empty slice represents "currently offline"
+// without falling back to OS enumeration. When the snapshot changes, cached
+// NAT64 discovery state (including any prior platform NAT64 prefix) is
+// invalidated.
+func SetPlatformInterfaces(ifaces []PlatformInterface) {
+	var cp []PlatformInterface
+	if ifaces != nil {
+		cp = make([]PlatformInterface, len(ifaces))
+		for i, ifc := range ifaces {
+			cp[i] = ifc
+			if len(ifc.Addrs) > 0 {
+				cp[i].Addrs = append([]netip.Prefix(nil), ifc.Addrs...)
+			}
+		}
+	}
+	platformMu.Lock()
+	changed := !platformInterfacesEqual(platformIfaces, cp)
 	platformIfaces = cp
+	platformMu.Unlock()
+	if changed {
+		invalidateNAT64FromPlatformChange()
+	}
 }
 
 func platformSnapshot() ([]rawIface, string, bool) {

@@ -682,3 +682,21 @@ func TestRouterMatchDomainZeroAllocs(t *testing.T) {
 		t.Fatalf(`Router.Match("api.example.com") allocs/run = %.2f, want 0`, allocs)
 	}
 }
+
+func TestIPv4OnlyArpaAlwaysDirect(t *testing.T) {
+	t.Parallel()
+
+	policies := []Policy{
+		{Mode: ModeAll},
+		{Mode: ModeBypass, Code: 86},
+		{Mode: ModeOnly, Code: 86},
+	}
+	for _, pol := range policies {
+		r := NewWithData(pol, makeTestData(t))
+		for _, host := range []string{"ipv4only.arpa", "ipv4only.arpa.", "IPV4ONLY.ARPA", "  Ipv4Only.Arpa. "} {
+			if got := r.Match(host); got != ActionDirect {
+				t.Errorf("policy=%s Match(%q) = %v, want ActionDirect", pol, host, got)
+			}
+		}
+	}
+}
