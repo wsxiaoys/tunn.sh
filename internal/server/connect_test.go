@@ -559,7 +559,7 @@ func TestConnectPS1BootstrapFlagsAndErrorScripts(t *testing.T) {
 	assertContainsAll(t, "PS1 device bootstrapper", out,
 		"# tunn.sh bootstrapper (PowerShell)", "& {", "$ErrorActionPreference = 'Stop'",
 		"Join-Path $env:USERPROFILE '.cache\\tunn.sh'", "windows/amd64", "windows/arm64",
-		"& $bin connect --relay", "--name 'win-dev'", "--shell 'pwsh'", "--system",
+		"& $runBin connect --relay", "--name 'win-dev'", "--shell 'pwsh'", "--system",
 	)
 	if strings.Contains(out, "#!/bin/sh") || strings.Contains(out, "--session") {
 		t.Errorf("PS1 bootstrapper contains unexpected text:\n%s", out)
@@ -591,7 +591,7 @@ func TestConnectPS1BootstrapFlagsAndErrorScripts(t *testing.T) {
 	t.Cleanup(link.Cancel)
 	codePS1 := mustRunSSH(t, uc, "connect --ps1 --code "+link.Secret+" --name win-remote")
 	assertContainsAll(t, "PS1 --code bootstrapper", codePS1,
-		"& $bin connect --relay",
+		"& $runBin connect --relay",
 		"--code '"+pair.GroupCode(link.Secret)+"'",
 		"--name 'win-remote'",
 	)

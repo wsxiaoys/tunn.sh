@@ -5,8 +5,18 @@ import (
 	"strings"
 )
 
-// psq single-quotes s for PowerShell.
-func psq(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+// psSingleQuoteEscaper doubles all five single-quote delimiters recognized by
+// PowerShell's lexer (ASCII apostrophe plus Unicode U+2018..U+201B).
+var psSingleQuoteEscaper = strings.NewReplacer(
+	"'", "''",
+	"\u2018", "\u2018\u2018",
+	"\u2019", "\u2019\u2019",
+	"\u201A", "\u201A\u201A",
+	"\u201B", "\u201B\u201B",
+)
+
+// psq single-quotes s for PowerShell, escaping ASCII and Unicode smart single quotes.
+func psq(s string) string { return "'" + psSingleQuoteEscaper.Replace(s) + "'" }
 
 // ps1PathSetup idempotently adds $cache to the Windows User PATH (preserving
 // REG_EXPAND_SZ and unexpanded %VAR% entries via DoNotExpandEnvironmentNames)
@@ -143,7 +153,10 @@ func ps1UpgradeGuard(ind string) string {
 }
 
 // ps1RunClient invokes `& $bin <args>` with TUNN_CACHE, TUNN_SSH, and
-// ErrorActionPreference scoped to a try/finally block.
+// ErrorActionPreference scoped to a try/finally block. On Windows PowerShell
+// 5.1 (PSVersion.Major < 6), `&` wildcard-expands its command path, so $bin is
+// escaped via WildcardPattern::Escape to prevent bracketed paths (e.g.
+// Alice[Work]) from failing or executing an unverified sibling binary.
 func ps1RunClient(indent, args, verb string) string {
 	return indent + `$prevCache = $env:TUNN_CACHE` + "\n" +
 		indent + `$prevSSH = $env:TUNN_SSH` + "\n" +
@@ -151,8 +164,9 @@ func ps1RunClient(indent, args, verb string) string {
 		indent + `$env:TUNN_CACHE = $cache` + "\n" +
 		indent + `$env:TUNN_SSH = $sshSpec` + "\n" +
 		indent + `$ErrorActionPreference = 'Continue'` + "\n" +
+		indent + `$runBin = if ($PSVersionTable.PSVersion.Major -lt 6) { [Management.Automation.WildcardPattern]::Escape($bin) } else { $bin }` + "\n" +
 		indent + `try {` + "\n" +
-		indent + `  & $bin ` + args + "\n" +
+		indent + `  & $runBin ` + args + "\n" +
 		indent + `  if ($LASTEXITCODE -ne 0) { throw "tunn.exe ` + verb + ` failed (exit $LASTEXITCODE)" }` + "\n" +
 		indent + `} finally {` + "\n" +
 		indent + `  $env:TUNN_CACHE = $prevCache` + "\n" +
@@ -263,7 +277,8 @@ $sshExtra = if ($sshParts.Length -gt 1) { ($sshParts[1..($sshParts.Length - 1)] 
 // fetch preamble for `GET /install.ps1` (and `ssh tunn.sh install --ps1` when
 // dlBaseURL is configured): detects windows/amd64 or windows/arm64, downloads
 // `<dlBaseURL>/tunn-windows-$arch.exe` (or `<reqBaseURL>/dl/windows/$arch`
-// when dlBaseURL is empty) via Invoke-WebRequest -UseBasicParsing, verifies
+// when dlBaseURL is empty) via System.Net.WebClient (avoiding PS 5.1
+// Invoke-WebRequest -OutFile wildcard expansion on bracketed paths), verifies
 // SHA-256, installs at $cache\tunn.exe (moving a locked binary aside to
 // .old.<PID>), and idempotently adds $cache to User PATH and session PATH.
 func clientInstallScriptHTTPPS1(clients *clientSet, dlBaseURL, reqBaseURL string) string {
@@ -276,15 +291,18 @@ func clientInstallScriptHTTPPS1(clients *clientSet, dlBaseURL, reqBaseURL string
 	fetchBody := `    $url = ` + urlExpr + `
     $fetched = $false
     [Console]::Error.WriteLine("tunn.sh: fetching tunn client ($platform)")
+    $wc = $null
     try {
       try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
       } catch {}
-      Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp
+      $wc = New-Object System.Net.WebClient
+      $wc.DownloadFile($url, $tmp)
       $fetched = $true
     } catch {
       [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client ($($_.Exception.Message)); $fallbackMsg")
     } finally {
+      if ($null -ne $wc) { $wc.Dispose() }
       if (-not $fetched -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
 `
