@@ -1073,11 +1073,15 @@ func TestWindowsPS1BlockInstallerBOMAndReadOnlyCRLF(t *testing.T) {
 }
 
 // TestWindowsPS1UserPathExpandSZ verifies on live Windows PowerShell 5.1 and
-// PowerShell 7 that ps1PathSetup:
+// PowerShell 7 under Set-StrictMode -Version Latest that ps1PathSetup:
 //  1. Preserves REG_EXPAND_SZ (ExpandString) and unexpanded %USERPROFILE%
-//     entries in HKCU\Environment\Path.
-//  2. Defaults to REG_EXPAND_SZ when HKCU\Environment\Path is absent.
-//  3. Skips Add-Type / SendMessageTimeoutW broadcast on idempotent re-runs.
+//     entries in HKCU\Environment\Path on 1-entry fresh Windows profiles.
+//  2. Defaults to REG_EXPAND_SZ when HKCU\Environment\Path is absent (0-entry).
+//  3. Preserves REG_SZ (String) when no %VAR% tokens exist, and upgrades REG_SZ
+//     containing %VAR% tokens to REG_EXPAND_SZ.
+//  4. Preserves internal ;; sequences verbatim and deduplicates forward-slash,
+//     quoted, and whitespace-padded entries without broadcasting.
+//  5. Skips Add-Type / SendMessageTimeoutW broadcast on idempotent re-runs.
 func TestWindowsPS1UserPathExpandSZ(t *testing.T) {
 	origUserPath := getWindowsUserPath(t)
 	t.Cleanup(func() { setWindowsUserPath(t, origUserPath) })
@@ -1087,7 +1091,7 @@ func TestWindowsPS1UserPathExpandSZ(t *testing.T) {
 	for _, sh := range shells {
 		sh := sh
 		t.Run(sh.name, func(t *testing.T) {
-			cacheDir := filepath.Join(t.TempDir(), ".cache", "tunn.sh")
+			cacheDir := filepath.Join(t.TempDir(), "dev user", ".cache", "tunn.sh")
 			if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -1096,14 +1100,15 @@ func TestWindowsPS1UserPathExpandSZ(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// 1. Pre-seed HKCU\Environment\Path as REG_EXPAND_SZ with %USERPROFILE%\mytools.
+			// 1. Pre-seed HKCU\Environment\Path as 1-entry REG_EXPAND_SZ with %USERPROFILE%\mytools.
 			setWindowsUserPath(t, windowsUserPathSnapshot{
 				exists: true,
 				kind:   "ExpandString",
 				value:  `%USERPROFILE%\mytools`,
 			})
 
-			runSetup := `$ErrorActionPreference = 'Stop'
+			runSetup := `Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
 $cache = ` + psq(cacheDir) + `
 $bin = ` + psq(binPath) + `
 ` + ps1PathSetup + `
@@ -1137,12 +1142,587 @@ Write-Output ("SESS_HAS_CACHE=" + ($env:Path -like ('*' + $cache + '*')))
 				t.Fatalf("after idempotent re-run: %+v, want ExpandString %q", after2, wantVal)
 			}
 
-			// 3. When HKCU\Environment\Path is absent, ps1PathSetup defaults to ExpandString.
+			// 3. When HKCU\Environment\Path is absent (0-entry), ps1PathSetup defaults to ExpandString.
 			setWindowsUserPath(t, windowsUserPathSnapshot{exists: false})
 			_ = runPS(t, sh.exe, os.Environ(), runSetup)
 			afterAbsent := getWindowsUserPath(t)
 			if !afterAbsent.exists || afterAbsent.kind != "ExpandString" || afterAbsent.value != cacheDir {
 				t.Fatalf("after absent Path: %+v, want ExpandString %q", afterAbsent, cacheDir)
+			}
+
+			// 4. Existing REG_SZ without %VAR% preserves String kind and internal ;; sequences.
+			setWindowsUserPath(t, windowsUserPathSnapshot{
+				exists: true,
+				kind:   "String",
+				value:  `C:\ToolsA;;C:\ToolsB;`,
+			})
+			_ = runPS(t, sh.exe, os.Environ(), runSetup)
+			afterSZ := getWindowsUserPath(t)
+			wantSZ := `C:\ToolsA;;C:\ToolsB;` + cacheDir
+			if !afterSZ.exists || afterSZ.kind != "String" || afterSZ.value != wantSZ {
+				t.Fatalf("after REG_SZ without %%VAR%%: %+v, want String %q", afterSZ, wantSZ)
+			}
+
+			// 5. Existing REG_SZ containing %VAR% upgrades to ExpandString.
+			setWindowsUserPath(t, windowsUserPathSnapshot{
+				exists: true,
+				kind:   "String",
+				value:  `%USERPROFILE%\mytools`,
+			})
+			_ = runPS(t, sh.exe, os.Environ(), runSetup)
+			afterSZVar := getWindowsUserPath(t)
+			if !afterSZVar.exists || afterSZVar.kind != "ExpandString" || afterSZVar.value != wantVal {
+				t.Fatalf("after REG_SZ with %%VAR%%: %+v, want ExpandString %q", afterSZVar, wantVal)
+			}
+
+			// 6. Quoted/forward-slash/whitespace-padded entry deduplicates without broadcast.
+			slashCache := strings.ReplaceAll(cacheDir, `\`, `/`)
+			for _, seed := range []string{
+				`C:\Tools;` + slashCache + `/`,
+				`C:\Tools;"` + cacheDir + `"`,
+				`C:\Tools;  ` + cacheDir + `\  `,
+			} {
+				setWindowsUserPath(t, windowsUserPathSnapshot{
+					exists: true,
+					kind:   "ExpandString",
+					value:  seed,
+				})
+				outDedup := runPS(t, sh.exe, os.Environ(), runSetup)
+				if !strings.Contains(outDedup, "USER32_LOADED=False") {
+					t.Fatalf("seed %q unexpectedly triggered broadcast:\n%s", seed, outDedup)
+				}
+				got := getWindowsUserPath(t)
+				if got.value != seed {
+					t.Fatalf("seed %q modified User Path to %q", seed, got.value)
+				}
+			}
+		})
+	}
+}
+
+// TestWindowsPS1PathSetupMatrix exercises ps1PathSetup under Set-StrictMode -Version Latest
+// across all edge cases (0/1-entry StrictMode User & Session PATH, REG_SZ vs ExpandString
+// preservation, verbatim ;; append, forward-slash/quoted/padded/expanded dedup, read-only
+// HKCU\Environment fallback, and NTFS-legal ';' / '%VAR%' cache warnings) without mutating
+// the host machine's real HKCU\Environment registry.
+func TestWindowsPS1PathSetupMatrix(t *testing.T) {
+	t.Parallel()
+	const hkcuExpr = "[Microsoft.Win32.Registry]::CurrentUser"
+	if !strings.Contains(ps1PathSetup, hkcuExpr) {
+		t.Fatalf("ps1PathSetup no longer references %s", hkcuExpr)
+	}
+	mockedSetup := strings.ReplaceAll(ps1PathSetup, hkcuExpr, "$mockHKCU")
+	// Avoid calling real SendMessageTimeoutW from parallel unit tests.
+	if !strings.Contains(mockedSetup, "[TunnNative.User32]::SendMessageTimeoutW") {
+		t.Fatalf("ps1PathSetup missing SendMessageTimeoutW call")
+	}
+	mockedSetup = strings.ReplaceAll(mockedSetup, "Add-Type -Namespace 'TunnNative'", "$script:broadcasts++; if ($false) { Add-Type -Namespace 'TunnNative'")
+	mockedSetup = strings.ReplaceAll(mockedSetup, "5000, [ref]$res)", "5000, [ref]$res) }")
+
+	shells := discoverPowerShells(t)
+
+	for _, sh := range shells {
+		sh := sh
+		t.Run(sh.name, func(t *testing.T) {
+			baseRoot := t.TempDir()
+			normalCache := filepath.Join(baseRoot, "dev user", ".cache", "tunn.sh")
+			if err := os.MkdirAll(normalCache, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			normalBin := filepath.Join(normalCache, "tunn.exe")
+			if err := os.WriteFile(normalBin, []byte("fake"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			semiCache := filepath.Join(baseRoot, "a;b", ".cache", "tunn.sh")
+			if err := os.MkdirAll(semiCache, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			semiBin := filepath.Join(semiCache, "tunn.exe")
+			if err := os.WriteFile(semiBin, []byte("fake"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			varCache := filepath.Join(baseRoot, "dir%TEMP%name", ".cache", "tunn.sh")
+			if err := os.MkdirAll(varCache, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			varBin := filepath.Join(varCache, "tunn.exe")
+			if err := os.WriteFile(varBin, []byte("fake"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			slashNormal := strings.ReplaceAll(normalCache, `\`, `/`)
+			cases := []struct {
+				name          string
+				cache         string
+				bin           string
+				hasPath       bool
+				initKind      string
+				initUserPath  string
+				initSessPath  string
+				failOpen      bool
+				failSetValue  bool
+				wantWrites    int
+				wantKind      string
+				wantUserPath  string
+				wantSessPath  string
+				wantDisposed  bool
+				wantStderrSub string
+			}{
+				{
+					name:         "strictmode_0_entry_absent_and_empty_sess",
+					cache:        normalCache,
+					bin:          normalBin,
+					hasPath:      false,
+					initKind:     "ExpandString",
+					initUserPath: "",
+					initSessPath: "",
+					wantWrites:   1,
+					wantKind:     "ExpandString",
+					wantUserPath: normalCache,
+					wantSessPath: normalCache,
+					wantDisposed: true,
+				},
+				{
+					name:         "strictmode_1_entry_expand_sz_and_1_entry_sess",
+					cache:        normalCache,
+					bin:          normalBin,
+					hasPath:      true,
+					initKind:     "ExpandString",
+					initUserPath: `%USERPROFILE%\AppData\Local\Microsoft\WindowsApps`,
+					initSessPath: `C:\Windows\System32`,
+					wantWrites:   1,
+					wantKind:     "ExpandString",
+					wantUserPath: `%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;` + normalCache,
+					wantSessPath: `C:\Windows\System32;` + normalCache,
+					wantDisposed: true,
+				},
+				{
+					name:         "preserve_reg_sz_without_env_vars",
+					cache:        normalCache,
+					bin:          normalBin,
+					hasPath:      true,
+					initKind:     "String",
+					initUserPath: `C:\Tools`,
+					initSessPath: `C:\Tools`,
+					wantWrites:   1,
+					wantKind:     "String",
+					wantUserPath: `C:\Tools;` + normalCache,
+					wantSessPath: `C:\Tools;` + normalCache,
+					wantDisposed: true,
+				},
+				{
+					name:         "preserve_reg_sz_with_single_literal_percent",
+					cache:        normalCache,
+					bin:          normalBin,
+					hasPath:      true,
+					initKind:     "String",
+					initUserPath: `C:\100%\Tools`,
+					initSessPath: `C:\Tools`,
+					wantWrites:   1,
+					wantKind:     "String",
+					wantUserPath: `C:\100%\Tools;` + normalCache,
+					wantSessPath: `C:\Tools;` + normalCache,
+					wantDisposed: true,
+				},
+				{
+					name:         "upgrade_reg_sz_with_env_var_to_expand_sz",
+					cache:        normalCache,
+					bin:          normalBin,
+					hasPath:      true,
+					initKind:     "String",
+					initUserPath: `%USERPROFILE%\bin`,
+					initSessPath: `C:\Tools`,
+					wantWrites:   1,
+					wantKind:     "ExpandString",
+					wantUserPath: `%USERPROFILE%\bin;` + normalCache,
+					wantSessPath: `C:\Tools;` + normalCache,
+					wantDisposed: true,
+				},
+				{
+					name:         "preserve_double_semicolon_verbatim",
+					cache:        normalCache,
+					bin:          normalBin,
+					hasPath:      true,
+					initKind:     "ExpandString",
+					initUserPath: `C:\A;;C:\B;`,
+					initSessPath: `C:\A;;C:\B;`,
+					wantWrites:   1,
+					wantKind:     "ExpandString",
+					wantUserPath: `C:\A;;C:\B;` + normalCache,
+					wantSessPath: `C:\A;;C:\B;` + normalCache,
+					wantDisposed: true,
+				},
+				{
+					name:         "dedup_forward_slash_entry",
+					cache:        normalCache,
+					bin:          normalBin,
+					hasPath:      true,
+					initKind:     "ExpandString",
+					initUserPath: `C:\Tools;` + slashNormal + `/`,
+					initSessPath: `C:\Tools;` + slashNormal,
+					wantWrites:   0,
+					wantKind:     "ExpandString",
+					wantUserPath: `C:\Tools;` + slashNormal + `/`,
+					wantSessPath: `C:\Tools;` + slashNormal,
+					wantDisposed: true,
+				},
+				{
+					name:         "dedup_quoted_spaced_entry",
+					cache:        normalCache,
+					bin:          normalBin,
+					hasPath:      true,
+					initKind:     "ExpandString",
+					initUserPath: `C:\Tools;"` + normalCache + `"`,
+					initSessPath: `C:\Tools;"` + normalCache + `"`,
+					wantWrites:   0,
+					wantKind:     "ExpandString",
+					wantUserPath: `C:\Tools;"` + normalCache + `"`,
+					wantSessPath: `C:\Tools;"` + normalCache + `"`,
+					wantDisposed: true,
+				},
+				{
+					name:         "dedup_whitespace_padded_entry",
+					cache:        normalCache,
+					bin:          normalBin,
+					hasPath:      true,
+					initKind:     "ExpandString",
+					initUserPath: `C:\Tools;  ` + normalCache + `\  `,
+					initSessPath: `C:\Tools;  ` + normalCache + `  `,
+					wantWrites:   0,
+					wantKind:     "ExpandString",
+					wantUserPath: `C:\Tools;  ` + normalCache + `\  `,
+					wantSessPath: `C:\Tools;  ` + normalCache + `  `,
+					wantDisposed: true,
+				},
+				{
+					name:         "dedup_expanded_env_var_with_forward_slashes",
+					cache:        normalCache,
+					bin:          normalBin,
+					hasPath:      true,
+					initKind:     "ExpandString",
+					initUserPath: `"%TUNN_TEST_ROOT%/dev user/.cache/tunn.sh/"`,
+					initSessPath: normalCache,
+					wantWrites:   0,
+					wantKind:     "ExpandString",
+					wantUserPath: `"%TUNN_TEST_ROOT%/dev user/.cache/tunn.sh/"`,
+					wantSessPath: normalCache,
+					wantDisposed: true,
+				},
+				{
+					name:          "readonly_hkcu_open_falls_back_to_session_path",
+					cache:         normalCache,
+					bin:           normalBin,
+					hasPath:       true,
+					initKind:      "ExpandString",
+					initUserPath:  `C:\Tools`,
+					initSessPath:  `C:\Tools`,
+					failOpen:      true,
+					wantWrites:    0,
+					wantKind:      "ExpandString",
+					wantUserPath:  `C:\Tools`,
+					wantSessPath:  `C:\Tools;` + normalCache,
+					wantDisposed:  false,
+					wantStderrSub: "warning: could not update User PATH",
+				},
+				{
+					name:          "readonly_hkcu_setvalue_falls_back_and_disposes",
+					cache:         normalCache,
+					bin:           normalBin,
+					hasPath:       true,
+					initKind:      "ExpandString",
+					initUserPath:  `C:\Tools`,
+					initSessPath:  `C:\Tools`,
+					failSetValue:  true,
+					wantWrites:    0,
+					wantKind:      "ExpandString",
+					wantUserPath:  `C:\Tools`,
+					wantSessPath:  `C:\Tools;` + normalCache,
+					wantDisposed:  true,
+					wantStderrSub: "warning: could not update User PATH",
+				},
+				{
+					name:          "warn_and_skip_cache_with_semicolon",
+					cache:         semiCache,
+					bin:           semiBin,
+					hasPath:       true,
+					initKind:      "ExpandString",
+					initUserPath:  `C:\Tools`,
+					initSessPath:  `C:\Tools`,
+					wantWrites:    0,
+					wantKind:      "ExpandString",
+					wantUserPath:  `C:\Tools`,
+					wantSessPath:  `C:\Tools`,
+					wantDisposed:  false,
+					wantStderrSub: "warning: skipping PATH update",
+				},
+				{
+					name:          "warn_and_skip_cache_with_env_var_token",
+					cache:         varCache,
+					bin:           varBin,
+					hasPath:       true,
+					initKind:      "ExpandString",
+					initUserPath:  `C:\Tools`,
+					initSessPath:  `C:\Tools`,
+					wantWrites:    0,
+					wantKind:      "ExpandString",
+					wantUserPath:  `C:\Tools`,
+					wantSessPath:  `C:\Tools`,
+					wantDisposed:  false,
+					wantStderrSub: "warning: skipping PATH update",
+				},
+			}
+
+			for _, tc := range cases {
+				tc := tc
+				t.Run(tc.name, func(t *testing.T) {
+					boolLit := func(b bool) string {
+						if b {
+							return "$true"
+						}
+						return "$false"
+					}
+					script := fmt.Sprintf(`Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+class MockEnvKey {
+  [bool]$HasPath
+  [Microsoft.Win32.RegistryValueKind]$Kind
+  [string]$Val
+  [bool]$FailSetValue
+  [int]$Writes = 0
+  [bool]$Disposed = $false
+  [string[]] GetValueNames() {
+    if ($this.HasPath) { return @('Path') }
+    return @()
+  }
+  [Microsoft.Win32.RegistryValueKind] GetValueKind([string]$name) {
+    if (-not $this.HasPath) { throw "missing $name" }
+    return $this.Kind
+  }
+  [object] GetValue([string]$name, [object]$default, [Microsoft.Win32.RegistryValueOptions]$opts) {
+    if ($this.HasPath) { return $this.Val }
+    return $default
+  }
+  [void] SetValue([string]$name, [object]$val, [Microsoft.Win32.RegistryValueKind]$kind) {
+    if ($this.FailSetValue) { throw [System.UnauthorizedAccessException]::new("Access to the registry key 'HKEY_CURRENT_USER\Environment' is denied.") }
+    $this.HasPath = $true
+    $this.Val = [string]$val
+    $this.Kind = $kind
+    $this.Writes++
+  }
+  [void] Dispose() { $this.Disposed = $true }
+}
+class MockHKCU {
+  [MockEnvKey]$Key
+  [bool]$FailOpen
+  [MockEnvKey] OpenSubKey([string]$name, [bool]$writable) {
+    if ($this.FailOpen) { throw [System.Security.SecurityException]::new("Requested registry access is not allowed.") }
+    return $this.Key
+  }
+  [MockEnvKey] CreateSubKey([string]$name) {
+    if ($this.FailOpen) { throw [System.UnauthorizedAccessException]::new("Access is denied.") }
+    return $this.Key
+  }
+}
+$mockKey = [MockEnvKey]::new()
+$mockKey.HasPath = %s
+$mockKey.Kind = [Microsoft.Win32.RegistryValueKind]::%s
+$mockKey.Val = %s
+$mockKey.FailSetValue = %s
+$mockHKCU = [MockHKCU]::new()
+$mockHKCU.Key = $mockKey
+$mockHKCU.FailOpen = %s
+$script:broadcasts = 0
+$env:Path = %s
+$cache = %s
+$bin = %s
+%s
+Write-Output ("WRITES=" + $mockKey.Writes)
+Write-Output ("BROADCASTS=" + $script:broadcasts)
+Write-Output ("KIND=" + $mockKey.Kind.ToString())
+Write-Output ("USER_PATH=" + $mockKey.Val)
+Write-Output ("SESS_PATH=" + $env:Path)
+Write-Output ("DISPOSED=" + $mockKey.Disposed)
+Write-Output ("AFTER_OK=True")
+`,
+						boolLit(tc.hasPath),
+						tc.initKind,
+						psq(tc.initUserPath),
+						boolLit(tc.failSetValue),
+						boolLit(tc.failOpen),
+						psq(tc.initSessPath),
+						psq(tc.cache),
+						psq(tc.bin),
+						mockedSetup,
+					)
+					env := replaceEnv(os.Environ(), map[string]string{
+						"TUNN_TEST_ROOT": baseRoot,
+					})
+					out := runPS(t, sh.exe, env, script)
+					for _, want := range []string{
+						fmt.Sprintf("WRITES=%d", tc.wantWrites),
+						fmt.Sprintf("BROADCASTS=%d", tc.wantWrites),
+						"KIND=" + tc.wantKind,
+						"USER_PATH=" + tc.wantUserPath,
+						"SESS_PATH=" + tc.wantSessPath,
+						fmt.Sprintf("DISPOSED=%s", map[bool]string{true: "True", false: "False"}[tc.wantDisposed]),
+						"AFTER_OK=True",
+					} {
+						if !strings.Contains(out, want) {
+							t.Errorf("missing %q in output:\n%s", want, out)
+						}
+					}
+					if tc.wantStderrSub != "" && !strings.Contains(out, tc.wantStderrSub) {
+						t.Errorf("missing warning %q in output:\n%s", tc.wantStderrSub, out)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestWindowsPS1ErrorScriptsSurviveInteractiveIEX verifies under live Windows
+// PowerShell 5.1 and PowerShell 7 that all 6 PS1 error/denial/keyless scripts:
+//  1. Keep an interactive PowerShell host session alive when piped through
+//     `Out-String | iex` (no bare `exit` killing the user's terminal window).
+//  2. Print their actionable `tunn.sh:` error/instruction message.
+//  3. Still exit non-zero under non-interactive `-Command` invocation.
+func TestWindowsPS1ErrorScriptsSurviveInteractiveIEX(t *testing.T) {
+	t.Parallel()
+	shells := discoverPowerShells(t)
+	pub := Public{Host: "tunn.sh", Port: "22"}
+
+	cases := []struct {
+		name      string
+		script    string
+		extraEnv  map[string]string
+		wantError string
+	}{
+		{
+			name:      "no_client",
+			script:    noClientScriptPS1,
+			wantError: "no Windows tunn client binary",
+		},
+		{
+			name:      "denied",
+			script:    deniedScriptPS1(pub, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest"),
+			wantError: "connect --ps1 --code",
+		},
+		{
+			name:      "invite_error",
+			script:    inviteErrorScriptPS1(pub, "this invite code is invalid, expired or already used"),
+			wantError: "invalid, expired or already used",
+		},
+		{
+			name:      "already_node",
+			script:    alreadyNodeScriptPS1(pub, "room-123", "win-box"),
+			wantError: "already enrolled as node win-box in room room-123",
+		},
+		{
+			name:      "connect_error_line",
+			script:    connectErrorLine("tunn.sh: --system and --session cannot be used together", true, 2),
+			wantError: "--system and --session cannot be used together",
+		},
+		{
+			name:   "keyless_retry_guard",
+			script: keylessBootstrapScriptPS1(pub, buildConnectRemoteCmd(connectOpts{ps1: true})),
+			extraEnv: map[string]string{
+				"TUNN_KEYGEN_RETRY": "1",
+			},
+			wantError: "still did not offer a public key",
+		},
+		{
+			name:   "keyless_missing_ssh_keygen",
+			script: keylessBootstrapScriptPS1(pub, buildConnectRemoteCmd(connectOpts{ps1: true})),
+			extraEnv: map[string]string{
+				"USERPROFILE":       t.TempDir(),
+				"PATH":              t.TempDir(),
+				"TUNN_KEYGEN_RETRY": "",
+			},
+			wantError: "ssh-keygen not found",
+		},
+		{
+			name:   "keyless_keygen_fail",
+			script: keylessBootstrapScriptPS1(pub, buildConnectRemoteCmd(connectOpts{ps1: true})),
+			extraEnv: map[string]string{
+				"USERPROFILE": t.TempDir(),
+				"PATH": func() string {
+					d := t.TempDir()
+					_ = os.WriteFile(filepath.Join(d, "ssh-keygen.cmd"), []byte("@exit /b 3\r\n"), 0o755)
+					return d + ";" + os.Getenv("PATH")
+				}(),
+				"TUNN_KEYGEN_RETRY": "",
+			},
+			wantError: "ssh-keygen failed (exit 3)",
+		},
+		{
+			name:   "keyless_ssh_exit_nonzero",
+			script: keylessBootstrapScriptPS1(pub, buildConnectRemoteCmd(connectOpts{ps1: true})),
+			extraEnv: map[string]string{
+				"USERPROFILE": func() string {
+					d := t.TempDir()
+					_ = os.MkdirAll(filepath.Join(d, ".ssh"), 0o700)
+					_ = os.WriteFile(filepath.Join(d, ".ssh", "tunn_ed25519"), []byte("k"), 0o600)
+					_ = os.WriteFile(filepath.Join(d, ".ssh", "id_ed25519"), []byte("k"), 0o600)
+					return d
+				}(),
+				"TUNN_SSH": func() string {
+					p := filepath.Join(t.TempDir(), "fake-ssh.cmd")
+					_ = os.WriteFile(p, []byte("@exit /b 2\r\n"), 0o755)
+					return p
+				}(),
+				"TUNN_KEYGEN_RETRY": "",
+			},
+			wantError: "ssh failed (exit 2)",
+		},
+	}
+
+	for _, sh := range shells {
+		sh := sh
+		t.Run(sh.name, func(t *testing.T) {
+			for _, tc := range cases {
+				tc := tc
+				t.Run(tc.name, func(t *testing.T) {
+					scriptPath := filepath.Join(t.TempDir(), tc.name+".ps1")
+					if err := os.WriteFile(scriptPath, []byte(tc.script), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					env := os.Environ()
+					if tc.extraEnv != nil {
+						env = replaceEnv(env, tc.extraEnv)
+					}
+
+					// 1. Interactive stdin session: terminal must stay alive after `... | Out-String | iex`.
+					stdinPayload := fmt.Sprintf(
+						"Get-Content -Raw -LiteralPath %s | Out-String | iex\nWrite-Output 'TERMINAL_STILL_ALIVE'\n",
+						psq(scriptPath),
+					)
+					interactiveCmd := exec.Command(sh.exe, "-NoProfile", "-NoLogo", "-Command", "-")
+					interactiveCmd.Env = env
+					interactiveCmd.Stdin = strings.NewReader(stdinPayload)
+					var iOut, iErr bytes.Buffer
+					interactiveCmd.Stdout = &iOut
+					interactiveCmd.Stderr = &iErr
+					_ = interactiveCmd.Run()
+					if !strings.Contains(iOut.String(), "TERMINAL_STILL_ALIVE") {
+						t.Fatalf("interactive session died (terminal closed!)\nstdout:\n%s\nstderr:\n%s", iOut.String(), iErr.String())
+					}
+					combinedInteractive := iOut.String() + "\n" + iErr.String()
+					if !strings.Contains(combinedInteractive, tc.wantError) {
+						t.Fatalf("interactive output missing %q:\nstdout:\n%s\nstderr:\n%s", tc.wantError, iOut.String(), iErr.String())
+					}
+
+					// 2. Non-interactive -Command: must exit non-zero for CI/automation callers.
+					nonInteractiveScript := fmt.Sprintf("Get-Content -Raw -LiteralPath %s | Out-String | iex", psq(scriptPath))
+					niOut, niErr := runPSAllowError(sh.exe, env, nonInteractiveScript)
+					if niErr == nil {
+						t.Fatalf("non-interactive -Command unexpectedly exited 0:\n%s", niOut)
+					}
+					if !strings.Contains(niOut, tc.wantError) {
+						t.Fatalf("non-interactive output missing %q:\n%s", tc.wantError, niOut)
+					}
+				})
 			}
 		})
 	}

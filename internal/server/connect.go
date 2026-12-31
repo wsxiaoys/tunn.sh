@@ -210,7 +210,8 @@ func isEd25519PublicKey(pk ssh.PublicKey) bool {
 
 func connectErrorLine(msg string, ps1 bool, code int) string {
 	if ps1 {
-		return fmt.Sprintf("[Console]::Error.WriteLine(%s); exit %d\n", psq(msg), code)
+		q := psq(msg)
+		return fmt.Sprintf("& {\n[Console]::Error.WriteLine(%s)\nthrow %s\n}\n", q, q)
 	}
 	return fmt.Sprintf("echo %s >&2; exit %d\n", shq(msg), code)
 }

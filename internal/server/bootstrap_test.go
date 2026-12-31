@@ -379,6 +379,12 @@ func TestInstallSnippetPS1AndUpgradeStructure(t *testing.T) {
 		"Move-Item -LiteralPath $bak -Destination $bin -Force",
 		"[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames",
 		"[Microsoft.Win32.RegistryValueKind]::ExpandString",
+		"[Microsoft.Win32.RegistryValueKind]::String",
+		"@(if ($userPathStr)",
+		"@(if ($env:Path)",
+		"$userPathStr.TrimEnd(';')",
+		"could not update User PATH",
+		"skipping PATH update",
 		"SendMessageTimeoutW",
 		"& $bin install --relay 'example.com:2222'",
 		"ProxyJump example.com",
@@ -1002,5 +1008,51 @@ func TestCmdSyncAndDownload(t *testing.T) {
 	authSess := &testSSHSession{pk: strangerPK}
 	if code := s.cmdSync(authSess, []string{"linux/amd64"}); code == 0 || !strings.Contains(authSess.err.String(), "not in a room") {
 		t.Errorf("cmdSync(stranger) = (%d, %q), want non-zero not in a room", code, authSess.err.String())
+	}
+}
+
+func TestPS1ErrorScriptsUseThrowNotExit(t *testing.T) {
+	t.Parallel()
+	pub := ParsePublic("example.com:2222")
+	exitStmtRe := regexp.MustCompile(`(?m)(?:^|;)\s*exit\b`)
+
+	cases := map[string]struct {
+		script  string
+		wantSub []string
+	}{
+		"noClient": {
+			script:  noClientScriptPS1,
+			wantSub: []string{"[Console]::Error.WriteLine", "throw ", "no Windows tunn client binary"},
+		},
+		"denied": {
+			script:  deniedScriptPS1(pub, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest"),
+			wantSub: []string{"[Console]::Error.WriteLine", "throw ", "not authorized as a node", "connect --ps1 --code"},
+		},
+		"inviteError": {
+			script:  inviteErrorScriptPS1(pub, "this invite code is invalid, expired or already used"),
+			wantSub: []string{"[Console]::Error.WriteLine", "throw ", "invalid, expired or already used", "connect --ps1 --code"},
+		},
+		"alreadyNode": {
+			script:  alreadyNodeScriptPS1(pub, "room-123", "win-box"),
+			wantSub: []string{"[Console]::Error.WriteLine", "throw ", "already enrolled as node win-box in room room-123", "connect --ps1 | Out-String | iex"},
+		},
+		"connectErrorLine": {
+			script:  connectErrorLine("tunn.sh: --system and --session cannot be used together", true, 2),
+			wantSub: []string{"[Console]::Error.WriteLine", "throw ", "--system and --session cannot be used together"},
+		},
+		"keylessBootstrap": {
+			script:  keylessBootstrapScriptPS1(pub, buildConnectRemoteCmd(connectOpts{ps1: true, code: "K7QW2-9XM4T"})),
+			wantSub: []string{"[Console]::Error.WriteLine", "throw ", "still did not offer a public key", "USERPROFILE is not set", "ssh-keygen not found", "ssh-keygen failed", "ssh failed (exit $sshExit)"},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assertBalancedPS1ScriptBlock(t, tc.script)
+			assertContainsAll(t, name, tc.script, tc.wantSub...)
+			if exitStmtRe.MatchString(tc.script) {
+				t.Errorf("%s still contains a PowerShell exit statement that would kill an interactive iex host:\n%s", name, tc.script)
+			}
+		})
 	}
 }

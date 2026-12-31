@@ -341,12 +341,12 @@ $ErrorActionPreference = 'Stop'
 if ($env:TUNN_KEYGEN_RETRY -eq '1') {
   [Console]::Error.WriteLine('tunn.sh: SSH client still did not offer a public key after key setup.')
   [Console]::Error.WriteLine(` + psq(diag) + `)
-  exit 1
+  throw 'tunn.sh: SSH client still did not offer a public key after key setup.'
 }
 $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath('UserProfile') }
 if (-not $userHome) {
   [Console]::Error.WriteLine('tunn.sh: USERPROFILE is not set; cannot locate .ssh to generate a key')
-  exit 1
+  throw 'tunn.sh: USERPROFILE is not set; cannot locate .ssh to generate a key'
 }
 $sshDir = Join-Path $userHome '.ssh'
 $hasDefault = $false
@@ -368,7 +368,7 @@ if (-not (Test-Path -LiteralPath $key)) {
   $keygenCmd = Get-Command ssh-keygen -ErrorAction SilentlyContinue
   if (-not $keygenCmd) {
     [Console]::Error.WriteLine('tunn.sh: ssh-keygen not found; install OpenSSH Client or create an SSH key manually, then re-run')
-    exit 1
+    throw 'tunn.sh: ssh-keygen not found'
   }
   if (-not (Test-Path -LiteralPath $sshDir)) {
     New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
@@ -390,7 +390,7 @@ if (-not (Test-Path -LiteralPath $key)) {
     $kgProc.WaitForExit()
     if ($kgProc.ExitCode -ne 0) {
       [Console]::Error.WriteLine("tunn.sh: ssh-keygen failed (exit $($kgProc.ExitCode))")
-      exit 1
+      throw "tunn.sh: ssh-keygen failed (exit $($kgProc.ExitCode))"
     }
   } finally {
     $kgProc.Dispose()
@@ -422,7 +422,8 @@ try {
   $proc.Dispose()
 }
 if ($sshExit -ne 0) {
-  exit $sshExit
+  [Console]::Error.WriteLine("tunn.sh: ssh failed (exit $sshExit)")
+  throw "tunn.sh: ssh failed (exit $sshExit)"
 }
 $prevRetry = $env:TUNN_KEYGEN_RETRY
 $prevSSH = $env:TUNN_SSH
