@@ -849,10 +849,11 @@ func TestExposeSupervisorRevokedStopsReconnectAndFiresCallback(t *testing.T) {
 }
 
 type testExposeSSHBehavior struct {
-	rejectForward bool
-	diagStderr    string
-	bannerURL     string
-	onServerConn  func(ssc *ssh.ServerConn)
+	rejectForward    bool
+	diagStderr       string
+	bannerURL        string
+	onServerConn     func(ssc *ssh.ServerConn)
+	beforeShellReply func(ssc *ssh.ServerConn)
 }
 
 type testExposeSSHObserved struct {
@@ -960,6 +961,9 @@ func startTestExposeSSHServer(t *testing.T, beh testExposeSSHBehavior) (addr str
 							switch req.Type {
 							case "shell":
 								obs.sessionReq.Store("shell")
+								if beh.beforeShellReply != nil {
+									beh.beforeShellReply(ssc)
+								}
 								if req.WantReply {
 									_ = req.Reply(true, nil)
 								}
@@ -1200,6 +1204,63 @@ func TestStartSSHExposeProcessInProcess(t *testing.T) {
 		code, _, _, nonRetry := classifyExposeError(nil, waitErr, "")
 		if code != exposeErrConflict || !nonRetry {
 			t.Fatalf("classifyExposeError = (%q, nonRetry=%v), want (conflict, true)", code, nonRetry)
+		}
+	})
+
+	t.Run("cancel_during_shell_setup_sends_cancel_tcpip_forward", func(t *testing.T) {
+		t.Parallel()
+
+		shellEntered := make(chan struct{})
+		var shellOnce sync.Once
+		addr, signer, obs := startTestExposeSSHServer(t, testExposeSSHBehavior{
+			beforeShellReply: func(ssc *ssh.ServerConn) {
+				shellOnce.Do(func() { close(shellEntered) })
+				_ = ssc.Wait()
+			},
+		})
+		dataDir := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		startDone := make(chan error, 1)
+		go func() {
+			_, err := startSSHExposeProcessWithDial(ctx, exposeRunSpec{
+				Rule:    prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"},
+				Relay:   addr,
+				DataDir: dataDir,
+				Mode:    "off",
+			}, func(dctx context.Context, opts sshresolve.RelayDialOptions) (*ssh.Client, bool, error) {
+				opts.Signers = []ssh.Signer{signer}
+				opts.RunSSHG = func(context.Context, []string, string) ([]byte, error) { return nil, exec.ErrNotFound }
+				opts.UserHome = func() (string, error) { return dataDir, nil }
+				return sshresolve.DialRelaySSH(dctx, opts)
+			})
+			startDone <- err
+		}()
+
+		select {
+		case <-shellEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for shell request on server")
+		}
+
+		cancel()
+
+		select {
+		case err := <-startDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("startSSHExposeProcessWithDial err = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("startSSHExposeProcessWithDial hung after cancel during shell setup")
+		}
+		select {
+		case <-obs.connClosed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("server SSH conn did not close on cancel")
+		}
+		if !obs.cancelForward.Load() {
+			t.Fatal("expected cancel-tcpip-forward when canceled during shell setup")
 		}
 	})
 }
