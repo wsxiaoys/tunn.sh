@@ -4,6 +4,7 @@ on:
   push:
     branches: [master]
     paths-ignore:
+      - '.agents/**'
       - 'docs/**'
       - 'README.md'
       - 'LICENSE'
@@ -185,26 +186,26 @@ jobs:
             libtunn_deps_changed=true
           fi
           tunn_deps_changed=false
-          if go_deps_changed ./cmd/tunn linux windows; then
+          if go_deps_changed ./cmd/tunn linux darwin windows; then
             tunn_deps_changed=true
           fi
 
-          if grep -qEv '^(flutter|web/app|cmd/tunn/webui)/' <<< "$files"; then
+          if grep -qEv '^((flutter|web/app|cmd/tunn/webui|\.agents|docs)/|(README|SECURITY|CONTRIBUTING)\.md$|LICENSE$|scripts/(release-ios|play-upload|test_play_upload|android-ndk|rec-tmux|cast-to-gif)\.sh$|\.github/workflows/(ios|android|worker)\.yml$)' <<< "$files"; then
             go_changed=true
           fi
-          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/|scripts/list-ffi-exports\.sh$|testdata/(envelopes|contracts|relayproto)/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/|scripts/list-ffi-exports\.sh$|testdata/(envelopes|relayproto)/|testdata/contracts/(feedback_worker|libtunn_dart_ffi|netcheck_result|node_stats|ping_result|room_info|term_state|tunn_ctrl)\.json$|\.github/workflows/build\.yml$)' <<< "$files"; then
             flutter_changed=true
           fi
-          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/(android/|pigeons/|pubspec\.(yaml|lock)$|\.fvmrc$|tool/build_tunn_dial_android\.sh$)|scripts/(list-ffi-exports\.sh|android-ndk\.sh)$|testdata/(envelopes|contracts)/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/(android/|pigeons/|pubspec\.(yaml|lock)$|\.fvmrc$|tool/build_tunn_dial_android\.sh$)|scripts/(list-ffi-exports\.sh|android-ndk\.sh)$|testdata/envelopes/|testdata/contracts/(push_transport|tun_ffi)\.json$|\.github/workflows/build\.yml$)' <<< "$files"; then
             android_test_changed=true
           fi
           if grep -qE '(project\.pbxproj$|^\.github/workflows/build\.yml$)' <<< "$files"; then
             pbxproj_changed=true
           fi
-          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/(ios/|shared/|pigeons/|pubspec\.(yaml|lock)$|\.fvmrc$|tool/build_tunn_dial_ios\.sh$)|scripts/list-ffi-exports\.sh$|testdata/(envelopes|contracts)/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/(ios/|shared/|pigeons/|pubspec\.(yaml|lock)$|\.fvmrc$|tool/build_tunn_dial_ios\.sh$)|scripts/list-ffi-exports\.sh$|testdata/envelopes/|testdata/contracts/(push_transport|tun_ffi)\.json$|\.github/workflows/build\.yml$)' <<< "$files"; then
             ios_test_changed=true
           fi
-          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/(macos/|shared/|pigeons/|pubspec\.(yaml|lock)$|\.fvmrc$|tool/build_tunn_dial\.sh$)|scripts/list-ffi-exports\.sh$|testdata/(envelopes|contracts)/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/(macos/|shared/|pigeons/|pubspec\.(yaml|lock)$|\.fvmrc$|tool/build_tunn_dial\.sh$)|scripts/list-ffi-exports\.sh$|testdata/envelopes/|\.github/workflows/build\.yml$)' <<< "$files"; then
             macos_test_changed=true
           fi
           if grep -qE '^(scripts/release-ios\.sh|scripts/list-ffi-exports\.sh|flutter/tool/test_release_ios\.sh|flutter/pubspec\.yaml|flutter/ios/ExportOptions\.plist|flutter/ios/Runner/Info\.plist|flutter/ios/Runner\.xcodeproj/project\.pbxproj|flutter/ios/Flutter/.*\.xcconfig(\.example)?|flutter/ios/Runner/tunn-exports\.txt|cmd/libtunn/(export|gen_exports)\.go|\.github/workflows/(build|ios)\.yml)$' <<< "$files"; then
@@ -213,10 +214,10 @@ jobs:
           if grep -qE '^(scripts/play-upload\.sh|scripts/test_play_upload\.sh|\.github/workflows/(build|android)\.yml)$' <<< "$files"; then
             play_upload_changed=true
           fi
-          if grep -qE '^(web/app/|testdata/contracts/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if grep -qE '^(web/app/|testdata/contracts/feedback_worker\.json$|\.github/workflows/build\.yml$)' <<< "$files"; then
             web_app_changed=true
           fi
-          if [ "$tunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|cmd/tunn/webui/|testdata/contracts/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if [ "$tunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|cmd/tunn/webui/|testdata/contracts/(localapi_.*|ping_result)\.json$|\.github/workflows/build\.yml$)' <<< "$files"; then
             web_ui_changed=true
           fi
 
