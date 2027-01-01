@@ -26,6 +26,7 @@ import io.flutter.plugin.common.StandardMessageCodec
 import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
 import java.util.concurrent.Executor
+import org.json.JSONObject
 
 object TunnBrowserWebView {
     const val VIEW_TYPE = "sh.tunn/browser_webview"
@@ -115,6 +116,54 @@ object TunnBrowserWebView {
             return true
         }
         return false
+    }
+
+    internal fun buildReplaceFragmentScript(targetUrl: String, hash: String): String {
+        val quotedTarget = JSONObject.quote(targetUrl)
+        val quotedHash = JSONObject.quote(hash)
+        return """
+            (function(targetUrl, hash) {
+              try {
+                var target = new URL(targetUrl);
+                if (
+                  window.location.origin !== target.origin ||
+                  window.location.pathname !== target.pathname ||
+                  window.location.search !== target.search
+                ) {
+                  return false;
+                }
+                window.location.replace(hash);
+                return true;
+              } catch (e) {
+                return false;
+              }
+            })($quotedTarget, $quotedHash)
+        """.trimIndent()
+    }
+
+    internal fun executeInWebViewLoad(
+        targetUrl: String,
+        committedUrl: String?,
+        pendingFragmentTargetUrl: String?,
+        hasInFlightNavigation: Boolean,
+        hasLoadError: Boolean,
+        onNoop: () -> Unit,
+        onReplaceFragment: (hash: String) -> Unit,
+        onLoadRequest: (url: String) -> Unit,
+    ): BrowserLoadUrlAction {
+        val action = TunnBrowserPolicies.classifyLoadUrl(
+            targetUrl = targetUrl,
+            committedUrl = committedUrl,
+            pendingFragmentTargetUrl = pendingFragmentTargetUrl,
+            hasInFlightNavigation = hasInFlightNavigation,
+            hasLoadError = hasLoadError,
+        )
+        when (action) {
+            BrowserLoadUrlAction.Noop -> onNoop()
+            is BrowserLoadUrlAction.ReplaceFragment -> onReplaceFragment(action.hash)
+            BrowserLoadUrlAction.LoadRequest -> onLoadRequest(targetUrl)
+        }
+        return action
     }
 
     internal fun handleInitialUrl(
@@ -500,6 +549,8 @@ private class TunnBrowserPlatformView(
     private var disposed: Boolean = false
 
     private var lastRequestedUrl: String? = null
+    private var pendingFragmentTargetUrl: String? = null
+    private var fragmentNavigationGeneration: Int = 0
 
     private var consecutiveRenderReloads: Int = 0
     private var lastRenderReloadElapsedMs: Long = 0L
@@ -670,6 +721,8 @@ private class TunnBrowserPlatformView(
         if (disposed) return
         disposed = true
         poolLog("detachForHandoff tabId=${poolEntry?.tabId}")
+        pendingFragmentTargetUrl = null
+        fragmentNavigationGeneration += 1
         reusedInitCoordinator.reset()
         proxyController.clearPendingLoad()
         dialogs.dismissActive()
@@ -778,6 +831,8 @@ private class TunnBrowserPlatformView(
 
     override fun onMainFramePageStarted(url: String?) {
         mainFrameLoadFailed = false
+        pendingFragmentTargetUrl = null
+        fragmentNavigationGeneration += 1
         isLoadingPage = true
         currentProgress = 0.1
         scrollChromeTracker.onProgrammaticNavigation()
@@ -800,13 +855,25 @@ private class TunnBrowserPlatformView(
 
     override fun onVisitedHistoryUpdated(url: String?) {
         recordLastUrl(url)
+        val matchedPendingFragment =
+            pendingFragmentTargetUrl != null &&
+                TunnBrowserPolicies.isSameNormalizedUrl(url, pendingFragmentTargetUrl)
+        if (matchedPendingFragment) {
+            pendingFragmentTargetUrl = null
+        }
         if (!mainFrameLoadFailed) {
-            reusedInitCoordinator.onVisitedHistoryUpdated(url)
+            if (reusedInitCoordinator.awaitingFragmentNavPush) {
+                reusedInitCoordinator.onVisitedHistoryUpdated(url)
+            } else if (matchedPendingFragment) {
+                bridge.pushNavigationState()
+            }
         }
     }
 
     override fun onMainFrameLoadError(url: String, code: Long, message: String) {
         mainFrameLoadFailed = true
+        pendingFragmentTargetUrl = null
+        fragmentNavigationGeneration += 1
         isLoadingPage = false
         swipeRefreshLayout.isRefreshing = false
         bridge.pushNavigationState()
@@ -867,6 +934,8 @@ private class TunnBrowserPlatformView(
 
     override fun requestReload() {
         if (disposed) return
+        pendingFragmentTargetUrl = null
+        fragmentNavigationGeneration += 1
         consecutiveRenderReloads = 0
         lastRenderReloadElapsedMs = 0L
         val currentUrl = webView.url?.takeIf { it.isNotEmpty() }
@@ -884,6 +953,8 @@ private class TunnBrowserPlatformView(
     }
 
     override fun stopRefreshing() {
+        pendingFragmentTargetUrl = null
+        fragmentNavigationGeneration += 1
         swipeRefreshLayout.isRefreshing = false
     }
 
@@ -920,6 +991,8 @@ private class TunnBrowserPlatformView(
         if (!lastUrl.isNullOrEmpty()) {
             lastRequestedUrl = lastUrl
         }
+        pendingFragmentTargetUrl = null
+        fragmentNavigationGeneration += 1
         reusedInitCoordinator.reset()
         swipeRefreshLayout.removeView(crashed)
         TunnBrowserViewPool.teardownWebView(crashed)
@@ -990,8 +1063,65 @@ private class TunnBrowserPlatformView(
                     }
                 }
                 poolLog("issueLoad tabId=${poolEntry?.tabId} url=$targetUrl")
-                webView.loadUrl(targetUrl)
-                reusedInitCoordinator.onLoadIssued(targetUrl)
+                TunnBrowserWebView.executeInWebViewLoad(
+                    targetUrl = targetUrl,
+                    committedUrl = webView.url?.takeIf { it.isNotEmpty() },
+                    pendingFragmentTargetUrl = pendingFragmentTargetUrl,
+                    hasInFlightNavigation = isLoadingPage,
+                    hasLoadError = mainFrameLoadFailed,
+                    onNoop = {
+                        reusedInitCoordinator.onLoadIssued(targetUrl)
+                        if (pendingFragmentTargetUrl == null &&
+                            !reusedInitCoordinator.awaitingFragmentNavPush
+                        ) {
+                            bridge.pushNavigationState()
+                        }
+                    },
+                    onReplaceFragment = { hash ->
+                        mainFrameLoadFailed = false
+                        pendingFragmentTargetUrl = targetUrl
+                        val generation = ++fragmentNavigationGeneration
+                        val script = TunnBrowserWebView.buildReplaceFragmentScript(
+                            targetUrl = targetUrl,
+                            hash = hash,
+                        )
+                        try {
+                            webView.evaluateJavascript(script) { raw ->
+                                if (disposed || fragmentNavigationGeneration != generation) {
+                                    return@evaluateJavascript
+                                }
+                                if (pendingFragmentTargetUrl == targetUrl) {
+                                    pendingFragmentTargetUrl = null
+                                }
+                                if (raw?.trim() == "true") {
+                                    val liveUrl = webView.url
+                                    if (TunnBrowserPolicies.isSameNormalizedUrl(liveUrl, targetUrl)) {
+                                        if (reusedInitCoordinator.awaitingFragmentNavPush) {
+                                            reusedInitCoordinator.onVisitedHistoryUpdated(liveUrl)
+                                        } else {
+                                            bridge.pushNavigationState()
+                                        }
+                                    }
+                                } else {
+                                    webView.loadUrl(targetUrl)
+                                }
+                            }
+                        } catch (_: Throwable) {
+                            if (pendingFragmentTargetUrl == targetUrl) {
+                                pendingFragmentTargetUrl = null
+                            }
+                            webView.loadUrl(targetUrl)
+                        }
+                        reusedInitCoordinator.onLoadIssued(targetUrl)
+                    },
+                    onLoadRequest = { requestUrl ->
+                        mainFrameLoadFailed = false
+                        pendingFragmentTargetUrl = null
+                        fragmentNavigationGeneration += 1
+                        webView.loadUrl(requestUrl)
+                        reusedInitCoordinator.onLoadIssued(requestUrl)
+                    },
+                )
             },
             openExternal = ::openExternalUri,
         )
@@ -1081,6 +1211,8 @@ private class TunnBrowserPlatformView(
         // unbound, and Flutter calls this at most once per view id.
         if (disposed) return
         disposed = true
+        pendingFragmentTargetUrl = null
+        fragmentNavigationGeneration += 1
         reusedInitCoordinator.reset()
         proxyController.clearPendingLoad()
         dialogs.dismissActive()

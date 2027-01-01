@@ -1070,4 +1070,113 @@ class TunnBrowserWebViewTest {
         assertFalse(fallbackCoordinator.isCoverVisible)
         assertEquals(listOf("showCover", "scheduleReveal", "dismissCover", "pushNavState"), fallbackEvents)
     }
+
+    @Test
+    fun executeInWebViewLoadSkipsSameUrlReloadAndUsesInDocumentHashReplacementForFragmentUpdates() {
+        val paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark&tabs=1"
+        val paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark&tabs=1"
+        val paneBTabs2 = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark&tabs=2"
+        val otherPath = "http://workstation-a.tunn:7318/other?embed=1#/pane/pane-b"
+
+        val events = mutableListOf<String>()
+
+        // 1. Same committed URL -> Noop (never calls webView.loadUrl).
+        val noopAction = TunnBrowserWebView.executeInWebViewLoad(
+            targetUrl = paneA,
+            committedUrl = paneA,
+            pendingFragmentTargetUrl = null,
+            hasInFlightNavigation = false,
+            hasLoadError = false,
+            onNoop = { events.add("noop") },
+            onReplaceFragment = { hash -> events.add("replace:$hash") },
+            onLoadRequest = { url -> events.add("load:$url") },
+        )
+        assertEquals(BrowserLoadUrlAction.Noop, noopAction)
+
+        // 2. Fragment-only pane switch -> ReplaceFragment (in-document window.location.replace).
+        val replacePane = TunnBrowserWebView.executeInWebViewLoad(
+            targetUrl = paneB,
+            committedUrl = paneA,
+            pendingFragmentTargetUrl = null,
+            hasInFlightNavigation = false,
+            hasLoadError = false,
+            onNoop = { events.add("noop") },
+            onReplaceFragment = { hash -> events.add("replace:$hash") },
+            onLoadRequest = { url -> events.add("load:$url") },
+        )
+        assertEquals(BrowserLoadUrlAction.ReplaceFragment("#/pane/pane-b?theme=dark&tabs=1"), replacePane)
+
+        // 3. Duplicate loadUrl while paneB fragment replacement is pending -> Noop.
+        val duplicatePending = TunnBrowserWebView.executeInWebViewLoad(
+            targetUrl = paneB,
+            committedUrl = paneA,
+            pendingFragmentTargetUrl = paneB,
+            hasInFlightNavigation = false,
+            hasLoadError = false,
+            onNoop = { events.add("noop") },
+            onReplaceFragment = { hash -> events.add("replace:$hash") },
+            onLoadRequest = { url -> events.add("load:$url") },
+        )
+        assertEquals(BrowserLoadUrlAction.Noop, duplicatePending)
+
+        // 4. Fragment-only `&tabs=2` update -> ReplaceFragment.
+        val replaceTabs = TunnBrowserWebView.executeInWebViewLoad(
+            targetUrl = paneBTabs2,
+            committedUrl = paneB,
+            pendingFragmentTargetUrl = null,
+            hasInFlightNavigation = false,
+            hasLoadError = false,
+            onNoop = { events.add("noop") },
+            onReplaceFragment = { hash -> events.add("replace:$hash") },
+            onLoadRequest = { url -> events.add("load:$url") },
+        )
+        assertEquals(BrowserLoadUrlAction.ReplaceFragment("#/pane/pane-b?theme=dark&tabs=2"), replaceTabs)
+
+        // 5. Retry after load error on same URL -> LoadRequest (full reload allowed).
+        val retryAfterError = TunnBrowserWebView.executeInWebViewLoad(
+            targetUrl = paneB,
+            committedUrl = paneB,
+            pendingFragmentTargetUrl = null,
+            hasInFlightNavigation = false,
+            hasLoadError = true,
+            onNoop = { events.add("noop") },
+            onReplaceFragment = { hash -> events.add("replace:$hash") },
+            onLoadRequest = { url -> events.add("load:$url") },
+        )
+        assertEquals(BrowserLoadUrlAction.LoadRequest, retryAfterError)
+
+        // 6. Different path -> LoadRequest.
+        val differentPath = TunnBrowserWebView.executeInWebViewLoad(
+            targetUrl = otherPath,
+            committedUrl = paneB,
+            pendingFragmentTargetUrl = null,
+            hasInFlightNavigation = false,
+            hasLoadError = false,
+            onNoop = { events.add("noop") },
+            onReplaceFragment = { hash -> events.add("replace:$hash") },
+            onLoadRequest = { url -> events.add("load:$url") },
+        )
+        assertEquals(BrowserLoadUrlAction.LoadRequest, differentPath)
+
+        assertEquals(
+            listOf(
+                "noop",
+                "replace:#/pane/pane-b?theme=dark&tabs=1",
+                "noop",
+                "replace:#/pane/pane-b?theme=dark&tabs=2",
+                "load:$paneB",
+                "load:$otherPath",
+            ),
+            events,
+        )
+
+        // Verify generated JS uses safe JSON-quoted arguments and window.location.replace(hash).
+        val script = TunnBrowserWebView.buildReplaceFragmentScript(
+            targetUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a\"quote'test",
+            hash = "#/pane/a\"quote'test",
+        )
+        assertTrue(script.contains("window.location.replace(hash);"))
+        assertTrue(script.contains("window.location.origin !== target.origin"))
+        assertTrue(script.contains("\\\"quote'test"))
+    }
 }

@@ -486,6 +486,97 @@ class TunnBrowserPoliciesTest {
     }
 
     @Test
+    fun classifyLoadUrlMatchesIosNoopReplaceFragmentAndFullLoadRules() {
+        val paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark&tabs=1"
+        val paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark&tabs=1"
+        val paneBTabs2 = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark&tabs=2"
+        val paneC = "http://workstation-a.tunn:7318/?embed=1#/pane/c?theme=dark&tabs=1"
+
+        // Same URL & normalized-same URL -> Noop.
+        assertEquals(
+            BrowserLoadUrlAction.Noop,
+            TunnBrowserPolicies.classifyLoadUrl(targetUrl = paneA, committedUrl = paneA),
+        )
+        assertEquals(
+            BrowserLoadUrlAction.Noop,
+            TunnBrowserPolicies.classifyLoadUrl(
+                targetUrl = "HTTP://Workstation-A.tunn:80#pane-a",
+                committedUrl = "http://workstation-a.tunn/#pane-a",
+            ),
+        )
+        // Duplicate matching pending fragment target -> Noop.
+        assertEquals(
+            BrowserLoadUrlAction.Noop,
+            TunnBrowserPolicies.classifyLoadUrl(
+                targetUrl = paneB,
+                committedUrl = paneA,
+                pendingFragmentTargetUrl = paneB,
+            ),
+        )
+        // Same-document `#` fragment changes (pane switch + `&tabs=N`) -> ReplaceFragment.
+        assertEquals(
+            BrowserLoadUrlAction.ReplaceFragment("#/pane/b?theme=dark&tabs=1"),
+            TunnBrowserPolicies.classifyLoadUrl(targetUrl = paneB, committedUrl = paneA),
+        )
+        assertEquals(
+            BrowserLoadUrlAction.ReplaceFragment("#/pane/b?theme=dark&tabs=2"),
+            TunnBrowserPolicies.classifyLoadUrl(targetUrl = paneBTabs2, committedUrl = paneB),
+        )
+        // Rapid A -> B -> C and A -> B -> A while B is pending -> ReplaceFragment.
+        assertEquals(
+            BrowserLoadUrlAction.ReplaceFragment("#/pane/c?theme=dark&tabs=1"),
+            TunnBrowserPolicies.classifyLoadUrl(
+                targetUrl = paneC,
+                committedUrl = paneA,
+                pendingFragmentTargetUrl = paneB,
+            ),
+        )
+        assertEquals(
+            BrowserLoadUrlAction.ReplaceFragment("#/pane/a?theme=dark&tabs=1"),
+            TunnBrowserPolicies.classifyLoadUrl(
+                targetUrl = paneA,
+                committedUrl = paneA,
+                pendingFragmentTargetUrl = paneB,
+            ),
+        )
+        // Uncommitted, load error (Retry), in-flight nav, stripping fragment, or different base -> LoadRequest.
+        assertEquals(
+            BrowserLoadUrlAction.LoadRequest,
+            TunnBrowserPolicies.classifyLoadUrl(targetUrl = paneB, committedUrl = null),
+        )
+        assertEquals(
+            BrowserLoadUrlAction.LoadRequest,
+            TunnBrowserPolicies.classifyLoadUrl(
+                targetUrl = paneA,
+                committedUrl = paneA,
+                hasLoadError = true,
+            ),
+        )
+        assertEquals(
+            BrowserLoadUrlAction.LoadRequest,
+            TunnBrowserPolicies.classifyLoadUrl(
+                targetUrl = paneA,
+                committedUrl = paneA,
+                hasInFlightNavigation = true,
+            ),
+        )
+        assertEquals(
+            BrowserLoadUrlAction.LoadRequest,
+            TunnBrowserPolicies.classifyLoadUrl(
+                targetUrl = "http://workstation-a.tunn:7318/?embed=1",
+                committedUrl = paneA,
+            ),
+        )
+        assertEquals(
+            BrowserLoadUrlAction.LoadRequest,
+            TunnBrowserPolicies.classifyLoadUrl(
+                targetUrl = "http://workstation-a.tunn:7318/other?embed=1#/pane/b",
+                committedUrl = paneA,
+            ),
+        )
+    }
+
+    @Test
     fun dialogTitleForHostFallsBackToPage() {
         assertEquals("localhost", TunnBrowserPolicies.dialogTitleForHost("localhost"))
         assertEquals("Page", TunnBrowserPolicies.dialogTitleForHost(""))
