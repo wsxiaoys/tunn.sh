@@ -145,18 +145,6 @@ class TerminalHeader extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (onToggleAgentWeb != null)
-                  _HeaderButton(
-                    key: TerminalHeader.agentWebToggleKey,
-                    tooltip: agentWebActive ? 'Terminal view' : 'Chat view',
-                    icon: agentWebActive
-                        ? Icons.forum_rounded
-                        : Icons.forum_outlined,
-                    color: agentWebActive
-                        ? palette.accentFor(brightness)
-                        : foreground,
-                    onPressed: onToggleAgentWeb,
-                  ),
                 if (agentWebActive) ...[
                   if (onReloadAgentWeb != null)
                     _HeaderButton(
@@ -191,6 +179,21 @@ class TerminalHeader extends StatelessWidget {
                       onPressed: onToggleKeyboardCompose,
                     ),
                 ],
+                // Anchor the Chat toggle immediately before Files so switching
+                // between Terminal ([Fit] [Input]) and Chat ([Reload]) causes
+                // 0px horizontal shift under the user's thumb.
+                if (onToggleAgentWeb != null)
+                  _HeaderButton(
+                    key: TerminalHeader.agentWebToggleKey,
+                    tooltip: agentWebActive ? 'Terminal view' : 'Chat view',
+                    icon: agentWebActive
+                        ? Icons.forum_rounded
+                        : Icons.forum_outlined,
+                    color: agentWebActive
+                        ? palette.accentFor(brightness)
+                        : foreground,
+                    onPressed: onToggleAgentWeb,
+                  ),
                 if (onOpenFiles != null)
                   _HeaderButton(
                     tooltip: 'Files',
