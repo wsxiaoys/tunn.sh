@@ -141,8 +141,8 @@ class TerminalHeader extends StatelessWidget {
                     key: TerminalHeader.agentWebToggleKey,
                     tooltip: agentWebActive ? 'Terminal view' : 'Web view',
                     icon: agentWebActive
-                        ? Icons.chat_bubble_rounded
-                        : Icons.chat_bubble_outline_rounded,
+                        ? Icons.forum_rounded
+                        : Icons.forum_outlined,
                     color: agentWebActive
                         ? palette.accentFor(brightness)
                         : foreground,

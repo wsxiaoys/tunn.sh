@@ -192,6 +192,92 @@ void main() {
     );
 
     testWidgets(
+      'renders Icons.forum_outlined when inactive and Icons.forum_rounded when active on TerminalHeader',
+      (tester) async {
+        final controller = await connectTerminalController(
+          waitInitialPoll: false,
+        );
+        const palette = AppPalette.tunn;
+        const brightness = Brightness.dark;
+        final toggleFinder = find.byKey(TerminalHeader.agentWebToggleKey);
+
+        Future<void> pumpHeader({required bool active}) {
+          return pumpTerminalApp(
+            tester,
+            TerminalHeader(
+              session: controller,
+              palette: palette,
+              brightness: brightness,
+              onBack: () {},
+              agentWebActive: active,
+              onToggleAgentWeb: () {},
+            ),
+            viewportSize: const Size(390, 844),
+            theme: AppTheme.build(brightness: brightness, palette: palette),
+          );
+        }
+
+        await pumpHeader(active: false);
+        expect(toggleFinder, findsOneWidget);
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.forum_outlined),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.forum_rounded),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.chat_bubble_outline_rounded),
+          ),
+          findsNothing,
+        );
+        final inactiveButton = tester.widget<IconButton>(
+          find.descendant(of: toggleFinder, matching: find.byType(IconButton)),
+        );
+        expect(inactiveButton.tooltip, 'Web view');
+        expect(inactiveButton.color, palette.foregroundFor(brightness));
+
+        await pumpHeader(active: true);
+        expect(toggleFinder, findsOneWidget);
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.forum_rounded),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.forum_outlined),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.chat_bubble_rounded),
+          ),
+          findsNothing,
+        );
+        final activeButton = tester.widget<IconButton>(
+          find.descendant(of: toggleFinder, matching: find.byType(IconButton)),
+        );
+        expect(activeButton.tooltip, 'Terminal view');
+        expect(activeButton.color, palette.accentFor(brightness));
+      },
+    );
+
+    testWidgets(
       'toggles Standalone Agent WebView ON/OFF, preserves WebView state, drags pill, and runs quick actions',
       (tester) async {
         addTearDown(installNoopWakelock());
@@ -259,6 +345,20 @@ void main() {
         // Toggle button is visible and header height is identical (<= 60px).
         final toggleFinder = find.byKey(TerminalHeader.agentWebToggleKey);
         expect(toggleFinder, findsOneWidget);
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.forum_outlined),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.forum_rounded),
+          ),
+          findsNothing,
+        );
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
 
         // 1-tap toggle ON enters chromeless Standalone Agent WebView.
@@ -266,6 +366,20 @@ void main() {
         await tester.pump();
 
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.forum_rounded),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.forum_outlined),
+          ),
+          findsNothing,
+        );
         expect(
           find.byKey(const Key('mock_standalone_web_surface')),
           findsOneWidget,
@@ -294,6 +408,20 @@ void main() {
         await tester.pump();
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
         expect(find.byKey(TerminalHeader.agentWebToggleKey), findsOneWidget);
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.forum_outlined),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: toggleFinder,
+            matching: find.byIcon(Icons.forum_rounded),
+          ),
+          findsNothing,
+        );
 
         // Re-toggling ON reuses the mounted WebView instance (no full reload).
         await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
