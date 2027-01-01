@@ -67,6 +67,8 @@ void main() {
     bool openDeadTerminal = false,
     Future<String> Function(List<String> events, String addr)?
     socksResetInvoker,
+    Future<String> Function(List<String> events, String addr)?
+    socksResumeInvoker,
     Future<void> Function(List<String> events)? resetRelay,
     TunnDialBackend? dialLibrary,
     TunnSshBackend? sshLibrary,
@@ -105,10 +107,15 @@ void main() {
     }
 
     TunnSocksProxy? socksProxy;
-    if (socksResetInvoker != null) {
+    if (socksResetInvoker != null || socksResumeInvoker != null) {
       socksProxy = TunnSocksProxy(
         FakeSocksBackend(),
-        resetInvoker: (addr) => socksResetInvoker(events, addr),
+        resetInvoker: socksResetInvoker == null
+            ? null
+            : (addr) => socksResetInvoker(events, addr),
+        resumeInvoker: socksResumeInvoker == null
+            ? null
+            : (addr) => socksResumeInvoker(events, addr),
       )..start(relay: 'tunn.sh', keyPem: 'KEY');
     }
 
@@ -151,13 +158,17 @@ void main() {
   }
 
   testWidgets(
-    'transient inactive -> resumed does NOT reset relay/socks or restart RoomWatch',
+    'transient inactive -> resumed does NOT reset/resume relay/socks or restart RoomWatch',
     (tester) async {
       final h = await pumpTunnApp(
         tester,
         openDeadTerminal: true,
         socksResetInvoker: (events, _) async {
           events.add('socks_reset');
+          return '{"ok":true}';
+        },
+        socksResumeInvoker: (events, _) async {
+          events.add('socks_resume');
           return '{"ok":true}';
         },
         resetRelay: (events) async => events.add('relay_reset'),
@@ -186,17 +197,21 @@ void main() {
   );
 
   testWidgets(
-    'paused/hidden -> resumed awaits relay reset BEFORE Phase 2 while SOCKS reset runs in background',
+    'paused/hidden -> resumed awaits relay reset BEFORE Phase 2 while SOCKS resume runs in background',
     (tester) async {
       var relayResetGate = Completer<void>();
-      var socksResetGate = Completer<String>();
+      var socksResumeGate = Completer<String>();
       final h = await pumpTunnApp(
         tester,
         openDeadTerminal: true,
         socksResetInvoker: (events, _) async {
           events.add('socks_reset_start');
-          final reply = await socksResetGate.future;
-          events.add('socks_reset_done');
+          return '{"ok":true}';
+        },
+        socksResumeInvoker: (events, _) async {
+          events.add('socks_resume_start');
+          final reply = await socksResumeGate.future;
+          events.add('socks_resume_done');
           return reply;
         },
         resetRelay: (events) async {
@@ -217,14 +232,19 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
 
-      // Phase 2 MUST NOT start while relay reset is pending.
-      expect(h.events, containsAll(['relay_reset_start', 'socks_reset_start']));
+      // Phase 2 MUST NOT start while relay reset is pending, and background
+      // resume must invoke soft SOCKS resume (not hard reset).
+      expect(
+        h.events,
+        containsAll(['relay_reset_start', 'socks_resume_start']),
+      );
+      expect(h.events, isNot(contains('socks_reset_start')));
       expect(h.events, isNot(contains('room_refresh')));
       expect(h.events, isNot(contains('terminal_reconnect')));
       expect(h.events, isNot(contains('room_watch_start')));
       expect(h.watchSource.handles, hasLength(1));
 
-      // Completing relay reset unblocks Phase 2 even while SOCKS reset is pending.
+      // Completing relay reset unblocks Phase 2 even while SOCKS resume is pending.
       relayResetGate.complete();
       await pumpUntilCondition(
         tester,
@@ -247,23 +267,24 @@ void main() {
           'room_watch_start',
         ]),
       );
-      expect(h.events, isNot(contains('socks_reset_done')));
+      expect(h.events, isNot(contains('socks_resume_done')));
+      expect(h.events, isNot(contains('socks_reset_start')));
       expect(h.roomClient.fetchCount, 2);
       expect(h.terminalRepo!.connectCount, 2);
       expect(h.watchSource.handles, hasLength(2));
       expect(h.watchSource.handles[1].stopCount, 0);
 
-      socksResetGate.complete('{"ok":true}');
+      socksResumeGate.complete('{"ok":true}');
       await pumpUntilCondition(
         tester,
-        () => h.events.contains('socks_reset_done'),
+        () => h.events.contains('socks_resume_done'),
         checkFirst: true,
         pollInterval: Duration.zero,
-        reason: 'background SOCKS reset completion',
+        reason: 'background SOCKS resume completion',
       );
 
       final relayDoneIdx = h.events.indexOf('relay_reset_done');
-      final socksDoneIdx = h.events.indexOf('socks_reset_done');
+      final socksDoneIdx = h.events.indexOf('socks_resume_done');
       for (final phase2 in [
         'room_refresh',
         'terminal_reconnect',
@@ -277,7 +298,7 @@ void main() {
       // 2. hidden -> resumed also triggers Phase 1 -> Phase 2 cleanly.
       h.events.clear();
       relayResetGate = Completer<void>()..complete();
-      socksResetGate = Completer<String>()..complete('{"ok":true}');
+      socksResumeGate = Completer<String>()..complete('{"ok":true}');
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
       await tester.pump();
@@ -362,11 +383,11 @@ void main() {
   );
 
   testWidgets(
-    'reset errors are non-fatal and still proceed to refresh, reconnect, and RoomWatch',
+    'reset/resume errors are non-fatal and still proceed to refresh, reconnect, and RoomWatch',
     (tester) async {
       final h = await pumpTunnApp(
         tester,
-        socksResetInvoker: (_, _) async => '{"error":"reset failed"}',
+        socksResumeInvoker: (_, _) async => '{"error":"resume failed"}',
         resetRelay: (_) async => throw StateError('relay reset failed'),
       );
       h.events.clear();

@@ -182,7 +182,7 @@ void main() {
   });
 
   testWidgets(
-    'foreground resume resets the proxy pool, ignores transient inactive -> resumed, and re-points workspace on rebound port',
+    'foreground resume probes/resumes the proxy pool, ignores transient inactive -> resumed, and re-points workspace on rebound port',
     (tester) async {
       final controller = await readyController();
 
@@ -191,22 +191,25 @@ void main() {
       await openBrowser(tester);
       expect(proxy.isRunning, isTrue);
 
-      // Transient inactive -> resumed (e.g. Control Center) does not reset.
+      // Transient inactive -> resumed (e.g. Control Center) does not resume/reset.
       await sendLifecycle(tester, 'AppLifecycleState.inactive');
       await sendLifecycle(tester, 'AppLifecycleState.resumed');
+      expect(backend.resumes, isEmpty);
       expect(backend.resets, isEmpty);
       expect(proxy.endpoint!.addr, '127.0.0.1:54321');
 
-      // Full background -> foreground resets the pool keeping the same listener.
+      // Full background -> foreground probes/resumes the pool keeping the same listener.
       await resume(tester);
-      expect(backend.resets, ['127.0.0.1:54321']);
+      expect(backend.resumes, ['127.0.0.1:54321']);
+      expect(backend.resets, isEmpty);
       expect(proxy.endpoint!.addr, '127.0.0.1:54321');
 
-      // When iOS reclaims the loopback socket and reset reports a fresh port,
+      // When iOS reclaims the loopback socket and resume reports a fresh port,
       // the workspace is re-pointed.
-      backend.resetReply = '{"ok":true,"addr":"127.0.0.1:60000"}';
+      backend.resumeReply = '{"ok":true,"addr":"127.0.0.1:60000"}';
       await resume(tester);
-      expect(backend.resets, ['127.0.0.1:54321', '127.0.0.1:54321']);
+      expect(backend.resumes, ['127.0.0.1:54321', '127.0.0.1:54321']);
+      expect(backend.resets, isEmpty);
       expect(proxy.endpoint!.addr, '127.0.0.1:60000');
       final page = tester.widget<BrowserPage>(find.byType(BrowserPage));
       expect(page.workspace.endpoint!.addr, '127.0.0.1:60000');
