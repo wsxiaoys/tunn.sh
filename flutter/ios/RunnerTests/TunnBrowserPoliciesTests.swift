@@ -461,6 +461,36 @@ final class TunnBrowserPoliciesTests: XCTestCase {
     XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb(Int64(0x1_0000_0000)))
   }
 
+  func testParseAllowsBackForwardNavigationGesturesDefaultsTrueAndRejectsNonBooleans() {
+    XCTAssertTrue(BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(nil))
+    XCTAssertTrue(BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(NSNull()))
+    XCTAssertTrue(BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(true))
+    XCTAssertTrue(
+      BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(NSNumber(value: true))
+    )
+    XCTAssertFalse(BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(false))
+    XCTAssertFalse(
+      BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(NSNumber(value: false))
+    )
+
+    // Non-boolean values (including numeric NSNumbers 0/1 and strings) safely default to true.
+    XCTAssertTrue(BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(0))
+    XCTAssertTrue(BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(1))
+    XCTAssertTrue(
+      BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(NSNumber(value: 0))
+    )
+    XCTAssertTrue(
+      BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(NSNumber(value: 1))
+    )
+    XCTAssertTrue(BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(0.0))
+    XCTAssertTrue(BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures("false"))
+    XCTAssertTrue(BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures("0"))
+    XCTAssertTrue(
+      BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(["allows": false])
+    )
+    XCTAssertTrue(BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures([false]))
+  }
+
   func testHashFragmentExtractsPercentEncodedFragmentWithLeadingHash() {
     XCTAssertEqual(
       BrowserNavigationPolicy.hashFragment(

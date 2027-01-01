@@ -241,6 +241,7 @@ void main() {
         );
         expect(view.tabId, 'terminal-chat:node-1');
         expect(view.hideInputAccessoryView, isTrue);
+        expect(view.allowsBackForwardNavigationGestures, isFalse);
         expect(pool.isVisible('terminal-chat:node-1'), isTrue);
         expect(created, hasLength(1));
         expect(created.single.isDisposed, isFalse);
@@ -1928,6 +1929,7 @@ void main() {
         expect(secondView.initialUrl, contains('#/pane/pane-b'));
         expect(secondView.tabId, 'terminal-chat:tunn.room.node.workstation-a');
         expect(secondView.hideInputAccessoryView, isTrue);
+        expect(secondView.allowsBackForwardNavigationGestures, isFalse);
         expect(
           secondView.backgroundColor,
           themeController.palette.canvasFor(Brightness.light),
