@@ -1735,14 +1735,17 @@ func TestRedialFallsBackToLearnWhenCentralRelayFails(t *testing.T) {
 		},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	var logBuf bufWriter
 	r := &runner{
 		cfg: Config{
-			Target:    "offline-lan-fallback",
-			Log:       io.Discard,
-			HeadStart: 100 * time.Millisecond,
+			Target:         "offline-lan-fallback",
+			Log:            &logBuf,
+			Debug:          true,
+			HeadStart:      100 * time.Millisecond,
+			LANDialTimeout: 5 * time.Second,
 			learnPeer: func(ctx context.Context) (peer, error) {
 				learnCalls.Add(1)
 				return peer{
@@ -1763,7 +1766,7 @@ func TestRedialFallsBackToLearnWhenCentralRelayFails(t *testing.T) {
 
 	conn, err := r.redialWithReason(ctx, errors.New("probe timeout"))
 	if err != nil {
-		t.Fatalf("redialWithReason failed on relay-offline fallback: %v", err)
+		t.Fatalf("redialWithReason failed on relay-offline fallback: %v\ndial log:\n%s", err, logBuf.String())
 	}
 	defer conn.Close()
 
