@@ -168,7 +168,7 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 			return nil
 		},
 		Config: func() node.Config {
-			return nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
+			return nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, 0)
 		},
 		WaitReady: func(res node.InstallResult) error {
 			if err := appDeps.WaitUpReady(addr, upReadyTimeout); err != nil {

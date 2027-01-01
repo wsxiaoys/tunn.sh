@@ -1778,7 +1778,6 @@ func TestUnifiedDaemonBackfillsPreUnifiedNodePrefs(t *testing.T) {
 			ShellOverride:      "hc attach",
 			ShellSet:           true,
 			DirectPortOverride: 44123,
-			DirectPortSet:      true,
 		}, func(ctx context.Context, cfg node.Config) error {
 			p, _ := prefs.Load(env.DataDir())
 			select {
@@ -1814,8 +1813,13 @@ func TestUnifiedDaemonBackfillsPreUnifiedNodePrefs(t *testing.T) {
 		if gotCfg.Shell != "hc attach" || gotCfg.DirectPort != 44123 {
 			t.Fatalf("node.Config = {Shell:%q DirectPort:%d}, want hc attach / 44123", gotCfg.Shell, gotCfg.DirectPort)
 		}
-		if !gotPrefs.Node.Enabled || gotPrefs.Node.Shell != "hc attach" || gotPrefs.Node.DirectPort != 44123 {
-			t.Fatalf("backfilled prefs.Node = %+v, want Enabled=true Shell=%q DirectPort=44123", gotPrefs.Node, "hc attach")
+		if !gotPrefs.Node.Enabled || gotPrefs.Node.Shell != "hc attach" {
+			t.Fatalf("backfilled prefs.Node = %+v, want Enabled=true Shell=%q", gotPrefs.Node, "hc attach")
+		}
+		if rawPrefs, err := os.ReadFile(prefs.Path(env.DataDir())); err != nil {
+			t.Fatalf("read prefs.json: %v", err)
+		} else if strings.Contains(string(rawPrefs), "direct_port") {
+			t.Fatalf("backfill must not persist direct_port in prefs.json:\n%s", string(rawPrefs))
 		}
 		if !gotPrefs.Node.PeerRelay || !gotPrefs.Node.MDNS || !gotPrefs.SSHConfig || !gotPrefs.Skill || !gotPrefs.AutoUpdate {
 			t.Fatalf("backfill clobbered existing/default prefs: %+v", gotPrefs)
@@ -2328,11 +2332,12 @@ func TestUnifiedDaemonExplicitlyEmptiedPrefsExitsZeroWithoutBackfill(t *testing.
 
 // TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv verifies that once
 // prefs.json is daemon-managed or has active subsystems, a unified daemon boot
-// treats prefs.json as the single source of truth over stale OS service unit
-// argv/env (including clearing Shell back to login shell, DirectPort back to 0,
-// and Relay back to default), while legacy pre-unified installs still backfill
-// TUNN_DIRECT_PORT / TUNN_SHELL env vars and foreground modes keep CLI flag
-// precedence.
+// treats prefs.json as the single source of truth for user preferences (relay,
+// shell, peer_relay, mdns — including clearing Shell back to login shell and
+// Relay back to default), while direct_port is strictly a runtime CLI/env
+// setting (--direct-port > TUNN_DIRECT_PORT > 0), legacy pre-unified installs
+// still backfill TUNN_SHELL without persisting direct_port, and foreground
+// modes keep CLI flag precedence.
 func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
 	staleUnitCfg := daemonSupervisorConfig{
 		Mode:               daemonModeUnified,
@@ -2345,7 +2350,6 @@ func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
 		MDNSOverride:       false,
 		MDNSSet:            true,
 		DirectPortOverride: 31234,
-		DirectPortSet:      true,
 	}
 
 	t.Run("daemon_managed_prefs_win_over_stale_unit_argv_including_zero_values", func(t *testing.T) {
@@ -2357,7 +2361,6 @@ func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
 		p.Node.Shell = ""       // cleared back to login shell
 		p.Node.PeerRelay = true // re-enabled over stale --peer-relay=false
 		p.Node.MDNS = true      // re-enabled over stale --mdns=false
-		p.Node.DirectPort = 0   // cleared back to random port
 		saveTestPrefs(t, p)
 
 		gotCfgCh := make(chan node.Config, 1)
@@ -2392,8 +2395,8 @@ func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
 		if gotCfg.NoMDNS {
 			t.Fatal("cfg.NoMDNS = true, want false (from prefs.Node.MDNS=true)")
 		}
-		if gotCfg.DirectPort != 0 {
-			t.Fatalf("cfg.DirectPort = %d, want 0 (random)", gotCfg.DirectPort)
+		if gotCfg.DirectPort != 31234 {
+			t.Fatalf("cfg.DirectPort = %d, want 31234 (from runtime DirectPortOverride)", gotCfg.DirectPort)
 		}
 
 		dc := newDaemonClient(sockPath)
@@ -2449,7 +2452,6 @@ func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
 		p.Node.Shell = "zsh"
 		p.Node.PeerRelay = true
 		p.Node.MDNS = true
-		p.Node.DirectPort = 0
 		saveTestPrefs(t, p)
 
 		gotCfgCh := make(chan node.Config, 1)
@@ -2472,8 +2474,8 @@ func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("RunNode was not called")
 		}
-		if gotCfg.Server != "active-sub.relay:2222" || gotCfg.Shell != "zsh" || gotCfg.NoRelay || gotCfg.NoMDNS || gotCfg.DirectPort != 0 {
-			t.Fatalf("pre-DaemonManaged active prefs overridden by stale unit: %+v", gotCfg)
+		if gotCfg.Server != "active-sub.relay:2222" || gotCfg.Shell != "zsh" || gotCfg.NoRelay || gotCfg.NoMDNS || gotCfg.DirectPort != 31234 {
+			t.Fatalf("pre-DaemonManaged active prefs unexpected cfg: %+v", gotCfg)
 		}
 		dc := newDaemonClient(sockPath)
 		if rep := fetchDaemonStatus(t, dc); rep.DaemonStatus.Relay != "active-sub.relay:2222" {
@@ -2481,7 +2483,7 @@ func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy_pre_unified_backfills_env_direct_port_and_shell", func(t *testing.T) {
+	t.Run("legacy_pre_unified_backfills_env_shell_and_keeps_runtime_direct_port", func(t *testing.T) {
 		statusEnv(t)
 		prefsFile := prefs.Path(env.DataDir())
 		if err := os.MkdirAll(filepath.Dir(prefsFile), 0o755); err != nil {
@@ -2498,8 +2500,7 @@ func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
 			RelaySet:           true,
 			ShellOverride:      "fish",
 			ShellSet:           false, // from TUNN_SHELL env var
-			DirectPortOverride: 31234,
-			DirectPortSet:      false, // from TUNN_DIRECT_PORT env var
+			DirectPortOverride: 31234, // from TUNN_DIRECT_PORT env var
 		}, func(ctx context.Context, cfg node.Config) error {
 			select {
 			case gotCfgCh <- cfg:
@@ -2526,8 +2527,193 @@ func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !saved.DaemonManaged || !saved.Node.Enabled || saved.Relay != "legacy.relay:2222" || saved.Node.Shell != "fish" || saved.Node.DirectPort != 31234 {
-			t.Fatalf("backfilled prefs = %+v, want DaemonManaged=true Node.Enabled=true Relay=legacy.relay:2222 Shell=fish DirectPort=31234", saved)
+		if !saved.DaemonManaged || !saved.Node.Enabled || saved.Relay != "legacy.relay:2222" || saved.Node.Shell != "fish" {
+			t.Fatalf("backfilled prefs = %+v, want DaemonManaged=true Node.Enabled=true Relay=legacy.relay:2222 Shell=fish", saved)
+		}
+		rawPrefs, err := os.ReadFile(prefsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(rawPrefs), "direct_port") {
+			t.Fatalf("backfill must not write direct_port to prefs.json:\n%s", string(rawPrefs))
+		}
+	})
+
+	t.Run("authoritative_prefs_uses_runtime_direct_port_on_start_and_reload", func(t *testing.T) {
+		statusEnv(t)
+		p := prefs.Default()
+		p.DaemonManaged = true
+		p.Relay = "prefs.relay:2222"
+		p.Node.Enabled = true
+		p.Node.Shell = "zsh"
+		p.Node.PeerRelay = true
+		p.Node.MDNS = false
+		p.Device.Enabled = true // keep daemon alive across node stop/start too
+		saveTestPrefs(t, p)
+
+		gotCfgCh := make(chan node.Config, 4)
+		_, sockPath, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+			Mode:               daemonModeUnified,
+			RelayOverride:      "stale-unit.relay:2222",
+			RelaySet:           true,
+			ShellOverride:      "tmux",
+			ShellSet:           true,
+			PeerRelayOverride:  false,
+			PeerRelaySet:       true,
+			MDNSOverride:       true,
+			MDNSSet:            true,
+			DirectPortOverride: 41641, // e.g. from TUNN_DIRECT_PORT env var
+		}, func(ctx context.Context, cfg node.Config) error {
+			gotCfgCh <- cfg
+			<-ctx.Done()
+			return nil
+		})
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		// Initial start: runtime DirectPort applies while user prefs stay authoritative.
+		var firstCfg node.Config
+		select {
+		case firstCfg = <-gotCfgCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("initial RunNode was not called")
+		}
+		if firstCfg.DirectPort != 41641 {
+			t.Fatalf("initial cfg.DirectPort = %d, want 41641", firstCfg.DirectPort)
+		}
+		if firstCfg.Server != "prefs.relay:2222" || firstCfg.Shell != "zsh" || firstCfg.NoRelay || !firstCfg.NoMDNS {
+			t.Fatalf("initial cfg user prefs mismatch: %+v", firstCfg)
+		}
+
+		// Live reloadNode() (`applyOverrides == false`): must preserve DirectPort=41641
+		// and pick up updated prefs.json fields.
+		if _, err := prefs.Update(env.DataDir(), func(cur *prefs.Prefs) error {
+			cur.Node.PeerRelay = false
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		dc := newDaemonClient(sockPath)
+		if err := dc.nodeReload(context.Background()); err != nil {
+			t.Fatalf("nodeReload: %v", err)
+		}
+		var reloadedCfg node.Config
+		select {
+		case reloadedCfg = <-gotCfgCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("reloaded RunNode was not called")
+		}
+		if reloadedCfg.DirectPort != 41641 {
+			t.Fatalf("reloaded cfg.DirectPort = %d, want 41641", reloadedCfg.DirectPort)
+		}
+		if !reloadedCfg.NoRelay || !reloadedCfg.NoMDNS || reloadedCfg.Server != "prefs.relay:2222" || reloadedCfg.Shell != "zsh" {
+			t.Fatalf("reloaded cfg user prefs mismatch: %+v", reloadedCfg)
+		}
+
+		// Stop and restart via POST /v1/node/start (`applyOverrides == false`):
+		// must still preserve DirectPort=41641.
+		if _, err := dc.nodeStop(context.Background()); err != nil {
+			t.Fatalf("nodeStop: %v", err)
+		}
+		if err := dc.nodeStart(context.Background()); err != nil {
+			t.Fatalf("nodeStart: %v", err)
+		}
+		var restartedCfg node.Config
+		select {
+		case restartedCfg = <-gotCfgCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("restarted RunNode was not called")
+		}
+		if restartedCfg.DirectPort != 41641 {
+			t.Fatalf("restarted cfg.DirectPort = %d, want 41641", restartedCfg.DirectPort)
+		}
+	})
+
+	t.Run("authoritative_prefs_ignores_legacy_direct_port_when_env_unset", func(t *testing.T) {
+		statusEnv(t)
+		prefsFile := prefs.Path(env.DataDir())
+		if err := os.MkdirAll(filepath.Dir(prefsFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		legacyAuthoritative := `{
+  "daemon_managed": true,
+  "relay": "prefs.relay:2222",
+  "node": {
+    "enabled": true,
+    "shell": "zsh",
+    "peer_relay": true,
+    "mdns": true,
+    "direct_port": 41641
+  }
+}
+`
+		if err := os.WriteFile(prefsFile, []byte(legacyAuthoritative), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		gotCfgCh := make(chan node.Config, 1)
+		_, _, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+			Mode:               daemonModeUnified,
+			DirectPortOverride: 0, // TUNN_DIRECT_PORT unset
+		}, func(ctx context.Context, cfg node.Config) error {
+			select {
+			case gotCfgCh <- cfg:
+			default:
+			}
+			<-ctx.Done()
+			return nil
+		})
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		var gotCfg node.Config
+		select {
+		case gotCfg = <-gotCfgCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("RunNode was not called")
+		}
+		if gotCfg.DirectPort != 0 {
+			t.Fatalf("cfg.DirectPort = %d, want 0 (legacy prefs.json direct_port must be ignored)", gotCfg.DirectPort)
+		}
+		if gotCfg.Server != "prefs.relay:2222" || gotCfg.Shell != "zsh" || gotCfg.NoRelay || gotCfg.NoMDNS {
+			t.Fatalf("cfg user prefs mismatch: %+v", gotCfg)
+		}
+	})
+
+	t.Run("run_daemon_env_direct_port_applies_with_authoritative_prefs", func(t *testing.T) {
+		statusEnv(t)
+		withAppDeps(t)
+		t.Setenv("TUNN_DIRECT_PORT", "41641")
+
+		p := prefs.Default()
+		p.DaemonManaged = true
+		p.Relay = "prefs.relay:2222"
+		p.Node.Enabled = true
+		p.Node.Shell = "zsh"
+		p.Node.PeerRelay = false
+		p.Node.MDNS = true
+		saveTestPrefs(t, p)
+
+		var gotCfg node.Config
+		appDeps.Daemon.RunNode = func(_ context.Context, cfg node.Config) error {
+			gotCfg = cfg
+			return nil
+		}
+
+		var out, errb strings.Builder
+		code := run([]string{"_daemon", "--no-panel", "--relay", "stale.relay:2222", "--shell", "tmux", "--peer-relay=true", "--mdns=false"}, &out, &errb)
+		if code != 0 {
+			t.Fatalf("run(_daemon) exit = %d, stderr = %q", code, errb.String())
+		}
+		if gotCfg.DirectPort != 41641 {
+			t.Fatalf("cfg.DirectPort = %d, want 41641 (from TUNN_DIRECT_PORT env)", gotCfg.DirectPort)
+		}
+		if gotCfg.Server != "prefs.relay:2222" || gotCfg.Shell != "zsh" || !gotCfg.NoRelay || gotCfg.NoMDNS {
+			t.Fatalf("authoritative prefs overridden by CLI flags: %+v", gotCfg)
 		}
 	})
 
@@ -2542,7 +2728,6 @@ func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
 		p.Node.Shell = "tmux"
 		p.Node.PeerRelay = false
 		p.Node.MDNS = false
-		p.Node.DirectPort = 31234
 		saveTestPrefs(t, p)
 
 		var gotCfg node.Config
@@ -2563,7 +2748,6 @@ func TestUnifiedDaemonPrefsAuthoritativeOverStaleServiceArgv(t *testing.T) {
 			MDNSOverride:       true,
 			MDNSSet:            true,
 			DirectPortOverride: 42000,
-			DirectPortSet:      true,
 			NoPanel:            true,
 			SkipLogFile:        true,
 		}, &errb)

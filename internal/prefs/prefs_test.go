@@ -208,8 +208,8 @@ func TestNodeDeviceRelayDefaultsAndRoundTrip(t *testing.T) {
 	if !def.Node.PeerRelay || !def.Node.MDNS {
 		t.Fatalf("Default().Node = %+v, want PeerRelay=true MDNS=true", def.Node)
 	}
-	if def.Node.Enabled || def.Node.Shell != "" || def.Node.DirectPort != 0 {
-		t.Fatalf("Default().Node = %+v, want zero Enabled/Shell/DirectPort", def.Node)
+	if def.Node.Enabled || def.Node.Shell != "" {
+		t.Fatalf("Default().Node = %+v, want zero Enabled/Shell", def.Node)
 	}
 	if def.Device != (DevicePrefs{}) {
 		t.Fatalf("Default().Device = %+v, want zero", def.Device)
@@ -317,11 +317,10 @@ func TestNodeDeviceRelayDefaultsAndRoundTrip(t *testing.T) {
 			Rewrite: map[string]bool{"*": true},
 		},
 		Node: NodePrefs{
-			Enabled:    true,
-			Shell:      "tmux new -As main",
-			PeerRelay:  false,
-			MDNS:       true,
-			DirectPort: 41641,
+			Enabled:   true,
+			Shell:     "tmux new -As main",
+			PeerRelay: false,
+			MDNS:      true,
 		},
 		Device: DevicePrefs{
 			Enabled: true,
@@ -791,18 +790,19 @@ func TestNodePrefsLegacyFieldsIgnoredAndDropped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "use_host_key") || strings.Contains(string(raw), "no_ssh_identity") || strings.Contains(string(raw), "has_local_device") {
+	if strings.Contains(string(raw), "use_host_key") || strings.Contains(string(raw), "no_ssh_identity") || strings.Contains(string(raw), "has_local_device") || strings.Contains(string(raw), "direct_port") {
 		t.Fatalf("default prefs.json should omit retired fields:\n%s", string(raw))
 	}
 
-	// Legacy prefs.json containing retired use_host_key / cached role fields
-	// loads cleanly and drops those fields on the next Save.
+	// Legacy prefs.json containing retired use_host_key / cached role / direct_port
+	// fields loads cleanly and drops those fields on the next Save.
 	legacyJSON := `{
   "ssh_config": true,
   "node": {
     "enabled": true,
     "peer_relay": true,
     "mdns": true,
+    "direct_port": 41641,
     "use_host_key": true,
     "no_ssh_identity": true,
     "has_local_device": true
@@ -828,7 +828,7 @@ func TestNodePrefsLegacyFieldsIgnoredAndDropped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "use_host_key") || strings.Contains(string(raw), "no_ssh_identity") || strings.Contains(string(raw), "has_local_device") {
+	if strings.Contains(string(raw), "use_host_key") || strings.Contains(string(raw), "no_ssh_identity") || strings.Contains(string(raw), "has_local_device") || strings.Contains(string(raw), "direct_port") {
 		t.Fatalf("Save should drop retired legacy fields:\n%s", string(raw))
 	}
 }

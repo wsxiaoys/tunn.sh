@@ -164,7 +164,7 @@ func migrateLegacyUpOnSync(relay, cacheDir, stateDir string, stderr io.Writer) {
 	if effRelay == "" {
 		effRelay = p.EffectiveRelay()
 	}
-	cfg := nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
+	cfg := nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, 0)
 	cfg.Log = stderr
 	bin := resolveDaemonBinary(cfg.CacheDir, appDeps.GOOS)
 	if _, _, err := ensureDaemon(cfg, bin); err != nil {
