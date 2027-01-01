@@ -5,10 +5,17 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
   /// while a blocked agent owns the quick-reply keypad) the soft keyboard stays
   /// hidden so the terminal is fully visible.
   void _focusTerminalIfDirect() {
-    if (!mounted || _exitingForLastTabClosed || _agentWebActive) {
+    if (!mounted ||
+        _exitingForLastTabClosed ||
+        _agentWebActive ||
+        _holdingChatSwitchCanvas) {
       return;
     }
     final active = widget.workspace.activeSession;
+    if (active != null &&
+        _resolveChatTarget(active).holdCanvasForUnpolledSwitch) {
+      return;
+    }
     if (!_effectiveInputLineMode(active) &&
         !(active?.isActiveTabBlocked ?? false)) {
       _focusNode.requestFocus();

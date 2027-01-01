@@ -1220,6 +1220,42 @@ void main() {
           });
         },
       );
+
+      test(
+        'hasLiveState stays false until first live TermState applies (notifying even for empty plain-shell TermState) and resets on disconnect',
+        () async {
+          final fetchGate = Completer<void>();
+          final aux = ControllableAuxSession(
+            fetchStateGate: fetchGate,
+            state: const TermState(),
+          );
+          final controller = TerminalSessionController(
+            host: buildHost('workstation-a'),
+            repository: FakeTerminalRepository.immediate(aux),
+          );
+          addTearDown(controller.dispose);
+
+          expect(controller.hasLiveState, isFalse);
+
+          await controller.connect();
+          expect(controller.isConnected, isTrue);
+          expect(controller.hasLiveState, isFalse);
+          expect(controller.isCtrlDegraded, isFalse);
+
+          var notifications = 0;
+          controller.addListener(() => notifications += 1);
+
+          fetchGate.complete();
+          await _flush();
+          await _flush();
+
+          expect(controller.hasLiveState, isTrue);
+          expect(notifications, greaterThanOrEqualTo(1));
+
+          await controller.disconnect();
+          expect(controller.hasLiveState, isFalse);
+        },
+      );
     });
   });
 }

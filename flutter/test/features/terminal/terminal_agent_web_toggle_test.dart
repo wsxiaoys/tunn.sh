@@ -4,23 +4,29 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_connection_status.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_agent_web_overlay.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_sheet.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_url_sheet.dart';
 import 'package:vt/vt.dart';
@@ -1457,7 +1463,7 @@ void main() {
     );
 
     testWidgets(
-      'cold connect with terminalChatMode == true starts in TUI while tabs are empty, then auto-activates Chat on first chat-enabled TermState',
+      'cold connect without initialTabId and terminalChatMode == true holds cover without VT focus until first live TermState, then opens Chat directly',
       (tester) async {
         addTearDown(installNoopWakelock());
         final themeController = ThemeController(InMemoryThemePreferences());
@@ -1482,7 +1488,7 @@ void main() {
           ),
         );
 
-        await pumpTerminalPage(
+        final harness = await pumpTerminalPage(
           tester,
           session: session,
           themeController: themeController,
@@ -1498,14 +1504,32 @@ void main() {
           ),
         );
 
-        // Before TermState arrives: starts in TUI with VT focus in Direct mode.
+        // Before TermState arrives: TerminalPane stays covered and VT stays unfocused.
+        expect(harness.controller.isConnected, isTrue);
+        expect(harness.controller.hasLiveState, isFalse);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
         expect(find.byKey(TerminalHeader.agentWebToggleKey), findsNothing);
         expect(_StatefulMockWebSurfaceState.initCount, 0);
+        final excludeFocus = tester.widget<ExcludeFocus>(
+          find
+              .ancestor(
+                of: find.byType(TerminalPane),
+                matching: find.byType(ExcludeFocus),
+              )
+              .first,
+        );
+        expect(excludeFocus.excluding, isTrue);
         final vtView = tester.widget<VtTerminalView>(
           find.byType(VtTerminalView),
         );
-        expect(vtView.focusNode?.hasFocus ?? false, isTrue);
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+
+        // After 180ms grace, calm Connecting indicator appears on the same cover.
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsOneWidget);
+        expect(find.text('Connecting to workstation-a…'), findsOneWidget);
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
 
         // First TermState arrives with chatPort > 0 && activeTab.chat == true.
         await tester.runAsync(() async {
@@ -1515,6 +1539,8 @@ void main() {
         });
         await tester.pump();
 
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsNothing);
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
         expect(find.byIcon(Icons.refresh_rounded), findsNothing);
@@ -1526,6 +1552,468 @@ void main() {
         );
         expect(vtView.focusNode?.hasFocus ?? false, isFalse);
         expect(themeController.terminalChatMode, isTrue);
+      },
+    );
+
+    testWidgets(
+      'cold connect to chat agent via snapshot tab (chat: false) holds cover across connecting -> connected until live TermState resolves Chat',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final connectGate = Completer<SshTerminalSession>();
+        final fetchGate = Completer<void>();
+        final auxSession = ControllableAuxSession(
+          fetchStateGate: fetchGate,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.callback((_, _, _) => connectGate.future),
+        );
+        addTearDown(workspace.dispose);
+        final controller = workspace.open(
+          buildHost('workstation-a', name: 'workstation-a'),
+          snapshotAgents: const [
+            RoomAgent(
+              tab: 'pane-1',
+              title: 'claude',
+              status: AgentStatus(state: AgentState.working),
+            ),
+          ],
+        );
+        controller.beginTabSwitch('pane-1', title: 'claude');
+        expect(controller.isUsingSnapshotTabs, isTrue);
+        expect(controller.tabs.single.chat, isFalse);
+
+        await pumpTerminalPage(
+          tester,
+          workspace: workspace,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          settleDuration: Duration.zero,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                _StatefulMockWebSurface(request: request),
+          ),
+        );
+
+        // During connecting: covered on themed canvas, switching overlay suppressed, VT unfocused.
+        expect(controller.status, TerminalConnectionStatus.connecting);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        expect(find.byType(TerminalSwitchingOverlay), findsNothing);
+        final vtView = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsOneWidget);
+        expect(find.text('Connecting to claude…'), findsOneWidget);
+
+        // SSH connects while TermState is still in flight; snapshot tab chat==false
+        // must NOT release cover or flash raw TUI.
+        connectGate.complete(auxSession);
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump();
+        auxSession.emitStdout('RAW TUI FRAME');
+        await tester.pump();
+
+        expect(controller.isConnected, isTrue);
+        expect(controller.hasLiveState, isFalse);
+        expect(controller.isUsingSnapshotTabs, isTrue);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsOneWidget);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+
+        // Live TermState arrives -> transitions straight to Chat with zero TUI flash.
+        await tester.runAsync(() async {
+          fetchGate.complete();
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+
+        expect(controller.hasLiveState, isTrue);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_catppuccinDarkPaletteQuery&tabs=1',
+        );
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+      },
+    );
+
+    testWidgets(
+      'cold connect to plain-shell node releases cover and focuses VT immediately on live TermState',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        // Case 1: completely empty plain-shell TermState (chatPort == 0, no muxer/tabs/cwd).
+        final fetchGate = Completer<void>();
+        final session = ControllableAuxSession(
+          fetchStateGate: fetchGate,
+          state: const TermState(),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          settleDuration: Duration.zero,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                _StatefulMockWebSurface(request: request),
+          ),
+        );
+
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        final vtView = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+
+        await tester.runAsync(() async {
+          fetchGate.complete();
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+        await tester.pump();
+
+        expect(harness.controller.hasLiveState, isTrue);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(vtView.focusNode?.hasFocus ?? false, isTrue);
+        expect(themeController.terminalChatMode, isTrue);
+
+        // Case 2: chat-capable node (chatPort > 0), but active tab is a plain shell (chat: false).
+        final fetchGate2 = Completer<void>();
+        final muxerPlainSession = ControllableAuxSession(
+          fetchStateGate: fetchGate2,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [TerminalTab(id: 'zsh-1', title: 'zsh', active: true)],
+          ),
+        );
+        final harness2 = await pumpTerminalPage(
+          tester,
+          session: muxerPlainSession,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          settleDuration: Duration.zero,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                _StatefulMockWebSurface(request: request),
+          ),
+        );
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        final vtView2 = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        expect(vtView2.focusNode?.hasFocus ?? false, isFalse);
+
+        await tester.runAsync(() async {
+          fetchGate2.complete();
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+        await tester.pump();
+
+        expect(harness2.controller.hasLiveState, isTrue);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(vtView2.focusNode?.hasFocus ?? false, isTrue);
+        expect(themeController.terminalChatMode, isTrue);
+      },
+    );
+
+    testWidgets(
+      'cold connect releases cover and focuses VT immediately when ctrl is degraded (aux == null or fetchState fails)',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        // 1. Session without SshSessionAux -> isCtrlDegraded == true right on connect.
+        final noAuxHarness = await pumpTerminalPage(
+          tester,
+          session: FakeTerminalSession(),
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          settleDuration: Duration.zero,
+        );
+        await tester.pump();
+
+        expect(noAuxHarness.controller.isCtrlDegraded, isTrue);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(
+          tester.widget<VtTerminalView>(find.byType(VtTerminalView)).focusNode?.hasFocus ?? false,
+          isTrue,
+        );
+
+        // 2. Aux session whose initial fetchState fails -> releases cover immediately.
+        final failGate = Completer<void>();
+        final failingAux = ControllableAuxSession(
+          fetchStateGate: failGate,
+          failFetchState: true,
+        );
+        final failHarness = await pumpTerminalPage(
+          tester,
+          session: failingAux,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          settleDuration: Duration.zero,
+        );
+
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        final failVt = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        expect(failVt.focusNode?.hasFocus ?? false, isFalse);
+
+        await tester.runAsync(() async {
+          failGate.complete();
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+        await tester.pump();
+
+        expect(failHarness.controller.isCtrlDegraded, isTrue);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(failVt.focusNode?.hasFocus ?? false, isTrue);
+      },
+    );
+
+    testWidgets(
+      'cold connect holds cover across slow SSH connect and releases after bounded 2s timeout when TermState hangs',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final connectGate = Completer<SshTerminalSession>();
+        final hungFetchGate = Completer<void>();
+        final auxSession = ControllableAuxSession(
+          fetchStateGate: hungFetchGate,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [TerminalTab(id: 'pane-1', title: 'claude', chat: true, active: true)],
+          ),
+        );
+        final harness = await pumpTerminalPage(
+          tester,
+          repository: FakeTerminalRepository.callback((_, _, _) => connectGate.future),
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          settleDuration: Duration.zero,
+        );
+
+        // Slow SSH connect (>2.5s): 2s TermState timeout must NOT fire while connecting.
+        await tester.pump(const Duration(milliseconds: 2500));
+        expect(harness.controller.status, TerminalConnectionStatus.connecting);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsOneWidget);
+        final vtView = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+
+        // SSH connects; now the 2s cold-state safety timeout begins.
+        connectGate.complete(auxSession);
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump();
+        expect(harness.controller.isConnected, isTrue);
+        expect(harness.controller.hasLiveState, isFalse);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+
+        // Still held just before 2s.
+        await tester.pump(const Duration(milliseconds: 1900));
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+
+        // At 2s timeout: cover releases cleanly and focuses VT.
+        await tester.pump(const Duration(milliseconds: 150));
+        await tester.pump();
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsNothing);
+        expect(vtView.focusNode?.hasFocus ?? false, isTrue);
+      },
+    );
+
+    testWidgets(
+      'cold connect releases cover immediately on toggling terminalChatMode off, disconnect, or switching sessions',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        // 1. Toggling terminalChatMode OFF while covered releases cover & focuses VT.
+        final hungGate1 = Completer<void>();
+        final aux1 = ControllableAuxSession(fetchStateGate: hungGate1);
+        final harness1 = await pumpTerminalPage(
+          tester,
+          session: aux1,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          settleDuration: Duration.zero,
+        );
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        final vt1 = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        expect(vt1.focusNode?.hasFocus ?? false, isFalse);
+
+        await tester.runAsync(() => themeController.setTerminalChatMode(false));
+        await tester.pump();
+        await tester.pump();
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(vt1.focusNode?.hasFocus ?? false, isTrue);
+
+        // 2. Disconnect while covered releases cover & shows disconnect overlay without focusing VT.
+        await tester.runAsync(() => themeController.setTerminalChatMode(true));
+        await tester.pump();
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+
+        await tester.runAsync(harness1.controller.disconnect);
+        await tester.pump();
+        await tester.pump();
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byType(TerminalDisconnectedOverlay), findsOneWidget);
+        expect(vt1.focusNode?.hasFocus ?? false, isFalse);
+
+        // 3. Switching from a cold covered session to a warm plain-shell session releases cover immediately.
+        final hungGateA = Completer<void>();
+        final coldAuxA = ControllableAuxSession(fetchStateGate: hungGateA);
+        final warmPlainB = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'hc',
+            tabs: [TerminalTab(id: 'zsh-1', title: 'zsh', active: true)],
+          ),
+        );
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.mapped({'node-a': coldAuxA, 'node-b': warmPlainB}),
+        );
+        addTearDown(workspace.dispose);
+        final sessionB = workspace.open(buildHost('node-b', name: 'node-b'));
+        await tester.runAsync(sessionB.connect);
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        expect(sessionB.hasLiveState, isTrue);
+
+        workspace.open(buildHost('node-a', name: 'node-a'));
+        await pumpTerminalPage(
+          tester,
+          workspace: workspace,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          settleDuration: Duration.zero,
+        );
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+
+        workspace.activate(sessionB);
+        await tester.pump();
+        await tester.pump();
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(
+          tester.widget<VtTerminalView>(find.byType(VtTerminalView)).focusNode?.hasFocus ?? false,
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
+      'cold connect with terminalChatMode == false renders TUI immediately with zero cover and focuses VT',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        expect(themeController.terminalChatMode, isFalse);
+
+        final fetchGate = Completer<void>();
+        final session = ControllableAuxSession(
+          fetchStateGate: fetchGate,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [TerminalTab(id: 'pane-1', title: 'claude', chat: true, active: true)],
+          ),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          settleDuration: Duration.zero,
+        );
+
+        expect(harness.controller.isConnected, isTrue);
+        expect(harness.controller.hasLiveState, isFalse);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(
+          tester.widget<VtTerminalView>(find.byType(VtTerminalView)).focusNode?.hasFocus ?? false,
+          isTrue,
+        );
       },
     );
 
