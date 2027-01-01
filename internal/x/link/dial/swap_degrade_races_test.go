@@ -866,11 +866,11 @@ func TestRoamPreemptsInFlightUpgradeSwap(t *testing.T) {
 	reattachRead := make(chan struct{})
 	candClosed := make(chan struct{})
 	var closeOnce sync.Once
-	var acceptCount atomic.Int32
+	var reattachReached atomic.Bool
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", func(c net.Conn) {
 		defer c.Close()
-		if acceptCount.Add(1) > 1 {
+		if reattachReached.Load() {
 			return
 		}
 		var magic [9]byte
@@ -890,6 +890,9 @@ func TestRoamPreemptsInFlightUpgradeSwap(t *testing.T) {
 		if _, err := io.ReadFull(c, reattach[:]); err != nil {
 			return
 		}
+		if !reattachReached.CompareAndSwap(false, true) {
+			return
+		}
 		close(reattachRead)
 		// Stall until client cancels SwapTransportIf and closes the candidate.
 		var drain [1]byte
@@ -898,13 +901,12 @@ func TestRoamPreemptsInFlightUpgradeSwap(t *testing.T) {
 	})
 
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
-	r := newPeerRelayRunner(t, Config{
+	r := newPeerRelayRunner(t, newUpgradeTestConfig(t, Config{
 		Target:           "x",
 		HeadStart:        20 * time.Millisecond,
 		UpgradeDelay:     10 * time.Millisecond,
-		UpgradeWindow:    2 * time.Second,
 		UpgradeCooldown:  5 * time.Second,
-		UpgradeBackoff:   []time.Duration{5 * time.Second},
+		UpgradeBackoff:   []time.Duration{50 * time.Millisecond},
 		DisablePeerRelay: true,
 		learnPeer: func(context.Context) (peer, error) {
 			return peer{
@@ -913,7 +915,7 @@ func TestRoamPreemptsInFlightUpgradeSwap(t *testing.T) {
 				cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 			}, nil
 		},
-	}, tr)
+	}), tr)
 	r.resumeMode = true
 	r.setPathTier(pathRelay)
 	r.setRouteKind("relay")
@@ -927,7 +929,7 @@ func TestRoamPreemptsInFlightUpgradeSwap(t *testing.T) {
 
 	select {
 	case <-reattachRead:
-	case <-time.After(5 * time.Second):
+	case <-time.After(3 * r.cfg.UpgradeWindow):
 		t.Fatal("upgradeLoop did not reach SwapTransportIf REATTACH")
 	}
 
