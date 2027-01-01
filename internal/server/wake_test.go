@@ -3,6 +3,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -167,6 +171,43 @@ type wakeFixture struct {
 	adminKey    string
 	nodeKey     string
 	nodeName    string
+}
+
+type wakeRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f wakeRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// newInMemoryWakeServer builds a socket-free Server backed by an in-memory
+// store, mesh, and custom RoundTripper so wake timing checks can run
+// deterministically inside testing/synctest without real TCP/SSH I/O.
+func newInMemoryWakeServer(t *testing.T, rt wakeRoundTripFunc) (*Server, string, string, string) {
+	t.Helper()
+	s, roomID, _, adminKey := newLocalMeshServer(t)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse("http://wake.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.execSigner = priv
+	s.execClient = &http.Client{Transport: rt}
+	s.execUpstreams = map[string]*ExecUpstream{
+		"now": {URL: u, Caps: map[string]bool{ExecCapOIDC: true, ExecCapTouch: true}},
+	}
+	room, ok, err := s.Mesh.Store.Room(roomID)
+	if err != nil || !ok {
+		t.Fatalf("Room = (%v, %v)", ok, err)
+	}
+	_, nodeKey := mintSigner(t)
+	nd, err := s.Mesh.EnrollNode(room.ID, nodeKey, store.EnrollNodeOptions{
+		ExpectedRev: room.Rev, Name: "sb-a1b2", Restricted: true, Upstream: "now", SuffixOnClash: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, room.ID, adminKey, nd.Name
 }
 
 func newWakeFixture(t *testing.T, handler http.HandlerFunc) *wakeFixture {
@@ -343,18 +384,57 @@ func TestWakeHTTPStatusHandlingAndBounds(t *testing.T) {
 	} {
 		t.Run("non200_"+tc.name, func(t *testing.T) {
 			t.Parallel()
+			// Prove deterministically on synctest's virtual clock that non-200
+			// fails immediately without waiting for wakeTimeout (immune to CI
+			// wall-clock scheduling stalls across SSH/HTTP handshakes).
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				s, roomID, adminKey, nodeName := newInMemoryWakeServer(t, func(*http.Request) (*http.Response, error) {
+					calls.Add(1)
+					return &http.Response{
+						StatusCode: tc.status,
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Header:     make(http.Header),
+					}, nil
+				})
+				s.wakeTimeout = 30 * time.Second
+				start := time.Now()
+				_, _, err := s.openTarget(t.Context(), adminKey, nodeName, proto.StreamSSH)
+				synctest.Wait()
+				if elapsed := time.Since(start); elapsed != 0 {
+					t.Fatalf("non-200 waited %v on virtual clock, should fail immediately", elapsed)
+				}
+				if err == nil || err.Error() != tc.want {
+					t.Fatalf("openTarget(%d) = %v, want %q", tc.status, err, tc.want)
+				}
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("in-memory wake POST count = %d, want 1", got)
+				}
+				room, ok, err := s.Mesh.Store.Room(roomID)
+				if err != nil || !ok {
+					t.Fatalf("Room = (%v, %v)", ok, err)
+				}
+				if _, exists := room.Node(nodeName); !exists {
+					t.Fatalf("node %q unexpectedly pruned on %d", nodeName, tc.status)
+				}
+			})
+
+			// Also verify the real SSH direct-tcpip + httptest upstream path
+			// end-to-end for channel-reject forwarding, single POST, and non-pruning.
+			var calls atomic.Int32
 			f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.body)
 			})
 			f.s.wakeTimeout = 30 * time.Second
-			start := time.Now()
-			_, err := openDirectTCPIP(dialSSH(t, f.addr, f.adminSigner), f.nodeName)
-			if elapsed := time.Since(start); elapsed > 5*time.Second {
-				t.Fatalf("non-200 took %v, should fail immediately", elapsed)
-			}
+			cl := dialSSH(t, f.addr, f.adminSigner)
+			_, err := openDirectTCPIP(cl, f.nodeName)
 			if oc := requireOpenChannelErr(t, err); oc.Message != tc.want {
 				t.Fatalf("reject message = %q, want %q", oc.Message, tc.want)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("upstream POST count = %d, want 1", got)
 			}
 			room, ok, err := f.s.Mesh.Store.Room(f.room.ID)
 			if err != nil || !ok {
