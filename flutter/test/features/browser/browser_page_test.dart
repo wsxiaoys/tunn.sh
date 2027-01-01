@@ -220,16 +220,25 @@ void main() {
     expect(find.byIcon(Icons.star_rounded), findsOneWidget);
     final pinned = browserWorkspace.libraryState.bookmarks.single;
     expect(pinned.iconDataUrl, _onePixelPng);
-    expect(pinned.standalone, isFalse);
+    expect(pinned.standalone, isTrue);
+    // Pinning keeps the top AppBar visible immediately so the user can unstar
+    // a misclick, while transitioning the bottom toolbar to Bookmark mode and
+    // keeping Reload unique.
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-home-button')), findsOneWidget);
+    expect(find.byTooltip('Reload page'), findsOneWidget);
     final stored = (await storage.loadBookmarks()).single;
     expect(stored.title, 'Box dev');
     expect(stored.iconDataUrl, _onePixelPng);
+    expect(stored.standalone, isTrue);
 
     await tester.tap(find.byTooltip('Remove bookmark'));
     await tester.pump();
 
     expect(browserWorkspace.libraryState.bookmarks, isEmpty);
     expect(find.byIcon(Icons.star_border_rounded), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-new-tab-button')), findsOneWidget);
+    expect(find.byTooltip('Reload page'), findsOneWidget);
   });
 
   testWidgets('the address bar clears on a blank tab and closing the last tab',
@@ -367,24 +376,87 @@ void main() {
     expect(find.byIcon(Icons.language_rounded), findsOneWidget);
   });
 
-  testWidgets('TabSwitcherSheet New tab exits to hub with focusAddress: true',
+  testWidgets('Web mode 5-button toolbar: + New tab opens in-browser Start Page without focusing keyboard or duplicating blank tabs, and TabSwitcherSheet omits New tab',
       (tester) async {
     final exits = <bool>[];
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://grafana.tunn:3001',
+        title: 'Grafana',
+        createdAt: DateTime.utc(2026, 12, 30),
+      ),
+    ]);
+    await storage.saveRecents(['http://dev-laptop.tunn:5173/docs']);
+
     final browserWorkspace = await pumpBrowser(
       tester,
+      storage: storage,
+      loadPersisted: true,
       url: 'http://workstation-a.tunn:3000',
       onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
     );
 
+    // Web mode toolbar has 5 buttons: Back, Forward, + New tab, Tabs, More — no Home.
+    expect(find.byTooltip('Back'), findsOneWidget);
+    expect(find.byTooltip('Forward'), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-new-tab-button')), findsOneWidget);
+    expect(find.byTooltip('Tabs'), findsOneWidget);
+    expect(find.byTooltip('More'), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-home-button')), findsNothing);
+
+    // TabSwitcherSheet omits duplicate New tab row.
     await tester.tap(find.byTooltip('Tabs'));
     await tester.pumpAndSettle();
-
-    await tester.tap(find.text('New tab'));
+    expect(find.text('New tab'), findsNothing);
+    await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
 
-    expect(find.byType(TabSwitcherSheet), findsNothing);
-    expect(browserWorkspace.tabCount, 1);
-    expect(exits, [true]);
+    // Tapping + New tab stays in BrowserPage and renders BrowserStartPageView
+    // with Bookmarks above Recent and without auto-focusing the address bar.
+    await tester.tap(find.byKey(const ValueKey('browser-new-tab-button')));
+    await tester.pump();
+
+    expect(exits, isEmpty);
+    expect(browserWorkspace.tabCount, 2);
+    expect(browserWorkspace.activeTab?.hasPage, isFalse);
+    expect(find.byKey(const ValueKey('browser-start-page')), findsOneWidget);
+    expect(addressField, findsNothing);
+    expect(find.text('BOOKMARKS'), findsOneWidget);
+    expect(find.text('RECENT'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('BOOKMARKS')).dy,
+      lessThan(tester.getTopLeft(find.text('RECENT')).dy),
+    );
+    expect(find.text('Grafana'), findsOneWidget);
+    expect(find.text('dev-laptop:5173/docs'), findsOneWidget);
+
+    // Tapping + New tab again while already on an empty Start Page does not stack blank tabs.
+    await tester.tap(find.byKey(const ValueKey('browser-new-tab-button')));
+    await tester.pump();
+    expect(browserWorkspace.tabCount, 2);
+
+    // Tapping a recent URL navigates the blank tab in place without leaving an orphan blank tab.
+    await tester.tap(find.text('dev-laptop:5173/docs'));
+    await tester.pump();
+    expect(browserWorkspace.tabCount, 2);
+    expect(browserWorkspace.activeTab?.url, 'http://dev-laptop.tunn:5173/docs');
+    expect(find.byKey(const ValueKey('browser-start-page')), findsNothing);
+  });
+
+  testWidgets('Start Page renders empty state when Bookmarks and Recent are empty',
+      (tester) async {
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      url: 'http://workstation-a.tunn:3000',
+    );
+    await tester.tap(find.byKey(const ValueKey('browser-new-tab-button')));
+    await tester.pump();
+
+    expect(browserWorkspace.tabCount, 2);
+    expect(find.byKey(const ValueKey('browser-start-page')), findsOneWidget);
+    expect(find.text('Start page'), findsOneWidget);
+    expect(find.textContaining('Enter a URL or *.tunn:<port>'), findsOneWidget);
   });
 
   testWidgets('swiping a tab left or tapping × closes it without a SnackBar',
@@ -403,7 +475,7 @@ void main() {
     // Swipe left on second tab -> closes without SnackBar.
     await tester.tap(find.byTooltip('Tabs'));
     await tester.pumpAndSettle();
-    expect(find.text('New tab'), findsOneWidget);
+    expect(find.text('New tab'), findsNothing);
     expect(
       find.descendant(
         of: find.byType(TabSwitcherSheet),
@@ -809,6 +881,7 @@ void main() {
         url: 'http://box.tunn:3000',
         title: 'Box dev',
         createdAt: DateTime.utc(2026),
+        standalone: false,
       ),
     ]);
     final browserWorkspace = await pumpBrowser(
@@ -908,25 +981,32 @@ void main() {
     expect(addressText(tester), 'box.tunn:3000');
   });
 
-  testWidgets('a horizontal swipe on the bottom toolbar switches tabs',
+  testWidgets('a horizontal swipe on the bottom toolbar switches only among temporary tabs and skips bookmark slots',
       (tester) async {
     final browserWorkspace = await pumpBrowser(tester);
-    browserWorkspace.newTab(url: 'http://a.tunn:3000');
-    browserWorkspace.newTab(url: 'http://b.tunn:8080');
+    final tmpA = browserWorkspace.newTab(url: 'http://a.tunn:3000');
+    browserWorkspace.newTab(
+      url: 'http://bm.tunn:9000',
+      bookmarkUrl: 'http://bm.tunn:9000',
+    );
+    final tmpB = browserWorkspace.newTab(url: 'http://b.tunn:8080');
     await tester.pump();
-    expect(browserWorkspace.activeIndex, 1);
+    expect(browserWorkspace.activeTab?.id, tmpB.id);
 
+    // At the last temporary tab, swiping left does nothing.
     await tester.fling(find.byTooltip('Tabs'), const Offset(-300, 0), 1000);
     await tester.pumpAndSettle();
-    expect(browserWorkspace.activeIndex, 1);
+    expect(browserWorkspace.activeTab?.id, tmpB.id);
 
+    // Swiping right skips the middle bookmark slot and lands on tmpA.
     await tester.fling(find.byTooltip('Tabs'), const Offset(300, 0), 1000);
     await tester.pumpAndSettle();
-    expect(browserWorkspace.activeIndex, 0);
+    expect(browserWorkspace.activeTab?.id, tmpA.id);
 
+    // Swiping left skips the middle bookmark slot back to tmpB.
     await tester.fling(find.byTooltip('Tabs'), const Offset(-300, 0), 1000);
     await tester.pumpAndSettle();
-    expect(browserWorkspace.activeIndex, 1);
+    expect(browserWorkspace.activeTab?.id, tmpB.id);
   });
 
   List<String> mountedTabIds(WidgetTester tester) {
@@ -1150,7 +1230,103 @@ void main() {
     expect(find.byType(LinearProgressIndicator), findsOneWidget);
   });
 
-  testWidgets('Home button, last-tab callbacks, and Fullscreen (including after Find + workspace event)',
+  testWidgets('Bookmark mode 5-button app toolbar: Home navigates to bookmark home, Reload/Stop works, swipe disabled, Back to Web exits to hub',
+      (tester) async {
+    final exits = <bool>[];
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    final bookmark = BrowserBookmark(
+      url: 'http://grafana.tunn:3001/home',
+      title: 'Grafana',
+      createdAt: DateTime.utc(2026, 12, 30),
+    );
+    await storage.saveBookmarks([bookmark]);
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      storage: storage,
+      loadPersisted: true,
+      onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
+    );
+
+    browserWorkspace.newTab(url: 'http://temp.tunn:5173');
+    await browserWorkspace.openBookmark(bookmark, inNewTab: true);
+    final bmDriver = factory.last;
+    bmDriver.navigation.value = navigationState(
+      url: 'http://grafana.tunn:3001/d/alerts',
+      title: 'Alerts',
+      canGoBack: true,
+    );
+    await tester.pumpAndSettle();
+
+    // Fullscreen by default: top AppBar hidden, 5-button Bookmark toolbar shown.
+    expect(browserWorkspace.tabState.activeStandalone, isTrue);
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
+    expect(find.byTooltip('Back'), findsOneWidget);
+    expect(find.byTooltip('Forward'), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-home-button')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('browser-toolbar-reload-button')),
+      findsOneWidget,
+    );
+    expect(find.byTooltip('More'), findsOneWidget);
+    expect(find.byTooltip('Tabs'), findsNothing);
+    expect(find.byKey(const ValueKey('browser-new-tab-button')), findsNothing);
+
+    // Horizontal swipe on bottom bar is disabled in Bookmark mode.
+    final bmTabId = browserWorkspace.activeTab!.id;
+    await tester.fling(
+      find.byKey(const ValueKey('browser-home-button')),
+      const Offset(300, 0),
+      1000,
+    );
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.activeTab?.id, bmTabId);
+
+    // Tapping Home navigates back to bookmark home URL without calling onExitToHub.
+    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+    await tester.pump();
+    expect(exits, isEmpty);
+    expect(bmDriver.loads.last, 'http://grafana.tunn:3001/home');
+
+    // Reload / Stop button in bottom toolbar reloads and stops.
+    await tester.tap(find.byKey(const ValueKey('browser-toolbar-reload-button')));
+    await tester.pump();
+    expect(bmDriver.reloads, 1);
+
+    bmDriver.navigation.value = navigationState(
+      url: 'http://grafana.tunn:3001/home',
+      title: 'Grafana',
+      isLoading: true,
+      progress: 0.4,
+    );
+    await tester.pump();
+    expect(find.byTooltip('Stop loading'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('browser-toolbar-reload-button')));
+    await tester.pump();
+    expect(bmDriver.stops, 1);
+
+    // Exiting fullscreen keeps Reload unique (only in bottom toolbar, omitted in top AppBar).
+    bmDriver.navigation.value = navigationState(
+      url: 'http://grafana.tunn:3001/home',
+      title: 'Grafana',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Exit fullscreen'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
+    expect(find.byTooltip('Reload page'), findsOneWidget);
+
+    // ••• -> Back to Web invokes onExitToHub.
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('page-action-back-to-web')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('page-action-back-to-web')));
+    await tester.pumpAndSettle();
+    expect(exits, [false]);
+  });
+
+  testWidgets('last-tab callbacks and Fullscreen (including after Find + workspace event)',
       (tester) async {
     final exits = <bool>[];
     var lastTabClosedCalls = 0;
@@ -1169,11 +1345,13 @@ void main() {
         .getSize(find.byKey(const ValueKey('browser-bottom-chrome')))
         .height;
 
-    // Home calls onExitToHub(focusAddress: false) without touching tabs.
-    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
-    await tester.pump();
-    expect(exits, [false]);
-    expect(browserWorkspace.tabCount, 1);
+    // Non-bookmark Web tab hides Back to Web in More sheet and Home in bottom bar.
+    expect(find.byKey(const ValueKey('browser-home-button')), findsNothing);
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('page-action-back-to-web')), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
 
     // Enter Fullscreen: hides only header; bottom toolbar stays and ignores scroll collapse.
     await tester.tap(find.byTooltip('More'));
@@ -1564,13 +1742,17 @@ void main() {
     expect(addressText(tester), 'gamma.tunn:5173');
   });
 
-  group('float to terminal controls', () {
+  group('TUI mode 5-button toolbar & float to terminal controls', () {
     testWidgets(
-      'hidden when null, disabled without URL, and wired in top bar + More sheet when provided',
+      'renders 5-button TUI toolbar (Back, Forward, Float, Comment mode, More), omits Home/New tab/Tabs/swipe, keeps Reload in top AppBar',
       (tester) async {
-        // Hidden when null.
+        // Hidden when onFloatToTerminal is null.
         await pumpBrowser(tester, url: 'https://example.com');
         expect(find.byKey(const ValueKey('browser-float-button')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('browser-toolbar-comment-button')),
+          findsNothing,
+        );
         await tester.tap(find.byTooltip('More'));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('page-action-float')), findsNothing);
@@ -1578,23 +1760,119 @@ void main() {
         await tester.pumpAndSettle();
         await tester.pumpWidget(const SizedBox.shrink());
 
-        // Disabled when no active page URL.
+        // Disabled without active page URL.
         var floatCalls = 0;
-        await pumpBrowser(
+        await pumpBrowserPage(
           tester,
+          drivers: factory,
           onFloatToTerminal: () => floatCalls += 1,
+          enableCommentMode: true,
         );
         final floatBtn = find.byKey(const ValueKey('browser-float-button'));
-        expect(tester.widget<IconButton>(floatBtn).onPressed, isNull);
+        final commentBtn = find.byKey(
+          const ValueKey('browser-toolbar-comment-button'),
+        );
+        expect(
+          tester
+              .widget<IconButton>(
+                find.descendant(
+                  of: floatBtn,
+                  matching: find.byType(IconButton),
+                ),
+              )
+              .onPressed,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<IconButton>(
+                find.descendant(
+                  of: commentBtn,
+                  matching: find.byType(IconButton),
+                ),
+              )
+              .onPressed,
+          isNull,
+        );
         expect(floatCalls, 0);
         await tester.pumpWidget(const SizedBox.shrink());
 
-        // Enabled with active URL in both top bar and More sheet.
-        await pumpBrowser(
+        // Enabled with active URL in bottom toolbar + More sheet; top AppBar keeps Reload and omits float button.
+        final tuiWs = await pumpBrowserPage(
           tester,
+          drivers: factory,
           url: 'https://example.com/guide',
           onFloatToTerminal: () => floatCalls += 1,
+          enableCommentMode: true,
         );
+        tuiWs.newTab(url: 'https://example.com/second', activate: false);
+        await tester.pump();
+
+        expect(find.byTooltip('Back'), findsOneWidget);
+        expect(find.byTooltip('Forward'), findsOneWidget);
+        expect(floatBtn, findsOneWidget);
+        expect(commentBtn, findsOneWidget);
+        expect(find.byTooltip('More'), findsOneWidget);
+        expect(find.byKey(const ValueKey('browser-home-button')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('browser-new-tab-button')),
+          findsNothing,
+        );
+        expect(find.byTooltip('Tabs'), findsNothing);
+
+        // Float button is in the bottom toolbar, NOT the top AppBar, while Reload stays in the top AppBar.
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('browser-top-chrome')),
+            matching: floatBtn,
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('browser-bottom-chrome')),
+            matching: floatBtn,
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('browser-top-chrome')),
+            matching: find.byTooltip('Reload page'),
+          ),
+          findsOneWidget,
+        );
+
+        // Horizontal swipe on bottom bar is disabled in TUI mode.
+        final initialTabId = tuiWs.activeTab!.id;
+        await tester.fling(floatBtn, const Offset(-300, 0), 1000);
+        await tester.pumpAndSettle();
+        expect(tuiWs.activeTab?.id, initialTabId);
+
+        // Comment mode button toggles activeCommentMode and updates icon.
+        expect(tuiWs.tabState.activeCommentMode, isFalse);
+        expect(
+          find.descendant(
+            of: commentBtn,
+            matching: find.byIcon(Icons.chat_bubble_outline_rounded),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(commentBtn);
+        await tester.pump();
+        expect(tuiWs.tabState.activeCommentMode, isTrue);
+        expect(
+          find.descendant(
+            of: commentBtn,
+            matching: find.byIcon(Icons.chat_bubble_rounded),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(commentBtn);
+        await tester.pump();
+        expect(tuiWs.tabState.activeCommentMode, isFalse);
+
+        // Float button in bottom toolbar + More sheet both invoke onFloatToTerminal.
         await tester.tap(floatBtn);
         await tester.pump();
         expect(floatCalls, 1);
@@ -1602,6 +1880,10 @@ void main() {
         await tester.tap(find.byTooltip('More'));
         await tester.pumpAndSettle();
         expect(find.text('Minimize to floating window'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('page-action-back-to-web')),
+          findsNothing,
+        );
         await tester.tap(find.byKey(const ValueKey('page-action-float')));
         await tester.pumpAndSettle();
         expect(floatCalls, 2);

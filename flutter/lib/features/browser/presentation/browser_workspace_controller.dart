@@ -282,6 +282,15 @@ class BrowserWorkspaceController extends ChangeNotifier {
       recents: recents,
     );
     rootTabState.restoreTabs(tabs);
+    for (final tab in rootTabState.tabs) {
+      final slotUrl = tab.bookmarkUrl;
+      if (slotUrl != null) {
+        final bookmark = libraryState.bookmarkForUrl(slotUrl);
+        if (bookmark != null) {
+          tab.setStandalone(bookmark.standalone);
+        }
+      }
+    }
     rootTabState.hydrateRewriteHostOverrides(rewriteHosts);
     _exitCoordinator.hydratePersisted(
       exitRoute: exitRoute,
@@ -334,8 +343,15 @@ class BrowserWorkspaceController extends ChangeNotifier {
         final slotKey = normalizeBrowserSlotUrl(resolved);
         final existing = root.findTabForBookmark(slotKey);
         if (existing != null) {
+          final previous = root.activeTab;
           existing.setStandalone(bookmark.standalone);
           root.switchTab(existing.id);
+          if (previous != null &&
+              !previous.hasPage &&
+              previous.bookmarkUrl == null &&
+              previous.id != existing.id) {
+            await root.closeTab(previous.id);
+          }
           return;
         }
         final BrowserTab tab;
@@ -354,7 +370,16 @@ class BrowserWorkspaceController extends ChangeNotifier {
         root.persistTabsIfChanged();
         return;
       }
-      final tab = root.newTab();
+      final active = root.activeTab;
+      final BrowserTab tab;
+      if (!inNewTab &&
+          active != null &&
+          !active.hasPage &&
+          active.bookmarkUrl == null) {
+        tab = active;
+      } else {
+        tab = root.newTab();
+      }
       tab.setStandalone(bookmark.standalone);
       await tab.navigate(resolved);
       if (_disposed) {
@@ -363,10 +388,11 @@ class BrowserWorkspaceController extends ChangeNotifier {
       root.persistTabsIfChanged();
       return;
     }
+    // Isolated TUI floating scope: never force fullscreen so the top AppBar
+    // stays visible.
     final tab = inNewTab
         ? tabState.newTab()
         : (tabState.activeTab ?? tabState.newTab());
-    tab.setStandalone(bookmark.standalone);
     await tab.navigate(resolved);
   }
 
@@ -387,8 +413,15 @@ class BrowserWorkspaceController extends ChangeNotifier {
       final slotKey = normalizeBrowserSlotUrl(resolved);
       final existing = root.findTabForBookmark(slotKey);
       if (existing != null) {
+        final previous = root.activeTab;
         existing.setStandalone(bookmark.standalone);
         root.switchTab(existing.id);
+        if (previous != null &&
+            !previous.hasPage &&
+            previous.bookmarkUrl == null &&
+            previous.id != existing.id) {
+          await root.closeTab(previous.id);
+        }
         await existing.navigate(resolved);
         if (_disposed) {
           return;
@@ -419,9 +452,15 @@ class BrowserWorkspaceController extends ChangeNotifier {
       return;
     }
     if (tabState case final BrowserTabState root) {
+      final active = root.activeTab;
+      final activeIsBlank =
+          active != null && !active.hasPage && active.bookmarkUrl == null;
       final existing = root.findTabByExactUrl(resolved);
       if (existing != null) {
         root.switchTab(existing.id);
+        if (activeIsBlank && active.id != existing.id) {
+          await root.closeTab(active.id);
+        }
         libraryState.remember(resolved);
         return;
       }
@@ -434,7 +473,13 @@ class BrowserWorkspaceController extends ChangeNotifier {
           ),
         );
         if (root.findTabForBookmark(slotKey) == null) {
-          final tab = root.newTab(bookmarkUrl: slotKey);
+          final BrowserTab tab;
+          if (activeIsBlank) {
+            tab = active;
+            tab.setBookmarkUrl(slotKey);
+          } else {
+            tab = root.newTab(bookmarkUrl: slotKey);
+          }
           tab.setStandalone(bookmark.standalone);
           await tab.navigate(resolved);
           if (_disposed) {
@@ -444,7 +489,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
           return;
         }
       }
-      final tab = root.newTab();
+      final tab = activeIsBlank ? active : root.newTab();
       libraryState.remember(resolved);
       await tab.navigate(resolved);
       if (_disposed) {
@@ -521,6 +566,10 @@ class BrowserWorkspaceController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
+    final existed = libraryState.bookmarks.any((b) => b.url == url);
+    if (!existed) {
+      return;
+    }
     final resolvedNew = normalizeBrowserUrl(
       newUrl,
       knownNodes: libraryState.knownNodeNames,
@@ -537,8 +586,39 @@ class BrowserWorkspaceController extends ChangeNotifier {
     if (resolvedNew.isNotEmpty) {
       if (tabState case final BrowserTabState root) {
         root.rebindBookmarkSlot(url, resolvedNew);
+        root.findTabForBookmark(resolvedNew)?.setStandalone(standalone);
       }
     }
+  }
+
+  /// Navigates the active tab back to its bound bookmark home URL. Returns
+  /// `true` when navigated, or `false` if the active tab is not bound to a
+  /// bookmark slot.
+  Future<bool> navigateActiveBookmarkHome() async {
+    if (_disposed) {
+      return false;
+    }
+    final tab = activeTab;
+    final slotKey = tab?.bookmarkUrl;
+    if (tab == null || slotKey == null) {
+      return false;
+    }
+    final rawHome = libraryState.bookmarkForUrl(slotKey)?.url ?? slotKey;
+    final resolved = normalizeBrowserUrl(
+      rawHome,
+      knownNodes: libraryState.knownNodeNames,
+    );
+    if (resolved.isEmpty) {
+      return false;
+    }
+    await tab.navigate(resolved);
+    if (_disposed) {
+      return true;
+    }
+    if (tabState case final BrowserTabState root) {
+      root.persistTabsIfChanged();
+    }
+    return true;
   }
 
   /// Closes only unbound temporary tabs (`bookmarkUrl == null`), keeping active
@@ -548,6 +628,15 @@ class BrowserWorkspaceController extends ChangeNotifier {
       return root.closeTemporaryTabs();
     }
     return tabState.closeAllTabs();
+  }
+
+  /// Closes empty unbound Start Page tabs (`!tab.hasPage && tab.bookmarkUrl == null`)
+  /// in the root Web scope.
+  Future<void> closeBlankTabs() {
+    if (tabState case final BrowserTabState root) {
+      return root.closeBlankTabs();
+    }
+    return Future<void>.value();
   }
 
   /// Sets an explicit Host-rewrite override for a `<host>:<port>` [origin],

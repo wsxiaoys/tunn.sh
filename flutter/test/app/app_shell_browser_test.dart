@@ -382,22 +382,25 @@ void main() {
 
       final tuiBrowser = tester.widget<BrowserPage>(find.byType(BrowserPage));
       expect(tuiBrowser.workspace.tabCount, 1);
-      expect(tabBadge('1'), findsOneWidget);
+      expect(tuiBrowser.onExitToHub, isNull);
+      expect(find.byTooltip('Tabs'), findsNothing);
+      expect(find.byKey(const ValueKey('browser-home-button')), findsNothing);
+      expect(find.byKey(const ValueKey('browser-new-tab-button')), findsNothing);
+      expect(find.byKey(const ValueKey('browser-float-button')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('browser-toolbar-comment-button')),
+        findsOneWidget,
+      );
 
-      await tester.tap(find.byTooltip('Tabs'));
-      await settle(tester);
-      expect(find.textContaining('github.com'), findsWidgets);
-      expect(find.textContaining('workstation-a'), findsNothing);
-      expect(find.textContaining('build-node'), findsNothing);
-      await tester.binding.handlePopRoute();
-      await settle(tester);
-
-      // target="_blank" from the TUI tab stays inside the TUI tab scope.
+      // target="_blank" from the TUI tab navigates the single floating tab in place.
       drivers.drivers.last.emitOpenNewTab('https://docs.example.com/guide');
       await settle(tester);
       expect(browserWs.tabCount, 2);
-      expect(tuiBrowser.workspace.tabCount, 2);
-      expect(tabBadge('2'), findsOneWidget);
+      expect(tuiBrowser.workspace.tabCount, 1);
+      expect(
+        tuiBrowser.workspace.activeTab?.url,
+        'https://docs.example.com/guide',
+      );
 
       // Float the active TUI tab, then leave terminal to check Room/Inbox UI.
       await tester.tap(find.byKey(const ValueKey('browser-float-button')));
@@ -518,7 +521,7 @@ void main() {
 
   group('AppShell <-> Browser route & lifecycle wiring', () {
     testWidgets(
-      'Web Hub -> BrowserPage: Home keeps tab alive, Tabs -> New tab focuses input & opens 2nd tab, and closing last tab returns to WebHubPage',
+      'Web Hub temporary tab: no Home button, + New tab opens in-browser Start Page, popping cleans up blank tabs, and closing all returns to WebHubPage',
       (tester) async {
         final controller = await readyController();
 
@@ -526,12 +529,24 @@ void main() {
         await settle(tester);
         expect(find.byType(InboxPage), findsOneWidget);
 
-        // 1. Open Browser from Web Hub and tap Home -> returns keeping tab alive.
+        // 1. Open Browser from Web Hub: Web toolbar has + New tab & Tabs, no Home button.
         await openBrowser(tester, address: 'workstation-a.tunn:3000');
         expect(find.byType(BrowserPage), findsOneWidget);
         expect(tabBadge('1'), findsOneWidget);
+        expect(find.byKey(const ValueKey('browser-home-button')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('browser-new-tab-button')),
+          findsOneWidget,
+        );
 
-        await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+        // 2. Tap + New tab -> stays in BrowserPage showing Start Page, then pop cleans up blank tab.
+        await tester.tap(find.byKey(const ValueKey('browser-new-tab-button')));
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(find.byKey(const ValueKey('browser-start-page')), findsOneWidget);
+        expect(tabBadge('2'), findsOneWidget);
+
+        await tester.binding.handlePopRoute();
         await settle(tester);
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(WebHubPage), findsOneWidget);
@@ -541,34 +556,32 @@ void main() {
           find.byKey(const ValueKey('room-web-tab:tab-0')),
           findsOneWidget,
         );
+        // Blank Start Page tab was cleaned up on exit.
+        expect(find.text('Start page'), findsNothing);
 
-        // 2. Re-open tab -> Tabs -> New tab focuses inline URL input and submits 2nd tab.
+        // 3. Re-open tab -> tap + New tab -> submit URL from address bar opens 2nd tab.
         await tester.tap(find.byKey(const ValueKey('room-web-tab:tab-0')));
         await settle(tester);
-        await tester.tap(find.byTooltip('Tabs'));
+        await tester.tap(find.byKey(const ValueKey('browser-new-tab-button')));
         await settle(tester);
-        await tester.tap(find.text('New tab'));
+        expect(find.byKey(const ValueKey('browser-start-page')), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('address-display')));
         await settle(tester);
-
-        expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(RoomWebHubView), findsOneWidget);
-        final inputFinder = find.byKey(
-          const ValueKey('room-web-address-input'),
+        await tester.enterText(
+          find.byKey(const ValueKey('address-field')),
+          'build-node.tunn:8080',
         );
-        expect(
-          tester.widget<TextField>(inputFinder).focusNode!.hasFocus,
-          isTrue,
-        );
-
-        await tester.enterText(inputFinder, 'build-node.tunn:8080');
         await tester.testTextInput.receiveAction(TextInputAction.go);
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
+        expect(find.byKey(const ValueKey('browser-start-page')), findsNothing);
         expect(tabBadge('2'), findsOneWidget);
 
-        // 3. Close all -> returns to WebHubPage with no tabs.
+        // 4. Close all -> returns to WebHubPage with no tabs.
         await tester.tap(find.byTooltip('Tabs'));
         await settle(tester);
+        expect(find.text('New tab'), findsNothing);
         await tester.tap(find.byKey(const ValueKey('close-all-tabs')));
         await settle(tester);
         await tester.tap(find.widgetWithText(FilledButton, 'Close all'));
@@ -581,32 +594,90 @@ void main() {
     );
 
     testWidgets(
-      'Tabs -> New tab focuses inline address bar when BrowserPage was opened from a Nodes card shortcut and unfocuses on tab switch',
+      'Web Hub bookmark tab opens fullscreen with Home & Reload; Home navigates to bookmark home URL and Back to Web returns to WebHubPage',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final drivers = FakeBrowserDriverFactory();
+        addTearDown(drivers.disposeAll);
+        await storage.saveBookmarks([
+          BrowserBookmark(
+            url: 'http://workstation-a.tunn:3001/home',
+            title: 'Grafana',
+            createdAt: DateTime.utc(2026, 12, 30),
+          ),
+        ]);
+        final browserWs = BrowserWorkspaceController(
+          roomController: controller,
+          socksProxy: proxy,
+          createDriver: drivers.call,
+          storage: storage,
+        );
+        addTearDown(browserWs.dispose);
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+          ),
+        );
+        await settle(tester);
+        await openWebSection(tester);
+
+        await tester.tap(find.text('Grafana'));
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('browser-home-button')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('browser-toolbar-reload-button')),
+          findsOneWidget,
+        );
+        expect(find.byTooltip('Tabs'), findsNothing);
+
+        // Simulate navigating to a sub-path, then tap Home -> stays in BrowserPage at home URL.
+        drivers.last.navigation.value = navigationState(
+          url: 'http://workstation-a.tunn:3001/d/alerts',
+          title: 'Alerts',
+        );
+        await settle(tester);
+
+        await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(drivers.last.loads.last, 'http://workstation-a.tunn:3001/home');
+
+        // ••• -> Back to Web returns to WebHubPage keeping bookmark slot live.
+        await tester.tap(find.byTooltip('More'));
+        await settle(tester);
+        await tester.tap(find.byKey(const ValueKey('page-action-back-to-web')));
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(WebHubPage), findsOneWidget);
+        expect(browserWs.tabCount, 1);
+      },
+    );
+
+    testWidgets(
+      'WebHubPage address input unfocuses when switching to Inbox or Room tab',
       (tester) async {
         final controller = await readyController();
 
         await tester.pumpWidget(shell(controller));
         await settle(tester);
-        await openRoomTab(tester);
-        expect(find.byType(RoomWebHubView), findsNothing);
-
-        await tester.tap(find.byKey(const ValueKey('room-node-web:laptop')));
-        await settle(tester);
-        await tester.tap(find.text('3000'));
-        await settle(tester);
-        expect(find.byType(BrowserPage), findsOneWidget);
-
-        await tester.tap(find.byTooltip('Tabs'));
-        await settle(tester);
-        await tester.tap(find.text('New tab'));
-        await settle(tester);
-        expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(WebHubPage), findsOneWidget);
-        expect(find.byType(RoomWebHubView), findsOneWidget);
+        await openWebSection(tester);
 
         final inputFinder = find.byKey(
           const ValueKey('room-web-address-input'),
         );
+        await tester.tap(inputFinder);
+        await tester.pump();
         final addressFocus = tester.widget<TextField>(inputFinder).focusNode!;
         expect(addressFocus.hasFocus, isTrue);
 
@@ -633,49 +704,70 @@ void main() {
     );
 
     testWidgets(
-      'BrowserPage opened from TerminalPage: system back and closing sole transient tab return to TerminalPage, while Home pops to WebHubPage',
+      'BrowserPage opened from TerminalPage renders 5-button TUI toolbar, floats to TerminalPage, and system back cleans up transient tab without escaping to WebHubPage',
       (tester) async {
         final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final browserWs = BrowserWorkspaceController(
+          roomController: controller,
+          socksProxy: proxy,
+          storage: storage,
+        );
+        addTearDown(browserWs.dispose);
 
-        await tester.pumpWidget(shell(controller));
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+          ),
+        );
         await settle(tester);
         await openRoomTab(tester);
         await tester.tap(find.text('laptop'));
         await settle(tester);
         expect(find.byType(TerminalPage), findsOneWidget);
 
-        // 1. System back pops only BrowserPage back to TerminalPage.
+        // 1. Open link from TerminalPage: verify 5-button TUI toolbar and no WebHub escape.
         final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
         terminal.deps.onOpenBrowserUrl!('http://workstation-a.tunn:5173');
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
+        final browser = tester.widget<BrowserPage>(find.byType(BrowserPage));
+        expect(browser.onExitToHub, isNull);
+        expect(find.byTooltip('Back'), findsOneWidget);
+        expect(find.byTooltip('Forward'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('browser-float-button')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('browser-toolbar-comment-button')),
+          findsOneWidget,
+        );
+        expect(find.byTooltip('More'), findsOneWidget);
+        expect(find.byKey(const ValueKey('browser-home-button')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('browser-new-tab-button')),
+          findsNothing,
+        );
+        expect(find.byTooltip('Tabs'), findsNothing);
 
+        // System back pops only BrowserPage back to TerminalPage and cleans up transient tab.
         await tester.binding.handlePopRoute();
         await settle(tester);
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(TerminalPage), findsOneWidget);
+        expect(browserWs.rootTabState.floatingTabCount, 0);
 
-        // 2. Closing sole transient tab via Tab Switcher pops back to TerminalPage.
+        // 2. Float button in bottom toolbar floats tab to TerminalPage.
         terminal.deps.onOpenBrowserUrl!('http://laptop.tunn:5173');
         await settle(tester);
-        await tester.tap(find.byTooltip('Tabs'));
-        await settle(tester);
-        await tester.tap(find.byTooltip('Close tab'));
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
         await settle(tester);
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(TerminalPage), findsOneWidget);
-
-        // 3. Tapping Home pops both Browser & Terminal to WebHubPage and cleans up transient tab.
-        terminal.deps.onOpenBrowserUrl!('http://build-node.tunn:8080');
-        await settle(tester);
-        await tester.tap(find.byKey(const ValueKey('browser-home-button')));
-        await settle(tester);
-
-        expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(TerminalPage), findsNothing);
-        expect(find.byType(WebHubPage), findsOneWidget);
-        expect(find.byType(RoomWebHubView), findsOneWidget);
-        expect(find.text('OPEN TABS'), findsNothing);
+        expect(browserWs.rootTabState.floatingTabCount, 1);
       },
     );
 

@@ -8,6 +8,7 @@ enum BrowserPageAction {
   reload,
   stopLoading,
   toggleStandalone,
+  exitToHub,
   floatToTerminal,
   toggleCommentMode,
   toggleRewriteHost,
@@ -34,6 +35,7 @@ class BrowserPageActionsSheet extends StatelessWidget {
     required this.pageTitle,
     required this.pageUrl,
     this.showStopAction = false,
+    this.showBackToWeb = false,
     this.showRewriteHost = false,
     this.canRewriteHost = false,
     this.rewriteHostEnabled = false,
@@ -69,6 +71,10 @@ class BrowserPageActionsSheet extends StatelessWidget {
   /// Whether the active page is currently loading and should offer "Stop
   /// loading" instead of "Reload".
   final bool showStopAction;
+
+  /// Whether to show the fallback "Back to Web" escape row (shown on Bookmark
+  /// tabs when `onExitToHub` is wired).
+  final bool showBackToWeb;
 
   /// Whether to show the "Rewrite Host to localhost" toggle row (shown on
   /// `*.tunn` hosts, whether `http://` or `https://`).
@@ -174,6 +180,13 @@ class BrowserPageActionsSheet extends StatelessWidget {
                   Navigator.of(context).pop(BrowserPageAction.toggleStandalone)
               : null,
         ),
+        if (showBackToWeb)
+          _SheetActionTile(
+            key: const ValueKey('page-action-back-to-web'),
+            icon: Icons.arrow_back_rounded,
+            label: 'Back to Web',
+            onTap: () => Navigator.of(context).pop(BrowserPageAction.exitToHub),
+          ),
         if (showFloatToTerminal)
           _SheetActionTile(
             key: const ValueKey('page-action-float'),

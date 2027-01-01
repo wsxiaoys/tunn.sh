@@ -68,6 +68,10 @@ class BrowserChromeBottomBar extends StatelessWidget {
   }
 }
 
+/// The three symmetrical 5-button bottom toolbar layouts supported by
+/// [BrowserPageToolbar].
+enum BrowserToolbarMode { bookmark, web, tui }
+
 /// The browser's top AppBar: address bar, editing `Cancel` or bookmark +
 /// reload/stop actions, and the 2px loading progress / hairline bottom edge.
 class BrowserPageAppBar extends StatelessWidget {
@@ -83,8 +87,9 @@ class BrowserPageAppBar extends StatelessWidget {
     required this.onChanged,
     required this.onReload,
     required this.onStop,
+    this.showReloadAction = true,
+    this.hideReloadOnBookmarkTab = false,
     this.onTapExitBadge,
-    this.onFloatToTerminal,
     super.key,
   });
 
@@ -99,8 +104,9 @@ class BrowserPageAppBar extends StatelessWidget {
   final ValueChanged<String> onChanged;
   final Future<void> Function() onReload;
   final Future<void> Function() onStop;
+  final bool showReloadAction;
+  final bool hideReloadOnBookmarkTab;
   final VoidCallback? onTapExitBadge;
-  final VoidCallback? onFloatToTerminal;
 
   BrowserSurfaceState _surfaceState() {
     return resolveBrowserSurfaceState(
@@ -194,38 +200,28 @@ class BrowserPageAppBar extends StatelessWidget {
                   );
                 },
               ),
-              ListenableBuilder(
-                listenable: Listenable.merge([
-                  workspace.proxyState,
-                  workspace.tabState,
-                ]),
-                builder: (context, _) {
-                  final surface = _surfaceState();
-                  final showStop = surface.showStopAction;
-                  return IconButton(
-                    tooltip: showStop ? 'Stop loading' : 'Reload page',
-                    visualDensity: VisualDensity.compact,
-                    icon: Icon(
-                      showStop ? Icons.close_rounded : Icons.refresh_rounded,
-                    ),
-                    onPressed: !workspace.tabState.hasPage
-                        ? null
-                        : () => unawaited(showStop ? onStop() : onReload()),
-                  );
-                },
-              ),
-              if (onFloatToTerminal != null)
+              if (showReloadAction)
                 ListenableBuilder(
-                  listenable: workspace.tabState,
+                  listenable: Listenable.merge([
+                    workspace.proxyState,
+                    workspace.tabState,
+                  ]),
                   builder: (context, _) {
-                    final enabled =
-                        workspace.tabState.hasPage && workspace.url.isNotEmpty;
+                    if (hideReloadOnBookmarkTab &&
+                        workspace.activeTab?.bookmarkUrl != null) {
+                      return const SizedBox.shrink();
+                    }
+                    final surface = _surfaceState();
+                    final showStop = surface.showStopAction;
                     return IconButton(
-                      key: const ValueKey('browser-float-button'),
-                      tooltip: 'Minimize to floating window',
+                      tooltip: showStop ? 'Stop loading' : 'Reload page',
                       visualDensity: VisualDensity.compact,
-                      icon: const Icon(Icons.picture_in_picture_alt_rounded),
-                      onPressed: enabled ? onFloatToTerminal : null,
+                      icon: Icon(
+                        showStop ? Icons.close_rounded : Icons.refresh_rounded,
+                      ),
+                      onPressed: !workspace.tabState.hasPage
+                          ? null
+                          : () => unawaited(showStop ? onStop() : onReload()),
                     );
                   },
                 ),
@@ -270,30 +266,155 @@ class BrowserPageAppBar extends StatelessWidget {
   }
 }
 
-/// The bottom toolbar with back/forward/home/tabs/more controls and a
-/// horizontal swipe gesture to step between adjacent tabs.
+/// The bottom toolbar with three symmetrical 5-slot layouts:
+/// - [BrowserToolbarMode.bookmark]: `[Back, Forward, Home, Reload/Stop, More]`
+///   (horizontal swipe disabled).
+/// - [BrowserToolbarMode.web]: `[Back, Forward, New tab, Tabs, More]`
+///   (horizontal swipe steps between non-bookmark temporary tabs).
+/// - [BrowserToolbarMode.tui]: `[Back, Forward, Minimize to float, Comment mode, More]`
+///   (horizontal swipe disabled).
 class BrowserPageToolbar extends StatelessWidget {
   const BrowserPageToolbar({
     required this.workspace,
+    required this.palette,
+    required this.mode,
     required this.onSwitchAdjacentTab,
-    required this.onHome,
+    required this.onBookmarkHome,
+    required this.onNewTab,
+    required this.onReload,
+    required this.onStop,
     required this.onOpenTabSwitcher,
     required this.onOpenPageActions,
+    this.addressEditing = false,
+    this.onFloatToTerminal,
+    this.commentModeAvailable = false,
+    this.onToggleCommentMode,
     super.key,
   });
 
   final BrowserWorkspaceController workspace;
+  final AppPalette palette;
+  final BrowserToolbarMode mode;
+  final bool addressEditing;
   final ValueChanged<int> onSwitchAdjacentTab;
-  final VoidCallback onHome;
+  final VoidCallback onBookmarkHome;
+  final VoidCallback onNewTab;
+  final VoidCallback onReload;
+  final VoidCallback onStop;
   final VoidCallback onOpenTabSwitcher;
   final VoidCallback onOpenPageActions;
+  final VoidCallback? onFloatToTerminal;
+  final bool commentModeAvailable;
+  final VoidCallback? onToggleCommentMode;
+
+  List<Widget> _buildModeSlots(BuildContext context) {
+    final backSlot = BrowserToolbarIconButton(
+      tooltip: 'Back',
+      icon: Icons.arrow_back_ios_new_rounded,
+      onPressed: workspace.tabState.canGoBack
+          ? () => unawaited(workspace.activeTab!.goBack())
+          : null,
+    );
+    final forwardSlot = BrowserToolbarIconButton(
+      tooltip: 'Forward',
+      icon: Icons.arrow_forward_ios_rounded,
+      onPressed: workspace.tabState.canGoForward
+          ? () => unawaited(workspace.activeTab!.goForward())
+          : null,
+    );
+    final moreSlot = BrowserToolbarIconButton(
+      tooltip: 'More',
+      icon: Icons.more_horiz_rounded,
+      onPressed: onOpenPageActions,
+    );
+
+    switch (mode) {
+      case BrowserToolbarMode.bookmark:
+        final showStop = resolveBrowserSurfaceState(
+          proxyStatus: workspace.status,
+          hasTabs: workspace.tabs.isNotEmpty,
+          addressEditing: addressEditing,
+          activeTab: workspace.activeTab,
+        ).showStopAction;
+        return [
+          backSlot,
+          forwardSlot,
+          BrowserToolbarIconButton(
+            key: const ValueKey('browser-home-button'),
+            tooltip: 'Home',
+            icon: Icons.home_outlined,
+            onPressed: onBookmarkHome,
+          ),
+          BrowserToolbarIconButton(
+            key: const ValueKey('browser-toolbar-reload-button'),
+            tooltip: showStop ? 'Stop loading' : 'Reload page',
+            icon: showStop ? Icons.close_rounded : Icons.refresh_rounded,
+            onPressed: !workspace.tabState.hasPage
+                ? null
+                : (showStop ? onStop : onReload),
+          ),
+          moreSlot,
+        ];
+      case BrowserToolbarMode.web:
+        return [
+          backSlot,
+          forwardSlot,
+          BrowserToolbarIconButton(
+            key: const ValueKey('browser-new-tab-button'),
+            tooltip: 'New tab',
+            icon: Icons.add_rounded,
+            onPressed: onNewTab,
+          ),
+          BrowserTabCountButton(
+            count: workspace.tabCount,
+            onPressed: onOpenTabSwitcher,
+          ),
+          moreSlot,
+        ];
+      case BrowserToolbarMode.tui:
+        final canFloat =
+            onFloatToTerminal != null &&
+            workspace.tabState.hasPage &&
+            workspace.url.isNotEmpty;
+        final canToggleComment =
+            commentModeAvailable &&
+            onToggleCommentMode != null &&
+            workspace.tabState.hasPage;
+        final commentActive =
+            canToggleComment && workspace.tabState.activeCommentMode;
+        final accent = palette.accentFor(Theme.of(context).brightness);
+        return [
+          backSlot,
+          forwardSlot,
+          BrowserToolbarIconButton(
+            key: const ValueKey('browser-float-button'),
+            tooltip: 'Minimize to floating window',
+            icon: Icons.picture_in_picture_alt_rounded,
+            onPressed: canFloat ? onFloatToTerminal : null,
+          ),
+          BrowserToolbarIconButton(
+            key: const ValueKey('browser-toolbar-comment-button'),
+            tooltip: 'Comment mode',
+            icon: commentActive
+                ? Icons.chat_bubble_rounded
+                : Icons.chat_bubble_outline_rounded,
+            color: commentActive ? accent : null,
+            onPressed: canToggleComment ? onToggleCommentMode : null,
+          ),
+          moreSlot,
+        ];
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    // A horizontal swipe across the bottom bar switches tabs, Safari / Arc
-    // Search's one-handed gesture. The bar's own buttons keep their taps (the
-    // drag recognizer only claims a horizontal drag); the whole bar is a hit
-    // target, so a swipe anywhere along it works.
+    final toolbar = BrowserToolbar(slots: _buildModeSlots(context));
+    if (mode != BrowserToolbarMode.web) {
+      return toolbar;
+    }
+    // A horizontal swipe across the bottom bar switches temporary tabs in Web
+    // mode (Safari / Arc Search's one-handed gesture). The bar's own buttons
+    // keep their taps; the drag recognizer only claims a horizontal drag.
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onHorizontalDragEnd: (details) {
@@ -304,39 +425,7 @@ class BrowserPageToolbar extends StatelessWidget {
           onSwitchAdjacentTab(-1);
         }
       },
-      child: BrowserToolbar(
-        slots: [
-          BrowserToolbarIconButton(
-            tooltip: 'Back',
-            icon: Icons.arrow_back_ios_new_rounded,
-            onPressed: workspace.tabState.canGoBack
-                ? () => unawaited(workspace.activeTab!.goBack())
-                : null,
-          ),
-          BrowserToolbarIconButton(
-            tooltip: 'Forward',
-            icon: Icons.arrow_forward_ios_rounded,
-            onPressed: workspace.tabState.canGoForward
-                ? () => unawaited(workspace.activeTab!.goForward())
-                : null,
-          ),
-          BrowserToolbarIconButton(
-            key: const ValueKey('browser-home-button'),
-            tooltip: 'Home',
-            icon: Icons.home_outlined,
-            onPressed: onHome,
-          ),
-          BrowserTabCountButton(
-            count: workspace.tabCount,
-            onPressed: onOpenTabSwitcher,
-          ),
-          BrowserToolbarIconButton(
-            tooltip: 'More',
-            icon: Icons.more_horiz_rounded,
-            onPressed: onOpenPageActions,
-          ),
-        ],
-      ),
+      child: toolbar,
     );
   }
 }

@@ -77,10 +77,14 @@ void main() {
           url: 'http://box.tunn:3000',
           title: 'Box dev',
           createdAt: DateTime.utc(2026, 1, 2),
-          standalone: true,
           iconDataUrl: 'data:image/png;base64,AAAA',
         ),
-        bookmark('http://grafana.tunn:8080', title: 'Grafana'),
+        BrowserBookmark(
+          url: 'http://grafana.tunn:8080',
+          title: 'Grafana',
+          createdAt: DateTime.utc(2026, 1, 2, 3, 4, 5),
+          standalone: false,
+        ),
       ];
 
       await repository.saveBookmarks(saved);
@@ -93,7 +97,7 @@ void main() {
       expect(loaded.last.iconDataUrl, isNull);
     });
 
-    test('an older bookmark without the newer fields loads unchanged', () async {
+    test('legacy bookmarks default missing/non-bool standalone to true and preserve explicit false', () async {
       await store.write(
         BrowserStorageRepository.bookmarksKey,
         jsonEncode([
@@ -108,17 +112,24 @@ void main() {
             'standalone': 'yes',
             'iconDataUrl': 'https://b.tunn/favicon.ico',
           },
+          {
+            'url': 'http://c.tunn:3000',
+            'title': 'C',
+            'standalone': false,
+          },
         ]),
       );
 
       final loaded = await BrowserStorageRepository(store).loadBookmarks();
 
-      expect(loaded.first.standalone, isFalse);
-      expect(loaded.first.iconDataUrl, isNull);
-      // Only a literal `true` is fullscreen, and only a `data:image/` icon is
-      // kept.
-      expect(loaded.last.standalone, isFalse);
-      expect(loaded.last.iconDataUrl, isNull);
+      expect(loaded[0].standalone, isTrue);
+      expect(loaded[0].iconDataUrl, isNull);
+      // Missing or non-bool `standalone` defaults to true, and only a
+      // `data:image/` icon is kept.
+      expect(loaded[1].standalone, isTrue);
+      expect(loaded[1].iconDataUrl, isNull);
+      // Explicit `false` is preserved.
+      expect(loaded[2].standalone, isFalse);
     });
 
     test('copyWith replaces fields and keeps createdAt and the icon', () {
@@ -128,16 +139,17 @@ void main() {
         createdAt: DateTime.utc(2026, 1, 2),
         iconDataUrl: 'data:image/png;base64,AAAA',
       );
+      expect(original.standalone, isTrue);
 
       final edited = original.copyWith(
         url: 'http://b.tunn:3000',
         title: 'B',
-        standalone: true,
+        standalone: false,
       );
 
       expect(edited.url, 'http://b.tunn:3000');
       expect(edited.title, 'B');
-      expect(edited.standalone, isTrue);
+      expect(edited.standalone, isFalse);
       expect(edited.createdAt, original.createdAt);
       expect(edited.iconDataUrl, original.iconDataUrl);
       expect(edited == original, isFalse);

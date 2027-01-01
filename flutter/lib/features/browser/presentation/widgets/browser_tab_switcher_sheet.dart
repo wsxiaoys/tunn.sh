@@ -8,19 +8,14 @@ import 'package:tunn_app/features/browser/presentation/widgets/browser_page_acti
 
 /// The mobile tab switcher: active Bookmark slots (labelled cleanly) alongside
 /// temporary open tabs, each with active highlight, close button, and swipe-
-/// left to close, plus `New tab` and header `Close all`.
+/// left to close, plus header `Close all`.
 class TabSwitcherSheet extends StatelessWidget {
   const TabSwitcherSheet({
     required this.workspace,
-    this.onNewTab,
     super.key,
   });
 
   final BrowserWorkspaceController workspace;
-
-  /// Called when the user taps `New tab`, so the browser can return to the
-  /// Web tab with the address bar focused instead of creating a blank tab.
-  final VoidCallback? onNewTab;
 
   @override
   Widget build(BuildContext context) {
@@ -210,24 +205,6 @@ class TabSwitcherSheet extends StatelessWidget {
               for (final tab in temporaryTabs)
                 buildRow(tab, isBookmarkSlot: false),
             ],
-            const BrowserSheetDivider(),
-            ListTile(
-              minTileHeight: tunnRowMinHeight,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: TunnSpace.lg,
-              ),
-              horizontalTitleGap: TunnSpace.md,
-              leading: TunnIconWell.icon(Icons.add_rounded),
-              title: Text('New tab', style: rowTitle),
-              onTap: () {
-                Navigator.of(context).pop();
-                if (onNewTab != null) {
-                  onNewTab!();
-                } else {
-                  workspace.newTab();
-                }
-              },
-            ),
           ],
         );
       },

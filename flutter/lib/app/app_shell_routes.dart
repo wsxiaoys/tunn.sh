@@ -281,7 +281,9 @@ extension _AppShellRoutes on _AppShellState {
           workspace: pageWorkspace,
           disposeWorkspace: scopedWorkspace != null,
           palette: _themeController.palette,
-          onExitToHub: _navigationCoordinator.exitBrowserToHub,
+          onExitToHub: floatNodeId == null
+              ? _navigationCoordinator.exitBrowserToHub
+              : null,
           onLastTabClosed: floatNodeId == null
               ? null
               : () {
@@ -331,6 +333,9 @@ extension _AppShellRoutes on _AppShellState {
 
         _routeState.attachRoute(AppShellPage.browser, route);
         await Navigator.of(context).push(route);
+        if (floatNodeId == null && !_browserWorkspace.isDisposed) {
+          await _browserWorkspace.closeBlankTabs();
+        }
       },
     );
 

@@ -251,7 +251,6 @@ void main() {
             url: 'http://workstation-a.tunn:3001/',
             title: 'Grafana',
             createdAt: now,
-            standalone: true,
           ),
           BrowserBookmark(
             url: 'http://dev-laptop.tunn:6006',
@@ -457,6 +456,8 @@ void main() {
       expect(find.text('Dashboard'), findsOneWidget);
       expect(find.text('dashboard.tunn:8080/tasks/123'), findsOneWidget);
       expect(find.text('build-01.tunn:5173/preview'), findsOneWidget);
+      // Duplicate New tab row was removed from TabSwitcherSheet.
+      expect(find.text('New tab'), findsNothing);
     },
   );
 
