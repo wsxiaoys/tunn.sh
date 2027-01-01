@@ -24,16 +24,12 @@ class TerminalHeader extends StatelessWidget {
     this.onToggleKeyboardCompose,
     this.agentWebActive = false,
     this.onToggleAgentWeb,
-    this.onReloadAgentWeb,
+    this.onLongPressAgentWeb,
     super.key,
   });
 
   /// Key for the 1-tap Terminal <-> Standalone Chat WebView toggle button.
   static const Key agentWebToggleKey = Key('terminal_header_agent_web_toggle');
-
-  /// Key for the Chat WebView reload button shown while [agentWebActive] is
-  /// true.
-  static const Key agentWebReloadKey = Key('terminal_header_agent_web_reload');
 
   final TerminalSessionController session;
   final AppPalette palette;
@@ -82,9 +78,9 @@ class TerminalHeader extends StatelessWidget {
   /// sessions, or nodes not running `tunn-sh-chat`).
   final VoidCallback? onToggleAgentWeb;
 
-  /// Reloads the active Standalone Chat WebView. Rendered only while
-  /// [agentWebActive] is true.
-  final VoidCallback? onReloadAgentWeb;
+  /// Reloads the active Standalone Chat WebView when long-pressing the active
+  /// Chat toggle button. Wired only while [agentWebActive] is true.
+  final VoidCallback? onLongPressAgentWeb;
 
   @override
   Widget build(BuildContext context) {
@@ -145,16 +141,7 @@ class TerminalHeader extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (agentWebActive) ...[
-                  if (onReloadAgentWeb != null)
-                    _HeaderButton(
-                      key: TerminalHeader.agentWebReloadKey,
-                      tooltip: 'Reload chat',
-                      icon: Icons.refresh_rounded,
-                      color: foreground,
-                      onPressed: onReloadAgentWeb,
-                    ),
-                ] else ...[
+                if (!agentWebActive) ...[
                   if (onToggleAutoResize != null)
                     _HeaderButton(
                       key: const Key('terminal_header_resize_toggle'),
@@ -180,8 +167,9 @@ class TerminalHeader extends StatelessWidget {
                     ),
                 ],
                 // Anchor the Chat toggle immediately before Files so switching
-                // between Terminal ([Fit] [Input]) and Chat ([Reload]) causes
-                // 0px horizontal shift under the user's thumb.
+                // between Terminal ([Fit] [Input] [Chat] [Files]) and Chat
+                // ([Chat] [Files]) causes 0px horizontal shift under the user's
+                // thumb.
                 if (onToggleAgentWeb != null)
                   _HeaderButton(
                     key: TerminalHeader.agentWebToggleKey,
@@ -193,6 +181,7 @@ class TerminalHeader extends StatelessWidget {
                         ? palette.accentFor(brightness)
                         : foreground,
                     onPressed: onToggleAgentWeb,
+                    onLongPress: agentWebActive ? onLongPressAgentWeb : null,
                   ),
                 if (onOpenFiles != null)
                   _HeaderButton(
@@ -519,12 +508,14 @@ class _HeaderButton extends StatelessWidget {
     required this.icon,
     required this.color,
     required this.onPressed,
+    this.onLongPress,
   });
 
   final String tooltip;
   final IconData icon;
   final Color color;
   final VoidCallback? onPressed;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -534,6 +525,7 @@ class _HeaderButton extends StatelessWidget {
       iconSize: 22,
       icon: Icon(icon),
       onPressed: onPressed,
+      onLongPress: onLongPress,
       style: IconButton.styleFrom(
         minimumSize: const Size(40, 40),
         padding: EdgeInsets.zero,

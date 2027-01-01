@@ -631,7 +631,8 @@ void main() {
         await settleAppShell(tester);
 
         expect(find.byType(TerminalAgentWebHost), findsOneWidget);
-        expect(find.byKey(TerminalHeader.agentWebReloadKey), findsOneWidget);
+        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsOneWidget);
+        expect(find.byIcon(Icons.refresh_rounded), findsNothing);
         final headerRect = tester.getRect(find.byType(TerminalHeader));
         final overlayRect = tester.getRect(
           find.byKey(TerminalAgentWebOverlay.overlayKey),

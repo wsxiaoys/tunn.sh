@@ -269,7 +269,7 @@ void main() {
         );
 
         expect(find.byKey(TerminalHeader.agentWebToggleKey), findsNothing);
-        expect(find.byKey(TerminalHeader.agentWebReloadKey), findsNothing);
+        expect(find.byIcon(Icons.refresh_rounded), findsNothing);
         expect(
           find.byKey(TerminalAgentWebOverlay.overlayKey, skipOffstage: false),
           findsNothing,
@@ -304,7 +304,7 @@ void main() {
     );
 
     testWidgets(
-      'orders trailing actions [Fit] [Input] [Chat] [Files] in Terminal mode and [Reload] [Chat] [Files] in Chat mode with pixel-identical Chat and Files rects across toggle ON/OFF',
+      'orders trailing actions [Fit] [Input] [Chat] [Files] in Terminal mode and [Chat] [Files] in Chat mode with pixel-identical Chat and Files rects across toggle ON/OFF and long-press reload only in Chat mode',
       (tester) async {
         final controller = await connectTerminalController(
           waitInitialPoll: false,
@@ -312,7 +312,6 @@ void main() {
         const palette = AppPalette.tunn;
         const brightness = Brightness.dark;
         final toggleFinder = find.byKey(TerminalHeader.agentWebToggleKey);
-        final reloadFinder = find.byKey(TerminalHeader.agentWebReloadKey);
         final fitFinder = find.byKey(
           const Key('terminal_header_resize_toggle'),
         );
@@ -324,6 +323,7 @@ void main() {
           of: find.byIcon(Icons.folder_open_rounded),
           matching: find.byType(IconButton),
         );
+        var toggles = 0;
         var reloads = 0;
 
         Future<void> pumpHeader({
@@ -342,8 +342,8 @@ void main() {
               onToggleAutoResize: () {},
               onToggleKeyboardCompose: () {},
               agentWebActive: active,
-              onToggleAgentWeb: showToggle ? () {} : null,
-              onReloadAgentWeb: () => reloads += 1,
+              onToggleAgentWeb: showToggle ? () => toggles += 1 : null,
+              onLongPressAgentWeb: () => reloads += 1,
             ),
             viewportSize: const Size(390, 844),
             theme: AppTheme.build(brightness: brightness, palette: palette),
@@ -353,7 +353,7 @@ void main() {
         // Plain shell tab: [Fit] [Input] [Files] with Files rightmost.
         await pumpHeader(active: false, showToggle: false);
         expect(toggleFinder, findsNothing);
-        expect(reloadFinder, findsNothing);
+        expect(find.byIcon(Icons.refresh_rounded), findsNothing);
         final fitRectPlain = tester.getRect(fitFinder);
         final inputRectPlain = tester.getRect(inputFinder);
         final filesRectPlain = tester.getRect(filesFinder);
@@ -364,7 +364,7 @@ void main() {
         await pumpHeader(active: false);
         expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
         expect(toggleFinder, findsOneWidget);
-        expect(reloadFinder, findsNothing);
+        expect(find.byIcon(Icons.refresh_rounded), findsNothing);
         expect(find.byIcon(Icons.forum_outlined), findsOneWidget);
         expect(find.byIcon(Icons.forum_rounded), findsNothing);
         expect(find.byIcon(Icons.fit_screen_rounded), findsOneWidget);
@@ -377,6 +377,7 @@ void main() {
         );
         expect(inactiveButton.tooltip, 'Chat view');
         expect(inactiveButton.color, palette.foregroundFor(brightness));
+        expect(inactiveButton.onLongPress, isNull);
         final fitRectTerminal = tester.getRect(fitFinder);
         final inputRectTerminal = tester.getRect(inputFinder);
         final toggleRectBefore = tester.getRect(toggleFinder);
@@ -385,37 +386,52 @@ void main() {
         expect(inputRectTerminal.right, toggleRectBefore.left);
         expect(toggleRectBefore.right, filesRectBefore.left);
         expect(filesRectBefore, filesRectPlain);
+        // Long-pressing Chat in Terminal mode does not trigger reload or toggle.
+        await tester.longPress(toggleFinder);
+        await tester.pump();
+        expect(reloads, 0);
+        expect(toggles, 0);
 
-        // Agent tab (Chat mode): [Reload] [Chat] [Files] with 0px shift on Chat & Files.
+        // Agent tab (Chat mode): [Chat] [Files] only, with 0px shift on Chat & Files.
         await pumpHeader(active: true);
         expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
         expect(toggleFinder, findsOneWidget);
-        expect(reloadFinder, findsOneWidget);
         expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
         expect(find.byIcon(Icons.forum_outlined), findsNothing);
-        expect(find.byIcon(Icons.refresh_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.refresh_rounded), findsNothing);
         expect(find.byIcon(Icons.folder_open_rounded), findsOneWidget);
         expect(find.byIcon(Icons.fit_screen_rounded), findsNothing);
         expect(find.byIcon(Icons.edit_note_rounded), findsNothing);
         expect(find.byIcon(Icons.chat_bubble_outline_rounded), findsNothing);
         expect(find.byIcon(Icons.chat_bubble_rounded), findsNothing);
+        // Only Back + Chat + Files exist in TerminalHeader.
+        expect(
+          find.descendant(
+            of: find.byType(TerminalHeader),
+            matching: find.byType(IconButton),
+          ),
+          findsNWidgets(3),
+        );
         final activeButton = tester.widget<IconButton>(
           find.descendant(of: toggleFinder, matching: find.byType(IconButton)),
         );
         expect(activeButton.tooltip, 'Terminal view');
         expect(activeButton.color, palette.accentFor(brightness));
-        final reloadButton = tester.widget<IconButton>(
-          find.descendant(of: reloadFinder, matching: find.byType(IconButton)),
-        );
-        expect(reloadButton.tooltip, 'Reload chat');
-        final reloadRectChat = tester.getRect(reloadFinder);
+        expect(activeButton.onLongPress, isNotNull);
         final toggleRectActive = tester.getRect(toggleFinder);
         final filesRectActive = tester.getRect(filesFinder);
-        expect(reloadRectChat.right, toggleRectActive.left);
         expect(toggleRectActive.right, filesRectActive.left);
         expect(toggleRectActive, toggleRectBefore);
         expect(filesRectActive, filesRectBefore);
-        await tester.tap(reloadFinder);
+        // Long-pressing Chat in Chat mode triggers reload without toggling.
+        await tester.longPress(toggleFinder);
+        await tester.pump();
+        expect(reloads, 1);
+        expect(toggles, 0);
+        // Tapping Chat still triggers the toggle callback normally.
+        await tester.tap(toggleFinder);
+        await tester.pump();
+        expect(toggles, 1);
         expect(reloads, 1);
 
         // Toggle back OFF to Terminal mode: Chat & Files remain pixel-identical.
@@ -558,7 +574,7 @@ void main() {
     );
 
     testWidgets(
-      'header toggle, reload, files, horizontal tab swipe, and Back button all work while Chat is docked below header',
+      'header toggle, long-press reload, files, horizontal tab swipe, and Back button all work while Chat is docked below header',
       (tester) async {
         addTearDown(installNoopWakelock());
         var poppedRoute = false;
@@ -632,12 +648,22 @@ void main() {
         final toggleRectBefore = tester.getRect(toggleFinder);
         final filesRectBefore = tester.getRect(filesFinder);
 
-        // 1-tap toggle ON shows Chat below header with reload + files, no fit/input,
-        // keeping Chat and Files pinned at pixel-identical coordinates.
+        // Long-pressing Chat in Terminal mode does not trigger reload.
+        await tester.longPress(toggleFinder);
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.reloadToken,
+          0,
+        );
+        expect(find.text('Reloading chat…'), findsNothing);
+
+        // 1-tap toggle ON shows Chat below header with only [Chat] [Files]
+        // (no fit/input/reload), keeping Chat and Files pinned at pixel-identical coordinates.
         await tester.tap(toggleFinder);
         await tester.pump();
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
-        expect(find.byKey(TerminalHeader.agentWebReloadKey), findsOneWidget);
+        expect(find.byIcon(Icons.refresh_rounded), findsNothing);
         expect(find.byIcon(Icons.folder_open_rounded), findsOneWidget);
         expect(find.byIcon(Icons.fit_screen_rounded), findsNothing);
         expect(find.byIcon(Icons.edit_note_rounded), findsNothing);
@@ -650,15 +676,17 @@ void main() {
           findsOneWidget,
         );
 
-        // Header Reload button increments reloadToken in-place.
-        await tester.tap(find.byKey(TerminalHeader.agentWebReloadKey));
+        // Long-pressing active Chat toggle increments reloadToken in-place and shows toast.
+        await tester.longPress(toggleFinder);
         await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(
           find.text(
             'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery reload=1',
           ),
           findsOneWidget,
         );
+        expect(find.text('Reloading chat…'), findsOneWidget);
         expect(_StatefulMockWebSurfaceState.initCount, 1);
         expect(_StatefulMockWebSurfaceState.disposeCount, 0);
 
@@ -701,7 +729,7 @@ void main() {
         );
         expect(find.byIcon(Icons.fit_screen_rounded), findsOneWidget);
         expect(find.byIcon(Icons.edit_note_rounded), findsOneWidget);
-        expect(find.byKey(TerminalHeader.agentWebReloadKey), findsNothing);
+        expect(find.byIcon(Icons.refresh_rounded), findsNothing);
         expect(tester.getRect(toggleFinder), toggleRectBefore);
         expect(tester.getRect(filesFinder), filesRectBefore);
         expect(_StatefulMockWebSurfaceState.disposeCount, 0);
@@ -1292,7 +1320,7 @@ void main() {
           initCountBeforeReentry + 1,
         );
         expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
-        expect(find.byKey(TerminalHeader.agentWebReloadKey), findsOneWidget);
+        expect(find.byIcon(Icons.refresh_rounded), findsNothing);
         final excludeFocus = tester.widget<ExcludeFocus>(
           find
               .ancestor(
@@ -1375,7 +1403,7 @@ void main() {
 
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
-        expect(find.byKey(TerminalHeader.agentWebReloadKey), findsOneWidget);
+        expect(find.byIcon(Icons.refresh_rounded), findsNothing);
         expect(_StatefulMockWebSurfaceState.initCount, 1);
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,

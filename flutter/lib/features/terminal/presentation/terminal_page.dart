@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/capture_repaint_boundary.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
@@ -830,9 +831,11 @@ class _TerminalPageState extends State<TerminalPage>
     if (_mountedAgentWebSlot == null) {
       return;
     }
+    unawaited(HapticFeedback.selectionClick());
     setState(() {
       _agentWebReloadToken += 1;
     });
+    showTunnToast(context, 'Reloading chat…');
   }
 
   /// The header's input-line toggle: shows the Input line when it is hidden,
@@ -1104,7 +1107,7 @@ class _TerminalPageState extends State<TerminalPage>
                   onToggleAgentWeb: (showAgentWeb || liveChatUrl != null)
                       ? _handleAgentWebToggle
                       : null,
-                  onReloadAgentWeb: showAgentWeb ? _reloadAgentWeb : null,
+                  onLongPressAgentWeb: showAgentWeb ? _reloadAgentWeb : null,
                 );
                 return SafeArea(
                   child: Stack(
