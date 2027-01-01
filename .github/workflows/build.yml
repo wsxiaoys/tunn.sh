@@ -241,10 +241,10 @@ jobs:
           echo "web_app=$web_app_changed" >> "$GITHUB_OUTPUT"
           echo "web_ui=$web_ui_changed" >> "$GITHUB_OUTPUT"
 
-  # PR gate: formatting and vet only, so a pull request gets a verdict in about
-  # a minute instead of the full platform matrix.
+  # PR gate: formatting, vet, and static ratchets only, so a pull request gets
+  # a verdict in about a minute instead of the full platform matrix.
   lint:
-    name: lint (go vet + gofmt)
+    name: lint (go vet + gofmt + ratchets)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -258,6 +258,8 @@ jobs:
         run: sh scripts/check-gofmt.sh
       - name: go vet
         run: go vet ./...
+      - name: ratchets & sunset
+        run: go run ./scripts/checkratchets
 
   test:
     name: go test (linux)
@@ -275,6 +277,8 @@ jobs:
         run: go vet ./...
       - name: gofmt
         run: sh scripts/check-gofmt.sh
+      - name: ratchets & sunset
+        run: go run ./scripts/checkratchets
       - name: windows client vet & build
         run: |
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./cmd/tunn
