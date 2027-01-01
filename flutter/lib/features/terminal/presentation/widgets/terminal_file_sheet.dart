@@ -69,20 +69,32 @@ class _TerminalFileSheetState extends State<TerminalFileSheet> {
     if (_resolved == null && resolution != null) {
       _pending = true;
       unawaited(
-        resolution.then((outcome) {
-          if (!mounted) {
-            return;
-          }
-          setState(() {
-            _pending = false;
-            _resolved = outcome.resolved;
-            if (outcome.error != null) {
-              _statusMessage = 'Could not inspect file';
-            } else if (outcome.resolved == null) {
-              _statusMessage = 'File not found on node';
+        resolution.then(
+          (outcome) {
+            if (!mounted) {
+              return;
             }
-          });
-        }),
+            setState(() {
+              _pending = false;
+              _resolved = outcome.resolved;
+              if (outcome.error != null) {
+                _statusMessage = 'Could not inspect file';
+              } else if (outcome.resolved == null) {
+                _statusMessage = 'File not found on node';
+              }
+            });
+          },
+          onError: (Object _, StackTrace _) {
+            if (!mounted) {
+              return;
+            }
+            setState(() {
+              _pending = false;
+              _resolved = null;
+              _statusMessage = 'Could not inspect file';
+            });
+          },
+        ),
       );
     }
   }
