@@ -19,11 +19,20 @@ class TerminalAgentWebHost extends StatefulWidget {
     required this.browserWorkspace,
     required this.request,
     this.palette,
+    this.loadingOverlayDelay = defaultLoadingOverlayDelay,
     this.createController,
     super.key,
   });
 
+  /// Default grace period before showing the centered `Connecting to <node>…`
+  /// overlay while the SOCKS5 proxy starts, preventing transient flashes on
+  /// fast/pre-warmed starts.
+  static const Duration defaultLoadingOverlayDelay = Duration(
+    milliseconds: 180,
+  );
+
   static const Key containerKey = Key('terminal_agent_web_container');
+  static const Key loadingCanvasKey = Key('terminal_agent_web_loading_canvas');
   static const Key loadingKey = Key('terminal_agent_web_loading');
   static const Key loadingTitleKey = Key('terminal_agent_web_loading_title');
   static const Key proxyErrorKey = Key('terminal_agent_web_proxy_error');
@@ -48,6 +57,12 @@ class TerminalAgentWebHost extends StatefulWidget {
   /// `Theme.of(context).scaffoldBackgroundColor` when omitted.
   final AppPalette? palette;
 
+  /// Brief grace delay before revealing [loadingKey] while
+  /// [BrowserWorkspaceController.status] is `idle` or `starting`. During this
+  /// window the host paints the solid themed canvas (`palette.canvasFor`) so
+  /// fast or eagerly pre-warmed proxy starts never flash a loading card.
+  final Duration loadingOverlayDelay;
+
   /// Optional controller factory used by tests to inject or observe the
   /// [NativeBrowserController].
   @visibleForTesting
@@ -67,6 +82,41 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   String? _appliedProxyHost;
   int? _appliedProxyPort;
   String? _registeredPoolTabId;
+  Timer? _loadingOverlayTimer;
+  bool _showLoadingOverlay = false;
+
+  bool _isProxyPending(BrowserProxyStatus status) =>
+      status == BrowserProxyStatus.idle ||
+      status == BrowserProxyStatus.starting;
+
+  void _cancelLoadingOverlayTimer() {
+    _loadingOverlayTimer?.cancel();
+    _loadingOverlayTimer = null;
+  }
+
+  void _syncLoadingOverlayTimer() {
+    if (!_isProxyPending(widget.browserWorkspace.status)) {
+      _cancelLoadingOverlayTimer();
+      _showLoadingOverlay = false;
+      return;
+    }
+    if (_showLoadingOverlay || _loadingOverlayTimer != null) {
+      return;
+    }
+    if (widget.loadingOverlayDelay <= Duration.zero) {
+      _showLoadingOverlay = true;
+      return;
+    }
+    _loadingOverlayTimer = Timer(widget.loadingOverlayDelay, () {
+      _loadingOverlayTimer = null;
+      if (!mounted || !_isProxyPending(widget.browserWorkspace.status)) {
+        return;
+      }
+      setState(() {
+        _showLoadingOverlay = true;
+      });
+    });
+  }
 
   NativeBrowserController _newController() {
     unawaited(_openNewTabSub?.cancel());
@@ -122,6 +172,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
     _tabId = TerminalAgentWebHost.scopedTabId(widget.request);
     _initialUrlForMount = widget.request.url;
     widget.browserWorkspace.proxyState.addListener(_handleProxyStateChanged);
+    _syncLoadingOverlayTimer();
     // Defer `ensureProxy()` to post-frame because it notifies
     // `BrowserWorkspaceController` synchronously (which sibling shell
     // `ListenableBuilder`s observe) and this host mounts inside build/layout.
@@ -145,6 +196,13 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       }
       widget.browserWorkspace.proxyState.addListener(_handleProxyStateChanged);
       _scheduleEnsureProxy();
+    }
+
+    if (workspaceChanged ||
+        oldWidget.loadingOverlayDelay != widget.loadingOverlayDelay) {
+      _cancelLoadingOverlayTimer();
+      _showLoadingOverlay = false;
+      _syncLoadingOverlayTimer();
     }
 
     if (workspaceChanged || nodeChanged) {
@@ -268,6 +326,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       _appliedProxyHost = null;
       _appliedProxyPort = null;
     }
+    _syncLoadingOverlayTimer();
     setState(() {});
   }
 
@@ -295,6 +354,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
 
   @override
   void dispose() {
+    _cancelLoadingOverlayTimer();
     if (!widget.browserWorkspace.isDisposed) {
       widget.browserWorkspace.proxyState.removeListener(
         _handleProxyStateChanged,
@@ -319,8 +379,14 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
         widget.palette?.canvasFor(brightness) ??
         Theme.of(context).scaffoldBackgroundColor;
 
-    if (status == BrowserProxyStatus.idle ||
-        status == BrowserProxyStatus.starting) {
+    if (_isProxyPending(status)) {
+      if (!_showLoadingOverlay) {
+        return ColoredBox(
+          key: TerminalAgentWebHost.loadingCanvasKey,
+          color: backgroundColor,
+          child: const SizedBox.expand(),
+        );
+      }
       return TunnSurfaceOverlay(
         key: TerminalAgentWebHost.loadingKey,
         backgroundColor: backgroundColor,

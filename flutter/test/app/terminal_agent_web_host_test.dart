@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/terminal_agent_web_host.dart';
 
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/browser_view_pool.dart';
 import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
@@ -15,6 +16,7 @@ import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
@@ -194,9 +196,21 @@ void main() {
           ),
         );
 
-        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsOneWidget);
+        // Inside the default 180ms grace window, render the solid themed
+        // canvas without flashing the centered loading card.
+        expect(
+          find.byKey(TerminalAgentWebHost.loadingCanvasKey),
+          findsOneWidget,
+        );
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
         await tester.pump();
         expect(startCalls, 1);
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
+        expect(find.byType(NativeBrowserView), findsNothing);
+
+        // Once proxy startup exceeds the grace period, show the loading card.
+        await tester.pump(TerminalAgentWebHost.defaultLoadingOverlayDelay);
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsOneWidget);
         expect(find.text('Connecting to workstation-a…'), findsOneWidget);
         expect(find.byType(NativeBrowserView), findsNothing);
 
@@ -749,6 +763,17 @@ void main() {
         final expectedCanvas = AppPalette.catppuccin.canvasFor(Brightness.dark);
         expect(
           tester
+              .widget<ColoredBox>(
+                find.byKey(TerminalAgentWebHost.loadingCanvasKey),
+              )
+              .color,
+          expectedCanvas,
+        );
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
+
+        await tester.pump(TerminalAgentWebHost.defaultLoadingOverlayDelay);
+        expect(
+          tester
               .widget<TunnSurfaceOverlay>(
                 find.byKey(TerminalAgentWebHost.loadingKey),
               )
@@ -1146,6 +1171,447 @@ void main() {
         expect(find.byType(TerminalFileViewer), findsNothing);
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'loading grace timer suppresses flash on fast proxy starts, shows overlay after grace, supports Duration.zero, and cancels cleanly on dispose',
+      (tester) async {
+        // 1. Fast proxy start (<180ms): stays on solid themed canvas and never
+        // flashes loadingKey/loadingTitleKey.
+        final fastCompleter = Completer<TunnSocksEndpoint>();
+        final fastWorkspace = BrowserWorkspaceController(
+          startProxy: () => fastCompleter.future,
+        );
+        addTearDown(fastWorkspace.dispose);
+
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: fastWorkspace,
+              request: _makeRequest(),
+              palette: AppPalette.tunn,
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          find.byKey(TerminalAgentWebHost.loadingCanvasKey),
+          findsOneWidget,
+        );
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebHost.loadingTitleKey), findsNothing);
+
+        fastCompleter.complete(const TunnSocksEndpoint(addr: '127.0.0.1:1080'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
+        expect(find.byType(NativeBrowserView), findsOneWidget);
+
+        // 2. Slow proxy start (>=180ms): stays clean at 179ms, shows overlay at 180ms.
+        final slowCompleter = Completer<TunnSocksEndpoint>();
+        final slowWorkspace = BrowserWorkspaceController(
+          startProxy: () => slowCompleter.future,
+        );
+        addTearDown(slowWorkspace.dispose);
+
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: slowWorkspace,
+              request: _makeRequest(),
+              palette: AppPalette.tunn,
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 179));
+        expect(
+          find.byKey(TerminalAgentWebHost.loadingCanvasKey),
+          findsOneWidget,
+        );
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
+
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalAgentWebHost.loadingTitleKey),
+          findsOneWidget,
+        );
+        expect(find.text('Connecting to workstation-a…'), findsOneWidget);
+
+        // 3. Duration.zero renders loadingKey immediately on frame 0.
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: slowWorkspace,
+              request: _makeRequest(),
+              loadingOverlayDelay: Duration.zero,
+            ),
+          ),
+        );
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsOneWidget);
+
+        // 4. Disposing while grace timer is active cancels timer cleanly.
+        final pendingWorkspace = BrowserWorkspaceController(
+          startProxy: () => Completer<TunnSocksEndpoint>().future,
+        );
+        addTearDown(pendingWorkspace.dispose);
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: pendingWorkspace,
+              request: _makeRequest(),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+        // No pending timers remain after dispose.
+      },
+    );
+
+    testWidgets(
+      'AppShell cold Room -> Agent tap with terminalChatMode=true eagerly calls ensureProxy() in parallel with SSH connect and never flashes loading overlay when proxy finishes first',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final proxyCompleter = Completer<TunnSocksEndpoint>();
+        var proxyStarts = 0;
+        final browserWorkspace = BrowserWorkspaceController(
+          startProxy: () {
+            proxyStarts += 1;
+            return proxyCompleter.future;
+          },
+        );
+        addTearDown(browserWorkspace.dispose);
+
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 WORKSTATIONA',
+                agents: [
+                  RoomAgent(
+                    tab: 'pane-a',
+                    title: 'claude',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final roomController = await readyRoomController(client: client);
+        final terminalRepo = FakeTerminalRepository.pending();
+
+        await tester.pumpWidget(
+          buildAppShell(
+            roomController: roomController,
+            themeController: themeController,
+            browserWorkspace: browserWorkspace,
+            terminalRepository: terminalRepo,
+          ),
+        );
+        await settleAppShell(tester);
+
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester);
+        expect(proxyStarts, 0);
+
+        // Tap agent while SSH connect is still pending: ensureProxy() MUST run
+        // immediately in parallel BEFORE TermState arrives.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:pane-a')),
+        );
+        await tester.pump();
+        expect(proxyStarts, 1);
+        expect(
+          find.byType(TerminalAgentWebHost, skipOffstage: false),
+          findsNothing,
+        );
+
+        // Proxy finishes before SSH/TermState arrives.
+        proxyCompleter.complete(
+          const TunnSocksEndpoint(addr: '127.0.0.1:1080'),
+        );
+        await tester.pump();
+        expect(browserWorkspace.status, BrowserProxyStatus.ready);
+
+        // Now SSH connects and delivers TermState with chatPort.
+        terminalRepo.complete(
+          ControllableAuxSession(
+            state: const TermState(
+              cwd: '/home/dev/project',
+              muxer: 'hc',
+              chatPort: 7318,
+              tabs: [
+                TerminalTab(
+                  id: 'pane-a',
+                  title: 'claude',
+                  app: 'claude',
+                  chat: true,
+                  active: true,
+                ),
+              ],
+            ),
+          ),
+        );
+
+        // Check every frame as Chat mounts: loadingKey must NEVER flash.
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+          expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
+        }
+
+        expect(find.byType(TerminalAgentWebHost), findsOneWidget);
+        final view = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(view.initialUrl, contains('#/pane/pane-a'));
+        expect(view.proxyHost, '127.0.0.1');
+        expect(view.proxyPort, 1080);
+      },
+    );
+
+    testWidgets(
+      'AppShell cold Room -> Agent tap with slow proxy stays on solid canvas during <180ms grace window and shows Connecting only after grace elapses',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final proxyCompleter = Completer<TunnSocksEndpoint>();
+        var proxyStarts = 0;
+        final browserWorkspace = BrowserWorkspaceController(
+          startProxy: () {
+            proxyStarts += 1;
+            return proxyCompleter.future;
+          },
+        );
+        addTearDown(browserWorkspace.dispose);
+
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 WORKSTATIONA',
+                agents: [
+                  RoomAgent(
+                    tab: 'pane-a',
+                    title: 'claude',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final roomController = await readyRoomController(client: client);
+        final termSession = ControllableAuxSession(
+          state: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-a',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          buildAppShell(
+            roomController: roomController,
+            themeController: themeController,
+            browserWorkspace: browserWorkspace,
+            terminalRepository: FakeTerminalRepository.immediate(termSession),
+          ),
+        );
+        await settleAppShell(tester);
+
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester);
+
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:pane-a')),
+        );
+        // Let route push & TermState mount TerminalAgentWebHost.
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 10));
+        expect(proxyStarts, 1);
+        expect(find.byType(TerminalAgentWebHost), findsOneWidget);
+        expect(
+          find.byKey(TerminalAgentWebHost.loadingCanvasKey),
+          findsOneWidget,
+        );
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
+
+        // Still clean inside the <180ms grace window after mount.
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          find.byKey(TerminalAgentWebHost.loadingCanvasKey),
+          findsOneWidget,
+        );
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
+
+        // Once >=180ms elapses after TerminalAgentWebHost mounts, the loading
+        // overlay appears.
+        await tester.pump(const Duration(milliseconds: 90));
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsOneWidget);
+        expect(find.text('Connecting to workstation-a…'), findsOneWidget);
+
+        // Completing the proxy clears the loading overlay and mounts WebView.
+        proxyCompleter.complete(
+          const TunnSocksEndpoint(addr: '127.0.0.1:1080'),
+        );
+        await settleAppShell(tester);
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
+        expect(find.byType(NativeBrowserView), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'AppShell warm switch Tab A -> Back to Room -> Tap Agent B passes #/pane/pane-b in NativeBrowserView.initialUrl on frame 0 with zero loading overlays',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 WORKSTATIONA',
+                agents: [
+                  RoomAgent(
+                    tab: 'pane-a',
+                    title: 'claude-a',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                  RoomAgent(
+                    tab: 'pane-b',
+                    title: 'codex-b',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final roomController = await readyRoomController(client: client);
+        final termSession = ControllableAuxSession(
+          state: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-a',
+                title: 'claude-a',
+                app: 'claude',
+                status: AgentStatus(state: AgentState.working),
+                chat: true,
+                active: true,
+              ),
+              TerminalTab(
+                id: 'pane-b',
+                title: 'codex-b',
+                app: 'codex',
+                status: AgentStatus(state: AgentState.working),
+                chat: true,
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          buildAppShell(
+            roomController: roomController,
+            themeController: themeController,
+            terminalRepository: FakeTerminalRepository.immediate(termSession),
+            socksProxy: proxy,
+          ),
+        );
+        await settleAppShell(tester);
+
+        // 1. Enter Agent A from Room -> mounts Chat on #/pane/pane-a.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester);
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:pane-a')),
+        );
+        await settleAppShell(tester);
+
+        final firstView = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(firstView.initialUrl, contains('#/pane/pane-a'));
+        expect(firstView.tabId, 'terminal-chat:tunn.room.node.workstation-a');
+
+        // 2. Return to Room (session stays warm, WebView parks in pool).
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await settleAppShell(tester);
+        expect(find.byType(TerminalAgentWebHost), findsNothing);
+
+        // 3. Tap Agent B -> frame 0 of the pushed TerminalHeader already passes
+        // #/pane/pane-b as NativeBrowserView.initialUrl with zero loading overlays.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:pane-b')),
+        );
+        await tester.pump();
+        expect(
+          find.byKey(TerminalAgentWebHost.loadingKey, skipOffstage: false),
+          findsNothing,
+        );
+        expect(
+          find.byKey(
+            TerminalAgentWebHost.loadingCanvasKey,
+            skipOffstage: false,
+          ),
+          findsNothing,
+        );
+        final frame0View = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView, skipOffstage: false),
+        );
+        expect(frame0View.initialUrl, contains('#/pane/pane-b'));
+        expect(frame0View.tabId, 'terminal-chat:tunn.room.node.workstation-a');
+
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebHost.loadingKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebHost.loadingCanvasKey), findsNothing);
+        final secondView = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(secondView.initialUrl, contains('#/pane/pane-b'));
+        expect(secondView.tabId, 'terminal-chat:tunn.room.node.workstation-a');
       },
     );
   });

@@ -21,6 +21,136 @@ class TunnBrowserPoliciesTest {
     }
 
     @Test
+    fun isSameDocumentFragmentChangeDetectsOnlySameDocumentNonEmptyFragmentChanges() {
+        // Same origin + path + query with different non-empty `#` fragment -> true.
+        assertTrue(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark",
+                targetUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark",
+            ),
+        )
+        // Missing fragment on current -> non-empty fragment on target -> true.
+        assertTrue(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/?embed=1",
+                targetUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark",
+            ),
+        )
+        // Case-insensitive scheme/host and default port normalization -> true.
+        assertTrue(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "HTTP://Workstation-A.tunn:80/?embed=1#pane-a",
+                targetUrl = "http://workstation-a.tunn/?embed=1#pane-b",
+            ),
+        )
+        assertTrue(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "https://example.test:443/app?x=1#a",
+                targetUrl = "https://example.test/app?x=1#b",
+            ),
+        )
+        // IPv6 literal host -> true.
+        assertTrue(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://[::1]:7318/?embed=1#/pane/a",
+                targetUrl = "http://[::1]:7318/?embed=1#/pane/b",
+            ),
+        )
+
+        // Identical URL (including identical `#` fragment) -> false.
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark",
+                targetUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark",
+            ),
+        )
+
+        // Empty or missing target fragment -> false.
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+                targetUrl = "http://workstation-a.tunn:7318/?embed=1",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+                targetUrl = "http://workstation-a.tunn:7318/?embed=1#",
+            ),
+        )
+
+        // Differing path, query, host, port, scheme, or userinfo -> false.
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/a?embed=1#/pane/a",
+                targetUrl = "http://workstation-a.tunn:7318/b?embed=1#/pane/b",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+                targetUrl = "http://workstation-a.tunn:7318/?embed=2#/pane/b",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+                targetUrl = "http://workstation-a.tunn:7318/#/pane/b",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/?#/pane/a",
+                targetUrl = "http://workstation-a.tunn:7318/#/pane/b",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+                targetUrl = "http://workstation-b.tunn:7318/?embed=1#/pane/b",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+                targetUrl = "http://workstation-a.tunn:7319/?embed=1#/pane/b",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+                targetUrl = "http://workstation-a.tunn/?embed=1#/pane/b",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://workstation-a.tunn/?embed=1#/pane/a",
+                targetUrl = "https://workstation-a.tunn/?embed=1#/pane/b",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = "http://user@workstation-a.tunn:7318/?embed=1#/pane/a",
+                targetUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/b",
+            ),
+        )
+
+        // Null, empty, invalid, or non-http(s) URLs -> false.
+        assertFalse(TunnBrowserPolicies.isSameDocumentFragmentChange(null, "http://a.test/#b"))
+        assertFalse(TunnBrowserPolicies.isSameDocumentFragmentChange("http://a.test/#a", null))
+        assertFalse(TunnBrowserPolicies.isSameDocumentFragmentChange("", "http://a.test/#b"))
+        assertFalse(TunnBrowserPolicies.isSameDocumentFragmentChange("http://", "http://a.test/#b"))
+        assertFalse(TunnBrowserPolicies.isSameDocumentFragmentChange("about:blank#a", "about:blank#b"))
+        assertFalse(
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                "data:text/html,one#a",
+                "data:text/html,two#b",
+            ),
+        )
+        assertFalse(TunnBrowserPolicies.isSameDocumentFragmentChange("file:///a#1", "file:///a#2"))
+    }
+
+    @Test
     fun evaluateRenderProcessReloadCapsConsecutiveReloadsAndResetsAfterCooldown() {
         val first = TunnBrowserPolicies.evaluateRenderProcessReload(
             nowElapsedMs = 1_000L,

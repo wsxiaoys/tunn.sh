@@ -106,15 +106,29 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     switch acquisition {
     case .reused(_, _, let reusedLastURL):
       // Zero-reload re-attach: the live `WKWebView` already holds its DOM,
-      // back/forward history, and scroll position in memory. Do NOT issue a
-      // `load(URLRequest)` and do NOT assign `interactionState` here (WebKit's
-      // `setInteractionState` invokes `restoreFromSessionState` with a
-      // navigation/reload). Defer the initial navigation push to the next main-
-      // runloop turn: Flutter posts the platform-view `create` reply to Dart
-      // before this call stack unwinds, so `DispatchQueue.main.async` delivers
-      // the event after `onPlatformViewCreated` binds the suffixed
-      // `TunnBrowserFlutterApi` channel.
-      lastRequestedURL = webView.url?.absoluteString ?? reusedLastURL
+      // back/forward history, and scroll position in memory. Do NOT reload
+      // ordinary tabs when origin/path/query differ, and do NOT assign
+      // `interactionState` here (WebKit's `setInteractionState` invokes
+      // `restoreFromSessionState` with a navigation/reload).
+      //
+      // When `initialUrl` is a same-document `#` fragment change (e.g. Chat
+      // switching panes on a warm node-scoped WebView), route it synchronously
+      // before the first frame paints (in-document hash navigation, zero full
+      // page reload, fail-closed via `routeLoadURL` when `!isProxyReady`).
+      let liveURL = webView.url?.absoluteString
+      let currentURL = (liveURL?.isEmpty == false ? liveURL : nil) ?? reusedLastURL
+      lastRequestedURL = currentURL
+      if let initialUrl = initialUrl,
+        let url = BrowserNavigationPolicy.validLoadUrl(initialUrl),
+        BrowserNavigationPolicy.isSameDocumentFragmentChange(from: currentURL, to: initialUrl)
+      {
+        routeLoadURL(url, urlString: initialUrl, resetReloadGuard: false)
+      }
+      // Defer the initial navigation push to the next main-runloop turn:
+      // Flutter posts the platform-view `create` reply to Dart before this call
+      // stack unwinds, so `DispatchQueue.main.async` delivers the event after
+      // `onPlatformViewCreated` binds the suffixed `TunnBrowserFlutterApi`
+      // channel.
       DispatchQueue.main.async { [weak self] in
         self?.emitNavigationState()
       }
