@@ -123,25 +123,28 @@ void main() {
       controller.attach(7);
     }
 
-    test('loadUrl/goBack/goForward/reload/stopLoading reach the view channels', () async {
-      attachWithRecorder();
+    test(
+      'loadUrl/goBack/goForward/reload/stopLoading reach the view channels',
+      () async {
+        attachWithRecorder();
 
-      await controller.loadUrl('http://laptop.tunn:8080');
-      await controller.goBack();
-      await controller.goForward();
-      await controller.reload();
-      await controller.stopLoading();
+        await controller.loadUrl('http://laptop.tunn:8080');
+        await controller.goBack();
+        await controller.goForward();
+        await controller.reload();
+        await controller.stopLoading();
 
-      expect(calls.map((c) => c.$1), [
-        'loadUrl',
-        'goBack',
-        'goForward',
-        'reload',
-        'stopLoading',
-      ]);
-      expect(calls.first.$2, ['http://laptop.tunn:8080']);
-      expect(calls[1].$2, isNull);
-    });
+        expect(calls.map((c) => c.$1), [
+          'loadUrl',
+          'goBack',
+          'goForward',
+          'reload',
+          'stopLoading',
+        ]);
+        expect(calls.first.$2, ['http://laptop.tunn:8080']);
+        expect(calls[1].$2, isNull);
+      },
+    );
 
     test('commands before attach are inert', () async {
       await controller.loadUrl('http://laptop.tunn:8080');
@@ -181,28 +184,31 @@ void main() {
       expect(calls.single.$2, ['http://gpu.tunn:3000']);
     });
 
-    test('loadUrl surfaces PlatformException(bad-url) from native bridge', () async {
-      controller.attach(7);
-      const channel =
-          'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.loadUrl.7';
-      const codec = TunnBrowserHostApi.pigeonChannelCodec;
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockDecodedMessageHandler<Object?>(
-            const BasicMessageChannel<Object?>(channel, codec),
-            (Object? message) async => <Object?>[
-              'bad-url',
-              'loadUrl needs a valid URL string.',
-              null,
-            ],
-          );
+    test(
+      'loadUrl surfaces PlatformException(bad-url) from native bridge',
+      () async {
+        controller.attach(7);
+        const channel =
+            'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.loadUrl.7';
+        const codec = TunnBrowserHostApi.pigeonChannelCodec;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockDecodedMessageHandler<Object?>(
+              const BasicMessageChannel<Object?>(channel, codec),
+              (Object? message) async => <Object?>[
+                'bad-url',
+                'loadUrl needs a valid URL string.',
+                null,
+              ],
+            );
 
-      await expectLater(
-        () => controller.loadUrl('not a valid url'),
-        throwsA(
-          isA<PlatformException>().having((e) => e.code, 'code', 'bad-url'),
-        ),
-      );
-    });
+        await expectLater(
+          () => controller.loadUrl('not a valid url'),
+          throwsA(
+            isA<PlatformException>().having((e) => e.code, 'code', 'bad-url'),
+          ),
+        );
+      },
+    );
   });
 
   group('NativeBrowserController events', () {
@@ -218,26 +224,29 @@ void main() {
       clearHostRecorder(7);
     });
 
-    test('an onNavigationState event updates the navigation notifier', () async {
-      await emit(7, 'onNavigationState', [
-        BridgeBrowserNavigationState(
-          url: 'http://laptop.tunn:8080/login',
-          title: 'Sign in',
-          canGoBack: true,
-          canGoForward: false,
-          isLoading: false,
-          progress: 1.0,
-        ),
-      ]);
+    test(
+      'an onNavigationState event updates the navigation notifier',
+      () async {
+        await emit(7, 'onNavigationState', [
+          BridgeBrowserNavigationState(
+            url: 'http://laptop.tunn:8080/login',
+            title: 'Sign in',
+            canGoBack: true,
+            canGoForward: false,
+            isLoading: false,
+            progress: 1.0,
+          ),
+        ]);
 
-      final state = controller.navigation.value!;
-      expect(state.url, 'http://laptop.tunn:8080/login');
-      expect(state.title, 'Sign in');
-      expect(state.canGoBack, isTrue);
-      expect(state.canGoForward, isFalse);
-      expect(state.isLoading, isFalse);
-      expect(state.progress, 1.0);
-    });
+        final state = controller.navigation.value!;
+        expect(state.url, 'http://laptop.tunn:8080/login');
+        expect(state.title, 'Sign in');
+        expect(state.canGoBack, isTrue);
+        expect(state.canGoForward, isFalse);
+        expect(state.isLoading, isFalse);
+        expect(state.progress, 1.0);
+      },
+    );
 
     test('an onLoadError event updates the error notifier', () async {
       await emit(7, 'onLoadError', [
@@ -434,28 +443,31 @@ void main() {
       expect(result, BrowserFindResult.none);
     });
 
-    test('clearFindInPage, setPageZoom (clamped), and clearSiteData reach the channels', () async {
-      attachWithRecorder();
+    test(
+      'clearFindInPage, setPageZoom (clamped), and clearSiteData reach the channels',
+      () async {
+        attachWithRecorder();
 
-      await controller.clearFindInPage();
-      await controller.setPageZoom(1.25);
-      await controller.setPageZoom(0.1);
-      await controller.setPageZoom(5.0);
-      await controller.clearSiteData();
+        await controller.clearFindInPage();
+        await controller.setPageZoom(1.25);
+        await controller.setPageZoom(0.1);
+        await controller.setPageZoom(5.0);
+        await controller.clearSiteData();
 
-      expect(calls.map((c) => c.$1), [
-        'clearFindInPage',
-        'setPageZoom',
-        'setPageZoom',
-        'setPageZoom',
-        'clearSiteData',
-      ]);
-      expect(calls[0].$2, isNull);
-      expect(calls[1].$2, [1.25]);
-      expect(calls[2].$2, [0.5]);
-      expect(calls[3].$2, [3.0]);
-      expect(calls[4].$2, isNull);
-    });
+        expect(calls.map((c) => c.$1), [
+          'clearFindInPage',
+          'setPageZoom',
+          'setPageZoom',
+          'setPageZoom',
+          'clearSiteData',
+        ]);
+        expect(calls[0].$2, isNull);
+        expect(calls[1].$2, [1.25]);
+        expect(calls[2].$2, [0.5]);
+        expect(calls[3].$2, [3.0]);
+        expect(calls[4].$2, isNull);
+      },
+    );
 
     test('the page-action commands are inert before attach', () async {
       expect(await controller.findInPage('log'), BrowserFindResult.none);
@@ -469,57 +481,54 @@ void main() {
     test('updateProxy sends the typed loopback endpoint to the view', () async {
       attachWithRecorder();
 
-      await controller.updateProxy(
-        host: '127.0.0.1',
-        port: 60000,
-      );
+      await controller.updateProxy(host: '127.0.0.1', port: 60000);
 
       expect(calls.single.$1, 'updateProxy');
       expect(calls.single.$2, [
-        BridgeBrowserProxyConfig(
-          host: '127.0.0.1',
-          port: 60000,
-        ),
+        BridgeBrowserProxyConfig(host: '127.0.0.1', port: 60000),
       ]);
     });
 
     test('updateProxy is inert before attach', () async {
-      await controller.updateProxy(
-        host: '127.0.0.1',
-        port: 60000,
-      );
+      await controller.updateProxy(host: '127.0.0.1', port: 60000);
 
       expect(calls, isEmpty);
     });
 
-    test('evaluateJavaScript and takeSnapshot return results when attached', () async {
-      final png = Uint8List.fromList(<int>[137, 80, 78, 71]);
-      registerHostRecorder(
-        7,
-        calls,
-        evalReply: (script) => 'result:$script',
-        snapshotReply: () => png,
-      );
-      controller.attach(7);
+    test(
+      'evaluateJavaScript and takeSnapshot return results when attached',
+      () async {
+        final png = Uint8List.fromList(<int>[137, 80, 78, 71]);
+        registerHostRecorder(
+          7,
+          calls,
+          evalReply: (script) => 'result:$script',
+          snapshotReply: () => png,
+        );
+        controller.attach(7);
 
-      final jsResult = await controller.evaluateJavaScript('document.title');
-      final snapResult = await controller.takeSnapshot();
+        final jsResult = await controller.evaluateJavaScript('document.title');
+        final snapResult = await controller.takeSnapshot();
 
-      expect(jsResult, 'result:document.title');
-      expect(snapResult, png);
-      expect(calls.map((c) => c.$1), ['evaluateJavaScript', 'takeSnapshot']);
-      expect(calls.first.$2, ['document.title']);
-    });
+        expect(jsResult, 'result:document.title');
+        expect(snapResult, png);
+        expect(calls.map((c) => c.$1), ['evaluateJavaScript', 'takeSnapshot']);
+        expect(calls.first.$2, ['document.title']);
+      },
+    );
 
-    test('evaluateJavaScript and takeSnapshot return null when unattached or on PlatformException', () async {
-      expect(await controller.evaluateJavaScript('1+1'), isNull);
-      expect(await controller.takeSnapshot(), isNull);
+    test(
+      'evaluateJavaScript and takeSnapshot return null when unattached or on PlatformException',
+      () async {
+        expect(await controller.evaluateJavaScript('1+1'), isNull);
+        expect(await controller.takeSnapshot(), isNull);
 
-      controller.attach(7);
-      // No mock handler registered -> Pigeon throws PlatformException(channel-error).
-      expect(await controller.evaluateJavaScript('1+1'), isNull);
-      expect(await controller.takeSnapshot(), isNull);
-    });
+        controller.attach(7);
+        // No mock handler registered -> Pigeon throws PlatformException(channel-error).
+        expect(await controller.evaluateJavaScript('1+1'), isNull);
+        expect(await controller.takeSnapshot(), isNull);
+      },
+    );
   });
 
   group('NativeBrowserView', () {
@@ -546,6 +555,121 @@ void main() {
       expect(find.byType(AppKitView), findsNothing);
       expect(find.byType(UiKitView), findsNothing);
       expect(controller.viewId, isNull);
+    });
+
+    testWidgets(
+      'UiKitView omits hideInputAccessoryView by default and forwards true when enabled',
+      (tester) async {
+        final controller = NativeBrowserController();
+        addTearDown(controller.dispose);
+        messenger.setMockMethodCallHandler(
+          SystemChannels.platform_views,
+          (MethodCall call) async => null,
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            SystemChannels.platform_views,
+            null,
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              initialUrl: 'http://workstation-a.tunn:3000',
+              tabId: 'tab-browser',
+              isIOS: true,
+              isAndroid: false,
+            ),
+          ),
+        );
+
+        final defaultUiKitView = tester.widget<UiKitView>(
+          find.byType(UiKitView),
+        );
+        final defaultParams = Map<String, Object?>.from(
+          defaultUiKitView.creationParams as Map<Object?, Object?>,
+        );
+        expect(defaultParams, <String, Object?>{
+          'proxyHost': '127.0.0.1',
+          'proxyPort': 54321,
+          'initialUrl': 'http://workstation-a.tunn:3000',
+          'tabId': 'tab-browser',
+        });
+        expect(defaultParams.containsKey('hideInputAccessoryView'), isFalse);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              initialUrl: 'http://workstation-a.tunn:7318/?embed=1',
+              tabId: 'terminal-chat:node-1',
+              hideInputAccessoryView: true,
+              isIOS: true,
+              isAndroid: false,
+            ),
+          ),
+        );
+
+        final hiddenUiKitView = tester.widget<UiKitView>(
+          find.byType(UiKitView),
+        );
+        final hiddenParams = Map<String, Object?>.from(
+          hiddenUiKitView.creationParams as Map<Object?, Object?>,
+        );
+        expect(hiddenParams, <String, Object?>{
+          'proxyHost': '127.0.0.1',
+          'proxyPort': 54321,
+          'initialUrl': 'http://workstation-a.tunn:7318/?embed=1',
+          'tabId': 'terminal-chat:node-1',
+          'hideInputAccessoryView': true,
+        });
+      },
+    );
+
+    testWidgets('AndroidView omits hideInputAccessoryView even when enabled', (
+      tester,
+    ) async {
+      final controller = NativeBrowserController();
+      addTearDown(controller.dispose);
+      messenger.setMockMethodCallHandler(
+        SystemChannels.platform_views,
+        (MethodCall call) async => null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          SystemChannels.platform_views,
+          null,
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: NativeBrowserView(
+            controller: controller,
+            proxyHost: '127.0.0.1',
+            proxyPort: 54321,
+            hideInputAccessoryView: true,
+            isIOS: false,
+            isAndroid: true,
+          ),
+        ),
+      );
+
+      final androidView = tester.widget<AndroidView>(find.byType(AndroidView));
+      final params = Map<String, Object?>.from(
+        androidView.creationParams as Map<Object?, Object?>,
+      );
+      expect(params, <String, Object?>{
+        'proxyHost': '127.0.0.1',
+        'proxyPort': 54321,
+      });
+      expect(params.containsKey('hideInputAccessoryView'), isFalse);
     });
 
     test(

@@ -188,10 +188,7 @@ abstract interface class BrowserWebViewDriver {
   /// Re-points the web view at a new proxy endpoint: the room's SOCKS5 engine
   /// re-bound its loopback listener on a foreground resume, so the port the view
   /// was configured with may have changed. A no-op before [attach].
-  Future<void> updateProxy({
-    required String host,
-    required int port,
-  });
+  Future<void> updateProxy({required String host, required int port});
 
   /// Evaluates [script] in the page's JavaScript context and returns the
   /// stringified result, or null when unattached, failed, or the script
@@ -461,18 +458,10 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// Re-points the view's data store at a new loopback proxy endpoint (the port
   /// changed on a foreground resume). A no-op before [attach].
   @override
-  Future<void> updateProxy({
-    required String host,
-    required int port,
-  }) async {
+  Future<void> updateProxy({required String host, required int port}) async {
     final hostApi = _hostApi;
     if (hostApi == null) return;
-    await hostApi.updateProxy(
-      BridgeBrowserProxyConfig(
-        host: host,
-        port: port,
-      ),
-    );
+    await hostApi.updateProxy(BridgeBrowserProxyConfig(host: host, port: port));
   }
 
   /// Evaluates [script] in the attached web view, returning null safely when
@@ -605,7 +594,8 @@ class _NativeBrowserFlutterApiHandler implements TunnBrowserFlutterApi {
       _controller._handleChromeCollapsed(collapsed);
 
   @override
-  void onFavicon(String? iconDataUrl) => _controller._handleFavicon(iconDataUrl);
+  void onFavicon(String? iconDataUrl) =>
+      _controller._handleFavicon(iconDataUrl);
 }
 
 /// Embeds the native WebView platform view, configured to route through the
@@ -622,6 +612,7 @@ class NativeBrowserView extends StatefulWidget {
     required this.proxyPort,
     this.initialUrl,
     this.tabId,
+    this.hideInputAccessoryView = false,
     this.isIOS,
     this.isAndroid,
   });
@@ -643,6 +634,12 @@ class NativeBrowserView extends StatefulWidget {
   /// `creationParams` under `'tabId'`. Omitted when null or empty so plain
   /// browser tabs continue using their per-mount platform view id.
   final String? tabId;
+
+  /// Suppresses iOS WebKit's built-in HTML form accessory bar (`^ v ✓`) when
+  /// `true` by forwarding `'hideInputAccessoryView': true` in `UiKitView`
+  /// `creationParams`. Omitted when `false` so standard browser tabs retain
+  /// default WebKit form navigation controls.
+  final bool hideInputAccessoryView;
 
   /// Test-only overrides of the host platform checks; null means "ask [Platform]".
   final bool? isIOS;
@@ -696,6 +693,8 @@ class _NativeBrowserViewState extends State<NativeBrowserView> {
         'proxyPort': widget.proxyPort,
         if (widget.initialUrl != null) 'initialUrl': widget.initialUrl,
         if (stableTabId != null && stableTabId.isNotEmpty) 'tabId': stableTabId,
+        if (ios && widget.hideInputAccessoryView)
+          'hideInputAccessoryView': true,
       };
       if (ios) {
         return UiKitView(

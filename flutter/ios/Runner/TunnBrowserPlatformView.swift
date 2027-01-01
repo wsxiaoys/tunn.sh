@@ -2,6 +2,22 @@ import Flutter
 import UIKit
 import WebKit
 
+/// `WKWebView` subclass that suppresses WebKit's built-in HTML form accessory
+/// bar (`WKFormAccessoryView` — `^ v ✓`) when `hidesInputAccessoryView` is
+/// enabled.
+///
+/// WebKit's `-[WKContentView inputAccessoryView]` delegates directly to
+/// `[_webView inputAccessoryView]`, so returning `nil` here hides the bar using
+/// 100% public UIKit/WebKit API without touching private `WKContentView`
+/// classes or Objective-C swizzling.
+final class TunnManagedWKWebView: WKWebView {
+  var hidesInputAccessoryView = false
+
+  override var inputAccessoryView: UIView? {
+    hidesInputAccessoryView ? nil : super.inputAccessoryView
+  }
+}
+
 /// Owns one `WKWebView` and the Pigeon channels that drive it.
 final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowserViewOwner {
   static func defaultExternalUrlOpener(_ url: URL) {
@@ -21,6 +37,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     let params = arguments as? [String: Any] ?? [:]
     let rawTabId = params["tabId"] as? String
     let stableTabId = (rawTabId?.isEmpty == false) ? rawTabId : nil
+    let hideInputAccessoryView = (params["hideInputAccessoryView"] as? Bool) ?? false
     let proxyDecision = BrowserProxyConfig.initialProxyDecision(from: params)
 
     let acquisition: TunnBrowserViewPool.AcquisitionResult =
@@ -63,6 +80,13 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     )
 
     super.init()
+
+    if let managedWebView = webView as? TunnManagedWKWebView,
+      managedWebView.hidesInputAccessoryView != hideInputAccessoryView
+    {
+      managedWebView.hidesInputAccessoryView = hideInputAccessoryView
+      managedWebView.reloadInputViews()
+    }
 
     webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     // Edge-swipe back/forward, as in every other iOS browser.
@@ -323,7 +347,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     // Play embedded HTML5 media in place instead of jumping to the system
     // fullscreen player, the way iOS Safari does for a non-fullscreen video.
     configuration.allowsInlineMediaPlayback = true
-    return (WKWebView(frame: frame, configuration: configuration), store, isProxyReady)
+    return (TunnManagedWKWebView(frame: frame, configuration: configuration), store, isProxyReady)
   }
 
   /// Routes a syntactically valid URL through `BrowserNavigationPolicy` before

@@ -1,6 +1,28 @@
+import Flutter
 import UIKit
 import WebKit
 import XCTest
+
+private final class FakePoolTestBinaryMessenger: NSObject, FlutterBinaryMessenger {
+  func send(onChannel channel: String, message: Data?) {}
+
+  func send(
+    onChannel channel: String,
+    message: Data?,
+    binaryReply callback: FlutterBinaryReply?
+  ) {
+    callback?(nil)
+  }
+
+  func setMessageHandlerOnChannel(
+    _ channel: String,
+    binaryMessageHandler handler: FlutterBinaryMessageHandler?
+  ) -> FlutterBinaryMessengerConnection {
+    0
+  }
+
+  func cleanUpConnection(_ connection: FlutterBinaryMessengerConnection) {}
+}
 
 private final class FakePooledBrowserViewOwner: PooledBrowserViewOwner {
   let lifetime = PooledBrowserViewLifetime()
@@ -520,5 +542,169 @@ final class TunnBrowserViewPoolTests: XCTestCase {
     default:
       XCTFail("Expected .reused with unchanged lastURL")
     }
+  }
+
+  func testManagedWKWebViewHidesInputAccessoryViewWhenEnabled() {
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .nonPersistent()
+    let managed = TunnManagedWKWebView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      configuration: config
+    )
+    let baseline = WKWebView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      configuration: config
+    )
+
+    XCTAssertFalse(managed.hidesInputAccessoryView)
+    XCTAssertTrue(managed.inputAccessoryView === baseline.inputAccessoryView)
+
+    managed.hidesInputAccessoryView = true
+    XCTAssertNil(managed.inputAccessoryView)
+
+    managed.hidesInputAccessoryView = false
+    XCTAssertTrue(managed.inputAccessoryView === baseline.inputAccessoryView)
+  }
+
+  func testPlatformViewAppliesHideInputAccessoryViewOnFreshCreation() {
+    let messenger = FakePoolTestBinaryMessenger()
+
+    let defaultView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9501,
+      arguments: [
+        "proxyHost": "",
+        "proxyPort": 0,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { defaultView.markReleased() }
+
+    guard let defaultWebView = defaultView.webView as? TunnManagedWKWebView else {
+      XCTFail("Expected TunnManagedWKWebView for fresh default platform view")
+      return
+    }
+    XCTAssertFalse(defaultWebView.hidesInputAccessoryView)
+
+    // Pass NSNumber(value: true) to match FlutterStandardMessageCodec boolean bridging.
+    let hiddenView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9502,
+      arguments: [
+        "proxyHost": "",
+        "proxyPort": 0,
+        "hideInputAccessoryView": NSNumber(value: true),
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { hiddenView.markReleased() }
+
+    guard let hiddenWebView = hiddenView.webView as? TunnManagedWKWebView else {
+      XCTFail("Expected TunnManagedWKWebView for fresh chat platform view")
+      return
+    }
+    XCTAssertTrue(hiddenWebView.hidesInputAccessoryView)
+    XCTAssertNil(hiddenWebView.inputAccessoryView)
+  }
+
+  func testPlatformViewAppliesHideInputAccessoryViewOnPooledReuseAndDeadRecreate() {
+    let messenger = FakePoolTestBinaryMessenger()
+    let tabId = "t591-pooled-input-accessory"
+    let store = WKWebsiteDataStore.nonPersistent()
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = store
+    let pooledWebView = TunnManagedWKWebView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      configuration: config
+    )
+    XCTAssertFalse(pooledWebView.hidesInputAccessoryView)
+
+    // 1. Reusing a parked view with hideInputAccessoryView=true flips it to true.
+    TunnBrowserViewPool.shared.park(
+      tabId: tabId,
+      webView: pooledWebView,
+      dataStore: store,
+      lastURL: "http://workstation-a.tunn:7318/?embed=1#/pane/pane-1"
+    )
+
+    let reusedHidden = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9511,
+      arguments: [
+        "tabId": tabId,
+        "proxyHost": "",
+        "proxyPort": 0,
+        "hideInputAccessoryView": true,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    XCTAssertTrue(reusedHidden.webView === pooledWebView)
+    XCTAssertTrue(pooledWebView.hidesInputAccessoryView)
+    XCTAssertNil(pooledWebView.inputAccessoryView)
+
+    // 2. Active handoff/reuse with hideInputAccessoryView omitted resets it back to false.
+    let reusedDefault = withExtendedLifetime(reusedHidden) {
+      TunnBrowserPlatformView(
+        frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+        viewId: 9512,
+        arguments: [
+          "tabId": tabId,
+          "proxyHost": "",
+          "proxyPort": 0,
+        ],
+        messenger: messenger,
+        dataStore: .nonPersistent(),
+        externalUrlOpener: { _ in }
+      )
+    }
+    XCTAssertTrue(reusedDefault.webView === pooledWebView)
+    XCTAssertFalse(pooledWebView.hidesInputAccessoryView)
+    reusedDefault.markReleased()
+
+    // 3. Dead parked view (.recreateFromDead) applies hideInputAccessoryView=true to the new view.
+    let deadTabId = "t591-dead-input-accessory"
+    let deadStore = WKWebsiteDataStore.nonPersistent()
+    let deadConfig = WKWebViewConfiguration()
+    deadConfig.websiteDataStore = deadStore
+    let deadWebView = TunnManagedWKWebView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      configuration: deadConfig
+    )
+    TunnBrowserViewPool.shared.park(
+      tabId: deadTabId,
+      webView: deadWebView,
+      dataStore: deadStore,
+      lastURL: "http://workstation-a.tunn:7318/?embed=1#/pane/pane-1"
+    )
+    deadWebView.navigationDelegate?.webViewWebContentProcessDidTerminate?(deadWebView)
+
+    let recreated = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9513,
+      arguments: [
+        "tabId": deadTabId,
+        "proxyHost": "",
+        "proxyPort": 0,
+        "hideInputAccessoryView": true,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { recreated.markReleased() }
+
+    XCTAssertFalse(recreated.webView === deadWebView)
+    guard let recreatedManaged = recreated.webView as? TunnManagedWKWebView else {
+      XCTFail("Expected TunnManagedWKWebView on .recreateFromDead")
+      return
+    }
+    XCTAssertTrue(recreatedManaged.hidesInputAccessoryView)
+    XCTAssertNil(recreatedManaged.inputAccessoryView)
   }
 }
