@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/native/ffi_json_envelope.dart';
 import 'package:tunn_app/core/native/tunn_ffi_isolate_ops.dart'
-    show isolateSocksReset, isolateSocksSetExit;
+    show isolateSocksReset, isolateSocksResume, isolateSocksSetExit;
 import 'package:tunn_app/core/native/tunn_socks_backend.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 
@@ -104,9 +104,14 @@ Map<String, Object?> _decodeAck(String json) => decodeFfiJsonEnvelope(
 /// production, or via an injectable fake in tests).
 typedef SocksResetInvoker = Future<String> Function(String addr);
 
+/// Runs `tunn_socks_resume` for [addr] asynchronously (off the UI isolate in
+/// production, or via an injectable fake in tests).
+typedef SocksResumeInvoker = Future<String> Function(String addr);
+
 /// Runs `tunn_socks_set_exit` for [addr] and [nodeName] asynchronously (off the
 /// UI isolate in production, or via an injectable fake in tests).
-typedef SocksSetExitInvoker = Future<String> Function(String addr, String nodeName);
+typedef SocksSetExitInvoker =
+    Future<String> Function(String addr, String nodeName);
 
 /// The lifecycle of the app's single in-process SOCKS5 proxy: start it once for
 /// the current room, keep its node list current, drop pooled connections when
@@ -116,10 +121,16 @@ typedef SocksSetExitInvoker = Future<String> Function(String addr, String nodeNa
 /// The backend is injectable so Card 3 and the unit tests can drive the manager
 /// with a fake, with no native library present.
 class TunnSocksProxy implements BrowserSocksProxy {
-  TunnSocksProxy(this._backend, {this.resetInvoker, this.setExitInvoker});
+  TunnSocksProxy(
+    this._backend, {
+    this.resetInvoker,
+    this.resumeInvoker,
+    this.setExitInvoker,
+  });
 
   final TunnSocksBackend _backend;
   final SocksResetInvoker? resetInvoker;
+  final SocksResumeInvoker? resumeInvoker;
   final SocksSetExitInvoker? setExitInvoker;
 
   TunnSocksEndpoint? _endpoint;
@@ -190,23 +201,45 @@ class TunnSocksProxy implements BrowserSocksProxy {
   @override
   TunnSocksEndpoint reset() {
     final endpoint = _requireEndpoint('reset');
-    final updated = parseTunnSocksReset(_backend.reset(endpoint.addr), endpoint);
+    final updated = parseTunnSocksReset(
+      _backend.reset(endpoint.addr),
+      endpoint,
+    );
     _endpoint = updated;
     return updated;
   }
 
   @override
-  Future<TunnSocksEndpoint> resetAsync() async {
-    final endpoint = _requireEndpoint('reset');
+  Future<TunnSocksEndpoint> resetAsync() => _runEndpointRefresh(
+    verb: 'reset',
+    invoker: resetInvoker,
+    isolateOp: isolateSocksReset,
+    syncOp: _backend.reset,
+  );
+
+  @override
+  Future<TunnSocksEndpoint> resumeAsync() => _runEndpointRefresh(
+    verb: 'resume',
+    invoker: resumeInvoker,
+    isolateOp: isolateSocksResume,
+    syncOp: _backend.resume,
+  );
+
+  Future<TunnSocksEndpoint> _runEndpointRefresh({
+    required String verb,
+    required SocksResetInvoker? invoker,
+    required Future<String> Function(String addr) isolateOp,
+    required String Function(String addr) syncOp,
+  }) async {
+    final endpoint = _requireEndpoint(verb);
     final generation = _lifecycleGeneration;
     final String reply;
-    final invoker = resetInvoker;
     if (invoker != null) {
       reply = await invoker(endpoint.addr);
     } else if (_backend is TunnSocksLibrary) {
-      reply = await isolateSocksReset(endpoint.addr);
+      reply = await isolateOp(endpoint.addr);
     } else {
-      reply = _backend.reset(endpoint.addr);
+      reply = syncOp(endpoint.addr);
     }
     final updated = parseTunnSocksReset(reply, endpoint);
     if (_lifecycleGeneration != generation) {

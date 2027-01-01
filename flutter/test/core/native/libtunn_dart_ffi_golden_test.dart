@@ -119,10 +119,15 @@ void main() {
       for (final row in rows) {
         final name = row['name']! as String;
         final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final wire = (row['wire']! as Map<Object?, Object?>)
+            .cast<String, Object?>();
         final raw = jsonEncode(wire);
         if (expectOk) {
-          expect(parseTunnSshConnect(raw), wire['id'], reason: 'ssh_connect/$name');
+          expect(
+            parseTunnSshConnect(raw),
+            wire['id'],
+            reason: 'ssh_connect/$name',
+          );
         } else {
           expect(
             () => parseTunnSshConnect(raw),
@@ -142,7 +147,8 @@ void main() {
       expect(rows.length, greaterThanOrEqualTo(8));
       for (final row in rows) {
         final name = row['name']! as String;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final wire = (row['wire']! as Map<Object?, Object?>)
+            .cast<String, Object?>();
         final ev = parseTunnSshEvent(jsonEncode(wire));
         expect(ev, isNotNull, reason: 'ssh_events/$name');
         switch (name) {
@@ -161,10 +167,7 @@ void main() {
           case 'ready_probe':
             expect(ev, isA<TunnSshReadyEvent>());
           case 'stderr_chunk':
-            expect(
-              utf8.decode((ev! as TunnSshStderrEvent).bytes),
-              'warning\n',
-            );
+            expect(utf8.decode((ev! as TunnSshStderrEvent).bytes), 'warning\n');
           case 'closed_clean':
             final c = ev! as TunnSshClosedEvent;
             expect(c.error, isNull);
@@ -183,194 +186,234 @@ void main() {
       }
     });
 
-    test('ssh_sftp_op_requests and ssh_sftp_transfer_request match typed encoders', () {
-      final opRows = _rows(doc, 'ssh_sftp_op_requests');
-      expect(opRows, hasLength(7));
-      for (final row in opRows) {
-        final name = row['name']! as String;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final TunnSshSftpOpRequest req = switch (name) {
-          'list' => TunnSshSftpOpRequest.list(wire['path']! as String),
-          'stat' => TunnSshSftpOpRequest.stat(wire['path']! as String),
-          'resolve' => TunnSshSftpOpRequest.resolve(wire['path']! as String),
-          'read' => TunnSshSftpOpRequest.read(
-            wire['path']! as String,
-            maxBytes: wire['max_bytes'] as int?,
-          ),
-          'mkdir' => TunnSshSftpOpRequest.mkdir(wire['path']! as String),
-          'rename' => TunnSshSftpOpRequest.rename(
-            from: wire['from']! as String,
-            to: wire['to']! as String,
-          ),
-          'delete_dir' => TunnSshSftpOpRequest.delete(
-            wire['path']! as String,
-            isDir: wire['is_dir']! as bool,
-          ),
-          _ => fail('unhandled ssh_sftp_op_requests case: $name'),
-        };
-        expect(req.toJson(), wire, reason: 'ssh_sftp_op_requests/$name');
-        expect(
-          jsonDecode(req.toJsonString()),
-          wire,
-          reason: 'ssh_sftp_op_requests/$name json',
-        );
-      }
-      expect(
-        const TunnSshSftpOpRequest.read('/home/dev/notes.md').toJson(),
-        {'op': 'read', 'path': '/home/dev/notes.md'},
-      );
-
-      final transferRows = _rows(doc, 'ssh_sftp_transfer_request');
-      expect(transferRows, hasLength(2));
-      for (final row in transferRows) {
-        final name = row['name']! as String;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final TunnSshSftpTransferRequest req = switch (name) {
-          'download_to_file' => TunnSshSftpTransferRequest.downloadToFile(
-            remotePath: wire['remote_path']! as String,
-            localPath: wire['local_path']! as String,
-            maxBytes: wire['max_bytes'] as int?,
-          ),
-          'upload_from_file' => TunnSshSftpTransferRequest.uploadFromFile(
-            remotePath: wire['remote_path']! as String,
-            localPath: wire['local_path']! as String,
-          ),
-          _ => fail('unhandled ssh_sftp_transfer_request case: $name'),
-        };
-        expect(req.toJson(), wire, reason: 'ssh_sftp_transfer_request/$name');
-        expect(
-          jsonDecode(req.toJsonString()),
-          wire,
-          reason: 'ssh_sftp_transfer_request/$name json',
-        );
-      }
-      expect(
-        const TunnSshSftpTransferRequest.downloadToFile(
-          remotePath: '/home/dev/report.pdf',
-          localPath: '/tmp/cache/report.pdf',
-        ).toJson(),
-        {
-          'op': 'download_to_file',
-          'remote_path': '/home/dev/report.pdf',
-          'local_path': '/tmp/cache/report.pdf',
-        },
-      );
-    });
-
-    test('ssh_exec, ssh_ctrl_open, ssh_sftp_open, ssh_sftp_op_replies, and ssh_sftp_transfer match parsers', () {
-      for (final row in _rows(doc, 'ssh_exec')) {
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          final parsed = parseTunnSshExec(raw);
-          expect(parsed.stdout, wire['stdout']);
-          expect(parsed.stderr, wire['stderr']);
-          expect(parsed.exitCode, wire['exit_code']);
-        } else {
-          expect(
-            () => parseTunnSshExec(raw),
-            throwsA(isA<TunnSshException>().having((e) => e.code, 'code', wire['code'])),
-          );
-        }
-      }
-
-      for (final row in _rows(doc, 'ssh_ctrl_open')) {
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          expect(parseTunnSshCtrlOpen(raw), wire['ctrl_id']);
-        } else {
-          expect(
-            () => parseTunnSshCtrlOpen(raw),
-            throwsA(isA<TunnSshException>().having((e) => e.code, 'code', wire['code'])),
-          );
-        }
-      }
-
-      for (final row in _rows(doc, 'ssh_sftp_open')) {
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          expect(parseTunnSshSftpOpen(raw), wire['sftp_id']);
-        } else {
-          expect(
-            () => parseTunnSshSftpOpen(raw),
-            throwsA(isA<TunnSshException>().having((e) => e.code, 'code', wire['code'])),
-          );
-        }
-      }
-
-      for (final row in _rows(doc, 'ssh_sftp_op_replies')) {
-        final name = row['name']! as String;
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          final parsed = parseTunnSshSftpOp(raw);
-          if (name == 'list_ok') {
-            final entries = (parsed['entries']! as List<Object?>)
-                .map((e) => NativeSshSftpSession.parseSftpEntry(e! as Map))
-                .toList();
-            expect(entries, hasLength(2));
-            expect(entries[0].kind, SftpEntryKind.directory);
-            expect(entries[0].permissions, 0x1ed); // 0755
-            expect(entries[1].kind, SftpEntryKind.file);
-            expect(entries[1].permissions, 0x1a4); // 0644
-          } else if (name == 'stat_ok') {
-            final entry = NativeSshSftpSession.parseSftpEntry(parsed['entry']! as Map);
-            expect(entry.name, 'notes.md');
-            expect(entry.size, 12);
-          }
-        } else {
-          expect(
-            () => parseTunnSshSftpOp(raw),
-            throwsA(
-              isA<TunnSshException>()
-                  .having((e) => e.code, 'code', wire['code'])
-                  .having((e) => e.bytesRead, 'bytesRead', wire['bytes_read'])
-                  .having((e) => e.maxBytes, 'maxBytes', wire['max_bytes']),
+    test(
+      'ssh_sftp_op_requests and ssh_sftp_transfer_request match typed encoders',
+      () {
+        final opRows = _rows(doc, 'ssh_sftp_op_requests');
+        expect(opRows, hasLength(7));
+        for (final row in opRows) {
+          final name = row['name']! as String;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final TunnSshSftpOpRequest req = switch (name) {
+            'list' => TunnSshSftpOpRequest.list(wire['path']! as String),
+            'stat' => TunnSshSftpOpRequest.stat(wire['path']! as String),
+            'resolve' => TunnSshSftpOpRequest.resolve(wire['path']! as String),
+            'read' => TunnSshSftpOpRequest.read(
+              wire['path']! as String,
+              maxBytes: wire['max_bytes'] as int?,
             ),
-            reason: 'ssh_sftp_op_replies/$name',
-          );
-        }
-      }
-
-      for (final row in _rows(doc, 'ssh_sftp_transfer_start')) {
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          expect(parseTunnSshSftpTransferStart(raw), wire['transfer_id']);
-        } else {
+            'mkdir' => TunnSshSftpOpRequest.mkdir(wire['path']! as String),
+            'rename' => TunnSshSftpOpRequest.rename(
+              from: wire['from']! as String,
+              to: wire['to']! as String,
+            ),
+            'delete_dir' => TunnSshSftpOpRequest.delete(
+              wire['path']! as String,
+              isDir: wire['is_dir']! as bool,
+            ),
+            _ => fail('unhandled ssh_sftp_op_requests case: $name'),
+          };
+          expect(req.toJson(), wire, reason: 'ssh_sftp_op_requests/$name');
           expect(
-            () => parseTunnSshSftpTransferStart(raw),
-            throwsA(isA<TunnSshException>().having((e) => e.code, 'code', wire['code'])),
+            jsonDecode(req.toJsonString()),
+            wire,
+            reason: 'ssh_sftp_op_requests/$name json',
           );
         }
-      }
+        expect(const TunnSshSftpOpRequest.read('/home/dev/notes.md').toJson(), {
+          'op': 'read',
+          'path': '/home/dev/notes.md',
+        });
 
-      for (final row in _rows(doc, 'ssh_sftp_transfer_events')) {
-        final name = row['name']! as String;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final ev = parseTunnSshSftpTransferEvent(jsonEncode(wire));
-        expect(ev, isNotNull, reason: 'ssh_sftp_transfer_events/$name');
-        if (name == 'progress') {
-          final p = ev! as TunnSshSftpTransferProgressEvent;
-          expect(p.bytes, wire['bytes']);
-          expect(p.total, wire['total']);
-        } else if (name == 'done') {
-          expect((ev! as TunnSshSftpTransferDoneEvent).bytes, wire['bytes']);
-        } else {
-          final e = ev! as TunnSshSftpTransferErrorEvent;
-          expect(e.code, wire['code']);
-          expect(e.bytesRead, wire['bytes_read']);
-          expect(e.maxBytes, wire['max_bytes']);
+        final transferRows = _rows(doc, 'ssh_sftp_transfer_request');
+        expect(transferRows, hasLength(2));
+        for (final row in transferRows) {
+          final name = row['name']! as String;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final TunnSshSftpTransferRequest req = switch (name) {
+            'download_to_file' => TunnSshSftpTransferRequest.downloadToFile(
+              remotePath: wire['remote_path']! as String,
+              localPath: wire['local_path']! as String,
+              maxBytes: wire['max_bytes'] as int?,
+            ),
+            'upload_from_file' => TunnSshSftpTransferRequest.uploadFromFile(
+              remotePath: wire['remote_path']! as String,
+              localPath: wire['local_path']! as String,
+            ),
+            _ => fail('unhandled ssh_sftp_transfer_request case: $name'),
+          };
+          expect(req.toJson(), wire, reason: 'ssh_sftp_transfer_request/$name');
+          expect(
+            jsonDecode(req.toJsonString()),
+            wire,
+            reason: 'ssh_sftp_transfer_request/$name json',
+          );
         }
-      }
-    });
+        expect(
+          const TunnSshSftpTransferRequest.downloadToFile(
+            remotePath: '/home/dev/report.pdf',
+            localPath: '/tmp/cache/report.pdf',
+          ).toJson(),
+          {
+            'op': 'download_to_file',
+            'remote_path': '/home/dev/report.pdf',
+            'local_path': '/tmp/cache/report.pdf',
+          },
+        );
+      },
+    );
+
+    test(
+      'ssh_exec, ssh_ctrl_open, ssh_sftp_open, ssh_sftp_op_replies, and ssh_sftp_transfer match parsers',
+      () {
+        for (final row in _rows(doc, 'ssh_exec')) {
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            final parsed = parseTunnSshExec(raw);
+            expect(parsed.stdout, wire['stdout']);
+            expect(parsed.stderr, wire['stderr']);
+            expect(parsed.exitCode, wire['exit_code']);
+          } else {
+            expect(
+              () => parseTunnSshExec(raw),
+              throwsA(
+                isA<TunnSshException>().having(
+                  (e) => e.code,
+                  'code',
+                  wire['code'],
+                ),
+              ),
+            );
+          }
+        }
+
+        for (final row in _rows(doc, 'ssh_ctrl_open')) {
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            expect(parseTunnSshCtrlOpen(raw), wire['ctrl_id']);
+          } else {
+            expect(
+              () => parseTunnSshCtrlOpen(raw),
+              throwsA(
+                isA<TunnSshException>().having(
+                  (e) => e.code,
+                  'code',
+                  wire['code'],
+                ),
+              ),
+            );
+          }
+        }
+
+        for (final row in _rows(doc, 'ssh_sftp_open')) {
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            expect(parseTunnSshSftpOpen(raw), wire['sftp_id']);
+          } else {
+            expect(
+              () => parseTunnSshSftpOpen(raw),
+              throwsA(
+                isA<TunnSshException>().having(
+                  (e) => e.code,
+                  'code',
+                  wire['code'],
+                ),
+              ),
+            );
+          }
+        }
+
+        for (final row in _rows(doc, 'ssh_sftp_op_replies')) {
+          final name = row['name']! as String;
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            final parsed = parseTunnSshSftpOp(raw);
+            if (name == 'list_ok') {
+              final entries = (parsed['entries']! as List<Object?>)
+                  .map((e) => NativeSshSftpSession.parseSftpEntry(e! as Map))
+                  .toList();
+              expect(entries, hasLength(2));
+              expect(entries[0].kind, SftpEntryKind.directory);
+              expect(entries[0].permissions, 0x1ed); // 0755
+              expect(entries[1].kind, SftpEntryKind.file);
+              expect(entries[1].permissions, 0x1a4); // 0644
+            } else if (name == 'stat_ok') {
+              final entry = NativeSshSftpSession.parseSftpEntry(
+                parsed['entry']! as Map,
+              );
+              expect(entry.name, 'notes.md');
+              expect(entry.size, 12);
+            }
+          } else {
+            expect(
+              () => parseTunnSshSftpOp(raw),
+              throwsA(
+                isA<TunnSshException>()
+                    .having((e) => e.code, 'code', wire['code'])
+                    .having((e) => e.bytesRead, 'bytesRead', wire['bytes_read'])
+                    .having((e) => e.maxBytes, 'maxBytes', wire['max_bytes']),
+              ),
+              reason: 'ssh_sftp_op_replies/$name',
+            );
+          }
+        }
+
+        for (final row in _rows(doc, 'ssh_sftp_transfer_start')) {
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            expect(parseTunnSshSftpTransferStart(raw), wire['transfer_id']);
+          } else {
+            expect(
+              () => parseTunnSshSftpTransferStart(raw),
+              throwsA(
+                isA<TunnSshException>().having(
+                  (e) => e.code,
+                  'code',
+                  wire['code'],
+                ),
+              ),
+            );
+          }
+        }
+
+        for (final row in _rows(doc, 'ssh_sftp_transfer_events')) {
+          final name = row['name']! as String;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final ev = parseTunnSshSftpTransferEvent(jsonEncode(wire));
+          expect(ev, isNotNull, reason: 'ssh_sftp_transfer_events/$name');
+          if (name == 'progress') {
+            final p = ev! as TunnSshSftpTransferProgressEvent;
+            expect(p.bytes, wire['bytes']);
+            expect(p.total, wire['total']);
+          } else if (name == 'done') {
+            expect((ev! as TunnSshSftpTransferDoneEvent).bytes, wire['bytes']);
+          } else {
+            final e = ev! as TunnSshSftpTransferErrorEvent;
+            expect(e.code, wire['code']);
+            expect(e.bytesRead, wire['bytes_read']);
+            expect(e.maxBytes, wire['max_bytes']);
+          }
+        }
+      },
+    );
 
     test('socks_inputs match encodeSocksNodes and origin list encoding', () {
       final inputs = (doc['socks_inputs']! as Map<Object?, Object?>)
@@ -392,198 +435,295 @@ void main() {
       expect(jsonDecode(jsonEncode(wantOrigins)), wantOrigins);
     });
 
-    test('socks_start, socks_ack, socks_set_exit, socks_set_exit_route, and socks_reset match parsers', () {
-      for (final row in _rows(doc, 'socks_start')) {
-        final name = row['name']! as String;
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          expect(parseTunnSocksStart(raw).addr, wire['addr'], reason: 'socks_start/$name');
-        } else {
-          expect(
-            () => parseTunnSocksStart(raw),
-            throwsA(isA<AppFailure>().having((e) => e.cause, 'cause', wire['error'])),
-            reason: 'socks_start/$name',
-          );
-        }
-      }
-
-      for (final row in _rows(doc, 'socks_ack')) {
-        final name = row['name']! as String;
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          expect(() => parseTunnSocksAck(raw), returnsNormally, reason: 'socks_ack/$name');
-        } else {
-          expect(
-            () => parseTunnSocksAck(raw),
-            throwsA(isA<AppFailure>().having((e) => e.cause, 'cause', wire['error'])),
-            reason: 'socks_ack/$name',
-          );
-        }
-      }
-
-      for (final row in _rows(doc, 'socks_set_exit')) {
-        final name = row['name']! as String;
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          expect(parseTunnSocksSetExit(raw), wire['status'], reason: 'socks_set_exit/$name');
-        } else {
-          expect(
-            () => parseTunnSocksSetExit(raw),
-            throwsA(isA<AppFailure>().having((e) => e.cause, 'cause', wire['error'])),
-            reason: 'socks_set_exit/$name',
-          );
-        }
-      }
-
-      for (final row in _rows(doc, 'socks_set_exit_route')) {
-        final name = row['name']! as String;
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          expect(parseTunnSocksSetExitRoute(raw), wire['route'], reason: 'socks_set_exit_route/$name');
-        } else {
-          expect(
-            () => parseTunnSocksSetExitRoute(raw),
-            throwsA(isA<AppFailure>().having((e) => e.cause, 'cause', wire['error'])),
-            reason: 'socks_set_exit_route/$name',
-          );
-        }
-      }
-
-      const current = TunnSocksEndpoint(addr: '127.0.0.1:54321');
-      for (final row in _rows(doc, 'socks_reset')) {
-        final name = row['name']! as String;
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          expect(parseTunnSocksReset(raw, current).addr, wire['addr'], reason: 'socks_reset/$name');
-        } else {
-          expect(
-            () => parseTunnSocksReset(raw, current),
-            throwsA(isA<AppFailure>().having((e) => e.cause, 'cause', wire['error'])),
-            reason: 'socks_reset/$name',
-          );
-        }
-      }
-    });
-
-    test('room_info_reply, room_watch_start, relay_exec, and relay_reset match Dart parsers', () {
-      for (final row in _rows(doc, 'room_info_reply')) {
-        final name = row['name']! as String;
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          final info = parseTunnRoomInfo(raw);
-          expect(info.room, 'calm-otter-42', reason: 'room_info_reply/$name');
-          expect(info.nodes.map((n) => n.name), ['workstation-a']);
-          if (wire.containsKey('relay_host_key')) {
-            expect(info.relayHostKey, wire['relay_host_key']);
+    test(
+      'socks_start, socks_ack, socks_set_exit, socks_set_exit_route, and socks_reset match parsers',
+      () {
+        for (final row in _rows(doc, 'socks_start')) {
+          final name = row['name']! as String;
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            expect(
+              parseTunnSocksStart(raw).addr,
+              wire['addr'],
+              reason: 'socks_start/$name',
+            );
           } else {
-            expect(info.relayHostKey, isEmpty);
+            expect(
+              () => parseTunnSocksStart(raw),
+              throwsA(
+                isA<AppFailure>().having(
+                  (e) => e.cause,
+                  'cause',
+                  wire['error'],
+                ),
+              ),
+              reason: 'socks_start/$name',
+            );
           }
-        } else {
-          expect(
-            () => parseTunnRoomInfo(raw),
-            throwsA(isA<AppFailure>().having((e) => e.cause, 'cause', wire['error'])),
-            reason: 'room_info_reply/$name',
-          );
         }
-      }
 
-      const identity = RoomIdentity(
-        privateKeyPem: 'TEST-KEY',
-        publicKeyOpenSsh: 'ssh-ed25519 AAAA',
-        fingerprintSha256: 'SHA256:test',
-      );
-      const relay = RelayConfig(host: 'tunn.sh');
-      for (final row in _rows(doc, 'room_watch_start')) {
-        final name = row['name']! as String;
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final backend = _WatchStartFakeBackend(jsonEncode(wire));
-        final watch = NativeRoomWatch(
-          backend,
-          dartApi: Pointer<Void>.fromAddress(1),
-          createReceivePort: ReceivePort.new,
+        for (final row in _rows(doc, 'socks_ack')) {
+          final name = row['name']! as String;
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            expect(
+              () => parseTunnSocksAck(raw),
+              returnsNormally,
+              reason: 'socks_ack/$name',
+            );
+          } else {
+            expect(
+              () => parseTunnSocksAck(raw),
+              throwsA(
+                isA<AppFailure>().having(
+                  (e) => e.cause,
+                  'cause',
+                  wire['error'],
+                ),
+              ),
+              reason: 'socks_ack/$name',
+            );
+          }
+        }
+
+        for (final row in _rows(doc, 'socks_set_exit')) {
+          final name = row['name']! as String;
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            expect(
+              parseTunnSocksSetExit(raw),
+              wire['status'],
+              reason: 'socks_set_exit/$name',
+            );
+          } else {
+            expect(
+              () => parseTunnSocksSetExit(raw),
+              throwsA(
+                isA<AppFailure>().having(
+                  (e) => e.cause,
+                  'cause',
+                  wire['error'],
+                ),
+              ),
+              reason: 'socks_set_exit/$name',
+            );
+          }
+        }
+
+        for (final row in _rows(doc, 'socks_set_exit_route')) {
+          final name = row['name']! as String;
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            expect(
+              parseTunnSocksSetExitRoute(raw),
+              wire['route'],
+              reason: 'socks_set_exit_route/$name',
+            );
+          } else {
+            expect(
+              () => parseTunnSocksSetExitRoute(raw),
+              throwsA(
+                isA<AppFailure>().having(
+                  (e) => e.cause,
+                  'cause',
+                  wire['error'],
+                ),
+              ),
+              reason: 'socks_set_exit_route/$name',
+            );
+          }
+        }
+
+        const current = TunnSocksEndpoint(addr: '127.0.0.1:54321');
+        for (final section in const ['socks_reset', 'socks_resume']) {
+          for (final row in _rows(doc, section)) {
+            final name = row['name']! as String;
+            final expectOk = row['expect_ok']! as bool;
+            final wire = (row['wire']! as Map<Object?, Object?>)
+                .cast<String, Object?>();
+            final raw = jsonEncode(wire);
+            if (expectOk) {
+              expect(
+                parseTunnSocksReset(raw, current).addr,
+                wire['addr'],
+                reason: '$section/$name',
+              );
+            } else {
+              expect(
+                () => parseTunnSocksReset(raw, current),
+                throwsA(
+                  isA<AppFailure>().having(
+                    (e) => e.cause,
+                    'cause',
+                    wire['error'],
+                  ),
+                ),
+                reason: '$section/$name',
+              );
+            }
+          }
+        }
+      },
+    );
+
+    test(
+      'room_info_reply, room_watch_start, relay_exec, and relay_reset match Dart parsers',
+      () {
+        for (final row in _rows(doc, 'room_info_reply')) {
+          final name = row['name']! as String;
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            final info = parseTunnRoomInfo(raw);
+            expect(info.room, 'calm-otter-42', reason: 'room_info_reply/$name');
+            expect(info.nodes.map((n) => n.name), ['workstation-a']);
+            if (wire.containsKey('relay_host_key')) {
+              expect(info.relayHostKey, wire['relay_host_key']);
+            } else {
+              expect(info.relayHostKey, isEmpty);
+            }
+          } else {
+            expect(
+              () => parseTunnRoomInfo(raw),
+              throwsA(
+                isA<AppFailure>().having(
+                  (e) => e.cause,
+                  'cause',
+                  wire['error'],
+                ),
+              ),
+              reason: 'room_info_reply/$name',
+            );
+          }
+        }
+
+        const identity = RoomIdentity(
+          privateKeyPem: 'TEST-KEY',
+          publicKeyOpenSsh: 'ssh-ed25519 AAAA',
+          fingerprintSha256: 'SHA256:test',
         );
-        final handle = watch.start(relay: relay, identity: identity);
-        handle.stop();
-        if (expectOk) {
-          expect(backend.stoppedWatchId, wire['id'], reason: 'room_watch_start/$name');
-        } else {
-          expect(backend.stoppedWatchId, isNull, reason: 'room_watch_start/$name');
+        const relay = RelayConfig(host: 'tunn.sh');
+        for (final row in _rows(doc, 'room_watch_start')) {
+          final name = row['name']! as String;
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final backend = _WatchStartFakeBackend(jsonEncode(wire));
+          final watch = NativeRoomWatch(
+            backend,
+            dartApi: Pointer<Void>.fromAddress(1),
+            createReceivePort: ReceivePort.new,
+          );
+          final handle = watch.start(relay: relay, identity: identity);
+          handle.stop();
+          if (expectOk) {
+            expect(
+              backend.stoppedWatchId,
+              wire['id'],
+              reason: 'room_watch_start/$name',
+            );
+          } else {
+            expect(
+              backend.stoppedWatchId,
+              isNull,
+              reason: 'room_watch_start/$name',
+            );
+          }
         }
-      }
 
-      for (final row in _rows(doc, 'relay_exec')) {
-        final name = row['name']! as String;
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        final raw = jsonEncode(wire);
-        if (expectOk) {
-          expect(parseTunnRelayExec(raw), wire['stdout'], reason: 'relay_exec/$name');
-        } else {
-          expect(
-            () => parseTunnRelayExec(raw),
-            throwsA(isA<AppFailure>().having((e) => e.cause, 'cause', wire['error'])),
-            reason: 'relay_exec/$name',
-          );
+        for (final row in _rows(doc, 'relay_exec')) {
+          final name = row['name']! as String;
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            expect(
+              parseTunnRelayExec(raw),
+              wire['stdout'],
+              reason: 'relay_exec/$name',
+            );
+          } else {
+            expect(
+              () => parseTunnRelayExec(raw),
+              throwsA(
+                isA<AppFailure>().having(
+                  (e) => e.cause,
+                  'cause',
+                  wire['error'],
+                ),
+              ),
+              reason: 'relay_exec/$name',
+            );
+          }
         }
-      }
 
-      final resetRows = _rows(doc, 'relay_reset');
-      expect(resetRows, hasLength(1));
-      final resetWire = (resetRows.first['wire']! as Map<Object?, Object?>)
-          .cast<String, Object?>();
-      expect(resetWire['ok'], isTrue);
-    });
+        final resetRows = _rows(doc, 'relay_reset');
+        expect(resetRows, hasLength(1));
+        final resetWire = (resetRows.first['wire']! as Map<Object?, Object?>)
+            .cast<String, Object?>();
+        expect(resetWire['ok'], isTrue);
+      },
+    );
 
-    test('hardware_key_spec matches encodeHardwareKeySpec and P-256 validator', () {
-      final rows = _rows(doc, 'hardware_key_spec');
-      expect(rows.length, greaterThanOrEqualTo(4));
-      for (final row in rows) {
-        final name = row['name']! as String;
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        if (expectOk) {
-          final keyId = wire['hw_key_id']! as String;
-          final pub = wire['hw_public_key_openssh']! as String;
-          expect(
-            jsonDecode(
-              encodeHardwareKeySpec(keyId: keyId, publicKeyOpenSsh: pub),
-            ),
-            wire,
-            reason: 'hardware_key_spec/$name',
-          );
-          expect(
-            parseP256OpenSshPublicKeyUncompressed(pub),
-            isNotNull,
-            reason: 'hardware_key_spec/$name',
-          );
-        } else if (name == 'error_unknown_field') {
-          expect(wire.keys, isNot(unorderedEquals(['hw_key_id', 'hw_public_key_openssh'])));
-        } else if (name == 'error_non_p256_key') {
-          expect(
-            parseP256OpenSshPublicKeyUncompressed(
-              wire['hw_public_key_openssh']! as String,
-            ),
-            isNull,
-            reason: 'hardware_key_spec/$name',
-          );
-        } else if (name == 'error_empty_key_id') {
-          expect((wire['hw_key_id']! as String).trim(), isEmpty);
+    test(
+      'hardware_key_spec matches encodeHardwareKeySpec and P-256 validator',
+      () {
+        final rows = _rows(doc, 'hardware_key_spec');
+        expect(rows.length, greaterThanOrEqualTo(4));
+        for (final row in rows) {
+          final name = row['name']! as String;
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          if (expectOk) {
+            final keyId = wire['hw_key_id']! as String;
+            final pub = wire['hw_public_key_openssh']! as String;
+            expect(
+              jsonDecode(
+                encodeHardwareKeySpec(keyId: keyId, publicKeyOpenSsh: pub),
+              ),
+              wire,
+              reason: 'hardware_key_spec/$name',
+            );
+            expect(
+              parseP256OpenSshPublicKeyUncompressed(pub),
+              isNotNull,
+              reason: 'hardware_key_spec/$name',
+            );
+          } else if (name == 'error_unknown_field') {
+            expect(
+              wire.keys,
+              isNot(unorderedEquals(['hw_key_id', 'hw_public_key_openssh'])),
+            );
+          } else if (name == 'error_non_p256_key') {
+            expect(
+              parseP256OpenSshPublicKeyUncompressed(
+                wire['hw_public_key_openssh']! as String,
+              ),
+              isNull,
+              reason: 'hardware_key_spec/$name',
+            );
+          } else if (name == 'error_empty_key_id') {
+            expect((wire['hw_key_id']! as String).trim(), isEmpty);
+          }
         }
-      }
-    });
+      },
+    );
 
     test('pair_start and pair_events match NativePairingClient', () async {
       const identity = RoomIdentity(
@@ -596,7 +736,8 @@ void main() {
       for (final row in _rows(doc, 'pair_start')) {
         final name = row['name']! as String;
         final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final wire = (row['wire']! as Map<Object?, Object?>)
+            .cast<String, Object?>();
         final backend = _PairStartFakeBackend(jsonEncode(wire));
         final client = NativePairingClient(
           backend,
@@ -607,7 +748,13 @@ void main() {
           session.cancel();
           await expectLater(
             session.result,
-            throwsA(isA<PairingFailure>().having((e) => e.cancelled, 'cancelled', isTrue)),
+            throwsA(
+              isA<PairingFailure>().having(
+                (e) => e.cancelled,
+                'cancelled',
+                isTrue,
+              ),
+            ),
             reason: 'pair_start/$name',
           );
           expect(backend.stoppedPairId, wire['id'], reason: 'pair_start/$name');
@@ -630,7 +777,8 @@ void main() {
 
       for (final row in _rows(doc, 'pair_events')) {
         final name = row['name']! as String;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final wire = (row['wire']! as Map<Object?, Object?>)
+            .cast<String, Object?>();
         final port = ReceivePort();
         final backend = _PairStartFakeBackend('{"id":"p1"}');
         final client = NativePairingClient(
@@ -698,12 +846,14 @@ void main() {
     });
 
     test('ed25519_generate request and replies match NativeSshKeyService', () {
-      final wantReq = (doc['ed25519_generate_request']! as Map<Object?, Object?>)
-          .cast<String, Object?>();
+      final wantReq =
+          (doc['ed25519_generate_request']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
       for (final row in _rows(doc, 'ed25519_generate')) {
         final name = row['name']! as String;
         final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final wire = (row['wire']! as Map<Object?, Object?>)
+            .cast<String, Object?>();
         String? sentRequest;
         final service = NativeSshKeyService((req) {
           sentRequest = req;
@@ -714,55 +864,73 @@ void main() {
             comment: wantReq['comment']! as String,
             passphrase: wantReq['passphrase']! as String,
           );
-          expect(jsonDecode(sentRequest!), wantReq, reason: 'ed25519_generate/$name');
+          expect(
+            jsonDecode(sentRequest!),
+            wantReq,
+            reason: 'ed25519_generate/$name',
+          );
           expect(generated.privateKeyPem, wire['private_key_pem']);
-          expect(generated.details.publicKeyOpenSsh, wire['public_key_openssh']);
-          expect(generated.details.fingerprintSha256, wire['fingerprint_sha256']);
+          expect(
+            generated.details.publicKeyOpenSsh,
+            wire['public_key_openssh'],
+          );
+          expect(
+            generated.details.fingerprintSha256,
+            wire['fingerprint_sha256'],
+          );
         } else {
           expect(
             () => service.generateEd25519(comment: 'tunn-ios'),
-            throwsA(isA<AppFailure>().having((e) => e.cause, 'cause', wire['error'])),
+            throwsA(
+              isA<AppFailure>().having((e) => e.cause, 'cause', wire['error']),
+            ),
             reason: 'ed25519_generate/$name',
           );
         }
       }
     });
 
-    test('netiface_inputs and netiface_set match NativeNetworkConnectivity encoding', () {
-      final wantInputs = (doc['netiface_inputs']! as List<Object?>)
-          .map((e) => (e! as Map<Object?, Object?>).cast<String, Object?>())
-          .toList();
-      final snapshot = BridgeNetworkInterfacesSnapshot(
-        interfaces: [
-          for (final item in wantInputs)
-            BridgeNetworkInterface(
-              name: item['name']! as String,
-              addrs: (item['addrs']! as List<Object?>).cast<String>(),
-              isDefault: item['is_default']! as bool,
-              isUp: item['is_up']! as bool,
-              isLoopback: item['is_loopback']! as bool,
-              isPointToPoint: item['is_point_to_point']! as bool,
-            ),
-        ],
-      );
-      expect(
-        jsonDecode(NativeNetworkConnectivity.encodeInterfacesSnapshot(snapshot)),
-        wantInputs,
-      );
+    test(
+      'netiface_inputs and netiface_set match NativeNetworkConnectivity encoding',
+      () {
+        final wantInputs = (doc['netiface_inputs']! as List<Object?>)
+            .map((e) => (e! as Map<Object?, Object?>).cast<String, Object?>())
+            .toList();
+        final snapshot = BridgeNetworkInterfacesSnapshot(
+          interfaces: [
+            for (final item in wantInputs)
+              BridgeNetworkInterface(
+                name: item['name']! as String,
+                addrs: (item['addrs']! as List<Object?>).cast<String>(),
+                isDefault: item['is_default']! as bool,
+                isUp: item['is_up']! as bool,
+                isLoopback: item['is_loopback']! as bool,
+                isPointToPoint: item['is_point_to_point']! as bool,
+              ),
+          ],
+        );
+        expect(
+          jsonDecode(
+            NativeNetworkConnectivity.encodeInterfacesSnapshot(snapshot),
+          ),
+          wantInputs,
+        );
 
-      final rows = _rows(doc, 'netiface_set');
-      expect(rows, hasLength(2));
-      for (final row in rows) {
-        final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-        if (expectOk) {
-          expect(wire['ok'], isTrue);
-        } else {
-          expect(wire['error'], isA<String>());
-          expect(wire['error']! as String, isNotEmpty);
+        final rows = _rows(doc, 'netiface_set');
+        expect(rows, hasLength(2));
+        for (final row in rows) {
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          if (expectOk) {
+            expect(wire['ok'], isTrue);
+          } else {
+            expect(wire['error'], isA<String>());
+            expect(wire['error']! as String, isNotEmpty);
+          }
         }
-      }
-    });
+      },
+    );
 
     test('open_room_agents_blob replies match CryptoRoomAgentsDecoder', () {
       const blob = RoomAgentsBlob(
@@ -775,7 +943,8 @@ void main() {
       for (final row in _rows(doc, 'open_room_agents_blob')) {
         final name = row['name']! as String;
         final expectOk = row['expect_ok']! as bool;
-        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final wire = (row['wire']! as Map<Object?, Object?>)
+            .cast<String, Object?>();
         final decoder = CryptoRoomAgentsDecoder(
           backend: FakeTunnDialBackend(
             '{}',

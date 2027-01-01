@@ -415,19 +415,24 @@ void main() {
   });
 
   group('TunnFfiWorkerPool.instance native integration', () {
-    test('runs isolateResetRelay and isolateSocksReset via shared pool',
-        () async {
-      final existingDylib = requireOrSkipBuiltLibtunnDylib();
-      if (existingDylib == null) {
-        return;
-      }
+    test(
+      'runs isolateResetRelay and isolateSocksReset via shared pool',
+      () async {
+        final existingDylib = requireOrSkipBuiltLibtunnDylib();
+        if (existingDylib == null) {
+          return;
+        }
 
-      final relayReply = await isolateResetRelay();
-      expect(relayReply, isNotNull);
-      expect(relayReply, contains('"ok":true'));
+        final relayReply = await isolateResetRelay();
+        expect(relayReply, isNotNull);
+        expect(relayReply, contains('"ok":true'));
 
-      final socksReply = await isolateSocksReset('127.0.0.1:0');
-      expect(socksReply, contains('"error"'));
-    });
+        final socksReply = await isolateSocksReset('127.0.0.1:0');
+        expect(socksReply, contains('"error"'));
+
+        final socksResumeReply = await isolateSocksResume('127.0.0.1:0');
+        expect(socksResumeReply, contains('"error"'));
+      },
+    );
   });
 }

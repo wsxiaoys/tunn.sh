@@ -89,6 +89,7 @@ class FakeSocksBackend implements TunnSocksBackend {
     this.setExitReply,
     this.setExitRouteReply,
     this.resetReply = '{"ok":true}',
+    this.resumeReply,
   });
 
   final String addr;
@@ -98,8 +99,10 @@ class FakeSocksBackend implements TunnSocksBackend {
   String? setExitReply;
   String? setExitRouteReply;
   String resetReply;
+  String? resumeReply;
   final List<Map<String, String>> starts = <Map<String, String>>[];
   final List<String> resets = <String>[];
+  final List<String> resumes = <String>[];
   final List<String> stoppedAddrs = <String>[];
   final List<String> updatedNodes = <String>[];
   final List<Map<String, String>> updateCalls = <Map<String, String>>[];
@@ -163,6 +166,12 @@ class FakeSocksBackend implements TunnSocksBackend {
   String reset(String addr) {
     resets.add(addr);
     return resetReply;
+  }
+
+  @override
+  String resume(String addr) {
+    resumes.add(addr);
+    return resumeReply ?? resetReply;
   }
 
   @override
@@ -441,7 +450,9 @@ class FakeTunnSshBackend implements TunnSshBackend {
   onSftpTransfer;
   void Function(int transferId)? onSftpCancel;
 
-  final List<({Map<String, Object?> request, int dartPort, Pointer<Void> dartApi})>
+  final List<
+    ({Map<String, Object?> request, int dartPort, Pointer<Void> dartApi})
+  >
   connectCalls = [];
   final List<({int sessionId, Uint8List data})> writes = [];
   final List<({int sessionId, int cols, int rows, int pxW, int pxH})> resizes =
@@ -523,7 +534,11 @@ class FakeTunnSshBackend implements TunnSshBackend {
 
   @override
   String exec(int sessionId, String command, int timeoutMs) {
-    execCalls.add((sessionId: sessionId, command: command, timeoutMs: timeoutMs));
+    execCalls.add((
+      sessionId: sessionId,
+      command: command,
+      timeoutMs: timeoutMs,
+    ));
     final cb = onExec;
     if (cb != null) return cb(sessionId, command, timeoutMs);
     return execReply;

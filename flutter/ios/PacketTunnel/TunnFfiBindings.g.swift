@@ -102,6 +102,9 @@ func c_tunn_room_watch_stop(_ cID: UnsafePointer<CChar>?)
 @_silgen_name("tunn_socks_reset")
 func c_tunn_socks_reset(_ cAddr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 
+@_silgen_name("tunn_socks_resume")
+func c_tunn_socks_resume(_ cAddr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+
 @_silgen_name("tunn_socks_set_exit")
 func c_tunn_socks_set_exit(
   _ cAddr: UnsafePointer<CChar>?,

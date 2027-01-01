@@ -201,15 +201,19 @@ class FakeSocksProxy implements BrowserSocksProxy {
   FakeSocksProxy({
     TunnSocksEndpoint? initialEndpoint,
     this.onResetAsync,
+    this.onResumeAsync,
     this.onSetExitAsync,
   }) : _endpoint = initialEndpoint;
 
   TunnSocksEndpoint? _endpoint;
   Future<TunnSocksEndpoint> Function()? onResetAsync;
+  Future<TunnSocksEndpoint> Function()? onResumeAsync;
   Future<String> Function(String nodeName)? onSetExitAsync;
 
   int startCalls = 0;
   int stopCalls = 0;
+  int resetCalls = 0;
+  int resumeCalls = 0;
   final List<List<SocksNode>> updatedNodes = <List<SocksNode>>[];
   final List<List<String>> rewriteHostUpdates = <List<String>>[];
   final List<({String relay, String relayHostKey, String keyPem})> startArgs =
@@ -284,7 +288,20 @@ class FakeSocksProxy implements BrowserSocksProxy {
 
   @override
   Future<TunnSocksEndpoint> resetAsync() async {
+    resetCalls += 1;
     final handler = onResetAsync;
+    if (handler != null) {
+      final next = await handler();
+      _endpoint = next;
+      return next;
+    }
+    return _endpoint!;
+  }
+
+  @override
+  Future<TunnSocksEndpoint> resumeAsync() async {
+    resumeCalls += 1;
+    final handler = onResumeAsync;
     if (handler != null) {
       final next = await handler();
       _endpoint = next;

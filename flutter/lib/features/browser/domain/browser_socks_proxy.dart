@@ -89,6 +89,11 @@ abstract interface class BrowserSocksProxy {
   /// Off-UI-isolate counterpart to [reset].
   Future<TunnSocksEndpoint> resetAsync();
 
+  /// Probes the loopback listener and pooled node SSH clients off the UI
+  /// isolate, keeping healthy streams intact and falling back to a full rebind
+  /// only when the listener was reclaimed.
+  Future<TunnSocksEndpoint> resumeAsync();
+
   /// Stops the proxy (idempotent).
   void stop();
 }

@@ -145,6 +145,34 @@
       }
     }
   ],
+  "socks_resume": [
+    {
+      "name": "same_addr",
+      "description": "tunn_socks_resume kept the healthy loopback listener address",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "addr": "127.0.0.1:54321"
+      }
+    },
+    {
+      "name": "rebound_addr",
+      "description": "tunn_socks_resume rebound onto a fresh loopback port after reclaim",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "addr": "127.0.0.1:54322"
+      }
+    },
+    {
+      "name": "error_unknown_socks",
+      "description": "tunn_socks_resume called on unknown address",
+      "expect_ok": false,
+      "wire": {
+        "error": "unknown socks proxy"
+      }
+    }
+  ],
   "room_info_reply": [
     {
       "name": "ok_with_host_key",

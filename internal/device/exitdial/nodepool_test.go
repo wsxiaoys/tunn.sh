@@ -604,3 +604,178 @@ func (s *stubSSHConn) Close() error {
 func newStubSSHClient() *ssh.Client {
 	return &ssh.Client{Conn: &stubSSHConn{}}
 }
+
+func TestNodePoolProbeAllSynctest(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		dials := map[string]int{}
+		releases := map[string]int{}
+		clientNode := map[*ssh.Client]string{}
+		probeStarted := map[string]chan struct{}{
+			"healthy":   make(chan struct{}),
+			"errnode":   make(chan struct{}),
+			"blackhole": make(chan struct{}),
+		}
+
+		pool := NewNodePool(NodePoolConfig{
+			AllowDynamicNodes: true,
+			Dialer: funcDialer(func(_ context.Context, node string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+				cl := newStubSSHClient()
+				mu.Lock()
+				dials[node]++
+				clientNode[cl] = node
+				mu.Unlock()
+				return cl, func() {
+					mu.Lock()
+					releases[node]++
+					mu.Unlock()
+				}, nil
+			}),
+			DialChannel: func(_ context.Context, _ *ssh.Client, _ string, _ time.Duration) (net.Conn, error) {
+				return &noopConn{}, nil
+			},
+			SendKeepalive: func(ctx context.Context, cl *ssh.Client) error {
+				mu.Lock()
+				node := clientNode[cl]
+				ch := probeStarted[node]
+				mu.Unlock()
+				if ch != nil {
+					select {
+					case <-ch:
+					default:
+						close(ch)
+					}
+				}
+				switch node {
+				case "healthy":
+					return nil
+				case "errnode":
+					return errors.New("connection reset by peer")
+				case "blackhole":
+					<-ctx.Done()
+					return ctx.Err()
+				default:
+					return nil
+				}
+			},
+		})
+		defer pool.Close()
+
+		// Open streams on all three nodes (keep "healthy" active across ProbeAll).
+		cHealthy, err := pool.DialNode(context.Background(), "healthy", "7318")
+		if err != nil {
+			t.Fatalf("DialNode healthy: %v", err)
+		}
+		defer cHealthy.Close()
+
+		cErr, err := pool.DialNode(context.Background(), "errnode", "7318")
+		if err != nil {
+			t.Fatalf("DialNode errnode: %v", err)
+		}
+		_ = cErr.Close()
+
+		cBlack, err := pool.DialNode(context.Background(), "blackhole", "7318")
+		if err != nil {
+			t.Fatalf("DialNode blackhole: %v", err)
+		}
+		_ = cBlack.Close()
+
+		start := time.Now()
+		pool.ProbeAll(2 * time.Second)
+		elapsed := time.Since(start)
+		if elapsed != 2*time.Second {
+			t.Fatalf("ProbeAll elapsed = %v, want 2s (concurrent timeout)", elapsed)
+		}
+
+		mu.Lock()
+		relHealthy := releases["healthy"]
+		relErr := releases["errnode"]
+		relBlack := releases["blackhole"]
+		mu.Unlock()
+		if relHealthy != 0 {
+			t.Fatalf("healthy client was dropped: releases=%d", relHealthy)
+		}
+		if relErr != 1 {
+			t.Fatalf("errnode client releases = %d, want 1", relErr)
+		}
+		if relBlack != 1 {
+			t.Fatalf("blackhole client releases = %d, want 1", relBlack)
+		}
+
+		// Healthy node reuses existing pooled client; dead nodes dial fresh.
+		cHealthy2, err := pool.DialNode(context.Background(), "healthy", "7318")
+		if err != nil {
+			t.Fatalf("DialNode healthy #2: %v", err)
+		}
+		_ = cHealthy2.Close()
+
+		cErr2, err := pool.DialNode(context.Background(), "errnode", "7318")
+		if err != nil {
+			t.Fatalf("DialNode errnode #2: %v", err)
+		}
+		_ = cErr2.Close()
+
+		cBlack2, err := pool.DialNode(context.Background(), "blackhole", "7318")
+		if err != nil {
+			t.Fatalf("DialNode blackhole #2: %v", err)
+		}
+		_ = cBlack2.Close()
+
+		mu.Lock()
+		dHealthy := dials["healthy"]
+		dErr := dials["errnode"]
+		dBlack := dials["blackhole"]
+		mu.Unlock()
+		if dHealthy != 1 || dErr != 2 || dBlack != 2 {
+			t.Fatalf("dials = (healthy=%d, errnode=%d, blackhole=%d), want (1, 2, 2)", dHealthy, dErr, dBlack)
+		}
+
+		pool.Close()
+		synctest.Wait()
+	})
+}
+
+func TestNodePoolProbeAllUnblocksOnResetSynctest(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		probeEntered := make(chan struct{})
+		pool := NewNodePool(NodePoolConfig{
+			AllowDynamicNodes: true,
+			Dialer: funcDialer(func(_ context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+				return newStubSSHClient(), func() {}, nil
+			}),
+			DialChannel: func(_ context.Context, _ *ssh.Client, _ string, _ time.Duration) (net.Conn, error) {
+				return &noopConn{}, nil
+			},
+			SendKeepalive: func(ctx context.Context, _ *ssh.Client) error {
+				close(probeEntered)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
+		defer pool.Close()
+
+		c, err := pool.DialNode(context.Background(), "slowbox", "7318")
+		if err != nil {
+			t.Fatalf("DialNode: %v", err)
+		}
+		_ = c.Close()
+
+		done := make(chan struct{})
+		go func() {
+			pool.ProbeAll(10 * time.Second)
+			close(done)
+		}()
+		<-probeEntered
+
+		// Reset cancels genCtx, unblocking ProbeAll immediately.
+		pool.Reset()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("ProbeAll did not unblock immediately on Reset")
+		}
+	})
+}

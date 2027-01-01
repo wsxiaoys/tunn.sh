@@ -20,6 +20,10 @@ import (
 // NodePoolConfig.KeepaliveTimeout is unset.
 const DefaultKeepaliveTimeout = 10 * time.Second
 
+// DefaultResumeProbeTimeout bounds a single SSH keepalive probe in
+// NodePool.ProbeAll when timeout <= 0 (matching tunn_ssh_probe responsiveness).
+const DefaultResumeProbeTimeout = 2 * time.Second
+
 // NodeEntry names one room node and pins its inner SSH host key (an
 // authorized_keys line). HostKey is required: a node without a pinned key is
 // not routed, since the relay's answer alone must not decide who the node is.
@@ -327,6 +331,65 @@ func (p *NodePool) Reset() {
 // across brief network changes.
 func (p *NodePool) FlushIdle() {
 	p.evictIdle(0, "network change: flushing")
+}
+
+// ProbeAll concurrently sends a bounded SSH keepalive probe
+// ("keepalive@openssh.com") on every live pooled *ssh.Client without holding
+// pool or node mutexes across network I/O. Healthy clients remain pooled with
+// zero disruption to active direct-tcpip channels, while dead or blackholed
+// clients are dropped immediately via ns.drop(cl).
+func (p *NodePool) ProbeAll(timeout time.Duration) {
+	if p == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = DefaultResumeProbeTimeout
+	}
+
+	type probeTarget struct {
+		ns     *nodeState
+		cl     *ssh.Client
+		genCtx context.Context
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	targets := make([]probeTarget, 0, len(p.nodes))
+	for _, ns := range p.nodes {
+		ns.mu.Lock()
+		if !ns.closed && ns.client != nil {
+			targets = append(targets, probeTarget{
+				ns:     ns,
+				cl:     ns.client,
+				genCtx: ns.genCtx,
+			})
+		}
+		ns.mu.Unlock()
+	}
+	p.mu.Unlock()
+
+	if len(targets) == 0 {
+		return
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(len(targets))
+	for _, tgt := range targets {
+		go func(t probeTarget) {
+			defer wg.Done()
+			probeCtx, cancel := context.WithTimeout(t.genCtx, timeout)
+			err := p.sendKeepalive(probeCtx, t.cl)
+			cancel()
+			if err != nil && t.genCtx.Err() == nil {
+				p.log("exitdial: resume probe failed for node %s (%v); dropping client", t.ns.entry.Name, err)
+				t.ns.drop(t.cl)
+			}
+		}(tgt)
+	}
+	wg.Wait()
 }
 
 // Close cancels all in-flight node dials, stops idle reaping and keepalives,

@@ -95,6 +95,9 @@ func TestSocksStartReplyShape(t *testing.T) {
 	if got := decodeReply(t, socksSetRewriteHosts(addr, "{bad json")); got["error"] == nil {
 		t.Fatalf("set_rewrite_hosts(bad json) = %v, want error", got)
 	}
+	if got := decodeReply(t, socksResume(addr)); got["ok"] != true || got["addr"] != addr {
+		t.Fatalf("resume = %v, want ok with addr %q", got, addr)
+	}
 	if got := decodeReply(t, socksReset(addr)); got["ok"] != true || got["addr"] != addr {
 		t.Fatalf("reset = %v, want ok with addr %q", got, addr)
 	}
@@ -102,6 +105,9 @@ func TestSocksStartReplyShape(t *testing.T) {
 	// stop is idempotent, and a stopped proxy is unknown to every verb.
 	socksStop(addr)
 	socksStop(addr)
+	if got := decodeReply(t, socksResume(addr)); got["error"] == nil {
+		t.Fatalf("resume after stop = %v, want an error", got)
+	}
 	if got := decodeReply(t, socksReset(addr)); got["error"] == nil {
 		t.Fatalf("reset after stop = %v, want an error", got)
 	}
@@ -1050,4 +1056,77 @@ func TestNetifaceSetNAT64Prefix(t *testing.T) {
 	if rep := decodeReply(t, netifaceSetNAT64Prefix("null")); rep["ok"] != true {
 		t.Fatalf("netifaceSetNAT64Prefix(\"null\") = %v, want ok:true", rep)
 	}
+}
+
+// TestSocksResumeConcurrency exercises socksResume concurrently with
+// socksUpdateNodes, lookupSocks, and socksStop under the race detector.
+// Not parallel: shares process-global libtunnClient/socksProxies singletons.
+func TestSocksResumeConcurrency(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+	key, hostKey := testKeyPEM(t)
+	nodes := `[{"name":"laptop","host_key":"` + hostKey + `"}]`
+
+	start := decodeReply(t, socksStart("127.0.0.1:2222", key, "", nodes))
+	addr, _ := start["addr"].(string)
+	if addr == "" {
+		t.Fatalf("socksStart reply missing addr: %v", start)
+	}
+	t.Cleanup(func() { socksStop(addr) })
+
+	srv := lookupSocks(addr)
+	if srv == nil {
+		t.Fatalf("lookupSocks(%q) = nil immediately after start", addr)
+	}
+
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				reply := decodeReply(t, socksResume(addr))
+				if reply["ok"] != true || reply["addr"] != addr {
+					t.Errorf("socksResume = %v, want ok:true addr:%q", reply, addr)
+				}
+			}
+		}()
+	}
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 15 {
+				_ = decodeReply(t, socksUpdateNodes(addr, nodes))
+				_ = lookupSocks(addr)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := lookupSocks(addr); got != srv {
+		t.Fatalf("lookupSocks(%q) = %v after concurrent resumes, want %v", addr, got, srv)
+	}
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 5 {
+			_ = decodeReply(t, socksResume(addr))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		socksStop(addr)
+	}()
+	wg.Wait()
+
+	socksStop(addr)
+	socksMu.Lock()
+	for k, v := range socksServers {
+		if v.proxy == srv {
+			socksMu.Unlock()
+			t.Fatalf("socksServers[%q] still holds stopped server after stop", k)
+		}
+	}
+	socksMu.Unlock()
 }

@@ -30,6 +30,7 @@ type libtunnDartFFIContractDoc struct {
 	SocksSetExit           []dartFFIContractRow `json:"socks_set_exit"`
 	SocksSetRoute          []dartFFIContractRow `json:"socks_set_exit_route"`
 	SocksReset             []dartFFIContractRow `json:"socks_reset"`
+	SocksResume            []dartFFIContractRow `json:"socks_resume"`
 	RoomInfoReply          []dartFFIContractRow `json:"room_info_reply"`
 	RoomWatchStart         []dartFFIContractRow `json:"room_watch_start"`
 	RelayExec              []dartFFIContractRow `json:"relay_exec"`
@@ -195,6 +196,26 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 			{
 				Name:        "error_unknown_socks",
 				Description: "tunn_socks_reset called on unknown address",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, errorJSON(errUnknownSocks)),
+			},
+		},
+		SocksResume: []dartFFIContractRow{
+			{
+				Name:        "same_addr",
+				Description: "tunn_socks_resume kept the healthy loopback listener address",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(socksResetReply{OK: true, Addr: "127.0.0.1:54321"})),
+			},
+			{
+				Name:        "rebound_addr",
+				Description: "tunn_socks_resume rebound onto a fresh loopback port after reclaim",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(socksResetReply{OK: true, Addr: "127.0.0.1:54322"})),
+			},
+			{
+				Name:        "error_unknown_socks",
+				Description: "tunn_socks_resume called on unknown address",
 				ExpectOK:    false,
 				Wire:        rawFromJSONString(t, errorJSON(errUnknownSocks)),
 			},

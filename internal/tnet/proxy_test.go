@@ -1663,3 +1663,377 @@ func TestListenProxyConcurrentCloseAndLogoutRace(t *testing.T) {
 		})
 	}
 }
+
+// startControllableSSHNode starts an in-process fake SSH node whose global
+// request handler (keepalive@openssh.com) can be toggled into a blackhole
+// state to test Proxy.Resume() probing and eviction.
+func startControllableSSHNode(t *testing.T, authorized ssh.PublicKey, stallKeepalive *atomic.Bool) *fakeSSHNode {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate controllable node key: %v", err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("new controllable node signer: %v", err)
+	}
+	cfg := &ssh.ServerConfig{
+		ServerVersion: "SSH-2.0-fake-tnet-node",
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if !bytes.Equal(key.Marshal(), authorized.Marshal()) {
+				return nil, errors.New("unauthorized key")
+			}
+			return nil, nil
+		},
+	}
+	cfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen controllable ssh node: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				sc, chans, reqs, err := ssh.NewServerConn(c, cfg)
+				if err != nil {
+					_ = c.Close()
+					return
+				}
+				defer sc.Close()
+				go func() {
+					for r := range reqs {
+						if stallKeepalive != nil && stallKeepalive.Load() {
+							_ = sc.Wait()
+							return
+						}
+						if r.WantReply {
+							_ = r.Reply(r.Type == "keepalive@openssh.com", nil)
+						}
+					}
+				}()
+				for nc := range chans {
+					if nc.ChannelType() != "direct-tcpip" {
+						_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					var d struct {
+						Host     string
+						Port     uint32
+						OrigHost string
+						OrigPort uint32
+					}
+					if err := ssh.Unmarshal(nc.ExtraData(), &d); err != nil {
+						_ = nc.Reject(ssh.ConnectionFailed, "bad payload")
+						continue
+					}
+					target := net.JoinHostPort(d.Host, strconv.Itoa(int(d.Port)))
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						continue
+					}
+					go ssh.DiscardRequests(creqs)
+					backend, err := net.DialTimeout("tcp", target, 5*time.Second)
+					if err != nil {
+						_ = ch.Close()
+						continue
+					}
+					go func() {
+						defer ch.Close()
+						defer backend.Close()
+						done := make(chan struct{}, 2)
+						go func() {
+							_, _ = io.Copy(backend, ch)
+							if tc, ok := backend.(*net.TCPConn); ok {
+								_ = tc.CloseWrite()
+							}
+							done <- struct{}{}
+						}()
+						go func() {
+							_, _ = io.Copy(ch, backend)
+							_ = ch.CloseWrite()
+							done <- struct{}{}
+						}()
+						<-done
+						<-done
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	return &fakeSSHNode{
+		addr:        ln.Addr().String(),
+		hostKeyLine: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey()))),
+		pubKey:      hostSigner.PublicKey(),
+	}
+}
+
+func dialSOCKS5Connect(t *testing.T, proxyAddr, targetHost string, targetPort uint16) net.Conn {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy %s: %v", proxyAddr, err)
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		_ = c.Close()
+		t.Fatalf("write greeting: %v", err)
+	}
+	var chosen [2]byte
+	if _, err := io.ReadFull(c, chosen[:]); err != nil {
+		_ = c.Close()
+		t.Fatalf("read greeting reply: %v", err)
+	}
+	var req []byte
+	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(targetHost)))
+	req = append(req, targetHost...)
+	var portBuf [2]byte
+	binary.BigEndian.PutUint16(portBuf[:], targetPort)
+	req = append(req, portBuf[:]...)
+	if _, err := c.Write(req); err != nil {
+		_ = c.Close()
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	var rep [10]byte
+	if _, err := io.ReadFull(c, rep[:]); err != nil {
+		_ = c.Close()
+		t.Fatalf("read CONNECT reply: %v", err)
+	}
+	if rep[0] != 0x05 || rep[1] != 0x00 {
+		_ = c.Close()
+		t.Fatalf("CONNECT reply = %x, want [05 00]", rep[:2])
+	}
+	return c
+}
+
+func TestProxyResume(t *testing.T) {
+	t.Parallel()
+
+	t.Run("preserves_live_sse_stream_and_drops_dead_node_without_disrupting_healthy", func(t *testing.T) {
+		t.Parallel()
+		signer, _ := newEd25519Signer(t)
+
+		// SSE-style streaming HTTP backend for healthy node.
+		sendEvent2 := make(chan struct{})
+		sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl, ok := w.(http.Flusher)
+			if !ok {
+				return
+			}
+			_, _ = io.WriteString(w, "data: event1\n\n")
+			fl.Flush()
+			select {
+			case <-sendEvent2:
+				_, _ = io.WriteString(w, "data: event2\n\n")
+				fl.Flush()
+			case <-r.Context().Done():
+			}
+		}))
+		defer sseSrv.Close()
+		ssePort := uint16(sseSrv.Listener.Addr().(*net.TCPAddr).Port)
+
+		// Simple HTTP backend for blackhole node.
+		simpleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "ok-blackhole")
+		}))
+		defer simpleSrv.Close()
+		simplePort := uint16(simpleSrv.Listener.Addr().(*net.TCPAddr).Port)
+
+		var stallBlackhole atomic.Bool
+		healthyNode := startControllableSSHNode(t, signer.PublicKey(), nil)
+		blackholeNode := startControllableSSHNode(t, signer.PublicKey(), &stallBlackhole)
+
+		var mu sync.Mutex
+		dialsByNode := map[string]int{}
+		baseDialer := &localSSHNodeDialer{
+			signer: signer,
+			nodes: map[string]*fakeSSHNode{
+				"healthy":   healthyNode,
+				"blackhole": blackholeNode,
+			},
+		}
+		countingDialer := &countingNodeDialer{
+			base:        baseDialer,
+			mu:          &mu,
+			dialsByNode: dialsByNode,
+		}
+
+		c, err := Open(context.Background(), Config{Signer: signer})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer c.Close()
+		c.nodeDialer = countingDialer
+
+		p, err := c.ListenProxy(context.Background(), "")
+		if err != nil {
+			t.Fatalf("ListenProxy: %v", err)
+		}
+		defer p.Close()
+		p.resumeProbeTimeout = 150 * time.Millisecond
+		p.UpdateNodes([]Node{
+			{Name: "healthy", HostKey: healthyNode.hostKeyLine},
+			{Name: "blackhole", HostKey: blackholeNode.hostKeyLine},
+		})
+		origAddr := p.Addr()
+
+		// 1. Open long-lived SSE stream through healthy.tunn.
+		sseConn := dialSOCKS5Connect(t, origAddr, "healthy.tunn", ssePort)
+		defer sseConn.Close()
+		_, err = fmt.Fprintf(sseConn, "GET /events HTTP/1.1\r\nHost: healthy.tunn:%d\r\n\r\n", ssePort)
+		if err != nil {
+			t.Fatalf("write SSE request: %v", err)
+		}
+		sseBr := bufio.NewReader(sseConn)
+		resp, err := http.ReadResponse(sseBr, nil)
+		if err != nil {
+			t.Fatalf("read SSE headers: %v", err)
+		}
+		defer resp.Body.Close()
+		bodyBr := bufio.NewReader(resp.Body)
+		ev1, err := bodyBr.ReadString('\n')
+		if err != nil || ev1 != "data: event1\n" {
+			t.Fatalf("SSE event1 = (%q, %v), want data: event1", ev1, err)
+		}
+		if _, err := bodyBr.ReadString('\n'); err != nil {
+			t.Fatalf("SSE blank line 1: %v", err)
+		}
+
+		// 2. Warm blackhole.tunn pooled SSH client.
+		if got := socks5HTTPGet(t, origAddr, []byte{0x00}, false, "", "", "blackhole.tunn", simplePort, "/warm"); got != "ok-blackhole" {
+			t.Fatalf("blackhole warm = %q, want ok-blackhole", got)
+		}
+
+		// 3. Simulate blackholed transport on blackhole.tunn, then call Resume().
+		stallBlackhole.Store(true)
+		gotAddr, err := p.Resume()
+		if err != nil {
+			t.Fatalf("Proxy.Resume: %v", err)
+		}
+		if gotAddr != origAddr {
+			t.Fatalf("Proxy.Resume addr = %q, want %q", gotAddr, origAddr)
+		}
+
+		// 4. Verify healthy.tunn SSE stream is completely uninterrupted!
+		close(sendEvent2)
+		ev2, err := bodyBr.ReadString('\n')
+		if err != nil || ev2 != "data: event2\n" {
+			t.Fatalf("SSE event2 after Resume = (%q, %v), want data: event2", ev2, err)
+		}
+
+		// 5. Restore blackhole node and verify subsequent request dials fresh!
+		stallBlackhole.Store(false)
+		if got := socks5HTTPGet(t, origAddr, []byte{0x00}, false, "", "", "blackhole.tunn", simplePort, "/fresh"); got != "ok-blackhole" {
+			t.Fatalf("blackhole after Resume = %q, want ok-blackhole", got)
+		}
+
+		mu.Lock()
+		healthyDials := dialsByNode["healthy"]
+		blackholeDials := dialsByNode["blackhole"]
+		mu.Unlock()
+		if healthyDials != 1 {
+			t.Fatalf("healthy dials = %d, want 1 (must stay pooled across Resume)", healthyDials)
+		}
+		if blackholeDials != 2 {
+			t.Fatalf("blackhole dials = %d, want 2 (dead client must be dropped & redialed)", blackholeDials)
+		}
+	})
+
+	t.Run("rebound_listener_resets_node_pool_and_returns_new_addr", func(t *testing.T) {
+		t.Parallel()
+		signer, _ := newEd25519Signer(t)
+
+		simpleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer simpleSrv.Close()
+		simplePort := uint16(simpleSrv.Listener.Addr().(*net.TCPAddr).Port)
+
+		node := startFakeSSHNode(t, signer.PublicKey())
+		dialer := &localSSHNodeDialer{
+			signer: signer,
+			nodes:  map[string]*fakeSSHNode{"alpha": node},
+		}
+
+		c, err := Open(context.Background(), Config{Signer: signer})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer c.Close()
+		c.nodeDialer = dialer
+
+		p, err := c.ListenProxy(context.Background(), "")
+		if err != nil {
+			t.Fatalf("ListenProxy: %v", err)
+		}
+		defer p.Close()
+		p.UpdateNodes([]Node{{Name: "alpha", HostKey: node.hostKeyLine}})
+
+		if got := socks5HTTPGet(t, p.Addr(), []byte{0x00}, false, "", "", "alpha.tunn", simplePort, "/1"); got != "ok" {
+			t.Fatalf("warm request = %q, want ok", got)
+		}
+		if dialer.dials.Load() != 1 {
+			t.Fatalf("dials before rebound = %d, want 1", dialer.dials.Load())
+		}
+
+		// Simulate CheckAndEnsureListener falling back to Reset() (rebound == true).
+		p.checkListener = func(time.Duration) (string, bool, error) {
+			newAddr, err := p.mixed.Reset()
+			return newAddr, err == nil, err
+		}
+
+		newAddr, err := p.Resume()
+		if err != nil || newAddr == "" {
+			t.Fatalf("Proxy.Resume(rebound) = (%q, %v)", newAddr, err)
+		}
+
+		// Node pool must have been reset, forcing a fresh dial.
+		if got := socks5HTTPGet(t, newAddr, []byte{0x00}, false, "", "", "alpha.tunn", simplePort, "/2"); got != "ok" {
+			t.Fatalf("request after rebound = %q, want ok", got)
+		}
+		if dialer.dials.Load() != 2 {
+			t.Fatalf("dials after rebound = %d, want 2", dialer.dials.Load())
+		}
+	})
+
+	t.Run("closed_proxy_returns_err_closed", func(t *testing.T) {
+		t.Parallel()
+		signer, _ := newEd25519Signer(t)
+		c, err := Open(context.Background(), Config{Signer: signer})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer c.Close()
+
+		p, err := c.ListenProxy(context.Background(), "")
+		if err != nil {
+			t.Fatalf("ListenProxy: %v", err)
+		}
+		_ = p.Close()
+		if _, err := p.Resume(); !errors.Is(err, ErrClosed) {
+			t.Fatalf("Proxy.Resume after Close = %v, want ErrClosed", err)
+		}
+	})
+}
+
+type countingNodeDialer struct {
+	base        *localSSHNodeDialer
+	mu          *sync.Mutex
+	dialsByNode map[string]int
+}
+
+func (d *countingNodeDialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (*ssh.Client, func(), error) {
+	d.mu.Lock()
+	d.dialsByNode[node]++
+	d.mu.Unlock()
+	return d.base.Dial(ctx, node, hostKey)
+}

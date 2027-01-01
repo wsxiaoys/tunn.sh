@@ -41,9 +41,11 @@ class _SpyNativeBrowserController extends NativeBrowserController {
   final List<String> loadedUrls = <String>[];
   final List<({String host, int port})> proxyUpdates =
       <({String host, int port})>[];
+  final List<String> callOrder = <String>[];
   final StreamController<String> testOpenNewTab =
       StreamController<String>.broadcast();
   int reloadCalls = 0;
+  Object? updateProxyError;
 
   @override
   Stream<String> get openNewTab => testOpenNewTab.stream;
@@ -57,18 +59,25 @@ class _SpyNativeBrowserController extends NativeBrowserController {
   @override
   Future<void> loadUrl(String url) async {
     loadedUrls.add(url);
+    callOrder.add('loadUrl:$url');
     await super.loadUrl(url);
   }
 
   @override
   Future<void> reload() async {
     reloadCalls += 1;
+    callOrder.add('reload');
     await super.reload();
   }
 
   @override
   Future<void> updateProxy({required String host, required int port}) async {
     proxyUpdates.add((host: host, port: port));
+    callOrder.add('updateProxy:$host:$port');
+    final err = updateProxyError;
+    if (err != null) {
+      throw err;
+    }
     await super.updateProxy(host: host, port: port);
   }
 }
@@ -351,7 +360,7 @@ void main() {
         expect(view.proxyPort, 1080);
         expect(controller.proxyUpdates, [(host: '127.0.0.1', port: 1080)]);
 
-        // Foreground resume rebinds SOCKS5 port -> updates proxy cleanly.
+        // Foreground resume rebinds SOCKS5 port -> updates proxy cleanly and reloads.
         await workspace.updateProxyEndpoint(
           const TunnSocksEndpoint(addr: '127.0.0.1:1099'),
         );
@@ -361,6 +370,63 @@ void main() {
         expect(view.proxyHost, '127.0.0.1');
         expect(view.proxyPort, 1099);
         expect(controller.proxyUpdates.last, (host: '127.0.0.1', port: 1099));
+      },
+    );
+
+    testWidgets(
+      'reloads mounted Chat WebView after updateProxy succeeds when (host, port) changes, and skips reload when unchanged or updateProxy fails',
+      (tester) async {
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              const TunnSocksEndpoint(addr: '127.0.0.1:1080'),
+        );
+        addTearDown(workspace.dispose);
+        await workspace.ensureProxy();
+
+        late _SpyNativeBrowserController controller;
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: workspace,
+              request: _makeRequest(),
+              createController: () {
+                controller = _SpyNativeBrowserController();
+                return controller;
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(controller.proxyUpdates, isEmpty);
+        expect(controller.reloadCalls, 0);
+
+        // 1. Unchanged (host, port) notification (e.g. unrelated exitRoute
+        // change or soft resume keeping same port) must NOT updateProxy or reload.
+        workspace.setExitRoute('bypass:86');
+        await workspace.updateProxyEndpoint(
+          const TunnSocksEndpoint(addr: '127.0.0.1:1080'),
+        );
+        await tester.pump();
+        expect(controller.proxyUpdates, isEmpty);
+        expect(controller.reloadCalls, 0);
+
+        // 2. Changed (host, port) on mounted view calls updateProxy then reload.
+        await workspace.updateProxyEndpoint(
+          const TunnSocksEndpoint(addr: '127.0.0.1:1099'),
+        );
+        await tester.pump();
+        expect(controller.proxyUpdates, [(host: '127.0.0.1', port: 1099)]);
+        expect(controller.reloadCalls, 1);
+        expect(controller.callOrder, ['updateProxy:127.0.0.1:1099', 'reload']);
+
+        // 3. Failing updateProxy must NOT trigger reload.
+        controller.updateProxyError = StateError('bridge failed');
+        await workspace.updateProxyEndpoint(
+          const TunnSocksEndpoint(addr: '127.0.0.1:1100'),
+        );
+        await tester.pump();
+        expect(controller.proxyUpdates.last, (host: '127.0.0.1', port: 1100));
+        expect(controller.reloadCalls, 1);
       },
     );
 
