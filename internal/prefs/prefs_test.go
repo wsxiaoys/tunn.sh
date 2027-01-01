@@ -998,52 +998,36 @@ func TestGitHubStarredDefaultAndRoundTrip(t *testing.T) {
 	}
 }
 
-func TestDaemonManagedDefaultRoundTripAndHasActiveSubsystems(t *testing.T) {
+func TestLegacyDaemonManagedIgnoredAndHasActiveSubsystems(t *testing.T) {
 	t.Parallel()
-	if Default().DaemonManaged {
-		t.Fatal("Default().DaemonManaged = true, want false")
-	}
 	if Default().HasActiveSubsystems() {
 		t.Fatal("Default().HasActiveSubsystems() = true, want false")
 	}
 
 	dir := t.TempDir()
-	// Legacy JSON without daemon_managed loads as false.
-	if err := os.WriteFile(Path(dir), []byte(`{"ssh_config":true,"skill":true,"auto_update":true}`), 0o600); err != nil {
+	// Legacy JSON containing "daemon_managed": true loads cleanly without error
+	// and drops the removed key on next Save.
+	legacyJSON := `{"relay":"legacy.relay:2222","ssh_config":true,"skill":false,"auto_update":true,"daemon_managed":true,"node":{"enabled":true,"shell":"zsh","peer_relay":true,"mdns":false}}`
+	if err := os.WriteFile(Path(dir), []byte(legacyJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	got, err := Load(dir)
 	if err != nil {
-		t.Fatalf("Load legacy: %v", err)
+		t.Fatalf("Load legacy daemon_managed: %v", err)
 	}
-	if got.DaemonManaged {
-		t.Fatal("Load legacy: DaemonManaged = true, want false")
+	if got.Relay != "legacy.relay:2222" || !got.SSHConfig || got.Skill || !got.AutoUpdate || !got.Node.Enabled || got.Node.Shell != "zsh" || !got.Node.PeerRelay || got.Node.MDNS {
+		t.Fatalf("Load legacy daemon_managed = %+v, unexpected fields", got)
 	}
 
-	// Default false is omitted from serialized JSON.
-	if err := Save(dir, Default()); err != nil {
-		t.Fatalf("Save default: %v", err)
+	if err := Save(dir, got); err != nil {
+		t.Fatalf("Save after legacy load: %v", err)
 	}
 	raw, err := os.ReadFile(Path(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(raw), "daemon_managed") {
-		t.Fatalf("default prefs JSON should omit daemon_managed:\n%s", raw)
-	}
-
-	// True round-trips cleanly.
-	want := Default()
-	want.DaemonManaged = true
-	if err := Save(dir, want); err != nil {
-		t.Fatalf("Save managed: %v", err)
-	}
-	got, err = Load(dir)
-	if err != nil {
-		t.Fatalf("Load managed: %v", err)
-	}
-	if !got.DaemonManaged {
-		t.Fatal("Load managed: DaemonManaged = false, want true")
+		t.Fatalf("Save should drop legacy daemon_managed key:\n%s", raw)
 	}
 
 	// HasActiveSubsystems covers Node, Device, and Expose independently.

@@ -247,7 +247,6 @@ func runConnect(args []string, stderr io.Writer) int {
 		if relaySet {
 			cur.Relay = strings.TrimSpace(*relay)
 		}
-		cur.DaemonManaged = true
 		cur.Node.Enabled = true
 		cur.Node.Shell = cfg.Shell
 		cur.Node.PeerRelay = !cfg.NoRelay
@@ -410,10 +409,13 @@ func runConnect(args []string, stderr io.Writer) int {
 // flock ($TUNN_STATE/daemon.pid).
 func runDaemon(args []string, stderr io.Writer) int {
 	fs := newFlagSet("_daemon", usageDaemonInternal, stderr)
-	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
-	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins")
-	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
-	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
+	// Accept OS service argv flags (--relay, --shell, --peer-relay, --mdns)
+	// for flag-parsing compatibility; unified mode always reads those
+	// preferences authoritatively from prefs.json.
+	_ = fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
+	_ = fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins")
+	_ = fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
+	_ = fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
 	directPort := fs.Int("direct-port", 0, "fixed UDP port for direct links (1-65535, 0 = random; env TUNN_DIRECT_PORT)")
 	port := fs.Int("port", appDeps.DefaultPort, "loopback port for the local panel and browser proxy")
 	noPanel := fs.Bool("no-panel", false, "disable the loopback HTTP panel listener (daemon.sock remains active)")
@@ -428,26 +430,13 @@ func runDaemon(args []string, stderr io.Writer) int {
 	}
 
 	var supCfg daemonSupervisorConfig
-	supCfg.RelayOverride = *relay
-	supCfg.ShellOverride = *shell
-	supCfg.PeerRelayOverride = *peerRelay
-	supCfg.MDNSOverride = *mdnsFlag
 	supCfg.DirectPortOverride = dPort
 	supCfg.PanelPortOverride = *port
 	supCfg.NoPanel = *noPanel
 	supCfg.LogPath = *logPath
 
 	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "relay":
-			supCfg.RelaySet = true
-		case "shell":
-			supCfg.ShellSet = true
-		case "peer-relay":
-			supCfg.PeerRelaySet = true
-		case "mdns":
-			supCfg.MDNSSet = true
-		case "port":
+		if f.Name == "port" {
 			supCfg.PanelPortSet = true
 		}
 	})

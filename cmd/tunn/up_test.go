@@ -1334,6 +1334,12 @@ func TestUpDaemonLogFlag(t *testing.T) {
 	statusEnv(t)
 	withAppDeps(t)
 
+	p := prefs.Default()
+	p.Node.Enabled = true
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+
 	appDeps.Daemon.RunNode = func(context.Context, node.Config) error {
 		return nil // clean exit triggers immediate return from runDaemon when device is off
 	}
@@ -2150,6 +2156,11 @@ func TestDaemonSockOverLimitPathError(t *testing.T) {
 	t.Setenv("TUNN_DATA", dir)
 	t.Setenv("TUNN_CACHE", dir)
 	t.Setenv("TUNN_RUNTIME", shortStateDir(t, dir))
+	p := prefs.Default()
+	p.Node.Enabled = true
+	if err := prefs.Save(dir, p); err != nil {
+		t.Fatal(err)
+	}
 
 	var errb bytes.Buffer
 	code := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
@@ -2191,6 +2202,11 @@ func TestPanelIPv6CompanionListenerAndShutdown(t *testing.T) {
 		t.Setenv("TUNN_DATA", base)
 		t.Setenv("TUNN_CACHE", base)
 		t.Setenv("TUNN_RUNTIME", stateDir)
+		p := prefs.Default()
+		p.Node.Enabled = true
+		if err := prefs.Save(base, p); err != nil {
+			t.Fatal(err)
+		}
 		return stateDir
 	}
 

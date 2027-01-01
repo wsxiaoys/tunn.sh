@@ -126,7 +126,6 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	}
 	gotPrefs, err := prefs.Load(dataDir)
 	wantPrefs := prefs.Prefs{
-		DaemonManaged: true,
 		Node: prefs.NodePrefs{
 			Enabled:   true,
 			Shell:     "zsh",
@@ -599,6 +598,11 @@ func TestDirectPortFlagAndEnv(t *testing.T) {
 		for _, tc := range validCases {
 			t.Run(verb.name+"/"+tc.name, func(t *testing.T) {
 				statusEnv(t)
+				if verb.name == "_daemon" {
+					p := prefs.Default()
+					p.Node.Enabled = true
+					saveTestPrefs(t, p)
+				}
 				t.Setenv("TUNN_DIRECT_PORT", tc.envVal)
 				var gotCfg node.Config
 				calls := 0
