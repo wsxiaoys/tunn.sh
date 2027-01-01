@@ -18,6 +18,7 @@ class ThemeController extends ChangeNotifier {
   bool _terminalMouseInput = true;
   bool _terminalAutoResize = false;
   bool _terminalInputLineMode = false;
+  bool _terminalChatMode = false;
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
   String _terminalLastHarness = '';
   Map<String, List<String>> _terminalRecentFolders = <String, List<String>>{};
@@ -25,9 +26,11 @@ class ThemeController extends ChangeNotifier {
   bool _disposed = false;
 
   final ValueNotifier<({AppPalette palette, ThemeMode themeMode})>
-  _appThemeNotifier = ValueNotifier<({AppPalette palette, ThemeMode themeMode})>(
-    (palette: AppPalette.tunn, themeMode: ThemeMode.system),
-  );
+  _appThemeNotifier =
+      ValueNotifier<({AppPalette palette, ThemeMode themeMode})>((
+        palette: AppPalette.tunn,
+        themeMode: ThemeMode.system,
+      ));
 
   /// Notifies only when app-wide visual theme fields ([palette] or
   /// [themeMode]) change, ignoring terminal-only preference mutations.
@@ -62,6 +65,7 @@ class ThemeController extends ChangeNotifier {
   bool get terminalMouseInput => _terminalMouseInput;
   bool get terminalAutoResize => _terminalAutoResize;
   bool get terminalInputLineMode => _terminalInputLineMode;
+  bool get terminalChatMode => _terminalChatMode;
   TerminalEnterSequence get terminalEnterSequence => _terminalEnterSequence;
   String get terminalLastHarness => _terminalLastHarness;
   bool get showInboxTab => _showInboxTab;
@@ -89,6 +93,7 @@ class ThemeController extends ChangeNotifier {
     _terminalMouseInput = preferences.terminalMouseInput;
     _terminalAutoResize = preferences.terminalAutoResize;
     _terminalInputLineMode = preferences.terminalInputLineMode;
+    _terminalChatMode = preferences.terminalChatMode;
     _terminalEnterSequence = preferences.terminalEnterSequence;
     _terminalLastHarness = preferences.terminalLastHarness;
     _terminalRecentFolders = {
@@ -206,6 +211,15 @@ class ThemeController extends ChangeNotifier {
     await _save();
   }
 
+  Future<void> setTerminalChatMode(bool enabled) async {
+    if (_disposed || _terminalChatMode == enabled) {
+      return;
+    }
+    _terminalChatMode = enabled;
+    _notify();
+    await _save();
+  }
+
   Future<void> setTerminalEnterSequence(TerminalEnterSequence sequence) async {
     if (_disposed || _terminalEnterSequence == sequence) {
       return;
@@ -289,6 +303,7 @@ class ThemeController extends ChangeNotifier {
         terminalMouseInput: _terminalMouseInput,
         terminalAutoResize: _terminalAutoResize,
         terminalInputLineMode: _terminalInputLineMode,
+        terminalChatMode: _terminalChatMode,
         terminalEnterSequence: _terminalEnterSequence,
         terminalLastHarness: _terminalLastHarness,
         terminalRecentFolders: _terminalRecentFolders,
