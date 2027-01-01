@@ -396,7 +396,7 @@ func (s *Server) cmdOIDC(sess ssh.Session, key string, opts connectOpts, existin
 		roomID := s.inviteRoomID(err, key)
 		return fail(oidcReason(err, roomID))
 	}
-	connGuardFromContext(sess.Context()).promoteToKnown()
+	promoteSSHConn(sess.Context())
 	if hasExisting && existing.IsNode() && existing.Room.ID == verified.RoomID && opts.name != "" && opts.name != nd.Name {
 		updated, uerr := s.Mesh.UpdateNode(verified.RoomID, nd.Name, opts.name)
 		if uerr != nil {
@@ -516,7 +516,7 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 	})
 	var enrolled store.LookupResult
 	if err == nil {
-		res, ok, lerr := s.Mesh.Store.Lookup(key)
+		res, ok, lerr := s.lookupMemberAndPromote(sess.Context(), key)
 		if lerr != nil {
 			err = store.ErrUnavailable
 		} else if !ok || !res.IsNode() {
@@ -532,7 +532,6 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %s\n", reason)
 		return 1
 	}
-	connGuardFromContext(sess.Context()).promoteToKnown()
 	// Rolling-upgrade fallback: an older edge approving over Redis may not read
 	// Claim.HostKey yet, so backfill it if the node was enrolled without one.
 	if enrolled.Node.HostKey == "" && hostKey != "" {

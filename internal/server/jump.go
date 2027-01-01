@@ -50,7 +50,7 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, conn *gossh.ServerConn, nc gos
 		rejectChannelBounded(guard, closer, nc, gossh.ConnectionFailed, "bad forward request")
 		return
 	}
-	_, ok, err := s.Mesh.Store.Lookup(key)
+	_, ok, err := s.lookupMemberAndPromote(ctx, key)
 	if err != nil {
 		s.metrics.IncRelayStreamRejected("unavailable")
 		slog.Warn("ssh -J lookup failed", "err", err)
@@ -62,7 +62,6 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, conn *gossh.ServerConn, nc gos
 		rejectChannelBounded(guard, closer, nc, gossh.Prohibited, mesh.ErrDenied.Error())
 		return
 	}
-	guard.promoteToKnown()
 	// A paired device reaches every node of its room, as through the relay:
 	// openTarget's Mesh.Resolve applies mesh.Allowed.
 	// Resolve, then open and confirm the stream before accepting the

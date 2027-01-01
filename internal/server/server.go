@@ -96,13 +96,14 @@ type Config struct {
 	exposeBeforeRegisterHook func(roomID, bindName string)
 
 	// Unexported per-server test overrides for SSH session/connection guards.
-	sessionPreExecTimeout  time.Duration
-	sessionCloseAckTimeout time.Duration
-	sessionCloseGrace      time.Duration
-	sshUnauthIdleTimeout   time.Duration
-	sshKeylessMaxLifetime  time.Duration
-	sshUnknownMaxLifetime  time.Duration
-	sshMaxUnauthConns      int
+	sessionPreExecTimeout     time.Duration
+	sessionPreExecTimeoutHook func()
+	sessionCloseAckTimeout    time.Duration
+	sessionCloseGrace         time.Duration
+	sshUnauthIdleTimeout      time.Duration
+	sshKeylessMaxLifetime     time.Duration
+	sshUnknownMaxLifetime     time.Duration
+	sshMaxUnauthConns         int
 }
 
 // The hosted page and relay. A pairing link names the relay only when it
@@ -157,23 +158,25 @@ type Server struct {
 	sshListenersMu           sync.Mutex
 	sshListeners             []net.Listener
 
-	clients                *clientSet
-	callers                *callerSessions // the live ssh -J sessions this edge granted
-	tea                    ssh.Handler
-	ptySnapshots           sync.Map     // ssh.Session -> ptySnapshot (charmbracelet/ssh#58 mitigation)
-	ptySnapshotCount       atomic.Int64 // pending entries in ptySnapshots
-	sessionTracker         connSessionTracker
-	sessionPreExecTimeout  time.Duration
-	sessionCloseAckTimeout time.Duration
-	sessionCloseGrace      time.Duration
-	sshUnauthIdleTimeout   time.Duration
-	sshKeylessMaxLifetime  time.Duration
-	sshUnknownMaxLifetime  time.Duration
-	proxyProtocol          bool
-	sshLimiter             *sshConnLimiter
-	roomCreateLimiter      *roomCreateLimiter
-	oidcLimiter            *roomCreateLimiter
-	metrics                *metrics.Metrics
+	clients                   *clientSet
+	callers                   *callerSessions // the live ssh -J sessions this edge granted
+	tea                       ssh.Handler
+	ptySnapshots              sync.Map     // ssh.Session -> ptySnapshot (charmbracelet/ssh#58 mitigation)
+	ptySnapshotCount          atomic.Int64 // pending entries in ptySnapshots
+	activeSessions            atomic.Int64
+	activeNodeSubsystems      atomic.Int64
+	sessionPreExecTimeout     time.Duration
+	sessionPreExecTimeoutHook func()
+	sessionCloseAckTimeout    time.Duration
+	sessionCloseGrace         time.Duration
+	sshUnauthIdleTimeout      time.Duration
+	sshKeylessMaxLifetime     time.Duration
+	sshUnknownMaxLifetime     time.Duration
+	proxyProtocol             bool
+	sshLimiter                *sshConnLimiter
+	roomCreateLimiter         *roomCreateLimiter
+	oidcLimiter               *roomCreateLimiter
+	metrics                   *metrics.Metrics
 
 	execUpstreams map[string]*ExecUpstream
 	oidcIssuers   map[string]oidcIssuer
@@ -276,6 +279,7 @@ func New(cfg Config) (*Server, error) {
 	s.DownloadBaseURL = dlBaseURL
 	s.exposeGraceWindow = cfg.exposeGraceWindow
 	s.sessionPreExecTimeout = cfg.sessionPreExecTimeout
+	s.sessionPreExecTimeoutHook = cfg.sessionPreExecTimeoutHook
 	s.sessionCloseAckTimeout = cfg.sessionCloseAckTimeout
 	s.sessionCloseGrace = cfg.sessionCloseGrace
 	s.sshUnauthIdleTimeout = cfg.sshUnauthIdleTimeout
