@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/server"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
@@ -358,15 +359,16 @@ func (m *managedNode) startLocked() error {
 	// the newly bound port rather than a previous incarnation's port.
 	_ = os.Remove(filepath.Join(m.nodeState, "daemon.json"))
 
-	args := []string{"_daemon", "--no-panel", "--relay", m.relayAddr}
-	if m.peerRelay {
-		args = append(args, "--peer-relay=true")
-	} else {
-		args = append(args, "--peer-relay=false")
+	p := prefs.Default()
+	p.Relay = m.relayAddr
+	p.Node.Enabled = true
+	p.Node.PeerRelay = m.peerRelay
+	p.Node.Shell = m.shellCmd
+	if err := prefs.Save(filepath.Join(m.scratchDir, "data"), p); err != nil {
+		return fmt.Errorf("save node prefs %s: %w", m.name, err)
 	}
-	if m.shellCmd != "" {
-		args = append(args, "--shell", m.shellCmd)
-	}
+
+	args := []string{"_daemon", "--no-panel"}
 
 	cmd := exec.Command(m.tunnBin, args...)
 	cmd.Env = m.env(os.Environ())

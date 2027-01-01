@@ -116,7 +116,6 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 					return nil
 				}
 				updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
-					cur.DaemonManaged = true
 					cur.Relay = effRelay
 					return nil
 				})
@@ -128,13 +127,12 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 			}
 			preBoot = true
 			// Persist the rule before booting or restarting the unified daemon so
-			// daemon boot sees len(p.Expose) > 0 and does NOT force-enable Node mode.
+			// daemon boot sees an active expose subsystem.
 			updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
 				next, _, uerr := prefs.UpsertExposeRule(cur.Expose, rule)
 				if uerr != nil {
 					return uerr
 				}
-				cur.DaemonManaged = true
 				cur.Expose = next
 				if relaySet {
 					cur.Relay = effRelay
@@ -495,9 +493,6 @@ func runExposeRemove(args []string, stdout, stderr io.Writer) int {
 			updated, err := prefs.Update(dataDir, func(p *prefs.Prefs) error {
 				if *all {
 					removed = len(p.Expose)
-					if removed > 0 {
-						p.DaemonManaged = true
-					}
 					p.Expose = nil
 					return nil
 				}
@@ -505,7 +500,6 @@ func runExposeRemove(args []string, stdout, stderr io.Writer) int {
 				p.Expose, ok = prefs.RemoveExposeRule(p.Expose, name)
 				if ok {
 					removed = 1
-					p.DaemonManaged = true
 				}
 				return nil
 			})

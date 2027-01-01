@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/server"
 )
 
@@ -39,15 +40,22 @@ func (m *directMesh) startDaemonSubprocess(t *testing.T) *daemonProc {
 		t.Fatal(err)
 	}
 
+	dataDir := filepath.Join(m.dir, "data-node")
+	np := prefs.Default()
+	np.Relay = fmt.Sprintf("127.0.0.1:%d", m.holderPort)
+	np.Node.Enabled = true
+	if err := prefs.Save(dataDir, np); err != nil {
+		t.Fatal(err)
+	}
 	log := &syncBuf{}
 	stateDir := filepath.Join(m.dir, "state-node")
 	stopTail := tailDaemonLog(t, stateDir, log)
-	cmd := exec.Command(clientBin, "_daemon", "--no-panel", "--relay", fmt.Sprintf("127.0.0.1:%d", m.holderPort))
+	cmd := exec.Command(clientBin, "_daemon", "--no-panel")
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.nodeCfg,
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-node"),
 		"TUNN_STATE="+stateDir,
-		"TUNN_DATA="+filepath.Join(m.dir, "data-node"),
+		"TUNN_DATA="+dataDir,
 		"TUNN_CONFIG="+filepath.Join(homeDir, ".config", "tunn.sh"),
 		"HOME="+homeDir,
 		"TUNN_STUN=off",

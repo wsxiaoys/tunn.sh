@@ -121,7 +121,6 @@ func cleanupLegacyUpService(log io.Writer) (migrated bool) {
 				changed = true
 			}
 			if !(appDeps.GOOS == "windows" && node.IsSystemTask(stateDir)) && !p.Device.Enabled {
-				p.DaemonManaged = true
 				p.Device.Enabled = true
 				changed = true
 			}

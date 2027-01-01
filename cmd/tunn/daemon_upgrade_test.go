@@ -475,7 +475,6 @@ func TestUnifiedDaemonUpgradeStripsInheritedDirectPortWhenZero(t *testing.T) {
 	t.Setenv("TUNN_DIRECT_PORT", "31234")
 
 	p := prefs.Default()
-	p.DaemonManaged = true
 	p.Node.Enabled = true
 	if err := prefs.Save(env.DataDir(), p); err != nil {
 		t.Fatal(err)

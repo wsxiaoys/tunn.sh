@@ -1398,9 +1398,8 @@ func TestExposeColdStartDeterministicErrorUninstallsService(t *testing.T) {
 
 			// Simulate a host that previously ran `tunn disconnect`.
 			saveTestPrefs(t, prefs.Prefs{
-				SSHConfig:     true,
-				DaemonManaged: true,
-				Node:          prefs.NodePrefs{Enabled: false, PeerRelay: true, MDNS: true},
+				SSHConfig: true,
+				Node:      prefs.NodePrefs{Enabled: false, PeerRelay: true, MDNS: true},
 			})
 
 			starter := func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
@@ -1478,8 +1477,8 @@ func TestExposeColdStartDeterministicErrorUninstallsService(t *testing.T) {
 			if err != nil {
 				t.Fatalf("prefs.Load: %v", err)
 			}
-			if !saved.DaemonManaged || saved.HasActiveSubsystems() {
-				t.Fatalf("prefs after rollback = %+v, want DaemonManaged=true and zero active subsystems", saved)
+			if saved.HasActiveSubsystems() {
+				t.Fatalf("prefs after rollback = %+v, want zero active subsystems", saved)
 			}
 		})
 	}
@@ -1492,9 +1491,8 @@ func TestExposeColdStartDeterministicErrorUninstallsService(t *testing.T) {
 
 		// Node is already enabled in prefs, but daemon is cold-started by expose.
 		saveTestPrefs(t, prefs.Prefs{
-			SSHConfig:     true,
-			DaemonManaged: true,
-			Node:          prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
+			SSHConfig: true,
+			Node:      prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
 		})
 
 		starter := func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
@@ -1586,8 +1584,6 @@ func TestExposeRemoteRevokeSoleRuleUninstallsServiceAndExitsZero(t *testing.T) {
 		return p, nil
 	}
 
-	// Deliberately omit DaemonManaged here to also cover upgrades from pre-fix
-	// expose-only prefs.json files.
 	saveTestPrefs(t, prefs.Prefs{
 		SSHConfig: true,
 		Node:      prefs.NodePrefs{Enabled: false, PeerRelay: true, MDNS: true},
@@ -1645,8 +1641,8 @@ func TestExposeRemoteRevokeSoleRuleUninstallsServiceAndExitsZero(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prefs.Load: %v", err)
 	}
-	if !saved.DaemonManaged || saved.Node.Enabled || saved.Device.Enabled || len(saved.Expose) != 0 {
-		t.Fatalf("prefs after sole revoke = %+v, want DaemonManaged=true and zero active subsystems", saved)
+	if saved.Node.Enabled || saved.Device.Enabled || len(saved.Expose) != 0 {
+		t.Fatalf("prefs after sole revoke = %+v, want zero active subsystems", saved)
 	}
 
 	// Reboot/restart simulation: runUnifiedDaemon against the emptied prefs
@@ -1743,10 +1739,9 @@ func TestExposeRemoteRevokeRacingConcurrentSubsystemEnable(t *testing.T) {
 				}
 
 				saveTestPrefs(t, prefs.Prefs{
-					SSHConfig:     true,
-					DaemonManaged: true,
-					Node:          prefs.NodePrefs{Enabled: false, PeerRelay: true, MDNS: true},
-					Expose:        []prefs.ExposeRule{{Name: "web", Target: "127.0.0.1:3000"}},
+					SSHConfig: true,
+					Node:      prefs.NodePrefs{Enabled: false, PeerRelay: true, MDNS: true},
+					Expose:    []prefs.ExposeRule{{Name: "web", Target: "127.0.0.1:3000"}},
 				})
 
 				var uninstallCalls atomic.Int32

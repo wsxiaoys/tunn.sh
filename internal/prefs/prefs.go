@@ -339,20 +339,13 @@ func NormalizeRewrite(rules map[string]bool) map[string]bool {
 // Prefs records what tunn.sh is allowed to manage on this machine and
 // persistent connection preferences.
 type Prefs struct {
-	Relay         string `json:"relay,omitempty"`
-	PanelPort     int    `json:"panel_port,omitempty"`
-	SSHConfig     bool   `json:"ssh_config"`
-	Skill         bool   `json:"skill"`
-	AutoUpdate    bool   `json:"auto_update"`
-	SSH443        bool   `json:"ssh_443,omitempty"`
-	GitHubStarred bool   `json:"github_starred,omitempty"`
-	// DaemonManaged records that the unified daemon or its lifecycle verbs
-	// (connect/disconnect/up/down/expose) have explicitly managed subsystem
-	// state in this file. It lets `tunn _daemon` distinguish an explicitly
-	// emptied unified config (all subsystems disabled/removed -> uninstall OS
-	// service and exit 0) from legacy pre-unified installs or setup-only
-	// `tunn install` writes (which keep the legacy Node backfill).
-	DaemonManaged bool         `json:"daemon_managed,omitempty"`
+	Relay         string       `json:"relay,omitempty"`
+	PanelPort     int          `json:"panel_port,omitempty"`
+	SSHConfig     bool         `json:"ssh_config"`
+	Skill         bool         `json:"skill"`
+	AutoUpdate    bool         `json:"auto_update"`
+	SSH443        bool         `json:"ssh_443,omitempty"`
+	GitHubStarred bool         `json:"github_starred,omitempty"`
 	Web           WebPrefs     `json:"web,omitzero"`
 	Node          NodePrefs    `json:"node"`
 	Device        DevicePrefs  `json:"device,omitzero"`

@@ -38,7 +38,6 @@ func disconnectCmd(args []string, stderr io.Writer) int {
 			cur := p
 			if hadNodePref || prefsExistsErr == nil {
 				updated, err := prefs.Update(dataDir, func(pr *prefs.Prefs) error {
-					pr.DaemonManaged = true
 					pr.Node.Enabled = false
 					return nil
 				})

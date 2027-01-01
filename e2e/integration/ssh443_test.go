@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/prefs"
 )
 
 // startNodeOver443 starts the real client as `tunn _daemon`, pointed at a dead
@@ -26,12 +28,20 @@ func startNodeOver443(t *testing.T, m *mesh, id string, mode, wsURL string) *syn
 	key := filepath.Join(m.dir, id)
 	log := &syncBuf{}
 	stateDir := filepath.Join(m.dir, "cache-"+id)
+	dataDir := filepath.Join(m.dir, "data-"+id)
+	p := prefs.Default()
+	p.Relay = fmt.Sprintf("127.0.0.1:%d", dead)
+	p.Node.Enabled = true
+	if err := prefs.Save(dataDir, p); err != nil {
+		t.Fatal(err)
+	}
 	stopTail := tailDaemonLog(t, stateDir, log)
-	cmd := exec.Command(clientBin, "_daemon", "--no-panel", "--relay", fmt.Sprintf("127.0.0.1:%d", dead))
+	cmd := exec.Command(clientBin, "_daemon", "--no-panel")
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id]+" -i "+key,
 		"TUNN_CACHE="+stateDir,
 		"TUNN_STATE="+stateDir,
+		"TUNN_DATA="+dataDir,
 		"HOME="+filepath.Join(m.dir, "home-"+id),
 		"TUNN_SSH_443="+mode,
 		"TUNN_SSH_443_URL="+wsURL,
@@ -103,12 +113,20 @@ func TestNodeNoFallbackWhenOff(t *testing.T) {
 	key := filepath.Join(m.dir, "mac")
 	log := &syncBuf{}
 	stateDir := filepath.Join(m.dir, "cache-mac")
+	dataDir := filepath.Join(m.dir, "data-mac")
+	p := prefs.Default()
+	p.Relay = fmt.Sprintf("127.0.0.1:%d", dead)
+	p.Node.Enabled = true
+	if err := prefs.Save(dataDir, p); err != nil {
+		t.Fatal(err)
+	}
 	stopTail := tailDaemonLog(t, stateDir, log)
-	cmd := exec.Command(clientBin, "_daemon", "--no-panel", "--relay", fmt.Sprintf("127.0.0.1:%d", dead))
+	cmd := exec.Command(clientBin, "_daemon", "--no-panel")
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg["mac"]+" -i "+key,
 		"TUNN_CACHE="+stateDir,
 		"TUNN_STATE="+stateDir,
+		"TUNN_DATA="+dataDir,
 		"HOME="+filepath.Join(m.dir, "home-mac"),
 		"TUNN_SSH_443=off",
 	)

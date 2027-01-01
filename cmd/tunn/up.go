@@ -149,7 +149,6 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 				return nil
 			}
 			updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
-				cur.DaemonManaged = true
 				if !matched {
 					cur.Device.Enabled = true
 				}
@@ -261,7 +260,6 @@ func runDown(args []string, stderr io.Writer) int {
 			cur := p
 			if hadDevicePref || prefsExistsErr == nil {
 				updated, err := prefs.Update(dataDir, func(pr *prefs.Prefs) error {
-					pr.DaemonManaged = true
 					pr.Device.Enabled = false
 					return nil
 				})

@@ -30,6 +30,7 @@ import (
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/testport"
 	"tunn.sh/internal/usersvc"
@@ -416,10 +417,18 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 		"TUNN_SSH_443_URL="+wsURL,
 	)
 
+	nodePrefs := prefs.Default()
+	nodePrefs.Relay = fmt.Sprintf("127.0.0.1:%d", deadPort)
+	nodePrefs.Node.Enabled = true
+	if err := prefs.Save(dataDir, nodePrefs); err != nil {
+		t.Fatalf("save node prefs.json: %v", err)
+	}
+	grantFileToUser(t, prefs.Path(dataDir), user)
+
 	daemonProc, err := startAsUser(
 		cred,
 		nodeBin,
-		[]string{"_daemon", "--no-panel", "--relay", fmt.Sprintf("127.0.0.1:%d", deadPort)},
+		[]string{"_daemon", "--no-panel"},
 		profile,
 		nodeDaemonEnv,
 		logDir,

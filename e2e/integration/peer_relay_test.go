@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/node"
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/server"
 
 	tunnmesh "tunn.sh/internal/mesh"
@@ -170,15 +171,24 @@ func (m *directMesh) startSubprocNode(t *testing.T, name, keyPath string) (stop 
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	dataDir := filepath.Join(m.dir, "data-"+name)
+	relayAddr := fmt.Sprintf("127.0.0.1:%d", m.holderPort)
+	p := prefs.Default()
+	p.Relay = relayAddr
+	p.Node.Enabled = true
+	p.Node.MDNS = false
+	if err := prefs.Save(dataDir, p); err != nil {
+		t.Fatal(err)
+	}
 	log := &syncBuf{}
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := boundedCmd(ctx, clientBin, "_daemon", "--no-panel", "--mdns=false", "--relay", fmt.Sprintf("127.0.0.1:%d", m.holderPort))
+	cmd := boundedCmd(ctx, clientBin, "_daemon", "--no-panel")
 	cmd.Env = append(os.Environ(),
 		"HOME="+homeDir,
 		"TUNN_SSH=ssh -F "+cfgPath,
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+name),
 		"TUNN_STATE="+filepath.Join(m.dir, "state-"+name),
-		"TUNN_DATA="+filepath.Join(m.dir, "data-"+name),
+		"TUNN_DATA="+dataDir,
 		"TUNN_CONFIG="+filepath.Join(homeDir, ".config", "tunn.sh"),
 		"TUNN_STUN=off",
 		"TUNN_STUN_SECONDARY=off",
