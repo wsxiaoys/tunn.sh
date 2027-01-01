@@ -320,11 +320,10 @@ void main() {
           savedBytes,
         );
 
-        // Spawn target="_blank" child tab F2 inside TUI scope and float F2 ->
+        // Open a second floating tab F2 inside TUI scope and float F2 ->
         // dock order is [F2, F1] and Room tab stays untouched.
-        driverF1.emitOpenNewTab('http://node-a.tunn:5174/second');
+        final tabF2 = scoped.newTab(url: 'http://node-a.tunn:5174/second');
         await pumpEventQueue();
-        final tabF2 = scoped.activeTab!;
         expect(tabF2.id, isNot(tabF1.id));
         await h.coordinator.floatActiveTab(
           nodeId: h.nodeId,
