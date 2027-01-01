@@ -1,0 +1,331 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
+
+/// App-layer host that wires `TerminalPage`'s chromeless Standalone Chat slot
+/// to the room's SOCKS5 proxy ([BrowserWorkspaceController]) and a dedicated
+/// [NativeBrowserView] + [NativeBrowserController].
+///
+/// Lives under `lib/app/` so `features/terminal/` never depends on
+/// `features/browser/`.
+class TerminalAgentWebHost extends StatefulWidget {
+  const TerminalAgentWebHost({
+    required this.browserWorkspace,
+    required this.request,
+    this.createController,
+    super.key,
+  });
+
+  static const Key loadingKey = Key('terminal_agent_web_loading');
+  static const Key loadingTitleKey = Key('terminal_agent_web_loading_title');
+  static const Key proxyErrorKey = Key('terminal_agent_web_proxy_error');
+  static const Key proxyRetryKey = Key('terminal_agent_web_proxy_retry');
+  static const Key loadErrorKey = Key('terminal_agent_web_load_error');
+  static const Key loadErrorRetryKey = Key(
+    'terminal_agent_web_load_error_retry',
+  );
+
+  /// Stable scoped tab identifier passed to [NativeBrowserView].
+  static String scopedTabId(TerminalAgentWebViewRequest request) =>
+      'terminal-chat:${request.nodeId}:${request.tabId}';
+
+  final BrowserWorkspaceController browserWorkspace;
+  final TerminalAgentWebViewRequest request;
+
+  /// Optional controller factory used by tests to inject or observe the
+  /// [NativeBrowserController].
+  @visibleForTesting
+  final NativeBrowserController Function()? createController;
+
+  @override
+  State<TerminalAgentWebHost> createState() => _TerminalAgentWebHostState();
+}
+
+class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
+  late NativeBrowserController _controller;
+  late String _tabId;
+  late String _initialUrlForMount;
+  bool _viewMounted = false;
+  String? _appliedProxyHost;
+  int? _appliedProxyPort;
+  String? _registeredPoolTabId;
+
+  NativeBrowserController _newController() {
+    final created = (widget.createController ?? NativeBrowserController.new)();
+    created.error.addListener(_handleLoadErrorChanged);
+    return created;
+  }
+
+  void _disposeController(NativeBrowserController controller) {
+    controller.error.removeListener(_handleLoadErrorChanged);
+    controller.dispose();
+  }
+
+  void _scheduleEnsureProxy() {
+    final workspace = widget.browserWorkspace;
+    if (workspace.isDisposed ||
+        (workspace.status == BrowserProxyStatus.ready &&
+            workspace.endpoint != null)) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !identical(widget.browserWorkspace, workspace) ||
+          workspace.isDisposed) {
+        return;
+      }
+      unawaited(workspace.ensureProxy());
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = _newController();
+    _tabId = TerminalAgentWebHost.scopedTabId(widget.request);
+    _initialUrlForMount = widget.request.url;
+    widget.browserWorkspace.proxyState.addListener(_handleProxyStateChanged);
+    // Defer `ensureProxy()` to post-frame because it notifies
+    // `BrowserWorkspaceController` synchronously (which sibling shell
+    // `ListenableBuilder`s observe) and this host mounts inside build/layout.
+    _scheduleEnsureProxy();
+  }
+
+  @override
+  void didUpdateWidget(covariant TerminalAgentWebHost oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.browserWorkspace != widget.browserWorkspace) {
+      if (!oldWidget.browserWorkspace.isDisposed) {
+        oldWidget.browserWorkspace.proxyState.removeListener(
+          _handleProxyStateChanged,
+        );
+        _releaseActivePoolView(oldWidget.browserWorkspace);
+      }
+      _viewMounted = false;
+      _appliedProxyHost = null;
+      _appliedProxyPort = null;
+      widget.browserWorkspace.proxyState.addListener(_handleProxyStateChanged);
+      _scheduleEnsureProxy();
+    }
+
+    final nextTabId = TerminalAgentWebHost.scopedTabId(widget.request);
+    if (nextTabId != _tabId) {
+      _releaseActivePoolView(widget.browserWorkspace);
+      _disposeController(_controller);
+      _controller = _newController();
+      _tabId = nextTabId;
+      _initialUrlForMount = widget.request.url;
+      _viewMounted = false;
+      _appliedProxyHost = null;
+      _appliedProxyPort = null;
+      return;
+    }
+
+    if (widget.request.url != oldWidget.request.url) {
+      _initialUrlForMount = widget.request.url;
+      if (_viewMounted) {
+        unawaited(
+          _controller.loadUrl(widget.request.url).catchError((Object _) {}),
+        );
+      }
+      return;
+    }
+
+    if (widget.request.reloadToken != oldWidget.request.reloadToken &&
+        _viewMounted) {
+      _controller.clearError();
+      unawaited(_controller.reload().catchError((Object _) {}));
+    }
+  }
+
+  void _markPoolVisible(String tabId) {
+    if (_registeredPoolTabId == tabId) {
+      return;
+    }
+    _releaseActivePoolView(widget.browserWorkspace);
+    widget.browserWorkspace.rootTabState.browserViews?.markVisible(tabId);
+    _registeredPoolTabId = tabId;
+  }
+
+  void _releaseActivePoolView(BrowserWorkspaceController workspace) {
+    final tabId = _registeredPoolTabId;
+    if (tabId == null) {
+      return;
+    }
+    _registeredPoolTabId = null;
+    if (workspace.isDisposed) {
+      return;
+    }
+    final pool = workspace.rootTabState.browserViews;
+    if (pool != null) {
+      unawaited(pool.release(tabId));
+    }
+  }
+
+  void _handleProxyStateChanged() {
+    if (!mounted) {
+      return;
+    }
+    final status = widget.browserWorkspace.status;
+    final endpoint = widget.browserWorkspace.endpoint;
+    if (status == BrowserProxyStatus.ready && endpoint != null) {
+      final bypassSocks = widget.browserWorkspace.isSystemVpnActive;
+      final nextHost = bypassSocks ? '' : endpoint.host;
+      final nextPort = bypassSocks ? 0 : endpoint.port;
+      if (_viewMounted &&
+          (_appliedProxyHost != nextHost || _appliedProxyPort != nextPort)) {
+        _appliedProxyHost = nextHost;
+        _appliedProxyPort = nextPort;
+        unawaited(
+          _controller
+              .updateProxy(host: nextHost, port: nextPort)
+              .catchError((Object _) {}),
+        );
+      }
+    } else {
+      if (_viewMounted) {
+        _releaseActivePoolView(widget.browserWorkspace);
+      }
+      _viewMounted = false;
+      _appliedProxyHost = null;
+      _appliedProxyPort = null;
+    }
+    setState(() {});
+  }
+
+  void _handleLoadErrorChanged() {
+    if (!mounted) {
+      return;
+    }
+    setState(() {});
+  }
+
+  void _retryProxy() {
+    if (widget.browserWorkspace.status == BrowserProxyStatus.ready &&
+        widget.browserWorkspace.endpoint == null) {
+      widget.browserWorkspace.stopSocksProxy();
+    }
+    unawaited(widget.browserWorkspace.ensureProxy());
+  }
+
+  void _retryLoad() {
+    _controller.clearError();
+    unawaited(
+      _controller.loadUrl(widget.request.url).catchError((Object _) {}),
+    );
+  }
+
+  @override
+  void dispose() {
+    if (!widget.browserWorkspace.isDisposed) {
+      widget.browserWorkspace.proxyState.removeListener(
+        _handleProxyStateChanged,
+      );
+      _releaseActivePoolView(widget.browserWorkspace);
+    }
+    _disposeController(_controller);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final workspace = widget.browserWorkspace;
+    final status = workspace.status;
+    final endpoint = workspace.endpoint;
+    final nodeName = widget.request.nodeName.trim();
+
+    if (status == BrowserProxyStatus.idle ||
+        status == BrowserProxyStatus.starting) {
+      return TunnSurfaceOverlay(
+        key: TerminalAgentWebHost.loadingKey,
+        loading: true,
+        framedIndicator: true,
+        title: nodeName.isEmpty ? 'Connecting…' : 'Connecting to $nodeName…',
+        titleKey: TerminalAgentWebHost.loadingTitleKey,
+      );
+    }
+
+    if (status == BrowserProxyStatus.unavailable || endpoint == null) {
+      return TunnSurfaceOverlay(
+        key: TerminalAgentWebHost.proxyErrorKey,
+        framedIndicator: true,
+        indicator: Icon(
+          Icons.public_off_rounded,
+          size: 24,
+          color: Theme.of(context).colorScheme.error,
+        ),
+        title: 'Chat view unavailable',
+        subtitle: workspace.proxyState.unavailableMessage,
+        actions: [
+          FilledButton.icon(
+            key: TerminalAgentWebHost.proxyRetryKey,
+            onPressed: _retryProxy,
+            icon: const Icon(Icons.refresh_rounded, size: 18),
+            label: const Text('Retry'),
+          ),
+        ],
+      );
+    }
+
+    final bypassSocks = workspace.isSystemVpnActive;
+    final proxyHost = bypassSocks ? '' : endpoint.host;
+    final proxyPort = bypassSocks ? 0 : endpoint.port;
+    _viewMounted = true;
+    _appliedProxyHost ??= proxyHost;
+    _appliedProxyPort ??= proxyPort;
+    _markPoolVisible(_tabId);
+
+    final loadError = _controller.error.value;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        NativeBrowserView(
+          key: ValueKey(_tabId),
+          controller: _controller,
+          proxyHost: proxyHost,
+          proxyPort: proxyPort,
+          initialUrl: _initialUrlForMount,
+          tabId: _tabId,
+        ),
+        if (loadError != null)
+          Positioned.fill(
+            child: TunnSurfaceOverlay(
+              key: TerminalAgentWebHost.loadErrorKey,
+              backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+              framedIndicator: true,
+              indicator: Icon(
+                Icons.cloud_off_rounded,
+                size: 24,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+              title: browserLoadErrorTitle(
+                loadError,
+                workspace.nodes,
+                fallbackUrl: widget.request.url,
+              ),
+              subtitle:
+                  browserLoadErrorHint(
+                    loadError,
+                    workspace.nodes,
+                    fallbackUrl: widget.request.url,
+                  ) ??
+                  loadError.message,
+              actions: [
+                FilledButton.icon(
+                  key: TerminalAgentWebHost.loadErrorRetryKey,
+                  onPressed: _retryLoad,
+                  icon: const Icon(Icons.refresh_rounded, size: 18),
+                  label: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}

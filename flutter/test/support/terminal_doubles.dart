@@ -530,10 +530,8 @@ class ControllableAuxSession
         if (!updateStateOnSelect || id == null) {
           return;
         }
-        state = TermState(
+        state = current.copyWith(
           cwd: cwdForSelectedTab?.call(id) ?? current.cwd,
-          stats: current.stats,
-          muxer: current.muxer,
           tabs: [
             for (final tab in current.tabs) tab.copyWith(active: tab.id == id),
           ],
@@ -548,10 +546,7 @@ class ControllableAuxSession
                     orElse: () => const TerminalTab(id: '', title: ''),
                   )
                   .workspaceLabel;
-        state = TermState(
-          cwd: current.cwd,
-          stats: current.stats,
-          muxer: current.muxer,
+        state = current.copyWith(
           tabs: [
             for (final tab in current.tabs) tab.copyWith(active: false),
             TerminalTab(
@@ -577,12 +572,7 @@ class ControllableAuxSession
           final next = index < remaining.length ? index : remaining.length - 1;
           remaining[next] = remaining[next].copyWith(active: true);
         }
-        state = TermState(
-          cwd: current.cwd,
-          stats: current.stats,
-          muxer: current.muxer,
-          tabs: remaining,
-        );
+        state = current.copyWith(tabs: remaining);
     }
   }
 

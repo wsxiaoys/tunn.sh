@@ -22,8 +22,13 @@ class TerminalHeader extends StatelessWidget {
     this.onToggleAutoResize,
     this.inputLineActive = false,
     this.onToggleKeyboardCompose,
+    this.agentWebActive = false,
+    this.onToggleAgentWeb,
     super.key,
   });
+
+  /// Key for the 1-tap Terminal <-> Standalone Chat WebView toggle button.
+  static const Key agentWebToggleKey = Key('terminal_header_agent_web_toggle');
 
   final TerminalSessionController session;
   final AppPalette palette;
@@ -62,6 +67,15 @@ class TerminalHeader extends StatelessWidget {
   /// The input-line toggle: shows or hides the Input line. Null hides the
   /// button.
   final VoidCallback? onToggleKeyboardCompose;
+
+  /// Whether Standalone Chat WebView mode is active; tints the toggle button
+  /// with the accent while active.
+  final bool agentWebActive;
+
+  /// Toggles between the native terminal and the active tab's Standalone Chat
+  /// WebView. Null hides the button completely (plain shells, no-muxer
+  /// sessions, or nodes not running `tunn-sh-chat`).
+  final VoidCallback? onToggleAgentWeb;
 
   @override
   Widget build(BuildContext context) {
@@ -122,6 +136,18 @@ class TerminalHeader extends StatelessWidget {
                     ],
                   ),
                 ),
+                if (onToggleAgentWeb != null)
+                  _HeaderButton(
+                    key: TerminalHeader.agentWebToggleKey,
+                    tooltip: agentWebActive ? 'Terminal view' : 'Chat view',
+                    icon: agentWebActive
+                        ? Icons.forum_rounded
+                        : Icons.forum_outlined,
+                    color: agentWebActive
+                        ? palette.accentFor(brightness)
+                        : foreground,
+                    onPressed: onToggleAgentWeb,
+                  ),
                 if (onToggleAutoResize != null)
                   _HeaderButton(
                     key: const Key('terminal_header_resize_toggle'),
@@ -298,7 +324,6 @@ class TerminalMetaRow extends StatelessWidget {
     );
   }
 }
-
 
 class _CwdLabel extends StatelessWidget {
   const _CwdLabel({

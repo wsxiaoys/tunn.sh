@@ -398,6 +398,29 @@ class TerminalSessionController extends ChangeNotifier {
   /// The focused tab, or null when there are no tabs (or none is active).
   TerminalTab? get activeTab => _ctrl.activeTab;
 
+  /// Local listening port of a verified live `tunn-sh-chat` server on the node
+  /// (1..65535), or `0` when unavailable.
+  int get chatPort => _ctrl.chatPort;
+
+  /// Resolves the `tunn-sh-chat` URL for [tab] (defaulting to [activeTab]), or
+  /// `null` when chat is unavailable on this node/tab.
+  String? resolveChatUrl({
+    TerminalTab? tab,
+    required bool dark,
+    bool embed = true,
+  }) {
+    final target = tab ?? activeTab;
+    if (target == null || chatPort <= 0) {
+      return null;
+    }
+    return TermState(chatPort: chatPort).resolveChatUrl(
+      nodeName: host.name,
+      tab: target,
+      dark: dark,
+      embed: embed,
+    );
+  }
+
   /// Whether the active shell has a tab affordance: either attached to a live
   /// multiplexer (even with zero tabs), or carrying non-empty room snapshot
   /// agents while the control channel is unavailable/degraded.

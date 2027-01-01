@@ -12,6 +12,7 @@ import 'package:tunn_app/app/room_watch_coordinator.dart';
 import 'package:tunn_app/app/share_to_agent_coordinator.dart';
 import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
 import 'package:tunn_app/app/shell_navigation_coordinator.dart';
+import 'package:tunn_app/app/terminal_agent_web_host.dart';
 import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/agent_status_dot.dart';

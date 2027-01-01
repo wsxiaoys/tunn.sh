@@ -138,6 +138,7 @@ class TerminalCtrlCoordinator {
 
   NodeStats? _nodeStats;
   String _muxer = '';
+  int _chatPort = 0;
   // Remembers whether live `tunn.ctrl:0` state reported a multiplexer across
   // disconnect/reconnect cycles (not cleared by `clearStatus()`), so silent
   // reconnect knows whether the remote node will replay muxer scrollback.
@@ -189,6 +190,7 @@ class TerminalCtrlCoordinator {
   String? get gitBranch => _cwdTracker.gitBranch;
   NodeStats? get nodeStats => _nodeStats;
   String get muxer => _muxer;
+  int get chatPort => _chatPort;
 
   bool get isUsingSnapshotTabs =>
       _muxer.isEmpty &&
@@ -613,6 +615,7 @@ class TerminalCtrlCoordinator {
     _cwdTracker.clear();
     _nodeStats = null;
     _muxer = '';
+    _chatPort = 0;
     // Intentionally preserve `_lastKnownHasMuxer` and `_lastKnownActiveTabId`
     // across disconnects so a subsequent reconnect still knows whether the
     // session is muxer-backed and which tab was focused before the first live
@@ -826,6 +829,10 @@ class TerminalCtrlCoordinator {
     _syncPollCadence();
     if (!listEquals(state.harnesses, _harnesses)) {
       _harnesses = state.harnesses;
+      changed = true;
+    }
+    if (state.chatPort != _chatPort) {
+      _chatPort = state.chatPort;
       changed = true;
     }
     final remoteCols = state.cols;
