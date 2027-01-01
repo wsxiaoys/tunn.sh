@@ -89,20 +89,7 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
     widget.onOpenBrowser();
   }
 
-  static String _compactTunnDisplay(String url) {
-    final display = formatBrowserDisplayUrl(url);
-    final nodeName = parseTunnNodeName(url);
-    if (nodeName == null) {
-      return display;
-    }
-    return display.replaceFirstMapped(
-      RegExp(
-        '(^|//|@)${RegExp.escape(nodeName)}' r'\.tunn(?=:|\?|#|/|$)',
-        caseSensitive: false,
-      ),
-      (m) => '${m[1]}$nodeName',
-    );
-  }
+  static String _compactTunnDisplay(String url) => formatCompactTunnUrl(url);
 
   static String _compactTabTitle(BrowserTab tab) {
     final rawTitle = browserTabTitle(tab);

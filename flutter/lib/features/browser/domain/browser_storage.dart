@@ -115,7 +115,7 @@ class BrowserBookmark {
     required this.url,
     required this.title,
     required this.createdAt,
-    this.standalone = false,
+    this.standalone = true,
     this.iconDataUrl,
   });
 
@@ -154,9 +154,9 @@ class BrowserBookmark {
 
   /// Reads a bookmark from decoded JSON, or null when the entry is not a
   /// well-formed bookmark (a wrong type, a missing URL). A missing or
-  /// unparseable timestamp falls back to the epoch, so the entry still loads; a
-  /// missing `standalone` reads as false and a missing or non-image icon as
-  /// null, so bookmarks saved before those fields existed load unchanged.
+  /// unparseable timestamp falls back to the epoch, so the entry still loads;
+  /// an explicit boolean `standalone` is preserved while a missing or non-bool
+  /// value defaults to true, and a missing or non-image icon reads as null.
   static BrowserBookmark? tryParse(Object? json) {
     if (json is! Map) {
       return null;
@@ -174,7 +174,9 @@ class BrowserBookmark {
       createdAt: createdAt is String
           ? DateTime.tryParse(createdAt) ?? _epoch
           : _epoch,
-      standalone: json['standalone'] == true,
+      standalone: json['standalone'] is bool
+          ? json['standalone']! as bool
+          : true,
       iconDataUrl: icon is String && icon.startsWith('data:image/')
           ? icon
           : null,

@@ -31,6 +31,25 @@ String browserTabSubtitle(BrowserTab tab) {
   return formatBrowserDisplayUrl(url);
 }
 
+/// Compact display URL for Web Hub and Start Page rows: strips the scheme via
+/// [formatBrowserDisplayUrl] and drops `.tunn` on single-label room nodes
+/// (e.g. `workstation-a:5173/docs`), leaving multi-label or bare `.tunn`
+/// hosts unchanged.
+String formatCompactTunnUrl(String url) {
+  final display = formatBrowserDisplayUrl(url);
+  final nodeName = parseTunnNodeName(url);
+  if (nodeName == null) {
+    return display;
+  }
+  return display.replaceFirstMapped(
+    RegExp(
+      '(^|//|@)${RegExp.escape(nodeName)}' r'\.tunn(?=:|\?|#|/|$)',
+      caseSensitive: false,
+    ),
+    (m) => '${m[1]}$nodeName',
+  );
+}
+
 /// The body every browser bottom sheet shares: safe-area aware, a fixed
 /// bottom inset, and (optionally) scrollable for short screens. The theme's
 /// drag handle sits above it, so every sheet has the same grabber.

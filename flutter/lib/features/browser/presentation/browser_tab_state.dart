@@ -349,7 +349,16 @@ class BrowserTabState extends BrowserTabScope {
     void listener() => _onFloatingTabChanged(nodeId, tab);
     _floatingTabListeners[tab.id] = listener;
     tab.addListener(listener);
-    tab.onOpenNewTab = (nextUrl) => _openInNewFloatingTab(nodeId, nextUrl);
+    tab.onOpenNewTab = (nextUrl) {
+      if (_disposed || tab.isDisposed || nextUrl.trim().isEmpty) {
+        return;
+      }
+      unawaited(
+        tab.navigate(
+          normalizeBrowserUrl(nextUrl, knownNodes: _knownNodeNames()),
+        ),
+      );
+    };
     list.add(tab);
     if (activate || list.length == 1) {
       _floatingActiveIndexByNode[nodeId] = list.length - 1;
@@ -599,6 +608,25 @@ class BrowserTabState extends BrowserTabScope {
     }
   }
 
+  /// Closes every empty unbound Start Page tab (`!tab.hasPage && tab.bookmarkUrl == null`),
+  /// keeping loaded tabs, active bookmark slots, and isolated TUI floating tabs
+  /// untouched.
+  Future<void> closeBlankTabs() async {
+    if (_disposed) {
+      return;
+    }
+    final toClose = <String>[
+      for (final tab in _tabs)
+        if (!tab.hasPage && tab.bookmarkUrl == null) tab.id,
+    ];
+    for (final id in toClose) {
+      if (_disposed) {
+        return;
+      }
+      await closeTab(id);
+    }
+  }
+
   @override
   BrowserTab newTab({
     String? url,
@@ -665,12 +693,35 @@ class BrowserTabState extends BrowserTabScope {
 
   @override
   bool switchAdjacentTab(int delta) {
-    if (_disposed || _tabs.length < 2) {
+    if (_disposed || _tabs.length < 2 || delta == 0) {
       return false;
     }
-    final target = _activeIndex + delta;
+    final current = activeIndex;
+    final active = _tabs[current];
+    if (active.bookmarkUrl == null) {
+      final temporaryIndices = <int>[
+        for (var i = 0; i < _tabs.length; i++)
+          if (_tabs[i].bookmarkUrl == null) i,
+      ];
+      if (temporaryIndices.length < 2) {
+        return false;
+      }
+      final pos = temporaryIndices.indexOf(current);
+      if (pos == -1) {
+        return false;
+      }
+      final targetPos = (pos + delta).clamp(0, temporaryIndices.length - 1);
+      if (targetPos == pos) {
+        return false;
+      }
+      _activeIndex = temporaryIndices[targetPos];
+      _notifyTabsChanged();
+      persistTabsIfChanged();
+      return true;
+    }
+    final target = current + delta;
     final clamped = target.clamp(0, _tabs.length - 1);
-    if (clamped == _activeIndex) {
+    if (clamped == current) {
       return false;
     }
     _activeIndex = clamped;
@@ -762,13 +813,6 @@ class BrowserTabState extends BrowserTabScope {
       return;
     }
     newTab(url: url);
-  }
-
-  void _openInNewFloatingTab(String nodeId, String url) {
-    if (_disposed || url.trim().isEmpty) {
-      return;
-    }
-    openFloatingTab(nodeId: nodeId, url: url);
   }
 
   void _onTabChanged() {

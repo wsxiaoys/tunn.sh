@@ -82,12 +82,14 @@ class BrowserToolbarIconButton extends StatelessWidget {
     required this.tooltip,
     required this.icon,
     required this.onPressed,
+    this.color,
     super.key,
   });
 
   final String tooltip;
   final IconData icon;
   final VoidCallback? onPressed;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
@@ -98,7 +100,7 @@ class BrowserToolbarIconButton extends StatelessWidget {
       onPressed: onPressed,
       style: IconButton.styleFrom(
         fixedSize: const Size.square(_toolbarTarget),
-        foregroundColor: scheme.onSurface,
+        foregroundColor: color ?? scheme.onSurface,
         disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.28),
       ),
     );

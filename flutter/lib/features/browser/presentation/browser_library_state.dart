@@ -97,8 +97,8 @@ class BrowserLibraryState extends ChangeNotifier {
 
   /// Pins [url] (with [title] as its name, falling back to the URL, and
   /// [iconDataUrl] as its icon), or unpins it when it is already pinned. A new
-  /// bookmark does not open fullscreen. The in-memory list updates first so the
-  /// star flips immediately; the write follows.
+  /// bookmark defaults to opening fullscreen (`standalone: true`). The in-memory
+  /// list updates first so the star flips immediately; the write follows.
   Future<void> toggleBookmark({
     required String url,
     String? title,

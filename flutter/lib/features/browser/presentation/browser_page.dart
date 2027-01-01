@@ -36,12 +36,18 @@ part 'browser_page_actions.dart';
 part 'browser_page_comments.dart';
 
 /// The room-wide Browser: an editable address bar with submit-on-Enter, a thin
-/// progress line, back/forward controls, a bookmark star, a tab switcher, a
-/// room-node `.tunn` quick launcher, an error overlay with Retry, and one
-/// native `WKWebView` per open tab, each routed through the room's SOCKS5
-/// proxy. Leaving for the previous route is the system back gesture (the iOS
-/// edge swipe); the header has no back button, and the bottom bar's Home
-/// button returns to the Browser Hub.
+/// progress line, bookmark star, room-node `.tunn` quick launcher, error
+/// overlay with Retry, in-browser Start Page (`BrowserStartPageView`), and one
+/// native `WKWebView` per open tab routed through the room's SOCKS5 proxy.
+///
+/// The bottom toolbar adapts cleanly across three symmetrical 5-button modes:
+/// - **Bookmark tab**: `[Back, Forward, Home (bookmark home URL), Reload/Stop, More]`
+///   (defaults to fullscreen app mode; `••• -> Back to Web` or system back
+///   exits to `WebHubPage`).
+/// - **Web tab**: `[Back, Forward, + New tab (in-browser Start Page), Tabs, More]`
+///   (horizontal swipe switches among temporary tabs).
+/// - **TUI preview**: `[Back, Forward, Minimize to float, Comment mode, More]`
+///   (never escapes to `WebHubPage`; system back returns to `TerminalPage`).
 ///
 /// Every tab's view stays mounted (in an [IndexedStack]) so switching tabs — or
 /// leaving the page and coming back — never recreates the `WKWebView`s. The
@@ -718,6 +724,42 @@ class _BrowserPageState extends State<BrowserPage>
     return null;
   }
 
+  BrowserToolbarMode get _toolbarMode {
+    if (widget.onFloatToTerminal != null) {
+      return BrowserToolbarMode.tui;
+    }
+    if (widget.workspace.activeTab?.bookmarkUrl != null) {
+      return BrowserToolbarMode.bookmark;
+    }
+    return BrowserToolbarMode.web;
+  }
+
+  /// Navigates the active bookmark tab back to its saved bookmark home URL.
+  void _handleBookmarkHome() {
+    if (_addressEditing) {
+      _endAddressEditing();
+    }
+    if (_findVisible) {
+      _hideFindBar();
+    }
+    unawaited(widget.workspace.navigateActiveBookmarkHome());
+  }
+
+  /// Opens a blank in-browser Start Page tab without auto-focusing the address
+  /// bar (no-op if the active tab is already an empty Start Page tab).
+  void _handleNewTab() {
+    if (_addressEditing) {
+      _endAddressEditing();
+    }
+    if (_findVisible) {
+      _hideFindBar();
+    }
+    final active = widget.workspace.activeTab;
+    if (active == null || active.hasPage || active.bookmarkUrl != null) {
+      widget.workspace.newTab();
+    }
+  }
+
   /// Steps the active tab [delta] places on a bottom-bar swipe, with a light
   /// haptic tick only when a switch actually happened (so a swipe at a boundary
   /// stays silent rather than falsely confirming).
@@ -764,10 +806,8 @@ class _BrowserPageState extends State<BrowserPage>
                     onChanged: _onAddressEdited,
                     onReload: _reloadActive,
                     onStop: _stopActive,
+                    hideReloadOnBookmarkTab: widget.onFloatToTerminal == null,
                     onTapExitBadge: () => unawaited(_openExitPicker()),
-                    onFloatToTerminal: widget.onFloatToTerminal == null
-                        ? null
-                        : _handleFloatToTerminal,
                   ),
                 ),
           body: TunnBackdrop(
@@ -931,13 +971,27 @@ class _BrowserPageState extends State<BrowserPage>
             key: const ValueKey('browser-bottom-chrome'),
             size: standalone ? 1.0 : size,
             child: ListenableBuilder(
-              listenable: workspace.tabState,
+              listenable: Listenable.merge([
+                workspace.tabState,
+                workspace.proxyState,
+              ]),
               builder: (context, _) => BrowserPageToolbar(
                 workspace: workspace,
+                palette: widget.palette,
+                mode: _toolbarMode,
+                addressEditing: _addressEditing,
                 onSwitchAdjacentTab: _switchAdjacentTab,
-                onHome: _exitToHub,
+                onBookmarkHome: _handleBookmarkHome,
+                onNewTab: _handleNewTab,
+                onReload: () => unawaited(_reloadActive()),
+                onStop: () => unawaited(_stopActive()),
                 onOpenTabSwitcher: () => unawaited(_openTabSwitcher()),
                 onOpenPageActions: () => unawaited(_openPageActions()),
+                onFloatToTerminal: widget.onFloatToTerminal == null
+                    ? null
+                    : _handleFloatToTerminal,
+                commentModeAvailable: _commentsAvailable,
+                onToggleCommentMode: _toggleCommentModeForActiveTab,
               ),
             ),
           ),

@@ -9,6 +9,7 @@ import 'package:tunn_app/features/browser/presentation/browser_workspace_control
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_find_bar.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_chrome.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_start_page_view.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_state_views.dart';
 
 /// The `<displayHost>` the connecting state names for [tab]: the host it is
@@ -140,6 +141,13 @@ class BrowserPageBody extends StatelessWidget {
             ),
           ),
         ];
+        if (!active.hasPage) {
+          children.add(
+            Positioned.fill(
+              child: BrowserStartPageView(workspace: workspace),
+            ),
+          );
+        }
         if (active.isConnecting) {
           // A fresh load that has not painted yet: a minimal connecting state
           // on the dark canvas, so the viewport never looks dead/frozen.

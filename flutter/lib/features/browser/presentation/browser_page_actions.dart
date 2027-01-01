@@ -32,7 +32,6 @@ extension _BrowserPageActions on _BrowserPageState {
       isScrollControlled: true,
       builder: (context) => TabSwitcherSheet(
         workspace: widget.workspace,
-        onNewTab: () => _exitToHub(focusAddress: true),
       ),
     );
   }
@@ -62,6 +61,9 @@ extension _BrowserPageActions on _BrowserPageState {
         canCopyUrl: tabs.hasPage && tabs.url.isNotEmpty,
         canUsePage: tabs.hasPage,
         showStopAction: showStopAction,
+        showBackToWeb:
+            widget.onExitToHub != null &&
+            _toolbarMode == BrowserToolbarMode.bookmark,
         pageZoom: tabs.pageZoom,
         canZoomIn: tabs.hasPage && tabs.canZoomIn,
         canZoomOut: tabs.hasPage && tabs.canZoomOut,
@@ -89,6 +91,8 @@ extension _BrowserPageActions on _BrowserPageState {
       case BrowserPageAction.toggleStandalone:
         tabs.setStandalone(!tabs.activeStandalone);
         _syncChrome();
+      case BrowserPageAction.exitToHub:
+        _exitToHub();
       case BrowserPageAction.floatToTerminal:
         _handleFloatToTerminal();
       case BrowserPageAction.toggleCommentMode:

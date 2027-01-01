@@ -305,7 +305,6 @@ void main() {
           url: 'http://build-node.tunn:5173',
           title: 'Build App',
           createdAt: DateTime.utc(2026),
-          standalone: true,
         ),
         inNewTab: true,
       );
@@ -472,7 +471,7 @@ void main() {
       expect(controller.libraryState.bookmarks, hasLength(1));
     });
 
-    test('pinning stores the given icon and opens non-fullscreen', () async {
+    test('pinning stores the given icon and defaults to fullscreen', () async {
       final (controller, storage) = withStorage();
 
       await controller.libraryState.toggleBookmark(
@@ -483,7 +482,7 @@ void main() {
 
       final pinned = controller.libraryState.bookmarks.single;
       expect(pinned.iconDataUrl, 'data:image/png;base64,AAAA');
-      expect(pinned.standalone, isFalse);
+      expect(pinned.standalone, isTrue);
       expect(
         (await storage.loadBookmarks()).single.iconDataUrl,
         'data:image/png;base64,AAAA',
@@ -539,17 +538,17 @@ void main() {
         'http://a.tunn:3000',
         title: 'B',
         newUrl: '   ',
-        standalone: true,
+        standalone: false,
       );
       await controller.libraryState.updateBookmark(
         'http://nope.tunn',
         title: 'Nope',
         newUrl: 'http://nope.tunn',
-        standalone: true,
+        standalone: false,
       );
 
       expect(controller.libraryState.bookmarks.single.title, 'A');
-      expect(controller.libraryState.bookmarks.single.standalone, isFalse);
+      expect(controller.libraryState.bookmarks.single.standalone, isTrue);
       expect((await storage.loadBookmarks()).single.title, 'A');
     });
 
@@ -1003,7 +1002,6 @@ void main() {
         url: 'http://laptop.tunn:7317',
         title: 'Chat',
         createdAt: DateTime.utc(2026),
-        standalone: true,
       );
 
       await controller.openBookmark(bookmark);
@@ -1085,7 +1083,7 @@ void main() {
     );
 
     test(
-      'target=_blank inside a floating tab stays inside the node floating scope',
+      'target=_blank inside a floating tab navigates in place instead of spawning a hidden tab',
       () async {
         final controller = build();
         controller.newTab(url: a);
@@ -1101,13 +1099,38 @@ void main() {
         // Room tabs remain untouched.
         expect(controller.tabCount, 1);
         expect(controller.tabs.map((t) => t.url), [a]);
-        // Node-a floating scope now has both parent and child tab.
+        // Node-a floating scope keeps the single tab navigated in place.
         expect(
-          controller.rootTabState.floatingTabsForNode('node-a').map((t) => t.url),
-          [t1, t2],
+          controller.rootTabState.floatingTabsForNode('node-a'),
+          [floating],
         );
-        expect(controller.rootTabState.activeFloatingTabForNode('node-a')?.url, t2);
-        expect(controller.rootTabState.floatingTabById(floating.id), same(floating));
+        expect(floating.url, t2);
+        expect(floatingDriver.loads, [t1, t2]);
+      },
+    );
+
+    test(
+      'openBookmark inside a floating scope navigates without forcing fullscreen',
+      () async {
+        final controller = build();
+        final floating = controller.rootTabState.openFloatingTab(
+          nodeId: 'node-a',
+          url: t1,
+        );
+        final scoped = controller.scopedForFloatingNode('node-a');
+        addTearDown(scoped.dispose);
+
+        await scoped.openBookmark(
+          BrowserBookmark(
+            url: 'http://dashboard.tunn:8080',
+            title: 'Dashboard',
+            createdAt: DateTime.utc(2026, 12, 30),
+          ),
+        );
+
+        expect(floating.url, 'http://dashboard.tunn:8080');
+        expect(floating.standalone, isFalse);
+        expect(scoped.tabCount, 1);
       },
     );
 
@@ -1402,7 +1425,6 @@ void main() {
         url: 'http://dashboard.tunn:8080/',
         title: 'Dashboard',
         createdAt: DateTime.utc(2026, 12, 26),
-        standalone: true,
       );
       await storage.saveBookmarks([bookmark]);
       final controller = build(storage: storage);
@@ -1447,7 +1469,6 @@ void main() {
         url: 'http://dashboard.tunn:8080',
         title: 'Dashboard',
         createdAt: DateTime.utc(2026, 12, 26),
-        standalone: true,
       );
       await storage.saveBookmarks([bookmark]);
       final controller = build(storage: storage);
@@ -1501,6 +1522,221 @@ void main() {
       expect(temp.bookmarkUrl, isNull);
       expect(controller.tabCount, 1);
       expect(controller.tabs.single.id, temp.id);
+    });
+
+    test('loadPersisted hydrates standalone on restored bookmark-slot tabs', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      await storage.saveBookmarks([
+        BrowserBookmark(
+          url: 'http://app-a.tunn:3000',
+          title: 'App A',
+          createdAt: DateTime.utc(2026, 12, 30),
+        ),
+        BrowserBookmark(
+          url: 'http://app-b.tunn:4000',
+          title: 'App B',
+          createdAt: DateTime.utc(2026, 12, 30),
+          standalone: false,
+        ),
+      ]);
+      await storage.saveTabSession(
+        const BrowserTabSession(
+          urls: [
+            'http://app-a.tunn:3000/sub',
+            'http://app-b.tunn:4000/sub',
+            'http://temp.tunn:5173',
+          ],
+          bookmarkUrls: [
+            'http://app-a.tunn:3000',
+            'http://app-b.tunn:4000',
+            null,
+          ],
+        ),
+      );
+
+      final controller = build(storage: storage);
+      await controller.loadPersisted();
+
+      expect(controller.tabs, hasLength(3));
+      expect(controller.tabs[0].standalone, isTrue);
+      expect(controller.tabs[1].standalone, isFalse);
+      expect(controller.tabs[2].standalone, isFalse);
+    });
+
+    test('updateBookmark syncs standalone onto any live bound tab', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final bookmark = BrowserBookmark(
+        url: 'http://dashboard.tunn:8080',
+        title: 'Dashboard',
+        createdAt: DateTime.utc(2026, 12, 30),
+      );
+      await storage.saveBookmarks([bookmark]);
+      final controller = build(storage: storage);
+      await controller.loadPersisted();
+
+      await controller.openBookmark(bookmark, inNewTab: true);
+      final liveTab = controller.activeTab!;
+      expect(liveTab.standalone, isTrue);
+
+      await controller.updateBookmark(
+        bookmark.url,
+        title: 'Dashboard',
+        newUrl: bookmark.url,
+        standalone: false,
+      );
+      expect(liveTab.standalone, isFalse);
+
+      await controller.updateBookmark(
+        bookmark.url,
+        title: 'Dashboard v2',
+        newUrl: 'http://dashboard.tunn:9090',
+        standalone: true,
+      );
+      expect(liveTab.bookmarkUrl, 'http://dashboard.tunn:9090');
+      expect(liveTab.standalone, isTrue);
+    });
+
+    test('navigateActiveBookmarkHome navigates bound tab to bookmark home URL and returns false when unbound', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final bookmark = BrowserBookmark(
+        url: 'http://dashboard.tunn:8080/home',
+        title: 'Dashboard',
+        createdAt: DateTime.utc(2026, 12, 30),
+      );
+      await storage.saveBookmarks([bookmark]);
+      final controller = build(storage: storage);
+      await controller.loadPersisted();
+
+      // Unbound tab returns false.
+      final temp = controller.newTab(url: 'http://temp.tunn:5173');
+      expect(await controller.navigateActiveBookmarkHome(), isFalse);
+      expect(temp.url, 'http://temp.tunn:5173');
+
+      // Bookmark tab navigated to a sub-path returns to bookmark home URL.
+      await controller.openBookmark(bookmark, inNewTab: true);
+      final bmTab = controller.activeTab!;
+      factory.last.navigation.value = navigationState(
+        url: 'http://dashboard.tunn:8080/settings/alerts',
+        title: 'Alerts',
+      );
+      expect(bmTab.url, 'http://dashboard.tunn:8080/settings/alerts');
+
+      expect(await controller.navigateActiveBookmarkHome(), isTrue);
+      expect(factory.last.loads.last, 'http://dashboard.tunn:8080/home');
+    });
+
+    test('switchAdjacentTab skips bookmark slots when starting from a temporary tab', () async {
+      final controller = build();
+      final tmp0 = controller.newTab(url: 'http://tmp0.tunn:3000');
+      final bm = controller.newTab(
+        url: 'http://bm.tunn:8080',
+        bookmarkUrl: 'http://bm.tunn:8080',
+      );
+      final tmp1 = controller.newTab(url: 'http://tmp1.tunn:5173');
+      expect(controller.activeTab?.id, tmp1.id);
+
+      // Swipe backward from tmp1 skips bm and lands on tmp0.
+      expect(controller.tabState.switchAdjacentTab(-1), isTrue);
+      expect(controller.activeTab?.id, tmp0.id);
+      expect(controller.activeTab?.id, isNot(bm.id));
+
+      // No earlier temporary tab -> false.
+      expect(controller.tabState.switchAdjacentTab(-1), isFalse);
+      expect(controller.activeTab?.id, tmp0.id);
+
+      // Swipe forward from tmp0 skips bm and lands on tmp1.
+      expect(controller.tabState.switchAdjacentTab(1), isTrue);
+      expect(controller.activeTab?.id, tmp1.id);
+
+      // Closing tmp0 leaves only one temporary tab -> swipe returns false.
+      await controller.closeTab(tmp0.id);
+      expect(controller.tabState.switchAdjacentTab(-1), isFalse);
+      expect(controller.tabState.switchAdjacentTab(1), isFalse);
+    });
+
+    test('closeBlankTabs closes only empty unbound Start Page tabs', () async {
+      final controller = build();
+      final loaded = controller.newTab(url: 'http://loaded.tunn:3000');
+      final bm = controller.newTab(
+        url: 'http://bm.tunn:8080',
+        bookmarkUrl: 'http://bm.tunn:8080',
+      );
+      final blank1 = controller.newTab();
+      final blank2 = controller.newTab();
+      final floating = controller.rootTabState.openFloatingTab(
+        nodeId: 'node-a',
+        url: 'http://float.tunn:5173',
+      );
+      expect(controller.tabCount, 4);
+
+      await controller.closeBlankTabs();
+
+      expect(controller.tabs.map((t) => t.id), [loaded.id, bm.id]);
+      expect(controller.tabById(blank1.id), isNull);
+      expect(controller.tabById(blank2.id), isNull);
+      expect(
+        controller.rootTabState.floatingTabById(floating.id),
+        same(floating),
+      );
+    });
+
+    test('opening bookmark, Open in new tab, or recent from active blank Start Page leaves no orphan blank tab', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final liveBm = BrowserBookmark(
+        url: 'http://live.tunn:3000',
+        title: 'Live',
+        createdAt: DateTime.utc(2026, 12, 30),
+      );
+      final unopenedBm = BrowserBookmark(
+        url: 'http://unopened.tunn:4000',
+        title: 'Unopened',
+        createdAt: DateTime.utc(2026, 12, 30),
+      );
+      await storage.saveBookmarks([liveBm, unopenedBm]);
+      final controller = build(storage: storage);
+      await controller.loadPersisted();
+
+      await controller.openBookmark(liveBm, inNewTab: true);
+      final liveSlot = controller.activeTab!;
+      final existingTemp = controller.newTab(url: 'http://recent.tunn:5173');
+
+      // 1. From blank Start Page, tapping an already-live bookmark switches and closes blank tab.
+      final blankA = controller.newTab();
+      expect(controller.tabCount, 3);
+      await controller.openBookmark(liveBm);
+      expect(controller.tabCount, 2);
+      expect(controller.activeTab?.id, liveSlot.id);
+      expect(controller.tabById(blankA.id), isNull);
+
+      // 2. From blank Start Page, Open in new tab (forceUnbound, !inNewTab) reuses blank tab as unbound.
+      final blankB = controller.newTab();
+      await controller.openBookmark(liveBm, forceUnbound: true);
+      expect(controller.tabCount, 3);
+      expect(controller.activeTab?.id, blankB.id);
+      expect(controller.activeTab?.bookmarkUrl, isNull);
+      expect(controller.activeTab?.url, 'http://live.tunn:3000');
+
+      // 3. From blank Start Page, exact-match recent switches to existing tab and closes blank tab.
+      final blankC = controller.newTab();
+      await controller.openSmartUrl('http://recent.tunn:5173');
+      expect(controller.tabCount, 3);
+      expect(controller.activeTab?.id, existingTemp.id);
+      expect(controller.tabById(blankC.id), isNull);
+
+      // 4. From blank Start Page, new recent URL reuses blank tab in place.
+      final blankD = controller.newTab();
+      await controller.openSmartUrl('http://brand-new.tunn:7000');
+      expect(controller.tabCount, 4);
+      expect(controller.activeTab?.id, blankD.id);
+      expect(controller.activeTab?.url, 'http://brand-new.tunn:7000');
+
+      // 5. From blank Start Page, unopened bookmark via openSmartUrl reuses blank tab & binds slot.
+      final blankE = controller.newTab();
+      await controller.openSmartUrl('http://unopened.tunn:4000');
+      expect(controller.tabCount, 5);
+      expect(controller.activeTab?.id, blankE.id);
+      expect(controller.activeTab?.bookmarkUrl, 'http://unopened.tunn:4000');
+      expect(controller.activeTab?.standalone, isTrue);
     });
   });
 
