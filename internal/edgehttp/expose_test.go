@@ -486,6 +486,38 @@ func TestDialInterEdgeExposeCancelAndTimeoutIsolation(t *testing.T) {
 	})
 }
 
+// assertNoExposeProxyLeak polls until both reverse-proxy WebSocket copier
+// goroutines have exited and the process-wide goroutine count has returned to
+// baseline. Callers must not use t.Parallel() because this inspects global
+// runtime goroutine counts and stacks.
+func assertNoExposeProxyLeak(t *testing.T, stage string, baseG int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	buf := make([]byte, 1<<20)
+	var (
+		afterG int
+		leaked bool
+	)
+	for {
+		runtime.GC()
+		afterG = runtime.NumGoroutine()
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		leaked = strings.Contains(stacks, "copyToBackend") || strings.Contains(stacks, "copyFromBackend")
+		if !leaked && afterG <= baseG+3 {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if leaked {
+		t.Fatalf("%s: leaked reverse-proxy copier goroutine (before=%d after=%d)", stage, baseG, afterG)
+	}
+	t.Fatalf("%s: goroutine count did not return to baseline: before=%d after=%d (+%d)", stage, baseG, afterG, afterG-baseG)
+}
+
+// Not t.Parallel(): asserts process-wide runtime.NumGoroutine() and goroutine stacks.
 func TestInterEdgeExposeWebSocketBackendClosesFirstNoLeak(t *testing.T) {
 	hostKey := []byte("0123456789abcdef0123456789abcdef")
 	regB := expose.New(context.Background(), expose.Options{HostKey: hostKey})
@@ -601,28 +633,7 @@ func TestInterEdgeExposeWebSocketBackendClosesFirstNoLeak(t *testing.T) {
 		}
 	}
 
-	assertNoLeak := func(stage string) {
-		t.Helper()
-		deadline := time.Now().Add(2 * time.Second)
-		var afterG int
-		for time.Now().Before(deadline) {
-			runtime.GC()
-			afterG = runtime.NumGoroutine()
-			if afterG <= baseG+3 {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		buf := make([]byte, 1<<20)
-		stacks := string(buf[:runtime.Stack(buf, true)])
-		if strings.Contains(stacks, "copyToBackend") || strings.Contains(stacks, "copyFromBackend") {
-			t.Fatalf("%s: leaked reverse-proxy WebSocket copier goroutine (before=%d after=%d)", stage, baseG, afterG)
-		}
-		if afterG > baseG+3 {
-			t.Fatalf("%s: goroutine count did not return to baseline: before=%d after=%d (+%d)", stage, baseG, afterG, afterG-baseG)
-		}
-	}
-	assertNoLeak("backend-closes-first")
+	assertNoExposeProxyLeak(t, "backend-closes-first", baseG)
 
 	// 2. Context cancellation while an idle hijacked WebSocket is open must still
 	// fire (not disarmed by http.StateHijacked) and tear down cleanly with 0 leaks.
@@ -633,7 +644,7 @@ func TestInterEdgeExposeWebSocketBackendClosesFirstNoLeak(t *testing.T) {
 	if _, err := idleBR.Read(make([]byte, 1)); err == nil {
 		t.Fatal("idle WebSocket stayed open after edge ctx cancel")
 	}
-	assertNoLeak("ctx-cancel-while-hijacked")
+	assertNoExposeProxyLeak(t, "ctx-cancel-while-hijacked", baseG)
 }
 
 type stallEdgeWriteConn struct {
@@ -1363,9 +1374,8 @@ func TestExposeSingleRouteRevokeAndUnregisterTerminatesLocalStreams(t *testing.T
 	}
 }
 
+// Not t.Parallel(): asserts process-wide runtime.NumGoroutine() and goroutine stacks.
 func TestInterEdgeExposeSingleRouteRevokeTerminatesStreamsNoLeak(t *testing.T) {
-	t.Parallel()
-
 	regB := expose.New(context.Background(), expose.Options{
 		HostKey: []byte("0123456789abcdef0123456789abcdef"),
 	})
@@ -1485,22 +1495,5 @@ func TestInterEdgeExposeSingleRouteRevokeTerminatesStreamsNoLeak(t *testing.T) {
 	_ = adminWS.Close()
 
 	// Verify zero leaked ReverseProxy/route-watcher goroutines after teardown.
-	deadline := time.Now().Add(2 * time.Second)
-	var afterG int
-	for time.Now().Before(deadline) {
-		runtime.GC()
-		afterG = runtime.NumGoroutine()
-		if afterG <= baseG+3 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	buf := make([]byte, 1<<20)
-	stacks := string(buf[:runtime.Stack(buf, true)])
-	if strings.Contains(stacks, "copyToBackend") || strings.Contains(stacks, "copyFromBackend") {
-		t.Fatalf("leaked reverse-proxy copier goroutine (before=%d after=%d)", baseG, afterG)
-	}
-	if afterG > baseG+3 {
-		t.Fatalf("goroutine count did not return to baseline: before=%d after=%d (+%d)", baseG, afterG, afterG-baseG)
-	}
+	assertNoExposeProxyLeak(t, "single-route-revoke", baseG)
 }
