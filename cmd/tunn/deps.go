@@ -17,6 +17,7 @@ import (
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
@@ -53,6 +54,7 @@ type daemonDeps struct {
 	UninstallService func(cfg node.Config) ([]string, error)
 	ExecSelf         func(argv0 string, argv []string, envv []string) error
 	ReapChildren     func(timeout time.Duration)
+	MuxerProvider    func(ctx context.Context, q muxer.Query) *muxer.Provider
 }
 
 func (d daemonDeps) resolve() daemonDeps {
@@ -185,6 +187,13 @@ func (d daemonDeps) resolve() daemonDeps {
 			d.ReapChildren = node.ReapChildren
 		}
 	}
+	if d.MuxerProvider == nil {
+		if def.MuxerProvider != nil {
+			d.MuxerProvider = def.MuxerProvider
+		} else {
+			d.MuxerProvider = muxer.ActiveProvider
+		}
+	}
 	return d
 }
 
@@ -301,6 +310,7 @@ func defaultCLIDeps() cliDeps {
 			UninstallService: node.UninstallService,
 			ExecSelf:         node.ExecSelf,
 			ReapChildren:     node.ReapChildren,
+			MuxerProvider:    muxer.ActiveProvider,
 		},
 		ExitSigner: defaultExitSignerDeps(),
 	}

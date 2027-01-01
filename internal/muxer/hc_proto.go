@@ -63,6 +63,20 @@ func (e *hcRPCError) Error() string {
 	return fmt.Sprintf("hc: %s: %s", e.Method, e.Raw)
 }
 
+func hcIsNotFoundErr(err error) bool {
+	var re *hcRPCError
+	if !errors.As(err, &re) {
+		return false
+	}
+	if re.Message == "not_found" {
+		return true
+	}
+	var data struct {
+		Kind string `json:"kind"`
+	}
+	return json.Unmarshal(re.Data, &data) == nil && data.Kind == "not_found"
+}
+
 func parseHCRPCError(method string, raw json.RawMessage) error {
 	e := &hcRPCError{Method: method, Raw: string(raw)}
 	_ = json.Unmarshal(raw, e)

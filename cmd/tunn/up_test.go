@@ -1540,7 +1540,7 @@ func TestUpRewritePromptAndOpenRedirectValidation(t *testing.T) {
 	id := u.Query().Get("rewrite_prompt")
 
 	// Start mux via httptest to verify GET /v1/web/rewrite-prompt.
-	mux := (&daemonSupervisor{devRunning: true, devRT: rt}).buildMux()
+	mux := (&daemonSupervisor{devRunning: true, devRT: rt}).buildPanelMux()
 	srv := localSecurityMiddleware(22879, mux, nil)
 
 	rec := httptest.NewRecorder()
@@ -2002,7 +2002,7 @@ func TestHandlePingGetPostAndDedupe(t *testing.T) {
 	}
 
 	rt := newUpRuntime("127.0.0.1:22879", nil, "tunn.sh", "", false, io.Discard, false, daemonDeps{PingRun: pingFn})
-	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildMux()
+	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildPanelMux()
 
 	// Initial GET returns empty results map.
 	rec := httptest.NewRecorder()
@@ -2091,7 +2091,7 @@ func TestHandlePingValidationAndErrors(t *testing.T) {
 	}
 
 	rt := newUpRuntime("127.0.0.1:22879", nil, "tunn.sh", "", false, io.Discard, false, daemonDeps{PingRun: pingFn})
-	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildMux()
+	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildPanelMux()
 
 	badBodies := []string{
 		`{}`,

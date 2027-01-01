@@ -48,6 +48,12 @@ func TestTmuxRegistryPositionAndCapabilities(t *testing.T) {
 	if _, ok := last.Muxer.(ScreenCapturer); !ok {
 		t.Error("tmuxMuxer does not implement ScreenCapturer")
 	}
+	if _, ok := last.Muxer.(ANSIScreenCapturer); !ok {
+		t.Error("tmuxMuxer does not implement ANSIScreenCapturer")
+	}
+	if _, ok := last.Muxer.(InputSender); !ok {
+		t.Error("tmuxMuxer does not implement InputSender")
+	}
 }
 
 func TestTmuxStripEnv(t *testing.T) {
@@ -122,17 +128,17 @@ func TestTmuxTabsParseAndLabeling(t *testing.T) {
 	}
 	raw := strings.Join([]string{
 		// Plain shell with default hostname pane_title -> falls back to shell name.
-		row("@0", "0", "bash", other, "bash", "workstation-a.local", "workstation-a"),
+		row("@0", "0", "bash", other, "bash", "1001", "workstation-a.local", "workstation-a"),
 		// Auto-named coding agent with meaningful dynamic pane_title.
-		row("@1", "1", "claude", work, "claude", "workstation-a.local", "✳ Fix auth bug"),
+		row("@1", "1", "claude", work, "claude", "1002", "workstation-a.local", "✳ Fix auth bug"),
 		// Auto-named coding agent with unset hostname pane_title -> harness display label.
-		row("@2", "0", "codex", other, "codex", "workstation-a.local", "workstation-a.local"),
+		row("@2", "0", "codex", other, "codex", "1003", "workstation-a.local", "workstation-a.local"),
 		// Explicitly renamed window -> keeps explicit window name, preserves agent app.
-		row("@3", "0", "deploy", other, "pi", "workstation-a.local", "some title"),
+		row("@3", "0", "deploy", other, "pi", "1004", "workstation-a.local", "some title"),
 		// Plain shell with explicit meaningful pane title (including embedded tab).
-		row("@4", "0", "zsh", other, "-zsh", "workstation-a.local", "Run\tmigrations"),
+		row("@4", "0", "zsh", other, "-zsh", "1005", "workstation-a.local", "Run\tmigrations"),
 		// Plain shell with user@host:<cwd> title -> strips noise, falls back to shell.
-		row("@5", "0", "zsh", work, "zsh", "workstation-a.local", "dev@workstation-a:"+work),
+		row("@5", "0", "zsh", work, "zsh", "1006", "workstation-a.local", "dev@workstation-a:"+work),
 	}, "\n") + "\n"
 
 	tabs, cwd, err := tmuxTabsParseErr([]byte(raw))
@@ -171,6 +177,9 @@ func TestTmuxTabsParseAndLabeling(t *testing.T) {
 		if got.Workspace != "" || got.WorkspaceLabel != "" {
 			t.Errorf("tab %d Workspace/Label = %q/%q, want empty", i, got.Workspace, got.WorkspaceLabel)
 		}
+		if got.Foreground == nil || got.Foreground.PID != 1001+i || got.Foreground.Name == "" || got.Foreground.Cwd != w.cwd {
+			t.Errorf("tab %d Foreground = %+v, want PID=%d Cwd=%q", i, got.Foreground, 1001+i, w.cwd)
+		}
 	}
 
 	// Empty output yields zero tabs and no error.
@@ -193,7 +202,7 @@ func TestTmuxTabsEnrichesCwdViaWrapper(t *testing.T) {
 		if !slices.Equal(args, wantArgs) {
 			t.Errorf("args = %q, want %q", args, wantArgs)
 		}
-		return []byte(strings.Join([]string{"@0", "1", "zsh", work, "zsh", "box", "box"}, tmuxFieldSep) + "\n"), nil
+		return []byte(strings.Join([]string{"@0", "1", "zsh", work, "zsh", "4242", "box", "box"}, tmuxFieldSep) + "\n"), nil
 	})
 	tabs, cwd, err := Tabs(context.Background(), tmuxMuxer{}, Query{Shell: "tmux new -A -s tunn", NeedCwd: true})
 	if err != nil {
@@ -383,6 +392,72 @@ func TestTmuxCaptureScreen(t *testing.T) {
 	want := []string{"tmux", "-L", "iso", "capture-pane", "-p", "-t", "@3"}
 	if len(ran) != 1 || !slices.Equal(ran[0], want) {
 		t.Errorf("ran = %q, want [%q]", ran, want)
+	}
+
+	ran = nil
+	gotANSI, isANSI, err := CaptureScreenWithOptions(context.Background(), tmuxMuxer{}, Query{Shell: "tmux -L iso new -A -s tunn"}, "@3", CaptureScreenOpts{ANSI: true})
+	if err != nil || !isANSI || gotANSI != "hello from tmux pane\n$ \n" {
+		t.Fatalf("CaptureScreenWithOptions(ANSI=true) = (%q, %v, %v)", gotANSI, isANSI, err)
+	}
+	wantANSI := []string{"tmux", "-L", "iso", "capture-pane", "-p", "-e", "-t", "@3"}
+	if len(ran) != 1 || !slices.Equal(ran[0], wantANSI) {
+		t.Errorf("ANSI ran = %q, want [%q]", ran, wantANSI)
+	}
+}
+
+func TestTmuxSendInputSafetyAndKeyMapping(t *testing.T) {
+	var ran [][]string
+	prevDir := runContextDir
+	runContextDir = func(_ context.Context, _ string, name string, args ...string) ([]byte, error) {
+		ran = append(ran, append([]string{name}, args...))
+		return nil, nil
+	}
+	t.Cleanup(func() { runContextDir = prevDir })
+
+	ctx := context.Background()
+	q := Query{Shell: "tmux -L iso new -A -s tunn"}
+
+	// Literal text with leading dashes, semicolons, and tmux key names must use -l and --.
+	if err := SendInput(ctx, tmuxMuxer{}, q, "@7", InputRequest{
+		Interrupt: true,
+		Text:      "-l Enter; kill-server",
+		Keys: []string{
+			"Enter", "Escape", "Up", "Down", "Left", "Right",
+			"Tab", "Backspace", "Space", "Ctrl-C", "Ctrl-D", "Ctrl-U", "Ctrl-K",
+		},
+		Submit: true,
+	}); err != nil {
+		t.Fatalf("SendInput err = %v", err)
+	}
+	want := [][]string{
+		{"tmux", "-L", "iso", "send-keys", "-t", "@7", "C-c"},
+		{"tmux", "-L", "iso", "send-keys", "-l", "-t", "@7", "--", "-l Enter; kill-server"},
+		{
+			"tmux", "-L", "iso", "send-keys", "-t", "@7",
+			"Enter", "Escape", "Up", "Down", "Left", "Right",
+			"Tab", "BSpace", "Space", "C-c", "C-d", "C-u", "C-k",
+		},
+		{"tmux", "-L", "iso", "send-keys", "-t", "@7", "Enter"},
+	}
+	if len(ran) != len(want) {
+		t.Fatalf("ran %d commands (%q), want %d (%q)", len(ran), ran, len(want), want)
+	}
+	for i := range want {
+		if !slices.Equal(ran[i], want[i]) {
+			t.Errorf("cmd[%d] = %q, want %q", i, ran[i], want[i])
+		}
+	}
+
+	// Invalid key and invalid window ID must fail before spawning tmux.
+	ran = nil
+	if err := SendInput(ctx, tmuxMuxer{}, q, "@7", InputRequest{Keys: []string{"C-c; kill-server"}}); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("invalid key err = %v, want ErrInvalidKey", err)
+	}
+	if err := SendInput(ctx, tmuxMuxer{}, q, "-bad", InputRequest{Text: "hi"}); err == nil {
+		t.Fatal("invalid window id succeeded, want error")
+	}
+	if len(ran) != 0 {
+		t.Fatalf("invalid input spawned tmux: %q", ran)
 	}
 }
 

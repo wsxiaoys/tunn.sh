@@ -88,6 +88,24 @@ type HCReadReq struct {
 	Lines    int    `json:"lines"`
 }
 
+// HCSendReq records one terminal.send RPC request.
+type HCSendReq struct {
+	Terminal string `json:"terminal"`
+	Text     string `json:"text"`
+	Force    bool   `json:"force"`
+}
+
+// HCKeysReq records one terminal.keys RPC request.
+type HCKeysReq struct {
+	Terminal string   `json:"terminal"`
+	Keys     []string `json:"keys"`
+}
+
+// HCInterruptReq records one terminal.interrupt RPC request.
+type HCInterruptReq struct {
+	Terminal string `json:"terminal"`
+}
+
 // HCRecvFrame records one framed channel message received by FakeHCServer.
 type HCRecvFrame struct {
 	Terminal string
@@ -115,6 +133,9 @@ type FakeHCServer struct {
 	runReqs        []map[string]any
 	killReqs       []string
 	readReqs       []HCReadReq
+	sendReqs       []HCSendReq
+	keysReqs       []HCKeysReq
+	interruptReqs  []HCInterruptReq
 	subReqs        []map[string]any
 	docs           map[string]fakeHCDoc
 	docGetReqs     []string
@@ -638,6 +659,68 @@ func (s *FakeHCServer) handleRPC(cl *fakeHCClient, payload []byte) {
 			"how":  "screen",
 		})
 
+	case "terminal.send":
+		var p HCSendReq
+		_ = json.Unmarshal(req.Params, &p)
+		s.mu.Lock()
+		s.sendReqs = append(s.sendReqs, p)
+		t, ok := s.terms[p.Terminal]
+		live := ok && hcTerminalLive(t)
+		s.mu.Unlock()
+		if !ok {
+			s.sendRPCError(cl, req.ID, -32000, "not_found")
+			return
+		}
+		if !live {
+			s.sendRPCError(cl, req.ID, -32000, "finished")
+			return
+		}
+		s.sendRPCResult(cl, req.ID, map[string]any{
+			"turn":    uint64(1),
+			"started": true,
+		})
+
+	case "terminal.keys":
+		var p HCKeysReq
+		_ = json.Unmarshal(req.Params, &p)
+		s.mu.Lock()
+		s.keysReqs = append(s.keysReqs, p)
+		t, ok := s.terms[p.Terminal]
+		live := ok && hcTerminalLive(t)
+		s.mu.Unlock()
+		if !ok {
+			s.sendRPCError(cl, req.ID, -32000, "not_found")
+			return
+		}
+		if !live {
+			s.sendRPCError(cl, req.ID, -32000, "finished")
+			return
+		}
+		s.sendRPCResult(cl, req.ID, map[string]any{
+			"turn": uint64(1),
+		})
+
+	case "terminal.interrupt":
+		var p HCInterruptReq
+		_ = json.Unmarshal(req.Params, &p)
+		s.mu.Lock()
+		s.interruptReqs = append(s.interruptReqs, p)
+		t, ok := s.terms[p.Terminal]
+		live := ok && hcTerminalLive(t)
+		s.mu.Unlock()
+		if !ok {
+			s.sendRPCError(cl, req.ID, -32000, "not_found")
+			return
+		}
+		if !live {
+			s.sendRPCError(cl, req.ID, -32000, "finished")
+			return
+		}
+		s.sendRPCResult(cl, req.ID, map[string]any{
+			"key":     "ctrl+c",
+			"outcome": "stopped",
+		})
+
 	case "terminal.attach":
 		var p HCAttachReq
 		_ = json.Unmarshal(req.Params, &p)
@@ -848,6 +931,32 @@ func (s *FakeHCServer) ReadReqs() []HCReadReq {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]HCReadReq(nil), s.readReqs...)
+}
+
+// SendReqs returns a snapshot of recorded terminal.send requests.
+func (s *FakeHCServer) SendReqs() []HCSendReq {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]HCSendReq(nil), s.sendReqs...)
+}
+
+// KeysReqs returns a snapshot of recorded terminal.keys requests.
+func (s *FakeHCServer) KeysReqs() []HCKeysReq {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]HCKeysReq, len(s.keysReqs))
+	for i, r := range s.keysReqs {
+		r.Keys = append([]string(nil), r.Keys...)
+		out[i] = r
+	}
+	return out
+}
+
+// InterruptReqs returns a snapshot of recorded terminal.interrupt requests.
+func (s *FakeHCServer) InterruptReqs() []HCInterruptReq {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]HCInterruptReq(nil), s.interruptReqs...)
 }
 
 // SendToTerminal pushes a framed message to all active attaches for tid.

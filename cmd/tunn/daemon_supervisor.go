@@ -23,6 +23,7 @@ import (
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
@@ -472,15 +473,10 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		}
 	}
 
-	var mux *http.ServeMux
-	if unixLn != nil || tcpLn != nil {
-		mux = d.buildMux()
-	}
-
 	var unixSrv *http.Server
 	if unixLn != nil {
 		unixSrv = &http.Server{
-			Handler:           withUnixSocketContext(mux),
+			Handler:           withUnixSocketContext(d.buildUnixMux()),
 			ReadHeaderTimeout: 30 * time.Second,
 			ErrorLog:          log.New(d.panelLog, "", 0),
 		}
@@ -491,7 +487,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 
 	var tcpSrv *http.Server
 	if tcpLn != nil {
-		secured := localSecurityMiddleware(d.panelPort, mux, d.selfNodeName)
+		secured := localSecurityMiddleware(d.panelPort, d.buildPanelMux(), d.selfNodeName)
 		panelHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodConnect && !r.URL.IsAbs() && r.URL.Host == "" && r.URL.Path == webproxy.PACPath {
 				if ph := d.activeProxyHandler(); ph != nil {
@@ -690,6 +686,9 @@ func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC boo
 
 	// Stop Node subsystem cleanly.
 	d.stopNode()
+
+	// Shut down any cached muxer hub connections opened for /v1/muxer/*.
+	muxer.Close()
 
 	// Stop Device subsystem cleanly.
 	// - Foreground `tunn up -f` restores OS PAC on SIGINT/SIGTERM.
@@ -1387,8 +1386,7 @@ func (d *daemonSupervisor) stopSignalMux() {
 
 // ── Control Plane HTTP Handlers ─────────────────────────────────────────────
 
-func (d *daemonSupervisor) buildMux() *http.ServeMux {
-	mux := http.NewServeMux()
+func (d *daemonSupervisor) registerCommonPanelRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/status", d.handleStatus)
 	mux.HandleFunc("/v1/logs", d.handleLogs)
 	mux.HandleFunc("/v1/web", d.withActiveDevice((*upRuntime).handleWeb))
@@ -1396,6 +1394,33 @@ func (d *daemonSupervisor) buildMux() *http.ServeMux {
 	mux.HandleFunc("/v1/web/rewrite-prompt", d.withActiveDevice((*upRuntime).handleWebRewritePrompt))
 	mux.HandleFunc("/v1/exit", d.handleDeviceExit)
 	mux.HandleFunc("/v1/ping", d.handlePing)
+
+	sub, err := fs.Sub(uiFS, "webui/dist")
+	if err != nil {
+		panic(err)
+	}
+	mux.Handle("/", newWebUIHandler(sub))
+}
+
+// buildPanelMux builds the HTTP mux served over TCP 127.0.0.1:<panel_port>.
+// It mounts only the routes used by the embedded web UI and fails closed with
+// 403 Forbidden on any other /v1/* path so daemon-only control and muxer APIs
+// are physically absent from TCP.
+func (d *daemonSupervisor) buildPanelMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	d.registerCommonPanelRoutes(mux)
+	mux.HandleFunc("/v1/", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONError(w, http.StatusForbidden, "forbidden: only allowed over daemon.sock")
+	})
+	return mux
+}
+
+// buildUnixMux builds the HTTP mux served exclusively over $TUNN_STATE/daemon.sock
+// (mode 0600): all common panel routes plus daemon-only lifecycle, expose,
+// shutdown, and /v1/muxer/* routes.
+func (d *daemonSupervisor) buildUnixMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	d.registerCommonPanelRoutes(mux)
 	mux.HandleFunc("/v1/node/start", d.handleNodeStart)
 	mux.HandleFunc("/v1/node/stop", d.handleNodeStop)
 	mux.HandleFunc("/v1/node/reload", d.handleNodeReload)
@@ -1405,12 +1430,9 @@ func (d *daemonSupervisor) buildMux() *http.ServeMux {
 	mux.HandleFunc("/v1/expose/add", d.handleExposeAdd)
 	mux.HandleFunc("/v1/expose/remove", d.handleExposeRemove)
 	mux.HandleFunc("/v1/daemon/shutdown", d.handleDaemonShutdown)
-
-	sub, err := fs.Sub(uiFS, "webui/dist")
-	if err != nil {
-		panic(err)
-	}
-	mux.Handle("/", newWebUIHandler(sub))
+	mux.HandleFunc("/v1/muxer/tabs", d.handleMuxerTabs)
+	mux.HandleFunc("/v1/muxer/tabs/{id}/screen", d.handleMuxerTabScreen)
+	mux.HandleFunc("/v1/muxer/tabs/{id}/input", d.handleMuxerTabInput)
 	return mux
 }
 
@@ -1774,7 +1796,7 @@ type exposeRemoveResp struct {
 }
 
 func (d *daemonSupervisor) handleExposeList(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodGet) {
+	if !requireUnixMethod(w, r, http.MethodGet, "expose lifecycle") {
 		return
 	}
 	rules := d.exposeList()

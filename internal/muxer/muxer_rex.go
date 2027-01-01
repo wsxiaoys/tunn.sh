@@ -208,6 +208,34 @@ func rexBlockApp(row rexSnapshotBlock) string {
 	return resolveTabApp(rexBlockLabelInput(row))
 }
 
+func rexBlockForeground(row rexSnapshotBlock) *ForegroundProcess {
+	p := row.Foreground
+	if p == nil {
+		p = row.Child
+	}
+	if p == nil {
+		return nil
+	}
+	name := firstNonEmpty(strings.TrimSpace(p.Name), rexProcessLabel(p))
+	var argv []string
+	if a := strings.TrimSpace(p.Argv0); a != "" {
+		argv = append(argv, a)
+		if s := strings.TrimSpace(p.Script); s != "" && s != a {
+			argv = append(argv, s)
+		}
+	}
+	cwd := strings.TrimSpace(p.Cwd)
+	if p.PID <= 0 && name == "" && len(argv) == 0 && cwd == "" {
+		return nil
+	}
+	return &ForegroundProcess{
+		PID:  p.PID,
+		Name: name,
+		Argv: argv,
+		Cwd:  cwd,
+	}
+}
+
 func rexBlockCwd(row rexSnapshotBlock) string {
 	if row.Foreground != nil {
 		if d := dir(row.Foreground.Cwd); d != "" {
@@ -407,4 +435,36 @@ func (rexMuxer) CaptureScreen(ctx context.Context, q Query, id string) (string, 
 		return "", err
 	}
 	return text, nil
+}
+
+// CaptureScreenANSI implements ANSIScreenCapturer via rexHub's persistent
+// control WebSocket (`com.superlogical.terminal.format` with format="vt" when
+// ansi is true, or format="text" when false).
+func (rexMuxer) CaptureScreenANSI(ctx context.Context, q Query, id string, ansi bool) (string, bool, error) {
+	var text string
+	err := rexWithSocket(ctx, false, func(sock string) error {
+		var err error
+		if ansi {
+			text, err = rexHubFor(sock).CaptureScreenANSI(ctx, q, id)
+		} else {
+			text, err = rexHubFor(sock).CaptureScreen(ctx, q, id)
+		}
+		return err
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return text, ansi, nil
+}
+
+// SendInput implements InputSender by writing VT bytes / text directly to the
+// target block over rexHub's persistent control WebSocket
+// (`com.superlogical.terminal.write`), leaving zero dangling connections.
+func (rexMuxer) SendInput(ctx context.Context, q Query, id string, req InputRequest) error {
+	if err := ValidateInputRequest(req); err != nil {
+		return err
+	}
+	return rexWithSocket(ctx, false, func(sock string) error {
+		return rexHubFor(sock).SendInput(ctx, q, id, req)
+	})
 }

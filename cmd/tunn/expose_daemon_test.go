@@ -102,15 +102,25 @@ func TestExposeOnlyDaemonDoesNotForceEnableNode(t *testing.T) {
 		t.Fatalf("node started %d times on expose-only boot, want 0", n)
 	}
 
-	// Verify GET /v1/expose raw JSON NEVER leaks plaintext auth password.
-	resp, err := http.Get("http://" + panelAddr + "/v1/expose")
+	// Verify GET /v1/expose is forbidden over TCP panel (daemon.sock only).
+	tcpResp, err := http.Get("http://" + panelAddr + "/v1/expose")
 	if err != nil {
 		t.Fatalf("GET http://%s/v1/expose: %v", panelAddr, err)
+	}
+	_ = tcpResp.Body.Close()
+	if tcpResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("TCP GET /v1/expose status = %d, want 403", tcpResp.StatusCode)
+	}
+
+	// Verify GET /v1/expose raw JSON over daemon.sock NEVER leaks plaintext auth password.
+	resp, err := dc.httpClient(5 * time.Second).Get("http://daemon/v1/expose")
+	if err != nil {
+		t.Fatalf("Unix GET /v1/expose: %v", err)
 	}
 	rawBody, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /v1/expose status = %d, want 200 (body=%s)", resp.StatusCode, rawBody)
+		t.Fatalf("Unix GET /v1/expose status = %d, want 200 (body=%s)", resp.StatusCode, rawBody)
 	}
 	if strings.Contains(string(rawBody), "s3cr3t-pass") {
 		t.Fatalf("GET /v1/expose leaked plaintext auth password: %s", rawBody)

@@ -1439,7 +1439,7 @@ func TestStoppedDeviceStatusPreservesCachedRoomNodes(t *testing.T) {
 			fetchFn,
 			func() string { return "workstation-a" },
 		)
-		return d, d.buildMux()
+		return d, d.buildPanelMux()
 	}
 
 	getStatus := func(t *testing.T, h http.Handler) (statusReport, map[string]any) {

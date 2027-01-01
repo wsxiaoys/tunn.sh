@@ -535,8 +535,8 @@ func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 	return true
 }
 
-func requireUnixPost(w http.ResponseWriter, r *http.Request, scope string) bool {
-	if !requireMethod(w, r, http.MethodPost) {
+func requireUnixMethod(w http.ResponseWriter, r *http.Request, method, scope string) bool {
+	if !requireMethod(w, r, method) {
 		return false
 	}
 	if !isUnixSocketRequest(r.Context()) {
@@ -544,6 +544,10 @@ func requireUnixPost(w http.ResponseWriter, r *http.Request, scope string) bool 
 		return false
 	}
 	return true
+}
+
+func requireUnixPost(w http.ResponseWriter, r *http.Request, scope string) bool {
+	return requireUnixMethod(w, r, http.MethodPost, scope)
 }
 
 func (rt *upRuntime) deviceStatus(st node.DaemonStatus) deviceStatus {
