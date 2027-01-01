@@ -31,9 +31,55 @@ final class TunnManagedWKWebView: WKWebView {
 
 /// Owns one `WKWebView` and the Pigeon channels that drive it.
 final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowserViewOwner {
+  typealias FragmentReplacer = (
+    _ webView: WKWebView,
+    _ targetURL: String,
+    _ hash: String,
+    _ completion: @escaping (Bool) -> Void
+  ) -> Void
+
   static func defaultExternalUrlOpener(_ url: URL) {
     DispatchQueue.main.async {
       UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+  }
+
+  static func parseJavaScriptBoolResult(_ value: Any?) -> Bool {
+    guard let num = value as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() else {
+      return false
+    }
+    return num.boolValue
+  }
+
+  /// Replaces the live document's `#` fragment via `window.location.replace(hash)`
+  /// using `callAsyncJavaScript` argument passing (never string interpolation),
+  /// verifying that the live document still matches `targetUrl`'s origin,
+  /// pathname, and query before mutating its hash.
+  static func defaultFragmentReplacer(
+    webView: WKWebView,
+    targetURL: String,
+    hash: String,
+    completion: @escaping (Bool) -> Void
+  ) {
+    webView.callAsyncJavaScript(
+      replaceFragmentScript,
+      arguments: [
+        "targetUrl": targetURL,
+        "hash": hash,
+      ],
+      in: nil,
+      in: .page
+    ) { result in
+      let replaced: Bool
+      switch result {
+      case .success(let value):
+        replaced = parseJavaScriptBoolResult(value)
+      case .failure:
+        replaced = false
+      }
+      DispatchQueue.main.async {
+        completion(replaced)
+      }
     }
   }
 
@@ -43,7 +89,8 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     arguments: Any?,
     messenger: FlutterBinaryMessenger,
     dataStore defaultDataStore: WKWebsiteDataStore = .default(),
-    externalUrlOpener: @escaping (URL) -> Void = TunnBrowserPlatformView.defaultExternalUrlOpener
+    externalUrlOpener: @escaping (URL) -> Void = TunnBrowserPlatformView.defaultExternalUrlOpener,
+    fragmentReplacer: @escaping FragmentReplacer = TunnBrowserPlatformView.defaultFragmentReplacer
   ) {
     let params = arguments as? [String: Any] ?? [:]
     let rawTabId = params["tabId"] as? String
@@ -91,6 +138,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     dataStore = resolvedStore
     isProxyReady = resolvedProxyReady
     self.externalUrlOpener = externalUrlOpener
+    self.fragmentReplacer = fragmentReplacer
     tabId = stableTabId
     self.messenger = messenger
     self.viewId = viewId
@@ -164,10 +212,13 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       let liveURL = webView.url?.absoluteString
       let currentURL = (liveURL?.isEmpty == false ? liveURL : nil) ?? reusedLastURL
       lastRequestedURL = currentURL
+      var startedReusedFragmentSwitch = false
       if let initialUrl = initialUrl,
         let url = BrowserNavigationPolicy.validLoadUrl(initialUrl),
         BrowserNavigationPolicy.isSameDocumentFragmentChange(from: currentURL, to: initialUrl)
       {
+        startedReusedFragmentSwitch = true
+        reusedFragmentSwitch.beginSwitch(from: currentURL, to: initialUrl)
         let shouldCover = BrowserNavigationPolicy.shouldShowFragmentTransitionCover(
           isReused: true,
           isProxyReady: isProxyReady,
@@ -184,15 +235,22 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
             previousHash: BrowserNavigationPolicy.hashFragment(of: currentURL),
             expectedHash: BrowserNavigationPolicy.hashFragment(of: initialUrl)
           )
+        } else if reusedFragmentSwitch.isPending && !hasPendingReusedFragmentSwitchFallback {
+          scheduleReusedFragmentSwitchFallback()
         }
       }
       // Defer the initial navigation push to the next main-runloop turn:
       // Flutter posts the platform-view `create` reply to Dart before this call
       // stack unwinds, so `DispatchQueue.main.async` delivers the event after
       // `onPlatformViewCreated` binds the suffixed `TunnBrowserFlutterApi`
-      // channel.
-      DispatchQueue.main.async { [weak self] in
-        self?.emitNavigationState()
+      // channel. Skip this push when a reused same-document `#` fragment switch
+      // was started so Dart never receives the stale pre-switch URL and fires a
+      // duplicate `loadUrl` reload; `emitNavigationState()` will deliver the
+      // target URL once it settles.
+      if !startedReusedFragmentSwitch {
+        DispatchQueue.main.async { [weak self] in
+          self?.emitNavigationState()
+        }
       }
     case .recreateFromDead(let savedInteractionState, let savedLastURL):
       // The parked WebContent process died, so a reload is required. A snapshot
@@ -231,6 +289,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     let observationsToInvalidate = self.observations
     let scrollObservationToInvalidate = self.scrollObservation
     let coverFallbackToCancel = self.fragmentTransitionFallbackWorkItem
+    let switchFallbackToCancel = self.reusedFragmentSwitchFallbackWorkItem
     let coverViewToRemove = self.fragmentTransitionCoverView
     let pooledTabId = tabId
     let viewToRelease = webView
@@ -238,9 +297,11 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     let fallbackURL = lastRequestedURL
 
     coverFallbackToCancel?.cancel()
+    switchFallbackToCancel?.cancel()
 
     let finishCleanup = {
       coverFallbackToCancel?.cancel()
+      switchFallbackToCancel?.cancel()
       coverViewToRemove?.removeFromSuperview()
       // If a replacement platform view already took ownership of `webView` via
       // `detachForHandoff()`, channel teardown and KVO invalidation already ran
@@ -279,6 +340,19 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   /// transition cover so it can never get stuck if JS is busy or occluded.
   static let fragmentTransitionFallbackTimeoutMs = 220
 
+  static let replaceFragmentScript = """
+    const target = new URL(targetUrl);
+    if (
+      window.location.origin !== target.origin ||
+      window.location.pathname !== target.pathname ||
+      window.location.search !== target.search
+    ) {
+      return false;
+    }
+    window.location.replace(hash);
+    return true;
+    """
+
   private static let fragmentTransitionRevealScript = """
     return await new Promise((resolve) => {
       const waitForPaint = () => {
@@ -310,6 +384,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   let webView: WKWebView
   private(set) var fragmentTransitionCoverView: UIView?
   private var fragmentTransitionFallbackWorkItem: DispatchWorkItem?
+  private var reusedFragmentSwitchFallbackWorkItem: DispatchWorkItem?
   private var fragmentTransitionGeneration = 0
   private let messenger: FlutterBinaryMessenger
   private let viewId: Int64
@@ -347,6 +422,30 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   /// injectable in unit tests).
   let externalUrlOpener: (URL) -> Void
 
+  /// In-document `#` fragment replacement executor (`callAsyncJavaScript` in
+  /// production, injectable in unit tests).
+  let fragmentReplacer: FragmentReplacer
+
+  /// Target URL of an in-flight JS `window.location.replace(hash)` call, used
+  /// to deduplicate redundant `loadUrl` calls before `webView.url` catches up.
+  var pendingFragmentTargetURL: String?
+
+  /// Suppresses stale pre-switch `emitNavigationState()` calls during `.reused`
+  /// same-document `#` fragment switches until the target URL settles.
+  var reusedFragmentSwitch = BrowserReusedFragmentSwitchState()
+
+  /// Bumped whenever a fragment replacement is started, superseded, or
+  /// cancelled so stale JS completion callbacks never trigger fallback loads.
+  var fragmentNavigationGeneration = 0
+
+  /// True between `didStartProvisionalNavigation` and `didCommit`/`didFinish`/
+  /// `didFail*` for a full document navigation.
+  var hasProvisionalNavigation = false
+
+  /// True when the most recent main-frame load failed (excluding cancelled
+  /// loads), ensuring Retry `loadUrl` always issues a full `URLRequest`.
+  var mainFrameLoadFailed = false
+
   private var observations: [NSKeyValueObservation] = []
 
   /// The last URL this view was asked to load. A provisional failure frequently
@@ -371,6 +470,10 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
 
   var hasPendingFragmentTransitionFallback: Bool {
     fragmentTransitionFallbackWorkItem != nil
+  }
+
+  var hasPendingReusedFragmentSwitchFallback: Bool {
+    reusedFragmentSwitchFallbackWorkItem != nil
   }
 
   func view() -> UIView { containerView }
@@ -428,6 +531,9 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       return
     }
     dismissFragmentTransitionCover()
+    if !lifetime.handedOff && !lifetime.isReleased {
+      settleReusedFragmentSwitchIfPending()
+    }
   }
 
   func dismissFragmentTransitionCover() {
@@ -436,6 +542,45 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     fragmentTransitionFallbackWorkItem = nil
     fragmentTransitionCoverView?.removeFromSuperview()
     fragmentTransitionCoverView = nil
+  }
+
+  private func scheduleReusedFragmentSwitchFallback() {
+    cancelReusedFragmentSwitchFallback()
+    let generation = fragmentNavigationGeneration
+    let fallback = DispatchWorkItem { [weak self] in
+      guard let self = self,
+        !self.lifetime.handedOff,
+        !self.lifetime.isReleased,
+        self.fragmentNavigationGeneration == generation
+      else {
+        return
+      }
+      self.settleReusedFragmentSwitchIfPending()
+    }
+    reusedFragmentSwitchFallbackWorkItem = fallback
+    DispatchQueue.main.asyncAfter(
+      deadline: .now() + .milliseconds(Self.fragmentTransitionFallbackTimeoutMs),
+      execute: fallback
+    )
+  }
+
+  private func cancelReusedFragmentSwitchFallback() {
+    reusedFragmentSwitchFallbackWorkItem?.cancel()
+    reusedFragmentSwitchFallbackWorkItem = nil
+  }
+
+  func resetReusedFragmentSwitch() {
+    reusedFragmentSwitch.reset()
+    cancelReusedFragmentSwitchFallback()
+  }
+
+  private func settleReusedFragmentSwitchIfPending() {
+    cancelReusedFragmentSwitchFallback()
+    guard reusedFragmentSwitch.isPending else {
+      return
+    }
+    reusedFragmentSwitch.reset()
+    emitNavigationState()
   }
 
   /// Marks this platform view as explicitly released so `deinit` performs full
@@ -458,6 +603,11 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     }
     lifetime.handedOff = true
     dismissFragmentTransitionCover()
+    hasProvisionalNavigation = false
+    mainFrameLoadFailed = false
+    pendingFragmentTargetURL = nil
+    resetReusedFragmentSwitch()
+    fragmentNavigationGeneration += 1
     pendingLoadURL = nil
     pendingInteractionState = nil
     navigationGeneration += 1
@@ -518,7 +668,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       pendingInteractionState = nil
       if isProxyReady {
         pendingLoadURL = nil
-        webView.load(URLRequest(url: url))
+        executeAllowedInWebViewLoad(url, urlString: urlString)
       } else {
         pendingLoadURL = url
       }
@@ -530,13 +680,107 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     return decision
   }
 
+  @discardableResult
+  private func executeAllowedInWebViewLoad(
+    _ url: URL,
+    urlString: String
+  ) -> BrowserLoadUrlAction {
+    let action = BrowserNavigationPolicy.classifyLoadUrl(
+      targetURL: urlString,
+      committedURL: webView.url?.absoluteString,
+      pendingFragmentTargetURL: pendingFragmentTargetURL,
+      hasProvisionalNavigation: hasProvisionalNavigation,
+      hasLoadError: mainFrameLoadFailed
+    )
+    switch action {
+    case .noop:
+      if pendingFragmentTargetURL == nil && !reusedFragmentSwitch.isPending {
+        emitNavigationState()
+      }
+    case .replaceFragment(let hash):
+      mainFrameLoadFailed = false
+      pendingFragmentTargetURL = urlString
+      let previousURL = webView.url?.absoluteString
+      if reusedFragmentSwitch.isPending {
+        reusedFragmentSwitch.updateTarget(urlString)
+      }
+      fragmentNavigationGeneration += 1
+      let generation = fragmentNavigationGeneration
+      if reusedFragmentSwitch.isPending && fragmentTransitionCoverView == nil {
+        scheduleReusedFragmentSwitchFallback()
+      }
+      fragmentReplacer(webView, urlString, hash) { [weak self] replacedInDocument in
+        self?.handleFragmentReplacementCompletion(
+          replacedInDocument: replacedInDocument,
+          generation: generation,
+          previousURL: previousURL,
+          fallbackURL: url,
+          urlString: urlString
+        )
+      }
+    case .loadRequest:
+      mainFrameLoadFailed = false
+      pendingFragmentTargetURL = nil
+      fragmentNavigationGeneration += 1
+      if let awaiting = reusedFragmentSwitch.targetURL,
+        !BrowserNavigationPolicy.isSameNormalizedURL(awaiting, urlString)
+      {
+        resetReusedFragmentSwitch()
+      } else if reusedFragmentSwitch.isPending && fragmentTransitionCoverView == nil {
+        scheduleReusedFragmentSwitchFallback()
+      }
+      webView.load(URLRequest(url: url))
+    }
+    return action
+  }
+
+  private func handleFragmentReplacementCompletion(
+    replacedInDocument: Bool,
+    generation: Int,
+    previousURL: String?,
+    fallbackURL: URL,
+    urlString: String
+  ) {
+    guard !lifetime.handedOff,
+      !lifetime.isReleased,
+      fragmentNavigationGeneration == generation
+    else {
+      return
+    }
+    if pendingFragmentTargetURL == urlString {
+      pendingFragmentTargetURL = nil
+    }
+    if replacedInDocument {
+      let liveURL = webView.url?.absoluteString
+      let staleURL = reusedFragmentSwitch.staleURL ?? previousURL
+      let hasSettled: Bool
+      if let live = liveURL, !live.isEmpty {
+        let matchesTarget = BrowserNavigationPolicy.isSameNormalizedURL(live, urlString)
+        let movedPastStale =
+          staleURL.map { !BrowserNavigationPolicy.isSameNormalizedURL(live, $0) }
+          ?? reusedFragmentSwitch.isPending
+        hasSettled = matchesTarget || movedPastStale
+      } else {
+        hasSettled = false
+      }
+      if hasSettled {
+        resetReusedFragmentSwitch()
+        emitNavigationState()
+      }
+    } else if isProxyReady {
+      webView.load(URLRequest(url: fallbackURL))
+    } else {
+      pendingLoadURL = fallbackURL
+    }
+  }
+
   /// Flushes any URL or restored session state queued while `!isProxyReady`.
   func flushPendingLoadIfReady() {
     guard isProxyReady else { return }
     if let queuedURL = pendingLoadURL {
       pendingLoadURL = nil
       pendingInteractionState = nil
-      webView.load(URLRequest(url: queuedURL))
+      executeAllowedInWebViewLoad(queuedURL, urlString: queuedURL.absoluteString)
     } else if let queuedState = pendingInteractionState {
       pendingInteractionState = nil
       webView.interactionState = queuedState
@@ -546,7 +790,20 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   /// Coalesces every navigation-relevant `WKWebView` property into one
   /// `onNavigationState` event; the Dart controller keeps only the latest.
   private func observeNavigation() {
-    observe(\.url)
+    observations.append(
+      webView.observe(\.url, options: [.new]) { [weak self] _, _ in
+        guard let self = self else { return }
+        if let pending = self.pendingFragmentTargetURL,
+          BrowserNavigationPolicy.isSameNormalizedURL(
+            self.webView.url?.absoluteString,
+            pending
+          )
+        {
+          self.pendingFragmentTargetURL = nil
+        }
+        self.emitNavigationState()
+      }
+    )
     observe(\.title)
     observe(\.estimatedProgress)
     observe(\.canGoBack)
@@ -590,6 +847,10 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   /// `lastRequestedURL` when `webView.url == nil` (e.g. after an initial
   /// provisional load failure).
   func requestReload() {
+    hasProvisionalNavigation = false
+    pendingFragmentTargetURL = nil
+    resetReusedFragmentSwitch()
+    fragmentNavigationGeneration += 1
     terminationReloadGuard.reset()
     guard isProxyReady else {
       if let url = webView.url ?? BrowserNavigationPolicy.validLoadUrl(lastRequestedURL),
@@ -617,9 +878,14 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   }
 
   func emitNavigationState() {
+    let liveURL = webView.url?.absoluteString
+    if reusedFragmentSwitch.shouldSuppressNavigationEmit(liveURL: liveURL) {
+      return
+    }
+    cancelReusedFragmentSwitchFallback()
     let api = flutterApi
     let state = BridgeBrowserNavigationState(
-      url: webView.url?.absoluteString ?? "",
+      url: liveURL ?? "",
       title: webView.title ?? "",
       canGoBack: webView.canGoBack,
       canGoForward: webView.canGoForward,

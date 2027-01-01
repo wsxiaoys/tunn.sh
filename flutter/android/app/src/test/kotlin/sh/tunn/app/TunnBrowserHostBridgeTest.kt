@@ -26,6 +26,7 @@ class TunnBrowserHostBridgeTest {
         override val isLoadingPage: Boolean = false
         override val currentProgress: Double = 1.0
         var reloadRequests: Int = 0
+        var historyNavigations: Int = 0
         val requestedUrls = mutableListOf<String>()
         val updatedProxies = mutableListOf<BridgeBrowserProxyConfig>()
         var nextProxyError: Throwable? = null
@@ -33,6 +34,10 @@ class TunnBrowserHostBridgeTest {
 
         override fun requestLoadUrl(url: String) {
             requestedUrls.add(url)
+        }
+
+        override fun onHistoryNavigation() {
+            historyNavigations += 1
         }
 
         override fun requestReload() {
@@ -300,5 +305,33 @@ class TunnBrowserHostBridgeTest {
             steps,
         )
         verify(wv, times(1)).clearCache(true)
+    }
+
+    @Test
+    fun goBackAndGoForwardNotifyTargetHistoryNavigationWhenPossible() {
+        val wv = mock(WebView::class.java)
+        org.mockito.Mockito.`when`(wv.canGoBack()).thenReturn(true)
+        org.mockito.Mockito.`when`(wv.canGoForward()).thenReturn(false)
+        val target = FakeBridgeTarget(currentWebView = wv)
+        val bridge = TunnBrowserHostBridge(
+            messenger = mock(BinaryMessenger::class.java),
+            viewId = 6,
+            mainHandler = mock(Handler::class.java),
+            target = target,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        bridge.goBack()
+        assertEquals(1, target.historyNavigations)
+        verify(wv, times(1)).goBack()
+
+        bridge.goForward()
+        assertEquals(1, target.historyNavigations)
+        verify(wv, never()).goForward()
+
+        org.mockito.Mockito.`when`(wv.canGoForward()).thenReturn(true)
+        bridge.goForward()
+        assertEquals(2, target.historyNavigations)
+        verify(wv, times(1)).goForward()
     }
 }

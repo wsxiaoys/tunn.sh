@@ -27,6 +27,72 @@ enum BrowserSchemeDecision: Equatable {
   case block
 }
 
+/// Pure execution decision for an allowed in-WebView `loadUrl` request against
+/// the live WebView's committed/in-flight navigation state.
+enum BrowserLoadUrlAction: Equatable {
+  /// Target URL is already committed (or already in flight as a same-document
+  /// fragment switch); skip loading so WebKit never forces a full HTTP reload.
+  case noop
+  /// Target URL differs from the currently committed `http`/`https` document
+  /// only in its non-empty `#` fragment; update the fragment in-document via
+  /// `window.location.replace(hash)` (zero reload, no history entry).
+  case replaceFragment(hash: String)
+  /// Perform a standard full navigation (`webView.load(URLRequest)`).
+  case loadRequest
+}
+
+/// Tracks an active `.reused` same-document `#` fragment switch on iOS so stale
+/// pre-switch navigation states (e.g. Pane A) are suppressed until the WebView
+/// leaves `staleURL` (settling onto `targetURL`, an SPA-normalized/redirected
+/// fragment, or another document) or the switch is superseded/cancelled/settled.
+///
+/// Mirrors Android's `TunnBrowserReusedInitCoordinator` stale-navigation
+/// suppression guarantee.
+struct BrowserReusedFragmentSwitchState: Equatable {
+  private(set) var staleURL: String?
+  private(set) var targetURL: String?
+
+  var isPending: Bool { targetURL != nil }
+
+  mutating func beginSwitch(from staleURL: String?, to targetURL: String) {
+    self.staleURL = (staleURL?.isEmpty == false) ? staleURL : nil
+    self.targetURL = targetURL
+  }
+
+  mutating func updateTarget(_ targetURL: String) {
+    guard isPending else { return }
+    self.targetURL = targetURL
+  }
+
+  mutating func reset() {
+    staleURL = nil
+    targetURL = nil
+  }
+
+  /// Returns `true` when emitting `liveURL` should be suppressed because the
+  /// WebView is still empty or on the pre-switch `staleURL` (unless `targetURL`
+  /// itself now matches `liveURL`, e.g. rapid `A -> B -> A`). Any other
+  /// non-empty `liveURL` — including `targetURL`, an SPA-normalized/redirected
+  /// hash, or a different document — clears pending state and emits immediately.
+  mutating func shouldSuppressNavigationEmit(liveURL: String?) -> Bool {
+    guard let target = targetURL else {
+      return false
+    }
+    guard let live = liveURL, !live.isEmpty else {
+      return true
+    }
+    if BrowserNavigationPolicy.isSameNormalizedURL(live, target) {
+      reset()
+      return false
+    }
+    if let stale = staleURL, BrowserNavigationPolicy.isSameNormalizedURL(live, stale) {
+      return true
+    }
+    reset()
+    return false
+  }
+}
+
 /// Pure navigation policy for deciding how the in-app browser handles URL schemes.
 enum BrowserNavigationPolicy {
   /// Schemes rendered inside the WebView itself.
@@ -92,12 +158,83 @@ enum BrowserNavigationPolicy {
   }
 
   /// Returns `true` iff both URLs are valid `http`/`https` URLs with identical
+  /// origin (scheme, host, effective port, user/password), normalized path, and
+  /// query (ignoring `#` fragments).
+  static func isSameDocumentBase(_ lhs: String?, _ rhs: String?) -> Bool {
+    sameDocumentComponents(from: lhs, to: rhs) != nil
+  }
+
+  /// Returns `true` iff both URLs are valid `http`/`https` URLs with identical
+  /// origin, normalized path, query, and `#` fragment.
+  static func isSameNormalizedURL(_ lhs: String?, _ rhs: String?) -> Bool {
+    guard let pair = sameDocumentComponents(from: lhs, to: rhs) else {
+      return false
+    }
+    return pair.current.percentEncodedFragment == pair.target.percentEncodedFragment
+  }
+
+  /// Returns `true` iff both URLs are valid `http`/`https` URLs with identical
   /// origin (scheme, host, effective port, user/password), path, and query, AND
   /// `targetURL` has a non-empty `#` fragment that differs from `currentURL`'s
   /// fragment.
   ///
   /// Matches Android's `TunnBrowserPolicies.isSameDocumentFragmentChange`.
   static func isSameDocumentFragmentChange(from currentURL: String?, to targetURL: String?) -> Bool {
+    guard let pair = sameDocumentComponents(from: currentURL, to: targetURL) else {
+      return false
+    }
+    guard let targetFragment = pair.target.percentEncodedFragment, !targetFragment.isEmpty else {
+      return false
+    }
+    return pair.current.percentEncodedFragment != targetFragment
+  }
+
+  /// Classifies an allowed in-WebView `loadUrl` request against the live
+  /// WebView's committed/in-flight URL state:
+  /// - `.noop`: `targetURL` is already committed (or already in flight as a
+  ///   same-document fragment switch) with no error or provisional full load.
+  /// - `.replaceFragment(hash:)`: `targetURL` differs only in a non-empty `#`
+  ///   fragment from the live committed `http`/`https` document.
+  /// - `.loadRequest`: full navigation required (different origin/path/query,
+  ///   uncommitted view, active load error, or provisional full navigation).
+  static func classifyLoadUrl(
+    targetURL: String,
+    committedURL: String?,
+    pendingFragmentTargetURL: String? = nil,
+    hasProvisionalNavigation: Bool = false,
+    hasLoadError: Bool = false
+  ) -> BrowserLoadUrlAction {
+    if hasLoadError || hasProvisionalNavigation {
+      return .loadRequest
+    }
+    guard let committed = committedURL, !committed.isEmpty else {
+      return .loadRequest
+    }
+    let effectiveCurrentURL: String
+    if let pending = pendingFragmentTargetURL, !pending.isEmpty {
+      effectiveCurrentURL = pending
+    } else {
+      effectiveCurrentURL = committed
+    }
+    if isSameNormalizedURL(effectiveCurrentURL, targetURL) {
+      return .noop
+    }
+    if isSameDocumentBase(committed, targetURL)
+      && (isSameDocumentFragmentChange(from: committed, to: targetURL)
+        || isSameDocumentFragmentChange(from: effectiveCurrentURL, to: targetURL))
+    {
+      let hash = hashFragment(of: targetURL)
+      if !hash.isEmpty {
+        return .replaceFragment(hash: hash)
+      }
+    }
+    return .loadRequest
+  }
+
+  private static func sameDocumentComponents(
+    from currentURL: String?,
+    to targetURL: String?
+  ) -> (current: URLComponents, target: URLComponents)? {
     guard let currentRaw = currentURL,
       let targetRaw = targetURL,
       let currentParsed = validLoadUrl(currentRaw),
@@ -105,38 +242,37 @@ enum BrowserNavigationPolicy {
       let current = URLComponents(url: currentParsed, resolvingAgainstBaseURL: false),
       let target = URLComponents(url: targetParsed, resolvingAgainstBaseURL: false)
     else {
-      return false
+      return nil
     }
     guard let currentScheme = current.scheme?.lowercased(),
       let targetScheme = target.scheme?.lowercased(),
       currentScheme == targetScheme,
       currentScheme == "http" || currentScheme == "https"
     else {
-      return false
+      return nil
     }
     guard let currentHost = current.host?.lowercased(),
       let targetHost = target.host?.lowercased(),
       !currentHost.isEmpty,
       currentHost == targetHost
     else {
-      return false
+      return nil
     }
     guard effectivePort(for: current.port, scheme: currentScheme)
       == effectivePort(for: target.port, scheme: targetScheme)
     else {
-      return false
+      return nil
     }
+    let currentPath = current.percentEncodedPath.isEmpty ? "/" : current.percentEncodedPath
+    let targetPath = target.percentEncodedPath.isEmpty ? "/" : target.percentEncodedPath
     guard current.percentEncodedUser == target.percentEncodedUser,
       current.percentEncodedPassword == target.percentEncodedPassword,
-      current.percentEncodedPath == target.percentEncodedPath,
+      currentPath == targetPath,
       current.percentEncodedQuery == target.percentEncodedQuery
     else {
-      return false
+      return nil
     }
-    guard let targetFragment = target.percentEncodedFragment, !targetFragment.isEmpty else {
-      return false
-    }
-    return current.percentEncodedFragment != targetFragment
+    return (current, target)
   }
 
   /// Extracts the `#`-prefixed percent-encoded fragment from `urlString`, or

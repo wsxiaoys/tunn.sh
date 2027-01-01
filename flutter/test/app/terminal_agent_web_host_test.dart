@@ -551,7 +551,7 @@ void main() {
     );
 
     testWidgets(
-      're-acquiring a parked node WebView syncs hash URL only when parked URL differs from requested URL',
+      're-acquiring a parked node WebView suppresses duplicate loadUrl on stale same-document fragment while preserving genuine recovery',
       (tester) async {
         final workspace = BrowserWorkspaceController(
           startProxy: () async =>
@@ -560,9 +560,17 @@ void main() {
         addTearDown(workspace.dispose);
         await workspace.ensureProxy();
 
-        late _SpyNativeBrowserController controller1;
+        const pane1Url =
+            'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark';
         const pane2Url =
             'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=light';
+        const pane3Url =
+            'http://workstation-a.tunn:7318/?embed=1#/pane/pane-3?theme=light';
+
+        // 1. Mounted with initialUrl == pane2Url: a stale pre-switch
+        // same-document `#` fragment (pane-1) arriving before native fragment
+        // sync completes must NOT trigger a duplicate loadUrl(pane2Url).
+        late _SpyNativeBrowserController controller1;
         await tester.pumpWidget(
           _wrapHost(
             TerminalAgentWebHost(
@@ -577,11 +585,8 @@ void main() {
         );
         await tester.pump();
 
-        // Simulate native TunnBrowserViewPool reusing a parked view that was
-        // left on pane-1 (dark) -> host immediately navigates to pane-2 (light).
         controller1.navigation.value = const BrowserNavigationState(
-          url:
-              'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark',
+          url: pane1Url,
           title: 'tunn-sh-chat',
           canGoBack: false,
           canGoForward: false,
@@ -589,9 +594,23 @@ void main() {
           progress: 1.0,
         );
         await tester.pump();
-        expect(controller1.loadedUrls, [pane2Url]);
+        expect(controller1.loadedUrls, isEmpty);
 
-        // Re-mount when parked view is ALREADY on the requested URL -> 0 extra loadUrl.
+        // Once native settles onto pane-2, still 0 duplicate loadUrl calls.
+        controller1.navigation.value = const BrowserNavigationState(
+          url: pane2Url,
+          title: 'tunn-sh-chat',
+          canGoBack: false,
+          canGoForward: false,
+          isLoading: false,
+          progress: 1.0,
+        );
+        await tester.pump();
+        expect(controller1.loadedUrls, isEmpty);
+
+        // 2. If widget.request.url changes AFTER mount before native attach
+        // (_mountedInitialUrl != widget.request.url), genuine stale-URL
+        // recovery still fires loadUrl(pane3Url).
         await tester.pumpWidget(const SizedBox.shrink());
         late _SpyNativeBrowserController controller2;
         await tester.pumpWidget(
@@ -607,6 +626,18 @@ void main() {
           ),
         );
         await tester.pump();
+        // Update request before controller2 is attached (viewId == null).
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: workspace,
+              request: _makeRequest(url: pane3Url, tabId: 'pane-3'),
+              createController: () => controller2,
+            ),
+          ),
+        );
+        await tester.pump();
+        controller2.loadedUrls.clear();
         controller2.navigation.value = const BrowserNavigationState(
           url: pane2Url,
           title: 'tunn-sh-chat',
@@ -616,7 +647,62 @@ void main() {
           progress: 1.0,
         );
         await tester.pump();
-        expect(controller2.loadedUrls, isEmpty);
+        expect(controller2.loadedUrls, [pane3Url]);
+
+        // 3. If the reused view was on a different origin/path/query, genuine
+        // recovery still fires loadUrl(pane2Url).
+        await tester.pumpWidget(const SizedBox.shrink());
+        late _SpyNativeBrowserController controller3;
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: workspace,
+              request: _makeRequest(url: pane2Url, tabId: 'pane-2'),
+              createController: () {
+                controller3 = _SpyNativeBrowserController();
+                return controller3;
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+        controller3.navigation.value = const BrowserNavigationState(
+          url: 'http://workstation-a.tunn:7318/other?embed=1#/pane/pane-1',
+          title: 'other',
+          canGoBack: false,
+          canGoForward: false,
+          isLoading: false,
+          progress: 1.0,
+        );
+        await tester.pump();
+        expect(controller3.loadedUrls, [pane2Url]);
+
+        // 4. Re-mount when parked view is ALREADY on the requested URL -> 0 extra loadUrl.
+        await tester.pumpWidget(const SizedBox.shrink());
+        late _SpyNativeBrowserController controller4;
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: workspace,
+              request: _makeRequest(url: pane2Url, tabId: 'pane-2'),
+              createController: () {
+                controller4 = _SpyNativeBrowserController();
+                return controller4;
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+        controller4.navigation.value = const BrowserNavigationState(
+          url: pane2Url,
+          title: 'tunn-sh-chat',
+          canGoBack: false,
+          canGoForward: false,
+          isLoading: false,
+          progress: 1.0,
+        );
+        await tester.pump();
+        expect(controller4.loadedUrls, isEmpty);
       },
     );
 

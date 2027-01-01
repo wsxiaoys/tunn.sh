@@ -77,6 +77,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   StreamSubscription<String>? _openNewTabSub;
   late String _tabId;
   late String _initialUrlForMount;
+  String? _mountedInitialUrl;
   bool _viewMounted = false;
   bool _syncedInitialNavigation = false;
   String? _appliedProxyHost;
@@ -213,6 +214,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       _controller = _newController();
       _tabId = nextTabId;
       _initialUrlForMount = widget.request.url;
+      _mountedInitialUrl = null;
       _viewMounted = false;
       _syncedInitialNavigation = false;
       _appliedProxyHost = null;
@@ -289,12 +291,63 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
     if (nav == null || nav.url.isEmpty || nav.url == 'about:blank') {
       return;
     }
-    _syncedInitialNavigation = true;
     final targetUrl = widget.request.url;
-    if (nav.url != targetUrl) {
-      _controller.clearError();
-      unawaited(_controller.loadUrl(targetUrl).catchError((Object _) {}));
+    if (nav.url == targetUrl) {
+      _syncedInitialNavigation = true;
+      return;
     }
+    // When the platform view was created with `initialUrl == targetUrl` and
+    // reports a stale pre-switch URL on the same document base (same origin,
+    // path, and query, differing only in its `#` fragment), native `.reused`
+    // init is already switching to `targetUrl` in-document; skip firing a
+    // redundant `loadUrl(targetUrl)` that could race with or reload the view.
+    // Keep genuine stale-URL recovery intact when `widget.request.url` changed
+    // after mount before attach (`_mountedInitialUrl != targetUrl`) or when the
+    // reused view was on a different origin/path/query.
+    if (_mountedInitialUrl == targetUrl &&
+        _isSameDocumentFragmentChange(from: nav.url, to: targetUrl)) {
+      return;
+    }
+    _syncedInitialNavigation = true;
+    _controller.clearError();
+    unawaited(_controller.loadUrl(targetUrl).catchError((Object _) {}));
+  }
+
+  static bool _isSameDocumentFragmentChange({
+    required String from,
+    required String to,
+  }) {
+    final current = Uri.tryParse(from);
+    final target = Uri.tryParse(to);
+    if (current == null || target == null) {
+      return false;
+    }
+    final currentScheme = current.scheme.toLowerCase();
+    final targetScheme = target.scheme.toLowerCase();
+    if (currentScheme != targetScheme ||
+        (currentScheme != 'http' && currentScheme != 'https')) {
+      return false;
+    }
+    final currentHost = current.host.toLowerCase();
+    final targetHost = target.host.toLowerCase();
+    if (currentHost.isEmpty || currentHost != targetHost) {
+      return false;
+    }
+    if (current.port != target.port || current.userInfo != target.userInfo) {
+      return false;
+    }
+    final currentPath = current.path.isEmpty ? '/' : current.path;
+    final targetPath = target.path.isEmpty ? '/' : target.path;
+    if (currentPath != targetPath) {
+      return false;
+    }
+    if (current.hasQuery != target.hasQuery || current.query != target.query) {
+      return false;
+    }
+    if (!target.hasFragment || target.fragment.isEmpty) {
+      return false;
+    }
+    return current.fragment != target.fragment;
   }
 
   void _handleProxyStateChanged() {
@@ -324,6 +377,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       if (_viewMounted) {
         _parkActivePoolView(widget.browserWorkspace);
       }
+      _mountedInitialUrl = null;
       _viewMounted = false;
       _syncedInitialNavigation = false;
       _appliedProxyHost = null;
@@ -448,6 +502,9 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
     final bypassSocks = workspace.isSystemVpnActive;
     final proxyHost = bypassSocks ? '' : endpoint.host;
     final proxyPort = bypassSocks ? 0 : endpoint.port;
+    if (!_viewMounted) {
+      _mountedInitialUrl = _initialUrlForMount;
+    }
     _viewMounted = true;
     _appliedProxyHost ??= proxyHost;
     _appliedProxyPort ??= proxyPort;

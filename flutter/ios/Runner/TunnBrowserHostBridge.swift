@@ -115,10 +115,16 @@ extension TunnBrowserPlatformView {
   }
 
   func goBack() {
+    pendingFragmentTargetURL = nil
+    resetReusedFragmentSwitch()
+    fragmentNavigationGeneration += 1
     webView.goBack()
   }
 
   func goForward() {
+    pendingFragmentTargetURL = nil
+    resetReusedFragmentSwitch()
+    fragmentNavigationGeneration += 1
     webView.goForward()
   }
 
@@ -127,6 +133,10 @@ extension TunnBrowserPlatformView {
   }
 
   func stopLoading() {
+    hasProvisionalNavigation = false
+    pendingFragmentTargetURL = nil
+    resetReusedFragmentSwitch()
+    fragmentNavigationGeneration += 1
     webView.scrollView.refreshControl?.endRefreshing()
     webView.stopLoading()
   }

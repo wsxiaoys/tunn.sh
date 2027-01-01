@@ -28,6 +28,7 @@ internal interface TunnBrowserBridgeTarget {
     val currentProgress: Double
 
     fun requestLoadUrl(url: String)
+    fun onHistoryNavigation()
     fun requestReload()
     fun stopRefreshing()
     fun applyPageZoom(zoom: Double)
@@ -161,13 +162,19 @@ internal class TunnBrowserHostBridge(
     override fun goBack() {
         if (target.isDisposed) return
         val wv = target.currentWebView
-        if (wv.canGoBack()) wv.goBack()
+        if (wv.canGoBack()) {
+            target.onHistoryNavigation()
+            wv.goBack()
+        }
     }
 
     override fun goForward() {
         if (target.isDisposed) return
         val wv = target.currentWebView
-        if (wv.canGoForward()) wv.goForward()
+        if (wv.canGoForward()) {
+            target.onHistoryNavigation()
+            wv.goForward()
+        }
     }
 
     override fun reload() {

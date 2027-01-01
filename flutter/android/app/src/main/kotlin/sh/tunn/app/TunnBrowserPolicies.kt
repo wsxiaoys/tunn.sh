@@ -11,6 +11,12 @@ internal enum class BrowserSchemeDecision {
     BLOCK,
 }
 
+internal sealed class BrowserLoadUrlAction {
+    object Noop : BrowserLoadUrlAction()
+    data class ReplaceFragment(val hash: String) : BrowserLoadUrlAction()
+    object LoadRequest : BrowserLoadUrlAction()
+}
+
 internal enum class PooledReuse {
     REUSE_AS_IS,
     REUSE_AND_LOAD,
@@ -242,6 +248,23 @@ internal object TunnBrowserPolicies {
 
     /**
      * Returns `true` iff both URLs are valid `http`/`https` URLs with identical
+     * origin (scheme, host, effective port, userInfo), normalized path, and
+     * query (ignoring `#` fragments).
+     */
+    fun isSameDocumentBase(lhs: String?, rhs: String?): Boolean =
+        sameDocumentUris(lhs, rhs) != null
+
+    /**
+     * Returns `true` iff both URLs are valid `http`/`https` URLs with identical
+     * origin, normalized path, query, and `#` fragment.
+     */
+    fun isSameNormalizedUrl(lhs: String?, rhs: String?): Boolean {
+        val (current, target) = sameDocumentUris(lhs, rhs) ?: return false
+        return current.rawFragment == target.rawFragment
+    }
+
+    /**
+     * Returns `true` iff both URLs are valid `http`/`https` URLs with identical
      * origin (scheme, host, effective port, userInfo), path, and query, AND
      * [targetUrl] has a non-empty `#` fragment that differs from [currentUrl]'s
      * fragment.
@@ -249,27 +272,75 @@ internal object TunnBrowserPolicies {
      * Matches iOS `BrowserNavigationPolicy.isSameDocumentFragmentChange`.
      */
     fun isSameDocumentFragmentChange(currentUrl: String?, targetUrl: String?): Boolean {
-        if (currentUrl.isNullOrEmpty() || targetUrl.isNullOrEmpty()) return false
-        if (!isValidLoadUrl(currentUrl) || !isValidLoadUrl(targetUrl)) return false
-        val current = runCatching { URI(currentUrl) }.getOrNull() ?: return false
-        val target = runCatching { URI(targetUrl) }.getOrNull() ?: return false
-        if (current.isOpaque || target.isOpaque) return false
-        val currentScheme = current.scheme?.lowercase(Locale.ROOT) ?: return false
-        val targetScheme = target.scheme?.lowercase(Locale.ROOT) ?: return false
-        if (currentScheme != targetScheme) return false
-        if (currentScheme != "http" && currentScheme != "https") return false
-        val currentHost = current.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return false
-        val targetHost = target.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return false
-        if (currentHost != targetHost) return false
-        if (effectivePort(current.port, currentScheme) != effectivePort(target.port, targetScheme)) {
-            return false
-        }
-        if (current.rawUserInfo != target.rawUserInfo) return false
-        if (current.rawPath != target.rawPath) return false
-        if (current.rawQuery != target.rawQuery) return false
+        val (current, target) = sameDocumentUris(currentUrl, targetUrl) ?: return false
         val targetFragment = target.rawFragment
         if (targetFragment.isNullOrEmpty()) return false
         return current.rawFragment != targetFragment
+    }
+
+    /**
+     * Classifies an allowed in-WebView `loadUrl` request against the live
+     * WebView's committed/in-flight URL state, mirroring iOS
+     * `BrowserNavigationPolicy.classifyLoadUrl`:
+     * - [BrowserLoadUrlAction.Noop]: [targetUrl] is already committed (or
+     *   already in flight as a same-document fragment switch) with no error or
+     *   in-flight full navigation.
+     * - [BrowserLoadUrlAction.ReplaceFragment]: [targetUrl] differs only in a
+     *   non-empty `#` fragment from the live committed `http`/`https` document.
+     * - [BrowserLoadUrlAction.LoadRequest]: full navigation required.
+     */
+    fun classifyLoadUrl(
+        targetUrl: String,
+        committedUrl: String?,
+        pendingFragmentTargetUrl: String? = null,
+        hasInFlightNavigation: Boolean = false,
+        hasLoadError: Boolean = false,
+    ): BrowserLoadUrlAction {
+        if (hasLoadError || hasInFlightNavigation) {
+            return BrowserLoadUrlAction.LoadRequest
+        }
+        if (committedUrl.isNullOrEmpty()) {
+            return BrowserLoadUrlAction.LoadRequest
+        }
+        val effectiveCurrentUrl =
+            pendingFragmentTargetUrl?.takeIf { it.isNotEmpty() } ?: committedUrl
+        if (isSameNormalizedUrl(effectiveCurrentUrl, targetUrl)) {
+            return BrowserLoadUrlAction.Noop
+        }
+        if (isSameDocumentBase(committedUrl, targetUrl) &&
+            (isSameDocumentFragmentChange(committedUrl, targetUrl) ||
+                isSameDocumentFragmentChange(effectiveCurrentUrl, targetUrl))
+        ) {
+            val hash = hashFragment(targetUrl)
+            if (hash.isNotEmpty()) {
+                return BrowserLoadUrlAction.ReplaceFragment(hash)
+            }
+        }
+        return BrowserLoadUrlAction.LoadRequest
+    }
+
+    private fun sameDocumentUris(currentUrl: String?, targetUrl: String?): Pair<URI, URI>? {
+        if (currentUrl.isNullOrEmpty() || targetUrl.isNullOrEmpty()) return null
+        if (!isValidLoadUrl(currentUrl) || !isValidLoadUrl(targetUrl)) return null
+        val current = runCatching { URI(currentUrl) }.getOrNull() ?: return null
+        val target = runCatching { URI(targetUrl) }.getOrNull() ?: return null
+        if (current.isOpaque || target.isOpaque) return null
+        val currentScheme = current.scheme?.lowercase(Locale.ROOT) ?: return null
+        val targetScheme = target.scheme?.lowercase(Locale.ROOT) ?: return null
+        if (currentScheme != targetScheme) return null
+        if (currentScheme != "http" && currentScheme != "https") return null
+        val currentHost = current.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+        val targetHost = target.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+        if (currentHost != targetHost) return null
+        if (effectivePort(current.port, currentScheme) != effectivePort(target.port, targetScheme)) {
+            return null
+        }
+        if (current.rawUserInfo != target.rawUserInfo) return null
+        val currentPath = current.rawPath.orEmpty().ifEmpty { "/" }
+        val targetPath = target.rawPath.orEmpty().ifEmpty { "/" }
+        if (currentPath != targetPath) return null
+        if (current.rawQuery != target.rawQuery) return null
+        return current to target
     }
 
     /**

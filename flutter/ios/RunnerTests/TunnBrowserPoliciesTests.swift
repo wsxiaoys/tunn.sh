@@ -480,6 +480,232 @@ final class TunnBrowserPoliciesTests: XCTestCase {
     XCTAssertEqual(BrowserNavigationPolicy.hashFragment(of: "http://"), "")
   }
 
+  func testIsSameNormalizedURLAndSameDocumentBaseNormalizeOriginPortAndEmptyPath() {
+    let paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark"
+    let paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark"
+
+    XCTAssertTrue(BrowserNavigationPolicy.isSameDocumentBase(paneA, paneB))
+    XCTAssertTrue(BrowserNavigationPolicy.isSameNormalizedURL(paneA, paneA))
+    XCTAssertFalse(BrowserNavigationPolicy.isSameNormalizedURL(paneA, paneB))
+
+    // Case-insensitive scheme/host, default ports, and empty root path normalization.
+    XCTAssertTrue(
+      BrowserNavigationPolicy.isSameNormalizedURL(
+        "HTTP://Workstation-A.tunn:80#pane-a",
+        "http://workstation-a.tunn/#pane-a"
+      )
+    )
+    XCTAssertTrue(
+      BrowserNavigationPolicy.isSameNormalizedURL(
+        "https://example.test:443/app?x=1#top",
+        "https://example.test/app?x=1#top"
+      )
+    )
+    XCTAssertTrue(
+      BrowserNavigationPolicy.isSameDocumentBase(
+        "http://workstation-a.tunn:7318#a",
+        "http://workstation-a.tunn:7318/#b"
+      )
+    )
+
+    // Non-http(s), invalid, or differing path/query/origin return false.
+    XCTAssertFalse(BrowserNavigationPolicy.isSameNormalizedURL("about:blank", "about:blank"))
+    XCTAssertFalse(BrowserNavigationPolicy.isSameNormalizedURL("javascript:void(0)", "javascript:void(0)"))
+    XCTAssertFalse(BrowserNavigationPolicy.isSameNormalizedURL(nil, paneA))
+    XCTAssertFalse(BrowserNavigationPolicy.isSameNormalizedURL(paneA, nil))
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameNormalizedURL(
+        "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+        "http://workstation-a.tunn:7318/?embed=1"
+      )
+    )
+  }
+
+  func testClassifyLoadUrlHandlesNoopReplaceFragmentAndFullLoad() {
+    let paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark&tabs=1"
+    let paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark&tabs=1"
+    let paneBTabs2 = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark&tabs=2"
+    let paneC = "http://workstation-a.tunn:7318/?embed=1#/pane/c?theme=dark&tabs=1"
+
+    // 1. Already committed on the same URL -> .noop (never forces full reload).
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(targetURL: paneA, committedURL: paneA),
+      .noop
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(
+        targetURL: "HTTP://Workstation-A.tunn:80/?embed=1#/pane/a",
+        committedURL: "http://workstation-a.tunn/?embed=1#/pane/a"
+      ),
+      .noop
+    )
+
+    // 2. Duplicate loadUrl matching an already-in-flight fragment target -> .noop.
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(
+        targetURL: paneB,
+        committedURL: paneA,
+        pendingFragmentTargetURL: paneB
+      ),
+      .noop
+    )
+
+    // 3. Same-document `#` fragment change (pane switch and `&tabs=N` update) -> .replaceFragment.
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(targetURL: paneB, committedURL: paneA),
+      .replaceFragment(hash: "#/pane/b?theme=dark&tabs=1")
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(targetURL: paneBTabs2, committedURL: paneB),
+      .replaceFragment(hash: "#/pane/b?theme=dark&tabs=2")
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(
+        targetURL: paneB,
+        committedURL: "http://workstation-a.tunn:7318/?embed=1"
+      ),
+      .replaceFragment(hash: "#/pane/b?theme=dark&tabs=1")
+    )
+
+    // 4. Rapid switch A -> B -> C and A -> B -> A while B is still pending -> .replaceFragment.
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(
+        targetURL: paneC,
+        committedURL: paneA,
+        pendingFragmentTargetURL: paneB
+      ),
+      .replaceFragment(hash: "#/pane/c?theme=dark&tabs=1")
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(
+        targetURL: paneA,
+        committedURL: paneA,
+        pendingFragmentTargetURL: paneB
+      ),
+      .replaceFragment(hash: "#/pane/a?theme=dark&tabs=1")
+    )
+
+    // 5. Uncommitted view, load error (Retry), provisional nav, stripping fragment, or different path/query/origin -> .loadRequest.
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(targetURL: paneB, committedURL: nil),
+      .loadRequest
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(targetURL: paneB, committedURL: ""),
+      .loadRequest
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(
+        targetURL: paneA,
+        committedURL: paneA,
+        hasLoadError: true
+      ),
+      .loadRequest
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(
+        targetURL: paneB,
+        committedURL: paneA,
+        hasLoadError: true
+      ),
+      .loadRequest
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(
+        targetURL: paneA,
+        committedURL: paneA,
+        hasProvisionalNavigation: true
+      ),
+      .loadRequest
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(
+        targetURL: "http://workstation-a.tunn:7318/?embed=1",
+        committedURL: paneA
+      ),
+      .loadRequest
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(
+        targetURL: "http://workstation-a.tunn:7318/other?embed=1#/pane/b",
+        committedURL: paneA
+      ),
+      .loadRequest
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.classifyLoadUrl(
+        targetURL: "http://workstation-b.tunn:7318/?embed=1#/pane/b",
+        committedURL: paneA
+      ),
+      .loadRequest
+    )
+  }
+
+  func testReusedFragmentSwitchStateSuppressesStaleUrlsUntilTargetSettles() {
+    let paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark&tabs=1"
+    let paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark&tabs=1"
+    let paneNormalized = "http://workstation-a.tunn:7318/?embed=1#/pane/default?theme=dark"
+
+    var state = BrowserReusedFragmentSwitchState()
+    XCTAssertFalse(state.isPending)
+    XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneA))
+
+    // Begin reused switch A -> B: suppress nil, empty, and stale pre-switch A.
+    state.beginSwitch(from: paneA, to: paneB)
+    XCTAssertTrue(state.isPending)
+    XCTAssertEqual(state.staleURL, paneA)
+    XCTAssertEqual(state.targetURL, paneB)
+    XCTAssertTrue(state.shouldSuppressNavigationEmit(liveURL: nil))
+    XCTAssertTrue(state.shouldSuppressNavigationEmit(liveURL: ""))
+    XCTAssertTrue(state.shouldSuppressNavigationEmit(liveURL: paneA))
+    XCTAssertTrue(state.isPending)
+
+    // Once target B settles, clear pending state and allow emit through.
+    XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneB))
+    XCTAssertFalse(state.isPending)
+    XCTAssertNil(state.staleURL)
+    XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneA))
+
+    // SPA hash normalization/redirect (different fragment from stale A and target B)
+    // must NOT stay suppressed forever — clear pending state and emit immediately.
+    state.beginSwitch(from: paneA, to: paneB)
+    XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneNormalized))
+    XCTAssertFalse(state.isPending)
+
+    // Rapid A -> B -> A switch: once target updates back to A, liveURL == A matches
+    // targetURL and clears suppression immediately.
+    state.beginSwitch(from: paneA, to: paneB)
+    state.updateTarget(paneA)
+    XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneA))
+    XCTAssertFalse(state.isPending)
+
+    // Navigating away to a different document clears pending state and allows emit.
+    state.beginSwitch(from: paneA, to: paneB)
+    XCTAssertFalse(
+      state.shouldSuppressNavigationEmit(liveURL: "http://workstation-a.tunn:7318/login")
+    )
+    XCTAssertFalse(state.isPending)
+
+    // Explicit reset clears pending state immediately.
+    state.beginSwitch(from: paneA, to: paneB)
+    state.reset()
+    XCTAssertFalse(state.isPending)
+    XCTAssertNil(state.staleURL)
+    XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneA))
+  }
+
+  func testParseJavaScriptBoolResultAcceptsBooleansAndRejectsNumbersAndStrings() {
+    XCTAssertTrue(TunnBrowserPlatformView.parseJavaScriptBoolResult(true))
+    XCTAssertFalse(TunnBrowserPlatformView.parseJavaScriptBoolResult(false))
+    XCTAssertTrue(TunnBrowserPlatformView.parseJavaScriptBoolResult(NSNumber(value: true)))
+    XCTAssertFalse(TunnBrowserPlatformView.parseJavaScriptBoolResult(NSNumber(value: false)))
+    XCTAssertFalse(TunnBrowserPlatformView.parseJavaScriptBoolResult(NSNumber(value: 1)))
+    XCTAssertFalse(TunnBrowserPlatformView.parseJavaScriptBoolResult(1))
+    XCTAssertFalse(TunnBrowserPlatformView.parseJavaScriptBoolResult("true"))
+    XCTAssertFalse(TunnBrowserPlatformView.parseJavaScriptBoolResult(nil))
+    XCTAssertFalse(TunnBrowserPlatformView.parseJavaScriptBoolResult(NSNull()))
+  }
+
   func testShouldShowFragmentTransitionCoverActivatesOnlyForReusedProxyReadyFragmentChangeWithVisibleColor() {
     let paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark"
     let paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark"
