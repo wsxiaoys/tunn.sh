@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       debug_on_failure:
-        description: Enroll live tunn.sh OIDC debug node if the Windows job fails
+        description: Enroll live tunn.sh OIDC debug node if the macOS or Windows job fails
         type: boolean
         default: false
 
@@ -26,9 +26,10 @@ permissions:
   contents: read
 
 # Only cancel in-progress runs on pull requests. Allowing master (and
-# workflow_dispatch) runs to finish protects active Windows OIDC live-debug
-# runners and keeps rapid merge waves from cancelling every full-matrix master
-# run (GitHub Actions still keeps at most 1 latest pending run in the group).
+# workflow_dispatch) runs to finish protects active macOS/Windows OIDC
+# live-debug runners and keeps rapid merge waves from cancelling every
+# full-matrix master run (GitHub Actions still keeps at most 1 latest pending
+# run in the group).
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -302,13 +303,22 @@ jobs:
     needs: changes
     if: needs.changes.outputs.go == 'true' || needs.changes.outputs.pbxproj == 'true' || needs.changes.outputs.macos_test == 'true'
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
       - name: lint Xcode project files
+        shell: bash
         run: |
-          plutil -lint flutter/ios/Runner.xcodeproj/project.pbxproj
-          plutil -lint flutter/macos/Runner.xcodeproj/project.pbxproj
+          set -euo pipefail
+          fail_log="$RUNNER_TEMP/tunn-debug-failure.log"
+          printf '=== step: lint Xcode project files ===\n' > "$fail_log"
+          {
+            plutil -lint flutter/ios/Runner.xcodeproj/project.pbxproj
+            plutil -lint flutter/macos/Runner.xcodeproj/project.pbxproj
+          } 2>&1 | tee -a "$fail_log"
       - uses: actions/setup-go@v7
         if: needs.changes.outputs.go == 'true' || needs.changes.outputs.macos_test == 'true'
         with:
@@ -316,7 +326,12 @@ jobs:
           cache: true
       - name: go vet (macos)
         if: needs.changes.outputs.go == 'true'
-        run: go vet ./...
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail_log="$RUNNER_TEMP/tunn-debug-failure.log"
+          printf '=== step: go vet (macos) ===\n' > "$fail_log"
+          go vet ./... 2>&1 | tee -a "$fail_log"
       - uses: actions/setup-node@v4
         if: needs.changes.outputs.go == 'true'
         with:
@@ -325,13 +340,29 @@ jobs:
           cache-dependency-path: cmd/tunn/webui/package-lock.json
       - name: build webui bundle (macos)
         if: needs.changes.outputs.go == 'true'
-        run: make webui
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail_log="$RUNNER_TEMP/tunn-debug-failure.log"
+          printf '=== step: build webui bundle (macos) ===\n' > "$fail_log"
+          make webui 2>&1 | tee -a "$fail_log"
       - name: go test -race (macos)
         if: needs.changes.outputs.go == 'true'
-        run: go test -race ./... -count=1
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail_log="$RUNNER_TEMP/tunn-debug-failure.log"
+          printf '=== step: go test -race (macos) ===\n' > "$fail_log"
+          go test -race ./... -count=1 2>&1 | tee -a "$fail_log"
       - name: build libtunn.dylib (make dial-lib)
         if: needs.changes.outputs.go == 'true' || needs.changes.outputs.macos_test == 'true'
-        run: make dial-lib
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail_log="$RUNNER_TEMP/tunn-debug-failure.log"
+          printf '=== step: build libtunn.dylib (make dial-lib) ===\n' > "$fail_log"
+          make dial-lib 2>&1 | tee -a "$fail_log"
       - uses: subosito/flutter-action@v2
         if: needs.changes.outputs.macos_test == 'true'
         with:
@@ -341,20 +372,157 @@ jobs:
       - name: flutter pub get & macOS config
         if: needs.changes.outputs.macos_test == 'true'
         working-directory: flutter
-        run: |
-          flutter pub get
-          flutter build macos --debug --config-only
-      - name: macos swift unit tests
-        if: needs.changes.outputs.macos_test == 'true'
-        working-directory: flutter/macos
+        shell: bash
         run: |
           set -euo pipefail
+          fail_log="$RUNNER_TEMP/tunn-debug-failure.log"
+          printf '=== step: flutter pub get & macOS config ===\n' > "$fail_log"
+          {
+            flutter pub get
+            flutter build macos --debug --config-only
+          } 2>&1 | tee -a "$fail_log"
+      - name: macos swift unit tests
+        if: needs.changes.outputs.macos_test == 'true'
+        timeout-minutes: 15
+        working-directory: flutter/macos
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail_log="$RUNNER_TEMP/tunn-debug-failure.log"
+          printf '=== step: macos swift unit tests ===\n' > "$fail_log"
           xcodebuild test \
             -workspace Runner.xcworkspace \
             -scheme Runner \
             -configuration Debug \
             -destination 'platform=macOS' \
-            -parallel-testing-enabled NO
+            -parallel-testing-enabled NO 2>&1 | tee -a "$fail_log"
+      - name: Join tunn.sh room for live debugging on failure
+        if: failure() && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'workflow_dispatch' && inputs.debug_on_failure == true))
+        timeout-minutes: 30
+        shell: bash
+        env:
+          TUNN_DEBUG_ROOM: ${{ secrets.TUNN_DEBUG_ROOM }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TUNN_DEBUG_ROOM:-}" ]; then
+            echo "TUNN_DEBUG_ROOM secret is not configured; skipping live debug enrollment."
+            exit 0
+          fi
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "GitHub OIDC token endpoint env vars are not available; cannot enroll live debug node." >&2
+            exit 1
+          fi
+
+          sentinel="$RUNNER_TEMP/tunn-debug-done"
+          claimed="$RUNNER_TEMP/tunn-debug-claimed"
+          fail_log="$RUNNER_TEMP/tunn-debug-failure.log"
+          rm -f "$sentinel" "$claimed"
+
+          token_json=$(curl -fsSL \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://tunn.sh/rooms/${TUNN_DEBUG_ROOM}")
+          jwt=$(printf '%s' "$token_json" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("value") or "")')
+          unset token_json
+          if [ -z "$jwt" ]; then
+            echo "Failed to obtain OIDC JWT for room ${TUNN_DEBUG_ROOM}." >&2
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "$jwt"
+
+          node_name="ci-mac-${GITHUB_RUN_ID}"
+          echo "Enrolling live debug node ${node_name} (failure log: ${fail_log}; run 'ssh tunn.sh node revoke ${node_name}' or create ${sentinel} to finish early; create ${claimed} within 5m to extend up to 30m)..."
+
+          ssh_dir="$HOME/.ssh"
+          mkdir -p "$ssh_dir"
+          chmod 700 "$ssh_dir"
+          known_hosts="$ssh_dir/known_hosts"
+          key_path="$ssh_dir/tunn-debug-key-${GITHUB_RUN_ID}"
+          bootstrap_path="$RUNNER_TEMP/tunn-debug-bootstrap-${GITHUB_RUN_ID}.sh"
+          cache_dir="${TUNN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/tunn.sh}"
+          rm -f "$key_path" "${key_path}.pub" "$bootstrap_path"
+
+          pid=""
+          cleanup() {
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+              pkill -P "$pid" 2>/dev/null || true
+              kill "$pid" 2>/dev/null || true
+              for _ in 1 2 3 4 5; do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.2
+              done
+              pkill -9 -P "$pid" 2>/dev/null || true
+              kill -9 "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+            fi
+            while IFS= read -r line; do
+              tpid=${line%% *}
+              cmd=${line#* }
+              case "$cmd" in
+                "${cache_dir}/tunn"|"${cache_dir}/tunn "*)
+                  [ "$tpid" != "$$" ] && kill -9 "$tpid" 2>/dev/null || true
+                  ;;
+              esac
+            done < <(ps -ewwo pid=,args= | sed 's/^[[:space:]]*//')
+            rm -f "$key_path" "${key_path}.pub" "$bootstrap_path" "$claimed" "$sentinel"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          # Generate an ephemeral SSH key inside ~/.ssh so OpenSSH authenticates
+          # directly without a keyless round-trip or interactive prompt.
+          ssh-keygen -q -t ed25519 -N "" -f "$key_path"
+
+          # Fetch the POSIX bootstrapper using -F /dev/null (isolating from any
+          # test-created ~/.ssh/config), TOFU accept-new, and BatchMode=yes.
+          (
+            umask 077
+            ssh -F /dev/null \
+              -i "$key_path" \
+              -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=accept-new \
+              -o "UserKnownHostsFile=$known_hosts" \
+              -o BatchMode=yes \
+              tunn.sh "connect --oidc $jwt --foreground --name $node_name" </dev/null > "$bootstrap_path"
+          )
+          unset jwt
+          if [ ! -s "$bootstrap_path" ]; then
+            echo "ssh bootstrap fetch returned empty script." >&2
+            exit 1
+          fi
+
+          # Keep TUNN_SSH unset so tunn enrolls and connects with its isolated host_ed25519 key.
+          unset TUNN_SSH
+          sh "$bootstrap_path" </dev/null &
+          pid=$!
+
+          idle_deadline=$(( $(date +%s) + 300 ))
+          was_claimed=0
+          while kill -0 "$pid" 2>/dev/null; do
+            if [ -e "$sentinel" ]; then
+              echo "Debug sentinel detected ($sentinel); stopping live debug session."
+              break
+            fi
+            if [ "$was_claimed" -eq 0 ] && [ -e "$claimed" ]; then
+              was_claimed=1
+              echo "Debug claim sentinel detected ($claimed); extending session up to step timeout."
+            fi
+            if [ "$was_claimed" -eq 0 ] && [ "$(date +%s)" -ge "$idle_deadline" ]; then
+              echo "No debug session claimed within 5 minutes ($claimed not found); stopping live debug session."
+              break
+            fi
+            sleep 2
+          done
+
+          if ! kill -0 "$pid" 2>/dev/null; then
+            rc=0
+            wait "$pid" || rc=$?
+            pid=""
+            echo "Live debug session exited (exit code $rc)."
+            if [ "$rc" -ne 0 ]; then
+              exit "$rc"
+            fi
+          fi
 
   ios:
     name: ios swift unit tests
