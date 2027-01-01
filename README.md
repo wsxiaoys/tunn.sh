@@ -37,7 +37,7 @@ ssh <node>.tunn
 `<node>.tunn` works with standard OpenSSH (`scp`, `rsync`, `-L`/`-D`/`-A`) and
 Remote-SSH editors (VS Code, Cursor, Zed), with seamless resume across
 sleep/network switches, `tunn up` for `http://<node>.tunn:<port>` browser
-access, and optional `herdr`/`zellij`/`tuios`/`hc`/`rex` auto-reattach. Both Linux/macOS and
+access, and optional `herdr`/`zellij`/`tuios`/`hc`/`rex`/`tmux` auto-reattach (`tmux` is tabs-only, without OSC 7501 agent status). Both Linux/macOS and
 Windows (PowerShell) are supported as callers and target nodes (zero-admin by
 default). For Windows setup, HTTPS-only networks, containers, and
 troubleshooting, see [the tunn.sh guide](docs/guide.md).

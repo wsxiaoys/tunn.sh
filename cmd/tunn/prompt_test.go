@@ -279,6 +279,60 @@ func TestTuiosIncludedInShellPicker(t *testing.T) {
 	t.Error("shellChoices() missing tuios")
 }
 
+// TestTmuxShellPickerPositionNoteAndPreselection verifies tmux is listed last
+// among muxers with the "installed · tabs only" note when installed, that a
+// modern OSC 7501 muxer still wins default preselection over tmux, and that
+// tmux is preselected when it is the only installed muxer.
+func TestTmuxShellPickerPositionNoteAndPreselection(t *testing.T) {
+	t.Setenv("SHELL", "/bin/zsh")
+
+	withAppDeps(t)
+	installed := map[string]bool{"zellij": true, "tmux": true}
+	appDeps.LookPath = func(file string) (string, error) {
+		if installed[file] {
+			return "/usr/bin/" + file, nil
+		}
+		return "", errors.New("not found")
+	}
+
+	choices := shellChoices()
+	// Last two entries are login shell and "other…"; tmux must be the last muxer.
+	if len(choices) < 3 {
+		t.Fatalf("choices len = %d, want >= 3", len(choices))
+	}
+	tmuxChoice := choices[len(choices)-3]
+	if tmuxChoice.label != "tmux" || tmuxChoice.value != "tmux new -A -s tunn" {
+		t.Fatalf("last muxer choice = %+v, want tmux / tmux new -A -s tunn", tmuxChoice)
+	}
+	if tmuxChoice.unavailable || tmuxChoice.note != "installed · tabs only" {
+		t.Errorf("installed tmux choice = %+v, want unavailable=false note=%q", tmuxChoice, "installed · tabs only")
+	}
+	mBoth := newChooseModel(choices, "")
+	if got := mBoth.choices[mBoth.cursor].label; got != "zellij" {
+		t.Errorf("preselected with zellij+tmux = %q, want zellij", got)
+	}
+
+	// When only tmux is installed, it is preselected as the first installed muxer.
+	installed = map[string]bool{"tmux": true}
+	mOnlyTmux := newChooseModel(shellChoices(), "")
+	if got := mOnlyTmux.choices[mOnlyTmux.cursor].label; got != "tmux" {
+		t.Errorf("preselected with only tmux = %q, want tmux", got)
+	}
+
+	// When tmux is not installed, it keeps "not installed" / unavailable=true
+	// and preselection falls back to the login shell.
+	installed = map[string]bool{}
+	choicesNone := shellChoices()
+	tmuxMissing := choicesNone[len(choicesNone)-3]
+	if !tmuxMissing.unavailable || tmuxMissing.note != "not installed" {
+		t.Errorf("missing tmux choice = %+v, want unavailable=true note=%q", tmuxMissing, "not installed")
+	}
+	mNone := newChooseModel(choicesNone, "")
+	if got := mNone.choices[mNone.cursor].label; got != "zsh" {
+		t.Errorf("preselected with no muxers = %q, want zsh", got)
+	}
+}
+
 // ── Setup checklist prompt (folded from prompt_setup_test.go) ────────────
 
 func setupKeyMsg(s string) tea.KeyPressMsg {

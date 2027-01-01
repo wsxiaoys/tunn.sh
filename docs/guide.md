@@ -88,7 +88,9 @@ You can inspect the script before piping it to `sh`.
 When run from a terminal, `connect` shows an arrow-key menu for what to launch
 on interactive logins. Choose an installed multiplexer — **herdr**, **Zellij**,
 **tuios**, **hc**, or **rex** — to create a session on the first login and
-reattach on later logins. Choose your regular shell if you don't need that.
+reattach on later logins. **tmux** is also supported for auto-reattach and tab
+management (tabs only, without OSC 7501 agent status). Choose your regular shell
+if you don't need that.
 Without a terminal, the installer defaults to the login shell.
 
 For containers and cloud sandboxes without `systemd --user` or `launchd`, see
@@ -204,7 +206,7 @@ A few `tunn.sh`-specific behaviors to know:
   Remote-SSH, Cursor, and Zed work over direct QUIC or relay without extra
   configuration.
 - **Pick up where you left off:** if you chose a multiplexer (**herdr**,
-  **Zellij**, **tuios**, **hc**, or **rex**) during setup, `ssh builder.tunn`
+  **Zellij**, **tuios**, **hc**, **rex**, or **tmux**) during setup, `ssh builder.tunn`
   opens or reattaches to its session automatically, so work keeps running if
   your connection drops. Explicit commands like `ssh builder.tunn 'pwd'` still
   run outside the multiplexer.
@@ -365,7 +367,8 @@ it adds:
 - live agent monitoring and tab/pane switching — coding agents (**Claude Code**,
   **Codex**, **OpenCode**, **Pi**, **Antigravity**) run in their own TUI in the
   terminal while `tunn` tracks OSC 7501 agent status across **herdr**,
-  **Zellij**, **tuios**, **hc**, and **rex**.
+  **Zellij**, **tuios**, **hc**, and **rex** (**tmux** is supported for tab
+  management only, without OSC 7501 agent status).
 
 ## 6. Run in containers, sandboxes, and CI
 
@@ -416,7 +419,8 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
   **tuios**, **hc**, or **rex** during node setup lets coding agents
   (**Claude Code**, **Codex**, **OpenCode**, **Pi**, and **Antigravity**) run
   in their own TUI in the terminal while surfacing structured tab/pane
-  switching and live OSC 7501 agent status in the tunn.sh app.
+  switching and live OSC 7501 agent status in the tunn.sh app (**tmux** is also
+  supported for tab management without OSC 7501 agent status).
 - **Hosted cloud agents & mobile agent apps:** to connect a cloud coding agent
   (such as Codex, Grok Bot, or Duet) to your own machines as a device over
   `:443`, see [Connect cloud agents to your room](cloud-agents.md).

@@ -508,3 +508,26 @@ func TestHerdrSelectLeavesAFocusedPickAlone(t *testing.T) {
 		}
 	}
 }
+
+// TestSampleMuxerTabsSkipsNonAgentStatusMuxers verifies agentObserver's
+// 3-second polling path skips tabs-only providers (tmux) immediately without
+// spawning a subprocess.
+func TestSampleMuxerTabsSkipsNonAgentStatusMuxers(t *testing.T) {
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		t.Fatalf("sampleMuxerTabs unexpectedly spawned %s %v", name, args)
+		return nil, nil
+	})
+	withRunDir(t, func(_ context.Context, _ string, name string, args ...string) ([]byte, error) {
+		t.Fatalf("sampleMuxerTabs unexpectedly spawned (dir) %s %v", name, args)
+		return nil, nil
+	})
+	for _, shell := range []string{"tmux new -A -s tunn", "tmux"} {
+		tabs, err := sampleMuxerTabs(context.Background(), shell)
+		if err != nil {
+			t.Fatalf("sampleMuxerTabs(%q) err = %v, want nil", shell, err)
+		}
+		if tabs != nil {
+			t.Fatalf("sampleMuxerTabs(%q) tabs = %+v, want nil", shell, tabs)
+		}
+	}
+}
