@@ -490,21 +490,23 @@ func TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay(t *testing.T) {
 		_ = nodeEP.Close()
 		_ = prEP.Close()
 	})
-	// Direct-wan (20ms one-way => ~20-40ms measured RTT) has an unambiguous
-	// effective-cost win over the ~90ms live peer-relay: RTT gap + 5ms
-	// tier-bonus gap (TierBonusDirectWAN -45ms vs TierBonusPeerRelay -40ms)
-	// >= HysteresisMinGain (25ms) and >= 20% of the live RTT, so the first
-	// race accepts direct-wan. Meanwhile, the offered peer relay (17ms one-way
-	// => ~34ms RTT) still finishes handshakes faster than direct-wan, so on
-	// pathPeerRelay its stage must stay deferred (not eager at t=0) or it
-	// would win the first-finisher race and preempt/starve the direct-wan
-	// upgrade.
-	nodeEP.SetImpairment(natlab.Impairment{Latency: 20 * time.Millisecond})
-	prEP.SetImpairment(natlab.Impairment{Latency: 17 * time.Millisecond})
+	// Direct-wan (25ms outbound impairment => ~25ms RTT) has generous
+	// effective-cost headroom over the >=150ms live peer-relay (~150-300ms
+	// from slowConn 150ms, well below DirectDegradeHardRTT=500ms): even in
+	// the 150ms floor case (when slowConn.Read finishes its pre-read sleep
+	// before the request arrives), direct-wan is accepted up to ~125ms RTT
+	// (~100ms+ CI jitter headroom; ~220ms at 300ms live RTT). Meanwhile, the
+	// offered peer relay has 0ms link latency (~1-5ms Geneve bind + QUIC) so
+	// it finishes faster than direct-wan and is unambiguously winnable under
+	// lateral hysteresis: on pathPeerRelay its stage must stay deferred behind
+	// wanStage (eagerPeerRelay=false) or it would win the first-finisher race
+	// and preempt the direct-wan upgrade.
+	nodeEP.SetImpairment(natlab.Impairment{Latency: 25 * time.Millisecond})
 
-	// Live peer-relay RTT is ~90ms (slowConn 45ms), giving direct-wan
-	// (~20-40ms RTT) a clear effective-cost win on the first race.
-	cl, mgr := loopbackResumeClientDelayed(t, 45*time.Millisecond)
+	// Live peer-relay RTT is >=150ms (~150-300ms with slowConn 150ms), giving
+	// direct-wan wide effective-cost margin on the first race while keeping
+	// the 0ms offered peer relay winnable.
+	cl, mgr := loopbackResumeClientDelayed(t, 150*time.Millisecond)
 	nodeKey := testHostKey(t)
 	prKey := testHostKey(t)
 	_ = startSim(t, nodeKey, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(c) })
@@ -521,20 +523,28 @@ func TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay(t *testing.T) {
 	}
 	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
 
+	var logBuf bufWriter
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("dial debug log:\n%s", logBuf.String())
+		}
+	})
+
 	var sockSeq atomic.Int32
 	routes := make(chan link.Route, 8)
 	r := &runner{
 		cfg: Config{
 			Target:          "x",
 			HeadStart:       20 * time.Millisecond,
-			WanWindow:       500 * time.Millisecond,
+			WanWindow:       1500 * time.Millisecond,
 			PeerRelayWindow: 500 * time.Millisecond,
 			UpgradeDelay:    10 * time.Millisecond,
-			UpgradeWindow:   1500 * time.Millisecond,
+			UpgradeWindow:   3 * time.Second,
 			UpgradeCooldown: 20 * time.Millisecond,
 			UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
 			Cache:           newMemCacheStore(),
-			Log:             io.Discard,
+			Log:             &logBuf,
+			Debug:           true,
 			OnRoute:         func(rt link.Route) { routes <- rt },
 			newSocket: func() (net.PacketConn, error) {
 				ep := w.Add(fmt.Sprintf("caller-probe-%d", sockSeq.Add(1)), natlab.Public)
