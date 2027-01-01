@@ -495,3 +495,259 @@ func TestTransportSignalSocketReusesWarmProxyAcrossAuthSocks(t *testing.T) {
 		t.Fatalf("Transport collapsed distinct SSH_AUTH_SOCK values without IdentityAgent override: %q (ssh=%v)", ambientSock1, ambientSSH)
 	}
 }
+
+// TestSignalKeyCustomIdentityAgentEnvVarsIsolation verifies that custom
+// `$VAR` / `${VAR}` environment variables referenced in `-o IdentityAgent=...`
+// are hashed into the signal proxy identity key so Alice and Bob never collide
+// onto the same authenticated `_signal` proxy stream, while unset/empty values
+// remain distinct from populated values and ambient SSH_AUTH_SOCK is still
+// ignored when not referenced.
+func TestSignalKeyCustomIdentityAgentEnvVarsIsolation(t *testing.T) {
+	const relay = "tunn.sh"
+	rtDir := shortTempDir(t, "sigenv")
+
+	for _, tc := range []struct {
+		name   string
+		sshCmd []string
+	}{
+		{"dollar_var", []string{"ssh", "-o", "IdentityAgent=$TUNN_TEST_CUSTOM_AGENT"}},
+		{"braced_var", []string{"ssh", "-o", "IdentityAgent=${TUNN_TEST_CUSTOM_AGENT}"}},
+		{"embedded_braced_var", []string{"ssh", "-o", "IdentityAgent=//./pipe/${TUNN_TEST_CUSTOM_AGENT}-agent"}},
+		{"glued_braced_var", []string{"ssh", "-oIdentityAgent=${TUNN_TEST_CUSTOM_AGENT}"}},
+		{"quoted_braced_var", []string{"ssh", "-o", `IdentityAgent="${TUNN_TEST_CUSTOM_AGENT}"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := signalClient{
+				runtimeDir: rtDir,
+				sshCmd:     tc.sshCmd,
+				home:       "/tmp/identA",
+				hasHome:    true,
+				agentSock:  "/tmp/ambient.sock",
+				hasAgent:   true,
+				goos:       "linux",
+			}
+
+			t.Setenv("TUNN_TEST_CUSTOM_AGENT", "//./pipe/alice-agent")
+			kAlice := sc.key(relay)
+
+			t.Setenv("TUNN_TEST_CUSTOM_AGENT", "//./pipe/bob-agent")
+			kBob := sc.key(relay)
+
+			t.Setenv("TUNN_TEST_CUSTOM_AGENT", "")
+			kEmpty := sc.key(relay)
+
+			if kAlice == kBob {
+				t.Fatalf("%s: Alice and Bob collided on key %q", tc.name, kAlice)
+			}
+			if kAlice == kEmpty || kBob == kEmpty {
+				t.Fatalf("%s: populated custom env var collided with empty key %q (alice=%q bob=%q)", tc.name, kEmpty, kAlice, kBob)
+			}
+
+			// Ambient SSH_AUTH_SOCK must still be ignored when custom env var is pinned.
+			t.Setenv("TUNN_TEST_CUSTOM_AGENT", "//./pipe/alice-agent")
+			scOtherAmbient := sc
+			scOtherAmbient.agentSock = "/tmp/other-ambient.sock"
+			if got := scOtherAmbient.key(relay); got != kAlice {
+				t.Fatalf("%s: unrelated SSH_AUTH_SOCK changed key from %q to %q", tc.name, kAlice, got)
+			}
+		})
+	}
+
+	t.Run("end_to_end_request_does_not_leak_alice_to_bob", func(t *testing.T) {
+		const envName = "TUNN_TEST_CUSTOM_AGENT"
+		var mu sync.Mutex
+		spawns := 0
+		var lns []net.Listener
+		t.Cleanup(func() {
+			mu.Lock()
+			for _, ln := range lns {
+				_ = ln.Close()
+			}
+			mu.Unlock()
+		})
+
+		newClient := func(agentVal string) signalClient {
+			return signalClient{
+				runtimeDir: rtDir,
+				sshCmd:     []string{"ssh", "-o", "IdentityAgent=$" + envName},
+				home:       "/tmp/identA",
+				hasHome:    true,
+				hasAgent:   true,
+				spawnFn: func(_, sock string) error {
+					ln, err := net.Listen("unix", sock)
+					if err != nil {
+						return err
+					}
+					mu.Lock()
+					spawns++
+					lns = append(lns, ln)
+					mu.Unlock()
+					upLocal, upRemote := net.Pipe()
+					t.Cleanup(func() { _ = upRemote.Close() })
+					go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
+					go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
+						write(proto.SignalResp{
+							ID:      r.ID,
+							OK:      true,
+							Payload: []byte(`{"name":"` + agentVal + `","candidates":[]}`),
+						})
+					})
+					return nil
+				},
+			}
+		}
+
+		t.Setenv(envName, "//./pipe/alice-agent")
+		respA, err := newClient("alice").request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+		if err != nil || !respA.OK || !strings.Contains(string(respA.Payload), `"alice"`) {
+			t.Fatalf("Alice resolve = (%+v, %v), want alice", respA, err)
+		}
+
+		t.Setenv(envName, "//./pipe/bob-agent")
+		respB, err := newClient("bob").request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+		if err != nil || !respB.OK || !strings.Contains(string(respB.Payload), `"bob"`) {
+			t.Fatalf("Bob resolve = (%+v, %v), want bob (leaked Alice's proxy!)", respB, err)
+		}
+		mu.Lock()
+		gotSpawns := spawns
+		mu.Unlock()
+		if gotSpawns != 2 {
+			t.Fatalf("spawns = %d, want 2 (Alice and Bob must not share one proxy)", gotSpawns)
+		}
+	})
+
+	t.Run("custom_env_var_unset_distinct_from_windows_default_pipe", func(t *testing.T) {
+		sc := signalClient{
+			sshCmd:   []string{"ssh", "-o", "IdentityAgent=$TUNN_TEST_CUSTOM_AGENT"},
+			home:     `C:\Users\alice`,
+			hasHome:  true,
+			hasAgent: true,
+			goos:     "windows",
+		}
+		t.Setenv("TUNN_TEST_CUSTOM_AGENT", "")
+		kEmpty := sc.key(relay)
+		t.Setenv("TUNN_TEST_CUSTOM_AGENT", `\\.\pipe\openssh-ssh-agent`)
+		kPipe := sc.key(relay)
+		t.Setenv("TUNN_TEST_CUSTOM_AGENT", `//./pipe/openssh-ssh-agent`)
+		kFwdPipe := sc.key(relay)
+		if kPipe == kEmpty {
+			t.Fatalf("unset custom $VAR collapsed onto default pipe key %q", kPipe)
+		}
+		if kPipe != kFwdPipe {
+			t.Fatalf("equivalent custom pipe spellings split: backslash=%q fwd=%q", kPipe, kFwdPipe)
+		}
+	})
+}
+
+// TestSignalKeyWindowsPipeAndHomeNormalization verifies that on Windows:
+//   - All default OpenSSH agent pipe spellings (`\\.\pipe\openssh-ssh-agent`,
+//     `//./pipe/openssh-ssh-agent`, `\.\pipe\openssh-ssh-agent`, `\\?\pipe\...`,
+//     any case) fold to the same key as empty SSH_AUTH_SOCK.
+//   - Non-default Windows named pipes normalize slashes and case so
+//     `\\.\pipe\1Password`, `\\.\pipe\1password`, `//./pipe/1password`, and
+//     `\.\pipe\1Password` share one warm proxy.
+//   - HOME / USERPROFILE canonicalizes slashes, trailing slashes, and case so
+//     PowerShell and Git Bash share one warm proxy, while Unix leaves paths and
+//     pipe strings untouched.
+func TestSignalKeyWindowsPipeAndHomeNormalization(t *testing.T) {
+	t.Parallel()
+	const relay = "tunn.sh"
+
+	t.Run("windows_default_pipe_variants_match_empty", func(t *testing.T) {
+		t.Parallel()
+		base := signalClient{
+			sshCmd: []string{"ssh"}, home: `C:\Users\alice`, hasHome: true,
+			agentSock: "", hasAgent: true, goos: "windows",
+		}.key(relay)
+		for _, sock := range []string{
+			`\\.\pipe\openssh-ssh-agent`,
+			`\\.\PIPE\OPENSSH-SSH-AGENT`,
+			`//./pipe/openssh-ssh-agent`,
+			`//./PIPE/OPENSSH-SSH-AGENT`,
+			`\.\pipe\openssh-ssh-agent`,
+			`\\?\pipe\openssh-ssh-agent`,
+			`//?/pipe/openssh-ssh-agent`,
+			`\?\pipe\openssh-ssh-agent`,
+		} {
+			got := signalClient{
+				sshCmd: []string{"ssh"}, home: `C:\Users\alice`, hasHome: true,
+				agentSock: sock, hasAgent: true, goos: "windows",
+			}.key(relay)
+			if got != base {
+				t.Errorf("windows default pipe %q key = %q, want empty key %q", sock, got, base)
+			}
+		}
+	})
+
+	t.Run("windows_non_default_pipe_slashes_and_case_share_key", func(t *testing.T) {
+		t.Parallel()
+		base := signalClient{
+			sshCmd: []string{"ssh"}, home: `C:\Users\alice`, hasHome: true,
+			agentSock: `\\.\pipe\1Password`, hasAgent: true, goos: "windows",
+		}.key(relay)
+		for _, sock := range []string{
+			`\\.\pipe\1password`,
+			`//./pipe/1password`,
+			`//./PIPE/1Password`,
+			`\.\pipe\1Password`,
+		} {
+			got := signalClient{
+				sshCmd: []string{"ssh"}, home: `C:\Users\alice`, hasHome: true,
+				agentSock: sock, hasAgent: true, goos: "windows",
+			}.key(relay)
+			if got != base {
+				t.Errorf("windows pipe %q key = %q, want %q", sock, got, base)
+			}
+		}
+		other := signalClient{
+			sshCmd: []string{"ssh"}, home: `C:\Users\alice`, hasHome: true,
+			agentSock: `\\.\pipe\keepassxc`, hasAgent: true, goos: "windows",
+		}.key(relay)
+		if other == base {
+			t.Fatalf("distinct non-default pipes collided on key %q", base)
+		}
+	})
+
+	t.Run("windows_home_normalization_unifies_powershell_and_git_bash", func(t *testing.T) {
+		t.Parallel()
+		base := signalClient{
+			sshCmd: []string{"ssh"}, home: `C:\Users\alice`, hasHome: true,
+			hasAgent: true, goos: "windows",
+		}.key(relay)
+		for _, home := range []string{
+			`C:/Users/alice`,
+			`C:\Users\alice\`,
+			`C:/Users/alice/`,
+			`c:\users\alice`,
+			`C:\Users\bob\..\alice`,
+		} {
+			got := signalClient{
+				sshCmd: []string{"ssh"}, home: home, hasHome: true,
+				hasAgent: true, goos: "windows",
+			}.key(relay)
+			if got != base {
+				t.Errorf("windows home %q key = %q, want %q", home, got, base)
+			}
+		}
+		// Different user remains distinct.
+		bob := signalClient{
+			sshCmd: []string{"ssh"}, home: `C:\Users\bob`, hasHome: true,
+			hasAgent: true, goos: "windows",
+		}.key(relay)
+		if bob == base {
+			t.Fatalf("different Windows home dirs collided on key %q", base)
+		}
+		// Unix leaves case distinct.
+		unixA := signalClient{
+			sshCmd: []string{"ssh"}, home: "/Users/Alice", hasHome: true,
+			hasAgent: true, goos: "linux",
+		}.key(relay)
+		unixB := signalClient{
+			sshCmd: []string{"ssh"}, home: "/Users/alice", hasHome: true,
+			hasAgent: true, goos: "linux",
+		}.key(relay)
+		if unixA == unixB {
+			t.Fatalf("linux home normalization unexpectedly folded case: %q", unixA)
+		}
+	})
+}

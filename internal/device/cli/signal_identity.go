@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -41,15 +43,42 @@ func envHome() string {
 	return os.Getenv("USERPROFILE")
 }
 
+// normalizeHome canonicalizes $HOME / %USERPROFILE% for the signal identity
+// key. On Windows, PowerShell (USERPROFILE=C:\Users\alice), Git Bash
+// (HOME=C:/Users/alice), and differently-cased paths refer to the same profile
+// directory and should share one warm `_signal` proxy. Uses slash-based
+// path.Clean so Windows canonicalization behaves identically on any host OS.
+func normalizeHome(goos, home string) string {
+	if goos != "windows" || home == "" {
+		return home
+	}
+	slashed := strings.ReplaceAll(home, `\`, "/")
+	unc := strings.HasPrefix(slashed, "//")
+	cleaned := path.Clean(slashed)
+	if unc && !strings.HasPrefix(cleaned, "//") {
+		cleaned = "/" + cleaned
+	}
+	if len(cleaned) == 2 && cleaned[1] == ':' {
+		cleaned += "/"
+	}
+	return strings.ToLower(strings.ReplaceAll(cleaned, "/", `\`))
+}
+
+type signalAgentEnv struct {
+	name  string
+	value string
+}
+
 // formatSignalIdentity produces the canonical descriptor of the authenticated
 // principal the upstream `ssh <relay> signal` will run as: the relay, the ssh
 // command prefix (which carries an explicit -i / -F / -o), $HOME (which
-// anchors ~/.ssh/config and the default identity files) and the ssh-agent
-// socket. $HOME is what makes the resolved IdentityFiles part of the key
-// without shelling out to `ssh -G` (itself ambient, and a subprocess per op):
-// OpenSSH resolves its config and default keys relative to $HOME, and any
-// explicit identity override rides in the argv prefix.
-func formatSignalIdentity(relay string, sshCmd []string, home, agentSock string) string {
+// anchors ~/.ssh/config and the default identity files), the ssh-agent socket,
+// and any custom $VAR / ${VAR} environment variables referenced by an explicit
+// -o IdentityAgent option. $HOME is what makes the resolved IdentityFiles part
+// of the key without shelling out to `ssh -G` (itself ambient, and a subprocess
+// per op): OpenSSH resolves its config and default keys relative to $HOME, and
+// any explicit identity override rides in the argv prefix.
+func formatSignalIdentity(relay string, sshCmd []string, home, agentSock string, agentEnv []signalAgentEnv) string {
 	var b strings.Builder
 	b.WriteString("relay\x00")
 	b.WriteString(relay)
@@ -62,22 +91,81 @@ func formatSignalIdentity(relay string, sshCmd []string, home, agentSock string)
 	b.WriteString(home)
 	b.WriteString("\nagent\x00")
 	b.WriteString(agentSock)
+	for _, kv := range agentEnv {
+		b.WriteString("\nagent_env\x00")
+		b.WriteString(kv.name)
+		b.WriteString("\x00")
+		b.WriteString(kv.value)
+	}
 	return b.String()
 }
 
-const winDefaultSSHAgentPipe = `\\.\pipe\openssh-ssh-agent`
+const (
+	winDefaultSSHAgentPipe   = `\\.\pipe\openssh-ssh-agent`
+	winDefaultSSHAgentPipeNT = `\\?\pipe\openssh-ssh-agent`
+)
+
+// canonicalWinNamedPipe canonicalizes Windows named pipe spellings
+// (`\\.\pipe\...`, `\\?\pipe\...`, `//./pipe/...`, `//?/pipe/...`, and
+// single-leading-backslash `\.\pipe\...` / `\?\pipe\...` emitted by
+// Win32-OpenSSH `ssh -G`) to lowercased `\\.\pipe\<name>` or `\\?\pipe\<name>`.
+func canonicalWinNamedPipe(sock string) (string, bool) {
+	replaced := strings.ToLower(strings.ReplaceAll(sock, "/", `\`))
+	var canonPrefix, suffix string
+	switch {
+	case strings.HasPrefix(replaced, `\\.\pipe\`):
+		canonPrefix = `\\.\pipe\`
+		suffix = replaced[len(`\\.\pipe\`):]
+	case strings.HasPrefix(replaced, `\\?\pipe\`):
+		canonPrefix = `\\?\pipe\`
+		suffix = replaced[len(`\\?\pipe\`):]
+	case strings.HasPrefix(replaced, `\.\pipe\`):
+		canonPrefix = `\\.\pipe\`
+		suffix = replaced[len(`\.\pipe\`):]
+	case strings.HasPrefix(replaced, `\?\pipe\`):
+		canonPrefix = `\\?\pipe\`
+		suffix = replaced[len(`\?\pipe\`):]
+	default:
+		return "", false
+	}
+	if strings.TrimSpace(suffix) == "" {
+		return "", false
+	}
+	return canonPrefix + suffix, true
+}
 
 // normalizeAgentSock canonicalizes SSH_AUTH_SOCK for the signal identity key.
 // On Windows, Win32-OpenSSH injects SSH_AUTH_SOCK=\\.\pipe\openssh-ssh-agent
 // into ProxyCommand children, while PowerShell / cmd runs with SSH_AUTH_SOCK=""
-// and still talks to that same default Windows OpenSSH agent pipe. Treating the
-// default pipe as "" on Windows ensures both environments compute the same
-// identity key and share one warm `_signal` proxy.
+// and Git Bash / docs often use forward-slash //./pipe/openssh-ssh-agent — all
+// talking to the same default Windows OpenSSH agent pipe. Folding default pipe
+// spellings to "" and lowercasing/canonicalizing non-default named pipes ensures
+// equivalent spellings share one warm `_signal` proxy.
 func normalizeAgentSock(goos, sock string) string {
-	if goos == "windows" && strings.EqualFold(sock, winDefaultSSHAgentPipe) {
-		return ""
+	if goos != "windows" {
+		return sock
+	}
+	if canon, ok := canonicalWinNamedPipe(sock); ok {
+		if canon == winDefaultSSHAgentPipe || canon == winDefaultSSHAgentPipeNT {
+			return ""
+		}
+		return canon
 	}
 	return sock
+}
+
+// normalizeCustomAgentEnvValue canonicalizes a custom IdentityAgent env var
+// value on Windows when it names a Windows Named Pipe (without folding the
+// default openssh-ssh-agent pipe to "", since an unset custom $VAR does not
+// default to openssh-ssh-agent in OpenSSH).
+func normalizeCustomAgentEnvValue(goos, val string) string {
+	if goos != "windows" {
+		return val
+	}
+	if canon, ok := canonicalWinNamedPipe(val); ok {
+		return canon
+	}
+	return val
 }
 
 func (c signalClient) dir() string {
@@ -93,22 +181,6 @@ func (c signalClient) ensureDir() (string, error) {
 		return "", err
 	}
 	return dir, nil
-}
-
-// sshCmdUsesAmbientAuthSock reports whether an upstream ssh invocation with
-// sshCmd can consult the ambient SSH_AUTH_SOCK environment variable.
-//
-// OpenSSH evaluates -o options first-match-wins. When sshCmd carries an
-// explicit IdentityAgent override that does not reference SSH_AUTH_SOCK (such
-// as IdentityAgent=none or a literal socket/pipe path), OpenSSH ignores
-// $SSH_AUTH_SOCK completely, so varying per-tab SSH_AUTH_SOCK values do not
-// change the authenticated upstream principal and should share one warm proxy.
-func sshCmdUsesAmbientAuthSock(sshCmd []string) bool {
-	val, ok := firstExplicitIdentityAgent(sshCmd)
-	if !ok {
-		return true
-	}
-	return identityAgentUsesAuthSock(val)
 }
 
 // firstExplicitIdentityAgent scans sshCmd[1:] using OpenSSH getopt rules and
@@ -204,16 +276,48 @@ func trimMatchingIdentityQuotes(s string) string {
 	return s
 }
 
-// identityAgentUsesAuthSock reports whether an explicit OpenSSH IdentityAgent
-// value consults the ambient SSH_AUTH_SOCK environment variable.
-func identityAgentUsesAuthSock(val string) bool {
+// explicitIdentityAgentEnvVars returns whether an explicit OpenSSH
+// IdentityAgent value consults ambient SSH_AUTH_SOCK and the sorted, unique
+// list of any other environment variables referenced via leading `$VAR` or
+// embedded `${VAR}` (matching OpenSSH's own IdentityAgent expansion rules;
+// OpenSSH does not expand Windows `%VAR%`).
+func explicitIdentityAgentEnvVars(val string) (usesAuthSock bool, otherVars []string) {
 	if strings.EqualFold(val, "none") {
-		return false
+		return false, nil
 	}
-	if val == "SSH_AUTH_SOCK" || val == "$SSH_AUTH_SOCK" {
-		return true
+	if val == "SSH_AUTH_SOCK" {
+		return true, nil
 	}
-	return strings.Contains(val, "${SSH_AUTH_SOCK}")
+	seen := map[string]struct{}{}
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if name == "SSH_AUTH_SOCK" {
+			usesAuthSock = true
+			return
+		}
+		if _, dup := seen[name]; dup {
+			return
+		}
+		seen[name] = struct{}{}
+		otherVars = append(otherVars, name)
+	}
+	if strings.HasPrefix(val, "$") && !strings.HasPrefix(val, "${") {
+		add(val[1:])
+	}
+	for i := 0; i < len(val); {
+		if i+2 < len(val) && val[i] == '$' && val[i+1] == '{' {
+			if end := strings.IndexByte(val[i+2:], '}'); end > 0 {
+				add(val[i+2 : i+2+end])
+				i += 2 + end + 1
+				continue
+			}
+		}
+		i++
+	}
+	slices.Sort(otherVars)
+	return usesAuthSock, otherVars
 }
 
 func (c signalClient) identity(relay string) string {
@@ -221,23 +325,41 @@ func (c signalClient) identity(relay string) string {
 	if len(sshCmd) == 0 {
 		sshCmd = signalSSHCmd()
 	}
+	goos := c.goos
+	if goos == "" {
+		goos = runtime.GOOS
+	}
 	home := c.home
 	if !c.hasHome {
 		home = envHome()
 	}
+	home = normalizeHome(goos, home)
+
+	usesAuthSock := true
+	var otherVars []string
+	if val, ok := firstExplicitIdentityAgent(sshCmd); ok {
+		usesAuthSock, otherVars = explicitIdentityAgentEnvVars(val)
+	}
+
 	agent := ""
-	if sshCmdUsesAmbientAuthSock(sshCmd) {
+	if usesAuthSock {
 		agent = c.agentSock
 		if !c.hasAgent {
 			agent = os.Getenv("SSH_AUTH_SOCK")
 		}
-		goos := c.goos
-		if goos == "" {
-			goos = runtime.GOOS
-		}
 		agent = normalizeAgentSock(goos, agent)
 	}
-	return formatSignalIdentity(relay, sshCmd, home, agent)
+	var agentEnv []signalAgentEnv
+	if len(otherVars) > 0 {
+		agentEnv = make([]signalAgentEnv, 0, len(otherVars))
+		for _, name := range otherVars {
+			agentEnv = append(agentEnv, signalAgentEnv{
+				name:  name,
+				value: normalizeCustomAgentEnvValue(goos, os.Getenv(name)),
+			})
+		}
+	}
+	return formatSignalIdentity(relay, sshCmd, home, agent, agentEnv)
 }
 
 // key returns the stable 12-hex-character (48-bit SHA-256 prefix) key of the
