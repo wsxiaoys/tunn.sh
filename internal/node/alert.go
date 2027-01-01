@@ -61,8 +61,9 @@ type pendingDismiss struct {
 	roomID string
 }
 
-// isAlertableState reports whether an agent state triggers a one-shot alert.
-// Matches InAppAlertController.isAlertableState (blocked and error only).
+// isAlertableState reports whether an agent state triggers a one-shot TypeAlert
+// push notification. Push notifications remain blocked and error only, while
+// Flutter's InAppAlertController also surfaces in-app banners for done agents.
 func isAlertableState(state string) bool {
 	return state == "blocked" || state == "error"
 }

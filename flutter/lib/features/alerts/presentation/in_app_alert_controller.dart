@@ -9,10 +9,12 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 /// Coordinates Phase 1 in-app online agent alerts from live [RoomInfo]
 /// snapshots.
 ///
-/// Only [AgentState.blocked] and [AgentState.error] agents on online nodes
-/// trigger banners. Cold-start baselines, background-to-foreground resumes,
-/// deduplication, suppression, coalescing, self-healing, and auto-dismiss are
-/// all managed here without mutating Inbox acknowledgements.
+/// [AgentState.blocked], [AgentState.error], and [AgentState.done] agents on
+/// online nodes trigger banners, ordered by `blocked > error > done` priority
+/// (most recent wins within the same tier). Cold-start baselines,
+/// background-to-foreground resumes, deduplication, suppression, coalescing,
+/// self-healing, and auto-dismiss are all managed here without mutating Inbox
+/// acknowledgements.
 class InAppAlertController extends ChangeNotifier {
   static const Duration defaultAutoDismissAfter = Duration(seconds: 10);
 
@@ -33,13 +35,25 @@ class InAppAlertController extends ChangeNotifier {
 
   /// Whether [state] is eligible for an in-app alert banner.
   static bool isAlertableState(AgentState state) =>
-      state == AgentState.blocked || state == AgentState.error;
+      state == AgentState.blocked ||
+      state == AgentState.error ||
+      state == AgentState.done;
 
-  /// The most recent unconsumed alert to display, or null when hidden.
+  static int _statePriority(AgentState state) => switch (state) {
+    AgentState.blocked => 3,
+    AgentState.error => 2,
+    AgentState.done => 1,
+    AgentState.working || AgentState.idle => 0,
+  };
+
+  /// The highest-priority unconsumed alert to display (`blocked > error >
+  /// done`, most recent within the same tier), or null when hidden.
   AgentAlertEvent? get currentAlert =>
       _activeAlerts.isEmpty ? null : _activeAlerts.last;
 
-  /// All active unconsumed alerts, ordered oldest to newest.
+  /// All active unconsumed alerts, ordered by ascending priority (`done`,
+  /// `error`, `blocked`) and oldest to newest within each tier, so
+  /// [currentAlert] is always the last element.
   List<AgentAlertEvent> get activeAlerts =>
       List<AgentAlertEvent>.unmodifiable(_activeAlerts);
 
@@ -140,7 +154,8 @@ class InAppAlertController extends ChangeNotifier {
 
     // Collect currently online alertable agents in deterministic snapshot order
     // and prune empty-`since` seen keys once an online agent leaves that state
-    // (so timestamp-less agents re-alert on blocked -> working -> blocked).
+    // (so timestamp-less agents re-alert on blocked -> working -> blocked or
+    // done -> working -> done).
     final liveAlertable = <String, AgentAlertEvent>{};
     for (final node in room.nodes) {
       if (!node.online) continue;
@@ -150,6 +165,9 @@ class InAppAlertController extends ChangeNotifier {
         }
         if (agent.state != AgentState.error) {
           _seenKeys.remove('${node.name}:${agent.tab}:error:');
+        }
+        if (agent.state != AgentState.done) {
+          _seenKeys.remove('${node.name}:${agent.tab}:done:');
         }
         if (!isAlertableState(agent.state)) continue;
         final event = AgentAlertEvent.fromRoomAgent(
@@ -161,7 +179,7 @@ class InAppAlertController extends ChangeNotifier {
     }
 
     // Self-healing: prune active alerts whose target is no longer an online
-    // blocked/error agent with the exact same transition key.
+    // alertable agent with the exact same transition key.
     final beforeCount = _activeAlerts.length;
     _activeAlerts.removeWhere((alert) {
       final live = liveAlertable[alert.targetKey];
@@ -171,7 +189,9 @@ class InAppAlertController extends ChangeNotifier {
       changed = true;
     }
 
-    // Enqueue unseen alertable events (subject to suppression).
+    // Enqueue unseen alertable events (subject to suppression), maintaining
+    // ascending priority (`done`, `error`, `blocked`) and recency within each
+    // tier so higher-priority active alerts are never displaced by lower ones.
     var enqueuedAny = false;
     for (final event in liveAlertable.values) {
       if (!_seenKeys.add(event.dedupKey)) {
@@ -187,7 +207,7 @@ class InAppAlertController extends ChangeNotifier {
       _activeAlerts.removeWhere(
         (existing) => existing.targetKey == event.targetKey,
       );
-      _activeAlerts.add(event);
+      _insertByPriority(event);
       enqueuedAny = true;
       changed = true;
     }
@@ -255,6 +275,16 @@ class InAppAlertController extends ChangeNotifier {
     if (_clearActiveAlerts()) {
       _notify();
     }
+  }
+
+  void _insertByPriority(AgentAlertEvent event) {
+    final priority = _statePriority(event.state);
+    var insertAt = _activeAlerts.length;
+    while (insertAt > 0 &&
+        _statePriority(_activeAlerts[insertAt - 1].state) > priority) {
+      insertAt -= 1;
+    }
+    _activeAlerts.insert(insertAt, event);
   }
 
   void _seedSeenKeys(RoomInfo room) {

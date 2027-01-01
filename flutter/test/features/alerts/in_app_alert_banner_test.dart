@@ -294,4 +294,84 @@ void main() {
       expect(resumedSlide.position.value.dy, 0.0);
     },
   );
+
+  testWidgets(
+    'renders done alert with status.msg in dark and light themes without overflow on narrow screens',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const doneEvent = AgentAlertEvent(
+        nodeName: 'workstation-a',
+        tab: 'pane-7',
+        app: 'claude',
+        title: 'fix-auth',
+        cwd: '~/Projects/tunn.sh',
+        cwdLabel: 'tunn.sh',
+        status: AgentStatus(
+          state: AgentState.done,
+          msg: 'All unit tests pass and PR is ready',
+        ),
+        since: '2026-12-06T09:04:00Z',
+      );
+
+      for (final brightness in [Brightness.dark, Brightness.light]) {
+        await tester.pumpWidget(
+          wrapBanner(alert: doneEvent, brightness: brightness),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+        expect(find.byType(AgentHarnessIcon), findsOneWidget);
+        expect(find.text('All unit tests pass and PR is ready'), findsOneWidget);
+        expect(find.text('workstation-a:~/P/tunn.sh'), findsOneWidget);
+        final pill = tester.widget<TunnStatusPill>(find.byType(TunnStatusPill));
+        expect(pill.label, 'Done');
+        expect(pill.color, AppPalette.tunn.success);
+        expect(pill.compact, isTrue);
+        expect(tester.takeException(), isNull);
+      }
+    },
+  );
+
+  testWidgets(
+    'renders done alert without status.msg using explicit title or project fallback',
+    (tester) async {
+      const explicitTitleDone = AgentAlertEvent(
+        nodeName: 'workstation-a',
+        tab: 'pane-8',
+        app: 'codex',
+        title: 'migrate-db',
+        cwd: '~/Projects/tunn.sh',
+        status: AgentStatus(state: AgentState.done),
+        since: '2026-12-06T09:05:00Z',
+      );
+
+      await tester.pumpWidget(wrapBanner(alert: explicitTitleDone));
+      await tester.pumpAndSettle();
+
+      expect(find.text('migrate-db'), findsOneWidget);
+      expect(find.text('workstation-a:~/P/tunn.sh'), findsOneWidget);
+      expect(find.text('Done'), findsOneWidget);
+
+      const genericTitleDone = AgentAlertEvent(
+        nodeName: 'dev-node',
+        tab: 'pane-9',
+        app: 'claude',
+        title: 'Claude Code',
+        cwdLabel: 'backend-api',
+        status: AgentStatus(state: AgentState.done),
+        since: '2026-12-06T09:06:00Z',
+      );
+
+      await tester.pumpWidget(wrapBanner(alert: genericTitleDone));
+      await tester.pumpAndSettle();
+
+      expect(find.text('backend-api'), findsOneWidget);
+      expect(find.text('dev-node'), findsOneWidget);
+      expect(find.text('Done'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

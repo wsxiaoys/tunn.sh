@@ -9,7 +9,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/alerts/domain/agent_alert_event.dart';
 import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
 
-/// Floating top notification banner for live `blocked` / `error` coding-agent
+/// Floating top notification banner for live `blocked` / `error` / `done` coding-agent
 /// alerts.
 ///
 /// Designed to be mounted in a root [Overlay] without stealing focus from
