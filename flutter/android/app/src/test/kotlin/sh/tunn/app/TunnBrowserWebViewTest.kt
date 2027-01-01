@@ -768,4 +768,108 @@ class TunnBrowserWebViewTest {
         assertEquals(1, allowed.size)
         assertEquals(1, external.size)
     }
+
+    @Test
+    fun handleReusedInitialUrlQueuesSameDocumentFragmentChangeAndPreservesOrdinaryTabs() {
+        val paneAUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"
+        val paneBUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark"
+
+        // 1. Valid proxy: same-document `#` fragment change queues pendingLoadUrl and flushes on applyProxy().
+        val loadedUrls = mutableListOf<String>()
+        val validController = TunnBrowserProxyController(
+            initialProxy = BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L),
+            isDisposed = { false },
+            onIssueLoad = loadedUrls::add,
+            isProxyOverrideSupported = { true },
+            setProxyOverride = { _, onApplied -> onApplied() },
+            clearProxyOverride = { onApplied -> onApplied() },
+            logWarning = { _, _ -> },
+        )
+        var lastRequestedUrl: String? = paneAUrl
+        val routed = TunnBrowserWebView.handleReusedInitialUrl(
+            currentUrl = paneAUrl,
+            allowedInitialUrl = paneBUrl,
+            onSameDocumentFragmentChange = { target ->
+                validController.pendingLoadUrl = target
+                lastRequestedUrl = target
+            },
+        )
+        assertTrue(routed)
+        assertEquals(paneBUrl, lastRequestedUrl)
+        assertEquals(paneBUrl, validController.pendingLoadUrl)
+        validController.applyProxy()
+        assertTrue(validController.isProxyReady)
+        assertEquals(listOf(paneBUrl), loadedUrls)
+
+        // 2. Invalid proxy: same-document `#` fragment change stays fail-closed until updateProxy succeeds.
+        val failClosedLoaded = mutableListOf<String>()
+        val failClosedController = TunnBrowserProxyController(
+            initialProxy = TunnBrowserWebView.parseInitialProxyParams(
+                mapOf("proxyHost" to "127.0.0.1", "proxyPort" to 0),
+            ),
+            isDisposed = { false },
+            onIssueLoad = failClosedLoaded::add,
+            isProxyOverrideSupported = { true },
+            setProxyOverride = { _, onApplied -> onApplied() },
+            clearProxyOverride = { onApplied -> onApplied() },
+            logWarning = { _, _ -> },
+        )
+        var failClosedLastUrl: String? = paneAUrl
+        assertTrue(
+            TunnBrowserWebView.handleReusedInitialUrl(
+                currentUrl = paneAUrl,
+                allowedInitialUrl = paneBUrl,
+                onSameDocumentFragmentChange = { target ->
+                    failClosedController.pendingLoadUrl = target
+                    failClosedLastUrl = target
+                },
+            ),
+        )
+        assertEquals(paneBUrl, failClosedLastUrl)
+        failClosedController.applyProxy()
+        assertFalse(failClosedController.isProxyReady)
+        assertEquals(paneBUrl, failClosedController.pendingLoadUrl)
+        assertTrue(failClosedLoaded.isEmpty())
+
+        // 3. Ordinary Browser tabs (differing path/query/origin, identical URL, or missing fragment) stay untouched.
+        val untouchedLoaded = mutableListOf<String>()
+        val untouchedController = TunnBrowserProxyController(
+            initialProxy = BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L),
+            isDisposed = { false },
+            onIssueLoad = untouchedLoaded::add,
+            isProxyOverrideSupported = { true },
+            setProxyOverride = { _, onApplied -> onApplied() },
+            clearProxyOverride = { onApplied -> onApplied() },
+            logWarning = { _, _ -> },
+        )
+        val liveBrowserUrl = "http://workstation-a.tunn:3000/dashboard?tab=1#top"
+        var browserLastUrl: String? = liveBrowserUrl
+        for (
+            nonFragmentTarget in listOf(
+                liveBrowserUrl,
+                "http://workstation-a.tunn:3000/settings?tab=1#top",
+                "http://workstation-a.tunn:3000/dashboard?tab=2#other",
+                "http://workstation-b.tunn:3000/dashboard?tab=1#other",
+                "http://workstation-a.tunn:3000/dashboard?tab=1",
+                "http://workstation-a.tunn:3000/dashboard?tab=1#",
+                null,
+            )
+        ) {
+            assertFalse(
+                "Expected no reload for target=$nonFragmentTarget",
+                TunnBrowserWebView.handleReusedInitialUrl(
+                    currentUrl = liveBrowserUrl,
+                    allowedInitialUrl = nonFragmentTarget,
+                    onSameDocumentFragmentChange = { target ->
+                        untouchedController.pendingLoadUrl = target
+                        browserLastUrl = target
+                    },
+                ),
+            )
+        }
+        untouchedController.applyProxy()
+        assertEquals(liveBrowserUrl, browserLastUrl)
+        assertNull(untouchedController.pendingLoadUrl)
+        assertTrue(untouchedLoaded.isEmpty())
+    }
 }

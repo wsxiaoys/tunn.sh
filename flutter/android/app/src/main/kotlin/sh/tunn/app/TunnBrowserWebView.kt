@@ -99,6 +99,23 @@ object TunnBrowserWebView {
         }
     }
 
+    internal fun handleReusedInitialUrl(
+        currentUrl: String?,
+        allowedInitialUrl: String?,
+        onSameDocumentFragmentChange: (String) -> Unit,
+    ): Boolean {
+        if (allowedInitialUrl != null &&
+            TunnBrowserPolicies.isSameDocumentFragmentChange(
+                currentUrl = currentUrl,
+                targetUrl = allowedInitialUrl,
+            )
+        ) {
+            onSameDocumentFragmentChange(allowedInitialUrl)
+            return true
+        }
+        return false
+    }
+
     internal fun handleInitialUrl(
         url: String?,
         parseUri: (String) -> Uri? = { runCatching { Uri.parse(it) }.getOrNull() },
@@ -413,7 +430,21 @@ private class TunnBrowserPlatformView(
             reused = acquired.reused
             if (reused) {
                 proxyController.clearPendingLoad()
-                lastRequestedUrl = webView.url?.takeIf { it.isNotEmpty() } ?: poolEntry?.lastUrl
+                val currentUrl = webView.url?.takeIf { it.isNotEmpty() } ?: poolEntry?.lastUrl
+                lastRequestedUrl = currentUrl
+                // Zero-reload re-attach for ordinary Browser tabs, while
+                // routing same-document `#` fragment changes (e.g. Chat pane
+                // switches on a warm node-scoped WebView) immediately before
+                // `proxyController.applyProxy()` (staying fail-closed if proxy
+                // setup fails).
+                TunnBrowserWebView.handleReusedInitialUrl(
+                    currentUrl = currentUrl,
+                    allowedInitialUrl = allowedInitialUrl,
+                    onSameDocumentFragmentChange = { targetUrl ->
+                        proxyController.pendingLoadUrl = targetUrl
+                        recordLastUrl(targetUrl)
+                    },
+                )
                 scrollChromeTracker.reset(scrollY = webView.scrollY, collapsed = false)
                 pageZoom = TunnBrowserPolicies.textZoomToPageZoom(webView.settings.textZoom)
                 val progress = webView.progress.coerceIn(0, 100)

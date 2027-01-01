@@ -66,6 +66,9 @@ extension _AppShellRoutes on _AppShellState {
         previewTimestamp: previewTimestamp,
         previewAlertState: previewAlertState,
       ));
+      if (_themeController.terminalChatMode) {
+        unawaited(_browserWorkspace.ensureProxy());
+      }
       _navigationCoordinator.runPreparingTerminal(() {
         _navigationCoordinator.prepareTerminalSession(
           node,

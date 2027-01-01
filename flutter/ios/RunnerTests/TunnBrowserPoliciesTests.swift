@@ -296,6 +296,135 @@ final class TunnBrowserPoliciesTests: XCTestCase {
     }
   }
 
+  func testIsSameDocumentFragmentChangeDetectsOnlySameDocumentNonEmptyFragmentChanges() {
+    // Same origin + path + query with different non-empty `#` fragment -> true.
+    XCTAssertTrue(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark",
+        to: "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark"
+      )
+    )
+    // Missing fragment on current -> non-empty fragment on target -> true.
+    XCTAssertTrue(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/?embed=1",
+        to: "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark"
+      )
+    )
+    // Case-insensitive scheme/host and default port normalization -> true.
+    XCTAssertTrue(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "HTTP://Workstation-A.tunn:80/?embed=1#pane-a",
+        to: "http://workstation-a.tunn/?embed=1#pane-b"
+      )
+    )
+    XCTAssertTrue(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "https://example.test:443/app?x=1#a",
+        to: "https://example.test/app?x=1#b"
+      )
+    )
+    // IPv6 literal host -> true.
+    XCTAssertTrue(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://[::1]:7318/?embed=1#/pane/a",
+        to: "http://[::1]:7318/?embed=1#/pane/b"
+      )
+    )
+
+    // Identical URL (including identical `#` fragment) -> false.
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark",
+        to: "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark"
+      )
+    )
+
+    // Empty or missing target fragment -> false.
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+        to: "http://workstation-a.tunn:7318/?embed=1"
+      )
+    )
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+        to: "http://workstation-a.tunn:7318/?embed=1#"
+      )
+    )
+
+    // Differing path, query, host, port, scheme, or userinfo -> false.
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/a?embed=1#/pane/a",
+        to: "http://workstation-a.tunn:7318/b?embed=1#/pane/b"
+      )
+    )
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+        to: "http://workstation-a.tunn:7318/?embed=2#/pane/b"
+      )
+    )
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+        to: "http://workstation-a.tunn:7318/#/pane/b"
+      )
+    )
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/?#/pane/a",
+        to: "http://workstation-a.tunn:7318/#/pane/b"
+      )
+    )
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+        to: "http://workstation-b.tunn:7318/?embed=1#/pane/b"
+      )
+    )
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+        to: "http://workstation-a.tunn:7319/?embed=1#/pane/b"
+      )
+    )
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn:7318/?embed=1#/pane/a",
+        to: "http://workstation-a.tunn/?embed=1#/pane/b"
+      )
+    )
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://workstation-a.tunn/?embed=1#/pane/a",
+        to: "https://workstation-a.tunn/?embed=1#/pane/b"
+      )
+    )
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "http://user@workstation-a.tunn:7318/?embed=1#/pane/a",
+        to: "http://workstation-a.tunn:7318/?embed=1#/pane/b"
+      )
+    )
+
+    // Nil, empty, invalid, or non-http(s) URLs -> false.
+    XCTAssertFalse(BrowserNavigationPolicy.isSameDocumentFragmentChange(from: nil, to: "http://a.test/#b"))
+    XCTAssertFalse(BrowserNavigationPolicy.isSameDocumentFragmentChange(from: "http://a.test/#a", to: nil))
+    XCTAssertFalse(BrowserNavigationPolicy.isSameDocumentFragmentChange(from: "", to: "http://a.test/#b"))
+    XCTAssertFalse(BrowserNavigationPolicy.isSameDocumentFragmentChange(from: "http://", to: "http://a.test/#b"))
+    XCTAssertFalse(BrowserNavigationPolicy.isSameDocumentFragmentChange(from: "about:blank#a", to: "about:blank#b"))
+    XCTAssertFalse(
+      BrowserNavigationPolicy.isSameDocumentFragmentChange(
+        from: "data:text/html,one#a",
+        to: "data:text/html,two#b"
+      )
+    )
+    XCTAssertFalse(BrowserNavigationPolicy.isSameDocumentFragmentChange(from: "file:///a#1", to: "file:///a#2"))
+  }
+
   // MARK: - BrowserScrollChromeTracker
 
   func testScrollChromeTrackerIgnoresProgrammaticScroll() {
@@ -756,6 +885,110 @@ final class TunnBrowserPoliciesTests: XCTestCase {
       reusedView.pendingLoadURL?.absoluteString,
       "https://internal.tunn/queued-after-reuse"
     )
+  }
+
+  @MainActor
+  func testPooledReusedViewRoutesSameDocumentFragmentAndPreservesOrdinaryTabs() throws {
+    let messenger = FakeBrowserBinaryMessenger()
+
+    // 1. Warm Chat switch with valid proxy: routes same-document `#` change synchronously.
+    let chatTabId = "t583-reused-chat-valid-proxy"
+    let chatStore = WKWebsiteDataStore.nonPersistent()
+    let chatConfig = WKWebViewConfiguration()
+    chatConfig.websiteDataStore = chatStore
+    let chatWebView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: chatConfig)
+    let paneAUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"
+    let paneBUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark"
+    TunnBrowserViewPool.shared.park(
+      tabId: chatTabId,
+      webView: chatWebView,
+      dataStore: chatStore,
+      lastURL: paneAUrl
+    )
+
+    let chatReused = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9220,
+      arguments: [
+        "tabId": chatTabId,
+        "proxyHost": "127.0.0.1",
+        "proxyPort": 1080,
+        "initialUrl": paneBUrl,
+      ],
+      messenger: messenger,
+      externalUrlOpener: { _ in }
+    )
+    defer { chatReused.markReleased() }
+
+    XCTAssertTrue(chatReused.webView === chatWebView)
+    XCTAssertTrue(chatReused.isProxyReady)
+    XCTAssertEqual(chatReused.lastRequestedURL, paneBUrl)
+    XCTAssertNil(chatReused.pendingLoadURL)
+
+    // 2. Warm Chat switch with invalid proxy: stays fail-closed and queues pendingLoadURL.
+    let failClosedTabId = "t583-reused-chat-fail-closed"
+    let failClosedStore = WKWebsiteDataStore.nonPersistent()
+    let failClosedConfig = WKWebViewConfiguration()
+    failClosedConfig.websiteDataStore = failClosedStore
+    let failClosedWebView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: failClosedConfig)
+    TunnBrowserViewPool.shared.park(
+      tabId: failClosedTabId,
+      webView: failClosedWebView,
+      dataStore: failClosedStore,
+      lastURL: paneAUrl
+    )
+
+    let failClosedReused = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9221,
+      arguments: [
+        "tabId": failClosedTabId,
+        "proxyHost": "127.0.0.1",
+        "proxyPort": 0,
+        "initialUrl": paneBUrl,
+      ],
+      messenger: messenger,
+      externalUrlOpener: { _ in }
+    )
+    defer { failClosedReused.markReleased() }
+
+    XCTAssertTrue(failClosedReused.webView === failClosedWebView)
+    XCTAssertFalse(failClosedReused.isProxyReady)
+    XCTAssertEqual(failClosedReused.lastRequestedURL, paneBUrl)
+    XCTAssertEqual(failClosedReused.pendingLoadURL?.absoluteString, paneBUrl)
+    XCTAssertNil(failClosedReused.webView.url)
+
+    // 3. Ordinary Browser tab `.reused` with differing path/query must NOT reload or overwrite lastRequestedURL.
+    let browserTabId = "t583-reused-ordinary-browser-tab"
+    let browserStore = WKWebsiteDataStore.nonPersistent()
+    let browserConfig = WKWebViewConfiguration()
+    browserConfig.websiteDataStore = browserStore
+    let browserWebView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: browserConfig)
+    let liveBrowserUrl = "http://workstation-a.tunn:3000/dashboard?tab=1"
+    TunnBrowserViewPool.shared.park(
+      tabId: browserTabId,
+      webView: browserWebView,
+      dataStore: browserStore,
+      lastURL: liveBrowserUrl
+    )
+
+    let browserReused = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9222,
+      arguments: [
+        "tabId": browserTabId,
+        "proxyHost": "127.0.0.1",
+        "proxyPort": 0,
+        "initialUrl": "http://workstation-a.tunn:3000/settings?tab=2#section",
+      ],
+      messenger: messenger,
+      externalUrlOpener: { _ in }
+    )
+    defer { browserReused.markReleased() }
+
+    XCTAssertTrue(browserReused.webView === browserWebView)
+    XCTAssertEqual(browserReused.lastRequestedURL, liveBrowserUrl)
+    XCTAssertNil(browserReused.pendingLoadURL)
   }
 
   // MARK: - BrowserNavigationHelpers

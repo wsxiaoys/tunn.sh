@@ -241,6 +241,45 @@ internal object TunnBrowserPolicies {
     }
 
     /**
+     * Returns `true` iff both URLs are valid `http`/`https` URLs with identical
+     * origin (scheme, host, effective port, userInfo), path, and query, AND
+     * [targetUrl] has a non-empty `#` fragment that differs from [currentUrl]'s
+     * fragment.
+     *
+     * Matches iOS `BrowserNavigationPolicy.isSameDocumentFragmentChange`.
+     */
+    fun isSameDocumentFragmentChange(currentUrl: String?, targetUrl: String?): Boolean {
+        if (currentUrl.isNullOrEmpty() || targetUrl.isNullOrEmpty()) return false
+        if (!isValidLoadUrl(currentUrl) || !isValidLoadUrl(targetUrl)) return false
+        val current = runCatching { URI(currentUrl) }.getOrNull() ?: return false
+        val target = runCatching { URI(targetUrl) }.getOrNull() ?: return false
+        if (current.isOpaque || target.isOpaque) return false
+        val currentScheme = current.scheme?.lowercase(Locale.ROOT) ?: return false
+        val targetScheme = target.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (currentScheme != targetScheme) return false
+        if (currentScheme != "http" && currentScheme != "https") return false
+        val currentHost = current.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return false
+        val targetHost = target.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return false
+        if (currentHost != targetHost) return false
+        if (effectivePort(current.port, currentScheme) != effectivePort(target.port, targetScheme)) {
+            return false
+        }
+        if (current.rawUserInfo != target.rawUserInfo) return false
+        if (current.rawPath != target.rawPath) return false
+        if (current.rawQuery != target.rawQuery) return false
+        val targetFragment = target.rawFragment
+        if (targetFragment.isNullOrEmpty()) return false
+        return current.rawFragment != targetFragment
+    }
+
+    private fun effectivePort(port: Int, scheme: String): Int = when {
+        port >= 0 -> port
+        scheme == "http" -> 80
+        scheme == "https" -> 443
+        else -> -1
+    }
+
+    /**
      * Trims and validates [proxy] for `TunnBrowserHostApi.updateProxy`.
      *
      * - An empty (or whitespace-only) host paired with port `0` is the explicit
