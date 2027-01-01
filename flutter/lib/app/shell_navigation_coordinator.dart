@@ -13,6 +13,9 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
+/// Root tabs rendered in `AppShell`'s bottom navigation bar.
+enum ShellTab { inbox, room, web }
+
 /// Coordinates cross-tab shell navigation, pending terminal tab jumps, and
 /// alert banner / push notification tap routing.
 class ShellNavigationCoordinator extends ChangeNotifier {
@@ -30,8 +33,10 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     this._onTargetUnavailable,
     this._pushController,
     this._latencyTracker,
+    bool inboxVisible = true,
     this._tabJumpTimeout = const Duration(seconds: 15),
-  });
+  }) : _inboxVisible = inboxVisible,
+       _selectedTab = inboxVisible ? ShellTab.inbox : ShellTab.room;
 
   RoomController _roomController;
   TerminalWorkspaceController _workspaceController;
@@ -56,7 +61,8 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   ResumeLatencyTracker? _latencyTracker;
   final Duration _tabJumpTimeout;
 
-  int _selectedTab = 0;
+  bool _inboxVisible;
+  ShellTab _selectedTab;
   bool _pendingBrowserHubFocus = false;
   bool _preparingTerminalSession = false;
   PushTapPayload? _pendingPushTap;
@@ -76,8 +82,16 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   Timer? _pendingJumpTimer;
   bool _disposed = false;
 
-  /// Currently selected bottom-bar tab index (`0` Inbox, `1` Room, `2` Web).
-  int get selectedTab => _selectedTab;
+  /// Currently selected bottom-bar tab.
+  ShellTab get selectedTab => _selectedTab;
+
+  /// Whether the Inbox tab is currently shown in the bottom bar.
+  bool get inboxVisible => _inboxVisible;
+
+  /// Ordered list of bottom-bar tabs currently visible in the shell.
+  List<ShellTab> get visibleTabs => _inboxVisible
+      ? const <ShellTab>[ShellTab.inbox, ShellTab.room, ShellTab.web]
+      : const <ShellTab>[ShellTab.room, ShellTab.web];
 
   /// Whether the Web tab address bar should focus on the next frame.
   bool get pendingBrowserHubFocus => _pendingBrowserHubFocus;
@@ -95,20 +109,43 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     required InAppAlertController alertController,
     PushController? pushController,
     ResumeLatencyTracker? latencyTracker,
+    bool? inboxVisible,
   }) {
     _roomController = roomController;
     _workspaceController = workspaceController;
     _alertController = alertController;
     _pushController = pushController;
     _latencyTracker = latencyTracker;
+    if (inboxVisible != null && _inboxVisible != inboxVisible) {
+      _inboxVisible = inboxVisible;
+      if (!inboxVisible && _selectedTab == ShellTab.inbox) {
+        _selectedTab = ShellTab.room;
+        _pendingBrowserHubFocus = false;
+      }
+    }
   }
 
-  /// Switches to the Room tab (index 1). Notifies once when any state changed.
+  /// Updates whether the Inbox tab is shown in the bottom bar.
+  ///
+  /// Hiding Inbox while it is active switches immediately to [ShellTab.room];
+  /// hiding while on [ShellTab.room] or [ShellTab.web] preserves the current
+  /// tab. Re-enabling keeps the current tab and allows selecting Inbox again.
+  void setInboxVisible(bool visible) {
+    if (_disposed || _inboxVisible == visible) return;
+    _inboxVisible = visible;
+    if (!visible && _selectedTab == ShellTab.inbox) {
+      _selectedTab = ShellTab.room;
+      _pendingBrowserHubFocus = false;
+    }
+    notifyListeners();
+  }
+
+  /// Switches to the Room tab. Notifies once when any state changed.
   void navigateToRoom() {
     if (_disposed) return;
     var changed = false;
-    if (_selectedTab != 1) {
-      _selectedTab = 1;
+    if (_selectedTab != ShellTab.room) {
+      _selectedTab = ShellTab.room;
       changed = true;
     }
     if (_pendingBrowserHubFocus) {
@@ -124,24 +161,27 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   /// `'Web'`) for the Terminal header back button.
   String terminalBackDestinationLabel() {
     return switch (_selectedTab) {
-      0 => 'Inbox',
-      1 => 'Room',
-      _ => 'Web',
+      ShellTab.inbox => 'Inbox',
+      ShellTab.room => 'Room',
+      ShellTab.web => 'Web',
     };
   }
 
-  /// Selects a bottom-bar tab (`0` Inbox, `1` Room, `2` Web).
-  void selectTab(int index) {
+  /// Selects a bottom-bar tab, redirecting [ShellTab.inbox] to [ShellTab.room]
+  /// when Inbox is hidden.
+  void selectTab(ShellTab tab) {
     if (_disposed) return;
-    final clamped = index.clamp(0, 2);
-    if (_selectedTab == clamped) {
+    final resolved = !_inboxVisible && tab == ShellTab.inbox
+        ? ShellTab.room
+        : tab;
+    if (_selectedTab == resolved) {
       return;
     }
-    _selectedTab = clamped;
-    if (clamped != 2) {
+    _selectedTab = resolved;
+    if (resolved != ShellTab.web) {
       _pendingBrowserHubFocus = false;
     }
-    if (clamped == 0) {
+    if (resolved == ShellTab.inbox) {
       _alertController.dismiss();
     }
     notifyListeners();
@@ -154,14 +194,14 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Pops to the root shell on Tab 2 (`Web`), optionally requesting the Web
+  /// Pops to the root shell on [ShellTab.web], optionally requesting the Web
   /// address bar to focus on the next frame.
   void exitBrowserToHub({bool focusAddress = false}) {
     if (_disposed) return;
     _speculativePushTarget = null;
     var changed = false;
-    if (_selectedTab != 2) {
-      _selectedTab = 2;
+    if (_selectedTab != ShellTab.web) {
+      _selectedTab = ShellTab.web;
       changed = true;
     }
     if (focusAddress && !_pendingBrowserHubFocus) {
@@ -174,14 +214,16 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     _popToRoot();
   }
 
-  /// Pops any pushed routes and selects the Inbox tab (index 0).
+  /// Pops any pushed routes and selects [ShellTab.inbox] when visible, or
+  /// [ShellTab.room] when Inbox is hidden.
   void navigateToInboxTab() {
     if (_disposed) return;
     _speculativePushTarget = null;
     _popToRoot();
+    final target = _inboxVisible ? ShellTab.inbox : ShellTab.room;
     var changed = false;
-    if (_selectedTab != 0) {
-      _selectedTab = 0;
+    if (_selectedTab != target) {
+      _selectedTab = target;
       changed = true;
     }
     if (_pendingBrowserHubFocus) {

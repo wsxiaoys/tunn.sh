@@ -11,6 +11,8 @@ import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
@@ -662,6 +664,269 @@ void main() {
         await mountAppShell(tester, roomController: controller);
         expect(find.text('clock-check'), findsOneWidget);
         expect(find.text('3h'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'toggling Show Inbox tab in Appearance switches 3-tab <-> 2-tab, preserves RoomPage state, and updates terminal back tooltip',
+      (tester) async {
+        tester.view.physicalSize = const Size(800, 1400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+
+        final controller = makeController(
+          const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'laptop',
+                status: NodeStatus.online,
+                agents: [
+                  RoomAgent(
+                    tab: 'p-done',
+                    title: 'build-green',
+                    status: AgentStatus(state: AgentState.done),
+                    since: '2026-12-05T11:55:00Z',
+                  ),
+                ],
+              ),
+              RoomNode(name: 'offline-box', status: NodeStatus.offline),
+            ],
+          ),
+        );
+
+        await mountAppShell(
+          tester,
+          roomController: controller,
+          themeController: themeController,
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
+          clock: () => DateTime.utc(2026, 12, 5, 12),
+        );
+
+        // Starts on Inbox with 3 tabs.
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
+        expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
+        expect(find.byKey(const ValueKey('nav-tab-web')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('inbox-item:laptop:p-done')),
+          findsOneWidget,
+        );
+
+        // Visit Room tab and expand the Offline section so RoomPage has local state.
+        await openRoomTab(tester);
+        expect(
+          find.byKey(const ValueKey('room-node-row:offline-box')),
+          findsNothing,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('room-section-offline-toggle')),
+        );
+        await settleAppShell(tester);
+        expect(
+          find.byKey(const ValueKey('room-node-row:offline-box')),
+          findsOneWidget,
+        );
+
+        // Switch back to Inbox, then open Appearance and turn OFF Show Inbox tab.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+        await settleAppShell(tester);
+        await openTopRightMenu(tester);
+        await tester.tap(find.byKey(const ValueKey('room-menu-appearance')));
+        await settleAppShell(tester);
+
+        final toggleFinder = find.byKey(
+          const ValueKey('appearance-show-inbox-tab-toggle'),
+        );
+        await tester.scrollUntilVisible(
+          toggleFinder,
+          120,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await settleAppShell(tester);
+        expect(tester.widget<SwitchListTile>(toggleFinder).value, isTrue);
+
+        await tester.tap(toggleFinder);
+        await settleAppShell(tester);
+        expect(themeController.showInboxTab, isFalse);
+
+        // Dismiss Appearance sheet.
+        Navigator.of(tester.element(toggleFinder)).pop();
+        await settleAppShell(tester);
+
+        // Bottom bar now has 2 tabs (Room / Web), switched directly to Room,
+        // and RoomPage kept its expanded Offline section.
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
+        expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
+        expect(find.byKey(const ValueKey('nav-tab-web')), findsOneWidget);
+        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('room-node-row:offline-box')),
+          findsOneWidget,
+        );
+
+        // Opening Terminal from Room has back tooltip 'Room'.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:laptop:p-done')),
+        );
+        await settleAppShell(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(find.byTooltip('Room'), findsOneWidget);
+        await tester.tap(find.byTooltip('Room'));
+        await settleAppShell(tester);
+        expect(find.byType(TerminalPage), findsNothing);
+
+        // Re-enable Show Inbox tab in Appearance -> restores 3 tabs while
+        // staying on Room and preserving RoomPage state.
+        await openTopRightMenu(tester);
+        await tester.tap(find.byKey(const ValueKey('room-menu-appearance')));
+        await settleAppShell(tester);
+        await tester.scrollUntilVisible(
+          toggleFinder,
+          120,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await settleAppShell(tester);
+        await tester.tap(toggleFinder);
+        await settleAppShell(tester);
+        Navigator.of(tester.element(toggleFinder)).pop();
+        await settleAppShell(tester);
+
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
+        expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
+        expect(find.byKey(const ValueKey('nav-tab-web')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('room-node-row:offline-box')),
+          findsOneWidget,
+        );
+
+        // Tapping Inbox works again and retained its history.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+        await settleAppShell(tester);
+        expect(
+          find.byKey(const ValueKey('inbox-item:laptop:p-done')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'cold-start async themeController.load() with showInboxTab: false switches cleanly to Room with 2 tabs',
+      (tester) async {
+        final loadCompleter = Completer<ThemePreferences>();
+        final themeController = ThemeController(
+          _DelayedThemePreferencesRepository(loadCompleter.future),
+        );
+        addTearDown(themeController.dispose);
+        unawaited(themeController.load());
+
+        final controller = makeController(
+          const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
+          ),
+        );
+
+        await mountAppShell(
+          tester,
+          roomController: controller,
+          themeController: themeController,
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
+        );
+
+        // Before load() finishes, default is 3 tabs starting on Inbox.
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
+
+        // Async load completes with showInboxTab: false -> switches to 2-tab Room.
+        loadCompleter.complete(
+          const ThemePreferences(
+            themeMode: ThemeMode.system,
+            palette: AppPalette.tunn,
+            showInboxTab: false,
+          ),
+        );
+        await settleAppShell(tester);
+
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
+        expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
+        expect(find.byKey(const ValueKey('nav-tab-web')), findsOneWidget);
+        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'tunn://inbox deep link pops Terminal and lands on Room when Inbox is hidden',
+      (tester) async {
+        final themeController = ThemeController(
+          InMemoryThemePreferences(
+            const ThemePreferences(
+              themeMode: ThemeMode.system,
+              palette: AppPalette.tunn,
+              showInboxTab: false,
+            ),
+          ),
+        );
+        addTearDown(themeController.dispose);
+        await themeController.load();
+
+        final controller = makeController(
+          const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                agents: [
+                  RoomAgent(
+                    tab: 'p-done',
+                    title: 'build-one',
+                    status: AgentStatus(state: AgentState.done),
+                    since: '2026-12-05T11:50:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final pushService = FakePushService();
+        addTearDown(pushService.dispose);
+        final liveActivity = LiveActivityController(
+          pushService: pushService,
+          relayClient: NoopPushRelayClient(),
+          roomController: controller,
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
+        );
+        addTearDown(liveActivity.dispose);
+
+        await mountAppShell(
+          tester,
+          roomController: controller,
+          themeController: themeController,
+          liveActivityController: liveActivity,
+        );
+
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
+        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
+
+        // Open Terminal from Room, then trigger tunn://inbox deep link.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:p-done')),
+        );
+        await settleAppShell(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(find.byTooltip('Room'), findsOneWidget);
+
+        pushService.deepLinkController.add(tunnInboxDeepLink);
+        await settleAppShell(tester);
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
       },
     );
   });
@@ -1425,6 +1690,15 @@ void main() {
       },
     );
   });
+}
+
+class _DelayedThemePreferencesRepository extends ThemePreferencesRepository {
+  _DelayedThemePreferencesRepository(this._future) : super(MemoryKvStore());
+
+  final Future<ThemePreferences> _future;
+
+  @override
+  Future<ThemePreferences> load() => _future;
 }
 
 class _DelayedPinnedNodesRepository implements PinnedNodesRepository {

@@ -24,6 +24,7 @@ void main() {
       ShellNavigationCoordinator coordinator,
       RoomController roomController,
       TerminalWorkspaceController workspace,
+      InAppAlertController alerts,
       int Function() popToRootCalls,
       int Function() popToTerminalCalls,
       int Function() openTerminalCalls,
@@ -47,6 +48,7 @@ void main() {
     openTerminal,
     void Function(String nodeName, String tab)? onAgentTargetOpened,
     void Function(String nodeName)? onTargetUnavailable,
+    bool inboxVisible = true,
     Duration tabJumpTimeout = const Duration(seconds: 15),
   }) async {
     final roomController = RoomController(
@@ -96,6 +98,7 @@ void main() {
       onTerminalTargetPrepared: () => preparedCalls += 1,
       onAgentTargetOpened: onAgentTargetOpened,
       onTargetUnavailable: onTargetUnavailable,
+      inboxVisible: inboxVisible,
       tabJumpTimeout: tabJumpTimeout,
     );
     addTearDown(coordinator.dispose);
@@ -103,6 +106,7 @@ void main() {
       coordinator: coordinator,
       roomController: roomController,
       workspace: workspace,
+      alerts: alerts,
       popToRootCalls: () => popCalls,
       popToTerminalCalls: () => popTerminalCalls,
       openTerminalCalls: () => openCalls,
@@ -111,26 +115,28 @@ void main() {
   }
 
   test(
-    '3-tab navigation clamps indices, manages browser hub focus, notifies once on navigateToRoom, and returns naturally on terminal close',
+    '3-tab navigation manages typed ShellTab state, browser hub focus, notifies once on navigateToRoom, and returns naturally on terminal close',
     () async {
       final h = await createCoordinator(nodes: const []);
       final c = h.coordinator;
 
-      expect(c.selectedTab, 0);
+      expect(c.inboxVisible, isTrue);
+      expect(c.visibleTabs, const [ShellTab.inbox, ShellTab.room, ShellTab.web]);
+      expect(c.selectedTab, ShellTab.inbox);
       expect(c.terminalBackDestinationLabel(), 'Inbox');
       c.handleTerminalClosed();
-      expect(c.selectedTab, 0);
+      expect(c.selectedTab, ShellTab.inbox);
 
-      c.selectTab(99);
-      expect(c.selectedTab, 2);
+      c.selectTab(ShellTab.web);
+      expect(c.selectedTab, ShellTab.web);
       expect(c.terminalBackDestinationLabel(), 'Web');
       c.handleTerminalClosed();
-      expect(c.selectedTab, 2);
-      c.selectTab(-5);
-      expect(c.selectedTab, 0);
+      expect(c.selectedTab, ShellTab.web);
+      c.selectTab(ShellTab.inbox);
+      expect(c.selectedTab, ShellTab.inbox);
 
       c.exitBrowserToHub(focusAddress: true);
-      expect(c.selectedTab, 2);
+      expect(c.selectedTab, ShellTab.web);
       expect(c.pendingBrowserHubFocus, isTrue);
       expect(h.popToRootCalls(), 1);
       c.consumeBrowserHubFocus();
@@ -141,7 +147,7 @@ void main() {
       c.exitBrowserToHub(focusAddress: true);
       notifications = 0;
       c.navigateToRoom();
-      expect(c.selectedTab, 1);
+      expect(c.selectedTab, ShellTab.room);
       expect(c.pendingBrowserHubFocus, isFalse);
       expect(c.terminalBackDestinationLabel(), 'Room');
       expect(notifications, 1);
@@ -150,9 +156,127 @@ void main() {
 
       c.exitBrowserToHub(focusAddress: true);
       c.navigateToInboxTab();
-      expect(c.selectedTab, 0);
+      expect(c.selectedTab, ShellTab.inbox);
       expect(c.pendingBrowserHubFocus, isFalse);
       expect(h.popToRootCalls(), 4);
+    },
+  );
+
+  test(
+    'inboxVisible: false starts on Room, clamps selectTab(inbox), and routes all Inbox fallbacks to Room',
+    () async {
+      final unavailable = <String>[];
+      final h = await createCoordinator(
+        inboxVisible: false,
+        onTargetUnavailable: unavailable.add,
+      );
+      final c = h.coordinator;
+
+      expect(c.inboxVisible, isFalse);
+      expect(c.visibleTabs, const [ShellTab.room, ShellTab.web]);
+      expect(c.selectedTab, ShellTab.room);
+      expect(c.terminalBackDestinationLabel(), 'Room');
+
+      // Selecting ShellTab.inbox redirects to ShellTab.room without dismissing alerts.
+      c.selectTab(ShellTab.web);
+      expect(c.selectedTab, ShellTab.web);
+      h.alerts.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: const RoomInfo(room: 'r1', self: 'me', nodes: []),
+      );
+      h.alerts.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: const RoomInfo(
+          room: 'r1',
+          self: 'me',
+          nodes: [
+            RoomNode(
+              name: 'box',
+              status: NodeStatus.online,
+              agents: [
+                RoomAgent(
+                  tab: 't-1',
+                  title: 'Approve',
+                  status: AgentStatus(state: AgentState.blocked),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(h.alerts.isVisible, isTrue);
+
+      c.selectTab(ShellTab.inbox);
+      expect(c.selectedTab, ShellTab.room);
+      expect(h.alerts.isVisible, isTrue);
+
+      // navigateToInboxTab falls back to Room.
+      c.exitBrowserToHub(focusAddress: true);
+      expect(c.selectedTab, ShellTab.web);
+      c.navigateToInboxTab();
+      expect(c.selectedTab, ShellTab.room);
+      expect(c.pendingBrowserHubFocus, isFalse);
+
+      // handleAlertOverflow falls back to Room.
+      c.selectTab(ShellTab.web);
+      c.handleAlertOverflow();
+      expect(c.selectedTab, ShellTab.room);
+
+      // Targetless push tap falls back to Room.
+      c.selectTab(ShellTab.web);
+      c.handlePushTap(const PushTapPayload());
+      expect(c.selectedTab, ShellTab.room);
+
+      // Offline target fallback lands on Room.
+      c.selectTab(ShellTab.web);
+      c.navigateToAgentTarget(nodeName: 'mac', tab: 't-1');
+      expect(c.selectedTab, ShellTab.room);
+      expect(unavailable, ['mac']);
+    },
+  );
+
+  test(
+    'setInboxVisible switches inbox -> room, preserves web, and re-enables inbox without changing current tab',
+    () async {
+      final h = await createCoordinator(nodes: const []);
+      final c = h.coordinator;
+
+      expect(c.selectedTab, ShellTab.inbox);
+
+      var notifications = 0;
+      c.addListener(() => notifications += 1);
+
+      // Turning off while on Inbox switches to Room.
+      c.setInboxVisible(false);
+      expect(c.inboxVisible, isFalse);
+      expect(c.visibleTabs, const [ShellTab.room, ShellTab.web]);
+      expect(c.selectedTab, ShellTab.room);
+      expect(c.terminalBackDestinationLabel(), 'Room');
+      expect(notifications, 1);
+
+      // No-op when unchanged.
+      c.setInboxVisible(false);
+      expect(notifications, 1);
+
+      // Turning back on keeps Room selected and re-enables selecting Inbox.
+      c.setInboxVisible(true);
+      expect(c.inboxVisible, isTrue);
+      expect(c.visibleTabs, const [ShellTab.inbox, ShellTab.room, ShellTab.web]);
+      expect(c.selectedTab, ShellTab.room);
+      expect(notifications, 2);
+
+      c.selectTab(ShellTab.inbox);
+      expect(c.selectedTab, ShellTab.inbox);
+
+      // Turning off while on Web preserves Web.
+      c.selectTab(ShellTab.web);
+      c.setInboxVisible(false);
+      expect(c.selectedTab, ShellTab.web);
+      expect(c.terminalBackDestinationLabel(), 'Web');
+
+      // Turning back on while on Web preserves Web.
+      c.setInboxVisible(true);
+      expect(c.selectedTab, ShellTab.web);
     },
   );
 
@@ -191,7 +315,7 @@ void main() {
         onTargetUnavailable: unavailable.add,
       );
 
-      h.coordinator.selectTab(2);
+      h.coordinator.selectTab(ShellTab.web);
       h.coordinator.handleAlertTap(
         const AgentAlertEvent(
           nodeName: 'mac',
@@ -202,7 +326,7 @@ void main() {
         ),
       );
       expect(h.openTerminalCalls(), 0);
-      expect(h.coordinator.selectedTab, 0);
+      expect(h.coordinator.selectedTab, ShellTab.inbox);
       expect(h.popToRootCalls(), 1);
       expect(unavailable, ['mac']);
 

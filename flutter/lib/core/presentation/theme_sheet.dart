@@ -70,6 +70,10 @@ class _ThemeSheet extends StatelessWidget {
                   const SizedBox(height: 10),
                   _TerminalAppearanceControls(controller: controller),
                   const SizedBox(height: 22),
+                  const TunnSectionLabel('Navigation'),
+                  const SizedBox(height: 10),
+                  _NavigationAppearanceControls(controller: controller),
+                  const SizedBox(height: 22),
                   if (extraSection != null) ...[
                     extraSection!,
                     const SizedBox(height: 22),
@@ -328,6 +332,39 @@ class _TerminalAppearanceControls extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _NavigationAppearanceControls extends StatelessWidget {
+  const _NavigationAppearanceControls({required this.controller});
+
+  final ThemeController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return Material(
+      color: colorScheme.surface,
+      shape: RoundedRectangleBorder(
+        side: BorderSide(color: colorScheme.outlineVariant),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: SwitchListTile.adaptive(
+        key: const ValueKey('appearance-show-inbox-tab-toggle'),
+        secondary: const Icon(Icons.inbox_outlined),
+        title: const Text('Show Inbox tab'),
+        subtitle: Text(
+          'Show the Inbox tab in the bottom bar. Turn off to open directly to Room.',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: colorScheme.onSurfaceVariant,
+          ),
+        ),
+        value: controller.showInboxTab,
+        onChanged: (enabled) => unawaited(controller.setShowInboxTab(enabled)),
+      ),
     );
   }
 }

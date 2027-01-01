@@ -6,6 +6,9 @@ import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
@@ -26,6 +29,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_next_blocked_pill.dart';
 import 'package:vt/vt.dart';
 
+import '../support/core_doubles.dart';
 import '../support/push_doubles.dart';
 import '../support/room_doubles.dart';
 import '../support/terminal_doubles.dart';
@@ -86,6 +90,7 @@ void main() {
     Map<String, ControllableAuxSession>? sessions,
     SshTerminalRepository? terminalRepository,
     bool withInboxRepo = false,
+    ThemeController? themeController,
     RoomWatchSource? roomWatch,
     PushController? pushController,
     LiveActivityController? liveActivityController,
@@ -118,6 +123,7 @@ void main() {
       roomController: controller,
       terminalRepository: repo,
       workspaceController: workspace,
+      themeController: themeController,
       inboxRepository: withInboxRepo ? inboxRepo : null,
       roomWatch: roomWatch,
       pushController: pushController,
@@ -233,6 +239,154 @@ void main() {
         expect(alertCard(), findsNothing);
         expect(
           find.byKey(const ValueKey('inbox-item:build-box:p-err')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'in-app alert banners show on Room when Inbox is hidden and +1 overflow tap lands on Room',
+      (tester) async {
+        final themeController = ThemeController(
+          InMemoryThemePreferences(
+            const ThemePreferences(
+              themeMode: ThemeMode.system,
+              palette: AppPalette.tunn,
+              showInboxTab: false,
+            ),
+          ),
+        );
+        addTearDown(themeController.dispose);
+        await themeController.load();
+
+        final shell = await bootShell(
+          tester,
+          themeController: themeController,
+        );
+
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
+        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
+
+        // New blocked alert on Room is NOT suppressed when Inbox is hidden.
+        shell.controller.applyWatchedRoom(
+          _buildRoom(
+            workstationAgents: [
+              _agent(
+                'p-room',
+                'fix-api',
+                app: 'claude',
+                kind: AgentBlockedKind.question,
+                msg: 'Pick migration strategy',
+                since: '2026-12-06T09:02:00Z',
+              ),
+            ],
+          ),
+        );
+        await settleAppShell(tester);
+        expect(alertCard(), findsOneWidget);
+
+        // Switch to Web and emit a second alert so +1 overflow appears.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-web')));
+        await settleAppShell(tester);
+        shell.controller.applyWatchedRoom(
+          _buildRoom(
+            workstationAgents: [
+              _agent(
+                'p-room',
+                'fix-api',
+                app: 'claude',
+                kind: AgentBlockedKind.question,
+                msg: 'Pick migration strategy',
+                since: '2026-12-06T09:02:00Z',
+              ),
+            ],
+            buildBoxAgents: [
+              _agent(
+                'p-err',
+                'ci-runner',
+                app: 'codex',
+                state: AgentState.error,
+                msg: 'Unit test failure',
+                since: '2026-12-06T09:03:00Z',
+              ),
+            ],
+          ),
+        );
+        await settleAppShell(tester);
+        expect(find.text('+1'), findsOneWidget);
+
+        // Tapping +1 overflow dismisses banner and lands on Room (not Inbox).
+        await tester.tap(find.byKey(const ValueKey('in-app-alert-overflow')));
+        await settleAppShell(tester);
+        expect(alertCard(), findsNothing);
+        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'hiding Inbox live while on Inbox immediately stops suppressing new alerts on Room',
+      (tester) async {
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+
+        final shell = await bootShell(
+          tester,
+          themeController: themeController,
+        );
+
+        // While on Inbox, alerts are suppressed.
+        shell.controller.applyWatchedRoom(
+          _buildRoom(
+            workstationAgents: [
+              _agent(
+                'p-suppressed',
+                'suppressed-task',
+                app: 'claude',
+                kind: AgentBlockedKind.permission,
+                msg: 'Suppressed on Inbox',
+              ),
+            ],
+          ),
+        );
+        await settleAppShell(tester);
+        expect(alertCard(), findsNothing);
+
+        // Hide Inbox live -> switches to Room and clears suppression.
+        await themeController.setShowInboxTab(false);
+        await settleAppShell(tester);
+        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
+
+        // Subsequent alert shows on Room immediately.
+        shell.controller.applyWatchedRoom(
+          _buildRoom(
+            workstationAgents: [
+              _agent(
+                'p-suppressed',
+                'suppressed-task',
+                app: 'claude',
+                kind: AgentBlockedKind.permission,
+                msg: 'Suppressed on Inbox',
+              ),
+              _agent(
+                'p-live',
+                'new-alert',
+                app: 'claude',
+                kind: AgentBlockedKind.question,
+                msg: 'Visible on Room',
+                since: '2026-12-06T09:02:00Z',
+              ),
+            ],
+          ),
+        );
+        await settleAppShell(tester);
+        expect(alertCard(), findsOneWidget);
+        expect(
+          find.descendant(
+            of: alertCard(),
+            matching: find.text('Visible on Room'),
+          ),
           findsOneWidget,
         );
       },

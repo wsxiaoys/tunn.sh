@@ -472,6 +472,40 @@ void main() {
     );
 
     test(
+      'defaults showInboxTab to true and persists round-trip for false and true',
+      () async {
+        final storage = MemoryKvStore();
+        final repository = ThemePreferencesRepository(storage);
+
+        final defaults = await repository.load();
+        expect(defaults.showInboxTab, isTrue);
+
+        await repository.save(
+          const ThemePreferences(
+            themeMode: ThemeMode.dark,
+            palette: AppPalette.tunn,
+            showInboxTab: false,
+          ),
+        );
+        expect(await storage.read('tunn.show_inbox_tab.v1'), 'false');
+
+        final hidden = await repository.load();
+        expect(hidden.showInboxTab, isFalse);
+
+        await repository.save(
+          const ThemePreferences(
+            themeMode: ThemeMode.dark,
+            palette: AppPalette.tunn,
+          ),
+        );
+        expect(await storage.read('tunn.show_inbox_tab.v1'), 'true');
+
+        final shown = await repository.load();
+        expect(shown.showInboxTab, isTrue);
+      },
+    );
+
+    test(
       'ThemeController.load ignores completion and does not throw after dispose',
       () async {
         final completer = Completer<ThemePreferences>();

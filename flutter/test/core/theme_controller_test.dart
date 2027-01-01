@@ -141,6 +141,58 @@ void main() {
     );
 
     test(
+      'showInboxTab defaults true, persists via setShowInboxTab, and does not notify appThemeListenable',
+      () async {
+        final repo = InMemoryThemePreferences(
+          const ThemePreferences(
+            themeMode: ThemeMode.system,
+            palette: AppPalette.tunn,
+          ),
+        );
+        final controller = ThemeController(repo);
+        addTearDown(controller.dispose);
+
+        expect(controller.showInboxTab, isTrue);
+
+        var appThemeNotifications = 0;
+        var allNotifications = 0;
+        controller.appThemeListenable.addListener(
+          () => appThemeNotifications += 1,
+        );
+        controller.addListener(() => allNotifications += 1);
+
+        // No-op when already true.
+        await controller.setShowInboxTab(true);
+        expect(allNotifications, 0);
+        expect(appThemeNotifications, 0);
+
+        await controller.setShowInboxTab(false);
+        expect(controller.showInboxTab, isFalse);
+        expect(allNotifications, 1);
+        expect(appThemeNotifications, 0);
+        expect((await repo.load()).showInboxTab, isFalse);
+
+        // Reload into a fresh controller hydrates showInboxTab without firing
+        // appThemeListenable when palette/themeMode match defaults.
+        final reloaded = ThemeController(repo);
+        addTearDown(reloaded.dispose);
+        var reloadedAppThemeNotifications = 0;
+        reloaded.appThemeListenable.addListener(
+          () => reloadedAppThemeNotifications += 1,
+        );
+        await reloaded.load();
+        expect(reloaded.showInboxTab, isFalse);
+        expect(reloadedAppThemeNotifications, 0);
+
+        await controller.setShowInboxTab(true);
+        expect(controller.showInboxTab, isTrue);
+        expect(allNotifications, 2);
+        expect(appThemeNotifications, 0);
+        expect((await repo.load()).showInboxTab, isTrue);
+      },
+    );
+
+    test(
       'recordTerminalRecentFolder normalizes Windows drive paths and rejects UNC/transient paths',
       () async {
         final controller = ThemeController(InMemoryThemePreferences());
