@@ -131,12 +131,65 @@ void main() {
         await controller.setTerminalMouseInput(false);
         await controller.setTerminalAutoResize(true);
         await controller.setTerminalInputLineMode(true);
+        await controller.setTerminalChatMode(true);
         await controller.setTerminalEnterSequence(TerminalEnterSequence.lf);
         await controller.setTerminalLastHarness('codex');
         await controller.recordTerminalRecentFolder('node-a', '/home/dev/app');
 
         expect(appThemeNotifications, 0);
-        expect(allNotifications, 9);
+        expect(allNotifications, 10);
+      },
+    );
+
+    test(
+      'terminalChatMode defaults false, persists via setTerminalChatMode, and does not notify appThemeListenable',
+      () async {
+        final repo = InMemoryThemePreferences(
+          const ThemePreferences(
+            themeMode: ThemeMode.system,
+            palette: AppPalette.tunn,
+          ),
+        );
+        final controller = ThemeController(repo);
+        addTearDown(controller.dispose);
+
+        expect(controller.terminalChatMode, isFalse);
+
+        var appThemeNotifications = 0;
+        var allNotifications = 0;
+        controller.appThemeListenable.addListener(
+          () => appThemeNotifications += 1,
+        );
+        controller.addListener(() => allNotifications += 1);
+
+        // No-op when already false.
+        await controller.setTerminalChatMode(false);
+        expect(allNotifications, 0);
+        expect(appThemeNotifications, 0);
+
+        await controller.setTerminalChatMode(true);
+        expect(controller.terminalChatMode, isTrue);
+        expect(allNotifications, 1);
+        expect(appThemeNotifications, 0);
+        expect((await repo.load()).terminalChatMode, isTrue);
+
+        // Reload into a fresh controller hydrates terminalChatMode without
+        // firing appThemeListenable when palette/themeMode match defaults.
+        final reloaded = ThemeController(repo);
+        addTearDown(reloaded.dispose);
+        var reloadedAppThemeNotifications = 0;
+        reloaded.appThemeListenable.addListener(
+          () => reloadedAppThemeNotifications += 1,
+        );
+        await reloaded.load();
+        expect(reloaded.terminalChatMode, isTrue);
+        expect(reloadedAppThemeNotifications, 0);
+
+        await controller.setTerminalChatMode(false);
+        expect(controller.terminalChatMode, isFalse);
+        expect(allNotifications, 2);
+        expect(appThemeNotifications, 0);
+        expect((await repo.load()).terminalChatMode, isFalse);
       },
     );
 

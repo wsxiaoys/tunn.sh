@@ -254,6 +254,16 @@ class _TerminalPageState extends State<TerminalPage>
       _isSyncingDraft = false;
       _lastComposeText = _composeController.text;
     }
+    if (widget.themeController.terminalChatMode &&
+        initialActive != null &&
+        !initialActive.lastTabClosed) {
+      final initialTab = initialActive.activeTab;
+      if (initialTab != null &&
+          initialActive.resolveChatUrl(tab: initialTab, dark: true) != null) {
+        _mountedAgentWebSlot = _slotFor(initialActive, initialTab);
+        _agentWebActive = true;
+      }
+    }
     _syncScreenshotSubscription();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -277,7 +287,7 @@ class _TerminalPageState extends State<TerminalPage>
       _wasActiveTabBlocked = blocked;
       if (blocked) {
         _dismissKeyboard();
-      } else {
+      } else if (!_agentWebActive) {
         _focusTerminalIfDirect();
       }
       _maybePreloadAgentWebForSession(active);
@@ -661,9 +671,16 @@ class _TerminalPageState extends State<TerminalPage>
         active.resolveChatUrl(tab: activeTab, dark: true) == null) {
       return;
     }
+    final activate = widget.themeController.terminalChatMode;
     setState(() {
       _mountedAgentWebSlot = _slotFor(active, activeTab);
+      if (activate) {
+        _agentWebActive = true;
+      }
     });
+    if (activate) {
+      _dismissKeyboard();
+    }
   }
 
   void _scheduleAgentWebPreload() {
@@ -685,14 +702,23 @@ class _TerminalPageState extends State<TerminalPage>
     final liveAvailable =
         activeTab != null &&
         active.resolveChatUrl(tab: activeTab, dark: true) != null;
+    final preferChat = widget.themeController.terminalChatMode;
     final slot = _mountedAgentWebSlot;
     if (slot == null) {
-      _agentWebActive = false;
       if (liveAvailable) {
+        if (preferChat) {
+          _mountedAgentWebSlot = _slotFor(active, activeTab);
+          _agentWebActive = true;
+          _dismissKeyboard();
+          return;
+        }
+        _agentWebActive = false;
         // Defer cold Offstage pre-load by one frame so it never delays VT
         // terminal first paint.
         _scheduleAgentWebPreload();
+        return;
       }
+      _agentWebActive = false;
       return;
     }
 
@@ -702,6 +728,10 @@ class _TerminalPageState extends State<TerminalPage>
     if (sameTab) {
       if (liveAvailable) {
         _mountedAgentWebSlot = _slotFor(active, activeTab);
+        if (preferChat && !_agentWebActive) {
+          _agentWebActive = true;
+          _dismissKeyboard();
+        }
       } else if (!_agentWebActive) {
         // Same-tab chat ended while viewing Terminal: clear offstage slot
         // cleanly (native TunnBrowserViewPool parks the node WebView).
@@ -716,11 +746,15 @@ class _TerminalPageState extends State<TerminalPage>
 
     // Switched to a different tab or node.
     if (liveAvailable) {
-      if (sameNode || _agentWebActive) {
-        // On the same node (in either Terminal or Chat mode), update the slot
-        // in-place so the single node-level WebView updates its `#/pane/<id>`
-        // hash immediately (even while Offstage).
+      if (sameNode || _agentWebActive || preferChat) {
+        // On the same node (in either Terminal or Chat mode), or whenever the
+        // user prefers Chat, update the slot in-place so the single node-level
+        // WebView updates its `#/pane/<id>` hash immediately (even Offstage).
         _mountedAgentWebSlot = _slotFor(active, activeTab);
+        if (preferChat && !_agentWebActive) {
+          _agentWebActive = true;
+          _dismissKeyboard();
+        }
         return;
       }
       // Cross-node switch while in Terminal mode: park old node's WebView and
@@ -731,7 +765,8 @@ class _TerminalPageState extends State<TerminalPage>
     }
 
     // Plain shell tab or non-chat node: exit Chat if active and clear slot
-    // without releasing the node's pooled native WebView.
+    // without releasing the node's pooled native WebView or clearing the
+    // user's persisted `terminalChatMode` preference.
     final wasActive = _agentWebActive;
     _clearAgentWebSlot();
     if (wasActive && mounted) {
@@ -759,6 +794,7 @@ class _TerminalPageState extends State<TerminalPage>
       _agentWebActive = true;
       _mountedAgentWebSlot = _slotFor(active, activeTab);
     });
+    unawaited(widget.themeController.setTerminalChatMode(true));
     _dismissKeyboard();
   }
 
@@ -782,7 +818,12 @@ class _TerminalPageState extends State<TerminalPage>
         _mountedAgentWebSlot = null;
       }
     });
-    _focusTerminalIfDirect();
+    unawaited(widget.themeController.setTerminalChatMode(false));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _focusTerminalIfDirect();
+      }
+    });
   }
 
   void _reloadAgentWeb() {
@@ -1088,194 +1129,210 @@ class _TerminalPageState extends State<TerminalPage>
                                   ignoring: showAgentWeb,
                                   child: ExcludeSemantics(
                                     excluding: showAgentWeb,
-                                    child: TerminalPane(
-                                      session: activeSession,
-                                      style: TerminalPaneStyle(
-                                        palette: palette,
-                                        brightness: brightness,
-                                        fontFamily: widget
-                                            .themeController
-                                            .terminalFont
-                                            .fontFamily,
-                                        fontSize: widget
-                                            .themeController
-                                            .terminalFontSize,
-                                        onFontSizeChanged: (fontSize) {
-                                          unawaited(
-                                            widget.themeController
-                                                .setTerminalFontSize(fontSize),
-                                          );
-                                        },
-                                        terminalMouseInput: widget
-                                            .themeController
-                                            .terminalMouseInput,
-                                        autoResize: widget
-                                            .themeController
-                                            .terminalAutoResize,
-                                      ),
-                                      input: TerminalPaneInput(
-                                        keyboardRows: widget
-                                            .themeController
-                                            .terminalKeyboardRows,
-                                        focusNode: _focusNode,
-                                        scrollController:
-                                            _terminalScrollController,
-                                        scrollToBottomSignal:
-                                            _scrollToBottomSignal,
-                                        onScrollToBottom: _snapTerminalToBottom,
-                                        composeController: _composeController,
-                                        composeFocusNode: _composeFocusNode,
-                                        inputLineActive: inputLineActive,
-                                        keyboardUp: keyboardUp,
-                                        keyboardInset: keyboardInset,
-                                        hasRecentScreenshot:
-                                            _recentScreenshotBytes != null,
-                                        queuedCommentCount:
-                                            activeTuiComments.length,
-                                      ),
-                                      callbacks: TerminalPaneCallbacks(
-                                        onTapTerminal: () {
-                                          _tapResolutionGeneration += 1;
-                                          activeSession.notifyFocus(
-                                            force: true,
-                                          );
-                                          if (!widget
-                                                  .workspace
-                                                  .floatingWindows
-                                                  .tucked &&
-                                              widget.workspace.floatingWindows
-                                                  .hasItemsForNode(
-                                                    activeSession.host.id,
-                                                  )) {
-                                            widget.workspace.floatingWindows
-                                                .setTucked(true);
-                                          }
-                                          if (inputLineActive) {
-                                            _dismissKeyboard();
-                                          }
-                                        },
-                                        onTapUrl:
-                                            widget.deps.onOpenBrowserUrl == null
-                                            ? null
-                                            : _handleTerminalUrlTap,
-                                        onTapFilePath: (target) => unawaited(
-                                          _handleTerminalFilePathTap(
-                                            activeSession,
-                                            target,
-                                          ),
+                                    child: ExcludeFocus(
+                                      excluding: showAgentWeb,
+                                      child: TerminalPane(
+                                        session: activeSession,
+                                        style: TerminalPaneStyle(
+                                          palette: palette,
+                                          brightness: brightness,
+                                          fontFamily: widget
+                                              .themeController
+                                              .terminalFont
+                                              .fontFamily,
+                                          fontSize: widget
+                                              .themeController
+                                              .terminalFontSize,
+                                          onFontSizeChanged: (fontSize) {
+                                            unawaited(
+                                              widget.themeController
+                                                  .setTerminalFontSize(
+                                                    fontSize,
+                                                  ),
+                                            );
+                                          },
+                                          terminalMouseInput: widget
+                                              .themeController
+                                              .terminalMouseInput,
+                                          autoResize: widget
+                                              .themeController
+                                              .terminalAutoResize,
                                         ),
-                                        onClaimPlainTextFilePath: (target) =>
-                                            _claimPlainTextFilePathTap(
+                                        input: TerminalPaneInput(
+                                          keyboardRows: widget
+                                              .themeController
+                                              .terminalKeyboardRows,
+                                          focusNode: _focusNode,
+                                          scrollController:
+                                              _terminalScrollController,
+                                          scrollToBottomSignal:
+                                              _scrollToBottomSignal,
+                                          onScrollToBottom:
+                                              _snapTerminalToBottom,
+                                          composeController: _composeController,
+                                          composeFocusNode: _composeFocusNode,
+                                          inputLineActive: inputLineActive,
+                                          keyboardUp: keyboardUp,
+                                          keyboardInset: keyboardInset,
+                                          hasRecentScreenshot:
+                                              _recentScreenshotBytes != null,
+                                          queuedCommentCount:
+                                              activeTuiComments.length,
+                                        ),
+                                        callbacks: TerminalPaneCallbacks(
+                                          onTapTerminal: () {
+                                            _tapResolutionGeneration += 1;
+                                            activeSession.notifyFocus(
+                                              force: true,
+                                            );
+                                            if (!widget
+                                                    .workspace
+                                                    .floatingWindows
+                                                    .tucked &&
+                                                widget.workspace.floatingWindows
+                                                    .hasItemsForNode(
+                                                      activeSession.host.id,
+                                                    )) {
+                                              widget.workspace.floatingWindows
+                                                  .setTucked(true);
+                                            }
+                                            if (inputLineActive) {
+                                              _dismissKeyboard();
+                                            }
+                                          },
+                                          onTapUrl:
+                                              widget.deps.onOpenBrowserUrl ==
+                                                  null
+                                              ? null
+                                              : _handleTerminalUrlTap,
+                                          onTapFilePath: (target) => unawaited(
+                                            _handleTerminalFilePathTap(
                                               activeSession,
                                               target,
                                             ),
-                                        onInvalidateTapResolution:
-                                            _invalidateTapResolution,
-                                        onComposeSend: (line) =>
-                                            _handleComposeSend(
-                                              activeSession,
-                                              line,
-                                            ),
-                                        onComposeInsert: (text) =>
-                                            _handleComposeInsert(
-                                              activeSession,
-                                              text,
-                                            ),
-                                        onOpenTabs: () => unawaited(
-                                          _openTabSelector(activeSession),
-                                        ),
-                                        onDismissKeyboard: _dismissKeyboard,
-                                        onDismissBlockedKeypad:
-                                            _handleDismissBlockedKeypad,
-                                        onShowBlockedKeyboard:
-                                            _handleShowBlockedKeyboard,
-                                        onUpload: () => unawaited(
-                                          _handleUploadTap(activeSession),
-                                        ),
-                                        onUploadLongPress: () => unawaited(
-                                          _openUploadFlow(
-                                            activeSession,
-                                            source: TerminalUploadSource.file,
                                           ),
-                                        ),
-                                        onComposeImageInserted:
-                                            (bytes, mimeType, uri) => unawaited(
-                                              _handleComposeImageInserted(
+                                          onClaimPlainTextFilePath: (target) =>
+                                              _claimPlainTextFilePathTap(
                                                 activeSession,
-                                                bytes,
-                                                mimeType,
-                                                uri,
+                                                target,
                                               ),
-                                            ),
-                                        onComposeLargeTextPasted: (text) =>
-                                            unawaited(
-                                              _handleComposeLargeTextPasted(
+                                          onInvalidateTapResolution:
+                                              _invalidateTapResolution,
+                                          onComposeSend: (line) =>
+                                              _handleComposeSend(
+                                                activeSession,
+                                                line,
+                                              ),
+                                          onComposeInsert: (text) =>
+                                              _handleComposeInsert(
                                                 activeSession,
                                                 text,
                                               ),
-                                            ),
-                                        onCommentSelection:
-                                            _openTuiCommentSelection,
-                                        onOpenComments: _openTuiCommentsTray,
-                                      ),
-                                      nextBlocked: TerminalPaneNextBlocked(
-                                        targets: blockedTargets,
-                                        showPill: showNextBlockedPill,
-                                        onSelectTarget:
-                                            widget.deps.onSelectBlockedTarget ==
-                                                null
-                                            ? null
-                                            : _handleSelectBlockedTarget,
-                                        onDismissPill:
-                                            _handleDismissNextBlockedPill,
-                                      ),
-                                      floatingDock: TerminalPaneFloatingDock(
-                                        items: widget.workspace.floatingWindows
-                                            .itemsForNode(
-                                              activeSession.host.id,
-                                            ),
-                                        edge: widget
-                                            .workspace
-                                            .floatingWindows
-                                            .edge,
-                                        verticalFraction: widget
-                                            .workspace
-                                            .floatingWindows
-                                            .verticalFraction,
-                                        tucked: widget
-                                            .workspace
-                                            .floatingWindows
-                                            .tucked,
-                                        onPositionChanged: (edge, fraction) =>
-                                            widget.workspace.floatingWindows
-                                                .setDockPosition(
-                                                  edge: edge,
-                                                  verticalFraction: fraction,
-                                                ),
-                                        onTuckedChanged: widget
-                                            .workspace
-                                            .floatingWindows
-                                            .setTucked,
-                                        onRestoreItem: (item) => unawaited(
-                                          _restoreFloatingItem(
-                                            activeSession,
-                                            item,
+                                          onOpenTabs: () => unawaited(
+                                            _openTabSelector(activeSession),
                                           ),
+                                          onDismissKeyboard: _dismissKeyboard,
+                                          onDismissBlockedKeypad:
+                                              _handleDismissBlockedKeypad,
+                                          onShowBlockedKeyboard:
+                                              _handleShowBlockedKeyboard,
+                                          onUpload: () => unawaited(
+                                            _handleUploadTap(activeSession),
+                                          ),
+                                          onUploadLongPress: () => unawaited(
+                                            _openUploadFlow(
+                                              activeSession,
+                                              source: TerminalUploadSource.file,
+                                            ),
+                                          ),
+                                          onComposeImageInserted:
+                                              (bytes, mimeType, uri) =>
+                                                  unawaited(
+                                                    _handleComposeImageInserted(
+                                                      activeSession,
+                                                      bytes,
+                                                      mimeType,
+                                                      uri,
+                                                    ),
+                                                  ),
+                                          onComposeLargeTextPasted: (text) =>
+                                              unawaited(
+                                                _handleComposeLargeTextPasted(
+                                                  activeSession,
+                                                  text,
+                                                ),
+                                              ),
+                                          onCommentSelection:
+                                              _openTuiCommentSelection,
+                                          onOpenComments: _openTuiCommentsTray,
                                         ),
-                                        onOpenSwitcher: () => unawaited(
-                                          _openFloatingSwitcher(activeSession),
+                                        nextBlocked: TerminalPaneNextBlocked(
+                                          targets: blockedTargets,
+                                          showPill: showNextBlockedPill,
+                                          onSelectTarget:
+                                              widget
+                                                      .deps
+                                                      .onSelectBlockedTarget ==
+                                                  null
+                                              ? null
+                                              : _handleSelectBlockedTarget,
+                                          onDismissPill:
+                                              _handleDismissNextBlockedPill,
                                         ),
-                                        onDismissItem: (item) {
-                                          widget.workspace.floatingWindows
-                                              .removeItem(
+                                        floatingDock: TerminalPaneFloatingDock(
+                                          items: widget
+                                              .workspace
+                                              .floatingWindows
+                                              .itemsForNode(
                                                 activeSession.host.id,
-                                                item.id,
-                                              );
-                                        },
-                                        onDismissItems: () {
-                                          widget.workspace.floatingWindows
-                                              .clearNode(activeSession.host.id);
-                                        },
+                                              ),
+                                          edge: widget
+                                              .workspace
+                                              .floatingWindows
+                                              .edge,
+                                          verticalFraction: widget
+                                              .workspace
+                                              .floatingWindows
+                                              .verticalFraction,
+                                          tucked: widget
+                                              .workspace
+                                              .floatingWindows
+                                              .tucked,
+                                          onPositionChanged: (edge, fraction) =>
+                                              widget.workspace.floatingWindows
+                                                  .setDockPosition(
+                                                    edge: edge,
+                                                    verticalFraction: fraction,
+                                                  ),
+                                          onTuckedChanged: widget
+                                              .workspace
+                                              .floatingWindows
+                                              .setTucked,
+                                          onRestoreItem: (item) => unawaited(
+                                            _restoreFloatingItem(
+                                              activeSession,
+                                              item,
+                                            ),
+                                          ),
+                                          onOpenSwitcher: () => unawaited(
+                                            _openFloatingSwitcher(
+                                              activeSession,
+                                            ),
+                                          ),
+                                          onDismissItem: (item) {
+                                            widget.workspace.floatingWindows
+                                                .removeItem(
+                                                  activeSession.host.id,
+                                                  item.id,
+                                                );
+                                          },
+                                          onDismissItems: () {
+                                            widget.workspace.floatingWindows
+                                                .clearNode(
+                                                  activeSession.host.id,
+                                                );
+                                          },
+                                        ),
                                       ),
                                     ),
                                   ),

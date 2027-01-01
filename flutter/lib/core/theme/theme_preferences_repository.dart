@@ -22,6 +22,7 @@ class ThemePreferences {
     this.terminalMouseInput = true,
     this.terminalAutoResize = false,
     this.terminalInputLineMode = false,
+    this.terminalChatMode = false,
     this.terminalEnterSequence = TerminalEnterSequence.cr,
     this.terminalLastHarness = '',
     this.terminalRecentFolders = const {},
@@ -36,6 +37,7 @@ class ThemePreferences {
   final bool terminalMouseInput;
   final bool terminalAutoResize;
   final bool terminalInputLineMode;
+  final bool terminalChatMode;
   final TerminalEnterSequence terminalEnterSequence;
   final String terminalLastHarness;
   final Map<String, List<String>> terminalRecentFolders;
@@ -57,6 +59,7 @@ class ThemePreferencesRepository {
   static const _terminalMouseInputKey = 'tunn.terminal_mouse_input.v1';
   static const _terminalAutoResizeKey = 'tunn.terminal_auto_resize.v1';
   static const _terminalInputLineModeKey = 'tunn.terminal_input_line_mode.v1';
+  static const _terminalChatModeKey = 'tunn.terminal_chat_mode.v1';
   static const _terminalEnterSequenceKey = 'tunn.terminal_enter_sequence.v1';
   static const _terminalLastHarnessKey = 'tunn.terminal_last_harness.v1';
   static const _terminalRecentFoldersKey = 'tunn.terminal_recent_folders.v1';
@@ -83,12 +86,11 @@ class ThemePreferencesRepository {
     final rawTerminalInputLineMode = await _storage.read(
       _terminalInputLineModeKey,
     );
+    final rawTerminalChatMode = await _storage.read(_terminalChatModeKey);
     final rawTerminalEnterSequence = await _storage.read(
       _terminalEnterSequenceKey,
     );
-    final rawTerminalLastHarness = await _storage.read(
-      _terminalLastHarnessKey,
-    );
+    final rawTerminalLastHarness = await _storage.read(_terminalLastHarnessKey);
     final rawTerminalRecentFolders = await _storage.read(
       _terminalRecentFoldersKey,
     );
@@ -124,6 +126,7 @@ class ThemePreferencesRepository {
           : rawTerminalMouseInput == 'true',
       terminalAutoResize: rawTerminalAutoResize == 'true',
       terminalInputLineMode: rawTerminalInputLineMode == 'true',
+      terminalChatMode: rawTerminalChatMode == 'true',
       terminalEnterSequence: TerminalEnterSequence.values.firstWhere(
         (sequence) => sequence.name == rawTerminalEnterSequence,
         orElse: () => TerminalEnterSequence.cr,
@@ -171,6 +174,10 @@ class ThemePreferencesRepository {
       preferences.terminalInputLineMode.toString(),
     );
     await _storage.write(
+      _terminalChatModeKey,
+      preferences.terminalChatMode.toString(),
+    );
+    await _storage.write(
       _terminalEnterSequenceKey,
       preferences.terminalEnterSequence.name,
     );
@@ -188,7 +195,10 @@ class ThemePreferencesRepository {
     if (recentFolders.isEmpty) {
       await _storage.delete(_terminalRecentFoldersKey);
     } else {
-      await _storage.write(_terminalRecentFoldersKey, jsonEncode(recentFolders));
+      await _storage.write(
+        _terminalRecentFoldersKey,
+        jsonEncode(recentFolders),
+      );
     }
     await _storage.write(_showInboxTabKey, preferences.showInboxTab.toString());
   }

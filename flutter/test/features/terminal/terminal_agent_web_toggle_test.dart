@@ -2,9 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -13,6 +15,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_agent_w
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
+import 'package:vt/vt.dart';
 
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
@@ -1175,6 +1178,541 @@ void main() {
               .color,
           AppPalette.solarized.canvasFor(Brightness.light),
         );
+      },
+    );
+  });
+
+  group('TerminalPage persisted Chat mode preference', () {
+    testWidgets(
+      'toggling Chat ON persists terminalChatMode and re-entering a warm chat tab from Room opens directly in Chat on frame 0 without VT focus',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        setTestViewport(tester, const Size(390, 844));
+        final storage = MemoryKvStore();
+        final repository = ThemePreferencesRepository(storage);
+        final themeController = ThemeController(repository);
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        expect(themeController.terminalChatMode, isFalse);
+
+        final session = ControllableAuxSession(
+          state: const TermState(
+            cwd: '/home/dev/workspace/app',
+            stats: NodeStats(cpu: 12, mem: 34, disk: 50),
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.immediate(session),
+        );
+        addTearDown(workspace.dispose);
+        final controller = workspace.open(
+          buildHost('workstation-a', name: 'workstation-a'),
+        );
+        await tester.runAsync(controller.connect);
+
+        var activeThemeController = themeController;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(
+              brightness: Brightness.dark,
+              palette: AppPalette.tunn,
+            ),
+            home: Builder(
+              builder: (context) => TextButton(
+                onPressed: () {
+                  unawaited(
+                    Navigator.of(context).push<void>(
+                      PageRouteBuilder<void>(
+                        transitionDuration: Duration.zero,
+                        reverseTransitionDuration: Duration.zero,
+                        pageBuilder: (_, _, _) => TerminalPage(
+                          workspace: workspace,
+                          themeController: activeThemeController,
+                          sftpRepository: NoNetworkSftpRepository(),
+                          deps: TerminalPageDeps(
+                            agentWebViewBuilder: (context, request) =>
+                                _StatefulMockWebSurface(request: request),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+                child: const Text('Open Terminal'),
+              ),
+            ),
+          ),
+        );
+
+        // First entry with preference OFF -> TUI first, toggle ON persists true.
+        await tester.tap(find.text('Open Terminal'));
+        await tester.pump();
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(themeController.terminalChatMode, isTrue);
+        await tester.runAsync(() async {
+          expect(await storage.read('tunn.terminal_chat_mode.v1'), 'true');
+        });
+
+        // Pop back to Room.
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await tester.pump();
+        expect(find.text('Open Terminal'), findsOneWidget);
+
+        // Simulate app restart by hydrating a fresh ThemeController from storage.
+        final reloadedTheme = ThemeController(repository);
+        addTearDown(reloadedTheme.dispose);
+        await tester.runAsync(reloadedTheme.load);
+        expect(reloadedTheme.terminalChatMode, isTrue);
+        activeThemeController = reloadedTheme;
+
+        final initCountBeforeReentry = _StatefulMockWebSurfaceState.initCount;
+
+        // Re-enter warm chat-enabled tab from Room -> frame 0 is directly in Chat!
+        await tester.tap(find.text('Open Terminal'));
+        await tester.pump();
+
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(
+          _StatefulMockWebSurfaceState.initCount,
+          initCountBeforeReentry + 1,
+        );
+        expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
+        expect(find.byKey(TerminalHeader.agentWebReloadKey), findsOneWidget);
+        final excludeFocus = tester.widget<ExcludeFocus>(
+          find
+              .ancestor(
+                of: find.byType(TerminalPane),
+                matching: find.byType(ExcludeFocus),
+              )
+              .first,
+        );
+        expect(excludeFocus.excluding, isTrue);
+        final vtViewFrame0 = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
+        expect(vtViewFrame0.focusNode?.hasFocus ?? false, isFalse);
+
+        // Post-frame callback also keeps hidden VT terminal unfocused.
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(vtViewFrame0.focusNode?.hasFocus ?? false, isFalse);
+      },
+    );
+
+    testWidgets(
+      'cold connect with terminalChatMode == true starts in TUI while tabs are empty, then auto-activates Chat on first chat-enabled TermState',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final fetchGate = Completer<void>();
+        final session = ControllableAuxSession(
+          fetchStateGate: fetchGate,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          settleDuration: Duration.zero,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                _StatefulMockWebSurface(request: request),
+          ),
+        );
+
+        // Before TermState arrives: starts in TUI with VT focus in Direct mode.
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsNothing);
+        expect(_StatefulMockWebSurfaceState.initCount, 0);
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
+        expect(vtView.focusNode?.hasFocus ?? false, isTrue);
+
+        // First TermState arrives with chatPort > 0 && activeTab.chat == true.
+        await tester.runAsync(() async {
+          fetchGate.complete();
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
+        expect(find.byKey(TerminalHeader.agentWebReloadKey), findsOneWidget);
+        expect(_StatefulMockWebSurfaceState.initCount, 1);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_catppuccinDarkPaletteQuery',
+        );
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+        expect(themeController.terminalChatMode, isTrue);
+      },
+    );
+
+    testWidgets(
+      'switching to a plain shell tab or non-chat node shows TUI without clearing terminalChatMode and auto-restores Chat on return',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final chatSession = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                chat: true,
+                active: true,
+              ),
+              TerminalTab(id: 'pane-2', title: 'zsh'),
+            ],
+          ),
+        );
+        final plainNodeSession = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'hc',
+            tabs: [
+              TerminalTab(
+                id: 'pane-plain',
+                title: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.mapped({
+            'node-chat': chatSession,
+            'node-plain': plainNodeSession,
+          }),
+        );
+        addTearDown(workspace.dispose);
+        final chatController = workspace.open(
+          buildHost('node-chat', name: 'workstation-a'),
+        );
+        await tester.runAsync(chatController.connect);
+
+        await pumpTerminalPage(
+          tester,
+          workspace: workspace,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                _StatefulMockWebSurface(request: request),
+          ),
+        );
+
+        // Starts in Chat on pane-1.
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(themeController.terminalChatMode, isTrue);
+
+        // Switch to plain shell tab pane-2 -> falls back to TUI, keeps preference true.
+        await tester.runAsync(() => chatController.selectTab('pane-2'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(
+          find.byKey(TerminalAgentWebOverlay.overlayKey, skipOffstage: false),
+          findsNothing,
+        );
+        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsNothing);
+        expect(themeController.terminalChatMode, isTrue);
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
+        expect(vtView.focusNode?.hasFocus ?? false, isTrue);
+
+        // Switch back to chat-enabled tab pane-1 -> automatically re-enters Chat!
+        await tester.runAsync(() => chatController.selectTab('pane-1'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_catppuccinDarkPaletteQuery',
+        );
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+        expect(themeController.terminalChatMode, isTrue);
+
+        // Switch to a node without tunn-sh-chat (chatPort == 0) -> falls back to TUI, keeps preference true.
+        final plainController = workspace.open(
+          buildHost('node-plain', name: 'workstation-b'),
+        );
+        await tester.runAsync(plainController.connect);
+        workspace.activate(plainController);
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsNothing);
+        expect(themeController.terminalChatMode, isTrue);
+
+        // Switch back to chat-enabled node -> automatically re-enters Chat!
+        workspace.activate(chatController);
+        await tester.pump();
+
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(themeController.terminalChatMode, isTrue);
+      },
+    );
+
+    testWidgets(
+      'explicitly tapping header Chat toggle OFF sets terminalChatMode == false so re-entering from Room opens in TUI',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        setTestViewport(tester, const Size(390, 844));
+        final storage = MemoryKvStore();
+        final repository = ThemePreferencesRepository(storage);
+        final themeController = ThemeController(repository);
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final session = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.immediate(session),
+        );
+        addTearDown(workspace.dispose);
+        final controller = workspace.open(
+          buildHost('workstation-a', name: 'workstation-a'),
+        );
+        await tester.runAsync(controller.connect);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(
+              brightness: Brightness.dark,
+              palette: AppPalette.tunn,
+            ),
+            home: Builder(
+              builder: (context) => TextButton(
+                onPressed: () {
+                  unawaited(
+                    Navigator.of(context).push<void>(
+                      PageRouteBuilder<void>(
+                        transitionDuration: Duration.zero,
+                        reverseTransitionDuration: Duration.zero,
+                        pageBuilder: (_, _, _) => TerminalPage(
+                          workspace: workspace,
+                          themeController: themeController,
+                          sftpRepository: NoNetworkSftpRepository(),
+                          deps: TerminalPageDeps(
+                            agentWebViewBuilder: (context, request) =>
+                                _StatefulMockWebSurface(request: request),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+                child: const Text('Open Terminal'),
+              ),
+            ),
+          ),
+        );
+
+        // Enter warm session with terminalChatMode == true -> opens in Chat.
+        await tester.tap(find.text('Open Terminal'));
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+
+        // Explicitly toggle OFF -> returns to TUI, restores VT focus, persists false.
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(
+          find.byKey(TerminalAgentWebOverlay.overlayKey, skipOffstage: false),
+          findsOneWidget,
+        );
+        expect(themeController.terminalChatMode, isFalse);
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
+        expect(vtView.focusNode?.hasFocus ?? false, isTrue);
+        await tester.runAsync(() async {
+          expect(await storage.read('tunn.terminal_chat_mode.v1'), 'false');
+        });
+
+        // Pop back to Room and re-enter -> opens in TUI on frame 0 and stays TUI after post-frame preload.
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await tester.pump();
+        expect(find.text('Open Terminal'), findsOneWidget);
+
+        await tester.tap(find.text('Open Terminal'));
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(
+          find.byKey(TerminalAgentWebOverlay.overlayKey, skipOffstage: false),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'same-tab agent exit grace preserves terminalChatMode on tab switch and clears it on explicit header toggle',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final session = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                chat: true,
+                active: true,
+              ),
+              TerminalTab(id: 'pane-2', title: 'zsh'),
+              TerminalTab(id: 'pane-3', title: 'codex', chat: true),
+            ],
+          ),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          connectSynchronously: true,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                _StatefulMockWebSurface(request: request),
+          ),
+        );
+
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+
+        // pane-1 flips chat: true -> false -> grace keeps Chat visible & preference true.
+        session.state = const TermState(
+          muxer: 'hc',
+          chatPort: 7318,
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'zsh', active: true),
+            TerminalTab(id: 'pane-2', title: 'zsh'),
+            TerminalTab(id: 'pane-3', title: 'codex', chat: true),
+          ],
+        );
+        await tester.runAsync(() async {
+          harness.controller.refreshState();
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(themeController.terminalChatMode, isTrue);
+
+        // Switching to plain shell tab exits grace to TUI while preserving terminalChatMode == true.
+        await tester.runAsync(() => harness.controller.selectTab('pane-2'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(themeController.terminalChatMode, isTrue);
+
+        // Switching to chat-enabled pane-3 restores Chat automatically.
+        await tester.runAsync(() => harness.controller.selectTab('pane-3'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+
+        // pane-3 flips chat: true -> false -> tapping header toggle sets terminalChatMode == false.
+        session.state = const TermState(
+          muxer: 'hc',
+          chatPort: 7318,
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'zsh'),
+            TerminalTab(id: 'pane-2', title: 'zsh'),
+            TerminalTab(id: 'pane-3', title: 'zsh', active: true),
+          ],
+        );
+        await tester.runAsync(() async {
+          harness.controller.refreshState();
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(themeController.terminalChatMode, isFalse);
       },
     );
   });

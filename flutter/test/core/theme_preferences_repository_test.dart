@@ -300,37 +300,34 @@ void main() {
       },
     );
 
-    test(
-      'defaults terminal auto-resize off and persists changes',
-      () async {
-        final storage = MemoryKvStore();
-        final repository = ThemePreferencesRepository(storage);
+    test('defaults terminal auto-resize off and persists changes', () async {
+      final storage = MemoryKvStore();
+      final repository = ThemePreferencesRepository(storage);
 
-        final defaults = await repository.load();
-        expect(defaults.terminalAutoResize, isFalse);
+      final defaults = await repository.load();
+      expect(defaults.terminalAutoResize, isFalse);
 
-        await repository.save(
-          const ThemePreferences(
-            themeMode: ThemeMode.dark,
-            palette: AppPalette.synthwave,
-            terminalAutoResize: true,
-          ),
-        );
+      await repository.save(
+        const ThemePreferences(
+          themeMode: ThemeMode.dark,
+          palette: AppPalette.synthwave,
+          terminalAutoResize: true,
+        ),
+      );
 
-        final enabled = await repository.load();
-        expect(enabled.terminalAutoResize, isTrue);
+      final enabled = await repository.load();
+      expect(enabled.terminalAutoResize, isTrue);
 
-        final controller = ThemeController(repository);
-        await controller.load();
-        expect(controller.terminalAutoResize, isTrue);
+      final controller = ThemeController(repository);
+      await controller.load();
+      expect(controller.terminalAutoResize, isTrue);
 
-        await controller.setTerminalAutoResize(false);
-        expect(controller.terminalAutoResize, isFalse);
+      await controller.setTerminalAutoResize(false);
+      expect(controller.terminalAutoResize, isFalse);
 
-        final disabled = await repository.load();
-        expect(disabled.terminalAutoResize, isFalse);
-      },
-    );
+      final disabled = await repository.load();
+      expect(disabled.terminalAutoResize, isFalse);
+    });
 
     test(
       'defaults terminal input line mode off and persists changes',
@@ -363,6 +360,38 @@ void main() {
         expect(disabled.terminalInputLineMode, isFalse);
       },
     );
+
+    test('defaults terminal chat mode off and persists changes', () async {
+      final storage = MemoryKvStore();
+      final repository = ThemePreferencesRepository(storage);
+
+      final defaults = await repository.load();
+      expect(defaults.terminalChatMode, isFalse);
+
+      await repository.save(
+        const ThemePreferences(
+          themeMode: ThemeMode.dark,
+          palette: AppPalette.synthwave,
+          terminalChatMode: true,
+        ),
+      );
+      expect(await storage.read('tunn.terminal_chat_mode.v1'), 'true');
+
+      final enabled = await repository.load();
+      expect(enabled.terminalChatMode, isTrue);
+
+      final controller = ThemeController(repository);
+      addTearDown(controller.dispose);
+      await controller.load();
+      expect(controller.terminalChatMode, isTrue);
+
+      await controller.setTerminalChatMode(false);
+      expect(controller.terminalChatMode, isFalse);
+      expect(await storage.read('tunn.terminal_chat_mode.v1'), 'false');
+
+      final disabled = await repository.load();
+      expect(disabled.terminalChatMode, isFalse);
+    });
 
     test('defaults enter sequence to CR and persists changes', () async {
       final storage = MemoryKvStore();
