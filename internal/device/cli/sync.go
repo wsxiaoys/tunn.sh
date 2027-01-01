@@ -68,16 +68,18 @@ func SpawnSyncWithSSH(relay, cacheDir, stateDir string, sshCmd []string) {
 	if err != nil {
 		return
 	}
-	cmd := syncCmdWithSSH(exe, relay, cacheDir, stateDir, sshCmd)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
-	detachChild(cmd)
-	if err := cmd.Start(); err != nil {
-		devnull.Close()
+	cmd, err := startDetached(func() *exec.Cmd {
+		cmd := syncCmdWithSSH(exe, relay, cacheDir, stateDir, sshCmd)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
+		return cmd
+	})
+	if err != nil {
+		_ = devnull.Close()
 		return
 	}
 	go func() {
 		_ = cmd.Wait() // reap the detached child
-		devnull.Close()
+		_ = devnull.Close()
 	}()
 }
 

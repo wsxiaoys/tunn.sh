@@ -16,6 +16,7 @@ import (
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443/sshresolve"
+	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link"
 )
 
@@ -525,11 +526,14 @@ func (c signalClient) launch(relay, sock string) error {
 	for _, tok := range c.sshCmd {
 		args = append(args, "--ssh-arg", tok)
 	}
-	cmd := exec.Command(exe, args...)
-	cmd.Env = env.SubprocessEnv()
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
-	detachChild(cmd)
-	if err := cmd.Start(); err != nil {
+	cmd, err := startDetached(func() *exec.Cmd {
+		cmd := exec.Command(exe, args...)
+		cmd.Env = env.SubprocessEnv()
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
+		winconsole.HideWindow(cmd)
+		return cmd
+	})
+	if err != nil {
 		return err
 	}
 	go func() { _ = cmd.Wait() }() // reap the detached child
