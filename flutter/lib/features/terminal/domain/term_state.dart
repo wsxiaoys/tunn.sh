@@ -16,6 +16,7 @@ class TerminalTab {
     this.cwdLabel = '',
     this.active = false,
     this.status,
+    this.chat = false,
   });
 
   /// The muxer-native, opaque id that `select` / `close` address.
@@ -49,6 +50,10 @@ class TerminalTab {
   /// reports none.
   final AgentStatus? status;
 
+  /// Whether this tab is currently running a coding agent supported by a live
+  /// local `tunn-sh-chat` instance on the node.
+  final bool chat;
+
   /// Parses one entry of the node's `tabs` list, or null when it carries no
   /// usable id.
   static TerminalTab? fromJson(Object? json) {
@@ -75,20 +80,23 @@ class TerminalTab {
       cwdLabel: cwdLabel is String ? cwdLabel.trim() : '',
       active: json['active'] == true,
       status: AgentStatus.fromJson(json['status']),
+      chat: json['chat'] == true,
     );
   }
 
-  TerminalTab copyWith({bool? active, AgentStatus? status}) => TerminalTab(
-    id: id,
-    title: title,
-    app: app,
-    workspace: workspace,
-    workspaceLabel: workspaceLabel,
-    cwd: cwd,
-    cwdLabel: cwdLabel,
-    active: active ?? this.active,
-    status: status ?? this.status,
-  );
+  TerminalTab copyWith({bool? active, AgentStatus? status, bool? chat}) =>
+      TerminalTab(
+        id: id,
+        title: title,
+        app: app,
+        workspace: workspace,
+        workspaceLabel: workspaceLabel,
+        cwd: cwd,
+        cwdLabel: cwdLabel,
+        active: active ?? this.active,
+        status: status ?? this.status,
+        chat: chat ?? this.chat,
+      );
 
   @override
   bool operator ==(Object other) =>
@@ -101,7 +109,8 @@ class TerminalTab {
       other.cwd == cwd &&
       other.cwdLabel == cwdLabel &&
       other.active == active &&
-      other.status == status;
+      other.status == status &&
+      other.chat == chat;
 
   @override
   int get hashCode => Object.hash(
@@ -114,13 +123,14 @@ class TerminalTab {
     cwdLabel,
     active,
     status,
+    chat,
   );
 
   @override
   String toString() =>
       'TerminalTab(id: $id, title: $title, app: $app, workspace: $workspace, '
       'workspaceLabel: $workspaceLabel, cwd: $cwd, cwdLabel: $cwdLabel, '
-      'active: $active, status: $status)';
+      'active: $active, status: $status, chat: $chat)';
 }
 
 /// One launchable coding agent advertised by the node on [TermState.harnesses]:
@@ -176,7 +186,12 @@ class TermState {
     this.harnesses = const [],
     this.cols,
     this.rows,
+    this.chatPort = 0,
   });
+
+  static final RegExp _singleLabelHostPattern = RegExp(
+    r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$',
+  );
 
   /// The active working directory; empty when unknown.
   final String cwd;
@@ -200,7 +215,13 @@ class TermState {
   /// The remote terminal's current row count, or null when omitted/unknown.
   final int? rows;
 
+  /// Local listening port of a verified live `tunn-sh-chat` server on the node
+  /// (1..65535), or `0` when unavailable.
+  final int chatPort;
+
   static int? _positiveInt(Object? v) => v is int && v > 0 ? v : null;
+
+  static int _validPort(Object? v) => v is int && v >= 1 && v <= 65535 ? v : 0;
 
   factory TermState.fromJson(Map<String, Object?> json) {
     final cwd = json['cwd'];
@@ -222,8 +243,51 @@ class TermState {
           : const [],
       cols: _positiveInt(json['cols']),
       rows: _positiveInt(json['rows']),
+      chatPort: _validPort(json['chat_port']),
     );
   }
+
+  /// Resolves the `tunn-sh-chat` URL for [tab] on [nodeName], or `null` when
+  /// chat is unavailable on this node/tab or [nodeName] is not a valid
+  /// single-label DNS hostname.
+  String? resolveChatUrl({
+    required String nodeName,
+    required TerminalTab tab,
+    required bool dark,
+    bool embed = true,
+  }) {
+    if (chatPort <= 0 || chatPort > 65535 || !tab.chat || tab.id.isEmpty) {
+      return null;
+    }
+    final normalizedNode = nodeName.trim().toLowerCase();
+    if (!_singleLabelHostPattern.hasMatch(normalizedNode)) {
+      return null;
+    }
+    final encodedTabId = Uri.encodeComponent(tab.id);
+    final theme = dark ? 'dark' : 'light';
+    final query = embed ? 'embed=1&theme=$theme' : 'theme=$theme';
+    return 'http://$normalizedNode.tunn:$chatPort/pane/$encodedTabId?$query';
+  }
+
+  TermState copyWith({
+    String? cwd,
+    NodeStats? stats,
+    String? muxer,
+    List<TerminalTab>? tabs,
+    List<TermHarness>? harnesses,
+    int? cols,
+    int? rows,
+    int? chatPort,
+  }) => TermState(
+    cwd: cwd ?? this.cwd,
+    stats: stats ?? this.stats,
+    muxer: muxer ?? this.muxer,
+    tabs: tabs ?? this.tabs,
+    harnesses: harnesses ?? this.harnesses,
+    cols: cols ?? this.cols,
+    rows: rows ?? this.rows,
+    chatPort: chatPort ?? this.chatPort,
+  );
 
   @override
   bool operator ==(Object other) {
@@ -233,6 +297,7 @@ class TermState {
         other.muxer != muxer ||
         other.cols != cols ||
         other.rows != rows ||
+        other.chatPort != chatPort ||
         other.tabs.length != tabs.length ||
         other.harnesses.length != harnesses.length) {
       return false;
@@ -257,6 +322,7 @@ class TermState {
     muxer,
     cols,
     rows,
+    chatPort,
     Object.hashAll(tabs),
     Object.hashAll(harnesses),
   );
@@ -264,7 +330,7 @@ class TermState {
   @override
   String toString() =>
       'TermState(cwd: $cwd, stats: $stats, muxer: $muxer, cols: $cols, '
-      'rows: $rows, tabs: $tabs, harnesses: $harnesses)';
+      'rows: $rows, chatPort: $chatPort, tabs: $tabs, harnesses: $harnesses)';
 }
 
 /// A tab mutation the node runs on the attached muxer.

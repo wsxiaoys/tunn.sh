@@ -186,6 +186,9 @@ final doc = loadGoldenContractDoc('term_state');
       expect(edgeCases.keys.toList(), const [
         'null_optional_fields_and_malformed_entries',
         'ctrl_error_response',
+        'chat_port_out_of_range_low',
+        'chat_port_out_of_range_high',
+        'chat_port_wrong_type',
       ]);
     });
 
@@ -197,6 +200,7 @@ final doc = loadGoldenContractDoc('term_state');
       expect(state.muxer, 'herdr');
       expect(state.cols, 180);
       expect(state.rows, 48);
+      expect(state.chatPort, 7318);
       expect(state.tabs, hasLength(2));
 
       final t0 = state.tabs[0];
@@ -208,6 +212,7 @@ final doc = loadGoldenContractDoc('term_state');
       expect(t0.cwd, '~/workspace/app');
       expect(t0.cwdLabel, 'app');
       expect(t0.active, isTrue);
+      expect(t0.chat, isTrue);
       expect(
         t0.status,
         const AgentStatus(
@@ -230,6 +235,7 @@ final doc = loadGoldenContractDoc('term_state');
       expect(t1.cwdLabel, isEmpty);
       expect(t1.active, isFalse);
       expect(t1.status, isNull);
+      expect(t1.chat, isFalse);
 
       expect(state.harnesses, const [
         TermHarness(id: 'claude', label: 'Claude Code'),
@@ -249,6 +255,7 @@ final doc = loadGoldenContractDoc('term_state');
       expect(state.muxer, isEmpty);
       expect(state.cols, isNull);
       expect(state.rows, isNull);
+      expect(state.chatPort, 0);
       expect(state.tabs, isEmpty);
       expect(state.harnesses, isEmpty);
     });
@@ -408,6 +415,7 @@ final doc = loadGoldenContractDoc('term_state');
       expect(state.muxer, isEmpty);
       expect(state.cols, isNull);
       expect(state.rows, isNull);
+      expect(state.chatPort, 0);
       expect(state.tabs, isEmpty);
       expect(state.harnesses, isEmpty);
     });
@@ -420,6 +428,7 @@ final doc = loadGoldenContractDoc('term_state');
       expect(state.cwd, isEmpty);
       expect(state.stats, isNull);
       expect(state.muxer, isEmpty);
+      expect(state.chatPort, 0);
       expect(state.tabs, const [
         TerminalTab(
           id: 'pane-valid',
@@ -442,6 +451,40 @@ final doc = loadGoldenContractDoc('term_state');
       // an error map (TunnCtrlClient checks containsKey('error') before calling it).
       final state = TermState.fromJson(wire);
       expect(state, const TermState());
+    });
+
+    test('edge: chat_port_out_of_range_low', () {
+      final state = TermState.fromJson(
+        edgeCases['chat_port_out_of_range_low']!,
+      );
+      expect(state.chatPort, 0);
+      expect(state.tabs, const [
+        TerminalTab(id: 'pane-1', title: 'claude', chat: true),
+      ]);
+      expect(
+        state.resolveChatUrl(
+          nodeName: 'workstation-a',
+          tab: state.tabs.first,
+          dark: true,
+        ),
+        isNull,
+      );
+    });
+
+    test('edge: chat_port_out_of_range_high', () {
+      final state = TermState.fromJson(
+        edgeCases['chat_port_out_of_range_high']!,
+      );
+      expect(state.chatPort, 0);
+      expect(state.tabs, const [
+        TerminalTab(id: 'pane-1', title: 'claude'),
+      ]);
+    });
+
+    test('edge: chat_port_wrong_type', () {
+      final state = TermState.fromJson(edgeCases['chat_port_wrong_type']!);
+      expect(state.chatPort, 0);
+      expect(state.tabs, isEmpty);
     });
   });
   });

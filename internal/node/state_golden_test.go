@@ -74,13 +74,14 @@ func buildTermStateContract() termStateContractDoc {
 		Cases: []termStateContractCase{
 			{
 				Name:        "full_muxer_state",
-				Description: "Active herdr session with blocked permission tab, plain shell tab, stats, and all 5 canonical harnesses",
+				Description: "Active herdr session with blocked permission tab, plain shell tab, stats, all 5 canonical harnesses, and live tunn-sh-chat discovery",
 				Wire: TermState{
-					Cwd:   "/home/dev/workspace/app",
-					Stats: sysStats{CPU: 24, Mem: 61, Disk: 48},
-					Muxer: "herdr",
-					Cols:  180,
-					Rows:  48,
+					Cwd:      "/home/dev/workspace/app",
+					Stats:    sysStats{CPU: 24, Mem: 61, Disk: 48},
+					Muxer:    "herdr",
+					Cols:     180,
+					Rows:     48,
+					ChatPort: 7318,
 					Tabs: []Tab{
 						{
 							ID:             "pane-1",
@@ -91,6 +92,7 @@ func buildTermStateContract() termStateContractDoc {
 							Cwd:            "~/workspace/app",
 							CwdLabel:       "app",
 							Active:         true,
+							Chat:           true,
 							Status: &AgentStatus{
 								State:    "blocked",
 								Kind:     "permission",
@@ -269,9 +271,10 @@ func buildTermStateContract() termStateContractDoc {
 				Name:        "null_optional_fields_and_malformed_entries",
 				Description: "Null optional fields and malformed tab/harness entries are skipped cleanly while valid entries survive",
 				Wire: map[string]any{
-					"cwd":   nil,
-					"stats": nil,
-					"muxer": nil,
+					"cwd":       nil,
+					"stats":     nil,
+					"muxer":     nil,
+					"chat_port": nil,
 					"tabs": []any{
 						nil,
 						map[string]any{"title": "missing-id"},
@@ -283,6 +286,7 @@ func buildTermStateContract() termStateContractDoc {
 							"cwd":       " ~/workspace/app ",
 							"cwd_label": " app ",
 							"active":    "yes",
+							"chat":      "yes",
 						},
 					},
 					"harnesses": []any{
@@ -297,6 +301,33 @@ func buildTermStateContract() termStateContractDoc {
 				Description: "Control channel error response envelope",
 				Wire: map[string]any{
 					"error": "no active shell",
+				},
+			},
+			{
+				Name:        "chat_port_out_of_range_low",
+				Description: "Negative chat_port degrades to 0 while valid boolean tab.chat still parses",
+				Wire: map[string]any{
+					"chat_port": -1,
+					"tabs": []any{
+						map[string]any{"id": "pane-1", "title": "claude", "chat": true},
+					},
+				},
+			},
+			{
+				Name:        "chat_port_out_of_range_high",
+				Description: "Overflowing chat_port (above 65535) degrades to 0 and non-bool tab.chat degrades to false",
+				Wire: map[string]any{
+					"chat_port": 65536,
+					"tabs": []any{
+						map[string]any{"id": "pane-1", "title": "claude", "chat": "true"},
+					},
+				},
+			},
+			{
+				Name:        "chat_port_wrong_type",
+				Description: "String chat_port degrades to 0",
+				Wire: map[string]any{
+					"chat_port": "7318",
 				},
 			},
 		},
@@ -349,11 +380,18 @@ func TestTermStateGolden(t *testing.T) {
 	if !bytes.Contains(parsed.Cases[2].Wire, []byte(`"progress": 0`)) {
 		t.Errorf("all_agent_states_and_blocked_kinds must serialize progress 0 explicitly: %s", parsed.Cases[2].Wire)
 	}
-	// 2. plain_shell_minimal omits muxer, tabs, harnesses.
-	for _, omitted := range []string{`"muxer"`, `"tabs"`, `"harnesses"`} {
+	// 2. plain_shell_minimal omits muxer, tabs, harnesses, and chat_port.
+	for _, omitted := range []string{`"muxer"`, `"tabs"`, `"harnesses"`, `"chat_port"`, `"chat"`} {
 		if bytes.Contains(parsed.Cases[1].Wire, []byte(omitted)) {
 			t.Errorf("plain_shell_minimal unexpectedly contains %s: %s", omitted, parsed.Cases[1].Wire)
 		}
+	}
+	// 2b. full_muxer_state encodes chat_port and marks only the agent tab with chat:true.
+	if !bytes.Contains(parsed.Cases[0].Wire, []byte(`"chat_port": 7318`)) {
+		t.Errorf("full_muxer_state must serialize chat_port: 7318: %s", parsed.Cases[0].Wire)
+	}
+	if gotCount := bytes.Count(parsed.Cases[0].Wire, []byte(`"chat": true`)); gotCount != 1 {
+		t.Errorf("full_muxer_state chat:true count = %d, want 1 (agent tab only): %s", gotCount, parsed.Cases[0].Wire)
 	}
 	// 3. empty_zero_term_state serializes to exact zero stats object.
 	zeroCompact, err := json.Marshal(doc.Cases[4].Wire)

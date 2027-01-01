@@ -76,6 +76,7 @@ type Tab struct {
 	CwdLabel       string             `json:"cwd_label,omitempty"`
 	Active         bool               `json:"active"`
 	Status         *AgentStatus       `json:"status,omitempty"`
+	Chat           bool               `json:"chat,omitempty"`
 	Foreground     *ForegroundProcess `json:"-"`
 
 	// paneCwd is the tab's focused pane cwd, used to report the active
