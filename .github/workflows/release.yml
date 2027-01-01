@@ -187,7 +187,6 @@ jobs:
             --dir dist \
             --out dist/manifest.json
           rm -f "$key"
-          rm -f dist/SHA256SUMS
           go run ./internal/selfupdate/cmd/signmanifest \
             --verify dist/manifest.json \
             --dir dist
