@@ -1,6 +1,7 @@
 package sysproxy
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -331,6 +332,71 @@ func TestLinuxSameTunnPACQueryAndCase(t *testing.T) {
 		}
 		if k.ptype != "0" || k.script != "" {
 			t.Fatalf("after restore: ptype=%q script=%q, want 0 / empty", k.ptype, k.script)
+		}
+	})
+}
+
+func TestLinuxCrashRecoveryPortChangeAndRollback(t *testing.T) {
+	const oldPAC = "http://127.0.0.1:22879/proxy.pac"
+	const newPAC = "http://127.0.0.1:22881/proxy.pac"
+
+	t.Run("GNOME_port_change_and_rollback", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		writeStateFile(t, statePath, State{PACURL: oldPAC, Modified: []string{gnomeProxySchema}, Backend: "gnome"})
+
+		g := &fakeGSettings{mode: "auto", url: oldPAC}
+		res, err := applyPacLinux(g, newPAC, statePath, envMap(map[string]string{"XDG_CURRENT_DESKTOP": "GNOME"}), lookPathAbsent)
+		if err != nil || len(res.Conflicts) != 0 || len(res.Applied) != 1 || g.url != newPAC {
+			t.Fatalf("GNOME port change = (%+v, %v, url=%q), want applied %q", res, err, g.url, newPAC)
+		}
+
+		// Fresh apply rollback on saveState error.
+		hookSaveStateFail(t, errors.New("injected saveState failure"))
+		gFresh := &fakeGSettings{mode: "none"}
+		if _, err := applyPacLinux(gFresh, newPAC, filepath.Join(t.TempDir(), "web-pac.json"), envMap(map[string]string{"XDG_CURRENT_DESKTOP": "GNOME"}), lookPathAbsent); err == nil {
+			t.Fatal("expected error on saveState failure")
+		}
+		if gFresh.mode != "none" || gFresh.url != "" {
+			t.Fatalf("GNOME fresh rollback failed: mode=%q url=%q", gFresh.mode, gFresh.url)
+		}
+
+		// Port-change rollback restores oldPAC.
+		writeStateFile(t, statePath, State{PACURL: oldPAC, Modified: []string{gnomeProxySchema}, Backend: "gnome"})
+		gPort := &fakeGSettings{mode: "auto", url: oldPAC}
+		if _, err := applyPacLinux(gPort, newPAC, statePath, envMap(map[string]string{"XDG_CURRENT_DESKTOP": "GNOME"}), lookPathAbsent); err == nil {
+			t.Fatal("expected error on saveState failure")
+		}
+		if gPort.mode != "auto" || gPort.url != oldPAC {
+			t.Fatalf("GNOME port-change rollback failed: mode=%q url=%q, want auto/%q", gPort.mode, gPort.url, oldPAC)
+		}
+	})
+
+	t.Run("KDE_port_change_and_rollback", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		writeStateFile(t, statePath, State{PACURL: oldPAC, Modified: []string{kdeCfg}, Backend: "kde5"})
+
+		k := &fakeKDE{ptype: "2", script: oldPAC, gmode: "auto", gurl: oldPAC}
+		res, err := applyPacLinux(k, newPAC, statePath, kdeEnv(nil), lookPathFound)
+		if err != nil || len(res.Conflicts) != 0 || len(res.Applied) != 1 || k.script != newPAC || k.gurl != newPAC {
+			t.Fatalf("KDE port change = (%+v, %v, script=%q, gurl=%q), want applied %q", res, err, k.script, k.gurl, newPAC)
+		}
+
+		hookSaveStateFail(t, errors.New("injected saveState failure"))
+		kFresh := &fakeKDE{ptype: "0"}
+		if _, err := applyPacLinux(kFresh, newPAC, filepath.Join(t.TempDir(), "web-pac.json"), kdeEnv(nil), lookPathFound); err == nil {
+			t.Fatal("expected error on saveState failure")
+		}
+		if kFresh.ptype != "0" || kFresh.script != "" || kFresh.gmode != "none" || kFresh.gurl != "" {
+			t.Fatalf("KDE fresh rollback failed: ptype=%q script=%q gmode=%q gurl=%q", kFresh.ptype, kFresh.script, kFresh.gmode, kFresh.gurl)
+		}
+
+		writeStateFile(t, statePath, State{PACURL: oldPAC, Modified: []string{kdeCfg}, Backend: "kde5"})
+		kPort := &fakeKDE{ptype: "2", script: oldPAC, gmode: "auto", gurl: oldPAC}
+		if _, err := applyPacLinux(kPort, newPAC, statePath, kdeEnv(nil), lookPathFound); err == nil {
+			t.Fatal("expected error on saveState failure")
+		}
+		if kPort.ptype != "2" || kPort.script != oldPAC || kPort.gmode != "auto" || kPort.gurl != oldPAC {
+			t.Fatalf("KDE port-change rollback failed: ptype=%q script=%q gmode=%q gurl=%q", kPort.ptype, kPort.script, kPort.gmode, kPort.gurl)
 		}
 	})
 }

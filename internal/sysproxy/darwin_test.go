@@ -1,6 +1,7 @@
 package sysproxy
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -267,4 +268,58 @@ func TestDarwinRestoreSkipsMissingServiceAndVersionedSelfPAC(t *testing.T) {
 	if _, ok, _ := LoadState(statePath); ok {
 		t.Fatal("state file should be removed after restore")
 	}
+}
+
+func TestDarwinCrashRecoveryPortChangeAndRollback(t *testing.T) {
+	const oldPAC = "http://127.0.0.1:22879/proxy.pac"
+	const newPAC = "http://127.0.0.1:22881/proxy.pac"
+
+	t.Run("port_change_replaces_owned_and_keeps_foreign_conflict", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		writeStateFile(t, statePath, State{PACURL: oldPAC, Modified: []string{"Wi-Fi"}, Backend: "darwin"})
+
+		f := newFakeNetworksetup("Wi-Fi", "OtherPAC")
+		f.services["Wi-Fi"].pacURL = oldPAC
+		f.services["Wi-Fi"].pacEnabled = true
+		f.services["OtherPAC"].pacURL = "http://corp.example/proxy.pac"
+		f.services["OtherPAC"].pacEnabled = true
+
+		res, err := applyPacDarwin(f, newPAC, statePath)
+		if err != nil {
+			t.Fatalf("applyPacDarwin: %v", err)
+		}
+		if len(res.Applied) != 1 || res.Applied[0] != "Wi-Fi" {
+			t.Fatalf("applied = %v, want [Wi-Fi]", res.Applied)
+		}
+		if len(res.Conflicts) != 1 || res.Conflicts[0].Target != "OtherPAC" {
+			t.Fatalf("conflicts = %+v, want OtherPAC", res.Conflicts)
+		}
+		if f.services["Wi-Fi"].pacURL != newPAC || !f.services["Wi-Fi"].pacEnabled {
+			t.Fatalf("Wi-Fi = %+v, want %s enabled", f.services["Wi-Fi"], newPAC)
+		}
+	})
+
+	t.Run("saveState_failure_rolls_back_fresh_and_port_change", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		writeStateFile(t, statePath, State{PACURL: oldPAC, Modified: []string{"Wi-Fi"}, Backend: "darwin"})
+		hookSaveStateFail(t, errors.New("injected saveState failure"))
+
+		f := newFakeNetworksetup("Wi-Fi", "Ethernet")
+		f.services["Wi-Fi"].pacURL = oldPAC
+		f.services["Wi-Fi"].pacEnabled = true
+
+		res, err := applyPacDarwin(f, newPAC, statePath)
+		if err == nil {
+			t.Fatal("applyPacDarwin unexpectedly succeeded on saveState error")
+		}
+		if len(res.Applied) != 0 {
+			t.Fatalf("res.Applied = %v, want empty", res.Applied)
+		}
+		if !f.services["Wi-Fi"].pacEnabled || f.services["Wi-Fi"].pacURL != oldPAC {
+			t.Fatalf("Wi-Fi not restored to prev PAC: %+v", f.services["Wi-Fi"])
+		}
+		if f.services["Ethernet"].pacEnabled {
+			t.Fatalf("freshly enabled Ethernet not rolled back: %+v", f.services["Ethernet"])
+		}
+	})
 }

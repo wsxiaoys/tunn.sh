@@ -1,7 +1,9 @@
 package sysproxy
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -366,5 +368,178 @@ func TestWindowsSameTunnPACQueryAndCase(t *testing.T) {
 	}
 	if *notified != 2 {
 		t.Fatalf("notify calls after restore = %d, want 2", *notified)
+	}
+}
+
+func hookSaveStateFail(t *testing.T, failErr error) {
+	t.Helper()
+	prev := saveState
+	saveState = func(string, State) error { return failErr }
+	t.Cleanup(func() { saveState = prev })
+}
+
+// TestWindowsApplySaveStateRollback verifies that a saveState failure after
+// `reg add AutoConfigURL` rolls back cleanly: fresh apply deletes AutoConfigURL
+// and notifies WinInet, while port-change recovery restores prev.PACURL and
+// notifies WinInet instead of deleting it.
+func TestWindowsApplySaveStateRollback(t *testing.T) {
+	t.Run("fresh_apply_directory_collision_deletes_AutoConfigURL", func(t *testing.T) {
+		notified := hookWinNotify(t)
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		if err := os.MkdirAll(statePath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f := &fakeReg{proxyEnable: "0x0"}
+
+		res, err := applyPacWindows(f, testPAC, statePath)
+		if err == nil {
+			t.Fatal("applyPacWindows unexpectedly succeeded when statePath is a directory")
+		}
+		if len(res.Applied) != 0 {
+			t.Fatalf("res.Applied = %v, want empty on rollback", res.Applied)
+		}
+		if f.autoConfigURL != "" {
+			t.Fatalf("AutoConfigURL leaked after saveState failure: %q", f.autoConfigURL)
+		}
+		if !called(f.calls, "reg", "delete", winInternetSettingsKey, "/v", "AutoConfigURL") {
+			t.Fatalf("expected rollback reg delete AutoConfigURL, calls=%v", f.calls)
+		}
+		if *notified != 2 {
+			t.Fatalf("notify calls = %d, want 2 (apply + rollback)", *notified)
+		}
+	})
+
+	t.Run("port_change_recovery_restores_prev_PACURL", func(t *testing.T) {
+		notified := hookWinNotify(t)
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		const oldPAC = "http://127.0.0.1:22879/proxy.pac"
+		const newPAC = "http://127.0.0.1:22881/proxy.pac"
+		writeStateFile(t, statePath, State{PACURL: oldPAC, Modified: []string{winProxyTarget}, Backend: "windows"})
+		hookSaveStateFail(t, errors.New("injected saveState failure"))
+		f := &fakeReg{proxyEnable: "0x0", autoConfigURL: oldPAC}
+
+		res, err := applyPacWindows(f, newPAC, statePath)
+		if err == nil {
+			t.Fatal("applyPacWindows unexpectedly succeeded on saveState error")
+		}
+		if len(res.Applied) != 0 {
+			t.Fatalf("res.Applied = %v, want empty on rollback", res.Applied)
+		}
+		if f.autoConfigURL != oldPAC {
+			t.Fatalf("AutoConfigURL after rollback = %q, want restored %q", f.autoConfigURL, oldPAC)
+		}
+		if called(f.calls, "reg", "delete") {
+			t.Fatalf("port-change rollback must restore prev.PACURL rather than deleting, calls=%v", f.calls)
+		}
+		if *notified != 2 {
+			t.Fatalf("notify calls = %d, want 2 (apply + rollback)", *notified)
+		}
+	})
+}
+
+// TestWindowsApplyCrashRecoveryPortChange verifies that a stale AutoConfigURL
+// matching web-pac.json from a previous crashed run is safely updated when
+// tunn restarts on a different port, while foreign PACs and unowned PACs still
+// produce conflicts (#290).
+func TestWindowsApplyCrashRecoveryPortChange(t *testing.T) {
+	const oldPAC = "http://127.0.0.1:22879/proxy.pac"
+	const newPAC = "http://127.0.0.1:22881/proxy.pac"
+
+	t.Run("owned_stale_port_replaced_without_conflict", func(t *testing.T) {
+		notified := hookWinNotify(t)
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		f := &fakeReg{proxyEnable: "0x0"}
+
+		// Initial apply on :22879, followed by simulated crash (no RestorePAC).
+		if _, err := applyPacWindows(f, oldPAC, statePath); err != nil {
+			t.Fatalf("initial applyPacWindows: %v", err)
+		}
+		// Restart on :22881 with the same statePath.
+		res, err := applyPacWindows(f, newPAC, statePath)
+		if err != nil {
+			t.Fatalf("port-change applyPacWindows: %v", err)
+		}
+		if len(res.Conflicts) != 0 || len(res.Applied) != 1 {
+			t.Fatalf("res = %+v, want applied without conflict", res)
+		}
+		if f.autoConfigURL != newPAC {
+			t.Fatalf("AutoConfigURL = %q, want %q", f.autoConfigURL, newPAC)
+		}
+		if *notified != 2 {
+			t.Fatalf("notify calls = %d, want 2", *notified)
+		}
+		if st := mustState(t, statePath); st.PACURL != newPAC {
+			t.Fatalf("state.PACURL = %q, want %q", st.PACURL, newPAC)
+		}
+	})
+
+	t.Run("foreign_pac_still_conflicts_even_with_prior_state", func(t *testing.T) {
+		notified := hookWinNotify(t)
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		writeStateFile(t, statePath, State{PACURL: oldPAC, Modified: []string{winProxyTarget}, Backend: "windows"})
+		f := &fakeReg{proxyEnable: "0x0", autoConfigURL: "http://corp.example/proxy.pac"}
+
+		res, err := applyPacWindows(f, newPAC, statePath)
+		if err != nil {
+			t.Fatalf("applyPacWindows: %v", err)
+		}
+		if len(res.Applied) != 0 || len(res.Conflicts) != 1 || res.Conflicts[0].Kind != "pac" {
+			t.Fatalf("res = %+v, want 1 pac conflict", res)
+		}
+		if f.autoConfigURL != "http://corp.example/proxy.pac" || *notified != 0 {
+			t.Fatalf("foreign PAC modified: url=%q notified=%d", f.autoConfigURL, *notified)
+		}
+	})
+
+	t.Run("other_port_without_state_still_conflicts", func(t *testing.T) {
+		notified := hookWinNotify(t)
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		f := &fakeReg{proxyEnable: "0x0", autoConfigURL: oldPAC}
+
+		res, err := applyPacWindows(f, newPAC, statePath)
+		if err != nil {
+			t.Fatalf("applyPacWindows: %v", err)
+		}
+		if len(res.Applied) != 0 || len(res.Conflicts) != 1 || res.Conflicts[0].Kind != "pac" {
+			t.Fatalf("res = %+v, want 1 pac conflict when state is absent", res)
+		}
+		if *notified != 0 {
+			t.Fatalf("notify calls = %d, want 0", *notified)
+		}
+	})
+}
+
+// TestWindowsReadOnlyStateFileApplyAndRestore verifies saveState uses
+// atomicfile.WriteManaged (clearing FILE_ATTRIBUTE_READONLY on regular state
+// files on Windows) and removeState cleanly deletes a read-only state file.
+func TestWindowsReadOnlyStateFileApplyAndRestore(t *testing.T) {
+	notified := hookWinNotify(t)
+	statePath := filepath.Join(t.TempDir(), "web-pac.json")
+	writeStateFile(t, statePath, State{PACURL: testPAC, Modified: []string{winProxyTarget}, Backend: "windows"})
+	if err := os.Chmod(statePath, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeReg{proxyEnable: "0x0", autoConfigURL: testPAC}
+
+	const nextPAC = "http://127.0.0.1:22881/proxy.pac"
+	res, err := applyPacWindows(f, nextPAC, statePath)
+	if err != nil {
+		t.Fatalf("applyPacWindows over read-only statePath: %v", err)
+	}
+	if len(res.Applied) != 1 || f.autoConfigURL != nextPAC {
+		t.Fatalf("res=%+v url=%q, want applied %q", res, f.autoConfigURL, nextPAC)
+	}
+	if err := os.Chmod(statePath, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	restored, skipped, err := restorePAC(f, statePath, envMap(nil), lookPathAbsent)
+	if err != nil {
+		t.Fatalf("restorePAC over read-only statePath: %v", err)
+	}
+	if len(restored) != 1 || len(skipped) != 0 || f.autoConfigURL != "" {
+		t.Fatalf("restored=%v skipped=%v url=%q", restored, skipped, f.autoConfigURL)
+	}
+	if *notified != 2 {
+		t.Fatalf("notify calls = %d, want 2", *notified)
 	}
 }

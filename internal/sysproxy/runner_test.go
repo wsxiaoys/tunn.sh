@@ -274,10 +274,10 @@ func (f *fakeKDE) gsettingsTouched() bool {
 	return false
 }
 
-// writeFile is a small helper for tests that need a pre-existing state file.
+// writeStateFile is a small helper for tests that need a pre-existing state file.
 func writeStateFile(t *testing.T, path string, s State) {
 	t.Helper()
-	if err := saveState(path, s); err != nil {
-		t.Fatalf("saveState: %v", err)
+	if err := saveStateFile(path, s); err != nil {
+		t.Fatalf("saveStateFile: %v", err)
 	}
 }

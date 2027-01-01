@@ -49,7 +49,11 @@ func applyPacGNOME(r Runner, pacURL, statePath string) (ApplyResult, error) {
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	if mode != "none" && !(mode == "auto" && isSameTunnPAC(url, pacURL)) {
+	prevPACURL := ""
+	if prev, ok := loadPrevState(statePath); ok && (prev.Backend == "" || prev.Backend == "gnome") {
+		prevPACURL = prev.PACURL
+	}
+	if mode != "none" && !(mode == "auto" && isOwnedTunnPAC(url, pacURL, prevPACURL)) {
 		return ApplyResult{Conflicts: []Conflict{{
 			Target: gnomeProxySchema,
 			Kind:   modeKind(mode),
@@ -63,6 +67,13 @@ func applyPacGNOME(r Runner, pacURL, statePath string) (ApplyResult, error) {
 		return ApplyResult{}, err
 	}
 	if err := saveState(statePath, State{PACURL: pacURL, Modified: []string{gnomeProxySchema}, Backend: "gnome"}); err != nil {
+		if mode == "auto" {
+			_ = gsettingsSet(r, "mode", "auto")
+			_ = gsettingsSet(r, "autoconfig-url", url)
+		} else {
+			_ = gsettingsSet(r, "mode", "none")
+			_ = gsettingsSet(r, "autoconfig-url", url)
+		}
 		return ApplyResult{}, err
 	}
 	return ApplyResult{Applied: []string{gnomeProxySchema}}, nil
@@ -109,6 +120,10 @@ func applyPacKDE(r Runner, pacURL, statePath string, getenv func(string) string,
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	prevPACURL := ""
+	if prev, ok := loadPrevState(statePath); ok && (prev.Backend == "" || prev.Backend == "kde5" || prev.Backend == "kde6") {
+		prevPACURL = prev.PACURL
+	}
 	switch {
 	case ptype == "1":
 		return ApplyResult{Conflicts: []Conflict{{
@@ -116,7 +131,7 @@ func applyPacKDE(r Runner, pacURL, statePath string, getenv func(string) string,
 			Kind:   "manual",
 			Detail: "KDE system proxy is set to manual configuration",
 		}}}, nil
-	case ptype == "2" && !isSameTunnPAC(script, pacURL):
+	case ptype == "2" && !isOwnedTunnPAC(script, pacURL, prevPACURL):
 		return ApplyResult{Conflicts: []Conflict{{
 			Target: cfg,
 			Kind:   "pac",
@@ -129,7 +144,9 @@ func applyPacKDE(r Runner, pacURL, statePath string, getenv func(string) string,
 	if err := kdeSet(r, "kwriteconfig"+version, cfg, "Proxy Config Script", pacURL); err != nil {
 		return ApplyResult{}, err
 	}
+	hasGSettings := false
 	if _, err := lookPath("gsettings"); err == nil {
+		hasGSettings = true
 		if err := gsettingsSet(r, "mode", "auto"); err != nil {
 			return ApplyResult{}, err
 		}
@@ -138,6 +155,25 @@ func applyPacKDE(r Runner, pacURL, statePath string, getenv func(string) string,
 		}
 	}
 	if err := saveState(statePath, State{PACURL: pacURL, Modified: []string{cfg}, Backend: "kde" + version}); err != nil {
+		if ptype == "2" {
+			_ = kdeSet(r, "kwriteconfig"+version, cfg, "ProxyType", "2")
+			_ = kdeSet(r, "kwriteconfig"+version, cfg, "Proxy Config Script", script)
+			if hasGSettings {
+				_ = gsettingsSet(r, "mode", "auto")
+				_ = gsettingsSet(r, "autoconfig-url", script)
+			}
+		} else {
+			origType := ptype
+			if origType == "" {
+				origType = "0"
+			}
+			_ = kdeSet(r, "kwriteconfig"+version, cfg, "ProxyType", origType)
+			_ = kdeSet(r, "kwriteconfig"+version, cfg, "Proxy Config Script", script)
+			if hasGSettings {
+				_ = gsettingsSet(r, "mode", "none")
+				_ = gsettingsSet(r, "autoconfig-url", "")
+			}
+		}
 		return ApplyResult{}, err
 	}
 	return ApplyResult{Applied: []string{cfg}}, nil

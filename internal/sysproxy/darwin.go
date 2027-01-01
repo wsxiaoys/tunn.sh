@@ -28,10 +28,30 @@ func applyPacDarwin(r Runner, pacURL, statePath string) (ApplyResult, error) {
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	prevPACURL := ""
+	if prev, ok := loadPrevState(statePath); ok && (prev.Backend == "" || prev.Backend == "darwin") {
+		prevPACURL = prev.PACURL
+	}
+	type darwinPrev struct {
+		svc     string
+		enabled bool
+		url     string
+	}
 	var res ApplyResult
 	var modified []string
+	var applied []darwinPrev
+	rollback := func() {
+		for _, prev := range applied {
+			if prev.enabled && prev.url != "" {
+				_, _ = r.Run(networksetupPath, "-setautoproxyurl", prev.svc, prev.url)
+				_, _ = r.Run(networksetupPath, "-setautoproxystate", prev.svc, "on")
+			} else {
+				_, _ = r.Run(networksetupPath, "-setautoproxystate", prev.svc, "off")
+			}
+		}
+	}
 	for _, svc := range services {
-		confs, err := serviceConflictsDarwin(r, svc, pacURL)
+		confs, prevEnabled, prevURL, err := serviceConflictsDarwin(r, svc, pacURL, prevPACURL)
 		if err != nil {
 			return res, err
 		}
@@ -45,10 +65,13 @@ func applyPacDarwin(r Runner, pacURL, statePath string) (ApplyResult, error) {
 		if _, err := r.Run(networksetupPath, "-setautoproxystate", svc, "on"); err != nil {
 			return res, fmt.Errorf("networksetup -setautoproxystate %q: %w", svc, err)
 		}
+		applied = append(applied, darwinPrev{svc: svc, enabled: prevEnabled, url: prevURL})
 		modified = append(modified, svc)
 		res.Applied = append(res.Applied, svc)
 	}
 	if err := saveState(statePath, State{PACURL: pacURL, Modified: modified, Backend: "darwin"}); err != nil {
+		rollback()
+		res.Applied = nil
 		return res, err
 	}
 	return res, nil
@@ -95,14 +118,15 @@ func restorePacDarwin(r Runner, st State, statePath string) (restored, skipped [
 	return restored, skipped, nil
 }
 
-// serviceConflictsDarwin returns the occupied slots of one service, without
-// changing anything. An empty result means the service is safe to modify.
-func serviceConflictsDarwin(r Runner, svc, pacURL string) ([]Conflict, error) {
+// serviceConflictsDarwin returns the occupied slots of one service and its
+// prior AutoProxy state, without changing anything. An empty conflict slice
+// means the service is safe to modify.
+func serviceConflictsDarwin(r Runner, svc, pacURL, prevPACURL string) ([]Conflict, bool, string, error) {
 	var confs []Conflict
 	for _, slot := range darwinManualSlots {
 		out, err := r.Run(networksetupPath, slot.flag, svc)
 		if err != nil {
-			return nil, fmt.Errorf("networksetup %s %q: %w", slot.flag, svc, err)
+			return nil, false, "", fmt.Errorf("networksetup %s %q: %w", slot.flag, svc, err)
 		}
 		if !parseEnabled(out) {
 			continue
@@ -116,16 +140,17 @@ func serviceConflictsDarwin(r Runner, svc, pacURL string) ([]Conflict, error) {
 	}
 	out, err := r.Run(networksetupPath, "-getautoproxyurl", svc)
 	if err != nil {
-		return nil, fmt.Errorf("networksetup -getautoproxyurl %q: %w", svc, err)
+		return nil, false, "", fmt.Errorf("networksetup -getautoproxyurl %q: %w", svc, err)
 	}
-	if enabled, curURL := parseAutoProxy(out); enabled && !isSameTunnPAC(curURL, pacURL) {
+	enabled, curURL := parseAutoProxy(out)
+	if enabled && !isOwnedTunnPAC(curURL, pacURL, prevPACURL) {
 		confs = append(confs, Conflict{
 			Target: svc,
 			Kind:   "pac",
 			Detail: fmt.Sprintf("auto proxy already enabled for %s", orNone(curURL)),
 		})
 	}
-	return confs, nil
+	return confs, enabled, curURL, nil
 }
 
 // listServicesDarwin returns the enabled network services. The first line of
