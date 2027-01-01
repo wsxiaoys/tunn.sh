@@ -308,6 +308,16 @@ fmt:
 vet:
 	$(GO) vet ./...
 
+## ratchets: check static anti-pattern ratchets and sunset expiry markers
+.PHONY: ratchets
+ratchets:
+	$(GO) run ./scripts/checkratchets
+
+## ratchets-tighten: monotonically tighten scripts/ratchets.json to current counts
+.PHONY: ratchets-tighten
+ratchets-tighten:
+	$(GO) run ./scripts/checkratchets -tighten
+
 ## tidy: tidy go.mod / go.sum
 .PHONY: tidy
 tidy:

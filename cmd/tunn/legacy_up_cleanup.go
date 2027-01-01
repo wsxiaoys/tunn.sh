@@ -1,4 +1,4 @@
-// Temporary migration (remove after 2027-01-26): cleans up legacy pre-unified tunn-up / sh.tunn.up services on upgrade.
+// sunset(2027-01-26): remove temporary pre-unified tunn-up / sh.tunn.up migration cleanup.
 
 package main
 
