@@ -22,11 +22,12 @@ import 'package:tunn_app/features/browser/presentation/browser_workspace_control
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_agent_web_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_url_sheet.dart';
 
@@ -857,6 +858,12 @@ void main() {
           tester
               .widget<ColoredBox>(find.byKey(TerminalAgentWebHost.containerKey))
               .color,
+          expectedCanvas,
+        );
+        expect(
+          tester
+              .widget<NativeBrowserView>(find.byType(NativeBrowserView))
+              .backgroundColor,
           expectedCanvas,
         );
 
@@ -1835,6 +1842,432 @@ void main() {
         expect(secondView.initialUrl, contains('#/pane/pane-b'));
         expect(secondView.tabId, 'terminal-chat:tunn.room.node.workstation-a');
         expect(secondView.hideInputAccessoryView, isTrue);
+        expect(
+          secondView.backgroundColor,
+          themeController.palette.canvasFor(Brightness.light),
+        );
+      },
+    );
+
+    testWidgets(
+      'AppShell warm Room -> newly created pane-b (not in session.tabs yet) with terminalChatMode=true holds solid canvas without flashing old pane-a or TUI Switching overlay, then mounts Chat once TermState confirms chat=true',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 WORKSTATIONA',
+                agents: [
+                  RoomAgent(
+                    tab: 'pane-a',
+                    title: 'claude-a',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final roomController = await readyRoomController(client: client);
+        final termSession = ControllableAuxSession(
+          state: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-a',
+                title: 'claude-a',
+                app: 'claude',
+                status: AgentStatus(state: AgentState.working),
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          buildAppShell(
+            roomController: roomController,
+            themeController: themeController,
+            terminalRepository: FakeTerminalRepository.immediate(termSession),
+            socksProxy: proxy,
+          ),
+        );
+        await settleAppShell(tester);
+
+        // 1. Open pane-a from Room -> session warm with chatPort=7318, pane-a in Chat.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester);
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:pane-a')),
+        );
+        await settleAppShell(tester);
+        expect(
+          tester
+              .widget<NativeBrowserView>(find.byType(NativeBrowserView))
+              .initialUrl,
+          contains('#/pane/pane-a'),
+        );
+
+        // 2. Return to Room. A newly created pane-b appears in RoomInfo BEFORE
+        // the session's next TermState poll has observed pane-b.
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await settleAppShell(tester);
+        client.info = const RoomInfo(
+          room: 'ab12',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 WORKSTATIONA',
+              agents: [
+                RoomAgent(
+                  tab: 'pane-a',
+                  title: 'claude-a',
+                  status: AgentStatus(state: AgentState.working),
+                ),
+                RoomAgent(
+                  tab: 'pane-b',
+                  title: 'codex-b',
+                  status: AgentStatus(state: AgentState.working),
+                ),
+              ],
+            ),
+          ],
+        );
+        await roomController.refresh();
+        await settleAppShell(tester);
+
+        // Hold selectTab in-flight so pane-b is not in session.tabs yet on frame 0.
+        termSession.holdTabActions = true;
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:pane-b')),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Frame 0: holds cleanly on solid themed canvas — NEVER mounts old
+        // pane-a WebView and NEVER exposes TUI Switching overlay.
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        expect(
+          tester
+              .widget<ColoredBox>(
+                find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+              )
+              .color,
+          themeController.palette.canvasFor(Brightness.light),
+        );
+        expect(
+          find.byType(NativeBrowserView, skipOffstage: false),
+          findsNothing,
+        );
+        expect(find.byType(TerminalSwitchingOverlay), findsNothing);
+        expect(find.textContaining('Switching to'), findsNothing);
+
+        // TermState confirms pane-b with chat=true -> switches cleanly to Chat on #/pane/pane-b.
+        termSession.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-a',
+                title: 'claude-a',
+                app: 'claude',
+                chat: true,
+              ),
+              TerminalTab(
+                id: 'pane-b',
+                title: 'codex-b',
+                app: 'codex',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+        await settleAppShell(tester);
+
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byType(TerminalSwitchingOverlay), findsNothing);
+        final chatView = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(chatView.initialUrl, contains('#/pane/pane-b'));
+        expect(
+          chatView.backgroundColor,
+          themeController.palette.canvasFor(Brightness.light),
+        );
+      },
+    );
+
+    testWidgets(
+      'AppShell warm Room -> newly created plain-shell tab (not in session.tabs yet) with terminalChatMode=true holds canvas then cleanly falls back to TUI once TermState confirms chat=false',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 WORKSTATIONA',
+                agents: [
+                  RoomAgent(
+                    tab: 'pane-a',
+                    title: 'claude-a',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final roomController = await readyRoomController(client: client);
+        final termSession = ControllableAuxSession(
+          state: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-a',
+                title: 'claude-a',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          buildAppShell(
+            roomController: roomController,
+            themeController: themeController,
+            terminalRepository: FakeTerminalRepository.immediate(termSession),
+            socksProxy: proxy,
+          ),
+        );
+        await settleAppShell(tester);
+
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester);
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:pane-a')),
+        );
+        await settleAppShell(tester);
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await settleAppShell(tester);
+
+        client.info = const RoomInfo(
+          room: 'ab12',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 WORKSTATIONA',
+              agents: [
+                RoomAgent(
+                  tab: 'pane-a',
+                  title: 'claude-a',
+                  status: AgentStatus(state: AgentState.working),
+                ),
+                RoomAgent(
+                  tab: 'pane-shell',
+                  title: 'zsh',
+                  status: AgentStatus(state: AgentState.idle),
+                ),
+              ],
+            ),
+          ],
+        );
+        await roomController.refresh();
+        await settleAppShell(tester);
+
+        termSession.holdTabActions = true;
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:pane-shell')),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        expect(
+          find.byType(NativeBrowserView, skipOffstage: false),
+          findsNothing,
+        );
+        expect(find.byType(TerminalSwitchingOverlay), findsNothing);
+
+        // TermState confirms pane-shell is a plain shell (chat: false) ->
+        // drops transition canvas cleanly and falls back to TUI.
+        termSession.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-a',
+                title: 'claude-a',
+                app: 'claude',
+                chat: true,
+              ),
+              TerminalTab(id: 'pane-shell', title: 'zsh', active: true),
+            ],
+          ),
+        );
+        await settleAppShell(tester);
+
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(
+          find.byType(TerminalAgentWebHost, skipOffstage: false),
+          findsNothing,
+        );
+        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsNothing);
+        expect(themeController.terminalChatMode, isTrue);
+      },
+    );
+
+    testWidgets(
+      'AppShell warm Room -> existing pane-b while activeTab is still pane-a (isSwitchingTab=true) mounts #/pane/pane-b directly on frame 0',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 WORKSTATIONA',
+                agents: [
+                  RoomAgent(
+                    tab: 'pane-a',
+                    title: 'claude-a',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                  RoomAgent(
+                    tab: 'pane-b',
+                    title: 'codex-b',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final roomController = await readyRoomController(client: client);
+        final termSession = ControllableAuxSession(
+          state: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-a',
+                title: 'claude-a',
+                app: 'claude',
+                status: AgentStatus(state: AgentState.working),
+                chat: true,
+                active: true,
+              ),
+              TerminalTab(
+                id: 'pane-b',
+                title: 'codex-b',
+                app: 'codex',
+                status: AgentStatus(state: AgentState.working),
+                chat: true,
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          buildAppShell(
+            roomController: roomController,
+            themeController: themeController,
+            terminalRepository: FakeTerminalRepository.immediate(termSession),
+            socksProxy: proxy,
+          ),
+        );
+        await settleAppShell(tester);
+
+        // Open pane-a, then return to Room.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester);
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:pane-a')),
+        );
+        await settleAppShell(tester);
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await settleAppShell(tester);
+
+        // Hold selectTab in-flight so activeTab is STILL pane-a while
+        // isSwitchingTab == true and switchingTabId == pane-b!
+        termSession.holdTabActions = true;
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:pane-b')),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Frame 0 mounts directly on #/pane/pane-b (NOT pane-a), with no
+        // switching overlay and no intermediate blank canvas.
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byType(TerminalSwitchingOverlay), findsNothing);
+        final frame0View = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(frame0View.initialUrl, contains('#/pane/pane-b'));
+        expect(frame0View.initialUrl, isNot(contains('#/pane/pane-a')));
+
+        termSession.releaseNextTabAction();
+        await settleAppShell(tester);
+        final settledView = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(settledView.initialUrl, contains('#/pane/pane-b'));
       },
     );
   });

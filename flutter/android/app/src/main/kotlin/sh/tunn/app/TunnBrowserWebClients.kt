@@ -25,6 +25,7 @@ internal interface TunnBrowserNavigationHost {
     fun openExternalUri(uri: Uri)
     fun onMainFramePageStarted(url: String?)
     fun onMainFramePageFinished(url: String?)
+    fun onVisitedHistoryUpdated(url: String?) {}
     fun onMainFrameLoadError(url: String, code: Long, message: String)
     fun onRenderProcessGone(): Boolean
 }
@@ -64,6 +65,10 @@ internal class TunnBrowserWebViewClient(
 
     override fun onPageFinished(view: WebView?, url: String?) {
         host.onMainFramePageFinished(url)
+    }
+
+    override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+        host.onVisitedHistoryUpdated(url)
     }
 
     override fun onReceivedError(

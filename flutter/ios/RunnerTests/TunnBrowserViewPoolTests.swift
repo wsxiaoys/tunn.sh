@@ -707,4 +707,175 @@ final class TunnBrowserViewPoolTests: XCTestCase {
     XCTAssertTrue(recreatedManaged.hidesInputAccessoryView)
     XCTAssertNil(recreatedManaged.inputAccessoryView)
   }
+
+  func testPlatformViewFragmentTransitionCoverUsesSiblingInContainerAndCleansUpOnHandoff() {
+    let messenger = FakePoolTestBinaryMessenger()
+    let paneAUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"
+    let paneBUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark"
+    let canvasArgb = NSNumber(value: Int64(0xFF1E1E2E))
+
+    // 1. Fresh (.miss) mount never installs a transition cover even when backgroundColor is supplied.
+    let freshView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9601,
+      arguments: [
+        "proxyHost": "",
+        "proxyPort": 0,
+        "initialUrl": paneAUrl,
+        "backgroundColor": canvasArgb,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { freshView.markReleased() }
+    XCTAssertTrue(freshView.view() === freshView.containerView)
+    XCTAssertTrue(freshView.webView.superview === freshView.containerView)
+    XCTAssertNil(freshView.fragmentTransitionCoverView)
+    XCTAssertFalse(freshView.hasPendingFragmentTransitionFallback)
+
+    // 2. Reused Chat WebView with same-document `#` fragment change + valid proxy + backgroundColor
+    // installs an opaque sibling cover above webView without hiding or zeroing webView.alpha.
+    let tabId = "t595-reused-fragment-cover"
+    let (pooledWebView, store) = makeWebView()
+    TunnBrowserViewPool.shared.park(
+      tabId: tabId,
+      webView: pooledWebView,
+      dataStore: store,
+      lastURL: paneAUrl
+    )
+
+    let coveredView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9602,
+      arguments: [
+        "tabId": tabId,
+        "proxyHost": "",
+        "proxyPort": 0,
+        "initialUrl": paneBUrl,
+        "backgroundColor": canvasArgb,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    XCTAssertTrue(coveredView.webView === pooledWebView)
+    XCTAssertTrue(coveredView.view() === coveredView.containerView)
+    XCTAssertTrue(pooledWebView.superview === coveredView.containerView)
+    XCTAssertEqual(pooledWebView.alpha, 1.0)
+    XCTAssertFalse(pooledWebView.isHidden)
+    XCTAssertNotNil(coveredView.fragmentTransitionCoverView)
+    XCTAssertTrue(coveredView.fragmentTransitionCoverView?.superview === coveredView.containerView)
+    XCTAssertTrue(coveredView.fragmentTransitionCoverView?.isOpaque == true)
+    XCTAssertEqual(coveredView.containerView.subviews.last, coveredView.fragmentTransitionCoverView)
+    XCTAssertTrue(coveredView.hasPendingFragmentTransitionFallback)
+    // Cover is a sibling in containerView, never a subview of webView.
+    XCTAssertFalse(pooledWebView.subviews.contains { $0 === coveredView.fragmentTransitionCoverView })
+
+    // 3. Handoff dismisses cover, cancels fallback timer, and leaves pooled webView untouched.
+    let handedOff = coveredView.detachForHandoff()
+    XCTAssertNotNil(handedOff)
+    XCTAssertTrue(handedOff?.webView === pooledWebView)
+    XCTAssertNil(coveredView.fragmentTransitionCoverView)
+    XCTAssertFalse(coveredView.hasPendingFragmentTransitionFallback)
+    XCTAssertNil(pooledWebView.superview)
+    XCTAssertEqual(pooledWebView.alpha, 1.0)
+    XCTAssertFalse(pooledWebView.isHidden)
+    TunnBrowserViewPool.teardown(webView: pooledWebView)
+
+    // 4. Ordinary Browser tab (omitted backgroundColor) on `.reused` installs zero cover.
+    let browserTabId = "t595-reused-no-bg"
+    let (browserWebView, browserStore) = makeWebView()
+    TunnBrowserViewPool.shared.park(
+      tabId: browserTabId,
+      webView: browserWebView,
+      dataStore: browserStore,
+      lastURL: paneAUrl
+    )
+    let noBgView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9603,
+      arguments: [
+        "tabId": browserTabId,
+        "proxyHost": "",
+        "proxyPort": 0,
+        "initialUrl": paneBUrl,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { noBgView.markReleased() }
+    XCTAssertNil(noBgView.fragmentTransitionCoverView)
+    XCTAssertFalse(noBgView.hasPendingFragmentTransitionFallback)
+
+    // 5. Invalid proxy (`!isProxyReady`) on `.reused` installs zero cover.
+    let invalidProxyTabId = "t595-reused-invalid-proxy"
+    let (invalidWebView, invalidStore) = makeWebView()
+    TunnBrowserViewPool.shared.park(
+      tabId: invalidProxyTabId,
+      webView: invalidWebView,
+      dataStore: invalidStore,
+      lastURL: paneAUrl
+    )
+    let invalidProxyView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9604,
+      arguments: [
+        "tabId": invalidProxyTabId,
+        "proxyHost": "127.0.0.1",
+        "proxyPort": 0,
+        "initialUrl": paneBUrl,
+        "backgroundColor": canvasArgb,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { invalidProxyView.markReleased() }
+    XCTAssertFalse(invalidProxyView.isProxyReady)
+    XCTAssertNil(invalidProxyView.fragmentTransitionCoverView)
+    XCTAssertFalse(invalidProxyView.hasPendingFragmentTransitionFallback)
+  }
+
+  func testPlatformViewFragmentTransitionCoverDismissesOnFallbackTimer() {
+    let messenger = FakePoolTestBinaryMessenger()
+    let tabId = "t595-reused-fallback-timer"
+    let (pooledWebView, store) = makeWebView()
+    TunnBrowserViewPool.shared.park(
+      tabId: tabId,
+      webView: pooledWebView,
+      dataStore: store,
+      lastURL: "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"
+    )
+
+    let coveredView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9605,
+      arguments: [
+        "tabId": tabId,
+        "proxyHost": "",
+        "proxyPort": 0,
+        "initialUrl": "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark",
+        "backgroundColor": NSNumber(value: Int64(0xFF11111B)),
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { coveredView.markReleased() }
+
+    XCTAssertNotNil(coveredView.fragmentTransitionCoverView)
+    XCTAssertTrue(coveredView.hasPendingFragmentTransitionFallback)
+
+    let revealed = expectation(description: "Fallback timer dismisses fragment transition cover")
+    DispatchQueue.main.asyncAfter(
+      deadline: .now() + .milliseconds(TunnBrowserPlatformView.fragmentTransitionFallbackTimeoutMs + 150)
+    ) {
+      if coveredView.fragmentTransitionCoverView == nil && !coveredView.hasPendingFragmentTransitionFallback {
+        revealed.fulfill()
+      }
+    }
+    wait(for: [revealed], timeout: 2.0)
+  }
 }

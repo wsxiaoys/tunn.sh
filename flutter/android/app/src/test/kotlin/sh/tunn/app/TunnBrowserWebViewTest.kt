@@ -872,4 +872,202 @@ class TunnBrowserWebViewTest {
         assertNull(untouchedController.pendingLoadUrl)
         assertTrue(untouchedLoaded.isEmpty())
     }
+
+    @Test
+    fun reusedInitCoordinatorSuppressesStaleNavPushDuringAsyncProxyOverrideAndRevealsAfterCommit() {
+        val paneAUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"
+        val paneBUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark"
+        val canvasArgb = TunnBrowserPolicies.parseBackgroundColorArgb(0xFF1E1E2EL)!!
+
+        val events = mutableListOf<String>()
+        val loadedUrls = mutableListOf<String>()
+        var pendingProxyCallback: (() -> Unit)? = null
+
+        lateinit var coordinator: TunnBrowserReusedInitCoordinator
+        val proxyController = TunnBrowserProxyController(
+            initialProxy = BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L),
+            isDisposed = { false },
+            onIssueLoad = { url ->
+                loadedUrls.add(url)
+                events.add("issueLoad:$url")
+                coordinator.onLoadIssued(url)
+            },
+            isProxyOverrideSupported = { true },
+            // Non-immediate async setProxyOverride callback mimicking Chromium mainExecutor.
+            setProxyOverride = { _, onApplied -> pendingProxyCallback = onApplied },
+            clearProxyOverride = { onApplied -> onApplied() },
+            logWarning = { _, _ -> },
+        )
+
+        coordinator = TunnBrowserReusedInitCoordinator(
+            onShowCover = { color -> events.add("showCover:$color") },
+            onDismissCover = { events.add("dismissCover") },
+            onScheduleReveal = { events.add("scheduleReveal") },
+            onScheduleImmediateNavPush = { events.add("immediateNavPush") },
+            onPushNavigationState = { events.add("pushNavState") },
+        )
+
+        val routed = coordinator.onReusedInit(
+            currentUrl = paneAUrl,
+            allowedInitialUrl = paneBUrl,
+            hasValidProxy = true,
+            backgroundColorArgb = canvasArgb,
+            onQueueFragmentLoad = { target -> proxyController.pendingLoadUrl = target },
+        )
+        assertTrue(routed)
+        assertTrue(coordinator.isCoverVisible)
+        assertEquals(paneBUrl, coordinator.pendingFragmentTargetUrl)
+
+        proxyController.applyProxy { error ->
+            if (error != null) coordinator.onApplyProxyFailed()
+        }
+        coordinator.scheduleInitialNavigationPushIfIdle()
+
+        // While async setProxyOverride is still pending: cover is visible,
+        // loadUrl(paneB) has not run yet, and stale urlA was NOT pushed!
+        assertFalse(proxyController.isProxyReady)
+        assertTrue(loadedUrls.isEmpty())
+        assertEquals(listOf("showCover:$canvasArgb"), events)
+
+        // Even if a stray visited-history callback fires before load issues, ignore it.
+        coordinator.onVisitedHistoryUpdated(paneAUrl)
+        assertEquals(listOf("showCover:$canvasArgb"), events)
+
+        // Complete async setProxyOverride -> issueLoad(paneB) fires and schedules reveal.
+        pendingProxyCallback!!.invoke()
+        assertTrue(proxyController.isProxyReady)
+        assertEquals(listOf(paneBUrl), loadedUrls)
+        assertNull(coordinator.pendingFragmentTargetUrl)
+        assertEquals(
+            listOf(
+                "showCover:$canvasArgb",
+                "issueLoad:$paneBUrl",
+                "scheduleReveal",
+            ),
+            events,
+        )
+
+        // Chromium commits the hash change -> pushes navigation state once.
+        coordinator.onVisitedHistoryUpdated(paneBUrl)
+        assertEquals(
+            listOf(
+                "showCover:$canvasArgb",
+                "issueLoad:$paneBUrl",
+                "scheduleReveal",
+                "pushNavState",
+            ),
+            events,
+        )
+
+        // Visual reveal completes -> dismisses cover without duplicate nav push.
+        coordinator.onRevealComplete()
+        assertFalse(coordinator.isCoverVisible)
+        assertEquals(
+            listOf(
+                "showCover:$canvasArgb",
+                "issueLoad:$paneBUrl",
+                "scheduleReveal",
+                "pushNavState",
+                "dismissCover",
+            ),
+            events,
+        )
+    }
+
+    @Test
+    fun reusedInitCoordinatorHandlesOrdinaryTabsProxyFailuresAndHandoffCleanly() {
+        val paneAUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"
+        val paneBUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark"
+        val canvasArgb = 0xFF11111B.toInt()
+
+        // 1. Ordinary reused Browser tab (non-fragment change): zero cover, immediate nav push.
+        val browserEvents = mutableListOf<String>()
+        val browserCoordinator = TunnBrowserReusedInitCoordinator(
+            onShowCover = { browserEvents.add("showCover") },
+            onDismissCover = { browserEvents.add("dismissCover") },
+            onScheduleReveal = { browserEvents.add("scheduleReveal") },
+            onScheduleImmediateNavPush = { browserEvents.add("immediateNavPush") },
+            onPushNavigationState = { browserEvents.add("pushNavState") },
+        )
+        assertFalse(
+            browserCoordinator.onReusedInit(
+                currentUrl = "http://workstation-a.tunn:3000/dashboard",
+                allowedInitialUrl = "http://workstation-a.tunn:3000/settings",
+                hasValidProxy = true,
+                backgroundColorArgb = null,
+                onQueueFragmentLoad = { error("Ordinary tab must not queue reload") },
+            ),
+        )
+        browserCoordinator.scheduleInitialNavigationPushIfIdle()
+        assertFalse(browserCoordinator.isCoverVisible)
+        assertEquals(listOf("immediateNavPush"), browserEvents)
+
+        // 2. Proxy apply failure dismisses active cover immediately and does not emit stale nav.
+        val failedEvents = mutableListOf<String>()
+        val failedCoordinator = TunnBrowserReusedInitCoordinator(
+            onShowCover = { failedEvents.add("showCover") },
+            onDismissCover = { failedEvents.add("dismissCover") },
+            onScheduleReveal = { failedEvents.add("scheduleReveal") },
+            onScheduleImmediateNavPush = { failedEvents.add("immediateNavPush") },
+            onPushNavigationState = { failedEvents.add("pushNavState") },
+        )
+        assertTrue(
+            failedCoordinator.onReusedInit(
+                currentUrl = paneAUrl,
+                allowedInitialUrl = paneBUrl,
+                hasValidProxy = true,
+                backgroundColorArgb = canvasArgb,
+                onQueueFragmentLoad = {},
+            ),
+        )
+        failedCoordinator.onApplyProxyFailed()
+        failedCoordinator.scheduleInitialNavigationPushIfIdle()
+        assertFalse(failedCoordinator.isCoverVisible)
+        assertEquals(listOf("showCover", "dismissCover"), failedEvents)
+
+        // 3. Handoff/dispose (reset) while cover is active dismisses cover cleanly.
+        val handoffEvents = mutableListOf<String>()
+        val handoffCoordinator = TunnBrowserReusedInitCoordinator(
+            onShowCover = { handoffEvents.add("showCover") },
+            onDismissCover = { handoffEvents.add("dismissCover") },
+            onScheduleReveal = { handoffEvents.add("scheduleReveal") },
+            onScheduleImmediateNavPush = { handoffEvents.add("immediateNavPush") },
+            onPushNavigationState = { handoffEvents.add("pushNavState") },
+        )
+        assertTrue(
+            handoffCoordinator.onReusedInit(
+                currentUrl = paneAUrl,
+                allowedInitialUrl = paneBUrl,
+                hasValidProxy = true,
+                backgroundColorArgb = canvasArgb,
+                onQueueFragmentLoad = {},
+            ),
+        )
+        handoffCoordinator.reset()
+        assertFalse(handoffCoordinator.isCoverVisible)
+        assertEquals(listOf("showCover", "dismissCover"), handoffEvents)
+
+        // 4. Reveal fallback pushes navigation state when doUpdateVisitedHistory did not fire.
+        val fallbackEvents = mutableListOf<String>()
+        val fallbackCoordinator = TunnBrowserReusedInitCoordinator(
+            onShowCover = { fallbackEvents.add("showCover") },
+            onDismissCover = { fallbackEvents.add("dismissCover") },
+            onScheduleReveal = { fallbackEvents.add("scheduleReveal") },
+            onScheduleImmediateNavPush = { fallbackEvents.add("immediateNavPush") },
+            onPushNavigationState = { fallbackEvents.add("pushNavState") },
+        )
+        assertTrue(
+            fallbackCoordinator.onReusedInit(
+                currentUrl = paneAUrl,
+                allowedInitialUrl = paneBUrl,
+                hasValidProxy = true,
+                backgroundColorArgb = canvasArgb,
+                onQueueFragmentLoad = {},
+            ),
+        )
+        fallbackCoordinator.onLoadIssued(paneBUrl)
+        fallbackCoordinator.onRevealComplete()
+        assertFalse(fallbackCoordinator.isCoverVisible)
+        assertEquals(listOf("showCover", "scheduleReveal", "dismissCover", "pushNavState"), fallbackEvents)
+    }
 }

@@ -612,6 +612,7 @@ class NativeBrowserView extends StatefulWidget {
     required this.proxyPort,
     this.initialUrl,
     this.tabId,
+    this.backgroundColor,
     this.hideInputAccessoryView = false,
     this.isIOS,
     this.isAndroid,
@@ -634,6 +635,13 @@ class NativeBrowserView extends StatefulWidget {
   /// `creationParams` under `'tabId'`. Omitted when null or empty so plain
   /// browser tabs continue using their per-mount platform view id.
   final String? tabId;
+
+  /// Optional opaque canvas color forwarded to native `creationParams` under
+  /// `'backgroundColor'` as a 32-bit ARGB integer (`backgroundColor.toARGB32()`)
+  /// on both iOS and Android so reused views can mask same-document fragment
+  /// switches without flashing stale pixels. Omitted when null (ordinary
+  /// `BrowserPage` tabs).
+  final Color? backgroundColor;
 
   /// Suppresses iOS WebKit's built-in HTML form accessory bar (`^ v ✓`) when
   /// `true` by forwarding `'hideInputAccessoryView': true` in `UiKitView`
@@ -688,11 +696,14 @@ class _NativeBrowserViewState extends State<NativeBrowserView> {
     final android = widget.isAndroid ?? Platform.isAndroid;
     if (ios || android) {
       final stableTabId = widget.tabId;
+      final backgroundColor = widget.backgroundColor;
       final params = <String, Object?>{
         'proxyHost': widget.proxyHost,
         'proxyPort': widget.proxyPort,
         if (widget.initialUrl != null) 'initialUrl': widget.initialUrl,
         if (stableTabId != null && stableTabId.isNotEmpty) 'tabId': stableTabId,
+        if (backgroundColor != null)
+          'backgroundColor': backgroundColor.toARGB32(),
         if (ios && widget.hideInputAccessoryView)
           'hideInputAccessoryView': true,
       };

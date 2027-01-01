@@ -272,6 +272,51 @@ internal object TunnBrowserPolicies {
         return current.rawFragment != targetFragment
     }
 
+    /**
+     * Extracts the `#`-prefixed raw fragment from [url], or `""` when absent or invalid.
+     */
+    fun hashFragment(url: String?): String {
+        if (url.isNullOrEmpty() || !isValidLoadUrl(url)) return ""
+        val parsed = runCatching { URI(url) }.getOrNull() ?: return ""
+        val fragment = parsed.rawFragment
+        return if (fragment.isNullOrEmpty()) "" else "#$fragment"
+    }
+
+    /**
+     * Parses Flutter's `Color.toARGB32()` (`0xAARRGGBB`, unsigned 32-bit int
+     * delivered via `StandardMessageCodec` as `Int` or `Long`) into an Android
+     * `@ColorInt` `Int`, or returns `null` when absent or malformed.
+     */
+    fun parseBackgroundColorArgb(raw: Any?): Int? {
+        val value: Long = when (raw) {
+            is Int -> raw.toLong()
+            is Long -> raw
+            is Short -> raw.toLong()
+            is Byte -> raw.toLong()
+            else -> return null
+        }
+        if (value !in 0L..0xFFFFFFFFL) return null
+        return value.toInt()
+    }
+
+    /**
+     * Returns `true` iff a transient sibling transition cover should mask stale
+     * pixels on a reused WebView: ONLY when the view is reused, has a valid
+     * proxy config, a visible `backgroundColor` was provided (`alpha > 0`), and
+     * [targetUrl] is a same-document `#` fragment change from [currentUrl].
+     */
+    fun shouldShowFragmentTransitionCover(
+        reused: Boolean,
+        hasValidProxy: Boolean,
+        currentUrl: String?,
+        targetUrl: String?,
+        backgroundColorArgb: Int?,
+    ): Boolean {
+        if (!reused || !hasValidProxy || backgroundColorArgb == null) return false
+        if ((backgroundColorArgb ushr 24) == 0) return false
+        return isSameDocumentFragmentChange(currentUrl = currentUrl, targetUrl = targetUrl)
+    }
+
     private fun effectivePort(port: Int, scheme: String): Int = when {
         port >= 0 -> port
         scheme == "http" -> 80

@@ -381,6 +381,111 @@ class TunnBrowserPoliciesTest {
     }
 
     @Test
+    fun parseBackgroundColorArgbAcceptsValid32BitValuesAndRejectsMalformed() {
+        // Flutter StandardMessageCodec delivers opaque Color.toARGB32() (> Int.MAX_VALUE) as Long.
+        assertEquals(0xFF11111B.toInt(), TunnBrowserPolicies.parseBackgroundColorArgb(0xFF11111BL))
+        assertEquals(0xFFFFFFFF.toInt(), TunnBrowserPolicies.parseBackgroundColorArgb(0xFFFFFFFFL))
+        // Semi-transparent colors (<= Int.MAX_VALUE) arrive as Int.
+        assertEquals(0x7F112233, TunnBrowserPolicies.parseBackgroundColorArgb(0x7F112233))
+        assertEquals(0x00000000, TunnBrowserPolicies.parseBackgroundColorArgb(0))
+
+        // Reject null, booleans, floats, strings, negative values, and > 32-bit values.
+        assertNull(TunnBrowserPolicies.parseBackgroundColorArgb(null))
+        assertNull(TunnBrowserPolicies.parseBackgroundColorArgb(true))
+        assertNull(TunnBrowserPolicies.parseBackgroundColorArgb(false))
+        assertNull(TunnBrowserPolicies.parseBackgroundColorArgb(1.0))
+        assertNull(TunnBrowserPolicies.parseBackgroundColorArgb(12.5f))
+        assertNull(TunnBrowserPolicies.parseBackgroundColorArgb("#11111b"))
+        assertNull(TunnBrowserPolicies.parseBackgroundColorArgb(-1))
+        assertNull(TunnBrowserPolicies.parseBackgroundColorArgb(-1L))
+        assertNull(TunnBrowserPolicies.parseBackgroundColorArgb(0x1_0000_0000L))
+    }
+
+    @Test
+    fun hashFragmentExtractsRawFragmentWithLeadingHash() {
+        assertEquals(
+            "#/pane/pane-a?theme=dark",
+            TunnBrowserPolicies.hashFragment("http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"),
+        )
+        assertEquals("", TunnBrowserPolicies.hashFragment("http://workstation-a.tunn:7318/?embed=1"))
+        assertEquals("", TunnBrowserPolicies.hashFragment("http://workstation-a.tunn:7318/?embed=1#"))
+        assertEquals("", TunnBrowserPolicies.hashFragment(null))
+        assertEquals("", TunnBrowserPolicies.hashFragment("http://"))
+    }
+
+    @Test
+    fun shouldShowFragmentTransitionCoverActivatesOnlyOnReusedValidProxyFragmentChangeWithVisibleColor() {
+        val paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark"
+        val paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark"
+        val opaqueColor = 0xFF11111B.toInt()
+        val clearColor = 0x0011111B
+
+        assertTrue(
+            TunnBrowserPolicies.shouldShowFragmentTransitionCover(
+                reused = true,
+                hasValidProxy = true,
+                currentUrl = paneA,
+                targetUrl = paneB,
+                backgroundColorArgb = opaqueColor,
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.shouldShowFragmentTransitionCover(
+                reused = false,
+                hasValidProxy = true,
+                currentUrl = paneA,
+                targetUrl = paneB,
+                backgroundColorArgb = opaqueColor,
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.shouldShowFragmentTransitionCover(
+                reused = true,
+                hasValidProxy = false,
+                currentUrl = paneA,
+                targetUrl = paneB,
+                backgroundColorArgb = opaqueColor,
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.shouldShowFragmentTransitionCover(
+                reused = true,
+                hasValidProxy = true,
+                currentUrl = paneA,
+                targetUrl = paneB,
+                backgroundColorArgb = null,
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.shouldShowFragmentTransitionCover(
+                reused = true,
+                hasValidProxy = true,
+                currentUrl = paneA,
+                targetUrl = paneB,
+                backgroundColorArgb = clearColor,
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.shouldShowFragmentTransitionCover(
+                reused = true,
+                hasValidProxy = true,
+                currentUrl = paneA,
+                targetUrl = paneA,
+                backgroundColorArgb = opaqueColor,
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.shouldShowFragmentTransitionCover(
+                reused = true,
+                hasValidProxy = true,
+                currentUrl = "http://workstation-a.tunn:3000/dashboard?tab=1",
+                targetUrl = "http://workstation-a.tunn:3000/settings?tab=2#top",
+                backgroundColorArgb = opaqueColor,
+            ),
+        )
+    }
+
+    @Test
     fun dialogTitleForHostFallsBackToPage() {
         assertEquals("localhost", TunnBrowserPolicies.dialogTitleForHost("localhost"))
         assertEquals("Page", TunnBrowserPolicies.dialogTitleForHost(""))

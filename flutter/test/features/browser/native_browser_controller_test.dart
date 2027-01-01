@@ -670,7 +670,84 @@ void main() {
         'proxyPort': 54321,
       });
       expect(params.containsKey('hideInputAccessoryView'), isFalse);
+      expect(params.containsKey('backgroundColor'), isFalse);
     });
+
+    testWidgets(
+      'forwards backgroundColor ARGB32 in creationParams on iOS and Android when provided and omits when null',
+      (tester) async {
+        final controller = NativeBrowserController();
+        addTearDown(controller.dispose);
+        messenger.setMockMethodCallHandler(
+          SystemChannels.platform_views,
+          (MethodCall call) async => null,
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            SystemChannels.platform_views,
+            null,
+          ),
+        );
+
+        const canvasColor = Color(0xFF1E1E2E);
+
+        // iOS with backgroundColor omitted -> key absent.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              isIOS: true,
+              isAndroid: false,
+            ),
+          ),
+        );
+        var iosParams = Map<String, Object?>.from(
+          tester.widget<UiKitView>(find.byType(UiKitView)).creationParams
+              as Map<Object?, Object?>,
+        );
+        expect(iosParams.containsKey('backgroundColor'), isFalse);
+
+        // iOS with backgroundColor provided -> ARGB32 int forwarded.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              backgroundColor: canvasColor,
+              isIOS: true,
+              isAndroid: false,
+            ),
+          ),
+        );
+        iosParams = Map<String, Object?>.from(
+          tester.widget<UiKitView>(find.byType(UiKitView)).creationParams
+              as Map<Object?, Object?>,
+        );
+        expect(iosParams['backgroundColor'], canvasColor.toARGB32());
+
+        // Android with backgroundColor provided -> ARGB32 int forwarded.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              backgroundColor: canvasColor,
+              isIOS: false,
+              isAndroid: true,
+            ),
+          ),
+        );
+        final androidParams = Map<String, Object?>.from(
+          tester.widget<AndroidView>(find.byType(AndroidView)).creationParams
+              as Map<Object?, Object?>,
+        );
+        expect(androidParams['backgroundColor'], canvasColor.toARGB32());
+      },
+    );
 
     test(
       'detachChannel preserves state, ignores mismatched viewId, and queues loadUrl until next attach',

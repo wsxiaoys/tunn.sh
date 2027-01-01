@@ -425,6 +425,136 @@ final class TunnBrowserPoliciesTests: XCTestCase {
     XCTAssertFalse(BrowserNavigationPolicy.isSameDocumentFragmentChange(from: "file:///a#1", to: "file:///a#2"))
   }
 
+  func testParseBackgroundColorArgbAcceptsValid32BitValuesAndRejectsMalformed() {
+    let darkCanvas = BrowserNavigationPolicy.parseBackgroundColorArgb(
+      NSNumber(value: Int64(0xFF11111B))
+    )
+    XCTAssertEqual(darkCanvas, BrowserArgbColor(argb32: 0xFF11111B))
+    XCTAssertEqual(darkCanvas?.alpha, 0xFF)
+    XCTAssertEqual(darkCanvas?.red, 0x11)
+    XCTAssertEqual(darkCanvas?.green, 0x11)
+    XCTAssertEqual(darkCanvas?.blue, 0x1B)
+    XCTAssertEqual(darkCanvas?.isVisible, true)
+
+    let semiTransparent = BrowserNavigationPolicy.parseBackgroundColorArgb(0x7F112233)
+    XCTAssertEqual(semiTransparent, BrowserArgbColor(argb32: 0x7F112233))
+    XCTAssertEqual(semiTransparent?.isVisible, true)
+
+    let clear = BrowserNavigationPolicy.parseBackgroundColorArgb(0x00000000)
+    XCTAssertEqual(clear, BrowserArgbColor(argb32: 0x00000000))
+    XCTAssertEqual(clear?.isVisible, false)
+
+    let white = BrowserNavigationPolicy.parseBackgroundColorArgb(Int64(0xFFFFFFFF))
+    XCTAssertEqual(white, BrowserArgbColor(argb32: 0xFFFFFFFF))
+
+    // Reject nil, NSNull, booleans (including bridged NSNumber), floats, strings, out-of-range.
+    XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb(nil))
+    XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb(NSNull()))
+    XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb(true))
+    XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb(false))
+    XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb(NSNumber(value: true)))
+    XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb(NSNumber(value: false)))
+    XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb(1.0))
+    XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb(12.5))
+    XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb("#11111b"))
+    XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb(-1))
+    XCTAssertNil(BrowserNavigationPolicy.parseBackgroundColorArgb(Int64(0x1_0000_0000)))
+  }
+
+  func testHashFragmentExtractsPercentEncodedFragmentWithLeadingHash() {
+    XCTAssertEqual(
+      BrowserNavigationPolicy.hashFragment(
+        of: "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"
+      ),
+      "#/pane/pane-a?theme=dark"
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.hashFragment(of: "http://workstation-a.tunn:7318/?embed=1"),
+      ""
+    )
+    XCTAssertEqual(
+      BrowserNavigationPolicy.hashFragment(of: "http://workstation-a.tunn:7318/?embed=1#"),
+      ""
+    )
+    XCTAssertEqual(BrowserNavigationPolicy.hashFragment(of: nil), "")
+    XCTAssertEqual(BrowserNavigationPolicy.hashFragment(of: "http://"), "")
+  }
+
+  func testShouldShowFragmentTransitionCoverActivatesOnlyForReusedProxyReadyFragmentChangeWithVisibleColor() {
+    let paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark"
+    let paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark"
+    let opaqueColor = BrowserArgbColor(argb32: 0xFF11111B)
+    let clearColor = BrowserArgbColor(argb32: 0x0011111B)
+
+    XCTAssertTrue(
+      BrowserNavigationPolicy.shouldShowFragmentTransitionCover(
+        isReused: true,
+        isProxyReady: true,
+        currentURL: paneA,
+        targetURL: paneB,
+        backgroundColor: opaqueColor
+      )
+    )
+    // Not reused -> false.
+    XCTAssertFalse(
+      BrowserNavigationPolicy.shouldShowFragmentTransitionCover(
+        isReused: false,
+        isProxyReady: true,
+        currentURL: paneA,
+        targetURL: paneB,
+        backgroundColor: opaqueColor
+      )
+    )
+    // Proxy not ready -> false.
+    XCTAssertFalse(
+      BrowserNavigationPolicy.shouldShowFragmentTransitionCover(
+        isReused: true,
+        isProxyReady: false,
+        currentURL: paneA,
+        targetURL: paneB,
+        backgroundColor: opaqueColor
+      )
+    )
+    // Omitted or transparent backgroundColor -> false.
+    XCTAssertFalse(
+      BrowserNavigationPolicy.shouldShowFragmentTransitionCover(
+        isReused: true,
+        isProxyReady: true,
+        currentURL: paneA,
+        targetURL: paneB,
+        backgroundColor: nil
+      )
+    )
+    XCTAssertFalse(
+      BrowserNavigationPolicy.shouldShowFragmentTransitionCover(
+        isReused: true,
+        isProxyReady: true,
+        currentURL: paneA,
+        targetURL: paneB,
+        backgroundColor: clearColor
+      )
+    )
+    // Identical URL or non-fragment Browser URL -> false.
+    XCTAssertFalse(
+      BrowserNavigationPolicy.shouldShowFragmentTransitionCover(
+        isReused: true,
+        isProxyReady: true,
+        currentURL: paneA,
+        targetURL: paneA,
+        backgroundColor: opaqueColor
+      )
+    )
+    XCTAssertFalse(
+      BrowserNavigationPolicy.shouldShowFragmentTransitionCover(
+        isReused: true,
+        isProxyReady: true,
+        currentURL: "http://workstation-a.tunn:3000/dashboard?tab=1",
+        targetURL: "http://workstation-a.tunn:3000/settings?tab=2#top",
+        backgroundColor: opaqueColor
+      )
+    )
+  }
+
   // MARK: - BrowserScrollChromeTracker
 
   func testScrollChromeTrackerIgnoresProgrammaticScroll() {

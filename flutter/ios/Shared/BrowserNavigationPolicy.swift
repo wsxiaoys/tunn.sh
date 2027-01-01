@@ -1,4 +1,24 @@
+import CoreFoundation
 import Foundation
+
+/// Pure 8-bit ARGB color components parsed from Flutter's `Color.toARGB32()`
+/// (`0xAARRGGBB`) platform-view creation parameter.
+struct BrowserArgbColor: Equatable {
+  let alpha: UInt8
+  let red: UInt8
+  let green: UInt8
+  let blue: UInt8
+
+  init(argb32: UInt32) {
+    alpha = UInt8((argb32 >> 24) & 0xFF)
+    red = UInt8((argb32 >> 16) & 0xFF)
+    green = UInt8((argb32 >> 8) & 0xFF)
+    blue = UInt8(argb32 & 0xFF)
+  }
+
+  /// Whether the color has non-zero opacity and can visually mask stale pixels.
+  var isVisible: Bool { alpha > 0 }
+}
 
 /// Pure navigation policy decision for a URL scheme.
 enum BrowserSchemeDecision: Equatable {
@@ -117,6 +137,58 @@ enum BrowserNavigationPolicy {
       return false
     }
     return current.percentEncodedFragment != targetFragment
+  }
+
+  /// Extracts the `#`-prefixed percent-encoded fragment from `urlString`, or
+  /// `""` when absent or invalid.
+  static func hashFragment(of urlString: String?) -> String {
+    guard let raw = urlString,
+      let parsed = validLoadUrl(raw),
+      let components = URLComponents(url: parsed, resolvingAgainstBaseURL: false),
+      let fragment = components.percentEncodedFragment,
+      !fragment.isEmpty
+    else {
+      return ""
+    }
+    return "#\(fragment)"
+  }
+
+  /// Parses an optional 32-bit ARGB integer (`0x00000000...0xFFFFFFFF`) from
+  /// Flutter's `StandardMessageCodec`, rejecting booleans, floating-point
+  /// numbers, strings, out-of-range integers, `NSNull`, and `nil`.
+  static func parseBackgroundColorArgb(_ raw: Any?) -> BrowserArgbColor? {
+    guard let raw = raw, !(raw is NSNull), let num = raw as? NSNumber else {
+      return nil
+    }
+    guard CFGetTypeID(num) != CFBooleanGetTypeID(),
+      !CFNumberIsFloatType(num),
+      let value = Int64(exactly: num),
+      value >= 0 && value <= 0xFFFF_FFFF
+    else {
+      return nil
+    }
+    return BrowserArgbColor(argb32: UInt32(value))
+  }
+
+  /// Returns `true` iff a transient sibling transition cover should mask stale
+  /// pixels on a reused WebView: ONLY when the view is `.reused`, its proxy is
+  /// ready, a visible `backgroundColor` was provided, and `targetURL` is a
+  /// same-document `#` fragment change from `currentURL`.
+  static func shouldShowFragmentTransitionCover(
+    isReused: Bool,
+    isProxyReady: Bool,
+    currentURL: String?,
+    targetURL: String?,
+    backgroundColor: BrowserArgbColor?
+  ) -> Bool {
+    guard isReused,
+      isProxyReady,
+      let color = backgroundColor,
+      color.isVisible
+    else {
+      return false
+    }
+    return isSameDocumentFragmentChange(from: currentURL, to: targetURL)
   }
 
   private static func effectivePort(for port: Int?, scheme: String) -> Int? {

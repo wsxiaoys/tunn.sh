@@ -15,6 +15,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.widget.FrameLayout
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
@@ -185,6 +186,128 @@ object TunnBrowserWebView {
 }
 
 private const val PROXY_LOG_TAG = "TunnBrowserProxy"
+internal const val FRAGMENT_TRANSITION_FALLBACK_TIMEOUT_MS = 220L
+
+/**
+ * Coordinates reused same-document `#` fragment transitions on Android:
+ *
+ * 1. Activates an opaque sibling transition cover immediately on `.reused`
+ *    same-document `#` fragment switches when a valid proxy and visible
+ *    `backgroundColor` were provided.
+ * 2. Suppresses the immediate `postOnAnimation { pushNavigationState() }`
+ *    emission while the fragment load is queued behind async
+ *    `ProxyController.setProxyOverride(...)` so Dart never receives stale
+ *    Tab A URLs and never fires a duplicate Pigeon `loadUrl(urlB)`.
+ * 3. Triggers visual reveal and navigation-state push once `issueLoad(urlB)`
+ *    runs and commits, and tears down cleanly on proxy failure, handoff, or
+ *    dispose.
+ */
+internal class TunnBrowserReusedInitCoordinator(
+    private val onShowCover: (colorArgb: Int) -> Unit,
+    private val onDismissCover: () -> Unit,
+    private val onScheduleReveal: () -> Unit,
+    private val onScheduleImmediateNavPush: () -> Unit,
+    private val onPushNavigationState: () -> Unit,
+) {
+    var pendingFragmentTargetUrl: String? = null
+        private set
+
+    var awaitingFragmentNavPush: Boolean = false
+        private set
+
+    var isCoverVisible: Boolean = false
+        private set
+
+    private var hadQueuedReusedFragmentLoad: Boolean = false
+
+    fun onReusedInit(
+        currentUrl: String?,
+        allowedInitialUrl: String?,
+        hasValidProxy: Boolean,
+        backgroundColorArgb: Int?,
+        onQueueFragmentLoad: (String) -> Unit,
+    ): Boolean {
+        val routed = TunnBrowserWebView.handleReusedInitialUrl(
+            currentUrl = currentUrl,
+            allowedInitialUrl = allowedInitialUrl,
+            onSameDocumentFragmentChange = { targetUrl ->
+                hadQueuedReusedFragmentLoad = true
+                pendingFragmentTargetUrl = targetUrl
+                awaitingFragmentNavPush = true
+                onQueueFragmentLoad(targetUrl)
+            },
+        )
+        if (routed &&
+            TunnBrowserPolicies.shouldShowFragmentTransitionCover(
+                reused = true,
+                hasValidProxy = hasValidProxy,
+                currentUrl = currentUrl,
+                targetUrl = allowedInitialUrl,
+                backgroundColorArgb = backgroundColorArgb,
+            ) &&
+            backgroundColorArgb != null
+        ) {
+            isCoverVisible = true
+            onShowCover(backgroundColorArgb)
+        }
+        return routed
+    }
+
+    fun scheduleInitialNavigationPushIfIdle() {
+        if (!hadQueuedReusedFragmentLoad) {
+            onScheduleImmediateNavPush()
+        }
+    }
+
+    fun onLoadIssued(targetUrl: String) {
+        val pending = pendingFragmentTargetUrl ?: return
+        if (targetUrl != pending) return
+        pendingFragmentTargetUrl = null
+        if (isCoverVisible) {
+            onScheduleReveal()
+        } else if (awaitingFragmentNavPush) {
+            awaitingFragmentNavPush = false
+            onPushNavigationState()
+        }
+    }
+
+    fun onVisitedHistoryUpdated(url: String?) {
+        if (!awaitingFragmentNavPush || pendingFragmentTargetUrl != null) return
+        if (!url.isNullOrEmpty()) {
+            awaitingFragmentNavPush = false
+            onPushNavigationState()
+        }
+    }
+
+    fun onRevealComplete() {
+        if (isCoverVisible) {
+            isCoverVisible = false
+            onDismissCover()
+        }
+        if (awaitingFragmentNavPush) {
+            awaitingFragmentNavPush = false
+            onPushNavigationState()
+        }
+    }
+
+    fun onApplyProxyFailed() {
+        pendingFragmentTargetUrl = null
+        awaitingFragmentNavPush = false
+        if (isCoverVisible) {
+            isCoverVisible = false
+            onDismissCover()
+        }
+    }
+
+    fun reset() {
+        pendingFragmentTargetUrl = null
+        awaitingFragmentNavPush = false
+        if (isCoverVisible) {
+            isCoverVisible = false
+            onDismissCover()
+        }
+    }
+}
 
 /**
  * Coordinates fail-closed WebView proxy application and queued URL loads.
@@ -336,9 +459,13 @@ private class TunnBrowserPlatformView(
     private val mainExecutor = Executor { runnable -> mainHandler.post(runnable) }
 
     private val tabId: String? = (params["tabId"] as? String)?.takeIf { it.isNotEmpty() }
+    private val initialProxyConfig: BridgeBrowserProxyConfig? =
+        TunnBrowserWebView.parseInitialProxyParams(params)
+    private val parsedBackgroundColorArgb: Int? =
+        TunnBrowserPolicies.parseBackgroundColorArgb(params["backgroundColor"])
 
     private val proxyController = TunnBrowserProxyController(
-        initialProxy = TunnBrowserWebView.parseInitialProxyParams(params),
+        initialProxy = initialProxyConfig,
         isDisposed = { disposed },
         onIssueLoad = ::issueLoad,
         setProxyOverride = { ruleUrl, onApplied ->
@@ -381,7 +508,31 @@ private class TunnBrowserPlatformView(
     private lateinit var webView: WebView
     private var webChromeClient: TunnBrowserWebChromeClient? = null
 
+    private val rootContainer: FrameLayout = FrameLayout(context)
     private val swipeRefreshLayout: SwipeRefreshLayout = SwipeRefreshLayout(context)
+    private var fragmentTransitionCoverView: View? = null
+    private var fragmentTransitionFallbackRunnable: Runnable? = null
+    private var fragmentTransitionGeneration: Int = 0
+    private var visualStateCallbackRequestId: Long = 0L
+
+    private val reusedInitCoordinator = TunnBrowserReusedInitCoordinator(
+        onShowCover = ::installFragmentTransitionCover,
+        onDismissCover = ::dismissFragmentTransitionCover,
+        onScheduleReveal = ::scheduleFragmentTransitionReveal,
+        onScheduleImmediateNavPush = {
+            swipeRefreshLayout.postOnAnimation {
+                if (!disposed) {
+                    bridge.pushNavigationState()
+                }
+            }
+        },
+        onPushNavigationState = {
+            if (!disposed) {
+                bridge.pushNavigationState()
+            }
+        },
+    )
+
     private val bridge = TunnBrowserHostBridge(
         messenger = messenger,
         viewId = viewId,
@@ -437,10 +588,12 @@ private class TunnBrowserPlatformView(
                 // switches on a warm node-scoped WebView) immediately before
                 // `proxyController.applyProxy()` (staying fail-closed if proxy
                 // setup fails).
-                TunnBrowserWebView.handleReusedInitialUrl(
+                reusedInitCoordinator.onReusedInit(
                     currentUrl = currentUrl,
                     allowedInitialUrl = allowedInitialUrl,
-                    onSameDocumentFragmentChange = { targetUrl ->
+                    hasValidProxy = initialProxyConfig != null,
+                    backgroundColorArgb = parsedBackgroundColorArgb,
+                    onQueueFragmentLoad = { targetUrl ->
                         proxyController.pendingLoadUrl = targetUrl
                         recordLastUrl(targetUrl)
                     },
@@ -479,20 +632,30 @@ private class TunnBrowserPlatformView(
             }
         }
 
+        // Add swipeRefreshLayout at index 0 so any sibling transition cover
+        // added during reusedInitCoordinator.onReusedInit stays on top.
+        rootContainer.addView(
+            swipeRefreshLayout,
+            0,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
         bridge.bind()
-        proxyController.applyProxy()
+        proxyController.applyProxy { error ->
+            if (error != null) {
+                reusedInitCoordinator.onApplyProxyFailed()
+            }
+        }
         if (reused) {
             // A reused web view fires no page callback, so Dart's navigation
             // state (url/title/back-forward/progress) has to be pushed up
-            // explicitly. Defer it to the next frame: this call stack returns
-            // the platform-view id to Dart, and `onPlatformViewCreated` binds
-            // the suffixed `TunnBrowserFlutterApi` channel on this same thread,
-            // so a same-thread queue turn is not enough but a frame is.
-            swipeRefreshLayout.postOnAnimation {
-                if (!disposed) {
-                    bridge.pushNavigationState()
-                }
-            }
+            // explicitly — unless a same-document `#` fragment load is queued
+            // behind async `applyProxy()`, in which case pushing now would emit
+            // the stale previous URL to Dart.
+            reusedInitCoordinator.scheduleInitialNavigationPushIfIdle()
         }
     }
 
@@ -507,6 +670,7 @@ private class TunnBrowserPlatformView(
         if (disposed) return
         disposed = true
         poolLog("detachForHandoff tabId=${poolEntry?.tabId}")
+        reusedInitCoordinator.reset()
         proxyController.clearPendingLoad()
         dialogs.dismissActive()
         webChromeClient?.cancelPendingPopups()
@@ -634,6 +798,13 @@ private class TunnBrowserPlatformView(
         }
     }
 
+    override fun onVisitedHistoryUpdated(url: String?) {
+        recordLastUrl(url)
+        if (!mainFrameLoadFailed) {
+            reusedInitCoordinator.onVisitedHistoryUpdated(url)
+        }
+    }
+
     override fun onMainFrameLoadError(url: String, code: Long, message: String) {
         mainFrameLoadFailed = true
         isLoadingPage = false
@@ -749,6 +920,7 @@ private class TunnBrowserPlatformView(
         if (!lastUrl.isNullOrEmpty()) {
             lastRequestedUrl = lastUrl
         }
+        reusedInitCoordinator.reset()
         swipeRefreshLayout.removeView(crashed)
         TunnBrowserViewPool.teardownWebView(crashed)
         swipeRefreshLayout.isRefreshing = false
@@ -819,18 +991,97 @@ private class TunnBrowserPlatformView(
                 }
                 poolLog("issueLoad tabId=${poolEntry?.tabId} url=$targetUrl")
                 webView.loadUrl(targetUrl)
+                reusedInitCoordinator.onLoadIssued(targetUrl)
             },
             openExternal = ::openExternalUri,
         )
     }
 
-    override fun getView(): View = swipeRefreshLayout
+    private fun installFragmentTransitionCover(colorArgb: Int) {
+        dismissFragmentTransitionCover()
+        val generation = ++fragmentTransitionGeneration
+        val cover = View(context).apply {
+            setBackgroundColor(colorArgb)
+            isClickable = true
+            isFocusable = false
+        }
+        rootContainer.addView(
+            cover,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        fragmentTransitionCoverView = cover
+        val fallback = Runnable {
+            if (!disposed && fragmentTransitionGeneration == generation) {
+                reusedInitCoordinator.onRevealComplete()
+            }
+        }
+        fragmentTransitionFallbackRunnable = fallback
+        mainHandler.postDelayed(fallback, FRAGMENT_TRANSITION_FALLBACK_TIMEOUT_MS)
+    }
+
+    private fun scheduleFragmentTransitionReveal() {
+        val generation = fragmentTransitionGeneration
+        val requestId = ++visualStateCallbackRequestId
+        val commitReveal = {
+            if (!disposed && fragmentTransitionGeneration == generation) {
+                try {
+                    webView.postVisualStateCallback(
+                        requestId,
+                        object : WebView.VisualStateCallback() {
+                            override fun onComplete(completedRequestId: Long) {
+                                if (!disposed && fragmentTransitionGeneration == generation) {
+                                    reusedInitCoordinator.onRevealComplete()
+                                }
+                            }
+                        },
+                    )
+                } catch (_: Throwable) {
+                    if (!disposed && fragmentTransitionGeneration == generation) {
+                        reusedInitCoordinator.onRevealComplete()
+                    }
+                }
+            }
+        }
+        try {
+            webView.evaluateJavascript(
+                "requestAnimationFrame(() => requestAnimationFrame(() => true))",
+            ) {
+                if (!disposed && fragmentTransitionGeneration == generation) {
+                    rootContainer.postOnAnimation {
+                        if (!disposed && fragmentTransitionGeneration == generation) {
+                            rootContainer.postOnAnimation {
+                                commitReveal()
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            commitReveal()
+        }
+    }
+
+    private fun dismissFragmentTransitionCover() {
+        fragmentTransitionGeneration += 1
+        fragmentTransitionFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        fragmentTransitionFallbackRunnable = null
+        fragmentTransitionCoverView?.let { cover ->
+            rootContainer.removeView(cover)
+        }
+        fragmentTransitionCoverView = null
+    }
+
+    override fun getView(): View = rootContainer
 
     override fun dispose() {
         // A view that handed its web view to a replacement has already been
         // unbound, and Flutter calls this at most once per view id.
         if (disposed) return
         disposed = true
+        reusedInitCoordinator.reset()
         proxyController.clearPendingLoad()
         dialogs.dismissActive()
         webChromeClient?.cancelPendingPopups()

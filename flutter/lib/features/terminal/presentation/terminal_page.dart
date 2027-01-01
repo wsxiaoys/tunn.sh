@@ -144,6 +144,9 @@ class TerminalPage extends StatefulWidget {
   static const Key tuiCommentsSummaryFieldKey = Key(
     'terminal_tui_comments_summary',
   );
+  static const Key agentWebSwitchCanvasKey = Key(
+    'terminal_agent_web_switch_canvas',
+  );
 
   static Key tuiCommentRemoveKeyFor(String id) =>
       Key('terminal_tui_comment_remove_$id');
@@ -215,6 +218,7 @@ class _TerminalPageState extends State<TerminalPage>
   late Listenable _paneListenable;
   bool _exitingForLastTabClosed = false;
   bool _agentWebActive = false;
+  bool _holdingChatSwitchCanvas = false;
   _MountedAgentWebSlot? _mountedAgentWebSlot;
   int _agentWebReloadToken = 0;
   bool _agentWebPreloadScheduled = false;
@@ -267,11 +271,13 @@ class _TerminalPageState extends State<TerminalPage>
     if (widget.themeController.terminalChatMode &&
         initialActive != null &&
         !initialActive.lastTabClosed) {
-      final initialTab = initialActive.activeTab;
-      if (initialTab != null &&
-          initialActive.resolveChatUrl(tab: initialTab, dark: true) != null) {
-        _mountedAgentWebSlot = _slotFor(initialActive, initialTab);
+      final initialTarget = _resolveChatTarget(initialActive);
+      if (initialTarget.tab != null) {
+        _mountedAgentWebSlot = _slotFor(initialActive, initialTarget.tab!);
         _agentWebActive = true;
+        _holdingChatSwitchCanvas = false;
+      } else if (initialTarget.holdCanvasForUnpolledSwitch) {
+        _holdingChatSwitchCanvas = true;
       }
     }
     _syncScreenshotSubscription();
@@ -297,7 +303,7 @@ class _TerminalPageState extends State<TerminalPage>
       _wasActiveTabBlocked = blocked;
       if (blocked) {
         _dismissKeyboard();
-      } else if (!_agentWebActive) {
+      } else if (!_agentWebActive && !_holdingChatSwitchCanvas) {
         _focusTerminalIfDirect();
       }
       _maybePreloadAgentWebForSession(active);
@@ -666,9 +672,93 @@ class _TerminalPageState extends State<TerminalPage>
     chatPort: session.chatPort,
   );
 
+  /// Resolves the effective target tab for Chat mode on [session].
+  ///
+  /// When [session.isSwitchingTab] targets a concrete (non-pending)
+  /// `switchingTabId`, looks up that tab in `session.tabs` so frame 0 mounts
+  /// the target tab directly instead of stale `activeTab`. If the target tab
+  /// is not in `session.tabs` yet on a chat-capable session with
+  /// `terminalChatMode == true`, sets `holdCanvasForUnpolledSwitch = true` so
+  /// the below-header slot holds cleanly on the solid themed canvas until
+  /// `TermState` confirms whether the target tab has `chat: true` or `false`.
+  ({TerminalTab? tab, String? resolvedTabId, bool holdCanvasForUnpolledSwitch})
+  _resolveChatTarget(TerminalSessionController session) {
+    if (session.lastTabClosed) {
+      return (
+        tab: null,
+        resolvedTabId: null,
+        holdCanvasForUnpolledSwitch: false,
+      );
+    }
+    final switchingId = session.switchingTabId;
+    final hasConcreteSwitchTarget =
+        session.isSwitchingTab &&
+        switchingId != null &&
+        switchingId.isNotEmpty &&
+        !TerminalSessionController.isPendingTabId(switchingId);
+    if (hasConcreteSwitchTarget) {
+      TerminalTab? found;
+      for (final tab in session.tabs) {
+        if (tab.id == switchingId) {
+          found = tab;
+          break;
+        }
+      }
+      if (found != null) {
+        if (session.resolveChatUrl(tab: found, dark: true) != null) {
+          return (
+            tab: found,
+            resolvedTabId: found.id,
+            holdCanvasForUnpolledSwitch: false,
+          );
+        }
+        return (
+          tab: null,
+          resolvedTabId: found.id,
+          holdCanvasForUnpolledSwitch: false,
+        );
+      }
+      final isDisconnected =
+          session.status == TerminalConnectionStatus.disconnected ||
+          session.status == TerminalConnectionStatus.failed ||
+          (session.status == TerminalConnectionStatus.connecting &&
+              session.isReconnecting);
+      if (widget.themeController.terminalChatMode &&
+          session.chatPort > 0 &&
+          !isDisconnected) {
+        return (
+          tab: null,
+          resolvedTabId: switchingId,
+          holdCanvasForUnpolledSwitch: true,
+        );
+      }
+      return (
+        tab: null,
+        resolvedTabId: switchingId,
+        holdCanvasForUnpolledSwitch: false,
+      );
+    }
+
+    final activeTab = session.activeTab;
+    if (activeTab != null &&
+        session.resolveChatUrl(tab: activeTab, dark: true) != null) {
+      return (
+        tab: activeTab,
+        resolvedTabId: activeTab.id,
+        holdCanvasForUnpolledSwitch: false,
+      );
+    }
+    return (
+      tab: null,
+      resolvedTabId: activeTab?.id,
+      holdCanvasForUnpolledSwitch: false,
+    );
+  }
+
   void _clearAgentWebSlot({bool deactivate = true}) {
     if (deactivate) {
       _agentWebActive = false;
+      _holdingChatSwitchCanvas = false;
     }
     _mountedAgentWebSlot = null;
   }
@@ -680,16 +770,17 @@ class _TerminalPageState extends State<TerminalPage>
         active.lastTabClosed) {
       return;
     }
-    final activeTab = active.activeTab;
-    if (activeTab == null ||
-        active.resolveChatUrl(tab: activeTab, dark: true) == null) {
+    final target = _resolveChatTarget(active);
+    final targetTab = target.tab;
+    if (targetTab == null) {
       return;
     }
     final activate = widget.themeController.terminalChatMode;
     setState(() {
-      _mountedAgentWebSlot = _slotFor(active, activeTab);
+      _mountedAgentWebSlot = _slotFor(active, targetTab);
       if (activate) {
         _agentWebActive = true;
+        _holdingChatSwitchCanvas = false;
       }
     });
     if (activate) {
@@ -712,16 +803,29 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   void _syncAgentWebForSession(TerminalSessionController active) {
-    final activeTab = active.activeTab;
-    final liveAvailable =
-        activeTab != null &&
-        active.resolveChatUrl(tab: activeTab, dark: true) != null;
+    final target = _resolveChatTarget(active);
+    final targetTab = target.tab;
+    final liveAvailable = targetTab != null;
     final preferChat = widget.themeController.terminalChatMode;
     final slot = _mountedAgentWebSlot;
+
+    if (target.holdCanvasForUnpolledSwitch) {
+      _holdingChatSwitchCanvas = true;
+      _agentWebActive = false;
+      if (slot != null && active.host.id != slot.nodeId) {
+        _mountedAgentWebSlot = null;
+      }
+      _dismissKeyboard();
+      return;
+    }
+
+    final wasHoldingCanvas = _holdingChatSwitchCanvas;
+    _holdingChatSwitchCanvas = false;
+
     if (slot == null) {
       if (liveAvailable) {
         if (preferChat) {
-          _mountedAgentWebSlot = _slotFor(active, activeTab);
+          _mountedAgentWebSlot = _slotFor(active, targetTab);
           _agentWebActive = true;
           _dismissKeyboard();
           return;
@@ -733,15 +837,22 @@ class _TerminalPageState extends State<TerminalPage>
         return;
       }
       _agentWebActive = false;
+      if (wasHoldingCanvas && mounted) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_agentWebActive && !_holdingChatSwitchCanvas) {
+            _focusTerminalIfDirect();
+          }
+        });
+      }
       return;
     }
 
     final sameNode = active.host.id == slot.nodeId;
-    final sameTab = sameNode && activeTab != null && activeTab.id == slot.tabId;
+    final sameTab = sameNode && target.resolvedTabId == slot.tabId;
 
     if (sameTab) {
       if (liveAvailable) {
-        _mountedAgentWebSlot = _slotFor(active, activeTab);
+        _mountedAgentWebSlot = _slotFor(active, targetTab);
         if (preferChat && !_agentWebActive) {
           _agentWebActive = true;
           _dismissKeyboard();
@@ -764,7 +875,7 @@ class _TerminalPageState extends State<TerminalPage>
         // On the same node (in either Terminal or Chat mode), or whenever the
         // user prefers Chat, update the slot in-place so the single node-level
         // WebView updates its `#/pane/<id>` hash immediately (even Offstage).
-        _mountedAgentWebSlot = _slotFor(active, activeTab);
+        _mountedAgentWebSlot = _slotFor(active, targetTab);
         if (preferChat && !_agentWebActive) {
           _agentWebActive = true;
           _dismissKeyboard();
@@ -781,11 +892,11 @@ class _TerminalPageState extends State<TerminalPage>
     // Plain shell tab or non-chat node: exit Chat if active and clear slot
     // without releasing the node's pooled native WebView or clearing the
     // user's persisted `terminalChatMode` preference.
-    final wasActive = _agentWebActive;
+    final wasActive = _agentWebActive || wasHoldingCanvas;
     _clearAgentWebSlot();
     if (wasActive && mounted) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
+        if (mounted && !_agentWebActive && !_holdingChatSwitchCanvas) {
           _focusTerminalIfDirect();
         }
       });
@@ -798,15 +909,14 @@ class _TerminalPageState extends State<TerminalPage>
       return;
     }
     final active = widget.workspace.activeSession;
-    final activeTab = active?.activeTab;
-    if (active == null ||
-        activeTab == null ||
-        active.resolveChatUrl(tab: activeTab, dark: true) == null) {
+    final targetTab = active == null ? null : _resolveChatTarget(active).tab;
+    if (active == null || targetTab == null) {
       return;
     }
     setState(() {
       _agentWebActive = true;
-      _mountedAgentWebSlot = _slotFor(active, activeTab);
+      _holdingChatSwitchCanvas = false;
+      _mountedAgentWebSlot = _slotFor(active, targetTab);
     });
     unawaited(widget.themeController.setTerminalChatMode(true));
     _dismissKeyboard();
@@ -1127,11 +1237,12 @@ class _TerminalPageState extends State<TerminalPage>
                     .showTrayForScope(activeScopeKey);
                 final dark = brightness == Brightness.dark;
                 final chatPalette = terminalChatPaletteFor(palette, brightness);
-                final activeTab = activeSession.activeTab;
-                final liveChatUrl = activeTab == null
+                final chatTarget = _resolveChatTarget(activeSession);
+                final targetTab = chatTarget.tab;
+                final liveChatUrl = targetTab == null
                     ? null
                     : activeSession.resolveChatUrl(
-                        tab: activeTab,
+                        tab: targetTab,
                         dark: dark,
                         embed: true,
                         palette: chatPalette,
@@ -1153,6 +1264,9 @@ class _TerminalPageState extends State<TerminalPage>
                         tabCount: slotTabCount,
                       );
                 final showAgentWeb = _agentWebActive && slotEmbedUrl != null;
+                final showChatSwitchCanvas =
+                    !showAgentWeb && chatTarget.holdCanvasForUnpolledSwitch;
+                final coverTerminalPane = showAgentWeb || showChatSwitchCanvas;
                 final keepAgentWebMounted =
                     slot != null && slotEmbedUrl != null;
                 final floatingWindows = widget.workspace.floatingWindows;
@@ -1164,6 +1278,7 @@ class _TerminalPageState extends State<TerminalPage>
                         is TerminalOverlayLive;
                 final showFloatingDock =
                     floatingItems.isNotEmpty &&
+                    !showChatSwitchCanvas &&
                     (showAgentWeb || isTerminalLive);
                 Widget buildHeader(String backTooltip) => TerminalHeader(
                   session: activeSession,
@@ -1209,13 +1324,15 @@ class _TerminalPageState extends State<TerminalPage>
                               fit: StackFit.expand,
                               children: [
                                 IgnorePointer(
-                                  ignoring: showAgentWeb,
+                                  ignoring: coverTerminalPane,
                                   child: ExcludeSemantics(
-                                    excluding: showAgentWeb,
+                                    excluding: coverTerminalPane,
                                     child: ExcludeFocus(
-                                      excluding: showAgentWeb,
+                                      excluding: coverTerminalPane,
                                       child: TerminalPane(
                                         session: activeSession,
+                                        suppressSwitchingOverlay:
+                                            coverTerminalPane,
                                         style: TerminalPaneStyle(
                                           palette: palette,
                                           brightness: brightness,
@@ -1370,6 +1487,14 @@ class _TerminalPageState extends State<TerminalPage>
                                     ),
                                   ),
                                 ),
+                                if (showChatSwitchCanvas)
+                                  Positioned.fill(
+                                    child: ColoredBox(
+                                      key: TerminalPage.agentWebSwitchCanvasKey,
+                                      color: palette.canvasFor(brightness),
+                                      child: const SizedBox.expand(),
+                                    ),
+                                  ),
                                 if (keepAgentWebMounted)
                                   Positioned.fill(
                                     child: Offstage(
@@ -1487,7 +1612,7 @@ class _TerminalPageState extends State<TerminalPage>
                           ),
                         ],
                       ),
-                      if (!showAgentWeb)
+                      if (!coverTerminalPane)
                         ...buildTerminalInlineCommentsOverlayLayers(
                           context: context,
                           comments: activeTuiComments,
