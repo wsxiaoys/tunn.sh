@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
@@ -17,10 +18,12 @@ class TerminalAgentWebHost extends StatefulWidget {
   const TerminalAgentWebHost({
     required this.browserWorkspace,
     required this.request,
+    this.palette,
     this.createController,
     super.key,
   });
 
+  static const Key containerKey = Key('terminal_agent_web_container');
   static const Key loadingKey = Key('terminal_agent_web_loading');
   static const Key loadingTitleKey = Key('terminal_agent_web_loading_title');
   static const Key proxyErrorKey = Key('terminal_agent_web_proxy_error');
@@ -38,6 +41,12 @@ class TerminalAgentWebHost extends StatefulWidget {
 
   final BrowserWorkspaceController browserWorkspace;
   final TerminalAgentWebViewRequest request;
+
+  /// Active app palette used for the WebView container and loading/error
+  /// surfaces (`palette.canvasFor(brightness)`) so there is no white/black
+  /// flash before the first HTML frame paints. Falls back to
+  /// `Theme.of(context).scaffoldBackgroundColor` when omitted.
+  final AppPalette? palette;
 
   /// Optional controller factory used by tests to inject or observe the
   /// [NativeBrowserController].
@@ -287,11 +296,16 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
     final status = workspace.status;
     final endpoint = workspace.endpoint;
     final nodeName = widget.request.nodeName.trim();
+    final brightness = Theme.of(context).brightness;
+    final backgroundColor =
+        widget.palette?.canvasFor(brightness) ??
+        Theme.of(context).scaffoldBackgroundColor;
 
     if (status == BrowserProxyStatus.idle ||
         status == BrowserProxyStatus.starting) {
       return TunnSurfaceOverlay(
         key: TerminalAgentWebHost.loadingKey,
+        backgroundColor: backgroundColor,
         loading: true,
         framedIndicator: true,
         title: nodeName.isEmpty ? 'Connecting…' : 'Connecting to $nodeName…',
@@ -302,6 +316,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
     if (status == BrowserProxyStatus.unavailable || endpoint == null) {
       return TunnSurfaceOverlay(
         key: TerminalAgentWebHost.proxyErrorKey,
+        backgroundColor: backgroundColor,
         framedIndicator: true,
         indicator: Icon(
           Icons.public_off_rounded,
@@ -330,51 +345,55 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
     _markPoolVisible(_tabId);
 
     final loadError = _controller.error.value;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        NativeBrowserView(
-          key: ObjectKey(_controller),
-          controller: _controller,
-          proxyHost: proxyHost,
-          proxyPort: proxyPort,
-          initialUrl: _initialUrlForMount,
-          tabId: _tabId,
-        ),
-        if (loadError != null)
-          Positioned.fill(
-            child: TunnSurfaceOverlay(
-              key: TerminalAgentWebHost.loadErrorKey,
-              backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-              framedIndicator: true,
-              indicator: Icon(
-                Icons.cloud_off_rounded,
-                size: 24,
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
-              title: browserLoadErrorTitle(
-                loadError,
-                workspace.nodes,
-                fallbackUrl: widget.request.url,
-              ),
-              subtitle:
-                  browserLoadErrorHint(
-                    loadError,
-                    workspace.nodes,
-                    fallbackUrl: widget.request.url,
-                  ) ??
-                  loadError.message,
-              actions: [
-                FilledButton.icon(
-                  key: TerminalAgentWebHost.loadErrorRetryKey,
-                  onPressed: _retryLoad,
-                  icon: const Icon(Icons.refresh_rounded, size: 18),
-                  label: const Text('Retry'),
-                ),
-              ],
-            ),
+    return ColoredBox(
+      key: TerminalAgentWebHost.containerKey,
+      color: backgroundColor,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          NativeBrowserView(
+            key: ObjectKey(_controller),
+            controller: _controller,
+            proxyHost: proxyHost,
+            proxyPort: proxyPort,
+            initialUrl: _initialUrlForMount,
+            tabId: _tabId,
           ),
-      ],
+          if (loadError != null)
+            Positioned.fill(
+              child: TunnSurfaceOverlay(
+                key: TerminalAgentWebHost.loadErrorKey,
+                backgroundColor: backgroundColor,
+                framedIndicator: true,
+                indicator: Icon(
+                  Icons.cloud_off_rounded,
+                  size: 24,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+                title: browserLoadErrorTitle(
+                  loadError,
+                  workspace.nodes,
+                  fallbackUrl: widget.request.url,
+                ),
+                subtitle:
+                    browserLoadErrorHint(
+                      loadError,
+                      workspace.nodes,
+                      fallbackUrl: widget.request.url,
+                    ) ??
+                    loadError.message,
+                actions: [
+                  FilledButton.icon(
+                    key: TerminalAgentWebHost.loadErrorRetryKey,
+                    onPressed: _retryLoad,
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    label: const Text('Retry'),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

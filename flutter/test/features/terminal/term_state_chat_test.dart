@@ -309,5 +309,186 @@ void main() {
         );
       }
     });
+
+    test(
+      'appends lowercase 6-hex palette params inside # fragment when embed is true',
+      () {
+        const palette = TerminalChatPalette(
+          bg: '0F0F18',
+          panel: '181825',
+          raised: '1e1E2e',
+          line: '313244',
+          fg: 'CDD6F4',
+          dim: '9399b2',
+        );
+
+        expect(
+          liveState.resolveChatUrl(
+            nodeName: 'workstation-a',
+            tab: chatTab,
+            dark: true,
+            palette: palette,
+          ),
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '&bg=0f0f18&panel=181825&raised=1e1e2e&line=313244&fg=cdd6f4&dim=9399b2',
+        );
+        expect(
+          liveState.resolveChatUrl(
+            nodeName: 'workstation-a',
+            tab: chatTab,
+            dark: false,
+            palette: palette,
+          ),
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light'
+          '&bg=0f0f18&panel=181825&raised=1e1e2e&line=313244&fg=cdd6f4&dim=9399b2',
+        );
+      },
+    );
+
+    test(
+      'safely omits invalid hex palette fields while keeping valid ones',
+      () {
+        const mixed = TerminalChatPalette(
+          bg: '#161616',
+          panel: '1C1C1C',
+          raised: '232',
+          line: '2c2c2c',
+          fg: 'ffE4E4E4',
+          dim: '8a8a8a&evil=1',
+        );
+        expect(
+          liveState.resolveChatUrl(
+            nodeName: 'workstation-a',
+            tab: chatTab,
+            dark: true,
+            palette: mixed,
+          ),
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '&panel=1c1c1c&line=2c2c2c',
+        );
+
+        const allInvalid = TerminalChatPalette(
+          bg: '',
+          panel: ' 1c1c1c',
+          raised: 'gggggg',
+          line: '12345',
+          fg: '1234567',
+          dim: '123456\n',
+        );
+        expect(
+          liveState.resolveChatUrl(
+            nodeName: 'workstation-a',
+            tab: chatTab,
+            dark: true,
+            palette: allInvalid,
+          ),
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark',
+        );
+      },
+    );
+
+    test('omits palette params when palette is null or embed is false', () {
+      const palette = TerminalChatPalette(
+        bg: '161616',
+        panel: '1c1c1c',
+        raised: '232323',
+        line: '2c2c2c',
+        fg: 'e4e4e4',
+        dim: '8a8a8a',
+      );
+      const TerminalChatPalette? absentPalette = null;
+      expect(
+        liveState.resolveChatUrl(
+          nodeName: 'workstation-a',
+          tab: chatTab,
+          dark: true,
+          palette: absentPalette,
+        ),
+        'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark',
+      );
+      expect(
+        liveState.resolveChatUrl(
+          nodeName: 'workstation-a',
+          tab: chatTab,
+          dark: true,
+          embed: false,
+          palette: palette,
+        ),
+        'http://workstation-a.tunn:7318/pane/pane-1?theme=dark',
+      );
+    });
+  });
+
+  group('TerminalChatPalette', () {
+    test('validates strict 6-hex RGB strings via normalizeHex', () {
+      expect(TerminalChatPalette.normalizeHex('000000'), '000000');
+      expect(TerminalChatPalette.normalizeHex('AbCdEf'), 'abcdef');
+      expect(TerminalChatPalette.normalizeHex('012345'), '012345');
+
+      const invalid = [
+        '',
+        '#161616',
+        'fff',
+        '12345',
+        '1234567',
+        'ff161616',
+        ' 161616',
+        '161616 ',
+        '161616\n',
+        'zzzzzz',
+        '161616&x=1',
+      ];
+      for (final value in invalid) {
+        expect(
+          TerminalChatPalette.normalizeHex(value),
+          isNull,
+          reason: 'value="$value" must be rejected',
+        );
+      }
+    });
+
+    test('supports value equality, hashCode, and toString', () {
+      const a = TerminalChatPalette(
+        bg: '161616',
+        panel: '1c1c1c',
+        raised: '232323',
+        line: '2c2c2c',
+        fg: 'e4e4e4',
+        dim: '8a8a8a',
+      );
+      const b = TerminalChatPalette(
+        bg: '161616',
+        panel: '1c1c1c',
+        raised: '232323',
+        line: '2c2c2c',
+        fg: 'e4e4e4',
+        dim: '8a8a8a',
+      );
+      const c = TerminalChatPalette(
+        bg: '0f0f18',
+        panel: '1c1c1c',
+        raised: '232323',
+        line: '2c2c2c',
+        fg: 'e4e4e4',
+        dim: '8a8a8a',
+      );
+
+      expect(a, equals(b));
+      expect(a.hashCode, equals(b.hashCode));
+      expect(a, isNot(equals(c)));
+      expect(
+        a.toString(),
+        'TerminalChatPalette(bg: 161616, panel: 1c1c1c, raised: 232323, '
+        'line: 2c2c2c, fg: e4e4e4, dim: 8a8a8a)',
+      );
+      expect(a.toQueryParameters().keys.toList(), const [
+        'bg',
+        'panel',
+        'raised',
+        'line',
+        'fg',
+        'dim',
+      ]);
+    });
   });
 }

@@ -50,7 +50,7 @@ class TerminalAgentWebViewRequest {
   });
 
   /// Fully resolved `tunn-sh-chat` embed URL
-  /// (`http://<node>.tunn:<chatPort>/?embed=1#/pane/<encodedTabId>?theme=<dark|light>`).
+  /// (`http://<node>.tunn:<chatPort>/?embed=1#/pane/<encodedTabId>?theme=<dark|light>&bg=...`).
   final String url;
 
   /// Stable identifier of the node hosting `tunn-sh-chat`.

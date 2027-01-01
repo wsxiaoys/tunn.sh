@@ -71,11 +71,120 @@ class _StatefulMockWebSurfaceState extends State<_StatefulMockWebSurface> {
   }
 }
 
+const String _tunnDarkPaletteQuery =
+    '&bg=161616&panel=1c1c1c&raised=232323&line=2c2c2c&fg=e4e4e4&dim=8a8a8a';
+const String _catppuccinDarkPaletteQuery =
+    '&bg=0f0f18&panel=181825&raised=1e1e2e&line=313244&fg=cdd6f4&dim=9399b2';
+
+String _paletteQuery(AppPalette palette, Brightness brightness) {
+  final p = terminalChatPaletteFor(palette, brightness);
+  return '&bg=${p.bg}&panel=${p.panel}&raised=${p.raised}'
+      '&line=${p.line}&fg=${p.fg}&dim=${p.dim}';
+}
+
+String _hexRgb(Color color) =>
+    (color.toARGB32() & 0xFFFFFF).toRadixString(16).padLeft(6, '0');
+
 void main() {
   setUp(() {
     _StatefulMockWebSurfaceState.initCount = 0;
     _StatefulMockWebSurfaceState.disposeCount = 0;
     _StatefulMockWebSurfaceState.observedRequests.clear();
+  });
+
+  group('terminalChatPaletteFor', () {
+    test(
+      'maps Tunn Dark and Light to exact 6-hex AppPaletteDetails tokens',
+      () {
+        expect(
+          terminalChatPaletteFor(AppPalette.tunn, Brightness.dark),
+          const TerminalChatPalette(
+            bg: '161616',
+            panel: '1c1c1c',
+            raised: '232323',
+            line: '2c2c2c',
+            fg: 'e4e4e4',
+            dim: '8a8a8a',
+          ),
+        );
+        expect(
+          terminalChatPaletteFor(AppPalette.tunn, Brightness.light),
+          const TerminalChatPalette(
+            bg: 'f6f6f4',
+            panel: 'ffffff',
+            raised: 'ffffff',
+            line: 'dadad6',
+            fg: '1f1f1f',
+            dim: '6b6b6b',
+          ),
+        );
+      },
+    );
+
+    test(
+      'maps Catppuccin Dark and Solarized Light with leading-zero padding',
+      () {
+        expect(
+          terminalChatPaletteFor(AppPalette.catppuccin, Brightness.dark),
+          const TerminalChatPalette(
+            bg: '0f0f18',
+            panel: '181825',
+            raised: '1e1e2e',
+            line: '313244',
+            fg: 'cdd6f4',
+            dim: '9399b2',
+          ),
+        );
+
+        const solarized = AppPalette.solarized;
+        const light = Brightness.light;
+        final solarizedLight = terminalChatPaletteFor(solarized, light);
+        expect(solarizedLight.bg, 'fdf6e3');
+        expect(solarizedLight.panel, _hexRgb(solarized.panelFor(light)));
+        expect(solarizedLight.raised, 'ffffff');
+        expect(solarizedLight.line, _hexRgb(solarized.borderFor(light)));
+        expect(solarizedLight.fg, '073642');
+        expect(
+          solarizedLight.dim,
+          _hexRgb(solarized.mutedForegroundFor(light)),
+        );
+      },
+    );
+
+    test(
+      'produces strictly valid lowercase 6-hex tokens for every AppPalette in Dark and Light',
+      () {
+        final strictLowerHex6 = RegExp(r'^[0-9a-f]{6}$');
+        for (final palette in AppPalette.values) {
+          for (final brightness in Brightness.values) {
+            final actual = terminalChatPaletteFor(palette, brightness);
+            expect(actual.bg, _hexRgb(palette.canvasFor(brightness)));
+            expect(actual.panel, _hexRgb(palette.panelFor(brightness)));
+            expect(
+              actual.raised,
+              _hexRgb(palette.panelElevatedFor(brightness)),
+            );
+            expect(actual.line, _hexRgb(palette.borderFor(brightness)));
+            expect(actual.fg, _hexRgb(palette.foregroundFor(brightness)));
+            expect(actual.dim, _hexRgb(palette.mutedForegroundFor(brightness)));
+            for (final hex in [
+              actual.bg,
+              actual.panel,
+              actual.raised,
+              actual.line,
+              actual.fg,
+              actual.dim,
+            ]) {
+              expect(
+                strictLowerHex6.hasMatch(hex),
+                isTrue,
+                reason: '$palette ($brightness) emitted non-6-hex "$hex"',
+              );
+            }
+          }
+        }
+      },
+    );
   });
 
   group('TerminalSessionController.chatPort', () {
@@ -103,7 +212,19 @@ void main() {
           'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark',
         );
         expect(
-          controller.resolveChatUrl(dark: false, embed: false),
+          controller.resolveChatUrl(
+            dark: true,
+            palette: terminalChatPaletteFor(AppPalette.tunn, Brightness.dark),
+          ),
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_tunnDarkPaletteQuery',
+        );
+        expect(
+          controller.resolveChatUrl(
+            dark: false,
+            embed: false,
+            palette: terminalChatPaletteFor(AppPalette.tunn, Brightness.light),
+          ),
           'http://workstation-a.tunn:7318/pane/pane-1?theme=light',
         );
 
@@ -334,7 +455,8 @@ void main() {
         expect(_StatefulMockWebSurfaceState.disposeCount, 0);
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,
-          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark',
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_catppuccinDarkPaletteQuery',
         );
 
         // Tapping header toggle flips Offstage -> visible instantly with 0 remounts.
@@ -454,7 +576,7 @@ void main() {
         expect(find.byIcon(Icons.edit_note_rounded), findsNothing);
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark reload=0',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery reload=0',
           ),
           findsOneWidget,
         );
@@ -464,7 +586,7 @@ void main() {
         await tester.pump();
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark reload=1',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery reload=1',
           ),
           findsOneWidget,
         );
@@ -483,7 +605,7 @@ void main() {
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark reload=1',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark$_catppuccinDarkPaletteQuery reload=1',
           ),
           findsOneWidget,
         );
@@ -562,7 +684,8 @@ void main() {
         expect(_StatefulMockWebSurfaceState.disposeCount, 0);
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,
-          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark',
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_catppuccinDarkPaletteQuery',
         );
 
         // Switch to pane-2 while staying in Terminal mode -> updates in-place in Offstage.
@@ -575,7 +698,8 @@ void main() {
         expect(_StatefulMockWebSurfaceState.disposeCount, 0);
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,
-          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark',
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark'
+          '$_catppuccinDarkPaletteQuery',
         );
 
         // Tapping Chat toggle reveals pane-2 immediately with zero widget recreation.
@@ -584,7 +708,7 @@ void main() {
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark reload=0',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark$_catppuccinDarkPaletteQuery reload=0',
           ),
           findsOneWidget,
         );
@@ -704,7 +828,7 @@ void main() {
         expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark reload=0',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery reload=0',
           ),
           findsOneWidget,
         );
@@ -834,26 +958,154 @@ void main() {
         await tester.pump();
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark reload=0',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery reload=0',
           ),
           findsOneWidget,
         );
         expect(_StatefulMockWebSurfaceState.initCount, 1);
 
-        // Flip to light mode -> hash URL updates to ?theme=light in place.
+        // Flip to light mode -> hash URL updates to ?theme=light + light palette in place.
         await tester.runAsync(
           () => themeController.setThemeMode(ThemeMode.light),
         );
         await pumpTransition(tester);
 
+        final catppuccinLightQuery = _paletteQuery(
+          AppPalette.catppuccin,
+          Brightness.light,
+        );
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light reload=0',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light$catppuccinLightQuery reload=0',
           ),
           findsOneWidget,
         );
         expect(_StatefulMockWebSurfaceState.initCount, 1);
         expect(_StatefulMockWebSurfaceState.disposeCount, 0);
+      },
+    );
+
+    testWidgets(
+      'changing ThemeController palette updates request.url hash params and canvas background in-place without unmounting',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setThemeMode(ThemeMode.dark);
+        await themeController.setPalette(AppPalette.tunn);
+
+        final session = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          connectSynchronously: true,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                _StatefulMockWebSurface(request: request),
+          ),
+          wrapApp: (page) => ListenableBuilder(
+            listenable: themeController,
+            builder: (context, _) => MaterialApp(
+              themeMode: themeController.themeMode,
+              theme: AppTheme.build(
+                brightness: Brightness.light,
+                palette: themeController.palette,
+              ),
+              darkTheme: AppTheme.build(
+                brightness: Brightness.dark,
+                palette: themeController.palette,
+              ),
+              home: page,
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await tester.pump();
+
+        expect(_StatefulMockWebSurfaceState.initCount, 1);
+        expect(_StatefulMockWebSurfaceState.disposeCount, 0);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_tunnDarkPaletteQuery',
+        );
+        expect(
+          tester
+              .widget<ColoredBox>(
+                find.byKey(TerminalAgentWebOverlay.overlayKey),
+              )
+              .color,
+          AppPalette.tunn.canvasFor(Brightness.dark),
+        );
+
+        // Live palette switch: Tunn -> Catppuccin (same dark brightness).
+        await tester.runAsync(
+          () => themeController.setPalette(AppPalette.catppuccin),
+        );
+        await pumpTransition(tester);
+
+        expect(_StatefulMockWebSurfaceState.initCount, 1);
+        expect(_StatefulMockWebSurfaceState.disposeCount, 0);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_catppuccinDarkPaletteQuery',
+        );
+        expect(
+          tester
+              .widget<ColoredBox>(
+                find.byKey(TerminalAgentWebOverlay.overlayKey),
+              )
+              .color,
+          AppPalette.catppuccin.canvasFor(Brightness.dark),
+        );
+
+        // Live palette + brightness switch: Catppuccin Dark -> Solarized Light.
+        await tester.runAsync(() async {
+          await themeController.setPalette(AppPalette.solarized);
+          await themeController.setThemeMode(ThemeMode.light);
+        });
+        await pumpTransition(tester);
+
+        final solarizedLight = terminalChatPaletteFor(
+          AppPalette.solarized,
+          Brightness.light,
+        );
+        expect(_StatefulMockWebSurfaceState.initCount, 1);
+        expect(_StatefulMockWebSurfaceState.disposeCount, 0);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light'
+          '&bg=${solarizedLight.bg}&panel=${solarizedLight.panel}'
+          '&raised=${solarizedLight.raised}&line=${solarizedLight.line}'
+          '&fg=${solarizedLight.fg}&dim=${solarizedLight.dim}',
+        );
+        expect(
+          tester
+              .widget<ColoredBox>(
+                find.byKey(TerminalAgentWebOverlay.overlayKey),
+              )
+              .color,
+          AppPalette.solarized.canvasFor(Brightness.light),
+        );
       },
     );
   });
