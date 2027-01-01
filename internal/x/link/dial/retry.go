@@ -104,7 +104,8 @@ func transientDialError(err error) bool {
 		errors.Is(err, syscall.ETIMEDOUT) ||
 		errors.Is(err, syscall.EHOSTUNREACH) ||
 		errors.Is(err, syscall.ENETUNREACH) ||
-		errors.Is(err, syscall.ECONNRESET) {
+		errors.Is(err, syscall.ECONNRESET) ||
+		isOSTransientDialErr(err) {
 		return true
 	}
 	var npe *noPathError
