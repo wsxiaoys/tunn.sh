@@ -313,7 +313,7 @@ vet:
 ratchets:
 	$(GO) run ./scripts/checkratchets
 
-## ratchets-tighten: monotonically tighten scripts/ratchets.json to current counts
+## ratchets-tighten: monotonically tighten scripts/checkratchets/ratchets.json to current counts
 .PHONY: ratchets-tighten
 ratchets-tighten:
 	$(GO) run ./scripts/checkratchets -tighten

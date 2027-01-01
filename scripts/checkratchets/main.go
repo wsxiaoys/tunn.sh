@@ -27,7 +27,7 @@ func run(args []string, stdout, stderr io.Writer, nowUTC time.Time) int {
 	fs.SetOutput(stderr)
 
 	root := fs.String("root", ".", "repository root directory")
-	ratchetsFlag := fs.String("ratchets", "scripts/ratchets.json", "path to ratchet JSON file (relative to -root unless absolute)")
+	ratchetsFlag := fs.String("ratchets", "scripts/checkratchets/ratchets.json", "path to ratchet JSON file (relative to -root unless absolute)")
 	tighten := fs.Bool("tighten", false, "monotonically tighten ratchet limits to current measurements")
 	asOfFlag := fs.String("as-of", "", "override UTC date (YYYY-MM-DD) for expiry checks")
 
