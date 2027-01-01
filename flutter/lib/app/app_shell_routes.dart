@@ -10,9 +10,7 @@ extension _AppShellRoutes on _AppShellState {
     if (!mounted || port == null) {
       return;
     }
-    unawaited(
-      _browserWorkspace.openSmartUrl('${node.name}.tunn:$port'),
-    );
+    unawaited(_browserWorkspace.openSmartUrl('${node.name}.tunn:$port'));
     unawaited(_openBrowser());
   }
 
@@ -157,6 +155,10 @@ extension _AppShellRoutes on _AppShellState {
           blockedTargets: _blockedTargets,
           onSelectBlockedTarget: _onSelectBlockedTarget,
           screenshotEvents: widget.deps.screenshotSignal.onScreenshot,
+          agentWebViewBuilder: (context, request) => TerminalAgentWebHost(
+            browserWorkspace: _browserWorkspace,
+            request: request,
+          ),
         ),
       ),
     );
@@ -347,10 +349,7 @@ extension _AppShellRoutes on _AppShellState {
 
   Future<void> _openNetwork() async {
     if (!mounted) return;
-    await showWorkspaceNetworkSheet(
-      context,
-      workspace: _browserWorkspace,
-    );
+    await showWorkspaceNetworkSheet(context, workspace: _browserWorkspace);
   }
 
   /// Opens the global Network diagnostics page from the Members page overflow

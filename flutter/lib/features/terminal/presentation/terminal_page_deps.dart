@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
@@ -35,6 +36,58 @@ typedef TerminalSendCommentsPrompt =
       int commentCount,
     );
 
+/// Parameters passed to [TerminalAgentWebViewBuilder] when rendering the
+/// chromeless Standalone `tunn-sh-chat` WebView for an agent-backed tab.
+@immutable
+class TerminalAgentWebViewRequest {
+  const TerminalAgentWebViewRequest({
+    required this.url,
+    required this.nodeId,
+    required this.nodeName,
+    required this.tabId,
+    required this.tabTitle,
+    required this.reloadToken,
+  });
+
+  /// Fully resolved `tunn-sh-chat` embed URL
+  /// (`http://<node>.tunn:<chatPort>/pane/<encodedTabId>?embed=1&theme=<dark|light>`).
+  final String url;
+
+  /// Stable identifier of the node hosting `tunn-sh-chat`.
+  final String nodeId;
+
+  /// Display hostname of the node hosting `tunn-sh-chat`.
+  final String nodeName;
+
+  /// Active muxer tab id.
+  final String tabId;
+
+  /// Display title of the active muxer tab.
+  final String tabTitle;
+
+  /// Monotonic counter incremented whenever the user triggers Reload page.
+  final int reloadToken;
+
+  @override
+  bool operator ==(Object other) =>
+      other is TerminalAgentWebViewRequest &&
+      other.url == url &&
+      other.nodeId == nodeId &&
+      other.nodeName == nodeName &&
+      other.tabId == tabId &&
+      other.tabTitle == tabTitle &&
+      other.reloadToken == reloadToken;
+
+  @override
+  int get hashCode =>
+      Object.hash(url, nodeId, nodeName, tabId, tabTitle, reloadToken);
+}
+
+/// Builds the full-screen chromeless WebView surface for Standalone Chat
+/// mode inside `TerminalPage`.
+typedef TerminalAgentWebViewBuilder =
+    Widget Function(BuildContext context, TerminalAgentWebViewRequest request);
+
 /// Optional dependencies and configuration for `TerminalPage`.
 class TerminalPageDeps {
   const TerminalPageDeps({
@@ -51,6 +104,7 @@ class TerminalPageDeps {
     this.recentScreenshotTtl = const Duration(seconds: 30),
     this.backTooltip = 'Room',
     this.backTooltipListenable,
+    this.agentWebViewBuilder,
   });
 
   final ComposeDraftStore? draftStore;
@@ -97,4 +151,9 @@ class TerminalPageDeps {
   /// Optional live tooltip label for the terminal header back button (e.g.
   /// updating from `'Inbox'` to `'Room'` when the last unread alert resolves).
   final ValueListenable<String>? backTooltipListenable;
+
+  /// Optional builder for the chromeless Standalone Chat WebView surface
+  /// mounted lazily when the user activates the header chat toggle. When null,
+  /// `TerminalAgentWebOverlay` renders a built-in fallback surface.
+  final TerminalAgentWebViewBuilder? agentWebViewBuilder;
 }
