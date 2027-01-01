@@ -154,6 +154,8 @@ class _AppShellState extends State<AppShell> {
   NetworkDiagnosticDeepLink? _pendingDiagnosticDeepLink;
   final GlobalKey<FeedbackScreenshotHostState> _feedbackHostKey =
       GlobalKey<FeedbackScreenshotHostState>();
+  final GlobalKey _roomPageKey = GlobalKey(debugLabel: 'shell-room-page');
+  final GlobalKey _webHubPageKey = GlobalKey(debugLabel: 'shell-web-hub-page');
 
   @override
   void initState() {
@@ -196,6 +198,7 @@ class _AppShellState extends State<AppShell> {
       alertController: _alertController,
       pushController: widget.deps.pushController,
       latencyTracker: widget.deps.latencyTracker,
+      inboxVisible: _themeController.showInboxTab,
       isActive: () => mounted,
       isTerminalOpen: () => _routeState.isTerminalRouteActive,
       popToRoot: () {
@@ -267,6 +270,7 @@ class _AppShellState extends State<AppShell> {
     });
     _roomController.addListener(_onRoomControllerChanged);
     _workspaceController.addListener(_onWorkspaceControllerChanged);
+    _themeController.addListener(_onThemeControllerChanged);
     _floatingBrowserCoordinator = FloatingBrowserCoordinator(
       browserWorkspace: _browserWorkspace,
       workspaceController: _workspaceController,
@@ -281,7 +285,7 @@ class _AppShellState extends State<AppShell> {
     );
     _inboxCoordinator.addListener(_syncBlockedTargets);
     _inboxCoordinator.addListener(_syncTerminalBackTooltip);
-    _navigationCoordinator.addListener(_syncTerminalBackTooltip);
+    _navigationCoordinator.addListener(_onNavigationCoordinatorChanged);
     _inboxCoordinator.sync();
     _syncPinnedNodes(notify: false);
     _syncBlockedTargets();
@@ -339,6 +343,11 @@ class _AppShellState extends State<AppShell> {
       newDeps.workspaceController.addListener(_onWorkspaceControllerChanged);
     }
 
+    if (oldDeps.themeController != newDeps.themeController) {
+      oldDeps.themeController.removeListener(_onThemeControllerChanged);
+      newDeps.themeController.addListener(_onThemeControllerChanged);
+    }
+
     if (oldDeps.pushController != newDeps.pushController) {
       oldDeps.pushController?.detachTapHandler(
         _navigationCoordinator.handlePushTap,
@@ -382,6 +391,7 @@ class _AppShellState extends State<AppShell> {
       alertController: newDeps.alertController,
       pushController: newDeps.pushController,
       latencyTracker: newDeps.latencyTracker,
+      inboxVisible: newDeps.themeController.showInboxTab,
     );
     _watchCoordinator.update(
       roomController: newDeps.roomController,
@@ -423,7 +433,8 @@ class _AppShellState extends State<AppShell> {
   @override
   void dispose() {
     _shareCoordinator.dispose();
-    _navigationCoordinator.removeListener(_syncTerminalBackTooltip);
+    _themeController.removeListener(_onThemeControllerChanged);
+    _navigationCoordinator.removeListener(_onNavigationCoordinatorChanged);
     _navigationCoordinator.dispose();
     _watchCoordinator.dispose();
     _inboxCoordinator.removeListener(_syncBlockedTargets);
@@ -657,6 +668,15 @@ class _AppShellState extends State<AppShell> {
     if (repo != null && roomId.isNotEmpty) {
       unawaited(repo.save(roomId, next));
     }
+  }
+
+  void _onThemeControllerChanged() {
+    _navigationCoordinator.setInboxVisible(_themeController.showInboxTab);
+  }
+
+  void _onNavigationCoordinatorChanged() {
+    _syncTerminalBackTooltip();
+    _syncInAppAlerts();
   }
 
   void _syncTerminalBackTooltip() {

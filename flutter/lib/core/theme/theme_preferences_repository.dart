@@ -25,6 +25,7 @@ class ThemePreferences {
     this.terminalEnterSequence = TerminalEnterSequence.cr,
     this.terminalLastHarness = '',
     this.terminalRecentFolders = const {},
+    this.showInboxTab = true,
   });
 
   final ThemeMode themeMode;
@@ -38,6 +39,7 @@ class ThemePreferences {
   final TerminalEnterSequence terminalEnterSequence;
   final String terminalLastHarness;
   final Map<String, List<String>> terminalRecentFolders;
+  final bool showInboxTab;
 }
 
 class ThemePreferencesRepository {
@@ -58,6 +60,7 @@ class ThemePreferencesRepository {
   static const _terminalEnterSequenceKey = 'tunn.terminal_enter_sequence.v1';
   static const _terminalLastHarnessKey = 'tunn.terminal_last_harness.v1';
   static const _terminalRecentFoldersKey = 'tunn.terminal_recent_folders.v1';
+  static const _showInboxTabKey = 'tunn.show_inbox_tab.v1';
 
   final KvStore _storage;
 
@@ -89,6 +92,7 @@ class ThemePreferencesRepository {
     final rawTerminalRecentFolders = await _storage.read(
       _terminalRecentFoldersKey,
     );
+    final rawShowInboxTab = await _storage.read(_showInboxTabKey);
     final terminalFontSize = double.tryParse(rawTerminalFontSize ?? '');
     final terminalKeyboardRows = _appendUnseenBuiltIns(
       _parseTerminalKeyboardRows(
@@ -128,6 +132,7 @@ class ThemePreferencesRepository {
       terminalRecentFolders: _parseTerminalRecentFolders(
         rawTerminalRecentFolders,
       ),
+      showInboxTab: rawShowInboxTab == null ? true : rawShowInboxTab == 'true',
     );
   }
 
@@ -185,6 +190,7 @@ class ThemePreferencesRepository {
     } else {
       await _storage.write(_terminalRecentFoldersKey, jsonEncode(recentFolders));
     }
+    await _storage.write(_showInboxTabKey, preferences.showInboxTab.toString());
   }
 
   Map<String, List<String>> _parseTerminalRecentFolders(String? raw) {

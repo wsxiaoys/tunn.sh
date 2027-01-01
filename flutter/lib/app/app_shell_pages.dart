@@ -60,7 +60,10 @@ extension _AppShellPages on _AppShellState {
   }
 
   Widget _roomPage(RoomController controller) {
+    final visibleTabs = _navigationCoordinator.visibleTabs;
     final selectedTab = _navigationCoordinator.selectedTab;
+    final rawIndex = visibleTabs.indexOf(selectedTab);
+    final selectedIndex = rawIndex >= 0 ? rawIndex : 0;
     final inboxCount = _inboxCoordinator.badgeCount;
     final roomUrgentDotColor = _roomUrgentDotColor(context, controller.room);
     return ListenableBuilder(
@@ -77,106 +80,116 @@ extension _AppShellPages on _AppShellState {
         final webTabCount = _browserWorkspace.tabCount;
         return Scaffold(
           body: IndexedStack(
-            index: selectedTab,
+            index: selectedIndex,
             children: [
-              _buildInboxPage(controller),
-              RoomPage(
-                controller: controller,
-                hasOpenWork: _hasOpenWork,
-                palette: _themeController.palette,
-                onOpenTerminal: _openTerminal,
-                onCloseAgentTab: _closeRoomAgentTab,
-                onOpenAppearance: _openAppearance,
-                onOpenNetwork: () => unawaited(_openNetwork()),
-                networkSubtitle: networkSummary,
-                onSendFeedback: _openFeedback,
-                onOpenRoomInfo: () => unawaited(_openRoomInfo()),
-                onDisconnect: _disconnect,
-                managementController: _managementController,
-                onOpenNodeWeb: (node) => unawaited(_openNodeWeb(node)),
-                pinnedNodes: _pinnedNodes,
-                onTogglePinNode: _togglePinNode,
-                clock: widget.deps.clock,
-              ),
-              if (selectedTab == 2)
-                WebHubPage(
-                  workspace: _browserWorkspace,
-                  palette: _themeController.palette,
-                  onOpenBrowser: () => unawaited(_openBrowser()),
-                  focusAddress: _navigationCoordinator.pendingBrowserHubFocus,
-                  onFocusAddressConsumed:
-                      _navigationCoordinator.consumeBrowserHubFocus,
-                  appBarActions: buildRoomAppBarActions(
-                    context: context,
+              for (final tab in visibleTabs)
+                switch (tab) {
+                  ShellTab.inbox => _buildInboxPage(controller),
+                  ShellTab.room => RoomPage(
+                    key: _roomPageKey,
                     controller: controller,
                     hasOpenWork: _hasOpenWork,
+                    palette: _themeController.palette,
+                    onOpenTerminal: _openTerminal,
+                    onCloseAgentTab: _closeRoomAgentTab,
                     onOpenAppearance: _openAppearance,
                     onOpenNetwork: () => unawaited(_openNetwork()),
                     networkSubtitle: networkSummary,
                     onSendFeedback: _openFeedback,
+                    onOpenRoomInfo: () => unawaited(_openRoomInfo()),
                     onDisconnect: _disconnect,
-                    bodyOwnsInitialLoading: true,
+                    managementController: _managementController,
+                    onOpenNodeWeb: (node) => unawaited(_openNodeWeb(node)),
+                    pinnedNodes: _pinnedNodes,
+                    onTogglePinNode: _togglePinNode,
+                    clock: widget.deps.clock,
                   ),
-                )
-              else
-                const SizedBox.shrink(),
+                  ShellTab.web =>
+                    selectedTab == ShellTab.web
+                        ? WebHubPage(
+                            key: _webHubPageKey,
+                            workspace: _browserWorkspace,
+                            palette: _themeController.palette,
+                            onOpenBrowser: () => unawaited(_openBrowser()),
+                            focusAddress:
+                                _navigationCoordinator.pendingBrowserHubFocus,
+                            onFocusAddressConsumed:
+                                _navigationCoordinator.consumeBrowserHubFocus,
+                            appBarActions: buildRoomAppBarActions(
+                              context: context,
+                              controller: controller,
+                              hasOpenWork: _hasOpenWork,
+                              onOpenAppearance: _openAppearance,
+                              onOpenNetwork: () => unawaited(_openNetwork()),
+                              networkSubtitle: networkSummary,
+                              onSendFeedback: _openFeedback,
+                              onDisconnect: _disconnect,
+                              bodyOwnsInitialLoading: true,
+                            ),
+                          )
+                        : const SizedBox.shrink(),
+                },
             ],
           ),
           bottomNavigationBar: ShellBottomNavBar(
             key: const ValueKey('room-shell-nav-bar'),
-            selectedIndex: selectedTab,
-            onSelected: _navigationCoordinator.selectTab,
+            selectedIndex: selectedIndex,
+            onSelected: (index) =>
+                _navigationCoordinator.selectTab(visibleTabs[index]),
             items: [
-              ShellBottomNavItem(
-                key: const ValueKey('nav-tab-inbox'),
-                icon: Badge.count(
-                  key: const ValueKey('nav-inbox-badge'),
-                  count: inboxCount,
-                  isLabelVisible: inboxCount > 0,
-                  child: const Icon(Icons.inbox_outlined),
-                ),
-                selectedIcon: Badge.count(
-                  key: const ValueKey('nav-inbox-badge'),
-                  count: inboxCount,
-                  isLabelVisible: inboxCount > 0,
-                  child: const Icon(Icons.inbox_rounded),
-                ),
-                label: 'Inbox',
-              ),
-              ShellBottomNavItem(
-                key: const ValueKey('nav-tab-room'),
-                icon: _roomTabIcon(
-                  context,
-                  icon: Icons.dns_outlined,
-                  urgentDotColor: roomUrgentDotColor,
-                ),
-                selectedIcon: _roomTabIcon(
-                  context,
-                  icon: Icons.dns_rounded,
-                  urgentDotColor: roomUrgentDotColor,
-                ),
-                label: 'Room',
-              ),
-              ShellBottomNavItem(
-                key: const ValueKey('nav-tab-web'),
-                icon: Badge.count(
-                  key: const ValueKey('nav-web-badge'),
-                  count: webTabCount,
-                  isLabelVisible: webTabCount > 0,
-                  backgroundColor: colorScheme.onSurfaceVariant,
-                  textColor: colorScheme.surface,
-                  child: const Icon(Icons.public_outlined),
-                ),
-                selectedIcon: Badge.count(
-                  key: const ValueKey('nav-web-badge'),
-                  count: webTabCount,
-                  isLabelVisible: webTabCount > 0,
-                  backgroundColor: colorScheme.primary,
-                  textColor: colorScheme.onPrimary,
-                  child: const Icon(Icons.public_rounded),
-                ),
-                label: 'Web',
-              ),
+              for (final tab in visibleTabs)
+                switch (tab) {
+                  ShellTab.inbox => ShellBottomNavItem(
+                    key: const ValueKey('nav-tab-inbox'),
+                    icon: Badge.count(
+                      key: const ValueKey('nav-inbox-badge'),
+                      count: inboxCount,
+                      isLabelVisible: inboxCount > 0,
+                      child: const Icon(Icons.inbox_outlined),
+                    ),
+                    selectedIcon: Badge.count(
+                      key: const ValueKey('nav-inbox-badge'),
+                      count: inboxCount,
+                      isLabelVisible: inboxCount > 0,
+                      child: const Icon(Icons.inbox_rounded),
+                    ),
+                    label: 'Inbox',
+                  ),
+                  ShellTab.room => ShellBottomNavItem(
+                    key: const ValueKey('nav-tab-room'),
+                    icon: _roomTabIcon(
+                      context,
+                      icon: Icons.dns_outlined,
+                      urgentDotColor: roomUrgentDotColor,
+                    ),
+                    selectedIcon: _roomTabIcon(
+                      context,
+                      icon: Icons.dns_rounded,
+                      urgentDotColor: roomUrgentDotColor,
+                    ),
+                    label: 'Room',
+                  ),
+                  ShellTab.web => ShellBottomNavItem(
+                    key: const ValueKey('nav-tab-web'),
+                    icon: Badge.count(
+                      key: const ValueKey('nav-web-badge'),
+                      count: webTabCount,
+                      isLabelVisible: webTabCount > 0,
+                      backgroundColor: colorScheme.onSurfaceVariant,
+                      textColor: colorScheme.surface,
+                      child: const Icon(Icons.public_outlined),
+                    ),
+                    selectedIcon: Badge.count(
+                      key: const ValueKey('nav-web-badge'),
+                      count: webTabCount,
+                      isLabelVisible: webTabCount > 0,
+                      backgroundColor: colorScheme.primary,
+                      textColor: colorScheme.onPrimary,
+                      child: const Icon(Icons.public_rounded),
+                    ),
+                    label: 'Web',
+                  ),
+                },
             ],
           ),
         );

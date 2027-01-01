@@ -21,6 +21,7 @@ class ThemeController extends ChangeNotifier {
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
   String _terminalLastHarness = '';
   Map<String, List<String>> _terminalRecentFolders = <String, List<String>>{};
+  bool _showInboxTab = true;
   bool _disposed = false;
 
   final ValueNotifier<({AppPalette palette, ThemeMode themeMode})>
@@ -63,6 +64,7 @@ class ThemeController extends ChangeNotifier {
   bool get terminalInputLineMode => _terminalInputLineMode;
   TerminalEnterSequence get terminalEnterSequence => _terminalEnterSequence;
   String get terminalLastHarness => _terminalLastHarness;
+  bool get showInboxTab => _showInboxTab;
 
   /// Recently used folders for [nodeId] in MRU order.
   List<String> terminalRecentFoldersFor(String nodeId) {
@@ -93,6 +95,7 @@ class ThemeController extends ChangeNotifier {
       for (final entry in preferences.terminalRecentFolders.entries)
         entry.key: List<String>.of(entry.value),
     };
+    _showInboxTab = preferences.showInboxTab;
     _syncAppThemeNotifier();
     _notify();
   }
@@ -225,6 +228,15 @@ class ThemeController extends ChangeNotifier {
     await _save();
   }
 
+  Future<void> setShowInboxTab(bool enabled) async {
+    if (_disposed || _showInboxTab == enabled) {
+      return;
+    }
+    _showInboxTab = enabled;
+    _notify();
+    await _save();
+  }
+
   /// Records [path] at the head of [nodeId]'s recent folders, ignoring
   /// non-absolute or transient paths (`/tmp`, herdr worktrees, etc.).
   Future<void> recordTerminalRecentFolder(String nodeId, String path) async {
@@ -280,6 +292,7 @@ class ThemeController extends ChangeNotifier {
         terminalEnterSequence: _terminalEnterSequence,
         terminalLastHarness: _terminalLastHarness,
         terminalRecentFolders: _terminalRecentFolders,
+        showInboxTab: _showInboxTab,
       ),
     );
   }

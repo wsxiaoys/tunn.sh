@@ -221,22 +221,25 @@ void main() {
       await tester.tap(find.text('With Extra'));
       await tester.pumpAndSettle();
 
+      final navigationFinder = find.byKey(
+        const ValueKey('appearance-show-inbox-tab-toggle'),
+      );
       final extraFinder = find.byKey(const ValueKey('extra-section-marker'));
       final paletteFinder = find.text('PALETTE');
       await tester.scrollUntilVisible(
-        find.text('Send mouse taps'),
+        navigationFinder,
         120,
-        scrollable: find.byType(Scrollable).last,
+        scrollable: find.byType(Scrollable).first,
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Send mouse taps'), findsOneWidget);
+      expect(navigationFinder, findsOneWidget);
       expect(extraFinder, findsOneWidget);
       expect(paletteFinder, findsOneWidget);
-      // Extra section sits between Terminal (Send mouse taps) and Palette.
+      // Extra section sits between Navigation (Show Inbox tab) and Palette.
       expect(
         tester.getTopLeft(extraFinder).dy,
-        greaterThan(tester.getTopLeft(find.text('Send mouse taps')).dy),
+        greaterThan(tester.getTopLeft(navigationFinder).dy),
       );
       expect(
         tester.getTopLeft(paletteFinder).dy,
@@ -258,6 +261,80 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(extraFinder, findsNothing);
+    },
+  );
+
+  testWidgets(
+    'appearance sheet renders Show Inbox tab toggle ON by default and updates ThemeController',
+    (tester) async {
+      final controller = ThemeController(InMemoryThemePreferences());
+      await controller.load();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) {
+              return Scaffold(
+                body: Center(
+                  child: FilledButton(
+                    onPressed: () {
+                      unawaited(
+                        showThemeSheet(
+                          context: context,
+                          controller: controller,
+                        ),
+                      );
+                    },
+                    child: const Text('Appearance'),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Appearance'));
+      await tester.pumpAndSettle();
+
+      final toggleFinder = find.byKey(
+        const ValueKey('appearance-show-inbox-tab-toggle'),
+      );
+      await tester.scrollUntilVisible(
+        find.text('NAVIGATION'),
+        120,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('NAVIGATION'), findsOneWidget);
+      expect(toggleFinder, findsOneWidget);
+      expect(find.text('Show Inbox tab'), findsOneWidget);
+      expect(
+        find.text(
+          'Show the Inbox tab in the bottom bar. Turn off to open directly to Room.',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: toggleFinder,
+          matching: find.byIcon(Icons.inbox_outlined),
+        ),
+        findsOneWidget,
+      );
+      expect(tester.widget<SwitchListTile>(toggleFinder).value, isTrue);
+      expect(controller.showInboxTab, isTrue);
+
+      await tester.tap(toggleFinder);
+      await tester.pumpAndSettle();
+      expect(controller.showInboxTab, isFalse);
+      expect(tester.widget<SwitchListTile>(toggleFinder).value, isFalse);
+
+      await tester.tap(toggleFinder);
+      await tester.pumpAndSettle();
+      expect(controller.showInboxTab, isTrue);
+      expect(tester.widget<SwitchListTile>(toggleFinder).value, isTrue);
     },
   );
 }

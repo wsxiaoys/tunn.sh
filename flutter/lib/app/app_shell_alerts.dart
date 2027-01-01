@@ -19,7 +19,9 @@ extension _AppShellAlerts on _AppShellState {
   bool get _shouldSuppressAllAlerts =>
       !_resumeCoordinator.isForeground ||
       _routeState.isPageOpen(AppShellPage.demo) ||
-      (_routeState.isRootVisible && _navigationCoordinator.selectedTab == 0);
+      (_routeState.isRootVisible &&
+          _navigationCoordinator.inboxVisible &&
+          _navigationCoordinator.selectedTab == ShellTab.inbox);
 
   bool _isWatchingAlertTarget(String nodeName, String tab) {
     if (!_routeState.isTerminalTopmost) {
