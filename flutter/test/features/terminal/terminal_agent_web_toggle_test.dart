@@ -456,6 +456,102 @@ void main() {
         expect(tester.getRect(toggleFinder), toggleRectNoFilesBefore);
       },
     );
+
+    testWidgets(
+      'applies +1.5px vertical optical offset to forum Chat toggle glyph in both states while keeping 40x40 hit box, 0px horizontal shift, and Offset.zero on adjacent buttons',
+      (tester) async {
+        final controller = await connectTerminalController(
+          waitInitialPoll: false,
+        );
+        const palette = AppPalette.tunn;
+        const brightness = Brightness.dark;
+        final toggleFinder = find.byKey(TerminalHeader.agentWebToggleKey);
+
+        Future<void> pumpHeader({required bool active}) {
+          return pumpTerminalApp(
+            tester,
+            TerminalHeader(
+              session: controller,
+              palette: palette,
+              brightness: brightness,
+              onBack: () {},
+              onOpenFiles: () {},
+              onToggleAutoResize: () {},
+              onToggleKeyboardCompose: () {},
+              agentWebActive: active,
+              onToggleAgentWeb: () {},
+              onLongPressAgentWeb: () {},
+            ),
+            viewportSize: const Size(390, 844),
+            theme: AppTheme.build(brightness: brightness, palette: palette),
+          );
+        }
+
+        void expectUnshiftedButton(IconData icon) {
+          final iconFinder = find.byIcon(icon);
+          expect(iconFinder, findsOneWidget);
+          final buttonFinder = find.ancestor(
+            of: iconFinder,
+            matching: find.byType(IconButton),
+          );
+          expect(buttonFinder, findsOneWidget);
+          expect(tester.getSize(buttonFinder), const Size(40, 40));
+          expect(
+            find.descendant(of: buttonFinder, matching: find.byType(Transform)),
+            findsNothing,
+          );
+          final buttonCenter = tester.getCenter(buttonFinder);
+          final iconCenter = tester.getCenter(iconFinder);
+          expect(iconCenter.dx, closeTo(buttonCenter.dx, 0.01));
+          expect(iconCenter.dy, closeTo(buttonCenter.dy, 0.01));
+        }
+
+        void expectChatToggleOffset({
+          required IconData expectedIcon,
+          required Rect expectedButtonRect,
+        }) {
+          final iconFinder = find.byIcon(expectedIcon);
+          expect(iconFinder, findsOneWidget);
+          expect(tester.getSize(toggleFinder), const Size(40, 40));
+          final buttonRect = tester.getRect(toggleFinder);
+          expect(buttonRect, expectedButtonRect);
+
+          final transformFinder = find.descendant(
+            of: toggleFinder,
+            matching: find.byType(Transform),
+          );
+          expect(transformFinder, findsOneWidget);
+          final transform = tester.widget<Transform>(transformFinder);
+          expect(transform.transform, Matrix4.translationValues(0, 1.5, 0));
+
+          final iconCenter = tester.getCenter(iconFinder);
+          expect(iconCenter.dx, closeTo(buttonRect.center.dx, 0.01));
+          expect(iconCenter.dy, closeTo(buttonRect.center.dy + 1.5, 0.01));
+        }
+
+        // Terminal mode (inactive): Icons.forum_outlined translated by Offset(0, 1.5).
+        await pumpHeader(active: false);
+        final toggleRectTerminal = tester.getRect(toggleFinder);
+        expectChatToggleOffset(
+          expectedIcon: Icons.forum_outlined,
+          expectedButtonRect: toggleRectTerminal,
+        );
+        expectUnshiftedButton(Icons.arrow_back_rounded);
+        expectUnshiftedButton(Icons.fit_screen_rounded);
+        expectUnshiftedButton(Icons.edit_note_rounded);
+        expectUnshiftedButton(Icons.folder_open_rounded);
+
+        // Chat mode (active): Icons.forum_rounded translated by Offset(0, 1.5)
+        // with 0px horizontal shift on the 40x40 button and unshifted neighbors.
+        await pumpHeader(active: true);
+        expectChatToggleOffset(
+          expectedIcon: Icons.forum_rounded,
+          expectedButtonRect: toggleRectTerminal,
+        );
+        expectUnshiftedButton(Icons.arrow_back_rounded);
+        expectUnshiftedButton(Icons.folder_open_rounded);
+      },
+    );
   });
 
   group('TerminalPage below-header Chat WebView & Offstage preloading', () {

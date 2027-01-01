@@ -180,6 +180,7 @@ class TerminalHeader extends StatelessWidget {
                     color: agentWebActive
                         ? palette.accentFor(brightness)
                         : foreground,
+                    iconOffset: const Offset(0, 1.5),
                     onPressed: onToggleAgentWeb,
                     onLongPress: agentWebActive ? onLongPressAgentWeb : null,
                   ),
@@ -509,6 +510,7 @@ class _HeaderButton extends StatelessWidget {
     required this.color,
     required this.onPressed,
     this.onLongPress,
+    this.iconOffset = Offset.zero,
   });
 
   final String tooltip;
@@ -516,14 +518,18 @@ class _HeaderButton extends StatelessWidget {
   final Color color;
   final VoidCallback? onPressed;
   final VoidCallback? onLongPress;
+  final Offset iconOffset;
 
   @override
   Widget build(BuildContext context) {
+    final Widget iconWidget = iconOffset == Offset.zero
+        ? Icon(icon)
+        : Transform.translate(offset: iconOffset, child: Icon(icon));
     return IconButton(
       tooltip: tooltip,
       color: color,
       iconSize: 22,
-      icon: Icon(icon),
+      icon: iconWidget,
       onPressed: onPressed,
       onLongPress: onLongPress,
       style: IconButton.styleFrom(
