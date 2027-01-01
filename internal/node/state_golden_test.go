@@ -680,8 +680,8 @@ func TestTunnCtrlGolden(t *testing.T) {
 	if !reflect.DeepEqual(doc.VTSwitchReset.ResetOnSwitchMuxers, []string{"hc", "rex", "tuios"}) {
 		t.Fatalf("reset_on_switch_muxers = %v, want [hc rex tuios]", doc.VTSwitchReset.ResetOnSwitchMuxers)
 	}
-	if !reflect.DeepEqual(doc.VTSwitchReset.NonResetMuxers, []string{"herdr", "zellij"}) {
-		t.Fatalf("non_reset_muxers = %v, want [herdr zellij]", doc.VTSwitchReset.NonResetMuxers)
+	if !reflect.DeepEqual(doc.VTSwitchReset.NonResetMuxers, []string{"herdr", "tmux", "zellij"}) {
+		t.Fatalf("non_reset_muxers = %v, want [herdr tmux zellij]", doc.VTSwitchReset.NonResetMuxers)
 	}
 
 	// Drive serveCtrl over an in-memory pipe with every request frame in the contract.

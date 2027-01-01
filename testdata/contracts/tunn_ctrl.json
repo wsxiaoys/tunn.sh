@@ -91,6 +91,7 @@
     ],
     "non_reset_muxers": [
       "herdr",
+      "tmux",
       "zellij"
     ]
   },

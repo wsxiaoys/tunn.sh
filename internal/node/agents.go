@@ -115,16 +115,17 @@ func (o *agentObserver) sampleBudget(ctx context.Context) time.Duration {
 }
 
 // sampleMuxerTabs queries the configured muxer's tabs using the existing
-// muxer sampling path. Returns nil, nil when the node has no active muxer, and
-// a non-nil error when the muxer command failed so the caller skips the
-// snapshot instead of dropping live since timestamps.
+// muxer sampling path. Returns nil, nil when the node has no active muxer or
+// the active provider does not emit OSC 7501 agent status (e.g. tmux), and a
+// non-nil error when the muxer command failed so the caller skips the snapshot
+// instead of dropping live since timestamps.
 func sampleMuxerTabs(ctx context.Context, shell string) ([]Tab, error) {
 	q := muxer.Query{Shell: shell, NeedCwd: false}
-	m := muxer.Active(ctx, q)
-	if m == nil {
+	p := muxer.ActiveProvider(ctx, q)
+	if p == nil || !p.SupportsAgentStatus() {
 		return nil, nil
 	}
-	tabs, _, err := muxer.Tabs(ctx, m, q)
+	tabs, _, err := muxer.Tabs(ctx, p.Muxer, q)
 	if err != nil {
 		return nil, err
 	}

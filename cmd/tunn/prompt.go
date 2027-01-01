@@ -68,6 +68,8 @@ func shellChoices() []shellChoice {
 		if _, err := appDeps.LookPath(m.Name()); err != nil {
 			note = "not installed"
 			unavailable = true
+		} else if !m.SupportsAgentStatus() {
+			note = "installed · tabs only"
 		}
 		out = append(out, shellChoice{
 			label:       m.Name(),
@@ -121,7 +123,7 @@ func newChooseModel(choices []shellChoice, preselect string) chooseModel {
 		}
 	}
 	for i, c := range choices {
-		if c.note == "installed" {
+		if c.value != "" && !c.custom && !c.unavailable {
 			m.cursor = i
 			break
 		}

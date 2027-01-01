@@ -161,9 +161,17 @@ const (
 // boundary in one place.
 type Provider struct {
 	Muxer
-	kind         muxKind
-	hostEnv      []string
-	sampleBudget time.Duration
+	kind          muxKind
+	hostEnv       []string
+	sampleBudget  time.Duration
+	noAgentStatus bool
+}
+
+// SupportsAgentStatus reports whether p can emit OSC 7501 agent status.
+// Providers that do not (currently only tmux, which is tabs-only) return false
+// so background agent polling skips them without spawning a subprocess.
+func (p *Provider) SupportsAgentStatus() bool {
+	return p != nil && !p.noAgentStatus
 }
 
 // EffectiveSampleBudget returns p's configured sampling budget, or
@@ -183,9 +191,11 @@ func (p *Provider) EffectiveSampleBudget(defaultBudget time.Duration) time.Durat
 // offers in the install picker.
 //
 // Growth policy: a new third-party backend gets in only with its own core/API
-// (kindSpeakCore); no new pure pipe-a-TUI backend (the only planned exception
-// is a runtime that is itself an OSC 7501 mux). Recording kind per entry keeps
-// that boundary explicit whenever a provider is added.
+// (kindSpeakCore); no new pure pipe-a-TUI backend (the only exceptions are a
+// runtime that is itself an OSC 7501 mux, and tmux as an explicit tabs-only
+// exception kept last so OSC 7501-capable muxers win default preselection).
+// Recording kind per entry keeps that boundary explicit whenever a provider is
+// added.
 var muxers = []Provider{
 	{Muxer: herdrMuxer{}, kind: kindPipeTUI},
 	{Muxer: zellijMuxer{}, kind: kindPipeTUI},
@@ -197,6 +207,7 @@ var muxers = []Provider{
 		hostEnv:      []string{"REX_SERVER", "REX_BLOCK"},
 		sampleBudget: rexSampleBudget,
 	},
+	{Muxer: tmuxMuxer{}, kind: kindPipeTUI, noAgentStatus: true},
 }
 
 // All returns the ordered list of registered muxer providers.

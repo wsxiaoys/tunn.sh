@@ -24,7 +24,8 @@ func TestNestingEnv(t *testing.T) {
 	t.Parallel()
 	drop := []string{"TUNN_SSH", "TUNN_CACHE", "TERM",
 		"HERDR_SOCKET_PATH", "HERDR_ANYTHING",
-		"ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"}
+		"ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID",
+		"TMUX", "TMUX_PANE", "TMUX_TMPDIR"}
 	for _, k := range drop {
 		if !NestingEnv(k) {
 			t.Errorf("NestingEnv(%q) = false, want true", k)
@@ -33,7 +34,7 @@ func TestNestingEnv(t *testing.T) {
 	// GNU screen is gone from the node, so its markers are no longer ours to
 	// drop (STY/WINDOW are generic enough to be someone else's anyway).
 	keep := []string{"PATH", "HOME", "LANG", "TERM_PROGRAM", "STYLE", "WINDOWS",
-		"STY", "WINDOW", "WINDOWNAME"}
+		"STY", "WINDOW", "WINDOWNAME", "TMUXED"}
 	for _, k := range keep {
 		if NestingEnv(k) {
 			t.Errorf("NestingEnv(%q) = true, want false", k)
@@ -76,6 +77,7 @@ func TestMuxerInterfaceRegistry(t *testing.T) {
 		"tuios":  {ensurer: true, proto: false, fallback: false},
 		"zellij": {ensurer: false, proto: false, fallback: false},
 		"herdr":  {ensurer: false, proto: false, fallback: false},
+		"tmux":   {ensurer: false, proto: false, fallback: false},
 	}
 	seen := make(map[string]bool, len(muxers))
 	for _, mp := range muxers {
