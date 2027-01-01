@@ -148,6 +148,17 @@ void main() {
       expect(native.socks, isNotNull);
       expect(processCalls, 0);
       expect(native.dial!.resetRelay(), contains('"ok":true'));
+      expect(
+        native.dial!.setNetworkInterfaces(
+          '[{"name":"rmnet0","addrs":["2001:db8:c0de::1/64"],"is_default":true,"is_up":true,"is_loopback":false,"is_point_to_point":false}]',
+        ),
+        isTrue,
+      );
+      expect(native.dial!.setNetworkNat64Prefix('64:ff9b::/96'), isTrue);
+      expect(native.dial!.setNetworkNat64Prefix(null), isTrue);
+      expect(native.dial!.setNetworkNat64Prefix(''), isTrue);
+      expect(native.dial!.setNetworkNat64Prefix('not-a-valid-prefix'), isFalse);
+      expect(native.dial!.setNetworkInterfaces(''), isTrue);
       // Probe is void and strictly non-blocking for both 0 (all) and unknown IDs.
       native.ssh!.probe(0);
       native.ssh!.probe(999999);

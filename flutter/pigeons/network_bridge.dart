@@ -68,9 +68,15 @@ class BridgeNetworkInterface {
 class BridgeNetworkInterfacesSnapshot {
   const BridgeNetworkInterfacesSnapshot({
     required this.interfaces,
+    this.nat64Prefix,
   });
 
   final List<BridgeNetworkInterface> interfaces;
+
+  /// Optional RFC 6052 NAT64 prefix reported by Android API 30+
+  /// `LinkProperties.getNat64Prefix()` for the active default physical
+  /// network (e.g. `64:ff9b::/96`), or null when unavailable.
+  final String? nat64Prefix;
 }
 
 @EventChannelApi()

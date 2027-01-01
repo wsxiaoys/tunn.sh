@@ -1033,6 +1033,8 @@ func renderCBindingsHeader(exports []exportedFunc) []byte {
 	var tunExports []exportedFunc
 	for _, exp := range exports {
 		if exp.Name == "tunn_dial_free" ||
+			exp.Name == "tunn_netiface_set" ||
+			exp.Name == "tunn_netiface_set_nat64_prefix" ||
 			exp.Name == "tunn_set_hardware_signer_callback" ||
 			exp.Name == "tunn_set_hardware_ecdh_callback" ||
 			strings.HasPrefix(exp.Name, "tunn_tun_") {

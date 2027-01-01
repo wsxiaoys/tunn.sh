@@ -33,6 +33,7 @@ internal object TunnVpnRuntime {
     internal var isProfileInstalledOverride: ((Context) -> Boolean)? = null
     internal var detectUpstreamDnsOverride: ((Context) -> String)? = null
     internal var detectPhysicalNetworkHandleOverride: ((Context) -> Long?)? = null
+    internal var detectPhysicalNetworkSnapshotOverride: ((Context) -> TunnPhysicalNetworkSnapshot?)? = null
 
     private val lock = Any()
     private val defaultExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
@@ -72,6 +73,7 @@ internal object TunnVpnRuntime {
         isProfileInstalledOverride = null
         detectUpstreamDnsOverride = null
         detectPhysicalNetworkHandleOverride = null
+        detectPhysicalNetworkSnapshotOverride = null
     }
 
     fun addListener(listener: (TunnVpnSnapshot) -> Unit) {
@@ -376,6 +378,14 @@ internal object TunnVpnRuntime {
                     detectUpstreamDnsOverride?.invoke(service)
                         ?: TunnVpnService.detectSystemUpstreamDNS(service)
                 }.getOrDefault("")
+                val initialPhysicalSnapshot = runCatching {
+                    detectPhysicalNetworkSnapshotOverride?.invoke(service)
+                        ?: TunnVpnService.detectPhysicalNetworkSnapshot(
+                            context = service,
+                            sdkInt = service.sdkInt,
+                            preferredDefaultHandle = initialPhysicalHandle,
+                        )
+                }.getOrNull()
 
                 val pfd = try {
                     service.establishTun(netConfig)
@@ -391,6 +401,10 @@ internal object TunnVpnRuntime {
                     return@runOnWorker
                 }
                 pfdToClose = pfd
+
+                if (initialPhysicalSnapshot != null) {
+                    syncPlatformNetworkSnapshot(initialPhysicalSnapshot)
+                }
 
                 val configJSON = params.encodeConfigJson(
                     mtu = netConfig.mtu,
@@ -605,15 +619,41 @@ internal object TunnVpnRuntime {
         disconnectedSnap?.let { emitSnapshot(it) }
     }
 
-    internal fun onPhysicalNetworkChanged(upstreamDns: String = "") {
+    private fun syncPlatformNetworkSnapshot(snapshot: TunnPhysicalNetworkSnapshot) {
+        // STRICT ORDERING: Go's SetPlatformInterfaces invalidates any prior
+        // platform NAT64 prefix whenever the interface list changes, so
+        // setNat64Prefix MUST always be called strictly AFTER setPlatformInterfaces.
+        runCatching { nativeApi.setPlatformInterfaces(snapshot.toPlatformInterfacesJson()) }
+        runCatching { nativeApi.setNat64Prefix(snapshot.nat64Prefix.orEmpty()) }
+    }
+
+    internal fun onPhysicalNetworkChanged(
+        upstreamDns: String = "",
+        physicalSnapshot: TunnPhysicalNetworkSnapshot? = null,
+    ) {
         val tunId = synchronized(lock) {
             if (status == TunnVpnStatus.CONNECTED) activeTunId else null
         } ?: return
         runOnWorker {
+            val svc = synchronized(lock) {
+                if (status == TunnVpnStatus.CONNECTED && activeTunId == tunId) activeService else null
+            }
             val stillActive = synchronized(lock) {
                 status == TunnVpnStatus.CONNECTED && activeTunId == tunId
             }
             if (!stillActive) return@runOnWorker
+            val snapshot = physicalSnapshot ?: svc?.let { service ->
+                runCatching {
+                    detectPhysicalNetworkSnapshotOverride?.invoke(service)
+                        ?: TunnVpnService.detectPhysicalNetworkSnapshot(
+                            context = service,
+                            sdkInt = service.sdkInt,
+                        )
+                }.getOrNull()
+            }
+            if (snapshot != null) {
+                syncPlatformNetworkSnapshot(snapshot)
+            }
             // Push the new physical network's DNS BEFORE notifyNetworkChange so
             // RefreshDirectHosts() and relay/exit reconnect immediately resolve
             // against the new network's resolvers (or policy defaults).
@@ -622,7 +662,10 @@ internal object TunnVpnRuntime {
         }
     }
 
-    internal fun onUpstreamDnsChanged(upstreamDns: String) {
+    internal fun onUpstreamDnsChanged(
+        upstreamDns: String,
+        physicalSnapshot: TunnPhysicalNetworkSnapshot? = null,
+    ) {
         val tunId = synchronized(lock) {
             if (status == TunnVpnStatus.CONNECTED) activeTunId else null
         } ?: return
@@ -631,7 +674,23 @@ internal object TunnVpnRuntime {
                 status == TunnVpnStatus.CONNECTED && activeTunId == tunId
             }
             if (!stillActive) return@runOnWorker
+            if (physicalSnapshot != null) {
+                syncPlatformNetworkSnapshot(physicalSnapshot)
+            }
             runCatching { nativeApi.setUpstreamDNS(tunId, upstreamDns) }
+        }
+    }
+
+    internal fun onPlatformNetworkSnapshotChanged(physicalSnapshot: TunnPhysicalNetworkSnapshot) {
+        val tunId = synchronized(lock) {
+            if (status == TunnVpnStatus.CONNECTED) activeTunId else null
+        } ?: return
+        runOnWorker {
+            val stillActive = synchronized(lock) {
+                status == TunnVpnStatus.CONNECTED && activeTunId == tunId
+            }
+            if (!stillActive) return@runOnWorker
+            syncPlatformNetworkSnapshot(physicalSnapshot)
         }
     }
 

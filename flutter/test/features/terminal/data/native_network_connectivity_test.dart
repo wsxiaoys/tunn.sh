@@ -141,7 +141,7 @@ void main() {
     await pathController.close();
   });
 
-  test('snapshot carrying interfacesSnapshot invokes onInterfacesChanged synchronously BEFORE onNetworkChanged', () async {
+  test('snapshot carrying interfacesSnapshot invokes onInterfacesChanged, then onNat64PrefixChanged, synchronously BEFORE onNetworkChanged', () async {
     final pathController = StreamController<BridgeNetworkPathSnapshot>();
     final order = <String>[];
     final connectivity = NativeNetworkConnectivity(
@@ -153,6 +153,9 @@ void main() {
             : (decoded.first as Map<String, dynamic>)['name'];
         order.add('ifaces:$name');
       },
+      onNat64PrefixChanged: (String? prefix) {
+        order.add('nat64:${prefix ?? "null"}');
+      },
     );
 
     final sub = connectivity.onNetworkChanged.listen((_) {
@@ -160,7 +163,7 @@ void main() {
     });
     await Future<void>.delayed(Duration.zero);
 
-    // Baseline snapshot with interfacesSnapshot flushes interfaces without firing onNetworkChanged.
+    // Baseline snapshot with interfacesSnapshot flushes interfaces then NAT64 without firing onNetworkChanged.
     pathController.add(
       BridgeNetworkPathSnapshot(
         status: BridgeNetworkPathStatus.satisfied,
@@ -182,34 +185,109 @@ void main() {
       ),
     );
     await Future<void>.delayed(Duration.zero);
-    expect(order, ['ifaces:wlan0']);
+    expect(order, ['ifaces:wlan0', 'nat64:null']);
 
-    // Roam snapshot with interfacesSnapshot must flush interfaces BEFORE firing onNetworkChanged.
+    // Roam snapshot to IPv6-only cellular with NAT64 must flush interfaces -> nat64 -> onNetworkChanged.
     pathController.add(
       BridgeNetworkPathSnapshot(
         status: BridgeNetworkPathStatus.satisfied,
         networkHandle: 200,
         interfaces: ['rmnet_data0'],
-        linkAddresses: ['100.64.0.9/32'],
+        linkAddresses: ['2001:db8:c0de::9/64'],
         interfacesSnapshot: BridgeNetworkInterfacesSnapshot(
           interfaces: [
             BridgeNetworkInterface(
               name: 'rmnet_data0',
-              addrs: ['100.64.0.9/32'],
+              addrs: ['2001:db8:c0de::9/64'],
               isDefault: true,
               isUp: true,
               isLoopback: false,
               isPointToPoint: false,
             ),
           ],
+          nat64Prefix: '64:ff9b::/96',
         ),
       ),
     );
     await Future<void>.delayed(Duration.zero);
-    expect(order, ['ifaces:wlan0', 'ifaces:rmnet_data0', 'network_changed']);
+    expect(order, [
+      'ifaces:wlan0',
+      'nat64:null',
+      'ifaces:rmnet_data0',
+      'nat64:64:ff9b::/96',
+      'network_changed',
+    ]);
 
     await sub.cancel();
     await pathController.close();
+  });
+
+  test('startInterfaceSync invokes onInterfacesChanged strictly before onNat64PrefixChanged', () async {
+    final ifController = StreamController<BridgeNetworkInterfacesSnapshot>.broadcast();
+    final order = <String>[];
+    final connectivity = NativeNetworkConnectivity(
+      interfacesStreamFactory: () => ifController.stream,
+      onInterfacesChanged: (String json) {
+        final decoded = jsonDecode(json) as List<dynamic>;
+        final name = decoded.isEmpty
+            ? 'empty'
+            : (decoded.first as Map<String, dynamic>)['name'];
+        order.add('ifaces:$name');
+      },
+      onNat64PrefixChanged: (String? prefix) {
+        order.add('nat64:${prefix ?? "null"}');
+      },
+    );
+    connectivity.startInterfaceSync();
+    await Future<void>.delayed(Duration.zero);
+
+    ifController.add(
+      BridgeNetworkInterfacesSnapshot(
+        interfaces: [
+          BridgeNetworkInterface(
+            name: 'rmnet_data0',
+            addrs: ['2001:db8:c0de::1/64'],
+            isDefault: true,
+            isUp: true,
+            isLoopback: false,
+            isPointToPoint: false,
+          ),
+        ],
+        nat64Prefix: '64:ff9b::/96',
+      ),
+    );
+    ifController.add(
+      BridgeNetworkInterfacesSnapshot(
+        interfaces: [
+          BridgeNetworkInterface(
+            name: 'wlan0',
+            addrs: ['192.168.1.50/24'],
+            isDefault: true,
+            isUp: true,
+            isLoopback: false,
+            isPointToPoint: false,
+          ),
+        ],
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(order, [
+      'ifaces:rmnet_data0',
+      'nat64:64:ff9b::/96',
+      'ifaces:wlan0',
+      'nat64:null',
+    ]);
+
+    await connectivity.dispose();
+    ifController.add(
+      BridgeNetworkInterfacesSnapshot(
+        interfaces: const [],
+        nat64Prefix: '64:ff9b::/96',
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(order, hasLength(4));
+    await ifController.close();
   });
 
   test('tolerates MissingPluginException gracefully without throwing', () async {

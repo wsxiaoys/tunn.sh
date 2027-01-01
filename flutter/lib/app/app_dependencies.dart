@@ -282,6 +282,7 @@ class AppDependencies {
 
     final networkConnectivity = NativeNetworkConnectivity(
       onInterfacesChanged: dialLibrary?.setNetworkInterfaces,
+      onNat64PrefixChanged: dialLibrary?.setNetworkNat64Prefix,
     );
     if (dialLibrary != null && defaultTargetPlatform == TargetPlatform.android) {
       networkConnectivity.startInterfaceSync();
