@@ -296,7 +296,7 @@ func TestInstallDaemonWindowsModes(t *testing.T) {
 			t.Fatalf("directLaunches = %d, want 1", len(h.directLaunches))
 		}
 		dl := h.directLaunches[0]
-		wantArgs := []string{"_daemon", "--relay", "tunn.sh", "--log", daemonLogPath(stateDir)}
+		wantArgs := []string{"_daemon", "--log", daemonLogPath(stateDir)}
 		if dl.bin != `C:\tunn.exe` || !slices.Equal(dl.args, wantArgs) {
 			t.Fatalf("direct launch = (%q, %v), want (%q, %v)", dl.bin, dl.args, `C:\tunn.exe`, wantArgs)
 		}

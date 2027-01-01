@@ -1621,3 +1621,240 @@ func TestUninstallNoStopHelpers(t *testing.T) {
 		}
 	})
 }
+
+func TestRefreshSystemdDirectPort(t *testing.T) {
+	baseSpec := func(withPort bool) Spec {
+		env := map[string]string{
+			"PATH":       "/usr/bin:/bin",
+			"TUNN_CACHE": "/cache/tunn.sh",
+			"TUNN_SSH":   "ssh",
+		}
+		if withPort {
+			env["TUNN_DIRECT_PORT"] = "61641"
+		}
+		return Spec{
+			Description:  "tunn (tunn.sh node)",
+			UnitName:     "tunn",
+			LaunchLabel:  "sh.tunn.client",
+			Argv:         []string{"/cache/tunn", "_daemon"},
+			Env:          env,
+			LogPath:      "/state/daemon.log",
+			KeepChildren: true,
+		}
+	}
+
+	t.Run("preserves_when_prev_installed_with_direct_port_flag", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		run := &fakeRun{}
+		// Simulates `tunn connect --direct-port 61641` initial install, then refresh
+		// with updated unit argv (e.g. legacy flags removed).
+		prevSpec := baseSpec(true)
+		prevSpec.Argv = []string{"/cache/tunn", "_daemon", "--relay", "tunn.sh"}
+		path := UnitPath(home, "tunn")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(RenderSystemd(prevSpec)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		spec := baseSpec(true)
+		var refreshed string
+		if _, err := InstallSystemd(home, spec, Options{
+			Run:         run.run,
+			RefreshOnly: true,
+			Refreshed:   func(p string) { refreshed = p },
+		}); err != nil {
+			t.Fatalf("InstallSystemd(RefreshOnly): %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := RenderSystemd(spec); string(got) != want {
+			t.Errorf("unit =\n%s\nwant\n%s", got, want)
+		}
+		if !strings.Contains(string(got), `Environment="TUNN_DIRECT_PORT=61641"`) {
+			t.Errorf("refreshed unit lost TUNN_DIRECT_PORT:\n%s", got)
+		}
+		if refreshed != path {
+			t.Errorf("refreshed = %q, want %q", refreshed, path)
+		}
+		if want := []string{"systemctl --user daemon-reload"}; !reflect.DeepEqual(run.calls, want) {
+			t.Errorf("calls = %v, want %v", run.calls, want)
+		}
+	})
+
+	t.Run("preserves_when_prev_installed_with_env_unchanged", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		run := &fakeRun{}
+		// Simulates `TUNN_DIRECT_PORT=61641 tunn connect` initial install, then
+		// self-upgrade refresh with no drift: unit stays byte-identical with zero verbs.
+		spec := baseSpec(true)
+		path := UnitPath(home, "tunn")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initial := RenderSystemd(spec)
+		if err := os.WriteFile(path, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		refreshed := false
+		if _, err := InstallSystemd(home, spec, Options{
+			Run:         run.run,
+			RefreshOnly: true,
+			Refreshed:   func(string) { refreshed = true },
+		}); err != nil {
+			t.Fatalf("InstallSystemd(RefreshOnly): %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != initial {
+			t.Errorf("unit changed:\ngot:\n%s\nwant:\n%s", got, initial)
+		}
+		if refreshed || len(run.calls) != 0 {
+			t.Errorf("unchanged unit triggered refresh=%v calls=%v", refreshed, run.calls)
+		}
+	})
+
+	t.Run("migrates_manual_execstart_direct_port_to_env", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		run := &fakeRun{}
+		// Simulates a unit manually edited to pass --direct-port in ExecStart
+		// without an Environment="TUNN_DIRECT_PORT=..." line.
+		prevSpec := baseSpec(false)
+		prevSpec.Argv = []string{"/cache/tunn", "_daemon", "--direct-port", "61641"}
+		path := UnitPath(home, "tunn")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(RenderSystemd(prevSpec)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		spec := baseSpec(true)
+		var refreshed string
+		if _, err := InstallSystemd(home, spec, Options{
+			Run:         run.run,
+			RefreshOnly: true,
+			Refreshed:   func(p string) { refreshed = p },
+		}); err != nil {
+			t.Fatalf("InstallSystemd(RefreshOnly): %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := RenderSystemd(spec); string(got) != want {
+			t.Errorf("unit =\n%s\nwant\n%s", got, want)
+		}
+		if !strings.Contains(string(got), `Environment="TUNN_DIRECT_PORT=61641"`) {
+			t.Errorf("migrated unit missing TUNN_DIRECT_PORT:\n%s", got)
+		}
+		if strings.Contains(string(got), "--direct-port") {
+			t.Errorf("migrated unit still contains --direct-port:\n%s", got)
+		}
+		if refreshed != path {
+			t.Errorf("refreshed = %q, want %q", refreshed, path)
+		}
+		if want := []string{"systemctl --user daemon-reload"}; !reflect.DeepEqual(run.calls, want) {
+			t.Errorf("calls = %v, want %v", run.calls, want)
+		}
+	})
+
+	t.Run("omits_external_direct_port_and_skips_rewrite_when_unchanged", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		run := &fakeRun{}
+		// Simulates a host where TUNN_DIRECT_PORT is injected externally via
+		// /etc/environment.d/ or a systemd drop-in: on-disk unit has neither
+		// TUNN_DIRECT_PORT= nor --direct-port.
+		initial := RenderSystemd(baseSpec(false))
+		path := UnitPath(home, "tunn")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		spec := baseSpec(true)
+		refreshed := false
+		if _, err := InstallSystemd(home, spec, Options{
+			Run:         run.run,
+			RefreshOnly: true,
+			Refreshed:   func(string) { refreshed = true },
+		}); err != nil {
+			t.Fatalf("InstallSystemd(RefreshOnly): %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != initial {
+			t.Errorf("unit was unexpectedly modified:\ngot:\n%s\nwant:\n%s", got, initial)
+		}
+		if strings.Contains(string(got), "TUNN_DIRECT_PORT") {
+			t.Errorf("external TUNN_DIRECT_PORT must not be baked into unit:\n%s", got)
+		}
+		if refreshed || len(run.calls) != 0 {
+			t.Errorf("unchanged unit triggered refresh=%v calls=%v", refreshed, run.calls)
+		}
+		// Caller's spec.Env map must not be mutated.
+		if gotPort := spec.Env["TUNN_DIRECT_PORT"]; gotPort != "61641" {
+			t.Errorf("caller spec.Env[TUNN_DIRECT_PORT] mutated to %q, want 61641", gotPort)
+		}
+	})
+
+	t.Run("omits_external_direct_port_when_rewriting_stale_unit", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		run := &fakeRun{}
+		// External TUNN_DIRECT_PORT with a stale unit (legacy --relay flag):
+		// refresh rewrites the unit to clean argv without injecting TUNN_DIRECT_PORT.
+		prevSpec := baseSpec(false)
+		prevSpec.Argv = []string{"/cache/tunn", "_daemon", "--relay", "tunn.sh"}
+		path := UnitPath(home, "tunn")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(RenderSystemd(prevSpec)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		spec := baseSpec(true)
+		var refreshed string
+		if _, err := InstallSystemd(home, spec, Options{
+			Run:         run.run,
+			RefreshOnly: true,
+			Refreshed:   func(p string) { refreshed = p },
+		}); err != nil {
+			t.Fatalf("InstallSystemd(RefreshOnly): %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := RenderSystemd(baseSpec(false)); string(got) != want {
+			t.Errorf("unit =\n%s\nwant\n%s", got, want)
+		}
+		if strings.Contains(string(got), "TUNN_DIRECT_PORT") {
+			t.Errorf("external TUNN_DIRECT_PORT must not be baked into rewritten unit:\n%s", got)
+		}
+		if refreshed != path {
+			t.Errorf("refreshed = %q, want %q", refreshed, path)
+		}
+		if want := []string{"systemctl --user daemon-reload"}; !reflect.DeepEqual(run.calls, want) {
+			t.Errorf("calls = %v, want %v", run.calls, want)
+		}
+		if gotPort := spec.Env["TUNN_DIRECT_PORT"]; gotPort != "61641" {
+			t.Errorf("caller spec.Env[TUNN_DIRECT_PORT] mutated to %q, want 61641", gotPort)
+		}
+	})
+}

@@ -100,6 +100,13 @@ func InstallSystemd(home string, spec Spec, opt Options) (string, error) {
 // systemd user manager so the rewritten ExecStart is what a later (re)start
 // uses. It never enables, starts or restarts the service, and with no unit on
 // disk it writes nothing.
+//
+// When TUNN_DIRECT_PORT is injected externally (for example via
+// /etc/environment.d/ or a systemd drop-in), the existing unit file contains
+// neither TUNN_DIRECT_PORT= nor --direct-port; refreshSystemd omits
+// TUNN_DIRECT_PORT from the rendered unit so self-upgrade does not bake an
+// externally managed port into the unit file, while preserving it for units
+// that already declare TUNN_DIRECT_PORT= or --direct-port.
 func refreshSystemd(path string, spec Spec, opt Options) (string, error) {
 	prev, err := os.ReadFile(path)
 	if err != nil {
@@ -107,6 +114,18 @@ func refreshSystemd(path string, spec Spec, opt Options) (string, error) {
 			return path, nil
 		}
 		return "", err
+	}
+	if _, hasDirectPort := spec.Env["TUNN_DIRECT_PORT"]; hasDirectPort {
+		prevText := string(prev)
+		if !strings.Contains(prevText, "TUNN_DIRECT_PORT=") && !strings.Contains(prevText, "--direct-port") {
+			env := make(map[string]string, len(spec.Env)-1)
+			for k, v := range spec.Env {
+				if k != "TUNN_DIRECT_PORT" {
+					env[k] = v
+				}
+			}
+			spec.Env = env
+		}
 	}
 	want := RenderSystemd(spec)
 	if string(prev) == want {

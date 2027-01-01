@@ -1202,6 +1202,62 @@ func TestSelfUpgradeRefreshUnchangedSystemd(t *testing.T) {
 	}
 }
 
+// Prefs-backed node settings (Server, Shell, NoRelay, NoMDNS) are read from
+// prefs.json rather than unit argv, so editing them between install and
+// self-upgrade must keep the rendered systemd unit and launchd plist identical
+// (in particular, never triggering launchd's detached bootout/bootstrap/kickstart).
+func TestSelfUpgradeRefreshInvariantAcrossPrefsChanges(t *testing.T) {
+	for _, tc := range shellUnitCases {
+		t.Run(tc.goos, func(t *testing.T) {
+			h := newDaemonHarness(t, tc.goos)
+			var execCalled bool
+			installCfg := upgradeRefreshConfig(h, &execCalled)
+			installCfg.Server = "tunn.sh"
+			installCfg.Shell = "hc attach"
+			bin := filepath.Join(h.cache, "tunn")
+
+			var seed string
+			if tc.goos == "linux" {
+				seed = usersvc.RenderSystemd(daemonSpec(installCfg, bin))
+			} else {
+				seed = usersvc.RenderLaunchd(daemonSpec(installCfg, bin))
+			}
+			if err := os.MkdirAll(filepath.Dir(tc.path(h)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(tc.path(h), []byte(seed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			upgradeCfg := installCfg
+			upgradeCfg.Server = "relay.example:2222"
+			upgradeCfg.Shell = "rex attach"
+			upgradeCfg.NoRelay = true
+			upgradeCfg.NoMDNS = true
+
+			if err := selfUpgrade(upgradeCfg, "bbbb"); err != nil {
+				t.Fatalf("selfUpgrade: %v", err)
+			}
+			if !execCalled {
+				t.Fatal("execSelf was not called")
+			}
+			if len(h.calls) != 0 {
+				t.Errorf("invariant unit must run no service verbs, got %v", h.calls)
+			}
+			if len(h.detached) != 0 {
+				t.Errorf("invariant unit must run no detached restart script, got %v", h.detached)
+			}
+			got, err := os.ReadFile(tc.path(h))
+			if err != nil {
+				t.Fatalf("read unit: %v", err)
+			}
+			if string(got) != seed {
+				t.Errorf("unit bytes changed after prefs edit:\ngot:\n%s\nwant:\n%s", got, seed)
+			}
+		})
+	}
+}
+
 // (b1) + (f) A systemd unit naming the old token is rewritten to match the
 // current spec, reloaded with daemon-reload only (never enable or restart),
 // and logged with the old and new tokens.
