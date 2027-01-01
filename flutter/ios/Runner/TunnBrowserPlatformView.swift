@@ -96,6 +96,10 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     let rawTabId = params["tabId"] as? String
     let stableTabId = (rawTabId?.isEmpty == false) ? rawTabId : nil
     let hideInputAccessoryView = (params["hideInputAccessoryView"] as? Bool) ?? false
+    let allowsBackForwardNavigationGestures =
+      BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(
+        params["allowsBackForwardNavigationGestures"]
+      )
     let parsedBackgroundColor = BrowserNavigationPolicy.parseBackgroundColorArgb(
       params["backgroundColor"]
     )
@@ -159,8 +163,9 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     webView.frame = containerView.bounds
     webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     containerView.addSubview(webView)
-    // Edge-swipe back/forward, as in every other iOS browser.
-    webView.allowsBackForwardNavigationGestures = true
+    // Edge-swipe back/forward, enabled by default for ordinary browser tabs
+    // and disabled for embedded views (such as Chat) via `creationParams`.
+    webView.allowsBackForwardNavigationGestures = allowsBackForwardNavigationGestures
     // Pull-to-refresh: dragging the page down reloads it, the standard iOS
     // gesture for reloading a dev server.
     let refreshControl = UIRefreshControl()

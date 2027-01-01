@@ -306,6 +306,20 @@ enum BrowserNavigationPolicy {
     return BrowserArgbColor(argb32: UInt32(value))
   }
 
+  /// Parses the optional `allowsBackForwardNavigationGestures` creation param
+  /// from Flutter's `StandardMessageCodec`, defaulting to `true` when omitted
+  /// or non-boolean (rejecting numeric `NSNumber`s like `0`/`1`, strings, and
+  /// `NSNull`).
+  static func parseAllowsBackForwardNavigationGestures(_ raw: Any?) -> Bool {
+    guard let raw = raw, !(raw is NSNull),
+      let num = raw as? NSNumber,
+      CFGetTypeID(num) == CFBooleanGetTypeID()
+    else {
+      return true
+    }
+    return num.boolValue
+  }
+
   /// Returns `true` iff a transient sibling transition cover should mask stale
   /// pixels on a reused WebView: ONLY when the view is `.reused`, its proxy is
   /// ready, a visible `backgroundColor` was provided, and `targetURL` is a

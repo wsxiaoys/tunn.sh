@@ -670,8 +670,143 @@ void main() {
         'proxyPort': 54321,
       });
       expect(params.containsKey('hideInputAccessoryView'), isFalse);
+      expect(
+        params.containsKey('allowsBackForwardNavigationGestures'),
+        isFalse,
+      );
       expect(params.containsKey('backgroundColor'), isFalse);
     });
+
+    testWidgets(
+      'UiKitView omits allowsBackForwardNavigationGestures by default and forwards false when disabled',
+      (tester) async {
+        final controller = NativeBrowserController();
+        addTearDown(controller.dispose);
+        messenger.setMockMethodCallHandler(
+          SystemChannels.platform_views,
+          (MethodCall call) async => null,
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            SystemChannels.platform_views,
+            null,
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              initialUrl: 'http://workstation-a.tunn:3000',
+              tabId: 'tab-browser',
+              isIOS: true,
+              isAndroid: false,
+            ),
+          ),
+        );
+
+        final defaultBrowserView = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(defaultBrowserView.allowsBackForwardNavigationGestures, isTrue);
+
+        final defaultUiKitView = tester.widget<UiKitView>(
+          find.byType(UiKitView),
+        );
+        final defaultParams = Map<String, Object?>.from(
+          defaultUiKitView.creationParams as Map<Object?, Object?>,
+        );
+        expect(defaultParams, <String, Object?>{
+          'proxyHost': '127.0.0.1',
+          'proxyPort': 54321,
+          'initialUrl': 'http://workstation-a.tunn:3000',
+          'tabId': 'tab-browser',
+        });
+        expect(
+          defaultParams.containsKey('allowsBackForwardNavigationGestures'),
+          isFalse,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              initialUrl: 'http://workstation-a.tunn:7318/?embed=1',
+              tabId: 'terminal-chat:node-1',
+              hideInputAccessoryView: true,
+              allowsBackForwardNavigationGestures: false,
+              isIOS: true,
+              isAndroid: false,
+            ),
+          ),
+        );
+
+        final disabledUiKitView = tester.widget<UiKitView>(
+          find.byType(UiKitView),
+        );
+        final disabledParams = Map<String, Object?>.from(
+          disabledUiKitView.creationParams as Map<Object?, Object?>,
+        );
+        expect(disabledParams, <String, Object?>{
+          'proxyHost': '127.0.0.1',
+          'proxyPort': 54321,
+          'initialUrl': 'http://workstation-a.tunn:7318/?embed=1',
+          'tabId': 'terminal-chat:node-1',
+          'hideInputAccessoryView': true,
+          'allowsBackForwardNavigationGestures': false,
+        });
+      },
+    );
+
+    testWidgets(
+      'AndroidView omits allowsBackForwardNavigationGestures even when disabled',
+      (tester) async {
+        final controller = NativeBrowserController();
+        addTearDown(controller.dispose);
+        messenger.setMockMethodCallHandler(
+          SystemChannels.platform_views,
+          (MethodCall call) async => null,
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            SystemChannels.platform_views,
+            null,
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              allowsBackForwardNavigationGestures: false,
+              isIOS: false,
+              isAndroid: true,
+            ),
+          ),
+        );
+
+        final androidView = tester.widget<AndroidView>(
+          find.byType(AndroidView),
+        );
+        final params = Map<String, Object?>.from(
+          androidView.creationParams as Map<Object?, Object?>,
+        );
+        expect(params, <String, Object?>{
+          'proxyHost': '127.0.0.1',
+          'proxyPort': 54321,
+        });
+        expect(
+          params.containsKey('allowsBackForwardNavigationGestures'),
+          isFalse,
+        );
+      },
+    );
 
     testWidgets(
       'forwards backgroundColor ARGB32 in creationParams on iOS and Android when provided and omits when null',

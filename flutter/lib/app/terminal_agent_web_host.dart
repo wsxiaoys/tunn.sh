@@ -526,6 +526,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
             tabId: _tabId,
             backgroundColor: backgroundColor,
             hideInputAccessoryView: true,
+            allowsBackForwardNavigationGestures: false,
           ),
           if (loadError != null)
             Positioned.fill(

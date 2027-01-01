@@ -614,6 +614,7 @@ class NativeBrowserView extends StatefulWidget {
     this.tabId,
     this.backgroundColor,
     this.hideInputAccessoryView = false,
+    this.allowsBackForwardNavigationGestures = true,
     this.isIOS,
     this.isAndroid,
   });
@@ -648,6 +649,14 @@ class NativeBrowserView extends StatefulWidget {
   /// `creationParams`. Omitted when `false` so standard browser tabs retain
   /// default WebKit form navigation controls.
   final bool hideInputAccessoryView;
+
+  /// Enables iOS `WKWebView` horizontal edge-swipe back/forward history
+  /// navigation when `true` (the default for ordinary browser tabs). When
+  /// `false`, forwards `'allowsBackForwardNavigationGestures': false` in
+  /// `UiKitView` `creationParams` so embedded views (such as Chat) do not
+  /// trigger WebView history navigation on horizontal edge-swipes. Omitted
+  /// when `true` and on Android.
+  final bool allowsBackForwardNavigationGestures;
 
   /// Test-only overrides of the host platform checks; null means "ask [Platform]".
   final bool? isIOS;
@@ -706,6 +715,8 @@ class _NativeBrowserViewState extends State<NativeBrowserView> {
           'backgroundColor': backgroundColor.toARGB32(),
         if (ios && widget.hideInputAccessoryView)
           'hideInputAccessoryView': true,
+        if (ios && !widget.allowsBackForwardNavigationGestures)
+          'allowsBackForwardNavigationGestures': false,
       };
       if (ios) {
         return UiKitView(

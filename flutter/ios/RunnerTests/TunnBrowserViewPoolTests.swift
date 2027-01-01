@@ -754,6 +754,202 @@ final class TunnBrowserViewPoolTests: XCTestCase {
     XCTAssertNil(recreatedManaged.inputAccessoryView)
   }
 
+  func testPlatformViewAppliesAllowsBackForwardNavigationGesturesOnFreshCreation() {
+    let messenger = FakePoolTestBinaryMessenger()
+
+    let defaultView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9601,
+      arguments: [
+        "proxyHost": "",
+        "proxyPort": 0,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { defaultView.markReleased() }
+    XCTAssertTrue(defaultView.webView.allowsBackForwardNavigationGestures)
+
+    // Pass NSNumber(value: false) to match FlutterStandardMessageCodec boolean bridging.
+    let disabledView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9602,
+      arguments: [
+        "proxyHost": "",
+        "proxyPort": 0,
+        "allowsBackForwardNavigationGestures": NSNumber(value: false),
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { disabledView.markReleased() }
+    XCTAssertFalse(disabledView.webView.allowsBackForwardNavigationGestures)
+
+    let explicitEnabledView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9603,
+      arguments: [
+        "proxyHost": "",
+        "proxyPort": 0,
+        "allowsBackForwardNavigationGestures": NSNumber(value: true),
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { explicitEnabledView.markReleased() }
+    XCTAssertTrue(explicitEnabledView.webView.allowsBackForwardNavigationGestures)
+
+    // Non-Bool values safely fall back to true (standard browser gestures enabled).
+    for (offset, invalidValue) in ([NSNumber(value: 0), "false", NSNull()] as [Any]).enumerated() {
+      let args: [String: Any] = [
+        "proxyHost": "",
+        "proxyPort": 0,
+        "allowsBackForwardNavigationGestures": invalidValue,
+      ]
+      let view = TunnBrowserPlatformView(
+        frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+        viewId: Int64(9604 + offset),
+        arguments: args,
+        messenger: messenger,
+        dataStore: .nonPersistent(),
+        externalUrlOpener: { _ in }
+      )
+      defer { view.markReleased() }
+      XCTAssertTrue(view.webView.allowsBackForwardNavigationGestures)
+    }
+  }
+
+  func testPlatformViewUpdatesAllowsBackForwardNavigationGesturesAcrossPoolReuseAndRecreation() {
+    let messenger = FakePoolTestBinaryMessenger()
+    let tabId = "t604-pooled-back-forward-gestures"
+    let deadTabId = "t604-dead-back-forward-gestures"
+
+    // 1. Reusing a parked default (true) view with allowsBackForwardNavigationGestures=false flips it to false.
+    let store = WKWebsiteDataStore.nonPersistent()
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = store
+    let pooledWebView = TunnManagedWKWebView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      configuration: config
+    )
+    pooledWebView.allowsBackForwardNavigationGestures = true
+    TunnBrowserViewPool.shared.park(
+      tabId: tabId,
+      webView: pooledWebView,
+      dataStore: store,
+      lastURL: "http://workstation-a.tunn:7318/?embed=1#/pane/pane-1"
+    )
+
+    let reusedDisabled = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9611,
+      arguments: [
+        "tabId": tabId,
+        "proxyHost": "",
+        "proxyPort": 0,
+        "allowsBackForwardNavigationGestures": false,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    XCTAssertTrue(reusedDisabled.webView === pooledWebView)
+    XCTAssertFalse(pooledWebView.allowsBackForwardNavigationGestures)
+
+    // 2. Active handoff/reuse with allowsBackForwardNavigationGestures omitted resets it back to true.
+    let reusedDefault = withExtendedLifetime(reusedDisabled) {
+      TunnBrowserPlatformView(
+        frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+        viewId: 9612,
+        arguments: [
+          "tabId": tabId,
+          "proxyHost": "",
+          "proxyPort": 0,
+        ],
+        messenger: messenger,
+        dataStore: .nonPersistent(),
+        externalUrlOpener: { _ in }
+      )
+    }
+    XCTAssertTrue(reusedDefault.webView === pooledWebView)
+    XCTAssertTrue(pooledWebView.allowsBackForwardNavigationGestures)
+
+    // 3. Active handoff/reuse toggles false -> explicit true via NSNumber(value:).
+    let reusedDisabledAgain = withExtendedLifetime(reusedDefault) {
+      TunnBrowserPlatformView(
+        frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+        viewId: 9613,
+        arguments: [
+          "tabId": tabId,
+          "proxyHost": "",
+          "proxyPort": 0,
+          "allowsBackForwardNavigationGestures": NSNumber(value: false),
+        ],
+        messenger: messenger,
+        dataStore: .nonPersistent(),
+        externalUrlOpener: { _ in }
+      )
+    }
+    XCTAssertTrue(reusedDisabledAgain.webView === pooledWebView)
+    XCTAssertFalse(pooledWebView.allowsBackForwardNavigationGestures)
+
+    let reusedExplicitTrue = withExtendedLifetime(reusedDisabledAgain) {
+      TunnBrowserPlatformView(
+        frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+        viewId: 9614,
+        arguments: [
+          "tabId": tabId,
+          "proxyHost": "",
+          "proxyPort": 0,
+          "allowsBackForwardNavigationGestures": NSNumber(value: true),
+        ],
+        messenger: messenger,
+        dataStore: .nonPersistent(),
+        externalUrlOpener: { _ in }
+      )
+    }
+    XCTAssertTrue(reusedExplicitTrue.webView === pooledWebView)
+    XCTAssertTrue(pooledWebView.allowsBackForwardNavigationGestures)
+    reusedExplicitTrue.markReleased()
+
+    // 4. Dead parked view (.recreateFromDead) applies allowsBackForwardNavigationGestures=false to the new view.
+    let deadStore = WKWebsiteDataStore.nonPersistent()
+    let deadConfig = WKWebViewConfiguration()
+    deadConfig.websiteDataStore = deadStore
+    let deadWebView = TunnManagedWKWebView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      configuration: deadConfig
+    )
+    TunnBrowserViewPool.shared.park(
+      tabId: deadTabId,
+      webView: deadWebView,
+      dataStore: deadStore,
+      lastURL: "http://workstation-a.tunn:7318/?embed=1#/pane/pane-1"
+    )
+    deadWebView.navigationDelegate?.webViewWebContentProcessDidTerminate?(deadWebView)
+
+    let recreated = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9615,
+      arguments: [
+        "tabId": deadTabId,
+        "proxyHost": "",
+        "proxyPort": 0,
+        "allowsBackForwardNavigationGestures": false,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { recreated.markReleased() }
+
+    XCTAssertFalse(recreated.webView === deadWebView)
+    XCTAssertFalse(recreated.webView.allowsBackForwardNavigationGestures)
+  }
+
   func testPlatformViewFragmentTransitionCoverUsesSiblingInContainerAndCleansUpOnHandoff() {
     let messenger = FakePoolTestBinaryMessenger()
     let paneAUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"
