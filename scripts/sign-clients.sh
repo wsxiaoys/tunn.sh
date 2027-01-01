@@ -20,8 +20,9 @@
 #
 #   scripts/sign-clients.sh --help
 #
-# The binaries are signed in place (default: dist/tunn-darwin-arm64), and
-# dist/SHA256SUMS is refreshed to match.
+# The binaries are signed in place (default: dist/tunn-darwin-arm64). Run this
+# before generating or signing dist/manifest.json (signing mutates the macOS
+# binary's bytes).
 #
 # Environment:
 #   CODESIGN_P12            path to a .p12 holding the "Developer ID Application"
@@ -51,8 +52,9 @@ Usage:
   CODESIGN_P12=... CODESIGN_P12_PASS_FILE=... scripts/sign-clients.sh [binary ...]
   scripts/sign-clients.sh --help
 
-With no binary arguments, dist/tunn-darwin-arm64 is signed in place and
-dist/SHA256SUMS is refreshed. Signing is ADDITIVE: when CODESIGN_P12 is unset
+With no binary arguments, dist/tunn-darwin-arm64 is signed in place. Run this
+before generating or signing dist/manifest.json (signing mutates the macOS
+binary's bytes). Signing is ADDITIVE: when CODESIGN_P12 is unset
 the script prints a notice and exits 0, so public/CI builds keep succeeding
 with the ad-hoc signature.
 
@@ -88,10 +90,6 @@ IDENTIFIER=${CODESIGN_IDENTIFIER:-sh.tunn.client}
 
 # CODESIGN_P12_PASS_FILE is canonical; CODESIGN_P12_PASS is a legacy alias.
 P12_PASS_FILE=${CODESIGN_P12_PASS_FILE:-${CODESIGN_P12_PASS:-}}
-
-# The binaries `make dist` writes, in its order — mirrored from the Makefile
-# so a refreshed SHA256SUMS keeps the same shape.
-DIST_FILES="tunn.sh-linux-amd64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe"
 
 if [ -z "${CODESIGN_P12:-}" ]; then
 	echo "sign-clients: CODESIGN_P12 is not set; leaving the macOS client ad-hoc signed."
@@ -233,28 +231,4 @@ if [ -n "${NOTARY_API_KEY_FILE:-}" ]; then
 	done
 	rm -rf "$ntmp"
 	trap - EXIT
-fi
-
-# --- refresh SHA256SUMS ------------------------------------------------------
-
-# Signing changes the darwin client's bytes, so dist/SHA256SUMS (which the image
-# ships) would otherwise pin the unsigned hash. Refreshed only when the whole
-# dist/ set is present, exactly as `make dist` writes it.
-if [ -f dist/SHA256SUMS ]; then
-	complete=1
-	for f in $DIST_FILES; do
-		[ -f "dist/$f" ] || complete=0
-	done
-	if [ "$complete" = 1 ]; then
-		if command -v sha256sum >/dev/null 2>&1; then
-			sum="sha256sum"
-		else
-			sum="shasum -a 256"
-		fi
-		# Unquoted $DIST_FILES on purpose: it is a whitespace-separated list.
-		( cd dist && $sum $DIST_FILES > SHA256SUMS )
-		echo "sign-clients: refreshed dist/SHA256SUMS"
-	else
-		echo "sign-clients: dist/SHA256SUMS left as-is (dist/ is incomplete)"
-	fi
 fi

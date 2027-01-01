@@ -59,8 +59,6 @@ DIST_CLIENT_SPECS := \
 DIST_SERVER_SPECS := \
 	linux:amd64:tunn.sh-linux-amd64:./cmd/tunn.sh
 
-DIST_FILES := tunn.sh-linux-amd64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe
-
 ## dist-clients: build the tunn clients into dist/ (linux/amd64 + linux/arm64 + darwin/arm64 + windows/amd64 + windows/arm64, static)
 .PHONY: dist-clients
 dist-clients: webui
@@ -92,10 +90,10 @@ dist: webui
 	done; \
 	for pid in $$pids; do wait "$$pid" || rc=1; done; \
 	exit $$rc
-	@cd $(DIST) && { if command -v sha256sum >/dev/null 2>&1; then sha256sum $(DIST_FILES) > SHA256SUMS; else shasum -a 256 $(DIST_FILES) > SHA256SUMS; fi; }
+	$(GO) run ./internal/selfupdate/cmd/signmanifest --unsigned --dir $(DIST) --out $(DIST)/manifest.json
 	@ls -lh $(DIST)
 
-## sign-clients: Developer ID-sign the macOS client in dist/ (no-op without CODESIGN_P12)
+## sign-clients: Developer ID-sign the macOS client in dist/ (no-op without CODESIGN_P12; run before generating or signing dist/manifest.json)
 .PHONY: sign-clients
 sign-clients:
 	scripts/sign-clients.sh $(SIGN_CLIENTS)

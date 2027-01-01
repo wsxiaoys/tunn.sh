@@ -662,6 +662,27 @@ func TestLoadClientSetAndSHA256SUMS(t *testing.T) {
 		}
 	})
 
+	t.Run("unsigned_manifest_json_only_mode", func(t *testing.T) {
+		t.Parallel()
+		linuxSum, darwinSum := strings.Repeat("a", 64), strings.Repeat("c", 64)
+		for name, manifest := range map[string]string{
+			"empty_sig":   `{"v":1,"release_ts":1767150000,"clients":{"linux/amd64":"` + linuxSum + `","darwin/arm64":"` + darwinSum + `"},"sig":""}`,
+			"omitted_sig": `{"v":1,"release_ts":1767150000,"clients":{"linux/amd64":"` + linuxSum + `","darwin/arm64":"` + darwinSum + `"}}`,
+		} {
+			dir := writeFakeClients(t, map[string][]byte{"manifest.json": []byte(manifest)})
+			cs, err := loadClientSet("", dir)
+			if err != nil {
+				t.Fatalf("%s: loadClientSet: %v", name, err)
+			}
+			if c, ok := cs.get("linux/amd64"); !ok || c.sum() != linuxSum {
+				t.Errorf("%s: linux/amd64 sum = %q, want %q", name, c.sum(), linuxSum)
+			}
+			if c, ok := cs.get("darwin/arm64"); !ok || c.sum() != darwinSum {
+				t.Errorf("%s: darwin/arm64 sum = %q, want %q", name, c.sum(), darwinSum)
+			}
+		}
+	})
+
 	t.Run("manifest_json_only_mode", func(t *testing.T) {
 		t.Parallel()
 		linuxSum, winSum := strings.Repeat("a", 64), strings.Repeat("b", 64)
