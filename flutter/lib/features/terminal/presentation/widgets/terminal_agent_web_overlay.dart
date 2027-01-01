@@ -6,8 +6,8 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart'
 /// `tunn-sh-chat` mobile embed WebView.
 ///
 /// Docked strictly below `TerminalHeader` so the header owns Back, tab swipe,
-/// live route/meta status, 1-tap Terminal/Chat toggle, Reload chat, and Files
-/// with zero floating chrome over the chat viewport.
+/// live route/meta status, 1-tap Terminal/Chat toggle (long-press to reload),
+/// and Files with zero floating chrome over the chat viewport.
 class TerminalAgentWebOverlay extends StatelessWidget {
   const TerminalAgentWebOverlay({
     required this.request,
