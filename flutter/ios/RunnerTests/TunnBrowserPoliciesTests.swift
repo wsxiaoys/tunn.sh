@@ -642,16 +642,19 @@ final class TunnBrowserPoliciesTests: XCTestCase {
   }
 
   func testReusedFragmentSwitchStateSuppressesStaleUrlsUntilTargetSettles() {
-    let paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark"
-    let paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark"
+    let paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark&tabs=1"
+    let paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark&tabs=1"
+    let paneNormalized = "http://workstation-a.tunn:7318/?embed=1#/pane/default?theme=dark"
 
     var state = BrowserReusedFragmentSwitchState()
     XCTAssertFalse(state.isPending)
     XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneA))
 
-    // Begin reused switch A -> B: suppress nil, empty, and stale same-document A.
-    state.beginSwitch(to: paneB)
+    // Begin reused switch A -> B: suppress nil, empty, and stale pre-switch A.
+    state.beginSwitch(from: paneA, to: paneB)
     XCTAssertTrue(state.isPending)
+    XCTAssertEqual(state.staleURL, paneA)
+    XCTAssertEqual(state.targetURL, paneB)
     XCTAssertTrue(state.shouldSuppressNavigationEmit(liveURL: nil))
     XCTAssertTrue(state.shouldSuppressNavigationEmit(liveURL: ""))
     XCTAssertTrue(state.shouldSuppressNavigationEmit(liveURL: paneA))
@@ -660,19 +663,34 @@ final class TunnBrowserPoliciesTests: XCTestCase {
     // Once target B settles, clear pending state and allow emit through.
     XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneB))
     XCTAssertFalse(state.isPending)
+    XCTAssertNil(state.staleURL)
     XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneA))
 
+    // SPA hash normalization/redirect (different fragment from stale A and target B)
+    // must NOT stay suppressed forever — clear pending state and emit immediately.
+    state.beginSwitch(from: paneA, to: paneB)
+    XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneNormalized))
+    XCTAssertFalse(state.isPending)
+
+    // Rapid A -> B -> A switch: once target updates back to A, liveURL == A matches
+    // targetURL and clears suppression immediately.
+    state.beginSwitch(from: paneA, to: paneB)
+    state.updateTarget(paneA)
+    XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneA))
+    XCTAssertFalse(state.isPending)
+
     // Navigating away to a different document clears pending state and allows emit.
-    state.beginSwitch(to: paneB)
+    state.beginSwitch(from: paneA, to: paneB)
     XCTAssertFalse(
       state.shouldSuppressNavigationEmit(liveURL: "http://workstation-a.tunn:7318/login")
     )
     XCTAssertFalse(state.isPending)
 
     // Explicit reset clears pending state immediately.
-    state.beginSwitch(to: paneB)
+    state.beginSwitch(from: paneA, to: paneB)
     state.reset()
     XCTAssertFalse(state.isPending)
+    XCTAssertNil(state.staleURL)
     XCTAssertFalse(state.shouldSuppressNavigationEmit(liveURL: paneA))
   }
 

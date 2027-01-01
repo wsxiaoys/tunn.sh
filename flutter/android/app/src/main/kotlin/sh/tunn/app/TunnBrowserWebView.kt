@@ -166,6 +166,50 @@ object TunnBrowserWebView {
         return action
     }
 
+    internal fun replaceFragmentInWebView(
+        targetUrl: String,
+        hash: String,
+        isCurrentGeneration: () -> Boolean,
+        clearPendingIfMatching: (String) -> Unit,
+        evaluateJavascript: (script: String, onResult: (String?) -> Unit) -> Unit,
+        liveUrlProvider: () -> String?,
+        loadUrlFallback: (String) -> Unit,
+        reusedInitCoordinator: TunnBrowserReusedInitCoordinator,
+        pushNavigationState: () -> Unit,
+    ) {
+        val script = buildReplaceFragmentScript(
+            targetUrl = targetUrl,
+            hash = hash,
+        )
+        try {
+            evaluateJavascript(script) { raw ->
+                if (!isCurrentGeneration()) {
+                    return@evaluateJavascript
+                }
+                clearPendingIfMatching(targetUrl)
+                if (raw?.trim() == "true") {
+                    val wasAwaitingReusedPush = reusedInitCoordinator.awaitingFragmentNavPush
+                    reusedInitCoordinator.onLoadIssued(targetUrl)
+                    val liveUrl = liveUrlProvider()
+                    if (TunnBrowserPolicies.isSameNormalizedUrl(liveUrl, targetUrl)) {
+                        if (reusedInitCoordinator.awaitingFragmentNavPush) {
+                            reusedInitCoordinator.onVisitedHistoryUpdated(liveUrl)
+                        } else if (!wasAwaitingReusedPush) {
+                            pushNavigationState()
+                        }
+                    }
+                } else {
+                    loadUrlFallback(targetUrl)
+                    reusedInitCoordinator.onLoadIssued(targetUrl)
+                }
+            }
+        } catch (_: Throwable) {
+            clearPendingIfMatching(targetUrl)
+            loadUrlFallback(targetUrl)
+            reusedInitCoordinator.onLoadIssued(targetUrl)
+        }
+    }
+
     internal fun handleInitialUrl(
         url: String?,
         parseUri: (String) -> Uri? = { runCatching { Uri.parse(it) }.getOrNull() },
@@ -932,6 +976,12 @@ private class TunnBrowserPlatformView(
         )
     }
 
+    override fun onHistoryNavigation() {
+        pendingFragmentTargetUrl = null
+        fragmentNavigationGeneration += 1
+        reusedInitCoordinator.reset()
+    }
+
     override fun requestReload() {
         if (disposed) return
         pendingFragmentTargetUrl = null
@@ -1081,38 +1131,27 @@ private class TunnBrowserPlatformView(
                         mainFrameLoadFailed = false
                         pendingFragmentTargetUrl = targetUrl
                         val generation = ++fragmentNavigationGeneration
-                        val script = TunnBrowserWebView.buildReplaceFragmentScript(
+                        TunnBrowserWebView.replaceFragmentInWebView(
                             targetUrl = targetUrl,
                             hash = hash,
-                        )
-                        try {
-                            webView.evaluateJavascript(script) { raw ->
-                                if (disposed || fragmentNavigationGeneration != generation) {
-                                    return@evaluateJavascript
-                                }
-                                if (pendingFragmentTargetUrl == targetUrl) {
+                            isCurrentGeneration = {
+                                !disposed && fragmentNavigationGeneration == generation
+                            },
+                            clearPendingIfMatching = { urlToClear ->
+                                if (pendingFragmentTargetUrl == urlToClear) {
                                     pendingFragmentTargetUrl = null
                                 }
-                                if (raw?.trim() == "true") {
-                                    val liveUrl = webView.url
-                                    if (TunnBrowserPolicies.isSameNormalizedUrl(liveUrl, targetUrl)) {
-                                        if (reusedInitCoordinator.awaitingFragmentNavPush) {
-                                            reusedInitCoordinator.onVisitedHistoryUpdated(liveUrl)
-                                        } else {
-                                            bridge.pushNavigationState()
-                                        }
-                                    }
-                                } else {
-                                    webView.loadUrl(targetUrl)
-                                }
-                            }
-                        } catch (_: Throwable) {
-                            if (pendingFragmentTargetUrl == targetUrl) {
-                                pendingFragmentTargetUrl = null
-                            }
-                            webView.loadUrl(targetUrl)
-                        }
-                        reusedInitCoordinator.onLoadIssued(targetUrl)
+                            },
+                            evaluateJavascript = { script, onResult ->
+                                webView.evaluateJavascript(script, onResult)
+                            },
+                            liveUrlProvider = { webView.url },
+                            loadUrlFallback = { fallbackUrl ->
+                                webView.loadUrl(fallbackUrl)
+                            },
+                            reusedInitCoordinator = reusedInitCoordinator,
+                            pushNavigationState = bridge::pushNavigationState,
+                        )
                     },
                     onLoadRequest = { requestUrl ->
                         mainFrameLoadFailed = false

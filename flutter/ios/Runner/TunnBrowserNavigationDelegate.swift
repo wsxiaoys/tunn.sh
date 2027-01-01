@@ -341,10 +341,11 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
 
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
     // A new navigation invalidates the previous page's favicon (and any probe
-    // still in flight for it).
+    // still in flight for it) as well as any in-flight JS fragment replacement.
     hasProvisionalNavigation = true
     mainFrameLoadFailed = false
     pendingFragmentTargetURL = nil
+    fragmentNavigationGeneration += 1
     navigationGeneration += 1
     emitFavicon(nil)
     emitNavigationState()
@@ -358,6 +359,7 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     hasProvisionalNavigation = false
     mainFrameLoadFailed = false
+    resetReusedFragmentSwitch()
     webView.scrollView.refreshControl?.endRefreshing()
     // A page that finished loading is no longer crash-looping, so the next
     // WebContent termination gets a fresh automatic reload.
@@ -388,7 +390,8 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
     if !BrowserNavigationHelpers.shouldIgnoreLoadError(error) {
       mainFrameLoadFailed = true
       pendingFragmentTargetURL = nil
-      reusedFragmentSwitch.reset()
+      resetReusedFragmentSwitch()
+      fragmentNavigationGeneration += 1
     }
     webView.scrollView.refreshControl?.endRefreshing()
     emitLoadError(
@@ -410,7 +413,7 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     hasProvisionalNavigation = false
     pendingFragmentTargetURL = nil
-    reusedFragmentSwitch.reset()
+    resetReusedFragmentSwitch()
     fragmentNavigationGeneration += 1
     guard isProxyReady,
       terminationReloadGuard.shouldReload(hasURL: webView.url != nil)

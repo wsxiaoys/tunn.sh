@@ -61,6 +61,8 @@ private final class RecordingWKWebView: WKWebView {
   var stubbedIsLoading = false
   var loadedRequests: [URLRequest] = []
   var reloadCallCount = 0
+  var goBackCallCount = 0
+  var goForwardCallCount = 0
 
   override var url: URL? {
     stubbedURL ?? super.url
@@ -79,6 +81,18 @@ private final class RecordingWKWebView: WKWebView {
   @discardableResult
   override func reload() -> WKNavigation? {
     reloadCallCount += 1
+    return nil
+  }
+
+  @discardableResult
+  override func goBack() -> WKNavigation? {
+    goBackCallCount += 1
+    return nil
+  }
+
+  @discardableResult
+  override func goForward() -> WKNavigation? {
+    goForwardCallCount += 1
     return nil
   }
 }
@@ -1005,8 +1019,11 @@ final class TunnBrowserViewPoolTests: XCTestCase {
     // 3. Simulate JS window.location.replace(hash) settling webView.url to Pane B.
     recordingWebView.stubbedURL = URL(string: paneBUrl)
     replacedCalls[0].completion(true)
-    await Task.yield()
-    try await Task.sleep(for: .milliseconds(20))
+    let settleClock = ContinuousClock()
+    let settleDeadline = settleClock.now.advanced(by: .seconds(5))
+    while navMessages().count < 1 && settleClock.now < settleDeadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
     XCTAssertFalse(view.reusedFragmentSwitch.isPending)
     XCTAssertNil(view.pendingFragmentTargetURL)
     XCTAssertEqual(navMessages().count, 1, "Target Pane B should be emitted once settled")
@@ -1085,5 +1102,267 @@ final class TunnBrowserViewPoolTests: XCTestCase {
     // Failure of the current Pane C JS replacement falls back cleanly to webView.load(URLRequest).
     replacedCalls[1].completion(false)
     XCTAssertEqual(recordingWebView.loadedRequests.map { $0.url?.absoluteString }, [paneCUrl])
+  }
+
+  func testReusedFragmentSwitchClearsOnSpaRedirectDidFinishGoBackGoForwardAndFallbackTimeout() async throws {
+    let paneAUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark&tabs=1"
+    let paneBUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark&tabs=1"
+    let paneRedirectedUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/default?theme=dark"
+
+    func pollUntil(_ condition: () -> Bool) async throws {
+      let clock = ContinuousClock()
+      let deadline = clock.now.advanced(by: .seconds(10))
+      while !condition() && clock.now < deadline {
+        try await Task.sleep(for: .milliseconds(15))
+      }
+    }
+
+    func makeReusedView(
+      tabId: String,
+      viewId: Int64,
+      backgroundColor: NSNumber? = nil
+    ) -> (
+      view: TunnBrowserPlatformView,
+      webView: RecordingWKWebView,
+      messenger: FakePoolTestBinaryMessenger,
+      replacedCalls: () -> [(targetURL: String, hash: String, completion: (Bool) -> Void)]
+    ) {
+      let messenger = FakePoolTestBinaryMessenger()
+      let store = WKWebsiteDataStore.nonPersistent()
+      let config = WKWebViewConfiguration()
+      config.websiteDataStore = store
+      let recordingWebView = RecordingWKWebView(
+        frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+        configuration: config
+      )
+      recordingWebView.stubbedURL = URL(string: paneAUrl)
+      TunnBrowserViewPool.shared.park(
+        tabId: tabId,
+        webView: recordingWebView,
+        dataStore: store,
+        lastURL: paneAUrl
+      )
+      var calls: [(targetURL: String, hash: String, completion: (Bool) -> Void)] = []
+      var args: [String: Any] = [
+        "tabId": tabId,
+        "proxyHost": "",
+        "proxyPort": 0,
+        "initialUrl": paneBUrl,
+      ]
+      if let backgroundColor = backgroundColor {
+        args["backgroundColor"] = backgroundColor
+      }
+      let view = TunnBrowserPlatformView(
+        frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+        viewId: viewId,
+        arguments: args,
+        messenger: messenger,
+        dataStore: .nonPersistent(),
+        externalUrlOpener: { _ in },
+        fragmentReplacer: { _, targetURL, hash, completion in
+          calls.append((targetURL: targetURL, hash: hash, completion: completion))
+        }
+      )
+      return (view, recordingWebView, messenger, { calls })
+    }
+
+    // 1. SPA normalizes/redirects hash from Pane B to #/pane/default -> clears suppression and emits!
+    do {
+      let (view, wv, messenger, calls) = makeReusedView(tabId: "t602-spa-redirect", viewId: 9630)
+      defer { view.markReleased() }
+      let navChannel = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onNavigationState.9630"
+      let navCount = { messenger.sentMessages.filter { $0.channel == navChannel }.count }
+
+      XCTAssertTrue(view.reusedFragmentSwitch.isPending)
+      XCTAssertTrue(view.hasPendingReusedFragmentSwitchFallback)
+      wv.stubbedURL = URL(string: paneRedirectedUrl)
+      calls()[0].completion(true)
+      try await pollUntil { navCount() >= 1 }
+
+      XCTAssertFalse(view.reusedFragmentSwitch.isPending)
+      XCTAssertFalse(view.hasPendingReusedFragmentSwitchFallback)
+      XCTAssertEqual(navCount(), 1)
+    }
+
+    // 2. didFinish clears reusedFragmentSwitch even if live URL is still Pane A.
+    do {
+      let (view, wv, messenger, _) = makeReusedView(tabId: "t602-did-finish", viewId: 9631)
+      defer { view.markReleased() }
+      let navChannel = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onNavigationState.9631"
+      let navCount = { messenger.sentMessages.filter { $0.channel == navChannel }.count }
+
+      XCTAssertTrue(view.reusedFragmentSwitch.isPending)
+      view.webView(wv, didFinish: nil)
+      try await pollUntil { navCount() >= 1 }
+
+      XCTAssertFalse(view.reusedFragmentSwitch.isPending)
+      XCTAssertFalse(view.hasPendingReusedFragmentSwitchFallback)
+      XCTAssertEqual(navCount(), 1)
+    }
+
+    // 3. goBack() and goForward() clear reusedFragmentSwitch, pending target, and fallback timer.
+    do {
+      let (backView, backWv, _, _) = makeReusedView(tabId: "t602-go-back", viewId: 9632)
+      defer { backView.markReleased() }
+      XCTAssertTrue(backView.reusedFragmentSwitch.isPending)
+      backView.goBack()
+      XCTAssertFalse(backView.reusedFragmentSwitch.isPending)
+      XCTAssertFalse(backView.hasPendingReusedFragmentSwitchFallback)
+      XCTAssertNil(backView.pendingFragmentTargetURL)
+      XCTAssertEqual(backWv.goBackCallCount, 1)
+
+      let (fwdView, fwdWv, _, _) = makeReusedView(tabId: "t602-go-forward", viewId: 9633)
+      defer { fwdView.markReleased() }
+      XCTAssertTrue(fwdView.reusedFragmentSwitch.isPending)
+      fwdView.goForward()
+      XCTAssertFalse(fwdView.reusedFragmentSwitch.isPending)
+      XCTAssertFalse(fwdView.hasPendingReusedFragmentSwitchFallback)
+      XCTAssertNil(fwdView.pendingFragmentTargetURL)
+      XCTAssertEqual(fwdWv.goForwardCallCount, 1)
+    }
+
+    // 4. Bounded fallback timeout (no cover): if SPA reverts hash back to Pane A,
+    // suppression clears after the transition window and flushes navigation state.
+    do {
+      let (view, _, messenger, calls) = makeReusedView(tabId: "t602-no-cover-timeout", viewId: 9634)
+      defer { view.markReleased() }
+      let navChannel = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onNavigationState.9634"
+      let navCount = { messenger.sentMessages.filter { $0.channel == navChannel }.count }
+
+      XCTAssertNil(view.fragmentTransitionCoverView)
+      XCTAssertTrue(view.reusedFragmentSwitch.isPending)
+      XCTAssertTrue(view.hasPendingReusedFragmentSwitchFallback)
+
+      // JS ran but URL remained stale Pane A (e.g. SPA reverted hash).
+      calls()[0].completion(true)
+      XCTAssertTrue(view.reusedFragmentSwitch.isPending)
+
+      try await pollUntil {
+        !view.reusedFragmentSwitch.isPending
+          && !view.hasPendingReusedFragmentSwitchFallback
+          && navCount() >= 1
+      }
+      XCTAssertFalse(view.reusedFragmentSwitch.isPending)
+      XCTAssertFalse(view.hasPendingReusedFragmentSwitchFallback)
+      XCTAssertGreaterThanOrEqual(navCount(), 1)
+    }
+
+    // 5. Visible cover settlement flushes pending reusedFragmentSwitch if URL never left Pane A.
+    do {
+      let (view, _, messenger, _) = makeReusedView(
+        tabId: "t602-cover-settle",
+        viewId: 9635,
+        backgroundColor: NSNumber(value: Int64(0xFF1E1E2E))
+      )
+      defer { view.markReleased() }
+      let navChannel = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onNavigationState.9635"
+      let navCount = { messenger.sentMessages.filter { $0.channel == navChannel }.count }
+
+      XCTAssertNotNil(view.fragmentTransitionCoverView)
+      XCTAssertTrue(view.reusedFragmentSwitch.isPending)
+
+      try await pollUntil {
+        view.fragmentTransitionCoverView == nil
+          && !view.reusedFragmentSwitch.isPending
+          && navCount() >= 1
+      }
+      XCTAssertNil(view.fragmentTransitionCoverView)
+      XCTAssertFalse(view.reusedFragmentSwitch.isPending)
+      XCTAssertGreaterThanOrEqual(navCount(), 1)
+    }
+  }
+
+  func testStaleJsFragmentFailureAfterProvisionalNavFailureOrHistoryNavDoesNotFallbackLoad() throws {
+    let messenger = FakePoolTestBinaryMessenger()
+    let tabId = "t602-stale-js-generation-guards"
+    let paneAUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"
+    let paneBUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark"
+    let paneCUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-c?theme=dark"
+    let paneDUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-d?theme=dark"
+    let paneEUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-e?theme=dark"
+
+    let store = WKWebsiteDataStore.nonPersistent()
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = store
+    let recordingWebView = RecordingWKWebView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      configuration: config
+    )
+    recordingWebView.stubbedURL = URL(string: paneAUrl)
+    TunnBrowserViewPool.shared.park(
+      tabId: tabId,
+      webView: recordingWebView,
+      dataStore: store,
+      lastURL: paneAUrl
+    )
+
+    var replacedCalls: [(targetURL: String, hash: String, completion: (Bool) -> Void)] = []
+    let view = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9636,
+      arguments: [
+        "tabId": tabId,
+        "proxyHost": "",
+        "proxyPort": 0,
+        "initialUrl": paneBUrl,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in },
+      fragmentReplacer: { _, targetURL, hash, completion in
+        replacedCalls.append((targetURL: targetURL, hash: hash, completion: completion))
+      }
+    )
+    defer { view.markReleased() }
+
+    XCTAssertEqual(replacedCalls.count, 1)
+
+    // 1. didStartProvisionalNavigation invalidates in-flight JS fragment replacement.
+    view.webView(recordingWebView, didStartProvisionalNavigation: nil)
+    replacedCalls[0].completion(false)
+    XCTAssertTrue(
+      recordingWebView.loadedRequests.isEmpty,
+      "Stale JS failure after didStartProvisionalNavigation must not clobber active navigation"
+    )
+
+    // Finish provisional navigation so subsequent loadUrl classifies as .replaceFragment.
+    view.webView(recordingWebView, didFinish: nil)
+
+    // 2. Non-cancelled navigation failure invalidates in-flight JS fragment replacement.
+    try view.loadUrl(url: paneCUrl)
+    XCTAssertEqual(replacedCalls.count, 2)
+    view.webView(
+      recordingWebView,
+      didFailProvisionalNavigation: nil,
+      withError: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+    )
+    replacedCalls[1].completion(false)
+    XCTAssertTrue(
+      recordingWebView.loadedRequests.isEmpty,
+      "Stale JS failure after non-cancelled navigation failure must not fire fallback load"
+    )
+
+    // Recover error state via didFinish.
+    view.webView(recordingWebView, didFinish: nil)
+
+    // 3. goBack() invalidates in-flight JS fragment replacement.
+    try view.loadUrl(url: paneDUrl)
+    XCTAssertEqual(replacedCalls.count, 3)
+    view.goBack()
+    replacedCalls[2].completion(false)
+    XCTAssertTrue(
+      recordingWebView.loadedRequests.isEmpty,
+      "Stale JS failure after goBack() must not fire fallback load"
+    )
+
+    // 4. goForward() invalidates in-flight JS fragment replacement.
+    try view.loadUrl(url: paneEUrl)
+    XCTAssertEqual(replacedCalls.count, 4)
+    view.goForward()
+    replacedCalls[3].completion(false)
+    XCTAssertTrue(
+      recordingWebView.loadedRequests.isEmpty,
+      "Stale JS failure after goForward() must not fire fallback load"
+    )
   }
 }

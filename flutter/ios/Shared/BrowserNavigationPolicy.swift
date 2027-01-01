@@ -42,29 +42,38 @@ enum BrowserLoadUrlAction: Equatable {
 }
 
 /// Tracks an active `.reused` same-document `#` fragment switch on iOS so stale
-/// pre-switch navigation states (e.g. Pane A) are suppressed until the fragment
-/// target (Pane B) settles or the switch is superseded/cancelled.
+/// pre-switch navigation states (e.g. Pane A) are suppressed until the WebView
+/// leaves `staleURL` (settling onto `targetURL`, an SPA-normalized/redirected
+/// fragment, or another document) or the switch is superseded/cancelled/settled.
 ///
 /// Mirrors Android's `TunnBrowserReusedInitCoordinator` stale-navigation
 /// suppression guarantee.
 struct BrowserReusedFragmentSwitchState: Equatable {
+  private(set) var staleURL: String?
   private(set) var targetURL: String?
 
   var isPending: Bool { targetURL != nil }
 
-  mutating func beginSwitch(to targetURL: String) {
+  mutating func beginSwitch(from staleURL: String?, to targetURL: String) {
+    self.staleURL = (staleURL?.isEmpty == false) ? staleURL : nil
+    self.targetURL = targetURL
+  }
+
+  mutating func updateTarget(_ targetURL: String) {
+    guard isPending else { return }
     self.targetURL = targetURL
   }
 
   mutating func reset() {
+    staleURL = nil
     targetURL = nil
   }
 
   /// Returns `true` when emitting `liveURL` should be suppressed because the
-  /// WebView has not yet settled onto `targetURL` (it is either empty or still
-  /// on a pre-switch fragment of the same document). Clears `targetURL` and
-  /// returns `false` once `liveURL` matches `targetURL` or navigates to a
-  /// different document.
+  /// WebView is still empty or on the pre-switch `staleURL` (unless `targetURL`
+  /// itself now matches `liveURL`, e.g. rapid `A -> B -> A`). Any other
+  /// non-empty `liveURL` — including `targetURL`, an SPA-normalized/redirected
+  /// hash, or a different document — clears pending state and emits immediately.
   mutating func shouldSuppressNavigationEmit(liveURL: String?) -> Bool {
     guard let target = targetURL else {
       return false
@@ -73,13 +82,13 @@ struct BrowserReusedFragmentSwitchState: Equatable {
       return true
     }
     if BrowserNavigationPolicy.isSameNormalizedURL(live, target) {
-      targetURL = nil
+      reset()
       return false
     }
-    if BrowserNavigationPolicy.isSameDocumentBase(live, target) {
+    if let stale = staleURL, BrowserNavigationPolicy.isSameNormalizedURL(live, stale) {
       return true
     }
-    targetURL = nil
+    reset()
     return false
   }
 }

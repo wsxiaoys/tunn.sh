@@ -1179,4 +1179,196 @@ class TunnBrowserWebViewTest {
         assertTrue(script.contains("window.location.origin !== target.origin"))
         assertTrue(script.contains("\\\"quote'test"))
     }
+
+    @Test
+    fun replaceFragmentInWebViewDefersCoordinatorOnLoadIssuedUntilJsCompletesOrFallsBack() {
+        val paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark&tabs=1"
+        val paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark&tabs=1"
+        val paneBHash = "#/pane/pane-b?theme=dark&tabs=1"
+        val canvasArgb = 0xFF11111B.toInt()
+
+        // 1. isCoverVisible == false (no backgroundColor): onLoadIssued must NOT run
+        // synchronously before evaluateJavascript finishes (which would push stale Pane A).
+        run {
+            var liveUrl: String? = paneA
+            var pendingTarget: String? = paneB
+            val pushedUrls = mutableListOf<String?>()
+            val fallbackLoads = mutableListOf<String>()
+            var jsCallback: ((String?) -> Unit)? = null
+
+            val coordinator = TunnBrowserReusedInitCoordinator(
+                onShowCover = { error("no cover expected") },
+                onDismissCover = {},
+                onScheduleReveal = { error("no reveal expected") },
+                onScheduleImmediateNavPush = { error("immediate push must stay suppressed") },
+                onPushNavigationState = { pushedUrls.add(liveUrl) },
+            )
+            assertTrue(
+                coordinator.onReusedInit(
+                    currentUrl = paneA,
+                    allowedInitialUrl = paneB,
+                    hasValidProxy = true,
+                    backgroundColorArgb = null,
+                    onQueueFragmentLoad = {},
+                ),
+            )
+            assertFalse(coordinator.isCoverVisible)
+
+            TunnBrowserWebView.replaceFragmentInWebView(
+                targetUrl = paneB,
+                hash = paneBHash,
+                isCurrentGeneration = { true },
+                clearPendingIfMatching = { if (pendingTarget == it) pendingTarget = null },
+                evaluateJavascript = { _, cb -> jsCallback = cb },
+                liveUrlProvider = { liveUrl },
+                loadUrlFallback = { fallbackLoads.add(it) },
+                reusedInitCoordinator = coordinator,
+                pushNavigationState = { pushedUrls.add(liveUrl) },
+            )
+
+            // Before JS callback fires: still awaiting, stale Pane A was NOT pushed!
+            assertEquals(paneB, coordinator.pendingFragmentTargetUrl)
+            assertTrue(coordinator.awaitingFragmentNavPush)
+            assertTrue(pushedUrls.isEmpty())
+            assertTrue(fallbackLoads.isEmpty())
+
+            // Chromium runs window.location.replace(hash), updating liveUrl to Pane B, then invokes callback.
+            liveUrl = paneB
+            jsCallback!!.invoke("true")
+
+            assertNull(pendingTarget)
+            assertNull(coordinator.pendingFragmentTargetUrl)
+            assertFalse(coordinator.awaitingFragmentNavPush)
+            assertEquals(listOf<String?>(paneB), pushedUrls)
+            assertTrue(fallbackLoads.isEmpty())
+        }
+
+        // 2. isCoverVisible == true and JS returns "false": fallback loadUrl runs BEFORE onScheduleReveal.
+        run {
+            var pendingTarget: String? = paneB
+            val events = mutableListOf<String>()
+            var jsCallback: ((String?) -> Unit)? = null
+
+            val coordinator = TunnBrowserReusedInitCoordinator(
+                onShowCover = { events.add("showCover") },
+                onDismissCover = { events.add("dismissCover") },
+                onScheduleReveal = { events.add("scheduleReveal") },
+                onScheduleImmediateNavPush = {},
+                onPushNavigationState = { events.add("pushNavState") },
+            )
+            assertTrue(
+                coordinator.onReusedInit(
+                    currentUrl = paneA,
+                    allowedInitialUrl = paneB,
+                    hasValidProxy = true,
+                    backgroundColorArgb = canvasArgb,
+                    onQueueFragmentLoad = {},
+                ),
+            )
+            assertTrue(coordinator.isCoverVisible)
+
+            TunnBrowserWebView.replaceFragmentInWebView(
+                targetUrl = paneB,
+                hash = paneBHash,
+                isCurrentGeneration = { true },
+                clearPendingIfMatching = { if (pendingTarget == it) pendingTarget = null },
+                evaluateJavascript = { _, cb -> jsCallback = cb },
+                liveUrlProvider = { paneA },
+                loadUrlFallback = { events.add("fallbackLoad:$it") },
+                reusedInitCoordinator = coordinator,
+                pushNavigationState = { events.add("pushNavState") },
+            )
+
+            // Before JS completes: reveal has NOT been scheduled prematurely.
+            assertEquals(listOf("showCover"), events)
+            assertEquals(paneB, coordinator.pendingFragmentTargetUrl)
+
+            jsCallback!!.invoke("false")
+            assertNull(pendingTarget)
+            assertNull(coordinator.pendingFragmentTargetUrl)
+            assertEquals(
+                listOf("showCover", "fallbackLoad:$paneB", "scheduleReveal"),
+                events,
+            )
+        }
+
+        // 3. isCoverVisible == true and evaluateJavascript throws synchronously:
+        // fallback loadUrl runs BEFORE onScheduleReveal.
+        run {
+            var pendingTarget: String? = paneB
+            val events = mutableListOf<String>()
+
+            val coordinator = TunnBrowserReusedInitCoordinator(
+                onShowCover = { events.add("showCover") },
+                onDismissCover = { events.add("dismissCover") },
+                onScheduleReveal = { events.add("scheduleReveal") },
+                onScheduleImmediateNavPush = {},
+                onPushNavigationState = { events.add("pushNavState") },
+            )
+            assertTrue(
+                coordinator.onReusedInit(
+                    currentUrl = paneA,
+                    allowedInitialUrl = paneB,
+                    hasValidProxy = true,
+                    backgroundColorArgb = canvasArgb,
+                    onQueueFragmentLoad = {},
+                ),
+            )
+
+            TunnBrowserWebView.replaceFragmentInWebView(
+                targetUrl = paneB,
+                hash = paneBHash,
+                isCurrentGeneration = { true },
+                clearPendingIfMatching = { if (pendingTarget == it) pendingTarget = null },
+                evaluateJavascript = { _, _ -> throw IllegalStateException("WebView destroyed") },
+                liveUrlProvider = { paneA },
+                loadUrlFallback = { events.add("fallbackLoad:$it") },
+                reusedInitCoordinator = coordinator,
+                pushNavigationState = { events.add("pushNavState") },
+            )
+
+            assertNull(pendingTarget)
+            assertNull(coordinator.pendingFragmentTargetUrl)
+            assertEquals(
+                listOf("showCover", "fallbackLoad:$paneB", "scheduleReveal"),
+                events,
+            )
+        }
+
+        // 4. Stale JS callback after generation bump (e.g. goBack()/goForward()) is completely ignored.
+        run {
+            var generation = 1
+            val capturedGen = generation
+            var pendingTarget: String? = paneB
+            val fallbackLoads = mutableListOf<String>()
+            var jsCallback: ((String?) -> Unit)? = null
+
+            val coordinator = TunnBrowserReusedInitCoordinator(
+                onShowCover = {},
+                onDismissCover = {},
+                onScheduleReveal = { error("stale generation must not schedule reveal") },
+                onScheduleImmediateNavPush = {},
+                onPushNavigationState = { error("stale generation must not push nav") },
+            )
+
+            TunnBrowserWebView.replaceFragmentInWebView(
+                targetUrl = paneB,
+                hash = paneBHash,
+                isCurrentGeneration = { generation == capturedGen },
+                clearPendingIfMatching = { if (pendingTarget == it) pendingTarget = null },
+                evaluateJavascript = { _, cb -> jsCallback = cb },
+                liveUrlProvider = { paneA },
+                loadUrlFallback = { fallbackLoads.add(it) },
+                reusedInitCoordinator = coordinator,
+                pushNavigationState = { error("stale generation must not push nav") },
+            )
+
+            // Simulate goBack() bumping generation and clearing pending target.
+            generation += 1
+            pendingTarget = null
+            jsCallback!!.invoke("false")
+
+            assertTrue(fallbackLoads.isEmpty())
+        }
+    }
 }

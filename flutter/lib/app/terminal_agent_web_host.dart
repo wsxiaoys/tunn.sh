@@ -215,7 +215,6 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       _tabId = nextTabId;
       _initialUrlForMount = widget.request.url;
       _mountedInitialUrl = null;
-      _mountedInitialUrl = null;
       _viewMounted = false;
       _syncedInitialNavigation = false;
       _appliedProxyHost = null;
@@ -378,6 +377,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       if (_viewMounted) {
         _parkActivePoolView(widget.browserWorkspace);
       }
+      _mountedInitialUrl = null;
       _viewMounted = false;
       _syncedInitialNavigation = false;
       _appliedProxyHost = null;
