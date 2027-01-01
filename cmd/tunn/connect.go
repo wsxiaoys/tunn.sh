@@ -193,7 +193,6 @@ func runConnect(args []string, stderr io.Writer) int {
 			MDNSOverride:           !cfg.NoMDNS,
 			MDNSSet:                true,
 			DirectPortOverride:     cfg.DirectPort,
-			DirectPortSet:          true,
 			NoSSHIdentityOverride:  cfg.NoSSHIdentity,
 			NoSSHIdentitySet:       enrolling,
 			HasLocalDeviceOverride: cfg.HasLocalDevice,
@@ -253,7 +252,6 @@ func runConnect(args []string, stderr io.Writer) int {
 		cur.Node.Shell = cfg.Shell
 		cur.Node.PeerRelay = !cfg.NoRelay
 		cur.Node.MDNS = !cfg.NoMDNS
-		cur.Node.DirectPort = cfg.DirectPort
 		return nil
 	})
 	if err != nil {
@@ -449,8 +447,6 @@ func runDaemon(args []string, stderr io.Writer) int {
 			supCfg.PeerRelaySet = true
 		case "mdns":
 			supCfg.MDNSSet = true
-		case "direct-port":
-			supCfg.DirectPortSet = true
 		case "port":
 			supCfg.PanelPortSet = true
 		}

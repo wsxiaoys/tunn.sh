@@ -688,6 +688,13 @@ func TestConnectInstallPropagatesDirectPort(t *testing.T) {
 	if gotCfg.DirectPort != 31234 {
 		t.Fatalf("installDaemon cfg.DirectPort = %d, want 31234", gotCfg.DirectPort)
 	}
+	rawPrefs, err := os.ReadFile(prefs.Path(gotCfg.DataDir))
+	if err != nil {
+		t.Fatalf("read prefs.json: %v", err)
+	}
+	if strings.Contains(string(rawPrefs), "direct_port") {
+		t.Fatalf("connect persisted direct_port in prefs.json:\n%s", string(rawPrefs))
+	}
 }
 
 func TestConnectLocalSelfEnrollDeviceNode(t *testing.T) {

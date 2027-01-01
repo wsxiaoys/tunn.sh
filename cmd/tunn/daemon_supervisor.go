@@ -86,7 +86,6 @@ type daemonSupervisorConfig struct {
 	MDNSOverride           bool
 	MDNSSet                bool
 	DirectPortOverride     int
-	DirectPortSet          bool
 	NoSSHIdentityOverride  bool
 	NoSSHIdentitySet       bool
 	HasLocalDeviceOverride bool
@@ -802,7 +801,9 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool, nodeCtx context.
 	shell := p.Node.Shell
 	noRelay := !p.Node.PeerRelay
 	noMDNS := !p.Node.MDNS
-	directPort := p.Node.DirectPort
+	// direct_port is strictly a runtime deployment/firewall setting
+	// (--direct-port > TUNN_DIRECT_PORT > 0), never persisted in prefs.json.
+	directPort := d.cfg.DirectPortOverride
 
 	if applyOverrides && !d.prefsAuthoritative(p) {
 		if d.cfg.RelaySet || (strings.TrimSpace(p.Relay) == "" && strings.TrimSpace(d.cfg.RelayOverride) != "") {
@@ -816,9 +817,6 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool, nodeCtx context.
 		}
 		if d.cfg.MDNSSet {
 			noMDNS = !d.cfg.MDNSOverride
-		}
-		if d.cfg.DirectPortSet || (directPort == 0 && d.cfg.DirectPortOverride > 0) {
-			directPort = d.cfg.DirectPortOverride
 		}
 	}
 
@@ -1623,9 +1621,6 @@ func (d *daemonSupervisor) backfillLegacyNodePrefs() {
 		}
 		if d.cfg.MDNSSet {
 			p.Node.MDNS = d.cfg.MDNSOverride
-		}
-		if p.Node.DirectPort == 0 && d.cfg.DirectPortOverride > 0 {
-			p.Node.DirectPort = d.cfg.DirectPortOverride
 		}
 		return nil
 	})

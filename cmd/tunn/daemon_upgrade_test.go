@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -45,7 +46,6 @@ func TestUnifiedDaemonUpgradeTeardownBeforeExec(t *testing.T) {
 	p.Node.Shell = "zsh"
 	p.Node.PeerRelay = false
 	p.Node.MDNS = false
-	p.Node.DirectPort = 31234
 	p.Device.Enabled = true
 	p.Web.Enabled = true
 	p.Expose = []prefs.ExposeRule{
@@ -95,10 +95,11 @@ func TestUnifiedDaemonUpgradeTeardownBeforeExec(t *testing.T) {
 	triggerUpgrade := make(chan struct{})
 
 	supCfg := daemonSupervisorConfig{
-		Mode:              daemonModeUnified,
-		PanelPortOverride: panelPort,
-		PanelPortSet:      true,
-		LogPath:           customLog,
+		Mode:               daemonModeUnified,
+		DirectPortOverride: 31234,
+		PanelPortOverride:  panelPort,
+		PanelPortSet:       true,
+		LogPath:            customLog,
 		OnReady: func(string, string) {
 			select {
 			case readyCh <- struct{}{}:
@@ -461,5 +462,57 @@ func TestForegroundNodeModeDoesNotArmUpgradeCallback(t *testing.T) {
 	}
 	if cfg.OnUpgradeReady != nil {
 		t.Error("OnUpgradeReady must be nil in foreground node mode")
+	}
+}
+
+// TestUnifiedDaemonUpgradeStripsInheritedDirectPortWhenZero verifies that when
+// the daemon runs with DirectPortOverride == 0 (e.g. `--direct-port 0` clearing
+// an inherited TUNN_DIRECT_PORT env var), self-upgrade strips TUNN_DIRECT_PORT
+// from the ExecSelf environment.
+func TestUnifiedDaemonUpgradeStripsInheritedDirectPortWhenZero(t *testing.T) {
+	statusEnv(t)
+	withAppDeps(t)
+	t.Setenv("TUNN_DIRECT_PORT", "31234")
+
+	p := prefs.Default()
+	p.DaemonManaged = true
+	p.Node.Enabled = true
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	newBin := filepath.Join(env.CacheDir(), selfupdate.BinaryName())
+	var gotEnv []string
+	code := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
+		Mode:               daemonModeUnified,
+		DirectPortOverride: 0,
+		NoPanel:            true,
+		Deps: daemonDeps{
+			FetchRoomInfo: func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil },
+			RunNode: func(ctx context.Context, cfg node.Config) error {
+				if cfg.DirectPort != 0 {
+					t.Errorf("cfg.DirectPort = %d, want 0", cfg.DirectPort)
+				}
+				if err := cfg.OnUpgradeReady(newBin); err != nil {
+					return err
+				}
+				<-ctx.Done()
+				return nil
+			},
+			ReapChildren:   func(time.Duration) {},
+			RefreshInstall: func(node.Config, usersvc.Spec) {},
+			ExecSelf: func(_ string, _ []string, envv []string) error {
+				gotEnv = append([]string(nil), envv...)
+				return nil
+			},
+		},
+	}, io.Discard)
+	if code != 0 {
+		t.Fatalf("runUnifiedDaemon exit = %d, want 0", code)
+	}
+	for _, kv := range gotEnv {
+		if k, _, _ := strings.Cut(kv, "="); strings.EqualFold(k, "TUNN_DIRECT_PORT") {
+			t.Fatalf("ExecSelf env retained %q when DirectPortOverride=0", kv)
+		}
 	}
 }

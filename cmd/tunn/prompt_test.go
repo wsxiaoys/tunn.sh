@@ -381,11 +381,10 @@ func TestSetupModelPreservesSSH443AndWeb(t *testing.T) {
 			},
 		},
 		Node: prefs.NodePrefs{
-			Enabled:    true,
-			Shell:      "tmux",
-			PeerRelay:  false,
-			MDNS:       true,
-			DirectPort: 41641,
+			Enabled:   true,
+			Shell:     "tmux",
+			PeerRelay: false,
+			MDNS:      true,
 		},
 		Device: prefs.DevicePrefs{
 			Enabled: true,
