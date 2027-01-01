@@ -704,6 +704,227 @@ void main() {
         expect(alertCard(), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'done agent shows banner when Inbox is hidden, taps into Terminal with expectBlocked: false, suppresses watched tab, and yields to blocked',
+      (tester) async {
+        final themeController = ThemeController(
+          InMemoryThemePreferences(
+            const ThemePreferences(
+              themeMode: ThemeMode.system,
+              palette: AppPalette.tunn,
+              showInboxTab: false,
+            ),
+          ),
+        );
+        addTearDown(themeController.dispose);
+        await themeController.load();
+
+        final wsSession = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 'pane-done',
+                title: 'finish-build',
+                active: true,
+                status: AgentStatus(
+                  state: AgentState.done,
+                  since: '2026-12-06T09:02:00Z',
+                ),
+              ),
+              TerminalTab(
+                id: 'pane-2',
+                title: 'second-task',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
+        );
+        final bbSession = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'bb-1', title: 'shell', active: true),
+              TerminalTab(
+                id: 'bb-done',
+                title: 'release-check',
+                status: AgentStatus(
+                  state: AgentState.done,
+                  since: '2026-12-06T09:04:00Z',
+                ),
+              ),
+            ],
+          ),
+        );
+        final openCalls = <TerminalOpenCall>[];
+        final shell = await bootShell(
+          tester,
+          themeController: themeController,
+          sessions: {'workstation-a': wsSession, 'build-box': bbSession},
+          onTerminalOpenObserved: openCalls.add,
+        );
+
+        // Newly done agent shows banner on Room when Inbox is hidden.
+        shell.controller.applyWatchedRoom(
+          _buildRoom(
+            workstationAgents: [
+              _agent(
+                'pane-done',
+                'finish-build',
+                app: 'claude',
+                state: AgentState.done,
+                msg: 'Build finished cleanly',
+                since: '2026-12-06T09:02:00Z',
+              ),
+            ],
+          ),
+        );
+        await settleAppShell(tester);
+        expect(alertCard(), findsOneWidget);
+        expect(
+          find.descendant(
+            of: alertCard(),
+            matching: find.text('Build finished cleanly'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: alertCard(), matching: find.text('Done')),
+          findsOneWidget,
+        );
+
+        // Tapping the done banner opens Terminal with expectBlocked: false.
+        await tester.tap(alertCard());
+        await settleAppShell(tester, frames: 12);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(openCalls.single.initialTabId, 'pane-done');
+        expect(openCalls.single.expectBlocked, isFalse);
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(alertCard(), findsNothing);
+
+        // Watching workstation-a:pane-done suppresses a newer done alert for it.
+        shell.controller.applyWatchedRoom(
+          _buildRoom(
+            workstationAgents: [
+              _agent(
+                'pane-done',
+                'finish-build',
+                app: 'claude',
+                state: AgentState.done,
+                msg: 'Second pass done',
+                since: '2026-12-06T09:03:00Z',
+              ),
+            ],
+          ),
+        );
+        await settleAppShell(tester);
+        expect(alertCard(), findsNothing);
+
+        // A blocked alert and a done alert coexist with blocked > done priority:
+        // done arrives first, then blocked displaces it with +1 overflow, then
+        // blocked recovers and done promotes back.
+        shell.controller.applyWatchedRoom(
+          _buildRoom(
+            buildBoxAgents: [
+              _agent(
+                'bb-done',
+                'release-check',
+                app: 'codex',
+                state: AgentState.done,
+                msg: 'Release checks passed',
+                since: '2026-12-06T09:04:00Z',
+              ),
+            ],
+          ),
+        );
+        await settleAppShell(tester);
+        expect(alertCard(), findsOneWidget);
+        expect(
+          find.descendant(
+            of: alertCard(),
+            matching: find.text('Release checks passed'),
+          ),
+          findsOneWidget,
+        );
+
+        shell.controller.applyWatchedRoom(
+          _buildRoom(
+            workstationAgents: [
+              _agent(
+                'pane-2',
+                'second-task',
+                app: 'claude',
+                kind: AgentBlockedKind.permission,
+                msg: 'Approve deploy?',
+                since: '2026-12-06T09:05:00Z',
+              ),
+            ],
+            buildBoxAgents: [
+              _agent(
+                'bb-done',
+                'release-check',
+                app: 'codex',
+                state: AgentState.done,
+                msg: 'Release checks passed',
+                since: '2026-12-06T09:04:00Z',
+              ),
+            ],
+          ),
+        );
+        await settleAppShell(tester);
+        expect(
+          find.descendant(
+            of: alertCard(),
+            matching: find.text('Approve deploy?'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('+1'), findsOneWidget);
+
+        // Blocked recovers -> done promotes cleanly without overflow.
+        shell.controller.applyWatchedRoom(
+          _buildRoom(
+            workstationAgents: [
+              _agent(
+                'pane-2',
+                'second-task',
+                app: 'claude',
+                state: AgentState.working,
+                since: '2026-12-06T09:06:00Z',
+              ),
+            ],
+            buildBoxAgents: [
+              _agent(
+                'bb-done',
+                'release-check',
+                app: 'codex',
+                state: AgentState.done,
+                msg: 'Release checks passed',
+                since: '2026-12-06T09:04:00Z',
+              ),
+            ],
+          ),
+        );
+        await settleAppShell(tester);
+        expect(
+          find.descendant(
+            of: alertCard(),
+            matching: find.text('Release checks passed'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('+1'), findsNothing);
+
+        // Tapping promoted done banner switches across nodes with no blocked keypad.
+        await tester.tap(alertCard());
+        await settleAppShell(tester, frames: 12, step: const Duration(milliseconds: 25));
+        expect(shell.workspace.activeSession?.host.name, 'build-box');
+        expect(bbSession.selectedTabs, contains('bb-done'));
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(alertCard(), findsNothing);
+      },
+    );
   });
 
   group('auto-read guards, banner back-out, and multi-node jump cleanup', () {
