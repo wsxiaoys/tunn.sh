@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"tunn.sh/internal/ssh443"
@@ -352,4 +353,167 @@ func TestResolveTargetSSHDoesNotLeakRelayIdentitiesOnly(t *testing.T) {
 				got.IdentityAgent, resolved)
 		}
 	})
+}
+
+func TestFormatSSHIdentityArgsWindowsNamedPipeAndPaths(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		goos string
+		cfg  ssh443.SSHGConfig
+		want []string
+	}{
+		{
+			name: "windows double-backslash named pipe normalized to forward slashes",
+			goos: "windows",
+			cfg: ssh443.SSHGConfig{
+				IdentityAgentSet: true,
+				IdentityAgent:    `\\.\pipe\openssh-ssh-agent`,
+			},
+			want: []string{"-o", "IdentitiesOnly=no", "-o", "IdentityAgent=//./pipe/openssh-ssh-agent"},
+		},
+		{
+			name: "windows single-backslash named pipe from ssh -G restored and normalized",
+			goos: "windows",
+			cfg: ssh443.SSHGConfig{
+				IdentityAgentSet: true,
+				IdentityAgent:    `\.\pipe\openssh-ssh-agent`,
+			},
+			want: []string{"-o", "IdentitiesOnly=no", "-o", "IdentityAgent=//./pipe/openssh-ssh-agent"},
+		},
+		{
+			name: "windows single-backslash extended pipe prefix normalized",
+			goos: "windows",
+			cfg: ssh443.SSHGConfig{
+				IdentityAgentSet: true,
+				IdentityAgent:    `\?\pipe\custom-agent`,
+			},
+			want: []string{"-o", "IdentitiesOnly=no", "-o", "IdentityAgent=//?/pipe/custom-agent"},
+		},
+		{
+			name: "windows named pipe with spaces normalized before quoting",
+			goos: "windows",
+			cfg: ssh443.SSHGConfig{
+				IdentityAgentSet: true,
+				IdentityAgent:    `\\.\pipe\my custom agent`,
+			},
+			want: []string{"-o", "IdentitiesOnly=no", "-o", `IdentityAgent="//./pipe/my custom agent"`},
+		},
+		{
+			name: "windows single-slash forward pipe restored to double slash",
+			goos: "windows",
+			cfg: ssh443.SSHGConfig{
+				IdentityAgentSet: true,
+				IdentityAgent:    `/./pipe/custom-agent`,
+			},
+			want: []string{"-o", "IdentitiesOnly=no", "-o", "IdentityAgent=//./pipe/custom-agent"},
+		},
+		{
+			name: "windows AF_UNIX socket path with spaces normalized to forward slashes",
+			goos: "windows",
+			cfg: ssh443.SSHGConfig{
+				IdentityAgentSet: true,
+				IdentityAgent:    `C:\Users\Alice Smith\.ssh\agent.sock`,
+			},
+			want: []string{"-o", "IdentitiesOnly=no", "-o", `IdentityAgent="C:/Users/Alice Smith/.ssh/agent.sock"`},
+		},
+		{
+			name: "linux preserves literal backslash in POSIX socket path",
+			goos: "linux",
+			cfg: ssh443.SSHGConfig{
+				IdentityAgentSet: true,
+				IdentityAgent:    `/tmp/foo\bar.sock`,
+			},
+			want: []string{"-o", "IdentitiesOnly=no", "-o", `IdentityAgent=/tmp/foo\bar.sock`},
+		},
+		{
+			name: "linux preserves forward-slash POSIX path even under /./pipe/",
+			goos: "linux",
+			cfg: ssh443.SSHGConfig{
+				IdentityAgentSet: true,
+				IdentityAgent:    `/./pipe/custom`,
+			},
+			want: []string{"-o", "IdentitiesOnly=no", "-o", "IdentityAgent=/./pipe/custom"},
+		},
+		{
+			name: "explicit backslash named pipe still normalized on non-windows",
+			goos: "linux",
+			cfg: ssh443.SSHGConfig{
+				IdentityAgentSet: true,
+				IdentityAgent:    `\\.\pipe\openssh-ssh-agent`,
+			},
+			want: []string{"-o", "IdentitiesOnly=no", "-o", "IdentityAgent=//./pipe/openssh-ssh-agent"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatSSHIdentityArgsFor(tc.goos, tc.cfg)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("formatSSHIdentityArgsFor(%q) = %#v, want %#v", tc.goos, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveTargetSSHWindowsNamedPipeRoundTrip(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32-OpenSSH backslash unescaping test runs on Windows")
+	}
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("ssh binary not on PATH")
+	}
+
+	cases := []struct {
+		name       string
+		configLine string
+		wantAgent  string
+		wantCanon  string
+	}{
+		{
+			name:       "double_escaped_backslash_pipe",
+			configLine: `IdentityAgent \\\\.\pipe\openssh-ssh-agent`,
+			wantAgent:  "//./pipe/openssh-ssh-agent",
+			wantCanon:  `\\.\pipe\openssh-ssh-agent`,
+		},
+		{
+			name:       "standard_documented_backslash_pipe",
+			configLine: `IdentityAgent \\.\pipe\openssh-ssh-agent`,
+			wantAgent:  "//./pipe/openssh-ssh-agent",
+			wantCanon:  `\\.\pipe\openssh-ssh-agent`,
+		},
+		{
+			name:       "spaced_backslash_pipe",
+			configLine: `IdentityAgent "\\.\pipe\my custom agent"`,
+			wantAgent:  "//./pipe/my custom agent",
+			wantCanon:  `\\.\pipe\my custom agent`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "ssh_config")
+			content := "Host tunn.sh\n" +
+				"  IdentityAgent //./pipe/wrong-agent\n\n" +
+				"Host *.tunn\n" +
+				"  " + tc.configLine + "\n"
+			if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			resolved := ResolveTargetSSH(context.Background(), []string{"ssh", "-F", cfgPath}, "gpu.tunn")
+			out, err := RunSSHG(context.Background(), resolved, "tunn.sh")
+			if err != nil {
+				t.Fatalf("RunSSHG(%v, tunn.sh): %v", resolved, err)
+			}
+			got := ssh443.ParseSSHGOutput(string(out))
+			if !got.IdentityAgentSet || got.IdentityAgent != tc.wantAgent {
+				t.Fatalf("round-tripped IdentityAgent = (%q, %v), want (%q, true); resolved=%v",
+					got.IdentityAgent, got.IdentityAgentSet, tc.wantAgent, resolved)
+			}
+			canon, ok := ssh443.NormalizeWindowsNamedPipe(got.IdentityAgent)
+			if !ok || canon != tc.wantCanon {
+				t.Fatalf("NormalizeWindowsNamedPipe(%q) = (%q, %v), want (%q, true)",
+					got.IdentityAgent, canon, ok, tc.wantCanon)
+			}
+		})
+	}
 }

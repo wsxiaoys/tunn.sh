@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -90,6 +91,10 @@ func resolveTargetSSHWith(ctx context.Context, sshCmd []string, target string, r
 // directive was configured) is omitted so callers without custom `Host *.tunn`
 // identity settings keep a clean argv.
 func FormatSSHIdentityArgs(cfg ssh443.SSHGConfig) []string {
+	return formatSSHIdentityArgsFor(runtime.GOOS, cfg)
+}
+
+func formatSSHIdentityArgsFor(goos string, cfg ssh443.SSHGConfig) []string {
 	var args []string
 	if len(cfg.IdentityFiles) > 0 && !isDefaultOpenSSHIdentityFiles(cfg.IdentityFiles) {
 		seen := make(map[string]struct{}, len(cfg.IdentityFiles))
@@ -121,7 +126,7 @@ func FormatSSHIdentityArgs(cfg ssh443.SSHGConfig) []string {
 		args = append(args, "-o", "IdentitiesOnly=no")
 	}
 	if agent != "" {
-		args = append(args, "-o", "IdentityAgent="+quoteSSHOptionValue(agent))
+		args = append(args, "-o", "IdentityAgent="+formatIdentityAgentArg(goos, agent))
 	} else {
 		// Host *.tunn pinned IdentityFile/IdentitiesOnly without setting an
 		// explicit IdentityAgent. Pass IdentityAgent=SSH_AUTH_SOCK explicitly
@@ -132,6 +137,23 @@ func FormatSSHIdentityArgs(cfg ssh443.SSHGConfig) []string {
 		args = append(args, "-o", "IdentityAgent=SSH_AUTH_SOCK")
 	}
 	return args
+}
+
+// formatIdentityAgentArg normalizes Windows named pipe and Windows filesystem
+// agent paths to forward slashes before quoting for `-o IdentityAgent=...`.
+// Win32-OpenSSH unescapes backslashes in `-o` options, which otherwise turns
+// `\\.\pipe\...` into `\.\pipe\...` (ERROR_PATH_NOT_FOUND). On non-Windows
+// hosts, POSIX paths (including literal backslashes) are left untouched unless
+// they carry an explicit backslash Windows named-pipe prefix.
+func formatIdentityAgentArg(goos, agent string) string {
+	if goos == "windows" || strings.Contains(agent, `\`) {
+		if canon, ok := ssh443.NormalizeWindowsNamedPipe(agent); ok {
+			agent = strings.ReplaceAll(canon, `\`, "/")
+		} else if goos == "windows" {
+			agent = strings.ReplaceAll(agent, `\`, "/")
+		}
+	}
+	return quoteSSHOptionValue(agent)
 }
 
 func quoteSSHOptionValue(val string) string {

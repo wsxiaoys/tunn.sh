@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"strings"
 	"time"
 	"unsafe"
 
@@ -51,7 +50,10 @@ func dialWindowsNamedPipe(ctx context.Context, addr string) (io.ReadWriteCloser,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	pipePath := strings.ReplaceAll(addr, "/", `\`)
+	pipePath, ok := NormalizeWindowsNamedPipe(addr)
+	if !ok {
+		return nil, &os.PathError{Op: "open", Path: addr, Err: windows.ERROR_INVALID_NAME}
+	}
 	pathPtr, err := windows.UTF16PtrFromString(pipePath)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: pipePath, Err: err}
@@ -68,13 +70,18 @@ func dialWindowsNamedPipe(ctx context.Context, addr string) (io.ReadWriteCloser,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		// SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION caps server
+		// impersonation at level 1: Win32-OpenSSH openssh-ssh-agent can still
+		// inspect TokenUser SID (and third-party agents can query client PID),
+		// while untrusted/squatted pipe servers are blocked from accessing
+		// local objects under the caller's token (ERROR_BAD_IMPERSONATION_LEVEL).
 		h, err := windows.CreateFile(
 			pathPtr,
 			windows.GENERIC_READ|windows.GENERIC_WRITE,
 			0,
 			nil,
 			windows.OPEN_EXISTING,
-			windows.FILE_FLAG_OVERLAPPED,
+			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION,
 			0,
 		)
 		if err == nil {
@@ -115,8 +122,8 @@ func dialWindowsNamedPipe(ctx context.Context, addr string) (io.ReadWriteCloser,
 }
 
 func dialSSHAgent(ctx context.Context, addr string) (io.ReadWriteCloser, error) {
-	if isWindowsNamedPipe(addr) {
-		return dialWindowsNamedPipe(ctx, addr)
+	if pipePath, ok := NormalizeWindowsNamedPipe(addr); ok {
+		return dialWindowsNamedPipe(ctx, pipePath)
 	}
 	var d net.Dialer
 	return d.DialContext(ctx, "unix", addr)
