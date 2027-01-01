@@ -118,6 +118,8 @@ class TerminalPageDeps {
     this.backTooltip = 'Room',
     this.backTooltipListenable,
     this.agentWebViewBuilder,
+    this.coldChatStateTimeout = const Duration(seconds: 2),
+    this.coldChatConnectingDelay = const Duration(milliseconds: 180),
   });
 
   final ComposeDraftStore? draftStore;
@@ -169,4 +171,14 @@ class TerminalPageDeps {
   /// pre-loaded `Offstage` on chat-enabled tabs. When null,
   /// `TerminalAgentWebOverlay` renders a built-in fallback surface.
   final TerminalAgentWebViewBuilder? agentWebViewBuilder;
+
+  /// Bounded safety timeout for holding the Chat cover over `TerminalPane`
+  /// after SSH connects while waiting for the first live `tunn.ctrl:0`
+  /// `TermState` poll when `terminalChatMode == true`.
+  final Duration coldChatStateTimeout;
+
+  /// Brief grace delay before rendering the centered `Connecting to ...`
+  /// indicator on the cold-connect Chat cover so fast connects transition
+  /// straight from the solid themed canvas into Chat without a spinner blink.
+  final Duration coldChatConnectingDelay;
 }

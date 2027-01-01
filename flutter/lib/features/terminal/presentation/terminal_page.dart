@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/capture_repaint_boundary.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
@@ -147,6 +148,9 @@ class TerminalPage extends StatefulWidget {
   static const Key agentWebSwitchCanvasKey = Key(
     'terminal_agent_web_switch_canvas',
   );
+  static const Key agentWebColdConnectingKey = Key(
+    'terminal_agent_web_cold_connecting',
+  );
 
   static Key tuiCommentRemoveKeyFor(String id) =>
       Key('terminal_tui_comment_remove_$id');
@@ -219,6 +223,13 @@ class _TerminalPageState extends State<TerminalPage>
   bool _exitingForLastTabClosed = false;
   bool _agentWebActive = false;
   bool _holdingChatSwitchCanvas = false;
+  bool _lastTerminalChatMode = false;
+  Timer? _coldChatStateTimer;
+  TerminalSessionController? _coldChatStateTimerSession;
+  TerminalSessionController? _coldChatStateTimedOutSession;
+  Timer? _coldConnectingIndicatorTimer;
+  TerminalSessionController? _coldConnectingIndicatorSession;
+  bool _showColdConnectingIndicator = false;
   _MountedAgentWebSlot? _mountedAgentWebSlot;
   int _agentWebReloadToken = 0;
   bool _agentWebPreloadScheduled = false;
@@ -251,8 +262,10 @@ class _TerminalPageState extends State<TerminalPage>
       initialStore: widget.deps.draftStore,
     );
     unawaited(WakelockPlus.enable());
+    _lastTerminalChatMode = widget.themeController.terminalChatMode;
     _focusNode.addListener(_handleFocusNodeChanged);
     _composeController.addListener(_handleComposeControllerChanged);
+    widget.themeController.addListener(_handleThemeControllerChanged);
     widget.workspace.addListener(_handleWorkspaceChanged);
     widget.deps.blockedTargets?.addListener(_handleBlockedTargetsChanged);
     widget.deps.onRegisterCommentSender?.call(_sendViewerCommentsPrompt);
@@ -278,6 +291,10 @@ class _TerminalPageState extends State<TerminalPage>
         _holdingChatSwitchCanvas = false;
       } else if (initialTarget.holdCanvasForUnpolledSwitch) {
         _holdingChatSwitchCanvas = true;
+        _syncColdChatHoldTimers(
+          initialActive,
+          isColdHold: initialTarget.isColdInitialHold,
+        );
       }
     }
     _syncScreenshotSubscription();
@@ -313,6 +330,17 @@ class _TerminalPageState extends State<TerminalPage>
   @override
   void didUpdateWidget(covariant TerminalPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.themeController != widget.themeController) {
+      oldWidget.themeController.removeListener(_handleThemeControllerChanged);
+      widget.themeController.addListener(_handleThemeControllerChanged);
+      _lastTerminalChatMode = widget.themeController.terminalChatMode;
+      final active = widget.workspace.activeSession;
+      if (active != null && !active.lastTabClosed) {
+        _syncAgentWebForSession(active);
+      } else {
+        _cancelColdChatHoldTimers(resetTimeout: true);
+      }
+    }
     if (oldWidget.workspace != widget.workspace) {
       oldWidget.workspace.removeListener(_handleWorkspaceChanged);
       widget.workspace.addListener(_handleWorkspaceChanged);
@@ -364,9 +392,11 @@ class _TerminalPageState extends State<TerminalPage>
     unawaited(WakelockPlus.disable());
     _nextBlockedPillTimer?.cancel();
     _nextBlockedPillTimer = null;
+    _cancelColdChatHoldTimers(resetTimeout: true);
     _cancelPendingComposeEnter();
     _focusNode.removeListener(_handleFocusNodeChanged);
     _composeController.removeListener(_handleComposeControllerChanged);
+    widget.themeController.removeListener(_handleThemeControllerChanged);
     widget.workspace.removeListener(_handleWorkspaceChanged);
     widget.deps.blockedTargets?.removeListener(_handleBlockedTargetsChanged);
     _draftBinder.dispose();
@@ -484,6 +514,23 @@ class _TerminalPageState extends State<TerminalPage>
     return !blocked || _allowInputLineWhileBlocked;
   }
 
+  void _handleThemeControllerChanged() {
+    final chatMode = widget.themeController.terminalChatMode;
+    if (chatMode == _lastTerminalChatMode) {
+      return;
+    }
+    _lastTerminalChatMode = chatMode;
+    final active = widget.workspace.activeSession;
+    if (active == null || active.lastTabClosed) {
+      _cancelColdChatHoldTimers(resetTimeout: true);
+      return;
+    }
+    _syncAgentWebForSession(active);
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
   void _handleWorkspaceChanged() => _syncWorkspace();
 
   void _syncWorkspace({bool notifyComments = true}) {
@@ -491,6 +538,7 @@ class _TerminalPageState extends State<TerminalPage>
     if (active == null) {
       _cancelPendingComposeEnter();
       _exitingForLastTabClosed = false;
+      _cancelColdChatHoldTimers(resetTimeout: true);
       _clearAgentWebSlot();
       _allowInputLineWhileBlocked = false;
       _blockedScopeKey = null;
@@ -502,6 +550,7 @@ class _TerminalPageState extends State<TerminalPage>
       return;
     }
     if (active.lastTabClosed) {
+      _cancelColdChatHoldTimers(resetTimeout: true);
       _clearAgentWebSlot();
       if (!_exitingForLastTabClosed && mounted) {
         final route = ModalRoute.of(context);
@@ -672,7 +721,117 @@ class _TerminalPageState extends State<TerminalPage>
     chatPort: session.chatPort,
   );
 
+  bool _shouldHoldForColdInitialState(TerminalSessionController session) {
+    if (!widget.themeController.terminalChatMode ||
+        session.lastTabClosed ||
+        session.hasLiveState ||
+        session.isCtrlDegraded) {
+      return false;
+    }
+    final status = session.status;
+    if (status == TerminalConnectionStatus.connected) {
+      if (widget.deps.coldChatStateTimeout <= Duration.zero) {
+        return false;
+      }
+      return !identical(_coldChatStateTimedOutSession, session);
+    }
+    return status == TerminalConnectionStatus.idle ||
+        (status == TerminalConnectionStatus.connecting &&
+            !session.isReconnecting);
+  }
+
+  void _cancelColdChatHoldTimers({bool resetTimeout = false}) {
+    _coldChatStateTimer?.cancel();
+    _coldChatStateTimer = null;
+    _coldChatStateTimerSession = null;
+    if (resetTimeout) {
+      _coldChatStateTimedOutSession = null;
+    }
+    _coldConnectingIndicatorTimer?.cancel();
+    _coldConnectingIndicatorTimer = null;
+    _coldConnectingIndicatorSession = null;
+    _showColdConnectingIndicator = false;
+  }
+
+  void _syncColdChatHoldTimers(
+    TerminalSessionController? session, {
+    required bool isColdHold,
+  }) {
+    if (_coldChatStateTimedOutSession != null &&
+        (!identical(session, _coldChatStateTimedOutSession) ||
+            session == null ||
+            session.status != TerminalConnectionStatus.connected ||
+            session.hasLiveState ||
+            session.isCtrlDegraded ||
+            session.lastTabClosed ||
+            !widget.themeController.terminalChatMode)) {
+      _coldChatStateTimedOutSession = null;
+    }
+    if (session == null || !isColdHold) {
+      _cancelColdChatHoldTimers();
+      return;
+    }
+    if (!identical(_coldConnectingIndicatorSession, session)) {
+      _coldConnectingIndicatorTimer?.cancel();
+      _coldConnectingIndicatorTimer = null;
+      _coldConnectingIndicatorSession = session;
+      _showColdConnectingIndicator = false;
+    }
+    if (!_showColdConnectingIndicator &&
+        _coldConnectingIndicatorTimer == null) {
+      final delay = widget.deps.coldChatConnectingDelay;
+      if (delay <= Duration.zero) {
+        _showColdConnectingIndicator = true;
+      } else {
+        _coldConnectingIndicatorTimer = Timer(delay, () {
+          _coldConnectingIndicatorTimer = null;
+          if (!mounted ||
+              !identical(widget.workspace.activeSession, session) ||
+              !_shouldHoldForColdInitialState(session)) {
+            return;
+          }
+          setState(() {
+            _showColdConnectingIndicator = true;
+          });
+        });
+      }
+    }
+    if (session.status != TerminalConnectionStatus.connected) {
+      _coldChatStateTimer?.cancel();
+      _coldChatStateTimer = null;
+      _coldChatStateTimerSession = null;
+      return;
+    }
+    if (identical(_coldChatStateTimerSession, session) &&
+        _coldChatStateTimer != null) {
+      return;
+    }
+    _coldChatStateTimer?.cancel();
+    _coldChatStateTimerSession = session;
+    final timeout = widget.deps.coldChatStateTimeout;
+    _coldChatStateTimer = Timer(timeout, () {
+      _coldChatStateTimer = null;
+      _coldChatStateTimerSession = null;
+      if (!mounted || !identical(widget.workspace.activeSession, session)) {
+        return;
+      }
+      _coldChatStateTimedOutSession = session;
+      _coldConnectingIndicatorTimer?.cancel();
+      _coldConnectingIndicatorTimer = null;
+      _coldConnectingIndicatorSession = null;
+      _showColdConnectingIndicator = false;
+      _syncAgentWebForSession(session);
+      setState(() {});
+    });
+  }
+
   /// Resolves the effective target tab for Chat mode on [session].
+  ///
+  /// While [session] is still performing a cold initial connect (before the
+  /// first live `tunn.ctrl:0` `TermState` arrives) and `terminalChatMode`
+  /// is enabled, holds the below-header cover (`isColdInitialHold: true`) so
+  /// snapshot tabs (`chat: false`) and raw TUI frames never flash or pop the
+  /// soft keyboard before Chat availability is known.
   ///
   /// When [session.isSwitchingTab] targets a concrete (non-pending)
   /// `switchingTabId`, looks up that tab in `session.tabs` so frame 0 mounts
@@ -681,13 +840,19 @@ class _TerminalPageState extends State<TerminalPage>
   /// `terminalChatMode == true`, sets `holdCanvasForUnpolledSwitch = true` so
   /// the below-header slot holds cleanly on the solid themed canvas until
   /// `TermState` confirms whether the target tab has `chat: true` or `false`.
-  ({TerminalTab? tab, String? resolvedTabId, bool holdCanvasForUnpolledSwitch})
+  ({
+    TerminalTab? tab,
+    String? resolvedTabId,
+    bool holdCanvasForUnpolledSwitch,
+    bool isColdInitialHold,
+  })
   _resolveChatTarget(TerminalSessionController session) {
     if (session.lastTabClosed) {
       return (
         tab: null,
         resolvedTabId: null,
         holdCanvasForUnpolledSwitch: false,
+        isColdInitialHold: false,
       );
     }
     final switchingId = session.switchingTabId;
@@ -696,12 +861,24 @@ class _TerminalPageState extends State<TerminalPage>
         switchingId != null &&
         switchingId.isNotEmpty &&
         !TerminalSessionController.isPendingTabId(switchingId);
+    if (_shouldHoldForColdInitialState(session)) {
+      return (
+        tab: null,
+        resolvedTabId: hasConcreteSwitchTarget
+            ? switchingId
+            : session.activeTab?.id,
+        holdCanvasForUnpolledSwitch: true,
+        isColdInitialHold: true,
+      );
+    }
     if (hasConcreteSwitchTarget) {
       TerminalTab? found;
-      for (final tab in session.tabs) {
-        if (tab.id == switchingId) {
-          found = tab;
-          break;
+      if (!session.isUsingSnapshotTabs) {
+        for (final tab in session.tabs) {
+          if (tab.id == switchingId) {
+            found = tab;
+            break;
+          }
         }
       }
       if (found != null) {
@@ -710,12 +887,14 @@ class _TerminalPageState extends State<TerminalPage>
             tab: found,
             resolvedTabId: found.id,
             holdCanvasForUnpolledSwitch: false,
+            isColdInitialHold: false,
           );
         }
         return (
           tab: null,
           resolvedTabId: found.id,
           holdCanvasForUnpolledSwitch: false,
+          isColdInitialHold: false,
         );
       }
       final isDisconnected =
@@ -730,12 +909,14 @@ class _TerminalPageState extends State<TerminalPage>
           tab: null,
           resolvedTabId: switchingId,
           holdCanvasForUnpolledSwitch: true,
+          isColdInitialHold: false,
         );
       }
       return (
         tab: null,
         resolvedTabId: switchingId,
         holdCanvasForUnpolledSwitch: false,
+        isColdInitialHold: false,
       );
     }
 
@@ -746,12 +927,14 @@ class _TerminalPageState extends State<TerminalPage>
         tab: activeTab,
         resolvedTabId: activeTab.id,
         holdCanvasForUnpolledSwitch: false,
+        isColdInitialHold: false,
       );
     }
     return (
       tab: null,
       resolvedTabId: activeTab?.id,
       holdCanvasForUnpolledSwitch: false,
+      isColdInitialHold: false,
     );
   }
 
@@ -759,6 +942,7 @@ class _TerminalPageState extends State<TerminalPage>
     if (deactivate) {
       _agentWebActive = false;
       _holdingChatSwitchCanvas = false;
+      _cancelColdChatHoldTimers();
     }
     _mountedAgentWebSlot = null;
   }
@@ -809,6 +993,8 @@ class _TerminalPageState extends State<TerminalPage>
     final preferChat = widget.themeController.terminalChatMode;
     final slot = _mountedAgentWebSlot;
 
+    _syncColdChatHoldTimers(active, isColdHold: target.isColdInitialHold);
+
     if (target.holdCanvasForUnpolledSwitch) {
       _holdingChatSwitchCanvas = true;
       _agentWebActive = false;
@@ -837,9 +1023,13 @@ class _TerminalPageState extends State<TerminalPage>
         return;
       }
       _agentWebActive = false;
-      if (wasHoldingCanvas && mounted) {
+      if (wasHoldingCanvas && mounted && active.isConnected) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && !_agentWebActive && !_holdingChatSwitchCanvas) {
+          if (mounted &&
+              !_agentWebActive &&
+              !_holdingChatSwitchCanvas &&
+              identical(widget.workspace.activeSession, active) &&
+              active.isConnected) {
             _focusTerminalIfDirect();
           }
         });
@@ -894,9 +1084,13 @@ class _TerminalPageState extends State<TerminalPage>
     // user's persisted `terminalChatMode` preference.
     final wasActive = _agentWebActive || wasHoldingCanvas;
     _clearAgentWebSlot();
-    if (wasActive && mounted) {
+    if (wasActive && mounted && active.isConnected) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_agentWebActive && !_holdingChatSwitchCanvas) {
+        if (mounted &&
+            !_agentWebActive &&
+            !_holdingChatSwitchCanvas &&
+            identical(widget.workspace.activeSession, active) &&
+            active.isConnected) {
           _focusTerminalIfDirect();
         }
       });
@@ -1266,6 +1460,18 @@ class _TerminalPageState extends State<TerminalPage>
                 final showAgentWeb = _agentWebActive && slotEmbedUrl != null;
                 final showChatSwitchCanvas =
                     !showAgentWeb && chatTarget.holdCanvasForUnpolledSwitch;
+                final showColdConnectingIndicator =
+                    showChatSwitchCanvas &&
+                    chatTarget.isColdInitialHold &&
+                    _showColdConnectingIndicator;
+                final coldConnectingTargetName =
+                    (activeSession.switchingTabTitle?.trim().isNotEmpty ??
+                        false)
+                    ? activeSession.switchingTabTitle!.trim()
+                    : activeSession.title.trim();
+                final coldConnectingTitle = coldConnectingTargetName.isEmpty
+                    ? 'Connecting…'
+                    : 'Connecting to $coldConnectingTargetName…';
                 final coverTerminalPane = showAgentWeb || showChatSwitchCanvas;
                 final keepAgentWebMounted =
                     slot != null && slotEmbedUrl != null;
@@ -1492,7 +1698,17 @@ class _TerminalPageState extends State<TerminalPage>
                                     child: ColoredBox(
                                       key: TerminalPage.agentWebSwitchCanvasKey,
                                       color: palette.canvasFor(brightness),
-                                      child: const SizedBox.expand(),
+                                      child: showColdConnectingIndicator
+                                          ? TunnSurfaceOverlay(
+                                              key: TerminalPage
+                                                  .agentWebColdConnectingKey,
+                                              backgroundColor: palette
+                                                  .canvasFor(brightness),
+                                              loading: true,
+                                              framedIndicator: true,
+                                              title: coldConnectingTitle,
+                                            )
+                                          : const SizedBox.expand(),
                                     ),
                                   ),
                                 if (keepAgentWebMounted)

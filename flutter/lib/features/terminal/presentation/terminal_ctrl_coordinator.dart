@@ -191,6 +191,7 @@ class TerminalCtrlCoordinator {
   NodeStats? get nodeStats => _nodeStats;
   String get muxer => _muxer;
   int get chatPort => _chatPort;
+  bool get hasLiveState => _hasLiveState;
 
   bool get isUsingSnapshotTabs =>
       _muxer.isEmpty &&
@@ -734,6 +735,7 @@ class TerminalCtrlCoordinator {
     final previousTabs = tabs;
     if (!_hasLiveState) {
       _hasLiveState = true;
+      changed = true;
     }
     if (_ctrlDegraded) {
       _ctrlDegraded = false;

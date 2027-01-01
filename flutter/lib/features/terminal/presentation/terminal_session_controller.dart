@@ -368,6 +368,10 @@ class TerminalSessionController extends ChangeNotifier {
   /// empty for a plain shell / an unreachable node.
   String get muxer => _ctrl.muxer;
 
+  /// Whether at least one live `tunn.ctrl:0` [TermState] response has been
+  /// applied for the current connection.
+  bool get hasLiveState => _ctrl.hasLiveState;
+
   /// Whether the controller is currently exposing fallback tabs derived from
   /// the room's already-decrypted [RoomNode.agents] snapshot because live
   /// `tunn.ctrl:0` has not reported a multiplexer.
