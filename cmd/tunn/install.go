@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"tunn.sh/internal/clientsync"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
@@ -114,7 +115,7 @@ func runInstall(args []string, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "tunn.sh: warning: could not fetch agent skill: %v\n", err)
 			skillStatus = "skipped (unavailable)"
 		} else if room != "" {
-			if err := skill.InstallRoom(room); err != nil {
+			if err := skill.InstallRoom(room, clientsync.LocalNodeForRoom(env.StateDir(), room)); err != nil {
 				fmt.Fprintf(stderr, "tunn.sh: warning: could not install agent skill: %v\n", err)
 				skillStatus = "skipped (install failed)"
 			} else {

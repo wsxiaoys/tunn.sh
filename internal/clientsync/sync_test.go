@@ -358,7 +358,7 @@ func TestRunApplies(t *testing.T) {
 		}
 	}
 	skillFile := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
-	if b, err := os.ReadFile(skillFile); err != nil || string(b) != skill.Markdown("hazy-gecko-59") {
+	if b, err := os.ReadFile(skillFile); err != nil || string(b) != skill.Markdown("hazy-gecko-59", "") {
 		t.Errorf("skill = %q, %v; want locally rendered skill for hazy-gecko-59", b, err)
 	}
 	if st := readStamp(filepath.Join(dir, "sync.stamp")); st.failures != 0 {
@@ -725,4 +725,104 @@ func TestRunCleansStaleBackupsBeforeCooldown(t *testing.T) {
 	if _, err := os.Stat(staleBak); !os.IsNotExist(err) {
 		t.Errorf("stale backup %s was not cleaned up before cooldown early-return", staleBak)
 	}
+}
+
+func TestRunSkillDualRolePreservesLiveLocalNode(t *testing.T) {
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+
+	runSyncCase := func(t *testing.T, stateSetup func(t *testing.T, stateDir string), wantNode string) {
+		t.Helper()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("TUNN_SYNC", "")
+		dir := evalTempDir(t)
+		stateDir := filepath.Join(dir, "state")
+		if err := os.MkdirAll(stateDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if stateSetup != nil {
+			stateSetup(t, stateDir)
+		}
+		oldExec := execPath
+		t.Cleanup(func() { execPath = oldExec })
+		execPath = func() (string, error) { return filepath.Join(dir, "dev-tunn"), nil }
+		srv := startFakeSyncServer(t, func(cmd string, stdout, _ io.Writer) int {
+			if cmd == "sync "+platform {
+				_, _ = io.WriteString(stdout, `{"room":"hazy-gecko-59"}`)
+				return 0
+			}
+			return 9
+		})
+		if err := Run(context.Background(), Config{
+			Relay:     "tunn.sh",
+			CacheDir:  filepath.Join(dir, "cache"),
+			StateDir:  stateDir,
+			DataDir:   filepath.Join(dir, "data"),
+			dialRelay: srv.dialFn(t),
+		}); err != nil {
+			t.Fatalf("Run = %v", err)
+		}
+		skillFile := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
+		got, err := os.ReadFile(skillFile)
+		if err != nil {
+			t.Fatalf("read SKILL.md: %v", err)
+		}
+		want := skill.Markdown("hazy-gecko-59", wantNode)
+		if string(got) != want {
+			t.Errorf("SKILL.md mismatch for wantNode=%q", wantNode)
+		}
+	}
+
+	writeStatus := func(t *testing.T, stateDir string, holdLock bool, rawJSON string) {
+		t.Helper()
+		if holdLock {
+			g, err := flock.TryLock(filepath.Join(stateDir, "daemon.pid"), 0o644)
+			if err != nil {
+				t.Fatalf("lock daemon.pid: %v", err)
+			}
+			t.Cleanup(func() { _ = g.Release() })
+		} else {
+			if err := os.WriteFile(filepath.Join(stateDir, "daemon.pid"), []byte("4242\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, "daemon.json"), []byte(rawJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("pure_caller_writes_room_only_skill", func(t *testing.T) {
+		runSyncCase(t, nil, "")
+	})
+
+	t.Run("live_same_room_node_preserves_node_name", func(t *testing.T) {
+		runSyncCase(t, func(t *testing.T, stateDir string) {
+			writeStatus(t, stateDir, true, `{"state":"connected","room":"hazy-gecko-59","node":"workstation-a"}`)
+		}, "workstation-a")
+	})
+
+	t.Run("live_different_room_node_is_not_reused", func(t *testing.T) {
+		runSyncCase(t, func(t *testing.T, stateDir string) {
+			writeStatus(t, stateDir, true, `{"state":"connected","room":"sunny-otter-01","node":"workstation-a"}`)
+		}, "")
+	})
+
+	t.Run("stale_daemon_json_without_lock_writes_room_only_skill", func(t *testing.T) {
+		runSyncCase(t, func(t *testing.T, stateDir string) {
+			writeStatus(t, stateDir, false, `{"state":"connected","room":"hazy-gecko-59","node":"workstation-a"}`)
+		}, "")
+	})
+
+	t.Run("reconnecting_daemon_writes_room_only_skill", func(t *testing.T) {
+		runSyncCase(t, func(t *testing.T, stateDir string) {
+			writeStatus(t, stateDir, true, `{"state":"reconnecting","room":"hazy-gecko-59","node":"workstation-a"}`)
+		}, "")
+	})
+
+	t.Run("invalid_node_name_falls_back_to_room_only_skill", func(t *testing.T) {
+		runSyncCase(t, func(t *testing.T, stateDir string) {
+			writeStatus(t, stateDir, true, `{"state":"connected","room":"hazy-gecko-59","node":"Bad Node\nEvil"}`)
+		}, "")
+	})
 }

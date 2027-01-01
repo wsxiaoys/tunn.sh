@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"tunn.sh/internal/atomicfile"
+	"tunn.sh/internal/naming"
 )
 
 //go:embed SKILL.md
@@ -47,19 +48,46 @@ func ValidRoom(room string) bool {
 	return true
 }
 
-// Markdown returns the agent skill for a room.
-func Markdown(room string) string {
-	return strings.ReplaceAll(markdown, "{{room}}", room)
+// ValidNode reports whether node is a safe, well-formed tunn node name:
+// a non-empty single lowercase ASCII DNS label matching naming.ValidName.
+func ValidNode(node string) bool {
+	return naming.ValidName(node)
 }
 
-// InstallRoom validates room with ValidRoom and installs the locally embedded
-// SKILL.md rendered for that room. Clients use this so the server never supplies
+// Markdown returns the agent skill for a room. When node is non-empty, the
+// rendered frontmatter description and intro identify this machine as node
+// (<node>.tunn); when empty, the room-generic skill is returned.
+func Markdown(room, node string) string {
+	var descNode, intro string
+	if node != "" {
+		descNode = "\n  or this node (" + node + ", reachable as " + node + ".tunn)"
+		intro = "This machine is node `" + node + "` (`" + node + ".tunn`) in the tunn.sh\n" +
+			"room `" + room + "`. The other machines in the room are reachable over the\n" +
+			"same `ssh` you already have."
+	} else {
+		intro = "You are working with the machines in the tunn.sh room `" + room + "`. They are\n" +
+			"reachable over the same `ssh` you already have, whether or not the machine\n" +
+			"you run on is itself one of the room's nodes."
+	}
+	return strings.NewReplacer(
+		"{{room}}", room,
+		"{{desc_node}}", descNode,
+		"{{intro}}", intro,
+	).Replace(markdown)
+}
+
+// InstallRoom validates room with ValidRoom (and node with ValidNode when
+// non-empty) and installs the locally embedded SKILL.md rendered for that room
+// and optional local node name. Clients use this so the server never supplies
 // raw markdown to be written into the user's coding-agent skill directory.
-func InstallRoom(room string) error {
+func InstallRoom(room, node string) error {
 	if !ValidRoom(room) {
 		return fmt.Errorf("skill: invalid room ID %q", room)
 	}
-	return Install(Markdown(room))
+	if node != "" && !ValidNode(node) {
+		return fmt.Errorf("skill: invalid node name %q", node)
+	}
+	return Install(Markdown(room, node))
 }
 
 // Install writes the room's agent skill to the shared cross-agent location

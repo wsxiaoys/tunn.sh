@@ -374,10 +374,10 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 		})
 	}
 	// The agent skill is rendered locally from the embedded template using the
-	// validated room ID from the welcome, refreshed on every connect when
-	// enabled in prefs.
+	// validated room ID and node name from the welcome, refreshed on every
+	// connect when enabled in prefs.
 	if p, _ := prefs.Load(cfg.DataDir); p.Skill && w.Room != "" {
-		if err := installSkill(w.Room); err != nil {
+		if err := installSkill(w.Room, w.Name); err != nil {
 			fmt.Fprintf(cfg.Log, "tunn.sh: skill: %v\n", err)
 		}
 	}

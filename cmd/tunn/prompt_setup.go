@@ -303,7 +303,7 @@ func (m *setupModel) syncPreviewContent(resetScroll bool) {
 		if room == "" {
 			room = "<your-room>"
 		}
-		styled = styleMarkdown(skill.Markdown(room), innerW)
+		styled = styleMarkdown(skill.Markdown(room, ""), innerW)
 	}
 	styled = strings.TrimRight(styled, "\n")
 	lineCount := strings.Count(styled, "\n") + 1

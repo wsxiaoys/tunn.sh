@@ -45,7 +45,7 @@ func newSkillsTestFixture(t *testing.T) *skillsTestFixture {
 func TestSkillsSFTP(t *testing.T) {
 	t.Parallel()
 	f := newSkillsTestFixture(t)
-	want := skill.Markdown(f.room)
+	want := skill.Markdown(f.room, "")
 
 	for _, tc := range []struct {
 		name   string
@@ -237,7 +237,7 @@ func runLegacySCP(t *testing.T, c *gossh.Client, cmd string) (files map[string]s
 func TestSkillsLegacySCP(t *testing.T) {
 	t.Parallel()
 	f := newSkillsTestFixture(t)
-	want := skill.Markdown(f.room)
+	want := skill.Markdown(f.room, "")
 	c := dialSSHAs(t, f.addr, "skills", f.device)
 
 	for _, tc := range []struct {
@@ -329,7 +329,7 @@ func TestSCPReadAckBounded(t *testing.T) {
 func TestSkillsSFTPPipelinedOpenReadRace(t *testing.T) {
 	t.Parallel()
 	f := newSkillsTestFixture(t)
-	want := skill.Markdown(f.room)
+	want := skill.Markdown(f.room, "")
 
 	client := dialSSHAs(t, f.addr, "skills", f.device)
 	sess, err := client.NewSession()
