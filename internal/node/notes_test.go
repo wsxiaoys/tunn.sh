@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/skill"
 )
 
 func TestParseNotesDescription(t *testing.T) {
@@ -197,8 +198,8 @@ func TestWatchNotesLifecycle(t *testing.T) {
 	waitNote("")
 }
 
-// installSkill writes the room's skill and links it into the agents that are
-// actually installed; it must not create a config dir for an absent agent.
+// installSkill writes the node-personalized room skill atomically, updates it
+// on node rename, and links it only into agents that are actually installed.
 func TestInstallSkill(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -206,15 +207,26 @@ func TestInstallSkill(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := installSkill("hazy-gecko-59"); err != nil {
+	if err := installSkill("hazy-gecko-59", "workstation-a"); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md"))
+	skillDir := filepath.Join(home, ".agents", "skills", "tunn")
+	skillPath := filepath.Join(skillDir, "SKILL.md")
+	b, err := os.ReadFile(skillPath)
 	if err != nil {
 		t.Fatalf("main skill: %v", err)
 	}
-	if !strings.Contains(string(b), "(hazy-gecko-59)") {
-		t.Errorf("room not substituted into the skill")
+	if string(b) != skill.Markdown("hazy-gecko-59", "workstation-a") {
+		t.Errorf("installed skill does not match Markdown(room, workstation-a)")
+	}
+	entries, err := os.ReadDir(skillDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("leftover temp file after atomic write: %s", e.Name())
+		}
 	}
 	// Only the shared skill and the installed agent's link are created; no
 	// other agent's home is touched.
@@ -233,14 +245,31 @@ func TestInstallSkill(t *testing.T) {
 		t.Errorf("%s does not resolve to the skill: %v", link, err)
 	}
 	// Idempotent.
-	if err := installSkill("hazy-gecko-59"); err != nil {
+	if err := installSkill("hazy-gecko-59", "workstation-a"); err != nil {
 		t.Fatal(err)
+	}
+	// Node rename updates SKILL.md atomically and replaces the old node name.
+	if err := installSkill("hazy-gecko-59", "workstation-b"); err != nil {
+		t.Fatal(err)
+	}
+	b, err = os.ReadFile(skillPath)
+	if err != nil {
+		t.Fatalf("re-read main skill after rename: %v", err)
+	}
+	if string(b) != skill.Markdown("hazy-gecko-59", "workstation-b") {
+		t.Errorf("skill not updated after node rename")
+	}
+	if strings.Contains(string(b), "workstation-a") {
+		t.Errorf("old node name workstation-a still present after rename")
+	}
+	if linked, err := os.ReadFile(filepath.Join(link, "SKILL.md")); err != nil || string(linked) != string(b) {
+		t.Errorf("linked skill did not reflect rename: err=%v", err)
 	}
 	// An agent that is not installed gets no link and no directory.
 	if err := os.RemoveAll(filepath.Join(home, ".claude")); err != nil {
 		t.Fatal(err)
 	}
-	if err := installSkill("hazy-gecko-59"); err != nil {
+	if err := installSkill("hazy-gecko-59", "workstation-b"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(home, ".claude")); !os.IsNotExist(err) {

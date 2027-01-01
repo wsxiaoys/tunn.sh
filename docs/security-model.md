@@ -551,11 +551,13 @@ content:
      `WantSHA` before `chmod`, `Preflight`, and atomic replacement.
 - **Locally rendered built-in `SKILL.md`:** Connected nodes and caller sync
   never accept raw agent-skill markdown over the control plane. The server
-  supplies only the room ID (`TypeWelcome.Room` / `cmdSync` `room`), and the
-  client renders its embedded `SKILL.md` template locally via
-  `skill.InstallRoom` after `skill.ValidRoom` verifies the room ID is 1–64
-  ASCII lowercase `[a-z0-9-]` characters starting and ending with `[a-z0-9]`,
-  preventing prompt injection or path/markup tampering from a compromised relay.
+  supplies only the room ID (and, for connected nodes, the node name via
+  `TypeWelcome.Name`), and the client renders its embedded `SKILL.md` template
+  locally via `skill.InstallRoom` after `skill.ValidRoom` verifies the room ID
+  is 1–64 ASCII lowercase `[a-z0-9-]` characters starting and ending with
+  `[a-z0-9]` and `skill.ValidNode` verifies any non-empty node name matches
+  `naming.ValidName`, preventing prompt injection or path/markup tampering from
+  a compromised relay.
 
 ---
 
@@ -670,6 +672,6 @@ We prefer to be explicit about where trust still exists today:
 | Exit Node (`tunn-exit/1` Stream 0 SSH auth, 1-key fast path, `exitRegistry` revocation, public-only egress guard, `:22880` Mixed proxy & bypass routing) | [internal/exit/proto.go](../internal/exit/proto.go), [internal/exit/client.go](../internal/exit/client.go), [internal/exit/server.go](../internal/exit/server.go), [internal/exit/guard.go](../internal/exit/guard.go), [internal/exit/registry.go](../internal/exit/registry.go), [internal/exit/mixed.go](../internal/exit/mixed.go), [internal/exit/mixed_udp.go](../internal/exit/mixed_udp.go), [internal/exitroute/router.go](../internal/exitroute/router.go) |
 | Mobile System VPN (gVisor userspace netstack, Fake-IP DNS, OS TUN fd bridge) | [internal/tun/engine.go](../internal/tun/engine.go), [internal/tun/stack.go](../internal/tun/stack.go), [internal/tun/dns.go](../internal/tun/dns.go), [internal/tun/device.go](../internal/tun/device.go) |
 | Self-update PQ `ssh-mldsa44-ed25519` `manifest.json` verification (`DefaultReleasePubKeys`), `BuildTime` anti-rollback, & URL prefix pinning (`DefaultAllowedURLPrefix`) | [internal/selfupdate/manifest.go](../internal/selfupdate/manifest.go), [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go), [internal/buildinfo/buildinfo.go](../internal/buildinfo/buildinfo.go), [internal/selfupdate/cmd/signmanifest/main.go](../internal/selfupdate/cmd/signmanifest/main.go) |
-| Locally rendered built-in `SKILL.md` & room ID validation (`ValidRoom`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |
+| Locally rendered built-in `SKILL.md` & room/node validation (`ValidRoom`, `ValidNode`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |
 | Opt-in public web expose (`ssh -R` edge forwarding, HMAC hostname derivation, route leases & revocation, Host-isolated `edgehttp` proxy, `X-Tunn-*` stripping, `interedge` HTTP/WS/SSE forwarding) | [internal/expose/hostname.go](../internal/expose/hostname.go), [internal/expose/registry.go](../internal/expose/registry.go), [internal/server/hostkey.go](../internal/server/hostkey.go), [internal/server/expose.go](../internal/server/expose.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go), [internal/edgehttp/expose.go](../internal/edgehttp/expose.go), [internal/interedge/splice.go](../internal/interedge/splice.go) |
 | External OIDC allowlist (`--oidc-issuers`), verify-time claim policy, `ssh tunn.sh oidc` CLI, & hard node TTL (`Node.ExpiresAt`) | [cmd/tunn.sh/main.go](../cmd/tunn.sh/main.go), [internal/server/oidc.go](../internal/server/oidc.go), [internal/server/oidc_mgmt.go](../internal/server/oidc_mgmt.go), [internal/server/connect.go](../internal/server/connect.go), [internal/store/room_mutation.go](../internal/store/room_mutation.go), [internal/mesh/mesh.go](../internal/mesh/mesh.go) |

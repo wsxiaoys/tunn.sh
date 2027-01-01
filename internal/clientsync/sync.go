@@ -10,6 +10,7 @@ package clientsync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -141,7 +142,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	if p.Skill && resp.Room != "" {
-		if err := skill.InstallRoom(resp.Room); err != nil {
+		if err := skill.InstallRoom(resp.Room, LocalNodeForRoom(state, resp.Room)); err != nil {
 			return fail(fmt.Errorf("sync: skill: %w", err))
 		}
 	}
@@ -177,6 +178,51 @@ func Run(ctx context.Context, cfg Config) error {
 
 	_ = writeStamp(stampPath, stamp{last: now().Unix(), failures: 0})
 	return nil
+}
+
+// LocalNodeForRoom returns this machine's live tunn node name when a node
+// daemon currently holds the daemon.pid lock in stateDir and its daemon.json
+// reports enrollment in room. It returns "" on pure-caller machines, stopped
+// or crashed daemons (stale daemon.json), reconnecting daemons, different
+// rooms, or invalid node names.
+func LocalNodeForRoom(stateDir, room string) string {
+	if stateDir == "" || room == "" {
+		return ""
+	}
+	f, err := os.Open(filepath.Join(stateDir, "daemon.pid"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if err := flock.TryLockFile(f); err == nil {
+		_ = flock.UnlockFile(f)
+		return ""
+	} else if !errors.Is(err, flock.ErrWouldBlock) {
+		return ""
+	}
+	b, err := atomicfile.ReadFile(filepath.Join(stateDir, "daemon.json"))
+	if err != nil {
+		return ""
+	}
+	var ls struct {
+		State string `json:"state"`
+		Room  string `json:"room"`
+		Node  string `json:"node"`
+	}
+	if err := json.Unmarshal(b, &ls); err != nil {
+		return ""
+	}
+	if ls.State != "" && ls.State != "connected" {
+		return ""
+	}
+	if ls.Room != room {
+		return ""
+	}
+	name := strings.TrimSpace(ls.Node)
+	if !skill.ValidNode(name) {
+		return ""
+	}
+	return name
 }
 
 // syncInterval is how long to wait before the next attempt: syncSuccess after

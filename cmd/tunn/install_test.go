@@ -15,7 +15,9 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/flock"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/skill"
 	"tunn.sh/internal/ssh443/sshresolve"
 )
 
@@ -390,5 +392,94 @@ func TestApplySSH443Env(t *testing.T) {
 		if p.SSH443 != tc.want {
 			t.Errorf("applySSH443Env(env=%q, initial=%v) -> %v, want %v", tc.env, tc.initial, p.SSH443, tc.want)
 		}
+	}
+}
+
+func TestRunInstallSkillPreservesLiveLocalNode(t *testing.T) {
+	cases := []struct {
+		name      string
+		holdLock  bool
+		statusRaw string
+		wantNode  string
+	}{
+		{
+			name:     "pure_caller",
+			wantNode: "",
+		},
+		{
+			name:      "dual_role_same_room",
+			holdLock:  true,
+			statusRaw: `{"state":"connected","room":"hazy-gecko-59","node":"workstation-a"}`,
+			wantNode:  "workstation-a",
+		},
+		{
+			name:      "dual_role_different_room",
+			holdLock:  true,
+			statusRaw: `{"state":"connected","room":"sunny-otter-01","node":"workstation-a"}`,
+			wantNode:  "",
+		},
+		{
+			name:      "stale_daemon_json",
+			holdLock:  false,
+			statusRaw: `{"state":"connected","room":"hazy-gecko-59","node":"workstation-a"}`,
+			wantNode:  "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			cacheDir := filepath.Join(home, ".cache", "tunn.sh")
+			dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
+			stateDir := filepath.Join(home, ".local", "state", "tunn.sh")
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("TUNN_CACHE", cacheDir)
+			t.Setenv("TUNN_DATA", dataDir)
+			t.Setenv("TUNN_STATE", stateDir)
+
+			if tc.statusRaw != "" {
+				if err := os.MkdirAll(stateDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if tc.holdLock {
+					g, err := flock.TryLock(filepath.Join(stateDir, "daemon.pid"), 0o644)
+					if err != nil {
+						t.Fatalf("lock daemon.pid: %v", err)
+					}
+					t.Cleanup(func() { _ = g.Release() })
+				} else {
+					if err := os.WriteFile(filepath.Join(stateDir, "daemon.pid"), []byte("4242\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(stateDir, "daemon.json"), []byte(tc.statusRaw), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			orig := appDeps
+			t.Cleanup(func() { appDeps = orig })
+			appDeps.ChooseSetup = func(_ prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+				return prefs.Prefs{SSHConfig: false, Skill: true, AutoUpdate: false}, false, false, nil
+			}
+			appDeps.FetchRoom = func(context.Context, []string, string) (string, error) {
+				return "hazy-gecko-59", nil
+			}
+			appDeps.WarmSignal = func(context.Context, string) error { return nil }
+
+			var stderr bytes.Buffer
+			if code := runInstall(nil, &stderr); code != 0 {
+				t.Fatalf("runInstall = %d, want 0 (stderr=%q)", code, stderr.String())
+			}
+			got, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md"))
+			if err != nil {
+				t.Fatalf("read SKILL.md: %v", err)
+			}
+			want := skill.Markdown("hazy-gecko-59", tc.wantNode)
+			if string(got) != want {
+				t.Errorf("SKILL.md mismatch for wantNode=%q", tc.wantNode)
+			}
+		})
 	}
 }

@@ -134,7 +134,7 @@ type skillFS struct {
 
 func newSkillFS(room string) *skillFS {
 	return &skillFS{
-		content: []byte(skill.Markdown(room)),
+		content: []byte(skill.Markdown(room, "")),
 		modTime: time.Now().UTC(),
 	}
 }
@@ -324,7 +324,7 @@ func (s *Server) serveSkillSCP(sess ssh.Session, room string, args []string) int
 		return 1
 	}
 
-	content := []byte(skill.Markdown(room))
+	content := []byte(skill.Markdown(room, ""))
 	modTime := time.Now().UTC()
 
 	for _, raw := range opts.targets {

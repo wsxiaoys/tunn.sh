@@ -7,16 +7,14 @@ description: >-
   start with `ssh tunn.sh info` to list the room's nodes, then work on them:
   commands and shells via `ssh <name>.tunn`, files via scp/rsync to the
   same target, a node's loopback service via `-L`. Use also when the user
-  names a machine or mentions the room ({{room}}).
+  names a machine or mentions the room ({{room}}){{desc_node}}.
 metadata:
   managed-by: tunn.sh   # served by the room; refreshed by `install`, `connect`, or `mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/`
 ---
 
 # tunn.sh — another machine is just another cwd
 
-You are working with the machines in the tunn.sh room `{{room}}`. They are
-reachable over the same `ssh` you already have, whether or not the machine
-you run on is itself one of the room's nodes.
+{{intro}}
 
 ## Find the machines
 
@@ -96,7 +94,9 @@ ssh -N -L <port>:127.0.0.1:<port> <name>.tunn
 
 A service the user opens from a phone or another machine is the same thing in
 their browser, at `<name>.tunn:<port>`: bind it to loopback (`127.0.0.1`, never
-`0.0.0.0`) and their tunn.sh client reaches it with no forwarding.
+`0.0.0.0`) and their tunn.sh client reaches it with no forwarding. A node's
+`<name>.tunn` hostname is its tunn node name (`tunn status` → `node:`), never
+the OS `hostname` or the caller name shown by `ssh tunn.sh info`.
 
 **A dev server needs the `.tunn` name allowed, so start it that way instead of
 letting the user meet `Blocked request. This host ("<name>.tunn") is not
