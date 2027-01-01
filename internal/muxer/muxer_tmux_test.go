@@ -433,16 +433,34 @@ func TestTmuxLiveSmoke(t *testing.T) {
 	m := tmuxMuxer{}
 	q := Query{Shell: fmt.Sprintf("tmux -L %s new -A -s tunn", sock), NeedCwd: true}
 
-	// 1. Initial Tabs + CurrentSize.
-	tabs, cwd, err := Tabs(ctx, m, q)
-	if err != nil {
-		t.Fatalf("initial Tabs: %v", err)
+	// tmux <= 3.6a calls chdir() in the pane child after forkpty() (and on
+	// systemd-enabled builds such as Ubuntu 26.04's tmux 3.6a, completes
+	// systemd cgroup setup before chdir; see tmux/tmux#4719), so an immediate
+	// #{pane_current_path} query can briefly observe the tmux server's cwd.
+	waitTabsCwd := func(label, wantDir string) []Tab {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			tabs, cwd, err := Tabs(ctx, m, q)
+			if err != nil {
+				t.Fatalf("%s: %v", label, err)
+			}
+			if gotCwd, _ := filepath.EvalSymlinks(cwd); gotCwd == wantDir {
+				return tabs
+			}
+			if time.Now().After(deadline) {
+				gotCwd, _ := filepath.EvalSymlinks(cwd)
+				t.Errorf("%s: cwd = %q (resolved %q), want %q", label, cwd, gotCwd, wantDir)
+				return tabs
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
 	}
+
+	// 1. Initial Tabs + CurrentSize.
+	tabs := waitTabsCwd("initial Tabs", dir1)
 	if len(tabs) != 1 || !strings.HasPrefix(tabs[0].ID, "@") || !tabs[0].Active || tabs[0].Status != nil {
 		t.Fatalf("initial tabs = %+v, want 1 active status-nil tab with @id", tabs)
-	}
-	if gotCwd, _ := filepath.EvalSymlinks(cwd); gotCwd != dir1 {
-		t.Errorf("initial cwd = %q (resolved %q), want %q", cwd, gotCwd, dir1)
 	}
 	if cols, rows := m.CurrentSize(ctx, q); cols != 100 || rows != 30 {
 		t.Errorf("CurrentSize = (%d, %d), want (100, 30)", cols, rows)
@@ -453,15 +471,9 @@ func TestTmuxLiveSmoke(t *testing.T) {
 	if _, err := m.NewTab(ctx, q, NewTabOpts{Cwd: dir2}); err != nil {
 		t.Fatalf("NewTab plain: %v", err)
 	}
-	tabs, cwd, err = Tabs(ctx, m, q)
-	if err != nil {
-		t.Fatalf("Tabs after plain NewTab: %v", err)
-	}
+	tabs = waitTabsCwd("Tabs after plain NewTab", dir2)
 	if len(tabs) != 2 || tabs[0].ID != win0 || tabs[0].Active || !tabs[1].Active {
 		t.Fatalf("tabs after plain NewTab = %+v", tabs)
-	}
-	if gotCwd, _ := filepath.EvalSymlinks(cwd); gotCwd != dir2 {
-		t.Errorf("cwd after plain NewTab = %q (resolved %q), want %q", cwd, gotCwd, dir2)
 	}
 	win1 := tabs[1].ID
 
