@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
@@ -8,7 +9,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.d
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_next_blocked_pill.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane_params.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
@@ -26,7 +26,8 @@ class TerminalPane extends StatefulWidget {
     required this.input,
     required this.callbacks,
     this.nextBlocked = const TerminalPaneNextBlocked(),
-    this.floatingDock = const TerminalPaneFloatingDock(),
+    this.onScrollToBottomVisibilityChanged,
+    this.onBottomChromeHeightChanged,
     super.key,
   });
 
@@ -35,7 +36,8 @@ class TerminalPane extends StatefulWidget {
   final TerminalPaneInput input;
   final TerminalPaneCallbacks callbacks;
   final TerminalPaneNextBlocked nextBlocked;
-  final TerminalPaneFloatingDock floatingDock;
+  final ValueChanged<bool>? onScrollToBottomVisibilityChanged;
+  final ValueChanged<double>? onBottomChromeHeightChanged;
 
   @override
   State<TerminalPane> createState() => _TerminalPaneState();
@@ -46,6 +48,7 @@ class _TerminalPaneState extends State<TerminalPane> {
   static const double _hideScrollToBottomThreshold = 16;
 
   bool _showScrollToBottom = false;
+  bool _lastNotifiedScrollToBottom = false;
   bool _pendingVisibilitySync = false;
 
   @override
@@ -74,6 +77,10 @@ class _TerminalPaneState extends State<TerminalPane> {
     }
     if (sessionChanged || controllerChanged) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) {
+          return;
+        }
+        _notifyScrollToBottomIfChanged();
         _syncFromScrollController();
       });
     }
@@ -117,6 +124,14 @@ class _TerminalPaneState extends State<TerminalPane> {
     _setShowScrollToBottom(next);
   }
 
+  void _notifyScrollToBottomIfChanged() {
+    if (_lastNotifiedScrollToBottom == _showScrollToBottom) {
+      return;
+    }
+    _lastNotifiedScrollToBottom = _showScrollToBottom;
+    widget.onScrollToBottomVisibilityChanged?.call(_showScrollToBottom);
+  }
+
   void _setShowScrollToBottom(bool next) {
     if (_showScrollToBottom == next) {
       return;
@@ -132,6 +147,7 @@ class _TerminalPaneState extends State<TerminalPane> {
             return;
           }
           setState(() {});
+          _notifyScrollToBottomIfChanged();
         });
       }
       return;
@@ -139,6 +155,7 @@ class _TerminalPaneState extends State<TerminalPane> {
     setState(() {
       _showScrollToBottom = next;
     });
+    _notifyScrollToBottomIfChanged();
   }
 
   @override
@@ -147,7 +164,6 @@ class _TerminalPaneState extends State<TerminalPane> {
     final input = widget.input;
     final callbacks = widget.callbacks;
     final nextBlocked = widget.nextBlocked;
-    final floatingDock = widget.floatingDock;
     final overlayState = resolveTerminalOverlayState(widget.session);
     final isLive = overlayState is TerminalOverlayLive;
     final collapsedKeyBarHeight = TerminalKeyboardBar.collapsedHeight(
@@ -254,30 +270,6 @@ class _TerminalPaneState extends State<TerminalPane> {
                         onPressed: input.onScrollToBottom,
                       ),
                     ),
-                  if (isLive && floatingDock.items.isNotEmpty)
-                    Positioned.fill(
-                      child: TerminalFloatingDock(
-                        items: floatingDock.items,
-                        edge: floatingDock.edge,
-                        verticalFraction: floatingDock.verticalFraction,
-                        tucked: floatingDock.tucked,
-                        avoidBottomRightButton: _showScrollToBottom,
-                        palette: style.palette,
-                        brightness: style.brightness,
-                        onDockPositionChanged: (edge, fraction) => floatingDock
-                            .onPositionChanged
-                            ?.call(edge, fraction),
-                        onTuckedChanged: (tucked) =>
-                            floatingDock.onTuckedChanged?.call(tucked),
-                        onRestoreItem: (item) =>
-                            floatingDock.onRestoreItem?.call(item),
-                        onOpenSwitcher: () =>
-                            floatingDock.onOpenSwitcher?.call(),
-                        onDismissItem: (item) =>
-                            floatingDock.onDismissItem?.call(item),
-                        onDismissAll: () => floatingDock.onDismissItems?.call(),
-                      ),
-                    ),
                   switch (overlayState) {
                     TerminalOverlayLive() => const SizedBox.shrink(),
                     TerminalOverlaySwitching(
@@ -318,41 +310,124 @@ class _TerminalPaneState extends State<TerminalPane> {
                 ],
               ),
             ),
-            if (input.inputLineActive)
-              TerminalComposeInputBar(
-                palette: style.palette,
-                brightness: style.brightness,
-                controller: input.composeController,
-                focusNode: input.composeFocusNode,
-                onSend: callbacks.onComposeSend,
-                onInsert: callbacks.onComposeInsert,
-                modifiersArmed: () =>
-                    widget.session.keyboard.ctrl || widget.session.keyboard.alt,
-                onModifierChord: widget.session.sendModifierChord,
-                onImageInserted: callbacks.onComposeImageInserted,
-                onLargeTextPasted: callbacks.onComposeLargeTextPasted,
-                queuedCommentCount: input.queuedCommentCount,
-                onOpenComments: callbacks.onOpenComments,
+            _BottomChromeHeightObserver(
+              onHeightChanged: widget.onBottomChromeHeightChanged,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (input.inputLineActive)
+                    TerminalComposeInputBar(
+                      palette: style.palette,
+                      brightness: style.brightness,
+                      controller: input.composeController,
+                      focusNode: input.composeFocusNode,
+                      onSend: callbacks.onComposeSend,
+                      onInsert: callbacks.onComposeInsert,
+                      modifiersArmed: () =>
+                          widget.session.keyboard.ctrl ||
+                          widget.session.keyboard.alt,
+                      onModifierChord: widget.session.sendModifierChord,
+                      onImageInserted: callbacks.onComposeImageInserted,
+                      onLargeTextPasted: callbacks.onComposeLargeTextPasted,
+                      queuedCommentCount: input.queuedCommentCount,
+                      onOpenComments: callbacks.onOpenComments,
+                    ),
+                  TerminalKeyboardBar(
+                    controller: widget.session,
+                    focusNode: input.focusNode,
+                    palette: style.palette,
+                    brightness: style.brightness,
+                    rows: input.keyboardRows,
+                    inputLineActive: input.inputLineActive,
+                    keyboardUp: input.keyboardUp,
+                    onOpenTabs: callbacks.onOpenTabs,
+                    onDismissKeyboard: callbacks.onDismissKeyboard,
+                    onDismissBlockedKeypad: callbacks.onDismissBlockedKeypad,
+                    onShowBlockedKeyboard: callbacks.onShowBlockedKeyboard,
+                    onUpload: callbacks.onUpload,
+                    hasRecentScreenshot: input.hasRecentScreenshot,
+                    onUploadLongPress: callbacks.onUploadLongPress,
+                  ),
+                ],
               ),
-            TerminalKeyboardBar(
-              controller: widget.session,
-              focusNode: input.focusNode,
-              palette: style.palette,
-              brightness: style.brightness,
-              rows: input.keyboardRows,
-              inputLineActive: input.inputLineActive,
-              keyboardUp: input.keyboardUp,
-              onOpenTabs: callbacks.onOpenTabs,
-              onDismissKeyboard: callbacks.onDismissKeyboard,
-              onDismissBlockedKeypad: callbacks.onDismissBlockedKeypad,
-              onShowBlockedKeyboard: callbacks.onShowBlockedKeyboard,
-              onUpload: callbacks.onUpload,
-              hasRecentScreenshot: input.hasRecentScreenshot,
-              onUploadLongPress: callbacks.onUploadLongPress,
             ),
           ],
         );
       },
     );
+  }
+}
+
+class _BottomChromeHeightObserver extends SingleChildRenderObjectWidget {
+  const _BottomChromeHeightObserver({
+    required this.onHeightChanged,
+    required super.child,
+  });
+
+  final ValueChanged<double>? onHeightChanged;
+
+  @override
+  _RenderBottomChromeHeightObserver createRenderObject(BuildContext context) =>
+      _RenderBottomChromeHeightObserver(onHeightChanged);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderBottomChromeHeightObserver renderObject,
+  ) {
+    renderObject.onHeightChanged = onHeightChanged;
+  }
+}
+
+class _RenderBottomChromeHeightObserver extends RenderProxyBox {
+  _RenderBottomChromeHeightObserver(this._onHeightChanged);
+
+  ValueChanged<double>? _onHeightChanged;
+  double? _lastReportedHeight;
+  double? _latestHeight;
+  bool _pendingReport = false;
+
+  set onHeightChanged(ValueChanged<double>? value) {
+    if (_onHeightChanged == value) {
+      return;
+    }
+    _onHeightChanged = value;
+    final latest = _latestHeight;
+    if (value != null && latest != null) {
+      _lastReportedHeight = null;
+      _scheduleReport(latest);
+    }
+  }
+
+  void _scheduleReport(double height) {
+    _latestHeight = height;
+    if (_pendingReport) {
+      return;
+    }
+    _pendingReport = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _pendingReport = false;
+      final next = _latestHeight;
+      if (!attached || next == null) {
+        return;
+      }
+      final prev = _lastReportedHeight;
+      if (prev != null && (prev - next).abs() <= 0.01) {
+        return;
+      }
+      _lastReportedHeight = next;
+      _onHeightChanged?.call(next);
+    });
+  }
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    final height = size.height;
+    final prev = _lastReportedHeight;
+    if (prev != null && (prev - height).abs() <= 0.01) {
+      return;
+    }
+    _scheduleReport(height);
   }
 }

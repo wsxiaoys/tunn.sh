@@ -47,6 +47,7 @@ class TerminalAgentWebViewRequest {
     required this.tabId,
     required this.tabTitle,
     required this.reloadToken,
+    this.onOpenLink,
   });
 
   /// Fully resolved `tunn-sh-chat` embed URL
@@ -68,6 +69,10 @@ class TerminalAgentWebViewRequest {
   /// Monotonic counter incremented whenever the user triggers Reload page.
   final int reloadToken;
 
+  /// Optional callback invoked when the embedded `tunn-sh-chat` WebView emits
+  /// a `target="_blank"` navigation (e.g. a tapped link in chat output).
+  final ValueChanged<String>? onOpenLink;
+
   @override
   bool operator ==(Object other) =>
       other is TerminalAgentWebViewRequest &&
@@ -76,11 +81,19 @@ class TerminalAgentWebViewRequest {
       other.nodeName == nodeName &&
       other.tabId == tabId &&
       other.tabTitle == tabTitle &&
-      other.reloadToken == reloadToken;
+      other.reloadToken == reloadToken &&
+      other.onOpenLink == onOpenLink;
 
   @override
-  int get hashCode =>
-      Object.hash(url, nodeId, nodeName, tabId, tabTitle, reloadToken);
+  int get hashCode => Object.hash(
+    url,
+    nodeId,
+    nodeName,
+    tabId,
+    tabTitle,
+    reloadToken,
+    onOpenLink,
+  );
 }
 
 /// Builds the below-header chromeless WebView surface for Standalone Chat

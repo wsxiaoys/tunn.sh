@@ -79,7 +79,7 @@ TerminalTapTarget? extractTerminalTapTargetAt(
         }
         if (uri.scheme == 'file' &&
             uri.hasAuthority &&
-            _hasExplicitFilePath(hyperlink, uri)) {
+            hasExplicitFileUriPath(hyperlink, uri)) {
           return parseOsc8FileUri(uri);
         }
       }
@@ -267,21 +267,6 @@ TerminalTapTarget? extractTerminalTapTargetAt(
   return extractPlainTextFilePathAt(text, tappedIndex);
 }
 
-/// True when a `file://` [uri] carries an explicit path segment in [raw] rather
-/// than an empty authority-only string (`file://`, `file://host`, `file://#a`).
-bool _hasExplicitFilePath(String raw, Uri uri) {
-  final afterScheme = raw.indexOf('://');
-  if (afterScheme < 0) return false;
-  final rest = raw.substring(afterScheme + 3);
-  final slash = rest.indexOf('/');
-  if (slash < 0) return false;
-  final query = rest.indexOf('?');
-  final frag = rest.indexOf('#');
-  if (query >= 0 && query < slash) return false;
-  if (frag >= 0 && frag < slash) return false;
-  return uri.path.isNotEmpty;
-}
-
 /// True when [url] has a non-empty host after `://`, rejecting degenerate
 /// matches like `https://`, `http:///`, `https://?a=1`, or `https://:8080`.
 bool _hasNonEmptyHost(String url) {
@@ -296,7 +281,7 @@ bool _hasNonEmptyHost(String url) {
   var authorityEnd = url.length;
   for (var i = hostStart; i < url.length; i++) {
     final cu = url.codeUnitAt(i);
-    if (cu == 0x2F /* '/' */ || cu == 0x3F /* '?' */ || cu == 0x23 /* '#' */) {
+    if (cu == 0x2F /* '/' */ || cu == 0x3F /* '?' */ || cu == 0x23 /* '#' */ ) {
       authorityEnd = i;
       break;
     }
@@ -312,7 +297,7 @@ bool _hasNonEmptyHost(String url) {
   if (hostFrom >= authorityEnd) {
     return false;
   }
-  if (url.codeUnitAt(hostFrom) == 0x5B /* '[' */) {
+  if (url.codeUnitAt(hostFrom) == 0x5B /* '[' */ ) {
     final close = url.indexOf(']', hostFrom + 1);
     return close > hostFrom + 1 && close < authorityEnd;
   }

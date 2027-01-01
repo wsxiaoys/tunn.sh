@@ -19,6 +19,7 @@ import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_chat_link_router.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/core/domain/inline_comment.dart';
@@ -26,6 +27,8 @@ import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_b
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/presentation/inline_comments/inline_comments_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_prompt_delivery.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -167,6 +170,12 @@ class _TerminalPageState extends State<TerminalPage>
   final _composeController = TextEditingController();
   final ScrollController _terminalScrollController = ScrollController();
   final ValueNotifier<int> _scrollToBottomSignal = ValueNotifier<int>(0);
+  final ValueNotifier<bool> _tuiScrollToBottomVisible = ValueNotifier<bool>(
+    false,
+  );
+  final ValueNotifier<double?> _tuiBottomChromeHeight = ValueNotifier<double?>(
+    null,
+  );
   final GlobalKey _screenshotBoundaryKey = GlobalKey();
   late final TerminalComposeDraftBinder _draftBinder;
   StreamSubscription<void>? _screenshotSub;
@@ -357,6 +366,8 @@ class _TerminalPageState extends State<TerminalPage>
     _draftBinder.dispose();
     _focusedSession?.notifyBlur();
     _scrollToBottomSignal.dispose();
+    _tuiScrollToBottomVisible.dispose();
+    _tuiBottomChromeHeight.dispose();
     _terminalScrollController.dispose();
     _tuiCommentsController.dispose();
     _composeController.dispose();
@@ -838,6 +849,50 @@ class _TerminalPageState extends State<TerminalPage>
     showTunnToast(context, 'Reloading chat…');
   }
 
+  void _handleTuiScrollToBottomVisibilityChanged(bool visible) {
+    if (!mounted || _tuiScrollToBottomVisible.value == visible) {
+      return;
+    }
+    _tuiScrollToBottomVisible.value = visible;
+  }
+
+  void _handleTuiBottomChromeHeightChanged(double height) {
+    if (!mounted) {
+      return;
+    }
+    final current = _tuiBottomChromeHeight.value;
+    if (current != null && (current - height).abs() <= 0.01) {
+      return;
+    }
+    _tuiBottomChromeHeight.value = height;
+  }
+
+  void _handleAgentWebOpenLink(String rawUrl) {
+    if (!mounted || !_agentWebActive || !_isTopRoute) {
+      return;
+    }
+    final activeSession = widget.workspace.activeSession;
+    final slot = _mountedAgentWebSlot;
+    if (activeSession == null ||
+        slot == null ||
+        activeSession.host.id != slot.nodeId) {
+      return;
+    }
+    final action = resolveTerminalChatLink(
+      rawUrl,
+      nodeName: slot.nodeName,
+      chatPort: slot.chatPort,
+    );
+    switch (action) {
+      case TerminalChatFileLinkAction(:final target):
+        unawaited(_handleTerminalFilePathTap(activeSession, target));
+      case TerminalChatUrlLinkAction(:final url):
+        unawaited(_handleTerminalUrlTap(url));
+      case null:
+        return;
+    }
+  }
+
   /// The header's input-line toggle: shows the Input line when it is hidden,
   /// and hides it when it is shown. Turning it ON dismisses the soft keyboard
   /// so the Input line's own field does not fight it; turning it OFF
@@ -1085,6 +1140,16 @@ class _TerminalPageState extends State<TerminalPage>
                 final showAgentWeb = _agentWebActive && slotEmbedUrl != null;
                 final keepAgentWebMounted =
                     slot != null && slotEmbedUrl != null;
+                final floatingWindows = widget.workspace.floatingWindows;
+                final floatingItems = floatingWindows.itemsForNode(
+                  activeSession.host.id,
+                );
+                final isTerminalLive =
+                    resolveTerminalOverlayState(activeSession)
+                        is TerminalOverlayLive;
+                final showFloatingDock =
+                    floatingItems.isNotEmpty &&
+                    (showAgentWeb || isTerminalLive);
                 Widget buildHeader(String backTooltip) => TerminalHeader(
                   session: activeSession,
                   palette: palette,
@@ -1282,60 +1347,10 @@ class _TerminalPageState extends State<TerminalPage>
                                           onDismissPill:
                                               _handleDismissNextBlockedPill,
                                         ),
-                                        floatingDock: TerminalPaneFloatingDock(
-                                          items: widget
-                                              .workspace
-                                              .floatingWindows
-                                              .itemsForNode(
-                                                activeSession.host.id,
-                                              ),
-                                          edge: widget
-                                              .workspace
-                                              .floatingWindows
-                                              .edge,
-                                          verticalFraction: widget
-                                              .workspace
-                                              .floatingWindows
-                                              .verticalFraction,
-                                          tucked: widget
-                                              .workspace
-                                              .floatingWindows
-                                              .tucked,
-                                          onPositionChanged: (edge, fraction) =>
-                                              widget.workspace.floatingWindows
-                                                  .setDockPosition(
-                                                    edge: edge,
-                                                    verticalFraction: fraction,
-                                                  ),
-                                          onTuckedChanged: widget
-                                              .workspace
-                                              .floatingWindows
-                                              .setTucked,
-                                          onRestoreItem: (item) => unawaited(
-                                            _restoreFloatingItem(
-                                              activeSession,
-                                              item,
-                                            ),
-                                          ),
-                                          onOpenSwitcher: () => unawaited(
-                                            _openFloatingSwitcher(
-                                              activeSession,
-                                            ),
-                                          ),
-                                          onDismissItem: (item) {
-                                            widget.workspace.floatingWindows
-                                                .removeItem(
-                                                  activeSession.host.id,
-                                                  item.id,
-                                                );
-                                          },
-                                          onDismissItems: () {
-                                            widget.workspace.floatingWindows
-                                                .clearNode(
-                                                  activeSession.host.id,
-                                                );
-                                          },
-                                        ),
+                                        onScrollToBottomVisibilityChanged:
+                                            _handleTuiScrollToBottomVisibilityChanged,
+                                        onBottomChromeHeightChanged:
+                                            _handleTuiBottomChromeHeightChanged,
                                       ),
                                     ),
                                   ),
@@ -1355,12 +1370,100 @@ class _TerminalPageState extends State<TerminalPage>
                                           tabId: slot.tabId,
                                           tabTitle: slot.tabTitle,
                                           reloadToken: _agentWebReloadToken,
+                                          onOpenLink: _handleAgentWebOpenLink,
                                         ),
                                         palette: palette,
                                         brightness: brightness,
                                         onReturnToTerminal: _exitAgentWeb,
                                         webViewBuilder:
                                             widget.deps.agentWebViewBuilder,
+                                      ),
+                                    ),
+                                  ),
+                                if (showFloatingDock)
+                                  Positioned.fill(
+                                    child: ValueListenableBuilder<double?>(
+                                      valueListenable: _tuiBottomChromeHeight,
+                                      builder:
+                                          (
+                                            context,
+                                            measuredBottomHeight,
+                                            child,
+                                          ) {
+                                            final fallbackBottomHeight =
+                                                TerminalKeyboardBar.collapsedHeight(
+                                                  rows: widget
+                                                      .themeController
+                                                      .terminalKeyboardRows,
+                                                  bottomSafePadding:
+                                                      MediaQuery.paddingOf(
+                                                        context,
+                                                      ).bottom,
+                                                );
+                                            final bottomInset = showAgentWeb
+                                                ? 0.0
+                                                : (measuredBottomHeight ??
+                                                      fallbackBottomHeight);
+                                            return Padding(
+                                              padding: EdgeInsets.only(
+                                                bottom: bottomInset,
+                                              ),
+                                              child: child,
+                                            );
+                                          },
+                                      child: ValueListenableBuilder<bool>(
+                                        valueListenable:
+                                            _tuiScrollToBottomVisible,
+                                        builder:
+                                            (
+                                              context,
+                                              scrollToBottomVisible,
+                                              _,
+                                            ) => TerminalFloatingDock(
+                                              items: floatingItems,
+                                              edge: floatingWindows.edge,
+                                              verticalFraction: floatingWindows
+                                                  .verticalFraction,
+                                              tucked: floatingWindows.tucked,
+                                              avoidBottomRightButton:
+                                                  showAgentWeb ||
+                                                  scrollToBottomVisible,
+                                              palette: palette,
+                                              brightness: brightness,
+                                              onDockPositionChanged:
+                                                  (edge, fraction) =>
+                                                      floatingWindows
+                                                          .setDockPosition(
+                                                            edge: edge,
+                                                            verticalFraction:
+                                                                fraction,
+                                                          ),
+                                              onTuckedChanged:
+                                                  floatingWindows.setTucked,
+                                              onRestoreItem: (item) =>
+                                                  unawaited(
+                                                    _restoreFloatingItem(
+                                                      activeSession,
+                                                      item,
+                                                    ),
+                                                  ),
+                                              onOpenSwitcher: () => unawaited(
+                                                _openFloatingSwitcher(
+                                                  activeSession,
+                                                ),
+                                              ),
+                                              onDismissItem: (item) {
+                                                floatingWindows.removeItem(
+                                                  activeSession.host.id,
+                                                  item.id,
+                                                );
+                                              },
+                                              onDismissAll: () {
+                                                floatingWindows.clearNode(
+                                                  activeSession.host.id,
+                                                );
+                                              },
+                                            ),
                                       ),
                                     ),
                                   ),

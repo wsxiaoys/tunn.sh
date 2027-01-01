@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,12 +11,17 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_agent_web_overlay.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_sheet.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_url_sheet.dart';
 import 'package:vt/vt.dart';
 
 import '../../support/core_doubles.dart';
@@ -1741,6 +1748,342 @@ void main() {
         await tester.pump();
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
         expect(themeController.terminalChatMode, isFalse);
+      },
+    );
+  });
+
+  group('Chat link routing and floating dock above Chat WebView', () {
+    testWidgets(
+      'routes external/localhost Chat links to TerminalUrlSheet and chat-origin /__tunn_file links to TerminalFileSheet -> TerminalFileViewer, while rejecting spoofed/broken sentinels and offstage events',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final openedBrowser = <({String url, bool commentMode})>[];
+        TerminalAgentWebViewRequest? latestRequest;
+
+        final sftp = FakeSftpSession(
+          home: '/home/dev',
+          tree: {
+            '/home/dev/docs': [sftpFile('/home/dev/docs/guide.md', 'guide.md')],
+          },
+          files: {
+            '/home/dev/docs/guide.md': Uint8List.fromList(
+              utf8.encode('# Guide From Chat\n\nBody text\n'),
+            ),
+          },
+        );
+        final session = ControllableAuxSession(
+          sftpSession: sftp,
+          state: const TermState(
+            cwd: '/home/dev',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        await pumpTerminalPage(
+          tester,
+          session: session,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          connectSynchronously: true,
+          deps: TerminalPageDeps(
+            onOpenBrowserUrl: (url, {bool initialCommentMode = false}) {
+              openedBrowser.add((url: url, commentMode: initialCommentMode));
+            },
+            agentWebViewBuilder: (context, request) {
+              latestRequest = request;
+              return _StatefulMockWebSurface(request: request);
+            },
+          ),
+        );
+
+        // Preloaded Offstage in TUI mode: offstage onOpenLink MUST be ignored.
+        expect(latestRequest?.onOpenLink, isNotNull);
+        latestRequest!.onOpenLink!('https://ignored-while-offstage.example');
+        await pumpTransition(tester);
+        expect(find.byType(TerminalUrlSheet), findsNothing);
+
+        // Toggle into Chat mode.
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+
+        // 1. External https:// link -> TerminalUrlSheet with External + Open.
+        latestRequest!.onOpenLink!('https://github.com/wsxiaoys/tunn.sh');
+        await pumpTransition(tester);
+        expect(find.byType(TerminalUrlSheet), findsOneWidget);
+        expect(find.text('External'), findsOneWidget);
+        await tester.tap(find.text('Open'));
+        await pumpTransition(tester);
+        expect(openedBrowser, [
+          (url: 'https://github.com/wsxiaoys/tunn.sh', commentMode: false),
+        ]);
+
+        // 2. Loopback localhost link -> rewritten to <node>.tunn + Comment mode ON.
+        latestRequest!.onOpenLink!('http://localhost:5173/dashboard');
+        await pumpTransition(tester);
+        expect(find.byType(TerminalUrlSheet), findsOneWidget);
+        expect(
+          find.text('http://workstation-a.tunn:5173/dashboard'),
+          findsOneWidget,
+        );
+        expect(find.text('External'), findsNothing);
+        await tester.tap(find.text('Open'));
+        await pumpTransition(tester);
+        expect(openedBrowser.last, (
+          url: 'http://workstation-a.tunn:5173/dashboard',
+          commentMode: true,
+        ));
+
+        // 3. Valid chat-origin /__tunn_file -> TerminalFileSheet -> TerminalFileViewer.
+        latestRequest!.onOpenLink!(
+          'http://workstation-a.tunn:7318/__tunn_file?uri=file%3A%2F%2F%2Fhome%2Fdev%2Fdocs%2Fguide.md%23L12-L20',
+        );
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileSheet), findsOneWidget);
+        expect(find.text('guide.md'), findsOneWidget);
+        expect(find.text('/home/dev/docs/guide.md:12'), findsOneWidget);
+        await tester.tap(find.text('Open'));
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('Guide From Chat'), findsWidgets);
+
+        // Close viewer back to Chat.
+        await tester.tap(find.byTooltip('Back'));
+        await pumpTransition(
+          tester,
+          duration: const Duration(milliseconds: 550),
+        );
+        expect(find.byType(TerminalFileViewer), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+
+        // 4. Broken chat-origin /__tunn_file -> ignored (no URL sheet, no File sheet).
+        latestRequest!.onOpenLink!(
+          'http://workstation-a.tunn:7318/__tunn_file?uri=',
+        );
+        await pumpTransition(tester);
+        expect(find.byType(TerminalUrlSheet), findsNothing);
+        expect(find.byType(TerminalFileSheet), findsNothing);
+
+        latestRequest!.onOpenLink!(
+          'http://workstation-a.tunn:7318/__tunn_file?uri=https%3A%2F%2Fevil.example',
+        );
+        await pumpTransition(tester);
+        expect(find.byType(TerminalUrlSheet), findsNothing);
+        expect(find.byType(TerminalFileSheet), findsNothing);
+
+        // 5. Wrong-host or wrong-port /__tunn_file -> never opens TerminalFileSheet;
+        // falls back to TerminalUrlSheet.
+        const wrongPort =
+            'http://workstation-a.tunn:9999/__tunn_file?uri=file%3A%2F%2F%2Fhome%2Fdev%2Fdocs%2Fguide.md';
+        latestRequest!.onOpenLink!(wrongPort);
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileSheet), findsNothing);
+        expect(find.byType(TerminalUrlSheet), findsOneWidget);
+        Navigator.of(tester.element(find.byType(TerminalUrlSheet))).pop();
+        await pumpTransition(tester);
+
+        const wrongHost =
+            'http://other-node.tunn:7318/__tunn_file?uri=file%3A%2F%2F%2Fhome%2Fdev%2Fdocs%2Fguide.md';
+        latestRequest!.onOpenLink!(wrongHost);
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileSheet), findsNothing);
+        expect(find.byType(TerminalUrlSheet), findsOneWidget);
+        Navigator.of(tester.element(find.byType(TerminalUrlSheet))).pop();
+        await pumpTransition(tester);
+      },
+    );
+
+    testWidgets(
+      'renders a single TerminalFloatingDock above Chat WebView with avoidBottomRightButton: true, interactive restore/close, and preserves the exact same dock across Chat <-> TUI toggles',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final sftp = FakeSftpSession(
+          home: '/home/dev',
+          tree: {
+            '/home/dev/docs': [sftpFile('/home/dev/docs/notes.md', 'notes.md')],
+          },
+          files: {
+            '/home/dev/docs/notes.md': Uint8List.fromList(
+              utf8.encode('# Notes\n\nFloating in Chat mode.\n'),
+            ),
+          },
+        );
+        final session = ControllableAuxSession(
+          sftpSession: sftp,
+          state: const TermState(
+            cwd: '/home/dev/docs',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          connectSynchronously: true,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                _StatefulMockWebSurface(request: request),
+          ),
+        );
+
+        final floatedFile = TerminalFloatingItem(
+          id: TerminalFloatingItem.idFor('/home/dev/docs/notes.md'),
+          nodeId: harness.controller.host.id,
+          path: '/home/dev/docs/notes.md',
+          title: 'notes.md',
+          subtitle: '~/docs',
+          cachedText: '# Notes\n\nFloating in Chat mode.\n',
+          floatedAt: DateTime.utc(2026, 12, 31),
+        );
+        harness.workspace.floatingWindows
+          ..setDockPosition(
+            edge: TerminalFloatingDockEdge.right,
+            verticalFraction: 1.0,
+          )
+          ..floatItem(floatedFile);
+        await pumpTransition(tester);
+
+        // Exactly ONE TerminalFloatingDock exists in TUI mode.
+        expect(
+          find.byType(TerminalFloatingDock, skipOffstage: false),
+          findsOneWidget,
+        );
+        final dockStateInTui = tester.state(find.byType(TerminalFloatingDock));
+        final dockWidgetInTui = tester.widget<TerminalFloatingDock>(
+          find.byType(TerminalFloatingDock),
+        );
+        expect(dockWidgetInTui.avoidBottomRightButton, isFalse);
+
+        // Toggle into Chat mode: exact same dock State stays mounted above
+        // TerminalAgentWebOverlay with avoidBottomRightButton: true and zero duplicates!
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await pumpTransition(tester);
+
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(
+          find.byType(TerminalFloatingDock, skipOffstage: false),
+          findsOneWidget,
+        );
+        expect(
+          identical(
+            tester.state(find.byType(TerminalFloatingDock)),
+            dockStateInTui,
+          ),
+          isTrue,
+        );
+        final dockWidgetInChat = tester.widget<TerminalFloatingDock>(
+          find.byType(TerminalFloatingDock),
+        );
+        expect(dockWidgetInChat.avoidBottomRightButton, isTrue);
+
+        // Verify right-edge dock at verticalFraction == 1.0 clears bottom-right Send/Stop corner.
+        final overlayRect = tester.getRect(
+          find.byKey(TerminalAgentWebOverlay.overlayKey),
+        );
+        final handleRect = tester.getRect(
+          find.byKey(TerminalFloatingDock.edgeHandleKey),
+        );
+        expect(
+          overlayRect.bottom - handleRect.bottom,
+          greaterThanOrEqualTo(
+            TerminalFloatingDock.scrollButtonBottomClearance - 0.5,
+          ),
+        );
+
+        // Interactive over Chat WebView: tap edge handle -> expands PiP card -> tap restores viewer.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await pumpTransition(tester);
+        expect(
+          find.byKey(TerminalFloatingDock.cardKeyFor(floatedFile.id)),
+          findsOneWidget,
+        );
+
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(floatedFile.id)),
+        );
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('Floating in Chat mode'), findsWidgets);
+
+        // Minimize back -> returns directly to Chat with dock still visible & interactive.
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-file-viewer-minimize')),
+        );
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileViewer), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+
+        // Toggle back to TUI -> same floating dock State & item stay intact.
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await pumpTransition(tester);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(
+          find.byType(TerminalFloatingDock, skipOffstage: false),
+          findsOneWidget,
+        );
+        expect(
+          identical(
+            tester.state(find.byType(TerminalFloatingDock)),
+            dockStateInTui,
+          ),
+          isTrue,
+        );
+        expect(
+          harness.workspace.floatingWindows
+              .itemsForNode(harness.controller.host.id)
+              .single
+              .id,
+          floatedFile.id,
+        );
+
+        // Toggle back to Chat and close card via X button directly above Chat.
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await pumpTransition(tester);
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await pumpTransition(tester);
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardCloseKeyFor(floatedFile.id)),
+        );
+        await pumpTransition(tester);
+        expect(
+          harness.workspace.floatingWindows.hasItemsForNode(
+            harness.controller.host.id,
+          ),
+          isFalse,
+        );
+        expect(
+          find.byType(TerminalFloatingDock, skipOffstage: false),
+          findsNothing,
+        );
       },
     );
   });

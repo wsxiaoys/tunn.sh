@@ -1,34 +1,55 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/terminal_agent_web_host.dart';
+
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/browser_view_pool.dart';
+import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_agent_web_overlay.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_url_sheet.dart';
 
 import '../support/core_doubles.dart';
 import '../support/room_doubles.dart';
+import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
+import '../support/terminal_test_harness.dart' show sftpFile;
 import 'app_shell_test_support.dart';
 
 class _SpyNativeBrowserController extends NativeBrowserController {
   final List<String> loadedUrls = <String>[];
   final List<({String host, int port})> proxyUpdates =
       <({String host, int port})>[];
+  final StreamController<String> testOpenNewTab =
+      StreamController<String>.broadcast();
   int reloadCalls = 0;
+
+  @override
+  Stream<String> get openNewTab => testOpenNewTab.stream;
+
+  void emitOpenNewTab(String url) {
+    if (!testOpenNewTab.isClosed) {
+      testOpenNewTab.add(url);
+    }
+  }
 
   @override
   Future<void> loadUrl(String url) async {
@@ -47,6 +68,15 @@ class _SpyNativeBrowserController extends NativeBrowserController {
     proxyUpdates.add((host: host, port: port));
     await super.updateProxy(host: host, port: port);
   }
+}
+
+Future<void> _emitNativeOpenNewTab(int viewId, String url) {
+  return TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .handlePlatformMessage(
+        'dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onOpenNewTab.$viewId',
+        TunnBrowserFlutterApi.pigeonChannelCodec.encodeMessage([url]),
+        (_) {},
+      );
 }
 
 class _FakeSystemVpnService implements SystemVpnService {
@@ -113,6 +143,7 @@ TerminalAgentWebViewRequest _makeRequest({
   String tabId = 'pane-1',
   String tabTitle = 'claude',
   int reloadToken = 0,
+  ValueChanged<String>? onOpenLink,
 }) => TerminalAgentWebViewRequest(
   url: url,
   nodeId: nodeId,
@@ -120,6 +151,7 @@ TerminalAgentWebViewRequest _makeRequest({
   tabId: tabId,
   tabTitle: tabTitle,
   reloadToken: reloadToken,
+  onOpenLink: onOpenLink,
 );
 
 Widget _wrapHost(Widget child) => MaterialApp(
@@ -891,6 +923,229 @@ void main() {
               .color,
           AppPalette.catppuccin.canvasFor(Brightness.dark),
         );
+      },
+    );
+
+    testWidgets(
+      'subscribes to controller.openNewTab, forwards non-empty URLs to request.onOpenLink, and cancels cleanly on node swap and dispose',
+      (tester) async {
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              const TunnSocksEndpoint(addr: '127.0.0.1:1080'),
+        );
+        addTearDown(workspace.dispose);
+        await workspace.ensureProxy();
+
+        final controllers = <_SpyNativeBrowserController>[];
+        addTearDown(() async {
+          for (final c in controllers) {
+            await c.testOpenNewTab.close();
+          }
+        });
+        final opened = <String>[];
+
+        Future<void> pumpReq(TerminalAgentWebViewRequest req) {
+          return tester.pumpWidget(
+            _wrapHost(
+              TerminalAgentWebHost(
+                browserWorkspace: workspace,
+                request: req,
+                createController: () {
+                  final c = _SpyNativeBrowserController();
+                  controllers.add(c);
+                  return c;
+                },
+              ),
+            ),
+          );
+        }
+
+        await pumpReq(_makeRequest(onOpenLink: opened.add));
+        await tester.pump();
+        expect(controllers, hasLength(1));
+        final first = controllers.first;
+
+        // Empty / whitespace URLs are ignored; non-empty URLs are forwarded trimmed.
+        first.emitOpenNewTab('');
+        first.emitOpenNewTab('   ');
+        first.emitOpenNewTab('  https://example.com/docs  ');
+        await tester.pump();
+        expect(opened, ['https://example.com/docs']);
+
+        // Switching to a new nodeId swaps controllers and cancels old subscription.
+        await pumpReq(
+          _makeRequest(
+            url:
+                'http://workstation-b.tunn:7318/?embed=1#/pane/pane-9?theme=dark',
+            nodeId: 'node-2',
+            nodeName: 'workstation-b',
+            tabId: 'pane-9',
+            onOpenLink: opened.add,
+          ),
+        );
+        await tester.pump();
+        expect(controllers, hasLength(2));
+        final second = controllers.last;
+
+        // Stale controller must NOT forward anything; active controller must.
+        first.emitOpenNewTab('https://stale.example');
+        second.emitOpenNewTab('http://localhost:5173/app');
+        await tester.pump();
+        expect(opened, [
+          'https://example.com/docs',
+          'http://localhost:5173/app',
+        ]);
+
+        // Disposing the host cancels the active subscription cleanly.
+        await tester.pumpWidget(const SizedBox.shrink());
+        second.emitOpenNewTab('https://after-dispose.example');
+        await tester.pump();
+        expect(opened, [
+          'https://example.com/docs',
+          'http://localhost:5173/app',
+        ]);
+      },
+    );
+
+    testWidgets(
+      'AppShell end-to-end: Chat openNewTab routes loopback URL through TerminalUrlSheet -> BrowserPage -> float onto Chat dock, and /__tunn_file -> TerminalFileViewer -> float onto Chat dock',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 WORKSTATIONA',
+              ),
+            ],
+          ),
+        );
+        final roomController = await readyRoomController(client: client);
+        final sftp = FakeSftpSession(
+          home: '/home/dev',
+          tree: {
+            '/home/dev/project': [
+              sftpFile('/home/dev/project/README.md', 'README.md'),
+            ],
+          },
+          files: {
+            '/home/dev/project/README.md': Uint8List.fromList(
+              utf8.encode('# Chat File Preview\n\nOpened from Chat link.\n'),
+            ),
+          },
+        );
+        final termSession = ControllableAuxSession(
+          sftpSession: sftp,
+          state: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          buildAppShell(
+            roomController: roomController,
+            terminalRepository: FakeTerminalRepository.immediate(termSession),
+            socksProxy: proxy,
+          ),
+        );
+        await settleAppShell(tester);
+
+        // Enter Terminal and switch into Chat mode.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester);
+        await tester.tap(find.text('workstation-a'));
+        await settleAppShell(tester);
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await settleAppShell(tester);
+
+        final view = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        // Attach a test viewId so Pigeon FlutterApi delivers onOpenNewTab.
+        view.controller.attach(77);
+
+        // 1. Tap a localhost link inside Chat -> TerminalUrlSheet with rewrite
+        // -> Open launches BrowserPage in Comment mode -> Float returns to Chat
+        // with TerminalFloatingDock visible & interactive above Chat WebView!
+        await _emitNativeOpenNewTab(77, 'http://localhost:5173/dashboard');
+        await settleAppShell(tester);
+
+        expect(find.byType(TerminalUrlSheet), findsOneWidget);
+        expect(
+          find.text('http://workstation-a.tunn:5173/dashboard'),
+          findsOneWidget,
+        );
+        expect(find.text('External'), findsNothing);
+
+        await tester.tap(find.text('Open'));
+        await settleAppShell(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(find.byKey(BrowserPage.addCommentButtonKey), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settleAppShell(tester);
+
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(
+          find.byType(TerminalFloatingDock, skipOffstage: false),
+          findsOneWidget,
+        );
+        expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+
+        // Expand floating dock right over Chat and restore BrowserPage.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settleAppShell(tester);
+        await tester.tap(find.byKey(TerminalFloatingDock.cardKey));
+        await settleAppShell(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+
+        // Pop back to Chat keeping the browser tab docked.
+        await tester.binding.handlePopRoute();
+        await settleAppShell(tester);
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+
+        // 2. Tap a chat-origin /__tunn_file link -> TerminalFileSheet -> Open
+        // -> TerminalFileViewer -> Float docks alongside browser card in Chat!
+        const fileRedirect =
+            'http://workstation-a.tunn:7318/__tunn_file?uri=file%3A%2F%2F%2Fhome%2Fdev%2Fproject%2FREADME.md%23L1-L3';
+        await _emitNativeOpenNewTab(77, fileRedirect);
+        await settleAppShell(tester);
+
+        expect(find.text('README.md'), findsOneWidget);
+        expect(find.text('~/project/README.md:1'), findsOneWidget);
+        await tester.tap(find.text('Open'));
+        await settleAppShell(tester);
+
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('Chat File Preview'), findsWidgets);
+
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-file-viewer-minimize')),
+        );
+        await settleAppShell(tester);
+
+        expect(find.byType(TerminalFileViewer), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
       },
     );
   });
