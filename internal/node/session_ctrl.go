@@ -36,9 +36,12 @@ func (s *session) state() TermState {
 		s.lastTabs = cloneTabs(st.Tabs)
 	} else if st.Muxer != "" && st.Muxer == s.lastMuxer && len(s.lastTabs) > 0 {
 		cached := cloneTabs(s.lastTabs)
-		if t.unit != "" {
-			for i := range cached {
+		for i := range cached {
+			if t.unit != "" {
 				cached[i].Active = cached[i].ID == t.unit
+			}
+			if st.ChatPort == 0 {
+				cached[i].Chat = false
 			}
 		}
 		st.Tabs = cached

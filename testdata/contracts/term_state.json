@@ -4,7 +4,7 @@
   "cases": [
     {
       "name": "full_muxer_state",
-      "description": "Active herdr session with blocked permission tab, plain shell tab, stats, and all 5 canonical harnesses",
+      "description": "Active herdr session with blocked permission tab, plain shell tab, stats, all 5 canonical harnesses, and live tunn-sh-chat discovery",
       "wire": {
         "cwd": "/home/dev/workspace/app",
         "stats": {
@@ -30,7 +30,8 @@
               "prev_msg": true,
               "progress": 60,
               "since": "2026-12-06T10:00:00Z"
-            }
+            },
+            "chat": true
           },
           {
             "id": "pane-2",
@@ -61,7 +62,8 @@
           }
         ],
         "cols": 180,
-        "rows": 48
+        "rows": 48,
+        "chat_port": 7318
       }
     },
     {
@@ -238,6 +240,7 @@
       "name": "null_optional_fields_and_malformed_entries",
       "description": "Null optional fields and malformed tab/harness entries are skipped cleanly while valid entries survive",
       "wire": {
+        "chat_port": null,
         "cwd": null,
         "harnesses": [
           null,
@@ -263,6 +266,7 @@
           {
             "active": "yes",
             "app": " claude ",
+            "chat": "yes",
             "cwd": " ~/workspace/app ",
             "cwd_label": " app ",
             "id": "pane-valid",
@@ -276,6 +280,41 @@
       "description": "Control channel error response envelope",
       "wire": {
         "error": "no active shell"
+      }
+    },
+    {
+      "name": "chat_port_out_of_range_low",
+      "description": "Negative chat_port degrades to 0 while valid boolean tab.chat still parses",
+      "wire": {
+        "chat_port": -1,
+        "tabs": [
+          {
+            "chat": true,
+            "id": "pane-1",
+            "title": "claude"
+          }
+        ]
+      }
+    },
+    {
+      "name": "chat_port_out_of_range_high",
+      "description": "Overflowing chat_port (above 65535) degrades to 0 and non-bool tab.chat degrades to false",
+      "wire": {
+        "chat_port": 65536,
+        "tabs": [
+          {
+            "chat": "true",
+            "id": "pane-1",
+            "title": "claude"
+          }
+        ]
+      }
+    },
+    {
+      "name": "chat_port_wrong_type",
+      "description": "String chat_port degrades to 0",
+      "wire": {
+        "chat_port": "7318"
       }
     }
   ]

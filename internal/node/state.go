@@ -32,6 +32,7 @@ type TermState struct {
 	Harnesses []HarnessInfo `json:"harnesses,omitempty"`
 	Cols      int           `json:"cols,omitempty"`
 	Rows      int           `json:"rows,omitempty"`
+	ChatPort  int           `json:"chat_port,omitempty"`
 }
 
 // termState samples one terminal for a client's poll. The folder comes from
@@ -61,6 +62,14 @@ func termStateResult(ctx context.Context, t term) (TermState, bool) {
 			st.Cwd = cwd
 		}
 		st.Harnesses = muxer.AvailableHarnesses()
+	}
+	if st.Muxer != "" && len(st.Tabs) > 0 {
+		if port := discoverChatPort(ctx); port > 0 {
+			st.ChatPort = port
+			for i := range st.Tabs {
+				st.Tabs[i].Chat = tabSupportsChat(st.Tabs[i])
+			}
+		}
 	}
 	if st.Cwd == "" {
 		st.Cwd = procTermCwd(ctx, t)
