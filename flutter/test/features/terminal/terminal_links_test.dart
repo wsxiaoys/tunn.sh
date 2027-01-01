@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/tunn_ssh_exception.dart';
 import 'package:tunn_app/core/platform/external_url_opener.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
@@ -17,6 +18,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_hand
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_sheet.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
@@ -346,6 +348,125 @@ String osc8(String uri, String label) =>
     expect(find.text('Copy'), findsOneWidget);
     expect(find.text('Unavailable'), findsOneWidget);
   });
+
+  testWidgets(
+    'dead shared SFTP after SSH resume self-heals on OSC 8 file:// tap and resolves TerminalFileSheet to Open',
+    (tester) async {
+      const targetPath = '/home/dev/fct/tasks/582-demo/brief.md';
+      var sftp1Dead = false;
+      final sftp1 = FakeSftpSession(
+        home: '/home/dev',
+        tree: const {'/home/dev': []},
+        onStat: (path) async {
+          if (sftp1Dead) {
+            throw const TunnSshException(
+              code: 'session_closed',
+              message: 'sftp channel aborted after 30s detach',
+            );
+          }
+          return null;
+        },
+      );
+      final sftp2 = FakeSftpSession(
+        home: '/home/dev',
+        tree: {
+          '/home/dev/fct/tasks/582-demo': [
+            sftpFile(targetPath, 'brief.md'),
+          ],
+        },
+        files: {
+          targetPath: Uint8List.fromList(
+            utf8.encode('# Healed Brief\n\nRecovered cleanly.'),
+          ),
+        },
+      );
+
+      var openCount = 0;
+      final wire = ControllableAuxSession(
+        onOpenSftp: () async {
+          openCount += 1;
+          return openCount == 1 ? sftp1 : sftp2;
+        },
+        state: const TermState(
+          cwd: '/home/dev/project',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(
+              id: '1',
+              title: 'shell',
+              cwd: '/home/dev/project',
+              active: true,
+            ),
+          ],
+        ),
+        refuseTabActions: true,
+      );
+      final (:workspace, :controller, themeController: _) =
+          await pumpTerminalPage(tester, session: wire);
+
+      // Warm filesCache so peekHome == '/home/dev' and _sftp caches sftp1.
+      expect(await controller.filesCache.resolveHome(), '/home/dev');
+      expect(controller.filesCache.peekHome, '/home/dev');
+      expect(openCount, 1);
+
+      // Simulate >30s backgrounding: SSH stays connected, SFTP channel dies.
+      sftp1Dead = true;
+      controller.writeTerminal(
+        '${osc8('file://$targetPath', 'brief.md')}\r\n',
+      );
+      await tester.pump();
+
+      await tapCell(tester, const VtCellOffset(2, 0));
+
+      // Sheet heals SFTP transparently and shows Open (not Could not inspect file).
+      expect(find.text('Could not inspect file'), findsNothing);
+      expect(find.text('Unavailable'), findsNothing);
+      expect(find.text('brief.md'), findsOneWidget);
+      expect(find.text('~/fct/tasks/582-demo/brief.md'), findsOneWidget);
+      expect(find.text('Open'), findsOneWidget);
+      expect(openCount, 2);
+      expect(sftp1.closeCount, 1);
+
+      // Tapping Open loads the file via the healed shared SFTP session.
+      await tester.tap(find.text('Open'));
+      await pumpTransition(tester);
+      expect(find.byType(TerminalFileViewer), findsOneWidget);
+      expect(find.text('Healed Brief'), findsOneWidget);
+      expect(workspace.sessions, isNotEmpty);
+    },
+  );
+
+  testWidgets(
+    'TerminalFileSheet handles an unwrapped rejecting resolution future cleanly',
+    (tester) async {
+      final completer = Completer<TerminalFileResolutionOutcome>();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TerminalFileSheet(
+              initialTarget: const TerminalFilePathTarget(
+                rawPath: '/tmp/fail.txt',
+                fromOsc8: true,
+              ),
+              initialPath: '/tmp/fail.txt',
+              initialDisplayPath: '/tmp/fail.txt',
+              resolution: completer.future,
+            ),
+          ),
+        ),
+      );
+      expect(find.text('Checking…'), findsOneWidget);
+
+      completer.completeError(
+        const TunnSshException(code: 'timeout', message: 'timed out'),
+      );
+      await tester.pump();
+
+      expect(find.text('Could not inspect file'), findsOneWidget);
+      expect(find.text('Unavailable'), findsOneWidget);
+      expect(find.text('Copy'), findsOneWidget);
+    },
+  );
 
   testWidgets('disconnected tap on OSC 8 toasts Not connected while plain text is silent', (
     tester,

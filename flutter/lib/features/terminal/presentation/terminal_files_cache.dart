@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:tunn_app/core/domain/tunn_ssh_exception.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/core/paths/posix_paths.dart';
 
 /// A folder listing kept for [TerminalFilesCache.browseTtl].
 class CachedEntries {
@@ -143,6 +146,7 @@ class TerminalFilesCache {
 
   SftpSession? _sftp;
   Future<SftpSession>? _sftpOpening;
+  _SharedSftpSession? _sharedProxy;
   String? _home;
   Future<String>? _homeResolving;
 
@@ -156,10 +160,60 @@ class TerminalFilesCache {
 
   // ── Shared SFTP + home ─────────────────────────────────────────────────────
 
+  /// Whether [error] indicates that the cached SFTP subsystem channel closed
+  /// (for example after the node's 30s transport-detach SFTP grace elapsed
+  /// while the underlying resumable SSH session survived) and can be healed by
+  /// reopening a fresh SFTP channel.
+  static bool isRecoverableDeadSftpError(Object error) =>
+      error is TunnSshException && error.code == 'session_closed';
+
+  /// Evicts [stale] as the cached raw SFTP session if and only if it is still
+  /// the active handle, closing it asynchronously while ignoring close errors.
+  ///
+  /// Preserves `_home` and valid unrelated caches when the connection
+  /// generation has not changed, and never clobbers a freshly reopened handle
+  /// when another concurrent caller already healed it.
+  void evictDeadSftp(SftpSession stale) {
+    if (!identical(_sftp, stale)) {
+      return;
+    }
+    _sftp = null;
+    unawaited(stale.close().catchError((Object _) {}));
+  }
+
+  _SharedSftpSession _sharedProxyFor(int generation) {
+    final existing = _sharedProxy;
+    if (existing != null && existing.generation == generation) {
+      return existing;
+    }
+    final created = _SharedSftpSession(this, generation: generation);
+    if (_generation == generation) {
+      _sharedProxy = created;
+    }
+    return created;
+  }
+
   /// The shared files session, opened once on first use and kept for the
   /// connection's lifetime. Concurrent callers await the same open; a failed
   /// open is not remembered, so a later caller can retry.
+  ///
+  /// Returns a generation-scoped self-healing [SftpSession] facade so direct
+  /// consumers recover transparently if the server aborts an idle SFTP channel
+  /// while the underlying SSH session resumes.
   Future<SftpSession> sharedSftp() {
+    final generation = _generation;
+    if (_sftp != null) {
+      return Future.value(_sharedProxyFor(generation));
+    }
+    return _acquireRawSftp().then((_) {
+      if (_generation == generation) {
+        return _sharedProxyFor(generation);
+      }
+      return _SharedSftpSession(this, generation: generation);
+    });
+  }
+
+  Future<SftpSession> _acquireRawSftp() {
     final open = _sftp;
     if (open != null) {
       return Future.value(open);
@@ -187,6 +241,56 @@ class TerminalFilesCache {
       unawaited(sftp.close().catchError((Object _) {}));
     }
     return sftp;
+  }
+
+  /// Runs [op] against the shared SFTP session, evicting a dead channel and
+  /// retrying once on a fresh channel when [op] fails with
+  /// `TunnSshException(code: 'session_closed')`.
+  ///
+  /// Concurrent callers hitting the same dead handle deduplicate onto a single
+  /// reopened channel via [_sftpOpening]. If [canRetry] returns false (for
+  /// example after a streaming transfer has already committed bytes or
+  /// consumed a single-subscription stream), the dead handle is still evicted
+  /// cleanly before rethrowing so subsequent calls start fresh.
+  Future<T> _runWithSftp<T>(
+    Future<T> Function(SftpSession sftp) op, {
+    int? expectedGeneration,
+    bool Function()? canRetry,
+  }) async {
+    final generation = expectedGeneration ?? _generation;
+    if (_generation != generation) {
+      throw const TunnSshException(
+        code: 'session_closed',
+        message: 'Shared SFTP session was reset.',
+      );
+    }
+    final sftp = await _acquireRawSftp();
+    try {
+      return await op(sftp);
+    } catch (error) {
+      if (!isRecoverableDeadSftpError(error) || _generation != generation) {
+        rethrow;
+      }
+      evictDeadSftp(sftp);
+      if (canRetry != null && !canRetry()) {
+        rethrow;
+      }
+      final fresh = await _acquireRawSftp();
+      if (_generation != generation) {
+        throw const TunnSshException(
+          code: 'session_closed',
+          message: 'Shared SFTP session was reset.',
+        );
+      }
+      try {
+        return await op(fresh);
+      } catch (retryError) {
+        if (isRecoverableDeadSftpError(retryError)) {
+          evictDeadSftp(fresh);
+        }
+        rethrow;
+      }
+    }
   }
 
   /// The node's home directory (`sftp.resolve('.')`), resolved once per
@@ -217,8 +321,10 @@ class TerminalFilesCache {
   static String _canonicalKey(String path) => normalizePosixPath(path);
 
   Future<String> _resolveHome(int generation) async {
-    final sftp = await sharedSftp();
-    final path = await sftp.resolve('.');
+    final path = await _runWithSftp(
+      (sftp) => sftp.resolve('.'),
+      expectedGeneration: generation,
+    );
     final normalized = _canonicalKey(path);
     final home = normalized.isEmpty ? '/' : normalized;
     if (_generation == generation) {
@@ -247,8 +353,14 @@ class TerminalFilesCache {
 
   // ── Cache-first peeks (synchronous, for the first paint) ───────────────────
 
-  /// The already-open shared SFTP session, or null before it has been opened.
-  SftpSession? get peekSftp => _sftp;
+  /// The already-open shared SFTP session (wrapped in a self-healing facade),
+  /// or null before it has been opened or after [reset] / eviction.
+  SftpSession? get peekSftp {
+    if (_sftp == null) {
+      return null;
+    }
+    return _sharedProxyFor(_generation);
+  }
 
   /// The already-resolved remote home directory, or null before resolution.
   String? get peekHome => _home;
@@ -260,8 +372,7 @@ class TerminalFilesCache {
     if (key.isEmpty) {
       return null;
     }
-    final sftp = await sharedSftp();
-    return sftp.stat(key);
+    return _runWithSftp((sftp) => sftp.stat(key));
   }
 
   /// Returns a fresh cached regular-file or directory entry for [path] from
@@ -330,8 +441,7 @@ class TerminalFilesCache {
     final generation = _generation;
     late final Future<CachedEntries> future;
     future = _fetchEntries(key, generation).whenComplete(() {
-      if (_generation == generation &&
-          identical(_entryFetches[key], future)) {
+      if (_generation == generation && identical(_entryFetches[key], future)) {
         unawaited(_entryFetches.remove(key));
       }
     });
@@ -340,8 +450,10 @@ class TerminalFilesCache {
   }
 
   Future<CachedEntries> _fetchEntries(String path, int generation) async {
-    final sftp = await sharedSftp();
-    final raw = await sftp.list(path);
+    final raw = await _runWithSftp(
+      (sftp) => sftp.list(path),
+      expectedGeneration: generation,
+    );
     final sorted = [...raw]..sort(_compareEntries);
     final cached = CachedEntries(entries: sorted, fetchedAt: DateTime.now());
     if (_generation == generation) {
@@ -380,8 +492,7 @@ class TerminalFilesCache {
     final generation = _generation;
     late final Future<CachedGitStatus> future;
     future = _fetchGitStatus(key, generation).whenComplete(() {
-      if (_generation == generation &&
-          identical(_statusFetches[key], future)) {
+      if (_generation == generation && identical(_statusFetches[key], future)) {
         unawaited(_statusFetches.remove(key));
       }
     });
@@ -507,7 +618,7 @@ class TerminalFilesCache {
   /// sits inside it. Any other folder falls back to a bounded walk. Either
   /// answer is marked partial when a limit cut it short.
   Future<CachedDocs> _fetchDocs(String cwd, int generation) async {
-    final scan = await _gitDocs(cwd) ?? await _walkDocs(cwd);
+    final scan = await _gitDocs(cwd) ?? await _walkDocs(cwd, generation);
     final cached = CachedDocs(
       docs: scan.docs,
       partial: scan.partial,
@@ -566,8 +677,8 @@ class TerminalFilesCache {
   /// Breadth first under the limits above, for a folder git does not answer
   /// for. Only documents count toward the budget, so a folder of other files
   /// cannot crowd them out.
-  Future<DocsScan> _walkDocs(String cwd) async {
-    final sftp = await sharedSftp();
+  Future<DocsScan> _walkDocs(String cwd, int generation) async {
+    await _acquireRawSftp();
     final docs = <TerminalDoc>[];
     final deadline = DateTime.now().add(_docsBudget);
     var entries = 0;
@@ -583,8 +694,16 @@ class TerminalFilesCache {
         entries += 1;
         List<SftpEntry> listed;
         try {
-          listed = await sftp.list(dir);
-        } catch (_) {
+          listed = await _runWithSftp(
+            (sftp) => sftp.list(dir),
+            expectedGeneration: generation,
+          );
+        } catch (error) {
+          if (isRecoverableDeadSftpError(error) ||
+              _sftp == null ||
+              _generation != generation) {
+            rethrow;
+          }
           continue;
         }
         var taken = 0;
@@ -687,6 +806,7 @@ class TerminalFilesCache {
     final sftp = _sftp;
     _sftp = null;
     _sftpOpening = null;
+    _sharedProxy = null;
     _home = null;
     _homeResolving = null;
     _entries.clear();
@@ -723,5 +843,192 @@ class TerminalFilesCache {
       'md',
       'markdown',
     }.contains(name.substring(dot + 1).toLowerCase());
+  }
+}
+
+/// Generation-scoped self-healing [SftpSession] facade backed by
+/// [TerminalFilesCache].
+///
+/// Routes all direct consumer operations (`TerminalFileViewer`,
+/// `TerminalFilesPanelController`, `TerminalFolderBrowserView`, etc.) through
+/// [TerminalFilesCache._runWithSftp] so a server-aborted SFTP channel heals on
+/// the first call without tearing down the underlying SSH session.
+class _SharedSftpSession implements LocalFileUploadSftpSession {
+  const _SharedSftpSession(this._cache, {required this.generation});
+
+  final TerminalFilesCache _cache;
+  final int generation;
+
+  @override
+  Future<List<SftpEntry>> list(String path) => _cache._runWithSftp(
+    (sftp) => sftp.list(path),
+    expectedGeneration: generation,
+  );
+
+  @override
+  Future<SftpEntry?> stat(String path) => _cache._runWithSftp(
+    (sftp) => sftp.stat(path),
+    expectedGeneration: generation,
+  );
+
+  @override
+  Future<String> resolve(String path) => _cache._runWithSftp(
+    (sftp) => sftp.resolve(path),
+    expectedGeneration: generation,
+  );
+
+  @override
+  Future<Uint8List> read(
+    String path, {
+    int? maxBytes,
+    void Function(int bytesRead, int? total)? onProgress,
+  }) => _cache._runWithSftp(
+    (sftp) => sftp.read(path, maxBytes: maxBytes, onProgress: onProgress),
+    expectedGeneration: generation,
+  );
+
+  @override
+  Future<int> readToFile(
+    String path,
+    String localPath, {
+    int? maxBytes,
+    void Function(int bytesRead, int? total)? onProgress,
+    Future<void>? cancel,
+  }) {
+    var cancelled = false;
+    if (cancel != null) {
+      unawaited(
+        cancel
+            .whenComplete(() => cancelled = true)
+            .catchError((Object _, StackTrace _) {}),
+      );
+    }
+    var bytesCommitted = false;
+    void trackedProgress(int bytesRead, int? total) {
+      if (bytesRead > 0) {
+        bytesCommitted = true;
+      }
+      onProgress?.call(bytesRead, total);
+    }
+
+    return _cache._runWithSftp(
+      (sftp) => sftp.readToFile(
+        path,
+        localPath,
+        maxBytes: maxBytes,
+        onProgress: trackedProgress,
+        cancel: cancel,
+      ),
+      expectedGeneration: generation,
+      canRetry: () => !bytesCommitted && !cancelled,
+    );
+  }
+
+  @override
+  Future<void> writeFile(
+    String path,
+    String localPath,
+    int length, {
+    void Function(int bytesSent)? onProgress,
+  }) {
+    var bytesCommitted = false;
+    void trackedProgress(int bytesSent) {
+      if (bytesSent > 0) {
+        bytesCommitted = true;
+      }
+      onProgress?.call(bytesSent);
+    }
+
+    return _cache._runWithSftp(
+      (sftp) {
+        if (sftp is LocalFileUploadSftpSession) {
+          return sftp.writeFile(
+            path,
+            localPath,
+            length,
+            onProgress: trackedProgress,
+          );
+        }
+        return sftp.write(
+          path,
+          File(localPath).openRead().map(Uint8List.fromList),
+          length,
+          onProgress: trackedProgress,
+        );
+      },
+      expectedGeneration: generation,
+      canRetry: () => !bytesCommitted,
+    );
+  }
+
+  @override
+  Future<void> write(
+    String path,
+    Stream<Uint8List> data,
+    int length, {
+    void Function(int bytesSent)? onProgress,
+  }) {
+    var listened = false;
+    var bytesCommitted = false;
+    void trackedProgress(int bytesSent) {
+      if (bytesSent > 0) {
+        bytesCommitted = true;
+      }
+      onProgress?.call(bytesSent);
+    }
+
+    Stream<Uint8List> observeStream() {
+      late final StreamController<Uint8List> controller;
+      StreamSubscription<Uint8List>? sub;
+      controller = StreamController<Uint8List>(
+        onListen: () {
+          listened = true;
+          sub = data.listen(
+            controller.add,
+            onError: controller.addError,
+            onDone: controller.close,
+          );
+        },
+        onPause: () => sub?.pause(),
+        onResume: () => sub?.resume(),
+        onCancel: () => sub?.cancel(),
+      );
+      return controller.stream;
+    }
+
+    var attempt = 0;
+    return _cache._runWithSftp(
+      (sftp) {
+        final stream = attempt == 0 ? observeStream() : data;
+        attempt += 1;
+        return sftp.write(path, stream, length, onProgress: trackedProgress);
+      },
+      expectedGeneration: generation,
+      canRetry: () => !listened && !bytesCommitted,
+    );
+  }
+
+  @override
+  Future<void> makeDirectory(String path) => _cache._runWithSftp(
+    (sftp) => sftp.makeDirectory(path),
+    expectedGeneration: generation,
+  );
+
+  @override
+  Future<void> rename(String from, String to) => _cache._runWithSftp(
+    (sftp) => sftp.rename(from, to),
+    expectedGeneration: generation,
+  );
+
+  @override
+  Future<void> delete(SftpEntry entry) => _cache._runWithSftp(
+    (sftp) => sftp.delete(entry),
+    expectedGeneration: generation,
+  );
+
+  @override
+  Future<void> close() async {
+    // Lifecycle of the shared SFTP session is owned by [TerminalFilesCache]
+    // and torn down via [TerminalFilesCache.reset].
   }
 }

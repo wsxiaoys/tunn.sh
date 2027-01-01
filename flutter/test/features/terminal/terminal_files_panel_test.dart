@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/tunn_ssh_exception.dart';
 import 'package:tunn_app/core/presentation/markdown/tunn_markdown.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
@@ -1303,12 +1304,160 @@ void main() {
         expect(find.byTooltip('Insert path'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'TerminalFileViewerPage and TerminalFolderBrowserView self-heal a dead cached SFTP channel on first use without SSH reconnect',
+      (tester) async {
+        const docPath = '/home/dev/docs/healed.md';
+        var dead1 = false;
+        final sftp1 = FakeSftpSession(
+          home: '/home/dev',
+          tree: {
+            '/home/dev/docs': [sftpFile(docPath, 'healed.md')],
+          },
+          onStat: (path) async {
+            if (dead1) {
+              throw const TunnSshException(
+                code: 'session_closed',
+                message: 'sftp aborted',
+              );
+            }
+            return sftpFile(docPath, 'healed.md');
+          },
+          onRead: (path, {maxBytes, onProgress}) async {
+            if (dead1) {
+              throw const TunnSshException(
+                code: 'session_closed',
+                message: 'sftp aborted',
+              );
+            }
+            return Uint8List.fromList(utf8.encode('# Stale'));
+          },
+        );
+        final sftp2 = FakeSftpSession(
+          home: '/home/dev',
+          tree: {
+            '/home/dev': [sftpDir('/home/dev/docs', 'docs')],
+            '/home/dev/docs': [sftpFile(docPath, 'healed.md')],
+          },
+          files: {
+            docPath: Uint8List.fromList(
+              utf8.encode('# Recovered Viewer\n\nLoaded on first tap.'),
+            ),
+          },
+        );
+
+        var openCount = 0;
+        final session = _FakeFilesSession(
+          sftp: sftp1,
+          cwdValue: '/home/dev/docs',
+          onOpenSftp: () async {
+            openCount += 1;
+            return openCount == 1 ? sftp1 : sftp2;
+          },
+        );
+        addTearDown(session.dispose);
+
+        // Warm home & shared SFTP (simulating pre-background session).
+        expect(await session.filesCache.resolveHome(), '/home/dev');
+        expect(session.filesCache.peekSftp, isNotNull);
+        expect(openCount, 1);
+
+        // SFTP channel dies while SSH session stays connected.
+        dead1 = true;
+
+        // Opening TerminalFileViewerPage immediately uses peekSftp -> heals transparently.
+        await _pumpViewerPage(tester, session, docPath);
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.text('Recovered Viewer'), findsOneWidget);
+        expect(find.textContaining('Loaded on first tap.'), findsOneWidget);
+        expect(openCount, 2);
+        expect(sftp1.closeCount, 1);
+
+        // Verify TerminalFolderBrowserView mkdir also heals on a dead SFTP handle.
+        final sftp3 = FakeSftpSession(
+          home: '/home/dev',
+          tree: {'/home/dev/docs': const []},
+          addCreatedDirsToParent: true,
+        );
+        var openCount2 = 0;
+        var deadMkdir = false;
+        final sftpMkdirDead = _MkdirKillableSftp(
+          home: '/home/dev',
+          tree: {'/home/dev/docs': const []},
+          isDead: () => deadMkdir,
+        );
+        final session2 = _FakeFilesSession(
+          sftp: sftpMkdirDead,
+          cwdValue: '/home/dev/docs',
+          onOpenSftp: () async {
+            openCount2 += 1;
+            return openCount2 == 1 ? sftpMkdirDead : sftp3;
+          },
+        );
+        addTearDown(session2.dispose);
+        await session2.filesCache.resolveHome();
+        await session2.filesCache.loadEntries('/home/dev/docs');
+        expect(openCount2, 1);
+
+        deadMkdir = true;
+        await pumpTerminalApp(
+          tester,
+          TerminalFolderBrowserView(
+            session: session2,
+            palette: AppPalette.catppuccin,
+            brightness: Brightness.dark,
+            initialPath: '/home/dev/docs',
+            knownHome: '/home/dev',
+            onBack: () {},
+            onSelect: (_) {},
+          ),
+          boxSize: const Size(400, 700),
+        );
+        await pumpTransition(tester);
+
+        await tester.tap(find.byKey(terminalFolderBrowserMkdirKey));
+        await tester.pump();
+        await tester.enterText(
+          find.byKey(terminalFolderBrowserMkdirFieldKey),
+          'fresh-dir',
+        );
+        await tester.tap(find.byKey(terminalFolderBrowserMkdirConfirmKey));
+        await pumpTransition(tester);
+
+        expect(openCount2, 2);
+        expect(sftpMkdirDead.closeCount, 1);
+        expect(sftp3.madeDirectories, ['/home/dev/docs/fresh-dir']);
+      },
+    );
   });
+}
+
+class _MkdirKillableSftp extends FakeSftpSession {
+  _MkdirKillableSftp({
+    required super.home,
+    required super.tree,
+    required this.isDead,
+  });
+
+  final bool Function() isDead;
+
+  @override
+  Future<void> makeDirectory(String path) async {
+    if (isDead()) {
+      throw const TunnSshException(
+        code: 'session_closed',
+        message: 'sftp aborted before mkdir',
+      );
+    }
+    return super.makeDirectory(path);
+  }
 }
 
 class _FakeFilesSession extends TerminalSessionController {
   _FakeFilesSession({
     required this.sftp,
+    this.onOpenSftp,
     this.cwdValue,
     String platform = '',
     this.muxerValue = '',
@@ -1325,6 +1474,7 @@ class _FakeFilesSession extends TerminalSessionController {
        );
 
   final SftpSession sftp;
+  final Future<SftpSession> Function()? onOpenSftp;
   Future<SftpSession>? openSftpGate;
   final String? cwdValue;
   final String muxerValue;
@@ -1361,6 +1511,9 @@ class _FakeFilesSession extends TerminalSessionController {
     if (openSftpFailures > 0) {
       openSftpFailures -= 1;
       throw const AppFailure(_kNotConnected);
+    }
+    if (onOpenSftp != null) {
+      return onOpenSftp!();
     }
     return openSftpGate ?? sftp;
   }
