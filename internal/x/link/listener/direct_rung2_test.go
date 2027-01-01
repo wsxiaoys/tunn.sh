@@ -14,6 +14,7 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 // Direct QUIC stream end-to-end: HandlePunch admits a token, caller pins the
@@ -196,39 +197,69 @@ func TestStopSprayCancelsHandlePunchSpray(t *testing.T) {
 	nilL.StopSpray("werr")
 }
 
-// The first spray retry follows at ~25ms rather than the old fixed 100ms: three
-// probes land well within 150ms, which the previous 100ms ticker could not do
-// (its third probe would not arrive until ~200ms).
+// The first spray retry follows at 25ms rather than the old fixed 100ms, then
+// doubles to 50ms before capping at 100ms: three probes land at 0ms, 25ms, and
+// 75ms (and the fourth at 175ms), well under the previous 100ms ticker's 200ms
+// third-probe time.
+//
+// Runs inside testing/synctest over in-memory natlab LAN endpoints so backoff
+// timing uses the deterministic virtual clock instead of wall-clock UDP + OS
+// timers.
 func TestSprayBackoffFirstRetryFasterThanInterval(t *testing.T) {
 	t.Parallel()
-	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	caller, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer caller.Close()
-	cport := caller.LocalAddr().(*net.UDPAddr).Port
+		w := natlab.New(1)
+		nodeEP := w.AddLAN("node")
+		callerEP := w.AddLAN("caller")
+		defer nodeEP.Close()
+		defer callerEP.Close()
 
-	stop := dl.startSpray("backoff", []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: cport}})
-	defer stop()
+		dl := newNatlabDirectLink(t, ctx, hostKey(t), nodeEP)
+		callerAddr := callerEP.PublicAddr()
 
-	buf := make([]byte, 1024)
-	readProbe := func() time.Time {
-		if err := caller.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
+		stop := dl.startSpray("backoff", []link.Candidate{{
+			Type: "host",
+			Host: callerAddr.Addr().String(),
+			Port: int(callerAddr.Port()),
+		}})
+		defer stop()
+
+		buf := make([]byte, 1024)
+		readProbe := func() time.Time {
+			if err := callerEP.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			n, _, err := callerEP.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("expected a spray probe: %v", err)
+			}
+			if !link.IsPunchProbe(buf[:n]) || link.PunchKind(buf[:n]) != link.PunchKindPing || link.PunchToken(buf[:n]) != "backoff" {
+				t.Fatalf("unexpected probe: %q", buf[:n])
+			}
+			return time.Now()
 		}
-		if _, _, err := caller.ReadFromUDP(buf); err != nil {
-			t.Fatalf("expected a spray probe: %v", err)
+		first := readProbe()
+		second := readProbe()
+		third := readProbe()
+		fourth := readProbe()
+		if got := second.Sub(first); got != punchSprayInitial {
+			t.Fatalf("second probe arrived %v after first; want %v", got, punchSprayInitial)
 		}
-		return time.Now()
-	}
-	first := readProbe()
-	readProbe()
-	third := readProbe()
-	if elapsed := third.Sub(first); elapsed >= 150*time.Millisecond {
-		t.Fatalf("third probe arrived %v after the first; want < 150ms (25ms+50ms backoff)", elapsed)
-	}
+		if got := third.Sub(second); got != 2*punchSprayInitial {
+			t.Fatalf("third probe arrived %v after second; want %v", got, 2*punchSprayInitial)
+		}
+		if got := fourth.Sub(third); got != punchSprayInterval {
+			t.Fatalf("fourth probe arrived %v after third; want %v", got, punchSprayInterval)
+		}
+		if elapsed := third.Sub(first); elapsed >= 150*time.Millisecond {
+			t.Fatalf("third probe arrived %v after the first; want < 150ms (25ms+50ms backoff)", elapsed)
+		}
+		stop()
+		synctest.Wait()
+	})
 }
 
 // An empty token gets an explicit refusal rather than a link.
