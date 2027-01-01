@@ -191,9 +191,8 @@ type InstallResult struct {
 }
 
 // InstallDaemon installs and starts a user-level autostart unit (systemd
-// --user on Linux, launchd on macOS) running `<bin> _daemon --relay …
-// [--shell …]` with the current TUNN_SSH / TUNN_CACHE / TUNN_STATE / TUNN_DATA
-// / PATH. `_daemon` is the
+// --user on Linux, launchd on macOS) running `<bin> _daemon` with the current
+// TUNN_SSH / TUNN_CACHE / TUNN_STATE / TUNN_DATA / PATH. `_daemon` is the
 // foreground verb: unlike `connect` (which installs the unit and exits), it
 // runs the node loop directly, so the unit's ExecStart / ProgramArguments
 // need no extra flag to keep it in the foreground of the service manager.
@@ -422,9 +421,8 @@ func RefreshInstall(cfg Config, spec usersvc.Spec) {
 	refreshInstall(cfg, spec)
 }
 
-// daemonSpec is the user service `tunn connect` installs: `tunn _daemon --relay
-// … [--shell …]` with the installing user's TUNN_SSH / TUNN_CACHE / TUNN_STATE /
-// TUNN_DATA / PATH.
+// daemonSpec is the user service `tunn connect` installs: `tunn _daemon` with
+// the installing user's TUNN_SSH / TUNN_CACHE / TUNN_STATE / TUNN_DATA / PATH.
 //
 // The service manager starts it with a bare environment, so without SHELL the
 // node's userShell() falls back to /bin/sh: interactive logins lose ~/.zshrc /
@@ -1180,18 +1178,8 @@ func persistCommand(cfg Config, bin string) string {
 	return c
 }
 
-func daemonArgs(cfg Config, bin string) []string {
-	args := []string{bin, "_daemon", "--relay", cfg.Server}
-	if cfg.Shell != "" {
-		args = append(args, "--shell", cfg.Shell)
-	}
-	if cfg.NoRelay {
-		args = append(args, "--peer-relay=false")
-	}
-	if cfg.NoMDNS {
-		args = append(args, "--mdns=false")
-	}
-	return args
+func daemonArgs(_ Config, bin string) []string {
+	return []string{bin, "_daemon"}
 }
 
 // warnRestart tells a `| sh` user that the node serving their session is about

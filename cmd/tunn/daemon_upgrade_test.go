@@ -300,10 +300,6 @@ func TestUnifiedDaemonUpgradeTeardownBeforeExec(t *testing.T) {
 	wantArgv := []string{
 		newBin,
 		"_daemon",
-		"--relay", "relay.example:2222",
-		"--shell", "zsh",
-		"--peer-relay=false",
-		"--mdns=false",
 		"--port", strconv.Itoa(panelPort),
 		"--log", customLog,
 	}
@@ -513,5 +509,163 @@ func TestUnifiedDaemonUpgradeStripsInheritedDirectPortWhenZero(t *testing.T) {
 		if k, _, _ := strings.Cut(kv, "="); strings.EqualFold(k, "TUNN_DIRECT_PORT") {
 			t.Fatalf("ExecSelf env retained %q when DirectPortOverride=0", kv)
 		}
+	}
+}
+
+// TestUnifiedDaemonUpgradeSystemdRefreshDirectPort verifies end-to-end through
+// runUnifiedDaemon + upgradeSpec + usersvc.InstallSystemd(RefreshOnly) that:
+//   - Units installed with TUNN_DIRECT_PORT= preserve it on self-upgrade.
+//   - Units manually edited with ExecStart ... --direct-port P migrate it to
+//     Environment="TUNN_DIRECT_PORT=P" on self-upgrade.
+//   - Units on hosts with external TUNN_DIRECT_PORT injection (e.g.
+//     /etc/environment.d/ or a systemd drop-in, so tunn.service contains
+//     neither TUNN_DIRECT_PORT= nor --direct-port) never have TUNN_DIRECT_PORT
+//     baked into tunn.service, while ExecSelf still receives TUNN_DIRECT_PORT.
+func TestUnifiedDaemonUpgradeSystemdRefreshDirectPort(t *testing.T) {
+	cases := []struct {
+		name           string
+		seedUnit       func(spec usersvc.Spec) string
+		wantInUnit     bool
+		wantReloadCall bool
+	}{
+		{
+			name: "installed_with_direct_port_flag_or_env_preserved",
+			seedUnit: func(spec usersvc.Spec) string {
+				return usersvc.RenderSystemd(spec)
+			},
+			wantInUnit:     true,
+			wantReloadCall: false,
+		},
+		{
+			name: "manual_execstart_direct_port_migrated_to_env",
+			seedUnit: func(spec usersvc.Spec) string {
+				s := spec
+				s.Env = make(map[string]string, len(spec.Env))
+				for k, v := range spec.Env {
+					if k != "TUNN_DIRECT_PORT" {
+						s.Env[k] = v
+					}
+				}
+				s.Argv = append(append([]string(nil), spec.Argv...), "--direct-port", "61641")
+				return usersvc.RenderSystemd(s)
+			},
+			wantInUnit:     true,
+			wantReloadCall: true,
+		},
+		{
+			name: "external_env_or_dropin_not_baked_into_unit",
+			seedUnit: func(spec usersvc.Spec) string {
+				s := spec
+				s.Env = make(map[string]string, len(spec.Env))
+				for k, v := range spec.Env {
+					if k != "TUNN_DIRECT_PORT" {
+						s.Env[k] = v
+					}
+				}
+				return usersvc.RenderSystemd(s)
+			},
+			wantInUnit:     false,
+			wantReloadCall: false,
+		},
+		{
+			name: "external_env_with_stale_argv_cleaned_without_baking_port",
+			seedUnit: func(spec usersvc.Spec) string {
+				s := spec
+				s.Env = make(map[string]string, len(spec.Env))
+				for k, v := range spec.Env {
+					if k != "TUNN_DIRECT_PORT" {
+						s.Env[k] = v
+					}
+				}
+				s.Argv = []string{spec.Argv[0], "_daemon", "--relay", "tunn.sh", "--no-panel"}
+				return usersvc.RenderSystemd(s)
+			},
+			wantInUnit:     false,
+			wantReloadCall: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			statusEnv(t)
+			withAppDeps(t)
+
+			p := prefs.Default()
+			p.Node.Enabled = true
+			if err := prefs.Save(env.DataDir(), p); err != nil {
+				t.Fatal(err)
+			}
+
+			home := t.TempDir()
+			newBin := filepath.Join(env.CacheDir(), selfupdate.BinaryName())
+			var unitPath string
+			var calls []string
+			var gotEnv []string
+
+			code := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
+				Mode:               daemonModeUnified,
+				DirectPortOverride: 61641,
+				NoPanel:            true,
+				Deps: daemonDeps{
+					FetchRoomInfo: func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil },
+					RunNode: func(ctx context.Context, cfg node.Config) error {
+						if err := cfg.OnUpgradeReady(newBin); err != nil {
+							return err
+						}
+						<-ctx.Done()
+						return nil
+					},
+					ReapChildren: func(time.Duration) {},
+					RefreshInstall: func(_ node.Config, spec usersvc.Spec) {
+						unitPath = usersvc.UnitPath(home, spec.UnitName)
+						if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
+							t.Fatalf("MkdirAll: %v", err)
+						}
+						if err := os.WriteFile(unitPath, []byte(tc.seedUnit(spec)), 0o644); err != nil {
+							t.Fatalf("seed unit: %v", err)
+						}
+						if _, err := usersvc.InstallSystemd(home, spec, usersvc.Options{
+							RefreshOnly: true,
+							Run: func(name string, args ...string) ([]byte, error) {
+								calls = append(calls, strings.Join(append([]string{name}, args...), " "))
+								return nil, nil
+							},
+						}); err != nil {
+							t.Fatalf("InstallSystemd(RefreshOnly): %v", err)
+						}
+					},
+					ExecSelf: func(_ string, _ []string, envv []string) error {
+						gotEnv = append([]string(nil), envv...)
+						return nil
+					},
+				},
+			}, io.Discard)
+			if code != 0 {
+				t.Fatalf("runUnifiedDaemon exit = %d, want 0", code)
+			}
+
+			gotUnitBytes, err := os.ReadFile(unitPath)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", unitPath, err)
+			}
+			gotUnit := string(gotUnitBytes)
+			hasPort := strings.Contains(gotUnit, `Environment="TUNN_DIRECT_PORT=61641"`)
+			if hasPort != tc.wantInUnit {
+				t.Errorf("unit contains TUNN_DIRECT_PORT=61641: %v, want %v\nunit:\n%s", hasPort, tc.wantInUnit, gotUnit)
+			}
+			if strings.Contains(gotUnit, "--direct-port") {
+				t.Errorf("refreshed unit still contains --direct-port:\n%s", gotUnit)
+			}
+			if tc.wantReloadCall {
+				if !slices.Equal(calls, []string{"systemctl --user daemon-reload"}) {
+					t.Errorf("systemctl calls = %v, want [systemctl --user daemon-reload]", calls)
+				}
+			} else if len(calls) != 0 {
+				t.Errorf("unchanged unit ran systemctl calls %v, want none", calls)
+			}
+			if !slices.Contains(gotEnv, "TUNN_DIRECT_PORT=61641") {
+				t.Errorf("ExecSelf env missing TUNN_DIRECT_PORT=61641")
+			}
+		})
 	}
 }

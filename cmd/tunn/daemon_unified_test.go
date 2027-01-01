@@ -1375,7 +1375,7 @@ func TestUnifiedDaemonNodeConfigUpgradeHookAndBusyCheck(t *testing.T) {
 	}
 	d := &daemonSupervisor{cfg: supCfg}
 	spec := d.upgradeSpec(*cfg, "/cache/tunn")
-	wantArgv := []string{"/cache/tunn", "_daemon", "--relay", cfg.Server, "--port", fmt.Sprintf("%d", port), "--no-panel", "--log", customLog}
+	wantArgv := []string{"/cache/tunn", "_daemon", "--port", fmt.Sprintf("%d", port), "--no-panel", "--log", customLog}
 	if !reflect.DeepEqual(spec.Argv, wantArgv) {
 		t.Fatalf("upgradeSpec().Argv = %v, want %v", spec.Argv, wantArgv)
 	}

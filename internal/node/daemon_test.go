@@ -24,31 +24,27 @@ import (
 
 func TestDaemonArgs(t *testing.T) {
 	t.Parallel()
-	got := daemonArgs(Config{Server: "tunn.sh"}, "/cache/tunn")
-	want := []string{"/cache/tunn", "_daemon", "--relay", "tunn.sh"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("daemonArgs = %v, want %v", got, want)
-	}
-	gotShell := daemonArgs(Config{Server: "tunn.sh:2222", Shell: "herdr"}, "/cache/tunn")
-	wantShell := []string{"/cache/tunn", "_daemon", "--relay", "tunn.sh:2222", "--shell", "herdr"}
-	if !slices.Equal(gotShell, wantShell) {
-		t.Fatalf("daemonArgs with shell = %v, want %v", gotShell, wantShell)
-	}
-	gotNoRelay := daemonArgs(Config{Server: "tunn.sh", NoRelay: true}, "/cache/tunn")
-	wantNoRelay := []string{"/cache/tunn", "_daemon", "--relay", "tunn.sh", "--peer-relay=false"}
-	if !slices.Equal(gotNoRelay, wantNoRelay) {
-		t.Fatalf("daemonArgs with peer-relay=false = %v, want %v", gotNoRelay, wantNoRelay)
+	want := []string{"/cache/tunn", "_daemon"}
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{name: "default", cfg: Config{Server: "tunn.sh"}},
+		{name: "custom_prefs_flags_omitted", cfg: Config{Server: "tunn.sh:2222", Shell: "herdr", NoRelay: true, NoMDNS: true, DirectPort: 31234}},
+	} {
+		got := daemonArgs(tc.cfg, "/cache/tunn")
+		if !slices.Equal(got, want) {
+			t.Fatalf("daemonArgs(%s) = %v, want %v", tc.name, got, want)
+		}
 	}
 	if got := persistCommand(Config{Server: "tunn.sh", NoRelay: true}, "/cache/tunn"); !strings.Contains(got, "--peer-relay=false") {
 		t.Fatalf("persistCommand with NoRelay = %q, want --peer-relay=false", got)
 	}
+	if got := persistCommand(Config{Server: "tunn.sh", NoMDNS: true, Shell: "herdr"}, "/cache/tunn"); !strings.Contains(got, "--mdns=false") || !strings.Contains(got, "--shell") {
+		t.Fatalf("persistCommand with NoMDNS/Shell = %q, want --mdns=false and --shell", got)
+	}
 	if got := persistCommand(Config{Server: "tunn.sh", NoRelay: false}, "/cache/tunn"); strings.Contains(got, "--exit") {
 		t.Fatalf("persistCommand with NoRelay=false = %q, must not contain --exit", got)
-	}
-	for _, arg := range got {
-		if strings.Contains(arg, "--exit") {
-			t.Fatalf("daemonArgs with NoRelay=false = %v, must not contain --exit", got)
-		}
 	}
 }
 
@@ -672,11 +668,16 @@ func TestInstallDaemonFallbackNoSystemd(t *testing.T) {
 	}
 	line := h.detached[0]
 	for _, want := range []string{
-		"'/cache/tunn'", "'_daemon'", "'--relay'", "'tunn.sh'",
+		"'/cache/tunn'", "'_daemon'",
 		"</dev/null", "daemon.log",
 	} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("detached line %q missing %q", line, want)
+		}
+	}
+	for _, forbid := range []string{"--relay", "--shell", "--peer-relay", "--mdns"} {
+		if strings.Contains(line, forbid) {
+			t.Fatalf("detached line %q unexpectedly contains ignored flag %q", line, forbid)
 		}
 	}
 	// The launcher must not write the pid file: the daemon records its own pid

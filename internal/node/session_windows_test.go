@@ -1374,7 +1374,7 @@ func TestWindowsDirectDetachedLaunchCmdOnlyPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read launched marker: %v", err)
 	}
-	if !strings.Contains(string(launched), "_daemon|--relay|tunn.sh|--log|"+daemonLogPath(stateDir)) {
+	if !strings.Contains(string(launched), "_daemon|--log|"+daemonLogPath(stateDir)) {
 		t.Errorf("unexpected detached argv: %q", string(launched))
 	}
 	if !strings.Contains(string(launched), "TUNN_DIRECT_PORT=41234") {
