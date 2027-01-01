@@ -366,9 +366,10 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 	}
 
 	var (
-		mu       sync.Mutex
-		lastSnap publishedSnap
-		gotFinal = make(chan struct{}, 1)
+		mu         sync.Mutex
+		lastSnap   publishedSnap
+		gotInitial = make(chan struct{}, 1)
+		gotFinal   = make(chan struct{}, 1)
 	)
 	dl.onUpdate = func() {
 		snap := publishedSnap{cands: dl.Candidates(), nat: dl.NATClass()}
@@ -376,6 +377,12 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 		lastSnap = snap
 		mu.Unlock()
 		for _, c := range snap.cands {
+			if c.Type == "srflx" && c.Host == "198.51.100.30" && c.Port == 43001 {
+				select {
+				case gotInitial <- struct{}{}:
+				default:
+				}
+			}
 			if c.Type == "srflx" && c.Host == "198.51.100.31" && c.Port == 43002 {
 				select {
 				case gotFinal <- struct{}{}:
@@ -386,10 +393,15 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 	}
 	stop := startKeepaliveLoop(t, ctx, dl)
 
-	// Wait for initial gather.
-	eventually(t, 2*time.Second, "initial gather", func() bool {
-		return dl.stun.refreshCount.Load() >= 1
-	})
+	// Wait for the initial gather to finish and publish mappedOld before
+	// blackholing STUN: refreshCount increments on entry to refreshStunLocked,
+	// so checking refreshCount >= 1 alone can blackhole the synchronous initial
+	// gather in keepaliveLoop and stall it for the full STUN retry budget (1.5s).
+	select {
+	case <-gotInitial:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial mappedOld srflx publish")
+	}
 
 	// Blackhole STUN while firing several rapid network changes, then switch to
 	// mappedNew on the final change.
@@ -399,7 +411,7 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 		changes <- link.NetChange{Reason: link.NetChangeIface}
 	}
 	eventually(t, 2*time.Second, "blackholed netchange burst consumed", func() bool {
-		return len(changes) == 0 && dl.stun.refreshCount.Load() >= 2
+		return len(changes) == 0 && dl.stun.currentGen() >= 5 && dl.stun.refreshCount.Load() >= 2
 	})
 	primary.setMapped(mappedNew)
 	secondary.setMapped(mappedNew)
