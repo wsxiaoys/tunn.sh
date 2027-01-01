@@ -30,8 +30,36 @@ import (
 	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
+	"tunn.sh/internal/winacl"
 	"tunn.sh/internal/x/link/listener"
 )
+
+// listenDaemonUnixSocket creates the owner-only control socket at sockPath
+// (mode 0600 on Unix, protected owner-only NTFS DACL on Windows).
+func listenDaemonUnixSocket(sockPath string) (net.Listener, error) {
+	if err := env.CheckUnixSocketPath(sockPath, "TUNN_STATE"); err != nil {
+		return nil, err
+	}
+	if err := winacl.MkdirAllOwnerOnly(filepath.Dir(sockPath), 0o700); err != nil {
+		return nil, fmt.Errorf("socket dir: %w", err)
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, fmt.Errorf("listen %s: %w", sockPath, err)
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return nil, fmt.Errorf("chmod %s: %w", sockPath, err)
+	}
+	if err := winacl.RestrictFileToOwner(sockPath); err != nil && !errors.Is(err, winacl.ErrACLUnsupported) {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return nil, fmt.Errorf("restrict %s: %w", sockPath, err)
+	}
+	return ln, nil
+}
 
 type unixSocketCtxKey struct{}
 
@@ -392,26 +420,11 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		})
 	}
 	if cfg.Mode == daemonModeUnified {
-		if err := env.CheckUnixSocketPath(d.sockPath, "TUNN_STATE"); err != nil {
+		var err error
+		unixLn, err = listenDaemonUnixSocket(d.sockPath)
+		if err != nil {
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: %v\n", err)
 			fmt.Fprintf(d.panelLog, "%v\n", err)
-			return exitErr
-		}
-		if err := os.MkdirAll(filepath.Dir(d.sockPath), 0o755); err != nil {
-			fmt.Fprintf(stderr, "tunn.sh: _daemon: socket dir: %v\n", err)
-			return exitErr
-		}
-		_ = os.Remove(d.sockPath)
-		var err error
-		unixLn, err = net.Listen("unix", d.sockPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "tunn.sh: _daemon: listen %s: %v\n", d.sockPath, err)
-			return exitErr
-		}
-		if err := os.Chmod(d.sockPath, 0o600); err != nil {
-			_ = unixLn.Close()
-			_ = os.Remove(d.sockPath)
-			fmt.Fprintf(stderr, "tunn.sh: _daemon: chmod %s: %v\n", d.sockPath, err)
 			return exitErr
 		}
 		defer removeSock()

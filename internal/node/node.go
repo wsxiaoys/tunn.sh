@@ -643,7 +643,7 @@ func watchChanges(changes <-chan netmon.Change) <-chan netmon.Change {
 // cfg.Server is usable unattended (unencrypted or loaded in ssh-agent).
 func CheckIdentity(cfg Config) error {
 	if useHostKeyActive(cfg) {
-		return nil
+		return checkHostKeyIdentity(HostKeyPath(cfg.DataDir))
 	}
 	host, port := ssh443.SplitRelay(cfg.Server)
 	if host == "" {

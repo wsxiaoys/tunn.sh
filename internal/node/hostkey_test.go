@@ -3,7 +3,9 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/pem"
@@ -2292,4 +2294,124 @@ func TestRunWithSSH443Fallback(t *testing.T) {
 			t.Fatalf("err=%v calls=%v, want err and [false]", err, calls)
 		}
 	})
+}
+
+func TestHostKeyBOMAutoHealCorruptionErrorsAndCheckIdentity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing_host_key_allowed_by_check_identity", func(t *testing.T) {
+		t.Parallel()
+		dataDir := t.TempDir()
+		cfg := Config{Server: "tunn.sh", SSH: []string{"ssh"}, DataDir: dataDir}
+		if err := CheckIdentity(cfg); err != nil {
+			t.Fatalf("CheckIdentity(missing host_ed25519) = %v, want nil", err)
+		}
+	})
+
+	t.Run("utf8_bom_auto_heals_and_preserves_identity", func(t *testing.T) {
+		t.Parallel()
+		dataDir := t.TempDir()
+		keyPath, origPriv, origPub, err := EnsureHostKey(dataDir)
+		if err != nil {
+			t.Fatalf("EnsureHostKey(initial): %v", err)
+		}
+		raw, err := os.ReadFile(keyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		withBOM := append(append([]byte(nil), utf8BOM...), raw...)
+		if err := os.WriteFile(keyPath, withBOM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// CheckIdentity accepts a valid UTF-8 BOM key (EnsureHostKey will heal it).
+		cfg := Config{Server: "tunn.sh", SSH: []string{"ssh"}, DataDir: dataDir}
+		if err := CheckIdentity(cfg); err != nil {
+			t.Fatalf("CheckIdentity(utf8-bom) = %v, want nil", err)
+		}
+
+		// EnsureHostKey loads the exact same key and rewrites the file BOM-free.
+		_, gotPriv, gotPub, err := EnsureHostKey(dataDir)
+		if err != nil {
+			t.Fatalf("EnsureHostKey(utf8-bom): %v", err)
+		}
+		if !origPriv.Equal(gotPriv) || !bytes.Equal(origPub.Marshal(), gotPub.Marshal()) {
+			t.Fatal("EnsureHostKey changed identity while stripping UTF-8 BOM")
+		}
+		healed, err := os.ReadFile(keyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.HasPrefix(healed, utf8BOM) {
+			t.Fatal("host_ed25519 still begins with UTF-8 BOM after EnsureHostKey")
+		}
+	})
+
+	// Build a valid non-ed25519 (ECDSA) key and a passphrase-protected ed25519 key.
+	ecdsaPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecdsaBlock, err := ssh.MarshalPrivateKey(ecdsaPriv, "ecdsa test key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encBlock, err := ssh.MarshalPrivateKeyWithPassphrase(edPriv, "encrypted test key", []byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	corruptCases := []struct {
+		name    string
+		content []byte
+		wantSub string
+	}{
+		{"empty_0_bytes", []byte{}, "empty"},
+		{"whitespace_only", []byte(" \r\n\t "), "empty"},
+		{"utf8_bom_only", utf8BOM, "empty"},
+		{"utf16le_bom", []byte{0xFF, 0xFE, '-', 0x00, '-', 0x00}, "UTF-16"},
+		{"utf16be_bom", []byte{0xFE, 0xFF, 0x00, '-', 0x00, '-'}, "UTF-16"},
+		{"truncated_pem", []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nabc123"), "invalid host key"},
+		{"ecdsa_wrong_type", pem.EncodeToMemory(ecdsaBlock), "not an ed25519 key"},
+		{"passphrase_protected", pem.EncodeToMemory(encBlock), "passphrase-protected"},
+	}
+
+	for _, tc := range corruptCases {
+		t.Run("corrupt/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			dataDir := t.TempDir()
+			keyPath := HostKeyPath(dataDir)
+			if err := os.WriteFile(keyPath, tc.content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			_, _, _, err := EnsureHostKey(dataDir)
+			if err == nil {
+				t.Fatalf("EnsureHostKey(%s) = nil, want error", tc.name)
+			}
+			if !strings.Contains(err.Error(), keyPath) || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("EnsureHostKey(%s) err = %q, want path %q and %q", tc.name, err.Error(), keyPath, tc.wantSub)
+			}
+
+			cfg := Config{Server: "tunn.sh", SSH: []string{"ssh"}, DataDir: dataDir}
+			if cerr := CheckIdentity(cfg); cerr == nil {
+				t.Fatalf("CheckIdentity(%s) = nil, want error", tc.name)
+			} else if !strings.Contains(cerr.Error(), keyPath) || !strings.Contains(cerr.Error(), tc.wantSub) {
+				t.Errorf("CheckIdentity(%s) err = %q, want path %q and %q", tc.name, cerr.Error(), keyPath, tc.wantSub)
+			}
+
+			// Never silently auto-delete corrupt host_ed25519 files.
+			after, err := os.ReadFile(keyPath)
+			if err != nil {
+				t.Fatalf("corrupt host_ed25519 was deleted or unreadable: %v", err)
+			}
+			if !bytes.Equal(after, tc.content) {
+				t.Errorf("corrupt host_ed25519 was unexpectedly modified")
+			}
+		})
+	}
 }

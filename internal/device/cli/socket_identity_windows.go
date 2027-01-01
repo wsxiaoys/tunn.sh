@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"syscall"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/winacl"
 )
 
 // socketIdentity captures an eager, handle-based file identity snapshot on
@@ -102,6 +104,9 @@ func listenAndPlaceSignalSocket(sock string) (net.Listener, error) {
 	if err := env.CheckUnixSocketPath(sock, "TUNN_RUNTIME"); err != nil {
 		return nil, err
 	}
+	if err := winacl.MkdirAllOwnerOnly(filepath.Dir(sock), 0o700); err != nil {
+		return nil, err
+	}
 	_ = os.Remove(sock)
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
@@ -111,6 +116,11 @@ func listenAndPlaceSignalSocket(sock string) (net.Listener, error) {
 		ul.SetUnlinkOnClose(false)
 	}
 	if err := os.Chmod(sock, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sock)
+		return nil, err
+	}
+	if err := winacl.RestrictFileToOwner(sock); err != nil && !errors.Is(err, winacl.ErrACLUnsupported) {
 		_ = ln.Close()
 		_ = os.Remove(sock)
 		return nil, err

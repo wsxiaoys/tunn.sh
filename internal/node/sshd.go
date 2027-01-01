@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -28,6 +29,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/winacl"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -1046,6 +1048,119 @@ func EnsureHostKey(dataDir string) (path string, priv ed25519.PrivateKey, pub ss
 	return path, priv, pub, nil
 }
 
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+// parseHostKeyBytes validates and parses an OpenSSH ed25519 private key file.
+// It detects empty files, UTF-16 encoding, passphrase-protected keys, corrupt
+// PEM, and non-ed25519 keys with actionable errors that include path and
+// recovery instructions. A leading UTF-8 BOM is stripped so loadOrCreateHostKey
+// can atomically rewrite the file BOM-free for Win32-OpenSSH compatibility.
+func parseHostKeyBytes(path string, b []byte) (priv ed25519.PrivateKey, hadBOM bool, err error) {
+	if len(bytes.TrimSpace(b)) == 0 {
+		return nil, false, fmt.Errorf("%s: host key file is empty (remove it to regenerate and re-enroll)", path)
+	}
+	if bytes.HasPrefix(b, []byte{0xFF, 0xFE}) || bytes.HasPrefix(b, []byte{0xFE, 0xFF}) {
+		return nil, false, fmt.Errorf("%s: host key file is UTF-16 encoded instead of UTF-8 PEM (convert to UTF-8 without BOM, or remove it to regenerate and re-enroll)", path)
+	}
+	if bytes.HasPrefix(b, utf8BOM) {
+		hadBOM = true
+		b = bytes.TrimPrefix(b, utf8BOM)
+		if len(bytes.TrimSpace(b)) == 0 {
+			return nil, false, fmt.Errorf("%s: host key file is empty (remove it to regenerate and re-enroll)", path)
+		}
+	}
+	k, err := ssh.ParseRawPrivateKey(b)
+	if err != nil {
+		var passErr *ssh.PassphraseMissingError
+		if errors.As(err, &passErr) {
+			return nil, false, fmt.Errorf("%s: host key is passphrase-protected and cannot be used unattended (remove the passphrase or remove it to regenerate and re-enroll): %w", path, err)
+		}
+		return nil, false, fmt.Errorf("%s: invalid host key: %w (if corrupt, remove it to regenerate and re-enroll)", path, err)
+	}
+	switch k := k.(type) {
+	case *ed25519.PrivateKey:
+		return *k, hadBOM, nil
+	case ed25519.PrivateKey:
+		return k, hadBOM, nil
+	default:
+		return nil, false, fmt.Errorf("%s: not an ed25519 key (remove it to regenerate and re-enroll)", path)
+	}
+}
+
+func restrictHostKeyACL(path string) error {
+	err := winacl.RestrictFileToOwner(path)
+	if errors.Is(err, winacl.ErrACLUnsupported) {
+		fmt.Fprintf(os.Stderr, "tunn.sh: warning: cannot set owner-only NTFS ACL on %s (%v); Win32-OpenSSH may reject the key on non-NTFS volumes\n", path, err)
+		return nil
+	}
+	return err
+}
+
+// writeHostKeyFile writes data to path atomically via a temp file in the same
+// directory, enforcing 0600 permissions and a protected owner-only Windows NTFS
+// DACL on the temp file before any key bytes are written and before renaming it
+// into place (leaving the parent data directory's ACL untouched).
+func writeHostKeyFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "host_ed25519.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := restrictHostKeyACL(tmp); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := atomicfile.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// checkHostKeyIdentity validates an existing host_ed25519 file without mutating
+// it: missing files are allowed (EnsureHostKey generates on first run), while
+// empty/corrupt/passphrase-protected/non-ed25519 keys or overly-open Windows
+// NTFS ACLs return an actionable error.
+func checkHostKeyIdentity(path string) error {
+	if path == "" {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if _, _, err := parseHostKeyBytes(path, b); err != nil {
+		return err
+	}
+	if err := winacl.VerifyOwnerOnly(path); err != nil && !errors.Is(err, winacl.ErrACLUnsupported) {
+		return err
+	}
+	return nil
+}
+
 // loadOrCreateHostKey keeps a persistent ed25519 host key in the node's data
 // dir ($data, e.g. ~/.local/share/tunn.sh/host_ed25519) so callers'
 // known_hosts stay valid across reconnects — and survive clearing the state
@@ -1053,19 +1168,23 @@ func EnsureHostKey(dataDir string) (path string, priv ed25519.PrivateKey, pub ss
 func loadOrCreateHostKey(dir string) (ed25519.PrivateKey, error) {
 	path := filepath.Join(dir, "host_ed25519")
 	if b, err := os.ReadFile(path); err == nil {
-		k, err := ssh.ParseRawPrivateKey(b)
+		priv, hadBOM, err := parseHostKeyBytes(path, b)
 		if err != nil {
 			return nil, err
 		}
-		switch k := k.(type) {
-		case *ed25519.PrivateKey:
-			return *k, nil
-		case ed25519.PrivateKey:
-			return k, nil
+		if hadBOM {
+			clean := bytes.TrimPrefix(b, utf8BOM)
+			if err := writeHostKeyFile(path, clean); err != nil {
+				return nil, fmt.Errorf("%s: rewrite BOM-free host key: %w", path, err)
+			}
+			return priv, nil
 		}
-		return nil, fmt.Errorf("%s: not an ed25519 key", path)
+		if err := restrictHostKeyACL(path); err != nil {
+			return nil, fmt.Errorf("%s: restrict permissions: %w", path, err)
+		}
+		return priv, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -1078,7 +1197,7 @@ func loadOrCreateHostKey(dir string) (ed25519.PrivateKey, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := atomicfile.Write(path, "host_ed25519.*.tmp", pem.EncodeToMemory(block), 0o600); err != nil {
+	if err := writeHostKeyFile(path, pem.EncodeToMemory(block)); err != nil {
 		return nil, err
 	}
 	return priv, nil

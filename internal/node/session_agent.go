@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"sync"
 
 	"golang.org/x/crypto/ssh"
+	"tunn.sh/internal/winacl"
 )
 
 // startAgent sets up `ssh -A` forwarding: a private 0700 temp dir holding a
@@ -31,6 +33,10 @@ func (s *session) startAgent() bool {
 		_ = os.RemoveAll(dir)
 		return false
 	}
+	if err := winacl.RestrictDirToOwner(dir); err != nil && !errors.Is(err, winacl.ErrACLUnsupported) {
+		_ = os.RemoveAll(dir)
+		return false
+	}
 	sock := filepath.Join(dir, "agent.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
@@ -38,6 +44,11 @@ func (s *session) startAgent() bool {
 		return false
 	}
 	if err := os.Chmod(sock, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.RemoveAll(dir)
+		return false
+	}
+	if err := winacl.RestrictFileToOwner(sock); err != nil && !errors.Is(err, winacl.ErrACLUnsupported) {
 		_ = ln.Close()
 		_ = os.RemoveAll(dir)
 		return false
