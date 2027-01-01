@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:ffi';
 
+import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/native/tunn_native_library.dart';
+import 'package:tunn_app/core/native/tunn_socks_backend.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 
 import '../../support/core_doubles.dart';
@@ -17,8 +20,11 @@ void main() {
         SocksNode(name: 'laptop', hostKey: 'ssh-ed25519 AAAA'),
         SocksNode(name: 'gpu', hostKey: 'ssh-ed25519 BBBB'),
       ]);
-      expect(json, '[{"name":"laptop","host_key":"ssh-ed25519 AAAA"},'
-          '{"name":"gpu","host_key":"ssh-ed25519 BBBB"}]');
+      expect(
+        json,
+        '[{"name":"laptop","host_key":"ssh-ed25519 AAAA"},'
+        '{"name":"gpu","host_key":"ssh-ed25519 BBBB"}]',
+      );
     });
 
     test('renders an empty list for no nodes', () {
@@ -52,7 +58,10 @@ void main() {
         () => parseTunnSocksStart('{"addr":""}'),
         throwsA(isA<AppFailure>()),
       );
-      expect(() => parseTunnSocksStart('{"nope":1}'), throwsA(isA<AppFailure>()));
+      expect(
+        () => parseTunnSocksStart('{"nope":1}'),
+        throwsA(isA<AppFailure>()),
+      );
       expect(() => parseTunnSocksStart('not json'), throwsA(isA<AppFailure>()));
     });
   });
@@ -73,7 +82,10 @@ void main() {
           ),
         ),
       );
-      expect(() => parseTunnSocksAck('{"ok":false}'), throwsA(isA<AppFailure>()));
+      expect(
+        () => parseTunnSocksAck('{"ok":false}'),
+        throwsA(isA<AppFailure>()),
+      );
       expect(() => parseTunnSocksAck('not json'), throwsA(isA<AppFailure>()));
     });
   });
@@ -82,8 +94,17 @@ void main() {
     const current = TunnSocksEndpoint(addr: '127.0.0.1:54321');
 
     test('a reply without an address keeps the current endpoint', () {
-      expect(identical(parseTunnSocksReset('{"ok":true}', current), current), isTrue);
-      expect(identical(parseTunnSocksReset('{"ok":true,"addr":""}', current), current), isTrue);
+      expect(
+        identical(parseTunnSocksReset('{"ok":true}', current), current),
+        isTrue,
+      );
+      expect(
+        identical(
+          parseTunnSocksReset('{"ok":true,"addr":""}', current),
+          current,
+        ),
+        isTrue,
+      );
     });
 
     test('a reply with a new address re-points the endpoint', () {
@@ -103,7 +124,10 @@ void main() {
         () => parseTunnSocksReset('{"ok":false,"addr":"127.0.0.1:1"}', current),
         throwsA(isA<AppFailure>()),
       );
-      expect(() => parseTunnSocksReset('not json', current), throwsA(isA<AppFailure>()));
+      expect(
+        () => parseTunnSocksReset('not json', current),
+        throwsA(isA<AppFailure>()),
+      );
     });
   });
 
@@ -118,11 +142,7 @@ void main() {
       expect(
         () => parseTunnSocksSetExitRoute('{"error":"invalid policy"}'),
         throwsA(
-          isA<AppFailure>().having(
-            (e) => e.cause,
-            'cause',
-            'invalid policy',
-          ),
+          isA<AppFailure>().having((e) => e.cause, 'cause', 'invalid policy'),
         ),
       );
       expect(
@@ -150,11 +170,16 @@ void main() {
       expect(backend.starts.single['relay'], 'tunn.sh:2222');
       expect(backend.starts.single['keyPem'], 'KEY');
       expect(backend.starts.single['relayHostKey'], 'ssh-ed25519 RELAY');
-      expect(backend.starts.single['nodesJson'], '[{"name":"laptop","host_key":"ssh-ed25519 L"}]');
+      expect(
+        backend.starts.single['nodesJson'],
+        '[{"name":"laptop","host_key":"ssh-ed25519 L"}]',
+      );
     });
 
     test('propagates a bridge start error and stays stopped', () {
-      final backend = FakeSocksBackend(startReply: '{"error":"no identity key"}');
+      final backend = FakeSocksBackend(
+        startReply: '{"error":"no identity key"}',
+      );
       final proxy = TunnSocksProxy(backend);
 
       expect(
@@ -167,12 +192,18 @@ void main() {
 
     test('updates the node list of the running proxy', () {
       final backend = FakeSocksBackend(startReply: _endpointReply);
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)
+        ..start(relay: 'tunn.sh', keyPem: 'K');
 
-      proxy.updateNodes(const [SocksNode(name: 'gpu', hostKey: 'ssh-ed25519 G')]);
+      proxy.updateNodes(const [
+        SocksNode(name: 'gpu', hostKey: 'ssh-ed25519 G'),
+      ]);
 
       expect(backend.updateCalls.single['addr'], '127.0.0.1:54321');
-      expect(backend.updateCalls.single['nodesJson'], '[{"name":"gpu","host_key":"ssh-ed25519 G"}]');
+      expect(
+        backend.updateCalls.single['nodesJson'],
+        '[{"name":"gpu","host_key":"ssh-ed25519 G"}]',
+      );
     });
 
     test('surfaces an updateNodes bridge error', () {
@@ -180,12 +211,10 @@ void main() {
         startReply: _endpointReply,
         updateReply: '{"error":"unknown socks proxy"}',
       );
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)
+        ..start(relay: 'tunn.sh', keyPem: 'K');
 
-      expect(
-        () => proxy.updateNodes(const []),
-        throwsA(isA<AppFailure>()),
-      );
+      expect(() => proxy.updateNodes(const []), throwsA(isA<AppFailure>()));
     });
 
     test('refuses updateNodes, setRewriteHosts, and reset while stopped', () {
@@ -247,7 +276,8 @@ void main() {
 
     test('resets the proxy keeping its listener', () {
       final backend = FakeSocksBackend(startReply: _endpointReply);
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)
+        ..start(relay: 'tunn.sh', keyPem: 'K');
 
       final endpoint = proxy.reset();
 
@@ -261,7 +291,8 @@ void main() {
         startReply: _endpointReply,
         resetReply: '{"ok":true,"addr":"127.0.0.1:60000"}',
       );
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)
+        ..start(relay: 'tunn.sh', keyPem: 'K');
 
       final endpoint = proxy.reset();
 
@@ -276,7 +307,8 @@ void main() {
         startReply: _endpointReply,
         resetReply: '{"ok":true,"addr":"127.0.0.1:54321"}',
       );
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)
+        ..start(relay: 'tunn.sh', keyPem: 'K');
       final before = proxy.endpoint;
 
       final endpoint = proxy.reset();
@@ -290,60 +322,63 @@ void main() {
         startReply: _endpointReply,
         resetReply: '{"error":"unknown socks proxy"}',
       );
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)
+        ..start(relay: 'tunn.sh', keyPem: 'K');
 
       expect(proxy.reset, throwsA(isA<AppFailure>()));
     });
 
-    test('resetAsync awaits an injected resetInvoker and updates endpoint', () async {
-      final backend = FakeSocksBackend(startReply: _endpointReply);
-      final gate = Completer<String>();
-      final calls = <String>[];
-      final proxy = TunnSocksProxy(
-        backend,
-        resetInvoker: (addr) {
-          calls.add(addr);
-          return gate.future;
-        },
-      )..start(relay: 'tunn.sh', keyPem: 'K');
+    test(
+      'resetAsync awaits an injected resetInvoker and updates endpoint',
+      () async {
+        final backend = FakeSocksBackend(startReply: _endpointReply);
+        final gate = Completer<String>();
+        final calls = <String>[];
+        final proxy = TunnSocksProxy(
+          backend,
+          resetInvoker: (addr) {
+            calls.add(addr);
+            return gate.future;
+          },
+        )..start(relay: 'tunn.sh', keyPem: 'K');
 
-      final pending = proxy.resetAsync();
-      expect(calls, ['127.0.0.1:54321']);
-      expect(backend.resets, isEmpty);
+        final pending = proxy.resetAsync();
+        expect(calls, ['127.0.0.1:54321']);
+        expect(backend.resets, isEmpty);
 
-      gate.complete('{"ok":true,"addr":"127.0.0.1:61234"}');
-      final updated = await pending;
-      expect(updated.addr, '127.0.0.1:61234');
-      expect(proxy.endpoint!.addr, '127.0.0.1:61234');
-    });
+        gate.complete('{"ok":true,"addr":"127.0.0.1:61234"}');
+        final updated = await pending;
+        expect(updated.addr, '127.0.0.1:61234');
+        expect(proxy.endpoint!.addr, '127.0.0.1:61234');
+      },
+    );
 
-    test('resetAsync does not resurrect endpoint if stopped while in flight', () async {
-      final backend = FakeSocksBackend(startReply: _endpointReply);
-      final gate = Completer<String>();
-      final proxy = TunnSocksProxy(
-        backend,
-        resetInvoker: (_) => gate.future,
-      )..start(relay: 'tunn.sh', keyPem: 'K');
+    test(
+      'resetAsync does not resurrect endpoint if stopped while in flight',
+      () async {
+        final backend = FakeSocksBackend(startReply: _endpointReply);
+        final gate = Completer<String>();
+        final proxy = TunnSocksProxy(backend, resetInvoker: (_) => gate.future)
+          ..start(relay: 'tunn.sh', keyPem: 'K');
 
-      final pending = proxy.resetAsync();
-      proxy.stop();
-      expect(proxy.isRunning, isFalse);
+        final pending = proxy.resetAsync();
+        proxy.stop();
+        expect(proxy.isRunning, isFalse);
 
-      gate.complete('{"ok":true,"addr":"127.0.0.1:61234"}');
-      await pending;
-      expect(proxy.isRunning, isFalse);
-      expect(proxy.endpoint, isNull);
-    });
+        gate.complete('{"ok":true,"addr":"127.0.0.1:61234"}');
+        await pending;
+        expect(proxy.isRunning, isFalse);
+        expect(proxy.endpoint, isNull);
+      },
+    );
 
     test(
       'stop during a port-rebinding resetAsync stops the orphaned rebound listener',
       () async {
         final backend = FakeSocksBackend(startReply: _endpointReply);
         final gate = Completer<String>();
-        final proxy = TunnSocksProxy(
-          backend,
-          resetInvoker: (_) => gate.future,
-        )..start(relay: 'tunn.sh', keyPem: 'K');
+        final proxy = TunnSocksProxy(backend, resetInvoker: (_) => gate.future)
+          ..start(relay: 'tunn.sh', keyPem: 'K');
 
         final pending = proxy.resetAsync();
         proxy.stop();
@@ -362,10 +397,8 @@ void main() {
       () async {
         final backend = FakeSocksBackend(startReply: _endpointReply);
         final gate = Completer<String>();
-        final proxy = TunnSocksProxy(
-          backend,
-          resetInvoker: (_) => gate.future,
-        )..start(relay: 'tunn.sh', keyPem: 'K');
+        final proxy = TunnSocksProxy(backend, resetInvoker: (_) => gate.future)
+          ..start(relay: 'tunn.sh', keyPem: 'K');
 
         final pending = proxy.resetAsync();
         proxy.stop();
@@ -453,19 +486,22 @@ void main() {
       },
     );
 
-    test('resetAsync falls back to backend.reset for non-FFI backends', () async {
-      final backend = FakeSocksBackend(
-        startReply: _endpointReply,
-        resetReply: '{"ok":true,"addr":"127.0.0.1:60123"}',
-      );
-      final proxy = TunnSocksProxy(backend)
-        ..start(relay: 'tunn.sh', keyPem: 'K');
+    test(
+      'resetAsync falls back to backend.reset for non-FFI backends',
+      () async {
+        final backend = FakeSocksBackend(
+          startReply: _endpointReply,
+          resetReply: '{"ok":true,"addr":"127.0.0.1:60123"}',
+        );
+        final proxy = TunnSocksProxy(backend)
+          ..start(relay: 'tunn.sh', keyPem: 'K');
 
-      final updated = await proxy.resetAsync();
-      expect(backend.resets, ['127.0.0.1:54321']);
-      expect(updated.addr, '127.0.0.1:60123');
-      expect(proxy.endpoint!.addr, '127.0.0.1:60123');
-    });
+        final updated = await proxy.resetAsync();
+        expect(backend.resets, ['127.0.0.1:54321']);
+        expect(updated.addr, '127.0.0.1:60123');
+        expect(proxy.endpoint!.addr, '127.0.0.1:60123');
+      },
+    );
 
     test('resetAsync refuses while stopped', () async {
       final backend = FakeSocksBackend(startReply: _endpointReply);
@@ -473,6 +509,117 @@ void main() {
 
       await expectLater(proxy.resetAsync(), throwsA(isA<AppFailure>()));
     });
+
+    test(
+      'resumeAsync preserves same address and updates endpoint on rebind',
+      () async {
+        final backend = FakeSocksBackend(
+          startReply: _endpointReply,
+          resumeReply: '{"ok":true,"addr":"127.0.0.1:54321"}',
+        );
+        final proxy = TunnSocksProxy(backend)
+          ..start(relay: 'tunn.sh', keyPem: 'K');
+
+        final same = await proxy.resumeAsync();
+        expect(same.addr, '127.0.0.1:54321');
+        expect(proxy.endpoint?.addr, '127.0.0.1:54321');
+        expect(backend.resumes, ['127.0.0.1:54321']);
+        expect(backend.resets, isEmpty);
+
+        backend.resumeReply = '{"ok":true,"addr":"127.0.0.1:61234"}';
+        final rebound = await proxy.resumeAsync();
+        expect(rebound.addr, '127.0.0.1:61234');
+        expect(proxy.endpoint?.addr, '127.0.0.1:61234');
+        expect(backend.resumes, ['127.0.0.1:54321', '127.0.0.1:54321']);
+      },
+    );
+
+    test(
+      'resumeAsync refuses while stopped and stops orphaned rebind after stop',
+      () async {
+        final backend = FakeSocksBackend(startReply: _endpointReply);
+        final gate = Completer<String>();
+        final proxy = TunnSocksProxy(
+          backend,
+          resumeInvoker: (_) => gate.future,
+        );
+
+        await expectLater(proxy.resumeAsync(), throwsA(isA<AppFailure>()));
+
+        proxy.start(relay: 'tunn.sh', keyPem: 'K');
+        final pending = proxy.resumeAsync();
+        proxy.stop();
+        gate.complete('{"ok":true,"addr":"127.0.0.1:61235"}');
+
+        await pending;
+        expect(proxy.isRunning, isFalse);
+        expect(backend.stoppedAddrs, ['127.0.0.1:54321', '127.0.0.1:61235']);
+      },
+    );
+
+    test(
+      'TunnSocksLibrary.resume uses tunn_socks_resume when present and falls back to reset when absent',
+      () {
+        var resetCalls = 0;
+        var resumeCalls = 0;
+        Pointer<Utf8> unusedStart(
+          Pointer<Utf8> a,
+          Pointer<Utf8> b,
+          Pointer<Utf8> c,
+          Pointer<Utf8> d,
+        ) => '{"addr":"127.0.0.1:54321"}'.toNativeUtf8();
+        Pointer<Utf8> unusedAck(Pointer<Utf8> a, Pointer<Utf8> b) =>
+            '{"ok":true}'.toNativeUtf8();
+        void unusedStop(Pointer<Utf8> a) {}
+        void free(Pointer<Utf8> p) => malloc.free(p);
+
+        final withResume = TunnSocksLibrary.fromFunctions(
+          start: unusedStart,
+          updateNodes: unusedAck,
+          setRewriteHosts: unusedAck,
+          setExit: unusedAck,
+          setExitRoute: unusedAck,
+          reset: (addr) {
+            resetCalls += 1;
+            return '{"ok":true,"addr":"127.0.0.1:60001"}'.toNativeUtf8();
+          },
+          resume: (addr) {
+            resumeCalls += 1;
+            return '{"ok":true,"addr":"127.0.0.1:54321"}'.toNativeUtf8();
+          },
+          stop: unusedStop,
+          free: free,
+        );
+
+        expect(
+          withResume.resume('127.0.0.1:54321'),
+          '{"ok":true,"addr":"127.0.0.1:54321"}',
+        );
+        expect(resumeCalls, 1);
+        expect(resetCalls, 0);
+
+        final withoutResume = TunnSocksLibrary.fromFunctions(
+          start: unusedStart,
+          updateNodes: unusedAck,
+          setRewriteHosts: unusedAck,
+          setExit: unusedAck,
+          setExitRoute: unusedAck,
+          reset: (addr) {
+            resetCalls += 1;
+            return '{"ok":true,"addr":"127.0.0.1:60002"}'.toNativeUtf8();
+          },
+          resume: null,
+          stop: unusedStop,
+          free: free,
+        );
+
+        expect(
+          withoutResume.resume('127.0.0.1:54321'),
+          '{"ok":true,"addr":"127.0.0.1:60002"}',
+        );
+        expect(resetCalls, 1);
+      },
+    );
 
     test('stop is idempotent and a no-op before start', () {
       final backend = FakeSocksBackend(startReply: _endpointReply);
@@ -492,22 +639,24 @@ void main() {
   });
 
   group('TunnSocksLibrary via TunnNativeLibrary.tryLoad', () {
-    test('iOS resolves the engine from the process image and degrades to null',
-        () {
-      var consulted = false;
-      final native = TunnNativeLibrary.tryLoad(
-        isIOS: true,
-        environment: const {},
-        processLibrary: () {
-          consulted = true;
-          return libraryWithoutTunnSymbols();
-        },
-      );
-      expect(consulted, isTrue);
-      // A library carrying no tunn_socks_* symbols must degrade to null rather
-      // than throwing.
-      expect(native?.socks, isNull);
-    });
+    test(
+      'iOS resolves the engine from the process image and degrades to null',
+      () {
+        var consulted = false;
+        final native = TunnNativeLibrary.tryLoad(
+          isIOS: true,
+          environment: const {},
+          processLibrary: () {
+            consulted = true;
+            return libraryWithoutTunnSymbols();
+          },
+        );
+        expect(consulted, isTrue);
+        // A library carrying no tunn_socks_* symbols must degrade to null rather
+        // than throwing.
+        expect(native?.socks, isNull);
+      },
+    );
 
     test('iOS degrades to null when the process lookup throws', () {
       final native = TunnNativeLibrary.tryLoad(

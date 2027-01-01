@@ -283,12 +283,32 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
     await tabState.updateProxyOnTabs(endpoint);
   }
 
-  /// Triggers an off-UI-thread SOCKS5 proxy reset if the proxy is running,
+  /// Triggers an off-UI-thread probe-first SOCKS5 proxy resume if the proxy is
+  /// running, returning `true` iff a background resume was launched.
+  ///
+  /// Preserves healthy loopback streams and pooled node SSH connections; only
+  /// updates [proxyState] and open browser tabs if the loopback port rebound
+  /// while [isStillCurrent] returns `true`.
+  bool resumeSocksProxyInBackground({
+    required bool Function() isStillCurrent,
+  }) => _launchBackgroundSocksOp(
+    op: (proxy) => proxy.resumeAsync(),
+    isStillCurrent: isStillCurrent,
+  );
+
+  /// Triggers an off-UI-thread hard SOCKS5 proxy reset if the proxy is running,
   /// returning `true` iff a background reset was launched.
   ///
   /// When the loopback port rebinds while [isStillCurrent] returns `true`,
   /// updates [proxyState] and open browser tabs directly.
-  bool resetSocksProxyInBackground({
+  bool resetSocksProxyInBackground({required bool Function() isStillCurrent}) =>
+      _launchBackgroundSocksOp(
+        op: (proxy) => proxy.resetAsync(),
+        isStillCurrent: isStillCurrent,
+      );
+
+  bool _launchBackgroundSocksOp({
+    required Future<TunnSocksEndpoint> Function(BrowserSocksProxy proxy) op,
     required bool Function() isStillCurrent,
   }) {
     final proxy = _socksProxy;
@@ -298,8 +318,9 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
     final beforeAddr = proxy.endpoint?.addr;
     final generation = _proxyGeneration;
     unawaited(
-      _runBackgroundSocksReset(
+      _runBackgroundSocksOp(
         proxy: proxy,
+        op: op,
         beforeAddr: beforeAddr,
         generation: generation,
         isStillCurrent: isStillCurrent,
@@ -308,14 +329,15 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
     return true;
   }
 
-  Future<void> _runBackgroundSocksReset({
+  Future<void> _runBackgroundSocksOp({
     required BrowserSocksProxy proxy,
+    required Future<TunnSocksEndpoint> Function(BrowserSocksProxy proxy) op,
     required String? beforeAddr,
     required int generation,
     required bool Function() isStillCurrent,
   }) async {
     try {
-      final endpoint = await proxy.resetAsync();
+      final endpoint = await op(proxy);
       if (_disposed ||
           !isStillCurrent() ||
           _proxyGeneration != generation ||
@@ -327,8 +349,8 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
         await updateProxyEndpoint(endpoint);
       }
     } catch (_) {
-      // Non-fatal: a reset failure must not block room refresh, terminal
-      // reconnects, or restarting the watch stream.
+      // Non-fatal: a resume/reset failure must not block room refresh,
+      // terminal reconnects, or restarting the watch stream.
     }
   }
 

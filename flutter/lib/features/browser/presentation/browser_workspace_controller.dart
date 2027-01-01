@@ -200,14 +200,23 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// stops any active System VPN, clears room nodes, and closes all tabs.
   void teardownRoom() => _exitCoordinator.teardownRoom();
 
-  /// Triggers an off-UI-thread SOCKS5 proxy reset if running, returning `true`
-  /// iff a background reset was launched. Directly updates [proxyState] and
-  /// open tabs if the loopback port rebinds while [isStillCurrent] is true.
-  bool resetSocksProxyInBackground({
+  /// Triggers an off-UI-thread probe-first SOCKS5 proxy resume if running,
+  /// returning `true` iff a background resume was launched. Directly updates
+  /// [proxyState] and open tabs only if the loopback port rebounds while
+  /// [isStillCurrent] is true.
+  bool resumeSocksProxyInBackground({
     required bool Function() isStillCurrent,
-  }) => _exitCoordinator.resetSocksProxyInBackground(
+  }) => _exitCoordinator.resumeSocksProxyInBackground(
     isStillCurrent: isStillCurrent,
   );
+
+  /// Triggers an off-UI-thread hard SOCKS5 proxy reset if running, returning
+  /// `true` iff a background reset was launched. Directly updates [proxyState]
+  /// and open tabs if the loopback port rebinds while [isStillCurrent] is true.
+  bool resetSocksProxyInBackground({required bool Function() isStillCurrent}) =>
+      _exitCoordinator.resetSocksProxyInBackground(
+        isStillCurrent: isStillCurrent,
+      );
 
   /// The startup state of the proxy the tabs route through.
   BrowserProxyStatus get status => proxyState.status;

@@ -192,6 +192,29 @@ func socksReset(addr string) string {
 	if err != nil {
 		return errorJSON(err)
 	}
+	return socksSyncAddrReply(proxy, newAddr)
+}
+
+// socksResume probes the proxy's loopback listener and pooled node SSH clients
+// after a background -> foreground transition without tearing down healthy
+// streams, falling back to a full rebind and pool reset only when the listener
+// was reclaimed. It returns the same JSON contract as socksReset:
+//
+//	{"ok":true,"addr":"127.0.0.1:54321"}   the address in effect afterwards
+//	{"error":"..."}                        on failure
+func socksResume(addr string) string {
+	proxy := lookupSocks(addr)
+	if proxy == nil {
+		return errorJSON(errUnknownSocks)
+	}
+	newAddr, err := proxy.Resume()
+	if err != nil {
+		return errorJSON(err)
+	}
+	return socksSyncAddrReply(proxy, newAddr)
+}
+
+func socksSyncAddrReply(proxy *tnet.Proxy, newAddr string) string {
 	socksMu.Lock()
 	for k, v := range socksServers {
 		if v.proxy == proxy {

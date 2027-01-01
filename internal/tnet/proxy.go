@@ -23,11 +23,18 @@ import (
 
 // Proxy is an unauthenticated loopback-only mixed SOCKS5/HTTP proxy backed by
 // a Client's scoped relay pool, node pool, and exit client.
+const (
+	proxyListenerProbeTimeout = exit.DefaultListenerProbeTimeout
+	proxyResumeProbeTimeout   = exitdial.DefaultResumeProbeTimeout
+)
+
 type Proxy struct {
-	nodePool   *exitdial.NodePool
-	exitClient *exit.Client
-	mixed      *exit.MixedServer
-	serveDone  chan struct{}
+	nodePool           *exitdial.NodePool
+	exitClient         *exit.Client
+	mixed              *exit.MixedServer
+	serveDone          chan struct{}
+	resumeProbeTimeout time.Duration
+	checkListener      func(time.Duration) (string, bool, error)
 
 	rewriteMu    sync.Mutex
 	rewriteHosts map[string]struct{}
@@ -349,6 +356,42 @@ func (p *Proxy) Reset() (string, error) {
 		return "", ErrClosed
 	}
 	return addr, err
+}
+
+// Resume verifies the loopback listener and pooled node SSH clients after a
+// mobile background -> foreground switch without tearing down healthy streams.
+// If the loopback listener is still alive, pooled node SSH clients are probed
+// concurrently (dropping only dead/blackholed clients) and idle/dead exit
+// sessions are flushed while healthy *.tunn streams stay open. If the loopback
+// listener had to be rebound, the node pool and exit client are fully reset.
+func (p *Proxy) Resume() (string, error) {
+	check := p.mixed.CheckAndEnsureListener
+	if p.checkListener != nil {
+		check = p.checkListener
+	}
+	addr, rebound, err := check(proxyListenerProbeTimeout)
+	if err != nil {
+		if errors.Is(err, exit.ErrMixedServerClosed) {
+			return "", ErrClosed
+		}
+		return "", err
+	}
+	if rebound {
+		p.nodePool.Reset()
+		if p.exitClient != nil {
+			p.exitClient.Reset()
+		}
+		return addr, nil
+	}
+	probeTimeout := p.resumeProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = proxyResumeProbeTimeout
+	}
+	p.nodePool.ProbeAll(probeTimeout)
+	if p.exitClient != nil {
+		p.exitClient.FlushIdle()
+	}
+	return addr, nil
 }
 
 func (p *Proxy) resetExit() {

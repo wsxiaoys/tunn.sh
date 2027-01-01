@@ -200,6 +200,22 @@ func tunn_socks_reset(cAddr *C.char) *C.char {
 	return C.CString(socksReset(cGoString(cAddr)))
 }
 
+// tunn_socks_resume checks the proxy's loopback listener and probes pooled node
+// SSH clients after a background -> foreground switch without tearing down
+// healthy streams. If the loopback listener was reclaimed by the OS, it rebinds
+// and resets pooled connections. It returns the loopback address in effect
+// afterwards with the same JSON contract as tunn_socks_reset:
+//
+//	{"ok":true,"addr":"127.0.0.1:54321"}   on success
+//	{"error":"..."}                        on failure
+//
+// The caller owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_socks_resume
+func tunn_socks_resume(cAddr *C.char) *C.char {
+	return C.CString(socksResume(cGoString(cAddr)))
+}
+
 // tunn_socks_stop closes the proxy whose address tunn_socks_start returned and
 // drops it from the registry. It is idempotent.
 //

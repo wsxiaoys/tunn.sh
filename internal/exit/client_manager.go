@@ -583,6 +583,46 @@ func (c *Client) Reset() {
 	c.drainNotify()
 }
 
+// FlushIdle closes any idle (zero active streams) or already-closed exit
+// session while keeping the currently selected exit node intact for lazy
+// re-dial, and leaving active healthy exit sessions untouched.
+func (c *Client) FlushIdle() {
+	c.mu.Lock()
+	if c.closed || c.sess == nil {
+		c.mu.Unlock()
+		return
+	}
+	evict := c.sess.active == 0
+	if !evict {
+		if ch := sessionClosedChan(c.sess.sess); ch != nil {
+			select {
+			case <-ch:
+				evict = true
+			default:
+			}
+		}
+	}
+	if !evict {
+		c.mu.Unlock()
+		return
+	}
+	c.gen++
+	nodeName := c.node.Name
+	c.cancelProbeLocked()
+	oldSess := c.sess.sess
+	c.sess = nil
+	c.relayName = ""
+	c.switchedAt = time.Time{}
+	c.status = StatusIdle
+	c.mu.Unlock()
+
+	if oldSess != nil {
+		c.logf("exit: flushed idle/closed session node=%s", nodeName)
+		_ = oldSess.Close()
+	}
+	c.drainNotify()
+}
+
 func (c *Client) ensureReaperLocked() {
 	if c.reaperDone != nil || c.closed {
 		return

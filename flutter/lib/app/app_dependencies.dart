@@ -284,7 +284,8 @@ class AppDependencies {
       onInterfacesChanged: dialLibrary?.setNetworkInterfaces,
       onNat64PrefixChanged: dialLibrary?.setNetworkNat64Prefix,
     );
-    if (dialLibrary != null && defaultTargetPlatform == TargetPlatform.android) {
+    if (dialLibrary != null &&
+        defaultTargetPlatform == TargetPlatform.android) {
       networkConnectivity.startInterfaceSync();
     }
     disposers.add(() => unawaited(networkConnectivity.dispose()));
@@ -401,7 +402,8 @@ class AppDependencies {
     ResumeLatencyTracker? latencyTracker,
     String relayHostKey = '',
     DateTime Function() clock = DateTime.now,
-    Duration alertAutoDismissAfter = InAppAlertController.defaultAutoDismissAfter,
+    Duration alertAutoDismissAfter =
+        InAppAlertController.defaultAutoDismissAfter,
     void Function(TerminalOpenCall call)? onTerminalOpenObserved,
     List<void Function()> extraDisposers = const <void Function()>[],
   }) {
@@ -474,6 +476,8 @@ class AppDependencies {
           final created = AppResumeCoordinator(
             roomController: roomController,
             workspaceController: workspaceController,
+            resumeSocksProxy:
+                resolvedBrowserWorkspace.resumeSocksProxyInBackground,
             resetSocksProxy:
                 resolvedBrowserWorkspace.resetSocksProxyInBackground,
             dialLibrary: dialLibrary,
@@ -489,8 +493,7 @@ class AppDependencies {
         })();
 
     final resolvedDialProbe =
-        dialProbe ??
-        (sshLibrary == null ? null : NativeDialProbe(sshLibrary));
+        dialProbe ?? (sshLibrary == null ? null : NativeDialProbe(sshLibrary));
 
     final resolvedDemoFactory =
         createDemoRepositories ??

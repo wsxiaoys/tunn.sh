@@ -3,6 +3,7 @@ package exit
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +34,13 @@ const (
 
 	// defaultDirectDialTimeout bounds a direct TCP dial when DirectDial is nil.
 	defaultDirectDialTimeout = 15 * time.Second
+
+	// DefaultListenerProbeTimeout bounds the loopback self-dial liveness probe
+	// performed by MixedServer.CheckAndEnsureListener when probeTimeout <= 0.
+	DefaultListenerProbeTimeout = 200 * time.Millisecond
+
+	mixedProbeMagic byte = 0x00
+	mixedProbeLen        = 9
 )
 
 // SOCKS5ProxyURL returns the socks5h:// proxy URL for addr (defaulting to DefaultMixedAddr).
@@ -157,15 +165,20 @@ type MixedServer struct {
 
 	resetMu sync.Mutex
 
-	mu          sync.Mutex
-	ln          net.Listener
-	lnGen       uint64
-	udpConn     *net.UDPConn
-	udpStarted  bool
-	closed      bool
-	conns       map[net.Conn]struct{}
-	tunnTunnels map[*tunnTunnelEntry]struct{}
-	wg          sync.WaitGroup
+	mu           sync.Mutex
+	ln           net.Listener
+	lnGen        uint64
+	lnExited     bool
+	probeSeq     uint64
+	probePending bool
+	probeToken   [mixedProbeLen]byte
+	probeAck     chan struct{}
+	udpConn      *net.UDPConn
+	udpStarted   bool
+	closed       bool
+	conns        map[net.Conn]struct{}
+	tunnTunnels  map[*tunnTunnelEntry]struct{}
+	wg           sync.WaitGroup
 
 	udpMu       sync.Mutex
 	udpAssocs   map[*socks5UDPAssoc]struct{}
@@ -310,6 +323,7 @@ func (s *MixedServer) Listen() (net.Listener, error) {
 		return nil, ErrMixedServerClosed
 	}
 	s.ln = ln
+	s.lnExited = false
 	s.udpConn = udpConn
 	s.mu.Unlock()
 	return ln, nil
@@ -366,6 +380,7 @@ func (s *MixedServer) Serve(ln net.Listener) error {
 		return nil
 	}
 	s.ln = ln
+	s.lnExited = false
 	gen := s.lnGen
 	var (
 		udpConn  *net.UDPConn
@@ -401,6 +416,13 @@ func (s *MixedServer) Serve(ln net.Listener) error {
 }
 
 func (s *MixedServer) acceptLoop(ln net.Listener, gen uint64) error {
+	defer func() {
+		s.mu.Lock()
+		if s.ln == ln && s.lnGen == gen {
+			s.lnExited = true
+		}
+		s.mu.Unlock()
+	}()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -418,10 +440,16 @@ func (s *MixedServer) acceptLoop(ln net.Listener, gen uint64) error {
 			return nil
 		}
 		go func(c net.Conn) {
-			defer s.wg.Done()
-			defer s.untrackConn(c)
-			defer c.Close()
-			s.handleConn(c)
+			var probeAck chan struct{}
+			defer func() {
+				s.untrackConn(c)
+				_ = c.Close()
+				s.wg.Done()
+				if probeAck != nil {
+					close(probeAck)
+				}
+			}()
+			probeAck = s.handleConn(c)
 		}(conn)
 	}
 }
@@ -439,6 +467,91 @@ func resetFallbackAddrs(prevAddr string) []string {
 	return []string{"127.0.0.1:0"}
 }
 
+// CheckAndEnsureListener verifies that the loopback TCP listener is still
+// alive and accepting connections via a bounded loopback self-dial probe
+// (defaulting to DefaultListenerProbeTimeout when probeTimeout <= 0).
+//
+// If the listener is healthy, idle direct upstream HTTP connections are closed
+// while keeping the listener and all active loopback connections intact, and
+// (addr, false, nil) is returned. If the listener was closed, reclaimed by the
+// OS, or failed the probe, it falls back to Reset() and returns
+// (newAddr, true, nil). Returns ErrMixedServerClosed if the server is closed.
+func (s *MixedServer) CheckAndEnsureListener(probeTimeout time.Duration) (string, bool, error) {
+	if probeTimeout <= 0 {
+		probeTimeout = DefaultListenerProbeTimeout
+	}
+	s.resetMu.Lock()
+	defer s.resetMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return "", false, ErrMixedServerClosed
+	}
+	ln := s.ln
+	udpMissing := !s.cfg.DisableUDP && s.udpConn == nil
+	if ln == nil || s.lnExited || udpMissing {
+		s.mu.Unlock()
+		newAddr, err := s.resetLocked()
+		return newAddr, err == nil, err
+	}
+	prevAddr := ln.Addr().String()
+	s.probeSeq++
+	var tok [mixedProbeLen]byte
+	tok[0] = mixedProbeMagic
+	binary.BigEndian.PutUint64(tok[1:], s.probeSeq)
+	ackCh := make(chan struct{})
+	s.probePending = true
+	s.probeToken = tok
+	s.probeAck = ackCh
+	s.mu.Unlock()
+
+	alive := s.probeListenerAddr(prevAddr, tok, ackCh, probeTimeout)
+
+	s.mu.Lock()
+	if s.probeAck == ackCh {
+		s.probeAck = nil
+		s.probePending = false
+	}
+	closed := s.closed || s.ctx.Err() != nil
+	s.mu.Unlock()
+
+	if closed {
+		return "", false, ErrMixedServerClosed
+	}
+	if alive {
+		s.transport.CloseIdleConnections()
+		return prevAddr, false, nil
+	}
+	newAddr, err := s.resetLocked()
+	return newAddr, err == nil, err
+}
+
+func (s *MixedServer) probeListenerAddr(addr string, tok [mixedProbeLen]byte, ackCh <-chan struct{}, timeout time.Duration) bool {
+	probeCtx, cancel := context.WithTimeout(s.ctx, timeout)
+	defer cancel()
+
+	var d net.Dialer
+	conn, err := d.DialContext(probeCtx, "tcp", addr)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+
+	if dl, ok := probeCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	if _, err := conn.Write(tok[:]); err != nil {
+		return false
+	}
+	select {
+	case <-ackCh:
+		return true
+	case <-probeCtx.Done():
+		return false
+	}
+}
+
 // Reset drops every active loopback connection and UDP association, closes the
 // old listener, and re-binds on the previous loopback address (falling back to
 // [::1]:0 for IPv6 loopback listeners, or 127.0.0.1:0 if the old port cannot
@@ -448,7 +561,10 @@ func resetFallbackAddrs(prevAddr string) []string {
 func (s *MixedServer) Reset() (string, error) {
 	s.resetMu.Lock()
 	defer s.resetMu.Unlock()
+	return s.resetLocked()
+}
 
+func (s *MixedServer) resetLocked() (string, error) {
 	s.mu.Lock()
 	if s.closed || s.ctx.Err() != nil {
 		s.mu.Unlock()
@@ -515,6 +631,7 @@ func (s *MixedServer) Reset() (string, error) {
 		return "", ErrMixedServerClosed
 	}
 	s.ln = newLn
+	s.lnExited = false
 	s.udpConn = newUDP
 	s.addr = newLn.Addr().String()
 	s.wg.Add(1)
@@ -629,24 +746,57 @@ func (s *MixedServer) logf(format string, args ...any) {
 	_, _ = fmt.Fprintf(s.logw, s.logPrefix+": "+format+"\n", args...)
 }
 
-func (s *MixedServer) handleConn(conn net.Conn) {
+func (s *MixedServer) handleConn(conn net.Conn) chan struct{} {
 	br := bufio.NewReaderSize(conn, 4096)
 	_ = conn.SetReadDeadline(time.Now().Add(mixedHandshakeTimeout))
 	first, err := br.Peek(1)
 	if err != nil {
 		s.logf("peek from %s: %v", conn.RemoteAddr(), err)
-		return
+		return nil
+	}
+	if first[0] == mixedProbeMagic {
+		if ack, matched := s.matchProbe(conn, br); matched {
+			return ack
+		}
 	}
 	if first[0] == 0x05 {
 		s.handleSOCKS5(conn, br)
-		return
+		return nil
 	}
 	if first[0] >= 'A' && first[0] <= 'Z' {
 		_ = conn.SetReadDeadline(time.Time{})
 		s.handleHTTP(conn, br)
-		return
+		return nil
 	}
 	s.logf("handshake from %s: not SOCKS5 (version 0x%02x)", conn.RemoteAddr(), first[0])
+	return nil
+}
+
+func (s *MixedServer) matchProbe(conn net.Conn, br *bufio.Reader) (chan struct{}, bool) {
+	s.mu.Lock()
+	pending := s.probePending
+	want := s.probeToken
+	s.mu.Unlock()
+	if !pending {
+		return nil, false
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(DefaultListenerProbeTimeout))
+	var got [mixedProbeLen]byte
+	if _, err := io.ReadFull(br, got[:]); err != nil {
+		return nil, false
+	}
+	if got != want {
+		return nil, false
+	}
+	s.mu.Lock()
+	var ack chan struct{}
+	if s.probePending && s.probeToken == got {
+		ack = s.probeAck
+		s.probeAck = nil
+		s.probePending = false
+	}
+	s.mu.Unlock()
+	return ack, true
 }
 
 // hasTunnSuffix reports whether host ends with the .tunn suffix (including bare

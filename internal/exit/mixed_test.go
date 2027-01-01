@@ -3403,3 +3403,330 @@ func TestHasTunnSuffix(t *testing.T) {
 		}
 	}
 }
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestMixedServerCheckAndEnsureListener(t *testing.T) {
+	t.Parallel()
+
+	t.Run("healthy_preserves_active_stream_and_no_spurious_logs", func(t *testing.T) {
+		t.Parallel()
+
+		// Streaming TCP backend: echoes lines one by one while keeping the
+		// connection open across CheckAndEnsureListener.
+		backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen backend: %v", err)
+		}
+		defer backendLn.Close()
+		go func() {
+			for {
+				c, err := backendLn.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					sc := bufio.NewScanner(c)
+					for sc.Scan() {
+						if _, err := fmt.Fprintf(c, "echo:%s\n", sc.Text()); err != nil {
+							return
+						}
+					}
+				}(c)
+			}
+		}()
+
+		var logBuf lockedBuffer
+		srv, err := NewMixedServer(MixedConfig{
+			Addr:             "127.0.0.1:0",
+			DirectWhenNoExit: true,
+			DisableUDP:       true,
+			Log:              &logBuf,
+			DirectDial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", backendLn.Addr().String())
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMixedServer: %v", err)
+		}
+		ln, err := srv.Listen()
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(ln) }()
+		defer func() {
+			_ = srv.Close()
+			recvWithin(t, serveDone, 2*time.Second, "Serve exit")
+		}()
+
+		origAddr := ln.Addr().String()
+
+		// Establish a long-lived SOCKS5 CONNECT stream through MixedServer.
+		clientConn, err := net.DialTimeout("tcp", origAddr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer clientConn.Close()
+		_ = clientConn.SetDeadline(time.Now().Add(5 * time.Second))
+
+		if _, err := clientConn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+			t.Fatalf("write socks greeting: %v", err)
+		}
+		var methodRep [2]byte
+		if _, err := io.ReadFull(clientConn, methodRep[:]); err != nil {
+			t.Fatalf("read method reply: %v", err)
+		}
+		if methodRep != [2]byte{0x05, 0x00} {
+			t.Fatalf("method reply = %x, want [05 00]", methodRep)
+		}
+		host := "stream.example"
+		req := append([]byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}, host...)
+		req = append(req, 0x00, 0x50)
+		if _, err := clientConn.Write(req); err != nil {
+			t.Fatalf("write CONNECT: %v", err)
+		}
+		var connRep [10]byte
+		if _, err := io.ReadFull(clientConn, connRep[:]); err != nil {
+			t.Fatalf("read CONNECT reply: %v", err)
+		}
+		if connRep[1] != 0x00 {
+			t.Fatalf("CONNECT reply status = 0x%02x, want 0x00", connRep[1])
+		}
+
+		br := bufio.NewReader(clientConn)
+		if _, err := io.WriteString(clientConn, "before\n"); err != nil {
+			t.Fatalf("write before: %v", err)
+		}
+		line1, err := br.ReadString('\n')
+		if err != nil || line1 != "echo:before\n" {
+			t.Fatalf("before read = (%q, %v), want echo:before", line1, err)
+		}
+		if got := srv.ActiveConns(); got != 1 {
+			t.Fatalf("ActiveConns before probe = %d, want 1", got)
+		}
+
+		// Probe listener: must keep origAddr, report rebound == false, keep
+		// the active stream intact, and emit zero log lines or leaked conns.
+		gotAddr, rebound, err := srv.CheckAndEnsureListener(0)
+		if err != nil {
+			t.Fatalf("CheckAndEnsureListener: %v", err)
+		}
+		if rebound {
+			t.Fatalf("CheckAndEnsureListener rebound = true, want false")
+		}
+		if gotAddr != origAddr {
+			t.Fatalf("CheckAndEnsureListener addr = %q, want %q", gotAddr, origAddr)
+		}
+		if got := srv.ActiveConns(); got != 1 {
+			t.Fatalf("ActiveConns after probe = %d, want 1 (probe leaked or dropped stream)", got)
+		}
+
+		// Stream must still transfer bytes across CheckAndEnsureListener.
+		if _, err := io.WriteString(clientConn, "after\n"); err != nil {
+			t.Fatalf("write after: %v", err)
+		}
+		line2, err := br.ReadString('\n')
+		if err != nil || line2 != "echo:after\n" {
+			t.Fatalf("after read = (%q, %v), want echo:after", line2, err)
+		}
+
+		if logs := logBuf.String(); logs != "" {
+			t.Fatalf("unexpected proxy logs during healthy probe:\n%s", logs)
+		}
+	})
+
+	t.Run("reclaimed_listener_rebinds_and_accepts_connections", func(t *testing.T) {
+		t.Parallel()
+		echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "ok:"+r.URL.Path)
+		}))
+		defer echoSrv.Close()
+		echoAddr := echoSrv.Listener.Addr().String()
+
+		srv, err := NewMixedServer(MixedConfig{
+			Addr:             "127.0.0.1:0",
+			DirectWhenNoExit: true,
+			DisableUDP:       true,
+			DirectDial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", echoAddr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMixedServer: %v", err)
+		}
+		ln, err := srv.Listen()
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(ln) }()
+		defer srv.Close()
+
+		origAddr := ln.Addr().String()
+		_ = ln.Close()
+		recvWithin(t, serveDone, 2*time.Second, "Serve exit after external close")
+
+		gotAddr, rebound, err := srv.CheckAndEnsureListener(0)
+		if err != nil {
+			t.Fatalf("CheckAndEnsureListener after close: %v", err)
+		}
+		if !rebound {
+			t.Fatalf("rebound = false, want true")
+		}
+		if gotAddr != origAddr {
+			t.Fatalf("gotAddr = %q, want %q", gotAddr, origAddr)
+		}
+
+		req := "GET http://example.com/rebound HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+		resp, body := proxyRawHTTP(t, gotAddr, req, "")
+		if resp.StatusCode != http.StatusOK || body != "ok:/rebound" {
+			t.Fatalf("proxy after rebind = (%d, %q), want (200, ok:/rebound)", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("occupied_reclaimed_port_falls_back_to_ephemeral", func(t *testing.T) {
+		t.Parallel()
+		echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "ok:"+r.URL.Path)
+		}))
+		defer echoSrv.Close()
+		echoAddr := echoSrv.Listener.Addr().String()
+
+		srv, err := NewMixedServer(MixedConfig{
+			Addr:             "127.0.0.1:0",
+			DirectWhenNoExit: true,
+			DisableUDP:       true,
+			DirectDial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", echoAddr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMixedServer: %v", err)
+		}
+		ln, err := srv.Listen()
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(ln) }()
+		defer srv.Close()
+
+		origAddr := ln.Addr().String()
+		_ = ln.Close()
+		recvWithin(t, serveDone, 2*time.Second, "Serve exit after external close")
+
+		blocker, err := net.Listen("tcp", origAddr)
+		if err != nil {
+			t.Fatalf("occupy %s: %v", origAddr, err)
+		}
+		defer blocker.Close()
+
+		gotAddr, rebound, err := srv.CheckAndEnsureListener(0)
+		if err != nil {
+			t.Fatalf("CheckAndEnsureListener occupied: %v", err)
+		}
+		if !rebound || gotAddr == origAddr {
+			t.Fatalf("CheckAndEnsureListener = (%q, %v), want fresh addr != %q with rebound=true", gotAddr, rebound, origAddr)
+		}
+		req := "GET http://example.com/fallback HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+		resp, body := proxyRawHTTP(t, gotAddr, req, "")
+		if resp.StatusCode != http.StatusOK || body != "ok:/fallback" {
+			t.Fatalf("proxy after fallback = (%d, %q), want (200, ok:/fallback)", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("closed_server_returns_err_closed", func(t *testing.T) {
+		t.Parallel()
+		srv, err := NewMixedServer(MixedConfig{
+			Addr:             "127.0.0.1:0",
+			DirectWhenNoExit: true,
+			DisableUDP:       true,
+		})
+		if err != nil {
+			t.Fatalf("NewMixedServer: %v", err)
+		}
+		_ = srv.Close()
+		if _, _, err := srv.CheckAndEnsureListener(0); !errors.Is(err, ErrMixedServerClosed) {
+			t.Fatalf("CheckAndEnsureListener on closed server = %v, want ErrMixedServerClosed", err)
+		}
+	})
+}
+
+func TestClientFlushIdle(t *testing.T) {
+	t.Parallel()
+
+	var dials atomic.Int32
+	var mu sync.Mutex
+	var sessions []*fakeExitSession
+
+	cl := NewClient(ClientConfig{
+		Dial: func(_ context.Context, _ ExitNode) (DialResult, error) {
+			dials.Add(1)
+			fs := &fakeExitSession{node: "exit-a"}
+			mu.Lock()
+			sessions = append(sessions, fs)
+			mu.Unlock()
+			return DialResult{Session: fs, PathKind: "direct"}, nil
+		},
+	})
+	defer cl.Close()
+
+	node := ExitNode{Name: "exit-a", HostKey: "ssh-ed25519 AAAA"}
+	if st, err := cl.Select(context.Background(), node); err != nil || st != StatusDirect {
+		t.Fatalf("Select = (%v, %v), want (direct, nil)", st, err)
+	}
+
+	// Idle session (0 active streams) -> FlushIdle closes it and keeps SelectedNode.
+	cl.FlushIdle()
+	if cl.Status() != StatusIdle {
+		t.Fatalf("Status after idle FlushIdle = %v, want idle", cl.Status())
+	}
+	if cl.SelectedNode() != node {
+		t.Fatalf("SelectedNode after FlushIdle = %+v, want %+v", cl.SelectedNode(), node)
+	}
+	mu.Lock()
+	s0 := sessions[0]
+	mu.Unlock()
+	if s0.closed.Load() == 0 {
+		t.Fatalf("expected idle session to be closed by FlushIdle")
+	}
+
+	// Lazy re-dial on next DialTCP opens a fresh session with 1 active stream.
+	conn, err := cl.DialTCP(context.Background(), "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialTCP after FlushIdle: %v", err)
+	}
+	defer conn.Close()
+	if dials.Load() != 2 {
+		t.Fatalf("dials = %d, want 2", dials.Load())
+	}
+
+	// Active healthy session -> FlushIdle must keep it open.
+	cl.FlushIdle()
+	mu.Lock()
+	s1 := sessions[1]
+	mu.Unlock()
+	if s1.closed.Load() != 0 {
+		t.Fatalf("active healthy session was closed by FlushIdle")
+	}
+	if cl.Status() != StatusDirect {
+		t.Fatalf("Status after active FlushIdle = %v, want direct", cl.Status())
+	}
+}

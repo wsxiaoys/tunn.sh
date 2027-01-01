@@ -138,6 +138,8 @@ typedef TunnSetHardwareSignerCallbackDart =
     );
 typedef TunnSocksResetNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnSocksResetDart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnSocksResumeNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnSocksResumeDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnSocksSetExitNative =
     Pointer<Utf8> Function(
       Pointer<Utf8>,
@@ -460,6 +462,11 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnSocksResetNative, TunnSocksResetDart>('tunn_socks_reset');
 
   TunnSocksResetDart? tryLookupTunnSocksReset() => _tryLookup(lookupTunnSocksReset);
+
+  TunnSocksResumeDart lookupTunnSocksResume() =>
+      _lib.lookupFunction<TunnSocksResumeNative, TunnSocksResumeDart>('tunn_socks_resume');
+
+  TunnSocksResumeDart? tryLookupTunnSocksResume() => _tryLookup(lookupTunnSocksResume);
 
   TunnSocksSetExitDart lookupTunnSocksSetExit() =>
       _lib.lookupFunction<TunnSocksSetExitNative, TunnSocksSetExitDart>('tunn_socks_set_exit');

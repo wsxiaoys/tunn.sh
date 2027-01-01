@@ -40,6 +40,20 @@ Future<String> isolateSocksReset(String addr) {
   });
 }
 
+/// Runs `tunn_socks_resume` for [addr] on the shared FFI worker isolate pool
+/// (falling back to `tunn_socks_reset` when `tunn_socks_resume` is absent), so
+/// loopback listener liveness checks and SSH keepalive probes never block the
+/// UI thread.
+Future<String> isolateSocksResume(String addr) {
+  return TunnFfiWorkerPool.instance.run((native) {
+    final socks = native?.socks;
+    if (socks == null) {
+      return '{"error":"the tunn socks engine is unavailable"}';
+    }
+    return socks.resume(addr);
+  });
+}
+
 /// Runs `tunn_socks_set_exit` for [addr] and [nodeName] on the shared FFI
 /// worker isolate pool, so the up-to-15s QUIC exit dial never blocks the UI
 /// thread.

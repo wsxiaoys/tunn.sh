@@ -311,10 +311,13 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
           (_appliedProxyHost != nextHost || _appliedProxyPort != nextPort)) {
         _appliedProxyHost = nextHost;
         _appliedProxyPort = nextPort;
+        final controller = _controller;
         unawaited(
-          _controller
-              .updateProxy(host: nextHost, port: nextPort)
-              .catchError((Object _) {}),
+          _applyProxyChangeAndReload(
+            controller: controller,
+            host: nextHost,
+            port: nextPort,
+          ),
         );
       }
     } else {
@@ -328,6 +331,28 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
     }
     _syncLoadingOverlayTimer();
     setState(() {});
+  }
+
+  Future<void> _applyProxyChangeAndReload({
+    required NativeBrowserController controller,
+    required String host,
+    required int port,
+  }) async {
+    try {
+      await controller.updateProxy(host: host, port: port);
+      if (!mounted ||
+          !_viewMounted ||
+          !identical(_controller, controller) ||
+          _appliedProxyHost != host ||
+          _appliedProxyPort != port) {
+        return;
+      }
+      controller.clearError();
+      await controller.reload();
+    } catch (_) {
+      // Non-fatal: proxy update or reload failure must not leak unhandled
+      // async errors into the zone.
+    }
   }
 
   void _handleLoadErrorChanged() {

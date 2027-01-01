@@ -34,7 +34,9 @@ void main() {
   }) async {
     final roomController = RoomController(
       InMemoryRoomRepository(paired: true, relay: relay, identity: identity),
-      FakeRoomClient(info: RoomInfo(room: 'r1', self: 'me', nodes: nodes)),
+      FakeRoomClient(
+        info: RoomInfo(room: 'r1', self: 'me', nodes: nodes),
+      ),
     );
     addTearDown(roomController.dispose);
     await roomController.init();
@@ -125,33 +127,30 @@ void main() {
     },
   );
 
-  test(
-    'stopSocksProxy resets state so ensureProxy restarts cleanly',
-    () async {
-      final h = await createHarness(
-        nodes: const [
-          RoomNode(
-            name: 'a',
-            status: NodeStatus.online,
-            hostKey: 'ssh-ed25519 KEYA',
-          ),
-        ],
-      );
-      final proxy = h.proxy!;
+  test('stopSocksProxy resets state so ensureProxy restarts cleanly', () async {
+    final h = await createHarness(
+      nodes: const [
+        RoomNode(
+          name: 'a',
+          status: NodeStatus.online,
+          hostKey: 'ssh-ed25519 KEYA',
+        ),
+      ],
+    );
+    final proxy = h.proxy!;
 
-      await h.workspace.ensureProxy();
-      expect(h.workspace.endpoint?.addr, '127.0.0.1:41001');
+    await h.workspace.ensureProxy();
+    expect(h.workspace.endpoint?.addr, '127.0.0.1:41001');
 
-      h.workspace.stopSocksProxy();
-      expect(proxy.isRunning, isFalse);
-      expect(h.workspace.status, BrowserProxyStatus.idle);
-      expect(h.workspace.endpoint, isNull);
+    h.workspace.stopSocksProxy();
+    expect(proxy.isRunning, isFalse);
+    expect(h.workspace.status, BrowserProxyStatus.idle);
+    expect(h.workspace.endpoint, isNull);
 
-      await h.workspace.ensureProxy();
-      expect(proxy.startCalls, 2);
-      expect(h.workspace.endpoint?.addr, '127.0.0.1:41002');
-    },
-  );
+    await h.workspace.ensureProxy();
+    expect(proxy.startCalls, 2);
+    expect(h.workspace.endpoint?.addr, '127.0.0.1:41002');
+  });
 
   test(
     'ensureProxy pushes rewrite hosts and exit route once, and buildVpnStartConfig includes rewrite origins',
@@ -219,6 +218,65 @@ void main() {
       expect(vpn.stopCalls, 1);
       expect(h.workspace.tabCount, 0);
       expect(h.workspace.nodes, isEmpty);
+    },
+  );
+
+  test(
+    'resumeSocksProxyInBackground calls resumeAsync, keeps unchanged addr, and updates tabs on rebind',
+    () async {
+      var gate = Completer<TunnSocksEndpoint>();
+      final h = await createHarness(
+        proxy: FakeSocksProxy(onResumeAsync: () => gate.future),
+      );
+
+      expect(
+        h.workspace.resumeSocksProxyInBackground(isStillCurrent: () => true),
+        isFalse,
+      );
+      await h.workspace.ensureProxy();
+      h.workspace.newTab(url: 'http://a.tunn:3000');
+      final driver = h.drivers.last;
+      expect(h.workspace.endpoint?.addr, '127.0.0.1:41001');
+
+      // Same address -> does not re-push updateProxy on tabs.
+      expect(
+        h.workspace.resumeSocksProxyInBackground(isStillCurrent: () => true),
+        isTrue,
+      );
+      gate.complete(const TunnSocksEndpoint(addr: '127.0.0.1:41001'));
+      await Future<void>.delayed(Duration.zero);
+      expect(h.proxy!.resumeCalls, 1);
+      expect(h.proxy!.resetCalls, 0);
+      expect(h.workspace.endpoint?.addr, '127.0.0.1:41001');
+      expect(driver.proxyUpdates, isEmpty);
+
+      // Rebound address while current -> updates proxyState and open tabs.
+      gate = Completer<TunnSocksEndpoint>();
+      expect(
+        h.workspace.resumeSocksProxyInBackground(isStillCurrent: () => true),
+        isTrue,
+      );
+      gate.complete(const TunnSocksEndpoint(addr: '127.0.0.1:49501'));
+      await Future<void>.delayed(Duration.zero);
+      expect(h.proxy!.resumeCalls, 2);
+      expect(h.proxy!.resetCalls, 0);
+      expect(h.workspace.endpoint?.addr, '127.0.0.1:49501');
+      expect(driver.proxyUpdates, [('127.0.0.1', 49501)]);
+
+      // Stale generation -> ignored.
+      gate = Completer<TunnSocksEndpoint>();
+      var stillCurrent = true;
+      expect(
+        h.workspace.resumeSocksProxyInBackground(
+          isStillCurrent: () => stillCurrent,
+        ),
+        isTrue,
+      );
+      stillCurrent = false;
+      gate.complete(const TunnSocksEndpoint(addr: '127.0.0.1:49502'));
+      await Future<void>.delayed(Duration.zero);
+      expect(h.workspace.endpoint?.addr, '127.0.0.1:49501');
+      expect(driver.proxyUpdates, [('127.0.0.1', 49501)]);
     },
   );
 
@@ -361,18 +419,12 @@ void main() {
       h.workspace.syncRoom();
       await Future<void>.delayed(Duration.zero);
       expect(h.workspace.proxyState.endpoint?.addr, '127.0.0.1:41001');
-      expect(driver.proxyUpdates, [
-        ('127.0.0.1', 41002),
-        ('127.0.0.1', 41001),
-      ]);
+      expect(driver.proxyUpdates, [('127.0.0.1', 41002), ('127.0.0.1', 41001)]);
 
       gate.complete(const TunnSocksEndpoint(addr: '127.0.0.1:49022'));
       await Future<void>.delayed(Duration.zero);
       expect(h.workspace.proxyState.endpoint?.addr, '127.0.0.1:41001');
-      expect(driver.proxyUpdates, [
-        ('127.0.0.1', 41002),
-        ('127.0.0.1', 41001),
-      ]);
+      expect(driver.proxyUpdates, [('127.0.0.1', 41002), ('127.0.0.1', 41001)]);
     },
   );
 
@@ -456,7 +508,9 @@ void main() {
           relay: const RelayConfig(host: 'relay-b.example', port: 2222),
           identity: id2,
         ),
-        FakeRoomClient(info: const RoomInfo(room: 'r1', self: 'me', nodes: [])),
+        FakeRoomClient(
+          info: const RoomInfo(room: 'r1', self: 'me', nodes: []),
+        ),
       );
       addTearDown(rc2.dispose);
       await rc2.init();

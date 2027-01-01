@@ -55,6 +55,7 @@ _tunn_room_watch_stop
 _tunn_set_hardware_ecdh_callback
 _tunn_set_hardware_signer_callback
 _tunn_socks_reset
+_tunn_socks_resume
 _tunn_socks_set_exit
 _tunn_socks_set_exit_route
 _tunn_socks_set_rewrite_hosts

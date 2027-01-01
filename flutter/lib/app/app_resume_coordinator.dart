@@ -41,10 +41,12 @@ bool isBackgroundedLifecycleState(AppLifecycleState state) =>
 ///   relay/SOCKS5 sockets or stopping/restarting the room watch.
 /// - Real background (`paused`/`hidden`/`detached`) `-> resumed` transitions:
 ///   1. Reset the pooled relay (`tunn_relay_reset`) off the UI isolate and
-///      await completion, while delegating any running SOCKS5 proxy reset
-///      (`tunn_socks_reset`) in parallel to the browser network owner so
-///      browser-only teardown never delays terminal reconnect, room refresh,
-///      or watch restart.
+///      await completion, while delegating any running SOCKS5 proxy
+///      probe-first resume (`tunn_socks_resume`) in parallel to the browser
+///      network owner so browser recovery never delays terminal reconnect,
+///      room refresh, or watch restart (keeping healthy loopback streams and
+///      pooled SSH clients alive; foreground network changes still invoke hard
+///      `tunn_socks_reset`).
 ///   2. Probe all active Eternal Terminal dial sessions (`tunn_ssh_probe(0)`),
 ///      refresh the room, reconnect dropped terminal sessions, and restart the
 ///      room watch over the fresh relay connection.
@@ -52,6 +54,7 @@ class AppResumeCoordinator with WidgetsBindingObserver {
   AppResumeCoordinator({
     required this.roomController,
     required this.workspaceController,
+    this.resumeSocksProxy,
     this.resetSocksProxy,
     this.dialLibrary,
     this.sshLibrary,
@@ -72,6 +75,7 @@ class AppResumeCoordinator with WidgetsBindingObserver {
 
   RoomController roomController;
   TerminalWorkspaceController workspaceController;
+  SocksProxyResetter? resumeSocksProxy;
   SocksProxyResetter? resetSocksProxy;
   TunnDialBackend? dialLibrary;
   TunnSshBackend? sshLibrary;
@@ -144,6 +148,7 @@ class AppResumeCoordinator with WidgetsBindingObserver {
   void update({
     required RoomController roomController,
     required TerminalWorkspaceController workspaceController,
+    SocksProxyResetter? resumeSocksProxy,
     SocksProxyResetter? resetSocksProxy,
     TunnDialBackend? dialLibrary,
     TunnSshBackend? sshLibrary,
@@ -155,6 +160,7 @@ class AppResumeCoordinator with WidgetsBindingObserver {
   }) {
     this.roomController = roomController;
     this.workspaceController = workspaceController;
+    this.resumeSocksProxy = resumeSocksProxy;
     this.resetSocksProxy = resetSocksProxy;
     this.dialLibrary = dialLibrary;
     this.sshLibrary = sshLibrary;
@@ -363,11 +369,12 @@ class AppResumeCoordinator with WidgetsBindingObserver {
   }
 
   Future<void> _resumeFromBackground(int generation) async {
-    // Delegate standalone browser SOCKS5 reset to its single owner in parallel
-    // so it never delays Phase 2 (room refresh, terminal reconnect, and room
-    // watch restart).
+    // Delegate standalone browser SOCKS5 probe-first resume to its single owner
+    // in parallel so it never delays Phase 2 (room refresh, terminal reconnect,
+    // and room watch restart) and keeps healthy streams intact.
+    final socksOp = resumeSocksProxy ?? resetSocksProxy;
     final socksBackground =
-        resetSocksProxy?.call(
+        socksOp?.call(
           isStillCurrent: () => !_disposed && _resumeGeneration == generation,
         ) ??
         false;

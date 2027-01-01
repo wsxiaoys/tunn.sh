@@ -299,7 +299,9 @@ void main() {
       () async {
         final room = await makeRoom(init: true);
         final sshBackend = FakeTunnSshBackend(connectReply: '{"id":301}');
-        final roamingSession = _ProbingRoamingSession(() => sshBackend.probe(301));
+        final roamingSession = _ProbingRoamingSession(
+          () => sshBackend.probe(301),
+        );
         var disconnectedAttempts = 0;
         final workspace = _CountingWorkspaceController(
           FakeTerminalRepository.callback((host, _, _) async {
@@ -533,7 +535,9 @@ void main() {
 
                 void checkNotDisposed(String event) {
                   if (modelDisposed) {
-                    fail('Seed $seed: post-dispose "$event"\n${trace.join('\n')}');
+                    fail(
+                      'Seed $seed: post-dispose "$event"\n${trace.join('\n')}',
+                    );
                   }
                 }
 
@@ -745,7 +749,9 @@ void main() {
                   nextSocksPort += 1;
                   pendingSocks
                       .removeAt(0)
-                      .complete('{"ok":true,"addr":"127.0.0.1:$nextSocksPort"}');
+                      .complete(
+                        '{"ok":true,"addr":"127.0.0.1:$nextSocksPort"}',
+                      );
                 }
                 await _pumpMicrotasks();
 
@@ -770,7 +776,9 @@ void main() {
                   nextSocksPort += 1;
                   pendingSocks
                       .removeAt(0)
-                      .complete('{"ok":true,"addr":"127.0.0.1:$nextSocksPort"}');
+                      .complete(
+                        '{"ok":true,"addr":"127.0.0.1:$nextSocksPort"}',
+                      );
                 }
                 await _pumpMicrotasks();
                 expect(coordinator.isForeground, isTrue);
@@ -787,7 +795,9 @@ void main() {
 
                 while (pendingRelay.isNotEmpty) {
                   final c = pendingRelay.removeAt(0);
-                  rng.nextBool() ? c.complete() : c.completeError(StateError('x'));
+                  rng.nextBool()
+                      ? c.complete()
+                      : c.completeError(StateError('x'));
                 }
                 while (pendingSocks.isNotEmpty) {
                   final c = pendingSocks.removeAt(0);
@@ -800,9 +810,13 @@ void main() {
                 for (var step = activeSteps; step < stepsPerSeed; step++) {
                   switch (rng.nextInt(4)) {
                     case 0:
-                      coordinator.handleLifecycleState(AppLifecycleState.paused);
+                      coordinator.handleLifecycleState(
+                        AppLifecycleState.paused,
+                      );
                     case 1:
-                      coordinator.handleLifecycleState(AppLifecycleState.resumed);
+                      coordinator.handleLifecycleState(
+                        AppLifecycleState.resumed,
+                      );
                     case 2:
                       activeConn.emitChange();
                     case 3:
@@ -831,7 +845,11 @@ void main() {
             }, (error, _) => uncaughtErrors.add(error)),
           );
           await seedDone.future;
-          expect(uncaughtErrors, isEmpty, reason: 'Seed $seed: $uncaughtErrors');
+          expect(
+            uncaughtErrors,
+            isEmpty,
+            reason: 'Seed $seed: $uncaughtErrors',
+          );
         }
       },
     );
@@ -1044,7 +1062,9 @@ void main() {
 
           final roomController = RoomController(
             InMemoryRoomRepository(paired: true),
-            FakeRoomClient(info: const RoomInfo(room: 'r1', self: 'ios', nodes: [])),
+            FakeRoomClient(
+              info: const RoomInfo(room: 'r1', self: 'ios', nodes: []),
+            ),
           );
           addTearDown(roomController.dispose);
 
@@ -1130,7 +1150,10 @@ void main() {
 
         final sibling = workspace.open(buildHost('sibling-node'));
         final active = workspace.open(buildHost('active-node'));
-        final bgOnly = workspace.open(buildHost('bg-only-node'), activate: false);
+        final bgOnly = workspace.open(
+          buildHost('bg-only-node'),
+          activate: false,
+        );
         await sibling.connect();
         await active.connect();
         await bgOnly.connect(forceKeepSize: true);
@@ -1228,6 +1251,80 @@ void main() {
         await Future<void>.delayed(Duration.zero);
         expect(bgOnlyAux.focusCalls, soloBgFocusBefore);
         expect(bgOnlyAux.resizes, isEmpty);
+      },
+    );
+  });
+
+  group('AppResumeCoordinator soft SOCKS resume vs hard network-change reset', () {
+    test(
+      'background resume invokes soft resumeSocksProxy without blocking Phase 2, while foreground network change invokes hard resetSocksProxy',
+      () async {
+        final room = await makeRoom(init: true);
+        final initialFetchCount = room.client.fetchCount;
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.noNetwork(),
+        );
+        addTearDown(workspace.dispose);
+
+        final sshBackend = _PbtSshBackend();
+        final connectivity = _FakeConnectivity();
+        addTearDown(connectivity.close);
+
+        final socksResumeGate = Completer<void>();
+        var resumeSocksCalls = 0;
+        var resetSocksCalls = 0;
+        var phase2Resumes = 0;
+        var fgNetworkResets = 0;
+        var sshProbes = 0;
+        sshBackend.onProbeCalled = (_) => sshProbes += 1;
+
+        final coordinator = AppResumeCoordinator(
+          roomController: room.controller,
+          workspaceController: workspace,
+          resumeSocksProxy: ({required isStillCurrent}) {
+            resumeSocksCalls += 1;
+            unawaited(socksResumeGate.future);
+            return true;
+          },
+          resetSocksProxy: ({required isStillCurrent}) {
+            resetSocksCalls += 1;
+            return true;
+          },
+          sshLibrary: sshBackend,
+          resetRelay: () async {},
+          connectivity: connectivity,
+          initialState: AppLifecycleState.resumed,
+        );
+        addTearDown(coordinator.dispose);
+        coordinator.attachShell(
+          onBackground: () {},
+          onResumedAfterReset: () => phase2Resumes += 1,
+          onForegroundNetworkReset: () => fgNetworkResets += 1,
+        );
+
+        // Background -> foreground transition uses soft resumeSocksProxy and
+        // does NOT block Phase 2 waiting for socksResumeGate.
+        coordinator.handleLifecycleState(AppLifecycleState.paused);
+        coordinator.handleLifecycleState(AppLifecycleState.inactive);
+        coordinator.handleLifecycleState(AppLifecycleState.resumed);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(resumeSocksCalls, 1);
+        expect(resetSocksCalls, 0);
+        expect(phase2Resumes, 1);
+        expect(sshProbes, 1);
+        expect(room.client.fetchCount, initialFetchCount + 1);
+        expect(socksResumeGate.isCompleted, isFalse);
+        socksResumeGate.complete();
+
+        // Foreground OS network change (Wi-Fi <-> 5G) uses hard resetSocksProxy.
+        connectivity.emitChange();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(resumeSocksCalls, 1);
+        expect(resetSocksCalls, 1);
+        expect(fgNetworkResets, 1);
+        expect(sshProbes, 2);
       },
     );
   });

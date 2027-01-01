@@ -39,10 +39,17 @@ abstract interface class TunnSocksBackend {
   /// `{"ok":true,"route":"<canonical>"}` or `{"error":"..."}`.
   String setExitRoute(String addr, String route);
 
-  /// Drops the proxy's pooled node connections while keeping its listener, so
-  /// a foregrounded browser keeps the address it is configured with. Returns
-  /// the bridge's raw JSON reply: `{"ok":true}` or `{"error":"..."}`.
+  /// Drops the proxy's pooled node connections, closes active loopback
+  /// connections, and re-binds its listener (used on foreground network
+  /// changes). Returns the bridge's raw JSON reply:
+  /// `{"ok":true,"addr":"127.0.0.1:<port>"}` or `{"error":"..."}`.
   String reset(String addr);
+
+  /// Probes the loopback listener and pooled node SSH clients after a
+  /// background -> foreground transition without tearing down healthy streams,
+  /// falling back to a full rebind/reset only if the listener was reclaimed.
+  /// Returns the same JSON reply contract as [reset].
+  String resume(String addr);
 
   /// Closes the proxy whose address [start] returned. It is idempotent.
   void stop(String addr);
@@ -72,9 +79,35 @@ class TunnSocksLibrary implements TunnSocksBackend {
     this._setExit,
     this._setExitRoute,
     this._reset,
+    this._resume,
     this._stop,
     this._free,
   );
+
+  /// Constructs a [TunnSocksLibrary] directly from function pointers (intended
+  /// for unit tests covering optional symbol fallback such as absent
+  /// `tunn_socks_resume`).
+  TunnSocksLibrary.fromFunctions({
+    required TunnSocksStartDart start,
+    required TunnSocksUpdateNodesDart updateNodes,
+    required TunnSocksSetRewriteHostsDart setRewriteHosts,
+    required TunnSocksSetExitDart setExit,
+    required TunnSocksSetExitRouteDart setExitRoute,
+    required TunnSocksResetDart reset,
+    TunnSocksResumeDart? resume,
+    required TunnSocksStopDart stop,
+    required TunnFreeDart free,
+  }) : this._(
+         start,
+         updateNodes,
+         setRewriteHosts,
+         setExit,
+         setExitRoute,
+         reset,
+         resume,
+         stop,
+         free,
+       );
 
   final TunnSocksStartDart _start;
   final TunnSocksUpdateNodesDart _updateNodes;
@@ -82,12 +115,16 @@ class TunnSocksLibrary implements TunnSocksBackend {
   final TunnSocksSetExitDart _setExit;
   final TunnSocksSetExitRouteDart _setExitRoute;
   final TunnSocksResetDart _reset;
+  final TunnSocksResumeDart? _resume;
   final TunnSocksStopDart _stop;
   final TunnFreeDart _free;
 
   /// Binds the SOCKS5 bridge symbols from an already-opened [lib] using the
   /// shared [free] function pointer. Returns null when any required symbol is
   /// missing (e.g. an older library without SOCKS5 exports).
+  ///
+  /// `tunn_socks_resume` is bound optionally; when absent in an older binary,
+  /// [resume] gracefully falls back to [reset].
   static TunnSocksLibrary? tryBind(DynamicLibrary lib, TunnFreeDart free) {
     try {
       final bindings = TunnFfiBindings(lib);
@@ -98,6 +135,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
         bindings.lookupTunnSocksSetExit(),
         bindings.lookupTunnSocksSetExitRoute(),
         bindings.lookupTunnSocksReset(),
+        bindings.tryLookupTunnSocksResume(),
         bindings.lookupTunnSocksStop(),
         free,
       );
@@ -105,7 +143,6 @@ class TunnSocksLibrary implements TunnSocksBackend {
       return null;
     }
   }
-
 
   @override
   String start({
@@ -194,6 +231,24 @@ class TunnSocksLibrary implements TunnSocksBackend {
   }
 
   @override
+  String resume(String addr) {
+    final resumeFn = _resume;
+    if (resumeFn == null) {
+      return reset(addr);
+    }
+    final addrC = addr.toNativeUtf8();
+    try {
+      return consumeNativeUtf8(
+        resumeFn(addrC),
+        _free,
+        emptyError: _emptySocksReplyError,
+      );
+    } finally {
+      malloc.free(addrC);
+    }
+  }
+
+  @override
   void stop(String addr) {
     final addrC = addr.toNativeUtf8();
     try {
@@ -203,4 +258,3 @@ class TunnSocksLibrary implements TunnSocksBackend {
     }
   }
 }
-

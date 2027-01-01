@@ -69,6 +69,7 @@ typedef void (*tunn_room_watch_stop_fn)(const char *cID);
 typedef void (*tunn_set_hardware_ecdh_callback_fn)(tunn_hardware_ecdh_fn fn);
 typedef void (*tunn_set_hardware_signer_callback_fn)(tunn_hardware_sign_fn fn);
 typedef char *(*tunn_socks_reset_fn)(const char *cAddr);
+typedef char *(*tunn_socks_resume_fn)(const char *cAddr);
 typedef char *(*tunn_socks_set_exit_fn)(const char *cAddr, const char *cNode);
 typedef char *(*tunn_socks_set_exit_route_fn)(const char *cAddr, const char *cRoute);
 typedef char *(*tunn_socks_set_rewrite_hosts_fn)(const char *cAddr, const char *cOriginsJSON);
@@ -136,6 +137,7 @@ typedef struct {
     tunn_set_hardware_ecdh_callback_fn tunn_set_hardware_ecdh_callback;
     tunn_set_hardware_signer_callback_fn tunn_set_hardware_signer_callback;
     tunn_socks_reset_fn tunn_socks_reset;
+    tunn_socks_resume_fn tunn_socks_resume;
     tunn_socks_set_exit_fn tunn_socks_set_exit;
     tunn_socks_set_exit_route_fn tunn_socks_set_exit_route;
     tunn_socks_set_rewrite_hosts_fn tunn_socks_set_rewrite_hosts;
@@ -194,6 +196,7 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
     out->tunn_set_hardware_ecdh_callback = (tunn_set_hardware_ecdh_callback_fn)dlsym(handle, "tunn_set_hardware_ecdh_callback");
     out->tunn_set_hardware_signer_callback = (tunn_set_hardware_signer_callback_fn)dlsym(handle, "tunn_set_hardware_signer_callback");
     out->tunn_socks_reset = (tunn_socks_reset_fn)dlsym(handle, "tunn_socks_reset");
+    out->tunn_socks_resume = (tunn_socks_resume_fn)dlsym(handle, "tunn_socks_resume");
     out->tunn_socks_set_exit = (tunn_socks_set_exit_fn)dlsym(handle, "tunn_socks_set_exit");
     out->tunn_socks_set_exit_route = (tunn_socks_set_exit_route_fn)dlsym(handle, "tunn_socks_set_exit_route");
     out->tunn_socks_set_rewrite_hosts = (tunn_socks_set_rewrite_hosts_fn)dlsym(handle, "tunn_socks_set_rewrite_hosts");
@@ -247,6 +250,7 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
         out->tunn_set_hardware_ecdh_callback != NULL &&
         out->tunn_set_hardware_signer_callback != NULL &&
         out->tunn_socks_reset != NULL &&
+        out->tunn_socks_resume != NULL &&
         out->tunn_socks_set_exit != NULL &&
         out->tunn_socks_set_exit_route != NULL &&
         out->tunn_socks_set_rewrite_hosts != NULL &&
