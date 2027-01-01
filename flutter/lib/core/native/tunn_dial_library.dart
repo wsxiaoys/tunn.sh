@@ -112,6 +112,7 @@ class TunnDialLibrary implements TunnDialBackend {
     this._debugLogConfigure,
     this._debugLogClear,
     this._netifaceSet,
+    this._netifaceSetNat64Prefix,
     this._openRoomAgentsBlob,
     this._ed25519Generate,
     this._pairStart,
@@ -129,6 +130,7 @@ class TunnDialLibrary implements TunnDialBackend {
   final TunnDebugLogConfigureDart? _debugLogConfigure;
   final TunnDebugLogClearDart? _debugLogClear;
   final TunnNetifaceSetDart? _netifaceSet;
+  final TunnNetifaceSetNat64PrefixDart? _netifaceSetNat64Prefix;
   final TunnOpenRoomAgentsBlobDart? _openRoomAgentsBlob;
   final TunnEd25519GenerateDart? _ed25519Generate;
   final TunnPairStartDart? _pairStart;
@@ -152,6 +154,7 @@ class TunnDialLibrary implements TunnDialBackend {
         debugLogConfigure: bindings.tryLookupTunnDebugLogConfigure(),
         debugLogClear: bindings.tryLookupTunnDebugLogClear(),
         netifaceSet: bindings.tryLookupTunnNetifaceSet(),
+        netifaceSetNat64Prefix: bindings.tryLookupTunnNetifaceSetNat64Prefix(),
         openRoomAgentsBlob: bindings.tryLookupTunnOpenRoomAgentsBlob(),
         ed25519Generate: bindings.tryLookupTunnEd25519Generate(),
         pairStart: bindings.tryLookupTunnPairStart(),
@@ -378,6 +381,32 @@ class TunnDialLibrary implements TunnDialBackend {
       return false;
     } finally {
       malloc.free(jsonC);
+    }
+  }
+
+  /// Installs or clears a platform-discovered RFC 6052 NAT64 prefix (e.g. from
+  /// Android API 30+ `LinkProperties.getNat64Prefix()`) in Go's
+  /// `internal/x/netiface`. Passing null or empty clears any prior platform
+  /// NAT64 prefix.
+  ///
+  /// Callers MUST invoke this strictly AFTER [setNetworkInterfaces] for the
+  /// same snapshot because `tunn_netiface_set` invalidates cached NAT64 state
+  /// whenever the interface snapshot changes.
+  bool setNetworkNat64Prefix(String? prefix) {
+    final fn = _netifaceSetNat64Prefix;
+    if (fn == null) return false;
+    final prefixC = (prefix?.trim() ?? '').toNativeUtf8();
+    try {
+      final raw = consumeNativeUtf8(
+        fn(prefixC),
+        _free,
+        emptyError: _emptyDialReplyError,
+      );
+      return _isOkJsonReply(raw);
+    } catch (_) {
+      return false;
+    } finally {
+      malloc.free(prefixC);
     }
   }
 

@@ -30,17 +30,29 @@ import java.net.InetAddress
 internal class TunnVpnNetworkRoamTracker(
     private val onRoam: (upstreamDns: String) -> Unit,
     private val onUpstreamDnsChanged: (upstreamDns: String) -> Unit = {},
+    private val onPlatformNetworkUpdated: (activeHandle: Long?) -> Unit = {},
+    private val onRoamDetail: ((upstreamDns: String, activeHandle: Long?, lostHandle: Long?) -> Unit)? = null,
 ) {
     private data class PhysicalNetwork(
         var priority: Int,
         var linkSignature: String = "",
         var upstreamDns: String? = null,
+        var nat64Prefix: String? = null,
+        var nat64PrefixKnown: Boolean = false,
     )
 
     private sealed class Action {
         object None : Action()
-        data class Roam(val upstreamDns: String) : Action()
-        data class DnsOnly(val upstreamDns: String) : Action()
+        data class Roam(
+            val upstreamDns: String,
+            val activeHandle: Long?,
+            val lostHandle: Long? = null,
+        ) : Action()
+        data class DnsOnly(
+            val upstreamDns: String,
+            val activeHandle: Long?,
+        ) : Action()
+        data class PlatformUpdate(val activeHandle: Long?) : Action()
     }
 
     private val lock = Any()
@@ -49,7 +61,10 @@ internal class TunnVpnNetworkRoamTracker(
     private var lastActiveHandle: Long? = null
     private var lastActiveLinkSignature: String = ""
     private var lastActiveUpstreamDns: String? = null
+    private var lastActiveNat64Prefix: String? = null
     private var lostAllSinceLastActive: Boolean = false
+
+    fun activeNetworkHandle(): Long? = synchronized(lock) { lastActiveHandle }
 
     fun seedBaseline(initialPhysicalHandle: Long?, initialUpstreamDns: String? = null) {
         synchronized(lock) {
@@ -59,12 +74,14 @@ internal class TunnVpnNetworkRoamTracker(
                 lastActiveHandle = initialPhysicalHandle
                 lastActiveLinkSignature = ""
                 lastActiveUpstreamDns = initialUpstreamDns
+                lastActiveNat64Prefix = null
                 lostAllSinceLastActive = false
             } else {
                 hasBaseline = false
                 lastActiveHandle = null
                 lastActiveLinkSignature = ""
                 lastActiveUpstreamDns = null
+                lastActiveNat64Prefix = null
                 lostAllSinceLastActive = false
             }
         }
@@ -77,6 +94,7 @@ internal class TunnVpnNetworkRoamTracker(
             lastActiveHandle = null
             lastActiveLinkSignature = ""
             lastActiveUpstreamDns = null
+            lastActiveNat64Prefix = null
             lostAllSinceLastActive = false
         }
     }
@@ -87,6 +105,8 @@ internal class TunnVpnNetworkRoamTracker(
         hasInternet: Boolean,
         transportPriority: Int,
         upstreamDns: String? = null,
+        nat64Prefix: String? = null,
+        nat64PrefixKnown: Boolean = false,
     ) {
         if (isVpn || !hasInternet) return
         val action = synchronized(lock) {
@@ -94,10 +114,16 @@ internal class TunnVpnNetworkRoamTracker(
             if (existing != null) {
                 existing.priority = transportPriority
                 if (upstreamDns != null) existing.upstreamDns = upstreamDns
+                if (nat64PrefixKnown) {
+                    existing.nat64Prefix = nat64Prefix
+                    existing.nat64PrefixKnown = true
+                }
             } else {
                 networks[networkHandle] = PhysicalNetwork(
                     priority = transportPriority,
                     upstreamDns = upstreamDns,
+                    nat64Prefix = if (nat64PrefixKnown) nat64Prefix else null,
+                    nat64PrefixKnown = nat64PrefixKnown,
                 )
             }
             evaluateLocked()
@@ -111,6 +137,8 @@ internal class TunnVpnNetworkRoamTracker(
         hasInternet: Boolean,
         transportPriority: Int,
         upstreamDns: String? = null,
+        nat64Prefix: String? = null,
+        nat64PrefixKnown: Boolean = false,
     ) {
         val action = synchronized(lock) {
             if (isVpn || !hasInternet) {
@@ -120,10 +148,16 @@ internal class TunnVpnNetworkRoamTracker(
                 if (existing != null) {
                     existing.priority = transportPriority
                     if (upstreamDns != null) existing.upstreamDns = upstreamDns
+                    if (nat64PrefixKnown) {
+                        existing.nat64Prefix = nat64Prefix
+                        existing.nat64PrefixKnown = true
+                    }
                 } else {
                     networks[networkHandle] = PhysicalNetwork(
                         priority = transportPriority,
                         upstreamDns = upstreamDns,
+                        nat64Prefix = if (nat64PrefixKnown) nat64Prefix else null,
+                        nat64PrefixKnown = nat64PrefixKnown,
                     )
                 }
             }
@@ -137,12 +171,18 @@ internal class TunnVpnNetworkRoamTracker(
         isVpn: Boolean,
         linkSignature: String,
         upstreamDns: String? = null,
+        nat64Prefix: String? = null,
+        nat64PrefixKnown: Boolean = false,
     ) {
         if (isVpn) return
         val action = synchronized(lock) {
             val existing = networks[networkHandle] ?: return@synchronized Action.None
             existing.linkSignature = linkSignature
             if (upstreamDns != null) existing.upstreamDns = upstreamDns
+            if (nat64PrefixKnown) {
+                existing.nat64Prefix = nat64Prefix
+                existing.nat64PrefixKnown = true
+            }
             evaluateLocked()
         }
         dispatch(action)
@@ -153,7 +193,7 @@ internal class TunnVpnNetworkRoamTracker(
             if (networks.remove(networkHandle) == null) {
                 return@synchronized Action.None
             }
-            evaluateLocked()
+            evaluateLocked(lostHandle = networkHandle)
         }
         dispatch(action)
     }
@@ -161,12 +201,20 @@ internal class TunnVpnNetworkRoamTracker(
     private fun dispatch(action: Action) {
         when (action) {
             Action.None -> Unit
-            is Action.Roam -> onRoam(action.upstreamDns)
+            is Action.Roam -> {
+                val detail = onRoamDetail
+                if (detail != null) {
+                    detail(action.upstreamDns, action.activeHandle, action.lostHandle)
+                } else {
+                    onRoam(action.upstreamDns)
+                }
+            }
             is Action.DnsOnly -> onUpstreamDnsChanged(action.upstreamDns)
+            is Action.PlatformUpdate -> onPlatformNetworkUpdated(action.activeHandle)
         }
     }
 
-    private fun evaluateLocked(): Action {
+    private fun evaluateLocked(lostHandle: Long? = null): Action {
         val bestHandle = selectBestHandleLocked()
         if (!hasBaseline) {
             if (bestHandle != null) {
@@ -175,6 +223,7 @@ internal class TunnVpnNetworkRoamTracker(
                 lastActiveHandle = bestHandle
                 lastActiveLinkSignature = bestNet?.linkSignature.orEmpty()
                 lastActiveUpstreamDns = bestNet?.upstreamDns
+                lastActiveNat64Prefix = if (bestNet?.nat64PrefixKnown == true) bestNet.nat64Prefix else null
                 lostAllSinceLastActive = false
             }
             return Action.None
@@ -182,36 +231,52 @@ internal class TunnVpnNetworkRoamTracker(
         if (bestHandle == null) {
             lostAllSinceLastActive = true
             lastActiveLinkSignature = ""
+            lastActiveNat64Prefix = null
             return Action.None
         }
         val bestNet = networks[bestHandle]
         val bestSig = bestNet?.linkSignature.orEmpty()
         val bestDns = bestNet?.upstreamDns
+        val bestNat64Known = bestNet?.nat64PrefixKnown == true
+        val bestNat64 = bestNet?.nat64Prefix
         if (lostAllSinceLastActive || bestHandle != lastActiveHandle) {
             val nextDns = bestDns.orEmpty()
             lastActiveHandle = bestHandle
             lastActiveLinkSignature = bestSig
             lastActiveUpstreamDns = nextDns
+            lastActiveNat64Prefix = if (bestNat64Known) bestNat64 else null
             lostAllSinceLastActive = false
-            return Action.Roam(nextDns)
+            return Action.Roam(nextDns, activeHandle = bestHandle, lostHandle = lostHandle)
         }
+        var adoptedInitialSig = false
         if (bestSig.isNotEmpty()) {
             if (lastActiveLinkSignature.isEmpty()) {
                 lastActiveLinkSignature = bestSig
+                adoptedInitialSig = true
             } else if (lastActiveLinkSignature != bestSig) {
                 lastActiveLinkSignature = bestSig
                 val nextDns = bestDns ?: lastActiveUpstreamDns.orEmpty()
                 lastActiveUpstreamDns = nextDns
-                return Action.Roam(nextDns)
+                if (bestNat64Known) {
+                    lastActiveNat64Prefix = bestNat64
+                }
+                return Action.Roam(nextDns, activeHandle = bestHandle, lostHandle = lostHandle)
             }
+        }
+        val nat64Changed = bestNat64Known && lastActiveNat64Prefix != bestNat64
+        if (nat64Changed) {
+            lastActiveNat64Prefix = bestNat64
         }
         if (bestDns != null) {
             if (lastActiveUpstreamDns == null) {
                 lastActiveUpstreamDns = bestDns
             } else if (lastActiveUpstreamDns != bestDns) {
                 lastActiveUpstreamDns = bestDns
-                return Action.DnsOnly(bestDns)
+                return Action.DnsOnly(bestDns, activeHandle = bestHandle)
             }
+        }
+        if (adoptedInitialSig || nat64Changed) {
+            return Action.PlatformUpdate(activeHandle = bestHandle)
         }
         return Action.None
     }
@@ -273,12 +338,44 @@ open class TunnVpnService : VpnService() {
     private val monitorLock = Any()
     @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private val roamTracker = TunnVpnNetworkRoamTracker(
+    internal open val sdkInt: Int
+        get() = Build.VERSION.SDK_INT
+    private val roamTracker: TunnVpnNetworkRoamTracker = TunnVpnNetworkRoamTracker(
         onRoam = { upstreamDns ->
             TunnVpnRuntime.onPhysicalNetworkChanged(upstreamDns)
         },
         onUpstreamDnsChanged = { upstreamDns ->
-            TunnVpnRuntime.onUpstreamDnsChanged(upstreamDns)
+            val snapshot = detectPhysicalNetworkSnapshot(
+                context = this,
+                sdkInt = sdkInt,
+                preferredDefaultHandle = roamTracker.activeNetworkHandle(),
+            )
+            TunnVpnRuntime.onUpstreamDnsChanged(
+                upstreamDns = upstreamDns,
+                physicalSnapshot = snapshot,
+            )
+        },
+        onPlatformNetworkUpdated = { activeHandle ->
+            val snapshot = detectPhysicalNetworkSnapshot(
+                context = this,
+                sdkInt = sdkInt,
+                preferredDefaultHandle = activeHandle,
+            )
+            if (snapshot != null) {
+                TunnVpnRuntime.onPlatformNetworkSnapshotChanged(snapshot)
+            }
+        },
+        onRoamDetail = { upstreamDns, activeHandle, lostHandle ->
+            val snapshot = detectPhysicalNetworkSnapshot(
+                context = this,
+                sdkInt = sdkInt,
+                preferredDefaultHandle = activeHandle,
+                excludedHandle = lostHandle,
+            )
+            TunnVpnRuntime.onPhysicalNetworkChanged(
+                upstreamDns = upstreamDns,
+                physicalSnapshot = snapshot,
+            )
         },
     )
 
@@ -410,6 +507,22 @@ open class TunnVpnService : VpnService() {
          * [LinkProperties] as a comma-separated string for Go's
          * `sanitizeOSUpstreamDNS`. Returns `null` when [lp] is `null`.
          */
+        /**
+         * Captures the active physical (non-VPN) Android network interfaces
+         * and API 30+ `LinkProperties.nat64Prefix` via [TunnPhysicalNetworkSnapshot].
+         */
+        internal fun detectPhysicalNetworkSnapshot(
+            context: Context,
+            sdkInt: Int = Build.VERSION.SDK_INT,
+            preferredDefaultHandle: Long? = null,
+            excludedHandle: Long? = null,
+        ): TunnPhysicalNetworkSnapshot? = TunnPhysicalNetworkSnapshot.capture(
+            context = context,
+            sdkInt = sdkInt,
+            preferredDefaultHandle = preferredDefaultHandle,
+            excludedHandle = excludedHandle,
+        )
+
         internal fun formatUpstreamDNS(lp: LinkProperties?): String? {
             if (lp == null) return null
             return lp.dnsServers
@@ -513,6 +626,8 @@ open class TunnVpnService : VpnService() {
                     hasInternet = hasInternet,
                     transportPriority = TunnVpnNetworkRoamTracker.transportPriority(caps),
                     upstreamDns = formatUpstreamDNS(lp),
+                    nat64Prefix = TunnPhysicalNetworkSnapshot.extractNat64Prefix(lp, sdkInt = sdkInt),
+                    nat64PrefixKnown = lp != null,
                 )
             }
 
@@ -534,6 +649,8 @@ open class TunnVpnService : VpnService() {
                     hasInternet = hasInternet,
                     transportPriority = TunnVpnNetworkRoamTracker.transportPriority(networkCapabilities),
                     upstreamDns = formatUpstreamDNS(lp),
+                    nat64Prefix = TunnPhysicalNetworkSnapshot.extractNat64Prefix(lp, sdkInt = sdkInt),
+                    nat64PrefixKnown = lp != null,
                 )
             }
 
@@ -549,6 +666,8 @@ open class TunnVpnService : VpnService() {
                     isVpn = isVpn,
                     linkSignature = TunnVpnNetworkRoamTracker.linkSignature(linkProperties),
                     upstreamDns = formatUpstreamDNS(linkProperties),
+                    nat64Prefix = TunnPhysicalNetworkSnapshot.extractNat64Prefix(linkProperties, sdkInt = sdkInt),
+                    nat64PrefixKnown = true,
                 )
             }
 

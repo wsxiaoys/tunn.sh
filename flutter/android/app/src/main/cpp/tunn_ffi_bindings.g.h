@@ -284,6 +284,8 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
 
 typedef struct {
     tunn_dial_free_fn tunn_dial_free;
+    tunn_netiface_set_fn tunn_netiface_set;
+    tunn_netiface_set_nat64_prefix_fn tunn_netiface_set_nat64_prefix;
     tunn_set_hardware_ecdh_callback_fn tunn_set_hardware_ecdh_callback;
     tunn_set_hardware_signer_callback_fn tunn_set_hardware_signer_callback;
     tunn_tun_network_config_fn tunn_tun_network_config;
@@ -306,6 +308,8 @@ static inline bool tunn_ffi_resolve_tun(void *handle, tunn_tun_ffi_bindings_t *o
         return false;
     }
     out->tunn_dial_free = (tunn_dial_free_fn)dlsym(handle, "tunn_dial_free");
+    out->tunn_netiface_set = (tunn_netiface_set_fn)dlsym(handle, "tunn_netiface_set");
+    out->tunn_netiface_set_nat64_prefix = (tunn_netiface_set_nat64_prefix_fn)dlsym(handle, "tunn_netiface_set_nat64_prefix");
     out->tunn_set_hardware_ecdh_callback = (tunn_set_hardware_ecdh_callback_fn)dlsym(handle, "tunn_set_hardware_ecdh_callback");
     out->tunn_set_hardware_signer_callback = (tunn_set_hardware_signer_callback_fn)dlsym(handle, "tunn_set_hardware_signer_callback");
     out->tunn_tun_network_config = (tunn_tun_network_config_fn)dlsym(handle, "tunn_tun_network_config");
@@ -323,6 +327,8 @@ static inline bool tunn_ffi_resolve_tun(void *handle, tunn_tun_ffi_bindings_t *o
     out->tunn_tun_update_nodes = (tunn_tun_update_nodes_fn)dlsym(handle, "tunn_tun_update_nodes");
     return
         out->tunn_dial_free != NULL &&
+        out->tunn_netiface_set != NULL &&
+        out->tunn_netiface_set_nat64_prefix != NULL &&
         out->tunn_set_hardware_ecdh_callback != NULL &&
         out->tunn_set_hardware_signer_callback != NULL &&
         out->tunn_tun_network_config != NULL &&

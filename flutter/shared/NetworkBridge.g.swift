@@ -312,35 +312,43 @@ struct BridgeNetworkInterface: Hashable, CustomStringConvertible {
 /// Generated class from Pigeon that represents data sent in messages.
 struct BridgeNetworkInterfacesSnapshot: Hashable, CustomStringConvertible {
   var interfaces: [BridgeNetworkInterface]
+  /// Optional RFC 6052 NAT64 prefix reported by Android API 30+
+  /// `LinkProperties.getNat64Prefix()` for the active default physical
+  /// network (e.g. `64:ff9b::/96`), or null when unavailable.
+  var nat64Prefix: String? = nil
 
 
   // swift-format-ignore: AlwaysUseLowerCamelCase
   static func fromList(_ pigeonVar_list: [Any?]) -> BridgeNetworkInterfacesSnapshot? {
     let interfaces = pigeonVar_list[0] as! [BridgeNetworkInterface]
+    let nat64Prefix: String? = nilOrValue(pigeonVar_list[1])
 
     return BridgeNetworkInterfacesSnapshot(
-      interfaces: interfaces
+      interfaces: interfaces,
+      nat64Prefix: nat64Prefix
     )
   }
   func toList() -> [Any?] {
     return [
-      interfaces
+      interfaces,
+      nat64Prefix,
     ]
   }
   static func == (lhs: BridgeNetworkInterfacesSnapshot, rhs: BridgeNetworkInterfacesSnapshot) -> Bool {
     if Swift.type(of: lhs) != Swift.type(of: rhs) {
       return false
     }
-    return NetworkBridgePigeonInternal.deepEquals(lhs.interfaces, rhs.interfaces)
+    return NetworkBridgePigeonInternal.deepEquals(lhs.interfaces, rhs.interfaces) && NetworkBridgePigeonInternal.deepEquals(lhs.nat64Prefix, rhs.nat64Prefix)
   }
 
   func hash(into hasher: inout Hasher) {
     hasher.combine("BridgeNetworkInterfacesSnapshot")
     NetworkBridgePigeonInternal.deepHash(value: interfaces, hasher: &hasher)
+    NetworkBridgePigeonInternal.deepHash(value: nat64Prefix, hasher: &hasher)
   }
 
   public var description: String {
-    return "BridgeNetworkInterfacesSnapshot(interfaces: \(String(describing: interfaces)))"
+    return "BridgeNetworkInterfacesSnapshot(interfaces: \(String(describing: interfaces)), nat64Prefix: \(String(describing: nat64Prefix)))"
   }
 }
 

@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.engine.FlutterEngine
@@ -262,6 +263,7 @@ class TunnNetworkPathMonitor internal constructor(
     private val scheduler: NetworkPathScheduler,
     private val isMainThread: () -> Boolean,
     private val postMain: (() -> Unit) -> Unit,
+    private val sdkInt: Int = Build.VERSION.SDK_INT,
 ) : NetworkPathEventsStreamHandler() {
     constructor(context: Context) : this(
         context = context,
@@ -485,59 +487,8 @@ class TunnNetworkPathMonitor internal constructor(
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun buildInterfacesSnapshot(cm: ConnectivityManager): BridgeNetworkInterfacesSnapshot {
-        val out = ArrayList<BridgeNetworkInterface>()
-        val activeNet = try {
-            cm.activeNetwork
-        } catch (_: SecurityException) {
-            null
-        } catch (_: RuntimeException) {
-            null
-        }
-        val networks = LinkedHashSet<Network>()
-        if (activeNet != null) {
-            networks.add(activeNet)
-        }
-        try {
-            cm.allNetworks.forEach { networks.add(it) }
-        } catch (_: SecurityException) {
-            // Fall back to activeNetwork only.
-        } catch (_: RuntimeException) {
-            // Fall back to activeNetwork only.
-        }
-        val seenNames = HashSet<String>()
-        for (net in networks) {
-            val lp = try {
-                cm.getLinkProperties(net)
-            } catch (_: RuntimeException) {
-                null
-            } ?: continue
-            val name = lp.interfaceName ?: continue
-            if (name.isEmpty() || !seenNames.add(name)) continue
-            val caps = try {
-                cm.getNetworkCapabilities(net)
-            } catch (_: RuntimeException) {
-                null
-            }
-            val addrs = ArrayList<String>()
-            for (la in lp.linkAddresses) {
-                val host = la.address?.hostAddress ?: continue
-                addrs.add("$host/${la.prefixLength}")
-            }
-            out.add(
-                BridgeNetworkInterface(
-                    name = name,
-                    addrs = addrs,
-                    isDefault = net == activeNet,
-                    isUp = true,
-                    isLoopback = false,
-                    isPointToPoint = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true,
-                ),
-            )
-        }
-        return BridgeNetworkInterfacesSnapshot(interfaces = out)
-    }
+    private fun buildInterfacesSnapshot(cm: ConnectivityManager): BridgeNetworkInterfacesSnapshot =
+        TunnPhysicalNetworkSnapshot.capture(cm, sdkInt = sdkInt).toBridge()
 
     companion object {
         private fun extractCapabilities(caps: NetworkCapabilities): Set<String> {

@@ -245,13 +245,20 @@ class BridgeNetworkInterface {
 class BridgeNetworkInterfacesSnapshot {
   BridgeNetworkInterfacesSnapshot({
     required this.interfaces,
+    this.nat64Prefix,
   });
 
   List<BridgeNetworkInterface> interfaces;
 
+  /// Optional RFC 6052 NAT64 prefix reported by Android API 30+
+  /// `LinkProperties.getNat64Prefix()` for the active default physical
+  /// network (e.g. `64:ff9b::/96`), or null when unavailable.
+  String? nat64Prefix;
+
   List<Object?> _toList() {
     return <Object?>[
       interfaces,
+      nat64Prefix,
     ];
   }
 
@@ -262,6 +269,7 @@ class BridgeNetworkInterfacesSnapshot {
     result as List<Object?>;
     return BridgeNetworkInterfacesSnapshot(
       interfaces: (result[0]! as List<Object?>).cast<BridgeNetworkInterface>(),
+      nat64Prefix: result[1] as String?,
     );
   }
 
@@ -274,7 +282,7 @@ class BridgeNetworkInterfacesSnapshot {
     if (identical(this, other)) {
       return true;
     }
-    return _deepEquals(interfaces, other.interfaces);
+    return _deepEquals(interfaces, other.interfaces) && _deepEquals(nat64Prefix, other.nat64Prefix);
   }
 
   @override
@@ -283,7 +291,7 @@ class BridgeNetworkInterfacesSnapshot {
 
   @override
   String toString() {
-    return 'BridgeNetworkInterfacesSnapshot(interfaces: $interfaces)';
+    return 'BridgeNetworkInterfacesSnapshot(interfaces: $interfaces, nat64Prefix: $nat64Prefix)';
   }
 }
 

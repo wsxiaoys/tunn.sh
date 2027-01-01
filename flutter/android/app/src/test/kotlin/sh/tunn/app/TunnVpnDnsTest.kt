@@ -3,6 +3,7 @@ package sh.tunn.app
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.IpPrefix
+import android.net.LinkAddress
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -401,7 +402,11 @@ class TunnVpnDnsTest {
     private fun testVpnServiceWithConnectivityManager(
         cm: ConnectivityManager,
         request: NetworkRequest,
+        testSdkInt: Int = Build.VERSION.SDK_INT,
     ): TunnVpnService = object : TunnVpnService() {
+        override val sdkInt: Int
+            get() = testSdkInt
+
         override fun getSystemService(name: String): Any? =
             if (name == Context.CONNECTIVITY_SERVICE) cm else null
 
@@ -539,6 +544,208 @@ class TunnVpnDnsTest {
         // Confirm the active cb2 callback still triggers a genuine roam on link signature change.
         cb2.onLinkPropertiesChanged(net10, lpA)
         assertEquals(listOf("tun-roam"), nativeApi.notifiedNetworkChangeIds)
+
+        svc.stopNetworkMonitor()
+    }
+
+    @Test
+    fun runtimePushesPlatformInterfacesBeforeNat64PrefixBeforeStartJsonOnVpnStart() = withVpnRuntimeHarness(queued = true) {
+        val callOrder = mutableListOf<String>()
+        val svc = makeService(fd = 55)
+        TunnVpnRuntime.detectPhysicalNetworkHandleOverride = { 20L }
+        TunnVpnRuntime.detectUpstreamDnsOverride = { "2001:db8:64::1" }
+        TunnVpnRuntime.detectPhysicalNetworkSnapshotOverride = {
+            TunnPhysicalNetworkSnapshot(
+                interfaces = listOf(
+                    TunnPhysicalInterface(
+                        name = "rmnet_data0",
+                        addrs = listOf("2001:db8:c0de::1/64"),
+                        isDefault = true,
+                    ),
+                ),
+                nat64Prefix = "64:ff9b::/96",
+            )
+        }
+        nativeApi.onSetPlatformInterfaces = { json ->
+            callOrder.add("setPlatformInterfaces:$json")
+            """{"ok":true}"""
+        }
+        nativeApi.onSetNat64Prefix = { prefix ->
+            callOrder.add("setNat64Prefix:$prefix")
+            """{"ok":true}"""
+        }
+        nativeApi.onStartJson = { _, _, _ ->
+            callOrder.add("startJson")
+            """{"ok":true,"id":"tun-start","node":"tokyo","status":"direct-wan","policy":"all"}"""
+        }
+
+        var result: Result<TunnVpnSnapshot>? = null
+        TunnVpnRuntime.requestStart(context, defaultParams()) { result = it }
+        TunnVpnRuntime.onServiceStart(svc)
+        drain()
+
+        assertTrue(result?.isSuccess == true)
+        assertEquals(3, callOrder.size)
+        assertTrue(callOrder[0].startsWith("setPlatformInterfaces:"))
+        assertTrue(callOrder[0].contains("rmnet_data0"))
+        assertTrue(!callOrder[0].contains("tun0"))
+        assertEquals("setNat64Prefix:64:ff9b::/96", callOrder[1])
+        assertEquals("startJson", callOrder[2])
+    }
+
+    @Test
+    fun backgroundVpnRoamAndLateNat64UpdatePreserveStrictPlatformInterfacesBeforeNat64BeforeNotifyOrder() = withVpnRuntimeHarness(queued = false) {
+        val runtimeSvc = makeService(fd = 88)
+        TunnVpnRuntime.detectPhysicalNetworkHandleOverride = { 10L }
+        TunnVpnRuntime.detectUpstreamDnsOverride = { "192.168.1.1" }
+        nativeApi.onStartJson = { _, _, _ ->
+            """{"ok":true,"id":"tun-nat64","node":"tokyo","status":"direct-wan","policy":"all"}"""
+        }
+        TunnVpnRuntime.requestStart(context, defaultParams()) {}
+        TunnVpnRuntime.onServiceStart(runtimeSvc)
+
+        val events = mutableListOf<String>()
+        nativeApi.onSetPlatformInterfaces = { json ->
+            events.add("ifaces:$json")
+            """{"ok":true}"""
+        }
+        nativeApi.onSetNat64Prefix = { prefix ->
+            events.add("nat64:$prefix")
+            """{"ok":true}"""
+        }
+        nativeApi.onSetUpstreamDNS = { id, dns ->
+            events.add("dns:$id:$dns")
+            """{"ok":true}"""
+        }
+        nativeApi.onNotifyNetworkChange = { id ->
+            events.add("notify:$id")
+            """{"ok":true}"""
+        }
+
+        val cm = mock(ConnectivityManager::class.java)
+        val request = mock(NetworkRequest::class.java)
+        val wifiNet = mock(Network::class.java).also { `when`(it.networkHandle).thenReturn(10L) }
+        val cellNet = mock(Network::class.java).also { `when`(it.networkHandle).thenReturn(20L) }
+        val vpnNet = mock(Network::class.java).also { `when`(it.networkHandle).thenReturn(99L) }
+
+        val wifiCaps = mockWifiCapabilities()
+        val cellCaps = mock(NetworkCapabilities::class.java).also { caps ->
+            `when`(caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)).thenReturn(false)
+            `when`(caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)).thenReturn(true)
+            `when`(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true)
+        }
+        val vpnCaps = mock(NetworkCapabilities::class.java).also { caps ->
+            `when`(caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)).thenReturn(true)
+            `when`(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true)
+        }
+
+        val wifiAddr = mock(LinkAddress::class.java).also {
+            `when`(it.address).thenReturn(InetAddress.getByName("192.168.1.50"))
+            `when`(it.prefixLength).thenReturn(24)
+        }
+        val cellAddr = mock(LinkAddress::class.java).also {
+            `when`(it.address).thenReturn(InetAddress.getByName("2001:db8:c0de::10"))
+            `when`(it.prefixLength).thenReturn(64)
+        }
+        val vpnAddr = mock(LinkAddress::class.java).also {
+            `when`(it.address).thenReturn(InetAddress.getByName("198.18.0.2"))
+            `when`(it.prefixLength).thenReturn(15)
+        }
+        val nat64A = mock(IpPrefix::class.java).also {
+            `when`(it.address).thenReturn(InetAddress.getByName("64:ff9b::"))
+            `when`(it.prefixLength).thenReturn(96)
+        }
+        val nat64B = mock(IpPrefix::class.java).also {
+            `when`(it.address).thenReturn(InetAddress.getByName("2001:db8:64::"))
+            `when`(it.prefixLength).thenReturn(96)
+        }
+
+        val wifiLp = mock(LinkProperties::class.java).also {
+            `when`(it.interfaceName).thenReturn("wlan0")
+            `when`(it.linkAddresses).thenReturn(listOf(wifiAddr))
+            `when`(it.dnsServers).thenReturn(listOf(InetAddress.getByName("192.168.1.1")))
+            `when`(it.nat64Prefix).thenReturn(null)
+        }
+        val cellLpA = mock(LinkProperties::class.java).also {
+            `when`(it.interfaceName).thenReturn("rmnet_data0")
+            `when`(it.linkAddresses).thenReturn(listOf(cellAddr))
+            `when`(it.dnsServers).thenReturn(listOf(InetAddress.getByName("2001:db8:64::1")))
+            `when`(it.nat64Prefix).thenReturn(nat64A)
+        }
+        val cellLpB = mock(LinkProperties::class.java).also {
+            `when`(it.interfaceName).thenReturn("rmnet_data0")
+            `when`(it.linkAddresses).thenReturn(listOf(cellAddr))
+            `when`(it.dnsServers).thenReturn(listOf(InetAddress.getByName("2001:db8:64::1")))
+            `when`(it.nat64Prefix).thenReturn(nat64B)
+        }
+        val vpnLp = mock(LinkProperties::class.java).also {
+            `when`(it.interfaceName).thenReturn("tun0")
+            `when`(it.linkAddresses).thenReturn(listOf(vpnAddr))
+            `when`(it.dnsServers).thenReturn(listOf(InetAddress.getByName("198.18.0.1")))
+            `when`(it.nat64Prefix).thenReturn(null)
+        }
+
+        `when`(cm.activeNetwork).thenReturn(vpnNet)
+        `when`(cm.allNetworks).thenReturn(arrayOf(vpnNet, wifiNet, cellNet))
+        `when`(cm.getNetworkCapabilities(wifiNet)).thenReturn(wifiCaps)
+        `when`(cm.getNetworkCapabilities(cellNet)).thenReturn(cellCaps)
+        `when`(cm.getNetworkCapabilities(vpnNet)).thenReturn(vpnCaps)
+        `when`(cm.getLinkProperties(wifiNet)).thenReturn(wifiLp)
+        `when`(cm.getLinkProperties(cellNet)).thenReturn(cellLpA)
+        `when`(cm.getLinkProperties(vpnNet)).thenReturn(vpnLp)
+
+        var cb: ConnectivityManager.NetworkCallback? = null
+        doAnswer { inv ->
+            cb = inv.getArgument(1)
+            null
+        }.`when`(cm).registerNetworkCallback(any(NetworkRequest::class.java), any(ConnectivityManager.NetworkCallback::class.java))
+
+        val svc = testVpnServiceWithConnectivityManager(cm, request, testSdkInt = Build.VERSION_CODES.R)
+        svc.startNetworkMonitor(initialPhysicalHandle = 10L, initialUpstreamDns = "192.168.1.1")
+        val callback = cb!!
+
+        callback.onAvailable(wifiNet)
+        callback.onLinkPropertiesChanged(wifiNet, wifiLp)
+        callback.onAvailable(cellNet)
+        callback.onLinkPropertiesChanged(cellNet, cellLpA)
+        events.clear()
+
+        // Make-before-break Wi-Fi -> IPv6-only Cellular while tun0 is activeNetwork
+        // and wifiNet still lingers in allNetworks during onLost:
+        callback.onLost(wifiNet)
+        assertEquals(4, events.size)
+        assertTrue(events[0].startsWith("ifaces:"))
+        val pushedIfaces = org.json.JSONArray(events[0].removePrefix("ifaces:"))
+        assertEquals(1, pushedIfaces.length())
+        assertEquals("rmnet_data0", pushedIfaces.getJSONObject(0).getString("name"))
+        assertTrue(pushedIfaces.getJSONObject(0).getBoolean("is_default"))
+        assertEquals("nat64:64:ff9b:0:0:0:0:0:0/96", events[1])
+        assertEquals("dns:tun-nat64:2001:db8:64:0:0:0:0:1", events[2])
+        assertEquals("notify:tun-nat64", events[3])
+
+        // Late NAT64 prefix update on the active cellular link pushes ifaces -> nat64
+        // without triggering a spurious notifyNetworkChange.
+        events.clear()
+        `when`(cm.allNetworks).thenReturn(arrayOf(vpnNet, cellNet))
+        `when`(cm.getLinkProperties(cellNet)).thenReturn(cellLpB)
+        callback.onLinkPropertiesChanged(cellNet, cellLpB)
+        assertEquals(2, events.size)
+        assertTrue(events[0].startsWith("ifaces:"))
+        assertEquals("nat64:2001:db8:64:0:0:0:0:0/96", events[1])
+
+        // Cellular -> Wi-Fi (no NAT64): clears NAT64 strictly after setPlatformInterfaces
+        // and before notifyNetworkChange.
+        events.clear()
+        `when`(cm.allNetworks).thenReturn(arrayOf(vpnNet, wifiNet, cellNet))
+        callback.onAvailable(wifiNet)
+        assertEquals(4, events.size)
+        assertTrue(events[0].startsWith("ifaces:"))
+        val wifiIfaces = org.json.JSONArray(events[0].removePrefix("ifaces:"))
+        assertEquals("wlan0", wifiIfaces.getJSONObject(0).getString("name"))
+        assertTrue(wifiIfaces.getJSONObject(0).getBoolean("is_default"))
+        assertEquals("nat64:", events[1])
+        assertEquals("dns:tun-nat64:192.168.1.1", events[2])
+        assertEquals("notify:tun-nat64", events[3])
 
         svc.stopNetworkMonitor()
     }

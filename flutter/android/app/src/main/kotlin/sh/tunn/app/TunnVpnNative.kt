@@ -52,6 +52,8 @@ internal interface TunnVpnNativeApi {
     fun setUpstreamDNS(id: String, upstreamDNS: String): String = """{"ok":true}"""
     fun notifyNetworkChange(id: String): String = """{"ok":true}"""
     fun status(id: String): String
+    fun setPlatformInterfaces(interfacesJSON: String): String = """{"ok":true}"""
+    fun setNat64Prefix(prefix: String): String = """{"ok":true}"""
 }
 
 /**
@@ -168,6 +170,16 @@ object TunnVpnNative : TunnVpnNativeApi {
         return nativeStatus(id)
     }
 
+    override fun setPlatformInterfaces(interfacesJSON: String): String {
+        if (!ensureLoaded()) return """{"error":"native VPN libraries unavailable"}"""
+        return nativeSetPlatformInterfaces(interfacesJSON)
+    }
+
+    override fun setNat64Prefix(prefix: String): String {
+        if (!ensureLoaded()) return """{"error":"native VPN libraries unavailable"}"""
+        return nativeSetNat64Prefix(prefix)
+    }
+
     private external fun nativeRegisterProtect(vpnService: VpnService): Boolean
     private external fun nativeClearProtect()
     private external fun nativeRegisterStatusCallback(callback: TunnVpnStatusCallback): Boolean
@@ -184,4 +196,6 @@ object TunnVpnNative : TunnVpnNativeApi {
     private external fun nativeSetUpstreamDNS(id: String, upstreamDNS: String): String
     private external fun nativeNotifyNetworkChange(id: String): String
     private external fun nativeStatus(id: String): String
+    private external fun nativeSetPlatformInterfaces(interfacesJSON: String): String
+    private external fun nativeSetNat64Prefix(prefix: String): String
 }

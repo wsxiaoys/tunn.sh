@@ -79,7 +79,7 @@ static bool resolve_libtunn_locked(void) {
         }
     }
     if (!tunn_ffi_resolve_tun(g_lib_handle, &g_ffi)) {
-        LOGE("dlsym failed while resolving tunn_tun_* / hardware callback / tunn_dial_free symbols from libtunn.so");
+        LOGE("dlsym failed while resolving tunn_tun_* / netiface / hardware callback / tunn_dial_free symbols from libtunn.so");
         return false;
     }
     g_lib_resolved = true;
@@ -614,5 +614,23 @@ Java_sh_tunn_app_TunnVpnNative_nativeStatus(JNIEnv *env, jobject thiz, jstring j
     (void)thiz;
     return ensure_libtunn()
         ? call_go_json_1s(env, g_ffi.tunn_tun_status, j_id)
+        : libtunn_unavailable_json(env);
+}
+
+JNIEXPORT jstring JNICALL
+Java_sh_tunn_app_TunnVpnNative_nativeSetPlatformInterfaces(
+    JNIEnv *env, jobject thiz, jstring j_interfaces_json) {
+    (void)thiz;
+    return ensure_libtunn()
+        ? call_go_json_1s(env, g_ffi.tunn_netiface_set, j_interfaces_json)
+        : libtunn_unavailable_json(env);
+}
+
+JNIEXPORT jstring JNICALL
+Java_sh_tunn_app_TunnVpnNative_nativeSetNat64Prefix(
+    JNIEnv *env, jobject thiz, jstring j_prefix) {
+    (void)thiz;
+    return ensure_libtunn()
+        ? call_go_json_1s(env, g_ffi.tunn_netiface_set_nat64_prefix, j_prefix)
         : libtunn_unavailable_json(env);
 }

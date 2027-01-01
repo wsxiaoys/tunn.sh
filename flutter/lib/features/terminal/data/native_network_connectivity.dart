@@ -27,12 +27,14 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
     Stream<BridgeNetworkInterfacesSnapshot> Function()? interfacesStreamFactory,
     NetworkPathChangeFilter? filter,
     void Function(String interfacesJson)? onInterfacesChanged,
+    void Function(String? nat64Prefix)? onNat64PrefixChanged,
     bool? supportsInterfaceSync,
   }) : _pathStreamFactory = pathStreamFactory ?? networkPathEvents,
        _interfacesStreamFactory =
            interfacesStreamFactory ?? networkInterfacesEvents,
        _filter = filter ?? NetworkPathChangeFilter(),
        _onInterfacesChanged = onInterfacesChanged,
+       _onNat64PrefixChanged = onNat64PrefixChanged,
        _supportsInterfaceSync =
            supportsInterfaceSync ??
            (interfacesStreamFactory != null ||
@@ -43,6 +45,7 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   _interfacesStreamFactory;
   final NetworkPathChangeFilter _filter;
   final void Function(String interfacesJson)? _onInterfacesChanged;
+  final void Function(String? nat64Prefix)? _onNat64PrefixChanged;
   final bool _supportsInterfaceSync;
   StreamController<void>? _controller;
   StreamSubscription<BridgeNetworkPathSnapshot>? _nativeSubscription;
@@ -87,7 +90,7 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
             if (_disposed) {
               return;
             }
-            _onInterfacesChanged?.call(encodeInterfacesSnapshot(snapshot));
+            _applyInterfacesSnapshot(snapshot);
           },
           onError: (Object _) {},
         );
@@ -147,7 +150,7 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
     }
     final ifSnapshot = snapshot.interfacesSnapshot;
     if (ifSnapshot != null) {
-      _onInterfacesChanged?.call(encodeInterfacesSnapshot(ifSnapshot));
+      _applyInterfacesSnapshot(ifSnapshot);
     }
 
     final canonical = canonicalNetworkPathSnapshot(
@@ -184,6 +187,15 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
         }
       }
     }
+  }
+
+  void _applyInterfacesSnapshot(BridgeNetworkInterfacesSnapshot snapshot) {
+    // STRICT ORDERING: Go's tunn_netiface_set invalidates any prior platform
+    // NAT64 prefix whenever the interface list changes, so NAT64 must always
+    // be pushed strictly AFTER interfaces and synchronously BEFORE
+    // onNetworkChanged.
+    _onInterfacesChanged?.call(encodeInterfacesSnapshot(snapshot));
+    _onNat64PrefixChanged?.call(snapshot.nat64Prefix);
   }
 
   static String _statusToken(BridgeNetworkPathStatus status) {

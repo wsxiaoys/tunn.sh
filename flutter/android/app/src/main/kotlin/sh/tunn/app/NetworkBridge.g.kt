@@ -322,18 +322,26 @@ data class BridgeNetworkInterface (
 
 /** Generated class from Pigeon that represents data sent in messages. */
 data class BridgeNetworkInterfacesSnapshot (
-  val interfaces: List<BridgeNetworkInterface>
+  val interfaces: List<BridgeNetworkInterface>,
+  /**
+   * Optional RFC 6052 NAT64 prefix reported by Android API 30+
+   * `LinkProperties.getNat64Prefix()` for the active default physical
+   * network (e.g. `64:ff9b::/96`), or null when unavailable.
+   */
+  val nat64Prefix: String? = null
 )
  {
   companion object {
     fun fromList(pigeonVar_list: List<Any?>): BridgeNetworkInterfacesSnapshot {
       val interfaces = pigeonVar_list[0] as List<BridgeNetworkInterface>
-      return BridgeNetworkInterfacesSnapshot(interfaces)
+      val nat64Prefix = pigeonVar_list[1] as String?
+      return BridgeNetworkInterfacesSnapshot(interfaces, nat64Prefix)
     }
   }
   fun toList(): List<Any?> {
     return listOf(
       interfaces,
+      nat64Prefix,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -344,16 +352,17 @@ data class BridgeNetworkInterfacesSnapshot (
       return true
     }
     val other = other as BridgeNetworkInterfacesSnapshot
-    return NetworkBridgePigeonUtils.deepEquals(this.interfaces, other.interfaces)
+    return NetworkBridgePigeonUtils.deepEquals(this.interfaces, other.interfaces) && NetworkBridgePigeonUtils.deepEquals(this.nat64Prefix, other.nat64Prefix)
   }
 
   override fun hashCode(): Int {
     var result = javaClass.hashCode()
     result = 31 * result + NetworkBridgePigeonUtils.deepHash(this.interfaces)
+    result = 31 * result + NetworkBridgePigeonUtils.deepHash(this.nat64Prefix)
     return result
   }
   override fun toString(): String {
-    return "BridgeNetworkInterfacesSnapshot(interfaces=$interfaces)"
+    return "BridgeNetworkInterfacesSnapshot(interfaces=$interfaces, nat64Prefix=$nat64Prefix)"
   }
 }
 private open class NetworkBridgePigeonCodec : StandardMessageCodec() {

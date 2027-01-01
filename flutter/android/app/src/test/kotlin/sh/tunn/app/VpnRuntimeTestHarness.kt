@@ -29,6 +29,8 @@ internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
     val setUpstreamDnsCalls = mutableListOf<Pair<String, String>>()
     val notifiedNetworkChangeIds = mutableListOf<String>()
     val setRewriteHostsCalls = mutableListOf<Pair<String, String>>()
+    val setPlatformInterfacesCalls = mutableListOf<String>()
+    val setNat64PrefixCalls = mutableListOf<String>()
 
     var onRegisterProtect: (VpnService) -> Boolean = { true }
     var onClearProtect: () -> Unit = {}
@@ -60,6 +62,8 @@ internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
     var onSetUpstreamDNS: (id: String, upstreamDNS: String) -> String = { _, _ -> """{"ok":true}""" }
     var onNotifyNetworkChange: (id: String) -> String = { """{"ok":true}""" }
     var onStatus: (id: String) -> String = { """{"ok":true}""" }
+    var onSetPlatformInterfaces: (interfacesJSON: String) -> String = { """{"ok":true}""" }
+    var onSetNat64Prefix: (prefix: String) -> String = { """{"ok":true}""" }
 
     override fun registerProtect(vpnService: VpnService): Boolean = onRegisterProtect(vpnService)
 
@@ -122,6 +126,16 @@ internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
     }
 
     override fun status(id: String): String = onStatus(id)
+
+    override fun setPlatformInterfaces(interfacesJSON: String): String {
+        synchronized(setPlatformInterfacesCalls) { setPlatformInterfacesCalls.add(interfacesJSON) }
+        return onSetPlatformInterfaces(interfacesJSON)
+    }
+
+    override fun setNat64Prefix(prefix: String): String {
+        synchronized(setNat64PrefixCalls) { setNat64PrefixCalls.add(prefix) }
+        return onSetNat64Prefix(prefix)
+    }
 }
 
 internal class VpnRuntimeHarness(queued: Boolean = false) {

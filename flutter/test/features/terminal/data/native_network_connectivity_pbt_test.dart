@@ -131,6 +131,12 @@ const _androidCaps = <String>[
   'VPN',
 ];
 
+const _androidNat64Prefixes = <String?>[
+  null,
+  '64:ff9b::/96',
+  '2001:db8:64::/96',
+];
+
 BridgeNetworkInterfacesSnapshot _makeInterfacesSnapshot(
   Random rng,
   int seq,
@@ -147,6 +153,7 @@ BridgeNetworkInterfacesSnapshot _makeInterfacesSnapshot(
         isPointToPoint: rng.nextBool(),
       ),
     ],
+    nat64Prefix: _androidNat64Prefixes[rng.nextInt(_androidNat64Prefixes.length)],
   );
 }
 
@@ -320,6 +327,9 @@ void main() {
                 : (decoded.first as Map<String, dynamic>)['name'];
             eventLog.add('iface:$name');
           },
+          onNat64PrefixChanged: (String? prefix) {
+            eventLog.add('nat64:${prefix ?? "null"}');
+          },
         );
 
         connectivity.startInterfaceSync();
@@ -373,16 +383,18 @@ void main() {
             // Independent networkInterfacesEvents emission.
             final seq = 10000 + step;
             final beforeChanges = changeCount;
-            ifController.add(_makeInterfacesSnapshot(rng, seq));
+            final logStart = eventLog.length;
+            final ifSnap = _makeInterfacesSnapshot(rng, seq);
+            ifController.add(ifSnap);
             expect(
               changeCount,
               beforeChanges,
               reason: 'seed=$seed step=$step: interface sync emitted change',
             );
             expect(
-              eventLog.last,
-              'iface:if_$seq',
-              reason: 'seed=$seed step=$step: interface sync not forwarded',
+              eventLog.sublist(logStart),
+              <String>['iface:if_$seq', 'nat64:${ifSnap.nat64Prefix ?? "null"}'],
+              reason: 'seed=$seed step=$step: interface sync ordering violated',
             );
             trace.add('step=$step iface-stream(if_$seq)');
             continue;
@@ -438,22 +450,17 @@ void main() {
 
           // Invariant 2: Causal Ordering Invariant.
           if (attachIfaces) {
+            final expectedPrefix = snap.interfacesSnapshot!.nat64Prefix ?? 'null';
             expect(
-              newEvents,
-              isNotEmpty,
+              newEvents.take(2).toList(),
+              <String>['iface:if_$step', 'nat64:$expectedPrefix'],
               reason:
-                  'seed=$seed step=$step: interfacesSnapshot did not invoke onInterfacesChanged\ntrace: $trace',
-            );
-            expect(
-              newEvents.first,
-              'iface:if_$step',
-              reason:
-                  'seed=$seed step=$step: onInterfacesChanged was not invoked BEFORE onNetworkChanged: $newEvents\ntrace: $trace',
+                  'seed=$seed step=$step: onInterfacesChanged -> onNat64PrefixChanged ordering violated: $newEvents\ntrace: $trace',
             );
             if (emitted) {
               expect(
                 newEvents,
-                <String>['iface:if_$step', 'change:$step'],
+                <String>['iface:if_$step', 'nat64:$expectedPrefix', 'change:$step'],
                 reason:
                     'seed=$seed step=$step: causal ordering violated: $newEvents\ntrace: $trace',
               );
