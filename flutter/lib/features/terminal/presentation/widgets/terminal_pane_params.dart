@@ -4,7 +4,6 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 
@@ -120,34 +119,4 @@ class TerminalPaneNextBlocked {
   final bool showPill;
   final ValueChanged<BlockedAgentTarget>? onSelectTarget;
   final VoidCallback? onDismissPill;
-}
-
-/// State and callbacks for the edge-docked floating windows inside
-/// [TerminalPane].
-@immutable
-class TerminalPaneFloatingDock {
-  const TerminalPaneFloatingDock({
-    this.items = const <TerminalFloatingItem>[],
-    this.edge = TerminalFloatingDockEdge.right,
-    this.verticalFraction = 0.38,
-    this.tucked = true,
-    this.onPositionChanged,
-    this.onTuckedChanged,
-    this.onRestoreItem,
-    this.onOpenSwitcher,
-    this.onDismissItem,
-    this.onDismissItems,
-  });
-
-  final List<TerminalFloatingItem> items;
-  final TerminalFloatingDockEdge edge;
-  final double verticalFraction;
-  final bool tucked;
-  final void Function(TerminalFloatingDockEdge edge, double verticalFraction)?
-  onPositionChanged;
-  final ValueChanged<bool>? onTuckedChanged;
-  final ValueChanged<TerminalFloatingItem>? onRestoreItem;
-  final VoidCallback? onOpenSwitcher;
-  final ValueChanged<TerminalFloatingItem>? onDismissItem;
-  final VoidCallback? onDismissItems;
 }

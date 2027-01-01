@@ -59,6 +59,7 @@ class TerminalAgentWebHost extends StatefulWidget {
 
 class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   late NativeBrowserController _controller;
+  StreamSubscription<String>? _openNewTabSub;
   late String _tabId;
   late String _initialUrlForMount;
   bool _viewMounted = false;
@@ -68,16 +69,33 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   String? _registeredPoolTabId;
 
   NativeBrowserController _newController() {
+    unawaited(_openNewTabSub?.cancel());
     final created = (widget.createController ?? NativeBrowserController.new)();
     created.error.addListener(_handleLoadErrorChanged);
     created.navigation.addListener(_handleNavigationChanged);
+    _openNewTabSub = created.openNewTab.listen(
+      (url) => _handleOpenNewTab(created, url),
+    );
     return created;
   }
 
   void _disposeController(NativeBrowserController controller) {
+    unawaited(_openNewTabSub?.cancel());
+    _openNewTabSub = null;
     controller.error.removeListener(_handleLoadErrorChanged);
     controller.navigation.removeListener(_handleNavigationChanged);
     controller.dispose();
+  }
+
+  void _handleOpenNewTab(NativeBrowserController controller, String url) {
+    if (!mounted || !identical(controller, _controller)) {
+      return;
+    }
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) {
+      return;
+    }
+    widget.request.onOpenLink?.call(trimmed);
   }
 
   void _scheduleEnsureProxy() {

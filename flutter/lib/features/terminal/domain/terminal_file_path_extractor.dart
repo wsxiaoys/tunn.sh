@@ -86,6 +86,21 @@ int _minLineColStart(String path) {
   return 1;
 }
 
+/// True when a `file://` [uri] carries an explicit path segment in [raw] rather
+/// than an empty authority-only string (`file://`, `file://host`, `file://#a`).
+bool hasExplicitFileUriPath(String raw, Uri uri) {
+  final afterScheme = raw.indexOf('://');
+  if (afterScheme < 0) return false;
+  final rest = raw.substring(afterScheme + 3);
+  final slash = rest.indexOf('/');
+  if (slash < 0) return false;
+  final query = rest.indexOf('?');
+  final frag = rest.indexOf('#');
+  if (query >= 0 && query < slash) return false;
+  if (frag >= 0 && frag < slash) return false;
+  return uri.path.isNotEmpty;
+}
+
 /// Parses an OSC 8 `file://` [uri] into a [TerminalFilePathTarget], decoding
 /// percent-encoded path segments and extracting optional line/column anchors.
 TerminalFilePathTarget? parseOsc8FileUri(Uri uri) {
@@ -247,7 +262,6 @@ String trimTrailingTargetPunctuation(String token) {
   return token.substring(0, end);
 }
 
-
 bool _isPathLeftBoundary(int codeUnit) {
   if (codeUnit > 0x7F) {
     return true;
@@ -295,13 +309,13 @@ bool _isInsideUriScheme(String text, int index) {
         cu == 0x5D /* ']' */ ||
         cu == 0x60 /* '`' */ ||
         cu == 0x7B /* '{' */ ||
-        cu == 0x7D /* '}' */) {
+        cu == 0x7D /* '}' */ ) {
       break;
     }
     if (cu == 0x3A /* ':' */ &&
         i + 2 < text.length &&
         text.codeUnitAt(i + 1) == 0x2F /* '/' */ &&
-        text.codeUnitAt(i + 2) == 0x2F /* '/' */) {
+        text.codeUnitAt(i + 2) == 0x2F /* '/' */ ) {
       return true;
     }
     i--;
@@ -330,7 +344,7 @@ bool _isInsideUncOrDevicePath(String text, int index) {
         cu == 0x5D /* ']' */ ||
         cu == 0x60 /* '`' */ ||
         cu == 0x7B /* '{' */ ||
-        cu == 0x7D /* '}' */) {
+        cu == 0x7D /* '}' */ ) {
       break;
     }
     start--;
@@ -339,9 +353,7 @@ bool _isInsideUncOrDevicePath(String text, int index) {
 }
 
 bool _isValidPlainTextPath(String path) {
-  if (path.isEmpty ||
-      path == '/' ||
-      isDisallowedWindowsUncOrDevicePath(path)) {
+  if (path.isEmpty || path == '/' || isDisallowedWindowsUncOrDevicePath(path)) {
     return false;
   }
   if (_winDriveLeadingPattern.hasMatch(path)) {
@@ -375,9 +387,7 @@ bool _isValidPlainTextPath(String path) {
 }
 
 bool _isAllNumericPathSegments(String path) {
-  final segments = path
-      .split(_pathSeparatorPattern)
-      .where((s) => s.isNotEmpty);
+  final segments = path.split(_pathSeparatorPattern).where((s) => s.isNotEmpty);
   if (segments.isEmpty) {
     return true;
   }
