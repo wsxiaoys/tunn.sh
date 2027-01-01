@@ -24,6 +24,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin/yamuxcfg"
@@ -1948,6 +1949,140 @@ func TestLocalDeviceKeyMatchesAuthorizedKeysViaDiscoverCallerPublicKeys(t *testi
 	if !localDeviceKeyMatchesAuthorizedKeys(cfg, []string{devKeyStr + " node=box&device=laptop"}, env.hostPub) {
 		t.Fatal("expected match for combined node=... device=... entry")
 	}
+}
+
+func TestLocalDeviceKeyMatchesAuthorizedKeysResilience(t *testing.T) {
+	t.Run("short_circuits_disk_key_and_pub_stub_before_sshg", func(t *testing.T) {
+		t.Setenv("SSH_AUTH_SOCK", "")
+		env := newHostKeyTestEnv(t, nil)
+
+		_, _, stubKeyStr := newTestEd25519Key(t)
+		sshDir := filepath.Join(env.home, ".ssh")
+		if err := os.MkdirAll(sshDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// .pub-only hardware stub on disk (no private key file).
+		if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519_sk.pub"), []byte(stubKeyStr+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var sshgCalls atomic.Int32
+		restore := ssh443.RegisterSSHG(func(ctx context.Context, _ []string, _ string) ([]byte, error) {
+			sshgCalls.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		t.Cleanup(restore)
+
+		cfg := Config{Server: "tunn.sh", SSH: []string{"ssh"}, DataDir: env.dataDir}
+		if !localDeviceKeyMatchesAuthorizedKeys(cfg, []string{stubKeyStr + " device=workstation"}, env.hostPub) {
+			t.Fatal("expected immediate disk short-circuit match for .pub-only id_ed25519_sk.pub")
+		}
+		if got := sshgCalls.Load(); got != 0 {
+			t.Fatalf("ssh -G called %d times despite matching local disk key, want 0", got)
+		}
+	})
+
+	t.Run("retains_partial_sshg_key_when_agent_exhausts_deadline", func(t *testing.T) {
+		env := newHostKeyTestEnv(t, nil)
+		_, _, customKeyStr := newTestEd25519Key(t)
+		customPath := filepath.Join(env.home, ".ssh", "custom_dev")
+		if err := os.MkdirAll(filepath.Dir(customPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(customPath+".pub", []byte(customKeyStr+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Point SSH_AUTH_SOCK at a real AF_UNIX listener that accepts and never replies.
+		sockDir, err := os.MkdirTemp("", "hkag")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		hungSock := filepath.Join(sockDir, "hung.sock")
+		ln, err := net.Listen("unix", hungSock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { _ = c.Close() })
+			}
+		}()
+		t.Setenv("SSH_AUTH_SOCK", hungSock)
+
+		restore := ssh443.RegisterSSHG(func(_ context.Context, _ []string, _ string) ([]byte, error) {
+			return []byte("identityfile %d/.ssh/custom_dev\nidentityagent " + hungSock + "\n"), nil
+		})
+		t.Cleanup(restore)
+
+		cfg := Config{Server: "tunn.sh", SSH: []string{"ssh"}, DataDir: env.dataDir}
+		if !localDeviceKeyMatchesAuthorizedKeys(cfg, []string{customKeyStr + " device=workstation"}, env.hostPub) {
+			t.Fatal("localDeviceKeyMatchesAuthorizedKeys discarded valid ssh -G IdentityFile key on agent timeout")
+		}
+	})
+
+	t.Run("self_heals_host_key_identity_agent_none_but_respects_user_none", func(t *testing.T) {
+		env := newHostKeyTestEnv(t, nil)
+		devPriv, _, devKeyStr := newTestEd25519Key(t)
+
+		kr := agent.NewKeyring()
+		if err := kr.Add(agent.AddedKey{PrivateKey: devPriv}); err != nil {
+			t.Fatal(err)
+		}
+		sockDir, err := os.MkdirTemp("", "hkok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		liveSock := filepath.Join(sockDir, "agent.sock")
+		ln, err := net.Listen("unix", liveSock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					_ = agent.ServeAgent(kr, c)
+				}(c)
+			}
+		}()
+		t.Setenv("SSH_AUTH_SOCK", liveSock)
+
+		cfg := Config{Server: "tunn.sh", SSH: []string{"ssh"}, DataDir: env.dataDir}
+
+		// Case 1: tunn.conf pinned host_ed25519 + IdentityAgent none -> self-heals via agent.
+		restore1 := ssh443.RegisterSSHG(func(_ context.Context, _ []string, _ string) ([]byte, error) {
+			return []byte("identityfile " + filepath.ToSlash(env.hostKeyPath) + "\nidentityagent none\n"), nil
+		})
+		matchedSelfHeal := localDeviceKeyMatchesAuthorizedKeys(cfg, []string{devKeyStr + " device=workstation"}, env.hostPub)
+		restore1()
+		if !matchedSelfHeal {
+			t.Fatal("expected self-heal match when tunn.conf pinned host_ed25519 with IdentityAgent none")
+		}
+
+		// Case 2: user explicitly configured IdentityAgent none without host_ed25519 -> respects none.
+		restore2 := ssh443.RegisterSSHG(func(_ context.Context, _ []string, _ string) ([]byte, error) {
+			return []byte("identityfile ~/.ssh/other_key\nidentityagent none\n"), nil
+		})
+		matchedUserNone := localDeviceKeyMatchesAuthorizedKeys(cfg, []string{devKeyStr + " device=workstation"}, env.hostPub)
+		restore2()
+		if matchedUserNone {
+			t.Fatal("unexpectedly dialed agent when user configured IdentityAgent none without host_ed25519")
+		}
+	})
 }
 
 func TestSelfEnrollUnix(t *testing.T) {

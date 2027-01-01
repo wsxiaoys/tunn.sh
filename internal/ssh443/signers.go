@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -214,6 +215,15 @@ type CallerSignerOptions struct {
 	// HintIdentities lists optional non-strict IdentityFile paths appended to
 	// `ssh -G` IdentityFile candidates without enabling strict filtering.
 	HintIdentities []string
+	// IncludeAllAgents, when true, causes DiscoverCallerPublicKeys to probe
+	// SSH_AUTH_SOCK and the platform default agent even when `ssh -G` reports
+	// `IdentityAgent none`.
+	IncludeAllAgents bool
+	// SelfHealIdentityPath, when non-empty, allows DiscoverCallerPublicKeys to
+	// probe ambient/default agents despite `IdentityAgent none` when `ssh -G`
+	// pins this identity file path (used by node SSH config sync to self-heal
+	// a workstation whose tunn.conf previously pinned host_ed25519).
+	SelfHealIdentityPath string
 
 	// Optional OS/process overrides for deterministic testing.
 	RunSSHG   SSHGRunner
@@ -999,11 +1009,119 @@ func publicKeyFromIdentityFile(path string) ssh.PublicKey {
 	return nil
 }
 
+// maxDiscoverSSHGBudget caps how long DiscoverCallerPublicKeys spends waiting
+// on `ssh -G` so a slow subprocess (e.g. cold AV scan on Windows) never
+// starves fallback disk-key or SSH-agent discovery.
+const maxDiscoverSSHGBudget = time.Second
+
+func sshgBudgetContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := maxDiscoverSSHGBudget
+	if dl, ok := ctx.Deadline(); ok {
+		if half := time.Until(dl) / 2; half < budget {
+			if half <= 0 {
+				half = time.Millisecond
+			}
+			budget = half
+		}
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
+// canonicalAgentDedupKey normalizes Windows named pipe spellings
+// (`//./pipe/...`, `\\.\pipe\...`, `\.\pipe\...`, `//?/pipe/...`,
+// `\\?\pipe\...`, `\?\pipe\...`, case-insensitively) so DiscoverCallerPublicKeys
+// never dials the exact same Windows named pipe twice under different spellings.
+func canonicalAgentDedupKey(addr string) string {
+	replaced := strings.ToLower(strings.ReplaceAll(addr, "/", `\`))
+	switch {
+	case strings.HasPrefix(replaced, `\\.\pipe\`), strings.HasPrefix(replaced, `\\?\pipe\`):
+		return replaced
+	case strings.HasPrefix(replaced, `\.\pipe\`), strings.HasPrefix(replaced, `\?\pipe\`):
+		return `\` + replaced
+	default:
+		return addr
+	}
+}
+
+func sameIdentityFilePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(strings.ReplaceAll(ca, "/", `\`), strings.ReplaceAll(cb, "/", `\`))
+	}
+	return false
+}
+
+func sshgPinsIdentityPath(cfg SSHGConfig, home, targetPath string) bool {
+	targetPath = strings.TrimSpace(targetPath)
+	if targetPath == "" {
+		return false
+	}
+	want := ExpandSSHPath(targetPath, home)
+	for _, raw := range cfg.IdentityFiles {
+		if sameIdentityFilePath(ExpandSSHPath(strings.TrimSpace(raw), home), want) {
+			return true
+		}
+	}
+	return false
+}
+
+// DiscoverLocalDiskPublicKeys reads local SSH public keys from explicit
+// Identities, -i flags in SSH, HintIdentities, and standard ~/.ssh/id_* files
+// (including .pub-only hardware key stubs) without spawning `ssh -G` or
+// dialing any SSH agent.
+func DiscoverLocalDiskPublicKeys(opts CallerSignerOptions) []ssh.PublicKey {
+	env := newCallerEnv(opts)
+	var (
+		out     []ssh.PublicKey
+		seenPub = make(map[string]struct{})
+	)
+	addPub := func(pub ssh.PublicKey) {
+		if pub == nil {
+			return
+		}
+		blob := string(pub.Marshal())
+		if _, dup := seenPub[blob]; dup {
+			return
+		}
+		seenPub[blob] = struct{}{}
+		out = append(out, pub)
+	}
+	rawPaths := make([]string, 0, len(opts.Identities)+len(opts.HintIdentities)+len(defaultFallbackIdentityFiles))
+	rawPaths = append(rawPaths, opts.Identities...)
+	rawPaths = append(rawPaths, IdentityFlags(env.sshCmd)...)
+	rawPaths = append(rawPaths, opts.HintIdentities...)
+	rawPaths = append(rawPaths, defaultFallbackIdentityFiles...)
+
+	seenPaths := make(map[string]struct{}, len(rawPaths))
+	for _, p := range expandUniquePaths(rawPaths, env.home) {
+		clean := filepath.Clean(p)
+		if _, dup := seenPaths[clean]; dup {
+			continue
+		}
+		seenPaths[clean] = struct{}{}
+		addPub(publicKeyFromIdentityFile(clean))
+	}
+	return out
+}
+
 // DiscoverCallerPublicKeys discovers all local SSH public keys available to
 // the caller across `ssh -G` IdentityFile entries, explicit/hint identities,
 // standard ~/.ssh/id_* files, and any reachable SSH agent (from `ssh -G`
 // IdentityAgent, SSH_AUTH_SOCK, or the platform default agent such as Windows
 // `\\.\pipe\openssh-ssh-agent`).
+//
+// `ssh -G` runs under a capped sub-budget so a slow subprocess never prevents
+// reading on-disk keys or probing agents. Explicit `IdentityAgent none` is
+// respected unless opts.IncludeAllAgents is true or opts.SelfHealIdentityPath
+// is pinned in `ssh -G`. If ctx expires while probing agents, already-collected
+// keys are still returned alongside ctx.Err().
 //
 // Unlike ResolveCallerSigners, it never decrypts passphrase-protected keys,
 // never triggers hardware signing prompts, and closes every agent connection
@@ -1016,10 +1134,9 @@ func DiscoverCallerPublicKeys(ctx context.Context, opts CallerSignerOptions) ([]
 		return nil, err
 	}
 	env := newCallerEnv(opts)
-	cfg, _ := env.loadSSHG(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+	sshgCtx, sshgCancel := sshgBudgetContext(ctx)
+	cfg, _ := env.loadSSHG(sshgCtx)
+	sshgCancel()
 
 	var (
 		out     []ssh.PublicKey
@@ -1054,17 +1171,26 @@ func DiscoverCallerPublicKeys(ctx context.Context, opts CallerSignerOptions) ([]
 		addPub(publicKeyFromIdentityFile(clean))
 	}
 
+	agentDisabled := cfg.IdentityAgentSet && strings.EqualFold(strings.TrimSpace(cfg.IdentityAgent), "none")
+	if agentDisabled && (opts.IncludeAllAgents || sshgPinsIdentityPath(cfg, env.home, opts.SelfHealIdentityPath)) {
+		agentDisabled = false
+	}
+	if agentDisabled {
+		return out, nil
+	}
+
 	var agentAddrs []string
+	seenAgents := make(map[string]struct{})
 	addAgent := func(addr string) {
 		addr = strings.TrimSpace(addr)
 		if addr == "" {
 			return
 		}
-		for _, existing := range agentAddrs {
-			if existing == addr {
-				return
-			}
+		key := canonicalAgentDedupKey(addr)
+		if _, dup := seenAgents[key]; dup {
+			return
 		}
+		seenAgents[key] = struct{}{}
 		agentAddrs = append(agentAddrs, addr)
 	}
 	addAgent(resolveIdentityAgentPath(cfg, env.home, env.getenv))
@@ -1081,5 +1207,5 @@ func DiscoverCallerPublicKeys(ctx context.Context, opts CallerSignerOptions) ([]
 		}
 		ag.closeNow()
 	}
-	return out, nil
+	return out, ctx.Err()
 }
