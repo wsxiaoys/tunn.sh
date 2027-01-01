@@ -442,6 +442,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
             proxyPort: proxyPort,
             initialUrl: _initialUrlForMount,
             tabId: _tabId,
+            hideInputAccessoryView: true,
           ),
           if (loadError != null)
             Positioned.fill(
