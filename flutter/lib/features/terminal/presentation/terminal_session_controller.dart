@@ -409,6 +409,7 @@ class TerminalSessionController extends ChangeNotifier {
     required bool dark,
     bool embed = true,
     TerminalChatPalette? palette,
+    int? tabCount,
   }) {
     final target = tab ?? activeTab;
     if (target == null || chatPort <= 0) {
@@ -420,6 +421,7 @@ class TerminalSessionController extends ChangeNotifier {
       dark: dark,
       embed: embed,
       palette: palette,
+      tabCount: tabCount,
     );
   }
 

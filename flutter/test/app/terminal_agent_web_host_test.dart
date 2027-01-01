@@ -27,6 +27,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_agent_w
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_url_sheet.dart';
 
 import '../support/core_doubles.dart';
@@ -694,7 +695,7 @@ void main() {
             '&bg=f6f6f4&panel=ffffff&raised=ffffff&line=dadad6&fg=1f1f1f&dim=6b6b6b';
         expect(
           view.initialUrl,
-          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light$tunnLightParams',
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light$tunnLightParams&tabs=2',
         );
         expect(view.tabId, 'terminal-chat:tunn.room.node.workstation-a');
 
@@ -712,7 +713,7 @@ void main() {
         );
         expect(
           hostAfterSwipe.request.url,
-          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=light$tunnLightParams',
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=light$tunnLightParams&tabs=2',
         );
         final viewAfterSwipe = tester.widget<NativeBrowserView>(
           find.byType(NativeBrowserView),
@@ -916,7 +917,7 @@ void main() {
         expect(
           hostBefore.request.url,
           'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
-          '&bg=161616&panel=1c1c1c&raised=232323&line=2c2c2c&fg=e4e4e4&dim=8a8a8a',
+          '&bg=161616&panel=1c1c1c&raised=232323&line=2c2c2c&fg=e4e4e4&dim=8a8a8a&tabs=1',
         );
         expect(
           tester
@@ -939,7 +940,7 @@ void main() {
         expect(
           hostAfter.request.url,
           'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
-          '&bg=0f0f18&panel=181825&raised=1e1e2e&line=313244&fg=cdd6f4&dim=9399b2',
+          '&bg=0f0f18&panel=181825&raised=1e1e2e&line=313244&fg=cdd6f4&dim=9399b2&tabs=1',
         );
         expect(identical(viewAfter.controller, viewBefore.controller), isTrue);
         expect(
@@ -1171,6 +1172,160 @@ void main() {
         expect(find.byType(TerminalFileViewer), findsNothing);
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'AppShell end-to-end: Chat embed URL carries live &tabs=N and onOpenNewTab /__tunn_tabs opens TerminalTabSelectorSheet to switch Chat panes',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 WORKSTATIONA',
+              ),
+            ],
+          ),
+        );
+        final roomController = await readyRoomController(client: client);
+        final termSession = ControllableAuxSession(
+          state: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+              TerminalTab(
+                id: 'pane-2',
+                title: 'codex',
+                app: 'codex',
+                chat: true,
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          buildAppShell(
+            roomController: roomController,
+            terminalRepository: FakeTerminalRepository.immediate(termSession),
+            socksProxy: proxy,
+          ),
+        );
+        await settleAppShell(tester);
+
+        // Enter Terminal and toggle into Chat mode.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester);
+        await tester.tap(find.text('workstation-a'));
+        await settleAppShell(tester);
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await settleAppShell(tester);
+
+        const tunnLightParams =
+            '&bg=f6f6f4&panel=ffffff&raised=ffffff&line=dadad6&fg=1f1f1f&dim=6b6b6b';
+        final initialHost = tester.widget<TerminalAgentWebHost>(
+          find.byType(TerminalAgentWebHost),
+        );
+        expect(
+          initialHost.request.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light$tunnLightParams&tabs=2',
+        );
+
+        final view = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        view.controller.attach(88);
+
+        // Emit native Pigeon onOpenNewTab with chat-origin /__tunn_tabs ->
+        // opens TerminalTabSelectorSheet and NOT TerminalUrlSheet.
+        await _emitNativeOpenNewTab(
+          88,
+          'http://workstation-a.tunn:7318/__tunn_tabs',
+        );
+        await settleAppShell(tester);
+
+        expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
+        expect(find.byType(TerminalTabSelectorSheet), findsOneWidget);
+        expect(find.byType(TerminalUrlSheet), findsNothing);
+
+        // Select pane-2 from TerminalTabSelectorSheet -> switches Chat WebView
+        // in-place to #/pane/pane-2 with the exact same NativeBrowserView controller.
+        await tester.tap(find.byKey(terminalTabRowKey('pane-2')));
+        await settleAppShell(tester);
+
+        expect(find.byKey(terminalTabSelectorKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        final hostAfterSwitch = tester.widget<TerminalAgentWebHost>(
+          find.byType(TerminalAgentWebHost),
+        );
+        expect(
+          hostAfterSwitch.request.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=light$tunnLightParams&tabs=2',
+        );
+        final viewAfterSwitch = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(identical(viewAfterSwitch.controller, view.controller), isTrue);
+
+        // Simulate a 3rd tab appearing via TermState and switching back to pane-1
+        // -> live embed URL updates to &tabs=3 without remounting WebView.
+        termSession.state = const TermState(
+          cwd: '/home/dev/project',
+          muxer: 'hc',
+          chatPort: 7318,
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'claude',
+              app: 'claude',
+              chat: true,
+            ),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'codex',
+              app: 'codex',
+              chat: true,
+              active: true,
+            ),
+            TerminalTab(id: 'pane-3', title: 'zsh'),
+          ],
+        );
+        await _emitNativeOpenNewTab(
+          88,
+          'http://workstation-a.tunn:7318/__tunn_tabs',
+        );
+        await settleAppShell(tester);
+        await tester.tap(find.byKey(terminalTabRowKey('pane-1')));
+        await settleAppShell(tester);
+
+        final hostWithThreeTabs = tester.widget<TerminalAgentWebHost>(
+          find.byType(TerminalAgentWebHost),
+        );
+        expect(
+          hostWithThreeTabs.request.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light$tunnLightParams&tabs=3',
+        );
+        final viewWithThreeTabs = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(
+          identical(viewWithThreeTabs.controller, view.controller),
+          isTrue,
+        );
       },
     );
 

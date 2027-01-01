@@ -322,12 +322,15 @@ class TermState {
   /// When [embed] is true and [palette] is provided, any valid 6-hex RGB
   /// fields on [palette] are appended as lowercase query parameters inside the
   /// `#` fragment (`&bg=...&panel=...&raised=...&line=...&fg=...&dim=...`).
+  /// When [embed] is true and [tabCount] is non-null and non-negative,
+  /// `&tabs=<tabCount>` is appended inside the `#` fragment.
   String? resolveChatUrl({
     required String nodeName,
     required TerminalTab tab,
     required bool dark,
     bool embed = true,
     TerminalChatPalette? palette,
+    int? tabCount,
   }) {
     if (chatPort <= 0 || chatPort > 65535 || !tab.chat || tab.id.isEmpty) {
       return null;
@@ -350,6 +353,11 @@ class TermState {
             ..write('=')
             ..write(entry.value);
         }
+      }
+      if (tabCount != null && tabCount >= 0) {
+        buffer
+          ..write('&tabs=')
+          ..write(tabCount);
       }
       return buffer.toString();
     }
