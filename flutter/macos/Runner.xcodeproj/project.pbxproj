@@ -72,7 +72,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
-		78FC00012EC4000100C636F1 /* HardwareKeyStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = HardwareKeyStore.swift; path = "../ios/Shared/HardwareKeyStore.swift"; sourceTree = SOURCE_ROOT; };
+		78FC00012EC4000100C636F1 /* HardwareKeyStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = HardwareKeyStore.swift; path = "../shared/HardwareKeyStore.swift"; sourceTree = SOURCE_ROOT; };
 		78FC00022EC4000100C636F1 /* KeyBridge.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = KeyBridge.g.swift; path = "../shared/KeyBridge.g.swift"; sourceTree = SOURCE_ROOT; };
 		78FC00032EC4000100C636F1 /* TunnKeyBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TunnKeyBridge.swift; path = "../shared/TunnKeyBridge.swift"; sourceTree = SOURCE_ROOT; };
 		78FC00042EC4000100C636F1 /* TunnHardwareLibtunnCallbacks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TunnHardwareLibtunnCallbacks.swift; path = "../shared/TunnHardwareLibtunnCallbacks.swift"; sourceTree = SOURCE_ROOT; };
