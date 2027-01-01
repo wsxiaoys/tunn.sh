@@ -58,6 +58,10 @@ func ValidNode(node string) bool {
 // rendered frontmatter description and intro identify this machine as node
 // (<node>.tunn); when empty, the room-generic skill is returned.
 func Markdown(room, node string) string {
+	return renderMarkdown(markdown, room, node)
+}
+
+func renderMarkdown(tmpl, room, node string) string {
 	var descNode, intro string
 	if node != "" {
 		descNode = "\n  or this node (" + node + ", reachable as " + node + ".tunn)"
@@ -70,10 +74,11 @@ func Markdown(room, node string) string {
 			"you run on is itself one of the room's nodes."
 	}
 	return strings.NewReplacer(
+		"\r\n", "\n",
 		"{{room}}", room,
 		"{{desc_node}}", descNode,
 		"{{intro}}", intro,
-	).Replace(markdown)
+	).Replace(tmpl)
 }
 
 // InstallRoom validates room with ValidRoom (and node with ValidNode when

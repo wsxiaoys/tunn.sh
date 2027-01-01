@@ -22,7 +22,7 @@ func TestInstallCopyFallbackWithConcurrentReaderWindows(t *testing.T) {
 	symlinkFn = func(string, string) error { return os.ErrPermission }
 	t.Cleanup(func() { symlinkFn = origSymlink })
 
-	first := Markdown("hazy-gecko-59")
+	first := Markdown("hazy-gecko-59", "")
 	if err := Install(first); err != nil {
 		t.Fatalf("initial Install: %v", err)
 	}
@@ -58,7 +58,7 @@ func TestInstallCopyFallbackWithConcurrentReaderWindows(t *testing.T) {
 	}()
 	defer func() { <-closed }()
 
-	second := Markdown("calm-badger-42")
+	second := Markdown("calm-badger-42", "")
 	if err := Install(second); err != nil {
 		t.Fatalf("changed Install over transient open reader: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestInstallReplacesMismatchedJunctionWindows(t *testing.T) {
 		t.Fatalf("mklink /J: %v (%s)", err, out)
 	}
 
-	want := Markdown("hazy-gecko-59")
+	want := Markdown("hazy-gecko-59", "")
 	if err := Install(want); err != nil {
 		t.Fatalf("Install over mismatched junction: %v", err)
 	}

@@ -141,6 +141,22 @@ func TestMarkdown(t *testing.T) {
 			t.Errorf("placeholder left in node-personalized skill")
 		}
 	})
+
+	t.Run("crlf_template_normalized_to_lf", func(t *testing.T) {
+		t.Parallel()
+		crlfTmpl := strings.ReplaceAll(strings.ReplaceAll(markdown, "\r\n", "\n"), "\n", "\r\n")
+		for _, node := range []string{"", "workstation-a"} {
+			got := renderMarkdown(crlfTmpl, "hazy-gecko-59", node)
+			want := Markdown("hazy-gecko-59", node)
+			if strings.Contains(got, "\r") {
+				t.Errorf("renderMarkdown(crlf, node=%q) retained CR bytes", node)
+			}
+			if got != want {
+				t.Errorf("renderMarkdown(crlf, node=%q) != Markdown(room, node)", node)
+			}
+			parseSkillFrontmatter(t, got)
+		}
+	})
 }
 
 // wantTunn is the set of skill entries the installer must create under HOME:
