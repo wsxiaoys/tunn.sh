@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
@@ -35,6 +36,44 @@ typedef TerminalSendCommentsPrompt =
       int commentCount,
     );
 
+/// Parameters passed to [TerminalAgentWebViewBuilder] when rendering the
+/// chromeless Standalone Agent WebView for a tab with a paired node-relative
+/// URL.
+@immutable
+class TerminalAgentWebViewRequest {
+  const TerminalAgentWebViewRequest({
+    required this.url,
+    required this.relativeUrl,
+    required this.nodeName,
+    required this.tabId,
+    required this.tabTitle,
+    required this.reloadToken,
+  });
+
+  /// Fully resolved node URL (`http://<nodeName>.tunn:<port>/<path>`).
+  final String url;
+
+  /// Original validated node-relative URL (`:<port>/<path>`).
+  final String relativeUrl;
+
+  /// Name of the node hosting the paired web UI.
+  final String nodeName;
+
+  /// Active muxer tab id.
+  final String tabId;
+
+  /// Display title of the active muxer tab.
+  final String tabTitle;
+
+  /// Monotonic counter incremented whenever the user triggers Reload page.
+  final int reloadToken;
+}
+
+/// Builds the full-screen chromeless WebView surface for Standalone Agent
+/// WebView mode inside `TerminalPage`.
+typedef TerminalAgentWebViewBuilder =
+    Widget Function(BuildContext context, TerminalAgentWebViewRequest request);
+
 /// Optional dependencies and configuration for `TerminalPage`.
 class TerminalPageDeps {
   const TerminalPageDeps({
@@ -51,6 +90,7 @@ class TerminalPageDeps {
     this.recentScreenshotTtl = const Duration(seconds: 30),
     this.backTooltip = 'Room',
     this.backTooltipListenable,
+    this.agentWebViewBuilder,
   });
 
   final ComposeDraftStore? draftStore;
@@ -97,4 +137,9 @@ class TerminalPageDeps {
   /// Optional live tooltip label for the terminal header back button (e.g.
   /// updating from `'Inbox'` to `'Room'` when the last unread alert resolves).
   final ValueListenable<String>? backTooltipListenable;
+
+  /// Optional builder for the chromeless Standalone Agent WebView surface
+  /// mounted when the user toggles a tab's paired web URL. When null,
+  /// `TerminalAgentWebOverlay` renders a built-in standalone surface fallback.
+  final TerminalAgentWebViewBuilder? agentWebViewBuilder;
 }

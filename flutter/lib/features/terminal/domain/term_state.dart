@@ -14,9 +14,17 @@ class TerminalTab {
     this.workspaceLabel = '',
     this.cwd = '',
     this.cwdLabel = '',
+    this.url = '',
     this.active = false,
     this.status,
   });
+
+  static final RegExp _relativeUrlPattern = RegExp(
+    r'^:([1-9][0-9]{0,4})(/[^\s\\\x00-\x1f\x7f]*)?$',
+  );
+  static final RegExp _nodeNamePattern = RegExp(
+    r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$',
+  );
 
   /// The muxer-native, opaque id that `select` / `close` address.
   final String id;
@@ -41,6 +49,71 @@ class TerminalTab {
 
   /// Short directory label (e.g. basename of the tab's cwd), or empty.
   final String cwdLabel;
+
+  /// Optional node-relative paired web URL (`:<port>/<path>`, e.g.
+  /// `:7317/pane/t15g`), or empty when this tab has no paired web UI.
+  final String url;
+
+  /// Whether this tab carries a valid node-relative paired web URL.
+  bool get hasPairedWebUrl => sanitizeRelativeUrl(url).isNotEmpty;
+
+  /// Validates and trims [raw] as a node-relative `:<port>/<path>` URL.
+  /// Returns the normalized string when valid, or `""` for anything else
+  /// (external schemes, protocol-relative URLs, userinfo tricks, invalid ports,
+  /// whitespace, or control characters).
+  static String sanitizeRelativeUrl(Object? raw) {
+    if (raw is! String) {
+      return '';
+    }
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return '';
+    }
+    final match = _relativeUrlPattern.firstMatch(trimmed);
+    if (match == null) {
+      return '';
+    }
+    final port = int.tryParse(match.group(1)!);
+    if (port == null || port < 1 || port > 65535) {
+      return '';
+    }
+    final probe = Uri.tryParse('http://node.tunn$trimmed');
+    if (probe == null ||
+        probe.scheme != 'http' ||
+        probe.userInfo.isNotEmpty ||
+        probe.host != 'node.tunn' ||
+        !probe.hasPort ||
+        probe.port != port) {
+      return '';
+    }
+    return trimmed;
+  }
+
+  /// Resolves [url] against [nodeName] as `http://<nodeName>.tunn<url>`, or
+  /// returns null when [url] or [nodeName] is missing or invalid. Never
+  /// accepts arbitrary external schemes or hosts.
+  String? resolvePairedWebUrl(String nodeName) {
+    final relative = sanitizeRelativeUrl(url);
+    if (relative.isEmpty) {
+      return null;
+    }
+    final host = nodeName.trim();
+    if (!_nodeNamePattern.hasMatch(host)) {
+      return null;
+    }
+    final resolved = 'http://$host.tunn$relative';
+    final uri = Uri.tryParse(resolved);
+    if (uri == null ||
+        uri.scheme != 'http' ||
+        uri.userInfo.isNotEmpty ||
+        uri.host.toLowerCase() != '${host.toLowerCase()}.tunn' ||
+        !uri.hasPort ||
+        uri.port < 1 ||
+        uri.port > 65535) {
+      return null;
+    }
+    return resolved;
+  }
 
   /// Whether this is the focused tab.
   final bool active;
@@ -73,22 +146,25 @@ class TerminalTab {
       workspaceLabel: workspaceLabel is String ? workspaceLabel : '',
       cwd: cwd is String ? cwd.trim() : '',
       cwdLabel: cwdLabel is String ? cwdLabel.trim() : '',
+      url: sanitizeRelativeUrl(json['url']),
       active: json['active'] == true,
       status: AgentStatus.fromJson(json['status']),
     );
   }
 
-  TerminalTab copyWith({bool? active, AgentStatus? status}) => TerminalTab(
-    id: id,
-    title: title,
-    app: app,
-    workspace: workspace,
-    workspaceLabel: workspaceLabel,
-    cwd: cwd,
-    cwdLabel: cwdLabel,
-    active: active ?? this.active,
-    status: status ?? this.status,
-  );
+  TerminalTab copyWith({String? url, bool? active, AgentStatus? status}) =>
+      TerminalTab(
+        id: id,
+        title: title,
+        app: app,
+        workspace: workspace,
+        workspaceLabel: workspaceLabel,
+        cwd: cwd,
+        cwdLabel: cwdLabel,
+        url: url ?? this.url,
+        active: active ?? this.active,
+        status: status ?? this.status,
+      );
 
   @override
   bool operator ==(Object other) =>
@@ -100,6 +176,7 @@ class TerminalTab {
       other.workspaceLabel == workspaceLabel &&
       other.cwd == cwd &&
       other.cwdLabel == cwdLabel &&
+      other.url == url &&
       other.active == active &&
       other.status == status;
 
@@ -112,6 +189,7 @@ class TerminalTab {
     workspaceLabel,
     cwd,
     cwdLabel,
+    url,
     active,
     status,
   );
@@ -120,7 +198,7 @@ class TerminalTab {
   String toString() =>
       'TerminalTab(id: $id, title: $title, app: $app, workspace: $workspace, '
       'workspaceLabel: $workspaceLabel, cwd: $cwd, cwdLabel: $cwdLabel, '
-      'active: $active, status: $status)';
+      'url: $url, active: $active, status: $status)';
 }
 
 /// One launchable coding agent advertised by the node on [TermState.harnesses]:
