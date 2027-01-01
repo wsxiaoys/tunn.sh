@@ -24,11 +24,16 @@ class TerminalHeader extends StatelessWidget {
     this.onToggleKeyboardCompose,
     this.agentWebActive = false,
     this.onToggleAgentWeb,
+    this.onReloadAgentWeb,
     super.key,
   });
 
   /// Key for the 1-tap Terminal <-> Standalone Chat WebView toggle button.
   static const Key agentWebToggleKey = Key('terminal_header_agent_web_toggle');
+
+  /// Key for the Chat WebView reload button shown while [agentWebActive] is
+  /// true.
+  static const Key agentWebReloadKey = Key('terminal_header_agent_web_reload');
 
   final TerminalSessionController session;
   final AppPalette palette;
@@ -76,6 +81,10 @@ class TerminalHeader extends StatelessWidget {
   /// WebView. Null hides the button completely (plain shells, no-muxer
   /// sessions, or nodes not running `tunn-sh-chat`).
   final VoidCallback? onToggleAgentWeb;
+
+  /// Reloads the active Standalone Chat WebView. Rendered only while
+  /// [agentWebActive] is true.
+  final VoidCallback? onReloadAgentWeb;
 
   @override
   Widget build(BuildContext context) {
@@ -148,27 +157,40 @@ class TerminalHeader extends StatelessWidget {
                         : foreground,
                     onPressed: onToggleAgentWeb,
                   ),
-                if (onToggleAutoResize != null)
-                  _HeaderButton(
-                    key: const Key('terminal_header_resize_toggle'),
-                    tooltip: autoResize
-                        ? 'Fit width: ON'
-                        : 'Fit width: OFF (pan)',
-                    icon: Icons.fit_screen_rounded,
-                    color: autoResize
-                        ? palette.accentFor(brightness)
-                        : foreground,
-                    onPressed: onToggleAutoResize,
-                  ),
-                if (onToggleKeyboardCompose != null)
-                  _HeaderButton(
-                    tooltip: inputLineActive ? 'Hide input line' : 'Input line',
-                    icon: Icons.edit_note_rounded,
-                    color: inputLineActive
-                        ? palette.accentFor(brightness)
-                        : foreground,
-                    onPressed: onToggleKeyboardCompose,
-                  ),
+                if (agentWebActive) ...[
+                  if (onReloadAgentWeb != null)
+                    _HeaderButton(
+                      key: TerminalHeader.agentWebReloadKey,
+                      tooltip: 'Reload chat',
+                      icon: Icons.refresh_rounded,
+                      color: foreground,
+                      onPressed: onReloadAgentWeb,
+                    ),
+                ] else ...[
+                  if (onToggleAutoResize != null)
+                    _HeaderButton(
+                      key: const Key('terminal_header_resize_toggle'),
+                      tooltip: autoResize
+                          ? 'Fit width: ON'
+                          : 'Fit width: OFF (pan)',
+                      icon: Icons.fit_screen_rounded,
+                      color: autoResize
+                          ? palette.accentFor(brightness)
+                          : foreground,
+                      onPressed: onToggleAutoResize,
+                    ),
+                  if (onToggleKeyboardCompose != null)
+                    _HeaderButton(
+                      tooltip: inputLineActive
+                          ? 'Hide input line'
+                          : 'Input line',
+                      icon: Icons.edit_note_rounded,
+                      color: inputLineActive
+                          ? palette.accentFor(brightness)
+                          : foreground,
+                      onPressed: onToggleKeyboardCompose,
+                    ),
+                ],
                 if (onOpenFiles != null)
                   _HeaderButton(
                     tooltip: 'Files',

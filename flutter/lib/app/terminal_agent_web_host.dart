@@ -7,9 +7,9 @@ import 'package:tunn_app/features/browser/presentation/browser_workspace_control
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
 
-/// App-layer host that wires `TerminalPage`'s chromeless Standalone Chat slot
-/// to the room's SOCKS5 proxy ([BrowserWorkspaceController]) and a dedicated
-/// [NativeBrowserView] + [NativeBrowserController].
+/// App-layer host that wires `TerminalPage`'s below-header Standalone Chat slot
+/// to the room's SOCKS5 proxy ([BrowserWorkspaceController]) and a single
+/// node-level pooled [NativeBrowserView] + [NativeBrowserController].
 ///
 /// Lives under `lib/app/` so `features/terminal/` never depends on
 /// `features/browser/`.
@@ -30,9 +30,11 @@ class TerminalAgentWebHost extends StatefulWidget {
     'terminal_agent_web_load_error_retry',
   );
 
-  /// Stable scoped tab identifier passed to [NativeBrowserView].
+  /// Stable node-scoped pool identifier passed to [NativeBrowserView] so all
+  /// chat-enabled tabs on a node share 1 persistent pooled native WebView and
+  /// switch panes/themes in-place via `#` hash routing.
   static String scopedTabId(TerminalAgentWebViewRequest request) =>
-      'terminal-chat:${request.nodeId}:${request.tabId}';
+      'terminal-chat:${request.nodeId}';
 
   final BrowserWorkspaceController browserWorkspace;
   final TerminalAgentWebViewRequest request;
@@ -51,6 +53,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   late String _tabId;
   late String _initialUrlForMount;
   bool _viewMounted = false;
+  bool _syncedInitialNavigation = false;
   String? _appliedProxyHost;
   int? _appliedProxyPort;
   String? _registeredPoolTabId;
@@ -58,11 +61,13 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   NativeBrowserController _newController() {
     final created = (widget.createController ?? NativeBrowserController.new)();
     created.error.addListener(_handleLoadErrorChanged);
+    created.navigation.addListener(_handleNavigationChanged);
     return created;
   }
 
   void _disposeController(NativeBrowserController controller) {
     controller.error.removeListener(_handleLoadErrorChanged);
+    controller.navigation.removeListener(_handleNavigationChanged);
     controller.dispose();
   }
 
@@ -99,28 +104,32 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   @override
   void didUpdateWidget(covariant TerminalAgentWebHost oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.browserWorkspace != widget.browserWorkspace) {
+    final workspaceChanged =
+        oldWidget.browserWorkspace != widget.browserWorkspace;
+    final nextTabId = TerminalAgentWebHost.scopedTabId(widget.request);
+    final nodeChanged = nextTabId != _tabId;
+
+    if (workspaceChanged) {
       if (!oldWidget.browserWorkspace.isDisposed) {
         oldWidget.browserWorkspace.proxyState.removeListener(
           _handleProxyStateChanged,
         );
         _releaseActivePoolView(oldWidget.browserWorkspace);
       }
-      _viewMounted = false;
-      _appliedProxyHost = null;
-      _appliedProxyPort = null;
       widget.browserWorkspace.proxyState.addListener(_handleProxyStateChanged);
       _scheduleEnsureProxy();
     }
 
-    final nextTabId = TerminalAgentWebHost.scopedTabId(widget.request);
-    if (nextTabId != _tabId) {
-      _releaseActivePoolView(widget.browserWorkspace);
+    if (workspaceChanged || nodeChanged) {
+      if (!workspaceChanged) {
+        _releaseActivePoolView(widget.browserWorkspace);
+      }
       _disposeController(_controller);
       _controller = _newController();
       _tabId = nextTabId;
       _initialUrlForMount = widget.request.url;
       _viewMounted = false;
+      _syncedInitialNavigation = false;
       _appliedProxyHost = null;
       _appliedProxyPort = null;
       return;
@@ -128,7 +137,11 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
 
     if (widget.request.url != oldWidget.request.url) {
       _initialUrlForMount = widget.request.url;
+      _controller.clearError();
       if (_viewMounted) {
+        if (_controller.viewId != null) {
+          _syncedInitialNavigation = true;
+        }
         unawaited(
           _controller.loadUrl(widget.request.url).catchError((Object _) {}),
         );
@@ -147,9 +160,25 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
     if (_registeredPoolTabId == tabId) {
       return;
     }
-    _releaseActivePoolView(widget.browserWorkspace);
-    widget.browserWorkspace.rootTabState.browserViews?.markVisible(tabId);
+    final pool = widget.browserWorkspace.rootTabState.browserViews;
+    pool?.takeViewDead(tabId);
+    pool?.markVisible(tabId);
     _registeredPoolTabId = tabId;
+  }
+
+  void _parkActivePoolView(BrowserWorkspaceController workspace) {
+    final tabId = _registeredPoolTabId;
+    if (tabId == null) {
+      return;
+    }
+    _registeredPoolTabId = null;
+    if (workspace.isDisposed) {
+      return;
+    }
+    final pool = workspace.rootTabState.browserViews;
+    if (pool != null) {
+      unawaited(pool.markHidden(tabId));
+    }
   }
 
   void _releaseActivePoolView(BrowserWorkspaceController workspace) {
@@ -164,6 +193,22 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
     final pool = workspace.rootTabState.browserViews;
     if (pool != null) {
       unawaited(pool.release(tabId));
+    }
+  }
+
+  void _handleNavigationChanged() {
+    if (!mounted || _syncedInitialNavigation) {
+      return;
+    }
+    final nav = _controller.navigation.value;
+    if (nav == null || nav.url.isEmpty || nav.url == 'about:blank') {
+      return;
+    }
+    _syncedInitialNavigation = true;
+    final targetUrl = widget.request.url;
+    if (nav.url != targetUrl) {
+      _controller.clearError();
+      unawaited(_controller.loadUrl(targetUrl).catchError((Object _) {}));
     }
   }
 
@@ -189,9 +234,10 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       }
     } else {
       if (_viewMounted) {
-        _releaseActivePoolView(widget.browserWorkspace);
+        _parkActivePoolView(widget.browserWorkspace);
       }
       _viewMounted = false;
+      _syncedInitialNavigation = false;
       _appliedProxyHost = null;
       _appliedProxyPort = null;
     }
@@ -226,7 +272,10 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       widget.browserWorkspace.proxyState.removeListener(
         _handleProxyStateChanged,
       );
-      _releaseActivePoolView(widget.browserWorkspace);
+      // Park rather than release on routine unmount (e.g. route exit or
+      // temporary plain-shell tab switch) so the node-level native WebView
+      // stays warm in `TunnBrowserViewPool` under `BrowserViewPool` LRU.
+      _parkActivePoolView(widget.browserWorkspace);
     }
     _disposeController(_controller);
     super.dispose();
@@ -285,7 +334,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       fit: StackFit.expand,
       children: [
         NativeBrowserView(
-          key: ValueKey(_tabId),
+          key: ObjectKey(_controller),
           controller: _controller,
           proxyHost: proxyHost,
           proxyPort: proxyPort,

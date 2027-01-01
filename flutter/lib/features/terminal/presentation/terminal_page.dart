@@ -188,8 +188,7 @@ class _TerminalPageState extends State<TerminalPage>
   bool _agentWebActive = false;
   _MountedAgentWebSlot? _mountedAgentWebSlot;
   int _agentWebReloadToken = 0;
-  double _agentWebPillFraction =
-      TerminalAgentWebOverlay.defaultPillVerticalFraction;
+  bool _agentWebPreloadScheduled = false;
   late final TerminalInlineCommentsController _tuiCommentsController =
       TerminalInlineCommentsController(summaryController: _composeController);
 
@@ -262,6 +261,7 @@ class _TerminalPageState extends State<TerminalPage>
       } else {
         _focusTerminalIfDirect();
       }
+      _maybePreloadAgentWebForSession(active);
     });
   }
 
@@ -610,62 +610,107 @@ class _TerminalPageState extends State<TerminalPage>
     );
   }
 
+  _MountedAgentWebSlot _slotFor(
+    TerminalSessionController session,
+    TerminalTab tab,
+  ) => (
+    nodeId: session.host.id,
+    nodeName: session.host.name,
+    tabId: tab.id,
+    tabTitle: tab.title,
+    chatPort: session.chatPort,
+  );
+
   void _clearAgentWebSlot({bool deactivate = true}) {
     if (deactivate) {
       _agentWebActive = false;
     }
     _mountedAgentWebSlot = null;
-    _agentWebReloadToken = 0;
   }
 
-  void _syncAgentWebForSession(TerminalSessionController active) {
-    final slot = _mountedAgentWebSlot;
-    if (slot == null) {
-      _agentWebActive = false;
+  void _maybePreloadAgentWebForSession(TerminalSessionController? active) {
+    if (!mounted ||
+        _mountedAgentWebSlot != null ||
+        active == null ||
+        active.lastTabClosed) {
       return;
     }
     final activeTab = active.activeTab;
-    final sameTab =
-        activeTab != null &&
-        active.host.id == slot.nodeId &&
-        activeTab.id == slot.tabId;
+    if (activeTab == null ||
+        active.resolveChatUrl(tab: activeTab, dark: true) == null) {
+      return;
+    }
+    setState(() {
+      _mountedAgentWebSlot = _slotFor(active, activeTab);
+    });
+  }
+
+  void _scheduleAgentWebPreload() {
+    if (_agentWebPreloadScheduled || !mounted) {
+      return;
+    }
+    _agentWebPreloadScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _agentWebPreloadScheduled = false;
+      if (!mounted) {
+        return;
+      }
+      _maybePreloadAgentWebForSession(widget.workspace.activeSession);
+    });
+  }
+
+  void _syncAgentWebForSession(TerminalSessionController active) {
+    final activeTab = active.activeTab;
     final liveAvailable =
         activeTab != null &&
         active.resolveChatUrl(tab: activeTab, dark: true) != null;
+    final slot = _mountedAgentWebSlot;
+    if (slot == null) {
+      _agentWebActive = false;
+      if (liveAvailable) {
+        // Defer cold Offstage pre-load by one frame so it never delays VT
+        // terminal first paint.
+        _scheduleAgentWebPreload();
+      }
+      return;
+    }
+
+    final sameNode = active.host.id == slot.nodeId;
+    final sameTab = sameNode && activeTab != null && activeTab.id == slot.tabId;
 
     if (sameTab) {
       if (liveAvailable) {
-        _mountedAgentWebSlot = (
-          nodeId: active.host.id,
-          nodeName: active.host.name,
-          tabId: activeTab.id,
-          tabTitle: activeTab.title,
-          chatPort: active.chatPort,
-        );
+        _mountedAgentWebSlot = _slotFor(active, activeTab);
       } else if (!_agentWebActive) {
-        // Same-tab chat ended while the user is in Terminal: drop the offstage
-        // WebView slot instead of keeping a dead surface parked.
+        // Same-tab chat ended while viewing Terminal: clear offstage slot
+        // cleanly (native TunnBrowserViewPool parks the node WebView).
         _clearAgentWebSlot();
       }
       // Same-tab agent-exit grace: while actively viewing Standalone Chat, do
       // not abruptly kick the user out when `chat` flips `true -> false`; keep
-      // the mounted slot on its last URL until they tap Return or switch tabs.
+      // the mounted slot on its last URL until they tap the header toggle or
+      // switch tabs.
       return;
     }
 
-    // Switched to a different tab or session (or tabs disappeared).
-    if (_agentWebActive && liveAvailable) {
-      _mountedAgentWebSlot = (
-        nodeId: active.host.id,
-        nodeName: active.host.name,
-        tabId: activeTab.id,
-        tabTitle: activeTab.title,
-        chatPort: active.chatPort,
-      );
-      _agentWebReloadToken = 0;
+    // Switched to a different tab or node.
+    if (liveAvailable) {
+      if (sameNode || _agentWebActive) {
+        // On the same node (in either Terminal or Chat mode), update the slot
+        // in-place so the single node-level WebView updates its `#/pane/<id>`
+        // hash immediately (even while Offstage).
+        _mountedAgentWebSlot = _slotFor(active, activeTab);
+        return;
+      }
+      // Cross-node switch while in Terminal mode: park old node's WebView and
+      // defer cold pre-load for the new node until after first paint.
+      _clearAgentWebSlot(deactivate: false);
+      _scheduleAgentWebPreload();
       return;
     }
 
+    // Plain shell tab or non-chat node: exit Chat if active and clear slot
+    // without releasing the node's pooled native WebView.
     final wasActive = _agentWebActive;
     _clearAgentWebSlot();
     if (wasActive && mounted) {
@@ -678,6 +723,10 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   void _handleAgentWebToggle() {
+    if (_agentWebActive) {
+      _exitAgentWeb();
+      return;
+    }
     final active = widget.workspace.activeSession;
     final activeTab = active?.activeTab;
     if (active == null ||
@@ -685,32 +734,11 @@ class _TerminalPageState extends State<TerminalPage>
         active.resolveChatUrl(tab: activeTab, dark: true) == null) {
       return;
     }
-    final next = !_agentWebActive;
     setState(() {
-      _agentWebActive = next;
-      if (next) {
-        final existing = _mountedAgentWebSlot;
-        final sameSlot =
-            existing != null &&
-            existing.nodeId == active.host.id &&
-            existing.tabId == activeTab.id;
-        _mountedAgentWebSlot = (
-          nodeId: active.host.id,
-          nodeName: active.host.name,
-          tabId: activeTab.id,
-          tabTitle: activeTab.title,
-          chatPort: active.chatPort,
-        );
-        if (!sameSlot) {
-          _agentWebReloadToken = 0;
-        }
-      }
+      _agentWebActive = true;
+      _mountedAgentWebSlot = _slotFor(active, activeTab);
     });
-    if (next) {
-      _dismissKeyboard();
-    } else {
-      _focusTerminalIfDirect();
-    }
+    _dismissKeyboard();
   }
 
   void _exitAgentWeb() {
@@ -731,7 +759,6 @@ class _TerminalPageState extends State<TerminalPage>
       _agentWebActive = false;
       if (!keepOffstage) {
         _mountedAgentWebSlot = null;
-        _agentWebReloadToken = 0;
       }
     });
     _focusTerminalIfDirect();
@@ -744,10 +771,6 @@ class _TerminalPageState extends State<TerminalPage>
     setState(() {
       _agentWebReloadToken += 1;
     });
-  }
-
-  void _openAgentWebInBrowser(String browserUrl) {
-    widget.deps.onOpenBrowserUrl?.call(browserUrl, initialCommentMode: false);
   }
 
   /// The header's input-line toggle: shows the Input line when it is hidden,
@@ -987,274 +1010,276 @@ class _TerminalPageState extends State<TerminalPage>
                 final slotEmbedUrl = slot == null
                     ? null
                     : _resolveSlotChatUrl(slot, dark: dark, embed: true);
-                final slotBrowserUrl = slot == null
-                    ? null
-                    : _resolveSlotChatUrl(slot, dark: dark, embed: false);
                 final showAgentWeb = _agentWebActive && slotEmbedUrl != null;
                 final keepAgentWebMounted =
                     slot != null && slotEmbedUrl != null;
-                final sameSlotAsActive =
-                    slot != null &&
-                    activeTab != null &&
-                    activeSession.host.id == slot.nodeId &&
-                    activeTab.id == slot.tabId;
-                final overlayAgentStatus = sameSlotAsActive
-                    ? activeTab.status
-                    : null;
+                Widget buildHeader(String backTooltip) => TerminalHeader(
+                  session: activeSession,
+                  palette: palette,
+                  brightness: brightness,
+                  onBack: () => Navigator.of(context).pop(),
+                  backTooltip: backTooltip,
+                  onOpenFiles: () => unawaited(_openFilesPanel(activeSession)),
+                  onOpenTabs: () => unawaited(_openTabSelector(activeSession)),
+                  onTapResuming: () => unawaited(
+                    _openRecoverySheet(
+                      activeSession,
+                      TerminalRecoveryMode.linkResuming,
+                    ),
+                  ),
+                  autoResize: widget.themeController.terminalAutoResize,
+                  onToggleAutoResize: _handleAutoResizeToggle,
+                  inputLineActive: inputLineActive,
+                  onToggleKeyboardCompose: _handleKeyboardComposeToggle,
+                  agentWebActive: showAgentWeb,
+                  onToggleAgentWeb: (showAgentWeb || liveChatUrl != null)
+                      ? _handleAgentWebToggle
+                      : null,
+                  onReloadAgentWeb: showAgentWeb ? _reloadAgentWeb : null,
+                );
                 return SafeArea(
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      IgnorePointer(
-                        ignoring: showAgentWeb,
-                        child: ExcludeSemantics(
-                          excluding: showAgentWeb,
-                          child: Column(
-                            children: [
-                              if (widget.deps.backTooltipListenable
-                                  case final backTooltipListenable?)
-                                ValueListenableBuilder<String>(
-                                  valueListenable: backTooltipListenable,
-                                  builder: (context, backTooltip, _) =>
-                                      TerminalHeader(
-                                        session: activeSession,
+                      Column(
+                        children: [
+                          if (widget.deps.backTooltipListenable
+                              case final backTooltipListenable?)
+                            ValueListenableBuilder<String>(
+                              valueListenable: backTooltipListenable,
+                              builder: (context, backTooltip, _) =>
+                                  buildHeader(backTooltip),
+                            )
+                          else
+                            buildHeader(widget.deps.backTooltip),
+                          Expanded(
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                IgnorePointer(
+                                  ignoring: showAgentWeb,
+                                  child: ExcludeSemantics(
+                                    excluding: showAgentWeb,
+                                    child: TerminalPane(
+                                      session: activeSession,
+                                      style: TerminalPaneStyle(
                                         palette: palette,
                                         brightness: brightness,
-                                        onBack: () =>
-                                            Navigator.of(context).pop(),
-                                        backTooltip: backTooltip,
-                                        onOpenFiles: () => unawaited(
-                                          _openFilesPanel(activeSession),
-                                        ),
-                                        onOpenTabs: () => unawaited(
-                                          _openTabSelector(activeSession),
-                                        ),
-                                        onTapResuming: () => unawaited(
-                                          _openRecoverySheet(
-                                            activeSession,
-                                            TerminalRecoveryMode.linkResuming,
-                                          ),
-                                        ),
+                                        fontFamily: widget
+                                            .themeController
+                                            .terminalFont
+                                            .fontFamily,
+                                        fontSize: widget
+                                            .themeController
+                                            .terminalFontSize,
+                                        onFontSizeChanged: (fontSize) {
+                                          unawaited(
+                                            widget.themeController
+                                                .setTerminalFontSize(fontSize),
+                                          );
+                                        },
+                                        terminalMouseInput: widget
+                                            .themeController
+                                            .terminalMouseInput,
                                         autoResize: widget
                                             .themeController
                                             .terminalAutoResize,
-                                        onToggleAutoResize:
-                                            _handleAutoResizeToggle,
+                                      ),
+                                      input: TerminalPaneInput(
+                                        keyboardRows: widget
+                                            .themeController
+                                            .terminalKeyboardRows,
+                                        focusNode: _focusNode,
+                                        scrollController:
+                                            _terminalScrollController,
+                                        scrollToBottomSignal:
+                                            _scrollToBottomSignal,
+                                        onScrollToBottom: _snapTerminalToBottom,
+                                        composeController: _composeController,
+                                        composeFocusNode: _composeFocusNode,
                                         inputLineActive: inputLineActive,
-                                        onToggleKeyboardCompose:
-                                            _handleKeyboardComposeToggle,
-                                        agentWebActive: showAgentWeb,
-                                        onToggleAgentWeb: liveChatUrl != null
-                                            ? _handleAgentWebToggle
-                                            : null,
+                                        keyboardUp: keyboardUp,
+                                        keyboardInset: keyboardInset,
+                                        hasRecentScreenshot:
+                                            _recentScreenshotBytes != null,
+                                        queuedCommentCount:
+                                            activeTuiComments.length,
                                       ),
-                                )
-                              else
-                                TerminalHeader(
-                                  session: activeSession,
-                                  palette: palette,
-                                  brightness: brightness,
-                                  onBack: () => Navigator.of(context).pop(),
-                                  backTooltip: widget.deps.backTooltip,
-                                  onOpenFiles: () =>
-                                      unawaited(_openFilesPanel(activeSession)),
-                                  onOpenTabs: () => unawaited(
-                                    _openTabSelector(activeSession),
-                                  ),
-                                  onTapResuming: () => unawaited(
-                                    _openRecoverySheet(
-                                      activeSession,
-                                      TerminalRecoveryMode.linkResuming,
-                                    ),
-                                  ),
-                                  autoResize:
-                                      widget.themeController.terminalAutoResize,
-                                  onToggleAutoResize: _handleAutoResizeToggle,
-                                  inputLineActive: inputLineActive,
-                                  onToggleKeyboardCompose:
-                                      _handleKeyboardComposeToggle,
-                                  agentWebActive: showAgentWeb,
-                                  onToggleAgentWeb: liveChatUrl != null
-                                      ? _handleAgentWebToggle
-                                      : null,
-                                ),
-                              Expanded(
-                                child: TerminalPane(
-                                  session: activeSession,
-                                  style: TerminalPaneStyle(
-                                    palette: palette,
-                                    brightness: brightness,
-                                    fontFamily: widget
-                                        .themeController
-                                        .terminalFont
-                                        .fontFamily,
-                                    fontSize:
-                                        widget.themeController.terminalFontSize,
-                                    onFontSizeChanged: (fontSize) {
-                                      unawaited(
-                                        widget.themeController
-                                            .setTerminalFontSize(fontSize),
-                                      );
-                                    },
-                                    terminalMouseInput: widget
-                                        .themeController
-                                        .terminalMouseInput,
-                                    autoResize: widget
-                                        .themeController
-                                        .terminalAutoResize,
-                                  ),
-                                  input: TerminalPaneInput(
-                                    keyboardRows: widget
-                                        .themeController
-                                        .terminalKeyboardRows,
-                                    focusNode: _focusNode,
-                                    scrollController: _terminalScrollController,
-                                    scrollToBottomSignal: _scrollToBottomSignal,
-                                    onScrollToBottom: _snapTerminalToBottom,
-                                    composeController: _composeController,
-                                    composeFocusNode: _composeFocusNode,
-                                    inputLineActive: inputLineActive,
-                                    keyboardUp: keyboardUp,
-                                    keyboardInset: keyboardInset,
-                                    hasRecentScreenshot:
-                                        _recentScreenshotBytes != null,
-                                    queuedCommentCount:
-                                        activeTuiComments.length,
-                                  ),
-                                  callbacks: TerminalPaneCallbacks(
-                                    onTapTerminal: () {
-                                      _tapResolutionGeneration += 1;
-                                      activeSession.notifyFocus(force: true);
-                                      if (!widget
-                                              .workspace
-                                              .floatingWindows
-                                              .tucked &&
-                                          widget.workspace.floatingWindows
-                                              .hasItemsForNode(
-                                                activeSession.host.id,
-                                              )) {
-                                        widget.workspace.floatingWindows
-                                            .setTucked(true);
-                                      }
-                                      if (inputLineActive) {
-                                        _dismissKeyboard();
-                                      }
-                                    },
-                                    onTapUrl:
-                                        widget.deps.onOpenBrowserUrl == null
-                                        ? null
-                                        : _handleTerminalUrlTap,
-                                    onTapFilePath: (target) => unawaited(
-                                      _handleTerminalFilePathTap(
-                                        activeSession,
-                                        target,
-                                      ),
-                                    ),
-                                    onClaimPlainTextFilePath: (target) =>
-                                        _claimPlainTextFilePathTap(
-                                          activeSession,
-                                          target,
-                                        ),
-                                    onInvalidateTapResolution:
-                                        _invalidateTapResolution,
-                                    onComposeSend: (line) =>
-                                        _handleComposeSend(activeSession, line),
-                                    onComposeInsert: (text) =>
-                                        _handleComposeInsert(
-                                          activeSession,
-                                          text,
-                                        ),
-                                    onOpenTabs: () => unawaited(
-                                      _openTabSelector(activeSession),
-                                    ),
-                                    onDismissKeyboard: _dismissKeyboard,
-                                    onDismissBlockedKeypad:
-                                        _handleDismissBlockedKeypad,
-                                    onShowBlockedKeyboard:
-                                        _handleShowBlockedKeyboard,
-                                    onUpload: () => unawaited(
-                                      _handleUploadTap(activeSession),
-                                    ),
-                                    onUploadLongPress: () => unawaited(
-                                      _openUploadFlow(
-                                        activeSession,
-                                        source: TerminalUploadSource.file,
-                                      ),
-                                    ),
-                                    onComposeImageInserted:
-                                        (bytes, mimeType, uri) => unawaited(
-                                          _handleComposeImageInserted(
-                                            activeSession,
-                                            bytes,
-                                            mimeType,
-                                            uri,
-                                          ),
-                                        ),
-                                    onComposeLargeTextPasted: (text) =>
-                                        unawaited(
-                                          _handleComposeLargeTextPasted(
-                                            activeSession,
-                                            text,
-                                          ),
-                                        ),
-                                    onCommentSelection:
-                                        _openTuiCommentSelection,
-                                    onOpenComments: _openTuiCommentsTray,
-                                  ),
-                                  nextBlocked: TerminalPaneNextBlocked(
-                                    targets: blockedTargets,
-                                    showPill: showNextBlockedPill,
-                                    onSelectTarget:
-                                        widget.deps.onSelectBlockedTarget ==
-                                            null
-                                        ? null
-                                        : _handleSelectBlockedTarget,
-                                    onDismissPill:
-                                        _handleDismissNextBlockedPill,
-                                  ),
-                                  floatingDock: TerminalPaneFloatingDock(
-                                    items: widget.workspace.floatingWindows
-                                        .itemsForNode(activeSession.host.id),
-                                    edge: widget.workspace.floatingWindows.edge,
-                                    verticalFraction: widget
-                                        .workspace
-                                        .floatingWindows
-                                        .verticalFraction,
-                                    tucked:
-                                        widget.workspace.floatingWindows.tucked,
-                                    onPositionChanged: (edge, fraction) =>
-                                        widget.workspace.floatingWindows
-                                            .setDockPosition(
-                                              edge: edge,
-                                              verticalFraction: fraction,
-                                            ),
-                                    onTuckedChanged: widget
-                                        .workspace
-                                        .floatingWindows
-                                        .setTucked,
-                                    onRestoreItem: (item) => unawaited(
-                                      _restoreFloatingItem(activeSession, item),
-                                    ),
-                                    onOpenSwitcher: () => unawaited(
-                                      _openFloatingSwitcher(activeSession),
-                                    ),
-                                    onDismissItem: (item) {
-                                      widget.workspace.floatingWindows
-                                          .removeItem(
-                                            activeSession.host.id,
-                                            item.id,
+                                      callbacks: TerminalPaneCallbacks(
+                                        onTapTerminal: () {
+                                          _tapResolutionGeneration += 1;
+                                          activeSession.notifyFocus(
+                                            force: true,
                                           );
-                                    },
-                                    onDismissItems: () {
-                                      widget.workspace.floatingWindows
-                                          .clearNode(activeSession.host.id);
-                                    },
+                                          if (!widget
+                                                  .workspace
+                                                  .floatingWindows
+                                                  .tucked &&
+                                              widget.workspace.floatingWindows
+                                                  .hasItemsForNode(
+                                                    activeSession.host.id,
+                                                  )) {
+                                            widget.workspace.floatingWindows
+                                                .setTucked(true);
+                                          }
+                                          if (inputLineActive) {
+                                            _dismissKeyboard();
+                                          }
+                                        },
+                                        onTapUrl:
+                                            widget.deps.onOpenBrowserUrl == null
+                                            ? null
+                                            : _handleTerminalUrlTap,
+                                        onTapFilePath: (target) => unawaited(
+                                          _handleTerminalFilePathTap(
+                                            activeSession,
+                                            target,
+                                          ),
+                                        ),
+                                        onClaimPlainTextFilePath: (target) =>
+                                            _claimPlainTextFilePathTap(
+                                              activeSession,
+                                              target,
+                                            ),
+                                        onInvalidateTapResolution:
+                                            _invalidateTapResolution,
+                                        onComposeSend: (line) =>
+                                            _handleComposeSend(
+                                              activeSession,
+                                              line,
+                                            ),
+                                        onComposeInsert: (text) =>
+                                            _handleComposeInsert(
+                                              activeSession,
+                                              text,
+                                            ),
+                                        onOpenTabs: () => unawaited(
+                                          _openTabSelector(activeSession),
+                                        ),
+                                        onDismissKeyboard: _dismissKeyboard,
+                                        onDismissBlockedKeypad:
+                                            _handleDismissBlockedKeypad,
+                                        onShowBlockedKeyboard:
+                                            _handleShowBlockedKeyboard,
+                                        onUpload: () => unawaited(
+                                          _handleUploadTap(activeSession),
+                                        ),
+                                        onUploadLongPress: () => unawaited(
+                                          _openUploadFlow(
+                                            activeSession,
+                                            source: TerminalUploadSource.file,
+                                          ),
+                                        ),
+                                        onComposeImageInserted:
+                                            (bytes, mimeType, uri) => unawaited(
+                                              _handleComposeImageInserted(
+                                                activeSession,
+                                                bytes,
+                                                mimeType,
+                                                uri,
+                                              ),
+                                            ),
+                                        onComposeLargeTextPasted: (text) =>
+                                            unawaited(
+                                              _handleComposeLargeTextPasted(
+                                                activeSession,
+                                                text,
+                                              ),
+                                            ),
+                                        onCommentSelection:
+                                            _openTuiCommentSelection,
+                                        onOpenComments: _openTuiCommentsTray,
+                                      ),
+                                      nextBlocked: TerminalPaneNextBlocked(
+                                        targets: blockedTargets,
+                                        showPill: showNextBlockedPill,
+                                        onSelectTarget:
+                                            widget.deps.onSelectBlockedTarget ==
+                                                null
+                                            ? null
+                                            : _handleSelectBlockedTarget,
+                                        onDismissPill:
+                                            _handleDismissNextBlockedPill,
+                                      ),
+                                      floatingDock: TerminalPaneFloatingDock(
+                                        items: widget.workspace.floatingWindows
+                                            .itemsForNode(
+                                              activeSession.host.id,
+                                            ),
+                                        edge: widget
+                                            .workspace
+                                            .floatingWindows
+                                            .edge,
+                                        verticalFraction: widget
+                                            .workspace
+                                            .floatingWindows
+                                            .verticalFraction,
+                                        tucked: widget
+                                            .workspace
+                                            .floatingWindows
+                                            .tucked,
+                                        onPositionChanged: (edge, fraction) =>
+                                            widget.workspace.floatingWindows
+                                                .setDockPosition(
+                                                  edge: edge,
+                                                  verticalFraction: fraction,
+                                                ),
+                                        onTuckedChanged: widget
+                                            .workspace
+                                            .floatingWindows
+                                            .setTucked,
+                                        onRestoreItem: (item) => unawaited(
+                                          _restoreFloatingItem(
+                                            activeSession,
+                                            item,
+                                          ),
+                                        ),
+                                        onOpenSwitcher: () => unawaited(
+                                          _openFloatingSwitcher(activeSession),
+                                        ),
+                                        onDismissItem: (item) {
+                                          widget.workspace.floatingWindows
+                                              .removeItem(
+                                                activeSession.host.id,
+                                                item.id,
+                                              );
+                                        },
+                                        onDismissItems: () {
+                                          widget.workspace.floatingWindows
+                                              .clearNode(activeSession.host.id);
+                                        },
+                                      ),
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
+                                if (keepAgentWebMounted)
+                                  Positioned.fill(
+                                    child: Offstage(
+                                      offstage: !showAgentWeb,
+                                      child: TerminalAgentWebOverlay(
+                                        key: ValueKey(
+                                          'agent-web:${slot.nodeId}',
+                                        ),
+                                        request: TerminalAgentWebViewRequest(
+                                          url: slotEmbedUrl,
+                                          nodeId: slot.nodeId,
+                                          nodeName: slot.nodeName,
+                                          tabId: slot.tabId,
+                                          tabTitle: slot.tabTitle,
+                                          reloadToken: _agentWebReloadToken,
+                                        ),
+                                        palette: palette,
+                                        brightness: brightness,
+                                        onReturnToTerminal: _exitAgentWeb,
+                                        webViewBuilder:
+                                            widget.deps.agentWebViewBuilder,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
                           ),
-                        ),
+                        ],
                       ),
                       if (!showAgentWeb)
                         ...buildTerminalInlineCommentsOverlayLayers(
@@ -1307,44 +1332,6 @@ class _TerminalPageState extends State<TerminalPage>
                             submitKey: TerminalPage.tuiCommentSubmitKey,
                             popoverSendButtonKey:
                                 TerminalPage.tuiCommentSendButtonKey,
-                          ),
-                        ),
-                      if (keepAgentWebMounted)
-                        Positioned.fill(
-                          child: Offstage(
-                            offstage: !showAgentWeb,
-                            child: TerminalAgentWebOverlay(
-                              key: ValueKey(
-                                'agent-web:${slot.nodeId}:${slot.tabId}',
-                              ),
-                              request: TerminalAgentWebViewRequest(
-                                url: slotEmbedUrl,
-                                nodeId: slot.nodeId,
-                                nodeName: slot.nodeName,
-                                tabId: slot.tabId,
-                                tabTitle: slot.tabTitle,
-                                reloadToken: _agentWebReloadToken,
-                              ),
-                              palette: palette,
-                              brightness: brightness,
-                              agentStatus: overlayAgentStatus,
-                              pillVerticalFraction: _agentWebPillFraction,
-                              onPillVerticalFractionChanged: (fraction) {
-                                setState(() {
-                                  _agentWebPillFraction = fraction;
-                                });
-                              },
-                              onReturnToTerminal: _exitAgentWeb,
-                              onReload: _reloadAgentWeb,
-                              onOpenInBrowser:
-                                  widget.deps.onOpenBrowserUrl == null ||
-                                      slotBrowserUrl == null
-                                  ? null
-                                  : () =>
-                                        _openAgentWebInBrowser(slotBrowserUrl),
-                              onBackToRoom: () => Navigator.of(context).pop(),
-                              webViewBuilder: widget.deps.agentWebViewBuilder,
-                            ),
                           ),
                         ),
                     ],

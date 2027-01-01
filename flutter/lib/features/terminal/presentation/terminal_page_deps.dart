@@ -50,7 +50,7 @@ class TerminalAgentWebViewRequest {
   });
 
   /// Fully resolved `tunn-sh-chat` embed URL
-  /// (`http://<node>.tunn:<chatPort>/pane/<encodedTabId>?embed=1&theme=<dark|light>`).
+  /// (`http://<node>.tunn:<chatPort>/?embed=1#/pane/<encodedTabId>?theme=<dark|light>`).
   final String url;
 
   /// Stable identifier of the node hosting `tunn-sh-chat`.
@@ -83,7 +83,7 @@ class TerminalAgentWebViewRequest {
       Object.hash(url, nodeId, nodeName, tabId, tabTitle, reloadToken);
 }
 
-/// Builds the full-screen chromeless WebView surface for Standalone Chat
+/// Builds the below-header chromeless WebView surface for Standalone Chat
 /// mode inside `TerminalPage`.
 typedef TerminalAgentWebViewBuilder =
     Widget Function(BuildContext context, TerminalAgentWebViewRequest request);
@@ -152,8 +152,8 @@ class TerminalPageDeps {
   /// updating from `'Inbox'` to `'Room'` when the last unread alert resolves).
   final ValueListenable<String>? backTooltipListenable;
 
-  /// Optional builder for the chromeless Standalone Chat WebView surface
-  /// mounted lazily when the user activates the header chat toggle. When null,
+  /// Optional builder for the below-header Standalone Chat WebView surface
+  /// pre-loaded `Offstage` on chat-enabled tabs. When null,
   /// `TerminalAgentWebOverlay` renders a built-in fallback surface.
   final TerminalAgentWebViewBuilder? agentWebViewBuilder;
 }

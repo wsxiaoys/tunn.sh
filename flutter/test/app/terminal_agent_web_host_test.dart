@@ -9,7 +9,6 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
-import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -105,7 +104,8 @@ class _FakeSystemVpnService implements SystemVpnService {
 }
 
 TerminalAgentWebViewRequest _makeRequest({
-  String url = 'http://workstation-a.tunn:7318/pane/pane-1?embed=1&theme=dark',
+  String url =
+      'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark',
   String nodeId = 'node-1',
   String nodeName = 'workstation-a',
   String tabId = 'pane-1',
@@ -128,7 +128,7 @@ Widget _wrapHost(Widget child) => MaterialApp(
 void main() {
   group('TerminalAgentWebHost', () {
     testWidgets(
-      'lazily calls ensureProxy(), shows TunnSurfaceOverlay while starting, and mounts NativeBrowserView when ready',
+      'uses node-scoped tabId, lazily calls ensureProxy(), and parks (does not release) on routine unmount',
       (tester) async {
         final completer = Completer<TunnSocksEndpoint>();
         var startCalls = 0;
@@ -178,17 +178,21 @@ void main() {
         expect(view.proxyPort, 1080);
         expect(
           view.initialUrl,
-          'http://workstation-a.tunn:7318/pane/pane-1?embed=1&theme=dark',
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark',
         );
-        expect(view.tabId, 'terminal-chat:node-1:pane-1');
-        expect(pool.isVisible('terminal-chat:node-1:pane-1'), isTrue);
+        expect(view.tabId, 'terminal-chat:node-1');
+        expect(pool.isVisible('terminal-chat:node-1'), isTrue);
         expect(created, hasLength(1));
         expect(created.single.isDisposed, isFalse);
 
-        // Unmounting disposes NativeBrowserController and releases native pool entry.
+        // Routine unmount disposes the Dart controller cleanly and marks the
+        // node-level view hidden/parked in BrowserViewPool WITHOUT calling
+        // pool.release().
         await tester.pumpWidget(const SizedBox.shrink());
         expect(created.single.isDisposed, isTrue);
-        expect(releasedTabs, ['terminal-chat:node-1:pane-1']);
+        expect(releasedTabs, isEmpty);
+        expect(pool.isVisible('terminal-chat:node-1'), isFalse);
+        expect(pool.isHidden('terminal-chat:node-1'), isTrue);
       },
     );
 
@@ -311,7 +315,7 @@ void main() {
     );
 
     testWidgets(
-      'handles reloadToken -> reload(), url changes -> loadUrl(), tabId changes -> clean remount, and load error Retry',
+      'reuses single node controller/view across tab and theme hash changes via loadUrl, and only releases when nodeId changes',
       (tester) async {
         final releasedTabs = <String>[];
         final pool = BrowserViewPool(
@@ -357,15 +361,43 @@ void main() {
 
         // Theme flip URL change calls controller.loadUrl() without remounting.
         const lightUrl =
-            'http://workstation-a.tunn:7318/pane/pane-1?embed=1&theme=light';
+            'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light';
         await pumpReq(_makeRequest(url: lightUrl, reloadToken: 1));
         expect(first.loadedUrls, [lightUrl]);
         expect(first.reloadCalls, 1);
         expect(first.isDisposed, isFalse);
+        expect(releasedTabs, isEmpty);
 
-        // WebView load error shows overlay with Retry calling loadUrl(currentUrl).
+        // WebView load error shows overlay; switching tab on SAME node clears
+        // the error and reuses the exact same controller & pooled WebView!
         first.error.value = const BrowserLoadError(
           url: lightUrl,
+          code: -1004,
+          message: 'Connection refused',
+        );
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebHost.loadErrorKey), findsOneWidget);
+
+        const tab2Url =
+            'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=light';
+        await pumpReq(
+          _makeRequest(url: tab2Url, tabId: 'pane-2', reloadToken: 1),
+        );
+        await tester.pump();
+        expect(first.error.value, isNull);
+        expect(find.byKey(TerminalAgentWebHost.loadErrorKey), findsNothing);
+        expect(first.isDisposed, isFalse);
+        expect(controllers, hasLength(1));
+        expect(releasedTabs, isEmpty);
+        expect(first.loadedUrls.last, tab2Url);
+        final sameNodeView = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(sameNodeView.tabId, 'terminal-chat:node-1');
+
+        // Retry after load error on pane-2 calls loadUrl(tab2Url).
+        first.error.value = const BrowserLoadError(
+          url: tab2Url,
           code: -1004,
           message: 'Connection refused',
         );
@@ -374,27 +406,158 @@ void main() {
         await tester.tap(find.byKey(TerminalAgentWebHost.loadErrorRetryKey));
         await tester.pump();
         expect(first.error.value, isNull);
-        expect(first.loadedUrls.last, lightUrl);
+        expect(first.loadedUrls.last, tab2Url);
 
-        // Switching tabId disposes old controller, releases old pool tab, mounts fresh view.
-        const tab2Url =
-            'http://workstation-a.tunn:7318/pane/pane-2?embed=1&theme=light';
-        await pumpReq(_makeRequest(url: tab2Url, tabId: 'pane-2'));
+        // Switching to a DIFFERENT nodeId disposes old controller, releases
+        // old node pool entry, and mounts a fresh node-scoped WebView.
+        const node2Url =
+            'http://workstation-b.tunn:7318/?embed=1#/pane/pane-9?theme=light';
+        await pumpReq(
+          _makeRequest(
+            url: node2Url,
+            nodeId: 'node-2',
+            nodeName: 'workstation-b',
+            tabId: 'pane-9',
+          ),
+        );
         await tester.pump();
         expect(first.isDisposed, isTrue);
-        expect(releasedTabs, ['terminal-chat:node-1:pane-1']);
+        expect(releasedTabs, ['terminal-chat:node-1']);
         expect(controllers, hasLength(2));
         expect(controllers.last.isDisposed, isFalse);
         final view = tester.widget<NativeBrowserView>(
           find.byType(NativeBrowserView),
         );
-        expect(view.tabId, 'terminal-chat:node-1:pane-2');
-        expect(view.initialUrl, tab2Url);
+        expect(view.tabId, 'terminal-chat:node-2');
+        expect(view.initialUrl, node2Url);
       },
     );
 
     testWidgets(
-      'AppShell end-to-end: Terminal toggle lazily starts proxy, mounts NativeBrowserView, and escalates to BrowserPage with embed=false',
+      're-acquiring a parked node WebView syncs hash URL only when parked URL differs from requested URL',
+      (tester) async {
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              const TunnSocksEndpoint(addr: '127.0.0.1:1080'),
+        );
+        addTearDown(workspace.dispose);
+        await workspace.ensureProxy();
+
+        late _SpyNativeBrowserController controller1;
+        const pane2Url =
+            'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=light';
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: workspace,
+              request: _makeRequest(url: pane2Url, tabId: 'pane-2'),
+              createController: () {
+                controller1 = _SpyNativeBrowserController();
+                return controller1;
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Simulate native TunnBrowserViewPool reusing a parked view that was
+        // left on pane-1 (dark) -> host immediately navigates to pane-2 (light).
+        controller1.navigation.value = const BrowserNavigationState(
+          url:
+              'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark',
+          title: 'tunn-sh-chat',
+          canGoBack: false,
+          canGoForward: false,
+          isLoading: false,
+          progress: 1.0,
+        );
+        await tester.pump();
+        expect(controller1.loadedUrls, [pane2Url]);
+
+        // Re-mount when parked view is ALREADY on the requested URL -> 0 extra loadUrl.
+        await tester.pumpWidget(const SizedBox.shrink());
+        late _SpyNativeBrowserController controller2;
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: workspace,
+              request: _makeRequest(url: pane2Url, tabId: 'pane-2'),
+              createController: () {
+                controller2 = _SpyNativeBrowserController();
+                return controller2;
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+        controller2.navigation.value = const BrowserNavigationState(
+          url: pane2Url,
+          title: 'tunn-sh-chat',
+          canGoBack: false,
+          canGoForward: false,
+          isLoading: false,
+          progress: 1.0,
+        );
+        await tester.pump();
+        expect(controller2.loadedUrls, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'AppShell end-to-end: plain shell has zero WebView/proxy overhead',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 WORKSTATIONA',
+              ),
+            ],
+          ),
+        );
+        final roomController = await readyRoomController(client: client);
+        final termSession = ControllableAuxSession(
+          state: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [TerminalTab(id: 'pane-plain', title: 'zsh', active: true)],
+          ),
+        );
+
+        await tester.pumpWidget(
+          buildAppShell(
+            roomController: roomController,
+            terminalRepository: FakeTerminalRepository.immediate(termSession),
+            socksProxy: proxy,
+          ),
+        );
+        await settleAppShell(tester);
+
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester);
+        await tester.tap(find.text('workstation-a'));
+        await settleAppShell(tester);
+
+        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsNothing);
+        expect(
+          find.byType(TerminalAgentWebHost, skipOffstage: false),
+          findsNothing,
+        );
+        expect(backend.starts, isEmpty);
+        expect(proxy.isRunning, isFalse);
+      },
+    );
+
+    testWidgets(
+      'AppShell end-to-end: pre-loads node-scoped WebView Offstage, docks below header, switches tabs on same WebView, and returns to Room',
       (tester) async {
         addTearDown(installNoopWakelock());
         final backend = FakeSocksBackend();
@@ -426,6 +589,12 @@ void main() {
                 chat: true,
                 active: true,
               ),
+              TerminalTab(
+                id: 'pane-2',
+                title: 'codex',
+                app: 'codex',
+                chat: true,
+              ),
             ],
           ),
         );
@@ -445,18 +614,28 @@ void main() {
         await tester.tap(find.text('workstation-a'));
         await settleAppShell(tester);
 
-        // Chat toggle is visible, but SOCKS5 proxy has NOT started yet (lazy!).
+        // Chat tab automatically pre-loaded the single node-level WebView Offstage.
         expect(find.byKey(TerminalHeader.agentWebToggleKey), findsOneWidget);
-        expect(backend.starts, isEmpty);
-        expect(proxy.isRunning, isFalse);
+        expect(backend.starts, hasLength(1));
+        expect(proxy.isRunning, isTrue);
+        expect(find.byType(TerminalAgentWebHost), findsNothing);
+        expect(
+          find.byType(TerminalAgentWebHost, skipOffstage: false),
+          findsOneWidget,
+        );
 
-        // Tap Chat toggle -> proxy starts and NativeBrowserView mounts.
+        // Tap Chat toggle -> docks immediately below TerminalHeader.
         await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
         await settleAppShell(tester);
 
-        expect(backend.starts, hasLength(1));
-        expect(proxy.isRunning, isTrue);
         expect(find.byType(TerminalAgentWebHost), findsOneWidget);
+        expect(find.byKey(TerminalHeader.agentWebReloadKey), findsOneWidget);
+        final headerRect = tester.getRect(find.byType(TerminalHeader));
+        final overlayRect = tester.getRect(
+          find.byKey(TerminalAgentWebOverlay.overlayKey),
+        );
+        expect(overlayRect.top, closeTo(headerRect.bottom, 0.01));
+
         final view = tester.widget<NativeBrowserView>(
           find.byType(NativeBrowserView),
         );
@@ -464,27 +643,39 @@ void main() {
         expect(view.proxyPort, proxy.endpoint!.port);
         expect(
           view.initialUrl,
-          'http://workstation-a.tunn:7318/pane/pane-1?embed=1&theme=light',
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light',
         );
-        expect(view.tabId, 'terminal-chat:tunn.room.node.workstation-a:pane-1');
+        expect(view.tabId, 'terminal-chat:tunn.room.node.workstation-a');
 
-        // Escalate via ··· -> Open in Browser -> pushes BrowserPage with embed: false.
-        await tester.tap(find.byKey(TerminalAgentWebOverlay.returnPillMoreKey));
-        await settleAppShell(tester);
-        await tester.tap(
-          find.byKey(TerminalAgentWebOverlay.actionOpenBrowserKey),
+        // Header horizontal swipe switches to pane-2 keeping the exact same
+        // node-scoped NativeBrowserView mounted.
+        await tester.fling(
+          find.byType(TerminalHeader),
+          const Offset(-260, 0),
+          900,
         );
         await settleAppShell(tester);
 
-        expect(find.byType(BrowserPage), findsOneWidget);
-        final browserPage = tester.widget<BrowserPage>(
-          find.byType(BrowserPage),
+        final hostAfterSwipe = tester.widget<TerminalAgentWebHost>(
+          find.byType(TerminalAgentWebHost),
         );
         expect(
-          browserPage.workspace.activeTab?.url,
-          'http://workstation-a.tunn:7318/pane/pane-1?theme=light',
+          hostAfterSwipe.request.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=light',
         );
-        expect(browserPage.workspace.activeTab?.commentModeEnabled, isFalse);
+        final viewAfterSwipe = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(
+          viewAfterSwipe.tabId,
+          'terminal-chat:tunn.room.node.workstation-a',
+        );
+        expect(identical(viewAfterSwipe.controller, view.controller), isTrue);
+
+        // Header Back returns cleanly to Room.
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await settleAppShell(tester);
+        expect(find.byType(TerminalHeader), findsNothing);
       },
     );
   });

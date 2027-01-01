@@ -265,8 +265,10 @@ class TermState {
     }
     final encodedTabId = Uri.encodeComponent(tab.id);
     final theme = dark ? 'dark' : 'light';
-    final query = embed ? 'embed=1&theme=$theme' : 'theme=$theme';
-    return 'http://$normalizedNode.tunn:$chatPort/pane/$encodedTabId?$query';
+    if (embed) {
+      return 'http://$normalizedNode.tunn:$chatPort/?embed=1#/pane/$encodedTabId?theme=$theme';
+    }
+    return 'http://$normalizedNode.tunn:$chatPort/pane/$encodedTabId?theme=$theme';
   }
 
   TermState copyWith({
