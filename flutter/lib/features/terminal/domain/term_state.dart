@@ -173,6 +173,74 @@ class TermHarness {
   String toString() => 'TermHarness(id: $id, label: $label)';
 }
 
+/// Immutable set of 6 core UI surface/text hex RGB colors (`bg`, `panel`,
+/// `raised`, `line`, `fg`, `dim`) forwarded to embedded `tunn-sh-chat` via `#`
+/// hash query parameters so the chat surface matches the active terminal
+/// palette.
+class TerminalChatPalette {
+  const TerminalChatPalette({
+    required this.bg,
+    required this.panel,
+    required this.raised,
+    required this.line,
+    required this.fg,
+    required this.dim,
+  });
+
+  static final RegExp _hex6Pattern = RegExp(r'^[0-9a-fA-F]{6}$');
+
+  final String bg;
+  final String panel;
+  final String raised;
+  final String line;
+  final String fg;
+  final String dim;
+
+  /// Validates [value] as a strict 6-hex RGB string (`^[0-9a-fA-F]{6}$`) and
+  /// returns its lowercase form, or `null` when invalid.
+  static String? normalizeHex(String value) =>
+      _hex6Pattern.hasMatch(value) ? value.toLowerCase() : null;
+
+  /// Returns validated lowercase 6-hex query parameters in canonical order
+  /// (`bg`, `panel`, `raised`, `line`, `fg`, `dim`), omitting any invalid
+  /// field.
+  Map<String, String> toQueryParameters() {
+    final params = <String, String>{};
+    void addIfValid(String key, String value) {
+      final normalized = normalizeHex(value);
+      if (normalized != null) {
+        params[key] = normalized;
+      }
+    }
+
+    addIfValid('bg', bg);
+    addIfValid('panel', panel);
+    addIfValid('raised', raised);
+    addIfValid('line', line);
+    addIfValid('fg', fg);
+    addIfValid('dim', dim);
+    return params;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is TerminalChatPalette &&
+      other.bg == bg &&
+      other.panel == panel &&
+      other.raised == raised &&
+      other.line == line &&
+      other.fg == fg &&
+      other.dim == dim;
+
+  @override
+  int get hashCode => Object.hash(bg, panel, raised, line, fg, dim);
+
+  @override
+  String toString() =>
+      'TerminalChatPalette(bg: $bg, panel: $panel, raised: $raised, '
+      'line: $line, fg: $fg, dim: $dim)';
+}
+
 /// One snapshot of the active terminal as the node reports it over
 /// `tunn.ctrl:0` (`{"op":"state"}`): where the shell is, what the machine is
 /// doing, which multiplexer tabs exist, and which coding-agent harnesses are
@@ -250,11 +318,16 @@ class TermState {
   /// Resolves the `tunn-sh-chat` URL for [tab] on [nodeName], or `null` when
   /// chat is unavailable on this node/tab or [nodeName] is not a valid
   /// single-label DNS hostname.
+  ///
+  /// When [embed] is true and [palette] is provided, any valid 6-hex RGB
+  /// fields on [palette] are appended as lowercase query parameters inside the
+  /// `#` fragment (`&bg=...&panel=...&raised=...&line=...&fg=...&dim=...`).
   String? resolveChatUrl({
     required String nodeName,
     required TerminalTab tab,
     required bool dark,
     bool embed = true,
+    TerminalChatPalette? palette,
   }) {
     if (chatPort <= 0 || chatPort > 65535 || !tab.chat || tab.id.isEmpty) {
       return null;
@@ -266,7 +339,19 @@ class TermState {
     final encodedTabId = Uri.encodeComponent(tab.id);
     final theme = dark ? 'dark' : 'light';
     if (embed) {
-      return 'http://$normalizedNode.tunn:$chatPort/?embed=1#/pane/$encodedTabId?theme=$theme';
+      final buffer = StringBuffer(
+        'http://$normalizedNode.tunn:$chatPort/?embed=1#/pane/$encodedTabId?theme=$theme',
+      );
+      if (palette != null) {
+        for (final entry in palette.toQueryParameters().entries) {
+          buffer
+            ..write('&')
+            ..write(entry.key)
+            ..write('=')
+            ..write(entry.value);
+        }
+      }
+      return buffer.toString();
     }
     return 'http://$normalizedNode.tunn:$chatPort/pane/$encodedTabId?theme=$theme';
   }

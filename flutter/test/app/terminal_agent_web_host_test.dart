@@ -5,8 +5,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/terminal_agent_web_host.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/browser_view_pool.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
@@ -641,9 +643,11 @@ void main() {
         );
         expect(view.proxyHost, '127.0.0.1');
         expect(view.proxyPort, proxy.endpoint!.port);
+        const tunnLightParams =
+            '&bg=f6f6f4&panel=ffffff&raised=ffffff&line=dadad6&fg=1f1f1f&dim=6b6b6b';
         expect(
           view.initialUrl,
-          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light',
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light$tunnLightParams',
         );
         expect(view.tabId, 'terminal-chat:tunn.room.node.workstation-a');
 
@@ -661,7 +665,7 @@ void main() {
         );
         expect(
           hostAfterSwipe.request.url,
-          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=light',
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=light$tunnLightParams',
         );
         final viewAfterSwipe = tester.widget<NativeBrowserView>(
           find.byType(NativeBrowserView),
@@ -676,6 +680,216 @@ void main() {
         await tester.tap(find.byIcon(Icons.arrow_back_rounded));
         await settleAppShell(tester);
         expect(find.byType(TerminalHeader), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'paints palette.canvasFor(brightness) behind loading, error, and NativeBrowserView states',
+      (tester) async {
+        final completer = Completer<TunnSocksEndpoint>();
+        final workspace = BrowserWorkspaceController(
+          startProxy: () => completer.future,
+        );
+        addTearDown(workspace.dispose);
+
+        late _SpyNativeBrowserController controller;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(
+              brightness: Brightness.dark,
+              palette: AppPalette.catppuccin,
+            ),
+            home: Scaffold(
+              body: TerminalAgentWebHost(
+                browserWorkspace: workspace,
+                request: _makeRequest(),
+                palette: AppPalette.catppuccin,
+                createController: () {
+                  controller = _SpyNativeBrowserController();
+                  return controller;
+                },
+              ),
+            ),
+          ),
+        );
+
+        final expectedCanvas = AppPalette.catppuccin.canvasFor(Brightness.dark);
+        expect(
+          tester
+              .widget<TunnSurfaceOverlay>(
+                find.byKey(TerminalAgentWebHost.loadingKey),
+              )
+              .backgroundColor,
+          expectedCanvas,
+        );
+
+        completer.complete(const TunnSocksEndpoint(addr: '127.0.0.1:1080'));
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          tester
+              .widget<ColoredBox>(find.byKey(TerminalAgentWebHost.containerKey))
+              .color,
+          expectedCanvas,
+        );
+
+        controller.error.value = const BrowserLoadError(
+          url:
+              'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark',
+          code: -1004,
+          message: 'Connection refused',
+        );
+        await tester.pump();
+        expect(
+          tester
+              .widget<TunnSurfaceOverlay>(
+                find.byKey(TerminalAgentWebHost.loadErrorKey),
+              )
+              .backgroundColor,
+          expectedCanvas,
+        );
+
+        // Proxy unavailable overlay also paints palette.canvasFor(brightness).
+        final failingWorkspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              throw const AppFailure('SOCKS engine unavailable'),
+        );
+        addTearDown(failingWorkspace.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(
+              brightness: Brightness.light,
+              palette: AppPalette.solarized,
+            ),
+            home: Scaffold(
+              body: TerminalAgentWebHost(
+                browserWorkspace: failingWorkspace,
+                request: _makeRequest(),
+                palette: AppPalette.solarized,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+        expect(
+          tester
+              .widget<TunnSurfaceOverlay>(
+                find.byKey(TerminalAgentWebHost.proxyErrorKey),
+              )
+              .backgroundColor,
+          AppPalette.solarized.canvasFor(Brightness.light),
+        );
+      },
+    );
+
+    testWidgets(
+      'AppShell end-to-end: live ThemeController palette switch updates TerminalAgentWebHost request.url and canvas background without unmounting',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setThemeMode(ThemeMode.dark);
+        await themeController.setPalette(AppPalette.tunn);
+
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 WORKSTATIONA',
+              ),
+            ],
+          ),
+        );
+        final roomController = await readyRoomController(client: client);
+        final termSession = ControllableAuxSession(
+          state: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          buildAppShell(
+            roomController: roomController,
+            themeController: themeController,
+            terminalRepository: FakeTerminalRepository.immediate(termSession),
+            socksProxy: proxy,
+            theme: AppTheme.build(
+              brightness: Brightness.dark,
+              palette: AppPalette.tunn,
+            ),
+          ),
+        );
+        await settleAppShell(tester);
+
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester);
+        await tester.tap(find.text('workstation-a'));
+        await settleAppShell(tester);
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await settleAppShell(tester);
+
+        final hostBefore = tester.widget<TerminalAgentWebHost>(
+          find.byType(TerminalAgentWebHost),
+        );
+        final viewBefore = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(
+          hostBefore.request.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '&bg=161616&panel=1c1c1c&raised=232323&line=2c2c2c&fg=e4e4e4&dim=8a8a8a',
+        );
+        expect(
+          tester
+              .widget<ColoredBox>(find.byKey(TerminalAgentWebHost.containerKey))
+              .color,
+          AppPalette.tunn.canvasFor(Brightness.dark),
+        );
+
+        await tester.runAsync(
+          () => themeController.setPalette(AppPalette.catppuccin),
+        );
+        await settleAppShell(tester);
+
+        final hostAfter = tester.widget<TerminalAgentWebHost>(
+          find.byType(TerminalAgentWebHost),
+        );
+        final viewAfter = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(
+          hostAfter.request.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '&bg=0f0f18&panel=181825&raised=1e1e2e&line=313244&fg=cdd6f4&dim=9399b2',
+        );
+        expect(identical(viewAfter.controller, viewBefore.controller), isTrue);
+        expect(
+          tester
+              .widget<ColoredBox>(find.byKey(TerminalAgentWebHost.containerKey))
+              .color,
+          AppPalette.catppuccin.canvasFor(Brightness.dark),
+        );
       },
     );
   });

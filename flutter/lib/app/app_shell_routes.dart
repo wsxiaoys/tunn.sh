@@ -158,6 +158,7 @@ extension _AppShellRoutes on _AppShellState {
           agentWebViewBuilder: (context, request) => TerminalAgentWebHost(
             browserWorkspace: _browserWorkspace,
             request: request,
+            palette: _themeController.palette,
           ),
         ),
       ),

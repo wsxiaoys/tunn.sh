@@ -10,6 +10,7 @@ import 'package:tunn_app/core/presentation/capture_repaint_boundary.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
@@ -50,6 +51,24 @@ export 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart'
 
 part 'terminal_page_files_upload.dart';
 part 'terminal_page_panel_routing.dart';
+
+String _colorToHexRgb(Color color) =>
+    (color.toARGB32() & 0xFFFFFF).toRadixString(16).padLeft(6, '0');
+
+/// Converts the active [palette] and [brightness] into the 6 lowercase 6-hex
+/// RGB surface/text tokens forwarded to embedded `tunn-sh-chat` via `#` hash
+/// query parameters.
+TerminalChatPalette terminalChatPaletteFor(
+  AppPalette palette,
+  Brightness brightness,
+) => TerminalChatPalette(
+  bg: _colorToHexRgb(palette.canvasFor(brightness)),
+  panel: _colorToHexRgb(palette.panelFor(brightness)),
+  raised: _colorToHexRgb(palette.panelElevatedFor(brightness)),
+  line: _colorToHexRgb(palette.borderFor(brightness)),
+  fg: _colorToHexRgb(palette.foregroundFor(brightness)),
+  dim: _colorToHexRgb(palette.mutedForegroundFor(brightness)),
+);
 
 /// Inserts [token] into [current] at the active selection (or at the end when
 /// the selection is invalid), adding a single leading space when adjacent to
@@ -601,12 +620,14 @@ class _TerminalPageState extends State<TerminalPage>
     _MountedAgentWebSlot slot, {
     required bool dark,
     bool embed = true,
+    TerminalChatPalette? palette,
   }) {
     return TermState(chatPort: slot.chatPort).resolveChatUrl(
       nodeName: slot.nodeName,
       tab: TerminalTab(id: slot.tabId, title: slot.tabTitle, chat: true),
       dark: dark,
       embed: embed,
+      palette: palette,
     );
   }
 
@@ -998,6 +1019,7 @@ class _TerminalPageState extends State<TerminalPage>
                 final showTuiCommentsTray = _tuiCommentsController
                     .showTrayForScope(activeScopeKey);
                 final dark = brightness == Brightness.dark;
+                final chatPalette = terminalChatPaletteFor(palette, brightness);
                 final activeTab = activeSession.activeTab;
                 final liveChatUrl = activeTab == null
                     ? null
@@ -1005,11 +1027,17 @@ class _TerminalPageState extends State<TerminalPage>
                         tab: activeTab,
                         dark: dark,
                         embed: true,
+                        palette: chatPalette,
                       );
                 final slot = _mountedAgentWebSlot;
                 final slotEmbedUrl = slot == null
                     ? null
-                    : _resolveSlotChatUrl(slot, dark: dark, embed: true);
+                    : _resolveSlotChatUrl(
+                        slot,
+                        dark: dark,
+                        embed: true,
+                        palette: chatPalette,
+                      );
                 final showAgentWeb = _agentWebActive && slotEmbedUrl != null;
                 final keepAgentWebMounted =
                     slot != null && slotEmbedUrl != null;
