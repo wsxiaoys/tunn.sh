@@ -33,6 +33,7 @@ const tmuxTabFormat = "#{window_id}" + tmuxFieldSep +
 	"#{window_name}" + tmuxFieldSep +
 	"#{pane_current_path}" + tmuxFieldSep +
 	"#{pane_current_command}" + tmuxFieldSep +
+	"#{pane_pid}" + tmuxFieldSep +
 	"#{host}" + tmuxFieldSep +
 	"#{pane_title}"
 
@@ -230,8 +231,8 @@ func tmuxTabsParseErr(out []byte) ([]Tab, string, error) {
 		if line == "" {
 			continue
 		}
-		f := strings.SplitN(line, tmuxFieldSep, 7)
-		if len(f) < 7 {
+		f := strings.SplitN(line, tmuxFieldSep, 8)
+		if len(f) < 8 {
 			continue
 		}
 		id := strings.TrimSpace(f[0])
@@ -241,9 +242,11 @@ func tmuxTabsParseErr(out []byte) ([]Tab, string, error) {
 		active := strings.TrimSpace(f[1]) == "1"
 		rawWinName := f[2]
 		rawCwd := strings.TrimSpace(f[3])
-		cmd := tmuxCommandLabel(f[4])
-		host := f[5]
-		rawPaneTitle := f[6]
+		rawCmd := strings.TrimSpace(f[4])
+		cmd := tmuxCommandLabel(rawCmd)
+		panePID, _ := strconv.Atoi(strings.TrimSpace(f[5]))
+		host := f[6]
+		rawPaneTitle := f[7]
 
 		winName := normalizeTabLabel(rawWinName)
 		explicit := ""
@@ -267,12 +270,22 @@ func tmuxTabsParseErr(out []byte) ([]Tab, string, error) {
 			HomeDir:        home,
 			Fallback:       firstNonEmpty(winName, id),
 		}
+		var fg *ForegroundProcess
+		fgName := firstNonEmpty(cmd, strings.TrimPrefix(rawCmd, "-"))
+		if panePID > 0 || fgName != "" {
+			fg = &ForegroundProcess{
+				PID:  panePID,
+				Name: fgName,
+				Cwd:  labelCwd,
+			}
+		}
 		tab := Tab{
-			ID:      id,
-			Title:   resolveTabTitle(labelIn),
-			App:     resolveTabApp(labelIn),
-			Active:  active,
-			paneCwd: d,
+			ID:         id,
+			Title:      resolveTabTitle(labelIn),
+			App:        resolveTabApp(labelIn),
+			Active:     active,
+			Foreground: fg,
+			paneCwd:    d,
 		}
 		tabs = append(tabs, tab)
 		if active && d != "" {
@@ -352,14 +365,72 @@ func (tmuxMuxer) CurrentSize(ctx context.Context, q Query) (int, int) {
 
 // CaptureScreen implements ScreenCapturer by reading the window's active pane
 // viewport via `tmux capture-pane -p -t <id>`.
-func (tmuxMuxer) CaptureScreen(ctx context.Context, q Query, id string) (string, error) {
+func (m tmuxMuxer) CaptureScreen(ctx context.Context, q Query, id string) (string, error) {
+	screen, _, err := m.CaptureScreenANSI(ctx, q, id, false)
+	return screen, err
+}
+
+// CaptureScreenANSI implements ANSIScreenCapturer by reading the window's
+// active pane viewport via `tmux capture-pane -p [-e] -t <id>`.
+func (tmuxMuxer) CaptureScreenANSI(ctx context.Context, q Query, id string, ansi bool) (string, bool, error) {
 	winID, err := validateTmuxID(id)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	out, err := runContext(ctx, "tmux", tmuxCmdArgs(q.Shell, "capture-pane", "-p", "-t", winID)...)
+	var args []string
+	if ansi {
+		args = tmuxCmdArgs(q.Shell, "capture-pane", "-p", "-e", "-t", winID)
+	} else {
+		args = tmuxCmdArgs(q.Shell, "capture-pane", "-p", "-t", winID)
+	}
+	out, err := runContext(ctx, "tmux", args...)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return string(out), nil
+	return string(out), ansi, nil
+}
+
+// SendInput implements InputSender using `tmux send-keys` with `-l --` literal
+// safety for text and strict canonical key mapping for named keys.
+func (tmuxMuxer) SendInput(ctx context.Context, q Query, id string, req InputRequest) error {
+	winID, err := validateTmuxID(id)
+	if err != nil {
+		return err
+	}
+	if err := ValidateInputRequest(req); err != nil {
+		return err
+	}
+	var tmuxKeys []string
+	if len(req.Keys) > 0 {
+		tmuxKeys = make([]string, 0, len(req.Keys))
+		for _, k := range req.Keys {
+			spec, _ := lookupInputKey(k)
+			tmuxKeys = append(tmuxKeys, spec.tmux)
+		}
+	}
+
+	if req.Interrupt {
+		if err := runMuxer(ctx, "tmux", tmuxCmdArgs(q.Shell, "send-keys", "-t", winID, "C-c")...); err != nil {
+			return err
+		}
+	}
+	if req.Text != "" {
+		if err := runMuxer(ctx, "tmux", tmuxCmdArgs(q.Shell, "send-keys", "-l", "-t", winID, "--", req.Text)...); err != nil {
+			return err
+		}
+	}
+	if len(tmuxKeys) > 0 {
+		keyArgs := make([]string, 0, 2+len(tmuxKeys))
+		keyArgs = append(keyArgs, "-t", winID)
+		keyArgs = append(keyArgs, tmuxKeys...)
+		if err := runMuxer(ctx, "tmux", tmuxCmdArgs(q.Shell, "send-keys", keyArgs...)...); err != nil {
+			return err
+		}
+	}
+	if req.Submit {
+		if err := runMuxer(ctx, "tmux", tmuxCmdArgs(q.Shell, "send-keys", "-t", winID, "Enter")...); err != nil {
+			return err
+		}
+	}
+	return nil
 }

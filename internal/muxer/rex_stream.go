@@ -23,6 +23,7 @@ const (
 	rexReplayMaxBytes       = 512 * 1024 // cap total raw VT bytes replayed per attach/switch
 	rexReplayMaxChunks      = 64
 	rexCaptureMaxBytes      = 16 * 1024 // trailing plain-text window for alert snippets
+	rexCaptureANSIMaxBytes  = 64 * 1024 // trailing ANSI/VT window for screen capture
 	rexDataTimeout          = 8 * time.Second
 	rexInitAPCTimeout       = 2 * time.Second
 	rexDetachTimeout        = 2 * time.Second

@@ -79,6 +79,7 @@ func (h *rexHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 				WorkspaceLabel: wsLabel,
 				Active:         active,
 				Status:         acc.status,
+				Foreground:     rexBlockForeground(row),
 				paneCwd:        paneCwd,
 			})
 			if q.NeedCwd && active && paneCwd != "" {
@@ -408,6 +409,17 @@ func (h *rexHub) fallbackUnit(ctx context.Context, q Query, closedUnit string) (
 	return neighbourUnit(h.listBlockIDs(""), closedUnit), nil
 }
 
+func (h *rexHub) resolveBlockSession(ctx context.Context, hc *rexHubConn, q Query, id string) (string, error) {
+	sess := h.findBlockSession(ctx, hc, id)
+	if sess == "" {
+		sess = h.resolveSessionID(ctx, hc, rexSessionFlag(q.Shell))
+	}
+	if sess == "" {
+		return "", fmt.Errorf("%w: rex block %q session not found", ErrTabNotFound, id)
+	}
+	return sess, nil
+}
+
 // CaptureScreen reads a bounded, read-only plain-text tail of block id via
 // rex's persistent control hub (`com.superlogical.terminal.format`).
 func (h *rexHub) CaptureScreen(ctx context.Context, q Query, id string) (string, error) {
@@ -420,12 +432,90 @@ func (h *rexHub) CaptureScreen(ctx context.Context, q Query, id string) (string,
 	}
 	hc.syncEvents(ctx)
 
+	sess, err := h.resolveBlockSession(ctx, hc, q, id)
+	if err != nil {
+		return "", err
+	}
+	out, err := rexCaptureBlockText(ctx, hc.ctrl, sess, id, rexCaptureMaxBytes)
+	if err != nil && isRexBadRequest(err) {
+		return "", fmt.Errorf("%w: %w", ErrTabNotFound, err)
+	}
+	return out, err
+}
+
+// CaptureScreenANSI reads a bounded, read-only ANSI/VT tail of block id via
+// rex's persistent control hub (`com.superlogical.terminal.format` format="vt").
+func (h *rexHub) CaptureScreenANSI(ctx context.Context, q Query, id string) (string, error) {
+	if id == "" {
+		return "", fmt.Errorf("rex: block id required")
+	}
+	hc, err := h.ensureConnected(ctx)
+	if err != nil {
+		return "", err
+	}
+	hc.syncEvents(ctx)
+
+	sess, err := h.resolveBlockSession(ctx, hc, q, id)
+	if err != nil {
+		return "", err
+	}
+	out, err := rexCaptureBlockVT(ctx, hc.ctrl, sess, id, rexCaptureANSIMaxBytes)
+	if err != nil && isRexBadRequest(err) {
+		return "", fmt.Errorf("%w: %w", ErrTabNotFound, err)
+	}
+	return out, err
+}
+
+// SendInput writes VT input bytes for req to block id via rex's persistent
+// control hub (`com.superlogical.terminal.write`).
+func (h *rexHub) SendInput(ctx context.Context, q Query, id string, req InputRequest) error {
+	if id == "" {
+		return fmt.Errorf("rex: block id required")
+	}
+	if err := ValidateInputRequest(req); err != nil {
+		return err
+	}
+	var b strings.Builder
+	if req.Interrupt {
+		b.WriteByte(0x03)
+	}
+	if req.Text != "" {
+		b.WriteString(req.Text)
+	}
+	for _, k := range req.Keys {
+		spec, _ := lookupInputKey(k)
+		b.WriteString(spec.vt)
+	}
+	if req.Submit {
+		b.WriteByte('\r')
+	}
+	payload := b.String()
+	if payload == "" {
+		return ErrEmptyInput
+	}
+
+	hc, err := h.ensureConnected(ctx)
+	if err != nil {
+		return err
+	}
+	hc.syncEvents(ctx)
+
 	sess := h.findBlockSession(ctx, hc, id)
 	if sess == "" {
-		sess = h.resolveSessionID(ctx, hc, rexSessionFlag(q.Shell))
+		return fmt.Errorf("%w: rex block %q", ErrTabNotFound, id)
 	}
-	if sess == "" {
-		return "", fmt.Errorf("rex: block %q session not found", id)
+
+	for _, chunk := range rexSplitWriteChunks(payload, rexWriteMaxEncodedBytes) {
+		if _, err := hc.ctrl.Call(ctx, "com.superlogical.terminal.write", map[string]any{
+			"session_id": sess,
+			"block_id":   id,
+			"args":       map[string]any{"data": chunk},
+		}); err != nil {
+			if isRexBadRequest(err) {
+				return fmt.Errorf("%w: %w", ErrTabNotFound, err)
+			}
+			return err
+		}
 	}
-	return rexCaptureBlockText(ctx, hc.ctrl, sess, id, rexCaptureMaxBytes)
+	return nil
 }

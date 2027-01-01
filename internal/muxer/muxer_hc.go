@@ -201,3 +201,14 @@ func (hcMuxer) CaptureScreen(ctx context.Context, _ Query, id string) (string, e
 	}
 	return text, nil
 }
+
+// SendInput implements InputSender via hcHub's persistent OpenRPC connection
+// (`terminal.interrupt`, `terminal.send`, `terminal.keys`).
+func (hcMuxer) SendInput(ctx context.Context, _ Query, id string, req InputRequest) error {
+	if err := ValidateInputRequest(req); err != nil {
+		return err
+	}
+	return hcWithSocket(ctx, false, func(sock string) error {
+		return hcHubFor(sock).SendInput(ctx, id, req)
+	})
+}

@@ -159,6 +159,25 @@ func rexCaptureBlockText(ctx context.Context, ctrl *rexControl, sessionID, block
 	return string(data), nil
 }
 
+// rexCaptureBlockVT fetches a read-only ANSI/VT tail of block (at most
+// maxBytes trailing bytes) via com.superlogical.terminal.format (format="vt").
+func rexCaptureBlockVT(ctx context.Context, ctrl *rexControl, sessionID, blockID string, maxBytes int) (string, error) {
+	if maxBytes <= 0 {
+		maxBytes = rexCaptureANSIMaxBytes
+	}
+	data, _, truncated, err := rexFormatBlock(ctx, ctrl, sessionID, blockID, map[string]any{
+		"format":    "vt",
+		"max_bytes": maxBytes,
+	}, maxBytes)
+	if err != nil {
+		return "", err
+	}
+	if truncated {
+		return rexTrimPartialLeadingLine(string(data)), nil
+	}
+	return string(data), nil
+}
+
 // rexTrimPartialLeadingLine drops a truncated leading line after byte-slicing
 // the tail of a large capture. When the slice contains no newline (e.g. a
 // single >16 KiB unwrapped line), it still advances past any leading UTF-8

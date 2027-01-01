@@ -271,6 +271,7 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 			WorkspaceLabel: wsLabel,
 			Active:         active,
 			Status:         status,
+			Foreground:     hcTerminalForeground(t),
 			paneCwd:        paneCwd,
 		})
 		if q.NeedCwd && active {
@@ -572,6 +573,9 @@ func (h *hcHub) ReadScreen(ctx context.Context, id string) (string, error) {
 		"lines":    0,
 	})
 	if err != nil {
+		if hcIsNotFoundErr(err) {
+			return "", fmt.Errorf("%w: %w", ErrTabNotFound, err)
+		}
 		return "", err
 	}
 	var resp struct {
@@ -581,4 +585,65 @@ func (h *hcHub) ReadScreen(ctx context.Context, id string) (string, error) {
 		return "", fmt.Errorf("hc: decode terminal.read: %w", err)
 	}
 	return resp.Text, nil
+}
+
+// SendInput delivers programmatic input to terminal id via hc OpenRPC
+// (`terminal.interrupt`, `terminal.send`, `terminal.keys`).
+// Note: herdr-core's `terminal.send` pastes text and submits with Enter
+// automatically, so when Text is non-empty and Keys is empty, Submit does not
+// issue a redundant extra Enter key press.
+func (h *hcHub) SendInput(ctx context.Context, id string, req InputRequest) error {
+	if id == "" {
+		return fmt.Errorf("hc: terminal id required")
+	}
+	if err := ValidateInputRequest(req); err != nil {
+		return err
+	}
+	hcKeys := make([]string, 0, len(req.Keys)+1)
+	for _, k := range req.Keys {
+		spec, _ := lookupInputKey(k)
+		hcKeys = append(hcKeys, spec.hc)
+	}
+	// If Submit is requested without Text (or after explicit Keys), append Enter.
+	if req.Submit && (req.Text == "" || len(hcKeys) > 0) {
+		hcKeys = append(hcKeys, "enter")
+	}
+
+	hc, err := h.ensureConnected(ctx)
+	if err != nil {
+		return err
+	}
+
+	wrapErr := func(err error) error {
+		if hcIsNotFoundErr(err) {
+			return fmt.Errorf("%w: %w", ErrTabNotFound, err)
+		}
+		return err
+	}
+
+	if req.Interrupt {
+		if _, err := hc.client.Call(ctx, "terminal.interrupt", map[string]any{
+			"terminal": id,
+		}); err != nil {
+			return wrapErr(err)
+		}
+	}
+	if req.Text != "" {
+		if _, err := hc.client.Call(ctx, "terminal.send", map[string]any{
+			"terminal": id,
+			"text":     req.Text,
+			"force":    true,
+		}); err != nil {
+			return wrapErr(err)
+		}
+	}
+	if len(hcKeys) > 0 {
+		if _, err := hc.client.Call(ctx, "terminal.keys", map[string]any{
+			"terminal": id,
+			"keys":     hcKeys,
+		}); err != nil {
+			return wrapErr(err)
+		}
+	}
+	return nil
 }

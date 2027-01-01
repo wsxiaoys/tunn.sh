@@ -55,16 +55,28 @@ type AgentStatus struct {
 // otherwise). CwdLabel carries the folder basename when it adds context beyond
 // WorkspaceLabel and Workspace. Status is the tab's rolled-up OSC 7501 agent
 // status.
+// ForegroundProcess is optional metadata about the active foreground process
+// inside a terminal tab. It is populated by providers that already track it
+// (hc, rex, tmux) and intentionally excluded from Tab's default JSON wire
+// encoding so mobile TermState contracts over SSH remain unchanged.
+type ForegroundProcess struct {
+	PID  int      `json:"pid,omitempty"`
+	Name string   `json:"name,omitempty"`
+	Argv []string `json:"argv,omitempty"`
+	Cwd  string   `json:"cwd,omitempty"`
+}
+
 type Tab struct {
-	ID             string       `json:"id"`
-	Title          string       `json:"title"`
-	App            string       `json:"app,omitempty"`
-	Workspace      string       `json:"workspace,omitempty"`
-	WorkspaceLabel string       `json:"workspace_label,omitempty"`
-	Cwd            string       `json:"cwd,omitempty"`
-	CwdLabel       string       `json:"cwd_label,omitempty"`
-	Active         bool         `json:"active"`
-	Status         *AgentStatus `json:"status,omitempty"`
+	ID             string             `json:"id"`
+	Title          string             `json:"title"`
+	App            string             `json:"app,omitempty"`
+	Workspace      string             `json:"workspace,omitempty"`
+	WorkspaceLabel string             `json:"workspace_label,omitempty"`
+	Cwd            string             `json:"cwd,omitempty"`
+	CwdLabel       string             `json:"cwd_label,omitempty"`
+	Active         bool               `json:"active"`
+	Status         *AgentStatus       `json:"status,omitempty"`
+	Foreground     *ForegroundProcess `json:"-"`
 
 	// paneCwd is the tab's focused pane cwd, used to report the active
 	// unit's folder.
@@ -330,6 +342,23 @@ type ScreenCapturer interface {
 	CaptureScreen(ctx context.Context, q Query, id string) (string, error)
 }
 
+// ANSIScreenCapturer is an optional capability on a Muxer that can capture a
+// read-only snapshot of a unit's terminal screen preserving ANSI escape
+// sequences when ansi is true. It returns the captured screen text and whether
+// ANSI escape sequences were preserved.
+type ANSIScreenCapturer interface {
+	CaptureScreenANSI(ctx context.Context, q Query, id string, ansi bool) (screen string, isANSI bool, err error)
+}
+
+// CaptureScreenOpts configures CaptureScreenWithOptions.
+type CaptureScreenOpts struct {
+	ANSI bool
+}
+
+// ErrUnsupportedCapture is returned by CaptureScreenWithOptions when the
+// active muxer does not support screen capture.
+var ErrUnsupportedCapture = errors.New("muxer: screen capture unsupported")
+
 // CaptureScreen captures a read-only plain-text screen snapshot for unit id on
 // m, returning ("", nil) when m is nil or does not implement ScreenCapturer.
 func CaptureScreen(ctx context.Context, m Muxer, q Query, id string) (string, error) {
@@ -338,6 +367,30 @@ func CaptureScreen(ctx context.Context, m Muxer, q Query, id string) (string, er
 		return "", nil
 	}
 	return sc.CaptureScreen(ctx, q, id)
+}
+
+// CaptureScreenWithOptions captures a read-only screen snapshot for unit id on
+// m. When opts.ANSI is true and m implements ANSIScreenCapturer, it requests an
+// ANSI-preserving capture; otherwise it falls back to ScreenCapturer with
+// isANSI=false. Returns ErrUnsupportedCapture when m is nil or implements
+// neither interface.
+func CaptureScreenWithOptions(ctx context.Context, m Muxer, q Query, id string, opts CaptureScreenOpts) (screen string, isANSI bool, err error) {
+	if m == nil {
+		return "", false, ErrUnsupportedCapture
+	}
+	if opts.ANSI {
+		if asc, ok := m.(ANSIScreenCapturer); ok {
+			return asc.CaptureScreenANSI(ctx, q, id, true)
+		}
+	}
+	if sc, ok := m.(ScreenCapturer); ok {
+		text, err := sc.CaptureScreen(ctx, q, id)
+		return text, false, err
+	}
+	if asc, ok := m.(ANSIScreenCapturer); ok {
+		return asc.CaptureScreenANSI(ctx, q, id, opts.ANSI)
+	}
+	return "", false, ErrUnsupportedCapture
 }
 
 // attachUnitEnsurer is an optional capability on a Muxer that can attach with

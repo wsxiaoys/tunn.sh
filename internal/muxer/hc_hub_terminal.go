@@ -155,6 +155,49 @@ func hcTerminalLabelInput(t *hcTerminal, statusTitle, statusApp string) tabLabel
 	}
 }
 
+// hcTerminalForeground extracts optional foreground process metadata from an
+// hcTerminal, cloning slices so callers never alias hub state.
+func hcTerminalForeground(t *hcTerminal) *ForegroundProcess {
+	if t == nil {
+		return nil
+	}
+	var pid int
+	var name string
+	var argv []string
+	var cwd string
+	if t.Foreground != nil {
+		pid = t.Foreground.PID
+		name = strings.TrimSpace(t.Foreground.Name)
+		if len(t.Foreground.Argv) > 0 {
+			argv = append([]string(nil), t.Foreground.Argv...)
+		}
+		cwd = strings.TrimSpace(t.Foreground.Cwd)
+	}
+	if pid == 0 && t.PID != nil {
+		pid = int(*t.PID)
+	}
+	if len(argv) == 0 && len(t.Argv) > 0 {
+		argv = append([]string(nil), t.Argv...)
+	}
+	if name == "" && len(argv) > 0 {
+		if prog := strings.TrimPrefix(ProgramName(strings.TrimPrefix(strings.TrimSpace(argv[0]), "-")), "-"); prog != "" && prog != "." && prog != "/" {
+			name = prog
+		}
+	}
+	if cwd == "" {
+		cwd = strings.TrimSpace(t.Cwd)
+	}
+	if pid <= 0 && name == "" && len(argv) == 0 && cwd == "" {
+		return nil
+	}
+	return &ForegroundProcess{
+		PID:  pid,
+		Name: name,
+		Argv: argv,
+		Cwd:  cwd,
+	}
+}
+
 // hcTerminalCwd prefers the live foreground process cwd over the initial cwd.
 func hcTerminalCwd(t *hcTerminal) string {
 	if t == nil {
