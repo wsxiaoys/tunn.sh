@@ -241,6 +241,9 @@ func TestWindowsExecPowerShell(t *testing.T) {
 		if !strings.Contains(stderr.String(), "HELLO_STDERR") {
 			t.Errorf("stderr = %q, want HELLO_STDERR", stderr.String())
 		}
+		if strings.Contains(stderr.String(), "#< CLIXML") {
+			t.Errorf("stderr polluted with CLIXML: %q", stderr.String())
+		}
 	})
 
 	t.Run("nonzero_exit_code", func(t *testing.T) {
@@ -1102,6 +1105,34 @@ func TestWindowsShellFallbackOnCreateProcessFailure(t *testing.T) {
 	})
 }
 
+func TestShellCommandForCandidateUsesASCIICommand(t *testing.T) {
+	t.Parallel()
+	psCand := winShellCandidate{path: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, isPowerShell: true}
+	cmd := shellCommandForCandidate(psCand, `Write-Output '日本語 🚀'`)
+	wantPrefix := []string{psCand.path, "-NoProfile", "-NonInteractive", "-Command"}
+	if len(cmd.Args) != 5 || !slices.Equal(cmd.Args[:4], wantPrefix) {
+		t.Fatalf("Args = %q, want prefix %q + script", cmd.Args, wantPrefix)
+	}
+	script := cmd.Args[4]
+	if strings.Contains(script, "-EncodedCommand") {
+		t.Errorf("script unexpectedly references -EncodedCommand: %q", script)
+	}
+	for i := 0; i < len(script); i++ {
+		if script[i] >= 0x80 {
+			t.Fatalf("non-ASCII byte 0x%x at index %d in -Command arg: %q", script[i], i, script)
+		}
+	}
+	if strings.ContainsAny(script, `"\`) {
+		t.Errorf("-Command arg should avoid double quotes and backslashes to prevent CreateProcess escaping ambiguity: %q", script)
+	}
+
+	cmdCand := winShellCandidate{path: `C:\Windows\System32\cmd.exe`, isPowerShell: false}
+	cmdCmd := shellCommandForCandidate(cmdCand, `echo hi`)
+	if cmdCmd.SysProcAttr == nil || !strings.Contains(cmdCmd.SysProcAttr.CmdLine, `/S /C "echo hi"`) {
+		t.Fatalf("cmd.exe CmdLine = %+v, want /S /C", cmdCmd.SysProcAttr)
+	}
+}
+
 func TestWindowsExecUTF8AndExitCodes(t *testing.T) {
 	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
@@ -1119,31 +1150,46 @@ func TestWindowsExecUTF8AndExitCodes(t *testing.T) {
 			t.Fatalf("NewSession: %v", err)
 		}
 		defer sess.Close()
-		out, err := sess.Output(`Write-Output '日本語 café 🚀'`)
-		if err != nil {
-			t.Fatalf("Output: %v (out=%q)", err, string(out))
+		var stdout, stderr bytes.Buffer
+		sess.Stdout = &stdout
+		sess.Stderr = &stderr
+		if err := sess.Run(`Write-Output '日本語 café 🚀'`); err != nil {
+			t.Fatalf("Run: %v (stdout=%q stderr=%q)", err, stdout.String(), stderr.String())
 		}
+		out := stdout.Bytes()
 		if bytes.HasPrefix(out, []byte{0xef, 0xbb, 0xbf}) {
 			t.Fatalf("stdout starts with UTF-8 BOM: %x", out)
 		}
 		if got := strings.TrimSpace(string(out)); got != "日本語 café 🚀" {
 			t.Fatalf("stdout = %q, want %q", got, "日本語 café 🚀")
 		}
+		if stderr.Len() != 0 {
+			t.Fatalf("stderr = %q, want empty", stderr.String())
+		}
 	})
 
 	cases := []struct {
-		name     string
-		cmd      string
-		wantCode int
-		wantOut  string
+		name        string
+		cmd         string
+		wantCode    int
+		wantOut     string
+		wantErr     string
+		wantEmptyEr bool
 	}{
-		{"external_exit_42", `cmd.exe /c exit 42`, 42, ""},
-		{"trailing_comment", `cmd.exe /c exit 42 # comment`, 42, ""},
-		{"fail_then_succeed", `cmd.exe /c exit 42; Write-Output ok`, 0, "ok"},
-		{"explicit_exit_7", `exit 7`, 7, ""},
-		{"cmdlet_error", `Get-Item 'C:\definitely_nonexistent_tunn_path_9f8e7d'`, 1, ""},
-		{"external_exit_0", `cmd.exe /c exit 0`, 0, ""},
-		{"syntax_error", `if (`, 1, ""},
+		{"external_exit_42", `cmd.exe /c exit 42`, 42, "", "", true},
+		{"trailing_comment", `cmd.exe /c exit 42 # comment`, 42, "", "", true},
+		{"fail_then_succeed", `cmd.exe /c exit 42; Write-Output ok`, 0, "ok", "", true},
+		{"explicit_exit_7", `exit 7`, 7, "", "", true},
+		{"cmdlet_error", `Get-Item 'C:\definitely_nonexistent_tunn_path_9f8e7d'`, 1, "", "definitely_nonexistent_tunn_path_9f8e7d", false},
+		{"write_error", `Write-Error 'boom'`, 1, "", "boom", false},
+		{"throw_error", `throw 'boom'`, 1, "", "boom", false},
+		{"stale_lastexitcode_cmdlet_error", `cmd.exe /c exit 42; Write-Output ok; Get-Item 'C:\definitely_nonexistent_tunn_path_9f8e7d'`, 1, "ok", "definitely_nonexistent_tunn_path_9f8e7d", false},
+		{"using_namespace", `using namespace System.Text; Write-Output ([Encoding]::UTF8.WebName)`, 0, "utf-8", "", true},
+		{"param_block", `param($v = 'PARAM_OK'); Write-Output $v`, 0, "PARAM_OK", "", true},
+		{"strict_mode_external_exit_42", `Set-StrictMode -Version Latest; cmd.exe /c exit 42`, 42, "", "", true},
+		{"empty_command", ``, 0, "", "", true},
+		{"external_exit_0", `cmd.exe /c exit 0`, 0, "", "", true},
+		{"syntax_error", `if (`, 1, "", "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1171,6 +1217,15 @@ func TestWindowsExecUTF8AndExitCodes(t *testing.T) {
 			}
 			if tc.wantOut != "" && !strings.Contains(stdout.String(), tc.wantOut) {
 				t.Errorf("Run(%q) stdout = %q, want substring %q", tc.cmd, stdout.String(), tc.wantOut)
+			}
+			if strings.Contains(stderr.String(), "#< CLIXML") {
+				t.Errorf("Run(%q) stderr polluted with CLIXML: %q", tc.cmd, stderr.String())
+			}
+			if tc.wantEmptyEr && stderr.Len() != 0 {
+				t.Errorf("Run(%q) stderr = %q, want empty", tc.cmd, stderr.String())
+			}
+			if tc.wantErr != "" && !strings.Contains(stderr.String(), tc.wantErr) {
+				t.Errorf("Run(%q) stderr = %q, want substring %q", tc.cmd, stderr.String(), tc.wantErr)
 			}
 		})
 	}
