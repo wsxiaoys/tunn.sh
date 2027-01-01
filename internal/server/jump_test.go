@@ -432,7 +432,7 @@ func TestRejectCircuitBreaker_StalledZeroWindowReader(t *testing.T) {
 		wg.Wait()
 
 		waitForTimeout(t, "session tracker & unauth drained", 2*time.Second, func() bool {
-			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+			return s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})

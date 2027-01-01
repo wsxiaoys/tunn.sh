@@ -28,9 +28,12 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/ssh"
 	wishtea "charm.land/wish/v2/bubbletea"
+	"github.com/hashicorp/yamux"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/pair"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
@@ -223,7 +226,7 @@ func TestSessionGuard_EnvFloodAndBubbleTeaEnv(t *testing.T) {
 		_ = cc.Close()
 
 		waitForTimeout(t, "session tracker drained", 3*time.Second, func() bool {
-			return s.sessionTracker.total() == 0
+			return s.activeSessions.Load() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -295,7 +298,7 @@ func TestSessionGuard_EnvFloodAndBubbleTeaEnv(t *testing.T) {
 		_ = cc.Close()
 
 		waitForTimeout(t, "session tracker drained", 3*time.Second, func() bool {
-			return s.sessionTracker.total() == 0
+			return s.activeSessions.Load() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -340,7 +343,7 @@ func TestSessionGuard_ConcurrentSessionChannelCaps(t *testing.T) {
 		_ = chans[0].Close()
 		_ = chans[1].Close()
 		waitForTimeout(t, "keyless slots released", 3*time.Second, func() bool {
-			return s.sessionTracker.total() == maxKeylessSessionsPerConn-2
+			return s.activeSessions.Load() == maxKeylessSessionsPerConn-2
 		})
 
 		// Opening 2 more succeeds; a 3rd hits ResourceShortage again.
@@ -360,7 +363,7 @@ func TestSessionGuard_ConcurrentSessionChannelCaps(t *testing.T) {
 		_ = cc.Close()
 
 		waitForTimeout(t, "keyless tracker drained", 3*time.Second, func() bool {
-			return s.sessionTracker.total() == 0
+			return s.activeSessions.Load() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -395,7 +398,7 @@ func TestSessionGuard_ConcurrentSessionChannelCaps(t *testing.T) {
 		_ = chans[0].Close()
 		chans = chans[1:]
 		waitForTimeout(t, "unknown-key slot freed for room create", 3*time.Second, func() bool {
-			return s.sessionTracker.total() == maxKeylessSessionsPerConn-1
+			return s.activeSessions.Load() == maxKeylessSessionsPerConn-1
 		})
 		if out, stderr, code := runSSH(t, cc, "room create"); code != 0 {
 			_ = cc.Close()
@@ -423,7 +426,7 @@ func TestSessionGuard_ConcurrentSessionChannelCaps(t *testing.T) {
 		_ = cc.Close()
 
 		waitForTimeout(t, "unknown->known tracker drained", 3*time.Second, func() bool {
-			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+			return s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -451,7 +454,7 @@ func TestSessionGuard_ConcurrentSessionChannelCaps(t *testing.T) {
 		// Close 1 channel -> 1 slot freed.
 		_ = chans[0].Close()
 		waitForTimeout(t, "keyed slot released", 3*time.Second, func() bool {
-			return s.sessionTracker.total() == maxKeyedSessionsPerConn-1
+			return s.activeSessions.Load() == maxKeyedSessionsPerConn-1
 		})
 
 		ch, reqs, err := cc.OpenChannel("session", nil)
@@ -468,7 +471,7 @@ func TestSessionGuard_ConcurrentSessionChannelCaps(t *testing.T) {
 		_ = cc.Close()
 
 		waitForTimeout(t, "keyed tracker drained", 3*time.Second, func() bool {
-			return s.sessionTracker.total() == 0
+			return s.activeSessions.Load() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -528,7 +531,7 @@ func TestSessionGuard_PreExecTimeout(t *testing.T) {
 
 		// Idle channel must time out and release its slot while activeSess stays open.
 		waitForTimeout(t, "idle channel timed out", 2*time.Second, func() bool {
-			return s.sessionTracker.total() == 1
+			return s.activeSessions.Load() == 1
 		})
 
 		// Active sibling channel must remain completely unaffected past preExecTimeout.
@@ -549,15 +552,25 @@ func TestSessionGuard_PreExecTimeout(t *testing.T) {
 		_ = cc.Close()
 
 		waitForTimeout(t, "all slots released", 2*time.Second, func() bool {
-			return s.sessionTracker.total() == 0
+			return s.activeSessions.Load() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
 
 	t.Run("unresponsive_peer_ignoring_channel_close_cannot_bypass_cap", func(t *testing.T) {
+		var timedOut atomic.Int32
+		releaseCloseAck := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseCloseAck) }) }
+		defer release()
+
 		s := newSSHTestServer(t, Config{
-			sessionPreExecTimeout:  60 * time.Millisecond,
-			sessionCloseAckTimeout: 250 * time.Millisecond,
+			sessionPreExecTimeout:  50 * time.Millisecond,
+			sessionCloseAckTimeout: 80 * time.Millisecond,
+			sessionPreExecTimeoutHook: func() {
+				timedOut.Add(1)
+				<-releaseCloseAck
+			},
 		})
 		addr := listenSSHTest(t, s, false).Addr().String()
 		settleGoroutines()
@@ -579,20 +592,27 @@ func TestSessionGuard_PreExecTimeout(t *testing.T) {
 		// server's SSH_MSG_CHANNEL_CLOSE when preExecTimeout fires.
 		pconn.pauseReads()
 
-		// Past preExecTimeout (60ms) but well before closeAckTimeout (60+250ms):
-		// server must STILL hold all 8 slots because rawReqs has not closed!
-		time.Sleep(130 * time.Millisecond)
-		if got := s.sessionTracker.total(); got != maxKeylessSessionsPerConn {
+		// Wait deterministically for preExecTimeout to fire (and send
+		// SSH_MSG_CHANNEL_CLOSE) on all 8 channels while closeAckTimer is
+		// gated: server must STILL hold all 8 slots because rawReqs has not
+		// closed.
+		waitForTimeout(t, "all idle channels hit preExecTimeout", 3*time.Second, func() bool {
+			return timedOut.Load() == maxKeylessSessionsPerConn
+		})
+		time.Sleep(20 * time.Millisecond)
+		if got := s.activeSessions.Load(); got != maxKeylessSessionsPerConn {
+			release()
 			pconn.resumeReads()
 			_ = cc.Close()
-			t.Fatalf("sessionTracker.total() during close-ack grace = %d, want %d (slot released prematurely!)",
+			t.Fatalf("activeSessions during close-ack grace = %d, want %d (slot released prematurely!)",
 				got, maxKeylessSessionsPerConn)
 		}
 
-		// Past closeAckTimeout: server closes underlying conn, freeing all slots
-		// and goroutines even while client ignores channel close.
+		// Unblock closeAckTimer: server closes underlying conn, freeing all
+		// slots and goroutines even while client ignores channel close.
+		release()
 		waitForTimeout(t, "unresponsive conn torn down", 3*time.Second, func() bool {
-			return s.sessionTracker.total() == 0
+			return s.activeSessions.Load() == 0
 		})
 
 		pconn.resumeReads()
@@ -834,7 +854,7 @@ func TestSessionGuard_ExposeSignalFloodAndSIGINT(t *testing.T) {
 		_ = cc.Close()
 
 		waitForTimeout(t, "expose session slots drained", 3*time.Second, func() bool {
-			return srv.sessionTracker.total() == 0
+			return srv.activeSessions.Load() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -893,7 +913,7 @@ func TestSessionGuard_ExposeSignalFloodAndSIGINT(t *testing.T) {
 		_ = cc.Close()
 
 		waitForTimeout(t, "burst session slots drained", 3*time.Second, func() bool {
-			return srv.sessionTracker.total() == 0
+			return srv.activeSessions.Load() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -1080,7 +1100,7 @@ func TestConnGuard_IdleLifetimePromotionAndPostExitCloseGrace(t *testing.T) {
 				_ = cc.Close()
 
 				waitForTimeout(t, "re-armed unauth slot released", 2*time.Second, func() bool {
-					return s.sshLimiter.unauthCount() == 0 && s.sessionTracker.total() == 0
+					return s.sshLimiter.unauthCount() == 0 && s.activeSessions.Load() == 0
 				})
 				assertNoSessionGoroutineLeak(t, base)
 			})
@@ -1120,7 +1140,7 @@ func TestConnGuard_IdleLifetimePromotionAndPostExitCloseGrace(t *testing.T) {
 		_ = cc.Close()
 
 		waitForTimeout(t, "keyless max-lifetime drained", 2*time.Second, func() bool {
-			return s.sshLimiter.unauthCount() == 0 && s.sessionTracker.total() == 0
+			return s.sshLimiter.unauthCount() == 0 && s.activeSessions.Load() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -1190,7 +1210,7 @@ func TestConnGuard_IdleLifetimePromotionAndPostExitCloseGrace(t *testing.T) {
 
 		_ = cc.Close()
 		waitForTimeout(t, "session tracker drained", 2*time.Second, func() bool {
-			return s.sessionTracker.total() == 0
+			return s.activeSessions.Load() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -1251,7 +1271,7 @@ func TestConnGuard_IdleLifetimePromotionAndPostExitCloseGrace(t *testing.T) {
 		// Post-Exit close-ack grace timer must tear down the unresponsive
 		// connection and release session + unauth slots cleanly.
 		waitForTimeout(t, "post-Exit ignored channel close reaped", 3*time.Second, func() bool {
-			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+			return s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
 		})
 
 		pconn.resumeReads()
@@ -1672,8 +1692,8 @@ func TestConnGuard_UnknownKeyMaxLifetimePromotionAndInviteExtension(t *testing.T
 		if got := s.sshLimiter.unauthCount(); got != 1 {
 			t.Fatalf("unauthCount during zero-window stall = %d, want 1", got)
 		}
-		if got := s.sessionTracker.total(); got != 1 {
-			t.Fatalf("sessionTracker.total() during zero-window stall = %d, want 1", got)
+		if got := s.activeSessions.Load(); got != 1 {
+			t.Fatalf("activeSessions.Load() during zero-window stall = %d, want 1", got)
 		}
 
 		// Server must forcibly close the stalled connection after sshUnknownMaxLifetime.
@@ -1692,7 +1712,7 @@ func TestConnGuard_UnknownKeyMaxLifetimePromotionAndInviteExtension(t *testing.T
 		_ = conn.Close()
 
 		waitForTimeout(t, "zero-window unauth slot and session released", 2*time.Second, func() bool {
-			return s.sshLimiter.unauthCount() == 0 && s.sessionTracker.total() == 0
+			return s.sshLimiter.unauthCount() == 0 && s.activeSessions.Load() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -1784,7 +1804,7 @@ func TestConnGuard_UnknownKeyMaxLifetimePromotionAndInviteExtension(t *testing.T
 		_ = cc.Close()
 
 		waitForTimeout(t, "out-of-band session drained", 2*time.Second, func() bool {
-			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+			return s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -1879,7 +1899,7 @@ func TestConnGuard_UnknownKeyMaxLifetimePromotionAndInviteExtension(t *testing.T
 		_ = cc.Close()
 
 		waitForTimeout(t, "TUI session drained", 2*time.Second, func() bool {
-			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+			return s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -1925,7 +1945,7 @@ func TestConnGuard_UnknownKeyMaxLifetimePromotionAndInviteExtension(t *testing.T
 		_ = cc.Close()
 
 		waitForTimeout(t, "room create session drained", 2*time.Second, func() bool {
-			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+			return s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -1996,7 +2016,7 @@ func TestConnGuard_UnknownKeyMaxLifetimePromotionAndInviteExtension(t *testing.T
 		_ = cc.Close()
 
 		waitForTimeout(t, "OIDC session drained", 2*time.Second, func() bool {
-			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+			return s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
 		})
 		if s.execClient != nil {
 			s.execClient.CloseIdleConnections()
@@ -2090,7 +2110,7 @@ func TestConnGuard_UnknownKeyMaxLifetimePromotionAndInviteExtension(t *testing.T
 		_ = cc.Close()
 
 		waitForTimeout(t, "invite session drained", 2*time.Second, func() bool {
-			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+			return s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})
@@ -2127,7 +2147,258 @@ func TestConnGuard_UnknownKeyMaxLifetimePromotionAndInviteExtension(t *testing.T
 		_ = cc.Close()
 
 		waitForTimeout(t, "invalid invite conn drained", 2*time.Second, func() bool {
-			return s.sessionTracker.total() == 0 && s.sshLimiter.unauthCount() == 0
+			return s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
+		})
+		assertNoSessionGoroutineLeak(t, base)
+	})
+}
+
+// Not t.Parallel(): asserts zero goroutine leaks and exact unauth slot release.
+func TestConnGuard_ExposeAndNodePromotion(t *testing.T) {
+	t.Run("expose_zero_channel_enrolled_promotes_and_survives_timeouts", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			ExposeDomain:          "expose.example.com",
+			exposeGraceWindow:     50 * time.Millisecond,
+			sshUnauthIdleTimeout:  100 * time.Millisecond,
+			sshUnknownMaxLifetime: 150 * time.Millisecond,
+		})
+		addr := listenSSHTest(t, s, false).Addr().String()
+		signer, key := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		// Connect as an initially-unknown key to expose@ with zero SSH channels
+		// (simulating `ssh -N -R`).
+		cc := dialWinchKeyedSSH(t, addr, exposeUser, signer)
+		if got := s.sshLimiter.unauthCount(); got != 1 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount before expose enrollment = %d, want 1", got)
+		}
+
+		// Enroll key out-of-band before sending tcpip-forward.
+		room := mustCreateRoom(t, s, key)
+		label := mustExposeLabel(t, s, room.ID, "app")
+
+		ln, err := cc.Listen("tcp", "app:80")
+		if err != nil {
+			_ = cc.Close()
+			t.Fatalf("Listen(tcp, app:80) after enrollment: %v", err)
+		}
+		startForwardedHTTPServer(t, ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("expose-survived"))
+		}))
+
+		// handleExposeTCPIPForward must promote immediately on Store.Lookup ok==true,
+		// releasing the unauth slot even with zero SSH channels (hadChannel == false).
+		if got := s.sshLimiter.unauthCount(); got != 0 {
+			_ = ln.Close()
+			_ = cc.Close()
+			t.Fatalf("unauthCount right after enrolled tcpip-forward = %d, want 0", got)
+		}
+
+		// Stay connected past both sshUnauthIdleTimeout (100ms) and
+		// sshUnknownMaxLifetime (150ms) with zero SSH channels opened.
+		time.Sleep(350 * time.Millisecond)
+
+		route := mustExposeRouteGet(t, s, label, "/", http.StatusOK, "expose-survived")
+		if tr, ok := route.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+
+		_ = ln.Close()
+		_ = cc.Close()
+
+		waitForTimeout(t, "expose route and slots drained", 2*time.Second, func() bool {
+			return s.Expose.Count() == 0 && s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
+		})
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("expose_unauthenticated_tcpip_forward_does_not_promote", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			idleTimeout time.Duration
+			maxLifetime time.Duration
+		}{
+			{
+				name:        "hits_unauth_idle_timeout",
+				idleTimeout: 100 * time.Millisecond,
+				maxLifetime: 5 * time.Second,
+			},
+			{
+				name:        "hits_unknown_key_max_lifetime",
+				idleTimeout: 5 * time.Second,
+				maxLifetime: 120 * time.Millisecond,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := newSSHTestServer(t, Config{
+					ExposeDomain:          "expose.example.com",
+					sshUnauthIdleTimeout:  tc.idleTimeout,
+					sshUnknownMaxLifetime: tc.maxLifetime,
+				})
+				addr := listenSSHTest(t, s, false).Addr().String()
+				unknownSigner, _ := mintSigner(t)
+				settleGoroutines()
+				base := runtime.NumGoroutine()
+
+				cc := dialWinchKeyedSSH(t, addr, exposeUser, unknownSigner)
+				if got := s.sshLimiter.unauthCount(); got != 1 {
+					_ = cc.Close()
+					t.Fatalf("unauthCount before rejected tcpip-forward = %d, want 1", got)
+				}
+
+				if _, err := cc.Listen("tcp", "app:80"); err == nil {
+					_ = cc.Close()
+					t.Fatal("expected unauthenticated tcpip-forward to be rejected")
+				}
+				if got := s.sshLimiter.unauthCount(); got != 1 {
+					_ = cc.Close()
+					t.Fatalf("unauthCount after rejected tcpip-forward = %d, want 1 (must not promote)", got)
+				}
+
+				assertClientClosedPromptly(t, cc, 2*time.Second)
+				_ = cc.Close()
+
+				waitForTimeout(t, "rejected expose unauth slot released", 2*time.Second, func() bool {
+					return s.Expose.Count() == 0 && s.sshLimiter.unauthCount() == 0
+				})
+				assertNoSessionGoroutineLeak(t, base)
+			})
+		}
+	})
+
+	t.Run("handle_node_enrolled_promotes_immediately", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout:  100 * time.Millisecond,
+			sshUnknownMaxLifetime: 150 * time.Millisecond,
+		})
+		addr := listenSSHTest(t, s, false).Addr().String()
+		_, devKey := mintSigner(t)
+		room := mustCreateRoom(t, s, devKey)
+		nodeSigner, nodeKey := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		// Connect before nodeKey is enrolled so the connection starts unknown.
+		cc := dialWinchKeyedSSH(t, addr, "tunn", nodeSigner)
+		if got := s.sshLimiter.unauthCount(); got != 1 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount before handleNode enrollment = %d, want 1", got)
+		}
+
+		// Enroll nodeKey out-of-band, then open the tunn.sh node subsystem.
+		mustAddNode(t, s, room.ID, nodeKey, "late-node")
+		ys, _ := connectSSHNodeTunnel(t, cc, proto.Msg{
+			Type:     proto.TypeHello,
+			Version:  proto.Version,
+			Platform: "linux/amd64",
+			HostKey:  fakeNodeHostKey,
+			Streams:  []string{proto.StreamSSH},
+		})
+
+		// handleNode must promote immediately via refusedAtDoor -> lookupMemberAndPromote,
+		// releasing the unauth slot right away rather than pinning it until maxLifetime.
+		if got := s.sshLimiter.unauthCount(); got != 0 {
+			_ = ys.Close()
+			_ = cc.Close()
+			t.Fatalf("unauthCount right after enrolled handleNode = %d, want 0", got)
+		}
+		if got := s.activeNodeSubsystems.Load(); got != 1 {
+			_ = ys.Close()
+			_ = cc.Close()
+			t.Fatalf("activeNodeSubsystems = %d, want 1", got)
+		}
+
+		// Stay connected past both sshUnauthIdleTimeout and sshUnknownMaxLifetime.
+		time.Sleep(350 * time.Millisecond)
+		if got := s.Mesh.HeldNodes(); got != 1 {
+			_ = ys.Close()
+			_ = cc.Close()
+			t.Fatalf("HeldNodes after timeouts = %d, want 1", got)
+		}
+		if out := mustRunSSH(t, cc, "info"); !strings.Contains(out, room.ID) {
+			_ = ys.Close()
+			_ = cc.Close()
+			t.Fatalf("info after handleNode promotion = %q, want room %s", out, room.ID)
+		}
+
+		_ = ys.Close()
+		_ = cc.Close()
+
+		waitForTimeout(t, "handleNode slots drained", 2*time.Second, func() bool {
+			return s.activeNodeSubsystems.Load() == 0 && s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
+		})
+		assertNoSessionGoroutineLeak(t, base)
+	})
+
+	t.Run("handle_node_unknown_key_does_not_promote", func(t *testing.T) {
+		s := newSSHTestServer(t, Config{
+			sshUnauthIdleTimeout:  100 * time.Millisecond,
+			sshUnknownMaxLifetime: 5 * time.Second,
+		})
+		addr := listenSSHTest(t, s, false).Addr().String()
+		strangerSigner, _ := mintSigner(t)
+		settleGoroutines()
+		base := runtime.NumGoroutine()
+
+		cc := dialWinchKeyedSSH(t, addr, "tunn", strangerSigner)
+		if got := s.sshLimiter.unauthCount(); got != 1 {
+			_ = cc.Close()
+			t.Fatalf("unauthCount before unknown handleNode = %d, want 1", got)
+		}
+
+		ch, reqs := openNodeSubsystemChannel(t, cc)
+		go gossh.DiscardRequests(reqs)
+		cfg := yamux.DefaultConfig()
+		cfg.LogOutput = io.Discard
+		ys, err := yamux.Client(ch, cfg)
+		if err != nil {
+			_ = ch.Close()
+			_ = cc.Close()
+			t.Fatalf("yamux.Client: %v", err)
+		}
+		st, err := ys.OpenStream()
+		if err != nil {
+			_ = ys.Close()
+			_ = ch.Close()
+			_ = cc.Close()
+			t.Fatalf("OpenStream: %v", err)
+		}
+		ctrl := proto.NewConn(st)
+		if err := ctrl.Send(proto.Msg{
+			Type:     proto.TypeHello,
+			Version:  proto.Version,
+			Platform: "linux/amd64",
+			Streams:  []string{proto.StreamSSH},
+		}); err != nil {
+			_ = ys.Close()
+			_ = ch.Close()
+			_ = cc.Close()
+			t.Fatalf("Send hello: %v", err)
+		}
+		msg, err := ctrl.Recv()
+		if err != nil {
+			_ = ys.Close()
+			_ = ch.Close()
+			_ = cc.Close()
+			t.Fatalf("Recv: %v", err)
+		}
+		if msg.Type != proto.TypeError || msg.Error != mesh.ErrNotNodeKey.Error() {
+			_ = ys.Close()
+			_ = ch.Close()
+			_ = cc.Close()
+			t.Fatalf("unknown handleNode msg = %+v, want TypeError(%q)", msg, mesh.ErrNotNodeKey.Error())
+		}
+		_ = ys.Close()
+		_ = ch.Close()
+
+		// Unknown key must remain unpromoted and get reaped by unauthIdleTimeout.
+		assertClientClosedPromptly(t, cc, 2*time.Second)
+		_ = cc.Close()
+
+		waitForTimeout(t, "unknown handleNode drained", 2*time.Second, func() bool {
+			return s.activeNodeSubsystems.Load() == 0 && s.activeSessions.Load() == 0 && s.sshLimiter.unauthCount() == 0
 		})
 		assertNoSessionGoroutineLeak(t, base)
 	})

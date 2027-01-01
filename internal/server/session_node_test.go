@@ -124,7 +124,7 @@ func waitExitStatus(t *testing.T, ch gossh.Channel, reqs <-chan *gossh.Request) 
 	}
 }
 
-// Not t.Parallel(): asserts global activeNodeSubsystems drain and goroutine stability.
+// Not t.Parallel(): asserts process-wide goroutine stability.
 func TestHandleNodeConcurrentSubsystemCap(t *testing.T) {
 	s, addr := startSSHTestServer(t)
 	adminSigner, adminKey := mintSigner(t)
@@ -178,7 +178,7 @@ func TestHandleNodeConcurrentSubsystemCap(t *testing.T) {
 	}
 
 	waitForTimeout(t, "active node subsystems at cap", 2*time.Second, func() bool {
-		return activeNodeSubsystems.total() == maxNodeSubsystemsPerConn
+		return s.activeNodeSubsystems.Load() == maxNodeSubsystemsPerConn
 	})
 
 	// Excess concurrent subsystems on the same SSH connection must be rejected
@@ -200,7 +200,7 @@ func TestHandleNodeConcurrentSubsystemCap(t *testing.T) {
 	_ = heldYamux[0].Close()
 	_ = held[0].Close()
 	waitForTimeout(t, "one node subsystem slot released", 2*time.Second, func() bool {
-		return activeNodeSubsystems.total() == maxNodeSubsystemsPerConn-1
+		return s.activeNodeSubsystems.Load() == maxNodeSubsystemsPerConn-1
 	})
 
 	ys3, ctrl3 := connectSSHNodeTunnel(t, cl, proto.Msg{
@@ -222,10 +222,10 @@ func TestHandleNodeConcurrentSubsystemCap(t *testing.T) {
 	_ = cl.Close()
 
 	waitForTimeout(t, "activeNodeSubsystems drained", 3*time.Second, func() bool {
-		return activeNodeSubsystems.total() == 0
+		return s.activeNodeSubsystems.Load() == 0
 	})
 	waitForTimeout(t, "sessionTracker drained", 3*time.Second, func() bool {
-		return s.sessionTracker.total() == 0
+		return s.activeSessions.Load() == 0
 	})
 	waitForTimeout(t, "goroutines settled without leak", 3*time.Second, func() bool {
 		runtime.GC()
@@ -409,7 +409,7 @@ func TestHandleNodeSingleStoreLookupAndRevokedFatalError(t *testing.T) {
 			heldYamux = append(heldYamux, ys)
 		}
 		waitForTimeout(t, "two node subsystems active", 2*time.Second, func() bool {
-			return activeNodeSubsystems.total() >= maxNodeSubsystemsPerConn
+			return s.activeNodeSubsystems.Load() >= maxNodeSubsystemsPerConn
 		})
 
 		cs.reset()

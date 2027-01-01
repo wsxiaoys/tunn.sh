@@ -68,7 +68,7 @@ func (s *Server) cmdRoomCreate(sess ssh.Session, _ store.LookupResult, ok bool) 
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	connGuardFromContext(sess.Context()).promoteToKnown()
+	promoteSSHConn(sess.Context())
 	s.metrics.IncRoomCreate("ok")
 	slog.Info("room created", "room", room.ID, "fp", fingerprint(sess.PublicKey()))
 

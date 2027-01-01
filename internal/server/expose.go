@@ -401,7 +401,7 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		}
 	}()
 
-	res, ok, err := s.Mesh.Store.Lookup(key)
+	res, ok, err := s.lookupMemberAndPromote(ctx, key)
 	if err != nil {
 		slog.Warn("expose tcpip-forward store lookup failed", "err", err)
 		return false, nil

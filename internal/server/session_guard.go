@@ -11,6 +11,8 @@ import (
 
 	"charm.land/ssh"
 	gossh "golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/store"
 )
 
 const (
@@ -32,6 +34,12 @@ const (
 	// sftp, and parallel CLI workflows.
 	maxKeylessSessionsPerConn = 8
 	maxKeyedSessionsPerConn   = 64
+
+	// maxNodeSubsystemsPerConn caps concurrent `tunn.sh` node subsystems on a
+	// single SSH connection. A real node opens 1 subsystem per connection;
+	// allowing 2 accommodates brief reconnect overlap while capping worst-case
+	// unauthorized refusal yamux memory per connection to <=512 KiB.
+	maxNodeSubsystemsPerConn = 2
 
 	// defaultPreExecTimeout closes idle "session" channels that never send
 	// "shell", "exec", or a recognized "subsystem".
@@ -107,19 +115,21 @@ type sshConnGuard struct {
 
 	inFlightRejects atomic.Int32
 
-	mu                sync.Mutex
-	done              bool
-	authKind          connAuthKind
-	key               string
-	unauthSlotHeld    bool
-	unauthCapRejected bool
-	activeChannels    int
-	hadChannel        bool
-	directTCPIPActive int
-	idleTimer         *time.Timer
-	idleGen           uint64
-	maxLifetimeTimer  *time.Timer
-	maxLifetimeGen    uint64
+	mu                   sync.Mutex
+	done                 bool
+	authKind             connAuthKind
+	key                  string
+	unauthSlotHeld       bool
+	unauthCapRejected    bool
+	activeChannels       int
+	hadChannel           bool
+	sessionsActive       int
+	nodeSubsystemsActive int
+	directTCPIPActive    int
+	idleTimer            *time.Timer
+	idleGen              uint64
+	maxLifetimeTimer     *time.Timer
+	maxLifetimeGen       uint64
 }
 
 func newSSHConnGuard(s *Server, conn net.Conn) *sshConnGuard {
@@ -139,6 +149,22 @@ func connGuardFromContext(ctx ssh.Context) *sshConnGuard {
 	}
 	g, _ := ctx.Value(sshConnGuardKey{}).(*sshConnGuard)
 	return g
+}
+
+func promoteSSHConn(ctx ssh.Context) {
+	connGuardFromContext(ctx).promoteToKnown()
+}
+
+// lookupMemberAndPromote looks up key in the room store and, when the key is an
+// enrolled room member (ok == true), promotes ctx's sshConnGuard to known so
+// unauthenticated idle/max-lifetime timers are canceled and the unauth slot is
+// released immediately.
+func (s *Server) lookupMemberAndPromote(ctx ssh.Context, key string) (store.LookupResult, bool, error) {
+	res, ok, err := s.Mesh.Store.Lookup(key)
+	if err == nil && ok {
+		promoteSSHConn(ctx)
+	}
+	return res, ok, err
 }
 
 func (g *sshConnGuard) closeUnderlying(fallback io.Closer) {
@@ -430,6 +456,70 @@ func (g *sshConnGuard) channelClosed() {
 	}
 }
 
+func (g *sshConnGuard) acquireSession(hasPublicKey bool) bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	limit := maxKeylessSessionsPerConn
+	if hasPublicKey && g.authKind == connAuthKnown {
+		limit = maxKeyedSessionsPerConn
+	}
+	if g.sessionsActive >= limit {
+		return false
+	}
+	g.sessionsActive++
+	if g.server != nil {
+		g.server.activeSessions.Add(1)
+	}
+	return true
+}
+
+func (g *sshConnGuard) releaseSession() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.sessionsActive > 0 {
+		g.sessionsActive--
+		if g.server != nil {
+			g.server.activeSessions.Add(-1)
+		}
+	}
+}
+
+func (g *sshConnGuard) acquireNodeSubsystem() bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.nodeSubsystemsActive >= maxNodeSubsystemsPerConn {
+		return false
+	}
+	g.nodeSubsystemsActive++
+	if g.server != nil {
+		g.server.activeNodeSubsystems.Add(1)
+	}
+	return true
+}
+
+func (g *sshConnGuard) releaseNodeSubsystem() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.nodeSubsystemsActive > 0 {
+		g.nodeSubsystemsActive--
+		if g.server != nil {
+			g.server.activeNodeSubsystems.Add(-1)
+		}
+	}
+}
+
 func (g *sshConnGuard) acquireDirectTCPIP() bool {
 	if g == nil {
 		return true
@@ -501,63 +591,6 @@ func rejectChannelBounded(g *sshConnGuard, conn io.Closer, nc gossh.NewChannel, 
 		}
 	}
 	_ = nc.Reject(reason, msg)
-}
-
-// connSessionTracker counts live "session" channels per *gossh.ServerConn.
-// Entries are deleted as soon as the last session channel on a connection
-// exits, so closed connections leave no residual state.
-type connSessionTracker struct {
-	mu     sync.Mutex
-	active map[*gossh.ServerConn]int
-}
-
-func (t *connSessionTracker) acquire(conn *gossh.ServerConn, limit int) bool {
-	if conn == nil || limit <= 0 {
-		return true
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.active == nil {
-		t.active = make(map[*gossh.ServerConn]int)
-	}
-	if t.active[conn] >= limit {
-		return false
-	}
-	t.active[conn]++
-	return true
-}
-
-func (t *connSessionTracker) release(conn *gossh.ServerConn) {
-	if conn == nil {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	n := t.active[conn]
-	if n <= 1 {
-		delete(t.active, conn)
-	} else {
-		t.active[conn] = n - 1
-	}
-}
-
-func (t *connSessionTracker) count(conn *gossh.ServerConn) int {
-	if conn == nil {
-		return 0
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.active[conn]
-}
-
-func (t *connSessionTracker) total() int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	n := 0
-	for _, c := range t.active {
-		n += c
-	}
-	return n
 }
 
 // sessionChannelState holds per-channel PTY dimensions, a non-blocking
@@ -717,14 +750,15 @@ func (c *closeAckSessionChannel) Close() error {
 
 type filteredSessionNewChannel struct {
 	gossh.NewChannel
-	srv             *ssh.Server
-	conn            io.Closer
-	guard           *sshConnGuard
-	state           *sessionChannelState
-	done            <-chan struct{}
-	preExecTimeout  time.Duration
-	closeAckTimeout time.Duration
-	closeGrace      time.Duration
+	srv              *ssh.Server
+	conn             io.Closer
+	guard            *sshConnGuard
+	state            *sessionChannelState
+	done             <-chan struct{}
+	preExecTimeout   time.Duration
+	onPreExecTimeout func()
+	closeAckTimeout  time.Duration
+	closeGrace       time.Duration
 
 	ch             gossh.Channel
 	pumpDone       chan struct{}
@@ -862,6 +896,15 @@ func (f *filteredSessionNewChannel) pumpRequests(rawReqs <-chan *gossh.Request, 
 					defer close(cd)
 					_ = ch.Close()
 				}()
+			}
+			if hook := f.onPreExecTimeout; hook != nil {
+				timerMu.Unlock()
+				hook()
+				timerMu.Lock()
+				if exited {
+					timerMu.Unlock()
+					return
+				}
 			}
 			wait := f.effectiveCloseAckTimeout()
 			closeAckTimer = time.AfterFunc(wait, func() {
@@ -1087,16 +1130,12 @@ func (f *filteredSessionNewChannel) pumpRequests(rawReqs <-chan *gossh.Request, 
 	}
 }
 
-func sessionLimitForContext(ctx ssh.Context) int {
-	if ctx != nil {
-		if pk, ok := ctx.Value(ssh.ContextKeyPublicKey).(ssh.PublicKey); ok && pk != nil {
-			guard := connGuardFromContext(ctx)
-			if guard == nil || guard.isKnown() {
-				return maxKeyedSessionsPerConn
-			}
-		}
+func hasSessionPublicKey(ctx ssh.Context) bool {
+	if ctx == nil {
+		return false
 	}
-	return maxKeylessSessionsPerConn
+	pk, ok := ctx.Value(ssh.ContextKeyPublicKey).(ssh.PublicKey)
+	return ok && pk != nil
 }
 
 func (s *Server) preExecTimeout() time.Duration {
@@ -1151,12 +1190,11 @@ func (s *Server) unknownKeyMaxLifetime() time.Duration {
 func (s *Server) handleSessionChannel(srv *ssh.Server, conn *gossh.ServerConn, newChan gossh.NewChannel, ctx ssh.Context) {
 	guard := connGuardFromContext(ctx)
 	closer := serverConnCloser(conn)
-	limit := sessionLimitForContext(ctx)
-	if !s.sessionTracker.acquire(conn, limit) {
+	if !guard.acquireSession(hasSessionPublicKey(ctx)) {
 		rejectChannelBounded(guard, closer, newChan, gossh.ResourceShortage, "too many open sessions")
 		return
 	}
-	defer s.sessionTracker.release(conn)
+	defer guard.releaseSession()
 
 	state := newSessionChannelState()
 	chanCtx := &sessionChannelContext{
@@ -1165,15 +1203,16 @@ func (s *Server) handleSessionChannel(srv *ssh.Server, conn *gossh.ServerConn, n
 	}
 	done := make(chan struct{})
 	wrapped := &filteredSessionNewChannel{
-		NewChannel:      newChan,
-		srv:             srv,
-		conn:            closer,
-		guard:           guard,
-		state:           state,
-		done:            done,
-		preExecTimeout:  s.preExecTimeout(),
-		closeAckTimeout: s.closeAckTimeout(),
-		closeGrace:      s.sessionCloseGraceTimeout(),
+		NewChannel:       newChan,
+		srv:              srv,
+		conn:             closer,
+		guard:            guard,
+		state:            state,
+		done:             done,
+		preExecTimeout:   s.preExecTimeout(),
+		onPreExecTimeout: s.sessionPreExecTimeoutHook,
+		closeAckTimeout:  s.closeAckTimeout(),
+		closeGrace:       s.sessionCloseGraceTimeout(),
 	}
 	defer func() {
 		close(done)
