@@ -1337,5 +1337,15 @@ if ($cfgExists -and $hasInc -and -not $stripped -and -not $hasBOM) {
 `
 }
 
-// psq single-quotes s for PowerShell.
-func psq(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+// psSingleQuoteEscaper doubles all five single-quote delimiters recognized by
+// PowerShell's lexer (ASCII apostrophe plus Unicode U+2018..U+201B).
+var psSingleQuoteEscaper = strings.NewReplacer(
+	"'", "''",
+	"\u2018", "\u2018\u2018",
+	"\u2019", "\u2019\u2019",
+	"\u201A", "\u201A\u201A",
+	"\u201B", "\u201B\u201B",
+)
+
+// psq single-quotes s for PowerShell, escaping ASCII and Unicode smart single quotes.
+func psq(s string) string { return "'" + psSingleQuoteEscaper.Replace(s) + "'" }

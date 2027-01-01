@@ -380,7 +380,7 @@ func TestInstallSnippetPS1AndUpgradeStructure(t *testing.T) {
 		"[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames",
 		"[Microsoft.Win32.RegistryValueKind]::ExpandString",
 		"SendMessageTimeoutW",
-		"& $bin install --relay 'example.com:2222'",
+		"& $runBin install --relay 'example.com:2222'",
 		"ProxyJump example.com",
 		"[Text.UTF8Encoding]::new($false)",
 		"\n'@\n",
@@ -450,9 +450,9 @@ func TestInstallSnippetPS1AndUpgradeStructure(t *testing.T) {
 				t.Errorf("%s ordering invalid: fetch=%d install=%d replace=%d", tc.name, fetchErrIdx, installIdx, replaceErrIdx)
 			}
 			guardIdx := strings.Index(tc.script, "failed to upgrade tunn.exe")
-			execIdx := strings.Index(tc.script, "& $bin ")
+			execIdx := strings.Index(tc.script, "& $runBin ")
 			if !(guardIdx >= 0 && execIdx > guardIdx) {
-				t.Errorf("%s upgrade guard must precede & $bin: guard=%d exec=%d", tc.name, guardIdx, execIdx)
+				t.Errorf("%s upgrade guard must precede & $runBin: guard=%d exec=%d", tc.name, guardIdx, execIdx)
 			}
 		})
 	}
@@ -498,7 +498,8 @@ func TestScriptsWithDownloadBaseURL(t *testing.T) {
 	}
 	assertContainsAll(t, "installPS1", installPS1,
 		"$ProgressPreference = 'SilentlyContinue'",
-		"Invoke-WebRequest -UseBasicParsing",
+		"New-Object System.Net.WebClient",
+		"$wc.DownloadFile($url, $tmp)",
 		`$url = '`+ts.URL+`' + "/tunn-windows-$arch.exe"`,
 	)
 	if strings.Contains(installPS1, "download $platform") {
@@ -559,7 +560,7 @@ func TestCmdInstall(t *testing.T) {
 	// PowerShell variants on custom port.
 	sPort := &Server{Public: ParsePublic("tunn.sh:2222"), clients: newClientSet()}
 	psDial := &testSSHSession{}
-	if code := sPort.cmdInstall(psDial, []string{"--ps1"}); code != 0 || !strings.Contains(psDial.out.String(), "& $bin install --relay 'tunn.sh:2222'") {
+	if code := sPort.cmdInstall(psDial, []string{"--ps1"}); code != 0 || !strings.Contains(psDial.out.String(), "& $runBin install --relay 'tunn.sh:2222'") {
 		t.Errorf("--ps1 = (%d, %q, %q)", code, psDial.out.String(), psDial.err.String())
 	}
 	psJump := &testSSHSession{}
@@ -901,8 +902,8 @@ func TestHTTPInstallEndpointsAndE2E(t *testing.T) {
 	assertContainsAll(t, "/install.ps1", ps1Script,
 		"irm "+ts.URL+"/install.ps1 | iex", "\n& {\n", "$ErrorActionPreference = 'Stop'",
 		"$ProgressPreference = 'SilentlyContinue'", "'windows/amd64' = '"+sha256Hex(winBytes)+"'",
-		"[Net.SecurityProtocolType]::Tls12", "Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp",
-		`/dl/windows/$arch`, `& $bin install --relay 'tunn.sh'`, "}\n",
+		"[Net.SecurityProtocolType]::Tls12", "New-Object System.Net.WebClient", "$wc.DownloadFile($url, $tmp)",
+		`/dl/windows/$arch`, `& $runBin install --relay 'tunn.sh'`, "}\n",
 	)
 	if strings.Contains(ps1Script, "linux/amd64") || strings.Contains(ps1Script, "darwin/arm64") {
 		t.Errorf("/install.ps1 included unix platform:\n%s", ps1Script)
