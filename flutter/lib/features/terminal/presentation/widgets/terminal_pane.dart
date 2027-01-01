@@ -26,6 +26,7 @@ class TerminalPane extends StatefulWidget {
     required this.input,
     required this.callbacks,
     this.nextBlocked = const TerminalPaneNextBlocked(),
+    this.suppressSwitchingOverlay = false,
     this.onScrollToBottomVisibilityChanged,
     this.onBottomChromeHeightChanged,
     super.key,
@@ -36,6 +37,7 @@ class TerminalPane extends StatefulWidget {
   final TerminalPaneInput input;
   final TerminalPaneCallbacks callbacks;
   final TerminalPaneNextBlocked nextBlocked;
+  final bool suppressSwitchingOverlay;
   final ValueChanged<bool>? onScrollToBottomVisibilityChanged;
   final ValueChanged<double>? onBottomChromeHeightChanged;
 
@@ -272,6 +274,9 @@ class _TerminalPaneState extends State<TerminalPane> {
                     ),
                   switch (overlayState) {
                     TerminalOverlayLive() => const SizedBox.shrink(),
+                    TerminalOverlaySwitching()
+                        when widget.suppressSwitchingOverlay =>
+                      const SizedBox.shrink(),
                     TerminalOverlaySwitching(
                       :final tabTitle,
                       :final blocker,

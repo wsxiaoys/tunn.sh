@@ -467,6 +467,7 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
             proxyPort: proxyPort,
             initialUrl: _initialUrlForMount,
             tabId: _tabId,
+            backgroundColor: backgroundColor,
             hideInputAccessoryView: true,
           ),
           if (loadError != null)

@@ -2,6 +2,17 @@ import Flutter
 import UIKit
 import WebKit
 
+extension BrowserArgbColor {
+  var uiColor: UIColor {
+    UIColor(
+      red: CGFloat(red) / 255.0,
+      green: CGFloat(green) / 255.0,
+      blue: CGFloat(blue) / 255.0,
+      alpha: CGFloat(alpha) / 255.0
+    )
+  }
+}
+
 /// `WKWebView` subclass that suppresses WebKit's built-in HTML form accessory
 /// bar (`WKFormAccessoryView` — `^ v ✓`) when `hidesInputAccessoryView` is
 /// enabled.
@@ -38,6 +49,9 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     let rawTabId = params["tabId"] as? String
     let stableTabId = (rawTabId?.isEmpty == false) ? rawTabId : nil
     let hideInputAccessoryView = (params["hideInputAccessoryView"] as? Bool) ?? false
+    let parsedBackgroundColor = BrowserNavigationPolicy.parseBackgroundColorArgb(
+      params["backgroundColor"]
+    )
     let proxyDecision = BrowserProxyConfig.initialProxyDecision(from: params)
 
     let acquisition: TunnBrowserViewPool.AcquisitionResult =
@@ -67,6 +81,12 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       resolvedProxyReady = created.isProxyReady
     }
 
+    let container = UIView(frame: frame)
+    container.isOpaque = false
+    container.backgroundColor = .clear
+    container.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    containerView = container
+
     webView = resolvedWebView
     dataStore = resolvedStore
     isProxyReady = resolvedProxyReady
@@ -88,7 +108,9 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       managedWebView.reloadInputViews()
     }
 
+    webView.frame = containerView.bounds
     webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    containerView.addSubview(webView)
     // Edge-swipe back/forward, as in every other iOS browser.
     webView.allowsBackForwardNavigationGestures = true
     // Pull-to-refresh: dragging the page down reloads it, the standard iOS
@@ -146,7 +168,23 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
         let url = BrowserNavigationPolicy.validLoadUrl(initialUrl),
         BrowserNavigationPolicy.isSameDocumentFragmentChange(from: currentURL, to: initialUrl)
       {
+        let shouldCover = BrowserNavigationPolicy.shouldShowFragmentTransitionCover(
+          isReused: true,
+          isProxyReady: isProxyReady,
+          currentURL: currentURL,
+          targetURL: initialUrl,
+          backgroundColor: parsedBackgroundColor
+        )
+        if shouldCover, let coverColor = parsedBackgroundColor {
+          installFragmentTransitionCover(color: coverColor)
+        }
         routeLoadURL(url, urlString: initialUrl, resetReloadGuard: false)
+        if shouldCover {
+          scheduleFragmentTransitionReveal(
+            previousHash: BrowserNavigationPolicy.hashFragment(of: currentURL),
+            expectedHash: BrowserNavigationPolicy.hashFragment(of: initialUrl)
+          )
+        }
       }
       // Defer the initial navigation push to the next main-runloop turn:
       // Flutter posts the platform-view `create` reply to Dart before this call
@@ -192,12 +230,18 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     let viewId = self.viewId
     let observationsToInvalidate = self.observations
     let scrollObservationToInvalidate = self.scrollObservation
+    let coverFallbackToCancel = self.fragmentTransitionFallbackWorkItem
+    let coverViewToRemove = self.fragmentTransitionCoverView
     let pooledTabId = tabId
     let viewToRelease = webView
     let storeToPark = dataStore
     let fallbackURL = lastRequestedURL
 
+    coverFallbackToCancel?.cancel()
+
     let finishCleanup = {
+      coverFallbackToCancel?.cancel()
+      coverViewToRemove?.removeFromSuperview()
       // If a replacement platform view already took ownership of `webView` via
       // `detachForHandoff()`, channel teardown and KVO invalidation already ran
       // on the main thread; leave `webView` completely untouched.
@@ -231,7 +275,42 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     }
   }
 
+  /// Fallback reveal timeout (ms) guarding the reused same-document fragment
+  /// transition cover so it can never get stuck if JS is busy or occluded.
+  static let fragmentTransitionFallbackTimeoutMs = 220
+
+  private static let fragmentTransitionRevealScript = """
+    return await new Promise((resolve) => {
+      const waitForPaint = () => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => resolve(true));
+        });
+      };
+      const deadline = performance.now() + 180;
+      const check = () => {
+        if (
+          !expectedHash ||
+          window.location.hash === expectedHash ||
+          window.location.hash !== previousHash ||
+          performance.now() >= deadline
+        ) {
+          waitForPaint();
+        } else {
+          requestAnimationFrame(check);
+        }
+      };
+      requestAnimationFrame(check);
+    });
+    """
+
+  /// Lightweight transparent container returned by `view()`, hosting `webView`
+  /// and an optional sibling transition cover view without mutating `webView`
+  /// itself or leaking subviews into `TunnBrowserViewPool`.
+  let containerView: UIView
   let webView: WKWebView
+  private(set) var fragmentTransitionCoverView: UIView?
+  private var fragmentTransitionFallbackWorkItem: DispatchWorkItem?
+  private var fragmentTransitionGeneration = 0
   private let messenger: FlutterBinaryMessenger
   private let viewId: Int64
   private let flutterApi: TunnBrowserFlutterApi
@@ -290,7 +369,74 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   /// Crash-loop guard for WebContent process-termination recovery.
   var terminationReloadGuard = BrowserTerminationReloadGuard()
 
-  func view() -> UIView { webView }
+  var hasPendingFragmentTransitionFallback: Bool {
+    fragmentTransitionFallbackWorkItem != nil
+  }
+
+  func view() -> UIView { containerView }
+
+  /// Covers `webView` with an opaque sibling `UIView` inside `containerView`
+  /// (leaving `webView.alpha = 1` and `webView.isHidden = false` so WebKit
+  /// keeps `requestAnimationFrame` running at full speed) and arms a short
+  /// fallback reveal timer.
+  private func installFragmentTransitionCover(color: BrowserArgbColor) {
+    dismissFragmentTransitionCover()
+    fragmentTransitionGeneration += 1
+    let generation = fragmentTransitionGeneration
+
+    let cover = UIView(frame: containerView.bounds)
+    cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    cover.backgroundColor = color.uiColor
+    cover.isOpaque = color.alpha == 0xFF
+    cover.isUserInteractionEnabled = true
+    containerView.addSubview(cover)
+    fragmentTransitionCoverView = cover
+
+    let fallback = DispatchWorkItem { [weak self] in
+      self?.dismissFragmentTransitionCoverIfCurrent(generation: generation)
+    }
+    fragmentTransitionFallbackWorkItem = fallback
+    DispatchQueue.main.asyncAfter(
+      deadline: .now() + .milliseconds(Self.fragmentTransitionFallbackTimeoutMs),
+      execute: fallback
+    )
+  }
+
+  private func scheduleFragmentTransitionReveal(
+    previousHash: String,
+    expectedHash: String
+  ) {
+    let generation = fragmentTransitionGeneration
+    webView.callAsyncJavaScript(
+      Self.fragmentTransitionRevealScript,
+      arguments: [
+        "previousHash": previousHash,
+        "expectedHash": expectedHash,
+      ],
+      in: nil,
+      in: .page
+    ) { [weak self] result in
+      guard case .success = result else { return }
+      DispatchQueue.main.async {
+        self?.dismissFragmentTransitionCoverIfCurrent(generation: generation)
+      }
+    }
+  }
+
+  private func dismissFragmentTransitionCoverIfCurrent(generation: Int) {
+    guard fragmentTransitionGeneration == generation else {
+      return
+    }
+    dismissFragmentTransitionCover()
+  }
+
+  func dismissFragmentTransitionCover() {
+    fragmentTransitionGeneration += 1
+    fragmentTransitionFallbackWorkItem?.cancel()
+    fragmentTransitionFallbackWorkItem = nil
+    fragmentTransitionCoverView?.removeFromSuperview()
+    fragmentTransitionCoverView = nil
+  }
 
   /// Marks this platform view as explicitly released so `deinit` performs full
   /// teardown instead of re-parking `webView`.
@@ -311,6 +457,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       return nil
     }
     lifetime.handedOff = true
+    dismissFragmentTransitionCover()
     pendingLoadURL = nil
     pendingInteractionState = nil
     navigationGeneration += 1
