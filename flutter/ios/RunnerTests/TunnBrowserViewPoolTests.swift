@@ -838,7 +838,7 @@ final class TunnBrowserViewPoolTests: XCTestCase {
     XCTAssertFalse(invalidProxyView.hasPendingFragmentTransitionFallback)
   }
 
-  func testPlatformViewFragmentTransitionCoverDismissesOnFallbackTimer() {
+  func testPlatformViewFragmentTransitionCoverDismissesOnFallbackTimer() async throws {
     let messenger = FakePoolTestBinaryMessenger()
     let tabId = "t595-reused-fallback-timer"
     let (pooledWebView, store) = makeWebView()
@@ -867,15 +867,35 @@ final class TunnBrowserViewPoolTests: XCTestCase {
 
     XCTAssertNotNil(coveredView.fragmentTransitionCoverView)
     XCTAssertTrue(coveredView.hasPendingFragmentTransitionFallback)
+    XCTAssertEqual(coveredView.containerView.subviews.last, coveredView.fragmentTransitionCoverView)
 
-    let revealed = expectation(description: "Fallback timer dismisses fragment transition cover")
-    DispatchQueue.main.asyncAfter(
-      deadline: .now() + .milliseconds(TunnBrowserPlatformView.fragmentTransitionFallbackTimeoutMs + 150)
-    ) {
-      if coveredView.fragmentTransitionCoverView == nil && !coveredView.hasPendingFragmentTransitionFallback {
-        revealed.fulfill()
+    // Poll until the fallback timer dismisses the cover instead of checking
+    // once via a single asyncAfter callback (which races libdispatch timer
+    // leeway/coalescing and cold WebKit XPC process launches on loaded CI
+    // simulators).
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(10))
+    while coveredView.fragmentTransitionCoverView != nil
+      || coveredView.hasPendingFragmentTransitionFallback
+    {
+      if clock.now >= deadline {
+        break
       }
+      try await Task.sleep(for: .milliseconds(20))
     }
-    wait(for: [revealed], timeout: 2.0)
+
+    XCTAssertNil(
+      coveredView.fragmentTransitionCoverView,
+      "Fallback timer should dismiss fragment transition cover"
+    )
+    XCTAssertFalse(
+      coveredView.hasPendingFragmentTransitionFallback,
+      "Fallback timer work item should be cleared after dismissal"
+    )
+    XCTAssertEqual(
+      coveredView.containerView.subviews,
+      [pooledWebView],
+      "Cover view should be removed from containerView after dismissal"
+    )
   }
 }
