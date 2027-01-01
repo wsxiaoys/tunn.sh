@@ -21,6 +21,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_p
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_url_sheet.dart';
 import 'package:vt/vt.dart';
 
@@ -231,9 +232,19 @@ void main() {
         );
         expect(
           controller.resolveChatUrl(
+            dark: true,
+            palette: terminalChatPaletteFor(AppPalette.tunn, Brightness.dark),
+            tabCount: 3,
+          ),
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_tunnDarkPaletteQuery&tabs=3',
+        );
+        expect(
+          controller.resolveChatUrl(
             dark: false,
             embed: false,
             palette: terminalChatPaletteFor(AppPalette.tunn, Brightness.light),
+            tabCount: 3,
           ),
           'http://workstation-a.tunn:7318/pane/pane-1?theme=light',
         );
@@ -634,7 +645,7 @@ void main() {
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,
           'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
-          '$_catppuccinDarkPaletteQuery',
+          '$_catppuccinDarkPaletteQuery&tabs=2',
         );
 
         // Tapping header toggle flips Offstage -> visible instantly with 0 remounts.
@@ -774,7 +785,7 @@ void main() {
         expect(tester.getRect(filesFinder), filesRectBefore);
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery reload=0',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery&tabs=2 reload=0',
           ),
           findsOneWidget,
         );
@@ -785,7 +796,7 @@ void main() {
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery reload=1',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery&tabs=2 reload=1',
           ),
           findsOneWidget,
         );
@@ -805,7 +816,7 @@ void main() {
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark$_catppuccinDarkPaletteQuery reload=1',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark$_catppuccinDarkPaletteQuery&tabs=2 reload=1',
           ),
           findsOneWidget,
         );
@@ -888,7 +899,7 @@ void main() {
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,
           'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
-          '$_catppuccinDarkPaletteQuery',
+          '$_catppuccinDarkPaletteQuery&tabs=2',
         );
 
         // Switch to pane-2 while staying in Terminal mode -> updates in-place in Offstage.
@@ -902,7 +913,7 @@ void main() {
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,
           'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark'
-          '$_catppuccinDarkPaletteQuery',
+          '$_catppuccinDarkPaletteQuery&tabs=2',
         );
 
         // Tapping Chat toggle reveals pane-2 immediately with zero widget recreation.
@@ -911,7 +922,7 @@ void main() {
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark$_catppuccinDarkPaletteQuery reload=0',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark$_catppuccinDarkPaletteQuery&tabs=2 reload=0',
           ),
           findsOneWidget,
         );
@@ -1031,7 +1042,7 @@ void main() {
         expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery reload=0',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery&tabs=1 reload=0',
           ),
           findsOneWidget,
         );
@@ -1161,7 +1172,7 @@ void main() {
         await tester.pump();
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery reload=0',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark$_catppuccinDarkPaletteQuery&tabs=1 reload=0',
           ),
           findsOneWidget,
         );
@@ -1179,7 +1190,7 @@ void main() {
         );
         expect(
           find.text(
-            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light$catppuccinLightQuery reload=0',
+            'Mock Chat http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light$catppuccinLightQuery&tabs=1 reload=0',
           ),
           findsOneWidget,
         );
@@ -1248,7 +1259,7 @@ void main() {
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,
           'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
-          '$_tunnDarkPaletteQuery',
+          '$_tunnDarkPaletteQuery&tabs=1',
         );
         expect(
           tester
@@ -1270,7 +1281,7 @@ void main() {
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,
           'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
-          '$_catppuccinDarkPaletteQuery',
+          '$_catppuccinDarkPaletteQuery&tabs=1',
         );
         expect(
           tester
@@ -1299,7 +1310,7 @@ void main() {
           'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light'
           '&bg=${solarizedLight.bg}&panel=${solarizedLight.panel}'
           '&raised=${solarizedLight.raised}&line=${solarizedLight.line}'
-          '&fg=${solarizedLight.fg}&dim=${solarizedLight.dim}',
+          '&fg=${solarizedLight.fg}&dim=${solarizedLight.dim}&tabs=1',
         );
         expect(
           tester
@@ -1511,7 +1522,7 @@ void main() {
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,
           'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
-          '$_catppuccinDarkPaletteQuery',
+          '$_catppuccinDarkPaletteQuery&tabs=1',
         );
         expect(vtView.focusNode?.hasFocus ?? false, isFalse);
         expect(themeController.terminalChatMode, isTrue);
@@ -1613,7 +1624,7 @@ void main() {
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,
           'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
-          '$_catppuccinDarkPaletteQuery',
+          '$_catppuccinDarkPaletteQuery&tabs=2',
         );
         expect(vtView.focusNode?.hasFocus ?? false, isFalse);
         expect(themeController.terminalChatMode, isTrue);
@@ -2180,6 +2191,255 @@ void main() {
           find.byType(TerminalFloatingDock, skipOffstage: false),
           findsNothing,
         );
+      },
+    );
+
+    testWidgets(
+      'updates &tabs=N live in-place when tabs are added/closed, and omits tabs= when !hasMuxer',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final session = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                chat: true,
+                active: true,
+              ),
+              TerminalTab(id: 'pane-2', title: 'codex', chat: true),
+            ],
+          ),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          connectSynchronously: true,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                _StatefulMockWebSurface(request: request),
+          ),
+        );
+
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await tester.pump();
+        expect(_StatefulMockWebSurfaceState.initCount, 1);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_catppuccinDarkPaletteQuery&tabs=2',
+        );
+
+        // Add a 3rd tab -> live in-place hash update to &tabs=3 without remount.
+        session.state = const TermState(
+          muxer: 'hc',
+          chatPort: 7318,
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'claude',
+              chat: true,
+              active: true,
+            ),
+            TerminalTab(id: 'pane-2', title: 'codex', chat: true),
+            TerminalTab(id: 'pane-3', title: 'zsh'),
+          ],
+        );
+        await tester.runAsync(() async {
+          harness.controller.refreshState();
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+        expect(_StatefulMockWebSurfaceState.initCount, 1);
+        expect(_StatefulMockWebSurfaceState.disposeCount, 0);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_catppuccinDarkPaletteQuery&tabs=3',
+        );
+
+        // Close tabs down to 1 -> live in-place hash update to &tabs=1.
+        session.state = const TermState(
+          muxer: 'hc',
+          chatPort: 7318,
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'claude',
+              chat: true,
+              active: true,
+            ),
+          ],
+        );
+        await tester.runAsync(() async {
+          harness.controller.refreshState();
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+        expect(_StatefulMockWebSurfaceState.initCount, 1);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_catppuccinDarkPaletteQuery&tabs=1',
+        );
+
+        // Plain shell (!hasMuxer): tabs= is omitted completely.
+        session.state = const TermState(
+          chatPort: 7318,
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'claude',
+              chat: true,
+              active: true,
+            ),
+          ],
+        );
+        await tester.runAsync(() async {
+          harness.controller.refreshState();
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+        expect(harness.controller.hasMuxer, isFalse);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark'
+          '$_catppuccinDarkPaletteQuery',
+        );
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          isNot(contains('&tabs=')),
+        );
+      },
+    );
+
+    testWidgets(
+      'chat-origin /__tunn_tabs opens TerminalTabSelectorSheet (not TerminalUrlSheet), switches Chat tab cleanly, and ignores spoofed/offstage/plain-shell triggers',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        TerminalAgentWebViewRequest? latestRequest;
+
+        final session = ControllableAuxSession(
+          state: const TermState(
+            cwd: '/home/dev',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+              TerminalTab(
+                id: 'pane-2',
+                title: 'codex',
+                app: 'codex',
+                chat: true,
+              ),
+            ],
+          ),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          connectSynchronously: true,
+          deps: TerminalPageDeps(
+            onOpenBrowserUrl: (url, {bool initialCommentMode = false}) {},
+            agentWebViewBuilder: (context, request) {
+              latestRequest = request;
+              return _StatefulMockWebSurface(request: request);
+            },
+          ),
+        );
+
+        // Offstage (TUI mode): /__tunn_tabs is ignored.
+        latestRequest!.onOpenLink!(
+          'http://workstation-a.tunn:7318/__tunn_tabs',
+        );
+        await pumpTransition(tester);
+        expect(find.byKey(terminalTabSelectorKey), findsNothing);
+        expect(find.byType(TerminalUrlSheet), findsNothing);
+
+        // Toggle into Chat mode.
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+
+        // 1. Exact chat-origin /__tunn_tabs opens TerminalTabSelectorSheet (NOT TerminalUrlSheet).
+        latestRequest!.onOpenLink!(
+          'http://workstation-a.tunn:7318/__tunn_tabs',
+        );
+        await pumpTransition(tester);
+        expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
+        expect(find.byType(TerminalTabSelectorSheet), findsOneWidget);
+        expect(find.byType(TerminalUrlSheet), findsNothing);
+
+        // 2. Selecting pane-2 from TerminalTabSelectorSheet switches Chat WebView in-place.
+        await tester.tap(find.byKey(terminalTabRowKey('pane-2')));
+        await pumpTransition(tester);
+        expect(find.byKey(terminalTabSelectorKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(_StatefulMockWebSurfaceState.initCount, 1);
+        expect(_StatefulMockWebSurfaceState.disposeCount, 0);
+        expect(
+          _StatefulMockWebSurfaceState.observedRequests.last.url,
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-2?theme=dark'
+          '$_catppuccinDarkPaletteQuery&tabs=2',
+        );
+
+        // 3. Spoofed /__tunn_tabs routes to TerminalUrlSheet, never TerminalTabSelectorSheet.
+        latestRequest!.onOpenLink!(
+          'https://workstation-a.tunn:7318/__tunn_tabs',
+        );
+        await pumpTransition(tester);
+        expect(find.byKey(terminalTabSelectorKey), findsNothing);
+        expect(find.byType(TerminalUrlSheet), findsOneWidget);
+        Navigator.of(tester.element(find.byType(TerminalUrlSheet))).pop();
+        await pumpTransition(tester);
+
+        // 4. Plain shell (!hasMuxer): exact /__tunn_tabs is safely ignored.
+        session.state = const TermState(
+          cwd: '/home/dev',
+          chatPort: 7318,
+          tabs: [
+            TerminalTab(
+              id: 'pane-2',
+              title: 'codex',
+              app: 'codex',
+              chat: true,
+              active: true,
+            ),
+          ],
+        );
+        await tester.runAsync(() async {
+          harness.controller.refreshState();
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+        expect(harness.controller.hasMuxer, isFalse);
+
+        latestRequest!.onOpenLink!(
+          'http://workstation-a.tunn:7318/__tunn_tabs',
+        );
+        await pumpTransition(tester);
+        expect(find.byKey(terminalTabSelectorKey), findsNothing);
+        expect(find.byType(TerminalUrlSheet), findsNothing);
       },
     );
   });

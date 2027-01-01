@@ -15,8 +15,103 @@ String _chatFileRedirect(
   return '$scheme://$authority$path?uri=${Uri.encodeQueryComponent(fileUri)}';
 }
 
+String _chatTabsSentinel({
+  String scheme = 'http',
+  String host = 'workstation-a.tunn',
+  int? port = 7318,
+  String path = '/__tunn_tabs',
+  String? userInfo,
+}) {
+  final authority =
+      '${userInfo == null ? '' : '$userInfo@'}$host${port == null ? '' : ':$port'}';
+  return '$scheme://$authority$path';
+}
+
 void main() {
   group('resolveTerminalChatLink', () {
+    group('chat-origin /__tunn_tabs sentinel', () {
+      test(
+        'returns TerminalChatTabsAction for exact chat-origin /__tunn_tabs',
+        () {
+          final action = resolveTerminalChatLink(
+            _chatTabsSentinel(),
+            nodeName: 'workstation-a',
+            chatPort: 7318,
+          );
+          expect(action, const TerminalChatTabsAction());
+          // ignore: prefer_const_constructors
+          expect(action, TerminalChatTabsAction());
+          expect(action.hashCode, const TerminalChatTabsAction().hashCode);
+          expect(action.toString(), 'TerminalChatTabsAction()');
+
+          expect(
+            resolveTerminalChatLink(
+              _chatTabsSentinel(scheme: 'HTTP', host: 'Workstation-A.TUNN'),
+              nodeName: '  Workstation-A  ',
+              chatPort: 7318,
+            ),
+            const TerminalChatTabsAction(),
+          );
+
+          expect(
+            resolveTerminalChatLink(
+              _chatTabsSentinel(port: null),
+              nodeName: 'workstation-a',
+              chatPort: 80,
+            ),
+            const TerminalChatTabsAction(),
+          );
+        },
+      );
+
+      test(
+        'rejects /__tunn_tabs from spoofed/foreign origin, wrong port, https, userInfo, or extra path segments',
+        () {
+          final spoofed = <String>[
+            _chatTabsSentinel(host: 'other-node.tunn'),
+            _chatTabsSentinel(host: 'evil.example'),
+            _chatTabsSentinel(port: 9999),
+            _chatTabsSentinel(port: null),
+            _chatTabsSentinel(scheme: 'https'),
+            _chatTabsSentinel(userInfo: 'user'),
+            _chatTabsSentinel(userInfo: 'user:pass'),
+            _chatTabsSentinel(path: '/__tunn_tabs/'),
+            _chatTabsSentinel(path: '/__tunn_tabs/extra'),
+          ];
+
+          for (final raw in spoofed) {
+            expect(
+              resolveTerminalChatLink(
+                raw,
+                nodeName: 'workstation-a',
+                chatPort: 7318,
+              ),
+              TerminalChatUrlLinkAction(raw),
+              reason:
+                  'Expected non-chat-origin tabs sentinel to route as URL, never TerminalChatTabsAction: $raw',
+            );
+          }
+
+          final candidate = _chatTabsSentinel();
+          for (final badPort in const [0, -1, 65536]) {
+            expect(
+              resolveTerminalChatLink(
+                candidate,
+                nodeName: 'workstation-a',
+                chatPort: badPort,
+              ),
+              TerminalChatUrlLinkAction(candidate),
+              reason: 'chatPort=$badPort must not match /__tunn_tabs',
+            );
+          }
+          expect(
+            resolveTerminalChatLink(candidate, nodeName: '  ', chatPort: 7318),
+            TerminalChatUrlLinkAction(candidate),
+          );
+        },
+      );
+    });
+
     group('chat-origin /__tunn_file redirects', () {
       test('parses POSIX file:// URI with #L10-L20 fragment', () {
         final action = resolveTerminalChatLink(

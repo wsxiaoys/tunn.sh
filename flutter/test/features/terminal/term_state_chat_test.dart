@@ -417,6 +417,69 @@ void main() {
         'http://workstation-a.tunn:7318/pane/pane-1?theme=dark',
       );
     });
+
+    test(
+      'appends &tabs=N inside # fragment only when embed is true and tabCount >= 0',
+      () {
+        const palette = TerminalChatPalette(
+          bg: '161616',
+          panel: '1c1c1c',
+          raised: '232323',
+          line: '2c2c2c',
+          fg: 'e4e4e4',
+          dim: '8a8a8a',
+        );
+
+        expect(
+          liveState.resolveChatUrl(
+            nodeName: 'workstation-a',
+            tab: chatTab,
+            dark: true,
+            tabCount: 3,
+          ),
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark&tabs=3',
+        );
+        expect(
+          liveState.resolveChatUrl(
+            nodeName: 'workstation-a',
+            tab: chatTab,
+            dark: false,
+            palette: palette,
+            tabCount: 3,
+          ),
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=light'
+          '&bg=161616&panel=1c1c1c&raised=232323&line=2c2c2c&fg=e4e4e4&dim=8a8a8a&tabs=3',
+        );
+        expect(
+          liveState.resolveChatUrl(
+            nodeName: 'workstation-a',
+            tab: chatTab,
+            dark: true,
+            tabCount: 0,
+          ),
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark&tabs=0',
+        );
+        expect(
+          liveState.resolveChatUrl(
+            nodeName: 'workstation-a',
+            tab: chatTab,
+            dark: true,
+            tabCount: -1,
+          ),
+          'http://workstation-a.tunn:7318/?embed=1#/pane/pane-1?theme=dark',
+        );
+        expect(
+          liveState.resolveChatUrl(
+            nodeName: 'workstation-a',
+            tab: chatTab,
+            dark: true,
+            embed: false,
+            tabCount: 3,
+          ),
+          'http://workstation-a.tunn:7318/pane/pane-1?theme=dark',
+        );
+      },
+    );
   });
 
   group('TerminalChatPalette', () {

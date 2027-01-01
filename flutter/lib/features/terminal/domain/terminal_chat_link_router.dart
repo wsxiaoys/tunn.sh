@@ -6,6 +6,21 @@ sealed class TerminalChatLinkAction {
   const TerminalChatLinkAction();
 }
 
+/// A validated chat-origin `/__tunn_tabs` sentinel link requesting the native
+/// `TerminalTabSelector` bottom sheet.
+final class TerminalChatTabsAction extends TerminalChatLinkAction {
+  const TerminalChatTabsAction();
+
+  @override
+  bool operator ==(Object other) => other is TerminalChatTabsAction;
+
+  @override
+  int get hashCode => runtimeType.hashCode;
+
+  @override
+  String toString() => 'TerminalChatTabsAction()';
+}
+
 /// A validated chat-origin `/__tunn_file?uri=file://...` file link target to
 /// route through `handleTerminalFilePathTap`.
 final class TerminalChatFileLinkAction extends TerminalChatLinkAction {
@@ -45,6 +60,9 @@ final class TerminalChatUrlLinkAction extends TerminalChatLinkAction {
 /// Classifies a tapped link [rawUrl] emitted from the embedded `tunn-sh-chat`
 /// WebView for a node named [nodeName] serving chat on [chatPort].
 ///
+/// - Chat-origin `/__tunn_tabs` sentinels (exact `http`, host
+///   `<nodeName>.tunn`, port `chatPort`, path `/__tunn_tabs`, empty userInfo)
+///   return [TerminalChatTabsAction].
 /// - Chat-origin `/__tunn_file?uri=...` redirects (exact `http`, host
 ///   `<nodeName>.tunn`, port `chatPort`, path `/__tunn_file`, empty userInfo)
 ///   validate the inner `file://` URI and parse it via [parseOsc8FileUri] into
@@ -73,17 +91,20 @@ TerminalChatLinkAction? resolveTerminalChatLink(
   }
 
   final normalizedNode = nodeName.trim().toLowerCase();
-  final isChatOriginFileSentinel =
+  final isChatOrigin =
       chatPort > 0 &&
       chatPort <= 65535 &&
       normalizedNode.isNotEmpty &&
       scheme == 'http' &&
       uri.userInfo.isEmpty &&
       uri.host.toLowerCase() == '$normalizedNode.tunn' &&
-      uri.port == chatPort &&
-      uri.path == '/__tunn_file';
+      uri.port == chatPort;
 
-  if (isChatOriginFileSentinel) {
+  if (isChatOrigin && uri.path == '/__tunn_tabs') {
+    return const TerminalChatTabsAction();
+  }
+
+  if (isChatOrigin && uri.path == '/__tunn_file') {
     final String? rawFileUri;
     try {
       rawFileUri = uri.queryParameters['uri']?.trim();

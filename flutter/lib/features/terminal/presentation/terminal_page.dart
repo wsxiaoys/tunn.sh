@@ -643,6 +643,7 @@ class _TerminalPageState extends State<TerminalPage>
     required bool dark,
     bool embed = true,
     TerminalChatPalette? palette,
+    int? tabCount,
   }) {
     return TermState(chatPort: slot.chatPort).resolveChatUrl(
       nodeName: slot.nodeName,
@@ -650,6 +651,7 @@ class _TerminalPageState extends State<TerminalPage>
       dark: dark,
       embed: embed,
       palette: palette,
+      tabCount: tabCount,
     );
   }
 
@@ -884,6 +886,12 @@ class _TerminalPageState extends State<TerminalPage>
       chatPort: slot.chatPort,
     );
     switch (action) {
+      case TerminalChatTabsAction():
+        if (!activeSession.hasMuxer) {
+          return;
+        }
+        _dismissKeyboard();
+        unawaited(_openTabSelector(activeSession));
       case TerminalChatFileLinkAction(:final target):
         unawaited(_handleTerminalFilePathTap(activeSession, target));
       case TerminalChatUrlLinkAction(:final url):
@@ -1129,6 +1137,12 @@ class _TerminalPageState extends State<TerminalPage>
                         palette: chatPalette,
                       );
                 final slot = _mountedAgentWebSlot;
+                final slotTabCount =
+                    slot != null &&
+                        activeSession.host.id == slot.nodeId &&
+                        activeSession.hasMuxer
+                    ? activeSession.tabs.length
+                    : null;
                 final slotEmbedUrl = slot == null
                     ? null
                     : _resolveSlotChatUrl(
@@ -1136,6 +1150,7 @@ class _TerminalPageState extends State<TerminalPage>
                         dark: dark,
                         embed: true,
                         palette: chatPalette,
+                        tabCount: slotTabCount,
                       );
                 final showAgentWeb = _agentWebActive && slotEmbedUrl != null;
                 final keepAgentWebMounted =
