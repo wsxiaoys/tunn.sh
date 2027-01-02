@@ -98,7 +98,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runDown(args[1:], stderr)
 	case "expose":
 		return runExpose(args[1:], stdout, stderr)
-	case "ext":
+	case "extension":
 		return runExt(args[1:], stdout, stderr)
 	case "upgrade":
 		return runUpgrade(args[1:], stdout, stderr)
@@ -125,7 +125,7 @@ const (
 	usageInstall    = "tunn install [--relay <host[:port]>]"
 	usageDial       = "tunn dial [--relay <host[:port]>] <target> [port]"
 	usageStatus     = "tunn status [--json]"
-	usageLogs       = "tunn logs [-f] [-n N] [--node|--device|--expose|--ext <name>]"
+	usageLogs       = "tunn logs [-f] [-n N] [--node|--device|--expose|--extension <name>]"
 	usageDisconnect = "tunn disconnect"
 	usageNetcheck   = "tunn netcheck [--relay <host[:port]>] [--json]"
 	usagePing       = "tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>"

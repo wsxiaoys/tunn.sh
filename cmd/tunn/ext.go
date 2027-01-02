@@ -31,14 +31,14 @@ import (
 )
 
 const (
-	usageExt        = "tunn ext <install|upgrade|list|enable|disable|remove|run> [args...]"
-	usageExtInstall = "tunn ext install [--relay <host[:port]>] <name>[@version]"
-	usageExtUpgrade = "tunn ext upgrade [--relay <host[:port]>] [<name>[@version]]"
-	usageExtList    = "tunn ext list [--json]"
-	usageExtEnable  = "tunn ext enable <name>"
-	usageExtDisable = "tunn ext disable <name>"
-	usageExtRemove  = "tunn ext remove <name>"
-	usageExtRun     = "tunn ext run <name> [args...]"
+	usageExt        = "tunn extension <install|upgrade|list|enable|disable|remove|run> [args...]"
+	usageExtInstall = "tunn extension install [--relay <host[:port]>] <name>[@version]"
+	usageExtUpgrade = "tunn extension upgrade [--relay <host[:port]>] [<name>[@version]]"
+	usageExtList    = "tunn extension list [--json]"
+	usageExtEnable  = "tunn extension enable <name>"
+	usageExtDisable = "tunn extension disable <name>"
+	usageExtRemove  = "tunn extension remove <name>"
+	usageExtRun     = "tunn extension run <name> [args...]"
 	usageUpgrade    = "tunn upgrade [--relay <host[:port]>] [version]"
 
 	defaultOfficialReleaseBaseURL = "https://github.com/wsxiaoys/tunn.sh/releases/download/prod"
@@ -122,7 +122,7 @@ func currentPlatform() string {
 	return goos + "/" + runtime.GOARCH
 }
 
-// runExt dispatches `tunn ext <subcommand> ...`.
+// runExt dispatches `tunn extension <subcommand> ...`.
 func runExt(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		extUsageTo(stderr)
@@ -147,7 +147,7 @@ func runExt(args []string, stdout, stderr io.Writer) int {
 	case "run":
 		return runExtRun(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "tunn.sh: ext: unknown subcommand %q\n", args[0])
+		fmt.Fprintf(stderr, "tunn.sh: extension: unknown subcommand %q\n", args[0])
 		extUsageTo(stderr)
 		return exitUsage
 	}
@@ -312,27 +312,27 @@ func resolveExtArtifact(ctx context.Context, relay, name, version, platform stri
 		if version != "" {
 			baseURL = releaseBaseWithVersion(baseURL, version)
 		}
-		manifestURL, err := selfupdate.ExtManifestURLForBase(baseURL)
+		manifestURL, err := selfupdate.ManifestURLForBase(baseURL)
 		if err != nil {
 			return resolvedExtArtifact{}, err
 		}
-		m, mErr := selfupdate.FetchExtManifest(ctx, manifestURL, appDeps.ExtHTTPClient, nil)
+		m, mErr := selfupdate.FetchManifest(ctx, manifestURL, appDeps.ExtHTTPClient, nil)
 		if mErr == nil {
 			if plats, ok := m.Extensions[name]; ok {
-				if art, ok := plats[platform]; ok && art.SHA256 != "" && art.Filename != "" {
-					if version != "" && art.Version != "" && art.Version != version {
-						return resolvedExtArtifact{}, fmt.Errorf("extension %q version %q not found in manifest (found %q)", name, version, art.Version)
+				if sum, ok := plats[platform]; ok && sum != "" {
+					fn, ok := selfupdate.ExtArtifactFilename(name, platform)
+					if !ok {
+						return resolvedExtArtifact{}, fmt.Errorf("unsupported extension %q platform %s", name, platform)
 					}
 					return resolvedExtArtifact{
-						URL:     baseURL + "/" + art.Filename,
-						WantSHA: art.SHA256,
-						Version: art.Version,
+						URL:     baseURL + "/" + fn,
+						WantSHA: sum,
 					}, nil
 				}
 			}
 			return resolvedExtArtifact{}, fmt.Errorf("extension %q is not available for %s in %s", name, platform, manifestURL)
 		}
-		// Fallback to sync-provided extension entry if manifest-ext.json wasn't
+		// Fallback to sync-provided extension entry if manifest.json wasn't
 		// published yet (e.g. custom mirror without manifest verification).
 		if version == "" {
 			if ref, ok := syncInfo.Extensions[name]; ok && ref.DownloadURL != "" && ref.Build != "" {
@@ -343,7 +343,7 @@ func resolveExtArtifact(ctx context.Context, relay, name, version, platform stri
 				}, nil
 			}
 		}
-		return resolvedExtArtifact{}, fmt.Errorf("fetch extension manifest %s: %w", manifestURL, mErr)
+		return resolvedExtArtifact{}, fmt.Errorf("fetch manifest %s: %w", manifestURL, mErr)
 	}
 
 	// SSH download fallback (self-hosted / e2e relays with DownloadBaseURL == "").
@@ -461,7 +461,7 @@ func defaultRunExtSetupShell(ctx context.Context, binPath, shellVal string, envv
 }
 
 func runExtInstall(args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ext install", usageExtInstall, stderr)
+	fs := newFlagSet("extension install", usageExtInstall, stderr)
 	relayFlag := fs.String("relay", "", "tunn.sh relay address (defaults to saved relay or tunn.sh)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
@@ -472,7 +472,7 @@ func runExtInstall(args []string, stdout, stderr io.Writer) int {
 	}
 	name, version, err := parseExtSpec(fs.Arg(0))
 	if err != nil {
-		fmt.Fprintln(stderr, "tunn.sh: ext install:", err)
+		fmt.Fprintln(stderr, "tunn.sh: extension install:", err)
 		return exitUsage
 	}
 	relaySet := false
@@ -507,7 +507,7 @@ func runExtInstall(args []string, stdout, stderr io.Writer) int {
 		if stoppedBeforeReplace && daemonLive {
 			_ = dc.extStart(context.Background(), name)
 		}
-		fmt.Fprintf(stderr, "tunn.sh: ext install %s: %v\n", name, err)
+		fmt.Fprintf(stderr, "tunn.sh: extension install %s: %v\n", name, err)
 		return exitErr
 	}
 
@@ -521,7 +521,7 @@ func runExtInstall(args []string, stdout, stderr io.Writer) int {
 		if stoppedBeforeReplace && daemonLive {
 			_ = dc.extStart(context.Background(), name)
 		}
-		fmt.Fprintf(stderr, "tunn.sh: ext install %s: save prefs: %v\n", name, err)
+		fmt.Fprintf(stderr, "tunn.sh: extension install %s: save prefs: %v\n", name, err)
 		return exitErr
 	}
 
@@ -542,14 +542,14 @@ func runExtInstall(args []string, stdout, stderr io.Writer) int {
 			if stoppedBeforeReplace && daemonLive {
 				_ = dc.extStart(context.Background(), name)
 			}
-			fmt.Fprintf(stderr, "tunn.sh: ext install %s: setup: %v\n", name, err)
+			fmt.Fprintf(stderr, "tunn.sh: extension install %s: setup: %v\n", name, err)
 			return exitErr
 		}
 	}
 
 	if daemonLive {
 		if err := dc.extStart(ctx, name); err != nil && !isDaemonConflict(err) {
-			fmt.Fprintf(stderr, "tunn.sh: ext install %s: start in daemon: %v\n", name, err)
+			fmt.Fprintf(stderr, "tunn.sh: extension install %s: start in daemon: %v\n", name, err)
 			return exitErr
 		}
 	}
@@ -567,7 +567,7 @@ func runExtInstall(args []string, stdout, stderr io.Writer) int {
 }
 
 func runExtUpgrade(args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ext upgrade", usageExtUpgrade, stderr)
+	fs := newFlagSet("extension upgrade", usageExtUpgrade, stderr)
 	relayFlag := fs.String("relay", "", "tunn.sh relay address (defaults to saved relay or tunn.sh)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
@@ -585,7 +585,7 @@ func runExtUpgrade(args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() == 1 {
 		name, ver, err := parseExtSpec(fs.Arg(0))
 		if err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: ext upgrade:", err)
+			fmt.Fprintln(stderr, "tunn.sh: extension upgrade:", err)
 			return exitUsage
 		}
 		targets = []target{{name: name, version: ver}}
@@ -635,7 +635,7 @@ func runExtUpgrade(args []string, stdout, stderr io.Writer) int {
 			if stoppedBeforeReplace && daemonLive && p.Node.Ext[tgt.name].Enabled {
 				_ = dc.extStart(context.Background(), tgt.name)
 			}
-			fmt.Fprintf(stderr, "tunn.sh: ext upgrade %s: %v\n", tgt.name, err)
+			fmt.Fprintf(stderr, "tunn.sh: extension upgrade %s: %v\n", tgt.name, err)
 			failed = true
 			continue
 		}
@@ -645,7 +645,7 @@ func runExtUpgrade(args []string, stdout, stderr io.Writer) int {
 		}
 		if daemonLive && p.Node.Ext[tgt.name].Enabled {
 			if err := dc.extStart(ctx, tgt.name); err != nil && !isDaemonConflict(err) {
-				fmt.Fprintf(stderr, "tunn.sh: ext upgrade %s: restart in daemon: %v\n", tgt.name, err)
+				fmt.Fprintf(stderr, "tunn.sh: extension upgrade %s: restart in daemon: %v\n", tgt.name, err)
 				failed = true
 				continue
 			}
@@ -708,7 +708,7 @@ func parseInstalledExtBinary(filename, goos string) (string, bool) {
 }
 
 func runExtList(args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ext list", usageExtList, stderr)
+	fs := newFlagSet("extension list", usageExtList, stderr)
 	asJSON := fs.Bool("json", false, "output JSON")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
@@ -771,7 +771,7 @@ func runExtList(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if len(items) == 0 {
-		fmt.Fprintln(stdout, "no extensions installed or enabled (install with: tunn ext install <name>)")
+		fmt.Fprintln(stdout, "no extensions installed or enabled (install with: tunn extension install <name>)")
 		return 0
 	}
 
@@ -801,7 +801,7 @@ func runExtList(args []string, stdout, stderr io.Writer) int {
 }
 
 func runExtEnable(args []string, stderr io.Writer) int {
-	fs := newFlagSet("ext enable", usageExtEnable, stderr)
+	fs := newFlagSet("extension enable", usageExtEnable, stderr)
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
@@ -811,11 +811,11 @@ func runExtEnable(args []string, stderr io.Writer) int {
 	}
 	name := strings.TrimSpace(fs.Arg(0))
 	if !ext.ValidName(name) {
-		fmt.Fprintf(stderr, "tunn.sh: ext enable: invalid extension name %q\n", name)
+		fmt.Fprintf(stderr, "tunn.sh: extension enable: invalid extension name %q\n", name)
 		return exitUsage
 	}
 	if !extBinaryExists(env.CacheDir(), name) {
-		fmt.Fprintf(stderr, "tunn.sh: ext enable: extension %q is not installed (run `tunn ext install %s`)\n", name, name)
+		fmt.Fprintf(stderr, "tunn.sh: extension enable: extension %q is not installed (run `tunn extension install %s`)\n", name, name)
 		return exitErr
 	}
 	if _, err := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
@@ -825,13 +825,13 @@ func runExtEnable(args []string, stderr io.Writer) int {
 		p.Node.Ext[name] = prefs.ExtPrefs{Enabled: true}
 		return nil
 	}); err != nil {
-		fmt.Fprintf(stderr, "tunn.sh: ext enable %s: %v\n", name, err)
+		fmt.Fprintf(stderr, "tunn.sh: extension enable %s: %v\n", name, err)
 		return exitErr
 	}
 	dc := newDaemonClient(daemonSockPath())
 	if dc.probe() {
 		if err := dc.extStart(context.Background(), name); err != nil && !isDaemonConflict(err) {
-			fmt.Fprintf(stderr, "tunn.sh: ext enable %s: start in daemon: %v\n", name, err)
+			fmt.Fprintf(stderr, "tunn.sh: extension enable %s: start in daemon: %v\n", name, err)
 			return exitErr
 		}
 	}
@@ -840,7 +840,7 @@ func runExtEnable(args []string, stderr io.Writer) int {
 }
 
 func runExtDisable(args []string, stderr io.Writer) int {
-	fs := newFlagSet("ext disable", usageExtDisable, stderr)
+	fs := newFlagSet("extension disable", usageExtDisable, stderr)
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
@@ -850,7 +850,7 @@ func runExtDisable(args []string, stderr io.Writer) int {
 	}
 	name := strings.TrimSpace(fs.Arg(0))
 	if !ext.ValidName(name) {
-		fmt.Fprintf(stderr, "tunn.sh: ext disable: invalid extension name %q\n", name)
+		fmt.Fprintf(stderr, "tunn.sh: extension disable: invalid extension name %q\n", name)
 		return exitUsage
 	}
 	if _, err := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
@@ -862,13 +862,13 @@ func runExtDisable(args []string, stderr io.Writer) int {
 		}
 		return nil
 	}); err != nil {
-		fmt.Fprintf(stderr, "tunn.sh: ext disable %s: %v\n", name, err)
+		fmt.Fprintf(stderr, "tunn.sh: extension disable %s: %v\n", name, err)
 		return exitErr
 	}
 	dc := newDaemonClient(daemonSockPath())
 	if dc.probe() {
 		if err := dc.extStop(context.Background(), name); err != nil && !isDaemonConflict(err) {
-			fmt.Fprintf(stderr, "tunn.sh: ext disable %s: stop in daemon: %v\n", name, err)
+			fmt.Fprintf(stderr, "tunn.sh: extension disable %s: stop in daemon: %v\n", name, err)
 			return exitErr
 		}
 	}
@@ -877,7 +877,7 @@ func runExtDisable(args []string, stderr io.Writer) int {
 }
 
 func runExtRemove(args []string, stderr io.Writer) int {
-	fs := newFlagSet("ext remove", usageExtRemove, stderr)
+	fs := newFlagSet("extension remove", usageExtRemove, stderr)
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
@@ -887,7 +887,7 @@ func runExtRemove(args []string, stderr io.Writer) int {
 	}
 	name := strings.TrimSpace(fs.Arg(0))
 	if !ext.ValidName(name) {
-		fmt.Fprintf(stderr, "tunn.sh: ext remove: invalid extension name %q\n", name)
+		fmt.Fprintf(stderr, "tunn.sh: extension remove: invalid extension name %q\n", name)
 		return exitUsage
 	}
 	if _, err := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
@@ -899,21 +899,21 @@ func runExtRemove(args []string, stderr io.Writer) int {
 		}
 		return nil
 	}); err != nil {
-		fmt.Fprintf(stderr, "tunn.sh: ext remove %s: %v\n", name, err)
+		fmt.Fprintf(stderr, "tunn.sh: extension remove %s: %v\n", name, err)
 		return exitErr
 	}
 	// Stop running extension child BEFORE deleting binary (mandatory on Windows).
 	dc := newDaemonClient(daemonSockPath())
 	if dc.probe() {
 		if err := dc.extStop(context.Background(), name); err != nil && !isDaemonConflict(err) {
-			fmt.Fprintf(stderr, "tunn.sh: ext remove %s: stop in daemon: %v\n", name, err)
+			fmt.Fprintf(stderr, "tunn.sh: extension remove %s: stop in daemon: %v\n", name, err)
 			return exitErr
 		}
 	}
 	cacheDir := env.CacheDir()
 	binPath := extBinaryPath(cacheDir, name)
 	if err := os.Remove(binPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintf(stderr, "tunn.sh: ext remove %s: %v\n", name, err)
+		fmt.Fprintf(stderr, "tunn.sh: extension remove %s: %v\n", name, err)
 		return exitErr
 	}
 	selfupdate.CleanupStaleExtBackups(cacheDir, name)
@@ -932,12 +932,12 @@ func runExtRun(args []string, stdout, stderr io.Writer) int {
 	}
 	name := strings.TrimSpace(args[0])
 	if !ext.ValidName(name) {
-		fmt.Fprintf(stderr, "tunn.sh: ext run: invalid extension name %q\n", name)
+		fmt.Fprintf(stderr, "tunn.sh: extension run: invalid extension name %q\n", name)
 		return exitUsage
 	}
 	binPath := extBinaryPath(env.CacheDir(), name)
 	if !extBinaryExists(env.CacheDir(), name) {
-		fmt.Fprintf(stderr, "tunn.sh: ext run: extension %q is not installed (run `tunn ext install %s`)\n", name, name)
+		fmt.Fprintf(stderr, "tunn.sh: extension run: extension %q is not installed (run `tunn extension install %s`)\n", name, name)
 		return exitErr
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -952,7 +952,7 @@ func runExtRun(args []string, stdout, stderr io.Writer) int {
 		if errors.As(err, &exitE) {
 			return exitE.ExitCode()
 		}
-		fmt.Fprintf(stderr, "tunn.sh: ext run %s: %v\n", name, err)
+		fmt.Fprintf(stderr, "tunn.sh: extension run %s: %v\n", name, err)
 		return exitErr
 	}
 	return 0

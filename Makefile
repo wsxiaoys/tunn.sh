@@ -99,7 +99,6 @@ dist: webui
 	for pid in $$pids; do wait "$$pid" || rc=1; done; \
 	exit $$rc
 	$(GO) run ./internal/selfupdate/cmd/signmanifest --unsigned --dir $(DIST) --out $(DIST)/manifest.json
-	$(GO) run ./internal/selfupdate/cmd/signmanifest --ext --unsigned --dir $(DIST) --out $(DIST)/manifest-ext.json
 	@ls -lh $(DIST)
 
 ## sign-clients: Developer ID-sign the macOS client in dist/ (no-op without CODESIGN_P12; run before generating or signing dist/manifest.json)

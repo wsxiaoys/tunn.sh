@@ -532,9 +532,9 @@ content:
      `AllowedURLPrefix` or `ReleasePubKeys` is non-empty, `selfupdate.Download`
      also refuses empty-URL `ssh download` fallbacks.
   2. **Post-quantum release manifest signature (`ReleasePubKeys`):** Every
-     official release publishes a sibling `manifest.json` (`v: 1`, `release_ts`,
-     per-platform SHA-256 map, and base64-encoded SSH signature over the
-     deterministic `tunn-release-v1` canonical payload) signed in CI by an
+     official release publishes a sibling `manifest.json` (`v: 2`, `release_ts`,
+     per-platform client and extension SHA-256 maps, and base64-encoded SSH signature over the
+     deterministic `tunn-release-v2` canonical payload) signed in CI by an
      offline-backed composite post-quantum **`ssh-mldsa44-ed25519`** key (hybrid
      ML-DSA-44 + Ed25519) whose private key is never deployed to relay edges.
      Clients embed both the active CI primary public key and an offline

@@ -72,24 +72,32 @@ func setupSignedExtReleaseServer(
 		}
 		tag, file := parts[1], parts[2]
 		switch file {
-		case selfupdate.ExtManifestFilename:
-			body, ok := extPayloads[tag]
-			if !ok {
+		case selfupdate.ManifestFilename:
+			extBody, hasExt := extPayloads[tag]
+			coreBody, hasCore := corePayloads[tag]
+			if !hasExt && !hasCore {
 				http.NotFound(w, r)
 				return
 			}
-			m, err := selfupdate.SignExtManifest(selfupdate.ExtManifest{
-				V:         selfupdate.ExtManifestVersion,
-				ReleaseTS: 1767150000,
-				Extensions: map[string]map[string]selfupdate.ExtArtifact{
-					extName: {
-						platform: {
-							SHA256:   sha256HexBytes(body),
-							Filename: extAsset,
-						},
-					},
+			clientSHA := strings.Repeat("0", 64)
+			if hasCore {
+				clientSHA = sha256HexBytes(coreBody)
+			}
+			manifest := selfupdate.Manifest{
+				V:         selfupdate.ManifestVersion,
+				ReleaseTS: 1767350000,
+				Clients: map[string]string{
+					platform: clientSHA,
 				},
-			}, signer)
+			}
+			if hasExt {
+				manifest.Extensions = map[string]map[string]string{
+					extName: {
+						platform: sha256HexBytes(extBody),
+					},
+				}
+			}
+			m, err := selfupdate.SignManifest(manifest, signer)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
@@ -102,24 +110,6 @@ func setupSignedExtReleaseServer(
 				return
 			}
 			_, _ = w.Write(body)
-		case selfupdate.ManifestFilename:
-			body, ok := corePayloads[tag]
-			if !ok {
-				http.NotFound(w, r)
-				return
-			}
-			m, err := selfupdate.SignManifest(selfupdate.Manifest{
-				V:         selfupdate.ManifestVersion,
-				ReleaseTS: 1767150000,
-				Clients: map[string]string{
-					platform: sha256HexBytes(body),
-				},
-			}, signer)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			_ = json.NewEncoder(w).Encode(m)
 		case coreAsset:
 			body, ok := corePayloads[tag]
 			if !ok {
@@ -235,9 +225,9 @@ func TestExtCLIInstallUpgradeListEnableDisableRemoveRun(t *testing.T) {
 		t.Fatal("daemon did not become ready")
 	}
 
-	// 1. `tunn ext install widget` downloads, verifies, preflights, enables, runs setup, and starts in daemon.
+	// 1. `tunn extension install widget` downloads, verifies, preflights, enables, runs setup, and starts in daemon.
 	var out, errb strings.Builder
-	if code := run([]string{"ext", "install", "widget"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "install", "widget"}, &out, &errb); code != 0 {
 		t.Fatalf("ext install widget = %d, stdout=%q stderr=%q", code, out.String(), errb.String())
 	}
 	if setupInteractiveCalled.Load() != 1 {
@@ -253,17 +243,17 @@ func TestExtCLIInstallUpgradeListEnableDisableRemoveRun(t *testing.T) {
 		return len(startEvents) == 1
 	})
 
-	// 2. `tunn ext run widget echo hi` executes `$TUNN_CACHE/tunn-widget` with args and TUNN_STATE.
+	// 2. `tunn extension run widget echo hi` executes `$TUNN_CACHE/tunn-widget` with args and TUNN_STATE.
 	out.Reset()
 	errb.Reset()
-	if code := run([]string{"ext", "run", "widget", "echo", "hi"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "run", "widget", "echo", "hi"}, &out, &errb); code != 0 {
 		t.Fatalf("ext run widget = %d, stderr=%q", code, errb.String())
 	}
 	if want := "v1:hi:" + env.StateDir(); strings.TrimSpace(out.String()) != want {
 		t.Errorf("ext run output = %q, want %q", strings.TrimSpace(out.String()), want)
 	}
 
-	// 3. `tunn ext list --json` reports installed + enabled + live registration when connected.
+	// 3. `tunn extension list --json` reports installed + enabled + live registration when connected.
 	regReady := make(chan struct{}, 1)
 	extClient := ext.NewClient(ext.ClientConfig{
 		Name:        "widget",
@@ -282,7 +272,7 @@ func TestExtCLIInstallUpgradeListEnableDisableRemoveRun(t *testing.T) {
 
 	out.Reset()
 	errb.Reset()
-	if code := run([]string{"ext", "list", "--json"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "list", "--json"}, &out, &errb); code != 0 {
 		t.Fatalf("ext list --json = %d, stderr=%q", code, errb.String())
 	}
 	var entries []extListEntry
@@ -294,10 +284,10 @@ func TestExtCLIInstallUpgradeListEnableDisableRemoveRun(t *testing.T) {
 	}
 	regCancel()
 
-	// 4. `tunn ext upgrade widget@v0.2.0` stops old child BEFORE replace and restarts ONLY widget.
+	// 4. `tunn extension upgrade widget@v0.2.0` stops old child BEFORE replace and restarts ONLY widget.
 	out.Reset()
 	errb.Reset()
-	if code := run([]string{"ext", "upgrade", "widget@v0.2.0"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "upgrade", "widget@v0.2.0"}, &out, &errb); code != 0 {
 		t.Fatalf("ext upgrade widget@v0.2.0 = %d, stdout=%q stderr=%q", code, out.String(), errb.String())
 	}
 	waitUntil(t, 2*time.Second, "widget stopped and restarted on upgrade", func() bool {
@@ -307,16 +297,16 @@ func TestExtCLIInstallUpgradeListEnableDisableRemoveRun(t *testing.T) {
 	})
 	out.Reset()
 	errb.Reset()
-	if code := run([]string{"ext", "run", "widget", "echo", "ok"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "run", "widget", "echo", "ok"}, &out, &errb); code != 0 {
 		t.Fatalf("ext run after upgrade = %d, stderr=%q", code, errb.String())
 	}
 	if strings.TrimSpace(out.String()) != "v2:ok" {
 		t.Errorf("upgraded ext run = %q, want v2:ok", strings.TrimSpace(out.String()))
 	}
 
-	// 5. `tunn ext disable widget` clears prefs and stops child in daemon.
+	// 5. `tunn extension disable widget` clears prefs and stops child in daemon.
 	errb.Reset()
-	if code := run([]string{"ext", "disable", "widget"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "disable", "widget"}, &out, &errb); code != 0 {
 		t.Fatalf("ext disable widget = %d, stderr=%q", code, errb.String())
 	}
 	loaded, _ = prefs.Load(env.DataDir())
@@ -329,9 +319,9 @@ func TestExtCLIInstallUpgradeListEnableDisableRemoveRun(t *testing.T) {
 		return len(stopEvents) >= 2
 	})
 
-	// 6. `tunn ext enable widget` re-enables and starts child in daemon.
+	// 6. `tunn extension enable widget` re-enables and starts child in daemon.
 	errb.Reset()
-	if code := run([]string{"ext", "enable", "widget"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "enable", "widget"}, &out, &errb); code != 0 {
 		t.Fatalf("ext enable widget = %d, stderr=%q", code, errb.String())
 	}
 	waitUntil(t, 2*time.Second, "widget restarted on enable", func() bool {
@@ -340,9 +330,9 @@ func TestExtCLIInstallUpgradeListEnableDisableRemoveRun(t *testing.T) {
 		return len(startEvents) >= 3
 	})
 
-	// 7. `tunn ext remove widget` stops child and deletes binary from $TUNN_CACHE.
+	// 7. `tunn extension remove widget` stops child and deletes binary from $TUNN_CACHE.
 	errb.Reset()
-	if code := run([]string{"ext", "remove", "widget"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "remove", "widget"}, &out, &errb); code != 0 {
 		t.Fatalf("ext remove widget = %d, stderr=%q", code, errb.String())
 	}
 	if extBinaryExists(env.CacheDir(), "widget") {
@@ -374,13 +364,21 @@ func TestLogsExtFilterLiveAndOffline(t *testing.T) {
 	_, stateDir := statusEnv(t)
 	withAppDeps(t)
 
-	// Invalid extension name & mutual exclusivity return exitUsage.
+	// Clean break: legacy `tunn ext` subcommand and `tunn logs --ext` flag are rejected.
 	var out, errb strings.Builder
-	if code := run([]string{"logs", "--ext", "BAD_NAME"}, &out, &errb); code != exitUsage {
-		t.Fatalf("logs --ext BAD_NAME = %d, want %d", code, exitUsage)
+	if code := run([]string{"ext", "list"}, &out, &errb); code != exitUsage {
+		t.Fatalf("legacy `tunn ext list` = %d, want %d", code, exitUsage)
 	}
-	if code := run([]string{"logs", "--node", "--ext", "app"}, &out, &errb); code != exitUsage {
-		t.Fatalf("logs --node --ext app = %d, want %d", code, exitUsage)
+	if code := run([]string{"logs", "--ext", "app"}, &out, &errb); code != exitUsage {
+		t.Fatalf("legacy `tunn logs --ext app` = %d, want %d", code, exitUsage)
+	}
+
+	// Invalid extension name & mutual exclusivity return exitUsage.
+	if code := run([]string{"logs", "--extension", "BAD_NAME"}, &out, &errb); code != exitUsage {
+		t.Fatalf("logs --extension BAD_NAME = %d, want %d", code, exitUsage)
+	}
+	if code := run([]string{"logs", "--node", "--extension", "app"}, &out, &errb); code != exitUsage {
+		t.Fatalf("logs --node --extension app = %d, want %d", code, exitUsage)
 	}
 
 	// Offline daemon.log filtering.
@@ -393,8 +391,8 @@ func TestLogsExtFilterLiveAndOffline(t *testing.T) {
 	}
 	out.Reset()
 	errb.Reset()
-	if code := run([]string{"logs", "--ext", "app"}, &out, &errb); code != 0 {
-		t.Fatalf("offline logs --ext app = %d, stderr=%q", code, errb.String())
+	if code := run([]string{"logs", "--extension", "app"}, &out, &errb); code != 0 {
+		t.Fatalf("offline logs --extension app = %d, stderr=%q", code, errb.String())
 	}
 	got := out.String()
 	if !strings.Contains(got, "[ext:app] app started") || !strings.Contains(got, "[ext:app] app ready") {
@@ -446,11 +444,11 @@ func TestLogsExtFilterLiveAndOffline(t *testing.T) {
 
 	out.Reset()
 	errb.Reset()
-	if code := run([]string{"logs", "--ext", "app"}, &out, &errb); code != 0 {
-		t.Fatalf("live logs --ext app = %d, stderr=%q", code, errb.String())
+	if code := run([]string{"logs", "--extension", "app"}, &out, &errb); code != 0 {
+		t.Fatalf("live logs --extension app = %d, stderr=%q", code, errb.String())
 	}
 	if !strings.Contains(out.String(), "[ext:app] hello from app") || strings.Contains(out.String(), "live node line") {
-		t.Fatalf("live logs --ext app = %q", out.String())
+		t.Fatalf("live logs --extension app = %q", out.String())
 	}
 	dCancel()
 	<-dDone
@@ -753,19 +751,19 @@ func TestExtCLIIgnoresForegroundDaemon409Conflict(t *testing.T) {
 	}
 
 	var out, errb strings.Builder
-	if code := run([]string{"ext", "install", "widget"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "install", "widget"}, &out, &errb); code != 0 {
 		t.Fatalf("ext install under -f daemon = %d, stderr=%q", code, errb.String())
 	}
-	if code := run([]string{"ext", "upgrade", "widget@v0.2.0"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "upgrade", "widget@v0.2.0"}, &out, &errb); code != 0 {
 		t.Fatalf("ext upgrade under -f daemon = %d, stderr=%q", code, errb.String())
 	}
-	if code := run([]string{"ext", "disable", "widget"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "disable", "widget"}, &out, &errb); code != 0 {
 		t.Fatalf("ext disable under -f daemon = %d, stderr=%q", code, errb.String())
 	}
-	if code := run([]string{"ext", "enable", "widget"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "enable", "widget"}, &out, &errb); code != 0 {
 		t.Fatalf("ext enable under -f daemon = %d, stderr=%q", code, errb.String())
 	}
-	if code := run([]string{"ext", "remove", "widget"}, &out, &errb); code != 0 {
+	if code := run([]string{"extension", "remove", "widget"}, &out, &errb); code != 0 {
 		t.Fatalf("ext remove under -f daemon = %d, stderr=%q", code, errb.String())
 	}
 	if extBinaryExists(env.CacheDir(), "widget") {
@@ -839,7 +837,7 @@ func TestExtInstallRestartsStoppedChildWhenSetupFails(t *testing.T) {
 	waitUntil(t, 2*time.Second, "initial widget start", func() bool { return extStarts.Load() == 1 })
 
 	var out, errb strings.Builder
-	code := run([]string{"ext", "install", "widget"}, &out, &errb)
+	code := run([]string{"extension", "install", "widget"}, &out, &errb)
 	if code != exitErr {
 		t.Fatalf("ext install with failing setup = %d, want %d", code, exitErr)
 	}

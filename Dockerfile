@@ -37,7 +37,6 @@ RUN apk add --no-cache ca-certificates && \
 # binaries are served from GitHub Releases rather than bundled in the image.
 COPY dist/tunn.sh-linux-amd64 /usr/local/bin/tunn.sh
 COPY dist/manifest.json /usr/local/share/tunn/clients/manifest.json
-COPY dist/manifest-ext.json /usr/local/share/tunn/clients/manifest-ext.json
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN chmod 0755 /usr/local/bin/tunn.sh /usr/local/bin/docker-entrypoint.sh && \

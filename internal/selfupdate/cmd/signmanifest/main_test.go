@@ -252,7 +252,7 @@ func TestUnsignedManifestPartialAndErrors(t *testing.T) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.V != 1 || m.ReleaseTS != 1767150000 || m.Sig != "" || len(m.Clients) != 2 {
+	if m.V != selfupdate.ManifestVersion || m.ReleaseTS != 1767150000 || m.Sig != "" || len(m.Clients) != 2 {
 		t.Fatalf("unexpected partial manifest: %+v", m)
 	}
 	if _, ok := m.Clients["linux/amd64"]; !ok {
@@ -329,54 +329,78 @@ func TestUnsignedManifestPartialAndErrors(t *testing.T) {
 	}
 }
 
-func TestSignVerifyAndUnsignedExtManifest(t *testing.T) {
+func TestSignVerifyAndUnsignedUnifiedManifestWithExtensions(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
+	for _, rc := range releaseClients {
+		if err := os.WriteFile(filepath.Join(dir, rc.filename), []byte("client-"+rc.platform), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for name, body := range map[string]string{
 		"tunn-app-linux-amd64":       "app-linux",
 		"tunn-app-windows-amd64.exe": "app-win",
 		"tunn-my-ext-darwin-arm64":   "myext-darwin",
-		"tunn-linux-amd64":           "core-client-ignored-by-ext",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// Unsigned ext manifest.
-	unsignedOut := filepath.Join(dir, "manifest-ext-unsigned.json")
+	// Unsigned unified manifest includes both clients and extensions.
+	unsignedOut := filepath.Join(dir, "manifest-unsigned.json")
 	var errBuf bytes.Buffer
-	if err := run([]string{"--ext", "--unsigned", "--release-ts", "1767150000", "--version", "0.2.0", "--dir", dir, "--out", unsignedOut}, &errBuf); err != nil {
-		t.Fatalf("signmanifest --ext --unsigned: %v", err)
+	if err := run([]string{"--unsigned", "--release-ts", "1767350000", "--dir", dir, "--out", unsignedOut}, &errBuf); err != nil {
+		t.Fatalf("signmanifest --unsigned: %v", err)
 	}
 	raw, err := os.ReadFile(unsignedOut)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var um selfupdate.ExtManifest
+	var um selfupdate.Manifest
 	if err := json.Unmarshal(raw, &um); err != nil {
 		t.Fatal(err)
 	}
-	if len(um.Extensions) != 2 || um.Extensions["app"]["linux/amd64"].Version != "0.2.0" || um.Extensions["my-ext"]["darwin/arm64"].Filename != "tunn-my-ext-darwin-arm64" {
-		t.Fatalf("unsigned ext manifest = %+v", um)
+	if um.V != selfupdate.ManifestVersion || len(um.Clients) != len(releaseClients) || len(um.Extensions) != 2 {
+		t.Fatalf("unsigned unified manifest = %+v", um)
+	}
+	if um.Extensions["app"]["linux/amd64"] == "" || um.Extensions["app"]["windows/amd64"] == "" || um.Extensions["my-ext"]["darwin/arm64"] == "" {
+		t.Fatalf("unsigned unified manifest missing extension hashes: %+v", um.Extensions)
 	}
 
-	// Signed + verified ext manifest.
+	// Signed + verified unified manifest.
 	keyPath, pubPath := writeTestSigningKey(t)
-	signedOut := filepath.Join(dir, "manifest-ext.json")
-	if err := run([]string{"--ext", "--key", keyPath, "--release-ts", "1767150001", "--dir", dir, "--out", signedOut}, &errBuf); err != nil {
-		t.Fatalf("signmanifest --ext sign: %v", err)
+	signedOut := filepath.Join(dir, "manifest.json")
+	if err := run([]string{"--key", keyPath, "--release-ts", "1767350001", "--dir", dir, "--out", signedOut}, &errBuf); err != nil {
+		t.Fatalf("signmanifest sign: %v", err)
 	}
-	if err := run([]string{"--ext", "--verify", signedOut, "--dir", dir, "--pubkeys", pubPath}, &errBuf); err != nil {
-		t.Fatalf("signmanifest --ext verify: %v", err)
+	if err := run([]string{"--verify", signedOut, "--dir", dir, "--pubkeys", pubPath}, &errBuf); err != nil {
+		t.Fatalf("signmanifest verify: %v", err)
+	}
+
+	// --ext flag must no longer exist.
+	if err := run([]string{"--ext", "--dir", dir, "--out", signedOut}, &errBuf); err == nil {
+		t.Fatal("expected --ext flag to be rejected")
+	}
+
+	// Adding an unlisted extension binary on disk must fail verify.
+	extraPath := filepath.Join(dir, "tunn-extra-linux-amd64")
+	if err := os.WriteFile(extraPath, []byte("extra-linux"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"--verify", signedOut, "--dir", dir, "--pubkeys", pubPath}, &errBuf); err == nil {
+		t.Fatal("expected verify failure when disk has unlisted extension binary")
+	}
+	if err := os.Remove(extraPath); err != nil {
+		t.Fatal(err)
 	}
 
 	// Mutating an extension binary on disk must fail verify.
 	if err := os.WriteFile(filepath.Join(dir, "tunn-app-linux-amd64"), []byte("tampered"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := run([]string{"--ext", "--verify", signedOut, "--dir", dir, "--pubkeys", pubPath}, &errBuf); err == nil {
-		t.Fatal("expected verify failure after tampering binary")
+	if err := run([]string{"--verify", signedOut, "--dir", dir, "--pubkeys", pubPath}, &errBuf); err == nil {
+		t.Fatal("expected verify failure after tampering extension binary")
 	}
 }
 

@@ -50,7 +50,7 @@ func TestGitHubReleaseDownloadFlow(t *testing.T) {
 	// manifest.json-only --clients directory (no binaries on disk).
 	sumsDir := t.TempDir()
 	hostPlatform := runtime.GOOS + "/" + runtime.GOARCH
-	manifest := fmt.Sprintf(`{"v":1,"release_ts":1767150000,"clients":{%q:%q,"windows/amd64":%q},"sig":"test-sig"}`,
+	manifest := fmt.Sprintf(`{"v":2,"release_ts":1767150000,"clients":{%q:%q,"windows/amd64":%q},"sig":"test-sig"}`,
 		hostPlatform, sum, strings.Repeat("1", 64))
 	if err := os.WriteFile(filepath.Join(sumsDir, "manifest.json"), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)

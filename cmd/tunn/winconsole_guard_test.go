@@ -35,7 +35,7 @@ func TestBackgroundExecCallsHideWindow(t *testing.T) {
 		"cmd/tunn/up_status.go:openBrowser":             "launches desktop web browser UI",
 		"cmd/tunn/logs.go:defaultRunJournalctl":         "Linux-only systemd journalctl viewer",
 		"cmd/tunn/ext.go:defaultRunExtSetupInteractive": "interactive foreground extension setup (inherits user TTY)",
-		"cmd/tunn/ext.go:runExtRun":                     "interactive foreground `tunn ext run` (inherits user stdio)",
+		"cmd/tunn/ext.go:runExtRun":                     "interactive foreground `tunn extension run` (inherits user stdio)",
 		"cmd/tunn/ext_proc_unix.go:startExtProcessOS":   "Unix-only extension supervisor (Windows sibling calls winconsole.HideWindow)",
 	}
 

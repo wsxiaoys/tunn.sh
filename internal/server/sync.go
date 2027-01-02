@@ -63,8 +63,7 @@ func (s *Server) cmdSyncWithLookup(sess ssh.Session, args []string, res store.Lo
 					continue
 				}
 				entry := syncExtEntry{
-					Build:   sum,
-					Version: c.version,
+					Build: sum,
 				}
 				if s.DownloadBaseURL != "" && c.filename != "" {
 					entry.DownloadURL = s.DownloadBaseURL + "/" + c.filename

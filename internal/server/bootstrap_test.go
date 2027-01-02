@@ -666,8 +666,8 @@ func TestLoadClientSetAndSHA256SUMS(t *testing.T) {
 		t.Parallel()
 		linuxSum, darwinSum := strings.Repeat("a", 64), strings.Repeat("c", 64)
 		for name, manifest := range map[string]string{
-			"empty_sig":   `{"v":1,"release_ts":1767150000,"clients":{"linux/amd64":"` + linuxSum + `","darwin/arm64":"` + darwinSum + `"},"sig":""}`,
-			"omitted_sig": `{"v":1,"release_ts":1767150000,"clients":{"linux/amd64":"` + linuxSum + `","darwin/arm64":"` + darwinSum + `"}}`,
+			"empty_sig":   `{"v":2,"release_ts":1767150000,"clients":{"linux/amd64":"` + linuxSum + `","darwin/arm64":"` + darwinSum + `"},"sig":""}`,
+			"omitted_sig": `{"v":2,"release_ts":1767150000,"clients":{"linux/amd64":"` + linuxSum + `","darwin/arm64":"` + darwinSum + `"}}`,
 		} {
 			dir := writeFakeClients(t, map[string][]byte{"manifest.json": []byte(manifest)})
 			cs, err := loadClientSet("", dir)
@@ -686,7 +686,7 @@ func TestLoadClientSetAndSHA256SUMS(t *testing.T) {
 	t.Run("manifest_json_only_mode", func(t *testing.T) {
 		t.Parallel()
 		linuxSum, winSum := strings.Repeat("a", 64), strings.Repeat("b", 64)
-		manifest := `{"v":1,"release_ts":1767150000,"clients":{"linux/amd64":"` + linuxSum + `","windows/amd64":"` + winSum + `"},"sig":"dummy"}`
+		manifest := `{"v":2,"release_ts":1767150000,"clients":{"linux/amd64":"` + linuxSum + `","windows/amd64":"` + winSum + `"},"sig":"dummy"}`
 		dir := writeFakeClients(t, map[string][]byte{"manifest.json": []byte(manifest)})
 		s := newSSHTestServer(t, Config{RoomsDir: t.TempDir(), ClientsDir: dir})
 		if s.DownloadBaseURL != DefaultDownloadBaseURL {
@@ -713,7 +713,7 @@ func TestLoadClientSetAndSHA256SUMS(t *testing.T) {
 		sumsLinux := strings.Repeat("f", 64)
 		sumsDarwin := strings.Repeat("e", 64)
 		sumsArm := strings.Repeat("1", 64)
-		manifest := `{"v":1,"release_ts":1767150000,"clients":{"linux/amd64":"` + manifestSum + `","darwin/arm64":"` + manifestSum + `"},"sig":"dummy"}`
+		manifest := `{"v":2,"release_ts":1767150000,"clients":{"linux/amd64":"` + manifestSum + `","darwin/arm64":"` + manifestSum + `"},"sig":"dummy"}`
 		sums := sumsLinux + "  tunn-linux-amd64\n" + sumsDarwin + "  tunn-darwin-arm64\n" + sumsArm + "  tunn-linux-arm64\n"
 		dir := writeFakeClients(t, map[string][]byte{
 			"tunn-linux-amd64": diskPayload,
@@ -751,9 +751,9 @@ func TestLoadClientSetAndSHA256SUMS(t *testing.T) {
 		}
 		for name, manifest := range map[string]string{
 			"manifest_bad_json":    `{not-json`,
-			"manifest_bad_version": `{"v":2,"clients":{"linux/amd64":"` + strings.Repeat("a", 64) + `"}}`,
-			"manifest_bad_hex":     `{"v":1,"clients":{"linux/amd64":"not-a-sha256"}}`,
-			"manifest_empty":       `{"v":1,"clients":{}}`,
+			"manifest_bad_version": `{"v":1,"clients":{"linux/amd64":"` + strings.Repeat("a", 64) + `"}}`,
+			"manifest_bad_hex":     `{"v":2,"clients":{"linux/amd64":"not-a-sha256"}}`,
+			"manifest_empty":       `{"v":2,"clients":{}}`,
 		} {
 			dir := writeFakeClients(t, map[string][]byte{"manifest.json": []byte(manifest)})
 			if _, err := loadClientSet("", dir); err == nil {

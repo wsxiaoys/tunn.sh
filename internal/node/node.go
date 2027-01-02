@@ -139,7 +139,7 @@ type Config struct {
 
 	// OnWelcome, when non-nil, is invoked after a non-foreground TypeWelcome
 	// handshake completes (used by the daemon supervisor for pre-0.1 extension
-	// auto-upgrade via manifest-ext.json).
+	// auto-upgrade via manifest.json).
 	OnWelcome func(WelcomeInfo)
 
 	// OnSessionIdle, when non-nil, is invoked whenever an inbound session ends
