@@ -611,8 +611,11 @@ func inviteReason(err error, roomID string) string {
 // refused in handleKeylessSession, and DownloadBaseURL != "" refuses SSH
 // download unconditionally).
 func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
+	if len(args) == 3 && args[0] == "ext" {
+		return s.cmdDownloadExt(sess, args[1], args[2])
+	}
 	if len(args) != 1 {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: download <os>/<arch>")
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: download <os>/<arch> | download ext <name> <os>/<arch>")
 		return 2
 	}
 	if s.clients == nil {
@@ -635,6 +638,44 @@ func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
 	f, err := os.Open(c.path)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: no tunn client for %s on this server\n", args[0])
+		return 1
+	}
+	defer f.Close()
+	if _, err := io.Copy(sess, f); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func (s *Server) cmdDownloadExt(sess ssh.Session, extName, platform string) int {
+	if !isValidExtName(extName) {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: invalid extension name %q\n", extName)
+		return 2
+	}
+	if s.clients == nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: no tunn-%s extension for %s on this server\n", extName, platform)
+		return 1
+	}
+	c, ok := s.clients.getExt(extName, platform)
+	if !ok {
+		if avail := s.clients.listExtPlatforms(extName); avail != "" {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: no tunn-%s extension for %s (available: %s)\n", extName, platform, avail)
+		} else {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: no tunn-%s extension on this server\n", extName)
+		}
+		return 1
+	}
+	if s.DownloadBaseURL != "" {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: extension downloads are served over HTTPS at %s/%s\n", s.DownloadBaseURL, c.filename)
+		return 1
+	}
+	if c.path == "" {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: no tunn-%s extension for %s on this server\n", extName, platform)
+		return 1
+	}
+	f, err := os.Open(c.path)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: no tunn-%s extension for %s on this server\n", extName, platform)
 		return 1
 	}
 	defer f.Close()

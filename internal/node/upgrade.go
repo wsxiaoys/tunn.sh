@@ -213,6 +213,9 @@ func (s *innerServer) startQuietWatch() {
 // session that opened during the download is not replaced mid-flight — the
 // build stays armed and that session's own end retries it.
 func (s *innerServer) upgradeIfIdle() {
+	if s.onSessionIdle != nil && s.idle() {
+		s.onSessionIdle()
+	}
 	s.tryUpgradeIfIdle()
 }
 

@@ -145,7 +145,7 @@ jobs:
           printf '%s' "$CODESIGN_P12_BASE64" | base64 -d > "$p12"
           printf '%s' "$CODESIGN_P12_PASS_FILE_BASE64" | base64 -d > "$pass"
           CODESIGN_P12="$p12" CODESIGN_P12_PASS_FILE="$pass" \
-            scripts/sign-clients.sh dist/tunn-darwin-arm64
+            scripts/sign-clients.sh dist/tunn-darwin-arm64 dist/tunn-app-darwin-arm64
           rm -f "$p12" "$pass"
 
       # Prove the bytes carry the Developer ID signature before anything ships:
@@ -160,10 +160,12 @@ jobs:
             echo "::error::rcodesign not found in the cache"
             exit 1
           fi
-          info=$("$rc" print-signature-info dist/tunn-darwin-arm64)
-          echo "$info"
-          echo "$info" | grep -q 'identifier: sh.tunn.client'
-          echo "$info" | grep -qE 'signature_verifies: true'
+          for bin in dist/tunn-darwin-arm64 dist/tunn-app-darwin-arm64; do
+            info=$("$rc" print-signature-info "$bin")
+            echo "$info"
+            echo "$info" | grep -q 'identifier: sh.tunn.client'
+            echo "$info" | grep -qE 'signature_verifies: true'
+          done
 
       # Sign the five final Go client binaries (after rcodesign mutates
       # tunn-darwin-arm64) into dist/manifest.json using the composite PQ
@@ -186,11 +188,22 @@ jobs:
             --release-ts "$RELEASE_TS" \
             --dir dist \
             --out dist/manifest.json
+          go run ./internal/selfupdate/cmd/signmanifest \
+            --ext \
+            --key "$key" \
+            --release-ts "$RELEASE_TS" \
+            --dir dist \
+            --out dist/manifest-ext.json
           rm -f "$key"
           go run ./internal/selfupdate/cmd/signmanifest \
             --verify dist/manifest.json \
             --dir dist
+          go run ./internal/selfupdate/cmd/signmanifest \
+            --ext \
+            --verify dist/manifest-ext.json \
+            --dir dist
           cat dist/manifest.json
+          cat dist/manifest-ext.json
 
       - name: upload dist artifact
         uses: actions/upload-artifact@v4
@@ -212,7 +225,7 @@ jobs:
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -eu
-          files="dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 dist/tunn-windows-amd64.exe dist/tunn-windows-arm64.exe dist/manifest.json"
+          files="dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 dist/tunn-windows-amd64.exe dist/tunn-windows-arm64.exe dist/manifest.json dist/tunn-app-linux-amd64 dist/tunn-app-linux-arm64 dist/tunn-app-darwin-arm64 dist/tunn-app-windows-amd64.exe dist/tunn-app-windows-arm64.exe dist/manifest-ext.json"
           git tag -f latest "$TARGET_SHA"
           if gh release view latest >/dev/null 2>&1; then
             push_err=$(mktemp)

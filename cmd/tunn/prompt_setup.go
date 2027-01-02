@@ -43,6 +43,7 @@ var (
 )
 
 type setupItem struct {
+	key         string
 	label       string
 	path        string
 	desc        string
@@ -88,6 +89,10 @@ func isTTY(f *os.File) bool {
 	return err == nil
 }
 
+func isInteractiveTerminal() bool {
+	return isTTY(os.Stdin) && isTTY(os.Stderr)
+}
+
 func claudeDirExists() bool {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -126,6 +131,7 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool, ctx setupContext) setupM
 		vp:     viewport.New(),
 		items: []setupItem{
 			{
+				key:         "ssh_config",
 				label:       "ssh config",
 				path:        "~/.ssh/config.d/tunn.conf",
 				desc:        "ssh <node>.tunn — direct QUIC & session resume (via Include)",
@@ -134,6 +140,7 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool, ctx setupContext) setupM
 				previewPath: "~/.ssh/config.d/tunn.conf",
 			},
 			{
+				key:         "skill",
 				label:       "agent skill",
 				path:        skillPath,
 				desc:        "makes coding agents aware of your room — run & offload work on any node",
@@ -142,6 +149,7 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool, ctx setupContext) setupM
 				previewPath: skillPreviewPath,
 			},
 			{
+				key:     "auto_update",
 				label:   "auto update",
 				path:    "~/.cache/tunn.sh/tunn",
 				desc:    "pull fixes and speedups while tunn.sh is in beta",
@@ -149,8 +157,18 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool, ctx setupContext) setupM
 			},
 		},
 	}
+	if ctx.OfferAppExt {
+		m.items = append(m.items, setupItem{
+			key:     "ext_app",
+			label:   "tunn-app extension",
+			path:    "~/.cache/tunn.sh/tunn-app",
+			desc:    "muxer tabs, git & agent status (opt-in)",
+			checked: initial.Node.Ext["app"].Enabled,
+		})
+	}
 	if ctx.OfferGitHubStar && !initial.GitHubStarred {
 		m.items = append(m.items, setupItem{
+			key:     "github_star",
 			label:   "github star",
 			path:    githubStarRepo,
 			desc:    "star via gh — helps other developers discover tunn.sh",
@@ -163,11 +181,29 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool, ctx setupContext) setupM
 
 func (m setupModel) prefs() prefs.Prefs {
 	out := m.base.Clone()
-	out.SSHConfig = m.items[0].checked
-	out.Skill = m.items[1].checked
-	out.AutoUpdate = m.items[2].checked
-	if len(m.items) > 3 {
-		out.GitHubStarred = m.items[3].checked
+	for _, item := range m.items {
+		switch item.key {
+		case "ssh_config":
+			out.SSHConfig = item.checked
+		case "skill":
+			out.Skill = item.checked
+		case "auto_update":
+			out.AutoUpdate = item.checked
+		case "ext_app":
+			if item.checked {
+				if out.Node.Ext == nil {
+					out.Node.Ext = make(map[string]prefs.ExtPrefs)
+				}
+				out.Node.Ext["app"] = prefs.ExtPrefs{Enabled: true}
+			} else if out.Node.Ext != nil {
+				delete(out.Node.Ext, "app")
+				if len(out.Node.Ext) == 0 {
+					out.Node.Ext = nil
+				}
+			}
+		case "github_star":
+			out.GitHubStarred = item.checked
+		}
 	}
 	return out
 }
