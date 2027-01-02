@@ -109,7 +109,7 @@ func (f *signalFakeProxy) client(t *testing.T, rtDir, home, sshCmd string, allow
 			f.mu.Unlock()
 			upLocal, upRemote := net.Pipe()
 			t.Cleanup(func() { _ = upRemote.Close() })
-			go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
+			go serveSignalMuxWithOpts(context.Background(), ln, upLocal, time.Minute, nil, signalMuxOptions{})
 			go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
 				resp := proto.SignalResp{ID: r.ID, OK: true, Payload: []byte(`{"name":"gpu","candidates":[],"host_key":"ssh-ed25519 AAA"}`)}
 				if !granted {
@@ -441,7 +441,7 @@ func TestTransportSignalSocketReusesWarmProxyAcrossAuthSocks(t *testing.T) {
 			t.Cleanup(func() { _ = ln.Close() })
 			upLocal, upRemote := net.Pipe()
 			t.Cleanup(func() { _ = upRemote.Close() })
-			go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
+			go serveSignalMuxWithOpts(context.Background(), ln, upLocal, time.Minute, nil, signalMuxOptions{})
 			go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
 				write(proto.SignalResp{ID: r.ID, OK: true, Payload: []byte(`{"name":"peer","candidates":[],"host_key":"ssh-ed25519 AAA"}`)})
 			})

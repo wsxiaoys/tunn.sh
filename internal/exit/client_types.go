@@ -44,9 +44,6 @@ const DefaultDegradedRelayTTL = 3 * time.Minute
 // internal/x/link/pathscore.
 const (
 	DefaultSoftLossRate          = pathscore.SoftLossRate
-	DefaultDegradeLossRate       = pathscore.DegradeLossRate
-	DefaultDegradeLossMinRTT     = pathscore.DegradeLossMinRTT
-	DefaultDegradeSevereLossRate = pathscore.DegradeSevereLossRate
 	DefaultDegradeMinPackets     = pathscore.DegradeMinPackets
 	DefaultDegradeConfirmWindows = pathscore.DegradeConfirmWindows
 )

@@ -826,10 +826,10 @@ func TestUDPSessionMapsBounded(t *testing.T) {
 		target:   "late-fake.example.com",
 		isFakeIP: true,
 	})
-	if gotIP, gotPort, ok := sess.resolveReplySource(exit.TargetAddr{ATYP: exit.AtypIPv4, IP: preReal, Port: 443}); !ok || gotIP != preReal || gotPort != 443 {
+	if gotIP, gotPort, ok := sess.resolveReplySourceWithLookup(exit.TargetAddr{ATYP: exit.AtypIPv4, IP: preReal, Port: 443}, nil); !ok || gotIP != preReal || gotPort != 443 {
 		t.Fatalf("pre-sent real IP reply = (%v, %d, %v), want (%s, 443, true)", gotIP, gotPort, ok, preReal)
 	}
-	if gotIP, gotPort, ok := sess.resolveReplySource(exit.TargetAddr{ATYP: exit.AtypIPv4, IP: realForFake, Port: 443}); !ok || gotIP != fakeBefore || gotPort != 443 {
+	if gotIP, gotPort, ok := sess.resolveReplySourceWithLookup(exit.TargetAddr{ATYP: exit.AtypIPv4, IP: realForFake, Port: 443}, nil); !ok || gotIP != fakeBefore || gotPort != 443 {
 		t.Fatalf("fake-IP reply after pre-sent real IP = (%v, %d, %v), want (%s, 443, true)", gotIP, gotPort, ok, fakeBefore)
 	}
 
@@ -852,7 +852,7 @@ func TestUDPSessionMapsBounded(t *testing.T) {
 			isFakeIP: false,
 		})
 		// Bind Fake-IP via real-IP reply.
-		sess.resolveReplySource(exit.TargetAddr{ATYP: exit.AtypIPv4, IP: realIP, Port: port})
+		sess.resolveReplySourceWithLookup(exit.TargetAddr{ATYP: exit.AtypIPv4, IP: realIP, Port: port}, nil)
 	}
 
 	if len(sess.domainToFake) > udpSessionMaxMapEntries {

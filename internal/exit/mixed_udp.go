@@ -692,31 +692,6 @@ func appendSOCKS5UDPResponse(dst []byte, src TargetAddr, payload []byte) ([]byte
 	return dst, nil
 }
 
-// encodeSOCKS5UDPResponse encodes an RFC 1928 §7 UDP response packet:
-// [RSV 0x0000][FRAG 0x00][ATYP][ADDR][PORT][PAYLOAD].
-func encodeSOCKS5UDPResponse(src TargetAddr, payload []byte) ([]byte, error) {
-	addrLen := targetAddrEncodedLen(src)
-	if addrLen == 0 {
-		return nil, ErrUnsupported
-	}
-	switch src.ATYP {
-	case AtypIPv4:
-		if !src.IP.IsValid() || !src.IP.Is4() {
-			return nil, ErrInvalidUDPFrame
-		}
-	case AtypIPv6:
-		if !src.IP.IsValid() || !src.IP.Is6() {
-			return nil, ErrInvalidUDPFrame
-		}
-	case AtypDomain:
-		if len(src.Domain) == 0 || len(src.Domain) > maxDomainLen {
-			return nil, fmt.Errorf("exit: invalid domain length %d", len(src.Domain))
-		}
-	}
-	out := make([]byte, 0, 3+addrLen+len(payload))
-	return appendSOCKS5UDPResponse(out, src, payload)
-}
-
 func isAllowedSOCKS5Domain(trimmed string) bool {
 	if trimmed == "" || hasTunnSuffix(trimmed) {
 		return false

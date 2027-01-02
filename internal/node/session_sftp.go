@@ -57,13 +57,8 @@ func (s *session) sftp() {
 	s.exit(0)
 }
 
-// serveSFTP serves one SFTP session on rw, from the home directory, until
+// serveSFTPWithHome serves one SFTP session on rw, rooted at home, until
 // the client goes away. Both `sftp -J` and the web app's files come here.
-func serveSFTP(rw io.ReadWriteCloser) error {
-	home, _ := userHomeDir()
-	return serveSFTPWithHome(rw, home)
-}
-
 func serveSFTPWithHome(rw io.ReadWriteCloser, home string) error {
 	opts := []sftp.ServerOption{}
 	if home != "" {

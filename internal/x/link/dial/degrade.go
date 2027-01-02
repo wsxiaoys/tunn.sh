@@ -30,17 +30,9 @@ const (
 	// DirectDegradeHardRTT is the RTT above which any direct path is suspect
 	// regardless of baseline.
 	DirectDegradeHardRTT = pathscore.DegradeHardRTT
-	// DirectDegradeLossRate is the QUIC packet loss ratio that marks direct
-	// suspect when RTT is at least DirectDegradeLossMinRTT.
-	DirectDegradeLossRate = pathscore.DegradeLossRate
 	// DirectDegradeMinPackets is the minimum packet delta required before
 	// evaluating a QUIC packet loss window.
 	DirectDegradeMinPackets = pathscore.DegradeMinPackets
-	// DirectDegradeLossMinRTT gates moderate-loss degradation so low-latency
-	// links with minor reordering do not prematurely downgrade.
-	DirectDegradeLossMinRTT = pathscore.DegradeLossMinRTT
-	// DirectDegradeSevereLossRate marks direct suspect regardless of RTT.
-	DirectDegradeSevereLossRate = pathscore.DegradeSevereLossRate
 )
 
 // maxPortHops bounds how many fresh-source-port hops a single direct-path

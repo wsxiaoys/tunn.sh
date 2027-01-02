@@ -445,9 +445,9 @@ func socks5UDPAssociate(t *testing.T, proxyAddr string, dstHost string, dstPort 
 
 func buildSOCKS5UDPPacket(t *testing.T, target TargetAddr, payload []byte) []byte {
 	t.Helper()
-	pkt, err := encodeSOCKS5UDPResponse(target, payload)
+	pkt, err := appendSOCKS5UDPResponse(nil, target, payload)
 	if err != nil {
-		t.Fatalf("encodeSOCKS5UDPResponse: %v", err)
+		t.Fatalf("appendSOCKS5UDPResponse: %v", err)
 	}
 	return pkt
 }

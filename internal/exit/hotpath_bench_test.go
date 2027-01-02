@@ -94,7 +94,7 @@ func BenchmarkParseSOCKS5UDPRequest(b *testing.B) {
 
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
-			pkt, err := encodeSOCKS5UDPResponse(tc.target, payload)
+			pkt, err := appendSOCKS5UDPResponse(nil, tc.target, payload)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -113,7 +113,7 @@ func BenchmarkParseSOCKS5UDPRequest(b *testing.B) {
 	}
 }
 
-func BenchmarkEncodeSOCKS5UDPResponse(b *testing.B) {
+func BenchmarkAppendSOCKS5UDPResponse(b *testing.B) {
 	ipv4T, ipv6T, domT := benchUDPTargets()
 	payload := make([]byte, 1200)
 	for i := range payload {
@@ -131,11 +131,12 @@ func BenchmarkEncodeSOCKS5UDPResponse(b *testing.B) {
 
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
+			dst := make([]byte, 0, 2048)
 			b.SetBytes(int64(len(payload)))
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				out, err := encodeSOCKS5UDPResponse(tc.target, payload)
+				out, err := appendSOCKS5UDPResponse(dst[:0], tc.target, payload)
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -275,7 +275,7 @@ func TestPeerRelayRuntimeLossDowngradeToCentralRelayAndCooldown(t *testing.T) {
 	dpc := &dropPacketConn{
 		PacketConn: rawPC,
 		dropFn: func(seq int64, _ net.Addr) bool {
-			// Drop 2 of every 5 packets (40% >= DirectDegradeSevereLossRate 30%).
+			// Drop 2 of every 5 packets (40% >= pathscore.DegradeSevereLossRate 30%).
 			return dropEnabled.Load() && (seq%5 == 0 || seq%5 == 2)
 		},
 	}

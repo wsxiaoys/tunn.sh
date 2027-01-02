@@ -1045,12 +1045,12 @@ func TestClientOnStatusChangeTransitions(t *testing.T) {
 	})
 	defer c.Close()
 
-	// 1. Select / commitDial -> direct-wan, then probe swapSession -> peer-relay.
+	// 1. Select / commitDial -> direct-wan, then probe swapSessionWithClose -> peer-relay.
 	nodeA := ExitNode{Name: "exit-a", HostKey: "hk-a"}
 	if _, err := c.Select(context.Background(), nodeA); err != nil {
 		t.Fatalf("Select: %v", err)
 	}
-	eventually(t, 2*time.Second, "swapSession peer-relay notification", func() bool {
+	eventually(t, 2*time.Second, "swapSessionWithClose peer-relay notification", func() bool {
 		mu.Lock()
 		done := len(events) >= 2 && events[len(events)-1] == (statusEvent{node: "exit-a", status: StatusPeerRelay})
 		mu.Unlock()
@@ -1196,14 +1196,14 @@ func TestClientOnStatusChangeNoFireOnReapCloseOrStale(t *testing.T) {
 		t.Fatalf("stale dial events = %+v, want only [{fresh-node direct-wan}]", got)
 	}
 
-	// Stale-gen swapSession must not fire.
+	// Stale-gen swapSessionWithClose must not fire.
 	staleSess := &fakeExitSession{node: "stale-swap"}
-	c.swapSession(0, nil, staleSess, StatusPeerRelay, "", netip.Addr{}, 50*time.Millisecond, 200*time.Millisecond)
+	c.swapSessionWithClose(0, nil, staleSess, StatusPeerRelay, "", netip.Addr{}, 50*time.Millisecond, 200*time.Millisecond, false)
 	if staleSess.closed.Load() != 1 {
 		t.Fatalf("stale swap session not closed")
 	}
 	if got = takeEvents(); len(got) != 0 {
-		t.Fatalf("stale swapSession fired %+v, want none", got)
+		t.Fatalf("stale swapSessionWithClose fired %+v, want none", got)
 	}
 
 	// reapOnce must NOT fire OnStatusChange.
@@ -1252,7 +1252,7 @@ func TestClientOnStatusChangeReentrantAndConcurrent(t *testing.T) {
 		t.Fatalf("Select: %v", err)
 	}
 
-	// Concurrent SetStatus and swapSession must serialize and deliver final state.
+	// Concurrent SetStatus and swapSessionWithClose must serialize and deliver final state.
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -1265,7 +1265,7 @@ func TestClientOnStatusChangeReentrantAndConcurrent(t *testing.T) {
 				gen := c.gen
 				ms := c.sess
 				c.mu.Unlock()
-				c.swapSession(gen, ms, &fakeExitSession{node: "swap"}, StatusPeerRelay, "", netip.Addr{}, 50*time.Millisecond, 150*time.Millisecond)
+				c.swapSessionWithClose(gen, ms, &fakeExitSession{node: "swap"}, StatusPeerRelay, "", netip.Addr{}, 50*time.Millisecond, 150*time.Millisecond, false)
 			}
 		}(i)
 	}
@@ -1652,7 +1652,7 @@ func TestClientRetiringSessionLifecycle(t *testing.T) {
 	t.Run("evict_active_does_not_steal_retiring_refcount", func(t *testing.T) {
 		t.Parallel()
 		c, oldSess, newSess, conn, oldMS, oldGen := setup(t, "exit-ref")
-		c.swapSession(oldGen, oldMS, newSess, StatusPeerRelay, "amp-1", netip.MustParseAddr("203.0.113.10"), 50*time.Millisecond, 100*time.Millisecond)
+		c.swapSessionWithClose(oldGen, oldMS, newSess, StatusPeerRelay, "amp-1", netip.MustParseAddr("203.0.113.10"), 50*time.Millisecond, 100*time.Millisecond, false)
 		if evicted := c.evictActiveSession(oldGen, oldMS, errSessionClosed); evicted {
 			t.Fatal("evictActiveSession returned true for retiring session, want false")
 		}

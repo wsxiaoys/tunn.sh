@@ -5,6 +5,7 @@ import (
 	"os"
 	stdpath "path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -301,7 +302,7 @@ func FuzzSSHConfigInstallRefreshRemove(f *testing.F) {
 		// user content lines.
 		normOrig := normalizeConfigText(decoded)
 		_, hadBlock := stripAllBlocks(normOrig)
-		_, hadInc := stripIncludeLines(normOrig, IncludePath(cfgPath))
+		_, hadInc := stripIncludeLinesFor(runtime.GOOS, normOrig, IncludePath(cfgPath))
 		if !hadBlock && !hadInc {
 			restored, err := os.ReadFile(cfgPath)
 			if err != nil {

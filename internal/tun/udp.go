@@ -231,10 +231,6 @@ func (s *exitUDPSession) removePendingFakeLocked(port uint16, fakeIP netip.Addr)
 	}
 }
 
-func (s *exitUDPSession) resolveReplySource(srcTarget exit.TargetAddr) (netip.Addr, uint16, bool) {
-	return s.resolveReplySourceWithLookup(srcTarget, nil)
-}
-
 func (s *exitUDPSession) resolveReplySourceWithLookup(srcTarget exit.TargetAddr, lookupFakeDomain func(netip.Addr) (string, bool)) (netip.Addr, uint16, bool) {
 	s.fakeMu.Lock()
 	defer s.fakeMu.Unlock()

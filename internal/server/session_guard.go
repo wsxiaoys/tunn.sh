@@ -288,15 +288,6 @@ func (g *sshConnGuard) armUnknownKey(key string) bool {
 	return true
 }
 
-func (g *sshConnGuard) isKnown() bool {
-	if g == nil {
-		return false
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.authKind == connAuthKnown
-}
-
 func (g *sshConnGuard) armMaxLifetimeLocked(d time.Duration) {
 	if g.done || d <= 0 || (g.authKind != connAuthKeyless && g.authKind != connAuthUnknown) {
 		return

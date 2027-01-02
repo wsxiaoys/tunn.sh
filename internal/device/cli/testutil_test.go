@@ -248,7 +248,7 @@ func unixTestSock(t *testing.T) string {
 }
 
 // pipeListener is an in-memory net.Listener backed by net.Pipe so
-// serveSignalMux tests can run inside a testing/synctest bubble.
+// serveSignalMuxWithOpts tests can run inside a testing/synctest bubble.
 type pipeListener struct {
 	conns  chan net.Conn
 	closed chan struct{}
@@ -314,11 +314,11 @@ func startMuxOnListener(t *testing.T, ln net.Listener, up signalUpstream, upRemo
 	exited := make(chan struct{})
 	go func() {
 		defer close(exited)
+		var muxOpts signalMuxOptions
 		if opts != nil {
-			done <- serveSignalMuxWithOpts(ctx, ln, up, idle, netCh, *opts)
-		} else {
-			done <- serveSignalMux(ctx, ln, up, idle, netCh)
+			muxOpts = *opts
 		}
+		done <- serveSignalMuxWithOpts(ctx, ln, up, idle, netCh, muxOpts)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -329,7 +329,7 @@ func startMuxOnListener(t *testing.T, ln net.Listener, up signalUpstream, upRemo
 	return cancel, done
 }
 
-// startMuxOnSock binds a Unix listener on sock and starts serveSignalMux
+// startMuxOnSock binds a Unix listener on sock and starts serveSignalMuxWithOpts
 // wired to an in-memory net.Pipe upstream.
 func startMuxOnSock(t *testing.T, sock string, idle time.Duration, netCh <-chan netmon.Change, opts *signalMuxOptions) (net.Conn, context.CancelFunc, <-chan error) {
 	t.Helper()
@@ -342,7 +342,7 @@ func startMuxOnSock(t *testing.T, sock string, idle time.Duration, netCh <-chan 
 	return upRemote, cancel, done
 }
 
-// startMuxOnPipe starts serveSignalMux on an in-memory pipeListener for
+// startMuxOnPipe starts serveSignalMuxWithOpts on an in-memory pipeListener for
 // testing/synctest bubbles (pass the bubble's inner t).
 func startMuxOnPipe(t *testing.T, idle time.Duration, netCh <-chan netmon.Change, wrap func(net.Conn) signalUpstream) (*pipeListener, net.Conn, context.CancelFunc, <-chan error) {
 	t.Helper()

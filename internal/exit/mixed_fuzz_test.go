@@ -59,15 +59,15 @@ func looksLikeTunnHost(host string) bool {
 
 func FuzzMixedSOCKS5UDP(f *testing.F) {
 	// Valid IPv4, IPv6, and Domain SOCKS5 UDP packets.
-	v4, _ := encodeSOCKS5UDPResponse(TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53}, []byte("dns"))
-	v6, _ := encodeSOCKS5UDPResponse(TargetAddr{ATYP: AtypIPv6, IP: netip.MustParseAddr("2606:4700:4700::1111"), Port: 53}, []byte("dns6"))
-	dom, _ := encodeSOCKS5UDPResponse(TargetAddr{ATYP: AtypDomain, Domain: "example.com", Port: 443}, []byte("quic"))
-	tunnDom, _ := encodeSOCKS5UDPResponse(TargetAddr{ATYP: AtypDomain, Domain: "gpu.tunn", Port: 8080}, []byte("x"))
-	tunnMultiDot, _ := encodeSOCKS5UDPResponse(TargetAddr{ATYP: AtypDomain, Domain: "A.B.TUNN.. ", Port: 80}, []byte("x"))
-	tunnBracket, _ := encodeSOCKS5UDPResponse(TargetAddr{ATYP: AtypDomain, Domain: "[gpu.tunn]", Port: 80}, []byte("x"))
-	localDom, _ := encodeSOCKS5UDPResponse(TargetAddr{ATYP: AtypDomain, Domain: "localhost.", Port: 80}, []byte("x"))
-	privV4, _ := encodeSOCKS5UDPResponse(TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: 80}, []byte("x"))
-	port0, _ := encodeSOCKS5UDPResponse(TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("8.8.8.8"), Port: 0}, []byte("x"))
+	v4, _ := appendSOCKS5UDPResponse(nil, TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53}, []byte("dns"))
+	v6, _ := appendSOCKS5UDPResponse(nil, TargetAddr{ATYP: AtypIPv6, IP: netip.MustParseAddr("2606:4700:4700::1111"), Port: 53}, []byte("dns6"))
+	dom, _ := appendSOCKS5UDPResponse(nil, TargetAddr{ATYP: AtypDomain, Domain: "example.com", Port: 443}, []byte("quic"))
+	tunnDom, _ := appendSOCKS5UDPResponse(nil, TargetAddr{ATYP: AtypDomain, Domain: "gpu.tunn", Port: 8080}, []byte("x"))
+	tunnMultiDot, _ := appendSOCKS5UDPResponse(nil, TargetAddr{ATYP: AtypDomain, Domain: "A.B.TUNN.. ", Port: 80}, []byte("x"))
+	tunnBracket, _ := appendSOCKS5UDPResponse(nil, TargetAddr{ATYP: AtypDomain, Domain: "[gpu.tunn]", Port: 80}, []byte("x"))
+	localDom, _ := appendSOCKS5UDPResponse(nil, TargetAddr{ATYP: AtypDomain, Domain: "localhost.", Port: 80}, []byte("x"))
+	privV4, _ := appendSOCKS5UDPResponse(nil, TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: 80}, []byte("x"))
+	port0, _ := appendSOCKS5UDPResponse(nil, TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("8.8.8.8"), Port: 0}, []byte("x"))
 
 	for _, s := range [][]byte{
 		nil,
@@ -85,10 +85,10 @@ func FuzzMixedSOCKS5UDP(f *testing.F) {
 	f.Fuzz(func(t *testing.T, pkt []byte) {
 		target, payload, err := parseSOCKS5UDPRequest(pkt)
 		if err == nil {
-			// Valid request must round-trip identically via encodeSOCKS5UDPResponse.
-			re, rerr := encodeSOCKS5UDPResponse(target, payload)
+			// Valid request must round-trip identically via appendSOCKS5UDPResponse.
+			re, rerr := appendSOCKS5UDPResponse(nil, target, payload)
 			if rerr != nil {
-				t.Fatalf("encodeSOCKS5UDPResponse failed for parsed target %+v: %v", target, rerr)
+				t.Fatalf("appendSOCKS5UDPResponse failed for parsed target %+v: %v", target, rerr)
 			}
 			gotTarget, gotPayload, perr := parseSOCKS5UDPRequest(re)
 			if perr != nil {

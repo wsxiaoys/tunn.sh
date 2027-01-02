@@ -22,9 +22,6 @@ import (
 )
 
 const (
-	// DefaultMixedPort is the default loopback port for the local Mixed exit proxy.
-	DefaultMixedPort = 22880
-
 	// DefaultMixedAddr is the default loopback listen address for the Mixed proxy.
 	DefaultMixedAddr = "127.0.0.1:22880"
 

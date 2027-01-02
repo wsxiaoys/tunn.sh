@@ -430,7 +430,7 @@ func TestRoomInfoGolden(t *testing.T) {
 		t.Errorf("empty_nodes_list wire must encode empty array []: %s", parsed.Cases[1].Wire)
 	}
 
-	// Verify marshalInfoJSONWithAgents produces the exact wire JSON for
+	// Verify marshalInfoJSONWithState produces the exact wire JSON for
 	// full_online_and_offline_nodes and empty_nodes_list.
 	dev := store.Device{Name: "dev", Key: devKey}
 	_, otherFP := syntheticSSHKey(t, 0x40)
@@ -485,22 +485,22 @@ func TestRoomInfoGolden(t *testing.T) {
 		},
 	}
 	fullMe := store.LookupResult{Room: fullRoom, Device: &dev}
-	fullWire, err := marshalInfoJSONWithAgents(fullRoom, fullMe, fullOnline, fullBlobs, nil)
+	fullWire, err := marshalInfoJSONWithState(fullRoom, fullMe, fullOnline, fullBlobs, nil, nil)
 	if err != nil {
-		t.Fatalf("marshalInfoJSONWithAgents(full): %v", err)
+		t.Fatalf("marshalInfoJSONWithState(full): %v", err)
 	}
-	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/full_online_and_offline_nodes", fullWire, parsed.Cases[0].Wire)
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithState/full_online_and_offline_nodes", fullWire, parsed.Cases[0].Wire)
 
 	emptyRoom := store.Room{
 		ID:      "calm-otter-42",
 		Devices: []store.Device{dev},
 	}
 	emptyMe := store.LookupResult{Room: emptyRoom, Device: &dev}
-	emptyWire, err := marshalInfoJSONWithAgents(emptyRoom, emptyMe, nil, nil, nil)
+	emptyWire, err := marshalInfoJSONWithState(emptyRoom, emptyMe, nil, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("marshalInfoJSONWithAgents(empty): %v", err)
+		t.Fatalf("marshalInfoJSONWithState(empty): %v", err)
 	}
-	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/empty_nodes_list", emptyWire, parsed.Cases[1].Wire)
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithState/empty_nodes_list", emptyWire, parsed.Cases[1].Wire)
 
 	restrictedRoom := store.Room{
 		ID:      "calm-otter-42",
@@ -514,11 +514,11 @@ func TestRoomInfoGolden(t *testing.T) {
 	restrictedOnline := []mesh.NodeInfo{
 		{Name: "sandbox", Key: "k-sandbox", Platform: "linux/amd64", Note: "isolated runner"},
 	}
-	restrictedWire, err := marshalInfoJSONWithAgents(restrictedRoom, restrictedMe, restrictedOnline, nil, nil)
+	restrictedWire, err := marshalInfoJSONWithState(restrictedRoom, restrictedMe, restrictedOnline, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("marshalInfoJSONWithAgents(restricted): %v", err)
+		t.Fatalf("marshalInfoJSONWithState(restricted): %v", err)
 	}
-	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/restricted_node", restrictedWire, parsed.Cases[4].Wire)
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithState/restricted_node", restrictedWire, parsed.Cases[4].Wire)
 
 	sleepingRoom := store.Room{
 		ID:      "calm-otter-42",
@@ -535,9 +535,9 @@ func TestRoomInfoGolden(t *testing.T) {
 		return m.Upstream == "now"
 	})
 	if err != nil {
-		t.Fatalf("marshalInfoJSONWithAgents(sleeping_node): %v", err)
+		t.Fatalf("marshalInfoJSONWithState(sleeping_node): %v", err)
 	}
-	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/sleeping_node", sleepingWire, parsed.Cases[5].Wire)
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithState/sleeping_node", sleepingWire, parsed.Cases[5].Wire)
 
 	dev2Key, _ := syntheticSSHKey(t, 0x50)
 	added1 := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
@@ -551,11 +551,11 @@ func TestRoomInfoGolden(t *testing.T) {
 			{Name: "worker", Key: "k-worker"},
 		},
 	}
-	devWire, err := marshalInfoJSONWithAgents(devRoom, store.LookupResult{Room: devRoom, Device: &dev1}, nil, nil, nil)
+	devWire, err := marshalInfoJSONWithState(devRoom, store.LookupResult{Room: devRoom, Device: &dev1}, nil, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("marshalInfoJSONWithAgents(devices_for_device_caller): %v", err)
+		t.Fatalf("marshalInfoJSONWithState(devices_for_device_caller): %v", err)
 	}
-	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/devices_for_device_caller", devWire, parsed.Cases[6].Wire)
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithState/devices_for_device_caller", devWire, parsed.Cases[6].Wire)
 
 	workerNode := store.Node{Name: "worker", Key: "k-worker"}
 	nodeRoom := store.Room{
@@ -566,14 +566,14 @@ func TestRoomInfoGolden(t *testing.T) {
 			{Name: "build-box", Key: "k-build"},
 		},
 	}
-	nodeWire, err := marshalInfoJSONWithAgents(nodeRoom, store.LookupResult{Room: nodeRoom, Node: &workerNode}, nil, nil, nil)
+	nodeWire, err := marshalInfoJSONWithState(nodeRoom, store.LookupResult{Room: nodeRoom, Node: &workerNode}, nil, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("marshalInfoJSONWithAgents(devices_omitted_for_node_caller): %v", err)
+		t.Fatalf("marshalInfoJSONWithState(devices_omitted_for_node_caller): %v", err)
 	}
 	if bytes.Contains(nodeWire, []byte(`"devices"`)) {
 		t.Fatalf("node caller wire unexpectedly contains devices: %s", nodeWire)
 	}
-	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/devices_omitted_for_node_caller", nodeWire, parsed.Cases[7].Wire)
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithState/devices_omitted_for_node_caller", nodeWire, parsed.Cases[7].Wire)
 
 	relayRoom := store.Room{
 		ID:      "calm-otter-42",
@@ -598,11 +598,11 @@ func TestRoomInfoGolden(t *testing.T) {
 			Platform: "linux/amd64",
 		},
 	}
-	relayWire, err := marshalInfoJSONWithAgents(relayRoom, store.LookupResult{Room: relayRoom, Device: &dev}, relayOnline, nil, nil)
+	relayWire, err := marshalInfoJSONWithState(relayRoom, store.LookupResult{Room: relayRoom, Device: &dev}, relayOnline, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("marshalInfoJSONWithAgents(relay_node): %v", err)
+		t.Fatalf("marshalInfoJSONWithState(relay_node): %v", err)
 	}
-	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/relay_node", relayWire, parsed.Cases[8].Wire)
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithState/relay_node", relayWire, parsed.Cases[8].Wire)
 }
 
 func assertJSONSemanticallyEqual(t *testing.T, label string, got, want []byte) {
