@@ -263,32 +263,196 @@ int parseTunnSshConnect(String json) {
   return id;
 }
 
-/// Parses `tunn_ssh_exec`'s JSON reply (`{"stdout":...,"stderr":...,"exit_code":N}`).
-({String stdout, String stderr, int exitCode}) parseTunnSshExec(String json) {
-  final decoded = _decodeSshEnvelope(
-    json,
-    invalidMessage: 'The tunn ssh engine returned an invalid exec reply.',
-  );
-  final stdout = decoded['stdout'];
-  final stderr = decoded['stderr'];
-  final exitCode = decoded['exit_code'];
-  if (stdout is! String || stderr is! String || exitCode is! int) {
-    throw const AppFailure('The tunn ssh engine returned a malformed exec reply.');
-  }
-  return (stdout: stdout, stderr: stderr, exitCode: exitCode);
+/// Request payload serialized to JSON for `tunn_ssh_unix_http`.
+class TunnSshUnixHttpRequest {
+  const TunnSshUnixHttpRequest({
+    this.socket = 'daemon.sock',
+    required this.method,
+    required this.path,
+    this.bodyB64,
+    this.contentType,
+    this.timeoutMs,
+    this.maxResponseBytes,
+  });
+
+  final String socket;
+  final String method;
+  final String path;
+  final String? bodyB64;
+  final String? contentType;
+  final int? timeoutMs;
+  final int? maxResponseBytes;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    if (socket.isNotEmpty) 'socket': socket,
+    'method': method,
+    'path': path,
+    if (bodyB64 != null && bodyB64!.isNotEmpty) 'body_b64': bodyB64,
+    if (contentType != null && contentType!.isNotEmpty)
+      'content_type': contentType,
+    if (timeoutMs != null && timeoutMs! > 0) 'timeout_ms': timeoutMs,
+    if (maxResponseBytes != null && maxResponseBytes! > 0)
+      'max_response_bytes': maxResponseBytes,
+  };
+
+  String toJsonString() => jsonEncode(toJson());
 }
 
-/// Parses `tunn_ssh_ctrl_open`'s JSON reply (`{"ctrl_id":C}`).
-int parseTunnSshCtrlOpen(String json) {
+/// Decoded HTTP response posted by `tunn_ssh_unix_http`.
+class TunnSshUnixHttpResponse {
+  const TunnSshUnixHttpResponse({
+    required this.status,
+    required this.body,
+    this.contentType = '',
+  });
+
+  final int status;
+  final Uint8List body;
+  final String contentType;
+
+  String get bodyText => utf8.decode(body, allowMalformed: true);
+}
+
+/// Parses `tunn_ssh_unix_http`'s synchronous launch reply (`{"ok":true}` or
+/// `{"error":...,"code":...}`).
+void parseTunnSshUnixHttpStart(String json) {
   final decoded = _decodeSshEnvelope(
     json,
-    invalidMessage: 'The tunn ssh engine returned an invalid ctrl open reply.',
+    invalidMessage:
+        'The tunn ssh engine returned an invalid unix http launch reply.',
   );
-  final ctrlId = decoded['ctrl_id'];
-  if (ctrlId is! int || ctrlId <= 0) {
-    throw const AppFailure('The tunn ssh engine returned no ctrl id.');
+  if (decoded['ok'] != true) {
+    throw const AppFailure(
+      'The tunn ssh engine returned a malformed unix http launch reply.',
+    );
   }
-  return ctrlId;
+}
+
+/// Parses `tunn_ssh_unix_http`'s async completion envelope
+/// (`{"status":200,"body_b64":"...","content_type":"..."}` or error envelope).
+TunnSshUnixHttpResponse parseTunnSshUnixHttpReply(String json) {
+  final decoded = _decodeSshEnvelope(
+    json,
+    invalidMessage: 'The tunn ssh engine returned an invalid unix http reply.',
+  );
+  final status = decoded['status'];
+  final bodyB64 = decoded['body_b64'];
+  final contentType = decoded['content_type'];
+  if (status is! int || bodyB64 is! String) {
+    throw const AppFailure(
+      'The tunn ssh engine returned a malformed unix http reply.',
+    );
+  }
+  final Uint8List bytes;
+  try {
+    bytes = bodyB64.isEmpty ? Uint8List(0) : base64Decode(bodyB64);
+  } on FormatException {
+    throw const AppFailure(
+      'The tunn ssh engine returned malformed base64 in unix http reply.',
+    );
+  }
+  return TunnSshUnixHttpResponse(
+    status: status,
+    body: bytes,
+    contentType: contentType is String ? contentType : '',
+  );
+}
+
+/// Encodes one RFC 4251 SSH wire string (`uint32be length || UTF-8 bytes`) as
+/// base64 for `select@tunn.sh` payloads.
+String encodeSshStringPayloadB64(String value) {
+  final utf8Bytes = utf8.encode(value);
+  final out = Uint8List(4 + utf8Bytes.length);
+  final bd = ByteData.sublistView(out);
+  bd.setUint32(0, utf8Bytes.length, Endian.big);
+  out.setRange(4, out.length, utf8Bytes);
+  return base64Encode(out);
+}
+
+/// Request payload serialized to JSON for `tunn_ssh_pty_request`.
+class TunnSshPtyRequest {
+  const TunnSshPtyRequest({
+    required this.name,
+    this.payloadB64,
+    this.wantReply = false,
+    this.timeoutMs,
+  });
+
+  factory TunnSshPtyRequest.select(String unit, {int? timeoutMs}) =>
+      TunnSshPtyRequest(
+        name: 'select@tunn.sh',
+        payloadB64: encodeSshStringPayloadB64(unit),
+        wantReply: true,
+        timeoutMs: timeoutMs,
+      );
+
+  const factory TunnSshPtyRequest.focus() = _TunnSshFocusPtyRequest;
+  const factory TunnSshPtyRequest.blur() = _TunnSshBlurPtyRequest;
+  const factory TunnSshPtyRequest.releaseSize() = _TunnSshReleaseSizePtyRequest;
+
+  final String name;
+  final String? payloadB64;
+  final bool wantReply;
+  final int? timeoutMs;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'name': name,
+    if (payloadB64 != null && payloadB64!.isNotEmpty) 'payload_b64': payloadB64,
+    'want_reply': wantReply,
+    if (timeoutMs != null && timeoutMs! > 0) 'timeout_ms': timeoutMs,
+  };
+
+  String toJsonString() => jsonEncode(toJson());
+}
+
+final class _TunnSshFocusPtyRequest extends TunnSshPtyRequest {
+  const _TunnSshFocusPtyRequest() : super(name: 'focus@tunn.sh');
+}
+
+final class _TunnSshBlurPtyRequest extends TunnSshPtyRequest {
+  const _TunnSshBlurPtyRequest() : super(name: 'blur@tunn.sh');
+}
+
+final class _TunnSshReleaseSizePtyRequest extends TunnSshPtyRequest {
+  const _TunnSshReleaseSizePtyRequest() : super(name: 'release-size@tunn.sh');
+}
+
+/// Parses `tunn_ssh_pty_request`'s synchronous launch reply (`{"ok":true}` or
+/// `{"error":...,"code":...}`).
+void parseTunnSshPtyRequestStart(String json) {
+  final decoded = _decodeSshEnvelope(
+    json,
+    invalidMessage:
+        'The tunn ssh engine returned an invalid pty request launch reply.',
+  );
+  if (decoded['ok'] != true) {
+    throw const AppFailure(
+      'The tunn ssh engine returned a malformed pty request launch reply.',
+    );
+  }
+}
+
+/// Parses `tunn_ssh_pty_request`'s async completion envelope
+/// (`{"ok":true,"accepted":true|false}`, `{"ok":true}`, or error envelope).
+({bool ok, bool? accepted}) parseTunnSshPtyRequestReply(String json) {
+  final decoded = _decodeSshEnvelope(
+    json,
+    invalidMessage:
+        'The tunn ssh engine returned an invalid pty request reply.',
+  );
+  final ok = decoded['ok'];
+  if (ok != true) {
+    throw const AppFailure(
+      'The tunn ssh engine returned a malformed pty request reply.',
+    );
+  }
+  final accepted = decoded['accepted'];
+  if (accepted != null && accepted is! bool) {
+    throw const AppFailure(
+      'The tunn ssh engine returned a malformed pty request accepted flag.',
+    );
+  }
+  return (ok: true, accepted: accepted as bool?);
 }
 
 /// Parses `tunn_ssh_sftp_open`'s JSON reply (`{"sftp_id":K}`).
@@ -308,11 +472,9 @@ int parseTunnSshSftpOpen(String json) {
 sealed class TunnSshSftpOpRequest {
   const TunnSshSftpOpRequest();
 
-  const factory TunnSshSftpOpRequest.list(String path) =
-      TunnSshSftpListRequest;
+  const factory TunnSshSftpOpRequest.list(String path) = TunnSshSftpListRequest;
 
-  const factory TunnSshSftpOpRequest.stat(String path) =
-      TunnSshSftpStatRequest;
+  const factory TunnSshSftpOpRequest.stat(String path) = TunnSshSftpStatRequest;
 
   const factory TunnSshSftpOpRequest.resolve(String path) =
       TunnSshSftpResolveRequest;

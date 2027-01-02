@@ -7,8 +7,7 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/platform/external_url_bridge.g.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/data/tunn_ctrl_client.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
@@ -364,16 +363,21 @@ class ControllableAuxSession
     this.newTabIdPrefix = '',
     this.onFetchState,
     this.onTabAction,
-    this.onExec,
-    this.defaultExecOutput = const ExecOutput(
-      exitCode: 0,
-      stdout: '',
-      stderr: '',
-    ),
-    Map<String, ExecOutput>? execResults,
-  }) : execResults = execResults != null
-           ? Map<String, ExecOutput>.of(execResults)
-           : <String, ExecOutput>{};
+    this.onFetchGitStatus,
+    this.onFetchGitDiff,
+    this.onFetchGitDocs,
+    Map<String, NodeGitStatus>? gitStatuses,
+    Map<(String, String, bool), NodeGitDiff>? gitDiffs,
+    Map<String, NodeGitDocs>? gitDocs,
+  }) : gitStatuses = gitStatuses != null
+           ? Map<String, NodeGitStatus>.of(gitStatuses)
+           : <String, NodeGitStatus>{},
+       gitDiffs = gitDiffs != null
+           ? Map<(String, String, bool), NodeGitDiff>.of(gitDiffs)
+           : <(String, String, bool), NodeGitDiff>{},
+       gitDocs = gitDocs != null
+           ? Map<String, NodeGitDocs>.of(gitDocs)
+           : <String, NodeGitDocs>{};
 
   TermState? state;
   final ValueListenable<TunnelRoute?>? route;
@@ -404,8 +408,10 @@ class ControllableAuxSession
     String? prompt,
   })?
   onTabAction;
-  FutureOr<ExecOutput> Function(String command)? onExec;
-  final ExecOutput defaultExecOutput;
+  FutureOr<NodeGitStatus?> Function(String cwd)? onFetchGitStatus;
+  FutureOr<NodeGitDiff?> Function(String repo, String path, {bool staged})?
+  onFetchGitDiff;
+  FutureOr<NodeGitDocs?> Function(String cwd)? onFetchGitDocs;
 
   final List<String> selectedTabs = <String>[];
   final List<(TerminalTabAction, String?, String?, String?)> tabCalls =
@@ -429,10 +435,13 @@ class ControllableAuxSession
   pendingTabRequests = [];
   final List<List<int>> sent = <List<int>>[];
   final List<(int, int, int, int)> resizes = <(int, int, int, int)>[];
-  final Map<String, ExecOutput> execResults;
-  final List<String> commands = <String>[];
+  final Map<String, NodeGitStatus> gitStatuses;
+  final Map<(String, String, bool), NodeGitDiff> gitDiffs;
+  final Map<String, NodeGitDocs> gitDocs;
+  final List<String> gitStatusCalls = <String>[];
+  final List<({String repo, String path, bool staged})> gitDiffCalls = [];
+  final List<String> gitDocsCalls = <String>[];
   int fetchStateCalls = 0;
-  int resetBackoffCalls = 0;
   int focusCalls = 0;
   int blurCalls = 0;
   int releaseSizeCount = 0;
@@ -716,20 +725,38 @@ class ControllableAuxSession
   }
 
   @override
-  void resetCtrlBackoff() {
-    resetBackoffCalls += 1;
+  Future<NodeGitStatus?> fetchGitStatus(String cwd) async {
+    gitStatusCalls.add(cwd);
+    final custom = onFetchGitStatus;
+    if (custom != null) {
+      return custom(cwd);
+    }
+    return gitStatuses[cwd] ??
+        const NodeGitStatus(isRepo: false, gitAvailable: true);
   }
 
   @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
+  Future<NodeGitDiff?> fetchGitDiff(
+    String repo,
+    String path, {
+    bool staged = false,
   }) async {
-    commands.add(command);
-    if (onExec != null) {
-      return onExec!(command);
+    gitDiffCalls.add((repo: repo, path: path, staged: staged));
+    final custom = onFetchGitDiff;
+    if (custom != null) {
+      return custom(repo, path, staged: staged);
     }
-    return execResults[command] ?? defaultExecOutput;
+    return gitDiffs[(repo, path, staged)] ?? const NodeGitDiff(diff: '');
+  }
+
+  @override
+  Future<NodeGitDocs?> fetchGitDocs(String cwd) async {
+    gitDocsCalls.add(cwd);
+    final custom = onFetchGitDocs;
+    if (custom != null) {
+      return custom(cwd);
+    }
+    return gitDocs[cwd] ?? const NodeGitDocs();
   }
 
   @override
@@ -747,48 +774,6 @@ class ControllableAuxSession
     }
     return Future.error(UnsupportedError('no sftp in test'));
   }
-}
-
-class FakeCtrlTransport implements TunnCtrlTransport {
-  final StreamController<List<int>> _incoming = StreamController<List<int>>();
-  final List<int> _raw = <int>[];
-  final List<String> sentLines = <String>[];
-  int closeCount = 0;
-  bool throwOnSend = false;
-
-  @override
-  Stream<List<int>> get incoming => _incoming.stream;
-
-  @override
-  void send(List<int> data) {
-    if (throwOnSend) {
-      throw StateError('broken channel');
-    }
-    _raw.addAll(data);
-    while (true) {
-      final newline = _raw.indexOf(0x0a);
-      if (newline == -1) {
-        return;
-      }
-      sentLines.add(utf8.decode(_raw.sublist(0, newline)));
-      _raw.removeRange(0, newline + 1);
-    }
-  }
-
-  @override
-  Future<void> close() async {
-    closeCount += 1;
-    // A single-subscription controller's close future only completes once the
-    // stream is consumed; the client may have already cancelled its listener,
-    // so do not await it here.
-    unawaited(_incoming.close());
-  }
-
-  void respond(String text) => _incoming.add(utf8.encode(text));
-
-  void fail(Object error) => _incoming.addError(error);
-
-  Future<void> eof() => _incoming.close();
 }
 
 class FakeExternalUrlHostApi implements TunnExternalUrlHostApi {

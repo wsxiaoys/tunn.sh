@@ -6,6 +6,7 @@ import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
@@ -61,8 +62,8 @@ const String demoTerminalBanner =
 /// Backed by [demoTerminalCommands] — no sockets, no key, no room. It prints a
 /// banner, echoes what the user types, answers the command table, and completes
 /// [done] on `exit` so the client's ordinary close path runs. It also exposes
-/// the demo's auxiliary capabilities ([SshSessionAux]): a working directory, a
-/// canned `exec`, and an optional [openSftp] callback so the file browser opens.
+/// the demo's auxiliary capabilities ([SshSessionAux]): a working directory,
+/// calm git/docs stubs, and an optional [openSftp] callback so the file browser opens.
 class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
   DemoTerminalSession({Future<SftpSession> Function()? openSftp})
     : _openSftp = openSftp {
@@ -72,10 +73,8 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
 
   final Future<SftpSession> Function()? _openSftp;
 
-  final StreamController<List<int>> _stdout =
-      StreamController<List<int>>();
-  final StreamController<List<int>> _stderr =
-      StreamController<List<int>>();
+  final StreamController<List<int>> _stdout = StreamController<List<int>>();
+  final StreamController<List<int>> _stderr = StreamController<List<int>>();
   final Completer<void> _done = Completer<void>();
   final StringBuffer _line = StringBuffer();
   bool _closed = false;
@@ -154,13 +153,7 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
         cwd: '/',
         stats: NodeStats(cpu: 7, mem: 42, disk: 61),
         muxer: 'herdr',
-        tabs: [
-          TerminalTab(
-            id: 'w1:t1',
-            title: 'agents',
-            active: true,
-          ),
-        ],
+        tabs: [TerminalTab(id: 'w1:t1', title: 'agents', active: true)],
       );
 
   @override
@@ -183,22 +176,19 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
   Future<void> releaseSize() async {}
 
   @override
-  void resetCtrlBackoff() {}
+  Future<NodeGitStatus?> fetchGitStatus(String cwd) async =>
+      const NodeGitStatus(isRepo: false, gitAvailable: true);
 
   @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async {
-    // Any one-shot command (the panel's `git` probes) is unavailable here; a
-    // non-zero exit is how the client's calm "not a repository" state is
-    // reached, so the demo never has to special-case it.
-    return const ExecOutput(
-      stdout: '',
-      stderr: 'demo: one-shot commands are not part of the local demo',
-      exitCode: 1,
-    );
-  }
+  Future<NodeGitDiff?> fetchGitDiff(
+    String repo,
+    String path, {
+    bool staged = false,
+  }) async => const NodeGitDiff(diff: '');
+
+  @override
+  Future<NodeGitDocs?> fetchGitDocs(String cwd) async =>
+      const NodeGitDocs(docs: [], partial: false);
 
   @override
   Future<SftpSession> openSftp() {

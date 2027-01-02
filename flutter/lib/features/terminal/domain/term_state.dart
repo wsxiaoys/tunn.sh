@@ -242,7 +242,7 @@ class TerminalChatPalette {
 }
 
 /// One snapshot of the active terminal as the node reports it over
-/// `tunn.ctrl:0` (`{"op":"state"}`): where the shell is, what the machine is
+/// node daemon HTTP control endpoints: where the shell is, what the machine is
 /// doing, which multiplexer tabs exist, and which coding-agent harnesses are
 /// installed on the node.
 class TermState {

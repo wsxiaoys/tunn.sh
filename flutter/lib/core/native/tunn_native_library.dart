@@ -21,7 +21,7 @@ class TunnNativeLibrary {
   /// null if its symbols were not present in the loaded library.
   final TunnDialLibrary? dial;
 
-  /// The inner-SSH / PTY / exec / `tunn.ctrl:0` / SFTP / probe bridge, or null
+  /// The inner-SSH / PTY / Unix HTTP / PTY request / SFTP / probe bridge, or null
   /// if its symbols were not present in the loaded library.
   final TunnSshLibrary? ssh;
 

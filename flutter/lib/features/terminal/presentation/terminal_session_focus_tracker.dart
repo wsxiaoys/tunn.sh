@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 
 /// Tracks whether the terminal currently has user/app focus and coordinates
-/// best-effort `{"op":"focus"}` / `{"op":"blur"}` RPCs over `tunn.ctrl:0`
+/// best-effort `focus@tunn.sh` / `blur@tunn.sh` per-PTY SSH requests
 /// without spamming redundant calls within a single connection.
 class TerminalSessionFocusTracker {
   TerminalSessionFocusTracker({
@@ -22,7 +22,7 @@ class TerminalSessionFocusTracker {
   bool get isFocused => _focused;
 
   /// Signals that this terminal gained user/app focus and sends best-effort
-  /// `{"op":"focus"}` over `tunn.ctrl:0`. Passing [force] true re-sends
+  /// `focus@tunn.sh` over the PTY channel. Passing [force] true re-sends
   /// `focus` even when already focused.
   void notifyFocus({bool force = false}) {
     if (_isDisposed()) {
@@ -38,7 +38,7 @@ class TerminalSessionFocusTracker {
   }
 
   /// Signals that this terminal lost focus and sends best-effort
-  /// `{"op":"blur"}` over `tunn.ctrl:0` on a true -> false transition.
+  /// `blur@tunn.sh` over the PTY channel on a true -> false transition.
   void notifyBlur() {
     if (_isDisposed() || !_focused) {
       return;

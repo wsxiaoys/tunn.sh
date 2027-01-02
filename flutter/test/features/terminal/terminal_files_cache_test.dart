@@ -10,7 +10,6 @@ import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -58,12 +57,21 @@ class _Harness {
         opens += 1;
         return Future.value(sftp);
       },
-      exec: (command) {
-        execCalls[command] = (execCalls[command] ?? 0) + 1;
+      fetchGitStatus: (cwd) {
+        statusCalls[cwd] = (statusCalls[cwd] ?? 0) + 1;
         return Future.value(
-          execResults[command] ??
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          gitStatuses[cwd] ??
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
         );
+      },
+      fetchGitDiff: (repo, path, {bool staged = false}) {
+        final key = (repo, path, staged);
+        diffCalls[key] = (diffCalls[key] ?? 0) + 1;
+        return Future.value(gitDiffs[key] ?? const NodeGitDiff(diff: ''));
+      },
+      fetchGitDocs: (cwd) {
+        docsCalls[cwd] = (docsCalls[cwd] ?? 0) + 1;
+        return Future.value(gitDocs[cwd] ?? const NodeGitDocs());
       },
       browseTtl: browseTtl,
       gitTtl: gitTtl,
@@ -75,10 +83,12 @@ class _Harness {
   final _FakeSftp sftp;
   late final TerminalFilesCache cache;
   int opens = 0;
-  final Map<String, ExecOutput> execResults = {};
-  final Map<String, int> execCalls = {};
-
-  int callsFor(String command) => execCalls[command] ?? 0;
+  final Map<String, NodeGitStatus> gitStatuses = {};
+  final Map<(String, String, bool), NodeGitDiff> gitDiffs = {};
+  final Map<String, NodeGitDocs> gitDocs = {};
+  final Map<String, int> statusCalls = {};
+  final Map<(String, String, bool), int> diffCalls = {};
+  final Map<String, int> docsCalls = {};
 }
 
 void main() {
@@ -114,10 +124,11 @@ void main() {
           _cwd: [sftpFile('$_cwd/a.md', 'a.md')],
         },
       );
-      h.execResults[statusCmd(_cwd)] = const ExecOutput(
-        stdout: '$_cwd\u0000## main\u0000',
-        stderr: '',
-        exitCode: 0,
+      h.gitStatuses[_cwd] = const NodeGitStatus(
+        isRepo: true,
+        gitAvailable: true,
+        repo: _cwd,
+        branch: GitBranch(name: 'main'),
       );
       await h.cache.prefetch(_cwd);
       expect(h.cache.peekEntries(_cwd), isNotNull);
@@ -132,49 +143,52 @@ void main() {
     });
 
     test(
-      'loadGitStatus does not cache transient exec exceptions so later calls succeed without force',
+      'loadGitStatus does not cache transient HTTP exceptions so later calls succeed without force',
       () async {
         var shouldThrow = true;
-        var execCount = 0;
+        var calls = 0;
         final sftp = _FakeSftp(home: '/home/u', tree: {_cwd: []});
         final cache = TerminalFilesCache(
           openSftp: () async => sftp,
-          exec: (command) async {
-            execCount += 1;
+          fetchGitStatus: (cwd) async {
+            calls += 1;
             if (shouldThrow) {
               throw StateError('not connected');
             }
-            return const ExecOutput(
-              stdout: '$_cwd\u0000## main\u0000 M a.txt\u0000',
-              stderr: '',
-              exitCode: 0,
+            return const NodeGitStatus(
+              isRepo: true,
+              gitAvailable: true,
+              repo: _cwd,
+              branch: GitBranch(name: 'main'),
+              changes: [GitChange(x: ' ', y: 'M', path: 'a.txt')],
             );
           },
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
 
         final first = await cache.loadGitStatus(_cwd);
         expect(first.isRepo, isFalse);
         expect(first.message, 'Git is unavailable on this node');
         expect(cache.peekGitStatus(_cwd), isNull);
-        expect(execCount, 1);
+        expect(calls, 1);
 
-        // Once connected, a subsequent load without force: true fetches real status.
         shouldThrow = false;
         final second = await cache.loadGitStatus(_cwd);
         expect(second.isRepo, isTrue);
         expect(second.branch?.name, 'main');
         expect(second.changes, hasLength(1));
         expect(cache.peekGitStatus(_cwd)?.isRepo, isTrue);
-        expect(execCount, 2);
+        expect(calls, 2);
       },
     );
 
     test(
-      'synchronous throws from openSftp and exec do not poison in-flight slots',
+      'synchronous throws from openSftp and fetchGitStatus do not poison in-flight slots',
       () async {
         var connected = false;
         var openCalls = 0;
-        var execCalls = 0;
+        var gitCalls = 0;
         final sftp = _FakeSftp(
           home: '/home/u',
           tree: {
@@ -182,9 +196,6 @@ void main() {
           },
         );
         final cache = TerminalFilesCache(
-          // Intentionally non-async so throws happen synchronously before any
-          // await suspends, matching a Future-returning callback that throws
-          // directly.
           openSftp: () {
             openCalls += 1;
             if (!connected) {
@@ -192,19 +203,23 @@ void main() {
             }
             return Future.value(sftp);
           },
-          exec: (command) {
-            execCalls += 1;
+          fetchGitStatus: (cwd) {
+            gitCalls += 1;
             if (!connected) {
               throw const AppFailure('Not connected to a node.');
             }
             return Future.value(
-              const ExecOutput(
-                stdout: '$_cwd\u0000## main\u0000 M README.md\u0000',
-                stderr: '',
-                exitCode: 0,
+              const NodeGitStatus(
+                isRepo: true,
+                gitAvailable: true,
+                repo: _cwd,
+                branch: GitBranch(name: 'main'),
+                changes: [GitChange(x: ' ', y: 'M', path: 'README.md')],
               ),
             );
           },
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
 
         await expectLater(
@@ -220,9 +235,8 @@ void main() {
         final failedGit = await cache.loadGitStatus(_cwd);
         expect(failedGit.isRepo, isFalse);
         expect(openCalls, 1);
-        expect(execCalls, 1);
+        expect(gitCalls, 1);
 
-        // Once connected, neither _sftpOpening nor _statusFetches is poisoned.
         connected = true;
         expect(await cache.resolveHome(), '/home/u');
         final entries = await cache.loadEntries(_cwd);
@@ -231,7 +245,7 @@ void main() {
         expect(git.isRepo, isTrue);
         expect(git.branch?.name, 'main');
         expect(openCalls, 2);
-        expect(execCalls, 2);
+        expect(gitCalls, 2);
       },
     );
 
@@ -239,7 +253,7 @@ void main() {
       'reset prevents stale in-flight openSftp, loadEntries, and loadGitStatus from polluting cache',
       () async {
         final staleSftpGate = Completer<SftpSession>();
-        final staleExecGate = Completer<ExecOutput>();
+        final staleGitGate = Completer<NodeGitStatus?>();
         final freshSftp = _FakeSftp(
           home: '/home/fresh',
           tree: {
@@ -253,103 +267,95 @@ void main() {
           },
         );
         var openCalls = 0;
-        var execCalls = 0;
+        var gitCalls = 0;
         final cache = TerminalFilesCache(
           openSftp: () {
             openCalls += 1;
-            if (openCalls == 1) {
-              return staleSftpGate.future;
-            }
+            if (openCalls == 1) return staleSftpGate.future;
             return Future.value(freshSftp);
           },
-          exec: (command) {
-            execCalls += 1;
-            if (execCalls == 1) {
-              return staleExecGate.future;
-            }
+          fetchGitStatus: (_) {
+            gitCalls += 1;
+            if (gitCalls == 1) return staleGitGate.future;
             return Future.value(
-              const ExecOutput(
-                stdout: '$_cwd\u0000## fresh-branch\u0000',
-                stderr: '',
-                exitCode: 0,
+              const NodeGitStatus(
+                isRepo: true,
+                gitAvailable: true,
+                repo: _cwd,
+                branch: GitBranch(name: 'fresh-branch'),
               ),
             );
           },
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
 
-        // Start in-flight operations before reset().
         final staleEntriesFuture = cache.loadEntries(_cwd);
         final staleGitFuture = cache.loadGitStatus(_cwd);
-
-        // Reset invalidates the generation before stale operations finish.
         await cache.reset();
 
-        // Resolve stale operations after reset.
         staleSftpGate.complete(staleSftp);
-        staleExecGate.complete(
-          const ExecOutput(
-            stdout: '$_cwd\u0000## stale-branch\u0000',
-            stderr: '',
-            exitCode: 0,
+        staleGitGate.complete(
+          const NodeGitStatus(
+            isRepo: true,
+            gitAvailable: true,
+            repo: _cwd,
+            branch: GitBranch(name: 'stale-branch'),
           ),
         );
         await Future.wait([staleEntriesFuture, staleGitFuture]);
 
-        // Stale results must NOT have populated the cache, and the orphaned
-        // SftpSession must be closed to avoid leaking it.
         expect(staleSftp.closeCount, 1);
-        expect(cache.peekSftp, isNull);
         expect(cache.peekEntries(_cwd), isNull);
         expect(cache.peekGitStatus(_cwd), isNull);
 
-        // Fresh loads after reset use the new generation cleanly.
-        final freshEntries = await cache.loadEntries(_cwd);
-        final freshGit = await cache.loadGitStatus(_cwd);
-        expect(freshEntries.entries.map((e) => e.name), ['fresh.txt']);
-        expect(freshGit.branch?.name, 'fresh-branch');
-        expect(cache.peekSftp, isNotNull);
-        expect(await cache.sharedSftp(), same(cache.peekSftp));
-        expect(await cache.peekSftp!.resolve('.'), '/home/fresh');
+        expect(await cache.resolveHome(), '/home/fresh');
+        final entries = await cache.loadEntries(_cwd);
+        expect(entries.entries.map((e) => e.name), ['fresh.txt']);
+        final git = await cache.loadGitStatus(_cwd);
+        expect(git.branch?.name, 'fresh-branch');
       },
     );
   });
 
   group('TerminalFilesCache deduplication', () {
-    test('concurrent browse loads share one listing', () async {
+    test('concurrent folder loads share one list call', () async {
       final h = _Harness(tree: {_cwd: []});
       await Future.wait([h.cache.loadEntries(_cwd), h.cache.loadEntries(_cwd)]);
       expect(h.sftp.listCalls[_cwd], 1);
     });
 
-    test('concurrent git loads share one exec', () async {
+    test('concurrent git loads share one HTTP call', () async {
       final h = _Harness(tree: {_cwd: []});
-      h.execResults[statusCmd(_cwd)] = const ExecOutput(
-        stdout: '$_cwd\u0000## main\u0000',
-        stderr: '',
-        exitCode: 0,
+      h.gitStatuses[_cwd] = const NodeGitStatus(
+        isRepo: true,
+        gitAvailable: true,
+        repo: _cwd,
+        branch: GitBranch(name: 'main'),
       );
       await Future.wait([
         h.cache.loadGitStatus(_cwd),
         h.cache.loadGitStatus(_cwd),
       ]);
-      expect(h.callsFor(statusCmd(_cwd)), 1);
+      expect(h.statusCalls[_cwd], 1);
     });
 
-    test('concurrent docs loads share one scan', () async {
+    test('concurrent docs loads share one HTTP call', () async {
       final h = _Harness(tree: {_cwd: []});
       await Future.wait([h.cache.loadDocs(_cwd), h.cache.loadDocs(_cwd)]);
-      expect(h.sftp.listCalls[_cwd], 1);
+      expect(h.docsCalls[_cwd], 1);
     });
 
-    test('a prefetch and a panel-style load share one git exec', () async {
+    test('a prefetch and a panel-style load share one git call', () async {
       final h = _Harness(tree: {_cwd: []});
-      h.execResults[statusCmd(_cwd)] = const ExecOutput(
-        stdout: '$_cwd\u0000## main\u0000',
-        stderr: '',
-        exitCode: 0,
+      h.gitStatuses[_cwd] = const NodeGitStatus(
+        isRepo: true,
+        gitAvailable: true,
+        repo: _cwd,
+        branch: GitBranch(name: 'main'),
       );
       await Future.wait([h.cache.prefetch(_cwd), h.cache.loadGitStatus(_cwd)]);
-      expect(h.callsFor(statusCmd(_cwd)), 1);
+      expect(h.statusCalls[_cwd], 1);
     });
   });
 
@@ -377,49 +383,52 @@ void main() {
 
     test('a fresh git status is reused without refetching', () async {
       final h = _Harness(tree: {_cwd: []});
-      h.execResults[statusCmd(_cwd)] = const ExecOutput(
-        stdout: '$_cwd\u0000## main\u0000',
-        stderr: '',
-        exitCode: 0,
+      h.gitStatuses[_cwd] = const NodeGitStatus(
+        isRepo: true,
+        gitAvailable: true,
+        repo: _cwd,
+        branch: GitBranch(name: 'main'),
       );
       await h.cache.loadGitStatus(_cwd);
       await h.cache.loadGitStatus(_cwd);
-      expect(h.callsFor(statusCmd(_cwd)), 1);
+      expect(h.statusCalls[_cwd], 1);
 
       await h.cache.loadGitStatus(_cwd, force: true);
-      expect(h.callsFor(statusCmd(_cwd)), 2);
+      expect(h.statusCalls[_cwd], 2);
     });
 
     test('a stale git status is refetched', () async {
       final h = _Harness(tree: {_cwd: []}, gitTtl: Duration.zero);
-      h.execResults[statusCmd(_cwd)] = const ExecOutput(
-        stdout: '$_cwd\u0000## main\u0000',
-        stderr: '',
-        exitCode: 0,
+      h.gitStatuses[_cwd] = const NodeGitStatus(
+        isRepo: true,
+        gitAvailable: true,
+        repo: _cwd,
+        branch: GitBranch(name: 'main'),
       );
       await h.cache.loadGitStatus(_cwd);
       await h.cache.loadGitStatus(_cwd);
-      expect(h.callsFor(statusCmd(_cwd)), 2);
+      expect(h.statusCalls[_cwd], 2);
     });
 
     test('a fresh docs scan is reused without rescanning', () async {
       final h = _Harness(tree: {_cwd: []});
       await h.cache.loadDocs(_cwd);
       await h.cache.loadDocs(_cwd);
-      expect(h.sftp.listCalls[_cwd], 1);
+      expect(h.docsCalls[_cwd], 1);
 
       await h.cache.loadDocs(_cwd, force: true);
-      expect(h.sftp.listCalls[_cwd], 2);
+      expect(h.docsCalls[_cwd], 2);
     });
   });
 
   group('TerminalFilesCache prefetch', () {
     test('warms git, browse and docs for the folder', () async {
       final h = _Harness(tree: {_cwd: []});
-      h.execResults[statusCmd(_cwd)] = const ExecOutput(
-        stdout: '$_cwd\u0000## main\u0000',
-        stderr: '',
-        exitCode: 0,
+      h.gitStatuses[_cwd] = const NodeGitStatus(
+        isRepo: true,
+        gitAvailable: true,
+        repo: _cwd,
+        branch: GitBranch(name: 'main'),
       );
       await h.cache.prefetch(_cwd);
       expect(h.cache.peekGitStatus(_cwd), isNotNull);
@@ -427,18 +436,11 @@ void main() {
       expect(h.cache.peekDocs(_cwd), isNotNull);
     });
 
-    test('swallows a failing git exec', () async {
+    test('swallows a failing git fetch', () async {
       final h = _Harness(tree: {_cwd: []});
-      h.execResults.remove(statusCmd(_cwd)); // falls back to exit code 1
       await expectLater(h.cache.prefetch(_cwd), completes);
       expect(h.cache.peekGitStatus(_cwd)?.isRepo, isFalse);
-    });
-
-    test('swallows a failing listing', () async {
-      final h = _Harness(tree: {_cwd: []});
-      h.sftp.failList = true;
-      await expectLater(h.cache.prefetch(_cwd), completes);
-      expect(h.cache.peekEntries(_cwd), isNull);
+      expect(h.cache.peekEntries(_cwd), isNotNull);
     });
 
     test('swallows a failing open', () async {
@@ -448,8 +450,10 @@ void main() {
           attempts += 1;
           throw StateError('no sftp');
         },
-        exec: (_) async =>
-            const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+        fetchGitStatus: (_) async =>
+            const NodeGitStatus(isRepo: false, gitAvailable: true),
+        fetchGitDiff: (_, _, {bool staged = false}) async => null,
+        fetchGitDocs: (_) async => const NodeGitDocs(),
       );
       await expectLater(cache.prefetch(_cwd), completes);
       expect(attempts, greaterThanOrEqualTo(1));
@@ -460,305 +464,108 @@ void main() {
       await h.cache.loadEntries(_cwd);
       final calls = h.sftp.listCalls[_cwd];
       await h.cache.prefetch(_cwd);
-      // The docs scan still lists the folder, but the fresh browse listing is
-      // not fetched again: one browse + one docs scan before and after.
-      expect(h.sftp.listCalls[_cwd], calls! + 1);
+      expect(h.sftp.listCalls[_cwd], calls);
     });
   });
 
-  group('TerminalFilesCache docs scan', () {
-    const repo = '/home/u/project';
-    final lsFiles = gitCmd(repo, 'ls-files -z -co --exclude-standard');
-
-    ExecOutput repoStatus(String root) =>
-        ExecOutput(stdout: '$root\u0000## main\u0000', stderr: '', exitCode: 0);
-
-    test('answers a repository from git, rooted at its top level', () async {
-      const sub = '/home/u/project/docs';
-      final h = _Harness(
-        tree: {
-          sub: [sftpFile('$sub/local.md', 'local.md')],
-        },
-      );
-      h.execResults[statusCmd(sub)] = repoStatus(repo);
-      h.execResults[lsFiles] = const ExecOutput(
-        // A repository answer carries every file git does not ignore, not just
-        // the ones under the folder the panel opened in.
-        stdout: 'README.md\u0000docs/guide.md\u0000notes.txt\u0000',
-        stderr: '',
-        exitCode: 0,
-      );
-
-      final docs = await h.cache.loadDocs(sub);
-
-      // Sorted by path, so the subfolder's document comes first.
-      expect(docs.docs.map((d) => d.path), [
-        '/home/u/project/docs/guide.md',
-        '/home/u/project/README.md',
-      ]);
-      // Markdown only: the same folder's note is not a document.
-      expect(docs.docs.map((d) => d.name), ['guide.md', 'README.md']);
-      expect(docs.partial, isFalse);
-      // git answered, so nothing was walked.
-      expect(h.sftp.listCalls[sub], isNull);
-    });
-
-    test(
-      'sends git no pathspec, which --literal-pathspecs would neutralise',
-      () async {
-        final h = _Harness(tree: {repo: []});
-        h.execResults[statusCmd(repo)] = repoStatus(repo);
-        h.execResults[lsFiles] = const ExecOutput(
-          stdout: 'README.md\u0000',
-          stderr: '',
-          exitCode: 0,
-        );
-
-        await h.cache.loadDocs(repo);
-
-        expect(h.callsFor(lsFiles), 1);
-        expect(h.execCalls.keys.where((c) => c.contains(' -- ')), isEmpty);
-      },
-    );
-
-    test('walks a folder git does not answer for, folder by folder', () async {
-      const root = '/home/u/notes';
-      final h = _Harness(
-        tree: {
-          root: [
-            sftpFile('$root/a.md', 'a.md'),
-            sftpFile('$root/b.txt', 'b.txt'),
-            const SftpEntry(
-              name: 'deep',
-              path: '$root/deep',
-              kind: SftpEntryKind.directory,
-            ),
-          ],
-          '$root/deep': [sftpFile('$root/deep/c.markdown', 'c.markdown')],
-        },
-      );
-
-      final docs = await h.cache.loadDocs(root);
-
-      expect(docs.docs.map((d) => d.name), ['a.md', 'c.markdown']);
-      expect(docs.partial, isFalse);
-      expect(h.sftp.listCalls['$root/deep'], 1);
-    });
-
-    test('skips Desktop, Documents and Downloads on a darwin node', () async {
-      const root = '/Users/u';
-      final h = _Harness(
-        platform: 'darwin/arm64',
-        tree: {
-          root: [
-            sftpFile('$root/README.md', 'README.md'),
-            const SftpEntry(
-              name: 'Desktop',
-              path: '$root/Desktop',
-              kind: SftpEntryKind.directory,
-            ),
-            const SftpEntry(
-              name: 'Documents',
-              path: '$root/Documents',
-              kind: SftpEntryKind.directory,
-            ),
-            const SftpEntry(
-              name: 'Downloads',
-              path: '$root/Downloads',
-              kind: SftpEntryKind.directory,
-            ),
-            const SftpEntry(
-              name: 'notes',
-              path: '$root/notes',
-              kind: SftpEntryKind.directory,
-            ),
-          ],
-          '$root/Desktop': [sftpFile('$root/Desktop/desk.md', 'desk.md')],
-          '$root/Documents': [sftpFile('$root/Documents/doc.md', 'doc.md')],
-          '$root/Downloads': [sftpFile('$root/Downloads/dl.md', 'dl.md')],
-          '$root/notes': [sftpFile('$root/notes/ok.md', 'ok.md')],
-        },
-      );
-
-      final docs = await h.cache.loadDocs(root);
-
-      expect(docs.docs.map((d) => d.path), [
-        '$root/notes/ok.md',
-        '$root/README.md',
-      ]);
-      expect(docs.partial, isFalse);
-      expect(h.sftp.listCalls['$root/notes'], 1);
-      expect(h.sftp.listCalls.containsKey('$root/Desktop'), isFalse);
-      expect(h.sftp.listCalls.containsKey('$root/Documents'), isFalse);
-      expect(h.sftp.listCalls.containsKey('$root/Downloads'), isFalse);
-    });
-
-    test(
-      'lists Desktop, Documents and Downloads on a non-darwin node',
-      () async {
-        const root = '/home/u';
-        final h = _Harness(
-          platform: 'linux/amd64',
-          tree: {
-            root: [
-              sftpFile('$root/README.md', 'README.md'),
-              const SftpEntry(
-                name: 'Desktop',
-                path: '$root/Desktop',
-                kind: SftpEntryKind.directory,
-              ),
-              const SftpEntry(
-                name: 'Documents',
-                path: '$root/Documents',
-                kind: SftpEntryKind.directory,
-              ),
-              const SftpEntry(
-                name: 'Downloads',
-                path: '$root/Downloads',
-                kind: SftpEntryKind.directory,
-              ),
-              const SftpEntry(
-                name: 'notes',
-                path: '$root/notes',
-                kind: SftpEntryKind.directory,
-              ),
-            ],
-            '$root/Desktop': [sftpFile('$root/Desktop/desk.md', 'desk.md')],
-            '$root/Documents': [sftpFile('$root/Documents/doc.md', 'doc.md')],
-            '$root/Downloads': [sftpFile('$root/Downloads/dl.md', 'dl.md')],
-            '$root/notes': [sftpFile('$root/notes/ok.md', 'ok.md')],
-          },
-        );
-
-        final docs = await h.cache.loadDocs(root);
-
-        expect(docs.docs.map((d) => d.path), [
-          '$root/Desktop/desk.md',
-          '$root/Documents/doc.md',
-          '$root/Downloads/dl.md',
-          '$root/notes/ok.md',
-          '$root/README.md',
-        ]);
-        expect(docs.partial, isFalse);
-        expect(h.sftp.listCalls['$root/Desktop'], 1);
-        expect(h.sftp.listCalls['$root/Documents'], 1);
-        expect(h.sftp.listCalls['$root/Downloads'], 1);
-      },
-    );
-
-    test('marks a scan partial when the document limit cuts it', () async {
-      final h = _Harness(tree: {repo: []});
-      h.execResults[statusCmd(repo)] = repoStatus(repo);
-      h.execResults[lsFiles] = ExecOutput(
-        stdout: List.generate(600, (i) => 'doc$i.md').join('\u0000'),
-        stderr: '',
-        exitCode: 0,
-      );
-
-      final docs = await h.cache.loadDocs(repo);
-
-      expect(docs.docs.length, 500);
-      expect(docs.partial, isTrue);
-    });
-  });
-
-  group('TerminalFilesCache Windows PowerShell git integration', () {
+  group('TerminalFilesCache HTTP docs & Windows boundary conversion', () {
     const winHome = '/C:/Users/Alice';
     const winRepo = '/C:/Users/Alice/repo';
     const winSub = '/C:/Users/Alice/repo/docs';
 
-    test('normalizes Windows repo root to canonical SFTP path and runs PowerShell status/diff/ls-files', () async {
-      final h = _Harness(
-        platform: 'windows/amd64',
-        tree: {
-          winRepo: [sftpFile('$winRepo/README.md', 'README.md')],
-          winSub: [sftpFile('$winSub/guide.md', 'guide.md')],
-        },
-      );
-      final winStatus = statusCmd(winSub, isWindows: true);
-      final winLsFiles = gitCmd(
-        winRepo,
-        'ls-files -z -co --exclude-standard',
-        isWindows: true,
-      );
-      final winDiff = diffCmd(
-        winRepo,
-        const GitChange(x: ' ', y: 'M', path: "-it's.txt"),
-        staged: true,
-        isWindows: true,
-      );
+    test(
+      'serves docs from /v1/git/docs without SFTP walking and converts Windows paths to SFTP form',
+      () async {
+        final h = _Harness(
+          platform: 'windows/amd64',
+          tree: {
+            winRepo: [sftpFile('$winRepo/README.md', 'README.md')],
+            winSub: [sftpFile('$winSub/guide.md', 'guide.md')],
+          },
+        );
+        h.gitStatuses[winSub] = const NodeGitStatus(
+          isRepo: true,
+          gitAvailable: true,
+          repo: 'c:/Users/Alice/repo',
+          branch: GitBranch(name: 'main'),
+          changes: [GitChange(x: ' ', y: 'M', path: 'README.md')],
+        );
+        h.gitDocs[winSub] = const NodeGitDocs(
+          docs: [
+            NodeGitDoc(
+              path: 'C:/Users/Alice/repo/docs/guide.md',
+              name: 'guide.md',
+              dir: 'C:/Users/Alice/repo/docs',
+            ),
+            NodeGitDoc(
+              path: 'C:/Users/Alice/repo/README.md',
+              name: 'README.md',
+              dir: 'C:/Users/Alice/repo',
+            ),
+          ],
+          partial: true,
+        );
+        h.gitDiffs[(winRepo, "-it's.txt", true)] = const NodeGitDiff(
+          diff: "diff --git a/-it's.txt b/-it's.txt",
+        );
 
-      h.execResults[winStatus] = const ExecOutput(
-        stdout: 'c:/Users/Alice/repo\u0000## main\u0000 M README.md\u0000',
-        stderr: '',
-        exitCode: 0,
-      );
-      h.execResults[winLsFiles] = const ExecOutput(
-        stdout: 'README.md\u0000docs/guide.md\u0000',
-        stderr: '',
-        exitCode: 0,
-      );
-      h.execResults[winDiff] = const ExecOutput(
-        stdout: "diff --git a/-it's.txt b/-it's.txt",
-        stderr: '',
-        exitCode: 0,
-      );
+        await h.cache.loadEntries(winRepo);
+        final status = await h.cache.loadGitStatus(winSub);
+        expect(status.isRepo, isTrue);
+        expect(status.repo, winRepo);
+        expect(status.branch?.name, 'main');
+        expect(tildePath(status.repo, winHome), '~/repo');
+        expect(
+          h.cache.peekFreshEntry(joinPath(status.repo, 'README.md'))?.name,
+          'README.md',
+        );
 
-      await h.cache.loadEntries(winRepo);
-      final status = await h.cache.loadGitStatus(winSub);
-      expect(status.isRepo, isTrue);
-      expect(status.repo, winRepo);
-      expect(status.branch?.name, 'main');
-      expect(tildePath(status.repo, winHome), '~/repo');
-      expect(
-        h.cache.peekFreshEntry(joinPath(status.repo, 'README.md'))?.name,
-        'README.md',
-      );
-      expect(h.callsFor(winStatus), 1);
+        final docs = await h.cache.loadDocs(winSub);
+        expect(docs.partial, isTrue);
+        expect(docs.docs.map((d) => d.path), [
+          '$winRepo/docs/guide.md',
+          '$winRepo/README.md',
+        ]);
+        expect(docs.docs.map((d) => d.dir), [winSub, winRepo]);
+        expect(h.sftp.listCalls[winSub], isNull);
 
-      final docs = await h.cache.loadDocs(winSub);
-      expect(docs.docs.map((d) => d.path), [
-        '$winRepo/docs/guide.md',
-        '$winRepo/README.md',
-      ]);
-      expect(h.callsFor(winLsFiles), 1);
+        final diffText = await h.cache.diff(
+          status.repo,
+          "-it's.txt",
+          staged: true,
+        );
+        expect(diffText, contains('diff --git'));
+        expect(h.diffCalls[(winRepo, "-it's.txt", true)], 1);
+      },
+    );
 
-      final diffText = await h.cache.diff(
-        status.repo,
-        "-it's.txt",
-        staged: true,
-      );
-      expect(diffText, contains('diff --git'));
-      expect(h.callsFor(winDiff), 1);
-    });
+    test(
+      'maps gitAvailable=false to Git is unavailable on this node',
+      () async {
+        final h = _Harness(platform: 'windows/arm64');
+        h.gitStatuses[winRepo] = const NodeGitStatus(
+          isRepo: false,
+          gitAvailable: false,
+        );
+        final status = await h.cache.loadGitStatus(winRepo);
+        expect(status.isRepo, isFalse);
+        expect(status.message, 'Git is unavailable on this node');
+      },
+    );
 
-    test('maps PowerShell missing-git error to Git is unavailable on this node', () async {
-      final h = _Harness(platform: 'windows/arm64');
-      h.execResults[statusCmd(winRepo, isWindows: true)] = const ExecOutput(
-        stdout: '',
-        stderr:
-            "git : The term 'git' is not recognized as the name of a cmdlet, "
-            'function, script file, or operable program.',
-        exitCode: 1,
-      );
-
-      final status = await h.cache.loadGitStatus(winRepo);
-      expect(status.isRepo, isFalse);
-      expect(status.message, 'Git is unavailable on this node');
-    });
-
-    test('maps non-repo Windows git error to Not a git repository', () async {
-      final h = _Harness(platform: 'windows/amd64');
-      h.execResults[statusCmd(winHome, isWindows: true)] = const ExecOutput(
-        stdout: '',
-        stderr: 'fatal: not a git repository (or any of the parent directories): .git',
-        exitCode: 128,
-      );
-
-      final status = await h.cache.loadGitStatus(winHome);
-      expect(status.isRepo, isFalse);
-      expect(status.message, 'Not a git repository');
-    });
+    test(
+      'maps isRepo=false with gitAvailable=true to Not a git repository',
+      () async {
+        final h = _Harness(platform: 'windows/amd64');
+        h.gitStatuses[winHome] = const NodeGitStatus(
+          isRepo: false,
+          gitAvailable: true,
+        );
+        final status = await h.cache.loadGitStatus(winHome);
+        expect(status.isRepo, isFalse);
+        expect(status.message, 'Not a git repository');
+      },
+    );
   });
 
   group('TerminalSessionController prefetch', () {
@@ -766,86 +573,93 @@ void main() {
         ControllableAuxSession(
           state: TermState(cwd: cwd),
           sftpSession: sftp,
-          defaultExecOutput: const ExecOutput(
-            stdout: '',
-            stderr: '',
-            exitCode: 1,
-          ),
         );
 
-    test('a cwd change triggers a debounced prefetch', () {
-      fakeAsync((async) {
-        final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
-        final session = auxSession(sftp, '/repo');
-        session.execResults[statusCmd('/repo')] = const ExecOutput(
-          stdout: '/repo\u0000## main\u0000',
-          stderr: '',
-          exitCode: 0,
-        );
-        final controller = _controllerFor(
-          session,
-          debounce: const Duration(milliseconds: 30),
-        );
-        try {
-          unawaited(controller.connect());
-          async.flushMicrotasks();
-          async.elapse(const Duration(milliseconds: 120));
-          async.flushMicrotasks();
-
-          expect(controller.cwd, '/repo');
-          expect(
-            session.commands.where((c) => c == statusCmd('/repo')),
-            hasLength(1),
+    test(
+      'a cwd change triggers a debounced prefetch and shares git status with header branch',
+      () {
+        fakeAsync((async) {
+          final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
+          final session = auxSession(sftp, '/repo');
+          session.gitStatuses['/repo'] = const NodeGitStatus(
+            isRepo: true,
+            gitAvailable: true,
+            repo: '/repo',
+            branch: GitBranch(name: 'main'),
           );
-          expect(sftp.listCalls['/repo'], isNotNull);
-        } finally {
-          controller.dispose();
-          async.flushMicrotasks();
-        }
-      });
-    });
-
-    test('rapid cwd changes debounce to the final folder', () {
-      fakeAsync((async) {
-        final sftp = _FakeSftp(home: '/home/u', tree: {'/a': [], '/b': []});
-        final session = auxSession(sftp, '/a');
-        for (final dir in ['/a', '/b']) {
-          session.execResults[statusCmd(dir)] = ExecOutput(
-            stdout: '$dir\u0000## main\u0000',
-            stderr: '',
-            exitCode: 0,
+          final controller = _controllerFor(
+            session,
+            debounce: const Duration(milliseconds: 30),
           );
-        }
-        final controller = _controllerFor(
-          session,
-          debounce: const Duration(milliseconds: 40),
-        );
-        try {
-          unawaited(controller.connect());
-          async.flushMicrotasks();
-          async.elapse(const Duration(milliseconds: 20));
-          session.state = const TermState(cwd: '/b');
-          async.elapse(const Duration(milliseconds: 20));
-          async.elapse(const Duration(milliseconds: 140));
-          async.flushMicrotasks();
+          try {
+            unawaited(controller.connect());
+            async.flushMicrotasks();
+            async.elapse(const Duration(milliseconds: 120));
+            async.flushMicrotasks();
 
-          expect(session.commands.contains(statusCmd('/a')), isFalse);
-          expect(session.commands.contains(statusCmd('/b')), isTrue);
-        } finally {
-          controller.dispose();
-          async.flushMicrotasks();
-        }
-      });
-    });
+            expect(controller.cwd, '/repo');
+            expect(controller.gitBranch, 'main');
+            expect(
+              session.gitStatusCalls.where((c) => c == '/repo'),
+              hasLength(1),
+            );
+            expect(sftp.listCalls['/repo'], isNotNull);
+          } finally {
+            controller.dispose();
+            async.flushMicrotasks();
+          }
+        });
+      },
+    );
+
+    test(
+      'rapid cwd changes debounce browse/docs prefetch to the final folder',
+      () {
+        fakeAsync((async) {
+          final sftp = _FakeSftp(home: '/home/u', tree: {'/a': [], '/b': []});
+          final session = auxSession(sftp, '/a');
+          for (final dir in ['/a', '/b']) {
+            session.gitStatuses[dir] = NodeGitStatus(
+              isRepo: true,
+              gitAvailable: true,
+              repo: dir,
+              branch: const GitBranch(name: 'main'),
+            );
+          }
+          final controller = _controllerFor(
+            session,
+            debounce: const Duration(milliseconds: 40),
+          );
+          try {
+            unawaited(controller.connect());
+            async.flushMicrotasks();
+            async.elapse(const Duration(milliseconds: 20));
+            session.state = const TermState(cwd: '/b');
+            async.elapse(const Duration(milliseconds: 20));
+            async.elapse(const Duration(milliseconds: 140));
+            async.flushMicrotasks();
+
+            expect(sftp.listCalls['/a'], isNull);
+            expect(sftp.listCalls['/b'], isNotNull);
+            expect(session.gitDocsCalls.contains('/a'), isFalse);
+            expect(session.gitDocsCalls.contains('/b'), isTrue);
+          } finally {
+            controller.dispose();
+            async.flushMicrotasks();
+          }
+        });
+      },
+    );
 
     test('disconnect closes the shared sftp and clears the cache', () {
       fakeAsync((async) {
         final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
         final session = auxSession(sftp, '/repo');
-        session.execResults[statusCmd('/repo')] = const ExecOutput(
-          stdout: '/repo\u0000## main\u0000',
-          stderr: '',
-          exitCode: 0,
+        session.gitStatuses['/repo'] = const NodeGitStatus(
+          isRepo: true,
+          gitAvailable: true,
+          repo: '/repo',
+          branch: GitBranch(name: 'main'),
         );
         final controller = _controllerFor(
           session,
@@ -875,10 +689,11 @@ void main() {
       fakeAsync((async) {
         final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
         final session = auxSession(sftp, '/repo');
-        session.execResults[statusCmd('/repo')] = const ExecOutput(
-          stdout: '/repo\u0000## main\u0000',
-          stderr: '',
-          exitCode: 0,
+        session.gitStatuses['/repo'] = const NodeGitStatus(
+          isRepo: true,
+          gitAvailable: true,
+          repo: '/repo',
+          branch: GitBranch(name: 'main'),
         );
         final controller = _controllerFor(
           session,
@@ -893,15 +708,17 @@ void main() {
           async.elapse(const Duration(milliseconds: 120));
           async.flushMicrotasks();
 
-          expect(session.commands.contains(statusCmd('/repo')), isFalse);
+          expect(sftp.listCalls['/repo'], isNull);
+          expect(session.gitDocsCalls, isEmpty);
         } finally {
           controller.dispose();
           async.flushMicrotasks();
         }
       });
     });
+
     test(
-      'filesCache recovers after pre-connect openSftp and exec failures on a real session',
+      'filesCache recovers after pre-connect openSftp and git failures on a real session',
       () async {
         final sftp = _FakeSftp(
           home: '/home/u',
@@ -910,16 +727,15 @@ void main() {
           },
         );
         final session = auxSession(sftp, '/repo');
-        session.execResults[statusCmd('/repo')] = const ExecOutput(
-          stdout: '/repo\u0000## main\u0000',
-          stderr: '',
-          exitCode: 0,
+        session.gitStatuses['/repo'] = const NodeGitStatus(
+          isRepo: true,
+          gitAvailable: true,
+          repo: '/repo',
+          branch: GitBranch(name: 'main'),
         );
         final controller = _controllerFor(session);
         addTearDown(controller.dispose);
 
-        // Before connect(), openSftp and exec fail asynchronously without
-        // throwing synchronously or poisoning filesCache.
         await expectLater(
           controller.filesCache.resolveHome(),
           throwsA(
@@ -945,30 +761,17 @@ void main() {
     );
 
     test(
-      'wires Windows host.platform into both filesCache and RemoteGitBranchResolver',
+      'deduplicates Windows host git status between filesCache and header gitBranch',
       () {
         fakeAsync((async) {
           const winRepo = '/C:/Users/Alice/repo';
-          final sftp = _FakeSftp(
-            home: '/C:/Users/Alice',
-            tree: {winRepo: []},
-          );
+          final sftp = _FakeSftp(home: '/C:/Users/Alice', tree: {winRepo: []});
           final session = auxSession(sftp, winRepo);
-          final winStatus = statusCmd(winRepo, isWindows: true);
-          final winBranch = gitCmd(
-            winRepo,
-            'rev-parse --abbrev-ref HEAD',
-            isWindows: true,
-          );
-          session.execResults[winStatus] = const ExecOutput(
-            stdout: 'C:/Users/Alice/repo\u0000## feat-win\u0000',
-            stderr: '',
-            exitCode: 0,
-          );
-          session.execResults[winBranch] = const ExecOutput(
-            stdout: 'feat-win\r\n',
-            stderr: '',
-            exitCode: 0,
+          session.gitStatuses[winRepo] = const NodeGitStatus(
+            isRepo: true,
+            gitAvailable: true,
+            repo: 'C:/Users/Alice/repo',
+            branch: GitBranch(name: 'feat-win'),
           );
           final controller = _controllerFor(
             session,
@@ -982,12 +785,8 @@ void main() {
             async.flushMicrotasks();
 
             expect(controller.gitBranch, 'feat-win');
-            expect(session.commands, contains(winBranch));
-            expect(session.commands, contains(winStatus));
-            expect(
-              controller.filesCache.peekGitStatus(winRepo)?.repo,
-              winRepo,
-            );
+            expect(session.gitStatusCalls, [winRepo]);
+            expect(controller.filesCache.peekGitStatus(winRepo)?.repo, winRepo);
           } finally {
             controller.dispose();
             async.flushMicrotasks();
@@ -1005,37 +804,25 @@ void main() {
           final sftp = _FakeSftp(
             home: '/C:/Users/Alice',
             tree: {
-              canonicalCwd: [
-                sftpFile('$canonicalCwd/README.md', 'README.md'),
-              ],
+              canonicalCwd: [sftpFile('$canonicalCwd/README.md', 'README.md')],
             },
           );
           final session = auxSession(sftp, nativeCwd);
-          final winStatus = statusCmd(canonicalCwd, isWindows: true);
-          final winLsFiles = gitCmd(
-            canonicalCwd,
-            'ls-files -z -co --exclude-standard',
-            isWindows: true,
+          session.gitStatuses[canonicalCwd] = const NodeGitStatus(
+            isRepo: true,
+            gitAvailable: true,
+            repo: 'C:/Users/Alice/repo',
+            branch: GitBranch(name: 'main'),
+            changes: [GitChange(x: ' ', y: 'M', path: 'README.md')],
           );
-          final winBranch = gitCmd(
-            canonicalCwd,
-            'rev-parse --abbrev-ref HEAD',
-            isWindows: true,
-          );
-          session.execResults[winStatus] = const ExecOutput(
-            stdout: 'C:/Users/Alice/repo\u0000## main\u0000 M README.md\u0000',
-            stderr: '',
-            exitCode: 0,
-          );
-          session.execResults[winLsFiles] = const ExecOutput(
-            stdout: 'README.md\u0000',
-            stderr: '',
-            exitCode: 0,
-          );
-          session.execResults[winBranch] = const ExecOutput(
-            stdout: 'main\r\n',
-            stderr: '',
-            exitCode: 0,
+          session.gitDocs[canonicalCwd] = const NodeGitDocs(
+            docs: [
+              NodeGitDoc(
+                path: 'C:/Users/Alice/repo/README.md',
+                name: 'README.md',
+                dir: 'C:/Users/Alice/repo',
+              ),
+            ],
           );
           final controller = _controllerFor(
             session,
@@ -1048,15 +835,19 @@ void main() {
             async.elapse(const Duration(milliseconds: 120));
             async.flushMicrotasks();
 
-            // Live cwd normalized to canonical SFTP form.
             expect(controller.cwd, canonicalCwd);
             expect(sftp.listCalls[canonicalCwd], 1);
             expect(sftp.listCalls[nativeCwd], isNull);
 
-            // All peeks hit under both canonical and native Windows keys.
             final cache = controller.filesCache;
-            expect(cache.peekEntries(canonicalCwd)?.entries.single.name, 'README.md');
-            expect(cache.peekEntries(nativeCwd)?.entries.single.name, 'README.md');
+            expect(
+              cache.peekEntries(canonicalCwd)?.entries.single.name,
+              'README.md',
+            );
+            expect(
+              cache.peekEntries(nativeCwd)?.entries.single.name,
+              'README.md',
+            );
             expect(cache.peekGitStatus(canonicalCwd)?.repo, canonicalCwd);
             expect(cache.peekGitStatus(nativeCwd)?.repo, canonicalCwd);
             expect(cache.peekDocs(canonicalCwd)?.docs.single.name, 'README.md');
@@ -1070,13 +861,8 @@ void main() {
               'README.md',
             );
 
-            // Subsequent panel loads hit the fresh cache with zero duplicate RPCs.
-            final statusBefore = session.commands
-                .where((c) => c == winStatus)
-                .length;
-            final lsFilesBefore = session.commands
-                .where((c) => c == winLsFiles)
-                .length;
+            final statusBefore = session.gitStatusCalls.length;
+            final docsBefore = session.gitDocsCalls.length;
             unawaited(cache.loadEntries(canonicalCwd));
             unawaited(cache.loadGitStatus(canonicalCwd));
             unawaited(cache.loadDocs(canonicalCwd));
@@ -1084,16 +870,9 @@ void main() {
             async.flushMicrotasks();
 
             expect(sftp.listCalls[canonicalCwd], 1);
-            expect(
-              session.commands.where((c) => c == winStatus).length,
-              statusBefore,
-            );
-            expect(
-              session.commands.where((c) => c == winLsFiles).length,
-              lsFilesBefore,
-            );
+            expect(session.gitStatusCalls.length, statusBefore);
+            expect(session.gitDocsCalls.length, docsBefore);
 
-            // Disallowed UNC paths never touch SFTP or git exec.
             unawaited(cache.prefetch(r'\\server\share'));
             async.flushMicrotasks();
             expect(sftp.listCalls[r'\\server\share'], isNull);
@@ -1108,7 +887,7 @@ void main() {
 
   group('TerminalFilesCache dead-channel self-healing', () {
     test(
-      'evicts dead shared SFTP channel on session_closed and heals stat, loadEntries, isDirectory, loadDocs, and direct sharedSftp ops on 1st retry',
+      'evicts dead shared SFTP channel on session_closed and heals stat, loadEntries, isDirectory, and direct sharedSftp ops on 1st retry',
       () async {
         const filePath = '/home/u/project/brief.md';
         final tree = <String, List<SftpEntry>>{
@@ -1143,8 +922,10 @@ void main() {
             opens += 1;
             return opens == 1 ? deadSftp : freshSftp;
           },
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
           browseTtl: Duration.zero,
           docsTtl: Duration.zero,
         );
@@ -1175,20 +956,20 @@ void main() {
         final sftp3 = _KillableSftp(home: '/home/u', tree: tree, files: files);
         final sftp4 = _KillableSftp(home: '/home/u', tree: tree, files: files);
         final sftp5 = _KillableSftp(home: '/home/u', tree: tree, files: files);
-        final sftp6 = _KillableSftp(home: '/home/u', tree: tree, files: files);
         final sessions = <SftpSession>[
           deadSftp,
           freshSftp,
           sftp3,
           sftp4,
           sftp5,
-          sftp6,
         ];
         var seq = 0;
         final cache2 = TerminalFilesCache(
           openSftp: () async => sessions[seq++],
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
           browseTtl: Duration.zero,
           docsTtl: Duration.zero,
         );
@@ -1208,32 +989,23 @@ void main() {
         expect(await cache2.isDirectory('/home/u/project/sub'), isTrue);
         expect(seq, 3);
 
-        // Kill sftp3 -> loadDocs (non-git walk) heals to sftp4.
+        // Kill sftp3 -> direct sharedSftp().read() heals to sftp4.
         sftp3.kill();
-        final docs = await cache2.loadDocs('/home/u/project');
-        expect(
-          docs.docs.map((d) => d.path),
-          ['/home/u/project/brief.md', '/home/u/project/sub/doc.md'],
-        );
-        expect(seq, 4);
-
-        // Kill sftp4 -> direct sharedSftp().read() heals to sftp5.
-        sftp4.kill();
         final bytes = await directSftp.read(filePath);
         expect(bytes, [72, 105]);
-        expect(seq, 5);
+        expect(seq, 4);
 
-        // Kill sftp5 -> direct makeDirectory / rename / delete heal to sftp6.
-        sftp5.kill();
+        // Kill sftp4 -> direct makeDirectory / rename / delete heal to sftp5.
+        sftp4.kill();
         await directSftp.makeDirectory('/home/u/project/newdir');
         await directSftp.rename(
           '/home/u/project/newdir',
           '/home/u/project/moved',
         );
         await directSftp.delete(sftpDir('/home/u/project/moved', 'moved'));
-        expect(sftp6.madeDirectories, ['/home/u/project/newdir']);
-        expect(sftp6.deletedPaths, ['/home/u/project/moved']);
-        expect(seq, 6);
+        expect(sftp5.madeDirectories, ['/home/u/project/newdir']);
+        expect(sftp5.deletedPaths, ['/home/u/project/moved']);
+        expect(seq, 5);
       },
     );
 
@@ -1246,8 +1018,10 @@ void main() {
           opens += 1;
           return opens == 1 ? sftp1 : sftp2;
         },
-        exec: (_) async =>
-            const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+        fetchGitStatus: (_) async =>
+            const NodeGitStatus(isRepo: false, gitAvailable: true),
+        fetchGitDiff: (_, _, {bool staged = false}) async => null,
+        fetchGitDocs: (_) async => const NodeGitDocs(),
       );
 
       // Open raw sftp1 without resolving home yet, then kill sftp1.
@@ -1304,8 +1078,10 @@ void main() {
             if (opens == 1) return Future.value(sftp1);
             return reopenGate.future;
           },
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
 
         // Warm sftp1.
@@ -1372,8 +1148,10 @@ void main() {
             if (opens == 1) return sftp1;
             throw const AppFailure('Not connected to a node.');
           },
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
         await cache1.sharedSftp();
         sftp1.kill();
@@ -1401,8 +1179,10 @@ void main() {
             opens2 += 1;
             return opens2 == 1 ? sftpA : sftpB;
           },
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
         await cache2.sharedSftp();
         sftpA.kill();
@@ -1422,17 +1202,22 @@ void main() {
         expect(sftpB.closeCount, 1);
         expect(cache2.peekSftp, isNull);
 
-        // Case 3: loadDocs does not swallow unrecoverable dead-channel failure into an empty cache.
-        final sftpC = _KillableSftp(home: '/home/u', tree: const {})..kill();
-        final sftpD = _KillableSftp(home: '/home/u', tree: const {})..kill();
+        // Case 3: loadDocs propagates unrecoverable HTTP/SSH failure without caching an empty result or opening SFTP.
         var opens3 = 0;
         final cache3 = TerminalFilesCache(
           openSftp: () async {
             opens3 += 1;
-            return opens3 == 1 ? sftpC : sftpD;
+            return _KillableSftp(home: '/home/u', tree: const {});
           },
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) => Future<NodeGitDocs?>.error(
+            const TunnSshException(
+              message: 'SSH session is closed',
+              code: 'session_closed',
+            ),
+          ),
         );
         await expectLater(
           cache3.loadDocs('/home/u'),
@@ -1446,7 +1231,7 @@ void main() {
         );
         expect(cache3.peekDocs('/home/u'), isNull);
         expect(cache3.peekSftp, isNull);
-        expect(opens3, 2);
+        expect(opens3, 0);
       },
     );
 
@@ -1469,8 +1254,10 @@ void main() {
             opens += 1;
             return sftp;
           },
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
 
         final direct = await cache.sharedSftp();
@@ -1521,17 +1308,23 @@ void main() {
         // 1) readToFile: fails before bytes committed -> heals and succeeds on 1st call.
         final r1 = _KillableSftp(
           home: '/home/u',
-          files: {'/remote.bin': Uint8List.fromList([1, 2, 3, 4])},
+          files: {
+            '/remote.bin': Uint8List.fromList([1, 2, 3, 4]),
+          },
         )..kill();
         final r2 = _KillableSftp(
           home: '/home/u',
-          files: {'/remote.bin': Uint8List.fromList([1, 2, 3, 4])},
+          files: {
+            '/remote.bin': Uint8List.fromList([1, 2, 3, 4]),
+          },
         );
         var rOpens = 0;
         final rCache = TerminalFilesCache(
           openSftp: () async => (++rOpens == 1) ? r1 : r2,
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
         final rProxy = await rCache.sharedSftp();
         final downloaded = await rProxy.readToFile('/remote.bin', dlPath);
@@ -1542,18 +1335,24 @@ void main() {
         // 2) readToFile: fails AFTER bytes committed -> does NOT retry, DOES evict dead handle.
         final midDead = _KillableSftp(
           home: '/home/u',
-          files: {'/remote.bin': Uint8List.fromList([5, 6])},
+          files: {
+            '/remote.bin': Uint8List.fromList([5, 6]),
+          },
           failReadToFileAfterProgress: true,
         );
         final midFresh = _KillableSftp(
           home: '/home/u',
-          files: {'/remote.bin': Uint8List.fromList([5, 6])},
+          files: {
+            '/remote.bin': Uint8List.fromList([5, 6]),
+          },
         );
         var midOpens = 0;
         final midCache = TerminalFilesCache(
           openSftp: () async => (++midOpens == 1) ? midDead : midFresh,
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
         final midProxy = await midCache.sharedSftp();
         await expectLater(
@@ -1579,8 +1378,10 @@ void main() {
         var wfOpens = 0;
         final wfCache = TerminalFilesCache(
           openSftp: () async => (++wfOpens == 1) ? wf1 : wf2,
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
         final wfProxy =
             await wfCache.sharedSftp() as LocalFileUploadSftpSession;
@@ -1600,8 +1401,10 @@ void main() {
         var wOpens = 0;
         final wCache = TerminalFilesCache(
           openSftp: () async => wSessions[wOpens++],
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
         final wProxy = await wCache.sharedSftp();
         await wProxy.write(
@@ -1658,8 +1461,10 @@ void main() {
             opens += 1;
             return opens == 1 ? sftp1 : sftp2;
           },
-          exec: (_) async =>
-              const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+          fetchGitStatus: (_) async =>
+              const NodeGitStatus(isRepo: false, gitAvailable: true),
+          fetchGitDiff: (_, _, {bool staged = false}) async => null,
+          fetchGitDocs: (_) async => const NodeGitDocs(),
         );
 
         final oldProxy = await cache.sharedSftp();
@@ -1722,7 +1527,8 @@ class _KillableSftp extends FakeSftpSession {
     String path, {
     int? maxBytes,
     void Function(int bytesRead, int? total)? onProgress,
-  })? customOnRead;
+  })?
+  customOnRead;
   final bool failReadToFileAfterProgress;
   bool failWriteAfterConsuming = false;
 

@@ -1,10 +1,10 @@
-// Inner SSH session engine for cmd/libtunn (terminal PTY, SFTP carrier, exec,
-// tunn.ctrl:0 stream, and dial-only probe).
+// Inner SSH session engine for cmd/libtunn (terminal PTY, SFTP carrier,
+// direct-streamlocal Unix HTTP, per-PTY channel requests, and dial-only probe).
 //
 // Kept out of export.go (no import "C") so every lifecycle path, host-key
-// check, hardware-signer handshake, resize coalescer, exec timeout, and ctrl
-// channel can be unit- and integration-tested directly under `go test -race`
-// and CGO_ENABLED=0 (mirroring roomapi.go / socksapi.go / tunapi.go).
+// check, hardware-signer handshake, resize coalescer, Unix HTTP pool, and PTY
+// request path can be unit- and integration-tested directly under
+// `go test -race` and CGO_ENABLED=0 (mirroring roomapi.go / socksapi.go / tunapi.go).
 package main
 
 import (
@@ -45,8 +45,6 @@ const (
 	sshDefaultCols            = 80
 	sshDefaultRows            = 24
 	sshDefaultConnectTimeout  = 25 * time.Second
-	sshDefaultExecTimeout     = 8 * time.Second
-	sshDefaultCtrlTimeout     = 10 * time.Second
 	sshDefaultUnixHTTPTimeout = 10 * time.Second
 	sshDefaultPTYReqTimeout   = 8 * time.Second
 
@@ -65,12 +63,7 @@ const (
 	// while keeping tunn_ssh_write strictly non-blocking on the UI isolate.
 	sshMaxWriteBuf = 4 << 20 // 4 MiB
 
-	// sshCtrlMaxWriteBuf caps the bounded non-blocking write queue for one
-	// tunn.ctrl:0 direct-tcpip stream.
-	sshCtrlMaxWriteBuf = 1 << 20 // 1 MiB
-
-	// sshReadChunkBytes is the per-read buffer size for PTY stdout/stderr and
-	// tunn.ctrl:0 stream pumps.
+	// sshReadChunkBytes is the per-read buffer size for PTY stdout/stderr pumps.
 	sshReadChunkBytes = 32 * 1024
 )
 
@@ -122,10 +115,6 @@ var sshDialTransport = func(ctx context.Context, cfg dial.Config) (net.Conn, err
 	return dial.Dial(ctx, cfg)
 }
 
-// sshCtrlOpenTimeout bounds direct-tcpip channel open to tunn.ctrl:0; tests
-// can shorten it to exercise timeout/abandonment paths deterministically.
-var sshCtrlOpenTimeout = sshDefaultCtrlTimeout
-
 // sshRelayTransport builds the link.RelayTransport for one session; kept
 // independent of dialapi.go so dialapi.go can be deleted cleanly in T-322.
 var sshRelayTransport = func(c *tnet.Client, target, port string) link.RelayTransport {
@@ -155,16 +144,6 @@ type sshConnectRequest struct {
 type sshErrorReply struct {
 	Error string `json:"error"`
 	Code  string `json:"code"`
-}
-
-type sshExecReply struct {
-	Stdout   string `json:"stdout"`
-	Stderr   string `json:"stderr"`
-	ExitCode int    `json:"exit_code"`
-}
-
-type sshCtrlOpenReply struct {
-	CtrlID uint64 `json:"ctrl_id"`
 }
 
 type sshUnixHTTPRequest struct {
@@ -525,51 +504,14 @@ func (s *sshSession) probe() {
 	}
 }
 
-type sshCtrlChannel struct {
-	id     uint64
-	sessID uint64
-	conn   net.Conn
-	writeQ *sshByteQueue
-	// postBytes synchronously consumes the passed slice without retaining it
-	// after returning (the read loop reuses its buffer on the next read).
-	postBytes  func([]byte) bool
-	postString func(string) bool
-	unregister func()
-
-	stopped   atomic.Bool
-	closeOnce sync.Once
-
-	mu     sync.Mutex
-	closed bool
-}
-
-func (c *sshCtrlChannel) closeConn() {
-	c.closeOnce.Do(func() {
-		c.mu.Lock()
-		c.closed = true
-		c.mu.Unlock()
-		_ = c.writeQ.Close()
-		_ = c.conn.Close()
-	})
-}
-
-func (c *sshCtrlChannel) isClosed() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.closed
-}
-
 var (
 	sshMu       sync.Mutex
 	sshSeq      uint64
 	sshSessions = map[uint64]*sshSession{}
-
-	sshCtrlSeq uint64
-	sshCtrls   = map[uint64]*sshCtrlChannel{}
 )
 
 // lookupLiveSSHSession returns the live session and its connected *ssh.Client
-// (used by exec, ctrl, and T-321 SFTP handles).
+// (used by Unix HTTP, PTY requests, and SFTP handles).
 func lookupLiveSSHSession(id uint64) (*sshSession, *ssh.Client, error) {
 	if id == 0 {
 		return nil, nil, fmt.Errorf("%w: invalid session id", errSSHInvalidRequest)
@@ -1369,7 +1311,7 @@ func sshClose(id uint64) {
 		sess.mu.Unlock()
 		// Close sshClient and rawConn first to unblock any stalled transport
 		// write holding x/crypto/ssh handshakeTransport.mu, then close pty and
-		// run child cleanups so sftpHandles/sshCtrls unregister and emit closed
+		// run child cleanups so sftpHandles and idle HTTP conns close cleanly
 		// events promptly without deadlocking. Never close pty stdinPipe here.
 		if cl != nil {
 			_ = cl.Close()
@@ -1411,272 +1353,6 @@ func openWithAbandon[T io.Closer](ctx context.Context, open func() (T, error)) (
 		close(abandoned)
 		return zero, ctx.Err()
 	}
-}
-
-// sshExec opens a new ssh.Session on the live *ssh.Client identified by id,
-// runs cmd capturing stdout and stderr within timeoutMs (default 8000ms), and
-// returns {"stdout":"...","stderr":"...","exit_code":N} (with exit_code: -1 on
-// timeout) or {"error":"...","code":"..."}.
-func sshExec(id uint64, cmd string, timeoutMs int) string {
-	if id == 0 {
-		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh exec: invalid session id"))
-	}
-	if strings.TrimSpace(cmd) == "" {
-		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh exec: empty command"))
-	}
-	sess, client, err := lookupLiveSSHSession(id)
-	if err != nil {
-		return sshErrorJSON(classifySSHError(err), err)
-	}
-	if sess.mode == sshModeProbe {
-		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh exec: probe session does not support exec"))
-	}
-
-	timeout := sshDefaultExecTimeout
-	if timeoutMs > 0 {
-		timeout = time.Duration(timeoutMs) * time.Millisecond
-	}
-	execCtx, execCancel := context.WithTimeout(sess.ctx, timeout)
-	defer execCancel()
-
-	execSess, err := openWithAbandon(execCtx, client.NewSession)
-	if err != nil {
-		if sess.ctx.Err() != nil {
-			return sshErrorJSON(sshErrSessionClosed, sess.ctx.Err())
-		}
-		if execCtx.Err() != nil {
-			return jsonString(sshExecReply{ExitCode: -1})
-		}
-		return sshErrorJSON(classifySSHError(err), err)
-	}
-
-	var stdoutBuf, stderrBuf sshLockedBuffer
-	execSess.Stdout = &stdoutBuf
-	execSess.Stderr = &stderrBuf
-
-	runDone := make(chan error, 1)
-	go func() {
-		runDone <- execSess.Run(cmd)
-	}()
-
-	select {
-	case rerr := <-runDone:
-		_ = execSess.Close()
-		if rerr == nil {
-			return jsonString(sshExecReply{
-				Stdout:   stdoutBuf.String(),
-				Stderr:   stderrBuf.String(),
-				ExitCode: 0,
-			})
-		}
-		var exitErr *ssh.ExitError
-		if errors.As(rerr, &exitErr) {
-			return jsonString(sshExecReply{
-				Stdout:   stdoutBuf.String(),
-				Stderr:   stderrBuf.String(),
-				ExitCode: exitErr.ExitStatus(),
-			})
-		}
-		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-			return jsonString(sshExecReply{
-				Stdout:   stdoutBuf.String(),
-				Stderr:   stderrBuf.String(),
-				ExitCode: -1,
-			})
-		}
-		return sshErrorJSON(classifySSHError(rerr), rerr)
-	case <-execCtx.Done():
-		go func() { _ = execSess.Close() }()
-		if sess.ctx.Err() != nil {
-			return sshErrorJSON(sshErrSessionClosed, sess.ctx.Err())
-		}
-		return jsonString(sshExecReply{
-			Stdout:   stdoutBuf.String(),
-			Stderr:   stderrBuf.String(),
-			ExitCode: -1,
-		})
-	}
-}
-
-// sshCtrlOpen opens a direct-tcpip stream to tunn.ctrl:0 on the live session
-// identified by id, registers a numeric ctrl_id scoped to id (auto-closed when
-// id closes), streams incoming bytes via postBytes and {"event":"closed"} via
-// postString, and returns {"ctrl_id":C} or {"error":"...","code":"..."}.
-// postBytes must synchronously consume/copy the slice without retaining it
-// after returning.
-func sshCtrlOpen(
-	id uint64,
-	postBytes func([]byte) bool,
-	postString func(string) bool,
-) string {
-	sess, client, err := lookupLiveSSHSession(id)
-	if err != nil {
-		return sshErrorJSON(classifySSHError(err), err)
-	}
-	if sess.mode == sshModeProbe {
-		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh ctrl: probe session does not support ctrl channels"))
-	}
-
-	dialTimeout := sshCtrlOpenTimeout
-	if dialTimeout <= 0 {
-		dialTimeout = sshDefaultCtrlTimeout
-	}
-	dialCtx, dialCancel := context.WithTimeout(sess.ctx, dialTimeout)
-	defer dialCancel()
-
-	ctrlConn, err := openWithAbandon(dialCtx, func() (net.Conn, error) {
-		return client.Dial("tcp", "tunn.ctrl:0")
-	})
-	if err != nil {
-		if sess.ctx.Err() != nil {
-			return sshErrorJSON(sshErrSessionClosed, sess.ctx.Err())
-		}
-		if dialCtx.Err() != nil {
-			return sshErrorJSON(sshErrTimeout, dialCtx.Err())
-		}
-		return sshErrorJSON(classifySSHError(err), err)
-	}
-
-	sshMu.Lock()
-	sshCtrlSeq++
-	ctrlID := sshCtrlSeq
-	sshMu.Unlock()
-
-	ctrl := &sshCtrlChannel{
-		id:         ctrlID,
-		sessID:     id,
-		conn:       ctrlConn,
-		writeQ:     newSSHByteQueue(sshCtrlMaxWriteBuf),
-		postBytes:  postBytes,
-		postString: postString,
-	}
-
-	unregister, ok := sess.registerCleanup(func() {
-		// Parent session closed: close connection first (marking ctrl.closed)
-		// then drop from registry while leaving ctrl.stopped false so the read
-		// loop emits {"event":"closed"} to the Dart ctrl ReceivePort.
-		ctrl.closeConn()
-		sshMu.Lock()
-		if sshCtrls[ctrlID] == ctrl {
-			delete(sshCtrls, ctrlID)
-		}
-		sshMu.Unlock()
-	})
-	if !ok {
-		ctrl.closeConn()
-		return sshErrorJSON(sshErrSessionClosed, errSSHSessionClosed)
-	}
-	ctrl.unregister = unregister
-
-	sshMu.Lock()
-	if ctrl.isClosed() {
-		sshMu.Unlock()
-		unregister()
-		return sshErrorJSON(sshErrSessionClosed, errSSHSessionClosed)
-	}
-	sshCtrls[ctrlID] = ctrl
-	sshMu.Unlock()
-
-	go ctrl.run()
-	return jsonString(sshCtrlOpenReply{CtrlID: ctrlID})
-}
-
-func (c *sshCtrlChannel) run() {
-	writeDone := make(chan struct{})
-	go func() {
-		defer close(writeDone)
-		_, _ = io.Copy(c.conn, c.writeQ)
-	}()
-
-	var consumerClosed atomic.Bool
-	buf := make([]byte, sshReadChunkBytes)
-	for {
-		n, err := c.conn.Read(buf)
-		if n > 0 && !c.stopped.Load() && c.postBytes != nil {
-			if !c.postBytes(buf[:n]) {
-				consumerClosed.Store(true)
-				break
-			}
-		}
-		if err != nil {
-			break
-		}
-	}
-
-	c.closeConn()
-	<-writeDone
-
-	sshMu.Lock()
-	if sshCtrls[c.id] == c {
-		delete(sshCtrls, c.id)
-	}
-	sshMu.Unlock()
-	if c.unregister != nil {
-		c.unregister()
-	}
-
-	if c.postString != nil && !c.stopped.Load() && !consumerClosed.Load() {
-		c.postString(sshClosedEventJSON(nil))
-	}
-}
-
-// sshCtrlWrite enqueues outbound bytes for the live tunn.ctrl:0 channel
-// identified by ctrlID without blocking. Returns 0 on success or -1 on error.
-func sshCtrlWrite(ctrlID uint64, data []byte) int32 {
-	if ctrlID == 0 {
-		return -1
-	}
-	sshMu.Lock()
-	ctrl := sshCtrls[ctrlID]
-	sshMu.Unlock()
-	if ctrl == nil || ctrl.stopped.Load() {
-		return -1
-	}
-	if err := ctrl.writeQ.Write(data); err != nil {
-		return -1
-	}
-	return 0
-}
-
-// sshCtrlClose unregisters and asynchronously closes the tunn.ctrl:0 channel
-// identified by ctrlID. Idempotent and strictly non-blocking.
-func sshCtrlClose(ctrlID uint64) {
-	if ctrlID == 0 {
-		return
-	}
-	sshMu.Lock()
-	ctrl := sshCtrls[ctrlID]
-	if ctrl != nil {
-		ctrl.stopped.Store(true)
-		delete(sshCtrls, ctrlID)
-	}
-	sshMu.Unlock()
-	if ctrl == nil {
-		return
-	}
-	if ctrl.unregister != nil {
-		ctrl.unregister()
-	}
-	go ctrl.closeConn()
-}
-
-// sshLockedBuffer is a goroutine-safe bytes.Buffer for race-free stdout/stderr
-// capture on exec timeouts.
-type sshLockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *sshLockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *sshLockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 // sshByteQueue is a goroutine-safe bounded FIFO byte buffer whose Write never

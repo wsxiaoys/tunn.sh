@@ -1,6 +1,6 @@
 import 'package:flutter/foundation.dart';
 
-/// Centralizes all `tunn.ctrl:0` polling & cadence timings for a terminal
+/// Centralizes all node control polling & cadence timings for a terminal
 /// session.
 @immutable
 class TerminalCtrlPollingPolicy {

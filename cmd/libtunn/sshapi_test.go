@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -156,7 +155,8 @@ func (l *testSingleConnListener) Close() error   { return nil }
 func (l *testSingleConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
 
 // fakeSSHServer is a deterministic in-process golang.org/x/crypto/ssh server
-// supporting PTY + env policy + window-change recording, exec, and tunn.ctrl:0.
+// supporting PTY + env policy + window-change recording, per-PTY channel
+// requests, and direct-streamlocal Unix HTTP.
 type fakeSSHServer struct {
 	t           *testing.T
 	hostSigner  ssh.Signer
@@ -164,10 +164,8 @@ type fakeSSHServer struct {
 
 	acceptInitialTab bool
 	acceptKeepSize   bool
-	rejectCtrl       bool
 	blockResizeCh    chan struct{} // if non-nil, first window-change waits on this
 	resizeEntered    chan struct{} // signaled when first window-change blocks on blockResizeCh
-	blockExecCh      chan struct{} // if non-nil, exec "sleep" waits on this
 
 	mu                  sync.Mutex
 	allowedKeys         map[string]bool
@@ -177,14 +175,12 @@ type fakeSSHServer struct {
 	acceptedEnvs        map[string]string
 	windowChanges       []recordedWindowChange
 	resizeNotif         chan struct{}
-	ctrlClosed          chan struct{}
 	sessionClosed       chan struct{}
 	streamLocalClosed   chan struct{}
 	streamLocalOpens    atomic.Int64
 	streamLocalHandler  http.Handler
 	streamLocalOpenHook func(socketPath string) bool // optional: blocks before Accept; return false to reject
 	sessionOpenHook     func() bool                  // optional: blocks before Accept; return false to reject
-	ctrlOpenHook        func() bool                  // optional: blocks before Accept; return false to reject
 	resizeHook          func(cols, rows int)         // optional: runs on each window-change
 	ptyRequests         []recordedPTYRequest
 	ptyWireEvents       []string
@@ -219,7 +215,6 @@ func newFakeSSHServer(t *testing.T, allowedPubKeys ...ssh.PublicKey) *fakeSSHSer
 		acceptedEnvs:      map[string]string{},
 		resizeNotif:       make(chan struct{}, 32),
 		resizeEntered:     make(chan struct{}, 1),
-		ctrlClosed:        make(chan struct{}, 32),
 		sessionClosed:     make(chan struct{}, 32),
 		streamLocalClosed: make(chan struct{}, 32),
 		ptyReqNotif:       make(chan struct{}, 32),
@@ -288,34 +283,6 @@ func (s *fakeSSHServer) serveConn(conn net.Conn) {
 				continue
 			}
 			go s.handleSession(ch, chReqs)
-		case "direct-tcpip":
-			var d struct {
-				Host       string
-				Port       uint32
-				OriginAddr string
-				OriginPort uint32
-			}
-			if err := ssh.Unmarshal(newCh.ExtraData(), &d); err != nil {
-				_ = newCh.Reject(ssh.Prohibited, "bad direct-tcpip")
-				continue
-			}
-			if d.Host != "tunn.ctrl" || d.Port != 0 || s.rejectCtrl {
-				_ = newCh.Reject(ssh.Prohibited, "ctrl rejected")
-				continue
-			}
-			s.mu.Lock()
-			hook := s.ctrlOpenHook
-			s.mu.Unlock()
-			if hook != nil && !hook() {
-				_ = newCh.Reject(ssh.Prohibited, "ctrl rejected late")
-				continue
-			}
-			ch, chReqs, err := newCh.Accept()
-			if err != nil {
-				continue
-			}
-			go ssh.DiscardRequests(chReqs)
-			go s.handleCtrl(ch)
 		case "direct-streamlocal@openssh.com":
 			var d sshDirectStreamLocal
 			if err := ssh.Unmarshal(newCh.ExtraData(), &d); err != nil {
@@ -366,28 +333,6 @@ func (s *fakeSSHServer) handleStreamLocal(ch ssh.Channel, sock string, handler h
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
 	_ = srv.Serve(&testSingleConnListener{conn: cc, closed: cc.closed})
-}
-
-func (s *fakeSSHServer) handleCtrl(ch ssh.Channel) {
-	defer func() {
-		_ = ch.Close()
-		select {
-		case s.ctrlClosed <- struct{}{}:
-		default:
-		}
-	}()
-	sc := bufio.NewScanner(ch)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		var req map[string]any
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_, _ = fmt.Fprintf(ch, "{\"error\":\"bad json\"}\n")
-			continue
-		}
-		reply := map[string]any{"ok": true, "echo_op": req["op"]}
-		b, _ := json.Marshal(reply)
-		_, _ = fmt.Fprintf(ch, "%s\n", b)
-	}
 }
 
 func (s *fakeSSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
@@ -514,16 +459,6 @@ func (s *fakeSSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) 
 				}
 			}()
 
-		case "exec":
-			var payload struct{ Cmd string }
-			if ssh.Unmarshal(req.Payload, &payload) != nil {
-				_ = req.Reply(false, nil)
-				return
-			}
-			_ = req.Reply(true, nil)
-			s.handleExec(ch, payload.Cmd)
-			return
-
 		case sshPTYReqSelect, sshPTYReqFocus, sshPTYReqBlur, sshPTYReqReleaseSize:
 			s.mu.Lock()
 			s.ptyRequests = append(s.ptyRequests, recordedPTYRequest{
@@ -557,33 +492,6 @@ func (s *fakeSSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) 
 			}
 		}
 	}
-}
-
-func (s *fakeSSHServer) handleExec(ch ssh.Channel, cmd string) {
-	defer func() { _ = ch.Close() }()
-	var exitCode uint32
-	switch cmd {
-	case "split":
-		_, _ = io.WriteString(ch, "hello stdout\n")
-		_, _ = io.WriteString(ch.Stderr(), "hello stderr\n")
-		exitCode = 0
-	case "fail42":
-		_, _ = io.WriteString(ch, "out")
-		_, _ = io.WriteString(ch.Stderr(), "boom")
-		exitCode = 42
-	case "sleep":
-		_, _ = io.WriteString(ch, "partial-before-timeout")
-		if s.blockExecCh != nil {
-			<-s.blockExecCh
-		}
-		exitCode = 0
-	default:
-		_, _ = io.WriteString(ch, "cmd:"+cmd)
-		exitCode = 0
-	}
-	var status [4]byte
-	binary.BigEndian.PutUint32(status[:], exitCode)
-	_, _ = ch.SendRequest("exit-status", false, status[:])
 }
 
 func parsePublicKeyFromPEM(t *testing.T, keyPEM string) ssh.PublicKey {
@@ -899,10 +807,17 @@ func TestSSHHardwareSignerEndToEnd(t *testing.T) {
 		t.Fatalf("hardware signer callback calls = %d, want >= 1", signCalls.Load())
 	}
 
-	// Verify exec also works on the hardware-authenticated session.
-	execRes := decodeReply(t, sshExec(id, "split", 3000))
-	if execRes["stdout"] != "hello stdout\n" || execRes["stderr"] != "hello stderr\n" || execRes["exit_code"] != float64(0) {
-		t.Fatalf("sshExec = %v", execRes)
+	// Verify per-PTY request also works on the hardware-authenticated session.
+	ptyReplyCh := make(chan string, 1)
+	ptyStart := decodeReply(t, sshPTYRequest(id, `{"name":"focus@tunn.sh","want_reply":false}`, func(msg string) bool {
+		ptyReplyCh <- msg
+		return true
+	}))
+	if ptyStart["ok"] != true {
+		t.Fatalf("sshPTYRequest start = %v, want ok=true", ptyStart)
+	}
+	if got := waitSingleAsyncReply(t, ptyReplyCh, 3*time.Second); got["ok"] != true {
+		t.Fatalf("sshPTYRequest reply = %v, want ok=true", got)
 	}
 }
 
@@ -1157,156 +1072,6 @@ func TestSSHProbeAllAndTargeted(t *testing.T) {
 	}
 }
 
-// TestSSHExecSplitOutputNonZeroAndTimeout verifies tunn_ssh_exec captures
-// stdout, stderr, exit_code (0 and non-zero), enforces timeouts with
-// exit_code=-1 without killing the parent session, and validates errors.
-func TestSSHExecSplitOutputNonZeroAndTimeout(t *testing.T) {
-	t.Cleanup(resetLibtunnClient)
-	keyPEM, _ := testKeyPEM(t)
-	srv := newFakeSSHServer(t, parsePublicKeyFromPEM(t, keyPEM))
-
-	origDial := sshDialTransport
-	t.Cleanup(func() { sshDialTransport = origDial })
-	sshDialTransport = func(_ context.Context, _ dial.Config) (net.Conn, error) {
-		return srv.dialPair(), nil
-	}
-
-	ev := newSSHEventCollector()
-	id := decodeSSHID(t, decodeReply(t, sshConnect(mustSSHConnectReq(t, sshConnectRequest{
-		Mode:      sshModeTerminal,
-		Relay:     "127.0.0.1:2222",
-		Target:    "gpu.tunn",
-		KeySpec:   keyPEM,
-		HostKeys:  []string{srv.hostKeyLine},
-		TimeoutMs: 5000,
-	}), ev.postBytes, ev.postString)))
-	defer sshClose(id)
-	ev.waitForEventName(t, "ready", 3*time.Second)
-
-	// Split stdout/stderr with exit_code=0.
-	r1 := decodeReply(t, sshExec(id, "split", 3000))
-	if r1["stdout"] != "hello stdout\n" || r1["stderr"] != "hello stderr\n" || r1["exit_code"] != float64(0) {
-		t.Fatalf("exec(split) = %v", r1)
-	}
-
-	// Non-zero exit_code=42.
-	r2 := decodeReply(t, sshExec(id, "fail42", 3000))
-	if r2["stdout"] != "out" || r2["stderr"] != "boom" || r2["exit_code"] != float64(42) {
-		t.Fatalf("exec(fail42) = %v", r2)
-	}
-
-	// Timeout returns exit_code=-1 and leaves parent session alive.
-	blockExecCh := make(chan struct{})
-	var unblockExecOnce sync.Once
-	unblockExec := func() { unblockExecOnce.Do(func() { close(blockExecCh) }) }
-	t.Cleanup(unblockExec)
-	srv.blockExecCh = blockExecCh
-	start := time.Now()
-	r3 := decodeReply(t, sshExec(id, "sleep", 120))
-	unblockExec()
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("exec(sleep) took %v, expected ~120ms timeout", elapsed)
-	}
-	if r3["exit_code"] != float64(-1) {
-		t.Fatalf("exec(sleep) = %v, want exit_code=-1", r3)
-	}
-
-	// Parent session must still be healthy for subsequent exec calls.
-	r4 := decodeReply(t, sshExec(id, "after-timeout", 3000))
-	if r4["stdout"] != "cmd:after-timeout" || r4["exit_code"] != float64(0) {
-		t.Fatalf("exec(after-timeout) = %v", r4)
-	}
-
-	// Empty command and unknown session return structured error codes.
-	if rBad := decodeReply(t, sshExec(id, "   ", 1000)); rBad["code"] != sshErrInvalidRequest {
-		t.Fatalf("exec(empty) = %v, want invalid_request", rBad)
-	}
-	if rClosed := decodeReply(t, sshExec(999999, "pwd", 1000)); rClosed["code"] != sshErrSessionClosed {
-		t.Fatalf("exec(unknown) = %v, want session_closed", rClosed)
-	}
-}
-
-// TestSSHCtrlOpenWriteCloseAndParentCleanup verifies newline-delimited JSON
-// exchange over tunn.ctrl:0, explicit ctrl close, automatic cleanup + closed
-// notification on parent session close, and channel_rejected classification.
-func TestSSHCtrlOpenWriteCloseAndParentCleanup(t *testing.T) {
-	t.Cleanup(resetLibtunnClient)
-	keyPEM, _ := testKeyPEM(t)
-	srv := newFakeSSHServer(t, parsePublicKeyFromPEM(t, keyPEM))
-
-	origDial := sshDialTransport
-	t.Cleanup(func() { sshDialTransport = origDial })
-	sshDialTransport = func(_ context.Context, _ dial.Config) (net.Conn, error) {
-		return srv.dialPair(), nil
-	}
-
-	ev := newSSHEventCollector()
-	id := decodeSSHID(t, decodeReply(t, sshConnect(mustSSHConnectReq(t, sshConnectRequest{
-		Mode:      sshModeTerminal,
-		Relay:     "127.0.0.1:2222",
-		Target:    "gpu.tunn",
-		KeySpec:   keyPEM,
-		HostKeys:  []string{srv.hostKeyLine},
-		TimeoutMs: 5000,
-	}), ev.postBytes, ev.postString)))
-	defer sshClose(id)
-	ev.waitForEventName(t, "ready", 3*time.Second)
-
-	// Open ctrl channel #1 and exchange newline-delimited JSON.
-	ctrlEv1 := newSSHEventCollector()
-	openRes1 := decodeReply(t, sshCtrlOpen(id, ctrlEv1.postBytes, ctrlEv1.postString))
-	ctrlID1 := uint64(openRes1["ctrl_id"].(float64))
-	if ctrlID1 == 0 {
-		t.Fatalf("ctrl_id = 0 in %v", openRes1)
-	}
-	if rc := sshCtrlWrite(ctrlID1, []byte("{\"op\":\"state\"}\n")); rc != 0 {
-		t.Fatalf("sshCtrlWrite = %d, want 0", rc)
-	}
-	ctrlEv1.waitFor(t, 3*time.Second, func(_ []sshTestEvent) bool {
-		return strings.Contains(ctrlEv1.allStdout(), `"echo_op":"state"`)
-	})
-
-	// Explicit ctrl close removes it and rejects further writes.
-	sshCtrlClose(ctrlID1)
-	sshCtrlClose(ctrlID1) // idempotent
-	if rc := sshCtrlWrite(ctrlID1, []byte("{}\n")); rc != -1 {
-		t.Fatalf("sshCtrlWrite after close = %d, want -1", rc)
-	}
-
-	// Open ctrl channel #2, then close parent session and verify ctrl #2 is
-	// auto-closed and emits {"event":"closed"} on its port.
-	ctrlEv2 := newSSHEventCollector()
-	openRes2 := decodeReply(t, sshCtrlOpen(id, ctrlEv2.postBytes, ctrlEv2.postString))
-	ctrlID2 := uint64(openRes2["ctrl_id"].(float64))
-	sshClose(id)
-	ctrlEv2.waitForEventName(t, "closed", 3*time.Second)
-	if rc := sshCtrlWrite(ctrlID2, []byte("{}\n")); rc != -1 {
-		t.Fatalf("sshCtrlWrite after parent close = %d, want -1", rc)
-	}
-
-	// Verify channel_rejected when server rejects direct-tcpip.
-	srvReject := newFakeSSHServer(t, parsePublicKeyFromPEM(t, keyPEM))
-	srvReject.rejectCtrl = true
-	sshDialTransport = func(_ context.Context, _ dial.Config) (net.Conn, error) {
-		return srvReject.dialPair(), nil
-	}
-	evRej := newSSHEventCollector()
-	idRej := decodeSSHID(t, decodeReply(t, sshConnect(mustSSHConnectReq(t, sshConnectRequest{
-		Mode:      sshModeTerminal,
-		Relay:     "127.0.0.1:2222",
-		Target:    "gpu.tunn",
-		KeySpec:   keyPEM,
-		HostKeys:  []string{srvReject.hostKeyLine},
-		TimeoutMs: 5000,
-	}), evRej.postBytes, evRej.postString)))
-	defer sshClose(idRej)
-	evRej.waitForEventName(t, "ready", 3*time.Second)
-	openRej := decodeReply(t, sshCtrlOpen(idRej, nil, nil))
-	if openRej["code"] != sshErrChannelRejected {
-		t.Fatalf("ctrl open rejected = %v, want code=%s", openRej, sshErrChannelRejected)
-	}
-}
-
 // TestSSHProbeModeAndSFTPModeHook verifies mode="probe" emits status + ready
 // without running an SSH handshake, and mode="sftp" invokes sshOnSftpModeReady
 // to emit {"event":"ready","sftp_id":K} and cleans up attached handles on close.
@@ -1445,194 +1210,6 @@ func TestSSHWriteBufferFull(t *testing.T) {
 	_ = q.Close()
 	if err := q.Write([]byte("z")); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("Write(after close) = %v, want io.ErrClosedPipe", err)
-	}
-}
-
-// TestSSHAbandonedChannelOpenClosedOnTimeout verifies that when sshExec
-// (client.NewSession) or sshCtrlOpen (client.Dial("tcp", "tunn.ctrl:0"))
-// times out before the server accepts or rejects the SSH channel open, any
-// late-opened channel is deterministically closed by the client (no leaked
-// SSH channels from a buffered result channel) and late errors do not block
-// or leak goroutines.
-func TestSSHAbandonedChannelOpenClosedOnTimeout(t *testing.T) {
-	t.Cleanup(resetLibtunnClient)
-	keyPEM, _ := testKeyPEM(t)
-	srv := newFakeSSHServer(t, parsePublicKeyFromPEM(t, keyPEM))
-
-	origDial := sshDialTransport
-	origCtrlTimeout := sshCtrlOpenTimeout
-	t.Cleanup(func() {
-		sshDialTransport = origDial
-		sshCtrlOpenTimeout = origCtrlTimeout
-	})
-	sshDialTransport = func(_ context.Context, _ dial.Config) (net.Conn, error) {
-		return srv.dialPair(), nil
-	}
-	sshCtrlOpenTimeout = 30 * time.Millisecond
-
-	ev := newSSHEventCollector()
-	id := decodeSSHID(t, decodeReply(t, sshConnect(mustSSHConnectReq(t, sshConnectRequest{
-		Mode:      sshModeTerminal,
-		Relay:     "127.0.0.1:2222",
-		Target:    "gpu.tunn",
-		KeySpec:   keyPEM,
-		HostKeys:  []string{srv.hostKeyLine},
-		TimeoutMs: 5000,
-	}), ev.postBytes, ev.postString)))
-	defer sshClose(id)
-	ev.waitForEventName(t, "ready", 3*time.Second)
-
-	const iterations = 10
-
-	// 1. sshExec: delay NewSession Accept past timeout; every late-opened
-	// session must be deterministically closed by the client.
-	for i := 0; i < iterations; i++ {
-		seen := make(chan struct{}, 1)
-		release := make(chan struct{})
-		srv.mu.Lock()
-		srv.sessionOpenHook = func() bool {
-			select {
-			case seen <- struct{}{}:
-			default:
-			}
-			<-release
-			return true
-		}
-		srv.mu.Unlock()
-
-		res := decodeReply(t, sshExec(id, "split", 30))
-		if res["exit_code"] != float64(-1) {
-			close(release)
-			t.Fatalf("iter %d: sshExec timeout = %v, want exit_code=-1", i, res)
-		}
-		select {
-		case <-seen:
-		case <-time.After(2 * time.Second):
-			close(release)
-			t.Fatalf("iter %d: server never observed session channel open", i)
-		}
-		close(release)
-		select {
-		case <-srv.sessionClosed:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("iter %d: late-opened exec session was leaked (not closed after timeout)", i)
-		}
-	}
-
-	// 2. sshExec late error (server rejects after timeout): goroutine must exit
-	// cleanly without blocking on openCh, and parent session stays usable.
-	{
-		seen := make(chan struct{}, 1)
-		release := make(chan struct{})
-		srv.mu.Lock()
-		srv.sessionOpenHook = func() bool {
-			select {
-			case seen <- struct{}{}:
-			default:
-			}
-			<-release
-			return false
-		}
-		srv.mu.Unlock()
-
-		res := decodeReply(t, sshExec(id, "split", 30))
-		if res["exit_code"] != float64(-1) {
-			close(release)
-			t.Fatalf("late-reject sshExec = %v, want exit_code=-1", res)
-		}
-		<-seen
-		close(release)
-	}
-
-	// Clear hook and verify a normal sshExec still succeeds on the parent session.
-	srv.mu.Lock()
-	srv.sessionOpenHook = nil
-	srv.mu.Unlock()
-	okExec := decodeReply(t, sshExec(id, "split", 3000))
-	if okExec["exit_code"] != float64(0) || okExec["stdout"] != "hello stdout\n" {
-		t.Fatalf("post-timeout sshExec = %v, want exit_code=0", okExec)
-	}
-	select {
-	case <-srv.sessionClosed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("post-timeout exec session did not close")
-	}
-
-	// 3. sshCtrlOpen: delay direct-tcpip Accept past timeout; every late-opened
-	// ctrl channel must be deterministically closed by the client.
-	for i := 0; i < iterations; i++ {
-		seen := make(chan struct{}, 1)
-		release := make(chan struct{})
-		srv.mu.Lock()
-		srv.ctrlOpenHook = func() bool {
-			select {
-			case seen <- struct{}{}:
-			default:
-			}
-			<-release
-			return true
-		}
-		srv.mu.Unlock()
-
-		res := decodeReply(t, sshCtrlOpen(id, nil, nil))
-		if res["code"] != sshErrTimeout {
-			close(release)
-			t.Fatalf("iter %d: sshCtrlOpen timeout = %v, want code=%s", i, res, sshErrTimeout)
-		}
-		select {
-		case <-seen:
-		case <-time.After(2 * time.Second):
-			close(release)
-			t.Fatalf("iter %d: server never observed tunn.ctrl:0 channel open", i)
-		}
-		close(release)
-		select {
-		case <-srv.ctrlClosed:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("iter %d: late-opened ctrl channel was leaked (not closed after timeout)", i)
-		}
-	}
-
-	// 4. sshCtrlOpen late error (server rejects after timeout): goroutine exits
-	// cleanly and a subsequent normal sshCtrlOpen succeeds.
-	{
-		seen := make(chan struct{}, 1)
-		release := make(chan struct{})
-		srv.mu.Lock()
-		srv.ctrlOpenHook = func() bool {
-			select {
-			case seen <- struct{}{}:
-			default:
-			}
-			<-release
-			return false
-		}
-		srv.mu.Unlock()
-
-		res := decodeReply(t, sshCtrlOpen(id, nil, nil))
-		if res["code"] != sshErrTimeout {
-			close(release)
-			t.Fatalf("late-reject sshCtrlOpen = %v, want code=%s", res, sshErrTimeout)
-		}
-		<-seen
-		close(release)
-	}
-
-	srv.mu.Lock()
-	srv.ctrlOpenHook = nil
-	srv.mu.Unlock()
-	sshCtrlOpenTimeout = 3 * time.Second
-	ctrlEv := newSSHEventCollector()
-	openOK := decodeReply(t, sshCtrlOpen(id, ctrlEv.postBytes, ctrlEv.postString))
-	ctrlID, ok := openOK["ctrl_id"].(float64)
-	if !ok || ctrlID == 0 {
-		t.Fatalf("post-timeout sshCtrlOpen = %v, want valid ctrl_id", openOK)
-	}
-	sshCtrlClose(uint64(ctrlID))
-	select {
-	case <-srv.ctrlClosed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("post-timeout ctrl channel did not close")
 	}
 }
 
@@ -1984,14 +1561,20 @@ func TestSSHCloseUnblocksBlackholedTransport(t *testing.T) {
 		t.Cleanup(func() { sshClose(id) })
 		ev.waitForEventName(t, "ready", 3*time.Second)
 
-		// Open a child ctrl channel to verify runCleanups() still runs after
-		// cl.Close()/rawConn.Close() and never deadlocks before them.
-		ctrlEv := newSSHEventCollector()
-		openRes := decodeReply(t, sshCtrlOpen(id, ctrlEv.postBytes, ctrlEv.postString))
-		ctrlID := uint64(openRes["ctrl_id"].(float64))
-		if ctrlID == 0 {
-			t.Fatalf("expected non-zero ctrl_id, got %v", openRes)
-		}
+		// Register a child cleanup callback to verify runCleanups() still runs
+		// after cl.Close()/rawConn.Close() and never deadlocks before them.
+		cleanupCalled := make(chan struct{}, 1)
+		sshMu.Lock()
+		sess := sshSessions[id]
+		sshMu.Unlock()
+		sess.mu.Lock()
+		_, _ = sess.registerCleanupLocked(func() {
+			select {
+			case cleanupCalled <- struct{}{}:
+			default:
+			}
+		})
+		sess.mu.Unlock()
 
 		// Arm blackhole and enqueue PTY stdin so x/crypto/ssh acquires
 		// handshakeTransport.mu and blocks inside bh.Write.
@@ -2017,10 +1600,11 @@ func TestSSHCloseUnblocksBlackholedTransport(t *testing.T) {
 			t.Fatal("blackholed transport was not closed promptly by sshClose (close-order deadlock)")
 		}
 
-		// Child ctrl channel must still unregister and emit closed promptly.
-		ctrlEv.waitForEventName(t, "closed", 3*time.Second)
-		if rc := sshCtrlWrite(ctrlID, []byte("{}\n")); rc != -1 {
-			t.Fatalf("sshCtrlWrite after parent close = %d, want -1", rc)
+		// Registered child cleanup must still run promptly.
+		select {
+		case <-cleanupCalled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("child cleanup did not run promptly after parent close")
 		}
 		waitSSHSessionRemoved(t, id, 3*time.Second)
 	})
@@ -2064,9 +1648,18 @@ func TestSSHCloseUnblocksBlackholedTransport(t *testing.T) {
 			t.Fatal("timed out waiting for dial.Config")
 		}
 
-		ctrlEv := newSSHEventCollector()
-		openRes := decodeReply(t, sshCtrlOpen(id, ctrlEv.postBytes, ctrlEv.postString))
-		ctrlID := uint64(openRes["ctrl_id"].(float64))
+		cleanupCalled := make(chan struct{}, 1)
+		sshMu.Lock()
+		sess := sshSessions[id]
+		sshMu.Unlock()
+		sess.mu.Lock()
+		_, _ = sess.registerCleanupLocked(func() {
+			select {
+			case cleanupCalled <- struct{}{}:
+			default:
+			}
+		})
+		sess.mu.Unlock()
 
 		bh.armed.Store(true)
 		if rc := sshWrite(id, []byte("stall-stop-lifetime-write\n")); rc != 0 {
@@ -2088,9 +1681,10 @@ func TestSSHCloseUnblocksBlackholedTransport(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("blackholed transport was not closed promptly by stopLifetime")
 		}
-		ctrlEv.waitForEventName(t, "closed", 3*time.Second)
-		if rc := sshCtrlWrite(ctrlID, []byte("{}\n")); rc != -1 {
-			t.Fatalf("sshCtrlWrite after stopLifetime teardown = %d, want -1", rc)
+		select {
+		case <-cleanupCalled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("child cleanup did not run promptly after stopLifetime teardown")
 		}
 		waitSSHSessionRemoved(t, id, 3*time.Second)
 	})

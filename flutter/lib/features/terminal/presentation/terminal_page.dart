@@ -828,7 +828,7 @@ class _TerminalPageState extends State<TerminalPage>
   /// Resolves the effective target tab for Chat mode on [session].
   ///
   /// While [session] is still performing a cold initial connect (before the
-  /// first live `tunn.ctrl:0` `TermState` arrives) and `terminalChatMode`
+  /// first live control `TermState` arrives) and `terminalChatMode`
   /// is enabled, holds the below-header cover (`isColdInitialHold: true`) so
   /// snapshot tabs (`chat: false`) and raw TUI frames never flash or pop the
   /// soft keyboard before Chat availability is known.

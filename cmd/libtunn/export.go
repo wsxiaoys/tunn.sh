@@ -279,62 +279,13 @@ func tunn_ssh_probe(cID C.uint64_t) {
 	sshProbe(uint64(cID))
 }
 
-// tunn_ssh_close unregisters cID, cancels in-flight connect/exec/ctrl/sftp
+// tunn_ssh_close unregisters cID, cancels in-flight connect/http/pty/sftp
 // contexts, and closes the underlying SSH client and transport asynchronously.
 // Strictly non-blocking and idempotent.
 //
 //export tunn_ssh_close
 func tunn_ssh_close(cID C.uint64_t) {
 	sshClose(uint64(cID))
-}
-
-// tunn_ssh_exec runs a single command on a new ssh.Session over the live
-// *ssh.Client identified by cID, capturing stdout and stderr within cTimeoutMs
-// (default 8000ms). Blocking: callers must run it off the UI thread. Returns
-// {"stdout":"...","stderr":"...","exit_code":N} (exit_code: -1 on timeout) or
-// {"error":"...","code":"..."}. Free with tunn_dial_free.
-//
-//export tunn_ssh_exec
-func tunn_ssh_exec(cID C.uint64_t, cCmd *C.char, cTimeoutMs C.int32_t) *C.char {
-	return C.CString(sshExec(uint64(cID), cGoString(cCmd), int(cTimeoutMs)))
-}
-
-// tunn_ssh_ctrl_open opens a direct-tcpip stream to tunn.ctrl:0 on the live
-// session identified by cID, registers a numeric ctrl_id scoped to cID, and
-// streams incoming bytes (Uint8List) and {"event":"closed"} to cPortID.
-// Blocking during channel open: callers must run it off the UI thread. Returns
-// {"ctrl_id":C} or {"error":"...","code":"..."}. Free with tunn_dial_free.
-//
-//export tunn_ssh_ctrl_open
-func tunn_ssh_ctrl_open(cID C.uint64_t, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
-	return C.CString(sshCtrlOpenDart(uint64(cID), int64(cPortID), cDartAPI))
-}
-
-// tunn_ssh_ctrl_write enqueues outbound bytes for the live tunn.ctrl:0 stream
-// identified by cCtrlID without blocking. Returns 0 on success or -1 if
-// cCtrlID is unknown, closed, full, or cLen/cData are invalid.
-//
-//export tunn_ssh_ctrl_write
-func tunn_ssh_ctrl_write(cCtrlID C.uint64_t, cData *C.uint8_t, cLen C.int32_t) C.int32_t {
-	if cLen < 0 {
-		return -1
-	}
-	var data []byte
-	if cLen > 0 {
-		if cData == nil {
-			return -1
-		}
-		data = unsafe.Slice((*byte)(unsafe.Pointer(cData)), int(cLen))
-	}
-	return C.int32_t(sshCtrlWrite(uint64(cCtrlID), data))
-}
-
-// tunn_ssh_ctrl_close unregisters and asynchronously closes the tunn.ctrl:0
-// stream identified by cCtrlID. Strictly non-blocking and idempotent.
-//
-//export tunn_ssh_ctrl_close
-func tunn_ssh_ctrl_close(cCtrlID C.uint64_t) {
-	sshCtrlClose(uint64(cCtrlID))
 }
 
 // tunn_ssh_unix_http executes an async HTTP request over the live SSH

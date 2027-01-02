@@ -48,8 +48,6 @@ type libtunnDartFFIContractDoc struct {
 	SSHConnectRequest      json.RawMessage      `json:"ssh_connect_request"`
 	SSHConnect             []dartFFIContractRow `json:"ssh_connect"`
 	SSHEvents              []dartFFIContractRow `json:"ssh_events"`
-	SSHExec                []dartFFIContractRow `json:"ssh_exec"`
-	SSHCtrlOpen            []dartFFIContractRow `json:"ssh_ctrl_open"`
 	SSHUnixHTTPRequest     json.RawMessage      `json:"ssh_unix_http_request"`
 	SSHUnixHTTPStart       []dartFFIContractRow `json:"ssh_unix_http_start"`
 	SSHUnixHTTPReply       []dartFFIContractRow `json:"ssh_unix_http_reply"`
@@ -570,40 +568,6 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 				Description: "Connect timeout emits structured timeout code",
 				ExpectOK:    false,
 				Wire:        rawFromJSONString(t, sshClosedEventJSON(context.DeadlineExceeded)),
-			},
-		},
-		SSHExec: []dartFFIContractRow{
-			{
-				Name:        "ok",
-				Description: "tunn_ssh_exec returned split stdout, stderr, and exit_code",
-				ExpectOK:    true,
-				Wire:        rawFromJSONString(t, jsonString(sshExecReply{Stdout: "ok\n", Stderr: "", ExitCode: 0})),
-			},
-			{
-				Name:        "timeout",
-				Description: "tunn_ssh_exec returned exit_code -1 on timeout",
-				ExpectOK:    true,
-				Wire:        rawFromJSONString(t, jsonString(sshExecReply{Stdout: "partial", Stderr: "", ExitCode: -1})),
-			},
-			{
-				Name:        "error_session_closed",
-				Description: "tunn_ssh_exec returned session_closed error envelope for unknown session",
-				ExpectOK:    false,
-				Wire:        rawFromJSONString(t, sshExec(999999, "pwd", 5000)),
-			},
-		},
-		SSHCtrlOpen: []dartFFIContractRow{
-			{
-				Name:        "ok",
-				Description: "tunn_ssh_ctrl_open returned numeric ctrl_id handle",
-				ExpectOK:    true,
-				Wire:        rawFromJSONString(t, jsonString(sshCtrlOpenReply{CtrlID: 3})),
-			},
-			{
-				Name:        "error_session_closed",
-				Description: "tunn_ssh_ctrl_open rejected unknown session with session_closed code",
-				ExpectOK:    false,
-				Wire:        rawFromJSONString(t, sshCtrlOpen(999999, nil, nil)),
 			},
 		},
 		SSHUnixHTTPRequest: mustRawJSON(t, sshUnixHTTPRequest{

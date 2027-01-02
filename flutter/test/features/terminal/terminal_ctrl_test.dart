@@ -16,7 +16,8 @@ import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
+import 'package:tunn_app/features/terminal/domain/git_changes.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_coordinator.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
@@ -33,7 +34,8 @@ import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/terminal_test_harness.dart';
 
-class _RoamingAux extends ControllableAuxSession implements RoamingTerminalSession {
+class _RoamingAux extends ControllableAuxSession
+    implements RoamingTerminalSession {
   _RoamingAux({super.state, super.route});
   int rehomeCalls = 0;
   @override
@@ -46,10 +48,17 @@ const _sampleAgents = <RoomAgent>[
     title: 'claude · backend',
     workspace: 'api',
     workspaceLabel: 'API',
-    status: AgentStatus(state: AgentState.blocked, kind: AgentBlockedKind.permission),
+    status: AgentStatus(
+      state: AgentState.blocked,
+      kind: AgentBlockedKind.permission,
+    ),
   ),
   // Duplicate tab id must be deduplicated cleanly.
-  RoomAgent(tab: 'pane-1', title: 'duplicate', status: AgentStatus(state: AgentState.working)),
+  RoomAgent(
+    tab: 'pane-1',
+    title: 'duplicate',
+    status: AgentStatus(state: AgentState.working),
+  ),
   RoomAgent(
     tab: 'pane-2',
     title: 'codex · tests',
@@ -69,7 +78,10 @@ const _blockedTab = TerminalTab(
   id: 't1',
   title: 'claude',
   active: true,
-  status: AgentStatus(state: AgentState.blocked, kind: AgentBlockedKind.permission),
+  status: AgentStatus(
+    state: AgentState.blocked,
+    kind: AgentBlockedKind.permission,
+  ),
 );
 const _liveSingleTab = TermState(
   cwd: '/repo/app',
@@ -86,7 +98,12 @@ void _tick(FakeAsync async, int ms) {
 
 ControllableAuxSession _ctrlAux({TermState? state}) => ControllableAuxSession(
   state: state,
-  defaultExecOutput: const ExecOutput(exitCode: 0, stdout: 'main\n', stderr: ''),
+  onFetchGitStatus: (cwd) => NodeGitStatus(
+    isRepo: true,
+    gitAvailable: true,
+    repo: cwd,
+    branch: const GitBranch(name: 'main'),
+  ),
 );
 
 TermState _pollState(TerminalTab tab, {String cwd = ''}) => TermState(
@@ -189,7 +206,17 @@ Future<TerminalCtrlCoordinator> _coordinator(
       cpuWarmupDelay: Duration(minutes: 5),
     ),
     switchRedrawGrace: switchRedrawGrace,
-    branchResolver: RemoteGitBranchResolver(onBranchChanged: () {}),
+    loadGitStatus: (cwd, {bool force = false}) async {
+      final status = await aux.fetchGitStatus(cwd);
+      return CachedGitStatus(
+        isRepo: status?.isRepo ?? false,
+        repo: status?.repo ?? cwd,
+        branch: status?.branch,
+        changes: status?.changes ?? const [],
+        message: null,
+        fetchedAt: DateTime.now(),
+      );
+    },
     isConnected: () => true,
     getAux: () => aux,
     onNotifyStatus: () {},
@@ -252,7 +279,10 @@ void main() {
           await _pumpKeyboardBar(tester, controller, withTabSheet: true);
 
           final tabButton = find.byKey(terminalTabCountButtonKey);
-          expect(find.descendant(of: tabButton, matching: find.text('2')), findsOneWidget);
+          expect(
+            find.descendant(of: tabButton, matching: find.text('2')),
+            findsOneWidget,
+          );
           expect(find.byKey(terminalTabAlertDotKey), findsOneWidget);
 
           await tester.tap(tabButton);
@@ -264,22 +294,45 @@ void main() {
           // 1) Close while ctrl is down -> retries ctrl, stays in list, inline error.
           await tester.tap(find.byKey(terminalTabCloseKey('pane-2')));
           await pumpTransition(tester);
-          expect(aux.resetBackoffCalls, greaterThanOrEqualTo(1));
-          expect(aux.tabCalls.last, (TerminalTabAction.close, 'pane-2', null, null));
+          expect(aux.tabCalls.last, (
+            TerminalTabAction.close,
+            'pane-2',
+            null,
+            null,
+          ));
           expect(find.byKey(terminalTabActionErrorKey), findsOneWidget);
-          expect(find.text('Could not close tab: control channel unavailable'), findsOneWidget);
+          expect(
+            find.text('Could not close tab: control channel unavailable'),
+            findsOneWidget,
+          );
           expect(find.byKey(terminalTabRowKey('pane-2')), findsOneWidget);
-          expect(terminalGridText(controller.terminal), isNot(contains('[close tab failed')));
+          expect(
+            terminalGridText(controller.terminal),
+            isNot(contains('[close tab failed')),
+          );
 
           // 2) Select while ctrl is down -> closes sheet, SnackBar error.
           await tester.tap(find.byKey(terminalTabRowKey('pane-1')));
           await pumpTransition(tester);
-          expect(aux.tabCalls.last, (TerminalTabAction.select, 'pane-1', null, null));
-          expect(find.text('Could not switch tab: control channel unavailable'), findsOneWidget);
-          expect(terminalGridText(controller.terminal), isNot(contains('[tab switch failed')));
+          expect(aux.tabCalls.last, (
+            TerminalTabAction.select,
+            'pane-1',
+            null,
+            null,
+          ));
+          expect(
+            find.text('Could not switch tab: control channel unavailable'),
+            findsOneWidget,
+          );
+          expect(
+            terminalGridText(controller.terminal),
+            isNot(contains('[tab switch failed')),
+          );
 
           // 3) Reopen sheet and test New tab failure.
-          ScaffoldMessenger.of(tester.element(find.byType(Scaffold))).clearSnackBars();
+          ScaffoldMessenger.of(
+            tester.element(find.byType(Scaffold)),
+          ).clearSnackBars();
           await pumpTransition(tester);
           await tester.tap(tabButton);
           await pumpTransition(tester);
@@ -294,7 +347,10 @@ void main() {
           await pumpTransition(tester);
 
           expect(aux.tabCalls.last, (TerminalTabAction.newTab, null, null, ''));
-          expect(find.text('Could not create tab: control channel unavailable'), findsOneWidget);
+          expect(
+            find.text('Could not create tab: control channel unavailable'),
+            findsOneWidget,
+          );
           final vt = terminalGridText(controller.terminal);
           expect(vt, isNot(contains('[new tab failed')));
           expect(vt, isNot(contains('control channel unavailable')));
@@ -306,7 +362,9 @@ void main() {
         (tester) async {
           final controller = await connectTerminalController(
             hostName: 'plain-shell',
-            session: ControllableAuxSession(state: const TermState(cwd: '/home/dev')),
+            session: ControllableAuxSession(
+              state: const TermState(cwd: '/home/dev'),
+            ),
             waitInitialPoll: false,
           );
           await tester.pump();
@@ -355,7 +413,11 @@ void main() {
           expect(await controller.newTab(harness: 'claude'), isFalse);
           await _flush();
 
-          expect(controller.tabs.map((t) => t.id), ['pane-1', 'pane-2', 'pane-3']);
+          expect(controller.tabs.map((t) => t.id), [
+            'pane-1',
+            'pane-2',
+            'pane-3',
+          ]);
           expect(controller.activeTab?.id, 'pane-1');
           expect(controller.isCtrlDegraded, isTrue);
           expect(controller.tabActionFailure, isNotNull);
@@ -366,33 +428,40 @@ void main() {
         },
       );
 
-      test('TerminalWorkspaceController.syncRoomNodes updates open sessions', () async {
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.immediate(ControllableAuxSession()),
-        );
-        addTearDown(workspace.dispose);
+      test(
+        'TerminalWorkspaceController.syncRoomNodes updates open sessions',
+        () async {
+          final workspace = TerminalWorkspaceController(
+            FakeTerminalRepository.immediate(ControllableAuxSession()),
+          );
+          addTearDown(workspace.dispose);
 
-        workspace.syncRoomNodes(const [
-          RoomNode(name: 'workstation-a', status: NodeStatus.online, agents: _sampleAgents),
-        ]);
-        final session = workspace.open(
-          buildHost(roomNodeHostId('workstation-a'), name: 'workstation-a'),
-        );
-        await session.connect();
-        await _flush();
+          workspace.syncRoomNodes(const [
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              agents: _sampleAgents,
+            ),
+          ]);
+          final session = workspace.open(
+            buildHost(roomNodeHostId('workstation-a'), name: 'workstation-a'),
+          );
+          await session.connect();
+          await _flush();
 
-        expect(session.hasMuxer, isTrue);
-        expect(session.tabs, hasLength(2));
+          expect(session.hasMuxer, isTrue);
+          expect(session.tabs, hasLength(2));
 
-        workspace.syncRoomNodes([
-          RoomNode(
-            name: 'workstation-a',
-            status: NodeStatus.online,
-            agents: [_sampleAgents.first],
-          ),
-        ]);
-        expect(session.tabs.map((t) => t.id), ['pane-1']);
-      });
+          workspace.syncRoomNodes([
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              agents: [_sampleAgents.first],
+            ),
+          ]);
+          expect(session.tabs.map((t) => t.id), ['pane-1']);
+        },
+      );
 
       testWidgets(
         'ctrl degrade on live TUI stays quiet on main pane, tints [N] badge with warning color, and recovers cleanly',
@@ -406,25 +475,39 @@ void main() {
                 id: 'pane-2',
                 title: 'shell',
                 app: 'claude',
-                status: AgentStatus(state: AgentState.blocked, msg: 'Approve edit?'),
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  msg: 'Approve edit?',
+                ),
               ),
             ],
           );
           final aux = ControllableAuxSession(state: liveState);
-          final (controller: session, themeController: theme, workspace: _) =
-              await _pumpCtrlPage(tester, repository: FakeTerminalRepository.immediate(aux));
+          final (
+            controller: session,
+            themeController: theme,
+            workspace: _,
+          ) = await _pumpCtrlPage(
+            tester,
+            repository: FakeTerminalRepository.immediate(aux),
+          );
 
           aux.emitStdout('\x1b[?1049h\x1b[2J\x1b[1;1HClaude Code TUI Screen');
           await tester.pump();
           await tester.pump();
 
-          final brightness = Theme.of(tester.element(find.byType(TerminalPage))).brightness;
+          final brightness = Theme.of(
+            tester.element(find.byType(TerminalPage)),
+          ).brightness;
           final healthy = theme.palette.foregroundFor(brightness);
           final warning = theme.palette.warningFor(brightness);
 
           final bufferBefore = terminalGridText(session.terminal).trim();
           expect(bufferBefore, 'Claude Code TUI Screen');
-          expect(resolveTerminalOverlayState(session), isA<TerminalOverlayLive>());
+          expect(
+            resolveTerminalOverlayState(session),
+            isA<TerminalOverlayLive>(),
+          );
           expect(_badgeColors(tester, '2'), (text: healthy, border: healthy));
 
           aux.state = null;
@@ -435,7 +518,10 @@ void main() {
           expect(session.isCtrlDegraded, isTrue);
           expect(session.hasBackgroundBlockedTab, isTrue);
           expect(find.byKey(terminalTabAlertDotKey), findsOneWidget);
-          expect(resolveTerminalOverlayState(session), isA<TerminalOverlayLive>());
+          expect(
+            resolveTerminalOverlayState(session),
+            isA<TerminalOverlayLive>(),
+          );
           expect(find.text('Control channel unavailable'), findsNothing);
           expect(terminalGridText(session.terminal).trim(), bufferBefore);
           expect(_badgeColors(tester, '2'), (text: warning, border: warning));
@@ -446,7 +532,10 @@ void main() {
           await tester.pump();
 
           expect(session.isCtrlDegraded, isFalse);
-          expect(resolveTerminalOverlayState(session), isA<TerminalOverlayLive>());
+          expect(
+            resolveTerminalOverlayState(session),
+            isA<TerminalOverlayLive>(),
+          );
           expect(_badgeColors(tester, '2'), (text: healthy, border: healthy));
           expect(terminalGridText(session.terminal).trim(), bufferBefore);
         },
@@ -463,26 +552,43 @@ void main() {
             ),
           );
           addTearDown(route.dispose);
-          final (controller: session, themeController: theme, workspace: _) =
-              await _pumpCtrlPage(
-                tester,
-                repository: FakeTerminalRepository.immediate(ControllableAuxSession(route: route)),
-                roomNodes: const [
-                  RoomNode(name: 'workstation-a', status: NodeStatus.online, agents: _sampleAgents),
-                ],
-                useRoomNodeHost: true,
-                postPumpDuration: const Duration(milliseconds: 1600),
-              );
+          final (
+            controller: session,
+            themeController: theme,
+            workspace: _,
+          ) = await _pumpCtrlPage(
+            tester,
+            repository: FakeTerminalRepository.immediate(
+              ControllableAuxSession(route: route),
+            ),
+            roomNodes: const [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                agents: _sampleAgents,
+              ),
+            ],
+            useRoomNodeHost: true,
+            postPumpDuration: const Duration(milliseconds: 1600),
+          );
 
           expect(session.linkReconnecting, isTrue);
           expect(session.isCtrlDegraded, isTrue);
-          expect(resolveTerminalOverlayState(session), isA<TerminalOverlayLive>());
           expect(
-            find.descendant(of: find.byType(TunnelRouteChip), matching: find.text('Resuming')),
+            resolveTerminalOverlayState(session),
+            isA<TerminalOverlayLive>(),
+          );
+          expect(
+            find.descendant(
+              of: find.byType(TunnelRouteChip),
+              matching: find.text('Resuming'),
+            ),
             findsOneWidget,
           );
 
-          final brightness = Theme.of(tester.element(find.byType(TerminalPage))).brightness;
+          final brightness = Theme.of(
+            tester.element(find.byType(TerminalPage)),
+          ).brightness;
           final healthy = theme.palette.foregroundFor(brightness);
           expect(_badgeColors(tester, '2'), (text: healthy, border: healthy));
         },
@@ -501,8 +607,14 @@ void main() {
               ],
             ),
           );
-          final (controller: session, themeController: _, workspace: _) =
-              await _pumpCtrlPage(tester, repository: FakeTerminalRepository.immediate(aux));
+          final (
+            controller: session,
+            themeController: _,
+            workspace: _,
+          ) = await _pumpCtrlPage(
+            tester,
+            repository: FakeTerminalRepository.immediate(aux),
+          );
 
           aux.emitStdout('\x1b[?1049h\x1b[2J\x1b[1;1HTUI Intact');
           await tester.pump();
@@ -515,121 +627,164 @@ void main() {
           await tester.pump();
           expect(session.isCtrlDegraded, isTrue);
 
-          await tester.fling(find.byType(TerminalTabSwipeDetector), const Offset(-200, 0), 1000);
+          await tester.fling(
+            find.byType(TerminalTabSwipeDetector),
+            const Offset(-200, 0),
+            1000,
+          );
           await pumpTransition(tester);
 
-          expect(aux.tabCalls.last, (TerminalTabAction.select, 'pane-2', null, null));
-          expect(find.text('Could not switch tab: control channel unavailable'), findsOneWidget);
+          expect(aux.tabCalls.last, (
+            TerminalTabAction.select,
+            'pane-2',
+            null,
+            null,
+          ));
+          expect(
+            find.text('Could not switch tab: control channel unavailable'),
+            findsOneWidget,
+          );
           expect(terminalGridText(session.terminal).trim(), 'TUI Intact');
         },
       );
     });
 
     group('Dynamic focus / blur signaling', () {
-      test('controller guards redundant focus/blur and re-sends focus after reconnect', () async {
-        final first = ControllableAuxSession(state: const TermState(cwd: '/repo', muxer: 'herdr'));
-        final second = ControllableAuxSession(state: const TermState(cwd: '/repo', muxer: 'herdr'));
-        final controller = await connectTerminalController(
-          repository: FakeTerminalRepository.counting((c) => c == 0 ? first : second),
+      test(
+        'controller guards redundant focus/blur and re-sends focus after reconnect',
+        () async {
+          final first = ControllableAuxSession(
+            state: const TermState(cwd: '/repo', muxer: 'herdr'),
+          );
+          final second = ControllableAuxSession(
+            state: const TermState(cwd: '/repo', muxer: 'herdr'),
+          );
+          final controller = await connectTerminalController(
+            repository: FakeTerminalRepository.counting(
+              (c) => c == 0 ? first : second,
+            ),
+          );
+
+          controller.notifyFocus();
+          controller.notifyFocus();
+          await _flush();
+          expect(first.focusCalls, 1);
+          expect(first.blurCalls, 0);
+
+          controller.notifyFocus(force: true);
+          await _flush();
+          expect(first.focusCalls, 2);
+
+          controller.notifyFocus();
+          await _flush();
+          expect(first.focusCalls, 2);
+
+          controller.handleAppPaused();
+          controller.notifyBlur();
+          await _flush();
+          expect(first.blurCalls, 1);
+
+          await controller.handleAppResumed();
+          await _flush();
+          expect(first.focusCalls, 3);
+
+          first.alive = false;
+          await controller.handleAppResumed();
+          await _flush();
+          expect(second.focusCalls, 1);
+        },
+      );
+
+      test(
+        'workspace switching blurs previous session and focuses active session',
+        () async {
+          final sessionA = ControllableAuxSession(
+            state: const TermState(cwd: '/a'),
+          );
+          final sessionB = ControllableAuxSession(
+            state: const TermState(cwd: '/b'),
+          );
+          final workspace = TerminalWorkspaceController(
+            FakeTerminalRepository.counting(
+              (c) => c == 0 ? sessionA : sessionB,
+            ),
+          );
+          addTearDown(workspace.dispose);
+
+          final ctrlA = workspace.open(buildHost('workstation-a'));
+          await ctrlA.connect();
+          await _flush();
+          expect((sessionA.focusCalls, sessionA.blurCalls), (1, 0));
+
+          final ctrlB = workspace.open(buildHost('workstation-b'));
+          await ctrlB.connect();
+          await _flush();
+          expect((sessionA.blurCalls, sessionB.focusCalls), (1, 1));
+
+          workspace.activate(ctrlA);
+          await _flush();
+          expect((sessionB.blurCalls, sessionA.focusCalls), (1, 2));
+        },
+      );
+
+      test(
+        'AppResumeCoordinator wires inactive/paused -> blur and resumed -> focus',
+        () async {
+          final aux = ControllableAuxSession(
+            state: const TermState(cwd: '/repo'),
+          );
+          final workspace = TerminalWorkspaceController(
+            FakeTerminalRepository.immediate(aux),
+          );
+          addTearDown(workspace.dispose);
+          await workspace.open(buildHost('workstation-a')).connect();
+          await _flush();
+          expect((aux.focusCalls, aux.blurCalls), (1, 0));
+
+          final roomController = RoomController(
+            InMemoryRoomRepository(paired: true),
+            FakeRoomClient(),
+          );
+          addTearDown(roomController.dispose);
+          final coordinator = AppResumeCoordinator(
+            roomController: roomController,
+            workspaceController: workspace,
+            initialState: AppLifecycleState.resumed,
+          );
+          addTearDown(coordinator.dispose);
+
+          coordinator.handleLifecycleState(AppLifecycleState.inactive);
+          await _flush();
+          expect(aux.blurCalls, 1);
+
+          coordinator.handleLifecycleState(AppLifecycleState.resumed);
+          await _flush();
+          expect(aux.focusCalls, 2);
+
+          // Full iOS background sequence sends exactly one blur and one focus.
+          coordinator.handleLifecycleState(AppLifecycleState.inactive);
+          coordinator.handleLifecycleState(AppLifecycleState.paused);
+          coordinator.handleLifecycleState(AppLifecycleState.inactive);
+          await _flush();
+          expect(aux.blurCalls, 2);
+
+          coordinator.handleLifecycleState(AppLifecycleState.resumed);
+          await _flush();
+          expect(aux.focusCalls, 3);
+        },
+      );
+
+      testWidgets('tapping the terminal surface triggers notifyFocus', (
+        tester,
+      ) async {
+        final aux = ControllableAuxSession(
+          state: const TermState(cwd: '/repo'),
         );
-
-        controller.notifyFocus();
-        controller.notifyFocus();
-        await _flush();
-        expect(first.focusCalls, 1);
-        expect(first.blurCalls, 0);
-
-        controller.notifyFocus(force: true);
-        await _flush();
-        expect(first.focusCalls, 2);
-
-        controller.notifyFocus();
-        await _flush();
-        expect(first.focusCalls, 2);
-
-        controller.handleAppPaused();
-        controller.notifyBlur();
-        await _flush();
-        expect(first.blurCalls, 1);
-
-        await controller.handleAppResumed();
-        await _flush();
-        expect(first.resetBackoffCalls, 1);
-        expect(first.focusCalls, 3);
-
-        first.alive = false;
-        await controller.handleAppResumed();
-        await _flush();
-        expect(second.focusCalls, 1);
-      });
-
-      test('workspace switching blurs previous session and focuses active session', () async {
-        final sessionA = ControllableAuxSession(state: const TermState(cwd: '/a'));
-        final sessionB = ControllableAuxSession(state: const TermState(cwd: '/b'));
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.counting((c) => c == 0 ? sessionA : sessionB),
-        );
-        addTearDown(workspace.dispose);
-
-        final ctrlA = workspace.open(buildHost('workstation-a'));
-        await ctrlA.connect();
-        await _flush();
-        expect((sessionA.focusCalls, sessionA.blurCalls), (1, 0));
-
-        final ctrlB = workspace.open(buildHost('workstation-b'));
-        await ctrlB.connect();
-        await _flush();
-        expect((sessionA.blurCalls, sessionB.focusCalls), (1, 1));
-
-        workspace.activate(ctrlA);
-        await _flush();
-        expect((sessionB.blurCalls, sessionA.focusCalls), (1, 2));
-      });
-
-      test('AppResumeCoordinator wires inactive/paused -> blur and resumed -> focus', () async {
-        final aux = ControllableAuxSession(state: const TermState(cwd: '/repo'));
-        final workspace = TerminalWorkspaceController(FakeTerminalRepository.immediate(aux));
-        addTearDown(workspace.dispose);
-        await workspace.open(buildHost('workstation-a')).connect();
-        await _flush();
-        expect((aux.focusCalls, aux.blurCalls), (1, 0));
-
-        final roomController = RoomController(
-          InMemoryRoomRepository(paired: true),
-          FakeRoomClient(),
-        );
-        addTearDown(roomController.dispose);
-        final coordinator = AppResumeCoordinator(
-          roomController: roomController,
-          workspaceController: workspace,
-          initialState: AppLifecycleState.resumed,
-        );
-        addTearDown(coordinator.dispose);
-
-        coordinator.handleLifecycleState(AppLifecycleState.inactive);
-        await _flush();
-        expect(aux.blurCalls, 1);
-
-        coordinator.handleLifecycleState(AppLifecycleState.resumed);
-        await _flush();
-        expect(aux.focusCalls, 2);
-
-        // Full iOS background sequence sends exactly one blur and one focus.
-        coordinator.handleLifecycleState(AppLifecycleState.inactive);
-        coordinator.handleLifecycleState(AppLifecycleState.paused);
-        coordinator.handleLifecycleState(AppLifecycleState.inactive);
-        await _flush();
-        expect(aux.blurCalls, 2);
-
-        coordinator.handleLifecycleState(AppLifecycleState.resumed);
-        await _flush();
-        expect(aux.focusCalls, 3);
-        expect(aux.resetBackoffCalls, 1);
-      });
-
-      testWidgets('tapping the terminal surface triggers notifyFocus', (tester) async {
-        final aux = ControllableAuxSession(state: const TermState(cwd: '/repo'));
-        final (controller: session, themeController: _, workspace: _) = await _pumpCtrlPage(
+        final (
+          controller: session,
+          themeController: _,
+          workspace: _,
+        ) = await _pumpCtrlPage(
           tester,
           repository: FakeTerminalRepository.immediate(aux),
           connectBeforePump: true,
@@ -649,8 +804,11 @@ void main() {
         expect(aux.focusCalls, greaterThan(focusBefore));
       });
 
-      Future<({ValueNotifier<TunnelRoute?> route, ControllableAuxSession aux, int resetsBefore})>
-      verifyRouteRecovery({required TunnelLink initialLink, required String expectedCwd}) async {
+      Future<({ValueNotifier<TunnelRoute?> route, ControllableAuxSession aux})>
+      verifyRouteRecovery({
+        required TunnelLink initialLink,
+        required String expectedCwd,
+      }) async {
         final route = ValueNotifier<TunnelRoute?>(
           TunnelRoute(
             kind: TunnelRouteKind.relay,
@@ -666,7 +824,6 @@ void main() {
         );
 
         expect(controller.isCtrlDegraded, isTrue);
-        final resetsBefore = aux.resetBackoffCalls;
         final fetchesBefore = aux.fetchStateCalls;
 
         aux.state = TermState(
@@ -681,34 +838,37 @@ void main() {
         );
         await _flush();
 
-        expect(aux.resetBackoffCalls, resetsBefore + 1);
         expect(aux.fetchStateCalls, greaterThan(fetchesBefore));
         expect(controller.isCtrlDegraded, isFalse);
         expect(controller.cwd, expectedCwd);
         expect(controller.muxer, 'rex');
-        return (route: route, aux: aux, resetsBefore: resetsBefore);
+        return (route: route, aux: aux);
       }
 
       test(
-        'linkDown -> linkUp resets ctrl backoff and immediately polls to recover degraded ctrl',
-        () => verifyRouteRecovery(initialLink: TunnelLink.down, expectedCwd: '/repo/recovered'),
+        'linkDown -> linkUp immediately polls to recover degraded ctrl',
+        () => verifyRouteRecovery(
+          initialLink: TunnelLink.down,
+          expectedCwd: '/repo/recovered',
+        ),
       );
 
       test(
-        'relay -> direct route upgrade while ctrl is degraded resets ctrl backoff and immediately polls to recover',
+        'relay -> direct route upgrade while ctrl is degraded immediately polls to recover',
         () async {
-          final (:route, :aux, :resetsBefore) = await verifyRouteRecovery(
+          final (:route, :aux) = await verifyRouteRecovery(
             initialLink: TunnelLink.up,
             expectedCwd: '/repo/upgraded',
           );
-          // RTT-only update on same route kind must not reset backoff again.
+          final fetchesAfterRecovery = aux.fetchStateCalls;
+          // RTT-only update on same route kind must not trigger an extra poll.
           route.value = const TunnelRoute(
             kind: TunnelRouteKind.direct,
             rtt: Duration(milliseconds: 15),
             link: TunnelLink.up,
           );
           await _flush();
-          expect(aux.resetBackoffCalls, resetsBefore + 1);
+          expect(aux.fetchStateCalls, fetchesAfterRecovery);
         },
       );
 
@@ -742,7 +902,10 @@ void main() {
 
           // Plain SSH host without muxer or snapshot tabs does not probe.
           final plain = _RoamingAux();
-          final plainCtrl = await connectTerminalController(hostName: 'plain-ssh', session: plain);
+          final plainCtrl = await connectTerminalController(
+            hostName: 'plain-ssh',
+            session: plain,
+          );
           expect((plainCtrl.isCtrlDegraded, plain.rehomeCalls), (true, 0));
 
           // Detached link (linkDown == true) does not invoke rehome().
@@ -760,7 +923,10 @@ void main() {
             session: detached,
             snapshotAgents: _sampleAgents,
           );
-          expect((detachedCtrl.isCtrlDegraded, detached.rehomeCalls), (true, 0));
+          expect(
+            (detachedCtrl.isCtrlDegraded, detached.rehomeCalls),
+            (true, 0),
+          );
         },
       );
 
@@ -769,7 +935,9 @@ void main() {
         (tester) async {
           final first = ControllableAuxSession(state: _liveSingleTab);
           final second = ControllableAuxSession(state: _liveSingleTab);
-          final repo = FakeTerminalRepository.counting((c) => c == 0 ? first : second);
+          final repo = FakeTerminalRepository.counting(
+            (c) => c == 0 ? first : second,
+          );
           final (controller: session, themeController: _, workspace: _) =
               await _pumpCtrlPage(tester, repository: repo);
           expect(repo.connectCount, 1);
@@ -787,14 +955,19 @@ void main() {
           expect(find.byKey(terminalRecoverySheetKey), findsOneWidget);
           expect(find.text('Control channel unavailable'), findsOneWidget);
           expect(
-            find.text('The terminal is still live, but tab and status sync is retrying.'),
+            find.text(
+              'The terminal is still live, but tab and status sync is retrying.',
+            ),
             findsOneWidget,
           );
           expect(find.byKey(terminalRecoveryDiagnosticsKey), findsNothing);
 
           final reconnectButton = find.byKey(terminalRecoveryReconnectKey);
           expect(
-            find.descendant(of: reconnectButton, matching: find.text('Reconnect')),
+            find.descendant(
+              of: reconnectButton,
+              matching: find.text('Reconnect'),
+            ),
             findsOneWidget,
           );
 
@@ -829,13 +1002,25 @@ void main() {
       testWidgets(
         'degraded tab button tints empty Tabs label and light-mode badge with warning color',
         (tester) async {
-          final aux = ControllableAuxSession(state: const TermState(cwd: '/repo/app', muxer: 'herdr'));
-          final controller = await connectTerminalController(session: aux, waitInitialPoll: false);
+          final aux = ControllableAuxSession(
+            state: const TermState(cwd: '/repo/app', muxer: 'herdr'),
+          );
+          final controller = await connectTerminalController(
+            session: aux,
+            waitInitialPoll: false,
+          );
           await tester.pump();
           aux.state = null;
           controller.refreshState();
           await tester.pump();
-          expect((controller.isCtrlDegraded, controller.hasMuxer, controller.tabs.isEmpty), (true, true, true));
+          expect(
+            (
+              controller.isCtrlDegraded,
+              controller.hasMuxer,
+              controller.tabs.isEmpty,
+            ),
+            (true, true, true),
+          );
 
           await _pumpKeyboardBar(
             tester,
@@ -845,11 +1030,20 @@ void main() {
           );
 
           final tabsText = tester.widget<Text>(
-            find.descendant(of: find.byKey(terminalTabCountButtonKey), matching: find.text('Tabs')),
+            find.descendant(
+              of: find.byKey(terminalTabCountButtonKey),
+              matching: find.text('Tabs'),
+            ),
           );
-          expect(tabsText.style?.color, AppPalette.tunn.warningFor(Brightness.light));
+          expect(
+            tabsText.style?.color,
+            AppPalette.tunn.warningFor(Brightness.light),
+          );
           final tooltip = tester.widget<Tooltip>(
-            find.ancestor(of: find.byKey(terminalTabCountButtonKey), matching: find.byType(Tooltip)),
+            find.ancestor(
+              of: find.byKey(terminalTabCountButtonKey),
+              matching: find.byType(Tooltip),
+            ),
           );
           expect(tooltip.message, 'Tabs · control channel unavailable');
         },
@@ -858,183 +1052,245 @@ void main() {
   });
 
   group('ctrl coordinator', () {
-    test('falls back to snapshot agents when ctrl is degraded and transitions to live state', () async {
-      final aux = _ctrlAux();
-      final events = <String>[];
-      final coordinator = await _coordinator(
-        aux,
-        start: false,
-        events: events,
-        snapshotAgents: const [
-          RoomAgent(
-            tab: 't1',
-            title: 'agent-1',
-            app: 'claude',
-            status: AgentStatus(state: AgentState.working),
-          ),
-        ],
-      );
-
-      expect(coordinator.isUsingSnapshotTabs, isTrue);
-      expect(coordinator.tabs.map((t) => t.id), ['t1']);
-
-      aux.state = null;
-      coordinator.prepareForConnected();
-      coordinator.startPolling();
-      await pumpEventQueue();
-      expect((coordinator.isCtrlDegraded, coordinator.isUsingSnapshotTabs), (true, true));
-
-      aux.state = const TermState(
-        cwd: '/work',
-        muxer: 'herdr',
-        tabs: [TerminalTab(id: 'live-1', title: 'shell', active: true)],
-      );
-      coordinator.refreshState();
-      await pumpEventQueue();
-
-      expect((coordinator.isCtrlDegraded, coordinator.isUsingSnapshotTabs), (false, false));
-      expect(coordinator.muxer, 'herdr');
-      expect(coordinator.tabs.map((t) => t.id), ['live-1']);
-      expect(coordinator.cwd, '/work');
-      expect(events, contains('state_applied'));
-    });
-
-    test('isCtrlDegraded transitions false -> true -> false around live ctrl outage and recovery', () async {
-      const liveState = TermState(
-        cwd: '/work',
-        muxer: 'herdr',
-        tabs: [TerminalTab(id: '1', title: 'claude', active: true)],
-      );
-      final aux = _ctrlAux(state: liveState);
-      final coordinator = await _coordinator(aux);
-      expect(coordinator.isCtrlDegraded, isFalse);
-
-      aux.state = null;
-      coordinator.refreshState();
-      await pumpEventQueue();
-      expect(coordinator.isCtrlDegraded, isTrue);
-
-      aux.state = liveState;
-      coordinator.refreshState();
-      await pumpEventQueue();
-      expect(coordinator.isCtrlDegraded, isFalse);
-    });
-
-    test('tab switch scrim clears on terminal output after selectTab reply', () async {
-      final aux = _ctrlAux(
-        state: const TermState(
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: '1', title: 'first', active: true),
-            TerminalTab(id: '2', title: 'second'),
+    test(
+      'falls back to snapshot agents when ctrl is degraded and transitions to live state',
+      () async {
+        final aux = _ctrlAux();
+        final events = <String>[];
+        final coordinator = await _coordinator(
+          aux,
+          start: false,
+          events: events,
+          snapshotAgents: const [
+            RoomAgent(
+              tab: 't1',
+              title: 'agent-1',
+              app: 'claude',
+              status: AgentStatus(state: AgentState.working),
+            ),
           ],
-        ),
-      );
-      aux.onTabAction = (action, {id, cwd, harness, prompt}) async => const TermState(
-        muxer: 'herdr',
-        tabs: [
-          TerminalTab(id: '1', title: 'first'),
-          TerminalTab(id: '2', title: 'second', active: true),
-        ],
-      );
+        );
 
-      final coordinator = await _coordinator(aux, switchRedrawGrace: const Duration(seconds: 5));
-      expect(await coordinator.selectTab('2'), isTrue);
-      expect((coordinator.isSwitchingTab, coordinator.switchingTabId), (true, '2'));
+        expect(coordinator.isUsingSnapshotTabs, isTrue);
+        expect(coordinator.tabs.map((t) => t.id), ['t1']);
 
-      coordinator.onTerminalOutput('prompt\$ ');
-      expect(coordinator.isSwitchingTab, isFalse);
-    });
+        aux.state = null;
+        coordinator.prepareForConnected();
+        coordinator.startPolling();
+        await pumpEventQueue();
+        expect(
+          (coordinator.isCtrlDegraded, coordinator.isUsingSnapshotTabs),
+          (true, true),
+        );
 
-    test('expected blocked tab hint clears when live state confirms active tab', () async {
-      final aux = _ctrlAux(
-        state: const TermState(
+        aux.state = const TermState(
+          cwd: '/work',
           muxer: 'herdr',
-          tabs: [TerminalTab(id: 'b1', title: 'blocked', active: true)],
-        ),
-      );
-      final coordinator = await _coordinator(aux, start: false);
+          tabs: [TerminalTab(id: 'live-1', title: 'shell', active: true)],
+        );
+        coordinator.refreshState();
+        await pumpEventQueue();
 
-      coordinator.expectBlockedTab('b1');
-      expect((coordinator.isActiveTabBlocked, coordinator.effectiveActiveTabId), (true, 'b1'));
+        expect(
+          (coordinator.isCtrlDegraded, coordinator.isUsingSnapshotTabs),
+          (false, false),
+        );
+        expect(coordinator.muxer, 'herdr');
+        expect(coordinator.tabs.map((t) => t.id), ['live-1']);
+        expect(coordinator.cwd, '/work');
+        expect(events, contains('state_applied'));
+      },
+    );
 
-      coordinator.prepareForConnected();
-      coordinator.startPolling();
-      await pumpEventQueue();
-      expect((coordinator.expectedBlockedTabId, coordinator.isActiveTabBlocked), (null, false));
-    });
-
-    test('hadMuxer persists across clearStatus and clears only on live plain-shell state', () async {
-      final aux = _ctrlAux(
-        state: const TermState(
-          muxer: 'rex',
-          tabs: [TerminalTab(id: 'b1', title: 'shell', active: true)],
-        ),
-      );
-      final coordinator = await _coordinator(aux, start: false);
-      expect(coordinator.hadMuxer, isFalse);
-
-      coordinator.prepareForConnected();
-      coordinator.startPolling();
-      await pumpEventQueue();
-      expect((coordinator.muxer, coordinator.hadMuxer), ('rex', true));
-
-      coordinator.stopPolling();
-      coordinator.clearStatus();
-      expect((coordinator.muxer, coordinator.hadMuxer), ('', true));
-
-      aux.state = const TermState(cwd: '/tmp');
-      coordinator.prepareForConnected();
-      coordinator.startPolling();
-      await pumpEventQueue();
-      expect(coordinator.hadMuxer, isFalse);
-    });
-
-    test('onCwdChanged fires once live cwd confirms optimistic newTab and never fires for ~ placeholder', () async {
-      final aux = _ctrlAux(
-        state: const TermState(
-          cwd: '/work/old',
+    test(
+      'isCtrlDegraded transitions false -> true -> false around live ctrl outage and recovery',
+      () async {
+        const liveState = TermState(
+          cwd: '/work',
           muxer: 'herdr',
-          tabs: [TerminalTab(id: '1', title: 'old', active: true)],
-        ),
-      );
-      final cwds = <String>[];
-      final coordinator = await _coordinator(aux, onCwdChanged: cwds.add);
-      expect(cwds, ['/work/old']);
+          tabs: [TerminalTab(id: '1', title: 'claude', active: true)],
+        );
+        final aux = _ctrlAux(state: liveState);
+        final coordinator = await _coordinator(aux);
+        expect(coordinator.isCtrlDegraded, isFalse);
 
-      aux.onTabAction = (action, {id, cwd, harness, prompt}) async => const TermState(
-        muxer: 'herdr',
-        tabs: [
-          TerminalTab(id: '1', title: 'old'),
-          TerminalTab(id: '2', title: 'new', active: true),
-        ],
-      );
-      expect(await coordinator.newTab(), isTrue);
-      expect((coordinator.cwd, coordinator.cwdPlaceholder), (null, '~'));
-      expect(cwds, ['/work/old']);
+        aux.state = null;
+        coordinator.refreshState();
+        await pumpEventQueue();
+        expect(coordinator.isCtrlDegraded, isTrue);
 
-      aux.onTabAction = (action, {id, cwd, harness, prompt}) async => const TermState(
-        cwd: '/work/api',
-        muxer: 'herdr',
-        tabs: [
-          TerminalTab(id: '1', title: 'old'),
-          TerminalTab(id: '2', title: 'new'),
-          TerminalTab(id: '3', title: 'api', workspace: '/work/api', active: true),
-        ],
-      );
-      expect(await coordinator.newTab(cwd: '/work/api'), isTrue);
-      expect((coordinator.cwd, coordinator.cwdPlaceholder), ('/work/api', null));
-      expect(cwds, ['/work/old', '/work/api']);
-    });
+        aux.state = liveState;
+        coordinator.refreshState();
+        await pumpEventQueue();
+        expect(coordinator.isCtrlDegraded, isFalse);
+      },
+    );
+
+    test(
+      'tab switch scrim clears on terminal output after selectTab reply',
+      () async {
+        final aux = _ctrlAux(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: '1', title: 'first', active: true),
+              TerminalTab(id: '2', title: 'second'),
+            ],
+          ),
+        );
+        aux.onTabAction = (action, {id, cwd, harness, prompt}) async =>
+            const TermState(
+              muxer: 'herdr',
+              tabs: [
+                TerminalTab(id: '1', title: 'first'),
+                TerminalTab(id: '2', title: 'second', active: true),
+              ],
+            );
+
+        final coordinator = await _coordinator(
+          aux,
+          switchRedrawGrace: const Duration(seconds: 5),
+        );
+        expect(await coordinator.selectTab('2'), isTrue);
+        expect(
+          (coordinator.isSwitchingTab, coordinator.switchingTabId),
+          (true, '2'),
+        );
+
+        coordinator.onTerminalOutput('prompt\$ ');
+        expect(coordinator.isSwitchingTab, isFalse);
+      },
+    );
+
+    test(
+      'expected blocked tab hint clears when live state confirms active tab',
+      () async {
+        final aux = _ctrlAux(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [TerminalTab(id: 'b1', title: 'blocked', active: true)],
+          ),
+        );
+        final coordinator = await _coordinator(aux, start: false);
+
+        coordinator.expectBlockedTab('b1');
+        expect(
+          (coordinator.isActiveTabBlocked, coordinator.effectiveActiveTabId),
+          (true, 'b1'),
+        );
+
+        coordinator.prepareForConnected();
+        coordinator.startPolling();
+        await pumpEventQueue();
+        expect(
+          (coordinator.expectedBlockedTabId, coordinator.isActiveTabBlocked),
+          (null, false),
+        );
+      },
+    );
+
+    test(
+      'hadMuxer persists across clearStatus and clears only on live plain-shell state',
+      () async {
+        final aux = _ctrlAux(
+          state: const TermState(
+            muxer: 'rex',
+            tabs: [TerminalTab(id: 'b1', title: 'shell', active: true)],
+          ),
+        );
+        final coordinator = await _coordinator(aux, start: false);
+        expect(coordinator.hadMuxer, isFalse);
+
+        coordinator.prepareForConnected();
+        coordinator.startPolling();
+        await pumpEventQueue();
+        expect((coordinator.muxer, coordinator.hadMuxer), ('rex', true));
+
+        coordinator.stopPolling();
+        coordinator.clearStatus();
+        expect((coordinator.muxer, coordinator.hadMuxer), ('', true));
+
+        aux.state = const TermState(cwd: '/tmp');
+        coordinator.prepareForConnected();
+        coordinator.startPolling();
+        await pumpEventQueue();
+        expect(coordinator.hadMuxer, isFalse);
+      },
+    );
+
+    test(
+      'onCwdChanged fires once live cwd confirms optimistic newTab and never fires for ~ placeholder',
+      () async {
+        final aux = _ctrlAux(
+          state: const TermState(
+            cwd: '/work/old',
+            muxer: 'herdr',
+            tabs: [TerminalTab(id: '1', title: 'old', active: true)],
+          ),
+        );
+        final cwds = <String>[];
+        final coordinator = await _coordinator(aux, onCwdChanged: cwds.add);
+        expect(cwds, ['/work/old']);
+
+        aux.onTabAction = (action, {id, cwd, harness, prompt}) async =>
+            const TermState(
+              muxer: 'herdr',
+              tabs: [
+                TerminalTab(id: '1', title: 'old'),
+                TerminalTab(id: '2', title: 'new', active: true),
+              ],
+            );
+        expect(await coordinator.newTab(), isTrue);
+        expect((coordinator.cwd, coordinator.cwdPlaceholder), (null, '~'));
+        expect(cwds, ['/work/old']);
+
+        aux.onTabAction = (action, {id, cwd, harness, prompt}) async =>
+            const TermState(
+              cwd: '/work/api',
+              muxer: 'herdr',
+              tabs: [
+                TerminalTab(id: '1', title: 'old'),
+                TerminalTab(id: '2', title: 'new'),
+                TerminalTab(
+                  id: '3',
+                  title: 'api',
+                  workspace: '/work/api',
+                  active: true,
+                ),
+              ],
+            );
+        expect(await coordinator.newTab(cwd: '/work/api'), isTrue);
+        expect(
+          (coordinator.cwd, coordinator.cwdPlaceholder),
+          ('/work/api', null),
+        );
+        expect(cwds, ['/work/old', '/work/api']);
+      },
+    );
 
     group('TerminalCtrlPollingPolicy', () {
-      test('intervalFor selects focused, focused-blocked, and unfocused intervals', () {
-        const policy = TerminalCtrlPollingPolicy();
-        expect(policy.intervalFor(isFocused: true, isActiveTabBlocked: false), const Duration(milliseconds: 1500));
-        expect(policy.intervalFor(isFocused: true, isActiveTabBlocked: true), const Duration(seconds: 1));
-        expect(policy.intervalFor(isFocused: false, isActiveTabBlocked: false), const Duration(seconds: 8));
-        expect(policy.intervalFor(isFocused: false, isActiveTabBlocked: true), const Duration(seconds: 8));
-      });
+      test(
+        'intervalFor selects focused, focused-blocked, and unfocused intervals',
+        () {
+          const policy = TerminalCtrlPollingPolicy();
+          expect(
+            policy.intervalFor(isFocused: true, isActiveTabBlocked: false),
+            const Duration(milliseconds: 1500),
+          );
+          expect(
+            policy.intervalFor(isFocused: true, isActiveTabBlocked: true),
+            const Duration(seconds: 1),
+          );
+          expect(
+            policy.intervalFor(isFocused: false, isActiveTabBlocked: false),
+            const Duration(seconds: 8),
+          );
+          expect(
+            policy.intervalFor(isFocused: false, isActiveTabBlocked: true),
+            const Duration(seconds: 8),
+          );
+        },
+      );
 
       test('fixed constructor applies uniform interval to all states', () {
         const policy = TerminalCtrlPollingPolicy.fixed(
@@ -1045,12 +1301,17 @@ void main() {
         );
         for (final f in [true, false]) {
           for (final b in [true, false]) {
-            expect(policy.intervalFor(isFocused: f, isActiveTabBlocked: b), const Duration(minutes: 5));
+            expect(
+              policy.intervalFor(isFocused: f, isActiveTabBlocked: b),
+              const Duration(minutes: 5),
+            );
           }
         }
         expect(policy.cpuWarmupDelay, const Duration(seconds: 10));
         expect(policy.gitBranchRefreshInterval, const Duration(seconds: 30));
-        expect(policy.blockedReplyPollDelays, const [Duration(milliseconds: 100)]);
+        expect(policy.blockedReplyPollDelays, const [
+          Duration(milliseconds: 100),
+        ]);
       });
     });
 
@@ -1124,9 +1385,11 @@ void main() {
         'periodic git branch refresh runs on gitBranchRefreshInterval only while focused and never while unfocused',
         () {
           fakeAsync((async) {
-            final aux = _ctrlAux(state: _pollState(_workingTab, cwd: '/work/repo'));
+            final aux = _ctrlAux(
+              state: _pollState(_workingTab, cwd: '/work/repo'),
+            );
             final c = _fakePollingController(async, aux, focus: true);
-            int gitCalls() => aux.commands.where((cmd) => cmd.contains('rev-parse --abbrev-ref HEAD')).length;
+            int gitCalls() => aux.gitStatusCalls.length;
 
             expect(gitCalls(), 1);
             _tick(async, 8999);
@@ -1151,8 +1414,17 @@ void main() {
           fakeAsync((async) {
             final focusedAux = _ctrlAux(state: _pollState(_blockedTab));
             final unfocusedAux = _ctrlAux(state: _pollState(_workingTab));
-            final focused = _fakePollingController(async, focusedAux, host: 'focused', focus: true);
-            final unfocused = _fakePollingController(async, unfocusedAux, host: 'unfocused');
+            final focused = _fakePollingController(
+              async,
+              focusedAux,
+              host: 'focused',
+              focus: true,
+            );
+            final unfocused = _fakePollingController(
+              async,
+              unfocusedAux,
+              host: 'unfocused',
+            );
 
             focused.notifyBlockedReplySent();
             focused.handleAppPaused();
@@ -1160,7 +1432,10 @@ void main() {
             async.flushMicrotasks();
 
             _tick(async, 30000);
-            expect((focusedAux.fetchStateCalls, unfocusedAux.fetchStateCalls), (1, 1));
+            expect(
+              (focusedAux.fetchStateCalls, unfocusedAux.fetchStateCalls),
+              (1, 1),
+            );
 
             unfocused.handleAppResumedFromInactive();
             _tick(async, 7999);
@@ -1189,7 +1464,9 @@ void main() {
             addTearDown(workspace.dispose);
             final roomController = RoomController(
               InMemoryRoomRepository(paired: true),
-              FakeRoomClient(info: const RoomInfo(room: 'r1', self: 'ios', nodes: [])),
+              FakeRoomClient(
+                info: const RoomInfo(room: 'r1', self: 'ios', nodes: []),
+              ),
             );
             addTearDown(roomController.dispose);
             final coordinator = AppResumeCoordinator(

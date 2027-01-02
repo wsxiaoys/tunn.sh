@@ -67,14 +67,14 @@ func TestDirectStreamLocalScopingAndTunnCtrlRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. tunn.ctrl:0 is rejected as non-loopback (clean break).
-	ch, _, err := cl.OpenChannel("direct-tcpip", ssh.Marshal(&directTCPIP{Host: "tunn.ctrl", Port: 0}))
+	// 1. Non-loopback direct-tcpip hosts are rejected as administratively prohibited.
+	ch, _, err := cl.OpenChannel("direct-tcpip", ssh.Marshal(&directTCPIP{Host: "nonloopback.invalid", Port: 0}))
 	if err == nil {
 		_ = ch.Close()
-		t.Fatal("direct-tcpip tunn.ctrl:0 was accepted; want prohibited")
+		t.Fatal("direct-tcpip nonloopback.invalid:0 was accepted; want prohibited")
 	}
 	if !strings.Contains(err.Error(), "administratively prohibited") {
-		t.Fatalf("direct-tcpip tunn.ctrl:0 error = %v, want administratively prohibited", err)
+		t.Fatalf("direct-tcpip nonloopback.invalid:0 error = %v, want administratively prohibited", err)
 	}
 
 	// 2. Arbitrary UDS paths are rejected with ssh.Prohibited.

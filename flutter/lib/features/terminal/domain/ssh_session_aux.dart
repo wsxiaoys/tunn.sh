@@ -1,18 +1,17 @@
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
 /// The extra, optional capabilities a live terminal session may expose on top
-/// of [SshTerminalSession]: the terminal's state (cwd, node stats, muxer tabs)
-/// and tab actions over the `tunn.ctrl:0` control channel, one-shot commands
-/// over `exec`, and a files session over `sftp` — all multiplexed on the
-/// terminal's own SSH connection.
+/// of [SshTerminalSession]: node state & muxer tab actions over `daemon.sock`
+/// HTTP (`direct-streamlocal@openssh.com`) and per-PTY SSH channel requests,
+/// structured git/docs endpoints (`/v1/git/*`), and a files session over
+/// `sftp` — all multiplexed on the terminal's own SSH connection.
 ///
 /// It is a separate interface so the plain `SshTerminalSession` test doubles
-/// stay clean: a session that does not implement it (or an older node that
-/// rejects the control channel) simply reports nothing and the status bar
-/// degrades silently.
+/// stay clean: a session that does not implement it simply reports nothing and
+/// the status bar degrades silently.
 abstract interface class SshSessionAux {
   /// The active terminal's state snapshot, or null when unavailable.
   Future<TermState?> fetchState();
@@ -32,31 +31,36 @@ abstract interface class SshSessionAux {
     String? workspace,
   });
 
-  /// Signals that the terminal gained focus (`{"op":"focus"}`) over
-  /// `tunn.ctrl:0` so dynamic multi-platform ownership (e.g. Rex) can follow.
-  /// Best-effort: older nodes that do not recognize the op ignore it.
+  /// Signals that the terminal gained focus (`focus@tunn.sh`) on the active
+  /// PTY channel so dynamic multi-platform ownership (e.g. Rex) can follow.
+  /// Best-effort.
   Future<void> focus();
 
-  /// Signals that the terminal lost focus (`{"op":"blur"}`) over
-  /// `tunn.ctrl:0`. Best-effort: older nodes ignore it.
+  /// Signals that the terminal lost focus (`blur@tunn.sh`) on the active PTY
+  /// channel. Best-effort.
   Future<void> blur();
 
-  /// Releases remote size control (`{"op":"release_size"}`) over `tunn.ctrl:0`
-  /// when switching into non-fit mode so competing viewers keep their geometry.
-  /// Best-effort: older nodes ignore it.
+  /// Releases remote size control (`release-size@tunn.sh`) on the active PTY
+  /// channel when switching into non-fit mode so competing viewers keep their
+  /// geometry. Best-effort.
   Future<void> releaseSize();
 
-  /// Clears any control-channel retry backoff so the next `tunn.ctrl:0`
-  /// request attempts to open the channel immediately (e.g. on foreground
-  /// resume or an explicit user tab action).
-  void resetCtrlBackoff();
+  /// Queries `GET /v1/git/status?cwd=...` on the node daemon, or returns null
+  /// when unavailable or unreachable.
+  Future<NodeGitStatus?> fetchGitStatus(String cwd);
 
-  /// Runs one non-interactive command on the same SSH connection.
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
+  /// Queries `GET /v1/git/diff?repo=...&path=...&staged=0|1` on the node
+  /// daemon, or returns null when unavailable or unreachable.
+  Future<NodeGitDiff?> fetchGitDiff(
+    String repo,
+    String path, {
+    bool staged = false,
   });
 
-  /// Opens a files session sharing this connection's [SSHClient].
+  /// Queries `GET /v1/git/docs?cwd=...` on the node daemon, or returns null
+  /// when unavailable or unreachable.
+  Future<NodeGitDocs?> fetchGitDocs(String cwd);
+
+  /// Opens a files session sharing this connection's SSH client.
   Future<SftpSession> openSftp();
 }

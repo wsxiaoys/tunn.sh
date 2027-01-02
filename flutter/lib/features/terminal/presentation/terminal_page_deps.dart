@@ -173,7 +173,7 @@ class TerminalPageDeps {
   final TerminalAgentWebViewBuilder? agentWebViewBuilder;
 
   /// Bounded safety timeout for holding the Chat cover over `TerminalPane`
-  /// after SSH connects while waiting for the first live `tunn.ctrl:0`
+  /// after SSH connects while waiting for the first live control
   /// `TermState` poll when `terminalChatMode == true`.
   final Duration coldChatStateTimeout;
 

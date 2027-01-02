@@ -8,7 +8,6 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
@@ -35,26 +34,43 @@ const _kDiffMinimize = ValueKey('terminal-diff-viewer-minimize');
 const _kPopDuration = Duration(milliseconds: 550);
 
 Finder _edgeHandle() => find.byKey(TerminalFloatingDock.edgeHandleKey);
-Finder _dockCard([String? id]) =>
-    find.byKey(id == null ? TerminalFloatingDock.cardKey : TerminalFloatingDock.cardKeyFor(id));
+Finder _dockCard([String? id]) => find.byKey(
+  id == null
+      ? TerminalFloatingDock.cardKey
+      : TerminalFloatingDock.cardKeyFor(id),
+);
 Finder _dockBubble() => find.byKey(TerminalFloatingDock.bubbleKey);
-Finder _shrinkKey() => find.byKey(TerminalFloatablePageRoute.shrinkTransitionKey);
-Finder _expandKey() => find.byKey(TerminalFloatablePageRoute.expandTransitionKey);
+Finder _shrinkKey() =>
+    find.byKey(TerminalFloatablePageRoute.shrinkTransitionKey);
+Finder _expandKey() =>
+    find.byKey(TerminalFloatablePageRoute.expandTransitionKey);
 
 class _AuxTerminalSession extends ControllableAuxSession {
-  _AuxTerminalSession({required SftpSession sftp, required String cwd, super.execResults})
-    : super(sftpSession: sftp, state: TermState(cwd: cwd), updateStateOnSelect: false);
+  _AuxTerminalSession({
+    required SftpSession sftp,
+    required String cwd,
+    super.gitStatuses,
+    super.gitDiffs,
+  }) : super(
+         sftpSession: sftp,
+         state: TermState(cwd: cwd),
+         updateStateOnSelect: false,
+       );
 
-  Completer<ExecOutput>? execGate;
+  Completer<NodeGitDiff?>? diffGate;
 
   @override
-  Future<ExecOutput> exec(String command, {Duration timeout = const Duration(seconds: 8)}) async {
-    final gate = execGate;
-    if (gate != null && command.contains('diff')) {
-      execGate = null;
+  Future<NodeGitDiff?> fetchGitDiff(
+    String repo,
+    String path, {
+    bool staged = false,
+  }) async {
+    final gate = diffGate;
+    if (gate != null) {
+      diffGate = null;
       return gate.future;
     }
-    return super.exec(command, timeout: timeout);
+    return super.fetchGitDiff(repo, path, staged: staged);
   }
 }
 
@@ -74,13 +90,17 @@ FakeSftpSession _repoSftp({
     ],
   },
   files: {
-    for (final e in textFiles.entries) '$dir/${e.key}': Uint8List.fromList(utf8.encode(e.value)),
+    for (final e in textFiles.entries)
+      '$dir/${e.key}': Uint8List.fromList(utf8.encode(e.value)),
     for (final e in rawFiles.entries) '$dir/${e.key}': e.value,
   },
 );
 
 _AuxTerminalSession _readmeAux([String text = '# Readme\n']) =>
-    _AuxTerminalSession(sftp: _repoSftp(textFiles: {'README.md': text}), cwd: _kRepo);
+    _AuxTerminalSession(
+      sftp: _repoSftp(textFiles: {'README.md': text}),
+      cwd: _kRepo,
+    );
 
 _AuxTerminalSession _diffAux({
   String diffText = '@@ -1 +1 @@\n-old\n+new\n',
@@ -90,15 +110,17 @@ _AuxTerminalSession _diffAux({
   return _AuxTerminalSession(
     sftp: _repoSftp(),
     cwd: _kRepo,
-    execResults: {
+    gitStatuses: {
       if (includeStatus)
-        statusCmd(_kRepo): const ExecOutput(
-          stdout: '$_kRepo\u0000## main\u0000 M lib/app.dart\u0000',
-          stderr: '',
-          exitCode: 0,
+        _kRepo: const NodeGitStatus(
+          isRepo: true,
+          gitAvailable: true,
+          repo: _kRepo,
+          branch: GitBranch(name: 'main'),
+          changes: [change],
         ),
-      diffCmd(_kRepo, change, staged: false): ExecOutput(stdout: diffText, stderr: '', exitCode: 0),
     },
+    gitDiffs: {(_kRepo, 'lib/app.dart', false): NodeGitDiff(diff: diffText)},
   );
 }
 
@@ -134,9 +156,10 @@ String _longMarkdown(String marker) => [
 
 TerminalSessionController _buildSessionController() {
   final aux = ControllableAuxSession(
-    sftpSession: _repoSftp(textFiles: {'README.md': '# Hello\n\nFloating route test.\n'}),
+    sftpSession: _repoSftp(
+      textFiles: {'README.md': '# Hello\n\nFloating route test.\n'},
+    ),
     state: const TermState(cwd: _kRepo),
-    execResults: const {},
   );
   return TerminalSessionController(
     host: buildHost('node-a'),
@@ -146,7 +169,10 @@ TerminalSessionController _buildSessionController() {
 
 ScrollPosition _verticalScroll(WidgetTester tester, Type viewerType) => tester
     .stateList<ScrollableState>(
-      find.descendant(of: find.byType(viewerType), matching: find.byType(Scrollable)),
+      find.descendant(
+        of: find.byType(viewerType),
+        matching: find.byType(Scrollable),
+      ),
     )
     .firstWhere((s) => s.widget.axisDirection == AxisDirection.down)
     .position;
@@ -156,15 +182,24 @@ Future<void> _tapTransition(WidgetTester tester, Finder finder) async {
   await pumpTransition(tester);
 }
 
-Future<void> _openFromFiles(WidgetTester tester, String itemName, {bool changesTab = false}) async {
+Future<void> _openFromFiles(
+  WidgetTester tester,
+  String itemName, {
+  bool changesTab = false,
+}) async {
   await _tapTransition(tester, find.byTooltip('Files'));
   if (changesTab) await _tapTransition(tester, find.text('Changes'));
   await _tapTransition(tester, find.text(itemName));
 }
 
-Future<void> _expandHandle(WidgetTester tester) => _tapTransition(tester, _edgeHandle());
+Future<void> _expandHandle(WidgetTester tester) =>
+    _tapTransition(tester, _edgeHandle());
 
-Future<void> _dragSettle(WidgetTester tester, Finder finder, Offset offset) async {
+Future<void> _dragSettle(
+  WidgetTester tester,
+  Finder finder,
+  Offset offset,
+) async {
   await tester.drag(finder, offset);
   await tester.pumpAndSettle();
 }
@@ -179,7 +214,9 @@ Future<ScrollController> _writeScrollback(
   }
   session.writeTerminal(buf.toString());
   await pumpTransition(tester);
-  return tester.widget<VtTerminalView>(find.byType(VtTerminalView)).scrollController!;
+  return tester
+      .widget<VtTerminalView>(find.byType(VtTerminalView))
+      .scrollController!;
 }
 
 Future<void> _pumpRouteHost(
@@ -199,13 +236,20 @@ Future<void> _pumpRouteHost(
         : null,
     home: Builder(
       builder: (context) => Scaffold(
-        body: TextButton(onPressed: () => onOpen(context), child: Text(buttonLabel)),
+        body: TextButton(
+          onPressed: () => onOpen(context),
+          child: Text(buttonLabel),
+        ),
       ),
     ),
   ),
 );
 
-void _expectFloatTransform(WidgetTester tester, Finder finder, Alignment alignment) {
+void _expectFloatTransform(
+  WidgetTester tester,
+  Finder finder,
+  Alignment alignment,
+) {
   expect(finder, findsOneWidget);
   final transform = tester.widget<Transform>(finder);
   expect(transform.alignment, alignment);
@@ -214,14 +258,22 @@ void _expectFloatTransform(WidgetTester tester, Finder finder, Alignment alignme
   expect(scaleX, lessThan(1.0));
   expect(scaleX, greaterThan(0.14));
   expect(scaleY, closeTo(scaleX, 1e-6));
-  final clip = tester.widget<ClipRRect>(find.descendant(of: finder, matching: find.byType(ClipRRect)));
-  expect(clip.borderRadius.resolve(TextDirection.ltr).topLeft.x, greaterThan(0.0));
+  final clip = tester.widget<ClipRRect>(
+    find.descendant(of: finder, matching: find.byType(ClipRRect)),
+  );
+  expect(
+    clip.borderRadius.resolve(TextDirection.ltr).topLeft.x,
+    greaterThan(0.0),
+  );
 }
 
 void main() {
   setUp(() => addTearDown(installNoopWakelock()));
 
-  Future<({TerminalWorkspaceController workspace, ThemeController themeController})> pumpPage(
+  Future<
+    ({TerminalWorkspaceController workspace, ThemeController themeController})
+  >
+  pumpPage(
     WidgetTester tester, {
     Map<String, SshTerminalSession>? sessions,
     SshTerminalSession? session,
@@ -238,18 +290,29 @@ void main() {
       host: buildHost(initialHostId),
       viewportSize: size,
       wrapApp: (page) => MediaQuery(
-        data: MediaQueryData(size: size, viewInsets: EdgeInsets.only(bottom: bottomInset)),
+        data: MediaQueryData(
+          size: size,
+          viewInsets: EdgeInsets.only(bottom: bottomInset),
+        ),
         child: MaterialApp(home: page),
       ),
     );
-    return (workspace: harness.workspace, themeController: harness.themeController);
+    return (
+      workspace: harness.workspace,
+      themeController: harness.themeController,
+    );
   }
 
   testWidgets(
     'minimizes Markdown viewer with scrollOffset & showSource, restores from cache, and refreshes in background',
     (tester) async {
-      final sftp = _repoSftp(textFiles: {'README.md': _longMarkdown('v1-cached')});
-      await pumpPage(tester, session: _AuxTerminalSession(sftp: sftp, cwd: _kRepo));
+      final sftp = _repoSftp(
+        textFiles: {'README.md': _longMarkdown('v1-cached')},
+      );
+      await pumpPage(
+        tester,
+        session: _AuxTerminalSession(sftp: sftp, cwd: _kRepo),
+      );
 
       await _openFromFiles(tester, 'README.md');
       await _tapTransition(tester, find.byTooltip('Source'));
@@ -271,7 +334,10 @@ void main() {
       await _expandHandle(tester);
       expect(_dockCard(), findsOneWidget);
       expect(
-        find.descendant(of: _dockCard(), matching: find.textContaining('# Heading v1-cached')),
+        find.descendant(
+          of: _dockCard(),
+          matching: find.textContaining('# Heading v1-cached'),
+        ),
         findsOneWidget,
       );
 
@@ -283,9 +349,14 @@ void main() {
       expect(find.byType(TerminalFileViewer), findsOneWidget);
       expect(find.byTooltip('Preview'), findsOneWidget);
       expect(find.textContaining('v1-cached'), findsWidgets);
-      expect(_verticalScroll(tester, TerminalFileViewer).pixels, closeTo(180, 1));
+      expect(
+        _verticalScroll(tester, TerminalFileViewer).pixels,
+        closeTo(180, 1),
+      );
 
-      refreshGate.complete(Uint8List.fromList(utf8.encode(_longMarkdown('v2-fresh'))));
+      refreshGate.complete(
+        Uint8List.fromList(utf8.encode(_longMarkdown('v2-fresh'))),
+      );
       await pumpTransition(tester);
       expect(find.textContaining('v2-fresh'), findsWidgets);
     },
@@ -294,8 +365,13 @@ void main() {
   testWidgets(
     'multiple floated items render side-by-side with 1-tap restore, per-card close, and switcher via long-press',
     (tester) async {
-      final sftp = _repoSftp(textFiles: {'a.md': '# Alpha', 'b.md': '# Beta', 'c.md': '# Gamma'});
-      final env = await pumpPage(tester, session: _AuxTerminalSession(sftp: sftp, cwd: _kRepo));
+      final sftp = _repoSftp(
+        textFiles: {'a.md': '# Alpha', 'b.md': '# Beta', 'c.md': '# Gamma'},
+      );
+      final env = await pumpPage(
+        tester,
+        session: _AuxTerminalSession(sftp: sftp, cwd: _kRepo),
+      );
 
       final itemA = _floatingItem('$_kRepo/a.md', cachedText: '# Alpha');
       final itemB = _floatingItem('$_kRepo/b.md', cachedText: '# Beta');
@@ -331,13 +407,18 @@ void main() {
       expect(cardB, findsOneWidget);
 
       // 1-tap X on a.md dismisses a.md while leaving b.md visible.
-      await _tapTransition(tester, find.byKey(TerminalFloatingDock.cardCloseKeyFor(itemA.id)));
+      await _tapTransition(
+        tester,
+        find.byKey(TerminalFloatingDock.cardCloseKeyFor(itemA.id)),
+      );
       expect(cardA, findsNothing);
       expect(cardB, findsOneWidget);
       expect(env.workspace.floatingWindows.itemsForNode('node-a').length, 1);
 
       // Float c.md and long-press handle to open switcher (remove + Clear all).
-      env.workspace.floatingWindows.floatItem(_floatingItem('$_kRepo/c.md', cachedText: '# Gamma'));
+      env.workspace.floatingWindows.floatItem(
+        _floatingItem('$_kRepo/c.md', cachedText: '# Gamma'),
+      );
       await pumpTransition(tester);
       expect(_edgeHandle(), findsOneWidget);
 
@@ -372,13 +453,19 @@ void main() {
       expect(find.text('second.md'), findsOneWidget);
       expect(find.text('first.md'), findsOneWidget);
 
-      await _tapTransition(tester, find.byKey(TerminalFloatingDock.cardCloseKey));
+      await _tapTransition(
+        tester,
+        find.byKey(TerminalFloatingDock.cardCloseKey),
+      );
       expect(find.byType(TerminalFileViewer), findsNothing);
       expect(env.workspace.floatingWindows.itemsForNode('node-a').length, 1);
       expect(find.text('second.md'), findsNothing);
       expect(find.text('first.md'), findsOneWidget);
 
-      await _tapTransition(tester, find.byKey(TerminalFloatingDock.cardCloseKey));
+      await _tapTransition(
+        tester,
+        find.byKey(TerminalFloatingDock.cardCloseKey),
+      );
       expect(env.workspace.floatingWindows.hasItemsForNode('node-a'), isFalse);
       expect(_dockCard(), findsNothing);
     },
@@ -389,7 +476,10 @@ void main() {
     (tester) async {
       final env = await pumpPage(tester);
       env.workspace.floatingWindows.floatItem(
-        _floatingItem('/repo/plan.md', cachedText: '# Architecture Plan\nLine 2'),
+        _floatingItem(
+          '/repo/plan.md',
+          cachedText: '# Architecture Plan\nLine 2',
+        ),
       );
       await pumpTransition(tester);
 
@@ -405,7 +495,10 @@ void main() {
       // Drag outward past right edge threshold to tuck.
       await _dragSettle(tester, _dockCard(), const Offset(70, 0));
       expect(env.workspace.floatingWindows.tucked, isTrue);
-      expect(env.workspace.floatingWindows.edge, TerminalFloatingDockEdge.right);
+      expect(
+        env.workspace.floatingWindows.edge,
+        TerminalFloatingDockEdge.right,
+      );
       expect(_dockCard(), findsNothing);
       final handleRect = tester.getRect(_edgeHandle());
       expect(handleRect.width, closeTo(TerminalFloatingDock.handleWidth, 1));
@@ -430,8 +523,14 @@ void main() {
     final env = await pumpPage(
       tester,
       sessions: {
-        'node-a': _AuxTerminalSession(sftp: _repoSftp(home: '/home/a', dir: '/home/a'), cwd: '/home/a'),
-        'node-b': _AuxTerminalSession(sftp: _repoSftp(home: '/home/b', dir: '/home/b'), cwd: '/home/b'),
+        'node-a': _AuxTerminalSession(
+          sftp: _repoSftp(home: '/home/a', dir: '/home/a'),
+          cwd: '/home/a',
+        ),
+        'node-b': _AuxTerminalSession(
+          sftp: _repoSftp(home: '/home/b', dir: '/home/b'),
+          cwd: '/home/b',
+        ),
       },
     );
 
@@ -451,19 +550,29 @@ void main() {
     expect(_dockBubble(), findsOneWidget);
   });
 
-  testWidgets('dragging snaps to left/right edge and dismiss zone clears all', (tester) async {
+  testWidgets('dragging snaps to left/right edge and dismiss zone clears all', (
+    tester,
+  ) async {
     final env = await pumpPage(tester);
-    env.workspace.floatingWindows.floatItem(_floatingItem('/a.txt', subtitle: '/'));
+    env.workspace.floatingWindows.floatItem(
+      _floatingItem('/a.txt', subtitle: '/'),
+    );
     await pumpTransition(tester);
     await _expandHandle(tester);
 
     expect(env.workspace.floatingWindows.edge, TerminalFloatingDockEdge.right);
-    expect(tester.getRect(_dockCard()).right, closeTo(390 - TerminalFloatingDock.cardEdgeInset, 1));
+    expect(
+      tester.getRect(_dockCard()).right,
+      closeTo(390 - TerminalFloatingDock.cardEdgeInset, 1),
+    );
 
     await _dragSettle(tester, _dockCard(), const Offset(-220, 0));
     expect(env.workspace.floatingWindows.edge, TerminalFloatingDockEdge.left);
     expect(env.workspace.floatingWindows.tucked, isFalse);
-    expect(tester.getRect(_dockCard()).left, closeTo(TerminalFloatingDock.cardEdgeInset, 1));
+    expect(
+      tester.getRect(_dockCard()).left,
+      closeTo(TerminalFloatingDock.cardEdgeInset, 1),
+    );
 
     await _dragSettle(tester, _dockCard(), const Offset(220, 0));
     expect(env.workspace.floatingWindows.edge, TerminalFloatingDockEdge.right);
@@ -473,15 +582,20 @@ void main() {
     await _dragSettle(
       tester,
       _dockCard(),
-      Offset(dockRect.center.dx, dockRect.bottom - 36) - tester.getCenter(_dockCard()),
+      Offset(dockRect.center.dx, dockRect.bottom - 36) -
+          tester.getCenter(_dockCard()),
     );
     expect(env.workspace.floatingWindows.hasItemsForNode('node-a'), isFalse);
     expect(_dockCard(), findsNothing);
   });
 
-  testWidgets('dismiss zone renders a neutral trash-bin icon without red', (tester) async {
+  testWidgets('dismiss zone renders a neutral trash-bin icon without red', (
+    tester,
+  ) async {
     final env = await pumpPage(tester);
-    env.workspace.floatingWindows.floatItem(_floatingItem('/a.txt', subtitle: '/'));
+    env.workspace.floatingWindows.floatItem(
+      _floatingItem('/a.txt', subtitle: '/'),
+    );
     await pumpTransition(tester);
     await _expandHandle(tester);
 
@@ -493,12 +607,18 @@ void main() {
 
     final dismiss = find.byKey(TerminalFloatingDock.dismissZoneKey);
     expect(dismiss, findsOneWidget);
-    expect(find.descendant(of: dismiss, matching: find.text('Dismiss')), findsNothing);
+    expect(
+      find.descendant(of: dismiss, matching: find.text('Dismiss')),
+      findsNothing,
+    );
     final brightness = Theme.of(tester.element(dismiss)).brightness;
     final palette = env.themeController.palette;
 
     final idleIcon = tester.widget<Icon>(
-      find.descendant(of: dismiss, matching: find.byIcon(Icons.delete_outline_rounded)),
+      find.descendant(
+        of: dismiss,
+        matching: find.byIcon(Icons.delete_outline_rounded),
+      ),
     );
     expect(idleIcon.color, palette.mutedForegroundFor(brightness));
     expect(idleIcon.color, isNot(palette.dangerFor(brightness)));
@@ -524,21 +644,35 @@ void main() {
       await pumpTransition(tester);
 
       env.workspace.floatingWindows
-        ..setDockPosition(edge: TerminalFloatingDockEdge.right, verticalFraction: 1.0)
+        ..setDockPosition(
+          edge: TerminalFloatingDockEdge.right,
+          verticalFraction: 1.0,
+        )
         ..floatItem(_floatingItem('/a.txt', subtitle: '/'));
       await pumpTransition(tester);
 
-      final scrollController = await _writeScrollback(tester, env.workspace.activeSession!);
+      final scrollController = await _writeScrollback(
+        tester,
+        env.workspace.activeSession!,
+      );
       scrollController.jumpTo(0);
       await pumpTransition(tester);
 
       expect(
-        tester.widget<TerminalScrollToBottomButton>(find.byType(TerminalScrollToBottomButton)).visible,
+        tester
+            .widget<TerminalScrollToBottomButton>(
+              find.byType(TerminalScrollToBottomButton),
+            )
+            .visible,
         isTrue,
       );
       expect(
         tester.getRect(_dockBubble()).bottom,
-        lessThanOrEqualTo(tester.getRect(find.byKey(TerminalScrollToBottomButton.buttonKey)).top),
+        lessThanOrEqualTo(
+          tester
+              .getRect(find.byKey(TerminalScrollToBottomButton.buttonKey))
+              .top,
+        ),
       );
 
       // Simulate soft keyboard opening (bottom viewInset = 280).
@@ -548,15 +682,30 @@ void main() {
         themeController: env.themeController,
         settleDuration: Duration.zero,
         wrapApp: (page) => MediaQuery(
-          data: const MediaQueryData(size: Size(390, 720), viewInsets: EdgeInsets.only(bottom: 280)),
-          child: MaterialApp(home: SizedBox(width: 390, height: 720, child: page)),
+          data: const MediaQueryData(
+            size: Size(390, 720),
+            viewInsets: EdgeInsets.only(bottom: 280),
+          ),
+          child: MaterialApp(
+            home: SizedBox(width: 390, height: 720, child: page),
+          ),
         ),
       );
       await pumpTransition(tester);
 
       final shrunkRect = tester.getRect(_dockBubble());
-      expect(shrunkRect.top, greaterThanOrEqualTo(tester.getRect(find.byType(TerminalFloatingDock)).top));
-      expect(shrunkRect.bottom, lessThanOrEqualTo(tester.getRect(find.byType(TerminalComposeInputBar)).top));
+      expect(
+        shrunkRect.top,
+        greaterThanOrEqualTo(
+          tester.getRect(find.byType(TerminalFloatingDock)).top,
+        ),
+      );
+      expect(
+        shrunkRect.bottom,
+        lessThanOrEqualTo(
+          tester.getRect(find.byType(TerminalComposeInputBar)).top,
+        ),
+      );
     },
   );
 
@@ -564,16 +713,25 @@ void main() {
     'right-docked floating window stays stationary during scroll when clear of scroll-to-bottom button',
     (tester) async {
       final env = await pumpPage(tester);
-      env.workspace.floatingWindows.floatItem(_floatingItem('/a.txt', subtitle: '/'));
+      env.workspace.floatingWindows.floatItem(
+        _floatingItem('/a.txt', subtitle: '/'),
+      );
       await pumpTransition(tester);
 
-      final scrollController = await _writeScrollback(tester, env.workspace.activeSession!);
+      final scrollController = await _writeScrollback(
+        tester,
+        env.workspace.activeSession!,
+      );
       final initialTop = tester.getRect(_dockBubble()).top;
 
       scrollController.jumpTo(0);
       await pumpTransition(tester);
       expect(
-        tester.widget<TerminalScrollToBottomButton>(find.byType(TerminalScrollToBottomButton)).visible,
+        tester
+            .widget<TerminalScrollToBottomButton>(
+              find.byType(TerminalScrollToBottomButton),
+            )
+            .visible,
         isTrue,
       );
       expect(tester.getRect(_dockBubble()).top, closeTo(initialTop, 0.01));
@@ -584,7 +742,11 @@ void main() {
       scrollController.jumpTo(scrollController.position.maxScrollExtent);
       await tester.pumpAndSettle();
       expect(
-        tester.widget<TerminalScrollToBottomButton>(find.byType(TerminalScrollToBottomButton)).visible,
+        tester
+            .widget<TerminalScrollToBottomButton>(
+              find.byType(TerminalScrollToBottomButton),
+            )
+            .visible,
         isFalse,
       );
       expect(tester.getRect(_dockBubble()).top, closeTo(draggedTop, 0.01));
@@ -599,22 +761,29 @@ void main() {
     },
   );
 
-  testWidgets('cancelled pan over dismiss zone does not dismiss floated items', (tester) async {
-    final env = await pumpPage(tester);
-    env.workspace.floatingWindows.floatItem(_floatingItem('/a.txt', subtitle: '/'));
-    await pumpTransition(tester);
-    await _expandHandle(tester);
+  testWidgets(
+    'cancelled pan over dismiss zone does not dismiss floated items',
+    (tester) async {
+      final env = await pumpPage(tester);
+      env.workspace.floatingWindows.floatItem(
+        _floatingItem('/a.txt', subtitle: '/'),
+      );
+      await pumpTransition(tester);
+      await _expandHandle(tester);
 
-    final dockRect = tester.getRect(find.byType(TerminalFloatingDock));
-    final gesture = await tester.startGesture(tester.getCenter(_dockBubble()));
-    await gesture.moveTo(Offset(dockRect.center.dx, dockRect.bottom - 36));
-    await tester.pump();
-    await gesture.cancel();
-    await pumpTransition(tester);
+      final dockRect = tester.getRect(find.byType(TerminalFloatingDock));
+      final gesture = await tester.startGesture(
+        tester.getCenter(_dockBubble()),
+      );
+      await gesture.moveTo(Offset(dockRect.center.dx, dockRect.bottom - 36));
+      await tester.pump();
+      await gesture.cancel();
+      await pumpTransition(tester);
 
-    expect(env.workspace.floatingWindows.hasItemsForNode('node-a'), isTrue);
-    expect(_dockBubble(), findsOneWidget);
-  });
+      expect(env.workspace.floatingWindows.hasItemsForNode('node-a'), isTrue);
+      expect(_dockBubble(), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'silent refresh transitioning to binary clears stale cached text and hides text actions',
@@ -622,17 +791,29 @@ void main() {
       final sftp = _repoSftp(
         home: '/home/dev',
         dir: '/home/dev',
-        rawFiles: {'notes.md': Uint8List.fromList([0x00, 0x01, 0x02, 0x03])},
+        rawFiles: {
+          'notes.md': Uint8List.fromList([0x00, 0x01, 0x02, 0x03]),
+        },
       );
       await pumpTerminalApp(
         tester,
         TerminalFileViewer(
           sftp: sftp,
-          file: const TerminalFileViewerTarget(path: '/home/dev/notes.md', name: 'notes.md', subtitle: '~'),
+          file: const TerminalFileViewerTarget(
+            path: '/home/dev/notes.md',
+            name: 'notes.md',
+            subtitle: '~',
+          ),
           palette: AppPalette.tunn,
           brightness: Brightness.dark,
-          initialSnapshot: const TerminalFileViewerSnapshot(cachedText: '# Stale cached markdown'),
-          actions: TerminalFileViewerActions(onBack: () {}, onInsert: (_) {}, onMinimize: (_) {}),
+          initialSnapshot: const TerminalFileViewerSnapshot(
+            cachedText: '# Stale cached markdown',
+          ),
+          actions: TerminalFileViewerActions(
+            onBack: () {},
+            onInsert: (_) {},
+            onMinimize: (_) {},
+          ),
         ),
       );
       await pumpTransition(tester);
@@ -644,30 +825,47 @@ void main() {
     },
   );
 
-  testWidgets('TerminalFileViewer header with Float button fits cleanly at 320px width', (tester) async {
-    const fileName = 'very_long_architecture_plan_name.md';
-    await pumpTerminalApp(
-      tester,
-      TerminalFileViewer(
-        sftp: _repoSftp(home: '/home/dev', dir: '/home/dev', textFiles: {fileName: '# Heading\n\nBody text'}),
-        file: const TerminalFileViewerTarget(
-          path: '/home/dev/$fileName',
-          name: fileName,
-          subtitle: '~/projects/long/nested/directory',
+  testWidgets(
+    'TerminalFileViewer header with Float button fits cleanly at 320px width',
+    (tester) async {
+      const fileName = 'very_long_architecture_plan_name.md';
+      await pumpTerminalApp(
+        tester,
+        TerminalFileViewer(
+          sftp: _repoSftp(
+            home: '/home/dev',
+            dir: '/home/dev',
+            textFiles: {fileName: '# Heading\n\nBody text'},
+          ),
+          file: const TerminalFileViewerTarget(
+            path: '/home/dev/$fileName',
+            name: fileName,
+            subtitle: '~/projects/long/nested/directory',
+          ),
+          palette: AppPalette.tunn,
+          brightness: Brightness.dark,
+          actions: TerminalFileViewerActions(
+            onBack: () {},
+            onInsert: (_) {},
+            onMinimize: (_) {},
+          ),
         ),
-        palette: AppPalette.tunn,
-        brightness: Brightness.dark,
-        actions: TerminalFileViewerActions(onBack: () {}, onInsert: (_) {}, onMinimize: (_) {}),
-      ),
-      boxSize: const Size(320, 600),
-    );
-    await pumpTransition(tester);
+        boxSize: const Size(320, 600),
+      );
+      await pumpTransition(tester);
 
-    for (final tip in const ['Back', 'Source', 'Copy contents', 'Float window', 'Insert path']) {
-      expect(find.byTooltip(tip), findsOneWidget);
-    }
-    expect(tester.takeException(), isNull);
-  });
+      for (final tip in const [
+        'Back',
+        'Source',
+        'Copy contents',
+        'Float window',
+        'Insert path',
+      ]) {
+        expect(find.byTooltip(tip), findsOneWidget);
+      }
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'floated items start tucked and tapping anywhere outside auto-tucks single and multi-card strips',
@@ -675,7 +873,9 @@ void main() {
       final env = await pumpPage(tester);
 
       // (a) Single floated item starts tucked.
-      env.workspace.floatingWindows.floatItem(_floatingItem('/a.md', subtitle: '/'));
+      env.workspace.floatingWindows.floatItem(
+        _floatingItem('/a.md', subtitle: '/'),
+      );
       await pumpTransition(tester);
       expect(env.workspace.floatingWindows.tucked, isTrue);
       expect(_edgeHandle(), findsOneWidget);
@@ -724,31 +924,40 @@ void main() {
     },
   );
 
-  testWidgets('overscrolling a 5-card scrollable strip outward toward the docked edge tucks it', (
-    tester,
-  ) async {
-    final env = await pumpPage(tester);
-    for (var i = 1; i <= 5; i++) {
-      env.workspace.floatingWindows.floatItem(
-        _floatingItem('/doc_$i.md', subtitle: '/', cachedText: '# Document $i\nLine 2', floatedAt: DateTime(2026, 1, i)),
+  testWidgets(
+    'overscrolling a 5-card scrollable strip outward toward the docked edge tucks it',
+    (tester) async {
+      final env = await pumpPage(tester);
+      for (var i = 1; i <= 5; i++) {
+        env.workspace.floatingWindows.floatItem(
+          _floatingItem(
+            '/doc_$i.md',
+            subtitle: '/',
+            cachedText: '# Document $i\nLine 2',
+            floatedAt: DateTime(2026, 1, i),
+          ),
+        );
+      }
+      await pumpTransition(tester);
+      expect(env.workspace.floatingWindows.tucked, isTrue);
+      await _expandHandle(tester);
+      expect(env.workspace.floatingWindows.tucked, isFalse);
+
+      expect(tester.takeException(), isNull);
+      final dockRect = tester.getRect(_dockBubble());
+      expect(dockRect.left, greaterThanOrEqualTo(0));
+      expect(dockRect.right, lessThanOrEqualTo(390));
+      expect(
+        _dockCard(TerminalFloatingItem.idFor('/doc_5.md')),
+        findsOneWidget,
       );
-    }
-    await pumpTransition(tester);
-    expect(env.workspace.floatingWindows.tucked, isTrue);
-    await _expandHandle(tester);
-    expect(env.workspace.floatingWindows.tucked, isFalse);
 
-    expect(tester.takeException(), isNull);
-    final dockRect = tester.getRect(_dockBubble());
-    expect(dockRect.left, greaterThanOrEqualTo(0));
-    expect(dockRect.right, lessThanOrEqualTo(390));
-    expect(_dockCard(TerminalFloatingItem.idFor('/doc_5.md')), findsOneWidget);
-
-    await tester.dragFrom(dockRect.center, const Offset(120, 0));
-    await tester.pumpAndSettle();
-    expect(env.workspace.floatingWindows.tucked, isTrue);
-    expect(_edgeHandle(), findsOneWidget);
-  });
+      await tester.dragFrom(dockRect.center, const Offset(120, 0));
+      await tester.pumpAndSettle();
+      expect(env.workspace.floatingWindows.tucked, isTrue);
+      expect(_edgeHandle(), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'floats a git diff with scrollOffset, renders DIFF badge & preview card, and restores directly',
@@ -778,24 +987,39 @@ void main() {
 
       await _expandHandle(tester);
       expect(_dockCard(), findsOneWidget);
-      expect(find.descendant(of: _dockCard(), matching: find.text('DIFF')), findsOneWidget);
-      expect(find.descendant(of: _dockCard(), matching: find.textContaining('-old line v1 0')), findsOneWidget);
+      expect(
+        find.descendant(of: _dockCard(), matching: find.text('DIFF')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: _dockCard(),
+          matching: find.textContaining('-old line v1 0'),
+        ),
+        findsOneWidget,
+      );
 
       await tester.longPress(_dockBubble());
       await pumpTransition(tester);
       expect(find.text('Floating windows'), findsOneWidget);
       expect(find.byIcon(Icons.difference_rounded), findsOneWidget);
 
-      final refreshGate = Completer<ExecOutput>();
-      aux.execGate = refreshGate;
+      final refreshGate = Completer<NodeGitDiff?>();
+      aux.diffGate = refreshGate;
 
-      await _tapTransition(tester, find.descendant(of: find.byType(ListTile), matching: find.text('app.dart')));
+      await _tapTransition(
+        tester,
+        find.descendant(
+          of: find.byType(ListTile),
+          matching: find.text('app.dart'),
+        ),
+      );
       expect(find.byType(TerminalFilesPanel), findsNothing);
       expect(find.byType(TerminalDiffView), findsOneWidget);
       expect(find.textContaining('line v1'), findsWidgets);
       expect(_verticalScroll(tester, TerminalDiffView).pixels, closeTo(140, 1));
 
-      refreshGate.complete(ExecOutput(stdout: makeDiff('v2'), stderr: '', exitCode: 0));
+      refreshGate.complete(NodeGitDiff(diff: makeDiff('v2')));
       await pumpTransition(tester);
       expect(find.textContaining('line v2'), findsWidgets);
     },
@@ -818,7 +1042,10 @@ void main() {
     await tester.tap(find.byTooltip('Back'));
     await pumpTransition(tester, duration: _kPopDuration);
     expect(find.byType(viewerType), findsNothing);
-    expect(env.workspace.floatingWindows.itemsForNode('node-a').single.id, item.id);
+    expect(
+      env.workspace.floatingWindows.itemsForNode('node-a').single.id,
+      item.id,
+    );
     expect(env.workspace.floatingWindows.tucked, isTrue);
     expect(_edgeHandle(), findsOneWidget);
   }
@@ -828,7 +1055,10 @@ void main() {
     (tester) => verifyRestoreAndBackKeepsFloated(
       tester,
       session: _readmeAux('# Hello\n\nBody text'),
-      item: _floatingItem('$_kRepo/README.md', cachedText: '# Hello\n\nBody text'),
+      item: _floatingItem(
+        '$_kRepo/README.md',
+        cachedText: '# Hello\n\nBody text',
+      ),
       viewerType: TerminalFileViewer,
     ),
   );
@@ -923,22 +1153,25 @@ void main() {
     },
   );
 
-  testWidgets('tapping a floated file card expands to full screen from the dock', (tester) async {
-    await pumpPage(tester, session: _readmeAux('# Expand From Float\n'));
-    await _openFromFiles(tester, 'README.md');
-    await _tapTransition(tester, find.byKey(_kFileMinimize));
+  testWidgets(
+    'tapping a floated file card expands to full screen from the dock',
+    (tester) async {
+      await pumpPage(tester, session: _readmeAux('# Expand From Float\n'));
+      await _openFromFiles(tester, 'README.md');
+      await _tapTransition(tester, find.byKey(_kFileMinimize));
 
-    await _expandHandle(tester);
-    expect(_dockCard(), findsOneWidget);
+      await _expandHandle(tester);
+      expect(_dockCard(), findsOneWidget);
 
-    await tester.tap(_dockCard());
-    await pumpTransition(tester, duration: const Duration(milliseconds: 100));
-    expect(_expandKey(), findsOneWidget);
+      await tester.tap(_dockCard());
+      await pumpTransition(tester, duration: const Duration(milliseconds: 100));
+      expect(_expandKey(), findsOneWidget);
 
-    await pumpTransition(tester);
-    expect(_expandKey(), findsNothing);
-    expect(find.byType(TerminalFileViewer), findsOneWidget);
-  });
+      await pumpTransition(tester);
+      expect(_expandKey(), findsNothing);
+      expect(find.byType(TerminalFileViewer), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'TerminalFloatingDock renders TerminalFloatingItemKind.browser with globe icon or captured snapshot',
@@ -963,7 +1196,10 @@ void main() {
         ),
       );
 
-      expect(terminalFloatingItemIcon(browserNoSnapshot), Icons.language_rounded);
+      expect(
+        terminalFloatingItemIcon(browserNoSnapshot),
+        Icons.language_rounded,
+      );
 
       await pumpTerminalApp(
         tester,
@@ -986,11 +1222,17 @@ void main() {
       );
 
       expect(
-        find.descendant(of: _dockCard(browserNoSnapshot.id), matching: find.byIcon(Icons.language_rounded)),
+        find.descendant(
+          of: _dockCard(browserNoSnapshot.id),
+          matching: find.byIcon(Icons.language_rounded),
+        ),
         findsOneWidget,
       );
       expect(
-        find.descendant(of: _dockCard(browserWithSnapshot.id), matching: find.byType(Image)),
+        find.descendant(
+          of: _dockCard(browserWithSnapshot.id),
+          matching: find.byType(Image),
+        ),
         findsOneWidget,
       );
     },
@@ -1011,8 +1253,13 @@ void main() {
   });
 
   group('TerminalFloatablePageRoute', () {
-    testWidgets('uses shrink-toward-dock transition on popAsFloat', (tester) async {
-      final expectedAlignment = terminalFloatingTargetAlignment(TerminalFloatingDockEdge.left, 0.25);
+    testWidgets('uses shrink-toward-dock transition on popAsFloat', (
+      tester,
+    ) async {
+      final expectedAlignment = terminalFloatingTargetAlignment(
+        TerminalFloatingDockEdge.left,
+        0.25,
+      );
       late TerminalFloatablePageRoute<String> pushedRoute;
       String? popResult;
 
@@ -1023,12 +1270,19 @@ void main() {
             floatTargetAlignment: () => expectedAlignment,
             builder: (ctx) => Scaffold(
               body: TextButton(
-                onPressed: () => TerminalFloatablePageRoute.popAsFloat<String>(ctx, result: 'floated'),
+                onPressed: () => TerminalFloatablePageRoute.popAsFloat<String>(
+                  ctx,
+                  result: 'floated',
+                ),
                 child: const Text('Float now'),
               ),
             ),
           );
-          unawaited(Navigator.of(context).push<String>(pushedRoute).then((v) => popResult = v));
+          unawaited(
+            Navigator.of(
+              context,
+            ).push<String>(pushedRoute).then((v) => popResult = v),
+          );
         },
       );
 
@@ -1049,7 +1303,9 @@ void main() {
       expect(find.text('Open'), findsOneWidget);
     });
 
-    testWidgets('keeps default transition on normal Navigator.pop', (tester) async {
+    testWidgets('keeps default transition on normal Navigator.pop', (
+      tester,
+    ) async {
       late TerminalFloatablePageRoute<String> pushedRoute;
       String? popResult;
 
@@ -1064,7 +1320,11 @@ void main() {
               ),
             ),
           );
-          unawaited(Navigator.of(context).push<String>(pushedRoute).then((v) => popResult = v));
+          unawaited(
+            Navigator.of(
+              context,
+            ).push<String>(pushedRoute).then((v) => popResult = v),
+          );
         },
       );
 
@@ -1078,7 +1338,9 @@ void main() {
       expect(popResult, 'backed');
     });
 
-    testWidgets('skips shrink transform when disableAnimations is true', (tester) async {
+    testWidgets('skips shrink transform when disableAnimations is true', (
+      tester,
+    ) async {
       late TerminalFloatablePageRoute<bool> pushedRoute;
       await _pumpRouteHost(
         tester,
@@ -1087,7 +1349,10 @@ void main() {
           pushedRoute = TerminalFloatablePageRoute<bool>(
             builder: (ctx) => Scaffold(
               body: TextButton(
-                onPressed: () => TerminalFloatablePageRoute.popAsFloat<bool>(ctx, result: false),
+                onPressed: () => TerminalFloatablePageRoute.popAsFloat<bool>(
+                  ctx,
+                  result: false,
+                ),
                 child: const Text('Float reduced motion'),
               ),
             ),
@@ -1105,13 +1370,22 @@ void main() {
       expect(find.text('Open'), findsOneWidget);
     });
 
-    testWidgets('canTransitionFrom returns false so underlying iOS route does not shift', (tester) async {
-      final previousRoute = MaterialPageRoute<void>(builder: (_) => const SizedBox.shrink());
-      final floatRoute = TerminalFloatablePageRoute<void>(builder: (_) => const SizedBox.shrink());
-      expect(floatRoute.canTransitionFrom(previousRoute), isFalse);
-    });
+    testWidgets(
+      'canTransitionFrom returns false so underlying iOS route does not shift',
+      (tester) async {
+        final previousRoute = MaterialPageRoute<void>(
+          builder: (_) => const SizedBox.shrink(),
+        );
+        final floatRoute = TerminalFloatablePageRoute<void>(
+          builder: (_) => const SizedBox.shrink(),
+        );
+        expect(floatRoute.canTransitionFrom(previousRoute), isFalse);
+      },
+    );
 
-    testWidgets('popAsFloat resets flag when maybePop is vetoed by PopScope', (tester) async {
+    testWidgets('popAsFloat resets flag when maybePop is vetoed by PopScope', (
+      tester,
+    ) async {
       late TerminalFloatablePageRoute<void> pushedRoute;
       await _pumpRouteHost(
         tester,
@@ -1120,7 +1394,8 @@ void main() {
             builder: (ctx) => PopScope(
               canPop: false,
               child: TextButton(
-                onPressed: () => TerminalFloatablePageRoute.popAsFloat<void>(ctx),
+                onPressed: () =>
+                    TerminalFloatablePageRoute.popAsFloat<void>(ctx),
                 child: const Text('Float blocked'),
               ),
             ),
@@ -1135,7 +1410,9 @@ void main() {
       expect(find.text('Float blocked'), findsOneWidget);
     });
 
-    testWidgets('popAsFloat ignores rapid second call on the same route', (tester) async {
+    testWidgets('popAsFloat ignores rapid second call on the same route', (
+      tester,
+    ) async {
       final results = <bool>[];
       await _pumpRouteHost(
         tester,
@@ -1195,258 +1472,334 @@ void main() {
       expect(find.text(openLabel), findsOneWidget);
     }
 
-    testWidgets('TerminalFileViewerPage float button shrinks while back button does not', (tester) async {
-      final session = _buildSessionController();
-      addTearDown(session.dispose);
-      final targetAlignment = terminalFloatingTargetAlignment(TerminalFloatingDockEdge.right, 0.6);
-      final floatedItems = <TerminalFloatingItem>[];
+    testWidgets(
+      'TerminalFileViewerPage float button shrinks while back button does not',
+      (tester) async {
+        final session = _buildSessionController();
+        addTearDown(session.dispose);
+        final targetAlignment = terminalFloatingTargetAlignment(
+          TerminalFloatingDockEdge.right,
+          0.6,
+        );
+        final floatedItems = <TerminalFloatingItem>[];
 
-      await verifyViewerFloatAndBack(
-        tester,
-        openLabel: 'Open File',
-        targetAlignment: targetAlignment,
-        floatButton: find.byKey(_kFileMinimize),
-        backButton: find.byTooltip('Back'),
-        afterFloatMidTransition: () => expect(floatedItems, hasLength(1)),
-        onOpen: (context) => unawaited(
-          showTerminalFileViewer(
-            context: context,
-            session: session,
-            palette: AppPalette.values.first,
-            brightness: Brightness.dark,
-            path: '$_kRepo/README.md',
-            initialFloatingItem: _floatingItem('$_kRepo/README.md', cachedText: '# Hello\n\nCached text.\n'),
-            onFloatItem: floatedItems.add,
-            floatTargetAlignment: () => targetAlignment,
-          ),
-        ),
-      );
-    });
-
-    testWidgets('TerminalDiffViewerPage float button shrinks while back button does not', (tester) async {
-      final session = _buildSessionController();
-      addTearDown(session.dispose);
-      final targetAlignment = terminalFloatingTargetAlignment(TerminalFloatingDockEdge.left, 0.3);
-      final floatedItems = <TerminalFloatingItem>[];
-
-      await verifyViewerFloatAndBack(
-        tester,
-        openLabel: 'Open Diff',
-        targetAlignment: targetAlignment,
-        floatButton: find.byKey(_kDiffMinimize),
-        backButton: find.byTooltip('Back'),
-        afterFloatMidTransition: () => expect(floatedItems, hasLength(1)),
-        onOpen: (context) => unawaited(
-          showTerminalDiffViewer(
-            context: context,
-            session: session,
-            palette: AppPalette.values.first,
-            brightness: Brightness.dark,
-            path: '$_kRepo/lib/app.dart',
-            repo: _kRepo,
-            initialFloatingItem: _floatingItem(
-              '$_kRepo/lib/app.dart',
-              subtitle: 'Diff · ~/repo/lib',
-              kind: TerminalFloatingItemKind.diff,
-              diffRepo: _kRepo,
-              cachedText: '@@ -1 +1 @@\n-old\n+new\n',
-            ),
-            onFloatItem: floatedItems.add,
-            floatTargetAlignment: () => targetAlignment,
-          ),
-        ),
-      );
-    });
-
-    testWidgets('expandFromFloat zooms from dock anchor with matching float speed', (tester) async {
-      final expectedAlignment = terminalFloatingTargetAlignment(TerminalFloatingDockEdge.right, 0.3);
-      late TerminalFloatablePageRoute<String> pushedRoute;
-
-      await _pumpRouteHost(
-        tester,
-        buttonLabel: 'Restore card',
-        onOpen: (context) {
-          pushedRoute = TerminalFloatablePageRoute<String>(
-            floatTargetAlignment: () => expectedAlignment,
-            expandFromFloat: true,
-            builder: (ctx) => Scaffold(
-              body: TextButton(
-                onPressed: () => TerminalFloatablePageRoute.popAsFloat<String>(ctx, result: 'floated'),
-                child: const Text('Float again'),
+        await verifyViewerFloatAndBack(
+          tester,
+          openLabel: 'Open File',
+          targetAlignment: targetAlignment,
+          floatButton: find.byKey(_kFileMinimize),
+          backButton: find.byTooltip('Back'),
+          afterFloatMidTransition: () => expect(floatedItems, hasLength(1)),
+          onOpen: (context) => unawaited(
+            showTerminalFileViewer(
+              context: context,
+              session: session,
+              palette: AppPalette.values.first,
+              brightness: Brightness.dark,
+              path: '$_kRepo/README.md',
+              initialFloatingItem: _floatingItem(
+                '$_kRepo/README.md',
+                cachedText: '# Hello\n\nCached text.\n',
               ),
-            ),
-          );
-          unawaited(Navigator.of(context).push<String>(pushedRoute));
-        },
-      );
-
-      await tester.tap(find.text('Restore card'));
-      await pumpTransition(tester, duration: const Duration(milliseconds: 100));
-
-      expect(pushedRoute.transitionDuration, TerminalFloatablePageRoute.floatTransitionDuration);
-      expect(pushedRoute.transitionDuration, lessThan(const Duration(milliseconds: 300)));
-      _expectFloatTransform(tester, _expandKey(), expectedAlignment);
-
-      await tester.pump(const Duration(milliseconds: 120));
-      expect(_expandKey(), findsNothing);
-      expect(find.text('Float again'), findsOneWidget);
-
-      await tester.tap(find.text('Float again'));
-      await tester.pump();
-      expect(pushedRoute.reverseTransitionDuration, TerminalFloatablePageRoute.floatTransitionDuration);
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(_shrinkKey(), findsOneWidget);
-      await tester.pump(const Duration(milliseconds: 120));
-      expect(_shrinkKey(), findsNothing);
-      expect(find.text('Restore card'), findsOneWidget);
-    });
-
-    testWidgets('expandFromFloat skips scale transform when disableAnimations is true', (tester) async {
-      await _pumpRouteHost(
-        tester,
-        buttonLabel: 'Restore reduced',
-        disableAnimations: true,
-        onOpen: (context) => unawaited(
-          Navigator.of(context).push<void>(
-            TerminalFloatablePageRoute<void>(
-              expandFromFloat: true,
-              builder: (_) => const Scaffold(body: Text('Reduced motion restored')),
+              onFloatItem: floatedItems.add,
+              floatTargetAlignment: () => targetAlignment,
             ),
           ),
-        ),
-      );
+        );
+      },
+    );
 
-      await tester.tap(find.text('Restore reduced'));
-      await pumpTransition(tester, duration: const Duration(milliseconds: 100));
-      expect(_expandKey(), findsNothing);
-      await pumpTransition(tester);
-      expect(find.text('Reduced motion restored'), findsOneWidget);
-    });
+    testWidgets(
+      'TerminalDiffViewerPage float button shrinks while back button does not',
+      (tester) async {
+        final session = _buildSessionController();
+        addTearDown(session.dispose);
+        final targetAlignment = terminalFloatingTargetAlignment(
+          TerminalFloatingDockEdge.left,
+          0.3,
+        );
+        final floatedItems = <TerminalFloatingItem>[];
 
-    testWidgets('expandFromFloat keeps standard back duration and transition on normal pop', (tester) async {
-      late TerminalFloatablePageRoute<String> pushedRoute;
-      await _pumpRouteHost(
-        tester,
-        buttonLabel: 'Restore',
-        onOpen: (context) {
-          pushedRoute = TerminalFloatablePageRoute<String>(
-            expandFromFloat: true,
-            builder: (ctx) => Scaffold(
-              body: TextButton(onPressed: () => Navigator.of(ctx).pop('backed'), child: const Text('Back')),
+        await verifyViewerFloatAndBack(
+          tester,
+          openLabel: 'Open Diff',
+          targetAlignment: targetAlignment,
+          floatButton: find.byKey(_kDiffMinimize),
+          backButton: find.byTooltip('Back'),
+          afterFloatMidTransition: () => expect(floatedItems, hasLength(1)),
+          onOpen: (context) => unawaited(
+            showTerminalDiffViewer(
+              context: context,
+              session: session,
+              palette: AppPalette.values.first,
+              brightness: Brightness.dark,
+              path: '$_kRepo/lib/app.dart',
+              repo: _kRepo,
+              initialFloatingItem: _floatingItem(
+                '$_kRepo/lib/app.dart',
+                subtitle: 'Diff · ~/repo/lib',
+                kind: TerminalFloatingItemKind.diff,
+                diffRepo: _kRepo,
+                cachedText: '@@ -1 +1 @@\n-old\n+new\n',
+              ),
+              onFloatItem: floatedItems.add,
+              floatTargetAlignment: () => targetAlignment,
             ),
-          );
-          unawaited(Navigator.of(context).push<String>(pushedRoute));
-        },
-      );
+          ),
+        );
+      },
+    );
 
-      await _tapTransition(tester, find.text('Restore'));
-      expect(
-        pushedRoute.reverseTransitionDuration,
-        greaterThan(TerminalFloatablePageRoute.floatTransitionDuration),
-      );
+    testWidgets(
+      'expandFromFloat zooms from dock anchor with matching float speed',
+      (tester) async {
+        final expectedAlignment = terminalFloatingTargetAlignment(
+          TerminalFloatingDockEdge.right,
+          0.3,
+        );
+        late TerminalFloatablePageRoute<String> pushedRoute;
 
-      await tester.tap(find.text('Back'));
-      await pumpTransition(tester, duration: const Duration(milliseconds: 100));
-      expect(_shrinkKey(), findsNothing);
-      expect(_expandKey(), findsNothing);
-      await pumpTransition(tester);
-      expect(find.text('Restore'), findsOneWidget);
-    });
-
-    testWidgets('expandFromFloat supports iOS edge swipe-back completion without freezing', (tester) async {
-      late TerminalFloatablePageRoute<String> pushedRoute;
-      late NavigatorState navigator;
-      String? popResult = 'unset';
-
-      await _pumpRouteHost(
-        tester,
-        buttonLabel: 'Restore',
-        platform: TargetPlatform.iOS,
-        onOpen: (context) {
-          navigator = Navigator.of(context);
-          pushedRoute = TerminalFloatablePageRoute<String>(
-            expandFromFloat: true,
-            builder: (_) => const Scaffold(body: Center(child: Text('Restored floating page'))),
-          );
-          unawaited(navigator.push<String>(pushedRoute).then((v) => popResult = v));
-        },
-      );
-
-      await _tapTransition(tester, find.text('Restore'));
-      expect(find.text('Restored floating page'), findsOneWidget);
-
-      final gesture = await tester.startGesture(const Offset(5, 300));
-      await gesture.moveBy(const Offset(24, 0));
-      await tester.pump();
-      expect(pushedRoute.popGestureInProgress, isTrue);
-      expect(_expandKey(), findsNothing);
-      expect(_shrinkKey(), findsNothing);
-
-      await gesture.moveBy(const Offset(450, 0));
-      await tester.pump();
-      await gesture.up();
-      await tester.pumpAndSettle();
-
-      expect(popResult, isNull);
-      expect(find.text('Restored floating page'), findsNothing);
-      expect(find.text('Restore'), findsOneWidget);
-      expect(navigator.userGestureInProgress, isFalse);
-    });
-
-    testWidgets('expandFromFloat supports iOS edge swipe-back cancel and stays interactive', (tester) async {
-      late TerminalFloatablePageRoute<String> pushedRoute;
-      var tapCount = 0;
-
-      await _pumpRouteHost(
-        tester,
-        buttonLabel: 'Restore',
-        platform: TargetPlatform.iOS,
-        onOpen: (context) {
-          pushedRoute = TerminalFloatablePageRoute<String>(
-            expandFromFloat: true,
-            builder: (ctx) => Scaffold(
-              body: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    TextButton(onPressed: () => tapCount++, child: const Text('Tap me')),
-                    TextButton(
-                      onPressed: () => TerminalFloatablePageRoute.popAsFloat<String>(ctx, result: 'floated'),
-                      child: const Text('Float again'),
-                    ),
-                  ],
+        await _pumpRouteHost(
+          tester,
+          buttonLabel: 'Restore card',
+          onOpen: (context) {
+            pushedRoute = TerminalFloatablePageRoute<String>(
+              floatTargetAlignment: () => expectedAlignment,
+              expandFromFloat: true,
+              builder: (ctx) => Scaffold(
+                body: TextButton(
+                  onPressed: () =>
+                      TerminalFloatablePageRoute.popAsFloat<String>(
+                        ctx,
+                        result: 'floated',
+                      ),
+                  child: const Text('Float again'),
                 ),
               ),
+            );
+            unawaited(Navigator.of(context).push<String>(pushedRoute));
+          },
+        );
+
+        await tester.tap(find.text('Restore card'));
+        await pumpTransition(
+          tester,
+          duration: const Duration(milliseconds: 100),
+        );
+
+        expect(
+          pushedRoute.transitionDuration,
+          TerminalFloatablePageRoute.floatTransitionDuration,
+        );
+        expect(
+          pushedRoute.transitionDuration,
+          lessThan(const Duration(milliseconds: 300)),
+        );
+        _expectFloatTransform(tester, _expandKey(), expectedAlignment);
+
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(_expandKey(), findsNothing);
+        expect(find.text('Float again'), findsOneWidget);
+
+        await tester.tap(find.text('Float again'));
+        await tester.pump();
+        expect(
+          pushedRoute.reverseTransitionDuration,
+          TerminalFloatablePageRoute.floatTransitionDuration,
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(_shrinkKey(), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(_shrinkKey(), findsNothing);
+        expect(find.text('Restore card'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'expandFromFloat skips scale transform when disableAnimations is true',
+      (tester) async {
+        await _pumpRouteHost(
+          tester,
+          buttonLabel: 'Restore reduced',
+          disableAnimations: true,
+          onOpen: (context) => unawaited(
+            Navigator.of(context).push<void>(
+              TerminalFloatablePageRoute<void>(
+                expandFromFloat: true,
+                builder: (_) =>
+                    const Scaffold(body: Text('Reduced motion restored')),
+              ),
             ),
-          );
-          unawaited(Navigator.of(context).push<String>(pushedRoute));
-        },
-      );
+          ),
+        );
 
-      await _tapTransition(tester, find.text('Restore'));
+        await tester.tap(find.text('Restore reduced'));
+        await pumpTransition(
+          tester,
+          duration: const Duration(milliseconds: 100),
+        );
+        expect(_expandKey(), findsNothing);
+        await pumpTransition(tester);
+        expect(find.text('Reduced motion restored'), findsOneWidget);
+      },
+    );
 
-      final gesture = await tester.startGesture(const Offset(5, 300));
-      await gesture.moveBy(const Offset(40, 0));
-      await tester.pump();
-      expect(pushedRoute.popGestureInProgress, isTrue);
-      expect(_expandKey(), findsNothing);
+    testWidgets(
+      'expandFromFloat keeps standard back duration and transition on normal pop',
+      (tester) async {
+        late TerminalFloatablePageRoute<String> pushedRoute;
+        await _pumpRouteHost(
+          tester,
+          buttonLabel: 'Restore',
+          onOpen: (context) {
+            pushedRoute = TerminalFloatablePageRoute<String>(
+              expandFromFloat: true,
+              builder: (ctx) => Scaffold(
+                body: TextButton(
+                  onPressed: () => Navigator.of(ctx).pop('backed'),
+                  child: const Text('Back'),
+                ),
+              ),
+            );
+            unawaited(Navigator.of(context).push<String>(pushedRoute));
+          },
+        );
 
-      await gesture.up();
-      await pumpTransition(tester, duration: const Duration(milliseconds: 50));
-      expect(_expandKey(), findsNothing);
+        await _tapTransition(tester, find.text('Restore'));
+        expect(
+          pushedRoute.reverseTransitionDuration,
+          greaterThan(TerminalFloatablePageRoute.floatTransitionDuration),
+        );
 
-      await pumpTransition(tester);
-      expect(pushedRoute.popGestureInProgress, isFalse);
+        await tester.tap(find.text('Back'));
+        await pumpTransition(
+          tester,
+          duration: const Duration(milliseconds: 100),
+        );
+        expect(_shrinkKey(), findsNothing);
+        expect(_expandKey(), findsNothing);
+        await pumpTransition(tester);
+        expect(find.text('Restore'), findsOneWidget);
+      },
+    );
 
-      await tester.tap(find.text('Tap me'));
-      await tester.pump();
-      expect(tapCount, 1);
+    testWidgets(
+      'expandFromFloat supports iOS edge swipe-back completion without freezing',
+      (tester) async {
+        late TerminalFloatablePageRoute<String> pushedRoute;
+        late NavigatorState navigator;
+        String? popResult = 'unset';
 
-      await tester.tap(find.text('Float again'));
-      await pumpTransition(tester, duration: const Duration(milliseconds: 100));
-      expect(_shrinkKey(), findsOneWidget);
-      await pumpTransition(tester);
-      expect(find.text('Restore'), findsOneWidget);
-    });
+        await _pumpRouteHost(
+          tester,
+          buttonLabel: 'Restore',
+          platform: TargetPlatform.iOS,
+          onOpen: (context) {
+            navigator = Navigator.of(context);
+            pushedRoute = TerminalFloatablePageRoute<String>(
+              expandFromFloat: true,
+              builder: (_) => const Scaffold(
+                body: Center(child: Text('Restored floating page')),
+              ),
+            );
+            unawaited(
+              navigator.push<String>(pushedRoute).then((v) => popResult = v),
+            );
+          },
+        );
+
+        await _tapTransition(tester, find.text('Restore'));
+        expect(find.text('Restored floating page'), findsOneWidget);
+
+        final gesture = await tester.startGesture(const Offset(5, 300));
+        await gesture.moveBy(const Offset(24, 0));
+        await tester.pump();
+        expect(pushedRoute.popGestureInProgress, isTrue);
+        expect(_expandKey(), findsNothing);
+        expect(_shrinkKey(), findsNothing);
+
+        await gesture.moveBy(const Offset(450, 0));
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(popResult, isNull);
+        expect(find.text('Restored floating page'), findsNothing);
+        expect(find.text('Restore'), findsOneWidget);
+        expect(navigator.userGestureInProgress, isFalse);
+      },
+    );
+
+    testWidgets(
+      'expandFromFloat supports iOS edge swipe-back cancel and stays interactive',
+      (tester) async {
+        late TerminalFloatablePageRoute<String> pushedRoute;
+        var tapCount = 0;
+
+        await _pumpRouteHost(
+          tester,
+          buttonLabel: 'Restore',
+          platform: TargetPlatform.iOS,
+          onOpen: (context) {
+            pushedRoute = TerminalFloatablePageRoute<String>(
+              expandFromFloat: true,
+              builder: (ctx) => Scaffold(
+                body: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      TextButton(
+                        onPressed: () => tapCount++,
+                        child: const Text('Tap me'),
+                      ),
+                      TextButton(
+                        onPressed: () =>
+                            TerminalFloatablePageRoute.popAsFloat<String>(
+                              ctx,
+                              result: 'floated',
+                            ),
+                        child: const Text('Float again'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+            unawaited(Navigator.of(context).push<String>(pushedRoute));
+          },
+        );
+
+        await _tapTransition(tester, find.text('Restore'));
+
+        final gesture = await tester.startGesture(const Offset(5, 300));
+        await gesture.moveBy(const Offset(40, 0));
+        await tester.pump();
+        expect(pushedRoute.popGestureInProgress, isTrue);
+        expect(_expandKey(), findsNothing);
+
+        await gesture.up();
+        await pumpTransition(
+          tester,
+          duration: const Duration(milliseconds: 50),
+        );
+        expect(_expandKey(), findsNothing);
+
+        await pumpTransition(tester);
+        expect(pushedRoute.popGestureInProgress, isFalse);
+
+        await tester.tap(find.text('Tap me'));
+        await tester.pump();
+        expect(tapCount, 1);
+
+        await tester.tap(find.text('Float again'));
+        await pumpTransition(
+          tester,
+          duration: const Duration(milliseconds: 100),
+        );
+        expect(_shrinkKey(), findsOneWidget);
+        await pumpTransition(tester);
+        expect(find.text('Restore'), findsOneWidget);
+      },
+    );
   });
 }

@@ -16,11 +16,11 @@ func withLookPath(t *testing.T, fn func(string) (string, error)) {
 	t.Cleanup(func() { lookPath = prev })
 }
 
-func TestHarnessRegistryMatchesTunnCtrlContract(t *testing.T) {
+func TestHarnessRegistryMatchesTermStateContract(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile("../../testdata/contracts/tunn_ctrl.json")
+	raw, err := os.ReadFile("../../testdata/contracts/term_state.json")
 	if err != nil {
-		t.Fatalf("read tunn_ctrl.json: %v", err)
+		t.Fatalf("read term_state.json: %v", err)
 	}
 	var doc struct {
 		Version   int           `json:"version"`
@@ -28,9 +28,9 @@ func TestHarnessRegistryMatchesTunnCtrlContract(t *testing.T) {
 		Harnesses []HarnessInfo `json:"harnesses"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("unmarshal tunn_ctrl.json: %v", err)
+		t.Fatalf("unmarshal term_state.json: %v", err)
 	}
-	if doc.Version != 1 || doc.Contract != "tunn_ctrl" {
+	if doc.Version != 1 || doc.Contract != "term_state" {
 		t.Fatalf("unexpected contract header: version=%d contract=%q", doc.Version, doc.Contract)
 	}
 	got := CanonicalHarnesses()
