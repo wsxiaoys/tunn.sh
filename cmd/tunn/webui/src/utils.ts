@@ -43,6 +43,62 @@ export function isSafeTunnHTTPURL(raw: string): boolean {
   }
 }
 
+const ASCII_CTRL_RE = /[\u0000-\u001f\u007f]/;
+const LOOPBACK_HTTP_URL_RE =
+  /^http:\/\/(127\.0\.0\.1|localhost):([1-9]\d{0,4})(?:[/?#]|$)/i;
+
+export function isSafeLoopbackHTTPURL(raw: string): string | null {
+  if (typeof raw !== "string" || raw.length === 0 || ASCII_CTRL_RE.test(raw)) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  const m = LOOPBACK_HTTP_URL_RE.exec(trimmed);
+  if (!m) {
+    return null;
+  }
+  const port = Number(m[2]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase();
+    if (
+      u.protocol !== "http:" ||
+      (host !== "127.0.0.1" && host !== "localhost") ||
+      u.username !== "" ||
+      u.password !== ""
+    ) {
+      return null;
+    }
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+export function extensionOpenUrl(
+  meta?: Record<string, unknown> | null,
+): string | null {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
+    return null;
+  }
+  const rawUrl = meta.url;
+  if (rawUrl !== undefined && rawUrl !== null && rawUrl !== "") {
+    return typeof rawUrl === "string" ? isSafeLoopbackHTTPURL(rawUrl) : null;
+  }
+  const rawPort = meta.port;
+  if (
+    typeof rawPort === "number" &&
+    Number.isInteger(rawPort) &&
+    rawPort >= 1 &&
+    rawPort <= 65535
+  ) {
+    return `http://127.0.0.1:${rawPort}/`;
+  }
+  return null;
+}
+
 export function clearPromptQueryParam(): void {
   const url = new URL(window.location.href);
   if (url.searchParams.has("rewrite_prompt")) {

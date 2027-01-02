@@ -94,6 +94,11 @@ export interface RoomRoles {
   node: boolean;
 }
 
+export interface ExtensionStatus {
+  transport?: string;
+  meta?: Record<string, unknown>;
+}
+
 export interface StatusReport {
   running: boolean;
   pid: number;
@@ -120,6 +125,7 @@ export interface StatusReport {
   last_error?: string;
   retry_in?: string;
   inbound_sessions?: InboundSessionRecord[];
+  extensions?: Record<string, ExtensionStatus>;
   device: DeviceStatus;
 }
 
@@ -176,7 +182,9 @@ export interface ExitUpdateReq {
   node?: string;
 }
 
-export type LogSource = "all" | "node" | "device" | "panel";
+export type ExtLogSource = `ext:${string}`;
+export type NodeLogSource = "node" | ExtLogSource;
+export type LogSource = "all" | "node" | "device" | "panel" | ExtLogSource;
 
 export class ApiHttpError extends Error {
   readonly status: number;

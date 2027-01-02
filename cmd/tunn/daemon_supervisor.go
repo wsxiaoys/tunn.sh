@@ -1468,9 +1468,11 @@ func (d *daemonSupervisor) registerCommonPanelRoutes(mux *http.ServeMux) {
 func (d *daemonSupervisor) buildPanelMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	d.registerCommonPanelRoutes(mux)
-	mux.HandleFunc("/v1/", func(w http.ResponseWriter, _ *http.Request) {
+	forbidden := func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "forbidden: only allowed over daemon.sock")
-	})
+	}
+	mux.HandleFunc("/v1/", forbidden)
+	mux.HandleFunc("/ext/", forbidden)
 	return mux
 }
 
