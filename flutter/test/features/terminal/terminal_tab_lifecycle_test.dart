@@ -2187,6 +2187,11 @@ void main() {
         );
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
         expect(find.byType(TerminalSwitchingOverlay), findsNothing);
+        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsOneWidget);
+        expect(find.byTooltip('Terminal view'), findsOneWidget);
+        expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.fit_screen_rounded), findsNothing);
+        expect(find.byIcon(Icons.edit_note_rounded), findsNothing);
         final excludeFocus = tester.widget<ExcludeFocus>(
           find
               .ancestor(
@@ -2600,6 +2605,222 @@ void main() {
         expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
         expect(vtView.focusNode?.hasFocus ?? false, isTrue);
+      },
+    );
+
+    testWidgets(
+      'header keeps active Terminal view toggle without flashing Fit width or Input line during pending harness hold, and tapping it exits cleanly to Terminal',
+      (tester) async {
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final session = ControllableAuxSession(
+          holdTabActions: true,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          connectSynchronously: true,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                const SizedBox.expand(key: Key('mock_chat_web_surface')),
+          ),
+        );
+
+        // Launch a new harness tab -> pending-tab hold canvas (tunn-pending-tab:N).
+        final newTabFuture = harness.controller.newTab(harness: 'antigravity');
+        await tester.pump();
+
+        expect(
+          TerminalSessionController.isPendingTabId(
+            harness.controller.switchingTabId ?? '',
+          ),
+          isTrue,
+        );
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+
+        // Header must stay in active Chat mode and never flash Terminal-only buttons.
+        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsOneWidget);
+        expect(find.byTooltip('Terminal view'), findsOneWidget);
+        expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.fit_screen_rounded), findsNothing);
+        expect(find.byIcon(Icons.edit_note_rounded), findsNothing);
+
+        // Tapping the active Chat toggle during pending hold exits cleanly to Terminal.
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await tester.pump();
+        await tester.pump();
+
+        expect(themeController.terminalChatMode, isFalse);
+        expect(harness.controller.launchingHarnessTabId, isNull);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(find.byIcon(Icons.fit_screen_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.edit_note_rounded), findsOneWidget);
+
+        // When the pending tab creation completes with chat: true, stay in Terminal
+        // and offer the inactive Chat view toggle.
+        await tester.runAsync(() async {
+          session.releaseNextTabAction(
+            overrideState: const TermState(
+              muxer: 'hc',
+              chatPort: 7318,
+              tabs: [
+                TerminalTab(
+                  id: 'pane-1',
+                  title: 'claude',
+                  app: 'claude',
+                  chat: true,
+                ),
+                TerminalTab(
+                  id: 'pane-2',
+                  title: 'antigravity',
+                  app: 'antigravity',
+                  chat: true,
+                  active: true,
+                ),
+              ],
+            ),
+          );
+          expect(await newTabFuture, isTrue);
+        });
+        await tester.pump();
+
+        expect(themeController.terminalChatMode, isFalse);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(find.byTooltip('Chat view'), findsOneWidget);
+        expect(find.byIcon(Icons.fit_screen_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.edit_note_rounded), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'header keeps active Terminal view toggle without flashing Fit width or Input line during T-605 cold-connect hold, and tapping it exits cleanly to Terminal',
+      (tester) async {
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final fetchGate = Completer<void>();
+        final session = ControllableAuxSession(
+          fetchStateGate: fetchGate,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          settleDuration: Duration.zero,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                const SizedBox.expand(key: Key('mock_chat_web_surface')),
+          ),
+        );
+
+        // Cold-connect hold active before first live TermState arrives.
+        expect(harness.controller.isConnected, isTrue);
+        expect(harness.controller.hasLiveState, isFalse);
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsOneWidget);
+        expect(find.byTooltip('Terminal view'), findsOneWidget);
+        expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.fit_screen_rounded), findsNothing);
+        expect(find.byIcon(Icons.edit_note_rounded), findsNothing);
+
+        // Advance past cold connecting delay and verify header remains stable.
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(
+          find.byKey(TerminalPage.agentWebColdConnectingKey),
+          findsOneWidget,
+        );
+        expect(find.byTooltip('Terminal view'), findsOneWidget);
+        expect(find.byIcon(Icons.fit_screen_rounded), findsNothing);
+        expect(find.byIcon(Icons.edit_note_rounded), findsNothing);
+
+        // Tapping the active Chat toggle cancels cold-connect hold cleanly.
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await tester.pump();
+        await tester.pump();
+
+        expect(themeController.terminalChatMode, isFalse);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(
+          find.byKey(TerminalPage.agentWebColdConnectingKey),
+          findsNothing,
+        );
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(find.byIcon(Icons.fit_screen_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.edit_note_rounded), findsOneWidget);
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
+        expect(vtView.focusNode?.hasFocus ?? false, isTrue);
+
+        // Once live TermState arrives, remain in Terminal view (do not re-enter Chat).
+        await tester.runAsync(() async {
+          fetchGate.complete();
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+
+        expect(harness.controller.hasLiveState, isTrue);
+        expect(themeController.terminalChatMode, isFalse);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(find.byTooltip('Chat view'), findsOneWidget);
+        expect(find.byIcon(Icons.fit_screen_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.edit_note_rounded), findsOneWidget);
       },
     );
   });
