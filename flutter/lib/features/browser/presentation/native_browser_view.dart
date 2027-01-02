@@ -616,6 +616,7 @@ class NativeBrowserView extends StatefulWidget {
     this.hideInputAccessoryView = false,
     this.allowsBackForwardNavigationGestures = true,
     this.pullToRefreshEnabled = true,
+    this.onViewAttached,
     this.isIOS,
     this.isAndroid,
   });
@@ -668,6 +669,12 @@ class NativeBrowserView extends StatefulWidget {
   /// when `true`.
   final bool pullToRefreshEnabled;
 
+  /// Optional callback invoked right after [controller] attaches to the
+  /// underlying platform view (both on initial `onPlatformViewCreated` and when
+  /// [didUpdateWidget] rebinds an already-created platform view to a new
+  /// [controller]).
+  final ValueChanged<int>? onViewAttached;
+
   /// Test-only overrides of the host platform checks; null means "ask [Platform]".
   final bool? isIOS;
   final bool? isAndroid;
@@ -685,6 +692,9 @@ class _NativeBrowserViewState extends State<NativeBrowserView> {
     }
     _attachedViewId = viewId;
     widget.controller.attach(viewId);
+    if (widget.controller.viewId == viewId) {
+      widget.onViewAttached?.call(viewId);
+    }
   }
 
   @override
@@ -695,6 +705,9 @@ class _NativeBrowserViewState extends State<NativeBrowserView> {
       if (viewId != null) {
         oldWidget.controller.detachChannel(expectedViewId: viewId);
         widget.controller.attach(viewId);
+        if (widget.controller.viewId == viewId) {
+          widget.onViewAttached?.call(viewId);
+        }
       }
     }
   }

@@ -22,6 +22,8 @@ class TerminalAgentWebHost extends StatefulWidget {
     this.loadingOverlayDelay = defaultLoadingOverlayDelay,
     this.dismissOverlayTimeout = defaultDismissOverlayTimeout,
     this.createController,
+    this.isIOS,
+    this.isAndroid,
     super.key,
   });
 
@@ -93,6 +95,14 @@ class TerminalAgentWebHost extends StatefulWidget {
   @visibleForTesting
   final NativeBrowserController Function()? createController;
 
+  /// Test-only overrides of the host platform checks forwarded to
+  /// [NativeBrowserView]; null means "ask [Platform]".
+  @visibleForTesting
+  final bool? isIOS;
+
+  @visibleForTesting
+  final bool? isAndroid;
+
   @override
   State<TerminalAgentWebHost> createState() => TerminalAgentWebHostState();
 }
@@ -105,6 +115,7 @@ class TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   late String _initialUrlForMount;
   String? _mountedInitialUrl;
   bool _viewMounted = false;
+  bool _dismissedOnDeactivate = false;
   bool _syncedInitialNavigation = false;
   String? _appliedProxyHost;
   int? _appliedProxyPort;
@@ -228,6 +239,21 @@ class TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
     );
   }
 
+  void _handleViewAttached(int viewId) {
+    if (!mounted ||
+        !_viewMounted ||
+        _controller.isDisposed ||
+        _controller.viewId != viewId) {
+      return;
+    }
+    _dismissedOnDeactivate = false;
+    // Also dismiss any stale in-chat popover (ModelPicker/SlashMenu/SubagentView)
+    // right after platform view attach / re-attach so a warm pooled WebView
+    // never reveals an overlay from a previous visit even if native
+    // `platform_views.dispose` won the unmount race.
+    _dismissEmbeddedOverlayFireAndForget();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -283,6 +309,7 @@ class TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       _initialUrlForMount = widget.request.url;
       _mountedInitialUrl = null;
       _viewMounted = false;
+      _dismissedOnDeactivate = false;
       _syncedInitialNavigation = false;
       _appliedProxyHost = null;
       _appliedProxyPort = null;
@@ -453,6 +480,7 @@ class TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       }
       _mountedInitialUrl = null;
       _viewMounted = false;
+      _dismissedOnDeactivate = false;
       _syncedInitialNavigation = false;
       _appliedProxyHost = null;
       _appliedProxyPort = null;
@@ -506,16 +534,30 @@ class TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   }
 
   @override
+  void deactivate() {
+    // Dismiss any open in-chat popover (ModelPicker/SlashMenu/SubagentView)
+    // here rather than in `dispose()`: Flutter runs `deactivate()` top-down
+    // before child `_NativeBrowserViewState.dispose()` detaches `_controller`
+    // and before `AndroidView`/`UiKitView.dispose()` queues
+    // `platform_views.dispose`.
+    if (_viewMounted && !_dismissedOnDeactivate) {
+      _dismissedOnDeactivate = true;
+      _dismissEmbeddedOverlayFireAndForget();
+    }
+    super.deactivate();
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _dismissedOnDeactivate = false;
+  }
+
+  @override
   void dispose() {
     _detachRequestController?.call();
     _detachRequestController = null;
     _cancelLoadingOverlayTimer();
-    // Dismiss any open in-chat popover (ModelPicker/SlashMenu/SubagentView)
-    // before parking the pooled WebView so re-entering this node never reveals
-    // a stale overlay.
-    if (_viewMounted) {
-      _dismissEmbeddedOverlayFireAndForget();
-    }
     if (!widget.browserWorkspace.isDisposed) {
       widget.browserWorkspace.proxyState.removeListener(
         _handleProxyStateChanged,
@@ -610,6 +652,9 @@ class TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
             hideInputAccessoryView: true,
             allowsBackForwardNavigationGestures: false,
             pullToRefreshEnabled: false,
+            onViewAttached: _handleViewAttached,
+            isIOS: widget.isIOS,
+            isAndroid: widget.isAndroid,
           ),
           if (loadError != null)
             Positioned.fill(

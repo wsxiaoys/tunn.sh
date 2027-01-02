@@ -1177,5 +1177,83 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'onViewAttached fires after controller attaches on initial create and controller swap',
+      (tester) async {
+        final controller1 = NativeBrowserController();
+        final controller2 = NativeBrowserController();
+        addTearDown(controller1.dispose);
+        addTearDown(controller2.dispose);
+
+        messenger.setMockMethodCallHandler(SystemChannels.platform_views, (
+          MethodCall call,
+        ) async {
+          if (call.method == 'create') {
+            return 0;
+          }
+          return null;
+        });
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            SystemChannels.platform_views,
+            null,
+          ),
+        );
+
+        final attached = <({int viewId, int? controllerViewId})>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SizedBox(
+              width: 300,
+              height: 400,
+              child: NativeBrowserView(
+                controller: controller1,
+                proxyHost: '127.0.0.1',
+                proxyPort: 54321,
+                onViewAttached: (viewId) => attached.add((
+                  viewId: viewId,
+                  controllerViewId: controller1.viewId,
+                )),
+                isIOS: false,
+                isAndroid: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(attached, hasLength(1));
+        expect(attached.single.controllerViewId, attached.single.viewId);
+        final viewId = attached.single.viewId;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SizedBox(
+              width: 300,
+              height: 400,
+              child: NativeBrowserView(
+                controller: controller2,
+                proxyHost: '127.0.0.1',
+                proxyPort: 54321,
+                onViewAttached: (id) => attached.add((
+                  viewId: id,
+                  controllerViewId: controller2.viewId,
+                )),
+                isIOS: false,
+                isAndroid: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(attached, hasLength(2));
+        expect(attached.last.viewId, viewId);
+        expect(attached.last.controllerViewId, viewId);
+        expect(controller1.viewId, isNull);
+        expect(controller2.viewId, viewId);
+      },
+    );
   });
 }
