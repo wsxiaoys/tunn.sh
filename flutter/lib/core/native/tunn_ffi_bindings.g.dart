@@ -230,6 +230,20 @@ typedef TunnSshExecNative =
 typedef TunnSshExecDart = Pointer<Utf8> Function(int, Pointer<Utf8>, int);
 typedef TunnSshProbeNative = Void Function(Uint64);
 typedef TunnSshProbeDart = void Function(int);
+typedef TunnSshPtyRequestNative =
+    Pointer<Utf8> Function(
+      Uint64,
+      Pointer<Utf8>,
+      Int64,
+      Pointer<Void>,
+    );
+typedef TunnSshPtyRequestDart =
+    Pointer<Utf8> Function(
+      int,
+      Pointer<Utf8>,
+      int,
+      Pointer<Void>,
+    );
 typedef TunnSshResizeNative =
     Int32 Function(
       Uint64,
@@ -255,6 +269,20 @@ typedef TunnSshSftpTransferNative =
       Pointer<Void>,
     );
 typedef TunnSshSftpTransferDart =
+    Pointer<Utf8> Function(
+      int,
+      Pointer<Utf8>,
+      int,
+      Pointer<Void>,
+    );
+typedef TunnSshUnixHttpNative =
+    Pointer<Utf8> Function(
+      Uint64,
+      Pointer<Utf8>,
+      Int64,
+      Pointer<Void>,
+    );
+typedef TunnSshUnixHttpDart =
     Pointer<Utf8> Function(
       int,
       Pointer<Utf8>,
@@ -533,6 +561,11 @@ class TunnFfiBindings {
 
   TunnSshProbeDart? tryLookupTunnSshProbe() => _tryLookup(lookupTunnSshProbe);
 
+  TunnSshPtyRequestDart lookupTunnSshPtyRequest() =>
+      _lib.lookupFunction<TunnSshPtyRequestNative, TunnSshPtyRequestDart>('tunn_ssh_pty_request');
+
+  TunnSshPtyRequestDart? tryLookupTunnSshPtyRequest() => _tryLookup(lookupTunnSshPtyRequest);
+
   TunnSshResizeDart lookupTunnSshResize() =>
       _lib.lookupFunction<TunnSshResizeNative, TunnSshResizeDart>('tunn_ssh_resize');
 
@@ -562,6 +595,11 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnSshSftpTransferNative, TunnSshSftpTransferDart>('tunn_ssh_sftp_transfer');
 
   TunnSshSftpTransferDart? tryLookupTunnSshSftpTransfer() => _tryLookup(lookupTunnSshSftpTransfer);
+
+  TunnSshUnixHttpDart lookupTunnSshUnixHttp() =>
+      _lib.lookupFunction<TunnSshUnixHttpNative, TunnSshUnixHttpDart>('tunn_ssh_unix_http');
+
+  TunnSshUnixHttpDart? tryLookupTunnSshUnixHttp() => _tryLookup(lookupTunnSshUnixHttp);
 
   TunnSshWriteDart lookupTunnSshWrite() =>
       _lib.lookupFunction<TunnSshWriteNative, TunnSshWriteDart>('tunn_ssh_write');

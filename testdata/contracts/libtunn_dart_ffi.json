@@ -655,6 +655,171 @@
       }
     }
   ],
+  "ssh_unix_http_request": {
+    "socket": "daemon.sock",
+    "method": "POST",
+    "path": "/v1/muxer/tabs",
+    "body_b64": "eyJ3b3Jrc3BhY2UiOiIvaG9tZS9kZXYvYXBwIn0=",
+    "content_type": "application/json",
+    "timeout_ms": 8000,
+    "max_response_bytes": 4194304
+  },
+  "ssh_unix_http_start": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_unix_http validated request and launched asynchronously",
+      "expect_ok": true,
+      "wire": {
+        "ok": true
+      }
+    },
+    {
+      "name": "error_invalid_request",
+      "description": "tunn_ssh_unix_http rejected missing method synchronously",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh unix http: method is required",
+        "code": "invalid_request"
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_unix_http rejected unknown session with session_closed code",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_unix_http_reply": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_unix_http posted binary-safe HTTP response envelope",
+      "expect_ok": true,
+      "wire": {
+        "status": 200,
+        "body_b64": "eyJvayI6dHJ1ZX0=",
+        "content_type": "application/json"
+      }
+    },
+    {
+      "name": "error_channel_rejected",
+      "description": "tunn_ssh_unix_http mapped ssh.Prohibited to channel_rejected",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: rejected: administratively prohibited (\"tunn: direct-streamlocal is restricted to daemon.sock\")",
+        "code": "channel_rejected"
+      }
+    },
+    {
+      "name": "error_timeout",
+      "description": "tunn_ssh_unix_http mapped request deadline exceeded to timeout",
+      "expect_ok": false,
+      "wire": {
+        "error": "context deadline exceeded",
+        "code": "timeout"
+      }
+    },
+    {
+      "name": "error_too_large",
+      "description": "tunn_ssh_unix_http rejected response exceeding max_response_bytes",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: response too large: response body exceeds limit (4194304 bytes)",
+        "code": "too_large"
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_unix_http mapped parent session closure to session_closed",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_pty_request": {
+    "name": "select@tunn.sh",
+    "payload_b64": "AAAABXRhYi0x",
+    "want_reply": true,
+    "timeout_ms": 8000
+  },
+  "ssh_pty_request_start": [
+    {
+      "name": "ok",
+      "description": "tunn_ssh_pty_request validated request and launched asynchronously",
+      "expect_ok": true,
+      "wire": {
+        "ok": true
+      }
+    },
+    {
+      "name": "error_invalid_request",
+      "description": "tunn_ssh_pty_request rejected non-allowlisted request name synchronously",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh pty request: unsupported request \"exec\"",
+        "code": "invalid_request"
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_pty_request rejected unknown session with session_closed code",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
+  "ssh_pty_request_reply": [
+    {
+      "name": "ok_accepted",
+      "description": "tunn_ssh_pty_request select@tunn.sh accepted by node",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "accepted": true
+      }
+    },
+    {
+      "name": "ok_rejected",
+      "description": "tunn_ssh_pty_request select@tunn.sh rejected by node",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "accepted": false
+      }
+    },
+    {
+      "name": "ok_fire_and_forget",
+      "description": "tunn_ssh_pty_request focus/blur/release-size@tunn.sh sent with want_reply=false",
+      "expect_ok": true,
+      "wire": {
+        "ok": true
+      }
+    },
+    {
+      "name": "error_timeout",
+      "description": "tunn_ssh_pty_request select@tunn.sh timed out waiting for reply",
+      "expect_ok": false,
+      "wire": {
+        "error": "context deadline exceeded",
+        "code": "timeout"
+      }
+    },
+    {
+      "name": "error_session_closed",
+      "description": "tunn_ssh_pty_request aborted because parent session closed",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: session closed",
+        "code": "session_closed"
+      }
+    }
+  ],
   "ssh_sftp_open": [
     {
       "name": "ok",
