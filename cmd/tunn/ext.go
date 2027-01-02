@@ -427,10 +427,8 @@ func extSupportsSetup(ctx context.Context, binPath string) bool {
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
-		for i, f := range fields {
-			if f == "setup" && i > 0 {
-				return true
-			}
+		if len(fields) >= 2 && strings.HasPrefix(fields[0], "tunn-") && fields[1] == "setup" {
+			return true
 		}
 	}
 	return false
@@ -495,6 +493,10 @@ func runExtInstall(args []string, stdout, stderr io.Writer) int {
 	art, changed, err := downloadExtensionBinary(ctx, relay, name, version, func(bctx context.Context) error {
 		if daemonLive {
 			if err := dc.extStop(bctx, name); err != nil {
+				if isDaemonConflict(err) {
+					daemonLive = false
+					return nil
+				}
 				return err
 			}
 			stoppedBeforeReplace = true
@@ -502,7 +504,7 @@ func runExtInstall(args []string, stdout, stderr io.Writer) int {
 		return nil
 	}, stderr)
 	if err != nil {
-		if stoppedBeforeReplace {
+		if stoppedBeforeReplace && daemonLive {
 			_ = dc.extStart(context.Background(), name)
 		}
 		fmt.Fprintf(stderr, "tunn.sh: ext install %s: %v\n", name, err)
@@ -516,6 +518,9 @@ func runExtInstall(args []string, stdout, stderr io.Writer) int {
 		p.Node.Ext[name] = prefs.ExtPrefs{Enabled: true}
 		return nil
 	}); err != nil {
+		if stoppedBeforeReplace && daemonLive {
+			_ = dc.extStart(context.Background(), name)
+		}
 		fmt.Fprintf(stderr, "tunn.sh: ext install %s: save prefs: %v\n", name, err)
 		return exitErr
 	}
@@ -534,13 +539,16 @@ func runExtInstall(args []string, stdout, stderr io.Writer) int {
 		}
 		childEnv := extChildEnv(os.Environ(), daemonSockPath(), env.StateDir(), env.ConfigDir())
 		if err := setupFn(ctx, binPath, childEnv); err != nil {
+			if stoppedBeforeReplace && daemonLive {
+				_ = dc.extStart(context.Background(), name)
+			}
 			fmt.Fprintf(stderr, "tunn.sh: ext install %s: setup: %v\n", name, err)
 			return exitErr
 		}
 	}
 
 	if daemonLive {
-		if err := dc.extStart(ctx, name); err != nil {
+		if err := dc.extStart(ctx, name); err != nil && !isDaemonConflict(err) {
 			fmt.Fprintf(stderr, "tunn.sh: ext install %s: start in daemon: %v\n", name, err)
 			return exitErr
 		}
@@ -613,6 +621,10 @@ func runExtUpgrade(args []string, stdout, stderr io.Writer) int {
 		art, changed, err := downloadExtensionBinary(ctx, relay, tgt.name, tgt.version, func(bctx context.Context) error {
 			if daemonLive {
 				if err := dc.extStop(bctx, tgt.name); err != nil {
+					if isDaemonConflict(err) {
+						daemonLive = false
+						return nil
+					}
 					return err
 				}
 				stoppedBeforeReplace = true
@@ -620,7 +632,7 @@ func runExtUpgrade(args []string, stdout, stderr io.Writer) int {
 			return nil
 		}, stderr)
 		if err != nil {
-			if stoppedBeforeReplace && p.Node.Ext[tgt.name].Enabled {
+			if stoppedBeforeReplace && daemonLive && p.Node.Ext[tgt.name].Enabled {
 				_ = dc.extStart(context.Background(), tgt.name)
 			}
 			fmt.Fprintf(stderr, "tunn.sh: ext upgrade %s: %v\n", tgt.name, err)
@@ -632,7 +644,7 @@ func runExtUpgrade(args []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		if daemonLive && p.Node.Ext[tgt.name].Enabled {
-			if err := dc.extStart(ctx, tgt.name); err != nil {
+			if err := dc.extStart(ctx, tgt.name); err != nil && !isDaemonConflict(err) {
 				fmt.Fprintf(stderr, "tunn.sh: ext upgrade %s: restart in daemon: %v\n", tgt.name, err)
 				failed = true
 				continue
@@ -818,7 +830,7 @@ func runExtEnable(args []string, stderr io.Writer) int {
 	}
 	dc := newDaemonClient(daemonSockPath())
 	if dc.probe() {
-		if err := dc.extStart(context.Background(), name); err != nil {
+		if err := dc.extStart(context.Background(), name); err != nil && !isDaemonConflict(err) {
 			fmt.Fprintf(stderr, "tunn.sh: ext enable %s: start in daemon: %v\n", name, err)
 			return exitErr
 		}
@@ -855,7 +867,7 @@ func runExtDisable(args []string, stderr io.Writer) int {
 	}
 	dc := newDaemonClient(daemonSockPath())
 	if dc.probe() {
-		if err := dc.extStop(context.Background(), name); err != nil {
+		if err := dc.extStop(context.Background(), name); err != nil && !isDaemonConflict(err) {
 			fmt.Fprintf(stderr, "tunn.sh: ext disable %s: stop in daemon: %v\n", name, err)
 			return exitErr
 		}
@@ -893,7 +905,7 @@ func runExtRemove(args []string, stderr io.Writer) int {
 	// Stop running extension child BEFORE deleting binary (mandatory on Windows).
 	dc := newDaemonClient(daemonSockPath())
 	if dc.probe() {
-		if err := dc.extStop(context.Background(), name); err != nil {
+		if err := dc.extStop(context.Background(), name); err != nil && !isDaemonConflict(err) {
 			fmt.Fprintf(stderr, "tunn.sh: ext remove %s: stop in daemon: %v\n", name, err)
 			return exitErr
 		}

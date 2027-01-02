@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -432,7 +433,7 @@ func TestExtAutoUpgradeOnWelcomeWaitsForIdleAndSwapsChildOnly(t *testing.T) {
 	}
 	waitUntil(t, 2*time.Second, "initial app start", func() bool { return restarts.Load() == 1 })
 
-	updater := newExtAutoUpdater(ctx, sup, srv.Client(), 15*time.Millisecond, io.Discard)
+	updater := newExtAutoUpdater(ctx, sup, func() bool { return true }, srv.Client(), 15*time.Millisecond, io.Discard)
 	updater.preflight = func(context.Context, string) error { return nil }
 
 	// Node is busy initially -> auto-upgrade must wait and NOT replace binary yet.
@@ -463,4 +464,263 @@ func TestExtAutoUpgradeOnWelcomeWaitsForIdleAndSwapsChildOnly(t *testing.T) {
 		t.Errorf("events = %q, want start:app,stop:app,start:app", gotEvents)
 	}
 	sup.Close()
+}
+
+func TestExtAutoUpgradeGuardsNodeStoppedDisabledRemovedAndTunnSync(t *testing.T) {
+	cases := []struct {
+		name      string
+		mutate    func(t *testing.T, dst string, nodeRunning *atomic.Bool)
+		wantExist bool
+		wantBytes []byte
+	}{
+		{
+			name: "node_stopped_during_wait_idle",
+			mutate: func(t *testing.T, _ string, nodeRunning *atomic.Bool) {
+				// Simulate `tunn disconnect`: Node stops (prefs.Node.Enabled=false)
+				// while preserving prefs.Node.Ext["app"].Enabled=true.
+				nodeRunning.Store(false)
+				if _, err := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+					p.Node.Enabled = false
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantExist: true,
+			wantBytes: []byte("#!/bin/sh\necho v1\n"),
+		},
+		{
+			name: "ext_disabled_during_wait_idle",
+			mutate: func(t *testing.T, _ string, _ *atomic.Bool) {
+				if _, err := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+					p.Node.Ext = nil
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantExist: true,
+			wantBytes: []byte("#!/bin/sh\necho v1\n"),
+		},
+		{
+			name: "ext_removed_during_wait_idle",
+			mutate: func(t *testing.T, dst string, _ *atomic.Bool) {
+				if _, err := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+					p.Node.Ext = nil
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(dst); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantExist: false,
+		},
+	}
+
+	v1 := []byte("#!/bin/sh\necho v1\n")
+	v2 := []byte("#!/bin/sh\necho v2\n")
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			statusEnv(t)
+			withAppDeps(t)
+
+			p0 := prefs.Default()
+			p0.AutoUpdate = true
+			p0.Node.Enabled = true
+			p0.Node.Ext = map[string]prefs.ExtPrefs{"app": {Enabled: true}}
+			if err := prefs.Save(env.DataDir(), p0); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(env.CacheDir(), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			dst := filepath.Join(env.CacheDir(), selfupdate.ExtBinaryName("app"))
+			if err := os.WriteFile(dst, v1, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			srv, pubKeys := setupSignedExtReleaseServer(t, "app", map[string][]byte{"prod": v2}, nil)
+			withSelfupdateReleaseOverrides(t, srv.URL+"/releases/", pubKeys)
+
+			var starts, stops atomic.Int32
+			var idleFlag, nodeRunning atomic.Bool
+			nodeRunning.Store(true)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			sup := newExtSupervisor(ctx, extSupervisorConfig{
+				SockPath: daemonSockPath(),
+				GOOS:     runtime.GOOS,
+				Start: func(_ context.Context, _, _ string, _ []string, _, _ io.Writer, _ time.Duration) (extProcess, error) {
+					starts.Add(1)
+					return newFakeExtProc(func() { stops.Add(1) }), nil
+				},
+			})
+			defer sup.Close()
+
+			preflightDone := make(chan struct{})
+			updater := newExtAutoUpdater(ctx, sup, nodeRunning.Load, srv.Client(), 15*time.Millisecond, io.Discard)
+			updater.preflight = func(context.Context, string) error {
+				close(preflightDone)
+				return nil
+			}
+
+			idleFlag.Store(false)
+			updater.OnWelcome(node.WelcomeInfo{
+				DownloadURL: srv.URL + "/releases/prod/tunn-linux-amd64",
+				IsIdle:      idleFlag.Load,
+			})
+
+			select {
+			case <-preflightDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for auto-upgrade preflight before waitIdle")
+			}
+
+			tc.mutate(t, dst, &nodeRunning)
+			idleFlag.Store(true)
+			updater.NotifyIdle()
+
+			waitUntil(t, 3*time.Second, "extAutoUpdater goroutine to finish", func() bool {
+				updater.mu.Lock()
+				defer updater.mu.Unlock()
+				return !updater.inFlight
+			})
+
+			if starts.Load() != 0 {
+				t.Errorf("extension was unexpectedly started %d times, want 0", starts.Load())
+			}
+			if stops.Load() != 0 {
+				t.Errorf("extension stop called %d times, want 0", stops.Load())
+			}
+			got, err := os.ReadFile(dst)
+			if tc.wantExist {
+				if err != nil {
+					t.Fatalf("expected %s to remain on disk: %v", dst, err)
+				}
+				if !bytes.Equal(got, tc.wantBytes) {
+					t.Errorf("binary on disk = %q, want unchanged %q", got, tc.wantBytes)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("deleted binary %s was resurrected (err=%v)", dst, err)
+			}
+		})
+	}
+
+	t.Run("tunn_sync_false_disables_autoupgrade", func(t *testing.T) {
+		statusEnv(t)
+		withAppDeps(t)
+		t.Setenv("TUNN_SYNC", "false")
+
+		p0 := prefs.Default()
+		p0.AutoUpdate = true
+		p0.Node.Enabled = true
+		p0.Node.Ext = map[string]prefs.ExtPrefs{"app": {Enabled: true}}
+		if err := prefs.Save(env.DataDir(), p0); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(env.CacheDir(), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(env.CacheDir(), selfupdate.ExtBinaryName("app"))
+		if err := os.WriteFile(dst, v1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		srv, pubKeys := setupSignedExtReleaseServer(t, "app", map[string][]byte{"prod": v2}, nil)
+		withSelfupdateReleaseOverrides(t, srv.URL+"/releases/", pubKeys)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var starts atomic.Int32
+		sup := newExtSupervisor(ctx, extSupervisorConfig{
+			SockPath: daemonSockPath(),
+			GOOS:     runtime.GOOS,
+			Start: func(_ context.Context, _, _ string, _ []string, _, _ io.Writer, _ time.Duration) (extProcess, error) {
+				starts.Add(1)
+				return newFakeExtProc(nil), nil
+			},
+		})
+		defer sup.Close()
+
+		updater := newExtAutoUpdater(ctx, sup, func() bool { return true }, srv.Client(), 15*time.Millisecond, io.Discard)
+		updater.OnWelcome(node.WelcomeInfo{
+			DownloadURL: srv.URL + "/releases/prod/tunn-linux-amd64",
+			IsIdle:      func() bool { return true },
+		})
+
+		updater.mu.Lock()
+		inFlight := updater.inFlight
+		updater.mu.Unlock()
+		if inFlight {
+			t.Fatal("extAutoUpdater started background check despite TUNN_SYNC=false")
+		}
+		if starts.Load() != 0 {
+			t.Errorf("starts = %d, want 0", starts.Load())
+		}
+		got, _ := os.ReadFile(dst)
+		if !bytes.Equal(got, v1) {
+			t.Errorf("binary changed under TUNN_SYNC=false: got %q, want %q", got, v1)
+		}
+	})
+}
+
+func TestDaemonExtStartAndRestartNoopWhenNodeStopped(t *testing.T) {
+	statusEnv(t)
+
+	// Unified daemon in Device-only mode (Node.Enabled=false, Device.Enabled=true).
+	p0 := prefs.Default()
+	p0.Node.Enabled = false
+	p0.Device.Enabled = true
+	p0.Node.Ext = map[string]prefs.ExtPrefs{"app": {Enabled: true}}
+	if err := prefs.Save(env.DataDir(), p0); err != nil {
+		t.Fatal(err)
+	}
+
+	var extStarts atomic.Int32
+	_, sockPath, dCancel, dDone := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		SkipLogFile: true,
+		Deps: daemonDeps{
+			ExtStart: func(_ context.Context, _, _ string, _ []string, _, _ io.Writer, _ time.Duration) (extProcess, error) {
+				extStarts.Add(1)
+				return newFakeExtProc(nil), nil
+			},
+		},
+	}, nil)
+
+	dc := newDaemonClient(sockPath)
+	httpClient := dc.httpClient(5 * time.Second)
+
+	for _, action := range []string{"start", "restart"} {
+		resp, err := httpClient.Post("http://daemon/v1/ext/app/"+action, "application/json", nil)
+		if err != nil {
+			t.Fatalf("POST /v1/ext/app/%s: %v", action, err)
+		}
+		var body struct {
+			Name    string `json:"name"`
+			Running bool   `json:"running"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("POST /v1/ext/app/%s status = %d, want 200", action, resp.StatusCode)
+		}
+		if decErr != nil {
+			t.Fatalf("decode /v1/ext/app/%s response: %v", action, decErr)
+		}
+		if body.Name != "app" || body.Running {
+			t.Errorf("POST /v1/ext/app/%s body = %+v, want {Name:app Running:false}", action, body)
+		}
+	}
+
+	if extStarts.Load() != 0 {
+		t.Errorf("ExtStart called %d times while Node was stopped, want 0", extStarts.Load())
+	}
+
+	dCancel()
+	<-dDone
 }

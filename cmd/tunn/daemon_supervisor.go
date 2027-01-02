@@ -357,7 +357,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			InitialBackoff: d.deps.ExtInitialBackoff,
 			StopGrace:      d.deps.ExtStopGrace,
 		})
-		d.extUpdater = newExtAutoUpdater(ctx, d.extSup, d.deps.ExtHTTPClient, d.deps.ExtQuietCheck, d.nodeLog)
+		d.extUpdater = newExtAutoUpdater(ctx, d.extSup, d.isNodeRunning, d.deps.ExtHTTPClient, d.deps.ExtQuietCheck, d.nodeLog)
 	}
 
 	d.pingRT = &upRuntime{
@@ -1011,6 +1011,9 @@ func (d *daemonSupervisor) stopNodeLocked() {
 		case <-time.After(timeout):
 			fmt.Fprintf(d.nodeLog, "node shutdown timed out after %s; proceeding\n", timeout)
 		}
+	}
+	if d.extUpdater != nil {
+		d.extUpdater.NotifyIdle()
 	}
 	if d.extSup != nil {
 		d.extSup.StopAll()
@@ -2103,6 +2106,10 @@ func (d *daemonSupervisor) handleExtStart(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid extension name %q", name))
 		return
 	}
+	if !d.isNodeRunning() {
+		writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": false})
+		return
+	}
 	if err := d.extSup.Start(name); err != nil {
 		code := http.StatusInternalServerError
 		if errors.Is(err, errDaemonShuttingDown) {
@@ -2142,6 +2149,10 @@ func (d *daemonSupervisor) handleExtRestart(w http.ResponseWriter, r *http.Reque
 	name := r.PathValue("name")
 	if !ext.ValidName(name) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid extension name %q", name))
+		return
+	}
+	if !d.isNodeRunning() {
+		writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": false})
 		return
 	}
 	if err := d.extSup.Restart(name); err != nil {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -35,13 +36,14 @@ func startExtProcessOS(_ context.Context, binPath string, envv []string, stdout,
 	cmd.Env = envv
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	// Strictly PID-only SIGTERM (never -pgid).
+	// Strictly PID-only SIGTERM via os.Process.Signal (guarded by os.Process
+	// sigMu against PID reuse after Wait, never -pgid).
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil
 		}
-		err := syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
-		if errors.Is(err, syscall.ESRCH) {
+		err := cmd.Process.Signal(syscall.SIGTERM)
+		if errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH) {
 			return nil
 		}
 		return err
@@ -92,9 +94,10 @@ func (p *unixExtProcess) Stop(grace time.Duration) error {
 	case <-timer.C:
 	}
 
-	// Escalate to PID-only SIGKILL (NEVER -pgid) and Wait() to reap.
+	// Escalate to PID-only SIGKILL via os.Process.Kill (guarded by os.Process
+	// sigMu against PID reuse after Wait, NEVER -pgid) and Wait() to reap.
 	if p.cmd.Process != nil {
-		_ = syscall.Kill(p.cmd.Process.Pid, syscall.SIGKILL)
+		_ = p.cmd.Process.Kill()
 	}
 	<-p.done
 	return nil

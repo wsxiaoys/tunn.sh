@@ -210,3 +210,33 @@ func TestConnectServerRejectsExtFlagsAndBootstrapPureTunn(t *testing.T) {
 		}
 	}
 }
+
+func TestClientSetHasLocalFilesIncludesExtensions(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	extPath := filepath.Join(dir, "tunn-widget-linux-amd64")
+	if err := os.WriteFile(extPath, []byte("widget"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	csLocal, err := loadClientSet("", dir)
+	if err != nil {
+		t.Fatalf("loadClientSet: %v", err)
+	}
+	if csLocal.empty() {
+		t.Fatal("expected extension-only local clientSet to be non-empty")
+	}
+	if !csLocal.hasLocalFiles() {
+		t.Fatal("hasLocalFiles() = false for extension-only local clientSet, want true")
+	}
+
+	csRemote := newClientSet()
+	csRemote.addExtSum("widget", "linux/amd64", "tunn-widget-linux-amd64", strings.Repeat("a", 64), "0.1.0")
+	if csRemote.empty() {
+		t.Fatal("expected extension-only manifest clientSet to be non-empty")
+	}
+	if csRemote.hasLocalFiles() {
+		t.Fatal("hasLocalFiles() = true for manifest-only extension clientSet, want false")
+	}
+}

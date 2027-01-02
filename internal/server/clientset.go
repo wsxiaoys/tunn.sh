@@ -230,6 +230,13 @@ func (cs *clientSet) hasLocalFiles() bool {
 			return true
 		}
 	}
+	for _, plats := range cs.extByName {
+		for _, c := range plats {
+			if c.path != "" {
+				return true
+			}
+		}
+	}
 	return false
 }
 

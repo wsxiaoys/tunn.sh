@@ -8,9 +8,9 @@ DIST    ?= dist
 BUILD_TS ?=
 LDFLAGS ?= -s -w
 EFFECTIVE_LDFLAGS = $(LDFLAGS)$(if $(strip $(BUILD_TS)), -X tunn.sh/internal/buildinfo.BuildTime=$(strip $(BUILD_TS)))
-# Binaries `make sign-clients` signs; empty = the script's default
-# (dist/tunn-darwin-arm64).
-SIGN_CLIENTS ?=
+# Binaries `make sign-clients` signs; defaults to core tunn + tunn-app macOS
+# arm64 binaries so operator-local signing stays in sync with release.yml.
+SIGN_CLIENTS ?= $(DIST)/tunn-darwin-arm64 $(DIST)/tunn-app-darwin-arm64
 
 # Passed through to scripts/sign-clients.sh. Nothing here
 # is a secret: CODESIGN_P12 and CODESIGN_P12_PASS_FILE are *paths* to the

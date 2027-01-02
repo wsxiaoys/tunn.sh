@@ -699,3 +699,175 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 		}
 	}
 }
+
+func TestExtCLIIgnoresForegroundDaemon409Conflict(t *testing.T) {
+	statusEnv(t)
+	withAppDeps(t)
+
+	v1Bin := []byte("#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"widget v1\"; exit 0; fi\nexit 0\n")
+	v2Bin := []byte("#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"widget v2\"; exit 0; fi\nexit 0\n")
+
+	srv, pubKeys := setupSignedExtReleaseServer(t, "widget", map[string][]byte{
+		"prod":   v1Bin,
+		"v0.2.0": v2Bin,
+	}, nil)
+	withSelfupdateReleaseOverrides(t, srv.URL+"/releases/", pubKeys)
+
+	appDeps.ExtHTTPClient = srv.Client()
+	appDeps.IsInteractiveTTY = func() bool { return false }
+	appDeps.SyncRelay = func(_ context.Context, _, _ string) (relaySyncInfo, error) {
+		return relaySyncInfo{DownloadBaseURL: srv.URL + "/releases/prod"}, nil
+	}
+
+	// Start a foreground (`tunn connect -f`) daemon listening on daemon.sock,
+	// whose `/v1/ext/{name}/{start,stop,restart}` routes return 409 Conflict.
+	readyCh := make(chan string, 1)
+	dCtx, dCancel := context.WithCancel(context.Background())
+	defer dCancel()
+	dDone := make(chan int, 1)
+	go func() {
+		dDone <- runUnifiedDaemon(dCtx, daemonSupervisorConfig{
+			Mode:        daemonModeForegroundNode,
+			NoPanel:     true,
+			SkipLogFile: true,
+			OnReady: func(_, sockPath string) {
+				readyCh <- sockPath
+			},
+			Deps: daemonDeps{
+				FetchRoomInfo: func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil },
+				RunNode: func(ctx context.Context, _ node.Config) error {
+					<-ctx.Done()
+					return nil
+				},
+			},
+		}, io.Discard)
+	}()
+	sockPath := <-readyCh
+
+	dc := newDaemonClient(sockPath)
+	if !dc.probe() {
+		t.Fatal("expected foreground daemon to answer on daemon.sock")
+	}
+	if err := dc.extStart(context.Background(), "widget"); !isDaemonConflict(err) {
+		t.Fatalf("expected 409 daemonHTTPError from foreground daemon, got %v", err)
+	}
+
+	var out, errb strings.Builder
+	if code := run([]string{"ext", "install", "widget"}, &out, &errb); code != 0 {
+		t.Fatalf("ext install under -f daemon = %d, stderr=%q", code, errb.String())
+	}
+	if code := run([]string{"ext", "upgrade", "widget@v0.2.0"}, &out, &errb); code != 0 {
+		t.Fatalf("ext upgrade under -f daemon = %d, stderr=%q", code, errb.String())
+	}
+	if code := run([]string{"ext", "disable", "widget"}, &out, &errb); code != 0 {
+		t.Fatalf("ext disable under -f daemon = %d, stderr=%q", code, errb.String())
+	}
+	if code := run([]string{"ext", "enable", "widget"}, &out, &errb); code != 0 {
+		t.Fatalf("ext enable under -f daemon = %d, stderr=%q", code, errb.String())
+	}
+	if code := run([]string{"ext", "remove", "widget"}, &out, &errb); code != 0 {
+		t.Fatalf("ext remove under -f daemon = %d, stderr=%q", code, errb.String())
+	}
+	if extBinaryExists(env.CacheDir(), "widget") {
+		t.Error("widget binary still exists after ext remove under -f daemon")
+	}
+
+	dCancel()
+	<-dDone
+}
+
+func TestExtInstallRestartsStoppedChildWhenSetupFails(t *testing.T) {
+	statusEnv(t)
+	withAppDeps(t)
+
+	v1Bin := []byte("#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"widget v1\"; exit 0; fi\nexit 0\n")
+	v2Bin := []byte("#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"widget v2\"; exit 0; fi\nif [ \"$1\" = \"--help\" ]; then echo \"  tunn-widget setup\"; exit 0; fi\nexit 0\n")
+
+	if err := os.MkdirAll(env.CacheDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extBinaryPath(env.CacheDir(), "widget"), v1Bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	p0 := prefs.Default()
+	p0.Node.Enabled = true
+	p0.Node.Ext = map[string]prefs.ExtPrefs{"widget": {Enabled: true}}
+	if err := prefs.Save(env.DataDir(), p0); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, pubKeys := setupSignedExtReleaseServer(t, "widget", map[string][]byte{"prod": v2Bin}, nil)
+	withSelfupdateReleaseOverrides(t, srv.URL+"/releases/", pubKeys)
+
+	appDeps.ExtHTTPClient = srv.Client()
+	appDeps.IsInteractiveTTY = func() bool { return true }
+	appDeps.RunExtSetupInteractive = func(context.Context, string, []string) error {
+		return errors.New("user cancelled setup")
+	}
+	appDeps.SyncRelay = func(_ context.Context, _, _ string) (relaySyncInfo, error) {
+		return relaySyncInfo{DownloadBaseURL: srv.URL + "/releases/prod"}, nil
+	}
+
+	var extStarts, extStops atomic.Int32
+	readyCh := make(chan struct{}, 1)
+	dCtx, dCancel := context.WithCancel(context.Background())
+	defer dCancel()
+	dDone := make(chan int, 1)
+	go func() {
+		dDone <- runUnifiedDaemon(dCtx, daemonSupervisorConfig{
+			Mode:        daemonModeUnified,
+			NoPanel:     true,
+			SkipLogFile: true,
+			OnReady: func(string, string) {
+				readyCh <- struct{}{}
+			},
+			Deps: daemonDeps{
+				FetchRoomInfo: func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil },
+				RunNode: func(ctx context.Context, _ node.Config) error {
+					<-ctx.Done()
+					return nil
+				},
+				ExtStart: func(_ context.Context, _, _ string, _ []string, _, _ io.Writer, _ time.Duration) (extProcess, error) {
+					extStarts.Add(1)
+					return newFakeExtProc(func() { extStops.Add(1) }), nil
+				},
+			},
+		}, io.Discard)
+	}()
+	<-readyCh
+	waitUntil(t, 2*time.Second, "initial widget start", func() bool { return extStarts.Load() == 1 })
+
+	var out, errb strings.Builder
+	code := run([]string{"ext", "install", "widget"}, &out, &errb)
+	if code != exitErr {
+		t.Fatalf("ext install with failing setup = %d, want %d", code, exitErr)
+	}
+	waitUntil(t, 2*time.Second, "widget restarted after setup failure", func() bool {
+		return extStops.Load() == 1 && extStarts.Load() == 2
+	})
+
+	dCancel()
+	<-dDone
+}
+
+func TestExtSupportsSetupTightMatching(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	withSetup := filepath.Join(dir, "tunn-app")
+	if err := os.WriteFile(withSetup, []byte("#!/bin/sh\necho \"usage:\"\necho \"  tunn-app setup [--shell <cmd>]   configure muxer\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	withoutSetup := filepath.Join(dir, "tunn-other")
+	if err := os.WriteFile(withoutSetup, []byte("#!/bin/sh\necho \"usage:\"\necho \"  tunn-other [--foo]   configure initial setup options\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if !extSupportsSetup(context.Background(), withSetup) {
+		t.Error("extSupportsSetup(withSetup) = false, want true")
+	}
+	if extSupportsSetup(context.Background(), withoutSetup) {
+		t.Error("extSupportsSetup(withoutSetup) = true, want false (flag description mentioning setup must not match)")
+	}
+}

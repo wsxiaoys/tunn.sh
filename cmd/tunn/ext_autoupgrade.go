@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,12 @@ import (
 
 const defaultExtQuietCheck = 30 * time.Second
 
+// errExtAutoUpgradeAborted is returned by BeforeReplace when prefs or Node
+// liveness changed while waiting for idle (e.g. `tunn disconnect` or
+// `tunn ext disable|remove`), discarding the staged download without touching
+// the on-disk binary or restarting the extension child.
+var errExtAutoUpgradeAborted = errors.New("ext auto-upgrade aborted: node or extension no longer active")
+
 // extAutoUpdater implements pre-0.1 automatic extension upgrades triggered on
 // TypeWelcome while prefs.AutoUpdate == true.
 //
@@ -34,16 +41,17 @@ const defaultExtQuietCheck = 30 * time.Second
 //  4. Atomically swap `$TUNN_CACHE/tunn-<name>[.exe]`.
 //  5. Restart ONLY that extension child (zero SSH/SOCKS5/Exit interruption).
 type extAutoUpdater struct {
-	ctx        context.Context
-	extSup     *extSupervisor
-	cacheDir   func() string
-	dataDir    func() string
-	goos       string
-	platform   string
-	httpClient *http.Client
-	preflight  func(context.Context, string) error
-	quietCheck time.Duration
-	logw       io.Writer
+	ctx         context.Context
+	extSup      *extSupervisor
+	nodeRunning func() bool
+	cacheDir    func() string
+	dataDir     func() string
+	goos        string
+	platform    string
+	httpClient  *http.Client
+	preflight   func(context.Context, string) error
+	quietCheck  time.Duration
+	logw        io.Writer
 
 	idleWake chan struct{}
 
@@ -54,6 +62,7 @@ type extAutoUpdater struct {
 func newExtAutoUpdater(
 	ctx context.Context,
 	extSup *extSupervisor,
+	nodeRunning func() bool,
 	httpClient *http.Client,
 	quietCheck time.Duration,
 	logw io.Writer,
@@ -65,16 +74,17 @@ func newExtAutoUpdater(
 		logw = io.Discard
 	}
 	return &extAutoUpdater{
-		ctx:        ctx,
-		extSup:     extSup,
-		cacheDir:   env.CacheDir,
-		dataDir:    env.DataDir,
-		goos:       appDeps.effectiveGOOS(),
-		platform:   runtime.GOOS + "/" + runtime.GOARCH,
-		httpClient: httpClient,
-		quietCheck: quietCheck,
-		logw:       logw,
-		idleWake:   make(chan struct{}, 1),
+		ctx:         ctx,
+		extSup:      extSup,
+		nodeRunning: nodeRunning,
+		cacheDir:    env.CacheDir,
+		dataDir:     env.DataDir,
+		goos:        appDeps.effectiveGOOS(),
+		platform:    runtime.GOOS + "/" + runtime.GOARCH,
+		httpClient:  httpClient,
+		quietCheck:  quietCheck,
+		logw:        logw,
+		idleWake:    make(chan struct{}, 1),
 	}
 }
 
@@ -89,17 +99,28 @@ func (u *extAutoUpdater) NotifyIdle() {
 	}
 }
 
+func (u *extAutoUpdater) isNodeRunning() bool {
+	return u.nodeRunning == nil || u.nodeRunning()
+}
+
+func (u *extAutoUpdater) shouldKeepActive(p prefs.Prefs, name string) bool {
+	return p.Node.Enabled && p.Node.Ext[name].Enabled && u.isNodeRunning()
+}
+
 // OnWelcome triggers a background manifest-ext.json check for enabled extensions
 // when prefs.AutoUpdate is enabled and the relay advertised a DownloadURL.
 func (u *extAutoUpdater) OnWelcome(info node.WelcomeInfo) {
 	if u == nil || u.extSup == nil || strings.TrimSpace(info.DownloadURL) == "" {
 		return
 	}
-	if u.ctx.Err() != nil {
+	if !env.Bool("TUNN_SYNC", true) {
+		return
+	}
+	if u.ctx.Err() != nil || !u.isNodeRunning() {
 		return
 	}
 	p, _ := prefs.Load(u.dataDir())
-	if !p.AutoUpdate {
+	if !p.AutoUpdate || !p.Node.Enabled {
 		return
 	}
 	enabled := enabledExtNames(p.Node.Ext)
@@ -167,7 +188,7 @@ func (u *extAutoUpdater) checkAndUpgrade(manifestURL string, info node.WelcomeIn
 	}
 
 	p, _ := prefs.Load(u.dataDir())
-	if !p.AutoUpdate {
+	if !p.AutoUpdate || !p.Node.Enabled || !u.isNodeRunning() {
 		return
 	}
 	enabled := enabledExtNames(p.Node.Ext)
@@ -210,23 +231,31 @@ func (u *extAutoUpdater) checkAndUpgrade(manifestURL string, info node.WelcomeIn
 				if err := u.waitIdle(bctx, info.IsIdle); err != nil {
 					return err
 				}
+				latest, _ := prefs.Load(u.dataDir())
+				if !latest.AutoUpdate || !u.shouldKeepActive(latest, name) {
+					return errExtAutoUpgradeAborted
+				}
 				u.extSup.Stop(name)
 				stoppedChild = true
 				return nil
 			},
 		})
 		if dlErr != nil {
-			if u.ctx.Err() == nil {
+			if !errors.Is(dlErr, errExtAutoUpgradeAborted) && u.ctx.Err() == nil {
 				fmt.Fprintf(u.logw, "ext auto-upgrade %s failed: %v\n", name, dlErr)
 			}
 			if stoppedChild && u.ctx.Err() == nil {
-				_ = u.extSup.Start(name)
+				latest, _ := prefs.Load(u.dataDir())
+				if u.shouldKeepActive(latest, name) {
+					_ = u.extSup.Start(name)
+				}
 			}
 			continue
 		}
-		// Re-check prefs in case the user disabled the extension while we waited.
+		// Re-check prefs and Node liveness in case Node stopped or the
+		// extension was disabled/removed while we waited or swapped.
 		latest, _ := prefs.Load(u.dataDir())
-		if latest.Node.Ext[name].Enabled && u.ctx.Err() == nil {
+		if u.shouldKeepActive(latest, name) && u.ctx.Err() == nil {
 			_ = u.extSup.Start(name)
 		}
 		fmt.Fprintf(u.logw, "ext auto-upgrade %s: upgraded to %s…\n", name, shortSHA(art.SHA256))
@@ -234,12 +263,18 @@ func (u *extAutoUpdater) checkAndUpgrade(manifestURL string, info node.WelcomeIn
 }
 
 func (u *extAutoUpdater) waitIdle(ctx context.Context, isIdle func() bool) error {
+	if !u.isNodeRunning() {
+		return errExtAutoUpgradeAborted
+	}
 	if isIdle == nil || isIdle() {
 		return nil
 	}
 	ticker := time.NewTicker(u.quietCheck)
 	defer ticker.Stop()
 	for {
+		if !u.isNodeRunning() {
+			return errExtAutoUpgradeAborted
+		}
 		if isIdle() {
 			return nil
 		}
