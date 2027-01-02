@@ -109,13 +109,16 @@ type controlHandler struct {
 }
 
 // RegisterControlRoutes mounts the shared pure node-level control routes
-// (/v1/muxer/*, and future /v1/git/*) onto mux.
+// (/v1/muxer/* and /v1/git/*) onto mux.
 func RegisterControlRoutes(mux *http.ServeMux, cfg ControlConfig) {
 	h := &controlHandler{cfg: cfg}
 	mux.HandleFunc("/v1/muxer/tabs", h.handleMuxerTabs)
 	mux.HandleFunc("/v1/muxer/tabs/{id}", h.handleMuxerTab)
 	mux.HandleFunc("/v1/muxer/tabs/{id}/screen", h.handleMuxerTabScreen)
 	mux.HandleFunc("/v1/muxer/tabs/{id}/input", h.handleMuxerTabInput)
+	mux.HandleFunc("/v1/git/status", h.handleGitStatus)
+	mux.HandleFunc("/v1/git/diff", h.handleGitDiff)
+	mux.HandleFunc("/v1/git/docs", h.handleGitDocs)
 }
 
 func (h *controlHandler) shell() string {
