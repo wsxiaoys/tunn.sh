@@ -501,13 +501,18 @@ void main() {
     );
 
     test(
-      'defaults showInboxTab to true and persists round-trip for false and true',
+      'defaults showInboxTab to false, preserves existing persisted true, and persists round-trip',
       () async {
         final storage = MemoryKvStore();
         final repository = ThemePreferencesRepository(storage);
 
         final defaults = await repository.load();
-        expect(defaults.showInboxTab, isTrue);
+        expect(defaults.showInboxTab, isFalse);
+
+        // Existing users with persisted 'true' continue to load as true without migration.
+        await storage.write('tunn.show_inbox_tab.v1', 'true');
+        final existingEnabled = await repository.load();
+        expect(existingEnabled.showInboxTab, isTrue);
 
         await repository.save(
           const ThemePreferences(
@@ -525,6 +530,7 @@ void main() {
           const ThemePreferences(
             themeMode: ThemeMode.dark,
             palette: AppPalette.tunn,
+            showInboxTab: true,
           ),
         );
         expect(await storage.read('tunn.show_inbox_tab.v1'), 'true');

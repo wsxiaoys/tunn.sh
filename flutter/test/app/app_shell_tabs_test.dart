@@ -59,8 +59,24 @@ const _networkRoomNodes = <RoomNode>[
 ];
 
 void main() {
+  Future<ThemeController> inboxEnabledThemeController() async {
+    final controller = ThemeController(
+      InMemoryThemePreferences(
+        const ThemePreferences(
+          themeMode: ThemeMode.system,
+          palette: AppPalette.tunn,
+          showInboxTab: true,
+        ),
+      ),
+    );
+    addTearDown(controller.dispose);
+    await controller.load();
+    return controller;
+  }
+
   Widget buildShell({
     required RoomController controller,
+    ThemeController? themeController,
     InboxRepository? inboxRepo,
     PinnedNodesRepository? pinnedNodesRepository,
     RoomWatchSource? roomWatch,
@@ -72,6 +88,7 @@ void main() {
     DateTime Function()? clock,
   }) => buildAppShell(
     roomController: controller,
+    themeController: themeController,
     inboxRepository: inboxRepo ?? KvInboxRepository(MemoryKvStore()),
     pinnedNodesRepository: pinnedNodesRepository,
     roomWatch: roomWatch,
@@ -147,12 +164,19 @@ void main() {
         );
 
         await tester.pumpWidget(
-          buildShell(controller: controller, roomWatch: watchSource),
+          buildShell(
+            controller: controller,
+            themeController: await inboxEnabledThemeController(),
+            roomWatch: watchSource,
+          ),
         );
         await settleAppShell(tester);
 
         final badgeFinder = find.byKey(const ValueKey('nav-inbox-badge'));
-        expect(find.byKey(const ValueKey('room-shell-nav-bar')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('room-shell-nav-bar')),
+          findsOneWidget,
+        );
         expect(tester.widget<Badge>(badgeFinder).isLabelVisible, isTrue);
         expect(
           find.descendant(of: badgeFinder, matching: find.text('2')),
@@ -180,7 +204,10 @@ void main() {
           find.byKey(const ValueKey('room-agent-row:laptop:p-work')),
           findsOneWidget,
         );
-        expect(find.byKey(const ValueKey('room-node-web:laptop')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('room-node-web:laptop')),
+          findsOneWidget,
+        );
         expect(watchSource.handles.single.stopCount, 0);
 
         await tester.tap(find.byKey(const ValueKey('nav-tab-web')));
@@ -236,7 +263,11 @@ void main() {
         );
 
         await tester.pumpWidget(
-          buildShell(controller: controller, inboxRepo: inboxRepo),
+          buildShell(
+            controller: controller,
+            themeController: await inboxEnabledThemeController(),
+            inboxRepo: inboxRepo,
+          ),
         );
         await settleAppShell(tester);
 
@@ -255,9 +286,9 @@ void main() {
           findsOneWidget,
         );
         expect(
-          (await inboxRepo.load('ab12'))
-              .firstWhere((e) => e.tab == 'p-done')
-              .status,
+          (await inboxRepo.load(
+            'ab12',
+          )).firstWhere((e) => e.tab == 'p-done').status,
           InboxItemStatus.read,
         );
 
@@ -276,9 +307,9 @@ void main() {
           findsOneWidget,
         );
         expect(
-          (await inboxRepo.load('ab12'))
-              .firstWhere((e) => e.tab == 'p-blk')
-              .status,
+          (await inboxRepo.load(
+            'ab12',
+          )).firstWhere((e) => e.tab == 'p-blk').status,
           InboxItemStatus.read,
         );
 
@@ -336,7 +367,10 @@ void main() {
         expect(
           tester
               .widget<TunnIconWell>(
-                find.descendant(of: blkRow, matching: find.byType(TunnIconWell)),
+                find.descendant(
+                  of: blkRow,
+                  matching: find.byType(TunnIconWell),
+                ),
               )
               .tint,
           isNull,
@@ -384,7 +418,11 @@ void main() {
         );
 
         await tester.pumpWidget(
-          buildShell(controller: controller, inboxRepo: inboxRepo),
+          buildShell(
+            controller: controller,
+            themeController: await inboxEnabledThemeController(),
+            inboxRepo: inboxRepo,
+          ),
         );
         await settleAppShell(tester);
 
@@ -395,9 +433,9 @@ void main() {
         expect(find.byType(TerminalPage), findsNothing);
         expect(find.text('workstation-b is offline'), findsOneWidget);
         expect(
-          (await inboxRepo.load('ab12'))
-              .firstWhere((e) => e.tab == 'p-off')
-              .status,
+          (await inboxRepo.load(
+            'ab12',
+          )).firstWhere((e) => e.tab == 'p-off').status,
           InboxItemStatus.unread,
         );
 
@@ -445,6 +483,7 @@ void main() {
         await tester.pumpWidget(
           buildShell(
             controller: controller,
+            themeController: await inboxEnabledThemeController(),
             liveActivityController: liveActivity,
           ),
         );
@@ -708,17 +747,13 @@ void main() {
           clock: () => DateTime.utc(2026, 12, 5, 12),
         );
 
-        // Starts on Inbox with 3 tabs.
-        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
+        // Starts on Room with 2 tabs (Inbox hidden by default).
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
         expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
         expect(find.byKey(const ValueKey('nav-tab-web')), findsOneWidget);
-        expect(
-          find.byKey(const ValueKey('inbox-item:laptop:p-done')),
-          findsOneWidget,
-        );
+        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
 
-        // Visit Room tab and expand the Offline section so RoomPage has local state.
-        await openRoomTab(tester);
+        // Expand the Offline section so RoomPage has local state.
         expect(
           find.byKey(const ValueKey('room-node-row:offline-box')),
           findsNothing,
@@ -732,9 +767,18 @@ void main() {
           findsOneWidget,
         );
 
-        // Switch back to Inbox, then open Appearance and turn OFF Show Inbox tab.
-        await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+        // Opening Terminal from default Room has back tooltip 'Room'.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:laptop:p-done')),
+        );
         await settleAppShell(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(find.byTooltip('Room'), findsOneWidget);
+        await tester.tap(find.byTooltip('Room'));
+        await settleAppShell(tester);
+        expect(find.byType(TerminalPage), findsNothing);
+
+        // Open Appearance -> Show Inbox tab toggle starts OFF; turn ON to reveal 3 tabs.
         await openTopRightMenu(tester);
         await tester.tap(find.byKey(const ValueKey('room-menu-appearance')));
         await settleAppShell(tester);
@@ -748,40 +792,34 @@ void main() {
           scrollable: find.byType(Scrollable).last,
         );
         await settleAppShell(tester);
-        expect(tester.widget<SwitchListTile>(toggleFinder).value, isTrue);
+        expect(tester.widget<SwitchListTile>(toggleFinder).value, isFalse);
 
         await tester.tap(toggleFinder);
         await settleAppShell(tester);
-        expect(themeController.showInboxTab, isFalse);
+        expect(themeController.showInboxTab, isTrue);
 
-        // Dismiss Appearance sheet.
         Navigator.of(tester.element(toggleFinder)).pop();
         await settleAppShell(tester);
 
-        // Bottom bar now has 2 tabs (Room / Web), switched directly to Room,
-        // and RoomPage kept its expanded Offline section.
-        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
+        // Bottom bar now has 3 tabs while staying on Room and preserving RoomPage state.
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
         expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
         expect(find.byKey(const ValueKey('nav-tab-web')), findsOneWidget);
-        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
         expect(
           find.byKey(const ValueKey('room-node-row:offline-box')),
           findsOneWidget,
         );
 
-        // Opening Terminal from Room has back tooltip 'Room'.
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-row:laptop:p-done')),
+        // Switch to Inbox and verify history is present.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+        await settleAppShell(tester);
+        expect(
+          find.byKey(const ValueKey('inbox-item:laptop:p-done')),
+          findsOneWidget,
         );
-        await settleAppShell(tester);
-        expect(find.byType(TerminalPage), findsOneWidget);
-        expect(find.byTooltip('Room'), findsOneWidget);
-        await tester.tap(find.byTooltip('Room'));
-        await settleAppShell(tester);
-        expect(find.byType(TerminalPage), findsNothing);
 
-        // Re-enable Show Inbox tab in Appearance -> restores 3 tabs while
-        // staying on Room and preserving RoomPage state.
+        // Turn Show Inbox tab OFF while on Inbox -> switches back to 2-tab Room
+        // and preserves RoomPage local state.
         await openTopRightMenu(tester);
         await tester.tap(find.byKey(const ValueKey('room-menu-appearance')));
         await settleAppShell(tester);
@@ -791,31 +829,26 @@ void main() {
           scrollable: find.byType(Scrollable).last,
         );
         await settleAppShell(tester);
+        expect(tester.widget<SwitchListTile>(toggleFinder).value, isTrue);
         await tester.tap(toggleFinder);
         await settleAppShell(tester);
+        expect(themeController.showInboxTab, isFalse);
         Navigator.of(tester.element(toggleFinder)).pop();
         await settleAppShell(tester);
 
-        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
         expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
         expect(find.byKey(const ValueKey('nav-tab-web')), findsOneWidget);
+        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
         expect(
           find.byKey(const ValueKey('room-node-row:offline-box')),
-          findsOneWidget,
-        );
-
-        // Tapping Inbox works again and retained its history.
-        await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
-        await settleAppShell(tester);
-        expect(
-          find.byKey(const ValueKey('inbox-item:laptop:p-done')),
           findsOneWidget,
         );
       },
     );
 
     testWidgets(
-      'cold-start async themeController.load() with showInboxTab: false switches cleanly to Room with 2 tabs',
+      'cold-start async themeController.load() with persisted showInboxTab: true reveals Inbox tab cleanly',
       (tester) async {
         final loadCompleter = Completer<ThemePreferences>();
         final themeController = ThemeController(
@@ -839,20 +872,23 @@ void main() {
           inboxRepository: KvInboxRepository(MemoryKvStore()),
         );
 
-        // Before load() finishes, default is 3 tabs starting on Inbox.
-        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
+        // Before load() finishes, default is 2 tabs starting on Room.
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
+        expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
+        expect(find.byKey(const ValueKey('nav-tab-web')), findsOneWidget);
+        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
 
-        // Async load completes with showInboxTab: false -> switches to 2-tab Room.
+        // Async load completes with existing persisted showInboxTab: true -> reveals Inbox.
         loadCompleter.complete(
           const ThemePreferences(
             themeMode: ThemeMode.system,
             palette: AppPalette.tunn,
-            showInboxTab: false,
+            showInboxTab: true,
           ),
         );
         await settleAppShell(tester);
 
-        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
+        expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
         expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
         expect(find.byKey(const ValueKey('nav-tab-web')), findsOneWidget);
         expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
@@ -951,7 +987,12 @@ void main() {
           palette: AppPalette.tunn,
         );
 
-        await mountAppShell(tester, roomController: controller, theme: theme);
+        await mountAppShell(
+          tester,
+          roomController: controller,
+          themeController: await inboxEnabledThemeController(),
+          theme: theme,
+        );
 
         final navBarFinder = find.byKey(const ValueKey('room-shell-nav-bar'));
         expect(navBarFinder, findsOneWidget);
@@ -1018,72 +1059,72 @@ void main() {
       (tester) async {
         final semanticsHandle = tester.ensureSemantics();
         try {
-        var selectedIndex = 0;
+          var selectedIndex = 0;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.build(
-              brightness: Brightness.dark,
-              palette: AppPalette.tunn,
-            ),
-            home: MediaQuery(
-              data: const MediaQueryData(textScaler: TextScaler.linear(3.0)),
-              child: StatefulBuilder(
-                builder: (context, setState) => Scaffold(
-                  bottomNavigationBar: ShellBottomNavBar(
-                    key: const ValueKey('room-shell-nav-bar'),
-                    selectedIndex: selectedIndex,
-                    onSelected: (i) => setState(() => selectedIndex = i),
-                    items: const [
-                      ShellBottomNavItem(
-                        key: ValueKey('nav-tab-inbox'),
-                        icon: Icon(Icons.inbox_outlined),
-                        selectedIcon: Icon(Icons.inbox_rounded),
-                        label: 'Inbox',
-                      ),
-                      ShellBottomNavItem(
-                        key: ValueKey('nav-tab-room'),
-                        icon: Icon(Icons.dns_outlined),
-                        selectedIcon: Icon(Icons.dns_rounded),
-                        label: 'Room',
-                      ),
-                      ShellBottomNavItem(
-                        key: ValueKey('nav-tab-web'),
-                        icon: Icon(Icons.explore_outlined),
-                        selectedIcon: Icon(Icons.explore_rounded),
-                        label: 'Web',
-                      ),
-                    ],
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: AppTheme.build(
+                brightness: Brightness.dark,
+                palette: AppPalette.tunn,
+              ),
+              home: MediaQuery(
+                data: const MediaQueryData(textScaler: TextScaler.linear(3.0)),
+                child: StatefulBuilder(
+                  builder: (context, setState) => Scaffold(
+                    bottomNavigationBar: ShellBottomNavBar(
+                      key: const ValueKey('room-shell-nav-bar'),
+                      selectedIndex: selectedIndex,
+                      onSelected: (i) => setState(() => selectedIndex = i),
+                      items: const [
+                        ShellBottomNavItem(
+                          key: ValueKey('nav-tab-inbox'),
+                          icon: Icon(Icons.inbox_outlined),
+                          selectedIcon: Icon(Icons.inbox_rounded),
+                          label: 'Inbox',
+                        ),
+                        ShellBottomNavItem(
+                          key: ValueKey('nav-tab-room'),
+                          icon: Icon(Icons.dns_outlined),
+                          selectedIcon: Icon(Icons.dns_rounded),
+                          label: 'Room',
+                        ),
+                        ShellBottomNavItem(
+                          key: ValueKey('nav-tab-web'),
+                          icon: Icon(Icons.explore_outlined),
+                          selectedIcon: Icon(Icons.explore_rounded),
+                          label: 'Web',
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        );
-        await tester.pump();
+          );
+          await tester.pump();
 
-        expect(tester.takeException(), isNull);
-        expect(
-          tester
-              .getSize(find.byKey(const ValueKey('room-shell-nav-bar')))
-              .height,
-          60,
-        );
-        final roomTab = find.byKey(const ValueKey('nav-tab-room'));
-        expect(tester.getSemantics(roomTab).label, 'Room');
+          expect(tester.takeException(), isNull);
+          expect(
+            tester
+                .getSize(find.byKey(const ValueKey('room-shell-nav-bar')))
+                .height,
+            60,
+          );
+          final roomTab = find.byKey(const ValueKey('nav-tab-room'));
+          expect(tester.getSemantics(roomTab).label, 'Room');
 
-        Focus.of(
-          tester.element(
-            find.descendant(
-              of: roomTab,
-              matching: find.byType(GestureDetector),
+          Focus.of(
+            tester.element(
+              find.descendant(
+                of: roomTab,
+                matching: find.byType(GestureDetector),
+              ),
             ),
-          ),
-        ).requestFocus();
-        await tester.pump();
-        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-        await tester.pump();
-        expect(selectedIndex, 1);
+          ).requestFocus();
+          await tester.pump();
+          await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+          await tester.pump();
+          expect(selectedIndex, 1);
         } finally {
           semanticsHandle.dispose();
         }
@@ -1133,6 +1174,7 @@ void main() {
           await mountAppShell(
             tester,
             roomController: controller,
+            themeController: await inboxEnabledThemeController(),
             inboxRepository: KvInboxRepository(MemoryKvStore()),
             browserWorkspace: browserWs,
             socksProxy: proxy,
@@ -1150,7 +1192,10 @@ void main() {
 
           final unselected = tester.widget<Badge>(webBadge);
           expect(unselected.isLabelVisible, isTrue);
-          expect(unselected.backgroundColor, theme.colorScheme.onSurfaceVariant);
+          expect(
+            unselected.backgroundColor,
+            theme.colorScheme.onSurfaceVariant,
+          );
           expect(unselected.textColor, theme.colorScheme.surface);
           expect(tester.widget<Badge>(inboxBadge).backgroundColor, isNull);
 
@@ -1189,7 +1234,10 @@ void main() {
         await settleAppShell(tester);
         await tester.tap(find.byKey(const ValueKey('room-menu-network')));
         await settleAppShell(tester);
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('browser-exit-sheet')),
+          findsOneWidget,
+        );
         expect(
           find.byKey(const ValueKey('network-sheet-diagnostics')),
           findsNothing,
@@ -1260,7 +1308,10 @@ void main() {
         await settleAppShell(tester);
         await tester.tap(find.byKey(const ValueKey('hub-exit-badge')));
         await settleAppShell(tester);
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('browser-exit-sheet')),
+          findsOneWidget,
+        );
         expect(
           find.byKey(const ValueKey('network-sheet-diagnostics')),
           findsNothing,
@@ -1496,6 +1547,7 @@ void main() {
           roomController: roomController,
           terminalRepository: terminalRepo,
           workspaceController: workspace,
+          themeController: await inboxEnabledThemeController(),
           inboxRepository: KvInboxRepository(MemoryKvStore()),
           clock: () => DateTime.utc(2026, 12, 11, 12),
         );
@@ -1645,6 +1697,7 @@ void main() {
           roomController: roomController,
           terminalRepository: terminalRepo,
           workspaceController: workspace,
+          themeController: await inboxEnabledThemeController(),
           inboxRepository: KvInboxRepository(MemoryKvStore()),
           clock: () => DateTime.utc(2026, 12, 11, 12),
         );

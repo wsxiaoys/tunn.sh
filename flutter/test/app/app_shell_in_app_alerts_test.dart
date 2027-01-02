@@ -65,16 +65,27 @@ RoomInfo _buildRoom({
       status: workstationStatus,
       agents: workstationAgents,
     ),
-    RoomNode(
-      name: 'build-box',
-      status: buildBoxStatus,
-      agents: buildBoxAgents,
-    ),
+    RoomNode(name: 'build-box', status: buildBoxStatus, agents: buildBoxAgents),
   ],
 );
 
 void main() {
   Finder alertCard() => find.byKey(const ValueKey('in-app-alert-card'));
+
+  Future<ThemeController> inboxEnabledThemeController() async {
+    final controller = ThemeController(
+      InMemoryThemePreferences(
+        const ThemePreferences(
+          themeMode: ThemeMode.system,
+          palette: AppPalette.tunn,
+          showInboxTab: true,
+        ),
+      ),
+    );
+    addTearDown(controller.dispose);
+    await controller.load();
+    return controller;
+  }
 
   Future<
     ({
@@ -155,7 +166,10 @@ void main() {
     testWidgets(
       'suppresses on Inbox without retroactive firing, shows & coalesces on RoomPage, and +1 opens Inbox',
       (tester) async {
-        final shell = await bootShell(tester);
+        final shell = await bootShell(
+          tester,
+          themeController: await inboxEnabledThemeController(),
+        );
 
         shell.controller.applyWatchedRoom(
           _buildRoom(
@@ -259,10 +273,7 @@ void main() {
         addTearDown(themeController.dispose);
         await themeController.load();
 
-        final shell = await bootShell(
-          tester,
-          themeController: themeController,
-        );
+        final shell = await bootShell(tester, themeController: themeController);
 
         expect(find.byKey(const ValueKey('nav-tab-inbox')), findsNothing);
         expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
@@ -327,14 +338,9 @@ void main() {
     testWidgets(
       'hiding Inbox live while on Inbox immediately stops suppressing new alerts on Room',
       (tester) async {
-        final themeController = ThemeController(InMemoryThemePreferences());
-        addTearDown(themeController.dispose);
-        await themeController.load();
+        final themeController = await inboxEnabledThemeController();
 
-        final shell = await bootShell(
-          tester,
-          themeController: themeController,
-        );
+        final shell = await bootShell(tester, themeController: themeController);
 
         // While on Inbox, alerts are suppressed.
         shell.controller.applyWatchedRoom(
@@ -473,8 +479,21 @@ void main() {
         wsSession.state = const TermState(
           muxer: 'herdr',
           tabs: [
-            TerminalTab(id: 'pane-1', title: 'main', active: true, status: AgentStatus(state: AgentState.working)),
-            TerminalTab(id: 'pane-2', title: 'refactor', status: AgentStatus(state: AgentState.blocked, kind: AgentBlockedKind.permission, msg: 'Approve edit on pane-2')),
+            TerminalTab(
+              id: 'pane-1',
+              title: 'main',
+              active: true,
+              status: AgentStatus(state: AgentState.working),
+            ),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'refactor',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Approve edit on pane-2',
+              ),
+            ),
           ],
         );
         shell.controller.applyWatchedRoom(
@@ -506,8 +525,17 @@ void main() {
         wsSession.state = const TermState(
           muxer: 'herdr',
           tabs: [
-            TerminalTab(id: 'pane-1', title: 'main', status: AgentStatus(state: AgentState.working)),
-            TerminalTab(id: 'pane-2', title: 'refactor', active: true, status: AgentStatus(state: AgentState.working)),
+            TerminalTab(
+              id: 'pane-1',
+              title: 'main',
+              status: AgentStatus(state: AgentState.working),
+            ),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'refactor',
+              active: true,
+              status: AgentStatus(state: AgentState.working),
+            ),
           ],
         );
         shell.workspace.activeSession?.refreshState();
@@ -530,7 +558,11 @@ void main() {
         );
         await settleAppShell(tester);
         await tester.tap(alertCard());
-        await settleAppShell(tester, frames: 12, step: const Duration(milliseconds: 25));
+        await settleAppShell(
+          tester,
+          frames: 12,
+          step: const Duration(milliseconds: 25),
+        );
         expect(shell.workspace.activeSession?.host.name, 'build-box');
         expect(bbSession.selectedTabs, contains('bb-2'));
         expect(alertCard(), findsNothing);
@@ -599,7 +631,10 @@ void main() {
     testWidgets(
       'background to resume suppresses banner for away events while Inbox shows them, then live alert fires',
       (tester) async {
-        final shell = await bootShell(tester);
+        final shell = await bootShell(
+          tester,
+          themeController: await inboxEnabledThemeController(),
+        );
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
         await settleAppShell(tester);
 
@@ -653,7 +688,13 @@ void main() {
         );
         await settleAppShell(tester);
         expect(alertCard(), findsOneWidget);
-        expect(find.descendant(of: alertCard(), matching: find.text('Live question after resume')), findsOneWidget);
+        expect(
+          find.descendant(
+            of: alertCard(),
+            matching: find.text('Live question after resume'),
+          ),
+          findsOneWidget,
+        );
       },
     );
 
@@ -918,7 +959,11 @@ void main() {
 
         // Tapping promoted done banner switches across nodes with no blocked keypad.
         await tester.tap(alertCard());
-        await settleAppShell(tester, frames: 12, step: const Duration(milliseconds: 25));
+        await settleAppShell(
+          tester,
+          frames: 12,
+          step: const Duration(milliseconds: 25),
+        );
         expect(shell.workspace.activeSession?.host.name, 'build-box');
         expect(bbSession.selectedTabs, contains('bb-done'));
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
@@ -1029,9 +1074,9 @@ void main() {
         );
         await settleAppShell(tester);
         expect(
-          (await shell.inboxRepo.load('room-a'))
-              .firstWhere((e) => e.since == '2026-12-06T09:05:00Z')
-              .status,
+          (await shell.inboxRepo.load(
+            'room-a',
+          )).firstWhere((e) => e.since == '2026-12-06T09:05:00Z').status,
           InboxItemStatus.unread,
         );
         tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
@@ -1049,9 +1094,9 @@ void main() {
         await tester.pump(const Duration(milliseconds: 600));
         await settleAppShell(tester);
         expect(
-          (await shell.inboxRepo.load('room-a'))
-              .firstWhere((e) => e.tab == 'pane-err')
-              .status,
+          (await shell.inboxRepo.load(
+            'room-a',
+          )).firstWhere((e) => e.tab == 'pane-err').status,
           InboxItemStatus.read,
         );
       },
@@ -1089,6 +1134,7 @@ void main() {
           ),
           sessions: {'workstation-a': session},
           withInboxRepo: true,
+          themeController: await inboxEnabledThemeController(),
         );
 
         // Connect on pane-done while working, then exit.
@@ -1135,9 +1181,9 @@ void main() {
         Navigator.of(tester.element(find.byType(TerminalPage))).pop();
         await settleAppShell(tester);
         expect(
-          (await shell.inboxRepo.load('room-a'))
-              .firstWhere((e) => e.tab == 'pane-done')
-              .status,
+          (await shell.inboxRepo.load(
+            'room-a',
+          )).firstWhere((e) => e.tab == 'pane-done').status,
           InboxItemStatus.unread,
         );
 
@@ -1148,9 +1194,9 @@ void main() {
         await settleAppShell(tester);
         expect(shell.workspace.activeSession?.activeTab?.id, 'pane-2');
         expect(
-          (await shell.inboxRepo.load('room-a'))
-              .firstWhere((e) => e.tab == 'pane-done')
-              .status,
+          (await shell.inboxRepo.load(
+            'room-a',
+          )).firstWhere((e) => e.tab == 'pane-done').status,
           InboxItemStatus.unread,
         );
       },
@@ -1422,6 +1468,7 @@ void main() {
           roomController: controller,
           terminalRepository: repo,
           workspaceController: workspace,
+          themeController: await inboxEnabledThemeController(),
           pushController: pushController,
         );
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
@@ -1636,6 +1683,7 @@ void main() {
           ),
           terminalRepository: FakeTerminalRepository.pending(),
           withInboxRepo: true,
+          themeController: await inboxEnabledThemeController(),
           onTerminalOpenObserved: openCalls.add,
         );
 
@@ -1681,11 +1729,7 @@ void main() {
           tester,
           initialRoom: _buildRoom(
             workstationAgents: [
-              _agent(
-                'pane-2',
-                'fix-bug',
-                kind: AgentBlockedKind.permission,
-              ),
+              _agent('pane-2', 'fix-bug', kind: AgentBlockedKind.permission),
             ],
           ),
           sessions: {'workstation-a': fakeSession},
@@ -1718,7 +1762,10 @@ void main() {
           find.byKey(const ValueKey('room-agent-row:workstation-a:pane-2')),
         );
         await settleAppShell(tester);
-        expect(identical(shell.workspace.activeSession, existingSession), isTrue);
+        expect(
+          identical(shell.workspace.activeSession, existingSession),
+          isTrue,
+        );
       },
     );
 

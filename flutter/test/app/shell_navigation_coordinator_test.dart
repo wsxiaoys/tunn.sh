@@ -48,12 +48,14 @@ void main() {
     openTerminal,
     void Function(String nodeName, String tab)? onAgentTargetOpened,
     void Function(String nodeName)? onTargetUnavailable,
-    bool inboxVisible = true,
+    bool? inboxVisible,
     Duration tabJumpTimeout = const Duration(seconds: 15),
   }) async {
     final roomController = RoomController(
       InMemoryRoomRepository(paired: true),
-      FakeRoomClient(info: RoomInfo(room: 'r1', self: 'me', nodes: nodes)),
+      FakeRoomClient(
+        info: RoomInfo(room: 'r1', self: 'me', nodes: nodes),
+      ),
     );
     addTearDown(roomController.dispose);
     await roomController.init();
@@ -77,28 +79,29 @@ void main() {
       isTerminalOpen: isTerminalOpen ?? () => false,
       popToRoot: () => popCalls += 1,
       popToTerminalRoute: () => popTerminalCalls += 1,
-      openTerminal: (
-        node, {
-        String? initialTabId,
-        bool expectBlocked = false,
-        String? previewSnippet,
-        String? previewTimestamp,
-        AgentState? previewAlertState,
-      }) async {
-        openCalls += 1;
-        await openTerminal?.call(
-          node,
-          initialTabId: initialTabId,
-          expectBlocked: expectBlocked,
-          previewSnippet: previewSnippet,
-          previewTimestamp: previewTimestamp,
-          previewAlertState: previewAlertState,
-        );
-      },
+      openTerminal:
+          (
+            node, {
+            String? initialTabId,
+            bool expectBlocked = false,
+            String? previewSnippet,
+            String? previewTimestamp,
+            AgentState? previewAlertState,
+          }) async {
+            openCalls += 1;
+            await openTerminal?.call(
+              node,
+              initialTabId: initialTabId,
+              expectBlocked: expectBlocked,
+              previewSnippet: previewSnippet,
+              previewTimestamp: previewTimestamp,
+              previewAlertState: previewAlertState,
+            );
+          },
       onTerminalTargetPrepared: () => preparedCalls += 1,
       onAgentTargetOpened: onAgentTargetOpened,
       onTargetUnavailable: onTargetUnavailable,
-      inboxVisible: inboxVisible,
+      inboxVisible: inboxVisible ?? false,
       tabJumpTimeout: tabJumpTimeout,
     );
     addTearDown(coordinator.dispose);
@@ -115,13 +118,62 @@ void main() {
   }
 
   test(
+    'defaults to inboxVisible: false with [Room, Web] tabs and ShellTab.room selected',
+    () async {
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(room: 'r1', self: 'me', nodes: []),
+        ),
+      );
+      addTearDown(roomController.dispose);
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.noNetwork(),
+      );
+      addTearDown(workspace.dispose);
+      final alerts = InAppAlertController();
+      addTearDown(alerts.dispose);
+      final coordinator = ShellNavigationCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        alertController: alerts,
+        isActive: () => true,
+        isTerminalOpen: () => false,
+        popToRoot: () {},
+        popToTerminalRoute: () {},
+        openTerminal:
+            (
+              _, {
+              initialTabId,
+              expectBlocked = false,
+              previewSnippet,
+              previewTimestamp,
+              previewAlertState,
+            }) async {},
+        onTerminalTargetPrepared: () {},
+      );
+      addTearDown(coordinator.dispose);
+
+      expect(coordinator.inboxVisible, isFalse);
+      expect(coordinator.visibleTabs, const [ShellTab.room, ShellTab.web]);
+      expect(coordinator.selectedTab, ShellTab.room);
+      expect(coordinator.terminalBackDestinationLabel(), 'Room');
+    },
+  );
+
+  test(
     '3-tab navigation manages typed ShellTab state, browser hub focus, notifies once on navigateToRoom, and returns naturally on terminal close',
     () async {
-      final h = await createCoordinator(nodes: const []);
+      final h = await createCoordinator(nodes: const [], inboxVisible: true);
       final c = h.coordinator;
 
       expect(c.inboxVisible, isTrue);
-      expect(c.visibleTabs, const [ShellTab.inbox, ShellTab.room, ShellTab.web]);
+      expect(c.visibleTabs, const [
+        ShellTab.inbox,
+        ShellTab.room,
+        ShellTab.web,
+      ]);
       expect(c.selectedTab, ShellTab.inbox);
       expect(c.terminalBackDestinationLabel(), 'Inbox');
       c.handleTerminalClosed();
@@ -238,7 +290,7 @@ void main() {
   test(
     'setInboxVisible switches inbox -> room, preserves web, and re-enables inbox without changing current tab',
     () async {
-      final h = await createCoordinator(nodes: const []);
+      final h = await createCoordinator(nodes: const [], inboxVisible: true);
       final c = h.coordinator;
 
       expect(c.selectedTab, ShellTab.inbox);
@@ -261,7 +313,11 @@ void main() {
       // Turning back on keeps Room selected and re-enables selecting Inbox.
       c.setInboxVisible(true);
       expect(c.inboxVisible, isTrue);
-      expect(c.visibleTabs, const [ShellTab.inbox, ShellTab.room, ShellTab.web]);
+      expect(c.visibleTabs, const [
+        ShellTab.inbox,
+        ShellTab.room,
+        ShellTab.web,
+      ]);
       expect(c.selectedTab, ShellTab.room);
       expect(notifications, 2);
 
@@ -287,6 +343,7 @@ void main() {
       final openedTargets = <(String, String)>[];
       final openedNodes = <RoomNode>[];
       final h = await createCoordinator(
+        inboxVisible: true,
         nodes: const [
           RoomNode(name: 'mac', status: NodeStatus.offline),
           RoomNode(
@@ -301,16 +358,17 @@ void main() {
             ],
           ),
         ],
-        openTerminal: (
-          node, {
-          String? initialTabId,
-          bool expectBlocked = false,
-          String? previewSnippet,
-          String? previewTimestamp,
-          AgentState? previewAlertState,
-        }) async {
-          openedNodes.add(node);
-        },
+        openTerminal:
+            (
+              node, {
+              String? initialTabId,
+              bool expectBlocked = false,
+              String? previewSnippet,
+              String? previewTimestamp,
+              AgentState? previewAlertState,
+            }) async {
+              openedNodes.add(node);
+            },
         onAgentTargetOpened: (node, tab) => openedTargets.add((node, tab)),
         onTargetUnavailable: unavailable.add,
       );
@@ -360,11 +418,7 @@ void main() {
           ),
         ),
         FakeRoomClient(
-          info: const RoomInfo(
-            room: 'r1',
-            self: 'me',
-            nodes: [cachedSleeping],
-          ),
+          info: const RoomInfo(room: 'r1', self: 'me', nodes: [cachedSleeping]),
         )..gate = roomGate,
       );
       addTearDown(roomController.dispose);
@@ -390,18 +444,22 @@ void main() {
         isTerminalOpen: () => terminalOpen,
         popToRoot: () {},
         popToTerminalRoute: () {},
-        openTerminal: (
-          node, {
-          String? initialTabId,
-          bool expectBlocked = false,
-          String? previewSnippet,
-          String? previewTimestamp,
-          AgentState? previewAlertState,
-        }) async {
-          terminalOpen = true;
-          openedNodes.add(node.name);
-          coordinator.prepareTerminalSession(node, initialTabId: initialTabId);
-        },
+        openTerminal:
+            (
+              node, {
+              String? initialTabId,
+              bool expectBlocked = false,
+              String? previewSnippet,
+              String? previewTimestamp,
+              AgentState? previewAlertState,
+            }) async {
+              terminalOpen = true;
+              openedNodes.add(node.name);
+              coordinator.prepareTerminalSession(
+                node,
+                initialTabId: initialTabId,
+              );
+            },
         onTerminalTargetPrepared: () {},
         onTargetUnavailable: unavailable.add,
       );

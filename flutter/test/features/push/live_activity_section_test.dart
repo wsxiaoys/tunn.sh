@@ -48,9 +48,7 @@ void main() {
         ),
       );
       final pushService = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-        ),
+        status: const PushStatus(status: PushAuthorizationStatus.authorized),
       );
       final relayCmds = <String>[];
       final relayClient = NativePushRelayClient(
@@ -103,7 +101,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('1 blocked  1 done  2 working'), findsOneWidget);
-      expect(find.text('Input needed, tap for Inbox'), findsOneWidget);
+      expect(find.text('Input needed, tap to open'), findsOneWidget);
       expect(find.text('Blocked'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('live-activity-privacy-box')),
@@ -114,18 +112,37 @@ void main() {
         find.byKey(const ValueKey('live-activity-open-settings')),
         findsNothing,
       );
+      expect(find.text('Syncing aggregate room counts'), findsOneWidget);
+      expect(find.text('Off by default · Opt-in only'), findsNothing);
 
       final toggle = find.byKey(const ValueKey('live-activity-toggle'));
+      expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+      expect(relayCmds, [
+        'push live --enabled=true --platform ios --env prod --armed=false',
+      ]);
+
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+
+      expect(controller.isEnabled, isFalse);
       expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+      expect(
+        find.text('Off · Toggle on to sync aggregate room counts'),
+        findsOneWidget,
+      );
+      expect(find.text('Off by default · Opt-in only'), findsNothing);
+      expect(relayCmds.last, 'push live --enabled=false');
 
       await tester.tap(toggle);
       await tester.pumpAndSettle();
 
       expect(controller.isEnabled, isTrue);
       expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
-      expect(relayCmds, [
+      expect(find.text('Syncing aggregate room counts'), findsOneWidget);
+      expect(
+        relayCmds.last,
         'push live --enabled=true --platform ios --env prod --armed=false',
-      ]);
+      );
     });
 
     testWidgets('renders inside showThemeSheet via extraSection and toggles', (
@@ -143,9 +160,7 @@ void main() {
       );
       final themeController = ThemeController(InMemoryThemePreferences());
       final pushService = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-        ),
+        status: const PushStatus(status: PushAuthorizationStatus.authorized),
       );
       final relayCmds = <String>[];
       final relayClient = NativePushRelayClient(
@@ -222,16 +237,17 @@ void main() {
         find.byKey(const ValueKey('live-activity-preview-card')),
         findsOneWidget,
       );
-      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
-
-      await tester.tap(toggle);
-      await tester.pumpAndSettle();
-
-      expect(controller.isEnabled, isTrue);
       expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
       expect(relayCmds, [
         'push live --enabled=true --platform ios --env prod --armed=false',
       ]);
+
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+
+      expect(controller.isEnabled, isFalse);
+      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+      expect(relayCmds.last, 'push live --enabled=false');
     });
 
     testWidgets('shows Android copy and Open System Settings when denied', (

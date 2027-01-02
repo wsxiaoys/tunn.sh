@@ -99,7 +99,7 @@ public struct TunnLiveActivityDisplay: Equatable, Sendable {
       return TunnLiveActivityDisplay(
         urgency: .error,
         headline: headline,
-        subtitle: "Attention required, tap for Inbox",
+        subtitle: "Attention required, tap to open",
         pillLabel: "Error",
         compactText: "\(error)×",
         minimalText: "!"
@@ -110,7 +110,7 @@ public struct TunnLiveActivityDisplay: Equatable, Sendable {
       return TunnLiveActivityDisplay(
         urgency: .blocked,
         headline: headline,
-        subtitle: "Input needed, tap for Inbox",
+        subtitle: "Input needed, tap to open",
         pillLabel: "Blocked",
         compactText: "\(blocked)",
         minimalText: "\(blocked)"
@@ -120,7 +120,7 @@ public struct TunnLiveActivityDisplay: Equatable, Sendable {
     return TunnLiveActivityDisplay(
       urgency: .working,
       headline: headline,
-      subtitle: "Agents running, tap for Inbox",
+      subtitle: "Agents running, tap to open",
       pillLabel: nil,
       compactText: "\(working)",
       minimalText: "\(working)"

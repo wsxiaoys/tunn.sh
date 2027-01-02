@@ -1,4 +1,5 @@
-/// Persists the user's opt-in preference for Live Activity / Live Status.
+/// Persists the user's preference for Live Activity / Live Status (enabled by
+/// default unless explicitly disabled).
 abstract interface class LiveActivityPreferences {
   Future<bool> readEnabled();
 

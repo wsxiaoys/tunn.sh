@@ -6,8 +6,7 @@ import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 
 /// Embeddable Live Activity (iOS) / Live Status Notification (Android) settings
-/// section for the Appearance sheet, with an Option A preview card and opt-in
-/// toggle.
+/// section for the Appearance sheet, with an Option A preview card and toggle.
 class LiveActivitySection extends StatelessWidget {
   const LiveActivitySection({required this.controller, super.key});
 
@@ -77,7 +76,7 @@ class LiveActivitySection extends StatelessWidget {
                 subtitle: Text(
                   controller.isEnabled
                       ? 'Syncing aggregate room counts'
-                      : 'Off by default · Opt-in only',
+                      : 'Off · Toggle on to sync aggregate room counts',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),
@@ -134,7 +133,7 @@ class LiveActivitySection extends StatelessWidget {
 
 /// Embedded preview of the Option A — Minimalist Numeric Pulse card, pinned to
 /// `AppPalette.tunn` dark and light tokens so the user sees the exact Lock
-/// Screen / notification aesthetic before opting in.
+/// Screen / notification aesthetic.
 class LiveActivityOptionAPreviewCard extends StatelessWidget {
   const LiveActivityOptionAPreviewCard({super.key});
 
@@ -189,7 +188,7 @@ class LiveActivityOptionAPreviewCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  'Input needed, tap for Inbox',
+                  'Input needed, tap to open',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(color: subtitleText, fontSize: 12),

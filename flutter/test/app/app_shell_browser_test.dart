@@ -12,7 +12,10 @@ import 'package:tunn_app/features/browser/presentation/browser_workspace_control
 import 'package:tunn_app/features/browser/presentation/web_hub_page.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/room_web_hub_view.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/presentation/inbox_page.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
+import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -59,9 +62,11 @@ void main() {
     BrowserWorkspaceController? browserWorkspace,
     TerminalWorkspaceController? workspaceController,
     FakeSftpRepository? sftpRepository,
+    ThemeController? themeController,
   }) => buildAppShell(
     roomController: controller,
     workspaceController: workspaceController,
+    themeController: themeController,
     sftpRepository: sftpRepository,
     browserStorage: browserStorage,
     browserWorkspace: browserWorkspace,
@@ -99,10 +104,8 @@ void main() {
   }
 
   /// The tab-count badge in the Browser's bottom bar.
-  Finder tabBadge(String count) => find.descendant(
-    of: find.byTooltip('Tabs'),
-    matching: find.text(count),
-  );
+  Finder tabBadge(String count) =>
+      find.descendant(of: find.byTooltip('Tabs'), matching: find.text(count));
 
   Future<void> sendLifecycle(WidgetTester tester, String state) async {
     await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
@@ -388,8 +391,14 @@ void main() {
       expect(tuiBrowser.onExitToHub, isNull);
       expect(find.byTooltip('Tabs'), findsNothing);
       expect(find.byKey(const ValueKey('browser-home-button')), findsNothing);
-      expect(find.byKey(const ValueKey('browser-new-tab-button')), findsNothing);
-      expect(find.byKey(const ValueKey('browser-float-button')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('browser-new-tab-button')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('browser-float-button')),
+        findsOneWidget,
+      );
       expect(
         find.byKey(const ValueKey('browser-toolbar-comment-button')),
         findsOneWidget,
@@ -530,7 +539,7 @@ void main() {
 
         await tester.pumpWidget(shell(controller));
         await settle(tester);
-        expect(find.byType(InboxPage), findsOneWidget);
+        expect(find.byType(RoomPage), findsOneWidget);
 
         // 1. Open Browser from Web Hub: Web toolbar has + New tab & Tabs, no Home button.
         await openBrowser(tester, address: 'workstation-a.tunn:3000');
@@ -546,7 +555,10 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('browser-new-tab-button')));
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
-        expect(find.byKey(const ValueKey('browser-start-page')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('browser-start-page')),
+          findsOneWidget,
+        );
         expect(tabBadge('2'), findsOneWidget);
 
         await tester.binding.handlePopRoute();
@@ -567,7 +579,10 @@ void main() {
         await settle(tester);
         await tester.tap(find.byKey(const ValueKey('browser-new-tab-button')));
         await settle(tester);
-        expect(find.byKey(const ValueKey('browser-start-page')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('browser-start-page')),
+          findsOneWidget,
+        );
 
         await tester.tap(find.byKey(const ValueKey('address-display')));
         await settle(tester);
@@ -671,8 +686,21 @@ void main() {
       'WebHubPage address input unfocuses when switching to Inbox or Room tab',
       (tester) async {
         final controller = await readyController();
+        final themeController = ThemeController(
+          InMemoryThemePreferences(
+            const ThemePreferences(
+              themeMode: ThemeMode.system,
+              palette: AppPalette.tunn,
+              showInboxTab: true,
+            ),
+          ),
+        );
+        addTearDown(themeController.dispose);
+        await themeController.load();
 
-        await tester.pumpWidget(shell(controller));
+        await tester.pumpWidget(
+          shell(controller, themeController: themeController),
+        );
         await settle(tester);
         await openWebSection(tester);
 
@@ -838,9 +866,7 @@ void main() {
         final firstTab = browserWs.newTab(
           url: 'http://workstation-a.tunn:3000',
         );
-        final secondTab = browserWs.newTab(
-          url: 'http://build-node.tunn:8080',
-        );
+        final secondTab = browserWs.newTab(url: 'http://build-node.tunn:8080');
         browserWs.switchTab(firstTab.id);
 
         await tester.pumpWidget(
@@ -957,9 +983,7 @@ void main() {
           terminalWs.dispose();
         });
 
-        final persistentTab = browserWs.newTab(
-          url: 'http://laptop.tunn:3000',
-        );
+        final persistentTab = browserWs.newTab(url: 'http://laptop.tunn:3000');
 
         await tester.pumpWidget(
           shell(
@@ -1025,7 +1049,10 @@ void main() {
 
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(TerminalPage), findsOneWidget);
-        expect(browserWs.rootTabState.floatingTabById(floatedTab.id), isNotNull);
+        expect(
+          browserWs.rootTabState.floatingTabById(floatedTab.id),
+          isNotNull,
+        );
         expect(browserWs.tabById(floatedTab.id), isNull);
         expect(browserWs.activeTab?.id, persistentTab.id);
 

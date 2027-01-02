@@ -265,7 +265,7 @@ void main() {
   );
 
   testWidgets(
-    'appearance sheet renders Show Inbox tab toggle ON by default and updates ThemeController',
+    'appearance sheet renders Show Inbox tab toggle OFF by default and updates ThemeController',
     (tester) async {
       final controller = ThemeController(InMemoryThemePreferences());
       await controller.load();
@@ -323,18 +323,18 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(tester.widget<SwitchListTile>(toggleFinder).value, isTrue);
+      expect(tester.widget<SwitchListTile>(toggleFinder).value, isFalse);
+      expect(controller.showInboxTab, isFalse);
+
+      await tester.tap(toggleFinder);
+      await tester.pumpAndSettle();
       expect(controller.showInboxTab, isTrue);
+      expect(tester.widget<SwitchListTile>(toggleFinder).value, isTrue);
 
       await tester.tap(toggleFinder);
       await tester.pumpAndSettle();
       expect(controller.showInboxTab, isFalse);
       expect(tester.widget<SwitchListTile>(toggleFinder).value, isFalse);
-
-      await tester.tap(toggleFinder);
-      await tester.pumpAndSettle();
-      expect(controller.showInboxTab, isTrue);
-      expect(tester.widget<SwitchListTile>(toggleFinder).value, isTrue);
     },
   );
 }

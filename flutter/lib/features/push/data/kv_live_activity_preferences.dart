@@ -1,7 +1,7 @@
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/push/domain/live_activity_preferences.dart';
 
-/// Persisted preference key for the opt-in Live Activity / Live Status feature.
+/// Persisted preference key for the Live Activity / Live Status feature.
 const String liveActivityEnabledKvKey = 'live_activity_enabled';
 
 /// [LiveActivityPreferences] backed by a [KvStore].
@@ -12,15 +12,12 @@ class KvLiveActivityPreferences implements LiveActivityPreferences {
 
   @override
   Future<bool> readEnabled() async {
-    return await _kvStore.read(liveActivityEnabledKvKey) == 'true';
+    return await _kvStore.read(liveActivityEnabledKvKey) != 'false';
   }
 
   @override
   Future<void> writeEnabled(bool enabled) {
-    return _kvStore.write(
-      liveActivityEnabledKvKey,
-      enabled ? 'true' : 'false',
-    );
+    return _kvStore.write(liveActivityEnabledKvKey, enabled ? 'true' : 'false');
   }
 
   @override

@@ -194,7 +194,7 @@ void main() {
     );
 
     test(
-      'showInboxTab defaults true, persists via setShowInboxTab, and does not notify appThemeListenable',
+      'showInboxTab defaults false, persists via setShowInboxTab, and does not notify appThemeListenable',
       () async {
         final repo = InMemoryThemePreferences(
           const ThemePreferences(
@@ -205,7 +205,7 @@ void main() {
         final controller = ThemeController(repo);
         addTearDown(controller.dispose);
 
-        expect(controller.showInboxTab, isTrue);
+        expect(controller.showInboxTab, isFalse);
 
         var appThemeNotifications = 0;
         var allNotifications = 0;
@@ -214,16 +214,16 @@ void main() {
         );
         controller.addListener(() => allNotifications += 1);
 
-        // No-op when already true.
-        await controller.setShowInboxTab(true);
+        // No-op when already false.
+        await controller.setShowInboxTab(false);
         expect(allNotifications, 0);
         expect(appThemeNotifications, 0);
 
-        await controller.setShowInboxTab(false);
-        expect(controller.showInboxTab, isFalse);
+        await controller.setShowInboxTab(true);
+        expect(controller.showInboxTab, isTrue);
         expect(allNotifications, 1);
         expect(appThemeNotifications, 0);
-        expect((await repo.load()).showInboxTab, isFalse);
+        expect((await repo.load()).showInboxTab, isTrue);
 
         // Reload into a fresh controller hydrates showInboxTab without firing
         // appThemeListenable when palette/themeMode match defaults.
@@ -234,14 +234,14 @@ void main() {
           () => reloadedAppThemeNotifications += 1,
         );
         await reloaded.load();
-        expect(reloaded.showInboxTab, isFalse);
+        expect(reloaded.showInboxTab, isTrue);
         expect(reloadedAppThemeNotifications, 0);
 
-        await controller.setShowInboxTab(true);
-        expect(controller.showInboxTab, isTrue);
+        await controller.setShowInboxTab(false);
+        expect(controller.showInboxTab, isFalse);
         expect(allNotifications, 2);
         expect(appThemeNotifications, 0);
-        expect((await repo.load()).showInboxTab, isTrue);
+        expect((await repo.load()).showInboxTab, isFalse);
       },
     );
 
