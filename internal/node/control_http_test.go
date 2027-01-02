@@ -908,3 +908,75 @@ func TestDeleteTabRetargetsTuiosAttachSession(t *testing.T) {
 		t.Fatal("expected tuios attachSwitch retarget to be queued by DELETE /v1/muxer/tabs/{id}")
 	}
 }
+
+func TestDirectStreamLocalGitControlRoutes(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	srv := newInnerServer(hostKey(t), "")
+	srv.stateDir = stateDir
+	k := signer(t)
+	srv.setKeys([]string{
+		proto.FormatAuthorizedKey(strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k.PublicKey()))), proto.PeerIdentity{
+			Device: "phone-1",
+		}),
+	})
+
+	cl, err := dial(t, srv, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo := initTestRepo(t)
+	writeTestFile(t, filepath.Join(repo, "README.md"), "# hello\n")
+	writeTestFile(t, filepath.Join(repo, "main.go"), "package main\n\nconst N = 1\n")
+	runGitTest(t, repo, "add", ".")
+	runGitTest(t, repo, "commit", "-m", "initial")
+	writeTestFile(t, filepath.Join(repo, "main.go"), "package main\n\nconst N = 2\n")
+
+	httpCl := newStreamLocalHTTPClient(cl, "daemon.sock")
+
+	// 1. GET /v1/git/status over direct-streamlocal("daemon.sock")
+	sresp, err := httpCl.Get("http://daemon/v1/git/status?cwd=" + url.QueryEscape(repo))
+	if err != nil {
+		t.Fatalf("GET /v1/git/status: %v", err)
+	}
+	var status GitStatusResponse
+	decErr := json.NewDecoder(sresp.Body).Decode(&status)
+	sresp.Body.Close()
+	if sresp.StatusCode != http.StatusOK || decErr != nil {
+		t.Fatalf("GET /v1/git/status = (%d, err=%v)", sresp.StatusCode, decErr)
+	}
+	if !status.IsRepo || !status.GitAvailable || status.Branch == nil || status.Branch.Name != "main" || len(status.Changes) != 1 || status.Changes[0].Path != "main.go" {
+		t.Fatalf("status = %+v", status)
+	}
+
+	// 2. GET /v1/git/diff over direct-streamlocal("daemon.sock")
+	dresp, err := httpCl.Get("http://daemon/v1/git/diff?repo=" + url.QueryEscape(repo) + "&path=main.go&staged=0")
+	if err != nil {
+		t.Fatalf("GET /v1/git/diff: %v", err)
+	}
+	var diff GitDiffResponse
+	decErr = json.NewDecoder(dresp.Body).Decode(&diff)
+	dresp.Body.Close()
+	if dresp.StatusCode != http.StatusOK || decErr != nil {
+		t.Fatalf("GET /v1/git/diff = (%d, err=%v)", dresp.StatusCode, decErr)
+	}
+	if diff.Truncated || !strings.Contains(diff.Diff, "+const N = 2") {
+		t.Fatalf("diff = %+v", diff)
+	}
+
+	// 3. GET /v1/git/docs over direct-streamlocal("daemon.sock")
+	docsResp, err := httpCl.Get("http://daemon/v1/git/docs?cwd=" + url.QueryEscape(repo))
+	if err != nil {
+		t.Fatalf("GET /v1/git/docs: %v", err)
+	}
+	var docs GitDocsResponse
+	decErr = json.NewDecoder(docsResp.Body).Decode(&docs)
+	docsResp.Body.Close()
+	if docsResp.StatusCode != http.StatusOK || decErr != nil {
+		t.Fatalf("GET /v1/git/docs = (%d, err=%v)", docsResp.StatusCode, decErr)
+	}
+	if docs.Partial || len(docs.Docs) != 1 || docs.Docs[0].Name != "README.md" {
+		t.Fatalf("docs = %+v", docs)
+	}
+}
