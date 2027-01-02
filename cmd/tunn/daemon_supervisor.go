@@ -159,6 +159,10 @@ type daemonSupervisor struct {
 	exposeOpMu sync.Mutex
 	exposeSup  *exposeSupervisor
 
+	// Extension supervisor & pre-0.1 auto-updater (unified mode).
+	extSup     *extSupervisor
+	extUpdater *extAutoUpdater
+
 	// Built-in SignalMux state.
 	sigOpMu     sync.Mutex
 	sigMu       sync.Mutex
@@ -342,6 +346,18 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			Start:     d.deps.ExposeStart,
 			Netmon:    d.deps.ExposeNetmon,
 		})
+	}
+	if cfg.Mode == daemonModeUnified {
+		d.extSup = newExtSupervisor(ctx, extSupervisorConfig{
+			SockPath:       d.sockPath,
+			GOOS:           d.goos,
+			Ring:           d.ring,
+			FileOut:        fileOut,
+			Start:          d.deps.ExtStart,
+			InitialBackoff: d.deps.ExtInitialBackoff,
+			StopGrace:      d.deps.ExtStopGrace,
+		})
+		d.extUpdater = newExtAutoUpdater(ctx, d.extSup, d.isNodeRunning, d.deps.ExtHTTPClient, d.deps.ExtQuietCheck, d.nodeLog)
 	}
 
 	d.pingRT = &upRuntime{
@@ -664,6 +680,14 @@ func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC boo
 		_ = d.extHost.Close()
 	}
 
+	// Stop and Wait() all supervised extension children cleanly right after
+	// extHost.Close() (and well before ExecSelf on self-upgrade) so there are
+	// zero Unix zombies, zero dual extension instances racing on POST /v1/ext,
+	// and zero Windows locked-binary ReplaceFile failures.
+	if d.extSup != nil {
+		d.extSup.Close()
+	}
+
 	// Drain HTTP listeners first so in-flight handlers (e.g. POST /v1/web)
 	// complete cleanly before Device teardown / PAC restore, while shutdownCh
 	// already unblocks long-lived SSE/ping/exit handlers.
@@ -845,6 +869,10 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool, nodeCtx context.
 		cfg.OnUpgradeReady = func(bin string) error {
 			return d.requestUpgrade(nodeCtx, bin, upgradeCfg)
 		}
+		if d.extUpdater != nil {
+			cfg.OnWelcome = d.extUpdater.OnWelcome
+			cfg.OnSessionIdle = d.extUpdater.NotifyIdle
+		}
 	}
 	cfg.OnDirectListener = func(l *listener.Listener) {
 		d.sigGrace.attach(l)
@@ -901,6 +929,11 @@ func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 	d.nodeCancel = nodeCancel
 	d.nodeDone = nodeDone
 	d.nodeMu.Unlock()
+
+	if d.extSup != nil {
+		p, _ := prefs.Load(env.DataDir())
+		d.extSup.Sync(p.Node.Ext)
+	}
 
 	go func() {
 		defer close(nodeDone)
@@ -978,6 +1011,12 @@ func (d *daemonSupervisor) stopNodeLocked() {
 		case <-time.After(timeout):
 			fmt.Fprintf(d.nodeLog, "node shutdown timed out after %s; proceeding\n", timeout)
 		}
+	}
+	if d.extUpdater != nil {
+		d.extUpdater.NotifyIdle()
+	}
+	if d.extSup != nil {
+		d.extSup.StopAll()
 	}
 	d.syncSignalMux()
 }
@@ -1464,6 +1503,9 @@ func (d *daemonSupervisor) buildUnixMux() *http.ServeMux {
 		mux.HandleFunc("/v1/ext", d.extHost.HandleRegister)
 		mux.HandleFunc("/ext/", d.extHost.ServeExt)
 	}
+	mux.HandleFunc("/v1/ext/{name}/start", d.rejectInForeground(d.handleExtStart))
+	mux.HandleFunc("/v1/ext/{name}/stop", d.rejectInForeground(d.handleExtStop))
+	mux.HandleFunc("/v1/ext/{name}/restart", d.rejectInForeground(d.handleExtRestart))
 	if d.uplink != nil {
 		mux.HandleFunc("/v1/presence/{key}", d.uplink.HandlePresence)
 		mux.HandleFunc("/v1/push", d.uplink.HandlePush)
@@ -2049,4 +2091,77 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 		Removed:          removed,
 		subsystemSummary: d.subsystemSummary(),
 	})
+}
+
+func (d *daemonSupervisor) handleExtStart(w http.ResponseWriter, r *http.Request) {
+	if !requireUnixPost(w, r, "extension lifecycle") {
+		return
+	}
+	if d.extSup == nil {
+		writeJSONError(w, http.StatusConflict, "extension supervisor is unavailable")
+		return
+	}
+	name := r.PathValue("name")
+	if !ext.ValidName(name) {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid extension name %q", name))
+		return
+	}
+	if !d.isNodeRunning() {
+		writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": false})
+		return
+	}
+	if err := d.extSup.Start(name); err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, errDaemonShuttingDown) {
+			code = http.StatusServiceUnavailable
+		}
+		writeJSONError(w, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": true})
+}
+
+func (d *daemonSupervisor) handleExtStop(w http.ResponseWriter, r *http.Request) {
+	if !requireUnixPost(w, r, "extension lifecycle") {
+		return
+	}
+	if d.extSup == nil {
+		writeJSONError(w, http.StatusConflict, "extension supervisor is unavailable")
+		return
+	}
+	name := r.PathValue("name")
+	if !ext.ValidName(name) {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid extension name %q", name))
+		return
+	}
+	d.extSup.Stop(name)
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": false})
+}
+
+func (d *daemonSupervisor) handleExtRestart(w http.ResponseWriter, r *http.Request) {
+	if !requireUnixPost(w, r, "extension lifecycle") {
+		return
+	}
+	if d.extSup == nil {
+		writeJSONError(w, http.StatusConflict, "extension supervisor is unavailable")
+		return
+	}
+	name := r.PathValue("name")
+	if !ext.ValidName(name) {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid extension name %q", name))
+		return
+	}
+	if !d.isNodeRunning() {
+		writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": false})
+		return
+	}
+	if err := d.extSup.Restart(name); err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, errDaemonShuttingDown) {
+			code = http.StatusServiceUnavailable
+		}
+		writeJSONError(w, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": true})
 }

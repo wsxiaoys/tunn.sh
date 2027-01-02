@@ -267,7 +267,8 @@ type innerServer struct {
 
 	// busyCheck optionally reports external host activity (e.g. unified daemon
 	// Device Exit/proxy traffic) that should defer self-upgrade.
-	busyCheck func() bool
+	busyCheck     func() bool
+	onSessionIdle func()
 
 	// ctx is the daemon lifecycle context, set in Run (nil in bare unit tests).
 	ctx context.Context

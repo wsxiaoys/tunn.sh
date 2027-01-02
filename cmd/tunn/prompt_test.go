@@ -668,3 +668,38 @@ func TestSetupModelGitHubStarItem(t *testing.T) {
 		t.Fatal("github star should be unchecked after space")
 	}
 }
+
+func TestSetupModelOfferAppExtOptInAndPrecheck(t *testing.T) {
+	t.Parallel()
+
+	// Default prefs: tunn-app extension is present when OfferAppExt=true and UNCHECKED by default.
+	m := newSetupModel(prefs.Default(), false, setupContext{OfferAppExt: true})
+	if len(m.items) != 4 {
+		t.Fatalf("items len = %d, want 4", len(m.items))
+	}
+	if m.items[3].key != "ext_app" || m.items[3].checked {
+		t.Fatalf("ext_app item = %+v, want unchecked by default", m.items[3])
+	}
+	if got := m.prefs(); got.Node.Ext != nil {
+		t.Fatalf("unmodified default prefs Node.Ext = %+v, want nil", got.Node.Ext)
+	}
+
+	// Toggling ext_app on sets prefs.Node.Ext["app"].Enabled = true.
+	m, _ = pressSetup(t, m, "down", "down", "down", "space", "enter")
+	if got := m.prefs(); !got.Node.Ext["app"].Enabled {
+		t.Fatalf("after checking ext_app, Node.Ext = %+v, want app enabled", got.Node.Ext)
+	}
+
+	// Pre-existing prefs.Node.Ext["app"].Enabled == true pre-checks the item.
+	saved := prefs.Default()
+	saved.Node.Ext = map[string]prefs.ExtPrefs{"app": {Enabled: true}}
+	m2 := newSetupModel(saved, false, setupContext{OfferAppExt: true})
+	if !m2.items[3].checked {
+		t.Fatalf("ext_app should be pre-checked when saved prefs has app enabled")
+	}
+	// Unchecking it clears Node.Ext["app"].
+	m2, _ = pressSetup(t, m2, "down", "down", "down", "space", "enter")
+	if got := m2.prefs(); got.Node.Ext["app"].Enabled {
+		t.Fatalf("after unchecking ext_app, Node.Ext = %+v, want app disabled", got.Node.Ext)
+	}
+}

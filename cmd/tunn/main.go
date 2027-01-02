@@ -98,6 +98,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runDown(args[1:], stderr)
 	case "expose":
 		return runExpose(args[1:], stdout, stderr)
+	case "ext":
+		return runExt(args[1:], stdout, stderr)
+	case "upgrade":
+		return runUpgrade(args[1:], stdout, stderr)
 	case "_daemon", "daemon":
 		return runDaemon(args[1:], stderr)
 	case "_ssh443":
@@ -121,7 +125,7 @@ const (
 	usageInstall    = "tunn install [--relay <host[:port]>]"
 	usageDial       = "tunn dial [--relay <host[:port]>] <target> [port]"
 	usageStatus     = "tunn status [--json]"
-	usageLogs       = "tunn logs [-f] [-n N] [--node|--device|--expose]"
+	usageLogs       = "tunn logs [-f] [-n N] [--node|--device|--expose|--ext <name>]"
 	usageDisconnect = "tunn disconnect"
 	usageNetcheck   = "tunn netcheck [--relay <host[:port]>] [--json]"
 	usagePing       = "tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>"
@@ -143,6 +147,7 @@ func usageTo(w io.Writer) {
 		usageConnect, usageInstall, usageDial, usageStatus, usageLogs,
 		usageDisconnect, usageNetcheck, usagePing, usageUp, usageDown,
 		usageExpose, usageExposeList, usageExposeRm,
+		usageExt, usageUpgrade,
 		usageVersion,
 	} {
 		fmt.Fprintln(w, "  "+line)

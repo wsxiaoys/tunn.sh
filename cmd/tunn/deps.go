@@ -33,26 +33,31 @@ func upExitPort(port int) int { return port + 1 }
 // upRuntime. Nil/zero fields fall back to appDeps (and production defaults)
 // via resolve().
 type daemonDeps struct {
-	RunNode          func(ctx context.Context, cfg node.Config) error
-	RunSignal        func(ctx context.Context, cfg cli.SignalProxyConfig) error
-	NewProxyHandler  func(cfg webproxy.Config, next http.Handler) (*webproxy.Handler, error)
-	NewExitServer    func(cfg exit.MixedConfig) (*exit.MixedServer, error)
-	ExitListenAddr   func(port int) string
-	ExitDial         func(relay string, logw io.Writer) exit.DialFunc
-	NodeDialer       func(relay string, logw io.Writer, onBypassIP func(netip.Addr)) exitdial.NodeDialer
-	FetchRoomInfo    func(ctx context.Context, relay string) (roomInfo, error)
-	LocalNodeName    func() string
-	ApplyPAC         func(pacURL, statePath string) (sysproxy.ApplyResult, error)
-	RestorePAC       func(statePath string) ([]string, []string, error)
-	LoadPACState     func(statePath string) (sysproxy.State, bool, error)
-	PingRun          func(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error)
-	ExposeStart      exposeStarter
-	ExposeNetmon     func(ctx context.Context) (<-chan netmon.Change, func())
-	NodeStopTimeout  time.Duration
-	RefreshInstall   func(cfg node.Config, spec usersvc.Spec)
-	UninstallService func(cfg node.Config) ([]string, error)
-	ExecSelf         func(argv0 string, argv []string, envv []string) error
-	ReapChildren     func(timeout time.Duration)
+	RunNode           func(ctx context.Context, cfg node.Config) error
+	RunSignal         func(ctx context.Context, cfg cli.SignalProxyConfig) error
+	NewProxyHandler   func(cfg webproxy.Config, next http.Handler) (*webproxy.Handler, error)
+	NewExitServer     func(cfg exit.MixedConfig) (*exit.MixedServer, error)
+	ExitListenAddr    func(port int) string
+	ExitDial          func(relay string, logw io.Writer) exit.DialFunc
+	NodeDialer        func(relay string, logw io.Writer, onBypassIP func(netip.Addr)) exitdial.NodeDialer
+	FetchRoomInfo     func(ctx context.Context, relay string) (roomInfo, error)
+	LocalNodeName     func() string
+	ApplyPAC          func(pacURL, statePath string) (sysproxy.ApplyResult, error)
+	RestorePAC        func(statePath string) ([]string, []string, error)
+	LoadPACState      func(statePath string) (sysproxy.State, bool, error)
+	PingRun           func(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error)
+	ExposeStart       exposeStarter
+	ExposeNetmon      func(ctx context.Context) (<-chan netmon.Change, func())
+	ExtStart          extProcessStarter
+	ExtStopGrace      time.Duration
+	ExtInitialBackoff time.Duration
+	ExtHTTPClient     *http.Client
+	ExtQuietCheck     time.Duration
+	NodeStopTimeout   time.Duration
+	RefreshInstall    func(cfg node.Config, spec usersvc.Spec)
+	UninstallService  func(cfg node.Config) ([]string, error)
+	ExecSelf          func(argv0 string, argv []string, envv []string) error
+	ReapChildren      func(timeout time.Duration)
 }
 
 func (d daemonDeps) resolve() daemonDeps {
@@ -149,6 +154,21 @@ func (d daemonDeps) resolve() daemonDeps {
 	}
 	if d.ExposeNetmon == nil {
 		d.ExposeNetmon = def.ExposeNetmon
+	}
+	if d.ExtStart == nil {
+		d.ExtStart = def.ExtStart
+	}
+	if d.ExtStopGrace <= 0 {
+		d.ExtStopGrace = def.ExtStopGrace
+	}
+	if d.ExtInitialBackoff <= 0 {
+		d.ExtInitialBackoff = def.ExtInitialBackoff
+	}
+	if d.ExtHTTPClient == nil {
+		d.ExtHTTPClient = def.ExtHTTPClient
+	}
+	if d.ExtQuietCheck <= 0 {
+		d.ExtQuietCheck = def.ExtQuietCheck
 	}
 	if d.NodeStopTimeout <= 0 {
 		if def.NodeStopTimeout > 0 {
@@ -247,6 +267,15 @@ type cliDeps struct {
 	ExposeForegroundStart     exposeStarter
 	ExposeForegroundSignalCtx func() (context.Context, context.CancelFunc)
 	FetchRoomExposes          func(ctx context.Context, relay string) ([]exposeRoomRoute, error)
+
+	SyncRelay               func(ctx context.Context, relay, platform string) (relaySyncInfo, error)
+	OpenRelayDownloadStream func(ctx context.Context, relay, cmd string) (io.ReadCloser, error)
+	ExtHTTPClient           *http.Client
+	ExtPreflight            func(ctx context.Context, path string) error
+	ExtSupportsSetup        func(ctx context.Context, binPath string) bool
+	RunExtSetupInteractive  func(ctx context.Context, binPath string, envv []string) error
+	RunExtSetupShell        func(ctx context.Context, binPath, shellVal string, envv []string, stderr io.Writer) (extSetupShellResult, error)
+	IsInteractiveTTY        func() bool
 
 	Daemon     daemonDeps
 	ExitSigner exitSignerDeps

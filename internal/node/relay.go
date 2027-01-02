@@ -426,6 +426,13 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	} else if isUpgradeLeft(cfg, w.Build) {
 		fmt.Fprintf(cfg.Log, "tunn.sh: server advertises (%s…), the build this node just left; keeping the current build\n", sumPrefix(w.Build))
 	}
+	if !cfg.Foreground && cfg.OnWelcome != nil {
+		cfg.OnWelcome(WelcomeInfo{
+			DownloadURL: w.DownloadURL,
+			SSHFallback: fallback,
+			IsIdle:      srv.idle,
+		})
+	}
 
 	for {
 		st, err := sess.AcceptStream()
