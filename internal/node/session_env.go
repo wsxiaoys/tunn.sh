@@ -5,45 +5,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
-
-	"tunn.sh/internal/muxer"
 )
-
-// initialTabEnvName is the SSH "env" request variable a client may send before
-// starting a shell to attach directly to a specific muxer tab/unit without a
-// follow-up control-channel selectTab round-trip. It is consumed by the session
-// and never exported to child shells.
-const initialTabEnvName = "TUNN_INITIAL_TAB"
-
-// keepSizeEnvName is the SSH "env" request variable a client may send before
-// starting a shell to attach in non-fit (keep-size) mode so the remote muxer's
-// terminal geometry is preserved without resizing. Consumed by the session and
-// never exported to child shells.
-const keepSizeEnvName = "TUNN_KEEP_SIZE"
-
-func parseKeepSize(v string) (bool, bool) {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true":
-		return true, true
-	case "0", "false", "":
-		return false, true
-	default:
-		return false, false
-	}
-}
-
-func validInitialTab(v string) (string, bool) {
-	v = strings.TrimSpace(v)
-	if len(v) == 0 || len(v) > 256 {
-		return "", false
-	}
-	for i := 0; i < len(v); i++ {
-		if v[i] < 0x20 || v[i] == 0x7f {
-			return "", false
-		}
-	}
-	return v, true
-}
 
 // allowedEnv mirrors sshd's usual AcceptEnv: locale and terminal hints only.
 func allowedEnv(name string) bool {
@@ -123,7 +85,7 @@ func buildEnv(extra []string, p *ptyRequest, agentSock string, conn addrConn) []
 		// (as with OpenSSH). SSH_CLIENT/SSH_CONNECTION are likewise
 		// re-derived below: a daemon started from an SSH shell must never
 		// leak its own parent's endpoints into a child session.
-		if matchKey == "SSH_TTY" || matchKey == "SSH_CLIENT" || matchKey == "SSH_CONNECTION" || muxer.NestingEnv(matchKey) {
+		if matchKey == "SSH_TTY" || matchKey == "SSH_CLIENT" || matchKey == "SSH_CONNECTION" || matchKey == "TERM" || strings.HasPrefix(matchKey, "TUNN_") {
 			continue
 		}
 		// ssh -A: the forwarded socket must be the only SSH_AUTH_SOCK the

@@ -122,7 +122,9 @@ body {
 .switch,
 .topo-node-hit,
 .topo-node-link,
-.chip-toggle {
+.chip-toggle,
+.ext-open-link,
+.log-source-btn {
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -328,7 +330,8 @@ pre,
 .seg-btn:focus-visible,
 .switch:focus-visible,
 .select-input:focus-visible,
-.text-input:focus-visible {
+.text-input:focus-visible,
+.log-source-btn:focus-visible {
   outline: 2px solid var(--kb-signal);
   outline-offset: 2px;
 }
@@ -487,7 +490,8 @@ pre,
   align-items: stretch;
 }
 
-.device-right-col {
+.device-right-col,
+.node-left-col {
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -1115,10 +1119,116 @@ pre,
   flex-wrap: wrap;
 }
 
+/* ── Node Extensions ── */
+
+.ext-empty {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  color: var(--kb-ink-muted);
+  background: var(--kb-surface-muted);
+  border: 1px solid var(--kb-border-subtle);
+}
+
+.ext-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--kb-border-subtle);
+}
+
+.ext-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--kb-border-subtle);
+  background: var(--kb-surface);
+  flex-wrap: wrap;
+}
+
+.ext-row:last-child {
+  border-bottom: 0;
+}
+
+.ext-name {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--kb-ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-row-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ext-open-link {
+  margin-left: auto;
+  text-decoration: none;
+  flex-shrink: 0;
+}
+
 /* ── Logs ── */
 
 .logs-head {
   align-items: center;
+}
+
+.log-source-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  background: var(--kb-surface-muted);
+  border: 1px solid var(--kb-border-subtle);
+}
+
+.log-source-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.log-source-btn {
+  appearance: none;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--kb-border-subtle);
+  background: var(--kb-surface);
+  color: var(--kb-ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    border-color 120ms ease;
+}
+
+.log-source-btn:hover {
+  color: var(--kb-ink);
+  border-color: var(--kb-border);
+}
+
+.log-source-btn[aria-pressed="true"] {
+  background: var(--kb-ink);
+  color: var(--kb-surface);
+  border-color: var(--kb-ink);
+}
+
+.log-source-btn[data-offline="true"] {
+  border-style: dashed;
 }
 
 .logs-head .actions {

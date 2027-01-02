@@ -61,11 +61,7 @@ func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
 		return err
 	}
 	trackChild(cmd)
-	var attachIn io.WriteCloser
-	if !readInput {
-		attachIn = stdin
-	}
-	s.recordCmd(cmd, nil, attachIn)
+	s.recordCmd(cmd, nil)
 	if readInput {
 		go func() {
 			_, _ = io.Copy(stdin, s.ch)
@@ -76,9 +72,6 @@ func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
 	untrackChild(cmd)
 	s.mu.Lock()
 	s.cmd = nil
-	if !readInput && s.attachIn == stdin {
-		s.attachIn = nil
-	}
 	s.mu.Unlock()
 	if !readInput {
 		_ = stdin.Close()
@@ -91,11 +84,7 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, readInput bool) error {
 	if err != nil {
 		return err
 	}
-	var attachIn io.WriteCloser
-	if !readInput {
-		attachIn = ptmx
-	}
-	s.recordCmd(cmd, ptmx, attachIn)
+	s.recordCmd(cmd, ptmx)
 	if readInput {
 		go func() { _, _ = io.Copy(ptmx, s.ch) }()
 	}
@@ -119,9 +108,6 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, readInput bool) error {
 	s.mu.Lock()
 	s.ptmx = nil
 	s.cmd = nil
-	if !readInput && s.attachIn == ptmx {
-		s.attachIn = nil
-	}
 	s.mu.Unlock()
 	_ = ptmx.Close()
 	s.ptmxMu.Unlock()
@@ -202,35 +188,14 @@ func (s *session) signal(name string) {
 // could not signal the group — the group is signalled here instead. A command
 // must not outlive the caller that started it; the next hangup would never
 // come, because the caller is already gone.
-func (s *session) recordCmd(cmd *exec.Cmd, ptmx *os.File, attachIn io.WriteCloser) {
+func (s *session) recordCmd(cmd *exec.Cmd, ptmx *os.File) {
 	s.mu.Lock()
 	s.cmd, s.ptmx = cmd, ptmx
-	if attachIn != nil {
-		s.attachIn = attachIn
-	}
 	pending := s.hangingUp
-	if s.attachRetarget != nil && len(s.attachSwitch) > 0 {
-		// A retarget landed while this attach child was still launching; end it
-		// so runAttach restarts on the queued (newly focused) command.
-		pending = true
-	}
-	sig := s.childEndSignalLocked()
 	s.mu.Unlock()
 	if pending && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, sig)
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
 	}
-}
-
-// childEndSignalLocked returns the signal that ends this session's child. A
-// plain shell dies on SIGHUP (the terminal-hangup signal), so it keeps that
-// behaviour; a session whose child is a pipe-a-TUI attach client that installs
-// its own SIGHUP handler (tuios attach) is ended with SIGTERM instead, so a
-// caller hangup never leaks an orphan attach process. Caller must hold s.mu.
-func (s *session) childEndSignalLocked() syscall.Signal {
-	if s.attachRetarget != nil {
-		return syscall.SIGTERM
-	}
-	return syscall.SIGHUP
 }
 
 func (s *session) prepareChildHangupLocked() func() {
@@ -238,24 +203,8 @@ func (s *session) prepareChildHangupLocked() func() {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	sig := s.childEndSignalLocked()
 	pid := cmd.Process.Pid
 	return func() {
-		_ = syscall.Kill(-pid, sig)
-	}
-}
-
-func (s *session) prepareChildTerminateLocked() func() {
-	cmd := s.cmd
-	if cmd == nil || cmd.Process == nil {
-		return nil
-	}
-	pid := cmd.Process.Pid
-	return func() {
-		// Hang up the running attach child (its process group). A pipe-a-TUI
-		// attach client may install a SIGHUP handler and survive a terminal
-		// hangup (tuios attach does), so end it with SIGTERM to guarantee the
-		// retarget actually restarts it.
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		_ = syscall.Kill(-pid, syscall.SIGHUP)
 	}
 }

@@ -34,11 +34,13 @@
               "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
             },
             "since": "2026-12-06T09:30:00Z",
-            "blob": {
-              "ct": "dGVzdC1jaXBoZXJ0ZXh0",
-              "sig": "dGVzdC1zaWduYXR1cmU=",
-              "keys": {
-                "SHA256:Z0AReG1azeB9NlpmfJRnotTPyLgtcHd7F1I/AiXjOns": "dGVzdC1zZWFsZWQtZGVr"
+            "presence": {
+              "agents": {
+                "ct": "dGVzdC1jaXBoZXJ0ZXh0",
+                "sig": "dGVzdC1zaWduYXR1cmU=",
+                "keys": {
+                  "SHA256:Z0AReG1azeB9NlpmfJRnotTPyLgtcHd7F1I/AiXjOns": "dGVzdC1zZWFsZWQtZGVr"
+                }
               }
             }
           }
@@ -86,10 +88,12 @@
             "nat": "symmetric",
             "shell": "zellij attach -c tunn",
             "region": "fra",
-            "blob": {
-              "ct": "dGVzdC1jaXBoZXJ0ZXh0",
-              "sig": "dGVzdC1zaWduYXR1cmU=",
-              "keys": {}
+            "presence": {
+              "agents": {
+                "ct": "dGVzdC1jaXBoZXJ0ZXh0",
+                "sig": "dGVzdC1zaWduYXR1cmU=",
+                "keys": {}
+              }
             }
           }
         ]

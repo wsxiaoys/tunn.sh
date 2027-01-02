@@ -26,11 +26,11 @@ const (
 	DefaultLiveStartCooldown = 8 * time.Hour
 )
 
-// RoomCountsFunc returns the aggregated opt-in desensitized agent counts across
+// RoomCountersFunc returns the aggregated opt-in desensitized agent counts across
 // all online member nodes of roomID (using int fields so rooms with 8+ nodes
 // never wrap uint8), along with whether at least one online node has reported
 // a non-nil Counts snapshot.
-type RoomCountsFunc func(roomID string) (counts LiveSummary, reported bool)
+type RoomCountersFunc func(roomID string) (counters map[string]int, reported bool)
 
 // LiveOptions configures a LiveCoordinator. Zero values use defaults.
 type LiveOptions struct {
@@ -121,7 +121,7 @@ type LiveCoordinator struct {
 	batch         store.PushBatchReader
 	claimer       store.LiveStartClaimer
 	sender        *Sender
-	counts        RoomCountsFunc
+	counts        RoomCountersFunc
 	debounce      time.Duration
 	endLinger     time.Duration
 	startCooldown time.Duration
@@ -141,7 +141,7 @@ type LiveCoordinator struct {
 // countsFn. If st, sender, or countsFn is nil, or st does not implement
 // store.PushRegistry, it returns nil so callers can treat a nil
 // *LiveCoordinator as disabled.
-func NewLiveCoordinator(st store.Store, sender *Sender, countsFn RoomCountsFunc, opts LiveOptions) *LiveCoordinator {
+func NewLiveCoordinator(st store.Store, sender *Sender, countsFn RoomCountersFunc, opts LiveOptions) *LiveCoordinator {
 	if st == nil || sender == nil || countsFn == nil {
 		return nil
 	}
@@ -422,8 +422,8 @@ func (c *LiveCoordinator) finishLinger(roomID, fp, expectedToken string, gen uin
 		return
 	}
 
-	rawCounts, _ := c.counts(roomID)
-	if rawCounts.Working+rawCounts.Blocked+rawCounts.Error > 0 {
+	rawCounters, _ := c.counts(roomID)
+	if rawCounters["working"]+rawCounters["blocked"]+rawCounters["error"] > 0 {
 		st.lingering = false
 		st.updateToken = ""
 		st.lingerGen = 0
@@ -578,12 +578,12 @@ func (c *LiveCoordinator) flush(roomID string) {
 		return
 	}
 
-	rawCounts, reportedCounts := c.counts(roomID)
+	rawCounters, reportedCounts := c.counts(roomID)
 	agg := liveCounts{
-		working: rawCounts.Working,
-		blocked: rawCounts.Blocked,
-		error:   rawCounts.Error,
-		done:    rawCounts.Done,
+		working: rawCounters["working"],
+		blocked: rawCounters["blocked"],
+		error:   rawCounters["error"],
+		done:    rawCounters["done"],
 	}
 
 	var (

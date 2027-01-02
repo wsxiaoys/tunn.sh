@@ -116,11 +116,11 @@ func (s *stubProvider) call(ctx context.Context, ep Endpoint) error {
 	return err
 }
 
-func (s *stubProvider) Push(ctx context.Context, ep Endpoint, _ *proto.AlertEnvelope) error {
+func (s *stubProvider) Push(ctx context.Context, ep Endpoint, _ *proto.PushEnvelope) error {
 	return s.call(ctx, ep)
 }
 
-func (s *stubProvider) Dismiss(ctx context.Context, ep Endpoint, _ *proto.AlertDismiss) error {
+func (s *stubProvider) Dismiss(ctx context.Context, ep Endpoint, _ *proto.PushDismiss) error {
 	return s.call(ctx, ep)
 }
 
@@ -169,11 +169,11 @@ func TestSenderPruneCAS(t *testing.T) {
 
 					var ok bool
 					if op == "alert" {
-						ok = sender.Enqueue(ep, &proto.AlertEnvelope{
+						ok = sender.Enqueue(ep, &proto.PushEnvelope{
 							ID: "id-1", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"},
 						})
 					} else {
-						ok = sender.EnqueueDismiss(ep, &proto.AlertDismiss{ID: "id-1", Sig: "sig"})
+						ok = sender.EnqueueDismiss(ep, &proto.PushDismiss{ID: "id-1", Sig: "sig"})
 					}
 					if !ok {
 						sender.Close()
@@ -335,8 +335,8 @@ func TestSenderRateLimitAndBucketIsolation(t *testing.T) {
 
 	fp := "SHA256:app-fp"
 	ep := Endpoint{FP: fp, Platform: "ios", Env: "prod", Token: "tok-1", Room: "r", Node: "n"}
-	env := &proto.AlertEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
-	dismiss := &proto.AlertDismiss{ID: "id", Sig: "sig"}
+	env := &proto.PushEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	dismiss := &proto.PushDismiss{ID: "id", Sig: "sig"}
 
 	// 1. Alert burst (5): first 5 succeed, next 3 drop immediately.
 	for i := range DefaultTokenBurst {
@@ -370,7 +370,7 @@ func TestSenderRateLimitAndBucketIsolation(t *testing.T) {
 		t.Fatal("dismiss over burst unexpectedly accepted")
 	}
 	// Invalid dismiss returns false without consuming or panicking.
-	if sender.EnqueueDismiss(ep, nil) || sender.EnqueueDismiss(ep, &proto.AlertDismiss{ID: "x"}) {
+	if sender.EnqueueDismiss(ep, nil) || sender.EnqueueDismiss(ep, &proto.PushDismiss{ID: "x"}) {
 		t.Fatal("invalid dismiss unexpectedly enqueued")
 	}
 
@@ -440,7 +440,7 @@ func TestSenderBoundedQueueBackpressure(t *testing.T) {
 	}()
 
 	fp := "SHA256:app"
-	env := &proto.AlertEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	env := &proto.PushEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
 	ep := Endpoint{FP: fp, Platform: "ios", Env: "prod", Token: "tok-1", Room: "r", Node: "n"}
 
 	if !sender.Enqueue(ep, env) {

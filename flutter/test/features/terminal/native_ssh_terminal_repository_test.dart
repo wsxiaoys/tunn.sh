@@ -65,7 +65,7 @@ void main() {
             final targetPort = portsByNativeId[dartPort]!;
             final path = req['path']! as String;
             scheduleMicrotask(() {
-              if (path == '/v1/muxer/tabs') {
+              if (path == '/ext/app/v1/muxer/tabs') {
                 targetPort.sendPort.send(
                   encodeHttpReply(200, {
                     'muxer': 'hc',
@@ -84,9 +84,12 @@ void main() {
                 targetPort.sendPort.send(
                   encodeHttpReply(200, {
                     'stats': {'cpu': 12, 'mem': 34, 'disk': 56},
+                    'extensions': {
+                      'app': {'transport': 'yamux'},
+                    },
                   }),
                 );
-              } else if (path.startsWith('/v1/git/status')) {
+              } else if (path.startsWith('/ext/app/v1/git/status')) {
                 targetPort.sendPort.send(
                   encodeHttpReply(200, {
                     'is_repo': true,

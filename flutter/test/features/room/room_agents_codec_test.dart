@@ -55,7 +55,7 @@ void main() {
   final keys = (firstValid['keys']! as Map<String, Object?>).map(
     (k, v) => MapEntry(k, v! as String),
   );
-  final sampleBlob = RoomAgentsBlob(ct: ct, sig: sig, keys: keys);
+  final sampleBlob = PresenceBlob(ct: ct, sig: sig, keys: keys);
 
   group('golden identity & host key helpers', () {
     test(
@@ -132,82 +132,85 @@ void main() {
   });
 
   group('CryptoRoomAgentsDecoder FFI wiring', () {
-    test('forwards arguments to TunnDialBackend and decodes full agent list', () {
-      final backend = FakeTunnDialBackend.named(
-        openRoomAgentsBlobReply: jsonEncode({
-          'ok': true,
-          'agents': [
-            {
-              'tab': 't-1',
-              'title': 'Antigravity',
-              'app': 'antigravity',
-              'workspace': '/home/dev/app',
-              'workspace_label': 'app',
-              'cwd': '~/Projects/app',
-              'cwd_label': 'app',
-              'state': 'blocked',
-              'kind': 'permission',
-              'msg': 'Allow command?',
-              'prev_msg': true,
-              'progress': 45,
-              'since': '2026-12-06T08:01:00Z',
-            },
-            {
-              'tab': 't-2',
-              'state': 'done',
-              'msg': '',
-              'prev_msg': true,
-              'progress': 100,
-            },
-          ],
-        }),
-      );
-      final decoder = CryptoRoomAgentsDecoder(backend: backend);
+    test(
+      'forwards arguments to TunnDialBackend and decodes full agent list',
+      () {
+        final backend = FakeTunnDialBackend.named(
+          openRoomAgentsBlobReply: jsonEncode({
+            'ok': true,
+            'agents': [
+              {
+                'tab': 't-1',
+                'title': 'Antigravity',
+                'app': 'antigravity',
+                'workspace': '/home/dev/app',
+                'workspace_label': 'app',
+                'cwd': '~/Projects/app',
+                'cwd_label': 'app',
+                'state': 'blocked',
+                'kind': 'permission',
+                'msg': 'Allow command?',
+                'prev_msg': true,
+                'progress': 45,
+                'since': '2026-12-06T08:01:00Z',
+              },
+              {
+                'tab': 't-2',
+                'state': 'done',
+                'msg': '',
+                'prev_msg': true,
+                'progress': 100,
+              },
+            ],
+          }),
+        );
+        final decoder = CryptoRoomAgentsDecoder(backend: backend);
 
-      final agents = decoder.tryOpenRoomAgentsBlob(
-        blob: sampleBlob,
-        roomId: roomId,
-        hostKey: hostKeyLine,
-        recipientSeed: recipientSeed,
-      );
+        final agents = decoder.tryOpenPresenceBlob(
+          blob: sampleBlob,
+          roomId: roomId,
+          hostKey: hostKeyLine,
+          recipientSeed: recipientSeed,
+        );
 
-      expect(backend.openRoomAgentsBlobCalls, hasLength(1));
-      final call = backend.openRoomAgentsBlobCalls.single;
-      expect(jsonDecode(call['blobJson']!), {
-        'ct': ct,
-        'sig': sig,
-        'keys': keys,
-      });
-      expect(call['roomId'], roomId);
-      expect(call['hostKey'], hostKeyLine);
-      expect(call['recipientSeedB64'], base64Encode(recipientSeed));
+        expect(backend.openRoomAgentsBlobCalls, hasLength(1));
+        final call = backend.openRoomAgentsBlobCalls.single;
+        expect(jsonDecode(call['blobJson']!), {
+          'ct': ct,
+          'sig': sig,
+          'keys': keys,
+        });
+        expect(call['roomId'], roomId);
+        expect(call['hostKey'], hostKeyLine);
+        expect(call['recipientSeedB64'], base64Encode(recipientSeed));
 
-      expect(agents, isNotNull);
-      expect(agents, hasLength(2));
-      final a1 = agents![0];
-      expect(a1.tab, 't-1');
-      expect(a1.title, 'Antigravity');
-      expect(a1.app, 'antigravity');
-      expect(a1.workspace, '/home/dev/app');
-      expect(a1.workspaceLabel, 'app');
-      expect(a1.cwd, '~/Projects/app');
-      expect(a1.cwdLabel, 'app');
-      expect(a1.state, AgentState.blocked);
-      expect(a1.kind, AgentBlockedKind.permission);
-      expect(a1.status.msg, 'Allow command?');
-      expect(a1.status.prevMsg, isTrue);
-      expect(a1.status.progress, 45);
-      expect(a1.since, '2026-12-06T08:01:00Z');
-      expect(a1.status.since, '2026-12-06T08:01:00Z');
+        expect(agents, isNotNull);
+        expect(agents, hasLength(2));
+        final a1 = agents![0];
+        expect(a1.tab, 't-1');
+        expect(a1.title, 'Antigravity');
+        expect(a1.app, 'antigravity');
+        expect(a1.workspace, '/home/dev/app');
+        expect(a1.workspaceLabel, 'app');
+        expect(a1.cwd, '~/Projects/app');
+        expect(a1.cwdLabel, 'app');
+        expect(a1.state, AgentState.blocked);
+        expect(a1.kind, AgentBlockedKind.permission);
+        expect(a1.status.msg, 'Allow command?');
+        expect(a1.status.prevMsg, isTrue);
+        expect(a1.status.progress, 45);
+        expect(a1.since, '2026-12-06T08:01:00Z');
+        expect(a1.status.since, '2026-12-06T08:01:00Z');
 
-      // Empty msg forces prevMsg to false even if native reply set it.
-      final a2 = agents[1];
-      expect(a2.tab, 't-2');
-      expect(a2.state, AgentState.done);
-      expect(a2.status.msg, isEmpty);
-      expect(a2.status.prevMsg, isFalse);
-      expect(a2.status.progress, 100);
-    });
+        // Empty msg forces prevMsg to false even if native reply set it.
+        final a2 = agents[1];
+        expect(a2.tab, 't-2');
+        expect(a2.state, AgentState.done);
+        expect(a2.status.msg, isEmpty);
+        expect(a2.status.prevMsg, isFalse);
+        expect(a2.status.progress, 100);
+      },
+    );
 
     test('distinguishes verified empty list from fail-closed null', () {
       final backend = FakeTunnDialBackend.named(
@@ -215,7 +218,7 @@ void main() {
       );
       final decoder = CryptoRoomAgentsDecoder(backend: backend);
 
-      final agents = decoder.tryOpenRoomAgentsBlob(
+      final agents = decoder.tryOpenPresenceBlob(
         blob: sampleBlob,
         roomId: roomId,
         hostKey: hostKeyLine,
@@ -231,7 +234,7 @@ void main() {
         CryptoRoomAgentsDecoder(backendProvider: () => null),
       ]) {
         expect(
-          decoder.tryOpenRoomAgentsBlob(
+          decoder.tryOpenPresenceBlob(
             blob: sampleBlob,
             roomId: roomId,
             hostKey: hostKeyLine,
@@ -249,7 +252,7 @@ void main() {
       final decoder = CryptoRoomAgentsDecoder(backend: backend);
 
       expect(
-        decoder.tryOpenRoomAgentsBlob(
+        decoder.tryOpenPresenceBlob(
           blob: sampleBlob,
           roomId: '',
           hostKey: hostKeyLine,
@@ -258,7 +261,7 @@ void main() {
         isNull,
       );
       expect(
-        decoder.tryOpenRoomAgentsBlob(
+        decoder.tryOpenPresenceBlob(
           blob: sampleBlob,
           roomId: roomId,
           hostKey: hostKeyLine,
@@ -267,8 +270,8 @@ void main() {
         isNull,
       );
       expect(
-        decoder.tryOpenRoomAgentsBlob(
-          blob: RoomAgentsBlob(ct: '', sig: sig, keys: keys),
+        decoder.tryOpenPresenceBlob(
+          blob: PresenceBlob(ct: '', sig: sig, keys: keys),
           roomId: roomId,
           hostKey: hostKeyLine,
           recipientSeed: recipientSeed,
@@ -276,8 +279,8 @@ void main() {
         isNull,
       );
       expect(
-        decoder.tryOpenRoomAgentsBlob(
-          blob: RoomAgentsBlob(ct: ct, sig: '', keys: keys),
+        decoder.tryOpenPresenceBlob(
+          blob: PresenceBlob(ct: ct, sig: '', keys: keys),
           roomId: roomId,
           hostKey: hostKeyLine,
           recipientSeed: recipientSeed,
@@ -285,8 +288,8 @@ void main() {
         isNull,
       );
       expect(
-        decoder.tryOpenRoomAgentsBlob(
-          blob: RoomAgentsBlob(ct: ct, sig: sig, keys: const {}),
+        decoder.tryOpenPresenceBlob(
+          blob: PresenceBlob(ct: ct, sig: sig, keys: const {}),
           roomId: roomId,
           hostKey: hostKeyLine,
           recipientSeed: recipientSeed,
@@ -294,8 +297,8 @@ void main() {
         isNull,
       );
       expect(
-        decoder.tryOpenRoomAgentsBlob(
-          blob: RoomAgentsBlob(
+        decoder.tryOpenPresenceBlob(
+          blob: PresenceBlob(
             ct: ct,
             sig: sig,
             keys: {...keys, 'SHA256:second': keys.values.single},
@@ -309,194 +312,202 @@ void main() {
       expect(backend.openRoomAgentsBlobCalls, isEmpty);
     });
 
-    test('fails closed to null on ok:false, malformed JSON, or backend throw', () {
-      for (final reply in [
-        '{"ok":false}',
-        '{"ok":false,"error":"bad sig"}',
-        '{"ok":true}',
-        '{"ok":true,"agents":null}',
-        '{"ok":true,"agents":"not-a-list"}',
-        'not json',
-        '[]',
-      ]) {
-        final backend = FakeTunnDialBackend(
+    test(
+      'fails closed to null on ok:false, malformed JSON, or backend throw',
+      () {
+        for (final reply in [
+          '{"ok":false}',
+          '{"ok":false,"error":"bad sig"}',
+          '{"ok":true}',
+          '{"ok":true,"agents":null}',
+          '{"ok":true,"agents":"not-a-list"}',
+          'not json',
+          '[]',
+        ]) {
+          final backend = FakeTunnDialBackend(
+            '{}',
+            openRoomAgentsBlobReply: reply,
+          );
+          final decoder = CryptoRoomAgentsDecoder(backend: backend);
+          expect(
+            decoder.tryOpenPresenceBlob(
+              blob: sampleBlob,
+              roomId: roomId,
+              hostKey: hostKeyLine,
+              recipientSeed: recipientSeed,
+            ),
+            isNull,
+            reason: reply,
+          );
+        }
+
+        final throwingBackend = FakeTunnDialBackend(
           '{}',
-          openRoomAgentsBlobReply: reply,
+          onOpenRoomAgentsBlob:
+              ({
+                required blobJson,
+                required roomId,
+                required hostKey,
+                required recipientSeedB64,
+              }) => throw StateError('ffi boom'),
         );
-        final decoder = CryptoRoomAgentsDecoder(backend: backend);
         expect(
-          decoder.tryOpenRoomAgentsBlob(
+          CryptoRoomAgentsDecoder(backend: throwingBackend).tryOpenPresenceBlob(
             blob: sampleBlob,
             roomId: roomId,
             hostKey: hostKeyLine,
             recipientSeed: recipientSeed,
           ),
           isNull,
-          reason: reply,
         );
-      }
+      },
+    );
 
-      final throwingBackend = FakeTunnDialBackend(
-        '{}',
-        onOpenRoomAgentsBlob:
-            ({
-              required blobJson,
-              required roomId,
-              required hostKey,
-              required recipientSeedB64,
-            }) => throw StateError('ffi boom'),
-      );
-      expect(
-        CryptoRoomAgentsDecoder(backend: throwingBackend).tryOpenRoomAgentsBlob(
+    test(
+      'RoomInfo.withDecodedAgents extracts seed and ignores legacy plaintext agents',
+      () {
+        final identity = _buildIdentityFromFixture(recipientIdentityMap);
+        final backend = FakeTunnDialBackend.named(
+          openRoomAgentsBlobReply: jsonEncode({
+            'ok': true,
+            'agents': [
+              {'tab': 'pane-1', 'title': 'fix bug', 'state': 'blocked'},
+            ],
+          }),
+        );
+        final decoder = CryptoRoomAgentsDecoder(backend: backend);
+
+        final info = RoomInfo.fromJson({
+          'room': roomId,
+          'self': 'me',
+          'nodes': [
+            {
+              'name': 'workstation-a',
+              'status': 'online',
+              'host_key': hostKeyLine,
+              'presence': {
+                'agents': {'ct': ct, 'sig': sig, 'keys': keys},
+              },
+            },
+            {
+              'name': 'legacy-node',
+              'status': 'online',
+              'host_key': hostKeyLine,
+              'agents': [
+                {'tab': 'p1', 'title': 'plaintext-spoof', 'state': 'working'},
+              ],
+            },
+          ],
+        });
+
+        final decoded = info.withDecodedAgents(identity, decoder: decoder);
+        final ws = decoded.nodes.firstWhere((n) => n.name == 'workstation-a');
+        expect(ws.hasVerifiedAgentsSnapshot, isTrue);
+        expect(ws.agents, hasLength(1));
+        expect(ws.agents.single.title, 'fix bug');
+
+        final legacy = decoded.nodes.firstWhere((n) => n.name == 'legacy-node');
+        expect(legacy.agentsPresence, isNull);
+        expect(legacy.hasVerifiedAgentsSnapshot, isFalse);
+        expect(legacy.agents, isEmpty);
+      },
+    );
+
+    test(
+      'parses multiline snippet preserving newlines, stripping controls, and enforcing bounds',
+      () {
+        final longCjk = List.filled(120, '中').join(); // 360 UTF-8 bytes > 300
+        final backend = FakeTunnDialBackend.named(
+          openRoomAgentsBlobReply: jsonEncode({
+            'ok': true,
+            'agents': [
+              {
+                'tab': 'p1',
+                'state': 'blocked',
+                'kind': 'permission',
+                'snippet':
+                    'drop0\r\n\r\n  line1\x00\x07  \n\tline2\x7f\nline3\u0085\nline4\nline5\n\n',
+              },
+              {'tab': 'p2', 'state': 'error', 'snippet': longCjk},
+              {'tab': 'p3', 'state': 'done', 'snippet': 'All tests passed'},
+              {'tab': 'p4', 'state': 'error', 'snippet': 12345},
+            ],
+          }),
+        );
+        final decoder = CryptoRoomAgentsDecoder(backend: backend);
+        final got = decoder.tryOpenPresenceBlob(
           blob: sampleBlob,
           roomId: roomId,
           hostKey: hostKeyLine,
           recipientSeed: recipientSeed,
-        ),
-        isNull,
-      );
-    });
-
-    test('RoomInfo.withDecodedAgents extracts seed and ignores legacy plaintext agents', () {
-      final identity = _buildIdentityFromFixture(recipientIdentityMap);
-      final backend = FakeTunnDialBackend.named(
-        openRoomAgentsBlobReply: jsonEncode({
-          'ok': true,
-          'agents': [
-            {'tab': 'pane-1', 'title': 'fix bug', 'state': 'blocked'},
-          ],
-        }),
-      );
-      final decoder = CryptoRoomAgentsDecoder(backend: backend);
-
-      final info = RoomInfo.fromJson({
-        'room': roomId,
-        'self': 'me',
-        'nodes': [
-          {
-            'name': 'workstation-a',
-            'status': 'online',
-            'host_key': hostKeyLine,
-            'blob': {'ct': ct, 'sig': sig, 'keys': keys},
-          },
-          {
-            'name': 'legacy-node',
-            'status': 'online',
-            'host_key': hostKeyLine,
-            'agents': [
-              {'tab': 'p1', 'title': 'plaintext-spoof', 'state': 'working'},
-            ],
-          },
-        ],
-      });
-
-      final decoded = info.withDecodedAgents(identity, decoder: decoder);
-      final ws = decoded.nodes.firstWhere((n) => n.name == 'workstation-a');
-      expect(ws.hasVerifiedAgentsSnapshot, isTrue);
-      expect(ws.agents, hasLength(1));
-      expect(ws.agents.single.title, 'fix bug');
-
-      final legacy = decoded.nodes.firstWhere((n) => n.name == 'legacy-node');
-      expect(legacy.agentsBlob, isNull);
-      expect(legacy.hasVerifiedAgentsSnapshot, isFalse);
-      expect(legacy.agents, isEmpty);
-    });
-
-    test('parses multiline snippet preserving newlines, stripping controls, and enforcing bounds', () {
-      final longCjk = List.filled(120, '中').join(); // 360 UTF-8 bytes > 300
-      final backend = FakeTunnDialBackend.named(
-        openRoomAgentsBlobReply: jsonEncode({
-          'ok': true,
-          'agents': [
-            {
-              'tab': 'p1',
-              'state': 'blocked',
-              'kind': 'permission',
-              'snippet':
-                  'drop0\r\n\r\n  line1\x00\x07  \n\tline2\x7f\nline3\u0085\nline4\nline5\n\n',
-            },
-            {
-              'tab': 'p2',
-              'state': 'error',
-              'snippet': longCjk,
-            },
-            {
-              'tab': 'p3',
-              'state': 'done',
-              'snippet': 'All tests passed',
-            },
-            {
-              'tab': 'p4',
-              'state': 'error',
-              'snippet': 12345,
-            },
-          ],
-        }),
-      );
-      final decoder = CryptoRoomAgentsDecoder(backend: backend);
-      final got = decoder.tryOpenRoomAgentsBlob(
-        blob: sampleBlob,
-        roomId: roomId,
-        hostKey: hostKeyLine,
-        recipientSeed: recipientSeed,
-      );
-      expect(got, isNotNull);
-      expect(got, hasLength(4));
-      expect(got![0].snippet, 'line1\nline2\nline3\nline4\nline5');
-      expect(utf8.encode(got[1].snippet).length, 300);
-      expect(got[1].snippet, List.filled(100, '中').join());
-      expect(got[2].snippet, isEmpty);
-      expect(got[3].snippet, isEmpty);
-    });
+        );
+        expect(got, isNotNull);
+        expect(got, hasLength(4));
+        expect(got![0].snippet, 'line1\nline2\nline3\nline4\nline5');
+        expect(utf8.encode(got[1].snippet).length, 300);
+        expect(got[1].snippet, List.filled(100, '中').join());
+        expect(got[2].snippet, isEmpty);
+        expect(got[3].snippet, isEmpty);
+      },
+    );
   });
 
   group('parseOpenSshEd25519Seed32', () {
-    test('extracts exact 32-byte seed from valid PEM and rejects malformed/encrypted/non-ed25519 PEMs', () {
-      final pub = parseEd25519HostKey(recipientIdentityMap['ssh_pub']! as String)!;
-      final pem = encodeOpenSshEd25519Pem(recipientSeed, pub, comment: 'dev@box');
-      expect(parseOpenSshEd25519Seed32(pem), recipientSeed);
+    test(
+      'extracts exact 32-byte seed from valid PEM and rejects malformed/encrypted/non-ed25519 PEMs',
+      () {
+        final pub = parseEd25519HostKey(
+          recipientIdentityMap['ssh_pub']! as String,
+        )!;
+        final pem = encodeOpenSshEd25519Pem(
+          recipientSeed,
+          pub,
+          comment: 'dev@box',
+        );
+        expect(parseOpenSshEd25519Seed32(pem), recipientSeed);
 
-      // Missing headers / invalid base64 / wrong magic
-      expect(parseOpenSshEd25519Seed32(''), isNull);
-      expect(parseOpenSshEd25519Seed32('not a pem'), isNull);
-      expect(
-        parseOpenSshEd25519Seed32(
-          '-----BEGIN OPENSSH PRIVATE KEY-----\n!!!not-b64!!!\n-----END OPENSSH PRIVATE KEY-----\n',
-        ),
-        isNull,
-      );
-      expect(
-        parseOpenSshEd25519Seed32(
-          '-----BEGIN OPENSSH PRIVATE KEY-----\n${base64Encode(utf8.encode('wrong-magic'))}\n-----END OPENSSH PRIVATE KEY-----\n',
-        ),
-        isNull,
-      );
+        // Missing headers / invalid base64 / wrong magic
+        expect(parseOpenSshEd25519Seed32(''), isNull);
+        expect(parseOpenSshEd25519Seed32('not a pem'), isNull);
+        expect(
+          parseOpenSshEd25519Seed32(
+            '-----BEGIN OPENSSH PRIVATE KEY-----\n!!!not-b64!!!\n-----END OPENSSH PRIVATE KEY-----\n',
+          ),
+          isNull,
+        );
+        expect(
+          parseOpenSshEd25519Seed32(
+            '-----BEGIN OPENSSH PRIVATE KEY-----\n${base64Encode(utf8.encode('wrong-magic'))}\n-----END OPENSSH PRIVATE KEY-----\n',
+          ),
+          isNull,
+        );
 
-      // Corrupt checkint / cipher / padding fails closed
-      final rawBody = base64Decode(
-        pem
-            .replaceAll('-----BEGIN OPENSSH PRIVATE KEY-----', '')
-            .replaceAll('-----END OPENSSH PRIVATE KEY-----', '')
-            .replaceAll(RegExp(r'\s+'), ''),
-      );
-      final badCipher = Uint8List.fromList(rawBody);
-      // Flip first byte of "none" cipher (offset 15 + 4 = 19)
-      badCipher[19] ^= 0x01;
-      expect(
-        parseOpenSshEd25519Seed32(
-          '-----BEGIN OPENSSH PRIVATE KEY-----\n${base64Encode(badCipher)}\n-----END OPENSSH PRIVATE KEY-----\n',
-        ),
-        isNull,
-      );
+        // Corrupt checkint / cipher / padding fails closed
+        final rawBody = base64Decode(
+          pem
+              .replaceAll('-----BEGIN OPENSSH PRIVATE KEY-----', '')
+              .replaceAll('-----END OPENSSH PRIVATE KEY-----', '')
+              .replaceAll(RegExp(r'\s+'), ''),
+        );
+        final badCipher = Uint8List.fromList(rawBody);
+        // Flip first byte of "none" cipher (offset 15 + 4 = 19)
+        badCipher[19] ^= 0x01;
+        expect(
+          parseOpenSshEd25519Seed32(
+            '-----BEGIN OPENSSH PRIVATE KEY-----\n${base64Encode(badCipher)}\n-----END OPENSSH PRIVATE KEY-----\n',
+          ),
+          isNull,
+        );
 
-      final badEnd = Uint8List.fromList(rawBody);
-      badEnd[badEnd.length - 1] ^= 0xFF;
-      expect(
-        parseOpenSshEd25519Seed32(
-          '-----BEGIN OPENSSH PRIVATE KEY-----\n${base64Encode(badEnd)}\n-----END OPENSSH PRIVATE KEY-----\n',
-        ),
-        isNull,
-      );
-    });
+        final badEnd = Uint8List.fromList(rawBody);
+        badEnd[badEnd.length - 1] ^= 0xFF;
+        expect(
+          parseOpenSshEd25519Seed32(
+            '-----BEGIN OPENSSH PRIVATE KEY-----\n${base64Encode(badEnd)}\n-----END OPENSSH PRIVATE KEY-----\n',
+          ),
+          isNull,
+        );
+      },
+    );
   });
 }

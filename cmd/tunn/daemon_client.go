@@ -106,6 +106,26 @@ func (c *daemonClient) post(ctx context.Context, path string, reqBody any, respO
 	return c.doJSON(ctx, http.MethodPost, path, reqBody, respOut, 15*time.Second)
 }
 
+// daemonHTTPError is returned by daemonClient.doJSON on non-2xx HTTP responses
+// so callers can inspect StatusCode (e.g. 409 Conflict from a foreground `-f`
+// daemon that does not supervise extensions).
+type daemonHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *daemonHTTPError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+func isDaemonConflict(err error) bool {
+	var he *daemonHTTPError
+	return errors.As(err, &he) && he.StatusCode == http.StatusConflict
+}
+
 func (c *daemonClient) doJSON(ctx context.Context, method, path string, reqBody, respOut any, timeout time.Duration) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
@@ -137,13 +157,19 @@ func (c *daemonClient) doJSON(ctx context.Context, method, path string, reqBody,
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(raw, &errObj) == nil && errObj.Error != "" {
-			return errors.New(errObj.Error)
+			return &daemonHTTPError{
+				StatusCode: resp.StatusCode,
+				Message:    errObj.Error,
+			}
 		}
 		msg := strings.TrimSpace(string(raw))
 		if msg == "" {
 			msg = resp.Status
 		}
-		return fmt.Errorf("%s: %s", path, msg)
+		return &daemonHTTPError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("%s: %s", path, msg),
+		}
 	}
 	if respOut != nil && len(raw) > 0 {
 		return json.Unmarshal(raw, respOut)
@@ -234,6 +260,18 @@ func (c *daemonClient) exposeRemove(ctx context.Context, req exposeRemoveReq) (e
 
 func (c *daemonClient) shutdown(ctx context.Context) error {
 	return c.post(ctx, "/v1/daemon/shutdown", nil, nil)
+}
+
+func (c *daemonClient) extStart(ctx context.Context, name string) error {
+	return c.post(ctx, "/v1/ext/"+url.PathEscape(name)+"/start", nil, nil)
+}
+
+func (c *daemonClient) extStop(ctx context.Context, name string) error {
+	return c.post(ctx, "/v1/ext/"+url.PathEscape(name)+"/stop", nil, nil)
+}
+
+func (c *daemonClient) extRestart(ctx context.Context, name string) error {
+	return c.post(ctx, "/v1/ext/"+url.PathEscape(name)+"/restart", nil, nil)
 }
 
 // shutdownAndWait asks the unified daemon to exit and waits, bounded by

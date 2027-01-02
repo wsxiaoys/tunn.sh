@@ -1006,7 +1006,7 @@ void main() {
     );
 
     test('open_room_agents_blob replies match CryptoRoomAgentsDecoder', () {
-      const blob = RoomAgentsBlob(
+      const blob = PresenceBlob(
         ct: 'dGVzdA==',
         sig: 'c2ln',
         keys: {'SHA256:test': 'a2V5'},
@@ -1024,7 +1024,7 @@ void main() {
             openRoomAgentsBlobReply: jsonEncode(wire),
           ),
         );
-        final agents = decoder.tryOpenRoomAgentsBlob(
+        final agents = decoder.tryOpenPresenceBlob(
           blob: blob,
           roomId: 'calm-otter-42',
           hostKey: 'ssh-ed25519 AAAA',

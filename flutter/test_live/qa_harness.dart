@@ -26,6 +26,8 @@ import 'package:vt/vt.dart';
 
 const qaAllScenarios = <String>[
   'attach',
+  'ext-app-git-and-stats',
+  'bare-node-and-ext-degradation',
   'new-tab',
   'switch-tab-replay',
   'close-active-tab',
@@ -468,6 +470,7 @@ class QaSessionHarness {
     required String scenario,
     String? nodeName,
     String? nodeHostKey,
+    bool expectMuxer = true,
     int maxAutoReconnectAttempts = 0,
     Duration statePollInterval = const Duration(milliseconds: 500),
     void Function(TerminalEvent event)? onEvent,
@@ -562,11 +565,13 @@ class QaSessionHarness {
         () =>
             session.status == TerminalConnectionStatus.failed ||
             (session.isConnected &&
-                session.muxer.isNotEmpty &&
-                session.tabs.isNotEmpty),
+                (expectMuxer
+                    ? (session.muxer.isNotEmpty && session.tabs.isNotEmpty)
+                    : session.hasLiveState)),
         timeout: const Duration(seconds: 20),
-        description:
-            '[$scenario] connected with live muxer state and initial tab',
+        description: expectMuxer
+            ? '[$scenario] connected with live muxer state and initial tab'
+            : '[$scenario] connected with live bare-node state',
       );
       if (session.status == TerminalConnectionStatus.failed) {
         log.dumpVt('0_${scenario}_connect_failed', session.terminal);
@@ -621,7 +626,8 @@ class QaSessionHarness {
       );
       await Future<void>.delayed(const Duration(milliseconds: 300));
 
-      final initialTabId = (session.activeTab ?? session.tabs.first).id;
+      final initialTabId =
+          (session.activeTab ?? session.tabs.firstOrNull)?.id ?? '';
       log.log(
         'step',
         '[$scenario] attached tab=$initialTabId muxer=${session.muxer} '

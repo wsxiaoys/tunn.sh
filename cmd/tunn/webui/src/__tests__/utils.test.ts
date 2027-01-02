@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   aggregateDialSessions,
   aggregateInboundSessions,
+  extensionOpenUrl,
   formatDirectLine,
   formatSince,
+  isSafeLoopbackHTTPURL,
   isSafeTunnHTTPURL,
   nodePanelUrl,
 } from "../utils";
@@ -190,5 +192,85 @@ describe("isSafeTunnHTTPURL", () => {
     expect(isSafeTunnHTTPURL("http://example.com/")).toBe(false);
     expect(isSafeTunnHTTPURL("javascript:alert(1)")).toBe(false);
     expect(isSafeTunnHTTPURL("")).toBe(false);
+  });
+});
+
+describe("isSafeLoopbackHTTPURL & extensionOpenUrl", () => {
+  it("accepts validated http://127.0.0.1:<port> and http://localhost:<port> URLs", () => {
+    expect(isSafeLoopbackHTTPURL("http://127.0.0.1:7318/")).toBe(
+      "http://127.0.0.1:7318/",
+    );
+    expect(isSafeLoopbackHTTPURL("http://127.0.0.1:7318/chat?a=1#top")).toBe(
+      "http://127.0.0.1:7318/chat?a=1#top",
+    );
+    expect(isSafeLoopbackHTTPURL("http://localhost:8090/ui")).toBe(
+      "http://localhost:8090/ui",
+    );
+    expect(isSafeLoopbackHTTPURL("HTTP://LOCALHOST:80/app")).toBe(
+      "http://localhost/app",
+    );
+    expect(isSafeLoopbackHTTPURL("http://127.0.0.1:65535")).toBe(
+      "http://127.0.0.1:65535/",
+    );
+  });
+
+  it("rejects unsafe schemes, non-loopback hosts, credentials, bad ports, and control chars", () => {
+    for (const bad of [
+      "",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "data:text/html,<h1>x</h1>",
+      "https://evil.com",
+      "https://127.0.0.1:7318/",
+      "https://localhost:7318/",
+      "http://evil.com:7318/",
+      "http://127.0.0.1.evil.com:7318/",
+      "http://localhost.evil.com:7318/",
+      "http://127.0.0.1:7318@evil.com/",
+      "http://user:pass@127.0.0.1:7318/",
+      "http://127.0.0.1/",
+      "http://localhost/",
+      "http://127.0.0.1:0/",
+      "http://127.0.0.1:080/",
+      "http://127.0.0.1:65536/",
+      "http://0x7f000001:7318/",
+      "http://[::1]:7318/",
+      "http://127.0.0.1:7318/\nfoo",
+      "http://127.0.0.1:7318/\r\nX-Test: 1",
+      "http://127.0.0.1:7318/\u0000",
+      "http://127.0.0.1:7318/\tbar",
+      "java\nscript:alert(1)",
+    ]) {
+      expect(isSafeLoopbackHTTPURL(bad), `expected reject: ${JSON.stringify(bad)}`).toBeNull();
+    }
+  });
+
+  it("resolves extensionOpenUrl from valid meta.port or meta.url and rejects invalid values", () => {
+    expect(extensionOpenUrl(undefined)).toBeNull();
+    expect(extensionOpenUrl(null)).toBeNull();
+    expect(extensionOpenUrl({})).toBeNull();
+    expect(extensionOpenUrl({ port: 1 })).toBe("http://127.0.0.1:1/");
+    expect(extensionOpenUrl({ port: 7318 })).toBe("http://127.0.0.1:7318/");
+    expect(extensionOpenUrl({ port: 65535 })).toBe("http://127.0.0.1:65535/");
+    expect(extensionOpenUrl({ port: 0 })).toBeNull();
+    expect(extensionOpenUrl({ port: -1 })).toBeNull();
+    expect(extensionOpenUrl({ port: 65536 })).toBeNull();
+    expect(extensionOpenUrl({ port: 7318.5 })).toBeNull();
+    expect(extensionOpenUrl({ port: Number.NaN })).toBeNull();
+    expect(extensionOpenUrl({ port: "7318" })).toBeNull();
+    expect(extensionOpenUrl({ url: "http://localhost:8080/ui" })).toBe(
+      "http://localhost:8080/ui",
+    );
+    expect(
+      extensionOpenUrl({ port: 7318, url: "http://127.0.0.1:7318/chat" }),
+    ).toBe("http://127.0.0.1:7318/chat");
+    expect(extensionOpenUrl({ port: 7318, url: "" })).toBe(
+      "http://127.0.0.1:7318/",
+    );
+    // Explicitly provided unsafe url must be rejected rather than falling back silently.
+    expect(
+      extensionOpenUrl({ port: 7318, url: "javascript:alert(1)" }),
+    ).toBeNull();
+    expect(extensionOpenUrl({ url: "https://evil.com" })).toBeNull();
   });
 });

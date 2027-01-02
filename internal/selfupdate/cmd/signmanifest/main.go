@@ -1,6 +1,6 @@
 // Command signmanifest signs, generates unsigned local/dev, and verifies
-// release manifest.json files for the five official Go tunn client binaries
-// using an OpenSSH private key (such as ssh-mldsa44-ed25519).
+// unified release manifest.json (v: 2, clients + extensions) files using an
+// OpenSSH private key (such as ssh-mldsa44-ed25519).
 package main
 
 import (
@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -41,11 +42,11 @@ func run(args []string, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 
 	var (
-		keyPath     = fs.String("key", "", "path to OpenSSH private key file used to sign manifest.json")
+		keyPath     = fs.String("key", "", "path to OpenSSH private key file used to sign manifest")
 		releaseTS   = fs.Int64("release-ts", 0, "positive Unix timestamp (seconds) stamped into the release (defaults to now with --unsigned)")
-		dir         = fs.String("dir", "", "directory containing the Go client release binaries")
+		dir         = fs.String("dir", "", "directory containing release client and extension binaries")
 		outPath     = fs.String("out", "", "output path for manifest.json")
-		unsigned    = fs.Bool("unsigned", false, "write an unsigned manifest.json for local/dev packaging (mutually exclusive with --key and --verify)")
+		unsigned    = fs.Bool("unsigned", false, "write an unsigned manifest for local/dev packaging (mutually exclusive with --key and --verify)")
 		verifyPath  = fs.String("verify", "", "path to an existing manifest.json to verify instead of signing")
 		pubKeysPath = fs.String("pubkeys", "", "optional path to authorized_keys file for --verify (defaults to selfupdate.DefaultReleasePubKeys)")
 	)
@@ -114,8 +115,37 @@ func hashReleaseClients(dir string, allowMissing bool) (map[string]string, error
 	return clients, nil
 }
 
-func writeManifestFile(outPath string, m selfupdate.Manifest) error {
-	raw, err := json.MarshalIndent(m, "", "  ")
+func hashReleaseExtensions(dir string) (map[string]map[string]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read dir: %w", err)
+	}
+	exts := make(map[string]map[string]string)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		extName, platform, ok := selfupdate.ParseExtArtifactFilename(e.Name())
+		if !ok {
+			continue
+		}
+		sum, err := selfupdate.FileSHA256(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("hash %s: %w", e.Name(), err)
+		}
+		if exts[extName] == nil {
+			exts[extName] = make(map[string]string)
+		}
+		exts[extName][platform] = sum
+	}
+	if len(exts) == 0 {
+		return nil, nil
+	}
+	return exts, nil
+}
+
+func writeJSONFile(outPath string, v any) error {
+	raw, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -161,15 +191,20 @@ func writeUnsignedManifest(releaseTS int64, dir, outPath string) error {
 	if err != nil {
 		return err
 	}
+	exts, err := hashReleaseExtensions(dir)
+	if err != nil {
+		return err
+	}
 	m := selfupdate.Manifest{
-		V:         selfupdate.ManifestVersion,
-		ReleaseTS: releaseTS,
-		Clients:   clients,
+		V:          selfupdate.ManifestVersion,
+		ReleaseTS:  releaseTS,
+		Clients:    clients,
+		Extensions: exts,
 	}
 	if _, err := selfupdate.CanonicalManifestPayload(m); err != nil {
 		return err
 	}
-	return writeManifestFile(outPath, m)
+	return writeJSONFile(outPath, m)
 }
 
 func signManifest(keyPath string, releaseTS int64, dir, outPath string) error {
@@ -199,16 +234,21 @@ func signManifest(keyPath string, releaseTS int64, dir, outPath string) error {
 	if err != nil {
 		return err
 	}
+	exts, err := hashReleaseExtensions(dir)
+	if err != nil {
+		return err
+	}
 
 	signed, err := selfupdate.SignManifest(selfupdate.Manifest{
-		V:         selfupdate.ManifestVersion,
-		ReleaseTS: releaseTS,
-		Clients:   clients,
+		V:          selfupdate.ManifestVersion,
+		ReleaseTS:  releaseTS,
+		Clients:    clients,
+		Extensions: exts,
 	}, signer)
 	if err != nil {
 		return err
 	}
-	return writeManifestFile(outPath, signed)
+	return writeJSONFile(outPath, signed)
 }
 
 func verifyManifest(verifyPath, dir, pubKeysPath string) error {
@@ -243,6 +283,45 @@ func verifyManifest(verifyPath, dir, pubKeysPath string) error {
 			}
 			if got != want {
 				return fmt.Errorf("sha256 mismatch for %s: disk=%s manifest=%s", rc.filename, got, want)
+			}
+		}
+	}
+	if dir != "" {
+		extNames := make([]string, 0, len(m.Extensions))
+		for name := range m.Extensions {
+			extNames = append(extNames, name)
+		}
+		slices.Sort(extNames)
+		for _, name := range extNames {
+			plats := m.Extensions[name]
+			platKeys := make([]string, 0, len(plats))
+			for p := range plats {
+				platKeys = append(platKeys, p)
+			}
+			slices.Sort(platKeys)
+			for _, p := range platKeys {
+				fn, ok := selfupdate.ExtArtifactFilename(name, p)
+				if !ok {
+					return fmt.Errorf("unsupported extension artifact %s %s", name, p)
+				}
+				got, err := selfupdate.FileSHA256(filepath.Join(dir, fn))
+				if err != nil {
+					return fmt.Errorf("hash %s: %w", fn, err)
+				}
+				if got != plats[p] {
+					return fmt.Errorf("sha256 mismatch for %s: disk=%s manifest=%s", fn, got, plats[p])
+				}
+			}
+		}
+		diskExts, err := hashReleaseExtensions(dir)
+		if err != nil {
+			return err
+		}
+		for name, plats := range diskExts {
+			for p := range plats {
+				if _, ok := m.Extensions[name][p]; !ok {
+					return fmt.Errorf("manifest missing on-disk extension %s %s", name, p)
+				}
 			}
 		}
 	}

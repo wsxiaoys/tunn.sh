@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/sysproxy"
+	"tunn.sh/pkg/ext"
 )
 
 // updateContractVectors rewrites testdata/contracts/localapi_*.json;
@@ -115,6 +115,16 @@ func buildLocalAPIStatusContract() contractDoc[statusReport] {
 								Route:     "peer-relay",
 								StartedAt: "2026-04-01T10:06:00Z",
 								UpdatedAt: "2026-04-01T10:06:15Z",
+							},
+						},
+						Extensions: map[string]ext.StatusEntry{
+							"app": {
+								Transport: ext.TransportYamux,
+								Meta:      json.RawMessage(`{"mux":"hc"}`),
+							},
+							"chat": {
+								Transport: ext.TransportHTTP,
+								Meta:      json.RawMessage(`{"port":7318}`),
 							},
 						},
 					},
@@ -528,8 +538,13 @@ func verifyOrUpdateContract[T any](t *testing.T, relPath string, doc contractDoc
 	if err := json.Unmarshal(want, &parsed); err != nil {
 		t.Fatalf("unmarshal %s: %v", relPath, err)
 	}
-	if !reflect.DeepEqual(parsed, doc) {
-		t.Fatalf("round-trip mismatch for %s:\ngot:  %+v\nwant: %+v", relPath, parsed, doc)
+	roundTrip, err := json.MarshalIndent(parsed, "", "  ")
+	if err != nil {
+		t.Fatalf("re-marshal %s: %v", relPath, err)
+	}
+	roundTrip = append(roundTrip, '\n')
+	if !bytes.Equal(roundTrip, want) {
+		t.Fatalf("round-trip mismatch for %s:\ngot:\n%s\nwant:\n%s", relPath, roundTrip, want)
 	}
 }
 

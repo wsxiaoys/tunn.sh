@@ -411,3 +411,32 @@ func TestWinJobSilentBreakawayChildSurvivesAndRestoreReaps(t *testing.T) {
 		t.Fatalf("survivor pid %d was killed on job close (event=%d)", survivorPID, ev)
 	}
 }
+
+func TestWinJobKillOnCloseWithBreakaway(t *testing.T) {
+	j, err := NewKillOnCloseWithBreakaway()
+	if err != nil {
+		t.Fatalf("NewKillOnCloseWithBreakaway: %v", err)
+	}
+	defer func() { _ = j.Close() }()
+
+	wantBase := uint32(windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+	if got := queryJobLimitFlags(t, j); got != wantBase {
+		t.Fatalf("initial LimitFlags = %#x, want %#x", got, wantBase)
+	}
+
+	// AllowChildBreakaway must preserve BREAKAWAY_OK when restoring.
+	restore, err := j.AllowChildBreakaway()
+	if err != nil {
+		t.Fatalf("AllowChildBreakaway: %v", err)
+	}
+	wantWithSilent := wantBase | uint32(windows.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
+	if got := queryJobLimitFlags(t, j); got != wantWithSilent {
+		t.Fatalf("during AllowChildBreakaway LimitFlags = %#x, want %#x", got, wantWithSilent)
+	}
+	if err := restore(); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if got := queryJobLimitFlags(t, j); got != wantBase {
+		t.Fatalf("after restore LimitFlags = %#x, want %#x", got, wantBase)
+	}
+}

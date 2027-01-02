@@ -416,7 +416,7 @@ final class AlertEnvelopeTests: XCTestCase {
   func testValidAndInvalidAlertDismissGoldenVectors() throws {
     let vectors = try loadVectors()
     let keychain = makeKeychain(from: vectors)
-    XCTAssertEqual(vectors.alertDismiss.domainPrefix, "tunn-alert-dismiss-v1:")
+    XCTAssertEqual(vectors.alertDismiss.domainPrefix, "tunn-push-dismiss-v1:")
     XCTAssertEqual(vectors.alertDismiss.valid.count, vectors.alertEnvelope.valid.count)
     XCTAssertEqual(vectors.alertDismiss.invalid.count, 7)
 

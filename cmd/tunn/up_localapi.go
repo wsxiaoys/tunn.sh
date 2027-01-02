@@ -460,12 +460,10 @@ func serveLogRing(w http.ResponseWriter, r *http.Request, ring *logRing, shutdow
 	}
 
 	source := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("source")))
-	switch source {
-	case "", logSourceAll:
+	if source == "" {
 		source = logSourceAll
-	case logSourceNode, logSourceDevice, logSourcePanel, logSourceExpose:
-	default:
-		writeJSONError(w, http.StatusBadRequest, "invalid source parameter (want all, node, device, panel, or expose)")
+	} else if !isValidLogSource(source) {
+		writeJSONError(w, http.StatusBadRequest, "invalid source parameter (want all, node, device, panel, expose, or ext:<name>)")
 		return
 	}
 

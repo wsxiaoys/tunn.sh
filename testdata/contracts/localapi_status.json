@@ -45,6 +45,20 @@
             "updated_at": "2026-04-01T10:06:15Z"
           }
         ],
+        "extensions": {
+          "app": {
+            "transport": "yamux",
+            "meta": {
+              "mux": "hc"
+            }
+          },
+          "chat": {
+            "transport": "http",
+            "meta": {
+              "port": 7318
+            }
+          }
+        },
         "panel_port": 22879,
         "node_enabled": true,
         "device_enabled": true,

@@ -23,7 +23,6 @@ import (
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
@@ -31,6 +30,7 @@ import (
 	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/link/listener"
+	"tunn.sh/pkg/ext"
 )
 
 func withUnixSocketContext(next http.Handler) http.Handler {
@@ -63,7 +63,7 @@ const (
 	// and restores OS PAC on shutdown.
 	daemonModeForegroundDevice
 	// daemonModeForegroundNode hosts standalone foreground `tunn connect -f`:
-	// Node-only, PID lock, no TCP panel or daemon.sock, and refreshes
+	// Node-only, PID lock, daemon.sock (with 409 on prefs-mutating routes), no TCP panel, and refreshes
 	// ~/.ssh/config only when prefs.json already exists.
 	daemonModeForegroundNode
 )
@@ -139,6 +139,8 @@ type daemonSupervisor struct {
 	nodeDone     chan struct{}
 	signalOpener *node.SignalOpener
 	liveState    *node.LiveState
+	extHost      *ext.Host
+	uplink       *node.UplinkHub
 	sigGrace     *resumeGraceSignal
 
 	// Device subsystem state. Lock order: devOpMu -> devMu -> prefsMu.
@@ -156,6 +158,10 @@ type daemonSupervisor struct {
 	// Lock order: exposeOpMu -> exposeSup.mu / prefsMu.
 	exposeOpMu sync.Mutex
 	exposeSup  *exposeSupervisor
+
+	// Extension supervisor & pre-0.1 auto-updater (unified mode).
+	extSup     *extSupervisor
+	extUpdater *extAutoUpdater
 
 	// Built-in SignalMux state.
 	sigOpMu     sync.Mutex
@@ -284,9 +290,16 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	defer closeLog()
 
 	sockPath := ""
-	if cfg.Mode == daemonModeUnified {
+	if cfg.Mode == daemonModeUnified || cfg.Mode == daemonModeForegroundNode {
 		sockPath = daemonSockPath()
 	}
+
+	uplink := node.NewUplinkHub()
+	extHost := ext.NewHost(ext.HostOptions{
+		OnConnect:    uplink.OnExtConnect,
+		OnDisconnect: uplink.OnExtDisconnect,
+	})
+	uplink.SetExtHost(extHost)
 
 	goos := appDeps.effectiveGOOS()
 	defaultPort := appDeps.effectiveDefaultPort()
@@ -311,6 +324,8 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		binarySHA256: binarySHA256,
 		signalOpener: node.NewSignalOpener(),
 		liveState:    node.NewLiveState(),
+		extHost:      extHost,
+		uplink:       uplink,
 		sigGrace:     newResumeGraceSignal(stderr),
 	}
 	defer d.sigGrace.Stop()
@@ -331,6 +346,18 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			Start:     d.deps.ExposeStart,
 			Netmon:    d.deps.ExposeNetmon,
 		})
+	}
+	if cfg.Mode == daemonModeUnified {
+		d.extSup = newExtSupervisor(ctx, extSupervisorConfig{
+			SockPath:       d.sockPath,
+			GOOS:           d.goos,
+			Ring:           d.ring,
+			FileOut:        fileOut,
+			Start:          d.deps.ExtStart,
+			InitialBackoff: d.deps.ExtInitialBackoff,
+			StopGrace:      d.deps.ExtStopGrace,
+		})
+		d.extUpdater = newExtAutoUpdater(ctx, d.extSup, d.isNodeRunning, d.deps.ExtHTTPClient, d.deps.ExtQuietCheck, d.nodeLog)
 	}
 
 	d.pingRT = &upRuntime{
@@ -377,7 +404,8 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		}
 	}
 
-	// Bind Unix control socket ($TUNN_STATE/daemon.sock, mode 0600) in unified mode.
+	// Bind Unix control socket ($TUNN_STATE/daemon.sock, owner-only permissions /
+	// Windows user-SID NTFS DACLs) in unified and foreground node modes.
 	var unixLn net.Listener
 	var removeSockOnce sync.Once
 	removeSock := func() {
@@ -387,14 +415,19 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			}
 		})
 	}
-	if cfg.Mode == daemonModeUnified {
+	if cfg.Mode == daemonModeUnified || cfg.Mode == daemonModeForegroundNode {
 		if err := env.CheckUnixSocketPath(d.sockPath, "TUNN_STATE"); err != nil {
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: %v\n", err)
 			fmt.Fprintf(d.panelLog, "%v\n", err)
 			return exitErr
 		}
-		if err := os.MkdirAll(filepath.Dir(d.sockPath), 0o755); err != nil {
+		sockDir := filepath.Dir(d.sockPath)
+		if err := os.MkdirAll(sockDir, 0o700); err != nil {
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: socket dir: %v\n", err)
+			return exitErr
+		}
+		if err := ext.SecureSocketDir(sockDir); err != nil {
+			fmt.Fprintf(stderr, "tunn.sh: _daemon: secure socket dir %s: %v\n", sockDir, err)
 			return exitErr
 		}
 		_ = os.Remove(d.sockPath)
@@ -404,10 +437,10 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: listen %s: %v\n", d.sockPath, err)
 			return exitErr
 		}
-		if err := os.Chmod(d.sockPath, 0o600); err != nil {
+		if err := ext.SecureSocketFile(d.sockPath); err != nil {
 			_ = unixLn.Close()
 			_ = os.Remove(d.sockPath)
-			fmt.Fprintf(stderr, "tunn.sh: _daemon: chmod %s: %v\n", d.sockPath, err)
+			fmt.Fprintf(stderr, "tunn.sh: _daemon: secure %s: %v\n", d.sockPath, err)
 			return exitErr
 		}
 		defer removeSock()
@@ -640,6 +673,21 @@ func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC boo
 	d.cancel()
 	close(d.shutdownCh)
 
+	// Close all registered extension sessions (both hijacked yamux sessions and
+	// held HTTP/SSE registrations) BEFORE unixSrv.Shutdown so held HTTP/SSE
+	// registrations do not stall Shutdown for upShutdownWait (2s).
+	if d.extHost != nil {
+		_ = d.extHost.Close()
+	}
+
+	// Stop and Wait() all supervised extension children cleanly right after
+	// extHost.Close() (and well before ExecSelf on self-upgrade) so there are
+	// zero Unix zombies, zero dual extension instances racing on POST /v1/ext,
+	// and zero Windows locked-binary ReplaceFile failures.
+	if d.extSup != nil {
+		d.extSup.Close()
+	}
+
 	// Drain HTTP listeners first so in-flight handlers (e.g. POST /v1/web)
 	// complete cleanly before Device teardown / PAC restore, while shutdownCh
 	// already unblocks long-lived SSE/ping/exit handlers.
@@ -682,9 +730,6 @@ func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC boo
 
 	// Stop Node subsystem cleanly.
 	d.stopNode()
-
-	// Shut down any cached muxer hub connections opened for /v1/muxer/*.
-	muxer.Close()
 
 	// Stop Device subsystem cleanly.
 	// - Foreground `tunn up -f` restores OS PAC on SIGINT/SIGTERM.
@@ -815,12 +860,18 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool, nodeCtx context.
 	cfg.SkipDaemonLock = true
 	cfg.SignalOpener = d.signalOpener
 	cfg.LiveState = d.liveState
+	cfg.ExtHost = d.extHost
+	cfg.Uplink = d.uplink
 	cfg.Log = d.nodeLog
 	cfg.BusyCheck = d.isDeviceBusy
 	if d.cfg.Mode == daemonModeUnified {
 		upgradeCfg := cfg
 		cfg.OnUpgradeReady = func(bin string) error {
 			return d.requestUpgrade(nodeCtx, bin, upgradeCfg)
+		}
+		if d.extUpdater != nil {
+			cfg.OnWelcome = d.extUpdater.OnWelcome
+			cfg.OnSessionIdle = d.extUpdater.NotifyIdle
 		}
 	}
 	cfg.OnDirectListener = func(l *listener.Listener) {
@@ -878,6 +929,11 @@ func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 	d.nodeCancel = nodeCancel
 	d.nodeDone = nodeDone
 	d.nodeMu.Unlock()
+
+	if d.extSup != nil {
+		p, _ := prefs.Load(env.DataDir())
+		d.extSup.Sync(p.Node.Ext)
+	}
 
 	go func() {
 		defer close(nodeDone)
@@ -955,6 +1011,12 @@ func (d *daemonSupervisor) stopNodeLocked() {
 		case <-time.After(timeout):
 			fmt.Fprintf(d.nodeLog, "node shutdown timed out after %s; proceeding\n", timeout)
 		}
+	}
+	if d.extUpdater != nil {
+		d.extUpdater.NotifyIdle()
+	}
+	if d.extSup != nil {
+		d.extSup.StopAll()
 	}
 	d.syncSignalMux()
 }
@@ -1401,49 +1463,57 @@ func (d *daemonSupervisor) registerCommonPanelRoutes(mux *http.ServeMux) {
 
 // buildPanelMux builds the HTTP mux served over TCP 127.0.0.1:<panel_port>.
 // It mounts only the routes used by the embedded web UI and fails closed with
-// 403 Forbidden on any other /v1/* path so daemon-only control and muxer APIs
+// 403 Forbidden on any other /v1/* path so daemon-only control and extension APIs
 // are physically absent from TCP.
 func (d *daemonSupervisor) buildPanelMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	d.registerCommonPanelRoutes(mux)
-	mux.HandleFunc("/v1/", func(w http.ResponseWriter, _ *http.Request) {
+	forbidden := func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "forbidden: only allowed over daemon.sock")
-	})
+	}
+	mux.HandleFunc("/v1/", forbidden)
+	mux.HandleFunc("/ext/", forbidden)
 	return mux
 }
 
 // buildUnixMux builds the HTTP mux served exclusively over $TUNN_STATE/daemon.sock
 // (mode 0600): all common panel routes plus daemon-only lifecycle, expose,
-// shutdown, and /v1/muxer/* routes.
+// shutdown, and /v1/ext / /ext/* routes.
+func (d *daemonSupervisor) rejectInForeground(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if d.cfg.Mode == daemonModeForegroundNode {
+			writeJSONError(w, http.StatusConflict, "prefs-mutating routes are unavailable in foreground mode")
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (d *daemonSupervisor) buildUnixMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	d.registerCommonPanelRoutes(mux)
-	mux.HandleFunc("/v1/node/start", d.handleNodeStart)
-	mux.HandleFunc("/v1/node/stop", d.handleNodeStop)
-	mux.HandleFunc("/v1/node/reload", d.handleNodeReload)
-	mux.HandleFunc("/v1/device/start", d.handleDeviceStart)
-	mux.HandleFunc("/v1/device/stop", d.handleDeviceStop)
-	mux.HandleFunc("/v1/expose", d.handleExposeList)
-	mux.HandleFunc("/v1/expose/add", d.handleExposeAdd)
-	mux.HandleFunc("/v1/expose/remove", d.handleExposeRemove)
+	mux.HandleFunc("/v1/node/start", d.rejectInForeground(d.handleNodeStart))
+	mux.HandleFunc("/v1/node/stop", d.rejectInForeground(d.handleNodeStop))
+	mux.HandleFunc("/v1/node/reload", d.rejectInForeground(d.handleNodeReload))
+	mux.HandleFunc("/v1/device/start", d.rejectInForeground(d.handleDeviceStart))
+	mux.HandleFunc("/v1/device/stop", d.rejectInForeground(d.handleDeviceStop))
+	mux.HandleFunc("/v1/expose", d.rejectInForeground(d.handleExposeList))
+	mux.HandleFunc("/v1/expose/add", d.rejectInForeground(d.handleExposeAdd))
+	mux.HandleFunc("/v1/expose/remove", d.rejectInForeground(d.handleExposeRemove))
 	mux.HandleFunc("/v1/daemon/shutdown", d.handleDaemonShutdown)
-	node.RegisterControlRoutes(mux, node.ControlConfig{
-		Shell:         d.effectiveNodeShell,
-		MuxerProvider: d.deps.MuxerProvider,
-		LiveState:     d.liveState,
-	})
-	return mux
-}
-
-func (d *daemonSupervisor) effectiveNodeShell() string {
-	p, _ := prefs.Load(env.DataDir())
-	shell := p.Node.Shell
-	if d.cfg.Mode != daemonModeUnified {
-		if d.cfg.ShellSet || (shell == "" && d.cfg.ShellOverride != "") {
-			shell = d.cfg.ShellOverride
-		}
+	if d.extHost != nil {
+		mux.HandleFunc("/v1/ext", d.extHost.HandleRegister)
+		mux.HandleFunc("/ext/", d.extHost.ServeExt)
 	}
-	return strings.TrimSpace(shell)
+	mux.HandleFunc("/v1/ext/{name}/start", d.rejectInForeground(d.handleExtStart))
+	mux.HandleFunc("/v1/ext/{name}/stop", d.rejectInForeground(d.handleExtStop))
+	mux.HandleFunc("/v1/ext/{name}/restart", d.rejectInForeground(d.handleExtRestart))
+	if d.uplink != nil {
+		mux.HandleFunc("/v1/presence/{key}", d.uplink.HandlePresence)
+		mux.HandleFunc("/v1/push", d.uplink.HandlePush)
+		mux.HandleFunc("/v1/push/{id}", d.uplink.HandlePushDismiss)
+	}
+	return mux
 }
 
 const (
@@ -1511,6 +1581,9 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 		st.Stats = node.SampleStats()
 	}
 
+	if d.extHost != nil {
+		st.Extensions = d.extHost.Status()
+	}
 	relay := d.effectiveRelay()
 	st.Relay = relay
 	var dev deviceStatus
@@ -2020,4 +2093,77 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 		Removed:          removed,
 		subsystemSummary: d.subsystemSummary(),
 	})
+}
+
+func (d *daemonSupervisor) handleExtStart(w http.ResponseWriter, r *http.Request) {
+	if !requireUnixPost(w, r, "extension lifecycle") {
+		return
+	}
+	if d.extSup == nil {
+		writeJSONError(w, http.StatusConflict, "extension supervisor is unavailable")
+		return
+	}
+	name := r.PathValue("name")
+	if !ext.ValidName(name) {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid extension name %q", name))
+		return
+	}
+	if !d.isNodeRunning() {
+		writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": false})
+		return
+	}
+	if err := d.extSup.Start(name); err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, errDaemonShuttingDown) {
+			code = http.StatusServiceUnavailable
+		}
+		writeJSONError(w, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": true})
+}
+
+func (d *daemonSupervisor) handleExtStop(w http.ResponseWriter, r *http.Request) {
+	if !requireUnixPost(w, r, "extension lifecycle") {
+		return
+	}
+	if d.extSup == nil {
+		writeJSONError(w, http.StatusConflict, "extension supervisor is unavailable")
+		return
+	}
+	name := r.PathValue("name")
+	if !ext.ValidName(name) {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid extension name %q", name))
+		return
+	}
+	d.extSup.Stop(name)
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": false})
+}
+
+func (d *daemonSupervisor) handleExtRestart(w http.ResponseWriter, r *http.Request) {
+	if !requireUnixPost(w, r, "extension lifecycle") {
+		return
+	}
+	if d.extSup == nil {
+		writeJSONError(w, http.StatusConflict, "extension supervisor is unavailable")
+		return
+	}
+	name := r.PathValue("name")
+	if !ext.ValidName(name) {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid extension name %q", name))
+		return
+	}
+	if !d.isNodeRunning() {
+		writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": false})
+		return
+	}
+	if err := d.extSup.Restart(name); err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, errDaemonShuttingDown) {
+			code = http.StatusServiceUnavailable
+		}
+		writeJSONError(w, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "running": true})
 }

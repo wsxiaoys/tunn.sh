@@ -382,7 +382,7 @@ func (s *Server) initPush(m *metrics.Metrics) error {
 	}
 	sender := push.NewSender(pushProv, reg, push.SenderOptions{OnEvent: onPush})
 	s.Mesh.Push = sender
-	s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomAgentCounts, push.LiveOptions{})
+	s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomPresenceCounters, push.LiveOptions{})
 	if s.LivePush != nil {
 		s.Mesh.SetLiveObserver(s.LivePush)
 	}

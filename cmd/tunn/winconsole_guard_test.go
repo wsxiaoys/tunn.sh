@@ -23,7 +23,8 @@ func TestBackgroundExecCallsHideWindow(t *testing.T) {
 		"cmd/tunn",
 		"internal/sysproxy",
 		"internal/device/cli",
-		"internal/muxer",
+		"cmd/tunn-app/internal/muxer",
+		"cmd/tunn-app/internal/workspace",
 		"internal/webproxy",
 		"internal/ssh443/sshresolve",
 	}
@@ -31,8 +32,11 @@ func TestBackgroundExecCallsHideWindow(t *testing.T) {
 	// Explicitly allowlisted non-background/interactive/Unix-only call sites:
 	// key is "<slash-relpath>:<funcName>".
 	allowlist := map[string]string{
-		"cmd/tunn/up_status.go:openBrowser":     "launches desktop web browser UI",
-		"cmd/tunn/logs.go:defaultRunJournalctl": "Linux-only systemd journalctl viewer",
+		"cmd/tunn/up_status.go:openBrowser":             "launches desktop web browser UI",
+		"cmd/tunn/logs.go:defaultRunJournalctl":         "Linux-only systemd journalctl viewer",
+		"cmd/tunn/ext.go:defaultRunExtSetupInteractive": "interactive foreground extension setup (inherits user TTY)",
+		"cmd/tunn/ext.go:runExtRun":                     "interactive foreground `tunn extension run` (inherits user stdio)",
+		"cmd/tunn/ext_proc_unix.go:startExtProcessOS":   "Unix-only extension supervisor (Windows sibling calls winconsole.HideWindow)",
 	}
 
 	fset := token.NewFileSet()
@@ -75,6 +79,12 @@ func TestBackgroundExecCallsHideWindow(t *testing.T) {
 					} else {
 						winconsoleNames["winconsole"] = true
 					}
+				case "tunn.sh/cmd/tunn-app/internal/muxer":
+					if imp.Name != nil {
+						winconsoleNames[imp.Name.Name] = true
+					} else {
+						winconsoleNames["muxer"] = true
+					}
 				}
 			}
 			if len(execNames) == 0 {
@@ -103,7 +113,7 @@ func TestBackgroundExecCallsHideWindow(t *testing.T) {
 							}
 						}
 					case *ast.Ident:
-						if fn.Name == "detachChild" {
+						if fn.Name == "detachChild" || fn.Name == "HideWindow" {
 							hidesWindow = true
 						}
 					}

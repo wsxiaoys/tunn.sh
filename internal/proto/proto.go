@@ -53,19 +53,18 @@ const (
 	// host/srflx set changes, so a resolve and the shared lease stay current
 	// without the node reconnecting. An old server ignores it.
 	TypeCandidates = "candidates"
-	// TypeAgents is a node → server full replacement snapshot of the coding
-	// agents running in the node's muxer tabs (Msg.Seq, Msg.Blob), sealed end
-	// to end for authorized recipients and sent on connect, recipient change,
-	// and whenever the snapshot changes. An old server ignores it.
-	TypeAgents = "agents"
-	// TypeAlert is a node → server one-shot, end-to-end encrypted and
-	// host-signed agent alert (Msg.Alert). Node → server only; an old server
+	// TypePresence is a node → server topic-keyed full replacement snapshot
+	// (Msg.Key, Msg.Seq, Msg.Blob, optional Msg.Counters), sealed end to end
+	// for authorized recipients. An old server ignores it.
+	TypePresence = "presence"
+	// TypePush is a node → server one-shot, end-to-end encrypted and
+	// host-signed push envelope (Msg.Push). Node → server only; an old server
 	// ignores an unknown type.
-	TypeAlert = "alert"
-	// TypeAlertDismiss is a node → server one-shot host-signed dismissal of a
-	// previously emitted alert (Msg.Dismiss). Node → server only; an old server
+	TypePush = "push"
+	// TypePushDismiss is a node → server one-shot host-signed dismissal of a
+	// previously emitted push (Msg.Dismiss). Node → server only; an old server
 	// ignores an unknown type.
-	TypeAlertDismiss = "alert_dismiss"
+	TypePushDismiss = "push_dismiss"
 	// TypeNote is a node → server live replacement of the node's short
 	// description parsed from ~/.config/tunn.sh/NOTES.md frontmatter (Msg.Note).
 	// An empty Note clears the node's description. An old server ignores it.
@@ -92,30 +91,30 @@ func RotateKeyTranscript(roomID, oldKey, newKey, challenge string) []byte {
 	return []byte(RotateKeyDomain + "\n" + roomID + "\n" + oldKey + "\n" + newKey + "\n" + challenge)
 }
 
-// AgentsBlob is an end-to-end encrypted and host-signed agent snapshot carried
-// in TypeAgents and `info --json`. The edge relays and stores it without
-// reading or validating its contents.
-type AgentsBlob struct {
+// PresenceBlob is an end-to-end encrypted and host-signed topic snapshot
+// carried in TypePresence and `info --json`. The edge relays and stores it
+// without reading or validating its contents.
+type PresenceBlob struct {
 	CT   string            `json:"ct"`
 	Sig  string            `json:"sig"`
 	Keys map[string]string `json:"keys"`
 }
 
-// AlertEnvelope is an end-to-end encrypted, host-signed one-shot alert carried
-// in TypeAlert. It mirrors AgentsBlob: the edge relays it without reading it.
-type AlertEnvelope struct {
-	ID   string            `json:"id"`   // opaque dedup/collapse ID, <= 64 bytes
+// PushEnvelope is an end-to-end encrypted, host-signed one-shot push carried
+// in TypePush. It mirrors PresenceBlob: the edge relays it without reading it.
+type PushEnvelope struct {
+	ID   string            `json:"id"`   // opaque dedup/collapse ID, <= MaxPushIDBytes
 	CT   string            `json:"ct"`   // base64(nonce || chacha20poly1305(plaintext))
-	Sig  string            `json:"sig"`  // base64(ed25519.Sign(hostPriv, "tunn-alert-v1:"+roomID+":"+id+":"+ct))
-	Keys map[string]string `json:"keys"` // recipientFP -> base64(ephX25519Pub || nonce || chacha20poly1305(dek))
+	Sig  string            `json:"sig"`  // base64(ed25519.Sign(hostPriv, "tunn-push-v1:"+roomID+":"+id+":"+ct))
+	Keys map[string]string `json:"keys"` // recipientFP -> base64(wrappedDEK)
 }
 
-// AlertDismiss is a host-signed dismissal for a previously emitted
-// AlertEnvelope. It carries only the opaque alert ID and host signature so
-// the relay and APNs never see any tab, cwd, command, or message plaintext.
-type AlertDismiss struct {
-	ID  string `json:"id"`  // opaque AlertEnvelope.ID, <= MaxAlertIDBytes
-	Sig string `json:"sig"` // base64(ed25519.Sign(hostPriv, "tunn-alert-dismiss-v1:"+roomID+":"+id))
+// PushDismiss is a host-signed dismissal for a previously emitted
+// PushEnvelope. It carries only the opaque push ID and host signature so
+// the relay and push providers never see any payload plaintext.
+type PushDismiss struct {
+	ID  string `json:"id"`  // opaque PushEnvelope.ID, <= MaxPushIDBytes
+	Sig string `json:"sig"` // base64(ed25519.Sign(hostPriv, "tunn-push-dismiss-v1:"+roomID+":"+id))
 }
 
 // ClientBuild identifies the client build a node is RUNNING. Sent in the hello only;
@@ -198,7 +197,7 @@ type Msg struct {
 	AuthorizedKeys []string `json:"authorized_keys,omitempty"`
 	// LiveCounts is true when at least one paired app in the room has opted
 	// into Live Activity / Live Status summaries, instructing the node to
-	// attach desensitized AgentCounts on TypeAgents.
+	// attach desensitized PresenceCounters on TypePresence.
 	LiveCounts bool `json:"live_counts,omitempty"`
 	// SelfRestricted reports the receiving node's own Restricted state in
 	// TypeWelcome and TypeKeys so persistent host_ed25519 daemons can keep
@@ -209,12 +208,13 @@ type Msg struct {
 	// also a registered room Device in TypeWelcome and TypeKeys.
 	SelfIsDevice *bool `json:"self_is_device,omitempty"`
 
-	// agents (node → server live sealed agent snapshot and one-shot alerts)
-	Seq     uint64         `json:"seq,omitempty"`
-	Blob    *AgentsBlob    `json:"blob,omitempty"`
-	Counts  *AgentCounts   `json:"counts,omitempty"`
-	Alert   *AlertEnvelope `json:"alert,omitempty"`
-	Dismiss *AlertDismiss  `json:"dismiss,omitempty"`
+	// presence / push (node → server live sealed topic snapshots and one-shot pushes)
+	Key      string            `json:"key,omitempty"`
+	Seq      uint64            `json:"seq,omitempty"`
+	Blob     *PresenceBlob     `json:"blob,omitempty"`
+	Counters *PresenceCounters `json:"counters,omitempty"`
+	Push     *PushEnvelope     `json:"push,omitempty"`
+	Dismiss  *PushDismiss      `json:"dismiss,omitempty"`
 
 	// rotate_key (node → server)
 	NewKey    string `json:"new_key,omitempty"`
@@ -428,8 +428,8 @@ func (c *Conn) Send(m Msg) error {
 
 // maxControlLine bounds one control-stream JSON line read by Conn.Recv. It is
 // generous enough for large TypeWelcome/TypeKeys AuthorizedKeys lists and
-// oversized TypeAgents envelopes (which the mesh soft-drops past
-// MaxAgentsBlobBytes) while preventing unbounded memory growth from a hostile
+// oversized TypePresence envelopes (which the mesh soft-drops past
+// MaxPresenceBlobBytes) while preventing unbounded memory growth from a hostile
 // peer sending a line without '\n'.
 const maxControlLine = 512 << 10
 

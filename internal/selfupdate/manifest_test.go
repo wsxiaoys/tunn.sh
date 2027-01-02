@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,8 +67,10 @@ func TestCanonicalManifestPayload(t *testing.T) {
 	t.Parallel()
 	s1 := strings.Repeat("a", 64)
 	s2 := strings.Repeat("b", 64)
+	s3 := strings.Repeat("c", 64)
+	s4 := strings.Repeat("d", 64)
 	m := Manifest{
-		V:         1,
+		V:         ManifestVersion,
 		ReleaseTS: 1767150000,
 		Clients: map[string]string{
 			"windows/amd64": s2,
@@ -76,26 +79,58 @@ func TestCanonicalManifestPayload(t *testing.T) {
 	}
 	got, err := CanonicalManifestPayload(m)
 	if err != nil {
-		t.Fatalf("CanonicalManifestPayload: %v", err)
+		t.Fatalf("CanonicalManifestPayload (clients only): %v", err)
 	}
-	want := "tunn-release-v1\nrelease_ts=1767150000\ndarwin/arm64=" + s1 + "\nwindows/amd64=" + s2 + "\n"
+	want := "tunn-release-v2\nrelease_ts=1767150000\nclient:darwin/arm64=" + s1 + "\nclient:windows/amd64=" + s2 + "\n"
 	if string(got) != want {
 		t.Fatalf("CanonicalManifestPayload =\n%q\nwant:\n%q", string(got), want)
+	}
+
+	mWithExt := Manifest{
+		V:         ManifestVersion,
+		ReleaseTS: 1767150000,
+		Clients: map[string]string{
+			"windows/amd64": s2,
+			"darwin/arm64":  s1,
+		},
+		Extensions: map[string]map[string]string{
+			"chat": {"linux/amd64": s4},
+			"app":  {"windows/amd64": s3, "darwin/arm64": s1},
+		},
+	}
+	gotExt, err := CanonicalManifestPayload(mWithExt)
+	if err != nil {
+		t.Fatalf("CanonicalManifestPayload (with extensions): %v", err)
+	}
+	wantExt := "tunn-release-v2\nrelease_ts=1767150000\n" +
+		"client:darwin/arm64=" + s1 + "\n" +
+		"client:windows/amd64=" + s2 + "\n" +
+		"ext:app:darwin/arm64=" + s1 + "\n" +
+		"ext:app:windows/amd64=" + s3 + "\n" +
+		"ext:chat:linux/amd64=" + s4 + "\n"
+	if string(gotExt) != wantExt {
+		t.Fatalf("CanonicalManifestPayload(with ext) =\n%q\nwant:\n%q", string(gotExt), wantExt)
 	}
 
 	invalid := []struct {
 		name string
 		m    Manifest
 	}{
-		{"wrong_version", Manifest{V: 2, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": s1}}},
-		{"zero_ts", Manifest{V: 1, ReleaseTS: 0, Clients: map[string]string{"linux/amd64": s1}}},
-		{"negative_ts", Manifest{V: 1, ReleaseTS: -5, Clients: map[string]string{"linux/amd64": s1}}},
-		{"empty_clients", Manifest{V: 1, ReleaseTS: 1}},
-		{"bad_platform_no_slash", Manifest{V: 1, ReleaseTS: 1, Clients: map[string]string{"linux": s1}}},
-		{"bad_platform_newline", Manifest{V: 1, ReleaseTS: 1, Clients: map[string]string{"linux/amd64\nevil": s1}}},
-		{"bad_platform_equals", Manifest{V: 1, ReleaseTS: 1, Clients: map[string]string{"linux/amd64=x": s1}}},
-		{"bad_sha_short", Manifest{V: 1, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": "abcd"}}},
-		{"bad_sha_upper", Manifest{V: 1, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": strings.Repeat("A", 64)}}},
+		{"legacy_v1_rejected", Manifest{V: 1, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": s1}}},
+		{"wrong_version", Manifest{V: 3, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": s1}}},
+		{"zero_ts", Manifest{V: 2, ReleaseTS: 0, Clients: map[string]string{"linux/amd64": s1}}},
+		{"negative_ts", Manifest{V: 2, ReleaseTS: -5, Clients: map[string]string{"linux/amd64": s1}}},
+		{"empty_clients", Manifest{V: 2, ReleaseTS: 1}},
+		{"bad_platform_no_slash", Manifest{V: 2, ReleaseTS: 1, Clients: map[string]string{"linux": s1}}},
+		{"bad_platform_newline", Manifest{V: 2, ReleaseTS: 1, Clients: map[string]string{"linux/amd64\nevil": s1}}},
+		{"bad_platform_equals", Manifest{V: 2, ReleaseTS: 1, Clients: map[string]string{"linux/amd64=x": s1}}},
+		{"bad_sha_short", Manifest{V: 2, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": "abcd"}}},
+		{"bad_sha_upper", Manifest{V: 2, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": strings.Repeat("A", 64)}}},
+		{"bad_ext_name_upper", Manifest{V: 2, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": s1}, Extensions: map[string]map[string]string{"App": {"linux/amd64": s1}}}},
+		{"bad_ext_name_dash", Manifest{V: 2, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": s1}, Extensions: map[string]map[string]string{"-app": {"linux/amd64": s1}}}},
+		{"empty_ext_platforms", Manifest{V: 2, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": s1}, Extensions: map[string]map[string]string{"app": {}}}},
+		{"bad_ext_platform", Manifest{V: 2, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": s1}, Extensions: map[string]map[string]string{"app": {"linux": s1}}}},
+		{"bad_ext_sha", Manifest{V: 2, ReleaseTS: 1, Clients: map[string]string{"linux/amd64": s1}, Extensions: map[string]map[string]string{"app": {"linux/amd64": "not-hex"}}}},
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,7 +186,7 @@ func TestParseAndVerifyManifest(t *testing.T) {
 	edPub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(edSigner.PublicKey())))
 
 	base := Manifest{
-		V:         1,
+		V:         ManifestVersion,
 		ReleaseTS: 1767150000,
 		Clients: map[string]string{
 			"linux/amd64":  strings.Repeat("a", 64),
@@ -272,7 +307,7 @@ func TestDownloadManifestVerification(t *testing.T) {
 	signFor := func(t *testing.T, signer ssh.Signer, ts int64, clients map[string]string) []byte {
 		t.Helper()
 		m, err := SignManifest(Manifest{
-			V:         1,
+			V:         ManifestVersion,
 			ReleaseTS: ts,
 			Clients:   clients,
 		}, signer)
@@ -693,7 +728,7 @@ func TestDownloadManifestVerificationLog(t *testing.T) {
 	signFor := func(t *testing.T, signer ssh.Signer, ts int64) []byte {
 		t.Helper()
 		m, err := SignManifest(Manifest{
-			V:         1,
+			V:         ManifestVersion,
 			ReleaseTS: ts,
 			Clients:   map[string]string{platform: payloadSHA},
 		}, signer)
@@ -833,4 +868,292 @@ func TestDownloadManifestVerificationLog(t *testing.T) {
 			t.Fatalf("Log with empty pubkeys = %q, want empty", logBuf.String())
 		}
 	})
+}
+
+func TestParseExtArtifactFilename(t *testing.T) {
+	t.Parallel()
+	valid := []struct {
+		file     string
+		wantName string
+		wantPlat string
+	}{
+		{"tunn-app-linux-amd64", "app", "linux/amd64"},
+		{"tunn-app-darwin-arm64", "app", "darwin/arm64"},
+		{"tunn-app-windows-amd64.exe", "app", "windows/amd64"},
+		{"tunn-app-windows-arm64.exe", "app", "windows/arm64"},
+		{"tunn-my-ext-linux-arm64", "my-ext", "linux/arm64"},
+		{"tunn-foo-bar-2-windows-amd64.exe", "foo-bar-2", "windows/amd64"},
+	}
+	for _, tc := range valid {
+		name, plat, ok := ParseExtArtifactFilename(tc.file)
+		if !ok || name != tc.wantName || plat != tc.wantPlat {
+			t.Errorf("ParseExtArtifactFilename(%q) = (%q, %q, %v), want (%q, %q, true)",
+				tc.file, name, plat, ok, tc.wantName, tc.wantPlat)
+		}
+		fn, ok := ExtArtifactFilename(tc.wantName, tc.wantPlat)
+		if !ok || fn != tc.file {
+			t.Errorf("ExtArtifactFilename(%q, %q) = (%q, %v), want (%q, true)",
+				tc.wantName, tc.wantPlat, fn, ok, tc.file)
+		}
+	}
+
+	invalid := []string{
+		"tunn-linux-amd64",
+		"tunn-darwin-arm64",
+		"tunn-windows-amd64.exe",
+		"tunn-app-linux-amd64.exe",
+		"tunn-app-windows-amd64",
+		"tunn-app-freebsd-amd64",
+		"tunn-APP-linux-amd64",
+		"tunn--linux-amd64",
+		"manifest.json",
+		"SHA256SUMS",
+	}
+	for _, f := range invalid {
+		if name, plat, ok := ParseExtArtifactFilename(f); ok {
+			t.Errorf("ParseExtArtifactFilename(%q) = (%q, %q, true), want false", f, name, plat)
+		}
+	}
+}
+
+func TestUnifiedManifestExtensionsSignVerifyAndTamper(t *testing.T) {
+	t.Parallel()
+	signer, pubKey := genPQSigner(t)
+	_, otherPubKey := genPQSigner(t)
+
+	m := Manifest{
+		V:         ManifestVersion,
+		ReleaseTS: 1767350000,
+		Clients: map[string]string{
+			"linux/amd64":   strings.Repeat("a", 64),
+			"darwin/arm64":  strings.Repeat("b", 64),
+			"windows/amd64": strings.Repeat("c", 64),
+		},
+		Extensions: map[string]map[string]string{
+			"app": {
+				"linux/amd64":  strings.Repeat("1", 64),
+				"darwin/arm64": strings.Repeat("2", 64),
+			},
+			"chat": {
+				"linux/amd64": strings.Repeat("3", 64),
+			},
+		},
+	}
+	signed, err := SignManifest(m, signer)
+	if err != nil {
+		t.Fatalf("SignManifest: %v", err)
+	}
+	raw, err := json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ParseAndVerifyManifest(raw, pubKey)
+	if err != nil {
+		t.Fatalf("ParseAndVerifyManifest: %v", err)
+	}
+	if got.Extensions["app"]["linux/amd64"] != strings.Repeat("1", 64) {
+		t.Fatalf("verified app linux/amd64 = %q", got.Extensions["app"]["linux/amd64"])
+	}
+	if got.Extensions["chat"]["linux/amd64"] != strings.Repeat("3", 64) {
+		t.Fatalf("verified chat linux/amd64 = %q", got.Extensions["chat"]["linux/amd64"])
+	}
+
+	// Untrusted pubkey fails.
+	if _, err := ParseAndVerifyManifest(raw, otherPubKey); err == nil {
+		t.Fatal("expected signature verification failure with wrong pubkey")
+	}
+
+	// Tampering with any extension hash invalidates sig.
+	tampered := signed
+	tampered.Extensions = map[string]map[string]string{
+		"app": {
+			"linux/amd64":  strings.Repeat("9", 64),
+			"darwin/arm64": strings.Repeat("2", 64),
+		},
+		"chat": {
+			"linux/amd64": strings.Repeat("3", 64),
+		},
+	}
+	tamperedRaw, _ := json.Marshal(tampered)
+	if _, err := ParseAndVerifyManifest(tamperedRaw, pubKey); err == nil {
+		t.Fatal("expected signature verification failure on tampered extension hash")
+	}
+
+	// Dropping an extension invalidates sig.
+	dropped := signed
+	dropped.Extensions = map[string]map[string]string{
+		"app": signed.Extensions["app"],
+	}
+	droppedRaw, _ := json.Marshal(dropped)
+	if _, err := ParseAndVerifyManifest(droppedRaw, pubKey); err == nil {
+		t.Fatal("expected signature verification failure when extension is removed")
+	}
+
+	// Adding an unsigned extension invalidates sig.
+	added := signed
+	added.Extensions = map[string]map[string]string{
+		"app":  signed.Extensions["app"],
+		"chat": signed.Extensions["chat"],
+		"evil": {"linux/amd64": strings.Repeat("e", 64)},
+	}
+	addedRaw, _ := json.Marshal(added)
+	if _, err := ParseAndVerifyManifest(addedRaw, pubKey); err == nil {
+		t.Fatal("expected signature verification failure when extension is added")
+	}
+}
+
+func TestDownloadExtSignedManifestAndBeforeReplaceOrder(t *testing.T) {
+	signer, pubKey := genPQSigner(t)
+	payload := []byte("#!/bin/sh\necho tunn-app v2\n")
+	wantSHA := shaOf(payload)
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	fn, ok := ExtArtifactFilename("app", platform)
+	if !ok {
+		t.Skipf("unsupported platform %s", platform)
+	}
+
+	signed, err := SignManifest(Manifest{
+		V:         ManifestVersion,
+		ReleaseTS: 1767350001,
+		Clients: map[string]string{
+			platform: strings.Repeat("a", 64),
+		},
+		Extensions: map[string]map[string]string{
+			"app": {
+				platform: wantSHA,
+			},
+		},
+	}, signer)
+	if err != nil {
+		t.Fatalf("SignManifest: %v", err)
+	}
+	manifestBytes, _ := json.Marshal(signed)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/prod/" + ManifestFilename:
+			_, _ = w.Write(manifestBytes)
+		case "/releases/prod/" + fn:
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	origPrefix := AllowedURLPrefix
+	AllowedURLPrefix = srv.URL + "/releases/"
+	t.Cleanup(func() { AllowedURLPrefix = origPrefix })
+
+	cache := t.TempDir()
+	dst := filepath.Join(cache, ExtBinaryName("app"))
+	if err := os.WriteFile(dst, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var order []string
+	var logBuf bytes.Buffer
+	err = DownloadExt(context.Background(), ExtDownloadConfig{
+		Name:           "app",
+		URL:            srv.URL + "/releases/prod/" + fn,
+		HTTPClient:     srv.Client(),
+		CacheDir:       cache,
+		Platform:       platform,
+		ReleasePubKeys: ptrString(pubKey),
+		Log:            &logBuf,
+		Preflight: func(_ context.Context, path string) error {
+			order = append(order, "preflight")
+			if _, err := os.Stat(path); err != nil {
+				return err
+			}
+			return nil
+		},
+		BeforeReplace: func(_ context.Context) error {
+			order = append(order, "before_replace")
+			b, err := os.ReadFile(dst)
+			if err != nil || string(b) != "old-binary" {
+				return errors.New("dst modified before BeforeReplace")
+			}
+			return nil
+		},
+		Replace: func(src, target string) error {
+			order = append(order, "replace")
+			return ReplaceFile(src, target)
+		},
+	})
+	if err != nil {
+		t.Fatalf("DownloadExt: %v", err)
+	}
+
+	if got := strings.Join(order, ","); got != "preflight,before_replace,replace" {
+		t.Fatalf("call order = %q, want preflight,before_replace,replace", got)
+	}
+	gotBytes, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("dst bytes = %q, want %q", gotBytes, payload)
+	}
+	if !strings.Contains(logBuf.String(), "verified manifest.json for app") {
+		t.Errorf("log = %q, want verified manifest.json for app", logBuf.String())
+	}
+}
+
+func TestDownloadExtSSHFallbackAndChecksumFailurePreservesExisting(t *testing.T) {
+	origPrefix := AllowedURLPrefix
+	AllowedURLPrefix = ""
+	t.Cleanup(func() { AllowedURLPrefix = origPrefix })
+
+	cache := t.TempDir()
+	dst := filepath.Join(cache, ExtBinaryName("my-ext"))
+	if err := os.WriteFile(dst, []byte("keep-me"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeCalled := false
+	err := DownloadExt(context.Background(), ExtDownloadConfig{
+		Name:           "my-ext",
+		CacheDir:       cache,
+		WantSHA:        strings.Repeat("f", 64),
+		ReleasePubKeys: ptrString(""),
+		DownloadStream: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("corrupt")), nil
+		},
+		Preflight: func(context.Context, string) error { return nil },
+		BeforeReplace: func(context.Context) error {
+			beforeCalled = true
+			return nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("DownloadExt bad sha err = %v, want checksum mismatch", err)
+	}
+	if beforeCalled {
+		t.Fatal("BeforeReplace must not run when checksum fails")
+	}
+	got, _ := os.ReadFile(dst)
+	if string(got) != "keep-me" {
+		t.Fatalf("dst = %q, want keep-me preserved", got)
+	}
+
+	goodPayload := []byte("new-ext-bytes")
+	err = DownloadExt(context.Background(), ExtDownloadConfig{
+		Name:           "my-ext",
+		CacheDir:       cache,
+		WantSHA:        shaOf(goodPayload),
+		ReleasePubKeys: ptrString(""),
+		DownloadStream: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(goodPayload)), nil
+		},
+		Preflight: func(context.Context, string) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("DownloadExt SSH stream: %v", err)
+	}
+	got, _ = os.ReadFile(dst)
+	if !bytes.Equal(got, goodPayload) {
+		t.Fatalf("dst = %q, want %q", got, goodPayload)
+	}
 }

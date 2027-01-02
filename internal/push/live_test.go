@@ -48,12 +48,12 @@ func (f *fakeLiveProvider) signalFence(ep Endpoint) bool {
 	return true
 }
 
-func (f *fakeLiveProvider) Push(_ context.Context, ep Endpoint, _ *proto.AlertEnvelope) error {
+func (f *fakeLiveProvider) Push(_ context.Context, ep Endpoint, _ *proto.PushEnvelope) error {
 	f.signalFence(ep)
 	return nil
 }
 
-func (f *fakeLiveProvider) Dismiss(_ context.Context, ep Endpoint, _ *proto.AlertDismiss) error {
+func (f *fakeLiveProvider) Dismiss(_ context.Context, ep Endpoint, _ *proto.PushDismiss) error {
 	f.signalFence(ep)
 	return nil
 }
@@ -278,10 +278,18 @@ func (h *liveHarness) setCounts(c LiveSummary, rep bool) {
 
 func (h *liveHarness) setActive(c LiveSummary) { h.setCounts(c, true) }
 
-func (h *liveHarness) getCounts(string) (LiveSummary, bool) {
+func (h *liveHarness) getCounts(string) (map[string]int, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.cur, h.reported
+	if !h.reported {
+		return nil, false
+	}
+	return map[string]int{
+		"working": h.cur.Working,
+		"blocked": h.cur.Blocked,
+		"error":   h.cur.Error,
+		"done":    h.cur.Done,
+	}, true
 }
 
 func (h *liveHarness) addEndpoint(name string, ep store.PushEndpoint) (string, store.PushEndpoint) {
@@ -490,7 +498,7 @@ func TestLiveCoordinatorNilAndCloseSafety(t *testing.T) {
 	h := newLiveHarness(t, liveHarnessOpts{
 		liveOpts: LiveOptions{Debounce: 50 * time.Millisecond},
 	})
-	if c := NewLiveCoordinator(h.redis, nil, func(string) (LiveSummary, bool) { return LiveSummary{}, false }, LiveOptions{}); c != nil {
+	if c := NewLiveCoordinator(h.redis, nil, func(string) (map[string]int, bool) { return nil, false }, LiveOptions{}); c != nil {
 		t.Fatalf("NewLiveCoordinator with nil sender = %v, want nil", c)
 	}
 

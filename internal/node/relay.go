@@ -339,13 +339,12 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	// attaching the control stream so the initial sealed agent snapshot has
 	// them populated.
 	srv.setRoom(w.Room)
-	srv.agents.setRoom(w.Room, w.Name)
+	srv.uplink.SetRoom(w.Room, w.Name)
 	direct.SetRoom(w.Room, w.Name)
-	srv.agents.setLiveCounts(w.LiveCounts)
-	srv.setKeys(w.AuthorizedKeys)
+	srv.setKeysWithLiveCounts(w.AuthorizedKeys, w.LiveCounts)
 	syncSSHConfigFromControl(cfg, w, srv.hostKey.PublicKey())
-	srv.agents.setControl(ctrl)
-	defer srv.agents.setControl(nil)
+	srv.uplink.SetControl(ctrl)
+	defer srv.uplink.SetControl(nil)
 
 	notesDone := make(chan struct{})
 	defer close(notesDone)
@@ -405,8 +404,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 			}
 			switch m.Type {
 			case proto.TypeKeys:
-				srv.agents.setLiveCounts(m.LiveCounts)
-				srv.setKeys(m.AuthorizedKeys)
+				srv.setKeysWithLiveCounts(m.AuthorizedKeys, m.LiveCounts)
 				syncSSHConfigFromControl(cfg, m, srv.hostKey.PublicKey())
 			case proto.TypeError:
 				fatal <- &FatalError{m.Error}
@@ -427,6 +425,13 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 		srv.upgradeOnWelcome(upgradeCfg, w.Build)
 	} else if isUpgradeLeft(cfg, w.Build) {
 		fmt.Fprintf(cfg.Log, "tunn.sh: server advertises (%s…), the build this node just left; keeping the current build\n", sumPrefix(w.Build))
+	}
+	if !cfg.Foreground && cfg.OnWelcome != nil {
+		cfg.OnWelcome(WelcomeInfo{
+			DownloadURL: w.DownloadURL,
+			SSHFallback: fallback,
+			IsIdle:      srv.idle,
+		})
 	}
 
 	for {

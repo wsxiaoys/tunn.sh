@@ -21,13 +21,13 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/listener"
+	"tunn.sh/pkg/ext"
 )
 
 // PersistMode selects how InstallDaemon registers the node on Windows.
@@ -43,6 +43,14 @@ const (
 	PersistSystem  PersistMode = "system"
 	PersistSession PersistMode = "session"
 )
+
+// WelcomeInfo carries non-secret metadata from a relay TypeWelcome for
+// supervisor hooks such as pre-0.1 extension auto-upgrade.
+type WelcomeInfo struct {
+	DownloadURL string
+	SSHFallback bool
+	IsIdle      func() bool
+}
 
 // Config configures a node.
 type Config struct {
@@ -107,8 +115,16 @@ type Config struct {
 	// status writer and inner SSH server so the host (e.g. the unified local
 	// daemon supervisor) serves live /v1/status (including inbound_sessions
 	// and stats) without re-reading daemon.json and shares live PTY session
-	// tracking with /v1/muxer/* handlers.
+	// tracking with the unified daemon status API.
 	LiveState *LiveState
+
+	// ExtHost, when non-nil, is the shared extension host serving /ext/* over
+	// SSH direct-streamlocal and POST /_shell passthrough.
+	ExtHost *ext.Host
+
+	// Uplink, when non-nil, is the shared opaque Presence/Push uplink hub
+	// mounted on local daemon.sock (/v1/presence/{key}, /v1/push).
+	Uplink *UplinkHub
 
 	// SkipDaemonLock tells Run that the caller (the unified local daemon
 	// supervisor) already holds the $state/daemon.pid single-instance flock and
@@ -120,6 +136,15 @@ type Config struct {
 	// Returning true defers self-upgrade (e.g. while the unified daemon's Device
 	// subsystem has active Exit or proxy sessions).
 	BusyCheck func() bool
+
+	// OnWelcome, when non-nil, is invoked after a non-foreground TypeWelcome
+	// handshake completes (used by the daemon supervisor for pre-0.1 extension
+	// auto-upgrade via manifest.json).
+	OnWelcome func(WelcomeInfo)
+
+	// OnSessionIdle, when non-nil, is invoked whenever an inbound session ends
+	// and innerServer transitions to idle, waking deferred extension upgrades.
+	OnSessionIdle func()
 
 	// OnUpgradeReady, when non-nil, delegates process-wide self-upgrade handoff
 	// (subsystem teardown, OS service unit refresh, and execve / Windows
@@ -379,7 +404,6 @@ func Run(ctx context.Context, cfg Config) error {
 	// Status to misread (it reads the file only while the flock is held).
 	status := newStatusWriter(cfg.StateDir)
 	defer status.remove()
-	defer muxer.Close()
 	// The host key is the node's long-lived identity — callers pin it in
 	// known_hosts — so it lives in the durable data dir, not the
 	// state dir: wiping $state (logs, pid, live status) must never destroy
@@ -398,7 +422,17 @@ func Run(ctx context.Context, cfg Config) error {
 	srv.status = status
 	srv.stateDir = cfg.StateDir
 	srv.cacheDir = cfg.CacheDir
+	srv.extHost = cfg.ExtHost
+	if cfg.Uplink != nil {
+		srv.uplink = cfg.Uplink
+	} else {
+		srv.uplink = NewUplinkHub()
+	}
+	srv.uplink.SetHostPriv(hostKey)
+	srv.uplink.SetExtHost(cfg.ExtHost)
+	srv.uplink.SetLog(cfg.Log)
 	srv.busyCheck = cfg.BusyCheck
+	srv.onSessionIdle = cfg.OnSessionIdle
 	srv.selfLive.attach(srv, status)
 	if cfg.LiveState != nil {
 		cfg.LiveState.attach(srv, status)
@@ -456,6 +490,9 @@ func Run(ctx context.Context, cfg Config) error {
 		srv.setRoom(initRoom)
 	}
 	if initRoom != "" || initName != "" {
+		srv.uplink.SetRoom(initRoom, initName)
+	}
+	if initRoom != "" || initName != "" {
 		direct.SetRoom(initRoom, initName)
 	}
 	srv.direct = direct
@@ -464,12 +501,6 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.OnDirectListener(direct)
 	}
 	go direct.Start(ctx)
-
-	// Start the muxer agent observer for the process lifetime so per-tab since
-	// timestamps survive a relay reconnect.
-	agents := newAgentObserver(cfg.Shell, hostKey, cfg.Log)
-	srv.agents = agents
-	go agents.serve(ctx)
 
 	// Watch local network changes and host sleep/wake for the whole process, so
 	// a laptop that wakes or switches Wi-Fi recovers at once: the backoff sleeps

@@ -1,5 +1,6 @@
 import type {
   ExitStatus,
+  NodeLogSource,
   PingResult,
   RewritePrompt,
   StatusReport,
@@ -12,6 +13,10 @@ export interface LogStreamSlice {
   lines: string[];
   streamState: StreamState;
   autoScroll: boolean;
+}
+
+export interface NodeLogStreamSlice extends LogStreamSlice {
+  source: NodeLogSource;
 }
 
 export interface AppState {
@@ -43,7 +48,7 @@ export interface AppState {
     error: string;
   };
   logs: LogStreamSlice;
-  nodeLogs: LogStreamSlice;
+  nodeLogs: NodeLogStreamSlice;
 }
 
 export const initialState: AppState = {
@@ -80,6 +85,7 @@ export const initialState: AppState = {
     autoScroll: true,
   },
   nodeLogs: {
+    source: "node",
     lines: [],
     streamState: "connecting",
     autoScroll: true,
@@ -118,7 +124,8 @@ export type Action =
   | { type: "NODE_LOGS_LINE"; line: string }
   | { type: "NODE_LOGS_ERROR" }
   | { type: "NODE_LOGS_CLEAR" }
-  | { type: "NODE_LOGS_TOGGLE_AUTOSCROLL" };
+  | { type: "NODE_LOGS_TOGGLE_AUTOSCROLL" }
+  | { type: "NODE_LOGS_SET_SOURCE"; source: NodeLogSource };
 
 function applyExitData(
   prev: AppState["exit"],
@@ -478,6 +485,20 @@ export function reducer(state: AppState, action: Action): AppState {
         nodeLogs: {
           ...state.nodeLogs,
           autoScroll: !state.nodeLogs.autoScroll,
+        },
+      };
+
+    case "NODE_LOGS_SET_SOURCE":
+      if (action.source === state.nodeLogs.source) {
+        return state;
+      }
+      return {
+        ...state,
+        nodeLogs: {
+          ...state.nodeLogs,
+          source: action.source,
+          lines: [],
+          streamState: "connecting",
         },
       };
   }

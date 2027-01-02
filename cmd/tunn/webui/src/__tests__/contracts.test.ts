@@ -16,6 +16,7 @@ import {
   aggregateDialSessions,
   aggregateInboundSessions,
   exitStatusVariant,
+  extensionOpenUrl,
   formatDirectLine,
   formatExitNodeOption,
   formatExitPathHeadline,
@@ -100,6 +101,14 @@ describe("Go <-> WebUI LocalAPI golden contracts", () => {
           "IN · SSH · DIRECT LAN",
           "IN · EXIT · PEER RELAY",
         ]);
+        expect(wire.extensions).toEqual({
+          app: { transport: "yamux", meta: { mux: "hc" } },
+          chat: { transport: "http", meta: { port: 7318 } },
+        });
+        expect(extensionOpenUrl(wire.extensions?.app?.meta)).toBeNull();
+        expect(extensionOpenUrl(wire.extensions?.chat?.meta)).toBe(
+          "http://127.0.0.1:7318/",
+        );
       }
 
       if (tc.name === "reconnecting_with_pac_conflict_and_udp_blocked_exit") {

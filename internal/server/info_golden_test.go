@@ -115,11 +115,13 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 								SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 							},
 							Since: &since,
-							Blob: &proto.AgentsBlob{
-								CT:  "dGVzdC1jaXBoZXJ0ZXh0",
-								Sig: "dGVzdC1zaWduYXR1cmU=",
-								Keys: map[string]string{
-									devFP: "dGVzdC1zZWFsZWQtZGVr",
+							Presence: map[string]*proto.PresenceBlob{
+								"agents": {
+									CT:  "dGVzdC1jaXBoZXJ0ZXh0",
+									Sig: "dGVzdC1zaWduYXR1cmU=",
+									Keys: map[string]string{
+										devFP: "dGVzdC1zZWFsZWQtZGVr",
+									},
 								},
 							},
 						},
@@ -152,10 +154,12 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 							NAT:      stun.NATSymmetric,
 							Shell:    "zellij attach -c tunn",
 							Region:   "fra",
-							Blob: &proto.AgentsBlob{
-								CT:   "dGVzdC1jaXBoZXJ0ZXh0",
-								Sig:  "dGVzdC1zaWduYXR1cmU=",
-								Keys: map[string]string{},
+							Presence: map[string]*proto.PresenceBlob{
+								"agents": {
+									CT:   "dGVzdC1jaXBoZXJ0ZXh0",
+									Sig:  "dGVzdC1zaWduYXR1cmU=",
+									Keys: map[string]string{},
+								},
 							},
 						},
 					},
@@ -469,19 +473,23 @@ func TestRoomInfoGolden(t *testing.T) {
 			Note:     "plain shell",
 		},
 	}
-	fullBlobs := map[string]*proto.AgentsBlob{
+	fullBlobs := map[string]map[string]*proto.PresenceBlob{
 		"k-ws": {
-			CT:  "dGVzdC1jaXBoZXJ0ZXh0",
-			Sig: "dGVzdC1zaWduYXR1cmU=",
-			Keys: map[string]string{
-				dev.Fingerprint(): "dGVzdC1zZWFsZWQtZGVr",
-				otherFP:           "dGVzdC1vdGhlci1kZWs=",
+			"agents": {
+				CT:  "dGVzdC1jaXBoZXJ0ZXh0",
+				Sig: "dGVzdC1zaWduYXR1cmU=",
+				Keys: map[string]string{
+					dev.Fingerprint(): "dGVzdC1zZWFsZWQtZGVr",
+					otherFP:           "dGVzdC1vdGhlci1kZWs=",
+				},
 			},
 		},
 		"k-build": {
-			CT:   "c3RhbGUtY3Q=",
-			Sig:  "c3RhbGUtc2ln",
-			Keys: map[string]string{dev.Fingerprint(): "c3RhbGUtZGVr"},
+			"agents": {
+				CT:   "c3RhbGUtY3Q=",
+				Sig:  "c3RhbGUtc2ln",
+				Keys: map[string]string{dev.Fingerprint(): "c3RhbGUtZGVr"},
+			},
 		},
 	}
 	fullMe := store.LookupResult{Room: fullRoom, Device: &dev}

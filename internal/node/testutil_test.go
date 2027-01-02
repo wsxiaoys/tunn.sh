@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
-	"tunn.sh/internal/muxer"
 )
 
 func hostKey(t *testing.T) ed25519.PrivateKey {
@@ -237,64 +236,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	userHomeDir = func() (string, error) { return dir, nil }
-	// Isolate local tunn-sh-chat discovery from any live chat.json on the
-	// developer host so unrelated TermState tests stay deterministic.
-	defaultChatDiscovery = newChatDiscovery()
-	defaultChatDiscovery.stateDir = func() string { return filepath.Join(dir, "state") }
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
-}
-
-func withRun(t *testing.T, fn func(ctx context.Context, name string, args ...string) ([]byte, error)) {
-	t.Helper()
-	t.Cleanup(muxer.WithRunForTest(fn))
-}
-
-func withRunDir(t *testing.T, fn func(ctx context.Context, dir, name string, args ...string) ([]byte, error)) {
-	t.Helper()
-	t.Cleanup(muxer.WithRunDirForTest(fn))
-}
-
-func withRunLog(t *testing.T, fn func(name string, args []string) ([]byte, error)) *[]string {
-	t.Helper()
-	var calls []string
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		calls = append(calls, strings.TrimSpace(name+" "+strings.Join(args, " ")))
-		if fn != nil {
-			return fn(name, args)
-		}
-		return nil, nil
-	})
-	return &calls
-}
-
-func withEnviron(t *testing.T, env []string) {
-	t.Helper()
-	t.Cleanup(muxer.WithEnvironForTest(env))
-}
-
-func withTabStatusClock(t *testing.T, fn func() time.Time) {
-	t.Helper()
-	t.Cleanup(muxer.WithClockForTest(fn))
-}
-
-func withLookPath(t *testing.T, fn func(file string) (string, error)) {
-	t.Helper()
-	t.Cleanup(muxer.WithLookPathForTest(fn))
-}
-
-func withChatDiscovery(t *testing.T, d *chatDiscovery) {
-	t.Helper()
-	chatDiscoveryMu.Lock()
-	prev := defaultChatDiscovery
-	defaultChatDiscovery = d
-	chatDiscoveryMu.Unlock()
-	t.Cleanup(func() {
-		chatDiscoveryMu.Lock()
-		defaultChatDiscovery = prev
-		chatDiscoveryMu.Unlock()
-	})
 }
 
 // newAuthedServer creates an innerServer authorized for a fresh Ed25519 signer.

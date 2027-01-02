@@ -14,52 +14,12 @@ import (
 	"syscall"
 
 	"tunn.sh/internal/env"
-	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/x/link"
 )
-
-// validateConnectShell checks whether shell names a registered muxer that is
-// not installed (not found via lookPath). Unknown commands and plain shells
-// return missing=false to avoid false positives.
-func validateConnectShell(shell string) (prog string, missing bool) {
-	trimmed := strings.TrimSpace(shell)
-	if trimmed == "" {
-		return "", false
-	}
-	fields := strings.Fields(trimmed)
-	if len(fields) == 0 {
-		return "", false
-	}
-	firstWord := fields[0]
-	prog = muxer.ProgramName(trimmed)
-	known := false
-	for _, m := range muxer.All() {
-		if m.Name() == prog {
-			known = true
-			break
-		}
-	}
-	if !known {
-		return "", false
-	}
-	if _, err := appDeps.LookPath(firstWord); err != nil {
-		return prog, true
-	}
-	return prog, false
-}
-
-func reportMissingMuxer(stderr io.Writer, prog string) {
-	fmt.Fprintf(stderr, "tunn.sh: muxer %q is not installed (not found in PATH)\n", prog)
-	if appDeps.GOOS == "windows" {
-		fmt.Fprintf(stderr, "tunn.sh: install %s first, or re-run without --shell to use the default shell\n", prog)
-		return
-	}
-	fmt.Fprintf(stderr, "tunn.sh: install %s first, or re-run without --shell to use the login shell (%s)\n", prog, LoginShellName())
-}
 
 // runConnect onboards this machine as a node: it pins the identity and writes
 // the managed ssh block, asks which command a plain login should run, installs
@@ -104,13 +64,9 @@ func runConnect(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh:", err)
 		return exitUsage
 	}
-	shellSet := false
 	relaySet := false
 	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "shell":
-			shellSet = true
-		case "relay":
+		if f.Name == "relay" {
 			relaySet = true
 		}
 	})
@@ -121,11 +77,6 @@ func runConnect(args []string, stderr io.Writer) int {
 		cfg.Persist = node.PersistSystem
 	case *sessionFlag:
 		cfg.Persist = node.PersistSession
-	}
-
-	if prog, missing := validateConnectShell(cfg.Shell); missing {
-		reportMissingMuxer(stderr, prog)
-		return exitErr
 	}
 
 	var (
@@ -204,33 +155,16 @@ func runConnect(args []string, stderr io.Writer) int {
 		return runUnifiedDaemon(ctx, supCfg, stderr)
 	}
 
-	// Step 1: ask which command a plain `ssh <node>.tunn` login should run.
-	// On Windows, skip the muxer picker and default directly to PowerShell
-	// unless --shell was explicitly set.
-	if appDeps.GOOS != "windows" && !shellSet && cfg.Shell == "" {
-		chosen, interactive, err := appDeps.ChooseShell("")
-		switch {
-		case err != nil:
-			fmt.Fprintln(stderr, "tunn.sh:", err)
-			return exitErr
-		case interactive:
-			cfg.Shell = chosen
-		default:
-			fmt.Fprintf(stderr, "tunn.sh: no terminal to ask which shell; using the login shell (%s).\n", LoginShellName())
-			fmt.Fprintln(stderr, "tunn.sh: pass --shell '<cmd>' to choose, e.g. --shell herdr")
-		}
-	}
-	if prog, missing := validateConnectShell(cfg.Shell); missing {
-		reportMissingMuxer(stderr, prog)
-		return exitErr
-	}
-
 	// Step 2: ask what tunn.sh should set up on this machine. Cancelling here
 	// exits before modifying ~/.ssh/config, skill, prefs, or installing the daemon.
 	initial, _ := prefs.Load(cfg.DataDir)
 	applySSH443Env(&initial)
 	host, port := link.SplitRelayHostPort(cfg.Server)
-	chosen, interactive, cancelled, err := appDeps.ChooseSetup(initial, setupContext{Relay: host, Port: port})
+	chosen, interactive, cancelled, err := appDeps.ChooseSetup(initial, setupContext{
+		Relay:       host,
+		Port:        port,
+		OfferAppExt: true,
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh:", err)
 		return exitErr
@@ -239,6 +173,74 @@ func runConnect(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: cancelled")
 		return exitErr
 	}
+
+	// Opt-in tunn-app extension: only install when the user explicitly checked
+	// it in the interactive setup checklist. Non-interactive `connect` never
+	// auto-downloads extensions.
+	wantAppExt := chosen.Node.Ext["app"].Enabled
+	if interactive && wantAppExt {
+		extCtx, stopExt := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		dc := newDaemonClient(daemonSockPath())
+		daemonLive := dc.probe()
+		_, _, dlErr := downloadExtensionBinary(extCtx, cfg.Server, "app", "", func(bctx context.Context) error {
+			if daemonLive {
+				_ = dc.extStop(bctx, "app")
+			}
+			return nil
+		}, stderr)
+		stopExt()
+		if dlErr != nil {
+			if !extBinaryExists(cfg.CacheDir, "app") {
+				fmt.Fprintf(stderr, "tunn.sh: warning: tunn-app extension unavailable (%v); continuing without tunn-app\n", dlErr)
+				wantAppExt = false
+			} else {
+				fmt.Fprintf(stderr, "tunn.sh: warning: could not refresh tunn-app extension (%v); keeping existing binary\n", dlErr)
+			}
+		}
+	}
+
+	// Delegate --shell <val> to `tunn-app setup --shell <val>` when app is
+	// installed and enabled; if tunn-app claims it as a muxer (writes
+	// $TUNN_CONFIG/ext/app.json), leave prefs.Node.Shell empty.
+	nodeShell := cfg.Shell
+	claimedMuxerShell := ""
+	appInstalledAndEnabled := wantAppExt && extBinaryExists(cfg.CacheDir, "app")
+	if cfg.Shell != "" && appInstalledAndEnabled {
+		binPath := extBinaryPath(cfg.CacheDir, "app")
+		setupShellFn := appDeps.RunExtSetupShell
+		if setupShellFn == nil {
+			setupShellFn = defaultRunExtSetupShell
+		}
+		childEnv := extChildEnv(os.Environ(), daemonSockPath(), cfg.StateDir, cfg.ConfigDir)
+		setupCtx, stopSetup := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		res, serr := setupShellFn(setupCtx, binPath, cfg.Shell, childEnv, stderr)
+		stopSetup()
+		if serr != nil {
+			fmt.Fprintf(stderr, "tunn.sh: tunn-app setup --shell: %v\n", serr)
+			return exitErr
+		}
+		if res.Claimed {
+			nodeShell = ""
+			claimedMuxerShell = res.Shell
+			if claimedMuxerShell == "" {
+				claimedMuxerShell = cfg.Shell
+			}
+		}
+	} else if interactive && appInstalledAndEnabled && cfg.Shell == "" {
+		binPath := extBinaryPath(cfg.CacheDir, "app")
+		setupFn := appDeps.RunExtSetupInteractive
+		if setupFn == nil {
+			setupFn = defaultRunExtSetupInteractive
+		}
+		childEnv := extChildEnv(os.Environ(), daemonSockPath(), cfg.StateDir, cfg.ConfigDir)
+		setupCtx, stopSetup := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		if serr := setupFn(setupCtx, binPath, childEnv); serr != nil {
+			fmt.Fprintf(stderr, "tunn.sh: warning: tunn-app setup: %v\n", serr)
+		}
+		stopSetup()
+	}
+	cfg.Shell = nodeShell
+
 	updatedPrefs, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
 		cur.SSHConfig = chosen.SSHConfig
 		cur.Skill = chosen.Skill
@@ -248,9 +250,22 @@ func runConnect(args []string, stderr io.Writer) int {
 			cur.Relay = strings.TrimSpace(*relay)
 		}
 		cur.Node.Enabled = true
-		cur.Node.Shell = cfg.Shell
+		cur.Node.Shell = nodeShell
 		cur.Node.PeerRelay = !cfg.NoRelay
 		cur.Node.MDNS = !cfg.NoMDNS
+		if interactive {
+			if wantAppExt {
+				if cur.Node.Ext == nil {
+					cur.Node.Ext = make(map[string]prefs.ExtPrefs)
+				}
+				cur.Node.Ext["app"] = prefs.ExtPrefs{Enabled: true}
+			} else if cur.Node.Ext != nil {
+				delete(cur.Node.Ext, "app")
+				if len(cur.Node.Ext) == 0 {
+					cur.Node.Ext = nil
+				}
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -333,12 +348,16 @@ func runConnect(args []string, stderr io.Writer) int {
 	if appDeps.GOOS == "windows" {
 		reinstall = "ssh tunn.sh connect --ps1 | Out-String | iex"
 	}
-	if cfg.Shell != "" {
-		what = cfg.Shell
+	displayShell := cfg.Shell
+	if claimedMuxerShell != "" {
+		displayShell = claimedMuxerShell
+	}
+	if displayShell != "" {
+		what = displayShell
 		if appDeps.GOOS == "windows" {
-			reinstall = "ssh tunn.sh connect --ps1 --shell '" + cfg.Shell + "' | Out-String | iex"
+			reinstall = "ssh tunn.sh connect --ps1 --shell '" + displayShell + "' | Out-String | iex"
 		} else {
-			reinstall = "ssh tunn.sh connect --shell '" + cfg.Shell + "' | sh"
+			reinstall = "ssh tunn.sh connect --shell '" + displayShell + "' | sh"
 		}
 	}
 	githubStarLine := maybeStarGitHubRepo(cfg.DataDir, initial, chosen, interactive)
@@ -347,6 +366,9 @@ func runConnect(args []string, stderr io.Writer) int {
 	fmt.Fprintf(&tail, "  ssh config   %s\n", sshStatus)
 	fmt.Fprintf(&tail, "  agent skill  %s\n", skillStatus)
 	fmt.Fprintf(&tail, "  auto update  %s\n", autoStatus)
+	if updatedPrefs.Node.Ext["app"].Enabled {
+		tail.WriteString("  extension    tunn-app (enabled)\n")
+	}
 	if chosen.SSH443 {
 		tail.WriteString("  ssh 443      always\n")
 	}

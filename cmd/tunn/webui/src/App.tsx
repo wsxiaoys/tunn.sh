@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { DeviceCard } from "./components/DeviceCard";
-import { LogsCard } from "./components/LogsCard";
+import { LogsCard, type LogSourceOption } from "./components/LogsCard";
 import { NodeCard } from "./components/NodeCard";
+import { NodeExtensionsCard } from "./components/NodeExtensionsCard";
 import { ProxyCard } from "./components/ProxyCard";
 import { RewritePromptBanner } from "./components/RewritePromptBanner";
 import { Topbar, type PanelTab } from "./components/Topbar";
@@ -39,6 +40,7 @@ export function App() {
     clearLogs,
     toggleNodeAutoScroll,
     clearNodeLogs,
+    setNodeLogSource,
   } = usePanelController(activeTab);
 
   const showDeviceTab =
@@ -141,6 +143,21 @@ export function App() {
       : "mini-dot ok"
     : "mini-dot";
 
+  const nodeLogSourceOptions = useMemo<LogSourceOption[]>(() => {
+    const opts: LogSourceOption[] = [{ value: "node", label: "Node" }];
+    const exts = state.status?.extensions;
+    const liveNames =
+      exts && typeof exts === "object" ? Object.keys(exts).sort() : [];
+    for (const name of liveNames) {
+      opts.push({ value: `ext:${name}`, label: `ext:${name}` });
+    }
+    const cur = state.nodeLogs.source;
+    if (cur !== "node" && !opts.some((o) => o.value === cur)) {
+      opts.push({ value: cur, label: `${cur} (offline)`, offline: true });
+    }
+    return opts;
+  }, [state.status?.extensions, state.nodeLogs.source]);
+
   return (
     <>
       <Topbar
@@ -219,12 +236,18 @@ export function App() {
             className="tab-panel"
           >
             <div className="device-grid">
-              <NodeCard status={state.status} />
+              <div className="node-left-col">
+                <NodeCard status={state.status} />
+                <NodeExtensionsCard extensions={state.status?.extensions} />
+              </div>
               <LogsCard
                 title="Node Logs"
                 lines={state.nodeLogs.lines}
                 streamState={state.nodeLogs.streamState}
                 autoScroll={state.nodeLogs.autoScroll}
+                sourceOptions={nodeLogSourceOptions}
+                selectedSource={state.nodeLogs.source}
+                onSelectSource={setNodeLogSource}
                 onToggleAutoScroll={toggleNodeAutoScroll}
                 onClear={clearNodeLogs}
               />

@@ -215,7 +215,7 @@ class AppDependencies {
     );
 
     // The embedded Go engine (`libtunn`), probed once so the dial bridge,
-    // SOCKS5 bridge, room-watch bridge, and RoomAgentsBlob decoder all share
+    // SOCKS5 bridge, room-watch bridge, and PresenceBlob decoder all share
     // the same loaded library handle and are wired explicitly via DI.
     final nativeLibrary = TunnNativeLibrary.tryLoad();
     final socksLibrary = nativeLibrary?.socks;

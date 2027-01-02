@@ -8,9 +8,9 @@ DIST    ?= dist
 BUILD_TS ?=
 LDFLAGS ?= -s -w
 EFFECTIVE_LDFLAGS = $(LDFLAGS)$(if $(strip $(BUILD_TS)), -X tunn.sh/internal/buildinfo.BuildTime=$(strip $(BUILD_TS)))
-# Binaries `make sign-clients` signs; empty = the script's default
-# (dist/tunn-darwin-arm64).
-SIGN_CLIENTS ?=
+# Binaries `make sign-clients` signs; defaults to core tunn + tunn-app macOS
+# arm64 binaries so operator-local signing stays in sync with release.yml.
+SIGN_CLIENTS ?= $(DIST)/tunn-darwin-arm64 $(DIST)/tunn-app-darwin-arm64
 
 # Passed through to scripts/sign-clients.sh. Nothing here
 # is a secret: CODESIGN_P12 and CODESIGN_P12_PASS_FILE are *paths* to the
@@ -48,6 +48,7 @@ dev: build
 build: webui
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o bin/tunn.sh ./cmd/tunn.sh
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o bin/tunn ./cmd/tunn
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o bin/tunn-app ./cmd/tunn-app
 
 DIST_CLIENT_SPECS := \
 	linux:amd64:tunn-linux-amd64:./cmd/tunn \
@@ -55,6 +56,13 @@ DIST_CLIENT_SPECS := \
 	darwin:arm64:tunn-darwin-arm64:./cmd/tunn \
 	windows:amd64:tunn-windows-amd64.exe:./cmd/tunn \
 	windows:arm64:tunn-windows-arm64.exe:./cmd/tunn
+
+DIST_EXT_SPECS := \
+	linux:amd64:tunn-app-linux-amd64:./cmd/tunn-app \
+	linux:arm64:tunn-app-linux-arm64:./cmd/tunn-app \
+	darwin:arm64:tunn-app-darwin-arm64:./cmd/tunn-app \
+	windows:amd64:tunn-app-windows-amd64.exe:./cmd/tunn-app \
+	windows:arm64:tunn-app-windows-arm64.exe:./cmd/tunn-app
 
 DIST_SERVER_SPECS := \
 	linux:amd64:tunn.sh-linux-amd64:./cmd/tunn.sh
@@ -66,7 +74,7 @@ dist-clients: webui
 	mkdir -p $(DIST)
 	@set -eu; \
 	rc=0; pids=""; \
-	for spec in $(DIST_CLIENT_SPECS); do \
+	for spec in $(DIST_CLIENT_SPECS) $(DIST_EXT_SPECS); do \
 		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; rest=$${rest#*:}; out=$${rest%%:*}; pkg=$${rest#*:}; \
 		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o $(DIST)/$$out $$pkg"; \
 		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o "$(DIST)/$$out" "$$pkg" & \
@@ -82,7 +90,7 @@ dist: webui
 	mkdir -p $(DIST)
 	@set -eu; \
 	rc=0; pids=""; \
-	for spec in $(DIST_CLIENT_SPECS) $(DIST_SERVER_SPECS); do \
+	for spec in $(DIST_CLIENT_SPECS) $(DIST_EXT_SPECS) $(DIST_SERVER_SPECS); do \
 		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; rest=$${rest#*:}; out=$${rest%%:*}; pkg=$${rest#*:}; \
 		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o $(DIST)/$$out $$pkg"; \
 		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o "$(DIST)/$$out" "$$pkg" & \
@@ -109,7 +117,7 @@ test:
 	$(GO) test ./... -count=1
 
 FUZZTIME  ?= 15s
-FUZZ_PKGS ?= ./internal/tun ./internal/x/link ./internal/x/link/internal/resume ./internal/exit ./internal/sshconfig ./internal/x/stun ./internal/edgehttp ./internal/muxer ./internal/ssh443
+FUZZ_PKGS ?= ./internal/tun ./internal/x/link ./internal/x/link/internal/resume ./internal/exit ./internal/sshconfig ./internal/x/stun ./internal/edgehttp ./cmd/tunn-app/internal/muxer ./internal/ssh443
 
 ## fuzz: run all Go native fuzz targets across parser packages (override FUZZTIME=30s)
 .PHONY: fuzz
@@ -165,8 +173,9 @@ dial-lib-linux-selftest:
 	@mkdir -p bin
 	CGO_ENABLED=1 $(GO) build -tags tunn_dart_selftest -buildmode=c-shared -o bin/libtunn_selftest.so ./cmd/libtunn
 
-QA_RACE        ?= 1
-QA_TUNN_BIN    ?= $(if $(filter 1 true yes,$(QA_RACE)),$(CURDIR)/bin/tunn-race,$(CURDIR)/bin/tunn)
+QA_RACE         ?= 1
+QA_TUNN_BIN     ?= $(if $(filter 1 true yes,$(QA_RACE)),$(CURDIR)/bin/tunn-race,$(CURDIR)/bin/tunn)
+QA_TUNN_APP_BIN ?= $(if $(filter 1 true yes,$(QA_RACE)),$(CURDIR)/bin/tunn-app-race,$(CURDIR)/bin/tunn-app)
 QA_MUXERS      ?= auto
 QA_NETS        ?= clean,slow
 QA_SCENARIOS   ?=
@@ -181,9 +190,12 @@ PUB_CACHE      ?=
 ## qa: build binaries + libtunn.so and run the headless cross-stack QA matrix (QA_RACE, QA_TUNN_BIN, QA_MUXERS, QA_NETS, QA_SCENARIOS, QA_SEED)
 .PHONY: qa
 qa: build dial-lib-linux
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o bin/tunn-app ./cmd/tunn-app
 	@if [ "$(QA_RACE)" = "1" ] || [ "$(QA_RACE)" = "true" ] || [ "$(QA_RACE)" = "yes" ]; then \
 		echo "CGO_ENABLED=1 $(GO) build -race -trimpath -o bin/tunn-race ./cmd/tunn"; \
 		CGO_ENABLED=1 $(GO) build -race -trimpath -o bin/tunn-race ./cmd/tunn; \
+		echo "CGO_ENABLED=1 $(GO) build -race -trimpath -o bin/tunn-app-race ./cmd/tunn-app"; \
+		CGO_ENABLED=1 $(GO) build -race -trimpath -o bin/tunn-app-race ./cmd/tunn-app; \
 	fi
 	CGO_ENABLED=0 $(GO) build -trimpath -o bin/qaharness ./e2e/tools/qaharness
 	@set -u; \
@@ -207,7 +219,7 @@ qa: build dial-lib-linux
 				if [ -n "$(QA_SEED)" ]; then export QA_SEED="$(QA_SEED)"; fi; \
 				if [ -n "$(QA_CHAOS_STEPS)" ]; then export QA_CHAOS_STEPS="$(QA_CHAOS_STEPS)"; fi; \
 				if [ -n "$(PUB_CACHE)" ]; then export PUB_CACHE="$(PUB_CACHE)"; fi; \
-				exec ./bin/qaharness --muxer "$$m" --net "$$n" --tunn-bin "$(QA_TUNN_BIN)" --out "$$out" \
+				exec ./bin/qaharness --muxer "$$m" --net "$$n" --tunn-bin "$(QA_TUNN_BIN)" --tunn-app-bin "$(QA_TUNN_APP_BIN)" --out "$$out" \
 					--workdir "$(CURDIR)/flutter" -- \
 					"$(FLUTTER)" test --concurrency=1 --reporter=expanded \
 					test_live/qa_lifecycle_test.dart \

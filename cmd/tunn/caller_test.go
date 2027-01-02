@@ -530,9 +530,6 @@ func TestConnectStartupDescription(t *testing.T) {
 
 	statusEnv(t)
 
-	appDeps.ChooseShell = func(string) (string, bool, error) {
-		return "", true, nil
-	}
 	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		p.SSHConfig = false
 		p.Skill = false
@@ -651,11 +648,6 @@ func TestConnectPersistFlags(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				appDeps.GOOS = "windows"
-				shellCalled := false
-				appDeps.ChooseShell = func(string) (string, bool, error) {
-					shellCalled = true
-					return "", false, nil
-				}
 				appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 					p.SSHConfig = false
 					p.Skill = false
@@ -669,9 +661,6 @@ func TestConnectPersistFlags(t *testing.T) {
 				var stderr bytes.Buffer
 				if code := runConnect(tc.args, &stderr); code != 0 {
 					t.Fatalf("code = %d, stderr=%q", code, stderr.String())
-				}
-				if shellCalled {
-					t.Error("chooseShell should be skipped on Windows")
 				}
 				if gotCfg.Persist != tc.want {
 					t.Errorf("cfg.Persist = %q, want %q", gotCfg.Persist, tc.want)

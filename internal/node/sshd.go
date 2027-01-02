@@ -28,11 +28,12 @@ import (
 	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/muxer"
+	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/listener"
+	"tunn.sh/pkg/ext"
 )
 
 // directPrefaceTimeout bounds how long a StreamPunch or StreamRelay stream may
@@ -143,10 +144,8 @@ type innerServer struct {
 	// refreshes triggered by direct's OnUpdate callback.
 	ctrl controlPublisher
 
-	// agents periodically samples muxer agent state and publishes TypeAgents
-	// snapshots over the active control stream. Set in Run; nil in bare unit
-	// tests.
-	agents *agentObserver
+	extHost *ext.Host
+	uplink  *UplinkHub
 
 	// watch is the process-wide netmon change stream Run installs, so runOnce
 	// can probe a live relay tunnel on a local network change (a sleep/wake or
@@ -193,16 +192,9 @@ type innerServer struct {
 	stateDir string
 	cacheDir string
 
-	// ptyMu guards ptySessions, the live set of interactive PTY shell sessions
-	// used for O(1) tab dimension overlay and DELETE /v1/muxer/tabs/{id} close
-	// guarding/retargeting. Leaf lock: never acquire session locks while held.
-	ptyMu       sync.RWMutex
-	ptySessions map[*session]struct{}
-
 	// selfLive exposes this innerServer to the scoped direct-streamlocal HTTP
 	// control mux (including in standalone `tunn connect -f` and unit tests).
 	selfLive       *LiveState
-	muxerProvider  func(ctx context.Context, q muxer.Query) *muxer.Provider
 	controlMuxOnce sync.Once
 	controlMux     *http.ServeMux
 
@@ -275,7 +267,8 @@ type innerServer struct {
 
 	// busyCheck optionally reports external host activity (e.g. unified daemon
 	// Device Exit/proxy traffic) that should defer self-upgrade.
-	busyCheck func() bool
+	busyCheck     func() bool
+	onSessionIdle func()
 
 	// ctx is the daemon lifecycle context, set in Run (nil in bare unit tests).
 	ctx context.Context
@@ -323,7 +316,6 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 		sshInbound:   map[*ssh.ServerConn]*inboundTrack{},
 		exitInbound:  map[*quic.Conn]*inboundTrack{},
 		connActive:   map[*ssh.ServerConn]*sshActivityConn{},
-		ptySessions:  map[*session]struct{}{},
 		exitRegistry: exit.NewRegistry(),
 		quietWindow:  defaultQuietWindow,
 		quietCheck:   defaultQuietCheck}
@@ -377,6 +369,14 @@ func (s *innerServer) callerIdentity(fp string) (name, room, key string) {
 // no longer authorized are closed at once: a revoked direct (non-relay) SSH
 // session is terminated by the node, since no relay sits in its data path.
 func (s *innerServer) setKeys(lines []string) {
+	s.setKeysAndLiveCounts(lines, nil)
+}
+
+func (s *innerServer) setKeysWithLiveCounts(lines []string, liveCounts bool) {
+	s.setKeysAndLiveCounts(lines, &liveCounts)
+}
+
+func (s *innerServer) setKeysAndLiveCounts(lines []string, liveCounts *bool) {
 	keys := map[string]bool{}
 	fps := map[string]bool{}
 	peerInfo := map[string]proto.PeerIdentity{}
@@ -419,7 +419,11 @@ func (s *innerServer) setKeys(lines []string) {
 		}
 	}
 	s.mu.Unlock()
-	s.agents.setRecipients(recipients)
+	if liveCounts != nil {
+		s.uplink.UpdateKeys(recipients, *liveCounts)
+	} else {
+		s.uplink.SetRecipients(recipients)
+	}
 	// Removing a previously authorized caller key invalidates every direct
 	// (rung-3) TLS session ticket minted while it was authorized: rotating the
 	// listener's ticket key makes the next ticket-only dial fail to resume and
@@ -642,44 +646,6 @@ func (s *innerServer) markConnected(ls liveStatus) {
 		return
 	}
 	s.status.connected(ls)
-}
-
-func (s *innerServer) registerPTYSession(sess *session) {
-	if s == nil || sess == nil {
-		return
-	}
-	s.ptyMu.Lock()
-	if s.ptySessions == nil {
-		s.ptySessions = map[*session]struct{}{}
-	}
-	s.ptySessions[sess] = struct{}{}
-	s.ptyMu.Unlock()
-}
-
-func (s *innerServer) unregisterPTYSession(sess *session) {
-	if s == nil || sess == nil {
-		return
-	}
-	s.ptyMu.Lock()
-	delete(s.ptySessions, sess)
-	s.ptyMu.Unlock()
-}
-
-func (s *innerServer) snapshotPTYSessions() []*session {
-	if s == nil {
-		return nil
-	}
-	s.ptyMu.RLock()
-	if len(s.ptySessions) == 0 {
-		s.ptyMu.RUnlock()
-		return nil
-	}
-	out := make([]*session, 0, len(s.ptySessions))
-	for sess := range s.ptySessions {
-		out = append(out, sess)
-	}
-	s.ptyMu.RUnlock()
-	return out
 }
 
 // setControl records the active relay control stream (or clears it on
@@ -921,7 +887,7 @@ func (s *innerServer) serveConn(c net.Conn) {
 		case "direct-tcpip":
 			go s.forward(nc, cs)
 		case "direct-streamlocal@openssh.com":
-			go s.forwardStreamLocal(nc)
+			go s.forwardStreamLocal(nc, cs)
 		default:
 			_ = nc.Reject(ssh.Prohibited, "tunn: unsupported channel type")
 		}
@@ -1029,18 +995,83 @@ func (s *innerServer) allowStreamLocalSocket(socketPath string) bool {
 	return filepath.Clean(socketPath) == filepath.Clean(filepath.Join(s.stateDir, "daemon.sock"))
 }
 
+type sshCallerFPKey struct{}
+
+func withSSHCallerFP(ctx context.Context, fp string) context.Context {
+	return context.WithValue(ctx, sshCallerFPKey{}, fp)
+}
+
+func sshCallerFP(ctx context.Context) string {
+	fp, _ := ctx.Value(sshCallerFPKey{}).(string)
+	return fp
+}
+
+func stripXTunnConnectionTokens(h http.Header) {
+	for _, hdr := range []string{"Connection", "Trailer"} {
+		vals := h.Values(hdr)
+		if len(vals) == 0 {
+			continue
+		}
+		var kept []string
+		for _, v := range vals {
+			var parts []string
+			for _, tok := range strings.Split(v, ",") {
+				t := strings.TrimSpace(tok)
+				if t == "" {
+					continue
+				}
+				if len(t) >= len("x-tunn-") && strings.EqualFold(t[:len("x-tunn-")], "x-tunn-") {
+					continue
+				}
+				parts = append(parts, t)
+			}
+			if len(parts) > 0 {
+				kept = append(kept, strings.Join(parts, ", "))
+			}
+		}
+		if len(kept) == 0 {
+			h.Del(hdr)
+		} else {
+			h[http.CanonicalHeaderKey(hdr)] = kept
+		}
+	}
+}
+
 func (s *innerServer) controlHandler() http.Handler {
 	s.controlMuxOnce.Do(func() {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/v1/status", s.handleControlStatus)
-		RegisterControlRoutes(mux, ControlConfig{
-			Shell:         func() string { return s.shell },
-			MuxerProvider: s.muxerProvider,
-			LiveState:     s.selfLive,
+		mux.HandleFunc("/ext/", s.handleControlExt)
+		mux.HandleFunc("/v1/", func(w http.ResponseWriter, _ *http.Request) {
+			writeControlJSONError(w, http.StatusForbidden, "forbidden: only allowed over local daemon.sock")
 		})
 		s.controlMux = mux
 	})
 	return s.controlMux
+}
+
+func (s *innerServer) handleControlExt(w http.ResponseWriter, r *http.Request) {
+	if s.extHost == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":"extension host unavailable","code":"ext_unavailable"}`)
+		return
+	}
+	httprewrite.StripXTunn(r)
+	stripXTunnConnectionTokens(r.Header)
+	if fp := sshCallerFP(r.Context()); fp != "" {
+		name, room, key := s.callerIdentity(fp)
+		if key != "" {
+			r.Header.Set("X-Tunn-Key", key)
+		}
+		if name != "" {
+			r.Header.Set("X-Tunn-Name", name)
+		}
+		if room != "" {
+			r.Header.Set("X-Tunn-Room", room)
+		}
+	}
+	s.extHost.ServeExt(w, r)
 }
 
 func (s *innerServer) handleControlStatus(w http.ResponseWriter, r *http.Request) {
@@ -1054,7 +1085,7 @@ func (s *innerServer) handleControlStatus(w http.ResponseWriter, r *http.Request
 	writeControlJSON(w, http.StatusOK, &st)
 }
 
-func (s *innerServer) forwardStreamLocal(nc ssh.NewChannel) {
+func (s *innerServer) forwardStreamLocal(nc ssh.NewChannel, cs *connState) {
 	var d directStreamLocal
 	if err := ssh.Unmarshal(nc.ExtraData(), &d); err != nil {
 		_ = nc.Reject(ssh.ConnectionFailed, "tunn: bad direct-streamlocal request")
@@ -1069,10 +1100,14 @@ func (s *innerServer) forwardStreamLocal(nc ssh.NewChannel) {
 		return
 	}
 	go ssh.DiscardRequests(reqs)
-	s.serveControlHTTP(ch)
+	var fp string
+	if cs != nil {
+		fp = cs.fp
+	}
+	s.serveControlHTTP(ch, fp)
 }
 
-func (s *innerServer) serveControlHTTP(ch ssh.Channel) {
+func (s *innerServer) serveControlHTTP(ch ssh.Channel, fp string) {
 	cc := newChannelConn(ch, nil)
 	defer func() {
 		_ = cc.Close()
@@ -1084,9 +1119,13 @@ func (s *innerServer) serveControlHTTP(ch ssh.Channel) {
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		ErrorLog:          log.New(io.Discard, "", 0),
-	}
-	if s.ctx != nil {
-		srv.BaseContext = func(net.Listener) context.Context { return s.ctx }
+		BaseContext: func(net.Listener) context.Context {
+			base := context.Background()
+			if s.ctx != nil {
+				base = s.ctx
+			}
+			return withSSHCallerFP(base, fp)
+		},
 	}
 
 	ln := newSingleConnListener(cc, cc.closed)

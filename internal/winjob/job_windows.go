@@ -15,12 +15,14 @@ import (
 )
 
 // Job wraps an unnamed Windows Job Object configured with
-// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (and intentionally without
-// JOB_OBJECT_LIMIT_BREAKAWAY_OK) so terminating or closing the Job Object
-// terminates all assigned processes and their descendants atomically.
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (and optional JOB_OBJECT_LIMIT_BREAKAWAY_OK
+// when created via NewKillOnCloseWithBreakaway) so terminating or closing the
+// Job Object terminates all assigned processes and their non-breakaway
+// descendants atomically.
 type Job struct {
 	mu              sync.Mutex
 	h               windows.Handle
+	baseFlags       uint32
 	manualBreakaway bool
 	breakawayRefs   int
 }
@@ -44,24 +46,56 @@ func setJobLimitFlags(h windows.Handle, flags uint32) error {
 	return nil
 }
 
-// NewKillOnClose creates an unnamed Windows Job Object with
-// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
-func NewKillOnClose() (*Job, error) {
+func newJobWithFlags(flags uint32) (*Job, error) {
 	h, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("CreateJobObject: %w", err)
 	}
-	if err := setJobLimitFlags(h, windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE); err != nil {
+	if err := setJobLimitFlags(h, flags); err != nil {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
-	return &Job{h: h}, nil
+	return &Job{h: h, baseFlags: flags}, nil
+}
+
+// NewKillOnClose creates an unnamed Windows Job Object with
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (and intentionally without
+// JOB_OBJECT_LIMIT_BREAKAWAY_OK).
+func NewKillOnClose() (*Job, error) {
+	return newJobWithFlags(windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+}
+
+// NewKillOnCloseWithBreakaway creates an unnamed Windows Job Object with
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK.
+//
+// Used for supervised extension children (such as tunn-app.exe) that have
+// broken out of the parent daemon's non-breakaway Job Object: if the parent
+// daemon dies, Windows closes this Job Object and atomically kills the
+// extension child with zero orphans, while long-lived daemons (such as hc/rex)
+// that the extension spawns with CREATE_BREAKAWAY_FROM_JOB survive untouched.
+func NewKillOnCloseWithBreakaway() (*Job, error) {
+	return newJobWithFlags(windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK)
 }
 
 // AttachPID creates a kill-on-close Job Object and assigns pid to it. If
 // assignment fails, the Job Object handle is closed before returning the error.
 func AttachPID(pid int) (*Job, error) {
 	j, err := NewKillOnClose()
+	if err != nil {
+		return nil, err
+	}
+	if err := j.AssignPID(pid); err != nil {
+		_ = j.Close()
+		return nil, err
+	}
+	return j, nil
+}
+
+// AttachPIDWithBreakaway creates a kill-on-close Job Object with
+// JOB_OBJECT_LIMIT_BREAKAWAY_OK and assigns pid to it. If assignment fails,
+// the Job Object handle is closed before returning the error.
+func AttachPIDWithBreakaway(pid int) (*Job, error) {
+	j, err := NewKillOnCloseWithBreakaway()
 	if err != nil {
 		return nil, err
 	}
@@ -101,11 +135,11 @@ func SetProcessJob(j *Job) *Job {
 
 // AllowChildBreakaway temporarily enables JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
 // alongside JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on the registered process Job
-// Object so a self-upgrade replacement child breaks out of the current
-// process's kill-on-close Job Object without passing CREATE_BREAKAWAY_FROM_JOB
-// (which fails with ERROR_ACCESS_DENIED under restrictive ancestor Job
-// Objects). If no process Job Object is registered, it returns a no-op restore
-// function and nil error.
+// Object so a self-upgrade replacement child or supervised extension child
+// breaks out of the current process's kill-on-close Job Object without passing
+// CREATE_BREAKAWAY_FROM_JOB (which fails with ERROR_ACCESS_DENIED under
+// restrictive ancestor Job Objects). If no process Job Object is registered,
+// it returns a no-op restore function and nil error.
 func AllowChildBreakaway() (func() error, error) {
 	processJobMu.Lock()
 	j := processJob
@@ -116,15 +150,22 @@ func AllowChildBreakaway() (func() error, error) {
 	return j.AllowChildBreakaway()
 }
 
+func (j *Job) effectiveBaseFlagsLocked() uint32 {
+	if j.baseFlags != 0 {
+		return j.baseFlags
+	}
+	return windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+}
+
 // SetSilentBreakaway enables or disables JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
-// on the Job Object while preserving JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+// on the Job Object while preserving its base flags.
 func (j *Job) SetSilentBreakaway(enable bool) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.h == 0 {
 		return os.ErrClosed
 	}
-	flags := uint32(windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+	flags := j.effectiveBaseFlagsLocked()
 	if enable || j.breakawayRefs > 0 {
 		flags |= windows.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
 	}
@@ -136,11 +177,11 @@ func (j *Job) SetSilentBreakaway(enable bool) error {
 }
 
 // AllowChildBreakaway temporarily enables JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
-// alongside JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on j so newly spawned child
-// processes are created outside j without needing CREATE_BREAKAWAY_FROM_JOB.
-// Calling the returned restore function clears
-// JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK once all active breakaway scopes have
-// restored (unless SetSilentBreakaway(true) is active). restore is idempotent.
+// alongside the Job Object's base flags so newly spawned child processes are
+// created outside j without needing CREATE_BREAKAWAY_FROM_JOB. Calling the
+// returned restore function clears JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK once
+// all active breakaway scopes have restored (unless SetSilentBreakaway(true)
+// is active). restore is idempotent.
 func (j *Job) AllowChildBreakaway() (func() error, error) {
 	if j == nil {
 		return func() error { return nil }, nil
@@ -150,8 +191,9 @@ func (j *Job) AllowChildBreakaway() (func() error, error) {
 		j.mu.Unlock()
 		return nil, os.ErrClosed
 	}
+	base := j.effectiveBaseFlagsLocked()
 	if !j.manualBreakaway && j.breakawayRefs == 0 {
-		flags := uint32(windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
+		flags := base | windows.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
 		if err := setJobLimitFlags(j.h, flags); err != nil {
 			j.mu.Unlock()
 			return nil, err
@@ -170,7 +212,7 @@ func (j *Job) AllowChildBreakaway() (func() error, error) {
 				j.breakawayRefs--
 			}
 			if j.breakawayRefs == 0 && !j.manualBreakaway && j.h != 0 {
-				retErr = setJobLimitFlags(j.h, windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+				retErr = setJobLimitFlags(j.h, j.effectiveBaseFlagsLocked())
 			}
 		})
 		return retErr

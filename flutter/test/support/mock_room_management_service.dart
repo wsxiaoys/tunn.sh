@@ -260,7 +260,7 @@ class MockRoomManagementService implements RoomManagementService {
       hostKey: existing.hostKey,
       shell: existing.shell,
       agents: existing.agents,
-      agentsBlob: existing.agentsBlob,
+      presence: existing.presence,
       hasVerifiedAgentsSnapshot: existing.hasVerifiedAgentsSnapshot,
     );
   }
@@ -283,7 +283,7 @@ class MockRoomManagementService implements RoomManagementService {
       hostKey: existing.hostKey,
       shell: existing.shell,
       agents: existing.agents,
-      agentsBlob: existing.agentsBlob,
+      presence: existing.presence,
       hasVerifiedAgentsSnapshot: existing.hasVerifiedAgentsSnapshot,
     );
   }

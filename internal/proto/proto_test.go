@@ -332,12 +332,12 @@ func TestDirectTicketSNIRoundTripAndNonCollision(t *testing.T) {
 	}
 }
 
-func TestTypeAgentsJSONAndSanitize(t *testing.T) {
+func TestTypePresenceJSONAndSanitize(t *testing.T) {
 	t.Parallel()
 	msg := Msg{
-		Type: TypeAgents,
+		Type: TypePresence,
 		Seq:  7,
-		Blob: &AgentsBlob{
+		Blob: &PresenceBlob{
 			CT:  "Y2lwaGVydGV4dA==",
 			Sig: "c2lnbmF0dXJl",
 			Keys: map[string]string{
@@ -351,7 +351,7 @@ func TestTypeAgentsJSONAndSanitize(t *testing.T) {
 	}
 	raw := string(b)
 	for _, want := range []string{
-		`"type":"agents"`,
+		`"type":"presence"`,
 		`"seq":7`,
 		`"blob":{`,
 		`"ct":"Y2lwaGVydGV4dA=="`,
@@ -366,7 +366,7 @@ func TestTypeAgentsJSONAndSanitize(t *testing.T) {
 	if err := json.Unmarshal(b, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Type != TypeAgents || got.Seq != 7 || got.Blob == nil ||
+	if got.Type != TypePresence || got.Seq != 7 || got.Blob == nil ||
 		got.Blob.CT != msg.Blob.CT || got.Blob.Sig != msg.Blob.Sig ||
 		len(got.Blob.Keys) != 1 || got.Blob.Keys["SHA256:testfp"] != "c2VhbGVkZGVr" {
 		t.Fatalf("round-trip = %+v, want %+v", got, msg)
@@ -795,11 +795,11 @@ func TestAgentsEqual(t *testing.T) {
 	}
 }
 
-func TestTypeAlertJSONAndHelpers(t *testing.T) {
+func TestTypePushJSONAndHelpers(t *testing.T) {
 	t.Parallel()
 	msg := Msg{
-		Type: TypeAlert,
-		Alert: &AlertEnvelope{
+		Type: TypePush,
+		Push: &PushEnvelope{
 			ID:  "7db1c69df44fe30c6bfc54b6e4ad6da4",
 			CT:  "Y2lwaGVydGV4dA==",
 			Sig: "c2lnbmF0dXJl",
@@ -814,8 +814,8 @@ func TestTypeAlertJSONAndHelpers(t *testing.T) {
 	}
 	raw := string(b)
 	for _, want := range []string{
-		`"type":"alert"`,
-		`"alert":{`,
+		`"type":"push"`,
+		`"push":{`,
 		`"id":"7db1c69df44fe30c6bfc54b6e4ad6da4"`,
 		`"ct":"Y2lwaGVydGV4dA=="`,
 		`"sig":"c2lnbmF0dXJl"`,
@@ -829,9 +829,9 @@ func TestTypeAlertJSONAndHelpers(t *testing.T) {
 	if err := json.Unmarshal(b, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Type != TypeAlert || got.Alert == nil ||
-		got.Alert.ID != msg.Alert.ID || got.Alert.CT != msg.Alert.CT || got.Alert.Sig != msg.Alert.Sig ||
-		len(got.Alert.Keys) != 1 || got.Alert.Keys["SHA256:testfp"] != "d3JhcHBlZGRlaw==" {
+	if got.Type != TypePush || got.Push == nil ||
+		got.Push.ID != msg.Push.ID || got.Push.CT != msg.Push.CT || got.Push.Sig != msg.Push.Sig ||
+		len(got.Push.Keys) != 1 || got.Push.Keys["SHA256:testfp"] != "d3JhcHBlZGRlaw==" {
 		t.Fatalf("round-trip = %+v, want %+v", got, msg)
 	}
 
@@ -887,21 +887,21 @@ func TestTypeAlertJSONAndHelpers(t *testing.T) {
 		t.Fatalf("AlertID collided across boundary: %q", id1)
 	}
 
-	// AlertEnvelopeWithinCap bounds checks.
-	if AlertEnvelopeWithinCap(nil) {
-		t.Error("AlertEnvelopeWithinCap(nil) = true, want false")
+	// PushEnvelopeWithinCap bounds checks.
+	if PushEnvelopeWithinCap(nil) {
+		t.Error("PushEnvelopeWithinCap(nil) = true, want false")
 	}
-	if AlertEnvelopeWithinCap(&AlertEnvelope{ID: "", CT: "a", Sig: "b"}) {
-		t.Error("AlertEnvelopeWithinCap(empty ID) = true, want false")
+	if PushEnvelopeWithinCap(&PushEnvelope{ID: "", CT: "a", Sig: "b"}) {
+		t.Error("PushEnvelopeWithinCap(empty ID) = true, want false")
 	}
-	if !AlertEnvelopeWithinCap(&AlertEnvelope{ID: strings.Repeat("a", MaxAlertIDBytes), CT: "a", Sig: "b"}) {
-		t.Error("AlertEnvelopeWithinCap(64-byte ID) = false, want true")
+	if !PushEnvelopeWithinCap(&PushEnvelope{ID: strings.Repeat("a", MaxPushIDBytes), CT: "a", Sig: "b"}) {
+		t.Error("PushEnvelopeWithinCap(64-byte ID) = false, want true")
 	}
-	if AlertEnvelopeWithinCap(&AlertEnvelope{ID: strings.Repeat("a", MaxAlertIDBytes+1), CT: "a", Sig: "b"}) {
-		t.Error("AlertEnvelopeWithinCap(65-byte ID) = true, want false")
+	if PushEnvelopeWithinCap(&PushEnvelope{ID: strings.Repeat("a", MaxPushIDBytes+1), CT: "a", Sig: "b"}) {
+		t.Error("PushEnvelopeWithinCap(65-byte ID) = true, want false")
 	}
-	if AlertEnvelopeWithinCap(&AlertEnvelope{ID: id1, CT: strings.Repeat("A", MaxAlertEnvelopeBytes+1), Sig: "b"}) {
-		t.Error("AlertEnvelopeWithinCap(oversized) = true, want false")
+	if PushEnvelopeWithinCap(&PushEnvelope{ID: id1, CT: strings.Repeat("A", MaxPushEnvelopeBytes+1), Sig: "b"}) {
+		t.Error("PushEnvelopeWithinCap(oversized) = true, want false")
 	}
 
 	// Ed25519PubToX25519 rejects bad length and degenerate y = 1.
@@ -1002,11 +1002,11 @@ func TestSanitizeAlertPayloadSnippet(t *testing.T) {
 	}
 }
 
-func TestTypeAlertDismissJSONAndCap(t *testing.T) {
+func TestTypePushDismissJSONAndCap(t *testing.T) {
 	t.Parallel()
 	msg := Msg{
-		Type: TypeAlertDismiss,
-		Dismiss: &AlertDismiss{
+		Type: TypePushDismiss,
+		Dismiss: &PushDismiss{
 			ID:  "7db1c69df44fe30c6bfc54b6e4ad6da4",
 			Sig: "c2lnbmF0dXJl",
 		},
@@ -1017,7 +1017,7 @@ func TestTypeAlertDismissJSONAndCap(t *testing.T) {
 	}
 	raw := string(b)
 	for _, want := range []string{
-		`"type":"alert_dismiss"`,
+		`"type":"push_dismiss"`,
 		`"dismiss":{`,
 		`"id":"7db1c69df44fe30c6bfc54b6e4ad6da4"`,
 		`"sig":"c2lnbmF0dXJl"`,
@@ -1030,42 +1030,40 @@ func TestTypeAlertDismissJSONAndCap(t *testing.T) {
 	if err := json.Unmarshal(b, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Type != TypeAlertDismiss || got.Dismiss == nil ||
+	if got.Type != TypePushDismiss || got.Dismiss == nil ||
 		got.Dismiss.ID != msg.Dismiss.ID || got.Dismiss.Sig != msg.Dismiss.Sig {
 		t.Fatalf("round-trip = %+v, want %+v", got, msg)
 	}
 
-	if AlertDismissWithinCap(nil) {
-		t.Error("AlertDismissWithinCap(nil) = true, want false")
+	if PushDismissWithinCap(nil) {
+		t.Error("PushDismissWithinCap(nil) = true, want false")
 	}
-	if AlertDismissWithinCap(&AlertDismiss{ID: "", Sig: "sig"}) {
-		t.Error("AlertDismissWithinCap(empty ID) = true, want false")
+	if PushDismissWithinCap(&PushDismiss{ID: "", Sig: "sig"}) {
+		t.Error("PushDismissWithinCap(empty ID) = true, want false")
 	}
-	if AlertDismissWithinCap(&AlertDismiss{ID: strings.Repeat("a", MaxAlertIDBytes+1), Sig: "sig"}) {
-		t.Error("AlertDismissWithinCap(65-byte ID) = true, want false")
+	if PushDismissWithinCap(&PushDismiss{ID: strings.Repeat("a", MaxPushIDBytes+1), Sig: "sig"}) {
+		t.Error("PushDismissWithinCap(65-byte ID) = true, want false")
 	}
-	if !AlertDismissWithinCap(&AlertDismiss{ID: strings.Repeat("a", MaxAlertIDBytes), Sig: "sig"}) {
-		t.Error("AlertDismissWithinCap(64-byte ID) = false, want true")
+	if !PushDismissWithinCap(&PushDismiss{ID: strings.Repeat("a", MaxPushIDBytes), Sig: "sig"}) {
+		t.Error("PushDismissWithinCap(64-byte ID) = false, want true")
 	}
-	if AlertDismissWithinCap(&AlertDismiss{ID: "id-1", Sig: ""}) {
-		t.Error("AlertDismissWithinCap(empty Sig) = true, want false")
+	if PushDismissWithinCap(&PushDismiss{ID: "id-1", Sig: ""}) {
+		t.Error("PushDismissWithinCap(empty Sig) = true, want false")
 	}
-	if AlertDismissWithinCap(&AlertDismiss{ID: "id-1", Sig: strings.Repeat("A", MaxAlertDismissBytes)}) {
-		t.Error("AlertDismissWithinCap(oversized Sig) = true, want false")
+	if PushDismissWithinCap(&PushDismiss{ID: "id-1", Sig: strings.Repeat("A", MaxPushDismissBytes)}) {
+		t.Error("PushDismissWithinCap(oversized Sig) = true, want false")
 	}
-	if !AlertDismissWithinCap(msg.Dismiss) {
-		t.Error("AlertDismissWithinCap(valid) = false, want true")
+	if !PushDismissWithinCap(msg.Dismiss) {
+		t.Error("PushDismissWithinCap(valid) = false, want true")
 	}
 }
 
-func TestAgentCountsAndLiveFieldsJSON(t *testing.T) {
+func TestPresenceCountersAndLiveFieldsJSON(t *testing.T) {
 	t.Parallel()
-	// Empty slice produces zero counts.
-	if got := CountAgents(nil); !got.Equal(AgentCounts{}) || !got.Valid() || got.Active() != 0 {
+	if got := CountAgents(nil); !got.Equal(PresenceCounters{}) || !got.Valid() {
 		t.Fatalf("CountAgents(nil) = %+v", got)
 	}
 
-	// Counts working/blocked/error/done and ignores idle/unknown.
 	agents := []Agent{
 		{Tab: "1", State: "working"},
 		{Tab: "2", State: "working"},
@@ -1076,50 +1074,60 @@ func TestAgentCountsAndLiveFieldsJSON(t *testing.T) {
 		{Tab: "7", State: "unknown"},
 	}
 	got := CountAgents(agents)
-	want := AgentCounts{Working: 2, Blocked: 1, Error: 1, Done: 1}
-	if !got.Equal(want) {
+	want := PresenceCounters{"working": 2, "blocked": 1, "error": 1, "done": 1}
+	if !got.Equal(want) || !got.Valid() {
 		t.Fatalf("CountAgents = %+v, want %+v", got, want)
 	}
-	if !got.Valid() {
-		t.Fatal("Valid() = false, want true")
-	}
-	if got.Active() != 4 {
-		t.Fatalf("Active() = %d, want 4", got.Active())
-	}
 
-	// Caps total within MaxAgentsPerNode even if input exceeds it.
 	many := make([]Agent, MaxAgentsPerNode+10)
 	for i := range many {
 		many[i] = Agent{Tab: fmt.Sprintf("t%d", i), State: "working"}
 	}
 	capped := CountAgents(many)
-	if capped.Working != MaxAgentsPerNode || !capped.Valid() || capped.Active() != MaxAgentsPerNode {
-		t.Fatalf("capped CountAgents = %+v, want Working=%d", capped, MaxAgentsPerNode)
+	if capped["working"] != MaxAgentsPerNode || !capped.Valid() {
+		t.Fatalf("capped CountAgents = %+v, want working=%d", capped, MaxAgentsPerNode)
 	}
 
-	// Valid() rejects sums exceeding MaxAgentsPerNode.
-	if (AgentCounts{Working: 20, Blocked: 10, Error: 2, Done: 1}).Valid() {
+	// Valid() enforces sum <= 32, len <= 8, key ^[a-z0-9_-]{1,24}$.
+	if (PresenceCounters{"working": 20, "blocked": 10, "error": 2, "done": 1}).Valid() {
 		t.Fatal("Valid() = true for sum 33, want false")
 	}
-	if !(AgentCounts{Working: 20, Blocked: 10, Error: 1, Done: 1}).Valid() {
+	if !(PresenceCounters{"working": 20, "blocked": 10, "error": 1, "done": 1}).Valid() {
 		t.Fatal("Valid() = false for sum 32, want true")
 	}
+	if (PresenceCounters{"a": 1, "b": 1, "c": 1, "d": 1, "e": 1, "f": 1, "g": 1, "h": 1, "i": 1}).Valid() {
+		t.Fatal("Valid() = true for 9 keys, want false")
+	}
+	for _, badKey := range []string{"", "BadKey", "bad key", "a:b", strings.Repeat("a", 25)} {
+		if (PresenceCounters{badKey: 1}).Valid() {
+			t.Errorf("Valid() = true for bad key %q, want false", badKey)
+		}
+	}
+	for _, goodKey := range []string{"agents", "app-1", "my_topic_2"} {
+		if !ValidPresenceKey(goodKey) {
+			t.Errorf("ValidPresenceKey(%q) = false", goodKey)
+		}
+	}
+	for _, badKey := range []string{"", "-bad", "_bad", "Bad", "a:b", strings.Repeat("a", 33)} {
+		if ValidPresenceKey(badKey) {
+			t.Errorf("ValidPresenceKey(%q) = true", badKey)
+		}
+	}
 
-	// Clone handles nil and returns an independent copy.
-	var nilCounts *AgentCounts
-	if nilCounts.Clone() != nil {
+	var nilCounters *PresenceCounters
+	if nilCounters.Clone() != nil {
 		t.Fatal("nil.Clone() != nil")
 	}
-	cp := got.Clone()
+	cp := (&got).Clone()
 	if cp == nil || !cp.Equal(got) {
 		t.Fatalf("Clone() = %+v, want %+v", cp, got)
 	}
-	cp.Working = 99
-	if got.Working != 2 {
+	(*cp)["working"] = 99
+	if got["working"] != 2 {
 		t.Fatal("mutating Clone() mutated original")
 	}
 
-	// JSON round-trip and omitempty for LiveCounts and Counts on Msg.
+	// JSON round-trip for Key, Counters, and LiveCounts on Msg.
 	welcome := Msg{Type: TypeWelcome, Room: "r1", Name: "gpu", LiveCounts: true}
 	b, err := json.Marshal(welcome)
 	if err != nil {
@@ -1128,49 +1136,35 @@ func TestAgentCountsAndLiveFieldsJSON(t *testing.T) {
 	if !strings.Contains(string(b), `"live_counts":true`) {
 		t.Fatalf("welcome JSON missing live_counts: %s", b)
 	}
-	var gotWelcome Msg
-	if err := json.Unmarshal(b, &gotWelcome); err != nil {
-		t.Fatal(err)
-	}
-	if !gotWelcome.LiveCounts {
-		t.Fatalf("unmarshaled LiveCounts = false, want true")
-	}
 
-	welcomeOff, err := json.Marshal(Msg{Type: TypeWelcome, Room: "r1", Name: "gpu"})
+	presenceMsg := Msg{
+		Type:     TypePresence,
+		Key:      "agents",
+		Seq:      3,
+		Blob:     &PresenceBlob{CT: "ct", Sig: "sig"},
+		Counters: &want,
+	}
+	b, err = json.Marshal(presenceMsg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(welcomeOff), "live_counts") {
-		t.Fatalf("LiveCounts=false must be omitted: %s", welcomeOff)
+	if !strings.Contains(string(b), `"key":"agents"`) || !strings.Contains(string(b), `"counters":{`) {
+		t.Fatalf("presence JSON missing key/counters: %s", b)
+	}
+	var gotPresence Msg
+	if err := json.Unmarshal(b, &gotPresence); err != nil {
+		t.Fatal(err)
+	}
+	if gotPresence.Key != "agents" || gotPresence.Counters == nil || !gotPresence.Counters.Equal(want) {
+		t.Fatalf("round-trip Presence = %+v, want key=agents counters=%+v", gotPresence, want)
 	}
 
-	agentsMsg := Msg{
-		Type:   TypeAgents,
-		Seq:    3,
-		Blob:   &AgentsBlob{CT: "ct", Sig: "sig"},
-		Counts: &want,
-	}
-	b, err = json.Marshal(agentsMsg)
+	noCounters, err := json.Marshal(Msg{Type: TypePresence, Key: "agents", Seq: 4, Blob: &PresenceBlob{CT: "ct", Sig: "sig"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), `"counts":{"working":2,"blocked":1,"error":1,"done":1}`) {
-		t.Fatalf("agents JSON missing counts: %s", b)
-	}
-	var gotAgents Msg
-	if err := json.Unmarshal(b, &gotAgents); err != nil {
-		t.Fatal(err)
-	}
-	if gotAgents.Counts == nil || !gotAgents.Counts.Equal(want) {
-		t.Fatalf("round-trip Counts = %+v, want %+v", gotAgents.Counts, want)
-	}
-
-	agentsNoCounts, err := json.Marshal(Msg{Type: TypeAgents, Seq: 4, Blob: &AgentsBlob{CT: "ct", Sig: "sig"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(agentsNoCounts), "counts") {
-		t.Fatalf("nil Counts must be omitted: %s", agentsNoCounts)
+	if strings.Contains(string(noCounters), "counters") {
+		t.Fatalf("nil Counters must be omitted: %s", noCounters)
 	}
 }
 

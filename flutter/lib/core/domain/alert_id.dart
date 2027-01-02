@@ -5,7 +5,7 @@ import 'package:crypto/crypto.dart';
 /// Derives the opaque 32-char lowercase hex alert envelope ID matching Go's
 /// `proto.AlertID`:
 /// `hex(sha256(roomId + "\x00" + nodeName + "\x00" + tab + "\x00" + state + "\x00" + since)[0..16])`.
-String computeAlertEnvelopeId({
+String computePushId({
   required String roomId,
   required String nodeName,
   required String tab,

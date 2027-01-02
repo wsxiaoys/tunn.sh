@@ -5,7 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/alert_id.dart';
 
 void main() {
-  group('computeAlertEnvelopeId', () {
+  group('computePushId', () {
     test('matches all Go alert_envelope golden vectors', () {
       final file = File('../testdata/envelopes/vectors.json');
       expect(file.existsSync(), isTrue, reason: 'expected ${file.path}');
@@ -17,7 +17,7 @@ void main() {
       for (final item in valid) {
         final vec = item! as Map<String, Object?>;
         final expectedAgent = vec['expected_agent']! as Map<String, Object?>;
-        final got = computeAlertEnvelopeId(
+        final got = computePushId(
           roomId: vec['room_id']! as String,
           nodeName: vec['node_name']! as String,
           tab: expectedAgent['tab']! as String,
@@ -30,14 +30,14 @@ void main() {
     });
 
     test('uses NUL field delimiters to prevent boundary collisions', () {
-      final id1 = computeAlertEnvelopeId(
+      final id1 = computePushId(
         roomId: 'room',
         nodeName: 'node',
         tab: 'tab-1',
         state: 'blocked',
         since: '2026-12-04T12:00:00Z',
       );
-      final id2 = computeAlertEnvelopeId(
+      final id2 = computePushId(
         roomId: 'roo',
         nodeName: 'mnode',
         tab: 'tab-1',
