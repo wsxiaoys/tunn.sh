@@ -30,6 +30,7 @@ type setupContext struct {
 	Port            string
 	Room            string
 	OfferGitHubStar bool
+	OfferAppExt     bool
 }
 
 // runInstall implements `tunn install [--relay <host[:port]>]`: asks the user

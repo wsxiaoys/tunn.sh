@@ -328,3 +328,80 @@ func TestUnsignedManifestPartialAndErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestSignVerifyAndUnsignedExtManifest(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"tunn-app-linux-amd64":       "app-linux",
+		"tunn-app-windows-amd64.exe": "app-win",
+		"tunn-my-ext-darwin-arm64":   "myext-darwin",
+		"tunn-linux-amd64":           "core-client-ignored-by-ext",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Unsigned ext manifest.
+	unsignedOut := filepath.Join(dir, "manifest-ext-unsigned.json")
+	var errBuf bytes.Buffer
+	if err := run([]string{"--ext", "--unsigned", "--release-ts", "1767150000", "--version", "0.2.0", "--dir", dir, "--out", unsignedOut}, &errBuf); err != nil {
+		t.Fatalf("signmanifest --ext --unsigned: %v", err)
+	}
+	raw, err := os.ReadFile(unsignedOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var um selfupdate.ExtManifest
+	if err := json.Unmarshal(raw, &um); err != nil {
+		t.Fatal(err)
+	}
+	if len(um.Extensions) != 2 || um.Extensions["app"]["linux/amd64"].Version != "0.2.0" || um.Extensions["my-ext"]["darwin/arm64"].Filename != "tunn-my-ext-darwin-arm64" {
+		t.Fatalf("unsigned ext manifest = %+v", um)
+	}
+
+	// Signed + verified ext manifest.
+	keyPath, pubPath := writeTestSigningKey(t)
+	signedOut := filepath.Join(dir, "manifest-ext.json")
+	if err := run([]string{"--ext", "--key", keyPath, "--release-ts", "1767150001", "--dir", dir, "--out", signedOut}, &errBuf); err != nil {
+		t.Fatalf("signmanifest --ext sign: %v", err)
+	}
+	if err := run([]string{"--ext", "--verify", signedOut, "--dir", dir, "--pubkeys", pubPath}, &errBuf); err != nil {
+		t.Fatalf("signmanifest --ext verify: %v", err)
+	}
+
+	// Mutating an extension binary on disk must fail verify.
+	if err := os.WriteFile(filepath.Join(dir, "tunn-app-linux-amd64"), []byte("tampered"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"--ext", "--verify", signedOut, "--dir", dir, "--pubkeys", pubPath}, &errBuf); err == nil {
+		t.Fatal("expected verify failure after tampering binary")
+	}
+}
+
+func writeTestSigningKey(t *testing.T) (keyPath, pubPath string) {
+	t.Helper()
+	priv, err := ssh.GenerateCompositeKey(ssh.KeyAlgoMLDSA44Ed25519)
+	if err != nil {
+		t.Fatalf("GenerateCompositeKey: %v", err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "test-ext-sign")
+	if err != nil {
+		t.Fatalf("MarshalPrivateKey: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("NewSignerFromKey: %v", err)
+	}
+	tmp := t.TempDir()
+	keyPath = filepath.Join(tmp, "release.key")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pubPath = filepath.Join(tmp, "release.pub")
+	if err := os.WriteFile(pubPath, ssh.MarshalAuthorizedKey(signer.PublicKey()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return keyPath, pubPath
+}

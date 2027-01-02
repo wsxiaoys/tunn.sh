@@ -9,6 +9,12 @@ import (
 	"tunn.sh/internal/store"
 )
 
+type syncExtEntry struct {
+	Build       string `json:"build"`
+	DownloadURL string `json:"download_url,omitempty"`
+	Version     string `json:"version,omitempty"`
+}
+
 // cmdSync is the caller-side refresh endpoint: `ssh <relay> sync <os>/<arch>`.
 // An authorized room member (a caller running `tunn dial`) asks the relay what
 // the current client build and room ID are, so it can refresh `$cache/tunn`,
@@ -17,7 +23,7 @@ import (
 // refused. The reply is
 // compact JSON:
 //
-//	{"build":"<sha256>","download_url":"<https-url>","room":"<room-id>"}
+//	{"build":"<sha256>","download_url":"<https-url>","download_base_url":"<https-base>","extensions":{...},"room":"<room-id>"}
 //
 // build is "" when the server serves no client for the platform, and
 // download_url is omitted when no release base URL is configured.
@@ -41,6 +47,7 @@ func (s *Server) cmdSyncWithLookup(sess ssh.Session, args []string, res store.Lo
 	}
 	build := ""
 	downloadURL := ""
+	var exts map[string]syncExtEntry
 	if s.clients != nil {
 		if c, ok := s.clients.get(args[0]); ok {
 			build = c.sum()
@@ -48,13 +55,42 @@ func (s *Server) cmdSyncWithLookup(sess ssh.Session, args []string, res store.Lo
 				downloadURL = s.DownloadBaseURL + "/" + c.filename
 			}
 		}
+		if extMap := s.clients.extForPlatform(args[0]); len(extMap) > 0 {
+			exts = make(map[string]syncExtEntry, len(extMap))
+			for name, c := range extMap {
+				sum := c.sum()
+				if sum == "" {
+					continue
+				}
+				entry := syncExtEntry{
+					Build:   sum,
+					Version: c.version,
+				}
+				if s.DownloadBaseURL != "" && c.filename != "" {
+					entry.DownloadURL = s.DownloadBaseURL + "/" + c.filename
+				}
+				exts[name] = entry
+			}
+			if len(exts) == 0 {
+				exts = nil
+			}
+		}
 	}
 	if err := json.NewEncoder(sess).Encode(struct {
-		Build       string `json:"build"`
-		DownloadURL string `json:"download_url,omitempty"`
-		Room        string `json:"room"`
-		CallerFP    string `json:"caller_fp,omitempty"`
-	}{Build: build, DownloadURL: downloadURL, Room: res.Room.ID, CallerFP: res.Fingerprint()}); err != nil {
+		Build           string                  `json:"build"`
+		DownloadURL     string                  `json:"download_url,omitempty"`
+		DownloadBaseURL string                  `json:"download_base_url,omitempty"`
+		Extensions      map[string]syncExtEntry `json:"extensions,omitempty"`
+		Room            string                  `json:"room"`
+		CallerFP        string                  `json:"caller_fp,omitempty"`
+	}{
+		Build:           build,
+		DownloadURL:     downloadURL,
+		DownloadBaseURL: s.DownloadBaseURL,
+		Extensions:      exts,
+		Room:            res.Room.ID,
+		CallerFP:        res.Fingerprint(),
+	}); err != nil {
 		return 1
 	}
 	return 0

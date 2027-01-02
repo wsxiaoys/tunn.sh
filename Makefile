@@ -48,6 +48,7 @@ dev: build
 build: webui
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o bin/tunn.sh ./cmd/tunn.sh
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o bin/tunn ./cmd/tunn
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o bin/tunn-app ./cmd/tunn-app
 
 DIST_CLIENT_SPECS := \
 	linux:amd64:tunn-linux-amd64:./cmd/tunn \
@@ -55,6 +56,13 @@ DIST_CLIENT_SPECS := \
 	darwin:arm64:tunn-darwin-arm64:./cmd/tunn \
 	windows:amd64:tunn-windows-amd64.exe:./cmd/tunn \
 	windows:arm64:tunn-windows-arm64.exe:./cmd/tunn
+
+DIST_EXT_SPECS := \
+	linux:amd64:tunn-app-linux-amd64:./cmd/tunn-app \
+	linux:arm64:tunn-app-linux-arm64:./cmd/tunn-app \
+	darwin:arm64:tunn-app-darwin-arm64:./cmd/tunn-app \
+	windows:amd64:tunn-app-windows-amd64.exe:./cmd/tunn-app \
+	windows:arm64:tunn-app-windows-arm64.exe:./cmd/tunn-app
 
 DIST_SERVER_SPECS := \
 	linux:amd64:tunn.sh-linux-amd64:./cmd/tunn.sh
@@ -66,7 +74,7 @@ dist-clients: webui
 	mkdir -p $(DIST)
 	@set -eu; \
 	rc=0; pids=""; \
-	for spec in $(DIST_CLIENT_SPECS); do \
+	for spec in $(DIST_CLIENT_SPECS) $(DIST_EXT_SPECS); do \
 		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; rest=$${rest#*:}; out=$${rest%%:*}; pkg=$${rest#*:}; \
 		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o $(DIST)/$$out $$pkg"; \
 		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o "$(DIST)/$$out" "$$pkg" & \
@@ -82,7 +90,7 @@ dist: webui
 	mkdir -p $(DIST)
 	@set -eu; \
 	rc=0; pids=""; \
-	for spec in $(DIST_CLIENT_SPECS) $(DIST_SERVER_SPECS); do \
+	for spec in $(DIST_CLIENT_SPECS) $(DIST_EXT_SPECS) $(DIST_SERVER_SPECS); do \
 		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; rest=$${rest#*:}; out=$${rest%%:*}; pkg=$${rest#*:}; \
 		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o $(DIST)/$$out $$pkg"; \
 		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(EFFECTIVE_LDFLAGS)' -o "$(DIST)/$$out" "$$pkg" & \
@@ -91,6 +99,7 @@ dist: webui
 	for pid in $$pids; do wait "$$pid" || rc=1; done; \
 	exit $$rc
 	$(GO) run ./internal/selfupdate/cmd/signmanifest --unsigned --dir $(DIST) --out $(DIST)/manifest.json
+	$(GO) run ./internal/selfupdate/cmd/signmanifest --ext --unsigned --dir $(DIST) --out $(DIST)/manifest-ext.json
 	@ls -lh $(DIST)
 
 ## sign-clients: Developer ID-sign the macOS client in dist/ (no-op without CODESIGN_P12; run before generating or signing dist/manifest.json)

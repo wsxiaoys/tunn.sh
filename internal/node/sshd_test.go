@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -775,4 +777,23 @@ func TestAgentForwardingRejectedAfterStart(t *testing.T) {
 		t.Fatal("auth-agent-req accepted after the session started; want rejected")
 	}
 	_ = sess.Close()
+}
+
+func TestControlHandlerRejectsExtLifecycleOverSSH(t *testing.T) {
+	t.Parallel()
+	srv := newInnerServer(hostKey(t), "")
+	h := srv.controlHandler()
+	for _, path := range []string{
+		"/v1/ext/app/start",
+		"/v1/ext/app/stop",
+		"/v1/ext/app/restart",
+		"/v1/ext",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://daemon"+path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("SSH controlHandler POST %s = %d, want 403", path, rec.Code)
+		}
+	}
 }

@@ -1078,3 +1078,41 @@ func TestNodePrefsExtCloneAndHasActiveSubsystems(t *testing.T) {
 		t.Fatal("loaded HasActiveSubsystems() = true when only Node.Ext is enabled, want false")
 	}
 }
+
+func TestNodeExtExcludedFromHasActiveSubsystems(t *testing.T) {
+	t.Parallel()
+
+	p := Default()
+	p.Node.Enabled = false
+	p.Device.Enabled = false
+	p.Expose = nil
+	p.Node.Ext = map[string]ExtPrefs{
+		"app": {Enabled: true},
+	}
+	if p.HasActiveSubsystems() {
+		t.Fatal("HasActiveSubsystems() = true with only Node.Ext enabled, want false")
+	}
+
+	// Clone deep-copies Node.Ext.
+	cp := p.Clone()
+	cp.Node.Ext["app"] = ExtPrefs{Enabled: false}
+	if !p.Node.Ext["app"].Enabled {
+		t.Fatal("Clone() aliased Node.Ext map")
+	}
+
+	// Round-trip through Save/Load preserves Node.Ext while keeping Node.Enabled=false.
+	dir := t.TempDir()
+	if err := Save(dir, p); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !loaded.Node.Ext["app"].Enabled {
+		t.Fatalf("loaded.Node.Ext[app].Enabled = false, want true")
+	}
+	if loaded.HasActiveSubsystems() {
+		t.Fatal("loaded.HasActiveSubsystems() = true, want false")
+	}
+}

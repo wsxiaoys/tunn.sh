@@ -4,16 +4,30 @@ import (
 	"io"
 	"strings"
 	"sync"
+
+	"tunn.sh/pkg/ext"
 )
 
 // Log source tags for the unified daemon log ring and daemon.log.
 const (
-	logSourceAll    = "all"
-	logSourceNode   = "node"
-	logSourceDevice = "device"
-	logSourcePanel  = "panel"
-	logSourceExpose = "expose"
+	logSourceAll       = "all"
+	logSourceNode      = "node"
+	logSourceDevice    = "device"
+	logSourcePanel     = "panel"
+	logSourceExpose    = "expose"
+	logSourceExtPrefix = "ext:"
 )
+
+func isValidLogSource(source string) bool {
+	switch source {
+	case "", logSourceAll, logSourceNode, logSourceDevice, logSourcePanel, logSourceExpose:
+		return true
+	}
+	if strings.HasPrefix(source, logSourceExtPrefix) {
+		return ext.ValidName(strings.TrimPrefix(source, logSourceExtPrefix))
+	}
+	return false
+}
 
 type logEntry struct {
 	source string

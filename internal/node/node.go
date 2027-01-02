@@ -44,6 +44,14 @@ const (
 	PersistSession PersistMode = "session"
 )
 
+// WelcomeInfo carries non-secret metadata from a relay TypeWelcome for
+// supervisor hooks such as pre-0.1 extension auto-upgrade.
+type WelcomeInfo struct {
+	DownloadURL string
+	SSHFallback bool
+	IsIdle      func() bool
+}
+
 // Config configures a node.
 type Config struct {
 	Server    string      // tunn.sh address: "host" or "host:port"
@@ -128,6 +136,15 @@ type Config struct {
 	// Returning true defers self-upgrade (e.g. while the unified daemon's Device
 	// subsystem has active Exit or proxy sessions).
 	BusyCheck func() bool
+
+	// OnWelcome, when non-nil, is invoked after a non-foreground TypeWelcome
+	// handshake completes (used by the daemon supervisor for pre-0.1 extension
+	// auto-upgrade via manifest-ext.json).
+	OnWelcome func(WelcomeInfo)
+
+	// OnSessionIdle, when non-nil, is invoked whenever an inbound session ends
+	// and innerServer transitions to idle, waking deferred extension upgrades.
+	OnSessionIdle func()
 
 	// OnUpgradeReady, when non-nil, delegates process-wide self-upgrade handoff
 	// (subsystem teardown, OS service unit refresh, and execve / Windows
@@ -415,6 +432,7 @@ func Run(ctx context.Context, cfg Config) error {
 	srv.uplink.SetExtHost(cfg.ExtHost)
 	srv.uplink.SetLog(cfg.Log)
 	srv.busyCheck = cfg.BusyCheck
+	srv.onSessionIdle = cfg.OnSessionIdle
 	srv.selfLive.attach(srv, status)
 	if cfg.LiveState != nil {
 		cfg.LiveState.attach(srv, status)

@@ -236,6 +236,18 @@ func (c *daemonClient) shutdown(ctx context.Context) error {
 	return c.post(ctx, "/v1/daemon/shutdown", nil, nil)
 }
 
+func (c *daemonClient) extStart(ctx context.Context, name string) error {
+	return c.post(ctx, "/v1/ext/"+url.PathEscape(name)+"/start", nil, nil)
+}
+
+func (c *daemonClient) extStop(ctx context.Context, name string) error {
+	return c.post(ctx, "/v1/ext/"+url.PathEscape(name)+"/stop", nil, nil)
+}
+
+func (c *daemonClient) extRestart(ctx context.Context, name string) error {
+	return c.post(ctx, "/v1/ext/"+url.PathEscape(name)+"/restart", nil, nil)
+}
+
 // shutdownAndWait asks the unified daemon to exit and waits, bounded by
 // upShutdownWait, until it releases its $state/daemon.pid lock. Callers follow
 // up with node.Disconnect's detached-daemon fallback; waiting here keeps that
