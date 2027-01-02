@@ -27,14 +27,14 @@ import (
 
 type delayedSigner struct {
 	signer ssh.Signer
-	delay  time.Duration
+	wait   func()
 }
 
 func (d *delayedSigner) PublicKey() ssh.PublicKey { return d.signer.PublicKey() }
 
 func (d *delayedSigner) Sign(r io.Reader, data []byte) (*ssh.Signature, error) {
-	if d.delay > 0 {
-		time.Sleep(d.delay)
+	if d.wait != nil {
+		d.wait()
 	}
 	return d.signer.Sign(r, data)
 }
@@ -45,8 +45,8 @@ type delayedAlgorithmSigner struct {
 }
 
 func (d *delayedAlgorithmSigner) SignWithAlgorithm(r io.Reader, data []byte, algo string) (*ssh.Signature, error) {
-	if d.delay > 0 {
-		time.Sleep(d.delay)
+	if d.wait != nil {
+		d.wait()
 	}
 	return d.algSigner.SignWithAlgorithm(r, data, algo)
 }
@@ -151,7 +151,7 @@ func TestWrapSignerWithTouchHint(t *testing.T) {
 		_, ecSigner := newTestECDSASigner(t)
 		synctest.Test(t, func(t *testing.T) {
 			var hint safeBuffer
-			slow := &delayedSigner{signer: ecSigner, delay: touchHintDelay * 3}
+			slow := &delayedSigner{signer: ecSigner, wait: func() { time.Sleep(touchHintDelay * 3) }}
 			wrapped := WrapSignerWithTouchHint(slow, &hint, true)
 			if _, err := wrapped.Sign(rand.Reader, []byte("challenge")); err != nil {
 				t.Fatalf("Sign: %v", err)
@@ -168,7 +168,7 @@ func TestWrapSignerWithTouchHint(t *testing.T) {
 		s := testSigner(t)
 		synctest.Test(t, func(t *testing.T) {
 			var hint safeBuffer
-			slow := &delayedSigner{signer: s, delay: touchHintDelay * 2}
+			slow := &delayedSigner{signer: s, wait: func() { time.Sleep(touchHintDelay * 2) }}
 			wrapped := WrapSignerWithTouchHint(slow, &hint, false)
 			if _, err := wrapped.Sign(rand.Reader, []byte("challenge")); err != nil {
 				t.Fatalf("Sign: %v", err)
@@ -197,7 +197,7 @@ func TestWrapSignerWithTouchHint(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var hint safeBuffer
 			slow := &delayedAlgorithmSigner{
-				delayedSigner: delayedSigner{signer: rsaSigner, delay: touchHintDelay * 3},
+				delayedSigner: delayedSigner{signer: rsaSigner, wait: func() { time.Sleep(touchHintDelay * 3) }},
 				algSigner:     as,
 			}
 			wrapped := WrapSignerWithTouchHint(slow, &hint, true)

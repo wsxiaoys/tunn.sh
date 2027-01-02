@@ -365,37 +365,39 @@ func TestConnPostCloseReadReturnsEOF(t *testing.T) {
 	pingIdleInterval = 0
 	t.Cleanup(func() { pingIdleInterval = orig })
 
-	c, cleanup := dialPipeWSConn(t, nil, func(ctx context.Context, srvWS *websocket.Conn) {
-		for {
-			if _, _, err := srvWS.Read(ctx); err != nil {
-				return
+	synctest.Test(t, func(t *testing.T) {
+		c, cleanup := dialPipeWSConn(t, nil, func(ctx context.Context, srvWS *websocket.Conn) {
+			for {
+				if _, _, err := srvWS.Read(ctx); err != nil {
+					return
+				}
 			}
+		}, nil)
+		defer cleanup()
+
+		readErr := make(chan error, 1)
+		go func() {
+			buf := make([]byte, 16)
+			_, err := c.Read(buf)
+			readErr <- err
+		}()
+
+		synctest.Wait()
+		_ = c.Close()
+
+		select {
+		case err := <-readErr:
+			if err != io.EOF {
+				t.Fatalf("in-flight Read after Close = %v, want io.EOF", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("in-flight Read did not unblock after Close()")
 		}
-	}, nil)
-	defer cleanup()
 
-	readErr := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 16)
-		_, err := c.Read(buf)
-		readErr <- err
-	}()
-
-	time.Sleep(10 * time.Millisecond)
-	_ = c.Close()
-
-	select {
-	case err := <-readErr:
-		if err != io.EOF {
-			t.Fatalf("in-flight Read after Close = %v, want io.EOF", err)
+		if _, err := c.Read(make([]byte, 16)); err != io.EOF {
+			t.Fatalf("post-Close Read = %v, want io.EOF", err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("in-flight Read did not unblock after Close()")
-	}
-
-	if _, err := c.Read(make([]byte, 16)); err != io.EOF {
-		t.Fatalf("post-Close Read = %v, want io.EOF", err)
-	}
+	})
 }
 
 // TestConnLargeWriteAndReadLimit verifies wsConn accepts messages well above

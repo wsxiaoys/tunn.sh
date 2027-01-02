@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -257,90 +259,134 @@ func TestRouteWANUsesDefaultWanWindow(t *testing.T) {
 	}
 }
 
+// newInMemoryWANPinger constructs a pinger with no kernel UDP socket or
+// prober.Init background goroutines so pure in-memory routeWAN tests can run
+// deterministically inside testing/synctest.Test.
+func newInMemoryWANPinger(t *testing.T, tr link.RelayTransport) *pinger {
+	t.Helper()
+	prober := dial.NewProber(dial.ProberConfig{
+		HasPublicV6: func() bool { return false },
+		HasLocalV6:  func() bool { return false },
+	})
+	p := &pinger{
+		cfg:       PingConfig{Target: "gpu", Count: 1, Log: io.Discard},
+		transport: tr,
+		prober:    prober,
+	}
+	if f, ok := tr.(*fakePingTransport); ok && f.hostKey == "" {
+		f.hostKey = testHostKeyLine(t)
+	}
+	if dt, ok := tr.(DiagTransport); ok {
+		p.diagTrans = dt
+	}
+	return p
+}
+
+// isolateNetifaceForSynctest installs package-global netiface test overrides so
+// routeWAN, CallerCandidates, and SynthesizeNAT64 stay 100% in-memory inside
+// testing/synctest.Test with zero OS netlink/UDP/DNS socket calls. Callers must
+// remain sequential (no t.Parallel on the outer test or its subtests).
+func isolateNetifaceForSynctest(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{{
+		Name:      "eth0",
+		Addrs:     []netip.Prefix{netip.MustParsePrefix("192.0.2.10/24")},
+		IsDefault: true,
+		IsUp:      true,
+	}})
+	t.Cleanup(netiface.SetNAT64ForTest(netiface.NAT64Prefix{}))
+}
+
 // TestRouteDirectReadyDeduplicatesKnownAndPunchResp verifies launchedSet dedup
 // both while known is in flight and after known has already failed.
+//
+// Not parallel: installs package-global netiface test overrides so synctest
+// bubbles remain 100% in-memory with zero OS netlink/UDP/DNS socket calls.
 func TestRouteDirectReadyDeduplicatesKnownAndPunchResp(t *testing.T) {
-	t.Parallel()
+	isolateNetifaceForSynctest(t)
 	for _, knownFailsFirst := range []bool{false, true} {
 		name := "known_still_inflight"
 		if knownFailsFirst {
 			name = "known_failed_before_resp"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			hostKey := testHostKeyLine(t)
-			cand := link.Candidate{Type: "srflx", Host: "198.51.100.5", Port: 4433}
-			candKey := net.JoinHostPort(cand.Host, strconv.Itoa(cand.Port))
+			synctest.Test(t, func(t *testing.T) {
+				cand := link.Candidate{Type: "srflx", Host: "198.51.100.5", Port: 4433}
+				candKey := net.JoinHostPort(cand.Host, strconv.Itoa(cand.Port))
 
-			respGate := make(chan struct{})
-			dialEntered := make(chan struct{}, 4)
-			releaseDial := make(chan struct{})
-			punchCh := make(chan net.Addr, 4)
+				respGate := make(chan struct{})
+				dialEntered := make(chan struct{}, 4)
+				releaseDial := make(chan struct{})
+				punchCh := make(chan net.Addr, 4)
 
-			tr := &fakePingTransport{
-				hostKey:    hostKey,
-				punchCands: []link.Candidate{cand},
-				respGate:   respGate,
-				onExchange: func(link.PunchReq) {
-					punchCh <- &net.UDPAddr{IP: net.ParseIP(cand.Host), Port: cand.Port}
-				},
-			}
-			p, _ := newRecordingTestPinger(t, tr, false, false, nil)
-			stubColdSeams(p, punchCh, false)
+				tr := &fakePingTransport{
+					hostKey:    hostKey,
+					punchCands: []link.Candidate{cand},
+					respGate:   respGate,
+					onExchange: func(link.PunchReq) {
+						punchCh <- &net.UDPAddr{IP: net.ParseIP(cand.Host), Port: cand.Port}
+					},
+				}
+				p := newInMemoryWANPinger(t, tr)
+				stubColdSeams(p, punchCh, true)
 
-			var (
-				mu        sync.Mutex
-				dialCount = map[string]int{}
-			)
-			p.dialCandidateFn = func(_ context.Context, tg dial.ProbeTarget, _ string) (*liveDiag, error) {
-				k := net.JoinHostPort(tg.Candidate.Host, strconv.Itoa(tg.Candidate.Port))
+				var (
+					mu        sync.Mutex
+					dialCount = map[string]int{}
+				)
+				p.dialCandidateFn = func(_ context.Context, tg dial.ProbeTarget, _ string) (*liveDiag, error) {
+					k := net.JoinHostPort(tg.Candidate.Host, strconv.Itoa(tg.Candidate.Port))
+					mu.Lock()
+					dialCount[k]++
+					mu.Unlock()
+					dialEntered <- struct{}{}
+					if !knownFailsFirst {
+						<-releaseDial
+						return nil, errors.New("dial failed")
+					}
+					return nil, errors.New("known failed early")
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				srflx := &link.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
+				info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: hostKey, Candidates: []link.Candidate{cand}}
+
+				done := make(chan routeAttempt, 1)
+				go func() { done <- p.routeWAN(ctx, srflx, stun.NATCone, info) }()
+
+				<-dialEntered
+				if knownFailsFirst {
+					synctest.Wait()
+					close(respGate)
+				} else {
+					close(respGate)
+					synctest.Wait()
+					close(releaseDial)
+				}
+
+				select {
+				case a := <-done:
+					if a.res.Status != StatusFailed {
+						t.Fatalf("routeWAN = %+v; want status=%s", a.res, StatusFailed)
+					}
+					if knownFailsFirst && !strings.Contains(a.res.Detail, "known failed early") {
+						t.Fatalf("routeWAN detail = %q; want known failure error", a.res.Detail)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("routeWAN hung")
+				}
+
 				mu.Lock()
-				dialCount[k]++
+				got := dialCount[candKey]
 				mu.Unlock()
-				dialEntered <- struct{}{}
-				if !knownFailsFirst {
-					<-releaseDial
-					return nil, errors.New("dial failed")
+				if got != 1 {
+					t.Fatalf("dialCount[%s] = %d; want 1", candKey, got)
 				}
-				return nil, errors.New("known failed early")
-			}
-
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			srflx := &link.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
-			info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: hostKey, Candidates: []link.Candidate{cand}}
-
-			done := make(chan routeAttempt, 1)
-			go func() { done <- p.routeWAN(ctx, srflx, stun.NATCone, info) }()
-
-			<-dialEntered
-			if knownFailsFirst {
-				time.Sleep(30 * time.Millisecond)
-				close(respGate)
-			} else {
-				close(respGate)
-				time.Sleep(30 * time.Millisecond)
-				close(releaseDial)
-			}
-
-			select {
-			case a := <-done:
-				if a.res.Status != StatusFailed {
-					t.Fatalf("routeWAN = %+v; want status=%s", a.res, StatusFailed)
-				}
-				if knownFailsFirst && !strings.Contains(a.res.Detail, "known failed early") {
-					t.Fatalf("routeWAN detail = %q; want known failure error", a.res.Detail)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("routeWAN hung")
-			}
-
-			mu.Lock()
-			got := dialCount[candKey]
-			mu.Unlock()
-			if got != 1 {
-				t.Fatalf("dialCount[%s] = %d; want 1", candKey, got)
-			}
+				synctest.Wait()
+			})
 		})
 	}
 }
@@ -520,64 +566,108 @@ func TestRouteWANWarmSilentDropColdStartsImmediately(t *testing.T) {
 	}
 }
 
+// Not parallel: installs package-global netiface test overrides so synctest
+// bubbles remain 100% in-memory with zero OS netlink/UDP/DNS socket calls.
 func TestRouteWANWarmFastFailDoesNotPolluteCold(t *testing.T) {
-	t.Parallel()
+	isolateNetifaceForSynctest(t)
 
 	t.Run("warm_fails_in_gate_cold_succeeds", func(t *testing.T) {
-		t.Parallel()
-		punchGate := make(chan struct{})
-		p, _, info, srflx := newWarmWANPinger(t, "203.0.113.30", punchGate, false)
-
-		warmFailed := make(chan struct{}, 1)
-		var coldLive *liveDiag
-		p.dialCandidateFn = func(_ context.Context, tg dial.ProbeTarget, detail string) (*liveDiag, error) {
-			if tg.TicketOnly {
-				defer func() {
-					select {
-					case warmFailed <- struct{}{}:
-					default:
-					}
-				}()
-				return nil, errUnsupported
+		hostKey := testHostKeyLine(t)
+		synctest.Test(t, func(t *testing.T) {
+			punchGate := make(chan struct{})
+			wanCand := link.Candidate{Type: "srflx", Host: "203.0.113.30", Port: 5000}
+			tr := &fakePingTransport{
+				hostKey:       hostKey,
+				punchCands:    []link.Candidate{wanCand},
+				startGate:     punchGate,
+				punchStarted:  make(chan struct{}, 1),
+				punchCanceled: make(chan struct{}, 1),
 			}
-			coldLive = newCountedLiveDiag(detail, nil)
-			return coldLive, nil
-		}
-		go func() {
-			<-warmFailed
-			time.Sleep(10 * time.Millisecond)
-			close(punchGate)
-		}()
+			p := newInMemoryWANPinger(t, tr)
+			p.hasCachedTicketFn = func(hk string) bool { return hk == hostKey }
+			stubColdSeams(p, nil, true)
+			srflx := &link.Candidate{Type: "srflx", Host: "198.51.100.1", Port: 40000}
+			info := proto.ResolveInfo{HostKey: hostKey, Candidates: []link.Candidate{wanCand}}
 
-		a := p.routeWAN(context.Background(), srflx, stun.NATCone, info)
-		if a.live == nil || a.live != coldLive {
-			t.Fatalf("routeWAN = %+v; want cold session after warm fast-fail", a.res)
-		}
-		_ = a.live.close()
+			warmFailed := make(chan struct{}, 1)
+			var coldLive *liveDiag
+			p.dialCandidateFn = func(_ context.Context, tg dial.ProbeTarget, detail string) (*liveDiag, error) {
+				if tg.TicketOnly {
+					defer func() {
+						select {
+						case warmFailed <- struct{}{}:
+						default:
+						}
+					}()
+					return nil, errUnsupported
+				}
+				coldLive = newCountedLiveDiag(detail, nil)
+				return coldLive, nil
+			}
+
+			done := make(chan routeAttempt, 1)
+			go func() {
+				done <- p.routeWAN(context.Background(), srflx, stun.NATCone, info)
+			}()
+
+			<-warmFailed
+			synctest.Wait()
+			close(punchGate)
+
+			a := <-done
+			if a.live == nil || a.live != coldLive {
+				t.Fatalf("routeWAN = %+v; want cold session after warm fast-fail", a.res)
+			}
+			_ = a.live.close()
+			synctest.Wait()
+		})
 	})
 
 	t.Run("warm_fails_in_race_loop_does_not_pollute_lastErr", func(t *testing.T) {
-		t.Parallel()
-		p, _, info, srflx := newWarmWANPinger(t, "203.0.113.31", nil, false)
-
-		coldStarted := make(chan struct{})
-		warmDone := make(chan struct{})
-		p.dialCandidateFn = func(_ context.Context, tg dial.ProbeTarget, _ string) (*liveDiag, error) {
-			if tg.TicketOnly {
-				<-coldStarted
-				defer close(warmDone)
-				return nil, errors.New("warm: session did not resume")
+		hostKey := testHostKeyLine(t)
+		synctest.Test(t, func(t *testing.T) {
+			wanCand := link.Candidate{Type: "srflx", Host: "203.0.113.31", Port: 5000}
+			tr := &fakePingTransport{
+				hostKey:       hostKey,
+				punchCands:    []link.Candidate{wanCand},
+				punchStarted:  make(chan struct{}, 1),
+				punchCanceled: make(chan struct{}, 1),
 			}
-			close(coldStarted)
-			<-warmDone
-			time.Sleep(10 * time.Millisecond)
-			return nil, errors.New("cold: connection refused")
-		}
+			p := newInMemoryWANPinger(t, tr)
+			p.hasCachedTicketFn = func(hk string) bool { return hk == hostKey }
+			stubColdSeams(p, nil, true)
+			srflx := &link.Candidate{Type: "srflx", Host: "198.51.100.1", Port: 40000}
+			info := proto.ResolveInfo{HostKey: hostKey, Candidates: []link.Candidate{wanCand}}
 
-		a := p.routeWAN(context.Background(), srflx, stun.NATCone, info)
-		if a.res.Status != StatusFailed || !strings.Contains(a.res.Detail, "cold: connection refused") || strings.Contains(a.res.Detail, "warm") {
-			t.Fatalf("routeWAN = %+v; want cold error without warm pollution", a.res)
-		}
+			coldStarted := make(chan struct{})
+			warmDone := make(chan struct{})
+			releaseCold := make(chan struct{})
+			p.dialCandidateFn = func(_ context.Context, tg dial.ProbeTarget, _ string) (*liveDiag, error) {
+				if tg.TicketOnly {
+					<-coldStarted
+					defer close(warmDone)
+					return nil, errors.New("warm: session did not resume")
+				}
+				close(coldStarted)
+				<-releaseCold
+				return nil, errors.New("cold: connection refused")
+			}
+
+			done := make(chan routeAttempt, 1)
+			go func() {
+				done <- p.routeWAN(context.Background(), srflx, stun.NATCone, info)
+			}()
+
+			<-warmDone
+			synctest.Wait()
+			close(releaseCold)
+
+			a := <-done
+			if a.res.Status != StatusFailed || !strings.Contains(a.res.Detail, "cold: connection refused") || strings.Contains(a.res.Detail, "warm") {
+				t.Fatalf("routeWAN = %+v; want cold error without warm pollution", a.res)
+			}
+			synctest.Wait()
+		})
 	})
 }
 
