@@ -94,34 +94,40 @@ func openLiveTUI(t *testing.T, addr string, signer gossh.Signer) (*gossh.Client,
 		done <- sess.Wait()
 	}()
 
-	// Wait for the initial render, then pace "?" presses (never spamming "?"
-	// inside a 2ms poll loop, which toggles modeHelp on/off before frames flush)
-	// to skip any remaining splash frames and enter help mode.
-	waitForTimeout(t, "TUI initial render", 5*time.Second, func() bool {
-		return strings.Contains(ansi.Strip(out.String()), "[1] nodes")
+	// Wait for the TUI program to emit initial output, then actively skip the
+	// splash and transition animations by sending "2" until the devices tab
+	// ("last seen") renders. Waiting passively for "[1] nodes" forces all 32
+	// splash+transition frames to play out in real time (which can exceed 5s
+	// under heavy -race CI load), and toggling "?" can flip help on/off when a
+	// render is delayed. By contrast, "2" skips splash -> transition -> main
+	// and is idempotent once on the devices tab, and "last seen" can only
+	// render once phaseMain is active.
+	waitForTimeout(t, "TUI startup output", 10*time.Second, func() bool {
+		return len(out.String()) > 0
 	})
-	helpDeadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(ansi.Strip(out.String()), "copy files") {
-		if time.Now().After(helpDeadline) {
-			t.Fatal("timed out waiting for TUI help mode")
+	devicesDeadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(ansi.Strip(out.String()), "last seen") {
+		if time.Now().After(devicesDeadline) {
+			t.Fatal("timed out waiting for TUI devices tab")
 		}
-		if _, err := stdin.Write([]byte("?")); err != nil {
+		if _, err := stdin.Write([]byte("2")); err != nil {
 			t.Fatal(err)
 		}
-		if waitForOutput(out, 0, 500*time.Millisecond, func(plain string) bool {
-			return strings.Contains(plain, "copy files")
+		if waitForOutput(out, 0, 200*time.Millisecond, func(plain string) bool {
+			return strings.Contains(plain, "last seen")
 		}) {
 			break
 		}
 	}
 
-	// Dismiss help mode with "1" and wait until modeNormal on the nodes tab
-	// has actually rendered before returning.
+	// Switch from the devices tab to the nodes tab with "1" (processed strictly
+	// after any in-flight "2" bytes on the FIFO stdin stream) and wait until
+	// modeNormal on the nodes tab has rendered before returning.
 	off := len(out.String())
 	if _, err := stdin.Write([]byte("1")); err != nil {
 		t.Fatal(err)
 	}
-	waitForTimeout(t, "TUI nodes tab normal mode", 5*time.Second, func() bool {
+	waitForTimeout(t, "TUI nodes tab normal mode", 10*time.Second, func() bool {
 		return strings.Contains(ansi.Strip(out.String()[off:]), "invite")
 	})
 	return client, sess, stdin, out, done
