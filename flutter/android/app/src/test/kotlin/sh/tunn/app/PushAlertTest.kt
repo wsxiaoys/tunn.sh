@@ -266,7 +266,7 @@ class PushAlertTest {
         val vectors = loadVectors()
         val keychain = makeKeychain(vectors)
         val dismissSection = vectors.getJSONObject("alert_dismiss")
-        assertEquals("tunn-alert-dismiss-v1:", dismissSection.getString("domain_prefix"))
+        assertEquals("tunn-push-dismiss-v1:", dismissSection.getString("domain_prefix"))
 
         val validEnvelopes = vectors.getJSONObject("alert_envelope").getJSONArray("valid")
         val valid = dismissSection.getJSONArray("valid")

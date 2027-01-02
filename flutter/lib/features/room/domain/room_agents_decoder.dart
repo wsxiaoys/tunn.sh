@@ -7,7 +7,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 const String _ed25519KeyType = 'ssh-ed25519';
 
 /// Pure-domain interface for extracting an identity's Ed25519 seed and
-/// verifying/unsealing a node's sealed [RoomAgentsBlob].
+/// verifying/unsealing a node's sealed [PresenceBlob].
 ///
 /// The concrete crypto implementation lives in
 /// `features/room/data/room_agents_codec.dart` so `domain/` stays free of
@@ -18,33 +18,33 @@ abstract interface class RoomAgentsDecoder {
   Uint8List? identitySeed32(RoomIdentity identity);
 
   /// Verifies, unseals, decrypts, and validates a node's sealed
-  /// [RoomAgentsBlob].
+  /// [PresenceBlob].
   ///
   /// Returns `null` on any signature, key-unseal, decryption, or outer JSON
   /// failure so callers can distinguish a verified empty agent list (`[]`)
   /// from an unverified/failed blob (`null`).
-  List<RoomAgent>? tryOpenRoomAgentsBlob({
-    required RoomAgentsBlob blob,
+  List<RoomAgent>? tryOpenPresenceBlob({
+    required PresenceBlob blob,
     required String roomId,
     required String hostKey,
     required Uint8List recipientSeed,
   });
 
   /// Verifies, unseals, decrypts, and validates a node's sealed
-  /// [RoomAgentsBlob] using a hardware-backed NIST P-256 key specifier
+  /// [PresenceBlob] using a hardware-backed NIST P-256 key specifier
   /// (`{"hw_key_id":…,"hw_public_key_openssh":…}`) routed through native ECDH.
-  List<RoomAgent>? tryOpenRoomAgentsBlobWithHardwareKey({
-    required RoomAgentsBlob blob,
+  List<RoomAgent>? tryOpenPresenceBlobWithHardwareKey({
+    required PresenceBlob blob,
     required String roomId,
     required String hostKey,
     required String hardwareKeySpec,
   });
 }
 
-/// Extension decoding sealed [RoomNode.agentsBlob] entries across a [RoomInfo].
+/// Extension decoding sealed [RoomNode.agentsPresence] entries across a [RoomInfo].
 extension RoomInfoAgentsDecoding on RoomInfo {
   /// Returns a copy of this room where every node with a sealed
-  /// [RoomNode.agentsBlob] has its [RoomNode.agents] populated by verifying,
+  /// [RoomNode.agentsPresence] has its [RoomNode.agents] populated by verifying,
   /// unsealing, decrypting, and validating the blob against [identity].
   ///
   /// Any node whose blob fails verification/decryption or is not addressed to
@@ -67,7 +67,7 @@ extension RoomInfoAgentsDecoding on RoomInfo {
       relayHostKey: relayHostKey,
       nodes: [
         for (final node in nodes)
-          if (node.agentsBlob != null)
+          if (node.agentsPresence != null)
             _decodeNodeAgents(node, seed, hardwareKeySpec, decoder)
           else
             node,
@@ -83,15 +83,15 @@ extension RoomInfoAgentsDecoding on RoomInfo {
   ) {
     final List<RoomAgent>? decoded;
     if (hardwareKeySpec != null) {
-      decoded = decoder.tryOpenRoomAgentsBlobWithHardwareKey(
-        blob: node.agentsBlob!,
+      decoded = decoder.tryOpenPresenceBlobWithHardwareKey(
+        blob: node.agentsPresence!,
         roomId: room,
         hostKey: node.hostKey,
         hardwareKeySpec: hardwareKeySpec,
       );
     } else if (seed != null) {
-      decoded = decoder.tryOpenRoomAgentsBlob(
-        blob: node.agentsBlob!,
+      decoded = decoder.tryOpenPresenceBlob(
+        blob: node.agentsPresence!,
         roomId: room,
         hostKey: node.hostKey,
         recipientSeed: seed,

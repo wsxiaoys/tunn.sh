@@ -608,7 +608,7 @@
   "ssh_unix_http_request": {
     "socket": "daemon.sock",
     "method": "POST",
-    "path": "/v1/muxer/tabs",
+    "path": "/ext/app/v1/muxer/tabs",
     "body_b64": "eyJ3b3Jrc3BhY2UiOiIvaG9tZS9kZXYvYXBwIn0=",
     "content_type": "application/json",
     "timeout_ms": 8000,

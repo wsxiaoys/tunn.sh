@@ -6,7 +6,7 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 /// The extra, optional capabilities a live terminal session may expose on top
 /// of [SshTerminalSession]: node state & muxer tab actions over `daemon.sock`
 /// HTTP (`direct-streamlocal@openssh.com`) and per-PTY SSH channel requests,
-/// structured git/docs endpoints (`/v1/git/*`), and a files session over
+/// structured git/docs endpoints (`/ext/app/v1/git/*`), and a files session over
 /// `sftp` — all multiplexed on the terminal's own SSH connection.
 ///
 /// It is a separate interface so the plain `SshTerminalSession` test doubles
@@ -45,11 +45,11 @@ abstract interface class SshSessionAux {
   /// geometry. Best-effort.
   Future<void> releaseSize();
 
-  /// Queries `GET /v1/git/status?cwd=...` on the node daemon, or returns null
+  /// Queries `GET /ext/app/v1/git/status?cwd=...` on the node daemon, or returns null
   /// when unavailable or unreachable.
   Future<NodeGitStatus?> fetchGitStatus(String cwd);
 
-  /// Queries `GET /v1/git/diff?repo=...&path=...&staged=0|1` on the node
+  /// Queries `GET /ext/app/v1/git/diff?repo=...&path=...&staged=0|1` on the node
   /// daemon, or returns null when unavailable or unreachable.
   Future<NodeGitDiff?> fetchGitDiff(
     String repo,
@@ -57,7 +57,7 @@ abstract interface class SshSessionAux {
     bool staged = false,
   });
 
-  /// Queries `GET /v1/git/docs?cwd=...` on the node daemon, or returns null
+  /// Queries `GET /ext/app/v1/git/docs?cwd=...` on the node daemon, or returns null
   /// when unavailable or unreachable.
   Future<NodeGitDocs?> fetchGitDocs(String cwd);
 

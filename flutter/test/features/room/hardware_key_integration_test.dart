@@ -99,68 +99,72 @@ RoomIdentity _hardwareIdentity({
 
 void main() {
   group('RoomIdentity hardware model', () {
-    test('serializes hardware identity with empty privateKeyPem and round-trips', () {
-      final identity = _hardwareIdentity(backing: 'strongbox');
-      expect(identity.isHardwareBacked, isTrue);
-      expect(identity.hasSigningMaterial, isTrue);
-      expect(identity.privateKeyPem, isEmpty);
-      expect(identity.keyBackingLabel, 'StrongBox (P-256)');
+    test(
+      'serializes hardware identity with empty privateKeyPem and round-trips',
+      () {
+        final identity = _hardwareIdentity(backing: 'strongbox');
+        expect(identity.isHardwareBacked, isTrue);
+        expect(identity.hasSigningMaterial, isTrue);
+        expect(identity.privateKeyPem, isEmpty);
+        expect(identity.keyBackingLabel, 'StrongBox (P-256)');
 
-      final json = identity.toJson();
-      expect(json['privateKeyPem'], '');
-      expect(json['hardwareKeyId'], 'tunn-device-hw-1');
-      expect(json['hardwareBacking'], 'strongbox');
+        final json = identity.toJson();
+        expect(json['privateKeyPem'], '');
+        expect(json['hardwareKeyId'], 'tunn-device-hw-1');
+        expect(json['hardwareBacking'], 'strongbox');
 
-      final restored = RoomIdentity.fromJson(json);
-      expect(restored, isNotNull);
-      expect(restored!.isHardwareBacked, isTrue);
-      expect(restored.privateKeyPem, isEmpty);
-      expect(restored.hardwareKeyId, 'tunn-device-hw-1');
-      expect(restored.hardwareBacking, 'strongbox');
-      expect(restored.publicKeyOpenSsh, testP256PublicKeyOpenSsh);
+        final restored = RoomIdentity.fromJson(json);
+        expect(restored, isNotNull);
+        expect(restored!.isHardwareBacked, isTrue);
+        expect(restored.privateKeyPem, isEmpty);
+        expect(restored.hardwareKeyId, 'tunn-device-hw-1');
+        expect(restored.hardwareBacking, 'strongbox');
+        expect(restored.publicKeyOpenSsh, testP256PublicKeyOpenSsh);
 
-      final spec = jsonDecode(restored.libtunnKeySpec) as Map<String, Object?>;
-      expect(spec, {
-        'hw_key_id': 'tunn-device-hw-1',
-        'hw_public_key_openssh': testP256PublicKeyOpenSsh,
-      });
-    });
+        final spec =
+            jsonDecode(restored.libtunnKeySpec) as Map<String, Object?>;
+        expect(spec, {
+          'hw_key_id': 'tunn-device-hw-1',
+          'hw_public_key_openssh': testP256PublicKeyOpenSsh,
+        });
+      },
+    );
 
-    test('preserves backward compatibility for legacy software JSON and enforces invariant', () {
-      final legacy = RoomIdentity.fromJson({
-        'privateKeyPem': testEd25519PrivateKeyPem,
-        'publicKeyOpenSsh': testEd25519PublicKeyOpenSsh,
-        'fingerprintSha256': testEd25519FingerprintSha256,
-        'comment': 'tunn-ios',
-      });
-      expect(legacy, isNotNull);
-      expect(legacy!.isHardwareBacked, isFalse);
-      expect(legacy.keyBackingLabel, 'Software (Ed25519)');
-      expect(legacy.libtunnKeySpec, testEd25519PrivateKeyPem);
+    test(
+      'preserves backward compatibility for legacy software JSON and enforces invariant',
+      () {
+        final legacy = RoomIdentity.fromJson({
+          'privateKeyPem': testEd25519PrivateKeyPem,
+          'publicKeyOpenSsh': testEd25519PublicKeyOpenSsh,
+          'fingerprintSha256': testEd25519FingerprintSha256,
+          'comment': 'tunn-ios',
+        });
+        expect(legacy, isNotNull);
+        expect(legacy!.isHardwareBacked, isFalse);
+        expect(legacy.keyBackingLabel, 'Software (Ed25519)');
+        expect(legacy.libtunnKeySpec, testEd25519PrivateKeyPem);
 
-      // Missing both privateKeyPem and hardwareKeyId -> invalid.
-      expect(
-        RoomIdentity.fromJson({
-          'privateKeyPem': '',
-          'publicKeyOpenSsh': testP256PublicKeyOpenSsh,
-        }),
-        isNull,
-      );
-      expect(
-        RoomIdentity.fromJson({
-          'privateKeyPem': '   ',
-          'hardwareKeyId': '   ',
-          'publicKeyOpenSsh': testP256PublicKeyOpenSsh,
-        }),
-        isNull,
-      );
-    });
+        // Missing both privateKeyPem and hardwareKeyId -> invalid.
+        expect(
+          RoomIdentity.fromJson({
+            'privateKeyPem': '',
+            'publicKeyOpenSsh': testP256PublicKeyOpenSsh,
+          }),
+          isNull,
+        );
+        expect(
+          RoomIdentity.fromJson({
+            'privateKeyPem': '   ',
+            'hardwareKeyId': '   ',
+            'publicKeyOpenSsh': testP256PublicKeyOpenSsh,
+          }),
+          isNull,
+        );
+      },
+    );
 
     test('formats every hardware backing display label', () {
-      expect(
-        _hardwareIdentity().keyBackingLabel,
-        'Secure Enclave (P-256)',
-      );
+      expect(_hardwareIdentity().keyBackingLabel, 'Secure Enclave (P-256)');
       expect(
         _hardwareIdentity(backing: 'strongbox').keyBackingLabel,
         'StrongBox (P-256)',
@@ -174,61 +178,67 @@ void main() {
   });
 
   group('SecureRoomRepository hardware lifecycle', () {
-    test('uses hardware key when supported and stores zero privateKeyPem bytes', () async {
-      final storage = InMemorySecureStorage();
-      final kv = MemoryKvStore();
-      final swKeyService = _TrackingSshKeyService();
-      final hw = FakeHardwareKeyService();
+    test(
+      'uses hardware key when supported and stores zero privateKeyPem bytes',
+      () async {
+        final storage = InMemorySecureStorage();
+        final kv = MemoryKvStore();
+        final swKeyService = _TrackingSshKeyService();
+        final hw = FakeHardwareKeyService();
 
-      final repo = SecureRoomRepository(
-        storage,
-        kv,
-        swKeyService,
-        hardwareKeyService: hw,
-        generateKeyId: () => 'tunn-device-gen-1',
-      );
+        final repo = SecureRoomRepository(
+          storage,
+          kv,
+          swKeyService,
+          hardwareKeyService: hw,
+          generateKeyId: () => 'tunn-device-gen-1',
+        );
 
-      final created = await repo.createIdentity();
-      expect(created.isHardwareBacked, isTrue);
-      expect(created.privateKeyPem, isEmpty);
-      expect(created.hardwareKeyId, 'tunn-device-gen-1');
-      expect(created.hardwareBacking, 'secure_enclave');
-      expect(swKeyService.generateCount, 0);
-      expect(hw.generatedKeyIds, ['tunn-device-gen-1']);
+        final created = await repo.createIdentity();
+        expect(created.isHardwareBacked, isTrue);
+        expect(created.privateKeyPem, isEmpty);
+        expect(created.hardwareKeyId, 'tunn-device-gen-1');
+        expect(created.hardwareBacking, 'secure_enclave');
+        expect(swKeyService.generateCount, 0);
+        expect(hw.generatedKeyIds, ['tunn-device-gen-1']);
 
-      // Verify raw persisted JSON has zero private key PEM material.
-      final raw = await storage.read(key: 'tunn.room.identity.v1');
-      expect(raw, isNotNull);
-      expect(raw, isNot(contains('BEGIN OPENSSH PRIVATE KEY')));
-      final decoded = jsonDecode(raw!) as Map<String, Object?>;
-      expect(decoded['privateKeyPem'], '');
-      expect(decoded['hardwareKeyId'], 'tunn-device-gen-1');
+        // Verify raw persisted JSON has zero private key PEM material.
+        final raw = await storage.read(key: 'tunn.room.identity.v1');
+        expect(raw, isNotNull);
+        expect(raw, isNot(contains('BEGIN OPENSSH PRIVATE KEY')));
+        final decoded = jsonDecode(raw!) as Map<String, Object?>;
+        expect(decoded['privateKeyPem'], '');
+        expect(decoded['hardwareKeyId'], 'tunn-device-gen-1');
 
-      // Clearing identity deletes the hardware key cleanly.
-      await repo.clearIdentity();
-      expect(hw.deletedKeyIds, ['tunn-device-gen-1']);
-      expect(await repo.loadIdentity(), isNull);
-    });
+        // Clearing identity deletes the hardware key cleanly.
+        await repo.clearIdentity();
+        expect(hw.deletedKeyIds, ['tunn-device-gen-1']);
+        expect(await repo.loadIdentity(), isNull);
+      },
+    );
 
-    test('falls back seamlessly to software Ed25519 when hardware keys unsupported', () async {
-      final storage = InMemorySecureStorage();
-      final kv = MemoryKvStore();
-      final swKeyService = _TrackingSshKeyService();
-      final hw = FakeHardwareKeyService(supported: false);
+    test(
+      'falls back seamlessly to software Ed25519 when hardware keys unsupported',
+      () async {
+        final storage = InMemorySecureStorage();
+        final kv = MemoryKvStore();
+        final swKeyService = _TrackingSshKeyService();
+        final hw = FakeHardwareKeyService(supported: false);
 
-      final repo = SecureRoomRepository(
-        storage,
-        kv,
-        swKeyService,
-        hardwareKeyService: hw,
-      );
+        final repo = SecureRoomRepository(
+          storage,
+          kv,
+          swKeyService,
+          hardwareKeyService: hw,
+        );
 
-      final created = await repo.createIdentity();
-      expect(created.isHardwareBacked, isFalse);
-      expect(created.privateKeyPem, isNotEmpty);
-      expect(swKeyService.generateCount, 1);
-      expect(hw.generatedKeyIds, isEmpty);
-    });
+        final created = await repo.createIdentity();
+        expect(created.isHardwareBacked, isFalse);
+        expect(created.privateKeyPem, isNotEmpty);
+        expect(swKeyService.generateCount, 1);
+        expect(hw.generatedKeyIds, isEmpty);
+      },
+    );
 
     test('replaces old hardware key cleanly on createIdentity', () async {
       final storage = InMemorySecureStorage();
@@ -253,272 +263,286 @@ void main() {
   });
 
   group('Sealed Room Agents P-256 decryption & libtunn callers', () {
-    test('routes hardware identity through openRoomAgentsBlob with hardware key spec', () {
-      final backend = FakeTunnDialBackend(
-        '{}',
-        openRoomAgentsBlobReply: jsonEncode({
-          'ok': true,
-          'agents': [
-            {'tab': 'main', 'state': 'working', 'title': 'build'},
-          ],
-        }),
-      );
-      final decoder = CryptoRoomAgentsDecoder(backend: backend);
-      final identity = _hardwareIdentity();
-      expect(decoder.identitySeed32(identity), isNull);
+    test(
+      'routes hardware identity through openRoomAgentsBlob with hardware key spec',
+      () {
+        final backend = FakeTunnDialBackend(
+          '{}',
+          openRoomAgentsBlobReply: jsonEncode({
+            'ok': true,
+            'agents': [
+              {'tab': 'main', 'state': 'working', 'title': 'build'},
+            ],
+          }),
+        );
+        final decoder = CryptoRoomAgentsDecoder(backend: backend);
+        final identity = _hardwareIdentity();
+        expect(decoder.identitySeed32(identity), isNull);
 
-      const room = RoomInfo(
-        room: 'calm-otter-42',
-        self: 'phone-1',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            status: NodeStatus.online,
-            hostKey: testEd25519PublicKeyOpenSsh,
-            agentsBlob: RoomAgentsBlob(
-              ct: 'c2VhbGVk',
-              sig: 'c2ln',
-              keys: {
-                'SHA256:cu/nYeeXTacpwdWMjZQeswzfAQtE7Z5+nPtuCVCEH/o': 'd3JhcA==',
-              },
-            ),
-          ),
-        ],
-      );
-
-      final decoded = room.withDecodedAgents(identity, decoder: decoder);
-      expect(decoded.nodes.single.hasVerifiedAgentsSnapshot, isTrue);
-      expect(decoded.nodes.single.agents, hasLength(1));
-      expect(decoded.nodes.single.agents.single.tab, 'main');
-      expect(decoded.nodes.single.agents.single.state, AgentState.working);
-
-      expect(backend.openRoomAgentsBlobCalls, hasLength(1));
-      final call = backend.openRoomAgentsBlobCalls.single;
-      expect(call['recipientSeedB64'], identity.libtunnKeySpec);
-    });
-
-    test('libtunn clients pass hardware JSON key specifier instead of empty PEM', () async {
-      final hwIdentity = _hardwareIdentity();
-      final expectedSpec = hwIdentity.libtunnKeySpec;
-      const relay = RelayConfig(
-        hostKey: testEd25519PublicKeyOpenSsh,
-      );
-
-      // 1. NativeRoomClient
-      String? roomClientKey;
-      final roomClient = NativeRoomClient(
-        invoke: ({
-          required String relay,
-          required String keyPem,
-          required String relayHostKey,
-        }) async {
-          roomClientKey = keyPem;
-          return jsonEncode({
-            'output': jsonEncode({
-              'room': 'calm-otter-42',
-              'self': 'phone-1',
-              'nodes': <Object>[],
-            }),
-          });
-        },
-      );
-      await roomClient.fetchRoom(relay: relay, identity: hwIdentity);
-      expect(roomClientKey, expectedSpec);
-
-      // 2. NativeRoomWatch
-      final dialBackend = FakeTunnDialBackend('{}');
-      final watch = NativeRoomWatch(dialBackend, dartApi: nullptr);
-      final handle = watch.start(
-        relay: relay,
-        identity: hwIdentity,
-        relayHostKey: relay.hostKey,
-      );
-      handle.stop();
-      expect(dialBackend.roomWatchStarts, hasLength(1));
-      expect(dialBackend.roomWatchStarts.single['keyPem'], expectedSpec);
-
-      // 3. NativePairingClient
-      final pairingClient = NativePairingClient(dialBackend, dartApi: nullptr);
-      final session = pairingClient.start(
-        link: PairingLink.parse('https://app.tunn.sh/#t=secret123'),
-        identity: hwIdentity,
-      );
-      session.result.ignore();
-      session.cancel();
-      expect(dialBackend.pairStarts, hasLength(1));
-      expect(dialBackend.pairStarts.single['keyPem'], expectedSpec);
-
-      // 4. NativeRoomManagementService
-      String? mgmtKey;
-      final mgmt = NativeRoomManagementService(
-        readRoom: () => const RoomInfo(
+        const room = RoomInfo(
           room: 'calm-otter-42',
           self: 'phone-1',
-          nodes: [],
-        ),
-        readIdentity: () => hwIdentity,
-        readRelay: () => relay,
-        repository: InMemoryRoomRepository(identity: hwIdentity),
-        invoke: ({
-          required String relay,
-          required String keyPem,
-          required String relayHostKey,
-          required String cmd,
-        }) async {
-          mgmtKey = keyPem;
-          return jsonEncode({
-            'ok': true,
-            'stdout': jsonEncode({'room': 'calm-otter-42'}),
-          });
-        },
-      );
-      await mgmt.createRoom();
-      expect(mgmtKey, expectedSpec);
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              hostKey: testEd25519PublicKeyOpenSsh,
+              presence: const {
+                'agents': PresenceBlob(
+                  ct: 'c2VhbGVk',
+                  sig: 'c2ln',
+                  keys: {
+                    'SHA256:cu/nYeeXTacpwdWMjZQeswzfAQtE7Z5+nPtuCVCEH/o':
+                        'd3JhcA==',
+                  },
+                ),
+              },
+            ),
+          ],
+        );
 
-      // 5. NativePushRelayClient
-      String? pushKey;
-      final pushRelay = NativePushRelayClient(
-        invoke: ({
-          required String relay,
-          required String keyPem,
-          required String relayHostKey,
-          required String cmd,
-        }) async {
-          pushKey = keyPem;
-          return jsonEncode({'ok': true, 'stdout': '{}'});
-        },
-      );
-      await pushRelay.unregister(relay: relay, identity: hwIdentity);
-      expect(pushKey, expectedSpec);
+        final decoded = room.withDecodedAgents(identity, decoder: decoder);
+        expect(decoded.nodes.single.hasVerifiedAgentsSnapshot, isTrue);
+        expect(decoded.nodes.single.agents, hasLength(1));
+        expect(decoded.nodes.single.agents.single.tab, 'main');
+        expect(decoded.nodes.single.agents.single.state, AgentState.working);
 
-      // 6. BrowserWorkspaceController (VPN start config + SOCKS proxy)
-      final roomController = RoomController(
-        InMemoryRoomRepository(identity: hwIdentity, paired: true),
-        FakeRoomClient(
-          info: const RoomInfo(
-            room: 'calm-otter-42',
-            self: 'phone-1',
-            nodes: [
-              RoomNode(
-                name: 'workstation-a',
-                status: NodeStatus.online,
-                hostKey: testEd25519PublicKeyOpenSsh,
-              ),
-            ],
+        expect(backend.openRoomAgentsBlobCalls, hasLength(1));
+        final call = backend.openRoomAgentsBlobCalls.single;
+        expect(call['recipientSeedB64'], identity.libtunnKeySpec);
+      },
+    );
+
+    test(
+      'libtunn clients pass hardware JSON key specifier instead of empty PEM',
+      () async {
+        final hwIdentity = _hardwareIdentity();
+        final expectedSpec = hwIdentity.libtunnKeySpec;
+        const relay = RelayConfig(hostKey: testEd25519PublicKeyOpenSsh);
+
+        // 1. NativeRoomClient
+        String? roomClientKey;
+        final roomClient = NativeRoomClient(
+          invoke:
+              ({
+                required String relay,
+                required String keyPem,
+                required String relayHostKey,
+              }) async {
+                roomClientKey = keyPem;
+                return jsonEncode({
+                  'output': jsonEncode({
+                    'room': 'calm-otter-42',
+                    'self': 'phone-1',
+                    'nodes': <Object>[],
+                  }),
+                });
+              },
+        );
+        await roomClient.fetchRoom(relay: relay, identity: hwIdentity);
+        expect(roomClientKey, expectedSpec);
+
+        // 2. NativeRoomWatch
+        final dialBackend = FakeTunnDialBackend('{}');
+        final watch = NativeRoomWatch(dialBackend, dartApi: nullptr);
+        final handle = watch.start(
+          relay: relay,
+          identity: hwIdentity,
+          relayHostKey: relay.hostKey,
+        );
+        handle.stop();
+        expect(dialBackend.roomWatchStarts, hasLength(1));
+        expect(dialBackend.roomWatchStarts.single['keyPem'], expectedSpec);
+
+        // 3. NativePairingClient
+        final pairingClient = NativePairingClient(
+          dialBackend,
+          dartApi: nullptr,
+        );
+        final session = pairingClient.start(
+          link: PairingLink.parse('https://app.tunn.sh/#t=secret123'),
+          identity: hwIdentity,
+        );
+        session.result.ignore();
+        session.cancel();
+        expect(dialBackend.pairStarts, hasLength(1));
+        expect(dialBackend.pairStarts.single['keyPem'], expectedSpec);
+
+        // 4. NativeRoomManagementService
+        String? mgmtKey;
+        final mgmt = NativeRoomManagementService(
+          readRoom: () =>
+              const RoomInfo(room: 'calm-otter-42', self: 'phone-1', nodes: []),
+          readIdentity: () => hwIdentity,
+          readRelay: () => relay,
+          repository: InMemoryRoomRepository(identity: hwIdentity),
+          invoke:
+              ({
+                required String relay,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                mgmtKey = keyPem;
+                return jsonEncode({
+                  'ok': true,
+                  'stdout': jsonEncode({'room': 'calm-otter-42'}),
+                });
+              },
+        );
+        await mgmt.createRoom();
+        expect(mgmtKey, expectedSpec);
+
+        // 5. NativePushRelayClient
+        String? pushKey;
+        final pushRelay = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                pushKey = keyPem;
+                return jsonEncode({'ok': true, 'stdout': '{}'});
+              },
+        );
+        await pushRelay.unregister(relay: relay, identity: hwIdentity);
+        expect(pushKey, expectedSpec);
+
+        // 6. BrowserWorkspaceController (VPN start config + SOCKS proxy)
+        final roomController = RoomController(
+          InMemoryRoomRepository(identity: hwIdentity, paired: true),
+          FakeRoomClient(
+            info: const RoomInfo(
+              room: 'calm-otter-42',
+              self: 'phone-1',
+              nodes: [
+                RoomNode(
+                  name: 'workstation-a',
+                  status: NodeStatus.online,
+                  hostKey: testEd25519PublicKeyOpenSsh,
+                ),
+              ],
+            ),
           ),
-        ),
-      );
-      await roomController.init();
-      final socksBackend = FakeSocksBackend();
-      final socksProxy = TunnSocksProxy(socksBackend);
-      final vpn = FakeSystemVpnService();
-      final browser = BrowserWorkspaceController(
-        roomController: roomController,
-        socksProxy: socksProxy,
-        systemVpn: vpn,
-      );
-      final vpnConfig = browser.buildVpnStartConfig('workstation-a');
-      expect(vpnConfig, isNotNull);
-      expect(vpnConfig!.keyPem, expectedSpec);
-      await browser.ensureProxy();
-      expect(socksBackend.starts, hasLength(1));
-      expect(socksBackend.starts.single['keyPem'], expectedSpec);
-      browser.dispose();
-      roomController.dispose();
-    });
+        );
+        await roomController.init();
+        final socksBackend = FakeSocksBackend();
+        final socksProxy = TunnSocksProxy(socksBackend);
+        final vpn = FakeSystemVpnService();
+        final browser = BrowserWorkspaceController(
+          roomController: roomController,
+          socksProxy: socksProxy,
+          systemVpn: vpn,
+        );
+        final vpnConfig = browser.buildVpnStartConfig('workstation-a');
+        expect(vpnConfig, isNotNull);
+        expect(vpnConfig!.keyPem, expectedSpec);
+        await browser.ensureProxy();
+        expect(socksBackend.starts, hasLength(1));
+        expect(socksBackend.starts.single['keyPem'], expectedSpec);
+        browser.dispose();
+        roomController.dispose();
+      },
+    );
   });
 
   group('Push keychain material & PushController hardware key sync', () {
-    test('serializes hwKeyId with zero x25519 private bytes for hardware identity', () {
-      final identity = _hardwareIdentity(keyId: 'tunn-device-push-1');
-      final material = buildSharedPushKeychainMaterial(identity);
-      expect(material, isNotNull);
-      expect(material!.isHardwareBacked, isTrue);
-      expect(material.x25519PrivHex, isEmpty);
-      expect(material.hwKeyId, 'tunn-device-push-1');
+    test(
+      'serializes hwKeyId with zero x25519 private bytes for hardware identity',
+      () {
+        final identity = _hardwareIdentity(keyId: 'tunn-device-push-1');
+        final material = buildSharedPushKeychainMaterial(identity);
+        expect(material, isNotNull);
+        expect(material!.isHardwareBacked, isTrue);
+        expect(material.x25519PrivHex, isEmpty);
+        expect(material.hwKeyId, 'tunn-device-push-1');
 
-      // Digest distinguishes software vs hardware key material.
-      final swDigest = sharedPushKeychainDigest(
-        x25519PrivHex: 'aa' * 32,
-        roomId: 'calm-otter-42',
-        nodes: const {'workstation-a': 'bb'},
-      );
-      final hwDigest = sharedPushKeychainDigest(
-        x25519PrivHex: '',
-        hwKeyId: 'tunn-device-push-1',
-        roomId: 'calm-otter-42',
-        nodes: const {'workstation-a': 'bb'},
-      );
-      expect(hwDigest, isNot(swDigest));
-    });
+        // Digest distinguishes software vs hardware key material.
+        final swDigest = sharedPushKeychainDigest(
+          x25519PrivHex: 'aa' * 32,
+          roomId: 'calm-otter-42',
+          nodes: const {'workstation-a': 'bb'},
+        );
+        final hwDigest = sharedPushKeychainDigest(
+          x25519PrivHex: '',
+          hwKeyId: 'tunn-device-push-1',
+          roomId: 'calm-otter-42',
+          nodes: const {'workstation-a': 'bb'},
+        );
+        expect(hwDigest, isNot(swDigest));
+      },
+    );
 
-    test('PushController syncs hwKeyId with empty x25519_priv for hardware identity', () async {
-      final hwIdentity = _hardwareIdentity(keyId: 'tunn-device-push-2');
-      final repo = InMemoryRoomRepository(identity: hwIdentity, paired: true);
-      const room = RoomInfo(
-        room: 'calm-otter-42',
-        self: 'phone-1',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            status: NodeStatus.online,
-            hostKey: testEd25519PublicKeyOpenSsh,
+    test(
+      'PushController syncs hwKeyId with empty x25519_priv for hardware identity',
+      () async {
+        final hwIdentity = _hardwareIdentity(keyId: 'tunn-device-push-2');
+        final repo = InMemoryRoomRepository(identity: hwIdentity, paired: true);
+        const room = RoomInfo(
+          room: 'calm-otter-42',
+          self: 'phone-1',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              hostKey: testEd25519PublicKeyOpenSsh,
+            ),
+          ],
+        );
+        final roomController = RoomController(repo, FakeRoomClient(info: room));
+        await roomController.init();
+
+        final pushService = FakePushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.authorized,
+            token: 'deadbeef01',
           ),
-        ],
-      );
-      final roomController = RoomController(repo, FakeRoomClient(info: room));
-      await roomController.init();
+        );
+        final relayClient = _RecordingPushRelayClient();
+        final pushController = PushController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+        );
+        pushController.start();
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
 
-      final pushService = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-          token: 'deadbeef01',
-        ),
-      );
-      final relayClient = _RecordingPushRelayClient();
-      final pushController = PushController(
-        pushService: pushService,
-        relayClient: relayClient,
-        roomController: roomController,
-      );
-      pushController.start();
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
+        expect(pushService.keychainSyncs, hasLength(1));
+        final synced = pushService.keychainSyncs.single;
+        expect(synced['x25519_priv'], '');
+        expect(synced['hw_key_id'], 'tunn-device-push-2');
+        expect(synced['room_id'], 'calm-otter-42');
 
-      expect(pushService.keychainSyncs, hasLength(1));
-      final synced = pushService.keychainSyncs.single;
-      expect(synced['x25519_priv'], '');
-      expect(synced['hw_key_id'], 'tunn-device-push-2');
-      expect(synced['room_id'], 'calm-otter-42');
-
-      pushController.dispose();
-      roomController.dispose();
-    });
+        pushController.dispose();
+        roomController.dispose();
+      },
+    );
   });
 
   group('RoomController hardware identity & System VPN lifecycle', () {
-    RoomInfo makeRoom({
-      required String selfFp,
-      String selfName = 'phone-1',
-    }) => RoomInfo(
-      room: 'calm-otter-42',
-      self: selfName,
-      nodes: const [
-        RoomNode(
-          name: 'workstation-a',
-          status: NodeStatus.online,
-          hostKey: testEd25519PublicKeyOpenSsh,
-        ),
-      ],
-      devices: [
-        RoomDevice(
-          name: selfName,
-          fingerprint: selfFp,
-          isSelf: true,
-          addedAt: DateTime.utc(2026, 3, 12),
-        ),
-      ],
-    );
+    RoomInfo makeRoom({required String selfFp, String selfName = 'phone-1'}) =>
+        RoomInfo(
+          room: 'calm-otter-42',
+          self: selfName,
+          nodes: const [
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              hostKey: testEd25519PublicKeyOpenSsh,
+            ),
+          ],
+          devices: [
+            RoomDevice(
+              name: selfName,
+              fingerprint: selfFp,
+              isSelf: true,
+              addedAt: DateTime.utc(2026, 3, 12),
+            ),
+          ],
+        );
 
     test(
       'restarts active System VPN with updated hardware libtunnKeySpec on identity switch',

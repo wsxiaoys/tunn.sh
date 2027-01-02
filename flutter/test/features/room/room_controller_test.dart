@@ -71,11 +71,13 @@ String _sealedWatchLine({
         'name': nodeName,
         'status': 'online',
         'host_key': 'ssh-ed25519 AAAA',
-        'blob': fakeAgentsBlobJson(
-          roomId: roomId,
-          agents: agents,
-          keyFingerprint: recipient.fingerprintSha256,
-        ),
+        'presence': {
+          'agents': fakePresenceBlobJson(
+            roomId: roomId,
+            agents: agents,
+            keyFingerprint: recipient.fingerprintSha256,
+          ),
+        },
       },
     ],
   });
@@ -101,205 +103,246 @@ void main() {
   }
 
   group('lifecycle, onboarding, and RoomTarget builders', () {
-    test('fresh install generates key and shows onboarding; connect stores paired flag; setRelay persists', () async {
-      final repo = InMemoryRoomRepository();
-      final c = build(repo, FakeRoomClient());
+    test(
+      'fresh install generates key and shows onboarding; connect stores paired flag; setRelay persists',
+      () async {
+        final repo = InMemoryRoomRepository();
+        final c = build(repo, FakeRoomClient());
 
-      await c.init();
-      expect(repo.createCount, 1);
-      expect(c.identity!.publicKeyOpenSsh, startsWith('ssh-ed25519 '));
-      expect(c.status, RoomStatus.needsSetup);
-      expect(c.room, isNull);
+        await c.init();
+        expect(repo.createCount, 1);
+        expect(c.identity!.publicKeyOpenSsh, startsWith('ssh-ed25519 '));
+        expect(c.status, RoomStatus.needsSetup);
+        expect(c.room, isNull);
 
-      await c.setRelay(const RelayConfig(host: 'relay.example.com', port: 2200));
-      expect((await repo.loadRelay()).port, 2200);
+        await c.setRelay(
+          const RelayConfig(host: 'relay.example.com', port: 2200),
+        );
+        expect((await repo.loadRelay()).port, 2200);
 
-      await c.connect();
-      expect(c.status, RoomStatus.ready);
-      expect(await repo.loadPaired(), isTrue);
-    });
+        await c.connect();
+        expect(c.status, RoomStatus.ready);
+        expect(await repo.loadPaired(), isTrue);
+      },
+    );
 
-    test('enrolled install opens room, reinstall auto-connects with existing Keychain key, and refused probe clears cache', () async {
-      // Enrolled install.
-      final enrolledClient = FakeRoomClient(info: _cachedRoom);
-      final enrolled = build(InMemoryRoomRepository(paired: true), enrolledClient);
-      await enrolled.init();
-      expect(enrolled.status, RoomStatus.ready);
-      expect(enrolled.room!.nodes.single.name, 'laptop');
+    test(
+      'enrolled install opens room, reinstall auto-connects with existing Keychain key, and refused probe clears cache',
+      () async {
+        // Enrolled install.
+        final enrolledClient = FakeRoomClient(info: _cachedRoom);
+        final enrolled = build(
+          InMemoryRoomRepository(paired: true),
+          enrolledClient,
+        );
+        await enrolled.init();
+        expect(enrolled.status, RoomStatus.ready);
+        expect(enrolled.room!.nodes.single.name, 'laptop');
 
-      // Reinstall with Keychain key surviving (paired unset) -> auto-connects.
-      final reinstallRepo = InMemoryRoomRepository();
-      await reinstallRepo.createIdentity();
-      final reinstall = build(reinstallRepo, FakeRoomClient(info: _cachedRoom));
-      await reinstall.init();
-      expect(reinstall.status, RoomStatus.ready);
-      expect(await reinstallRepo.loadPaired(), isTrue);
+        // Reinstall with Keychain key surviving (paired unset) -> auto-connects.
+        final reinstallRepo = InMemoryRoomRepository();
+        await reinstallRepo.createIdentity();
+        final reinstall = build(
+          reinstallRepo,
+          FakeRoomClient(info: _cachedRoom),
+        );
+        await reinstall.init();
+        expect(reinstall.status, RoomStatus.ready);
+        expect(await reinstallRepo.loadPaired(), isTrue);
 
-      // Refused reinstall probe -> onboarding + cache cleared.
-      final refusedRepo = InMemoryRoomRepository(cachedRoom: _cachedRoom);
-      await refusedRepo.createIdentity();
-      final refused = build(
-        refusedRepo,
-        FakeRoomClient(error: const AppFailure('permission denied')),
-      );
-      await refused.init();
-      expect(refused.status, RoomStatus.needsSetup);
-      expect(refusedRepo.cachedRoom, isNull);
-    });
+        // Refused reinstall probe -> onboarding + cache cleared.
+        final refusedRepo = InMemoryRoomRepository(cachedRoom: _cachedRoom);
+        await refusedRepo.createIdentity();
+        final refused = build(
+          refusedRepo,
+          FakeRoomClient(error: const AppFailure('permission denied')),
+        );
+        await refused.init();
+        expect(refused.status, RoomStatus.needsSetup);
+        expect(refusedRepo.cachedRoom, isNull);
+      },
+    );
 
-    test('disconnect keeps identity, prevents auto-reconnect on relaunch, and clears cache; regenerateIdentity clears cache', () async {
-      final repo = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(info: _cachedRoom);
-      final c = build(repo, client);
-      await c.init();
-      final pubKey = c.identity!.publicKeyOpenSsh;
-      expect(repo.cachedRoom, isNotNull);
+    test(
+      'disconnect keeps identity, prevents auto-reconnect on relaunch, and clears cache; regenerateIdentity clears cache',
+      () async {
+        final repo = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(info: _cachedRoom);
+        final c = build(repo, client);
+        await c.init();
+        final pubKey = c.identity!.publicKeyOpenSsh;
+        expect(repo.cachedRoom, isNotNull);
 
-      await c.disconnect();
-      expect(c.status, RoomStatus.needsSetup);
-      expect(c.room, isNull);
-      expect(repo.cachedRoom, isNull);
-      expect(c.identity!.publicKeyOpenSsh, pubKey);
-      expect(await repo.loadPaired(), isFalse);
+        await c.disconnect();
+        expect(c.status, RoomStatus.needsSetup);
+        expect(c.room, isNull);
+        expect(repo.cachedRoom, isNull);
+        expect(c.identity!.publicKeyOpenSsh, pubKey);
+        expect(await repo.loadPaired(), isFalse);
 
-      // Relaunch stays on onboarding without probing relay.
-      final relaunched = build(repo, client);
-      await relaunched.init();
-      expect(relaunched.status, RoomStatus.needsSetup);
-      expect(client.fetchCount, 1);
+        // Relaunch stays on onboarding without probing relay.
+        final relaunched = build(repo, client);
+        await relaunched.init();
+        expect(relaunched.status, RoomStatus.needsSetup);
+        expect(client.fetchCount, 1);
 
-      // Reconnect then regenerateIdentity clears cached room.
-      await c.connect();
-      expect(repo.cachedRoom, isNotNull);
-      await c.regenerateIdentity();
-      expect(repo.cachedRoom, isNull);
-      expect(c.status, RoomStatus.needsSetup);
-    });
+        // Reconnect then regenerateIdentity clears cached room.
+        await c.connect();
+        expect(repo.cachedRoom, isNotNull);
+        await c.regenerateIdentity();
+        expect(repo.cachedRoom, isNull);
+        expect(c.status, RoomStatus.needsSetup);
+      },
+    );
 
-    test('relay failure surfaces error message and hostFor populates relay metadata, shell, and platform', () async {
-      final errCtrl = build(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(error: const AppFailure('not in a room')),
-      );
-      await errCtrl.init();
-      expect(errCtrl.status, RoomStatus.error);
-      expect(errCtrl.errorMessage, contains('not in a room'));
+    test(
+      'relay failure surfaces error message and hostFor populates relay metadata, shell, and platform',
+      () async {
+        final errCtrl = build(
+          InMemoryRoomRepository(paired: true),
+          FakeRoomClient(error: const AppFailure('not in a room')),
+        );
+        await errCtrl.init();
+        expect(errCtrl.status, RoomStatus.error);
+        expect(errCtrl.errorMessage, contains('not in a room'));
 
-      final c = build(
-        InMemoryRoomRepository(
-          paired: true,
-          relay: const RelayConfig(
-            host: 'relay.example.com',
-            port: 2222,
-            hostKey: 'ssh-ed25519 AAAArelay',
+        final c = build(
+          InMemoryRoomRepository(
+            paired: true,
+            relay: const RelayConfig(
+              host: 'relay.example.com',
+              port: 2222,
+              hostKey: 'ssh-ed25519 AAAArelay',
+            ),
           ),
-        ),
-        FakeRoomClient(),
-      );
-      await c.init();
-      final host = c.hostFor(
-        const RoomNode(
-          name: 'gpu',
-          status: NodeStatus.online,
-          shell: 'zellij attach -c tunn',
-          platform: 'darwin/arm64',
-        ),
-      );
-      expect(host.endpoint, 'gpu.tunn:22');
-      expect(host.relayHost, 'relay.example.com');
-      expect(host.relayPort, 2222);
-      expect(host.relayHostKey, 'ssh-ed25519 AAAArelay');
-      expect(host.privateKey, c.identity!.privateKeyPem);
-      expect(host.shell, 'zellij attach -c tunn');
-      expect(host.platform, 'darwin/arm64');
-    });
+          FakeRoomClient(),
+        );
+        await c.init();
+        final host = c.hostFor(
+          const RoomNode(
+            name: 'gpu',
+            status: NodeStatus.online,
+            shell: 'zellij attach -c tunn',
+            platform: 'darwin/arm64',
+          ),
+        );
+        expect(host.endpoint, 'gpu.tunn:22');
+        expect(host.relayHost, 'relay.example.com');
+        expect(host.relayPort, 2222);
+        expect(host.relayHostKey, 'ssh-ed25519 AAAArelay');
+        expect(host.privateKey, c.identity!.privateKeyPem);
+        expect(host.shell, 'zellij attach -c tunn');
+        expect(host.platform, 'darwin/arm64');
+      },
+    );
   });
 
-  group('stale-while-revalidate, refreshSilently, applyWatchedRoom, and liveSnapshotVersion', () {
-    test('stale-while-revalidate shows cached room while connecting, keeps it on error, and updates on success', () async {
-      final repo = InMemoryRoomRepository(paired: true, cachedRoom: _cachedRoom);
-      await repo.createIdentity();
-      final client = FakeRoomClient(info: _freshRoom)..gate = Completer<void>();
-      final c = build(repo, client);
+  group(
+    'stale-while-revalidate, refreshSilently, applyWatchedRoom, and liveSnapshotVersion',
+    () {
+      test(
+        'stale-while-revalidate shows cached room while connecting, keeps it on error, and updates on success',
+        () async {
+          final repo = InMemoryRoomRepository(
+            paired: true,
+            cachedRoom: _cachedRoom,
+          );
+          await repo.createIdentity();
+          final client = FakeRoomClient(info: _freshRoom)
+            ..gate = Completer<void>();
+          final c = build(repo, client);
 
-      final initDone = c.init();
-      await pumpEventQueue();
-      expect(c.status, RoomStatus.connecting);
-      expect(c.room!.nodes.single.name, 'laptop');
-      expect(c.liveSnapshotVersion, 0);
+          final initDone = c.init();
+          await pumpEventQueue();
+          expect(c.status, RoomStatus.connecting);
+          expect(c.room!.nodes.single.name, 'laptop');
+          expect(c.liveSnapshotVersion, 0);
 
-      client.gate!.complete();
-      await initDone;
-      expect(c.status, RoomStatus.ready);
-      expect(c.liveSnapshotVersion, 1);
-      expect(repo.cachedRoom!.nodes.map((n) => n.name), ['gpu', 'laptop']);
+          client.gate!.complete();
+          await initDone;
+          expect(c.status, RoomStatus.ready);
+          expect(c.liveSnapshotVersion, 1);
+          expect(repo.cachedRoom!.nodes.map((n) => n.name), ['gpu', 'laptop']);
 
-      // Failed refresh reports error yet keeps cached room intact and does not bump version.
-      client
-        ..gate = null
-        ..error = const AppFailure('relay unreachable');
-      await c.refresh();
-      expect(c.status, RoomStatus.error);
-      expect(c.room, isNotNull);
-      expect(c.liveSnapshotVersion, 1);
+          // Failed refresh reports error yet keeps cached room intact and does not bump version.
+          client
+            ..gate = null
+            ..error = const AppFailure('relay unreachable');
+          await c.refresh();
+          expect(c.status, RoomStatus.error);
+          expect(c.room, isNotNull);
+          expect(c.liveSnapshotVersion, 1);
 
-      // Successful refresh bumps version to 2.
-      client
-        ..error = null
-        ..info = _cachedRoom;
-      await c.refresh();
-      expect(c.status, RoomStatus.ready);
-      expect(c.liveSnapshotVersion, 2);
-    });
+          // Successful refresh bumps version to 2.
+          client
+            ..error = null
+            ..info = _cachedRoom;
+          await c.refresh();
+          expect(c.status, RoomStatus.ready);
+          expect(c.liveSnapshotVersion, 2);
+        },
+      );
 
-    test('refreshSilently updates without flashing loading, keeps last good room on error, and caches result', () async {
-      final repo = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(info: _cachedRoom);
-      final c = build(repo, client);
-      await c.init();
+      test(
+        'refreshSilently updates without flashing loading, keeps last good room on error, and caches result',
+        () async {
+          final repo = InMemoryRoomRepository(paired: true);
+          final client = FakeRoomClient(info: _cachedRoom);
+          final c = build(repo, client);
+          await c.init();
 
-      final observed = <RoomStatus>[];
-      c.addListener(() => observed.add(c.status));
+          final observed = <RoomStatus>[];
+          c.addListener(() => observed.add(c.status));
 
-      client.info = _freshRoom;
-      await c.refreshSilently();
-      expect(observed, isNot(contains(RoomStatus.connecting)));
-      expect(observed, isNot(contains(RoomStatus.loading)));
-      expect(repo.cachedRoom!.nodes.map((n) => n.name), ['gpu', 'laptop']);
-      expect(c.liveSnapshotVersion, 2);
+          client.info = _freshRoom;
+          await c.refreshSilently();
+          expect(observed, isNot(contains(RoomStatus.connecting)));
+          expect(observed, isNot(contains(RoomStatus.loading)));
+          expect(repo.cachedRoom!.nodes.map((n) => n.name), ['gpu', 'laptop']);
+          expect(c.liveSnapshotVersion, 2);
 
-      client.error = const AppFailure('network down');
-      await c.refreshSilently();
-      expect(c.status, RoomStatus.ready);
-      expect(c.errorMessage, isNull);
-      expect(c.liveSnapshotVersion, 2);
-    });
+          client.error = const AppFailure('network down');
+          await c.refreshSilently();
+          expect(c.status, RoomStatus.ready);
+          expect(c.errorMessage, isNull);
+          expect(c.liveSnapshotVersion, 2);
+        },
+      );
 
-    test('applyWatchedRoom decodes sealed watch line without mutating cache and bumps liveSnapshotVersion', () async {
-      final repo = InMemoryRoomRepository(paired: true);
-      final c = build(repo, FakeRoomClient(info: _cachedRoom));
-      await c.init();
+      test(
+        'applyWatchedRoom decodes sealed watch line without mutating cache and bumps liveSnapshotVersion',
+        () async {
+          final repo = InMemoryRoomRepository(paired: true);
+          final c = build(repo, FakeRoomClient(info: _cachedRoom));
+          await c.init();
 
-      expect(RoomInfo.tryParse('{"error":"EOF"}'), isNull);
-      expect(RoomInfo.tryParse('not json'), isNull);
+          expect(RoomInfo.tryParse('{"error":"EOF"}'), isNull);
+          expect(RoomInfo.tryParse('not json'), isNull);
 
-      final parsed = RoomInfo.tryParse(
-        _sealedWatchLine(
-          roomId: 'ab12',
-          self: 'meng',
-          nodeName: 'gpu',
-          recipient: c.identity!,
-          agents: const [
-            {'tab': 'p1', 'title': 'claude', 'state': 'blocked', 'kind': 'permission'},
-          ],
-        ),
-      )!;
-      c.applyWatchedRoom(parsed);
-      expect(c.room!.nodes.single.agents.single.state, AgentState.blocked);
-      expect(repo.cachedRoom!.nodes.single.name, 'laptop');
-      expect(c.liveSnapshotVersion, 2);
-    });
-  });
+          final parsed = RoomInfo.tryParse(
+            _sealedWatchLine(
+              roomId: 'ab12',
+              self: 'meng',
+              nodeName: 'gpu',
+              recipient: c.identity!,
+              agents: const [
+                {
+                  'tab': 'p1',
+                  'title': 'claude',
+                  'state': 'blocked',
+                  'kind': 'permission',
+                },
+              ],
+            ),
+          )!;
+          c.applyWatchedRoom(parsed);
+          expect(c.room!.nodes.single.agents.single.state, AgentState.blocked);
+          expect(repo.cachedRoom!.nodes.single.name, 'laptop');
+          expect(c.liveSnapshotVersion, 2);
+        },
+      );
+    },
+  );
 
   group('live node agents override & closed-tab tombstones', () {
     const blockedAgent = RoomAgent(
@@ -371,10 +414,9 @@ void main() {
         final laptop = c.room!.nodes.firstWhere((n) => n.name == 'laptop');
         expect(laptop.hasVerifiedAgentsSnapshot, isTrue);
         expect(laptop.agents.single.effectiveSince, '2026-12-10T10:00:00Z');
-        expect(
-          c.room!.nodes.firstWhere((n) => n.name == 'server').agents,
-          [offlineAgent],
-        );
+        expect(c.room!.nodes.firstWhere((n) => n.name == 'server').agents, [
+          offlineAgent,
+        ]);
 
         // No-op does not notify again.
         c.applyLiveNodeAgents(liveOverride);
@@ -382,7 +424,10 @@ void main() {
 
         // Empty list clears online node immediately; cache stays raw.
         c.applyLiveNodeAgents(const {'laptop': []});
-        expect(c.room!.nodes.firstWhere((n) => n.name == 'laptop').agents, isEmpty);
+        expect(
+          c.room!.nodes.firstWhere((n) => n.name == 'laptop').agents,
+          isEmpty,
+        );
         expect(repo.cachedRoom, roomWithAgents);
 
         // Room switch & disconnect clear overrides and tombstones.
@@ -392,7 +437,11 @@ void main() {
             room: 'cd34',
             self: 'meng',
             nodes: [
-              RoomNode(name: 'laptop', status: NodeStatus.online, agents: [blockedAgent]),
+              RoomNode(
+                name: 'laptop',
+                status: NodeStatus.online,
+                agents: [blockedAgent],
+              ),
             ],
           ),
         );
@@ -403,58 +452,70 @@ void main() {
         await c.disconnect();
         await c.connect();
         expect(
-          c.room!.nodes.firstWhere((n) => n.name == 'laptop').agents.map((a) => a.tab),
+          c.room!.nodes
+              .firstWhere((n) => n.name == 'laptop')
+              .agents
+              .map((a) => a.tab),
           ['p-1', 'p-2'],
         );
       },
     );
 
-    test('closed-tab tombstone suppresses stale watch, rolls back, auto-prunes on absence, and expires after TTL', () {
-      final baseTime = DateTime.utc(2026, 12, 11, 12);
-      fakeAsync((async) {
-        final c = RoomController(
-          InMemoryRoomRepository(paired: true),
-          FakeRoomClient(info: roomWithAgents),
-          clock: () => async.getClock(baseTime).now(),
-          closedTabTombstoneTtl: const Duration(milliseconds: 40),
-        );
-        addTearDown(c.dispose);
-        unawaited(c.init());
-        async.flushMicrotasks();
+    test(
+      'closed-tab tombstone suppresses stale watch, rolls back, auto-prunes on absence, and expires after TTL',
+      () {
+        final baseTime = DateTime.utc(2026, 12, 11, 12);
+        fakeAsync((async) {
+          final c = RoomController(
+            InMemoryRoomRepository(paired: true),
+            FakeRoomClient(info: roomWithAgents),
+            clock: () => async.getClock(baseTime).now(),
+            closedTabTombstoneTtl: const Duration(milliseconds: 40),
+          );
+          addTearDown(c.dispose);
+          unawaited(c.init());
+          async.flushMicrotasks();
 
-        List<String> tabs() => c.room!.nodes
-            .firstWhere((n) => n.name == 'laptop')
-            .agents
-            .map((a) => a.tab)
-            .toList();
+          List<String> tabs() => c.room!.nodes
+              .firstWhere((n) => n.name == 'laptop')
+              .agents
+              .map((a) => a.tab)
+              .toList();
 
-        c.markTabClosedOptimistically('laptop', 'p-1');
-        expect(tabs(), ['p-2']);
-        c.applyWatchedRoom(roomWithAgents);
-        expect(tabs(), ['p-2']);
+          c.markTabClosedOptimistically('laptop', 'p-1');
+          expect(tabs(), ['p-2']);
+          c.applyWatchedRoom(roomWithAgents);
+          expect(tabs(), ['p-2']);
 
-        c.rollbackClosedTab('laptop', 'p-1');
-        expect(tabs(), ['p-1', 'p-2']);
+          c.rollbackClosedTab('laptop', 'p-1');
+          expect(tabs(), ['p-1', 'p-2']);
 
-        // Auto-prunes when confirmed absent so reused p-1 renders.
-        c.markTabClosedOptimistically('laptop', 'p-1');
-        c.applyWatchedRoom(
-          const RoomInfo(
-            room: 'ab12',
-            self: 'meng',
-            nodes: [RoomNode(name: 'laptop', status: NodeStatus.online, agents: [workingAgent])],
-          ),
-        );
-        c.applyWatchedRoom(roomWithAgents);
-        expect(tabs(), ['p-1', 'p-2']);
+          // Auto-prunes when confirmed absent so reused p-1 renders.
+          c.markTabClosedOptimistically('laptop', 'p-1');
+          c.applyWatchedRoom(
+            const RoomInfo(
+              room: 'ab12',
+              self: 'meng',
+              nodes: [
+                RoomNode(
+                  name: 'laptop',
+                  status: NodeStatus.online,
+                  agents: [workingAgent],
+                ),
+              ],
+            ),
+          );
+          c.applyWatchedRoom(roomWithAgents);
+          expect(tabs(), ['p-1', 'p-2']);
 
-        // Expires after TTL if still present.
-        c.markTabClosedOptimistically('laptop', 'p-1');
-        expect(tabs(), ['p-2']);
-        async.elapse(const Duration(milliseconds: 40));
-        expect(tabs(), ['p-1', 'p-2']);
-      });
-    });
+          // Expires after TTL if still present.
+          c.markTabClosedOptimistically('laptop', 'p-1');
+          expect(tabs(), ['p-2']);
+          async.elapse(const Duration(milliseconds: 40));
+          expect(tabs(), ['p-1', 'p-2']);
+        });
+      },
+    );
   });
 
   group('in-flight fetchRoom & post-dispose race guards', () {
@@ -537,23 +598,20 @@ void main() {
           );
           final uncaught = <Object>[];
           late RoomController c;
-          await runZonedGuarded(
-            () async {
-              c = RoomController(
-                repo,
-                FakeRoomClient(info: _cachedRoom),
-                onUnpair: (_, _) {
-                  if (syncThrow) throw StateError('sync unpair boom');
-                  return Future<void>.error(StateError('async unpair boom'));
-                },
-              );
-              addTearDown(c.dispose);
-              await c.init();
-              await c.disconnect();
-              await pumpEventQueue();
-            },
-            (error, _) => uncaught.add(error),
-          );
+          await runZonedGuarded(() async {
+            c = RoomController(
+              repo,
+              FakeRoomClient(info: _cachedRoom),
+              onUnpair: (_, _) {
+                if (syncThrow) throw StateError('sync unpair boom');
+                return Future<void>.error(StateError('async unpair boom'));
+              },
+            );
+            addTearDown(c.dispose);
+            await c.init();
+            await c.disconnect();
+            await pumpEventQueue();
+          }, (error, _) => uncaught.add(error));
 
           expect(uncaught, isEmpty);
           expect(c.status, RoomStatus.needsSetup);

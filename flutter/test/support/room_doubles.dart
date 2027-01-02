@@ -22,11 +22,7 @@ import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 
 import 'test_ssh_key.dart';
 
-RoomTarget buildHost(
-  String id, {
-  String? name,
-  String platform = '',
-}) {
+RoomTarget buildHost(String id, {String? name, String platform = ''}) {
   return RoomTarget(
     id: id,
     name: name ?? 'Host $id',
@@ -146,8 +142,7 @@ class FakeRoomClient implements RoomClient {
     if (failure != null) {
       throw failure;
     }
-    return info ??
-        const RoomInfo(room: 'r', self: 'me', nodes: []);
+    return info ?? const RoomInfo(room: 'r', self: 'me', nodes: []);
   }
 }
 
@@ -189,8 +184,8 @@ class FakeRoomWatchSource implements RoomWatchSource {
   }
 }
 
-/// Builds a synthetic `blob` JSON object accepted by [FakeRoomAgentsDecoder].
-Map<String, Object?> fakeAgentsBlobJson({
+/// Builds a synthetic `presence["agents"]` JSON object accepted by [FakeRoomAgentsDecoder].
+Map<String, Object?> fakePresenceBlobJson({
   required String roomId,
   required List<Map<String, Object?>> agents,
   String keyFingerprint = 'SHA256:test',
@@ -209,7 +204,7 @@ class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
   const FakeRoomAgentsDecoder({this.onOpen, this.onOpenHardware});
 
   final List<RoomAgent>? Function({
-    required RoomAgentsBlob blob,
+    required PresenceBlob blob,
     required String roomId,
     required String hostKey,
     required Uint8List recipientSeed,
@@ -217,7 +212,7 @@ class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
   onOpen;
 
   final List<RoomAgent>? Function({
-    required RoomAgentsBlob blob,
+    required PresenceBlob blob,
     required String roomId,
     required String hostKey,
     required String hardwareKeySpec,
@@ -229,8 +224,8 @@ class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
       agents_codec.identitySeed32(identity);
 
   @override
-  List<RoomAgent>? tryOpenRoomAgentsBlob({
-    required RoomAgentsBlob blob,
+  List<RoomAgent>? tryOpenPresenceBlob({
+    required PresenceBlob blob,
     required String roomId,
     required String hostKey,
     required Uint8List recipientSeed,
@@ -269,7 +264,9 @@ class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
             : null;
         final msg = raw['msg'] is String ? raw['msg']! as String : '';
         final since = raw['since'] is String ? raw['since']! as String : '';
-        final progress = raw['progress'] is int ? raw['progress']! as int : null;
+        final progress = raw['progress'] is int
+            ? raw['progress']! as int
+            : null;
         agents.add(
           RoomAgent(
             tab: tab,
@@ -303,10 +300,9 @@ class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
     }
   }
 
-
   @override
-  List<RoomAgent>? tryOpenRoomAgentsBlobWithHardwareKey({
-    required RoomAgentsBlob blob,
+  List<RoomAgent>? tryOpenPresenceBlobWithHardwareKey({
+    required PresenceBlob blob,
     required String roomId,
     required String hostKey,
     required String hardwareKeySpec,
@@ -338,8 +334,7 @@ class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
             RoomAgent(
               tab: item['tab'] as String? ?? '',
               status: AgentStatus(
-                state:
-                    AgentState.fromWire(item['state']) ?? AgentState.working,
+                state: AgentState.fromWire(item['state']) ?? AgentState.working,
                 kind: item['kind'] is String
                     ? AgentBlockedKind.fromWire(item['kind'])
                     : null,
@@ -521,7 +516,8 @@ class FakePingProbe implements PingProbe {
   List<String> get relayHostKeys => [for (final c in calls) c.hostKey];
 
   /// The latest call for [target].
-  FakePingCall call(String target) => calls.lastWhere((c) => c.target == target);
+  FakePingCall call(String target) =>
+      calls.lastWhere((c) => c.target == target);
 
   @override
   Future<PingResult> run({

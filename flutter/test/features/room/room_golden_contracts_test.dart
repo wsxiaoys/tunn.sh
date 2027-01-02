@@ -33,55 +33,58 @@ void main() {
         'future_unknown_nat_and_ipv6_external',
       ]);
 
-      final expectedCases = <
-        String,
-        ({
-          String nat,
-          String ext,
-          Duration? rtt,
-          String region,
-          List<String> notes,
-        })
-      >{
-        'full_healthy_cone': (
-          nat: 'cone',
-          ext: '198.51.100.42:54321',
-          rtt: const Duration(milliseconds: 18),
-          region: 'sjc',
-          notes: const [],
-        ),
-        'port22_blocked_fallback443_with_notes': (
-          nat: 'symmetric',
-          ext: '192.0.2.55:41000',
-          rtt: null,
-          region: 'fra',
-          notes: const ['mapped address is not globally routable: 192.0.2.55:41000'],
-        ),
-        'degraded_unclassified_offline': (
-          nat: '',
-          ext: '',
-          rtt: null,
-          region: '',
-          notes: const [
-            'udp socket: operation not permitted',
-            'stun: context deadline exceeded',
-          ],
-        ),
-        'stun_disabled_and_zero_rtt': (
-          nat: 'disabled',
-          ext: '',
-          rtt: null,
-          region: 'local',
-          notes: const [],
-        ),
-        'udp_blocked_min_positive_rtt': (
-          nat: 'udp-blocked',
-          ext: '',
-          rtt: const Duration(milliseconds: 1),
-          region: '',
-          notes: const [],
-        ),
-      };
+      final expectedCases =
+          <
+            String,
+            ({
+              String nat,
+              String ext,
+              Duration? rtt,
+              String region,
+              List<String> notes,
+            })
+          >{
+            'full_healthy_cone': (
+              nat: 'cone',
+              ext: '198.51.100.42:54321',
+              rtt: const Duration(milliseconds: 18),
+              region: 'sjc',
+              notes: const [],
+            ),
+            'port22_blocked_fallback443_with_notes': (
+              nat: 'symmetric',
+              ext: '192.0.2.55:41000',
+              rtt: null,
+              region: 'fra',
+              notes: const [
+                'mapped address is not globally routable: 192.0.2.55:41000',
+              ],
+            ),
+            'degraded_unclassified_offline': (
+              nat: '',
+              ext: '',
+              rtt: null,
+              region: '',
+              notes: const [
+                'udp socket: operation not permitted',
+                'stun: context deadline exceeded',
+              ],
+            ),
+            'stun_disabled_and_zero_rtt': (
+              nat: 'disabled',
+              ext: '',
+              rtt: null,
+              region: 'local',
+              notes: const [],
+            ),
+            'udp_blocked_min_positive_rtt': (
+              nat: 'udp-blocked',
+              ext: '',
+              rtt: const Duration(milliseconds: 1),
+              region: '',
+              notes: const [],
+            ),
+          };
 
       for (final e in expectedCases.entries) {
         final wire = cases[e.key]!;
@@ -318,21 +321,24 @@ void main() {
       final ws = full.nodes[2];
       expect(ws.hostKey, expectedWsHostKey);
       expect(ws.shell, 'herdr');
-      expect(ws.agentsBlob!.keys, {
+      expect(ws.agentsPresence!.keys, {
         expectedDevFingerprint: 'dGVzdC1zZWFsZWQtZGVr',
       });
       final rtFull = RoomInfo.fromJson(full.toJson());
-      expect(rtFull.nodes[2].agentsBlob, isNull);
+      expect(rtFull.nodes[2].agentsPresence, isNull);
       expect(rtFull.nodes[2].hostKey, expectedWsHostKey);
 
       expect(RoomInfo.fromJson(cases['empty_nodes_list']!).nodes, isEmpty);
       expect(
         RoomInfo.fromJson(
           cases['online_node_with_empty_blob_keys']!,
-        ).nodes.single.agentsBlob!.keys,
+        ).nodes.single.agentsPresence!.keys,
         isEmpty,
       );
-      expect(RoomInfo.fromJson(cases['minimal_room_empty_self']!).self, isEmpty);
+      expect(
+        RoomInfo.fromJson(cases['minimal_room_empty_self']!).self,
+        isEmpty,
+      );
 
       final restricted = RoomInfo.fromJson(cases['restricted_node']!);
       expect(restricted.nodes[0].restricted, isTrue);
@@ -357,11 +363,16 @@ void main() {
         NodeStatus.sleeping,
       );
 
-      final withDevices = RoomInfo.fromJson(cases['devices_for_device_caller']!);
+      final withDevices = RoomInfo.fromJson(
+        cases['devices_for_device_caller']!,
+      );
       expect(withDevices.devices, hasLength(2));
       expect(withDevices.devices[0].isSelf, isTrue);
       expect(withDevices.devices[0].addedAt, DateTime.utc(2026, 12, 5, 10));
-      expect(RoomInfo.fromJson(withDevices.toJson()).devices, withDevices.devices);
+      expect(
+        RoomInfo.fromJson(withDevices.toJson()).devices,
+        withDevices.devices,
+      );
 
       final noDevices = RoomInfo.fromJson(
         cases['devices_omitted_for_node_caller']!,
@@ -386,7 +397,7 @@ void main() {
         edgeCases['malformed_blob_and_legacy_agents_ignored']!,
       );
       expect(malformed.nodes[0].agents, isEmpty);
-      expect(malformed.nodes[0].agentsBlob, isNull);
+      expect(malformed.nodes[0].agentsPresence, isNull);
       expect(malformed.nodes[1].status, NodeStatus.offline);
 
       for (final errKey in ['watch_error_envelope', 'missing_room_field']) {
@@ -418,10 +429,13 @@ void main() {
               status: AgentStatus(state: AgentState.blocked),
             ),
           ],
-          agentsBlob: RoomAgentsBlob(ct: 'Y3Q=', sig: 'c2ln', keys: {'k': 'v'}),
+          presence: {
+            'agents': PresenceBlob(ct: 'Y3Q=', sig: 'c2ln', keys: {'k': 'v'}),
+          },
         );
         expect(node.toJson().containsKey('agents'), isFalse);
         expect(node.toJson().containsKey('blob'), isFalse);
+        expect(node.toJson().containsKey('presence'), isFalse);
 
         expect(NodeStatus.fromWire('online'), NodeStatus.online);
         expect(NodeStatus.fromWire('sleeping'), NodeStatus.sleeping);

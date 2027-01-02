@@ -12,7 +12,7 @@ export 'package:tunn_app/features/room/domain/room_agents_decoder.dart'
 
 /// Concrete [RoomAgentsDecoder] backed by pure-Dart OpenSSH Ed25519 seed
 /// extraction and
-/// `cmd/libtunn` (`tunn_open_room_agents_blob` -> `internal/proto.OpenAgentsBlob`).
+/// `cmd/libtunn` (`tunn_open_room_agents_blob` -> `internal/proto.OpenPresenceBlob`).
 class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
   const CryptoRoomAgentsDecoder({
     TunnDialBackend? backend,
@@ -26,12 +26,11 @@ class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
   TunnDialBackend? _resolveBackend() => _backend ?? _backendProvider?.call();
 
   @override
-  Uint8List? identitySeed32(RoomIdentity identity) =>
-      _identitySeed32(identity);
+  Uint8List? identitySeed32(RoomIdentity identity) => _identitySeed32(identity);
 
   @override
-  List<RoomAgent>? tryOpenRoomAgentsBlob({
-    required RoomAgentsBlob blob,
+  List<RoomAgent>? tryOpenPresenceBlob({
+    required PresenceBlob blob,
     required String roomId,
     required String hostKey,
     required Uint8List recipientSeed,
@@ -48,8 +47,8 @@ class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
   }
 
   @override
-  List<RoomAgent>? tryOpenRoomAgentsBlobWithHardwareKey({
-    required RoomAgentsBlob blob,
+  List<RoomAgent>? tryOpenPresenceBlobWithHardwareKey({
+    required PresenceBlob blob,
     required String roomId,
     required String hostKey,
     required String hardwareKeySpec,
@@ -66,7 +65,7 @@ class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
   }
 
   List<RoomAgent>? _openBlob({
-    required RoomAgentsBlob blob,
+    required PresenceBlob blob,
     required String roomId,
     required String hostKey,
     required String recipientKeySpec,
@@ -152,7 +151,10 @@ Uint8List? parseOpenSshEd25519Seed32(String pem) {
   final kdf = r.readAsciiString();
   final kdfOpts = r.readBytes();
   final numKeys = r.readUint32();
-  if (cipher != 'none' || kdf != 'none' || kdfOpts == null || kdfOpts.isNotEmpty) {
+  if (cipher != 'none' ||
+      kdf != 'none' ||
+      kdfOpts == null ||
+      kdfOpts.isNotEmpty) {
     return null;
   }
   if (numKeys != 1) return null;
@@ -297,7 +299,9 @@ RoomAgent? _decodeAgentEntry(Object? raw) {
       ? raw['workspace_label']! as String
       : '';
   final cwd = raw['cwd'] is String ? raw['cwd']! as String : '';
-  final cwdLabel = raw['cwd_label'] is String ? raw['cwd_label']! as String : '';
+  final cwdLabel = raw['cwd_label'] is String
+      ? raw['cwd_label']! as String
+      : '';
   final msg = raw['msg'] is String ? raw['msg']! as String : '';
   final prevMsg = msg.isNotEmpty && raw['prev_msg'] == true;
   final since = raw['since'] is String ? raw['since']! as String : '';
@@ -345,7 +349,9 @@ String _cleanAgentSnippet(String raw) {
     for (final rune in line.runes) {
       if (rune == 0x09) {
         buf.writeCharCode(0x20);
-      } else if (rune < 0x20 || rune == 0x7f || (rune >= 0x80 && rune <= 0x9f)) {
+      } else if (rune < 0x20 ||
+          rune == 0x7f ||
+          (rune >= 0x80 && rune <= 0x9f)) {
         continue;
       } else {
         buf.writeCharCode(rune);
@@ -369,5 +375,7 @@ String _cleanAgentSnippet(String raw) {
   while (end > 0 && (bytes[end] & 0xc0) == 0x80) {
     end -= 1;
   }
-  return utf8.decode(bytes.sublist(0, end)).replaceFirst(RegExp(r'[ \t\n]+$'), '');
+  return utf8
+      .decode(bytes.sublist(0, end))
+      .replaceFirst(RegExp(r'[ \t\n]+$'), '');
 }
