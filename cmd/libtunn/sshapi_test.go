@@ -138,6 +138,8 @@ type fakeSSHServer struct {
 	acceptKeepSize   bool
 	rejectCtrl       bool
 	blockResizeCh    chan struct{} // if non-nil, first window-change waits on this
+	resizeEntered    chan struct{} // signaled when first window-change blocks on blockResizeCh
+	blockExecCh      chan struct{} // if non-nil, exec "sleep" waits on this
 
 	mu              sync.Mutex
 	allowedKeys     map[string]bool
@@ -179,6 +181,7 @@ func newFakeSSHServer(t *testing.T, allowedPubKeys ...ssh.PublicKey) *fakeSSHSer
 		allowedKeys:      allowed,
 		acceptedEnvs:     map[string]string{},
 		resizeNotif:      make(chan struct{}, 32),
+		resizeEntered:    make(chan struct{}, 1),
 		ctrlClosed:       make(chan struct{}, 32),
 		sessionClosed:    make(chan struct{}, 32),
 		shellExitCh:      make(chan int, 1),
@@ -358,6 +361,10 @@ func (s *fakeSSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) 
 			if ssh.Unmarshal(req.Payload, &wc) == nil {
 				if firstResize && s.blockResizeCh != nil {
 					firstResize = false
+					select {
+					case s.resizeEntered <- struct{}{}:
+					default:
+					}
 					<-s.blockResizeCh
 				}
 				s.mu.Lock()
@@ -447,7 +454,9 @@ func (s *fakeSSHServer) handleExec(ch ssh.Channel, cmd string) {
 		exitCode = 42
 	case "sleep":
 		_, _ = io.WriteString(ch, "partial-before-timeout")
-		time.Sleep(600 * time.Millisecond)
+		if s.blockExecCh != nil {
+			<-s.blockExecCh
+		}
 		exitCode = 0
 	default:
 		_, _ = io.WriteString(ch, "cmd:"+cmd)
@@ -563,8 +572,12 @@ func TestSSHTerminalEndToEndWriteResizeStderrAndClose(t *testing.T) {
 	if rc := sshResize(id, 101, 31, 0, 0); rc != 0 {
 		t.Fatalf("sshResize(101,31) = %d, want 0", rc)
 	}
-	// Give resize goroutine a moment to pick up the first resize and block in server.
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-srv.resizeEntered:
+	case <-time.After(3 * time.Second):
+		close(srv.blockResizeCh)
+		t.Fatal("timed out waiting for first resize to reach server")
+	}
 	for i := 1; i <= 20; i++ {
 		if rc := sshResize(id, 180+i, 40+i, 0, 0); rc != 0 {
 			t.Fatalf("sshResize burst #%d = %d, want 0", i, rc)
@@ -1064,8 +1077,14 @@ func TestSSHExecSplitOutputNonZeroAndTimeout(t *testing.T) {
 	}
 
 	// Timeout returns exit_code=-1 and leaves parent session alive.
+	blockExecCh := make(chan struct{})
+	var unblockExecOnce sync.Once
+	unblockExec := func() { unblockExecOnce.Do(func() { close(blockExecCh) }) }
+	t.Cleanup(unblockExec)
+	srv.blockExecCh = blockExecCh
 	start := time.Now()
 	r3 := decodeReply(t, sshExec(id, "sleep", 120))
+	unblockExec()
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("exec(sleep) took %v, expected ~120ms timeout", elapsed)
 	}
@@ -1498,6 +1517,36 @@ func TestSSHAbandonedChannelOpenClosedOnTimeout(t *testing.T) {
 	}
 }
 
+func waitSSHSessionRemoved(t *testing.T, id uint64, timeout time.Duration) {
+	t.Helper()
+	isRemoved := func() bool {
+		sshMu.Lock()
+		_, exists := sshSessions[id]
+		sshMu.Unlock()
+		return !exists
+	}
+	if isRemoved() {
+		return
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if isRemoved() {
+				return
+			}
+		case <-deadline.C:
+			if isRemoved() {
+				return
+			}
+			t.Fatalf("session %d remained registered in sshSessions after %v", id, timeout)
+		}
+	}
+}
+
 // TestSSHProbeCanceledOnDeadPortStatusCallbacks verifies that when postString
 // returns false during OnRoute, OnLink, or OnReconnect, a live mode="probe"
 // session (and an in-flight dial) is canceled cleanly, unregisters itself, and
@@ -1505,21 +1554,6 @@ func TestSSHAbandonedChannelOpenClosedOnTimeout(t *testing.T) {
 func TestSSHProbeCanceledOnDeadPortStatusCallbacks(t *testing.T) {
 	t.Cleanup(resetLibtunnClient)
 	keyPEM, _ := testKeyPEM(t)
-
-	waitSessionRemoved := func(t *testing.T, id uint64) {
-		t.Helper()
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			sshMu.Lock()
-			_, exists := sshSessions[id]
-			sshMu.Unlock()
-			if !exists {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatalf("session %d remained registered in sshSessions after dead-port callback", id)
-	}
 
 	assertNoClosedEvent := func(t *testing.T, posted []string) {
 		t.Helper()
@@ -1627,7 +1661,7 @@ func TestSSHProbeCanceledOnDeadPortStatusCallbacks(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatalf("%s: probe transport was not closed after dead-port status callback", tc.name)
 			}
-			waitSessionRemoved(t, id)
+			waitSSHSessionRemoved(t, id, 2*time.Second)
 
 			postedMu.Lock()
 			posted := append([]string(nil), allPosted...)
@@ -1674,7 +1708,7 @@ func TestSSHProbeCanceledOnDeadPortStatusCallbacks(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("dial context was not canceled after dead-port OnRoute")
 		}
-		waitSessionRemoved(t, id)
+		waitSSHSessionRemoved(t, id, 2*time.Second)
 
 		postedMu.Lock()
 		posted := append([]string(nil), allPosted...)
@@ -1809,21 +1843,6 @@ func TestSSHCloseUnblocksBlackholedTransport(t *testing.T) {
 	keyPEM, _ := testKeyPEM(t)
 	pub := parsePublicKeyFromPEM(t, keyPEM)
 
-	waitSessionRemoved := func(t *testing.T, id uint64) {
-		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			sshMu.Lock()
-			_, exists := sshSessions[id]
-			sshMu.Unlock()
-			if !exists {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatalf("session %d remained in sshSessions after blackholed teardown", id)
-	}
-
 	t.Run("sshClose", func(t *testing.T) {
 		srv := newFakeSSHServer(t, pub)
 		var bh *sshBlackholeConn
@@ -1884,7 +1903,7 @@ func TestSSHCloseUnblocksBlackholedTransport(t *testing.T) {
 		if rc := sshCtrlWrite(ctrlID, []byte("{}\n")); rc != -1 {
 			t.Fatalf("sshCtrlWrite after parent close = %d, want -1", rc)
 		}
-		waitSessionRemoved(t, id)
+		waitSSHSessionRemoved(t, id, 3*time.Second)
 	})
 
 	t.Run("stopLifetime_consumer_closed", func(t *testing.T) {
@@ -1954,6 +1973,6 @@ func TestSSHCloseUnblocksBlackholedTransport(t *testing.T) {
 		if rc := sshCtrlWrite(ctrlID, []byte("{}\n")); rc != -1 {
 			t.Fatalf("sshCtrlWrite after stopLifetime teardown = %d, want -1", rc)
 		}
-		waitSessionRemoved(t, id)
+		waitSSHSessionRemoved(t, id, 3*time.Second)
 	})
 }
