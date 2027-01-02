@@ -89,7 +89,8 @@ abstract interface class PushService {
   /// Status (iOS 16.2+ and Android); false on desktop/unsupported platforms.
   Future<bool> isLiveActivitySupported();
 
-  /// Persists the opt-in preference on the native layer (used by Android's
+  /// Persists the active Live Activity / Live Status enabled state on the
+  /// native layer (used by Android's
   /// background FCM receiver and iOS ActivityKit observers).
   Future<void> setLiveActivityEnabled(bool enabled);
 

@@ -69,10 +69,7 @@ RoomIdentity _makeEd25519Identity() {
 }
 
 class _RecordingPushService extends FakePushService {
-  _RecordingPushService({
-    super.status,
-    this.onClearKeychain,
-  });
+  _RecordingPushService({super.status, this.onClearKeychain});
 
   final Future<bool> Function()? onClearKeychain;
   final List<String> keychainEvents = <String>[];
@@ -292,10 +289,7 @@ void main() {
         // Disposing AppDependencies disposes the owned RoomManagementController.
         final mgmt = deps.roomManagementController!;
         deps.dispose();
-        expect(
-          () => mgmt.addListener(() {}),
-          throwsFlutterError,
-        );
+        expect(() => mgmt.addListener(() {}), throwsFlutterError);
       },
     );
 
@@ -463,9 +457,11 @@ void main() {
         await liveActivityController.load();
         await Future<void>.delayed(Duration.zero);
 
-        expect(liveActivityController.isEnabled, isFalse);
+        expect(liveActivityController.isEnabled, isTrue);
         expect(pushService.keychainEvents, ['sync:room-a']);
-        expect(relayEvents, ['register']);
+        expect(relayEvents.where((e) => e == 'register' || e == 'unregister'), [
+          'register',
+        ]);
 
         // Disconnect from Room A; Live Activity relay disable hangs on the
         // unreachable/slow relay, while push cleanup must have already enqueued
@@ -491,10 +487,11 @@ void main() {
           'clear',
           'sync:room-b',
         ]);
-        expect(
-          relayEvents.where((e) => e == 'register' || e == 'unregister'),
-          ['register', 'unregister', 'register'],
-        );
+        expect(relayEvents.where((e) => e == 'register' || e == 'unregister'), [
+          'register',
+          'unregister',
+          'register',
+        ]);
 
         // Now the hanging Live Activity RPC finally settles; Room B's shared
         // push keychain and relay push registration must remain intact.
@@ -508,10 +505,11 @@ void main() {
           'clear',
           'sync:room-b',
         ]);
-        expect(
-          relayEvents.where((e) => e == 'register' || e == 'unregister'),
-          ['register', 'unregister', 'register'],
-        );
+        expect(relayEvents.where((e) => e == 'register' || e == 'unregister'), [
+          'register',
+          'unregister',
+          'register',
+        ]);
       },
     );
 
@@ -570,21 +568,22 @@ void main() {
 
         var settled = false;
         Object? caughtError;
-        final cleanupFuture = AppDependencies.clearIdentityCleanup(
-          composeDraftStore: composeDraftStore,
-          liveActivityController: liveActivityController,
-          pushController: pushController,
-          identity: identity,
-          relay: repo.relay,
-        ).then<void>(
-          (_) {
-            settled = true;
-          },
-          onError: (Object error, StackTrace _) {
-            settled = true;
-            caughtError = error;
-          },
-        );
+        final cleanupFuture =
+            AppDependencies.clearIdentityCleanup(
+              composeDraftStore: composeDraftStore,
+              liveActivityController: liveActivityController,
+              pushController: pushController,
+              identity: identity,
+              relay: repo.relay,
+            ).then<void>(
+              (_) {
+                settled = true;
+              },
+              onError: (Object error, StackTrace _) {
+                settled = true;
+                caughtError = error;
+              },
+            );
 
         // Even though composeDraftStore.clear() rejected immediately, cleanup
         // must wait until both liveActivityController and pushController settle.
@@ -604,49 +603,52 @@ void main() {
   });
 
   group('AppRouteState', () {
-    test('tracks root visibility, terminal topmost state, and page/modal re-entrancy', () async {
-      final state = AppRouteState();
+    test(
+      'tracks root visibility, terminal topmost state, and page/modal re-entrancy',
+      () async {
+        final state = AppRouteState();
 
-      expect(state.isRootVisible, isTrue);
-      expect(state.isTerminalTopmost, isFalse);
-      expect(state.isTerminalRouteActive, isFalse);
+        expect(state.isRootVisible, isTrue);
+        expect(state.isTerminalTopmost, isFalse);
+        expect(state.isTerminalRouteActive, isFalse);
 
-      // Opening Terminal makes it topmost and hides root.
-      final terminalCompleter = Completer<void>();
-      final terminalFuture = state.runPage(AppShellPage.terminal, () async {
-        expect(state.isRootVisible, isFalse);
-        expect(state.isTerminalTopmost, isTrue);
-        expect(state.isPageOpen(AppShellPage.terminal), isTrue);
+        // Opening Terminal makes it topmost and hides root.
+        final terminalCompleter = Completer<void>();
+        final terminalFuture = state.runPage(AppShellPage.terminal, () async {
+          expect(state.isRootVisible, isFalse);
+          expect(state.isTerminalTopmost, isTrue);
+          expect(state.isPageOpen(AppShellPage.terminal), isTrue);
 
-        // Re-entrant terminal push is skipped.
-        final reentrant = await state.runPage(
-          AppShellPage.terminal,
-          () async => fail('should not run'),
-        );
-        expect(reentrant, isFalse);
+          // Re-entrant terminal push is skipped.
+          final reentrant = await state.runPage(
+            AppShellPage.terminal,
+            () async => fail('should not run'),
+          );
+          expect(reentrant, isFalse);
 
-        // Pushing Browser on top of Terminal clears isTerminalTopmost.
-        final browserRan = await state.runPage(
-          AppShellPage.browser,
-          floatingBrowserNodeId: 'node-a',
-          () async {
-            expect(state.isTerminalTopmost, isFalse);
-            expect(state.isRootVisible, isFalse);
-            expect(state.activeFloatingBrowserNodeId, 'node-a');
-          },
-        );
-        expect(browserRan, isTrue);
-        expect(state.activeFloatingBrowserNodeId, isNull);
-        expect(state.isTerminalTopmost, isTrue);
+          // Pushing Browser on top of Terminal clears isTerminalTopmost.
+          final browserRan = await state.runPage(
+            AppShellPage.browser,
+            floatingBrowserNodeId: 'node-a',
+            () async {
+              expect(state.isTerminalTopmost, isFalse);
+              expect(state.isRootVisible, isFalse);
+              expect(state.activeFloatingBrowserNodeId, 'node-a');
+            },
+          );
+          expect(browserRan, isTrue);
+          expect(state.activeFloatingBrowserNodeId, isNull);
+          expect(state.isTerminalTopmost, isTrue);
 
-        await terminalCompleter.future;
-      });
+          await terminalCompleter.future;
+        });
 
-      terminalCompleter.complete();
-      expect(await terminalFuture, isTrue);
-      expect(state.isRootVisible, isTrue);
-      expect(state.isTerminalTopmost, isFalse);
-    });
+        terminalCompleter.complete();
+        expect(await terminalFuture, isTrue);
+        expect(state.isRootVisible, isTrue);
+        expect(state.isTerminalTopmost, isFalse);
+      },
+    );
 
     test('cleans up page and modal state even when action throws', () async {
       final state = AppRouteState();

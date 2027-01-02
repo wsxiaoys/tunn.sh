@@ -33,7 +33,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     this._onTargetUnavailable,
     this._pushController,
     this._latencyTracker,
-    bool inboxVisible = true,
+    bool inboxVisible = false,
     this._tabJumpTimeout = const Duration(seconds: 15),
   }) : _inboxVisible = inboxVisible,
        _selectedTab = inboxVisible ? ShellTab.inbox : ShellTab.room;
@@ -369,10 +369,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     final push = _pushController;
     if (push != null) {
       unawaited(
-        push.clearDeliveredNotifications(
-          node: payload.node,
-          tab: payload.tab,
-        ),
+        push.clearDeliveredNotifications(node: payload.node, tab: payload.tab),
       );
     }
   }

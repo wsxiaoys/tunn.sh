@@ -26,7 +26,7 @@ class ThemePreferences {
     this.terminalEnterSequence = TerminalEnterSequence.cr,
     this.terminalLastHarness = '',
     this.terminalRecentFolders = const {},
-    this.showInboxTab = true,
+    this.showInboxTab = false,
   });
 
   final ThemeMode themeMode;
@@ -135,7 +135,7 @@ class ThemePreferencesRepository {
       terminalRecentFolders: _parseTerminalRecentFolders(
         rawTerminalRecentFolders,
       ),
-      showInboxTab: rawShowInboxTab == null ? true : rawShowInboxTab == 'true',
+      showInboxTab: rawShowInboxTab == 'true',
     );
   }
 

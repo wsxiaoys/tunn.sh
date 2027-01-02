@@ -59,7 +59,7 @@ flowchart LR
 | **Node directory & presence** | Local filesystem, `~/.config/tunn.sh/NOTES.md` Markdown body (read only over E2EE SSH), running processes, or shell contents. | Node names, optional `NOTES.md` YAML frontmatter `description:` (up to 240 runes, cached for up to 30 days while offline), OS/arch platform, NAT class, holding-edge region, online/offline status, and direct-link candidates during signaling. |
 | **Device pairing** | Pairing URL secret in the `#fragment` is never sent in HTTP `GET` requests to the web origin; the app presents it only over the `/v1/pair` WebSocket after signing a challenge. | Pending pairing claims (device public key, fingerprint, label) while awaiting TUI approval, and pairing rate-limit counters by IP. |
 | **Push alerts (E2EE)** | Alert payload plaintext: agent app name, state, title, message, workspace, and terminal snippet. Both the relay and APNs/FCM receive only opaque ciphertext, signature, and a per-recipient wrapped DEK. | Push routing metadata: recipient device fingerprint, APNs/FCM device push token, platform (`ios`/`android`), environment (`prod`/`sandbox`), room ID, node name, node `host_ed25519` public key, and opaque alert ID. |
-| **Live Activity / Live Status (opt-in)** | Tab titles, workspace paths, prompts, messages, and terminal text are never included. | Only if a paired app explicitly opts in (`push live --enabled true`): desensitized room-level agent state counts (`working`, `blocked`, `error`, `done`) forwarded to APNs/FCM. |
+| **Live Activity / Live Status** | Tab titles, workspace paths, prompts, messages, and terminal text are never included. | Enabled by default in the mobile app (toggleable off in Appearance; `push live --enabled true/false`): desensitized room-level agent state counts (`working`, `blocked`, `error`, `done`) forwarded to APNs/FCM. |
 
 ---
 
@@ -609,10 +609,12 @@ We prefer to be explicit about where trust still exists today:
      `--session` to force a `LeastPrivilege` session task) or requested
      explicitly via `--system` (which fails closed rather than silently
      downgrading when unprivileged).
-4. **Opt-in Live Activity counts:** Enabling Live Activities / Live Status
-   intentionally shares room-level aggregate agent counts (`working`, `blocked`,
-   `error`, `done`) with the relay and APNs/FCM. Leaving the feature disabled
-   avoids sending these counts.
+4. **Live Activity counts (on by default, toggleable off):** Live Activities /
+   Live Status is enabled by default in the mobile app and intentionally shares
+   only desensitized room-level aggregate agent counts (`working`, `blocked`,
+   `error`, `done`) with the relay and APNs/FCM (never node names, paths,
+   commands, prompts, or terminal text). Toggling the feature off in Appearance
+   stops syncing these counts.
 5. **Initial bootstrap scripts (`| sh`):** Automatic self-updates are protected
    by `AllowedURLPrefix`, PQ `ssh-mldsa44-ed25519` `manifest.json` signatures,
    and monotonic `buildinfo.BuildTime` anti-rollback, so a compromised relay
@@ -669,7 +671,7 @@ We prefer to be explicit about where trust still exists today:
 | Device pairing (`#fragment` token, challenge signature) & node invite codes | [internal/pair/pair.go](../internal/pair/pair.go), [internal/relayproto/relayproto.go](../internal/relayproto/relayproto.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
 | Hardware-backed mobile/macOS P-256 keys (Secure Enclave, StrongBox/TEE, `libtunn` callbacks & inner SSH/SFTP engine) | [flutter/shared/HardwareKeyStore.swift](../flutter/shared/HardwareKeyStore.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt), [cmd/libtunn/hwsigner.go](../cmd/libtunn/hwsigner.go), [cmd/libtunn/sshapi.go](../cmd/libtunn/sshapi.go), [flutter/lib/core/domain/hardware_key_info.dart](../flutter/lib/core/domain/hardware_key_info.dart), [flutter/lib/core/native/tunn_ssh_backend.dart](../flutter/lib/core/native/tunn_ssh_backend.dart) |
 | E2EE push alert & Room Agents sealing (P-256 ECDH & X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 sig) | [internal/node/alert.go](../internal/node/alert.go), [internal/proto/dek_p256.go](../internal/proto/dek_p256.go), [internal/proto/agents_open.go](../internal/proto/agents_open.go), [cmd/libtunn/agentsapi.go](../cmd/libtunn/agentsapi.go) |
-| Relay push dispatch (APNs/FCM) & opt-in desensitized Live Summary | [internal/push/router.go](../internal/push/router.go), [internal/push/apns.go](../internal/push/apns.go), [internal/push/fcm.go](../internal/push/fcm.go), [internal/push/live.go](../internal/push/live.go), [internal/server/push.go](../internal/server/push.go) |
+| Relay push dispatch (APNs/FCM) & desensitized Live Summary | [internal/push/router.go](../internal/push/router.go), [internal/push/apns.go](../internal/push/apns.go), [internal/push/fcm.go](../internal/push/fcm.go), [internal/push/live.go](../internal/push/live.go), [internal/server/push.go](../internal/server/push.go) |
 | Mobile E2EE push decryption (iOS NSE & Android) | [flutter/ios/Shared/PushAlertCrypto.swift](../flutter/ios/Shared/PushAlertCrypto.swift), [flutter/ios/NotificationService/NotificationService.swift](../flutter/ios/NotificationService/NotificationService.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt), [flutter/lib/features/push/domain/push_keychain_material.dart](../flutter/lib/features/push/domain/push_keychain_material.dart) |
 | `tunn up` loopback binding, `*.tunn` PAC scope, in-process `NodePool` & managed `known_hosts` enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pac.go](../internal/webproxy/pac.go), [internal/device/exitdial/nodepool.go](../internal/device/exitdial/nodepool.go), [cmd/tunn/up_exit.go](../cmd/tunn/up_exit.go), [internal/knownhosts/knownhosts.go](../internal/knownhosts/knownhosts.go) |
 | Exit Node (`tunn-exit/1` Stream 0 SSH auth, 1-key fast path, `exitRegistry` revocation, public-only egress guard, `:22880` Mixed proxy & bypass routing) | [internal/exit/proto.go](../internal/exit/proto.go), [internal/exit/client.go](../internal/exit/client.go), [internal/exit/server.go](../internal/exit/server.go), [internal/exit/guard.go](../internal/exit/guard.go), [internal/exit/registry.go](../internal/exit/registry.go), [internal/exit/mixed.go](../internal/exit/mixed.go), [internal/exit/mixed_udp.go](../internal/exit/mixed_udp.go), [internal/exitroute/router.go](../internal/exitroute/router.go) |

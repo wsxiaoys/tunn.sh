@@ -77,6 +77,7 @@ void main() {
     required FakePushService pushService,
     RoomInfo? cachedRoom,
     RoomClient? roomClient,
+    bool showInboxTab = true,
     bool settle = true,
   }) async {
     final identity = _makeIdentity();
@@ -104,9 +105,15 @@ void main() {
       return session;
     });
     final workspaceController = TerminalWorkspaceController(terminalRepo);
+    final themeStorage = MemoryKvStore();
+    if (showInboxTab) {
+      await themeStorage.write('tunn.show_inbox_tab.v1', 'true');
+    }
     final themeController = ThemeController(
-      ThemePreferencesRepository(MemoryKvStore()),
+      ThemePreferencesRepository(themeStorage),
     );
+    await themeController.load();
+    addTearDown(themeController.dispose);
 
     final execCmds = <String>[];
     final relayClient = NativePushRelayClient(
@@ -183,7 +190,10 @@ void main() {
       );
 
       expect(harness.execCmds, isEmpty);
-      expect(find.byKey(const ValueKey('inbox-push-denied-hint')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('inbox-push-denied-hint')),
+        findsOneWidget,
+      );
 
       await tester.tap(
         find.byKey(const ValueKey('inbox-push-denied-settings')),
@@ -193,7 +203,10 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('inbox-push-denied-dismiss')));
       await tester.pump();
-      expect(find.byKey(const ValueKey('inbox-push-denied-hint')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('inbox-push-denied-hint')),
+        findsNothing,
+      );
     },
   );
 
@@ -201,9 +214,7 @@ void main() {
     'cold-launch getInitialNotification routes to terminal for live (node, tab) and clears delivered notification',
     (tester) async {
       final pushService = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-        ),
+        status: const PushStatus(status: PushAuthorizationStatus.authorized),
         initialNotification: const PushTapPayload(
           node: 'gpu',
           tab: 'tab-7',
@@ -238,7 +249,9 @@ void main() {
       );
 
       expect(find.byType(TerminalPage), findsOneWidget);
-      expect(harness.terminalRepo.connectCalls.map((c) => c.host.name), ['gpu']);
+      expect(harness.terminalRepo.connectCalls.map((c) => c.host.name), [
+        'gpu',
+      ]);
       expect(harness.terminalSessions.single.selectedTabs, ['tab-7']);
       expect(pushService.clearedDeliveries, [
         {'node': 'gpu', 'tab': 'tab-7'},
@@ -250,9 +263,7 @@ void main() {
     'cold-launch getInitialNotification routes to Inbox for stale (node, tab)',
     (tester) async {
       final pushService = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-        ),
+        status: const PushStatus(status: PushAuthorizationStatus.authorized),
         initialNotification: const PushTapPayload(
           node: 'gone-node',
           tab: 'tab-99',
@@ -283,9 +294,7 @@ void main() {
     'foreground in-app alert produces no system-side suppression call of our own',
     (tester) async {
       final pushService = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-        ),
+        status: const PushStatus(status: PushAuthorizationStatus.authorized),
       );
       final harness = await pumpShell(
         tester,
@@ -367,9 +376,7 @@ void main() {
       final gate = Completer<void>();
       final roomClient = FakeRoomClient(info: liveRoom)..gate = gate;
       final pushService = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-        ),
+        status: const PushStatus(status: PushAuthorizationStatus.authorized),
         initialNotification: const PushTapPayload(
           node: 'gpu',
           tab: 'tab-7',
@@ -399,7 +406,9 @@ void main() {
 
       expect(harness.roomController.status, RoomStatus.ready);
       expect(find.byType(TerminalPage), findsOneWidget);
-      expect(harness.terminalRepo.connectCalls.map((c) => c.host.name), ['gpu']);
+      expect(harness.terminalRepo.connectCalls.map((c) => c.host.name), [
+        'gpu',
+      ]);
       expect(harness.terminalSessions.single.selectedTabs, ['tab-7']);
       expect(pushService.clearedDeliveries, [
         {'node': 'gpu', 'tab': 'tab-7'},
@@ -423,9 +432,7 @@ void main() {
       final gate = Completer<void>();
       final roomClient = FakeRoomClient(info: liveRoom)..gate = gate;
       final pushService = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-        ),
+        status: const PushStatus(status: PushAuthorizationStatus.authorized),
         initialNotification: const PushTapPayload(
           node: 'gpu',
           tab: 'tab-7',
@@ -482,9 +489,7 @@ void main() {
         ],
       );
       final pushService = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-        ),
+        status: const PushStatus(status: PushAuthorizationStatus.authorized),
         deliveredAlerts: [
           DeliveredPushAlert(
             id: 'env-bg-1',
@@ -500,16 +505,15 @@ void main() {
           ),
         ],
       );
-      await pumpShell(
-        tester,
-        room: room,
-        pushService: pushService,
-      );
+      await pumpShell(tester, room: room, pushService: pushService);
 
       expect(pushService.drainDeliveredAlertsCalls, greaterThanOrEqualTo(1));
       // Node is online and tab-9 already moved on to working -> auto-marked
       // read so Unread stays clean and badge stays hidden.
-      expect(find.byKey(const ValueKey('inbox-section-needs-attention')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('inbox-section-needs-attention')),
+        findsNothing,
+      );
       expect(
         tester
             .widget<Badge>(find.byKey(const ValueKey('nav-inbox-badge')))
@@ -637,7 +641,9 @@ void main() {
         matching: find.byWidgetPredicate(
           (w) =>
               w.key is ValueKey<String> &&
-              (w.key! as ValueKey<String>).value.startsWith('inbox-unread-dot:'),
+              (w.key! as ValueKey<String>).value.startsWith(
+                'inbox-unread-dot:',
+              ),
         ),
       ),
       findsNothing,

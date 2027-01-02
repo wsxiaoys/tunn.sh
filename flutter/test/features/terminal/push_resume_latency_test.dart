@@ -638,7 +638,7 @@ void main() {
     );
 
     testWidgets(
-      'rolls back to Inbox and closes unconnected speculative session when live room reports node offline',
+      'rolls back to Room and closes unconnected speculative session when live room reports node offline',
       (tester) async {
         const cachedRoom = RoomInfo(
           room: 'room-1',
@@ -677,8 +677,8 @@ void main() {
           TerminalConnectionStatus.connecting,
         );
 
-        // Live room settles and reports gpu is offline -> rolls back to Inbox
-        // and closes the speculative session.
+        // Live room settles and reports gpu is offline -> rolls back to Room
+        // (default when Inbox tab is hidden) and closes the speculative session.
         harness.roomClient.info = const RoomInfo(
           room: 'room-1',
           self: 'ios',
@@ -688,7 +688,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byType(TerminalPage), findsNothing);
-        expect(find.text('Inbox'), findsWidgets);
+        expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
         expect(harness.workspaceController.sessions, isEmpty);
       },
     );

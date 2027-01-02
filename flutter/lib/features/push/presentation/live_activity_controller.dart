@@ -24,14 +24,14 @@ bool isInboxDeepLink(String rawUrl) {
 /// (`https://app.tunn.sh/#t=…`), the URL the room TUI's QR code encodes.
 bool isPairingDeepLink(String rawUrl) => PairingLink.isPairingUrl(rawUrl);
 
-/// Coordinates opt-in Live Activity (iOS ActivityKit) and Live Status
-/// notification (Android FCM) state, token sync with the relay, foreground
-/// count mirroring, unpair cleanup, and `tunn://inbox` deep-link dispatch.
+/// Coordinates Live Activity (iOS ActivityKit) and Live Status notification
+/// (Android FCM) state, token sync with the relay, foreground count mirroring,
+/// unpair cleanup, and `tunn://inbox` deep-link dispatch.
 ///
-/// Disabled by default (`false`): enabling requires an explicit opt-in toggle
-/// because Apple's `liveactivity` pushes and Android's `live_summary` messages
-/// carry room-level aggregate counts in plaintext (never node names, paths,
-/// commands, or terminal text).
+/// Enabled by default (`true`) and toggleable off in Appearance. Apple's
+/// `liveactivity` pushes and Android's `live_summary` messages carry only
+/// desensitized room-level aggregate counts (`working`, `blocked`, `error`,
+/// `done`) — never node names, paths, commands, prompts, or terminal text.
 class LiveActivityController extends ChangeNotifier {
   LiveActivityController({
     required this._pushService,
@@ -55,7 +55,9 @@ class LiveActivityController extends ChangeNotifier {
   bool _loaded = false;
   Future<void>? _loadFuture;
   bool _isSupported = false;
-  bool _enabled = false;
+  bool _enabled = true;
+  bool _nativeEnabled = false;
+  bool _hasSyncedNative = false;
   bool _updating = false;
   int _mutationEpoch = 0;
   bool _disposed = false;
@@ -77,6 +79,8 @@ class LiveActivityController extends ChangeNotifier {
   bool _pendingClearUpdateTokenOnResume = false;
   LiveActivityCounts? _lastSyncedCounts;
   String? _lastRelaySyncKey;
+  Future<void> _nativeOpTail = Future<void>.value();
+  int _nativeOpsInFlight = 0;
   Future<void> _relayRpcTail = Future<void>.value();
   Future<void>? _syncRelayInFlight;
   bool _syncRelayPending = false;
@@ -92,10 +96,10 @@ class LiveActivityController extends ChangeNotifier {
   /// True on iOS 16.2+ and Android; false on desktop or unsupported runtimes.
   bool get isSupported => _isSupported;
 
-  /// Whether the user has opted in to Live Activity / Live Status.
+  /// Whether Live Activity / Live Status is enabled in user preferences.
   bool get isEnabled => _enabled;
 
-  /// True while an opt-in/out toggle transition is in flight.
+  /// True while an enable/disable toggle transition is in flight.
   bool get isUpdating => _updating;
 
   /// Active mobile push platform (`"ios"` or `"android"`).
@@ -151,18 +155,28 @@ class LiveActivityController extends ChangeNotifier {
         if (_enabled) {
           _pendingIdleCleanup = true;
         }
-        try {
-          await _pushService.setLiveActivityEnabled(_enabled);
-        } catch (error) {
-          debugPrint('live_activity: setLiveActivityEnabled failed: $error');
+        if (!_enabled || _roomController.status == RoomStatus.needsSetup) {
+          await _setNativeEnabled(false, expectedEpoch: loadEpoch, force: true);
+        } else if (_isPaired) {
+          await _setNativeEnabled(true, expectedEpoch: loadEpoch, force: true);
         }
         if (!_disposed &&
             loadEpoch == _mutationEpoch &&
             _enabled &&
-            _isPaired) {
-          await _syncRelay(force: false);
-          if (!_disposed && loadEpoch == _mutationEpoch) {
-            _syncRoomCounts(force: true);
+            _isPaired &&
+            _resumeDisarmInFlight == 0) {
+          if (!_nativeEnabled || _nativeOpsInFlight > 0) {
+            await _setNativeEnabled(true, expectedEpoch: loadEpoch);
+          }
+          if (!_disposed &&
+              loadEpoch == _mutationEpoch &&
+              _enabled &&
+              _isPaired &&
+              _resumeDisarmInFlight == 0) {
+            await _syncRelay(force: false);
+            if (!_disposed && loadEpoch == _mutationEpoch) {
+              _syncRoomCounts(force: true);
+            }
           }
         }
       }
@@ -215,6 +229,8 @@ class LiveActivityController extends ChangeNotifier {
     if (_disposed || epoch != _mutationEpoch) return;
 
     if (!enabled) {
+      _nativeEnabled = false;
+      _hasSyncedNative = false;
       _pushToStartArmed = false;
       _initialIosDisarmAttempted = false;
       _wasActive = false;
@@ -223,17 +239,26 @@ class LiveActivityController extends ChangeNotifier {
       _lastSyncedCounts = null;
       _lastRelaySyncKey = null;
       _updateToken = null;
-      try {
-        await _pushService.endLiveActivity(dismissImmediately: true);
-      } catch (error) {
-        debugPrint('live_activity: endLiveActivity failed: $error');
-      }
-      if (_disposed || epoch != _mutationEpoch) return;
-      try {
-        await _pushService.setLiveActivityEnabled(false);
-      } catch (error) {
-        debugPrint('live_activity: setLiveActivityEnabled(false) failed: $error');
-      }
+      await _enqueueNativeOp(() async {
+        if (_disposed || epoch != _mutationEpoch) return;
+        try {
+          await _pushService.endLiveActivity(dismissImmediately: true);
+        } catch (error) {
+          debugPrint('live_activity: endLiveActivity failed: $error');
+        }
+        if (_disposed || epoch != _mutationEpoch) return;
+        try {
+          await _pushService.setLiveActivityEnabled(false);
+          if (!_disposed && epoch == _mutationEpoch) {
+            _nativeEnabled = false;
+            _hasSyncedNative = true;
+          }
+        } catch (error) {
+          debugPrint(
+            'live_activity: setLiveActivityEnabled(false) failed: $error',
+          );
+        }
+      });
       if (_disposed || epoch != _mutationEpoch) return;
       final identity = _roomController.identity;
       final relay = _roomController.relay;
@@ -248,13 +273,9 @@ class LiveActivityController extends ChangeNotifier {
     } else {
       await _refreshPlatformStatus();
       if (_disposed || epoch != _mutationEpoch) return;
-      try {
-        await _pushService.setLiveActivityEnabled(true);
-      } catch (error) {
-        debugPrint('live_activity: setLiveActivityEnabled(true) failed: $error');
-      }
-      if (_disposed || epoch != _mutationEpoch) return;
       if (_isPaired) {
+        await _setNativeEnabled(true, expectedEpoch: epoch, force: true);
+        if (_disposed || epoch != _mutationEpoch || !_isPaired) return;
         await _syncRelay(force: true);
         if (_disposed || epoch != _mutationEpoch) return;
         _syncRoomCounts(force: true);
@@ -314,6 +335,10 @@ class LiveActivityController extends ChangeNotifier {
         _notify();
       }
       if (_isSupported && _enabled && _isPaired) {
+        if (!_nativeEnabled || _nativeOpsInFlight > 0) {
+          await _setNativeEnabled(true, expectedEpoch: _mutationEpoch);
+          if (_disposed || !_enabled || !_isPaired) return;
+        }
         _pendingIdleCleanup = true;
         if (_platform == 'ios' && _updateToken == null) {
           _pendingClearUpdateTokenOnResume = true;
@@ -335,17 +360,18 @@ class LiveActivityController extends ChangeNotifier {
     }
   }
 
-  /// Disables Live Activity, clears local state, ends any active Live Activity,
-  /// and unregisters on the relay when the user disconnects/unpairs.
+  /// Ends any active Live Activity, disables native reception while unpaired,
+  /// clears per-room state, and unregisters on the outgoing relay when the user
+  /// disconnects/unpairs, while preserving the user's persisted preference.
   Future<void> handleClearIdentity(
     RoomIdentity? identity,
     RelayConfig relay,
   ) async {
-    final wasEnabled = _enabled;
     final wasUpdating = _updating;
     final clearEpoch = ++_mutationEpoch;
-    _enabled = false;
     _updating = false;
+    _nativeEnabled = false;
+    _hasSyncedNative = false;
     _pushToStartArmed = false;
     _initialIosDisarmAttempted = false;
     _wasActive = false;
@@ -370,30 +396,35 @@ class LiveActivityController extends ChangeNotifier {
       );
     }
 
-    if (wasEnabled || wasUpdating) {
+    // Serialize native teardown on `_nativeOpTail` ahead of any subsequent
+    // room's re-arm call.
+    final clearNativeFuture = _enqueueNativeOp(() async {
+      if (clearEpoch == _mutationEpoch) {
+        try {
+          await _pushService.endLiveActivity(dismissImmediately: true);
+        } catch (error) {
+          debugPrint('live_activity: endLiveActivity on unpair failed: $error');
+        }
+      }
+      if (clearEpoch == _mutationEpoch) {
+        try {
+          await _pushService.setLiveActivityEnabled(false);
+          if (!_disposed && clearEpoch == _mutationEpoch) {
+            _nativeEnabled = false;
+            _hasSyncedNative = true;
+          }
+        } catch (error) {
+          debugPrint(
+            'live_activity: setLiveActivityEnabled(false) on unpair failed: $error',
+          );
+        }
+      }
+    });
+
+    if (wasUpdating) {
       _notify();
     }
-    try {
-      await _preferences.clear();
-    } catch (error) {
-      debugPrint('live_activity: preferences clear failed: $error');
-    }
-    if (clearEpoch == _mutationEpoch) {
-      try {
-        await _pushService.endLiveActivity(dismissImmediately: true);
-      } catch (error) {
-        debugPrint('live_activity: endLiveActivity on unpair failed: $error');
-      }
-    }
-    if (clearEpoch == _mutationEpoch) {
-      try {
-        await _pushService.setLiveActivityEnabled(false);
-      } catch (error) {
-        debugPrint(
-          'live_activity: setLiveActivityEnabled(false) on unpair failed: $error',
-        );
-      }
-    }
+    await clearNativeFuture;
     if (disableRelayFuture != null) {
       await disableRelayFuture;
     }
@@ -456,7 +487,7 @@ class LiveActivityController extends ChangeNotifier {
         _updateToken = null;
         clearUpdateToken = true;
     }
-    if (_enabled && _isPaired) {
+    if (_loaded && _isSupported && _enabled && _isPaired) {
       unawaited(_syncRelay(force: true, clearUpdateToken: clearUpdateToken));
     }
   }
@@ -471,6 +502,15 @@ class LiveActivityController extends ChangeNotifier {
       _pendingIdleCleanup = false;
       _pendingClearUpdateTokenOnResume = false;
       _initialIosDisarmAttempted = false;
+      if (_loaded && _isSupported) {
+        unawaited(
+          _setNativeEnabled(
+            false,
+            expectedEpoch: _mutationEpoch,
+            logContext: 'setLiveActivityEnabled(false) on needsSetup',
+          ),
+        );
+      }
       return;
     }
     if (!_loaded || !_isSupported || !_enabled || !_isPaired) {
@@ -479,23 +519,44 @@ class LiveActivityController extends ChangeNotifier {
     if (_resumeDisarmInFlight > 0) {
       return;
     }
-    if (_platform == 'ios' &&
+    final needsIosDisarm =
+        _platform == 'ios' &&
         !_pushToStartArmed &&
         _lastRelaySyncKey == null &&
-        !_initialIosDisarmAttempted) {
-      _initialIosDisarmAttempted = true;
-      unawaited(_disarmInitialIosThenSyncCounts());
+        !_initialIosDisarmAttempted;
+    final needsNativeArm = !_nativeEnabled || _nativeOpsInFlight > 0;
+    if (needsIosDisarm || needsNativeArm) {
+      if (needsIosDisarm) {
+        _initialIosDisarmAttempted = true;
+      }
+      unawaited(_armAndSyncPairedRoom(awaitRelayBeforeCounts: needsIosDisarm));
       return;
     }
     unawaited(_syncRelay(force: false));
     _syncRoomCounts();
   }
 
-  Future<void> _disarmInitialIosThenSyncCounts() async {
+  Future<void> _armAndSyncPairedRoom({
+    required bool awaitRelayBeforeCounts,
+  }) async {
     final epoch = _mutationEpoch;
     _resumeDisarmInFlight += 1;
     try {
-      await _syncRelay(force: false);
+      if (!_nativeEnabled || _nativeOpsInFlight > 0) {
+        await _setNativeEnabled(true, expectedEpoch: epoch);
+      }
+      if (_disposed ||
+          epoch != _mutationEpoch ||
+          !_isSupported ||
+          !_enabled ||
+          !_isPaired) {
+        return;
+      }
+      if (awaitRelayBeforeCounts) {
+        await _syncRelay(force: false);
+      } else {
+        unawaited(_syncRelay(force: false));
+      }
     } finally {
       _resumeDisarmInFlight -= 1;
     }
@@ -535,7 +596,8 @@ class LiveActivityController extends ChangeNotifier {
         _pendingIdleCleanup = false;
         _lastSyncedCounts = counts;
         unawaited(_safeEndLiveActivity(dismissImmediately: false));
-      } else if (_pendingIdleCleanup && _roomController.liveSnapshotVersion > 0) {
+      } else if (_pendingIdleCleanup &&
+          _roomController.liveSnapshotVersion > 0) {
         _pendingIdleCleanup = false;
         final shouldEnd =
             (_platform == 'ios' && _updateToken != null) ||
@@ -604,10 +666,7 @@ class LiveActivityController extends ChangeNotifier {
     var nextForce = force;
     var nextClear = clearUpdateToken;
     while (true) {
-      await _performSyncRelay(
-        force: nextForce,
-        clearUpdateToken: nextClear,
-      );
+      await _performSyncRelay(force: nextForce, clearUpdateToken: nextClear);
       if (!_syncRelayPending || _disposed || !_enabled || !_isPaired) {
         _syncRelayPending = false;
         _syncRelayPendingForce = false;
@@ -623,6 +682,51 @@ class LiveActivityController extends ChangeNotifier {
       _syncRelayPendingForce = false;
       _syncRelayPendingClearUpdate = false;
     }
+  }
+
+  Future<void> _enqueueNativeOp(Future<void> Function() op) {
+    _nativeOpsInFlight += 1;
+    final next = _nativeOpTail.then((_) async {
+      try {
+        await op();
+      } catch (error) {
+        debugPrint('live_activity: native op failed: $error');
+      } finally {
+        _nativeOpsInFlight -= 1;
+      }
+    });
+    _nativeOpTail = next;
+    return next;
+  }
+
+  Future<void> _setNativeEnabled(
+    bool enabled, {
+    required int? expectedEpoch,
+    bool force = false,
+    String logContext = 'setLiveActivityEnabled',
+  }) {
+    if (!force &&
+        _nativeOpsInFlight == 0 &&
+        _hasSyncedNative &&
+        _nativeEnabled == enabled) {
+      return Future<void>.value();
+    }
+    return _enqueueNativeOp(() async {
+      if (_disposed) return;
+      if (expectedEpoch != null && expectedEpoch != _mutationEpoch) return;
+      if (!force && _hasSyncedNative && _nativeEnabled == enabled) return;
+      if (enabled && (!_enabled || !_isPaired)) return;
+      try {
+        await _pushService.setLiveActivityEnabled(enabled);
+        if (!_disposed &&
+            (expectedEpoch == null || expectedEpoch == _mutationEpoch)) {
+          _nativeEnabled = enabled;
+          _hasSyncedNative = true;
+        }
+      } catch (error) {
+        debugPrint('live_activity: $logContext($enabled) failed: $error');
+      }
+    });
   }
 
   Future<void> _enqueueRelayRpc(Future<void> Function() op) {

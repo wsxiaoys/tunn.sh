@@ -22,7 +22,7 @@ class ThemeController extends ChangeNotifier {
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
   String _terminalLastHarness = '';
   Map<String, List<String>> _terminalRecentFolders = <String, List<String>>{};
-  bool _showInboxTab = true;
+  bool _showInboxTab = false;
   bool _disposed = false;
 
   final ValueNotifier<({AppPalette palette, ThemeMode themeMode})>

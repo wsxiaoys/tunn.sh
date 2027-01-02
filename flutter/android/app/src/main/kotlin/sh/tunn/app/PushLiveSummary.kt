@@ -99,9 +99,9 @@ fun formatLiveSummaryNotification(
     val title = parts.joinToString("  ")
 
     val text = when {
-        e > 0 -> "Attention required, tap for Inbox"
-        b > 0 -> "Input needed, tap for Inbox"
-        else -> "Agents running, tap for Inbox"
+        e > 0 -> "Attention required, tap to open"
+        b > 0 -> "Input needed, tap to open"
+        else -> "Agents running, tap to open"
     }
 
     return LiveSummaryPresentation(
