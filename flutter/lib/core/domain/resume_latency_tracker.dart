@@ -27,7 +27,6 @@ class ResumeLatencyTracker {
   final Set<String> _blockedKeypadReadyRecorded = <String>{};
 
   int? get activeTraceId => _traceId;
-  String? get activeOrigin => _origin;
   String? get targetNode => _targetNode;
   String? get targetTab => _targetTab;
 

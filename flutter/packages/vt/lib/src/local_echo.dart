@@ -210,9 +210,6 @@ class LocalEchoEngine {
   /// Measured smoothed round-trip time from confirmed keystroke echoes, if any.
   Duration? get srtt => _srtt;
 
-  /// External transport RTT hint supplied via [updateRouteRtt].
-  Duration? get routeRtt => _routeRtt;
-
   /// Number of unconfirmed operations waiting for server echo.
   int get pendingCount => _pending.length;
 
@@ -232,9 +229,9 @@ class LocalEchoEngine {
 
   /// Updates the external transport RTT hint (e.g. from tunnel route probes).
   ///
-  /// Measured [srtt] is preferred once available; [routeRtt] allows high-RTT
-  /// links to activate immediately from the very first keystroke while keeping
-  /// low-RTT LAN links inactive.
+  /// Measured [srtt] is preferred once available; the route RTT hint allows
+  /// high-RTT links to activate immediately from the very first keystroke while
+  /// keeping low-RTT LAN links inactive.
   void updateRouteRtt(Duration? rtt) {
     if (_disposed) return;
     _routeRtt = (rtt != null && rtt > Duration.zero) ? rtt : null;

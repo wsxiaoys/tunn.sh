@@ -75,9 +75,6 @@ class PushController extends ChangeNotifier {
       _authorizationStatus == PushAuthorizationStatus.denied &&
       !_deniedHintDismissed;
 
-  /// Pending cold-launch or queued notification tap awaiting a handler/room.
-  PushTapPayload? get pendingTap => _pendingTap;
-
   /// Starts observing the room and checks for a cold-launch notification tap.
   ///
   /// Never prompts for notification permission before pairing completes.

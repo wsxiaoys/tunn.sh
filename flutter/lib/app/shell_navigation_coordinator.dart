@@ -100,9 +100,6 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   /// workspace listeners ignore intermediate state changes.
   bool get isPreparingTerminalSession => _preparingTerminalSession;
 
-  /// Whether a push tap is currently queued waiting for room load.
-  bool get hasPendingPushTap => _pendingPushTap != null;
-
   void update({
     required RoomController roomController,
     required TerminalWorkspaceController workspaceController,
