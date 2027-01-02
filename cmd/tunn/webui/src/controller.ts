@@ -11,6 +11,7 @@ import {
   postRewrite,
   postWeb,
   type ExitUpdateReq,
+  type NodeLogSource,
   type RewriteReq,
 } from "./api";
 import type { PanelTab } from "./components/Topbar";
@@ -37,6 +38,7 @@ export interface PanelController {
   clearLogs: () => void;
   toggleNodeAutoScroll: () => void;
   clearNodeLogs: () => void;
+  setNodeLogSource: (source: NodeLogSource) => void;
 }
 
 export function usePanelController(activeTab: PanelTab = "topology"): PanelController {
@@ -223,6 +225,10 @@ export function usePanelController(activeTab: PanelTab = "topology"): PanelContr
     dispatch({ type: "NODE_LOGS_CLEAR" });
   }, []);
 
+  const setNodeLogSource = useCallback((source: NodeLogSource) => {
+    dispatch({ type: "NODE_LOGS_SET_SOURCE", source });
+  }, []);
+
   useEffect(() => {
     // Load rewrite prompt if ?rewrite_prompt=<id> is present.
     const params = new URLSearchParams(window.location.search);
@@ -258,24 +264,47 @@ export function usePanelController(activeTab: PanelTab = "topology"): PanelContr
   }, [loadStatus, loadExit, loadPingCache]);
 
   useEffect(() => {
-    if (activeTab === "device") {
-      return openLogs({
-        source: "device",
-        onOpen: () => dispatch({ type: "LOGS_OPEN" }),
-        onLine: (line) => dispatch({ type: "LOGS_LINE", line }),
-        onError: () => dispatch({ type: "LOGS_ERROR" }),
-      });
-    }
-    if (activeTab === "node") {
-      return openLogs({
-        source: "node",
-        onOpen: () => dispatch({ type: "NODE_LOGS_OPEN" }),
-        onLine: (line) => dispatch({ type: "NODE_LOGS_LINE", line }),
-        onError: () => dispatch({ type: "NODE_LOGS_ERROR" }),
-      });
-    }
-    return undefined;
+    if (activeTab !== "device") return undefined;
+    let active = true;
+    const close = openLogs({
+      source: "device",
+      onOpen: () => {
+        if (active) dispatch({ type: "LOGS_OPEN" });
+      },
+      onLine: (line) => {
+        if (active) dispatch({ type: "LOGS_LINE", line });
+      },
+      onError: () => {
+        if (active) dispatch({ type: "LOGS_ERROR" });
+      },
+    });
+    return () => {
+      active = false;
+      close();
+    };
   }, [activeTab]);
+
+  const nodeLogSource = state.nodeLogs.source;
+  useEffect(() => {
+    if (activeTab !== "node") return undefined;
+    let active = true;
+    const close = openLogs({
+      source: nodeLogSource,
+      onOpen: () => {
+        if (active) dispatch({ type: "NODE_LOGS_OPEN" });
+      },
+      onLine: (line) => {
+        if (active) dispatch({ type: "NODE_LOGS_LINE", line });
+      },
+      onError: () => {
+        if (active) dispatch({ type: "NODE_LOGS_ERROR" });
+      },
+    });
+    return () => {
+      active = false;
+      close();
+    };
+  }, [activeTab, nodeLogSource]);
 
   return {
     state,
@@ -292,5 +321,6 @@ export function usePanelController(activeTab: PanelTab = "topology"): PanelContr
     clearLogs,
     toggleNodeAutoScroll,
     clearNodeLogs,
+    setNodeLogSource,
   };
 }
