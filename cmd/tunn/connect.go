@@ -14,52 +14,12 @@ import (
 	"syscall"
 
 	"tunn.sh/internal/env"
-	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/x/link"
 )
-
-// validateConnectShell checks whether shell names a registered muxer that is
-// not installed (not found via lookPath). Unknown commands and plain shells
-// return missing=false to avoid false positives.
-func validateConnectShell(shell string) (prog string, missing bool) {
-	trimmed := strings.TrimSpace(shell)
-	if trimmed == "" {
-		return "", false
-	}
-	fields := strings.Fields(trimmed)
-	if len(fields) == 0 {
-		return "", false
-	}
-	firstWord := fields[0]
-	prog = muxer.ProgramName(trimmed)
-	known := false
-	for _, m := range muxer.All() {
-		if m.Name() == prog {
-			known = true
-			break
-		}
-	}
-	if !known {
-		return "", false
-	}
-	if _, err := appDeps.LookPath(firstWord); err != nil {
-		return prog, true
-	}
-	return prog, false
-}
-
-func reportMissingMuxer(stderr io.Writer, prog string) {
-	fmt.Fprintf(stderr, "tunn.sh: muxer %q is not installed (not found in PATH)\n", prog)
-	if appDeps.GOOS == "windows" {
-		fmt.Fprintf(stderr, "tunn.sh: install %s first, or re-run without --shell to use the default shell\n", prog)
-		return
-	}
-	fmt.Fprintf(stderr, "tunn.sh: install %s first, or re-run without --shell to use the login shell (%s)\n", prog, LoginShellName())
-}
 
 // runConnect onboards this machine as a node: it pins the identity and writes
 // the managed ssh block, asks which command a plain login should run, installs
@@ -104,13 +64,9 @@ func runConnect(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh:", err)
 		return exitUsage
 	}
-	shellSet := false
 	relaySet := false
 	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "shell":
-			shellSet = true
-		case "relay":
+		if f.Name == "relay" {
 			relaySet = true
 		}
 	})
@@ -121,11 +77,6 @@ func runConnect(args []string, stderr io.Writer) int {
 		cfg.Persist = node.PersistSystem
 	case *sessionFlag:
 		cfg.Persist = node.PersistSession
-	}
-
-	if prog, missing := validateConnectShell(cfg.Shell); missing {
-		reportMissingMuxer(stderr, prog)
-		return exitErr
 	}
 
 	var (
@@ -202,27 +153,6 @@ func runConnect(args []string, stderr io.Writer) int {
 			ExtraLog:               stderr,
 		}
 		return runUnifiedDaemon(ctx, supCfg, stderr)
-	}
-
-	// Step 1: ask which command a plain `ssh <node>.tunn` login should run.
-	// On Windows, skip the muxer picker and default directly to PowerShell
-	// unless --shell was explicitly set.
-	if appDeps.GOOS != "windows" && !shellSet && cfg.Shell == "" {
-		chosen, interactive, err := appDeps.ChooseShell("")
-		switch {
-		case err != nil:
-			fmt.Fprintln(stderr, "tunn.sh:", err)
-			return exitErr
-		case interactive:
-			cfg.Shell = chosen
-		default:
-			fmt.Fprintf(stderr, "tunn.sh: no terminal to ask which shell; using the login shell (%s).\n", LoginShellName())
-			fmt.Fprintln(stderr, "tunn.sh: pass --shell '<cmd>' to choose, e.g. --shell herdr")
-		}
-	}
-	if prog, missing := validateConnectShell(cfg.Shell); missing {
-		reportMissingMuxer(stderr, prog)
-		return exitErr
 	}
 
 	// Step 2: ask what tunn.sh should set up on this machine. Cancelling here

@@ -23,7 +23,6 @@ import (
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
@@ -707,9 +706,6 @@ func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC boo
 
 	// Stop Node subsystem cleanly.
 	d.stopNode()
-
-	// Shut down any cached muxer hub connections opened for /v1/muxer/*.
-	muxer.Close()
 
 	// Stop Device subsystem cleanly.
 	// - Foreground `tunn up -f` restores OS PAC on SIGINT/SIGTERM.
@@ -1428,7 +1424,7 @@ func (d *daemonSupervisor) registerCommonPanelRoutes(mux *http.ServeMux) {
 
 // buildPanelMux builds the HTTP mux served over TCP 127.0.0.1:<panel_port>.
 // It mounts only the routes used by the embedded web UI and fails closed with
-// 403 Forbidden on any other /v1/* path so daemon-only control and muxer APIs
+// 403 Forbidden on any other /v1/* path so daemon-only control and extension APIs
 // are physically absent from TCP.
 func (d *daemonSupervisor) buildPanelMux() *http.ServeMux {
 	mux := http.NewServeMux()
@@ -1441,7 +1437,7 @@ func (d *daemonSupervisor) buildPanelMux() *http.ServeMux {
 
 // buildUnixMux builds the HTTP mux served exclusively over $TUNN_STATE/daemon.sock
 // (mode 0600): all common panel routes plus daemon-only lifecycle, expose,
-// shutdown, and /v1/muxer/* routes.
+// shutdown, and /v1/ext / /ext/* routes.
 func (d *daemonSupervisor) rejectInForeground(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if d.cfg.Mode == daemonModeForegroundNode {
@@ -1473,23 +1469,7 @@ func (d *daemonSupervisor) buildUnixMux() *http.ServeMux {
 		mux.HandleFunc("/v1/push", d.uplink.HandlePush)
 		mux.HandleFunc("/v1/push/{id}", d.uplink.HandlePushDismiss)
 	}
-	node.RegisterControlRoutes(mux, node.ControlConfig{
-		Shell:         d.effectiveNodeShell,
-		MuxerProvider: d.deps.MuxerProvider,
-		LiveState:     d.liveState,
-	})
 	return mux
-}
-
-func (d *daemonSupervisor) effectiveNodeShell() string {
-	p, _ := prefs.Load(env.DataDir())
-	shell := p.Node.Shell
-	if d.cfg.Mode != daemonModeUnified {
-		if d.cfg.ShellSet || (shell == "" && d.cfg.ShellOverride != "") {
-			shell = d.cfg.ShellOverride
-		}
-	}
-	return strings.TrimSpace(shell)
 }
 
 const (

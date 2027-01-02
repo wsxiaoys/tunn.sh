@@ -109,7 +109,7 @@ test:
 	$(GO) test ./... -count=1
 
 FUZZTIME  ?= 15s
-FUZZ_PKGS ?= ./internal/tun ./internal/x/link ./internal/x/link/internal/resume ./internal/exit ./internal/sshconfig ./internal/x/stun ./internal/edgehttp ./internal/muxer ./internal/ssh443
+FUZZ_PKGS ?= ./internal/tun ./internal/x/link ./internal/x/link/internal/resume ./internal/exit ./internal/sshconfig ./internal/x/stun ./internal/edgehttp ./cmd/tunn-app/internal/muxer ./internal/ssh443
 
 ## fuzz: run all Go native fuzz targets across parser packages (override FUZZTIME=30s)
 .PHONY: fuzz

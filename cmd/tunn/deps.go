@@ -17,7 +17,6 @@ import (
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
@@ -54,7 +53,6 @@ type daemonDeps struct {
 	UninstallService func(cfg node.Config) ([]string, error)
 	ExecSelf         func(argv0 string, argv []string, envv []string) error
 	ReapChildren     func(timeout time.Duration)
-	MuxerProvider    func(ctx context.Context, q muxer.Query) *muxer.Provider
 }
 
 func (d daemonDeps) resolve() daemonDeps {
@@ -187,13 +185,6 @@ func (d daemonDeps) resolve() daemonDeps {
 			d.ReapChildren = node.ReapChildren
 		}
 	}
-	if d.MuxerProvider == nil {
-		if def.MuxerProvider != nil {
-			d.MuxerProvider = def.MuxerProvider
-		} else {
-			d.MuxerProvider = muxer.ActiveProvider
-		}
-	}
 	return d
 }
 
@@ -236,7 +227,6 @@ type cliDeps struct {
 	BindForegroundJob func()
 	LookPath          func(file string) (string, error)
 
-	ChooseShell       func(current string) (string, bool, error)
 	ChooseSetup       func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error)
 	StarGitHubRepo    func(ctx context.Context) error
 	InstallDaemon     func(cfg node.Config, bin string) (node.InstallResult, error)
@@ -274,7 +264,6 @@ func defaultCLIDeps() cliDeps {
 		DetachConsole:             detachUpConsole,
 		BindForegroundJob:         bindForegroundJobObject,
 		LookPath:                  exec.LookPath,
-		ChooseShell:               ChooseShell,
 		ChooseSetup:               ChooseSetup,
 		StarGitHubRepo:            defaultStarGitHubRepo,
 		InstallDaemon:             node.InstallDaemon,
@@ -310,7 +299,6 @@ func defaultCLIDeps() cliDeps {
 			UninstallService: node.UninstallService,
 			ExecSelf:         node.ExecSelf,
 			ReapChildren:     node.ReapChildren,
-			MuxerProvider:    muxer.ActiveProvider,
 		},
 		ExitSigner: defaultExitSignerDeps(),
 	}

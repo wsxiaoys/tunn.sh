@@ -14,7 +14,6 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	tunndial "tunn.sh/internal/x/link/dial"
 )
@@ -199,8 +198,8 @@ func TestInnerSSHAndExitAuthWithECDSAP384Signer(t *testing.T) {
 
 		_, hostPriv, _, _ := testEd25519Pair(t)
 		srv := newInnerServer(hostPriv, "")
-		obs := newAgentObserver("herdr", hostPriv, io.Discard)
-		srv.agents = obs
+		hub := NewUplinkHub()
+		srv.uplink = hub
 		srv.setKeys([]string{p384AuthLine})
 
 		srv.mu.RLock()
@@ -210,16 +209,16 @@ func TestInnerSSHAndExitAuthWithECDSAP384Signer(t *testing.T) {
 			t.Fatal("P-384 key missing from innerServer authorized key/fingerprint maps")
 		}
 
-		obs.ctrlMu.Lock()
-		recips := obs.recipients
-		obs.ctrlMu.Unlock()
+		hub.mu.Lock()
+		recips := hub.recipients
+		hub.mu.Unlock()
 		if len(recips) != 0 {
 			t.Fatalf("len(recipients) = %d, want 0 for P-384-only room", len(recips))
 		}
 
-		env, ok, err := sealAlertEnvelope(proto.Agent{Tab: "pane-1", State: "blocked"}, "snippet", hostPriv, "amber-fox-42", "workstation-a", recips)
-		if err != nil || !ok || env == nil || len(env.Keys) != 0 {
-			t.Fatalf("sealAlertEnvelope(P-384-only room) = (%+v, %v, %v), want envelope with 0 wrapped keys", env, ok, err)
+		env, err := sealOpaquePushEnvelope("push-p384-test", []byte(`{"v":1}`), hostPriv, "amber-fox-42", recips, rand.Reader)
+		if err != nil || env == nil || len(env.Keys) != 0 {
+			t.Fatalf("sealOpaquePushEnvelope(P-384-only room) = (%+v, %v), want envelope with 0 wrapped keys", env, err)
 		}
 	})
 }

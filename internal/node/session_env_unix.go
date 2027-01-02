@@ -26,7 +26,7 @@ func loginShell() *exec.Cmd {
 }
 
 // customShell runs the node's --shell command through a login shell, so the
-// login PATH applies (~/.local/bin/herdr resolves): $SHELL -l -c 'exec <cmd>'.
+// login PATH applies (~/.local/bin/<cmd> resolves): $SHELL -l -c 'exec <cmd>'.
 func customShell(c string) *exec.Cmd {
 	return exec.Command(userShell(), "-l", "-c", "exec "+c)
 }
