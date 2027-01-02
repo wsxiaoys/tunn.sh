@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -59,67 +60,89 @@ end
 return 0
 `)
 
-// deleteOlderAgentsScript deletes KEYS[1] (tunn:node:<key>:agents) if its
-// stored epoch is strictly older than ARGV[1], so a reconnect clears any
-// previous epoch's snapshot without touching a strictly newer epoch's write.
-var deleteOlderAgentsScript = redis.NewScript(`
-local cur = redis.call('GET', KEYS[1])
-if cur and cjson.decode(cur).epoch < ARGV[1] then
+// deletePresenceScript deletes KEYS[1] (tunn:node:<key>:presence hash) only if
+// its stored _epoch equals ARGV[1].
+var deletePresenceScript = redis.NewScript(`
+local cur = redis.call('HGET', KEYS[1], '_epoch')
+if cur and cur == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+end
+return 0
+`)
+
+// deleteOlderPresenceScript deletes KEYS[1] (tunn:node:<key>:presence hash) if
+// its stored _epoch is strictly older than ARGV[1], so a reconnect clears any
+// previous epoch's snapshots without touching a strictly newer epoch's write.
+var deleteOlderPresenceScript = redis.NewScript(`
+local cur = redis.call('HGET', KEYS[1], '_epoch')
+if cur and cur < ARGV[1] then
   redis.call('DEL', KEYS[1])
   return 1
 end
 return 0
 `)
 
-// refreshAgentsScript extends the TTL of KEYS[2] (tunn:node:<key>:agents) to
-// ARGV[2] seconds only when this edge's epoch (ARGV[1]) still holds the lease
-// (KEYS[1] = tunn:node:<key>) and the stored agents snapshot belongs to the
-// same epoch ARGV[1].
-var refreshAgentsScript = redis.NewScript(`
+// refreshPresenceScript extends the TTL of KEYS[2] (tunn:node:<key>:presence hash)
+// to ARGV[2] seconds only when this edge's epoch (ARGV[1]) still holds the lease
+// (KEYS[1] = tunn:node:<key>) and the stored presence hash belongs to ARGV[1].
+var refreshPresenceScript = redis.NewScript(`
 local lease = redis.call('GET', KEYS[1])
 if not lease or cjson.decode(lease).epoch ~= ARGV[1] then
   return 0
 end
-local cur = redis.call('GET', KEYS[2])
-if cur and cjson.decode(cur).epoch == ARGV[1] then
+local cur = redis.call('HGET', KEYS[2], '_epoch')
+if cur and cur == ARGV[1] then
   redis.call('EXPIRE', KEYS[2], ARGV[2])
   return 1
 end
 return 0
 `)
 
-// setAgentsScript writes a node's agent snapshot (KEYS[2] = tunn:node:<key>:agents)
-// with TTL ARGV[4] seconds iff KEYS[1] (tunn:node:<key>) still holds epoch
-// ARGV[2] and the new (epoch=ARGV[2], seq=ARGV[3]) is strictly newer than the
-// current value: new.epoch > cur.epoch || (new.epoch == cur.epoch && new.seq > cur.seq).
-// Checking the lease prevents an in-flight write from resurrecting an agents
-// key after disconnect or takeover. Returns 1 if committed, 0 if rejected.
-var setAgentsScript = redis.NewScript(`
+// setPresenceScript writes one topic slot in KEYS[2] (tunn:node:<key>:presence hash)
+// with TTL ARGV[5] seconds iff KEYS[1] (tunn:node:<key>) still holds epoch ARGV[3]
+// and (epoch, topicKey, seq) is strictly newer than the stored slot for topicKey.
+// Storing raw slot JSON in hash fields avoids Lua cjson re-encoding empty maps as arrays.
+// ARGV[1]=topicKey, ARGV[2]=slotJSON, ARGV[3]=epoch, ARGV[4]=seq, ARGV[5]=ttl, ARGV[6]=maxSlots.
+var setPresenceScript = redis.NewScript(`
 local lease = redis.call('GET', KEYS[1])
-if not lease or cjson.decode(lease).epoch ~= ARGV[2] then
+if not lease or cjson.decode(lease).epoch ~= ARGV[3] then
   return 0
 end
-local cur = redis.call('GET', KEYS[2])
-if cur then
-  local d = cjson.decode(cur)
-  if d.epoch > ARGV[2] then
-    return 0
-  end
-  if d.epoch == ARGV[2] and tonumber(d.seq) >= tonumber(ARGV[3]) then
-    return 0
+local curEpoch = redis.call('HGET', KEYS[2], '_epoch')
+if curEpoch and curEpoch > ARGV[3] then
+  return 0
+end
+if curEpoch and curEpoch < ARGV[3] then
+  redis.call('DEL', KEYS[2])
+  curEpoch = false
+end
+local seqField = 'seq:' .. ARGV[1]
+local slotField = 'slot:' .. ARGV[1]
+if curEpoch == ARGV[3] then
+  local curSeq = redis.call('HGET', KEYS[2], seqField)
+  if curSeq then
+    if tonumber(curSeq) >= tonumber(ARGV[4]) then
+      return 0
+    end
+  else
+    local hlen = tonumber(redis.call('HLEN', KEYS[2]))
+    if math.floor((hlen - 1) / 2) >= tonumber(ARGV[6]) then
+      return 0
+    end
   end
 end
-redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[4])
+redis.call('HSET', KEYS[2], '_epoch', ARGV[3], seqField, ARGV[4], slotField, ARGV[2])
+redis.call('EXPIRE', KEYS[2], ARGV[5])
 return 1
 `)
 
-// nodeAgentsRecord is the JSON value stored at tunn:node:<key>:agents.
-type nodeAgentsRecord struct {
-	Epoch     epoch              `json:"epoch"`
-	Seq       uint64             `json:"seq"`
-	UpdatedAt string             `json:"updated_at"`
-	Blob      *proto.AgentsBlob  `json:"blob"`
-	Counts    *proto.AgentCounts `json:"counts,omitempty"`
+// nodePresenceSlot is the JSON value stored at field "slot:<topic>" in
+// tunn:node:<key>:presence.
+type nodePresenceSlot struct {
+	Seq       uint64                  `json:"seq"`
+	UpdatedAt string                  `json:"updated_at"`
+	Blob      *proto.PresenceBlob     `json:"blob"`
+	Counters  *proto.PresenceCounters `json:"counters,omitempty"`
 }
 
 // heldNode is a node this edge holds and the epoch of its registration.
@@ -144,7 +167,7 @@ func (d *redisDirectory) put(n *Node) *Node {
 	d.mu.Lock()
 	old := d.local.put(n)
 	d.held[n.Key] = heldNode{n: n, epoch: e}
-	delete(d.presence, n.Key) // this registration is the newest
+	delete(d.remoteLeases, n.Key) // this registration is the newest
 	d.recordResyncForgetLocked(n.Key, e)
 	d.mu.Unlock()
 
@@ -160,7 +183,7 @@ func (d *redisDirectory) put(n *Node) *Node {
 		} else {
 			p.Del(ctx, redisNodeNoteKey(n.Key))
 		}
-		deleteOlderAgentsScript.Eval(ctx, p, []string{redisNodeAgentsKey(n.Key)}, string(e))
+		deleteOlderPresenceScript.Eval(ctx, p, []string{redisNodePresenceKey(n.Key)}, string(e))
 		p.SAdd(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
 		p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)
 		d.setEdgeAddr(ctx, p)
@@ -185,9 +208,9 @@ func (d *redisDirectory) remove(n *Node) {
 		return // replaced here; the newer node keeps the lease
 	}
 	delete(d.held, n.Key)
-	if t, ok := d.agentsWakeTimers[n.Key]; ok {
+	if t, ok := d.presenceWakeTimers[n.Key]; ok {
 		t.Stop()
-		delete(d.agentsWakeTimers, n.Key)
+		delete(d.presenceWakeTimers, n.Key)
 	}
 	d.local.remove(n)
 	d.mu.Unlock()
@@ -201,7 +224,7 @@ func (d *redisDirectory) remove(n *Node) {
 	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		deleteLeaseSeenScript.Eval(ctx, p, []string{redisNodeKey(n.Key), redisNodeSeenKey(n.Key)},
 			string(h.epoch), now, seenTTL)
-		deleteLeaseScript.Eval(ctx, p, []string{redisNodeAgentsKey(n.Key)}, string(h.epoch))
+		deletePresenceScript.Eval(ctx, p, []string{redisNodePresenceKey(n.Key)}, string(h.epoch))
 		if n.Note() != "" {
 			p.Expire(ctx, redisNodeNoteKey(n.Key), noteCacheTTL)
 		}
@@ -424,7 +447,7 @@ func (d *redisDirectory) lookupPresence(key string) (l nodeLease, found, live bo
 	if !d.live {
 		return nodeLease{}, false, false
 	}
-	if l, ok := d.presence[key]; ok && d.shows(l) {
+	if l, ok := d.remoteLeases[key]; ok && d.shows(l) {
 		return l, true, true
 	}
 	return nodeLease{}, false, true
@@ -455,7 +478,7 @@ func (d *redisDirectory) registration(roomID, key string) (string, bool) {
 	if h, ok := d.held[key]; ok && h.n.Room == roomID && h.epoch > best {
 		best = h.epoch
 	}
-	if l, ok := d.presence[key]; ok && d.shows(l) && l.Room == roomID && l.Epoch > best {
+	if l, ok := d.remoteLeases[key]; ok && d.shows(l) && l.Room == roomID && l.Epoch > best {
 		best = l.Epoch
 	}
 	live := d.live
@@ -537,8 +560,8 @@ func (d *redisDirectory) refresh() bool {
 		d.noteRefresh(false)
 		return false
 	}
-	if err := refreshAgentsScript.Load(ctx, d.c).Err(); err != nil {
-		slog.Warn("mesh redis load refresh agents script failed", "err", err)
+	if err := refreshPresenceScript.Load(ctx, d.c).Err(); err != nil {
+		slog.Warn("mesh redis load refresh presence script failed", "err", err)
 		d.noteRefresh(false)
 		return false
 	}
@@ -565,7 +588,7 @@ func (d *redisDirectory) refresh() bool {
 			leaseBytes, _ := json.Marshal(l)
 			renews[i] = refreshLeaseScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeNoteKey(h.n.Key)},
 				leaseBytes, string(h.epoch), ttl, l.Note, noteTTL)
-			refreshAgentsScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeAgentsKey(h.n.Key)},
+			refreshPresenceScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodePresenceKey(h.n.Key)},
 				string(h.epoch), ttl)
 			keys[i] = h.n.Key
 		}
@@ -615,7 +638,7 @@ func (d *redisDirectory) refresh() bool {
 			for _, h := range removed {
 				deleteLeaseSeenScript.Eval(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeSeenKey(h.n.Key)},
 					string(h.epoch), now, seenTTL)
-				deleteLeaseScript.Eval(ctx, p, []string{redisNodeAgentsKey(h.n.Key)}, string(h.epoch))
+				deletePresenceScript.Eval(ctx, p, []string{redisNodePresenceKey(h.n.Key)}, string(h.epoch))
 			}
 			return nil
 		}); rerr != nil {
@@ -718,7 +741,7 @@ func (d *redisDirectory) run(ctx context.Context) {
 		}
 		select {
 		case <-ctx.Done():
-			d.stopAgentsWakes()
+			d.stopPresenceWakes()
 			return
 		case <-time.After(wait):
 		}
@@ -726,13 +749,12 @@ func (d *redisDirectory) run(ctx context.Context) {
 	}
 }
 
-// setAgents writes n's sealed agent blob (and optional opt-in counts) to
-// tunn:node:<key>:agents using a Lua CAS on (epoch, seq) with EX 30. Blobs
-// exceeding proto.MaxAgentsBlobBytes or invalid counts are rejected. When the
-// write commits it schedules a debounced payload-less `agents` wake event on
-// tunn:events.
-func (d *redisDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob, counts *proto.AgentCounts) bool {
-	if !agentsBlobWithinCap(blob) || (counts != nil && !counts.Valid()) {
+// setPresence writes n's topic-keyed sealed presence blob (and optional opt-in
+// counters) to tunn:node:<key>:presence using a Lua CAS on (epoch, key, seq)
+// with EX 30. When committed, it schedules a debounced payload-less `presence`
+// wake event on tunn:events.
+func (d *redisDirectory) setPresence(n *Node, key string, seq uint64, blob *proto.PresenceBlob, counters *proto.PresenceCounters) bool {
+	if !proto.ValidPresenceKey(key) || !proto.PresenceBlobWithinCap(blob) || (counters != nil && !counters.Valid()) {
 		return false
 	}
 	d.mu.Lock()
@@ -742,44 +764,43 @@ func (d *redisDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob, 
 	if !current {
 		return false
 	}
-	rec := nodeAgentsRecord{
-		Epoch:     h.epoch,
+	slot := nodePresenceSlot{
 		Seq:       seq,
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
 		Blob:      blob,
-		Counts:    counts.Clone(),
+		Counters:  counters.Clone(),
 	}
-	val, err := json.Marshal(rec)
+	val, err := json.Marshal(slot)
 	if err != nil {
 		return false
 	}
 	ttl := int(leaseTTL / time.Second)
 	ctx, cancel := redisCtx()
 	defer cancel()
-	res, err := setAgentsScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key), redisNodeAgentsKey(n.Key)},
-		val, string(h.epoch), seq, ttl).Int()
+	res, err := setPresenceScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key), redisNodePresenceKey(n.Key)},
+		key, val, string(h.epoch), seq, ttl, proto.MaxPresenceKeysPerNode).Int()
 	if err != nil {
-		slog.Warn("mesh redis set node agents failed", "room", n.Room, "err", err)
+		slog.Warn("mesh redis set node presence failed", "room", n.Room, "key", key, "err", err)
 		return false
 	}
 	if res == 0 {
 		return false
 	}
-	d.scheduleAgentsWake(n)
+	d.schedulePresenceWake(n)
 	return true
 }
 
-// scheduleAgentsWake debounces publishing a payload-less `agents` wake event
+// schedulePresenceWake debounces publishing a payload-less `presence` wake event
 // ({room, node}) on tunn:events per node key, only while n is still the held
 // registration for its key.
-func (d *redisDirectory) scheduleAgentsWake(n *Node) {
+func (d *redisDirectory) schedulePresenceWake(n *Node) {
 	roomID, nodeKey := n.Room, n.Key
 	publish := func() {
 		ctx, cancel := redisCtx()
 		defer cancel()
-		b, _ := json.Marshal(meshEvent{Type: eventAgents, Edge: d.edgeID, Room: roomID, Node: nodeKey})
+		b, _ := json.Marshal(meshEvent{Type: eventPresence, Edge: d.edgeID, Room: roomID, Node: nodeKey})
 		if err := d.c.Publish(ctx, redisEvents, b).Err(); err != nil {
-			slog.Warn("mesh redis publish agents wake failed", "room", roomID, "err", err)
+			slog.Warn("mesh redis publish presence wake failed", "room", roomID, "err", err)
 		}
 	}
 	d.mu.Lock()
@@ -787,18 +808,18 @@ func (d *redisDirectory) scheduleAgentsWake(n *Node) {
 	if h, ok := d.held[nodeKey]; !ok || h.n != n {
 		return
 	}
-	if d.agentsWakeDelay <= 0 {
+	if d.presenceWakeDelay <= 0 {
 		go publish()
 		return
 	}
-	if t, ok := d.agentsWakeTimers[nodeKey]; ok {
+	if t, ok := d.presenceWakeTimers[nodeKey]; ok {
 		t.Stop()
 	}
 	var timer *time.Timer
-	timer = time.AfterFunc(d.agentsWakeDelay, func() {
+	timer = time.AfterFunc(d.presenceWakeDelay, func() {
 		d.mu.Lock()
-		if d.agentsWakeTimers[nodeKey] == timer {
-			delete(d.agentsWakeTimers, nodeKey)
+		if d.presenceWakeTimers[nodeKey] == timer {
+			delete(d.presenceWakeTimers, nodeKey)
 		}
 		h, ok := d.held[nodeKey]
 		stillHeld := ok && h.n == n
@@ -808,16 +829,16 @@ func (d *redisDirectory) scheduleAgentsWake(n *Node) {
 		}
 		publish()
 	})
-	d.agentsWakeTimers[nodeKey] = timer
+	d.presenceWakeTimers[nodeKey] = timer
 }
 
-// stopAgentsWakes cancels any pending debounced wake timers on shutdown.
-func (d *redisDirectory) stopAgentsWakes() {
+// stopPresenceWakes cancels any pending debounced wake timers on shutdown.
+func (d *redisDirectory) stopPresenceWakes() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for k, t := range d.agentsWakeTimers {
+	for k, t := range d.presenceWakeTimers {
 		t.Stop()
-		delete(d.agentsWakeTimers, k)
+		delete(d.presenceWakeTimers, k)
 	}
 }
 
@@ -832,62 +853,95 @@ func mgetValueBytes(v any) ([]byte, bool) {
 	}
 }
 
-func (d *redisDirectory) readAgentsRecords(keys []string, what string) map[string]nodeAgentsRecord {
+func (d *redisDirectory) readPresenceSlots(keys []string, what string) map[string]map[string]nodePresenceSlot {
 	if len(keys) == 0 {
 		return nil
 	}
-	rkeys := make([]string, len(keys))
-	for i, k := range keys {
-		rkeys[i] = redisNodeAgentsKey(k)
-	}
 	ctx, cancel := redisCtx()
 	defer cancel()
-	vals, err := d.c.MGet(ctx, rkeys...).Result()
+	cmds := make([]*redis.MapStringStringCmd, len(keys))
+	_, err := d.c.Pipelined(ctx, func(p redis.Pipeliner) error {
+		for i, k := range keys {
+			cmds[i] = p.HGetAll(ctx, redisNodePresenceKey(k))
+		}
+		return nil
+	})
 	if err != nil {
-		slog.Warn("mesh redis mget "+what+" failed", "count", len(keys), "err", err)
+		slog.Warn("mesh redis pipeline "+what+" failed", "count", len(keys), "err", err)
 		return nil
 	}
-	out := make(map[string]nodeAgentsRecord, len(keys))
-	for i, v := range vals {
-		raw, ok := mgetValueBytes(v)
-		if !ok {
+	out := make(map[string]map[string]nodePresenceSlot, len(keys))
+	for i, cmd := range cmds {
+		fields, err := cmd.Result()
+		if err != nil || len(fields) == 0 {
 			continue
 		}
-		var rec nodeAgentsRecord
-		if err := json.Unmarshal(raw, &rec); err != nil {
-			continue
+		byTopic := make(map[string]nodePresenceSlot)
+		for f, raw := range fields {
+			if !strings.HasPrefix(f, "slot:") {
+				continue
+			}
+			topic := strings.TrimPrefix(f, "slot:")
+			if !proto.ValidPresenceKey(topic) {
+				continue
+			}
+			var slot nodePresenceSlot
+			if err := json.Unmarshal([]byte(raw), &slot); err != nil {
+				continue
+			}
+			byTopic[topic] = slot
 		}
-		out[keys[i]] = rec
+		if len(byTopic) > 0 {
+			out[keys[i]] = byTopic
+		}
 	}
 	return out
 }
 
-// agents batch-reads tunn:node:<key>:agents for keys in one MGET round trip.
-func (d *redisDirectory) agents(keys []string) map[string]*proto.AgentsBlob {
-	recs := d.readAgentsRecords(keys, "node agents")
-	if recs == nil {
+// presence batch-reads tunn:node:<key>:presence hashes for keys in one pipelined round trip.
+func (d *redisDirectory) presence(keys []string) map[string]map[string]*proto.PresenceBlob {
+	slots := d.readPresenceSlots(keys, "node presence")
+	if slots == nil {
 		return nil
 	}
-	out := make(map[string]*proto.AgentsBlob, len(recs))
-	for k, rec := range recs {
-		if rec.Blob != nil {
-			out[k] = rec.Blob
+	out := make(map[string]map[string]*proto.PresenceBlob, len(slots))
+	for nodeKey, byTopic := range slots {
+		blobs := make(map[string]*proto.PresenceBlob, len(byTopic))
+		for topic, slot := range byTopic {
+			if slot.Blob != nil {
+				blobs[topic] = slot.Blob
+			}
+		}
+		if len(blobs) > 0 {
+			out[nodeKey] = blobs
 		}
 	}
 	return out
 }
 
-// agentCounts batch-reads opt-in desensitized AgentCounts from
-// tunn:node:<key>:agents for keys in one MGET round trip.
-func (d *redisDirectory) agentCounts(keys []string) map[string]proto.AgentCounts {
-	recs := d.readAgentsRecords(keys, "node agent counts")
-	if recs == nil {
+// presenceCounters batch-reads opt-in PresenceCounters from tunn:node:<key>:presence
+// hashes for keys in one pipelined round trip, summing across topics per node.
+func (d *redisDirectory) presenceCounters(keys []string) map[string]map[string]int {
+	slots := d.readPresenceSlots(keys, "node presence counters")
+	if slots == nil {
 		return nil
 	}
-	out := make(map[string]proto.AgentCounts, len(recs))
-	for k, rec := range recs {
-		if rec.Counts != nil && rec.Counts.Valid() {
-			out[k] = *rec.Counts
+	out := make(map[string]map[string]int, len(slots))
+	for nodeKey, byTopic := range slots {
+		var nodeSum map[string]int
+		for _, slot := range byTopic {
+			if slot.Counters == nil || !slot.Counters.Valid() {
+				continue
+			}
+			if nodeSum == nil {
+				nodeSum = make(map[string]int, len(*slot.Counters))
+			}
+			for ck, cv := range *slot.Counters {
+				nodeSum[ck] += int(cv)
+			}
+		}
+		if nodeSum != nil {
+			out[nodeKey] = nodeSum
 		}
 	}
 	return out

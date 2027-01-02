@@ -240,7 +240,7 @@ func TestRexLiveCloseTabKeepsSessionAlive(t *testing.T) {
 	getTabs := func() MuxerTabsResponse {
 		req := httptest.NewRequest(http.MethodGet, "http://daemon/v1/muxer/tabs", nil)
 		rec := httptest.NewRecorder()
-		WithUnixSocketContext(srv.controlHandler()).ServeHTTP(rec, req)
+		testLocalControlHandler(srv).ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /v1/muxer/tabs = %d: %s", rec.Code, rec.Body.String())
 		}
@@ -264,7 +264,7 @@ func TestRexLiveCloseTabKeepsSessionAlive(t *testing.T) {
 
 	delReq := httptest.NewRequest(http.MethodDelete, "http://daemon/v1/muxer/tabs/"+bid1, nil)
 	delRec := httptest.NewRecorder()
-	WithUnixSocketContext(srv.controlHandler()).ServeHTTP(delRec, delReq)
+	testLocalControlHandler(srv).ServeHTTP(delRec, delReq)
 	if delRec.Code != http.StatusOK {
 		t.Fatalf("DELETE /v1/muxer/tabs/%s = %d: %s", bid1, delRec.Code, delRec.Body.String())
 	}

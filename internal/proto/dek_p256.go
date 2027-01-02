@@ -16,19 +16,19 @@ import (
 )
 
 const (
-	// AlertDomainPrefix prefixes both the payload AEAD AAD and the host
-	// Ed25519 signature input for v1 sealed alert envelopes.
-	AlertDomainPrefix = "tunn-alert-v1:"
-	// AlertDismissDomainPrefix prefixes the host Ed25519 signature input for
-	// v1 alert dismissals.
-	AlertDismissDomainPrefix = "tunn-alert-dismiss-v1:"
-	// AlertDEKInfoX25519 is the HKDF-SHA256 info string for legacy X25519
-	// per-recipient alert DEK wraps (92-byte wire format).
-	AlertDEKInfoX25519 = "tunn-alert-dek-v1"
+	// PushDomainPrefix prefixes both the payload AEAD AAD and the host
+	// Ed25519 signature input for v1 sealed push envelopes.
+	PushDomainPrefix = "tunn-push-v1:"
+	// PushDismissDomainPrefix prefixes the host Ed25519 signature input for
+	// v1 push dismissals.
+	PushDismissDomainPrefix = "tunn-push-dismiss-v1:"
+	// PushDEKInfoX25519 is the HKDF-SHA256 info string for legacy X25519
+	// per-recipient push DEK wraps (92-byte wire format).
+	PushDEKInfoX25519 = "tunn-push-dek-v1"
 	// DEKWrapP256Info is the HKDF-SHA256 info string for NIST P-256 ECDH
 	// per-recipient DEK wraps (125-byte wire format), shared by both
-	// AlertEnvelope and AgentsBlob.
-	DEKWrapP256Info = "tunn-alert-dek-p256-v1"
+	// PushEnvelope and PresenceBlob.
+	DEKWrapP256Info = "tunn-push-dek-p256-v1"
 
 	// P256UncompressedPubSize is the byte length of an uncompressed SEC1
 	// NIST P-256 public key (0x04 || X(32) || Y(32)).
@@ -39,9 +39,9 @@ const (
 	// P256WrappedDEKSize is the exact wire byte length of a P-256 wrapped
 	// 32-byte DEK: ephPub(65) || nonce(12) || ct(32) || tag(16) = 125 bytes.
 	P256WrappedDEKSize = P256UncompressedPubSize + chacha20poly1305.NonceSize + 32 + chacha20poly1305.Overhead
-	// X25519AlertWrappedDEKSize is the exact wire byte length of an X25519
+	// X25519PushWrappedDEKSize is the exact wire byte length of an X25519
 	// wrapped alert DEK: ephPub(32) || nonce(12) || ct(32) || tag(16) = 92 bytes.
-	X25519AlertWrappedDEKSize = 32 + chacha20poly1305.NonceSize + 32 + chacha20poly1305.Overhead
+	X25519PushWrappedDEKSize = 32 + chacha20poly1305.NonceSize + 32 + chacha20poly1305.Overhead
 )
 
 // RecipientKey holds one authorized recipient public key for E2EE DEK wrapping:
@@ -62,17 +62,17 @@ func P256Recipient(pub *ecdh.PublicKey) RecipientKey {
 	return RecipientKey{P256: pub}
 }
 
-// RecipientDecryptor unwraps a recipient-specific DEK from an AgentsBlob or
-// AlertEnvelope without requiring raw private key bytes in Go memory.
+// RecipientDecryptor unwraps a recipient-specific DEK from an PresenceBlob or
+// PushEnvelope without requiring raw private key bytes in Go memory.
 type RecipientDecryptor interface {
 	// Fingerprint optionally identifies this recipient key ("SHA256:...") when
 	// opening a multi-recipient envelope directly. When empty, the envelope's
 	// Keys map must contain exactly one entry (relay-trimmed wire form).
 	Fingerprint() string
-	// UnwrapAgentsDEK unwraps one base64-decoded DEK entry from AgentsBlob.Keys.
-	UnwrapAgentsDEK(wrapped []byte) ([32]byte, bool)
-	// UnwrapAlertDEK unwraps one base64-decoded DEK entry from AlertEnvelope.Keys.
-	UnwrapAlertDEK(wrapped []byte) ([32]byte, bool)
+	// UnwrapPresenceDEK unwraps one base64-decoded DEK entry from PresenceBlob.Keys.
+	UnwrapPresenceDEK(wrapped []byte) ([32]byte, bool)
+	// UnwrapPushDEK unwraps one base64-decoded DEK entry from PushEnvelope.Keys.
+	UnwrapPushDEK(wrapped []byte) ([32]byte, bool)
 }
 
 // P256Decryptor implements RecipientDecryptor for a NIST P-256 recipient key
@@ -118,16 +118,16 @@ func (d *P256Decryptor) Fingerprint() string {
 	return d.FP
 }
 
-// UnwrapAgentsDEK implements RecipientDecryptor using the 125-byte P-256 wrap format.
-func (d *P256Decryptor) UnwrapAgentsDEK(wrapped []byte) ([32]byte, bool) {
+// UnwrapPresenceDEK implements RecipientDecryptor using the 125-byte P-256 wrap format.
+func (d *P256Decryptor) UnwrapPresenceDEK(wrapped []byte) ([32]byte, bool) {
 	if d == nil {
 		return [32]byte{}, false
 	}
 	return UnwrapDEKP256(wrapped, d.PubUncompressed, d.ECDH)
 }
 
-// UnwrapAlertDEK implements RecipientDecryptor using the 125-byte P-256 wrap format.
-func (d *P256Decryptor) UnwrapAlertDEK(wrapped []byte) ([32]byte, bool) {
+// UnwrapPushDEK implements RecipientDecryptor using the 125-byte P-256 wrap format.
+func (d *P256Decryptor) UnwrapPushDEK(wrapped []byte) ([32]byte, bool) {
 	if d == nil {
 		return [32]byte{}, false
 	}
@@ -135,8 +135,8 @@ func (d *P256Decryptor) UnwrapAlertDEK(wrapped []byte) ([32]byte, bool) {
 }
 
 // Ed25519Decryptor implements RecipientDecryptor for a legacy 32-byte Ed25519
-// seed (unwrapping 80-byte NaCl sealed boxes for AgentsBlob and 92-byte X25519
-// HKDF/ChaCha20-Poly1305 wraps for AlertEnvelope).
+// seed (unwrapping 80-byte NaCl sealed boxes for PresenceBlob and 92-byte X25519
+// HKDF/ChaCha20-Poly1305 wraps for PushEnvelope).
 type Ed25519Decryptor struct {
 	// FP is the optional SSH SHA256 fingerprint ("SHA256:...") of the
 	// recipient key. Empty enforces len(Keys) == 1 (relay-trimmed form).
@@ -166,8 +166,8 @@ func (d *Ed25519Decryptor) deriveX25519() (priv, pub [32]byte, ok bool) {
 	return priv, pub, true
 }
 
-// UnwrapAgentsDEK implements RecipientDecryptor for 80-byte NaCl sealed boxes.
-func (d *Ed25519Decryptor) UnwrapAgentsDEK(wrapped []byte) ([32]byte, bool) {
+// UnwrapPresenceDEK implements RecipientDecryptor for 80-byte NaCl sealed boxes.
+func (d *Ed25519Decryptor) UnwrapPresenceDEK(wrapped []byte) ([32]byte, bool) {
 	priv, pub, ok := d.deriveX25519()
 	if !ok {
 		return [32]byte{}, false
@@ -181,9 +181,9 @@ func (d *Ed25519Decryptor) UnwrapAgentsDEK(wrapped []byte) ([32]byte, bool) {
 	return dek, true
 }
 
-// UnwrapAlertDEK implements RecipientDecryptor for 92-byte X25519 alert wraps.
-func (d *Ed25519Decryptor) UnwrapAlertDEK(wrapped []byte) ([32]byte, bool) {
-	if len(wrapped) != X25519AlertWrappedDEKSize {
+// UnwrapPushDEK implements RecipientDecryptor for 92-byte X25519 push wraps.
+func (d *Ed25519Decryptor) UnwrapPushDEK(wrapped []byte) ([32]byte, bool) {
+	if len(wrapped) != X25519PushWrappedDEKSize {
 		return [32]byte{}, false
 	}
 	priv, pub, ok := d.deriveX25519()
@@ -201,7 +201,7 @@ func (d *Ed25519Decryptor) UnwrapAlertDEK(wrapped []byte) ([32]byte, bool) {
 	salt := make([]byte, 0, 64)
 	salt = append(salt, ephPub...)
 	salt = append(salt, pub[:]...)
-	wrapKey, err := hkdf.Key(sha256.New, shared, salt, AlertDEKInfoX25519, chacha20poly1305.KeySize)
+	wrapKey, err := hkdf.Key(sha256.New, shared, salt, PushDEKInfoX25519, chacha20poly1305.KeySize)
 	if err != nil {
 		return [32]byte{}, false
 	}

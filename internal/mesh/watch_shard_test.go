@@ -48,8 +48,8 @@ func TestLocalBusShardedIsolationAndCloseCleanup(t *testing.T) {
 	wNodeA := b.watchNode("node-a")
 	wNodeB := b.watchNode("node-b")
 
-	// Agents event in room-a wakes ONLY WatchAll (with WatchAgents) on room-a.
-	b.agentsChanged("room-a")
+	// Presence event in room-a wakes ONLY WatchAll (with WatchPresence) on room-a.
+	b.presenceChanged("room-a")
 	assertWoken(t, wRoomAAll.C(), "wRoomAAll on agents(room-a)")
 	assertNotWoken(t, wRoomAChanged.C(), "wRoomAChanged on agents(room-a)")
 	assertNotWoken(t, wRoomBAll.C(), "wRoomBAll on agents(room-a)")
@@ -106,7 +106,7 @@ func TestRedisShardedWatchZeroCrossRoomWakeups(t *testing.T) {
 	f := newRedisFleet(t)
 	edgeA := f.edge(t, "a")
 	edgeB := f.edge(t, "b")
-	edgeA.nodes.(*redisDirectory).agentsWakeDelay = 10 * time.Millisecond
+	edgeA.nodes.(*redisDirectory).presenceWakeDelay = 10 * time.Millisecond
 
 	// Create Room B alongside Room A (f.room).
 	adminB := newKey(t)
@@ -143,10 +143,10 @@ func TestRedisShardedWatchZeroCrossRoomWakeups(t *testing.T) {
 	assertNotWoken(t, wRoomB.C(), "wRoomB on nodeA online")
 	assertNotWoken(t, wNodeB.C(), "wNodeB on nodeA online")
 
-	// 2. eventAgents for nodeA on edgeA wakes wRoomA on edgeB,
+	// 2. eventPresence for nodeA on edgeA wakes wRoomA on edgeB,
 	//    and wakes ZERO of wRoomAPair, wRoomB, wNodeA, wNodeB.
-	blob := &proto.AgentsBlob{CT: "ct", Sig: "sig", Keys: map[string]string{"fp": "k"}}
-	if err := fnA.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 1, Blob: blob}); err != nil {
+	blob := &proto.PresenceBlob{CT: "ct", Sig: "sig", Keys: map[string]string{"fp": "k"}}
+	if err := fnA.ctrl.Send(proto.Msg{Type: proto.TypePresence, Key: "agents", Seq: 1, Blob: blob}); err != nil {
 		t.Fatal(err)
 	}
 	assertWoken(t, wRoomA.C(), "wRoomA on nodeA agents")
@@ -599,7 +599,7 @@ func (h *gateAfterMGetHook) ProcessHook(next redis.ProcessHook) redis.ProcessHoo
 }
 
 // Proves a local put() (and put()+remove()) racing with an in-flight
-// resyncPresence() never leaves a stale remote presence entry in d.presence.
+// resyncPresence() never leaves a stale remote presence entry in d.remoteLeases.
 func TestRedisResyncPresenceDoesNotInstallStaleRemoteOverLocalPut(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
@@ -656,9 +656,9 @@ func TestRedisResyncPresenceDoesNotInstallStaleRemoteOverLocalPut(t *testing.T) 
 	}
 
 	dirA.mu.Lock()
-	_, staleHeld := dirA.presence[heldKey]
-	_, staleRemoved := dirA.presence[removedKey]
-	remoteLease, hasRemote := dirA.presence[remoteOnlyKey]
+	_, staleHeld := dirA.remoteLeases[heldKey]
+	_, staleRemoved := dirA.remoteLeases[removedKey]
+	remoteLease, hasRemote := dirA.remoteLeases[remoteOnlyKey]
 	_, isHeld := dirA.held[heldKey]
 	dirA.mu.Unlock()
 

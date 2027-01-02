@@ -6,14 +6,154 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"math/big"
 	"slices"
 	"strings"
 	"time"
 )
 
-// Agent is one coding-agent tab reported by a node inside the sealed
-// TypeAgents payload ({"agents":[...]}).
+// Presence and Push envelope bounds.
+const (
+	MaxPresenceBlobBytes     = 8 * 1024
+	MaxPresenceKeyBytes      = 32
+	MaxPresenceKeysPerNode   = 8
+	MaxPresenceCounterKeys   = 8
+	MaxPresenceCounterKeyLen = 24
+	MaxPresenceCounterSum    = 32
+
+	MaxPushEnvelopeBytes = 8 * 1024
+	MaxPushDismissBytes  = 512
+	MaxPushIDBytes       = 64
+
+	// Legacy coding-agent payload limits (kept until T-658 moves agent logic into cmd/tunn-app).
+	MaxAgentsPerNode     = 32
+	MaxAgentFieldBytes   = 120
+	MaxAlertSnippetBytes = 300
+	MaxAlertSnippetLines = 5
+)
+
+// ValidPresenceKey reports whether key is a valid topic key matching
+// ^[a-z0-9][a-z0-9_-]{0,31}$.
+func ValidPresenceKey(key string) bool {
+	if len(key) == 0 || len(key) > MaxPresenceKeyBytes {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLower && !isDigit {
+				return false
+			}
+		} else if !isLower && !isDigit && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// validPresenceCounterKey reports whether k matches ^[a-z0-9_-]{1,24}$.
+func validPresenceCounterKey(k string) bool {
+	if len(k) == 0 || len(k) > MaxPresenceCounterKeyLen {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// PresenceCounters carries opt-in, domain-neutral per-state counters on
+// TypePresence (e.g. {"working": 1, "blocked": 0}). The relay sums keys across
+// online nodes in a room without knowing any domain-specific key names.
+type PresenceCounters map[string]uint8
+
+// Valid reports whether c obeys the wire contract: at most 8 keys, each key
+// matching ^[a-z0-9_-]{1,24}$, and total sum <= 32.
+func (c PresenceCounters) Valid() bool {
+	if len(c) > MaxPresenceCounterKeys {
+		return false
+	}
+	sum := 0
+	for k, v := range c {
+		if !validPresenceCounterKey(k) {
+			return false
+		}
+		sum += int(v)
+		if sum > MaxPresenceCounterSum {
+			return false
+		}
+	}
+	return true
+}
+
+// Clone returns a copy of c, or nil when c is nil.
+func (c *PresenceCounters) Clone() *PresenceCounters {
+	if c == nil {
+		return nil
+	}
+	out := make(PresenceCounters, len(*c))
+	maps.Copy(out, *c)
+	return &out
+}
+
+// Equal reports whether c and other hold identical counter key/value pairs
+// (treating missing keys and explicit 0 values identically).
+func (c PresenceCounters) Equal(other PresenceCounters) bool {
+	for k, v := range c {
+		if other[k] != v {
+			return false
+		}
+	}
+	for k, v := range other {
+		if c[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// PresenceBlobWithinCap reports whether b is non-nil and marshals to JSON
+// within MaxPresenceBlobBytes (8 KiB).
+func PresenceBlobWithinCap(b *PresenceBlob) bool {
+	if b == nil {
+		return false
+	}
+	raw, err := json.Marshal(b)
+	return err == nil && len(raw) <= MaxPresenceBlobBytes
+}
+
+// PushEnvelopeWithinCap reports whether env is non-nil, has a non-empty ID
+// within MaxPushIDBytes (64 bytes), and marshals to JSON within
+// MaxPushEnvelopeBytes (8 KiB).
+func PushEnvelopeWithinCap(env *PushEnvelope) bool {
+	if env == nil || env.ID == "" || len(env.ID) > MaxPushIDBytes {
+		return false
+	}
+	raw, err := json.Marshal(env)
+	return err == nil && len(raw) <= MaxPushEnvelopeBytes
+}
+
+// PushDismissWithinCap reports whether d is non-nil, has a non-empty ID
+// within MaxPushIDBytes (64 bytes), a non-empty Sig, and marshals to JSON
+// within MaxPushDismissBytes (512 bytes).
+func PushDismissWithinCap(d *PushDismiss) bool {
+	if d == nil || d.ID == "" || len(d.ID) > MaxPushIDBytes || d.Sig == "" {
+		return false
+	}
+	raw, err := json.Marshal(d)
+	return err == nil && len(raw) <= MaxPushDismissBytes
+}
+
+// Agent is one coding-agent tab reported inside the "agents" presence payload
+// ({"agents":[...]}). Kept here until T-658 extracts it into cmd/tunn-app.
 type Agent struct {
 	Tab            string `json:"tab"`
 	Title          string `json:"title,omitempty"`
@@ -31,89 +171,34 @@ type Agent struct {
 	Snippet        string `json:"snippet,omitempty"`
 }
 
-// Agent sanitization and envelope bounds.
-const (
-	MaxAgentsPerNode      = 32
-	MaxAgentFieldBytes    = 120
-	MaxAgentsBlobBytes    = 8 * 1024
-	MaxAlertEnvelopeBytes = 8 * 1024
-	MaxAlertDismissBytes  = 512
-	MaxAlertIDBytes       = 64
-	MaxAlertSnippetBytes  = 300
-	MaxAlertSnippetLines  = 5
-)
-
-// AlertPayloadVersion is the current schema version inside a sealed
-// AlertEnvelope plaintext ({"v":1,"agent":{...},"snippet":"..."}).
+// AlertPayloadVersion is the current schema version inside a sealed agent push
+// plaintext ({"v":1,"agent":{...},"snippet":"..."}).
 const AlertPayloadVersion = 1
 
-// AlertPayload is the plaintext JSON carried inside a sealed AlertEnvelope.
+// AlertPayload is the plaintext JSON carried inside a sealed agent PushEnvelope.
 type AlertPayload struct {
 	V       int    `json:"v"`
 	Agent   Agent  `json:"agent"`
 	Snippet string `json:"snippet,omitempty"`
 }
 
-// AgentCounts carries opt-in, desensitized per-state agent counts for Live
-// Activity / Live Status updates. Attached on TypeAgents only when a room has
-// at least one opted-in live subscriber (Msg.LiveCounts on TypeWelcome /
-// TypeKeys).
-type AgentCounts struct {
-	Working uint8 `json:"working,omitempty"`
-	Blocked uint8 `json:"blocked,omitempty"`
-	Error   uint8 `json:"error,omitempty"`
-	Done    uint8 `json:"done,omitempty"`
-}
-
-// CountAgents summarizes agents into working, blocked, error, and done counts,
-// ignoring idle and unknown states and capping the total at MaxAgentsPerNode.
-func CountAgents(agents []Agent) AgentCounts {
-	var c AgentCounts
+// CountAgents summarizes agents into PresenceCounters ("working", "blocked",
+// "error", "done"), ignoring idle and unknown states and capping the total at
+// MaxAgentsPerNode.
+func CountAgents(agents []Agent) PresenceCounters {
+	c := PresenceCounters{}
 	total := 0
 	for _, a := range agents {
 		if total >= MaxAgentsPerNode {
 			break
 		}
 		switch a.State {
-		case "working":
-			c.Working++
-			total++
-		case "blocked":
-			c.Blocked++
-			total++
-		case "error":
-			c.Error++
-			total++
-		case "done":
-			c.Done++
+		case "working", "blocked", "error", "done":
+			c[a.State]++
 			total++
 		}
 	}
 	return c
-}
-
-// Valid reports whether the sum of counts stays within MaxAgentsPerNode.
-func (c AgentCounts) Valid() bool {
-	return int(c.Working)+int(c.Blocked)+int(c.Error)+int(c.Done) <= MaxAgentsPerNode
-}
-
-// Active returns the number of active (working, blocked, or error) agents.
-func (c AgentCounts) Active() int {
-	return int(c.Working) + int(c.Blocked) + int(c.Error)
-}
-
-// Equal reports whether c and other hold identical counts.
-func (c AgentCounts) Equal(other AgentCounts) bool {
-	return c == other
-}
-
-// Clone returns a shallow copy of c, or nil when c is nil.
-func (c *AgentCounts) Clone() *AgentCounts {
-	if c == nil {
-		return nil
-	}
-	cp := *c
-	return &cp
 }
 
 // ValidAgentState reports whether s is one of the five contract agent states.
@@ -170,8 +255,6 @@ func parseAgentSince(s string) (time.Time, bool, bool) {
 	if err != nil {
 		return time.Time{}, false, false
 	}
-	// RFC 3339 restricts timezone offset hours to 00..23; Go's time.Parse
-	// accepts +24:00 / -24:00, so reject out-of-range offsets explicitly.
 	if _, offset := t.Zone(); offset <= -24*3600 || offset >= 24*3600 {
 		return time.Time{}, false, false
 	}
@@ -215,10 +298,8 @@ func compareRankedAgents(a, b rankedAgent) int {
 	if a.hasSince {
 		var c int
 		if a.agent.State == "blocked" {
-			// Oldest first: longest-waiting blocked agent preserved first.
 			c = a.since.Compare(b.since)
 		} else {
-			// Newest first for error, done, working, idle.
 			c = b.since.Compare(a.since)
 		}
 		if c != 0 {
@@ -231,24 +312,8 @@ func compareRankedAgents(a, b rankedAgent) int {
 	return cmp.Compare(a.agent.Title, b.agent.Title)
 }
 
-// SanitizeAgents validates, prioritizes, and bounds a node's agent snapshot on
-// the node before sealing (the edge is a blind relay): checks every agent's
-// state, kind, progress (0..100), and RFC3339 since BEFORE sorting and capping
-// the list to MaxAgentsPerNode (32), then strips control bytes from and
-// truncates tab/title/app/workspace/workspace_label/cwd/cwd_label/msg to
-// MaxAgentFieldBytes (120 bytes, UTF-8 safe).
-//
-// Agents are sorted on a copy (the caller's slice is not mutated) by attention
-// urgency before capping so urgent agents are never dropped behind less urgent
-// tabs when MaxAgentsPerNode or MaxAgentsBlobBytes trims the tail:
-//   - State: blocked < error < done < working < idle
-//   - Within blocked: oldest Since first (longest waiting preserved first)
-//   - Within error, done, working, idle: newest Since first
-//   - Empty Since sorts after non-empty Since
-//   - Tie-break: Tab ascending, then Title ascending
-//
-// If any entry has an invalid state, kind, progress, or since, ok is false and
-// the caller must drop the message.
+// SanitizeAgents validates, prioritizes, and bounds a node's agent snapshot
+// before sealing.
 func SanitizeAgents(in []Agent) ([]Agent, bool) {
 	ranked := make([]rankedAgent, len(in))
 	for i, a := range in {
@@ -305,8 +370,7 @@ func SanitizeAgents(in []Agent) ([]Agent, bool) {
 	return out, true
 }
 
-// AgentsEqual reports whether a and b hold identical Agent slices, comparing
-// optional Progress pointers by value rather than pointer address.
+// AgentsEqual reports whether a and b hold identical Agent slices.
 func AgentsEqual(a, b []Agent) bool {
 	if len(a) != len(b) {
 		return false
@@ -341,11 +405,6 @@ func agentEqual(a, b Agent) bool {
 	return *a.Progress == *b.Progress
 }
 
-// cleanAgentField strips control characters (C0, DEL, C1) from a node-reported
-// agent field before sealing so a title cannot forge lines or inject terminal
-// escapes when rendered by a client, then caps it to maxBytes without splitting
-// a multi-byte UTF-8 rune. Printable text (including spaces and non-ASCII) is
-// preserved.
 func cleanAgentField(s string, maxBytes int) string {
 	s = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
@@ -356,13 +415,10 @@ func cleanAgentField(s string, maxBytes int) string {
 	return truncateUTF8(s, maxBytes)
 }
 
-// truncateUTF8 caps s to at most maxBytes bytes without splitting a multi-byte
-// UTF-8 rune.
 func truncateUTF8(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
 	}
-	// Walk back from maxBytes while on a UTF-8 continuation byte (10xxxxxx).
 	i := maxBytes
 	for i > 0 && (s[i]&0xc0) == 0x80 {
 		i--
@@ -370,11 +426,7 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:i]
 }
 
-// CleanAlertSnippet sanitizes a multi-line alert screen-tail snippet: it
-// normalizes line endings, strips C0/DEL/C1 control characters (preserving
-// '\n'), trims each line and drops blank lines, keeps at most the last
-// maxLines lines, and caps the result to maxBytes UTF-8 bytes without splitting
-// a multi-byte rune.
+// CleanAlertSnippet sanitizes a multi-line alert screen-tail snippet.
 func CleanAlertSnippet(s string, maxLines, maxBytes int) string {
 	if s == "" || maxLines <= 0 || maxBytes <= 0 {
 		return ""
@@ -412,13 +464,7 @@ func CleanAlertSnippet(s string, maxLines, maxBytes int) string {
 	return strings.TrimRight(truncateUTF8(joined, maxBytes), " \t\n")
 }
 
-// SanitizeAlertPayload validates and sanitizes an alert plaintext payload
-// ({"v":1,"agent":{...},"snippet":"..."}) using SanitizeAgents (which enforces
-// ValidAgentState, ValidAgentKind, ValidAgentSince, progress bounds,
-// control-byte stripping, and MaxAgentFieldBytes truncation) and
-// CleanAlertSnippet (preserving '\n', capping to MaxAlertSnippetLines and
-// MaxAlertSnippetBytes). Returns ok=false if the version is unsupported or the
-// agent fails validation.
+// SanitizeAlertPayload validates and sanitizes an alert plaintext payload.
 func SanitizeAlertPayload(p AlertPayload) (AlertPayload, bool) {
 	if p.V != AlertPayloadVersion {
 		return AlertPayload{}, false
@@ -427,36 +473,12 @@ func SanitizeAlertPayload(p AlertPayload) (AlertPayload, bool) {
 	if !ok || len(san) != 1 {
 		return AlertPayload{}, false
 	}
-	// Keep top-level AlertPayload.Snippet as the single source of truth so
-	// sealed push envelopes never duplicate the snippet inside agent.snippet.
 	san[0].Snippet = ""
 	return AlertPayload{
 		V:       AlertPayloadVersion,
 		Agent:   san[0],
 		Snippet: CleanAlertSnippet(p.Snippet, MaxAlertSnippetLines, MaxAlertSnippetBytes),
 	}, true
-}
-
-// AlertEnvelopeWithinCap reports whether env is non-nil, has a non-empty ID
-// within MaxAlertIDBytes (64 bytes), and marshals to JSON within
-// MaxAlertEnvelopeBytes (8 KiB).
-func AlertEnvelopeWithinCap(env *AlertEnvelope) bool {
-	if env == nil || env.ID == "" || len(env.ID) > MaxAlertIDBytes {
-		return false
-	}
-	raw, err := json.Marshal(env)
-	return err == nil && len(raw) <= MaxAlertEnvelopeBytes
-}
-
-// AlertDismissWithinCap reports whether d is non-nil, has a non-empty ID
-// within MaxAlertIDBytes (64 bytes), a non-empty Sig, and marshals to JSON
-// within MaxAlertDismissBytes (512 bytes).
-func AlertDismissWithinCap(d *AlertDismiss) bool {
-	if d == nil || d.ID == "" || len(d.ID) > MaxAlertIDBytes || d.Sig == "" {
-		return false
-	}
-	raw, err := json.Marshal(d)
-	return err == nil && len(raw) <= MaxAlertDismissBytes
 }
 
 // AlertID derives the opaque 32-char lowercase hex dedup/collapse ID for an
@@ -485,8 +507,6 @@ var (
 
 // Ed25519PubToX25519 converts an Ed25519 public key to its birationally
 // equivalent Curve25519 (X25519) public key via u = (1 + y) / (1 - y) mod p.
-// Returns false for invalid lengths or degenerate/low-order keys (y ≡ 1 mod p,
-// where 1 - y has no modular inverse) instead of panicking.
 func Ed25519PubToX25519(pub ed25519.PublicKey) ([32]byte, bool) {
 	if len(pub) != ed25519.PublicKeySize {
 		return [32]byte{}, false

@@ -35,7 +35,7 @@ func (d *redisDirectory) elsewhere(roomID string) []NodeInfo {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var out []NodeInfo
-	for key, l := range d.presence {
+	for key, l := range d.remoteLeases {
 		if _, held := d.held[key]; l.Room == roomID && !held {
 			out = append(out, l.info(key, ""))
 		}
@@ -64,7 +64,7 @@ func (d *redisDirectory) peers(roomID string) []relayPeer {
 			HostKey: n.HostKey, Platform: n.Platform, Region: d.region, Since: n.Since,
 		})
 	}
-	for key, l := range d.presence {
+	for key, l := range d.remoteLeases {
 		if l.Room != roomID {
 			continue
 		}
@@ -91,16 +91,16 @@ func (d *redisDirectory) nodeOnline(key string, l nodeLease) bool {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if cur, ok := d.presence[key]; ok && cur.Epoch > l.Epoch {
+	if cur, ok := d.remoteLeases[key]; ok && cur.Epoch > l.Epoch {
 		return false
 	}
 	if h, ok := d.held[key]; ok && h.epoch > l.Epoch {
 		return false
 	}
-	if cur, ok := d.presence[key]; ok && cur.Epoch == l.Epoch && leasesEqual(cur, l) {
+	if cur, ok := d.remoteLeases[key]; ok && cur.Epoch == l.Epoch && leasesEqual(cur, l) {
 		return false
 	}
-	d.presence[key] = l
+	d.remoteLeases[key] = l
 	if d.resyncActive > 0 {
 		if d.resyncOnline == nil {
 			d.resyncOnline = map[string]nodeLease{}
@@ -156,9 +156,9 @@ func (d *redisDirectory) forgetRoom(key string, upTo epoch) (room string, change
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.recordResyncForgetLocked(key, upTo)
-	if cur, ok := d.presence[key]; ok && cur.Epoch <= upTo {
+	if cur, ok := d.remoteLeases[key]; ok && cur.Epoch <= upTo {
 		room = cur.Room
-		delete(d.presence, key)
+		delete(d.remoteLeases, key)
 		return room, true
 	}
 	return "", false
@@ -169,7 +169,7 @@ func (d *redisDirectory) forgetRoom(key string, upTo epoch) (room string, change
 // here, and holder falls back to Redis rather than serving a stale entry.
 func (d *redisDirectory) clearPresence() {
 	d.mu.Lock()
-	d.presence = map[string]nodeLease{}
+	d.remoteLeases = map[string]nodeLease{}
 	d.live = false
 	d.clearGen++
 	clear(d.resyncOnline)
@@ -289,7 +289,7 @@ func (d *redisDirectory) applyPresence(view map[string]nodeLease, live bool, sta
 			}
 		}
 	}
-	d.presence = view
+	d.remoteLeases = view
 	if live {
 		d.live = true
 	}

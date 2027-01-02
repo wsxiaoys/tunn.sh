@@ -40,7 +40,7 @@ func (r *Router) providerFor(platform string) (Provider, error) {
 // Push dispatches to the provider configured for ep.Platform. If ep.Platform
 // is empty or has no configured provider, Push returns a non-ErrBadToken error
 // so valid device tokens are never pruned.
-func (r *Router) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error {
+func (r *Router) Push(ctx context.Context, ep Endpoint, env *proto.PushEnvelope) error {
 	prov, err := r.providerFor(ep.Platform)
 	if err != nil {
 		return err
@@ -51,7 +51,7 @@ func (r *Router) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope
 // Dismiss dispatches to the provider configured for ep.Platform. If
 // ep.Platform is empty or has no configured provider, Dismiss returns a
 // non-ErrBadToken error so valid device tokens are never pruned.
-func (r *Router) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error {
+func (r *Router) Dismiss(ctx context.Context, ep Endpoint, d *proto.PushDismiss) error {
 	prov, err := r.providerFor(ep.Platform)
 	if err != nil {
 		return err

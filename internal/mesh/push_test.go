@@ -15,12 +15,12 @@ import (
 
 type recordedPush struct {
 	ep  push.Endpoint
-	env *proto.AlertEnvelope
+	env *proto.PushEnvelope
 }
 
 type recordedDismiss struct {
 	ep      push.Endpoint
-	dismiss *proto.AlertDismiss
+	dismiss *proto.PushDismiss
 }
 
 type fakePushProvider struct {
@@ -37,7 +37,7 @@ func newFakePushProvider() *fakePushProvider {
 	}
 }
 
-func (f *fakePushProvider) Push(_ context.Context, ep push.Endpoint, env *proto.AlertEnvelope) error {
+func (f *fakePushProvider) Push(_ context.Context, ep push.Endpoint, env *proto.PushEnvelope) error {
 	if strings.HasPrefix(ep.Token, "fence-") {
 		f.fenceCh <- struct{}{}
 		return nil
@@ -46,7 +46,7 @@ func (f *fakePushProvider) Push(_ context.Context, ep push.Endpoint, env *proto.
 	return nil
 }
 
-func (f *fakePushProvider) Dismiss(_ context.Context, ep push.Endpoint, d *proto.AlertDismiss) error {
+func (f *fakePushProvider) Dismiss(_ context.Context, ep push.Endpoint, d *proto.PushDismiss) error {
 	f.dismissCh <- recordedDismiss{ep: ep, dismiss: d}
 	return nil
 }
@@ -62,7 +62,8 @@ func fenceAlertPush(t *testing.T, m *Mesh, fn *fakeNode, prov *fakePushProvider)
 	t.Helper()
 	w := m.Watch()
 	if err := fn.ctrl.Send(proto.Msg{
-		Type: proto.TypeAgents,
+		Type: proto.TypePresence,
+		Key:  "agents",
 		Seq:  alertFenceSeq.Add(1),
 		Blob: testBlob("fence-ct", "fence-sig"),
 	}); err != nil {
@@ -179,9 +180,9 @@ func TestAlertFanOut(t *testing.T) {
 
 	// Oversized envelope must be dropped without fanning out.
 	if err := fn.ctrl.Send(proto.Msg{
-		Type: proto.TypeAlert,
-		Alert: &proto.AlertEnvelope{
-			ID: "oversized-id", CT: strings.Repeat("A", proto.MaxAlertEnvelopeBytes+1), Sig: "sig",
+		Type: proto.TypePush,
+		Push: &proto.PushEnvelope{
+			ID: "oversized-id", CT: strings.Repeat("A", proto.MaxPushEnvelopeBytes+1), Sig: "sig",
 			Keys: map[string]string{r.app1.Fingerprint(): "dek-1"},
 		},
 	}); err != nil {
@@ -190,8 +191,8 @@ func TestAlertFanOut(t *testing.T) {
 
 	// Valid alert addressed to app1, app2, androidApp, liveOnly (empty token), and plain (not appUnauth).
 	if err := fn.ctrl.Send(proto.Msg{
-		Type: proto.TypeAlert,
-		Alert: &proto.AlertEnvelope{
+		Type: proto.TypePush,
+		Push: &proto.PushEnvelope{
 			ID: "alert-42", CT: "Y2lwaGVydGV4dA==", Sig: "c2ln",
 			Keys: map[string]string{
 				r.app1.Fingerprint():       "dek-app1",
@@ -261,8 +262,8 @@ func TestAlertNilPushIgnored(t *testing.T) {
 	waitOnline(t, f.m, f.room, 1)
 
 	for _, msg := range []proto.Msg{
-		{Type: proto.TypeAlert, Alert: &proto.AlertEnvelope{ID: "alert-ignored", CT: "ct", Sig: "sig", Keys: map[string]string{"SHA256:app": "dek"}}},
-		{Type: proto.TypeAlertDismiss, Dismiss: &proto.AlertDismiss{ID: "alert-ignored", Sig: "sig"}},
+		{Type: proto.TypePush, Push: &proto.PushEnvelope{ID: "alert-ignored", CT: "ct", Sig: "sig", Keys: map[string]string{"SHA256:app": "dek"}}},
+		{Type: proto.TypePushDismiss, Dismiss: &proto.PushDismiss{ID: "alert-ignored", Sig: "sig"}},
 	} {
 		if err := fn.ctrl.Send(msg); err != nil {
 			t.Fatal(err)
@@ -270,7 +271,7 @@ func TestAlertNilPushIgnored(t *testing.T) {
 	}
 
 	w := f.m.Watch()
-	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 1, Blob: testBlob("ct-after-alert", "sig-after-alert")}); err != nil {
+	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypePresence, Key: "agents", Seq: 1, Blob: testBlob("ct-after-alert", "sig-after-alert")}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -306,12 +307,12 @@ func TestAlertDismissFanOut(t *testing.T) {
 	fn := r.connectGPU(t)
 
 	// Oversized or invalid dismisses must be dropped; valid dismiss reaches authorized devices only.
-	for _, d := range []*proto.AlertDismiss{
-		{ID: "id-bad", Sig: strings.Repeat("A", proto.MaxAlertDismissBytes)},
+	for _, d := range []*proto.PushDismiss{
+		{ID: "id-bad", Sig: strings.Repeat("A", proto.MaxPushDismissBytes)},
 		{ID: "id-nosig", Sig: ""},
 		{ID: "alert-42", Sig: "c2ln"},
 	} {
-		if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAlertDismiss, Dismiss: d}); err != nil {
+		if err := fn.ctrl.Send(proto.Msg{Type: proto.TypePushDismiss, Dismiss: d}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -405,7 +406,7 @@ func TestAlertAndDismissUseBatchPushReaderAndFallback(t *testing.T) {
 		cs.getCalls.Store(0)
 		cs.batchCalls.Store(0)
 
-		env := &proto.AlertEnvelope{
+		env := &proto.PushEnvelope{
 			ID:  "alert-batch-1",
 			CT:  "ct-batch",
 			Sig: "sig-batch",
@@ -415,7 +416,7 @@ func TestAlertAndDismissUseBatchPushReaderAndFallback(t *testing.T) {
 				r.androidApp.Fingerprint(): "dek-3",
 			},
 		}
-		if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAlert, Alert: env}); err != nil {
+		if err := fn.ctrl.Send(proto.Msg{Type: proto.TypePush, Push: env}); err != nil {
 			t.Fatal(err)
 		}
 		for range 2 {
@@ -438,8 +439,8 @@ func TestAlertAndDismissUseBatchPushReaderAndFallback(t *testing.T) {
 		cs.getCalls.Store(0)
 		cs.batchCalls.Store(0)
 		if err := fn.ctrl.Send(proto.Msg{
-			Type:    proto.TypeAlertDismiss,
-			Dismiss: &proto.AlertDismiss{ID: "alert-batch-1", Sig: "sig-dismiss"},
+			Type:    proto.TypePushDismiss,
+			Dismiss: &proto.PushDismiss{ID: "alert-batch-1", Sig: "sig-dismiss"},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -465,12 +466,12 @@ func TestAlertAndDismissUseBatchPushReaderAndFallback(t *testing.T) {
 		cs.batchErr.Store(&boom)
 		cs.getCalls.Store(0)
 		cs.batchCalls.Store(0)
-		if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAlert, Alert: env}); err != nil {
+		if err := fn.ctrl.Send(proto.Msg{Type: proto.TypePush, Push: env}); err != nil {
 			t.Fatal(err)
 		}
 		if err := fn.ctrl.Send(proto.Msg{
-			Type:    proto.TypeAlertDismiss,
-			Dismiss: &proto.AlertDismiss{ID: "alert-batch-1", Sig: "sig-dismiss"},
+			Type:    proto.TypePushDismiss,
+			Dismiss: &proto.PushDismiss{ID: "alert-batch-1", Sig: "sig-dismiss"},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -505,7 +506,7 @@ func TestAlertAndDismissUseBatchPushReaderAndFallback(t *testing.T) {
 		fn := r.connectGPU(t)
 		ss.getCalls.Store(0)
 
-		env := &proto.AlertEnvelope{
+		env := &proto.PushEnvelope{
 			ID:  "alert-serial-1",
 			CT:  "ct-serial",
 			Sig: "sig-serial",
@@ -514,7 +515,7 @@ func TestAlertAndDismissUseBatchPushReaderAndFallback(t *testing.T) {
 				r.androidApp.Fingerprint(): "dek-3",
 			},
 		}
-		if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAlert, Alert: env}); err != nil {
+		if err := fn.ctrl.Send(proto.Msg{Type: proto.TypePush, Push: env}); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -540,8 +541,8 @@ func TestAlertAndDismissUseBatchPushReaderAndFallback(t *testing.T) {
 
 		ss.getCalls.Store(0)
 		if err := fn.ctrl.Send(proto.Msg{
-			Type:    proto.TypeAlertDismiss,
-			Dismiss: &proto.AlertDismiss{ID: "alert-serial-1", Sig: "sig-dismiss"},
+			Type:    proto.TypePushDismiss,
+			Dismiss: &proto.PushDismiss{ID: "alert-serial-1", Sig: "sig-dismiss"},
 		}); err != nil {
 			t.Fatal(err)
 		}

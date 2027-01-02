@@ -323,10 +323,10 @@ func TestWriteInfoAndJSONAgents(t *testing.T) {
 		{Name: "box", Key: "b", Platform: "linux/amd64"},
 		{Name: "gpu", Key: "g", Platform: "linux/amd64"},
 	}
-	blobs := map[string]*proto.AgentsBlob{
-		"g": {CT: "ct-gpu", Sig: "sig-gpu", Keys: map[string]string{adminFP: "dek-for-admin", otherFP: "dek-for-other"}},
-		"b": {CT: "ct-box", Sig: "sig-box", Keys: map[string]string{otherFP: "dek-box-other"}},
-		"m": {CT: "ct-stale", Sig: "sig-stale", Keys: map[string]string{adminFP: "dek-stale"}},
+	blobs := map[string]map[string]*proto.PresenceBlob{
+		"g": {"agents": {CT: "ct-gpu", Sig: "sig-gpu", Keys: map[string]string{adminFP: "dek-for-admin", otherFP: "dek-for-other"}}},
+		"b": {"agents": {CT: "ct-box", Sig: "sig-box", Keys: map[string]string{otherFP: "dek-box-other"}}},
+		"m": {"agents": {CT: "ct-stale", Sig: "sig-stale", Keys: map[string]string{adminFP: "dek-stale"}}},
 	}
 
 	var b bytes.Buffer
@@ -341,15 +341,16 @@ func TestWriteInfoAndJSONAgents(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, byName := decodeInfoByName(t, rawBytes)
-	if byName["gpu"].Blob == nil || byName["gpu"].Blob.CT != "ct-gpu" || byName["gpu"].Blob.Sig != "sig-gpu" ||
-		len(byName["gpu"].Blob.Keys) != 1 || byName["gpu"].Blob.Keys[adminFP] != "dek-for-admin" {
-		t.Fatalf("gpu blob = %+v", byName["gpu"].Blob)
+	gpuBlob := byName["gpu"].Presence["agents"]
+	if gpuBlob == nil || gpuBlob.CT != "ct-gpu" || gpuBlob.Sig != "sig-gpu" ||
+		len(gpuBlob.Keys) != 1 || gpuBlob.Keys[adminFP] != "dek-for-admin" {
+		t.Fatalf("gpu presence[agents] = %+v", gpuBlob)
 	}
-	if byName["box"].Blob != nil || byName["mac"].Blob != nil {
-		t.Errorf("box/mac blobs should be nil: box=%+v mac=%+v", byName["box"].Blob, byName["mac"].Blob)
+	if len(byName["box"].Presence) != 0 || len(byName["mac"].Presence) != 0 {
+		t.Errorf("box/mac presence should be empty: box=%+v mac=%+v", byName["box"].Presence, byName["mac"].Presence)
 	}
 	raw := string(rawBytes)
-	for _, forbidden := range []string{`"agents"`, `"dek-for-other"`, `"ct-box"`, `"ct-stale"`} {
+	for _, forbidden := range []string{`"dek-for-other"`, `"ct-box"`, `"ct-stale"`} {
 		if strings.Contains(raw, forbidden) {
 			t.Errorf("JSON leaked %s: %s", forbidden, raw)
 		}
@@ -413,8 +414,8 @@ func TestCmdInfoWatch(t *testing.T) {
 
 	lines, cancel, done := startInfoWatch(t, s, adminPK)
 	first := nextWatchLine(t, lines, "initial watch line")
-	if len(first.Nodes) != 1 || first.Nodes[0].Blob != nil {
-		t.Fatalf("first watch line = %+v, want 1 online node with nil blob", first)
+	if len(first.Nodes) != 1 || len(first.Nodes[0].Presence) != 0 {
+		t.Fatalf("first watch line = %+v, want 1 online node with empty presence", first)
 	}
 
 	select {
@@ -425,19 +426,21 @@ func TestCmdInfoWatch(t *testing.T) {
 
 	adminFP := store.Device{Key: adminKey}.Fingerprint()
 	if err := ctrl.Send(proto.Msg{
-		Type: proto.TypeAgents,
+		Type: proto.TypePresence,
+		Key:  "agents",
 		Seq:  1,
-		Blob: &proto.AgentsBlob{
+		Blob: &proto.PresenceBlob{
 			CT: "ct-watch-1", Sig: "sig-watch-1",
 			Keys: map[string]string{adminFP: "dek-admin", "SHA256:other": "dek-other"},
 		},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	second := nextWatchLine(t, lines, "second watch line after agent change")
-	if len(second.Nodes) != 1 || second.Nodes[0].Blob == nil ||
-		second.Nodes[0].Blob.CT != "ct-watch-1" ||
-		len(second.Nodes[0].Blob.Keys) != 1 || second.Nodes[0].Blob.Keys[adminFP] != "dek-admin" {
+	second := nextWatchLine(t, lines, "second watch line after presence change")
+	wBlob := second.Nodes[0].Presence["agents"]
+	if len(second.Nodes) != 1 || wBlob == nil ||
+		wBlob.CT != "ct-watch-1" ||
+		len(wBlob.Keys) != 1 || wBlob.Keys[adminFP] != "dek-admin" {
 		t.Fatalf("second watch line = %+v", second)
 	}
 

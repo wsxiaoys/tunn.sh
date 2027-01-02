@@ -61,8 +61,8 @@ type SenderOptions struct {
 
 type sendJob struct {
 	ep      Endpoint
-	env     *proto.AlertEnvelope
-	dismiss *proto.AlertDismiss
+	env     *proto.PushEnvelope
+	dismiss *proto.PushDismiss
 	live    *LiveSummary
 }
 
@@ -199,7 +199,7 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 // Enqueue schedules one alert delivery without blocking. It drops the alert
 // (and returns false) if s is nil or closed, the device token's rate bucket is
 // exhausted, or the bounded queue is full.
-func (s *Sender) Enqueue(ep Endpoint, env *proto.AlertEnvelope) bool {
+func (s *Sender) Enqueue(ep Endpoint, env *proto.PushEnvelope) bool {
 	return s.enqueue("alert", s.allowToken, sendJob{ep: ep, env: env})
 }
 
@@ -207,8 +207,8 @@ func (s *Sender) Enqueue(ep Endpoint, env *proto.AlertEnvelope) bool {
 // blocking. It drops the dismiss (and returns false) if s is nil or closed,
 // d is invalid, the device token's dismiss rate bucket is exhausted, or the
 // bounded queue is full.
-func (s *Sender) EnqueueDismiss(ep Endpoint, d *proto.AlertDismiss) bool {
-	if !proto.AlertDismissWithinCap(d) {
+func (s *Sender) EnqueueDismiss(ep Endpoint, d *proto.PushDismiss) bool {
+	if !proto.PushDismissWithinCap(d) {
 		return false
 	}
 	return s.enqueue("dismiss", s.allowDismissToken, sendJob{ep: ep, dismiss: d})

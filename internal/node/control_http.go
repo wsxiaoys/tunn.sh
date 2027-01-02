@@ -313,7 +313,7 @@ func writeControlJSONError(w http.ResponseWriter, code int, msg string) {
 
 func writeControlMethodNotAllowed(w http.ResponseWriter, allow string) {
 	w.Header().Set("Allow", allow)
-	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	writeControlJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 }
 
 func requireControlUnixSocket(w http.ResponseWriter, r *http.Request, scope string) bool {

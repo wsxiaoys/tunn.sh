@@ -47,15 +47,16 @@ type nodeDirectory interface {
 	// with the fields a peer-relay pick ranks on. Unlike inRoom/elsewhere it
 	// is room-wide, so PickRelays reads one list however the nodes are held.
 	peers(roomID string) []relayPeer
-	// setAgents stores n's sealed agent blob (and optional opt-in counts) under
-	// (epoch, seq) CAS semantics, returning true iff the write committed.
-	setAgents(n *Node, seq uint64, blob *proto.AgentsBlob, counts *proto.AgentCounts) bool
-	// agents batch-reads the sealed agent blobs for keys in one round trip
-	// (MGET on Redis, in-memory map locally).
-	agents(keys []string) map[string]*proto.AgentsBlob
-	// agentCounts batch-reads the opt-in desensitized AgentCounts for keys in
-	// one round trip (MGET on Redis, in-memory map locally).
-	agentCounts(keys []string) map[string]proto.AgentCounts
+	// setPresence stores n's topic-keyed sealed presence blob (and optional
+	// opt-in counters) under (epoch, key, seq) CAS semantics, returning true
+	// iff the write committed.
+	setPresence(n *Node, key string, seq uint64, blob *proto.PresenceBlob, counters *proto.PresenceCounters) bool
+	// presence batch-reads the topic-keyed sealed presence blobs for keys in
+	// one round trip (pipelined HGETALL on Redis, in-memory map locally).
+	presence(keys []string) map[string]map[string]*proto.PresenceBlob
+	// presenceCounters batch-reads the summed opt-in PresenceCounters per node
+	// across all presence topics for keys in one round trip.
+	presenceCounters(keys []string) map[string]map[string]int
 	// lastSeen returns when node key was last seen going offline, if known.
 	lastSeen(key string) (since time.Time, ok bool)
 	// delLastSeen deletes any cached last-seen timestamp for node key (e.g. on revoke).
@@ -75,12 +76,12 @@ type nodeDirectory interface {
 	registration(roomID, key string) (string, bool)
 }
 
-// localAgents is one node's latest sealed agent blob in the in-process directory.
-type localAgents struct {
-	n      *Node
-	seq    uint64
-	blob   *proto.AgentsBlob
-	counts *proto.AgentCounts
+// localPresence is one node topic's latest sealed presence blob in the in-process directory.
+type localPresence struct {
+	n        *Node
+	seq      uint64
+	blob     *proto.PresenceBlob
+	counters *proto.PresenceCounters
 }
 
 // localOfflineCap bounds seenAt and lastNote in a standalone localDirectory
@@ -104,9 +105,9 @@ type localDirectory struct {
 	nodes        map[string]map[string]*Node // room → member key → node
 	regs         map[string]uint64           // member key → registration seq for current node
 	nextReg      uint64
-	agentsMap    map[string]localAgents // member key → latest agent snapshot
-	seenAt       map[string]time.Time   // member key → last clean disconnect time
-	lastNote     map[string]cachedNote  // member key → last-known normalized note + timestamp
+	presenceMap  map[string]map[string]localPresence // member key → topic key → latest presence snapshot
+	seenAt       map[string]time.Time                // member key → last clean disconnect time
+	lastNote     map[string]cachedNote               // member key → last-known normalized note + timestamp
 }
 
 func newLocalDirectory(cacheOffline bool) *localDirectory {
@@ -114,7 +115,7 @@ func newLocalDirectory(cacheOffline bool) *localDirectory {
 		cacheOffline: cacheOffline,
 		nodes:        map[string]map[string]*Node{},
 		regs:         map[string]uint64{},
-		agentsMap:    map[string]localAgents{},
+		presenceMap:  map[string]map[string]localPresence{},
 	}
 	if cacheOffline {
 		d.seenAt = map[string]time.Time{}
@@ -263,7 +264,7 @@ func (d *localDirectory) put(n *Node) *Node {
 		}
 	}
 	if old != nil {
-		delete(d.agentsMap, n.Key)
+		delete(d.presenceMap, n.Key)
 	}
 	return old
 }
@@ -277,8 +278,15 @@ func (d *localDirectory) remove(n *Node) {
 			delete(d.nodes, n.Room)
 		}
 		delete(d.regs, n.Key)
-		if cur, ok := d.agentsMap[n.Key]; ok && cur.n == n {
-			delete(d.agentsMap, n.Key)
+		if topics, ok := d.presenceMap[n.Key]; ok {
+			for tk, cur := range topics {
+				if cur.n == n {
+					delete(topics, tk)
+				}
+			}
+			if len(topics) == 0 {
+				delete(d.presenceMap, n.Key)
+			}
 		}
 		if d.cacheOffline {
 			now := d.now()
@@ -453,21 +461,21 @@ func (d *localDirectory) peers(roomID string) []relayPeer {
 	return out
 }
 
-func cloneAgentsBlob(b *proto.AgentsBlob) *proto.AgentsBlob {
+func clonePresenceBlob(b *proto.PresenceBlob) *proto.PresenceBlob {
 	if b == nil {
 		return nil
 	}
 	keys := make(map[string]string, len(b.Keys))
 	maps.Copy(keys, b.Keys)
-	return &proto.AgentsBlob{
+	return &proto.PresenceBlob{
 		CT:   b.CT,
 		Sig:  b.Sig,
 		Keys: keys,
 	}
 }
 
-func (d *localDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob, counts *proto.AgentCounts) bool {
-	if !agentsBlobWithinCap(blob) || (counts != nil && !counts.Valid()) {
+func (d *localDirectory) setPresence(n *Node, key string, seq uint64, blob *proto.PresenceBlob, counters *proto.PresenceCounters) bool {
+	if !proto.ValidPresenceKey(key) || !proto.PresenceBlobWithinCap(blob) || (counters != nil && !counters.Valid()) {
 		return false
 	}
 	d.mu.Lock()
@@ -475,38 +483,73 @@ func (d *localDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob, 
 	if room := d.nodes[n.Room]; room == nil || room[n.Key] != n {
 		return false
 	}
-	if cur, ok := d.agentsMap[n.Key]; ok && cur.n == n && seq <= cur.seq {
+	topics := d.presenceMap[n.Key]
+	if topics == nil {
+		topics = make(map[string]localPresence)
+		d.presenceMap[n.Key] = topics
+	}
+	if cur, ok := topics[key]; ok {
+		if cur.n == n && seq <= cur.seq {
+			return false
+		}
+	} else if len(topics) >= proto.MaxPresenceKeysPerNode {
 		return false
 	}
-	d.agentsMap[n.Key] = localAgents{n: n, seq: seq, blob: cloneAgentsBlob(blob), counts: counts.Clone()}
+	topics[key] = localPresence{n: n, seq: seq, blob: clonePresenceBlob(blob), counters: counters.Clone()}
 	return true
 }
 
-func (d *localDirectory) agents(keys []string) map[string]*proto.AgentsBlob {
+func (d *localDirectory) presence(keys []string) map[string]map[string]*proto.PresenceBlob {
 	if len(keys) == 0 {
 		return nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	out := make(map[string]*proto.AgentsBlob, len(keys))
+	out := make(map[string]map[string]*proto.PresenceBlob, len(keys))
 	for _, k := range keys {
-		if cur, ok := d.agentsMap[k]; ok && cur.blob != nil {
-			out[k] = cloneAgentsBlob(cur.blob)
+		topics, ok := d.presenceMap[k]
+		if !ok || len(topics) == 0 {
+			continue
+		}
+		byTopic := make(map[string]*proto.PresenceBlob, len(topics))
+		for tk, cur := range topics {
+			if cur.blob != nil {
+				byTopic[tk] = clonePresenceBlob(cur.blob)
+			}
+		}
+		if len(byTopic) > 0 {
+			out[k] = byTopic
 		}
 	}
 	return out
 }
 
-func (d *localDirectory) agentCounts(keys []string) map[string]proto.AgentCounts {
+func (d *localDirectory) presenceCounters(keys []string) map[string]map[string]int {
 	if len(keys) == 0 {
 		return nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	out := make(map[string]proto.AgentCounts, len(keys))
+	out := make(map[string]map[string]int, len(keys))
 	for _, k := range keys {
-		if cur, ok := d.agentsMap[k]; ok && cur.counts != nil && cur.counts.Valid() {
-			out[k] = *cur.counts
+		topics, ok := d.presenceMap[k]
+		if !ok || len(topics) == 0 {
+			continue
+		}
+		var nodeSum map[string]int
+		for _, cur := range topics {
+			if cur.counters == nil || !cur.counters.Valid() {
+				continue
+			}
+			if nodeSum == nil {
+				nodeSum = make(map[string]int, len(*cur.counters))
+			}
+			for ck, cv := range *cur.counters {
+				nodeSum[ck] += int(cv)
+			}
+		}
+		if nodeSum != nil {
+			out[k] = nodeSum
 		}
 	}
 	return out

@@ -884,7 +884,7 @@ func fetchControlTabsForTest(t *testing.T, shell string) (int, []byte, MuxerTabs
 	srv := newInnerServer(hostKey(t), shell)
 	req := httptest.NewRequest(http.MethodGet, "http://daemon/v1/muxer/tabs", nil)
 	rec := httptest.NewRecorder()
-	WithUnixSocketContext(srv.controlHandler()).ServeHTTP(rec, req)
+	testLocalControlHandler(srv).ServeHTTP(rec, req)
 	raw := rec.Body.Bytes()
 	var resp MuxerTabsResponse
 	if rec.Code == http.StatusOK {

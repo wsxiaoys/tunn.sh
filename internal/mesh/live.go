@@ -1,7 +1,5 @@
 package mesh
 
-import "tunn.sh/internal/push"
-
 // LiveObserver receives room-level live-status lifecycle events from Mesh.
 // Implementations (such as *push.LiveCoordinator) own debounce timers,
 // per-subscriber state, and platform-specific push dispatch.
@@ -13,8 +11,8 @@ type LiveObserver interface {
 }
 
 // SetLiveObserver registers obs to receive room-level live-status lifecycle
-// events (agent count updates, node disconnects, room closures, and cross-edge
-// subscriber clears). Passing nil clears the observer.
+// events (presence counter updates, node disconnects, room closures, and
+// cross-edge subscriber clears). Passing nil clears the observer.
 func (m *Mesh) SetLiveObserver(obs LiveObserver) {
 	if m == nil {
 		return
@@ -45,17 +43,18 @@ func (m *Mesh) Close() {
 	}
 }
 
-// RoomAgentCounts aggregates the latest opt-in desensitized AgentCounts across
+// RoomPresenceCounters aggregates the latest opt-in presence counters across
 // all online member nodes of roomID (held locally and on peer edges) into int
-// fields so rooms with 8+ nodes never wrap uint8. reported is true iff at least
-// one online node has reported a non-nil Counts snapshot.
-func (m *Mesh) RoomAgentCounts(roomID string) (counts push.LiveSummary, reported bool) {
+// sums keyed by counter name so rooms with 8+ nodes never wrap uint8.
+// reported is true iff at least one online node has reported a non-nil
+// counters map.
+func (m *Mesh) RoomPresenceCounters(roomID string) (counters map[string]int, reported bool) {
 	if m == nil || roomID == "" {
-		return push.LiveSummary{}, false
+		return nil, false
 	}
 	room, ok, err := m.Store.Room(roomID)
 	if err != nil || !ok {
-		return push.LiveSummary{}, false
+		return nil, false
 	}
 	seenNodes := map[string]bool{}
 	var nodeKeys []string
@@ -78,17 +77,17 @@ func (m *Mesh) RoomAgentCounts(roomID string) (counts push.LiveSummary, reported
 		}
 	}
 	if len(nodeKeys) == 0 {
-		return push.LiveSummary{}, false
+		return nil, false
 	}
-	countsByNode := m.nodes.agentCounts(nodeKeys)
-	if len(countsByNode) == 0 {
-		return push.LiveSummary{}, false
+	byNode := m.nodes.presenceCounters(nodeKeys)
+	if len(byNode) == 0 {
+		return nil, false
 	}
-	for _, c := range countsByNode {
-		counts.Working += int(c.Working)
-		counts.Blocked += int(c.Blocked)
-		counts.Error += int(c.Error)
-		counts.Done += int(c.Done)
+	counters = make(map[string]int)
+	for _, nc := range byNode {
+		for k, v := range nc {
+			counters[k] += v
+		}
 	}
-	return counts, true
+	return counters, true
 }
