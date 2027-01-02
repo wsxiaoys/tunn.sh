@@ -1610,7 +1610,15 @@ class _TerminalPageState extends State<TerminalPage>
                                               widget.deps.onOpenBrowserUrl ==
                                                   null
                                               ? null
-                                              : _handleTerminalUrlTap,
+                                              : (url) {
+                                                  if (!mounted ||
+                                                      !_isTopRoute) {
+                                                    return;
+                                                  }
+                                                  unawaited(
+                                                    _handleTerminalUrlTap(url),
+                                                  );
+                                                },
                                           onTapFilePath: (target) => unawaited(
                                             _handleTerminalFilePathTap(
                                               activeSession,

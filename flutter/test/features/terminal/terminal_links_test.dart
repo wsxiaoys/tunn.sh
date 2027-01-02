@@ -1272,6 +1272,276 @@ Future<TerminalUrlAction?> showSheetAndTap(
         );
       },
     );
+
+    testWidgets(
+      'handleTerminalUrlTap ignores concurrent duplicate calls until dismissed',
+      (tester) async {
+        final opened = <String>[];
+        late BuildContext hostContext;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) {
+                  hostContext = context;
+                  return const SizedBox.expand();
+                },
+              ),
+            ),
+          ),
+        );
+
+        unawaited(
+          handleTerminalUrlTap(
+            context: hostContext,
+            rawUrl: 'https://example.com/first',
+            nodeName: 'box',
+            onOpenBrowserUrl: (url, {bool initialCommentMode = false}) =>
+                opened.add(url),
+          ),
+        );
+        unawaited(
+          handleTerminalUrlTap(
+            context: hostContext,
+            rawUrl: 'https://example.com/second',
+            nodeName: 'box',
+            onOpenBrowserUrl: (url, {bool initialCommentMode = false}) =>
+                opened.add(url),
+          ),
+        );
+        await pumpTransition(tester);
+
+        expect(find.byType(TerminalUrlSheet), findsOneWidget);
+        expect(find.text('https://example.com/first'), findsOneWidget);
+        expect(find.text('https://example.com/second'), findsNothing);
+
+        Navigator.of(hostContext).pop();
+        await pumpTransition(tester);
+        expect(find.byType(TerminalUrlSheet), findsNothing);
+
+        // After dismissal, subsequent taps work normally.
+        unawaited(
+          handleTerminalUrlTap(
+            context: hostContext,
+            rawUrl: 'https://example.com/third',
+            nodeName: 'box',
+            onOpenBrowserUrl: (url, {bool initialCommentMode = false}) =>
+                opened.add(url),
+          ),
+        );
+        await pumpTransition(tester);
+
+        expect(find.byType(TerminalUrlSheet), findsOneWidget);
+        expect(find.text('https://example.com/third'), findsOneWidget);
+        await tester.tap(find.text('Open'));
+        await pumpTransition(tester);
+
+        expect(opened, ['https://example.com/third']);
+        expect(find.byType(TerminalUrlSheet), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'handleTerminalUrlTap still opens and deduplicates when called from a background route context',
+      (tester) async {
+        final opened = <String>[];
+        late BuildContext hostContext;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) {
+                  hostContext = context;
+                  return const SizedBox.expand();
+                },
+              ),
+            ),
+          ),
+        );
+
+        // Push a viewer route above hostContext (mirroring TerminalFileViewer
+        // calling TerminalPage._handleTerminalUrlTap).
+        unawaited(
+          Navigator.of(hostContext).push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => const Scaffold(body: Text('Viewer route')),
+            ),
+          ),
+        );
+        await pumpTransition(tester);
+        expect(find.text('Viewer route'), findsOneWidget);
+
+        unawaited(
+          handleTerminalUrlTap(
+            context: hostContext,
+            rawUrl: 'https://example.com/from-viewer',
+            nodeName: 'box',
+            onOpenBrowserUrl: (url, {bool initialCommentMode = false}) =>
+                opened.add(url),
+          ),
+        );
+        unawaited(
+          handleTerminalUrlTap(
+            context: hostContext,
+            rawUrl: 'https://example.com/from-viewer-dup',
+            nodeName: 'box',
+            onOpenBrowserUrl: (url, {bool initialCommentMode = false}) =>
+                opened.add(url),
+          ),
+        );
+        await pumpTransition(tester);
+
+        expect(
+          find.byType(TerminalUrlSheet, skipOffstage: false),
+          findsOneWidget,
+        );
+        expect(find.text('https://example.com/from-viewer'), findsOneWidget);
+
+        await tester.tap(find.text('Open'));
+        await pumpTransition(tester);
+        expect(opened, ['https://example.com/from-viewer']);
+        expect(
+          find.byType(TerminalUrlSheet, skipOffstage: false),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'TUI URL tap ignores duplicate onTapUrl while TerminalUrlSheet is already open',
+      (tester) async {
+        final opened = <String>[];
+        final wire = ControllableAuxSession(
+          sftpSession: FakeSftpSession(home: '/home/dev'),
+          state: const TermState(
+            cwd: '/home/dev',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: '1', title: 'shell', cwd: '/home/dev', active: true),
+            ],
+          ),
+          refuseTabActions: true,
+        );
+        final (:workspace, :controller, themeController: _) =
+            await pumpTerminalPage(
+              tester,
+              session: wire,
+              deps: TerminalPageDeps(
+                onOpenBrowserUrl: (url, {bool initialCommentMode = false}) =>
+                    opened.add(url),
+              ),
+            );
+        controller.writeTerminal(
+          'https://github.com/example/project/pull/1950\r\n',
+        );
+        await tester.pump();
+
+        final viewFinder = find.byType(VtTerminalView);
+        final viewState = tester.state<VtTerminalViewState>(viewFinder);
+        final cellSize = viewState.cellSize;
+        final viewBox = tester.renderObject<RenderBox>(viewFinder);
+        final padding =
+            tester.widget<VtTerminalView>(viewFinder).padding ?? EdgeInsets.zero;
+
+        final pos = viewBox.localToGlobal(
+          Offset(
+            padding.left + 2 * cellSize.width + cellSize.width / 2,
+            padding.top + cellSize.height / 2,
+          ),
+        );
+
+        // Tap 1 through the real VtTerminalView -> TerminalSurface -> TerminalPage path.
+        await tester.tapAt(pos);
+        await tester.pump(const Duration(milliseconds: 350));
+        await pumpTransition(tester);
+
+        expect(
+          find.byType(TerminalUrlSheet, skipOffstage: false),
+          findsOneWidget,
+        );
+        expect(
+          find.text('https://github.com/example/project/pull/1950'),
+          findsOneWidget,
+        );
+
+        // A delayed duplicate onTapUrl callback must not stack a second sheet.
+        final surface = tester.widget<TerminalSurface>(
+          find.byType(TerminalSurface),
+        );
+        surface.onTapUrl?.call('https://github.com/example/project/pull/1950');
+        await pumpTransition(tester);
+
+        expect(
+          find.byType(TerminalUrlSheet, skipOffstage: false),
+          findsOneWidget,
+        );
+
+        // Dismissing the single sheet must not reveal a second sheet underneath.
+        Navigator.of(tester.element(find.byType(TerminalUrlSheet))).pop();
+        await pumpTransition(tester);
+        expect(
+          find.byType(TerminalUrlSheet, skipOffstage: false),
+          findsNothing,
+        );
+        expect(opened, isEmpty);
+        expect(workspace.activeSession, isNotNull);
+      },
+    );
+
+    testWidgets(
+      'TUI URL tap is ignored while another modal sheet is already above TerminalPage',
+      (tester) async {
+        final wire = ControllableAuxSession(
+          sftpSession: FakeSftpSession(home: '/home/dev'),
+          state: const TermState(
+            cwd: '/home/dev',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: '1', title: 'shell', cwd: '/home/dev', active: true),
+            ],
+          ),
+          refuseTabActions: true,
+        );
+        final (:workspace, :controller, themeController: _) =
+            await pumpTerminalPage(
+              tester,
+              session: wire,
+              deps: TerminalPageDeps(
+                onOpenBrowserUrl: (url, {bool initialCommentMode = false}) {},
+              ),
+            );
+        controller.writeTerminal(
+          'https://github.com/example/project/pull/1950\r\n',
+        );
+        await tester.pump();
+
+        // Open a non-URL modal sheet above TerminalPage.
+        final pageContext = tester.element(find.byType(TerminalPage));
+        unawaited(
+          showModalBottomSheet<void>(
+            context: pageContext,
+            builder: (_) => const SizedBox(
+              height: 120,
+              child: Center(child: Text('Other sheet')),
+            ),
+          ),
+        );
+        await pumpTransition(tester);
+        expect(find.text('Other sheet'), findsOneWidget);
+
+        // Simulate a delayed TerminalSurface onTapUrl callback arriving while
+        // TerminalPage is no longer the top route.
+        final surface = tester.widget<TerminalSurface>(
+          find.byType(TerminalSurface),
+        );
+        surface.onTapUrl?.call('https://github.com/example/project/pull/1950');
+        await pumpTransition(tester);
+
+        expect(find.byType(TerminalUrlSheet), findsNothing);
+        expect(find.text('Other sheet'), findsOneWidget);
+        expect(workspace.activeSession, isNotNull);
+      },
+    );
   });
   });
 

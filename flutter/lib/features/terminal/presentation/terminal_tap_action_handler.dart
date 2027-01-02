@@ -74,6 +74,12 @@ String bestEffortInitialTerminalPath(
   return trimmed;
 }
 
+/// Tracks `NavigatorState`s that currently have a [TerminalUrlSheet] open so
+/// duplicate or delayed tap callbacks cannot stack two link sheets.
+final Expando<bool> _activeUrlSheetNavigators = Expando<bool>(
+  'activeTerminalUrlSheet',
+);
+
 /// Handles a tap on an `http://` / `https://` link in the terminal — a URL
 /// printed as text, or an OSC 8 hyperlink whose label is just `#376`.
 ///
@@ -91,23 +97,33 @@ Future<void> handleTerminalUrlTap({
   required String nodeName,
   required TerminalOpenBrowserUrl? onOpenBrowserUrl,
 }) async {
-  if (onOpenBrowserUrl == null) {
+  if (onOpenBrowserUrl == null || !context.mounted) {
+    return;
+  }
+  final navigator = Navigator.maybeOf(context);
+  if (navigator == null || _activeUrlSheetNavigators[navigator] == true) {
     return;
   }
   final inAppOnly = isLoopbackUrl(rawUrl);
   final resolvedUrl = inAppOnly
       ? rewriteLoopbackForNode(rawUrl, nodeName)
       : rawUrl;
-  final action = await showModalBottomSheet<TerminalUrlAction>(
-    context: context,
-    showDragHandle: true,
-    builder: (context) => TerminalUrlSheet(
-      url: resolvedUrl,
-      rewrittenFrom: resolvedUrl == rawUrl ? null : rawUrl,
-      external: !inAppOnly,
-      canOpenInApp: true,
-    ),
-  );
+  _activeUrlSheetNavigators[navigator] = true;
+  final TerminalUrlAction? action;
+  try {
+    action = await showModalBottomSheet<TerminalUrlAction>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => TerminalUrlSheet(
+        url: resolvedUrl,
+        rewrittenFrom: resolvedUrl == rawUrl ? null : rawUrl,
+        external: !inAppOnly,
+        canOpenInApp: true,
+      ),
+    );
+  } finally {
+    _activeUrlSheetNavigators[navigator] = null;
+  }
   if (!context.mounted || action == null) {
     return;
   }
