@@ -27,7 +27,7 @@ type session struct {
 	srv *innerServer
 	sc  *ssh.ServerConn // owning connection, for forwarding the caller's agent back
 	ch  ssh.Channel
-	cs  *connState // owning connection's state (active shell for cwd); may be nil
+	cs  *connState // owning connection's state (HTTP forwarding identity, SFTP disconnect watch); may be nil
 
 	mu      sync.Mutex
 	env     []string
@@ -102,10 +102,10 @@ type session struct {
 	agentSock string
 	agentOnce sync.Once
 
-	// ptmxMu coordinates the pty's lifetime for state queries: a query holds
-	// the read lock across termState (which reads the pty's foreground pgid),
-	// and runPty holds the write lock while it clears and closes ptmx. Kept
-	// apart from mu, which must not be held across the stateTimeout call.
+	// ptmxMu coordinates the pty's lifetime across concurrent readers (resize,
+	// tabAction, live PTY size overlay) and runPty's cleanup, which holds the
+	// write lock while it clears and closes ptmx. Kept apart from mu, which must
+	// not be held across muxer queries or pty ioctls.
 	ptmxMu sync.RWMutex
 
 	// selectedUnit is the unit a client picked for a muxer whose CLI cannot
@@ -277,10 +277,16 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 	// The caller closed the channel: hang up whatever is still running and
 	// shut down any per-session FIFO control worker.
 	s.hangup()
-	s.stopCtrlWorker()
 	s.mu.Lock()
 	isSubsystem := s.kind == "subsystem"
 	s.mu.Unlock()
+	if !isSubsystem {
+		// Cancel sessionCtx before stopping the FIFO control worker even if
+		// s.done already closed (causing hangup to return early), so any
+		// in-flight focus/blur/select RPC aborts promptly on teardown.
+		s.cancelSession()
+	}
+	s.stopCtrlWorker()
 	if isSubsystem {
 		// Subsystem sessions (sftp) run in-process: close the channel so
 		// Serve sees EOF and wait for the goroutine to finish before
@@ -448,6 +454,7 @@ func (s *session) boundedCtx(d time.Duration) (context.Context, context.CancelFu
 
 func (s *session) cancelSession() {
 	s.mu.Lock()
+	s.hangingUp = true
 	cancel := s.cancel
 	s.mu.Unlock()
 	if cancel != nil {

@@ -354,6 +354,45 @@ func TestPerPTYChannelRequestsFIFOAndSizeGenOrdering(t *testing.T) {
 		close(reqs)
 		<-served
 	})
+
+	t.Run("teardown_cancels_inflight_ctrl_rpc_when_done_closed", func(t *testing.T) {
+		t.Parallel()
+		focusEntered := make(chan struct{})
+		base := newFakeProtoStream("unit-1")
+		st := &slowFocusReleaseStream{
+			fakeProtoStream: base,
+			onFocus: func(ctx context.Context) error {
+				close(focusEntered)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+
+		doneCh := make(chan struct{})
+		close(doneCh) // simulate shell/proto already exited before channel close
+		sess := &session{
+			srv:   newInnerServer(hostKey(t), ""),
+			ch:    newFakeSSHChannel(),
+			pty:   &ptyRequest{Cols: 80, Rows: 24},
+			proto: st,
+			done:  doneCh,
+		}
+		reqs := make(chan *ssh.Request, 4)
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			sess.serve(reqs)
+		}()
+
+		reqs <- &ssh.Request{Type: "focus@tunn.sh"}
+		<-focusEntered
+		close(reqs)
+		select {
+		case <-served:
+		case <-time.After(1 * time.Second):
+			t.Fatal("serve(reqs) waited on ctrlFocusTimeout instead of cancelling sessionCtx before stopCtrlWorker")
+		}
+	})
 }
 
 func TestPerPTYSelectChannelRequestOverSSH(t *testing.T) {
@@ -436,6 +475,39 @@ func TestPerPTYSelectChannelRequestOverSSH(t *testing.T) {
 		}
 		return false
 	})
+
+	// focus@tunn.sh, blur@tunn.sh, and release-size@tunn.sh with wantReply=true
+	// must reply (true, nil) rather than hanging (RFC 4254 §5.4).
+	for _, reqType := range []string{"focus@tunn.sh", "blur@tunn.sh", "release-size@tunn.sh"} {
+		type replyRes struct {
+			ok  bool
+			err error
+		}
+		done := make(chan replyRes, 1)
+		go func() {
+			ok, err := sess.SendRequest(reqType, true, nil)
+			done <- replyRes{ok: ok, err: err}
+		}()
+		select {
+		case res := <-done:
+			if res.err != nil || !res.ok {
+				t.Fatalf("%s (wantReply=true) = (%v, %v), want (true, nil)", reqType, res.ok, res.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s (wantReply=true) hung waiting for SSH channel reply", reqType)
+		}
+	}
+	for _, s := range srv.snapshotPTYSessions() {
+		s.mu.Lock()
+		focused, keepSize := s.focused, s.keepSize
+		s.mu.Unlock()
+		if focused {
+			t.Fatal("session still focused after blur@tunn.sh")
+		}
+		if !keepSize {
+			t.Fatal("session keepSize = false after release-size@tunn.sh")
+		}
+	}
 }
 
 func TestControlMuxerCreateTabAndValidation(t *testing.T) {
