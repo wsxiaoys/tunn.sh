@@ -38,7 +38,7 @@ NodeDaemonHttpClient _singleStateClient({
       final port = ports[dartPort]!;
       scheduleMicrotask(() {
         final path = req['path']! as String;
-        final body = path == '/v1/muxer/tabs'
+        final body = path == '/ext/app/v1/muxer/tabs'
             ? {
                 'muxer': 'herdr',
                 'home': '/home/dev',
@@ -46,7 +46,11 @@ NodeDaemonHttpClient _singleStateClient({
                   {'id': 't1', 'title': 'shell', 'cwd': cwd, 'active': true},
                 ],
               }
-            : <String, Object?>{};
+            : <String, Object?>{
+                'extensions': {
+                  'app': {'transport': 'yamux'},
+                },
+              };
         port.sendPort.send(
           jsonEncode({
             'status': 200,
@@ -424,7 +428,7 @@ void main() {
           final port = ports[dartPort]!;
           final path = req['path']! as String;
           scheduleMicrotask(() {
-            if (path == '/v1/muxer/tabs' && req['method'] == 'GET') {
+            if (path == '/ext/app/v1/muxer/tabs' && req['method'] == 'GET') {
               if (failCount > 0) {
                 failCount -= 1;
                 port.sendPort.send(
@@ -458,11 +462,20 @@ void main() {
               port.sendPort.send(
                 jsonEncode({
                   'status': 200,
-                  'body_b64': base64Encode(utf8.encode('{}')),
+                  'body_b64': base64Encode(
+                    utf8.encode(
+                      jsonEncode({
+                        'extensions': {
+                          'app': {'transport': 'yamux'},
+                        },
+                      }),
+                    ),
+                  ),
                   'content_type': 'application/json',
                 }),
               );
-            } else if (path == '/v1/muxer/tabs' && req['method'] == 'POST') {
+            } else if (path == '/ext/app/v1/muxer/tabs' &&
+                req['method'] == 'POST') {
               port.sendPort.send(
                 jsonEncode({
                   'status': 404,

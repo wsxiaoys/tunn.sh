@@ -104,15 +104,20 @@ class NodeDaemonHttpClient {
   int? _lastCols;
   int? _lastRows;
   NodeStats? _lastStats;
+  bool? _appExtAvailable;
 
   int _consecutive502 = 0;
   bool _degraded = false;
   int _failureAttempts = 0;
 
   /// The client-local active tab ID tracked across `initialTab`,
-  /// `select@tunn.sh`, `POST /v1/muxer/tabs`, `DELETE /v1/muxer/tabs/{id}`,
-  /// and `GET /v1/muxer/tabs`.
+  /// `select@tunn.sh`, `POST /ext/app/v1/muxer/tabs`,
+  /// `DELETE /ext/app/v1/muxer/tabs/{id}`, and `GET /ext/app/v1/muxer/tabs`.
   String? get activeTabId => _activeTabId;
+
+  /// Whether `GET /v1/status` last reported the `app` extension as available
+  /// (`null` before the first status probe).
+  bool? get isAppExtensionAvailable => _appExtAvailable;
 
   bool get isClosed => _closed;
 
@@ -260,61 +265,181 @@ class NodeDaemonHttpClient {
     }
   }
 
-  /// Fetches live muxer tabs (`GET /v1/muxer/tabs`) and node stats
-  /// (`GET /v1/status`) concurrently, returning a synthesized [TermState] or
-  /// null on non-recoverable failure.
+  /// Fetches host stats and registered extensions from `GET /v1/status`, then
+  /// queries `GET /ext/app/v1/muxer/tabs` when `extensions.app` is registered.
+  ///
+  /// When `extensions.app` is absent (or `/ext/app/v1/muxer/tabs` returns
+  /// `503 ext_unavailable`), degrades cleanly to bare-shell mode (retaining
+  /// host stats and `chatPort`) without emitting `ctrl_error` / `ctrl_degraded`.
   Future<TermState?> fetchState() async {
     if (_closed) {
       _emit('ctrl_error', {'op': 'state', 'error': 'client closed'});
       return null;
     }
     final sw = Stopwatch()..start();
-    final statsFuture = _fetchStatsBestEffort();
     try {
-      final tabsResp = await _unixHttp(method: 'GET', path: '/v1/muxer/tabs');
-      final stats = await statsFuture;
+      final statusResp = await _unixHttp(method: 'GET', path: '/v1/status');
+      if (statusResp.status != 200) {
+        sw.stop();
+        final err =
+            _extractHttpError(statusResp) ?? 'HTTP ${statusResp.status}';
+        _emit('ctrl_req', {
+          'op': 'state',
+          'ok': false,
+          'ms': sw.elapsedMilliseconds,
+          'error': err,
+        });
+        _emit('ctrl_error', {'op': 'state', 'error': err});
+        return null;
+      }
+
+      final parsedStatus = _parseStatusResponse(statusResp);
+      if (parsedStatus == null) {
+        sw.stop();
+        _emit('ctrl_req', {
+          'op': 'state',
+          'ok': false,
+          'ms': sw.elapsedMilliseconds,
+          'error': 'invalid status payload',
+        });
+        _emit('ctrl_error', {'op': 'state', 'error': 'invalid status payload'});
+        return null;
+      }
+
+      final stats = parsedStatus.stats ?? _lastStats;
+      if (parsedStatus.stats != null) {
+        _lastStats = parsedStatus.stats;
+      }
+      final chatPort = parsedStatus.chatPort;
+      _lastChatPort = chatPort;
+
+      if (!parsedStatus.hasAppExtension) {
+        _appExtAvailable = false;
+        sw.stop();
+        return _applyBareShellState(
+          stats: stats,
+          chatPort: chatPort,
+          elapsedMs: sw.elapsedMilliseconds,
+          emitTelemetry: true,
+        );
+      }
+
+      _appExtAvailable = true;
+      final tabsResp = await _unixHttp(
+        method: 'GET',
+        path: '/ext/app/v1/muxer/tabs',
+      );
       sw.stop();
       return _handleTabsResponse(
         tabsResp,
         stats: stats,
+        chatPort: chatPort,
         elapsedMs: sw.elapsedMilliseconds,
         emitTelemetry: true,
       );
     } on Object catch (error) {
-      await statsFuture;
       sw.stop();
       _recordTransportFailure('state', error);
       return null;
     }
   }
 
-  Future<NodeStats?> _fetchStatsBestEffort() async {
+  ({NodeStats? stats, bool hasAppExtension, int chatPort})?
+  _parseStatusResponse(TunnSshUnixHttpResponse resp) {
+    if (resp.body.isEmpty) {
+      return (stats: null, hasAppExtension: false, chatPort: 0);
+    }
+    final Object? decoded;
     try {
-      final resp = await _unixHttp(method: 'GET', path: '/v1/status');
-      if (resp.status != 200 || resp.body.isEmpty) {
-        return _lastStats;
-      }
-      final decoded = jsonDecode(resp.bodyText);
-      if (decoded is Map<String, Object?>) {
-        final rawStats = decoded['stats'];
-        if (rawStats is Map) {
-          final parsed = NodeStats.fromJson(rawStats.cast<String, Object?>());
-          _lastStats = parsed;
-          return parsed;
+      decoded = jsonDecode(resp.bodyText);
+    } on FormatException {
+      return null;
+    }
+    if (decoded is! Map) {
+      return null;
+    }
+
+    NodeStats? stats;
+    final rawStats = decoded['stats'];
+    if (rawStats is Map) {
+      stats = NodeStats.fromJson(rawStats.cast<String, Object?>());
+    }
+
+    var hasAppExtension = false;
+    var chatPort = 0;
+    final rawExtensions = decoded['extensions'];
+    if (rawExtensions is Map) {
+      final rawApp = rawExtensions['app'];
+      if (rawApp is Map) {
+        final transport = rawApp['transport'];
+        if (transport == null || transport == 'yamux') {
+          hasAppExtension = true;
         }
       }
-    } on Object {
-      // Best-effort: retain previous stats when /v1/status fails.
+      final rawChat = rawExtensions['chat'];
+      if (rawChat is Map) {
+        final rawMeta = rawChat['meta'];
+        if (rawMeta is Map) {
+          final rawPort = rawMeta['port'];
+          if (rawPort is int && rawPort > 0 && rawPort <= 65535) {
+            chatPort = rawPort;
+          }
+        }
+      }
     }
-    return _lastStats;
+    return (stats: stats, hasAppExtension: hasAppExtension, chatPort: chatPort);
+  }
+
+  TermState _applyBareShellState({
+    required NodeStats? stats,
+    required int chatPort,
+    required int elapsedMs,
+    required bool emitTelemetry,
+  }) {
+    _consecutive502 = 0;
+    _hasTabsSnapshot = true;
+    _activeTabId = null;
+    _lastMuxer = '';
+    _lastCwd = '';
+    _lastTabs = const [];
+    _lastTabAbsoluteCwds = const {};
+    _lastTabDims = const {};
+    _lastHarnesses = const [];
+    _lastChatPort = chatPort;
+    _lastCols = null;
+    _lastRows = null;
+    if (stats != null) {
+      _lastStats = stats;
+    }
+    _recordRecoveredIfNeeded();
+    if (emitTelemetry) {
+      _emit('ctrl_req', {
+        'op': 'state',
+        'ok': true,
+        'ms': elapsedMs,
+        'error': null,
+      });
+    }
+    return _buildCachedTermState(stats: stats ?? _lastStats);
   }
 
   TermState? _handleTabsResponse(
     TunnSshUnixHttpResponse resp, {
     required NodeStats? stats,
+    required int chatPort,
     required int elapsedMs,
     required bool emitTelemetry,
   }) {
+    if (_isExtUnavailable(resp)) {
+      _appExtAvailable = false;
+      return _applyBareShellState(
+        stats: stats,
+        chatPort: chatPort,
+        elapsedMs: elapsedMs,
+        emitTelemetry: emitTelemetry,
+      );
+    }
+
     if (resp.status == 502) {
       if (_hasTabsSnapshot && _consecutive502 < maxTransient502) {
         _consecutive502 += 1;
@@ -370,6 +495,7 @@ class NodeDaemonHttpClient {
     final state = _applyTabsPayload(
       decoded.cast<Object?, Object?>(),
       stats: stats ?? _lastStats,
+      chatPort: chatPort,
     );
     if (emitTelemetry) {
       _emit('ctrl_req', {
@@ -385,6 +511,7 @@ class NodeDaemonHttpClient {
   TermState _applyTabsPayload(
     Map<Object?, Object?> json, {
     required NodeStats? stats,
+    required int chatPort,
   }) {
     final rawMuxer = json['muxer'];
     final muxer = rawMuxer is String ? rawMuxer.trim() : '';
@@ -396,11 +523,6 @@ class NodeDaemonHttpClient {
             rawHarnesses.map(TermHarness.fromJson).nonNulls,
           )
         : const <TermHarness>[];
-    final rawChatPort = json['chat_port'];
-    final chatPort =
-        rawChatPort is int && rawChatPort > 0 && rawChatPort <= 65535
-        ? rawChatPort
-        : 0;
 
     final rawTabs = json['tabs'];
     final parsedEntries =
@@ -509,18 +631,19 @@ class NodeDaemonHttpClient {
   );
 
   Future<TermState?> _reconcileTabsAfterMutation() async {
-    final resp = await _unixHttp(method: 'GET', path: '/v1/muxer/tabs');
+    final resp = await _unixHttp(method: 'GET', path: '/ext/app/v1/muxer/tabs');
     return _handleTabsResponse(
       resp,
       stats: _lastStats,
+      chatPort: _lastChatPort,
       elapsedMs: 0,
       emitTelemetry: false,
     );
   }
 
   /// Dispatches one tab action (`select`, `newTab`, `close`) over per-PTY SSH
-  /// requests and `/v1/muxer/tabs` HTTP endpoints, returning the reconciled
-  /// [TermState] or null on refusal / failure.
+  /// requests and `/ext/app/v1/muxer/tabs` HTTP endpoints, returning the
+  /// reconciled [TermState] or null on refusal / failure.
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
@@ -628,13 +751,27 @@ class NodeDaemonHttpClient {
       if (harness != null && harness.isNotEmpty) 'harness': harness,
       if (prompt != null && prompt.trim().isNotEmpty) 'prompt': prompt.trim(),
     };
+    if (_appExtAvailable == false) {
+      return null;
+    }
     try {
       final resp = await _unixHttp(
         method: 'POST',
-        path: '/v1/muxer/tabs',
+        path: '/ext/app/v1/muxer/tabs',
         body: jsonEncode(payload),
         contentType: 'application/json',
       );
+      if (_isExtUnavailable(resp)) {
+        _appExtAvailable = false;
+        sw.stop();
+        _applyBareShellState(
+          stats: _lastStats,
+          chatPort: _lastChatPort,
+          elapsedMs: sw.elapsedMilliseconds,
+          emitTelemetry: false,
+        );
+        return null;
+      }
       if (resp.status != 200) {
         sw.stop();
         final err = _extractHttpError(resp) ?? 'HTTP ${resp.status}';
@@ -689,11 +826,25 @@ class NodeDaemonHttpClient {
     final sw = Stopwatch()..start();
     final wasLastKnownTab =
         _lastTabs.length == 1 && _lastTabs.first.id == targetId;
+    if (_appExtAvailable == false) {
+      return null;
+    }
     try {
       final resp = await _unixHttp(
         method: 'DELETE',
-        path: '/v1/muxer/tabs/${Uri.encodeComponent(targetId)}',
+        path: '/ext/app/v1/muxer/tabs/${Uri.encodeComponent(targetId)}',
       );
+      if (_isExtUnavailable(resp)) {
+        _appExtAvailable = false;
+        sw.stop();
+        _applyBareShellState(
+          stats: _lastStats,
+          chatPort: _lastChatPort,
+          elapsedMs: sw.elapsedMilliseconds,
+          emitTelemetry: false,
+        );
+        return null;
+      }
       if (resp.status != 200) {
         sw.stop();
         final err = _extractHttpError(resp) ?? 'HTTP ${resp.status}';
@@ -799,16 +950,21 @@ class NodeDaemonHttpClient {
     }
   }
 
-  /// Fetches `GET /v1/git/status?cwd=...`. Returns null on transport/HTTP error.
+  /// Fetches `GET /ext/app/v1/git/status?cwd=...`. Returns null when `app` is
+  /// unavailable or on transport/HTTP error.
   Future<NodeGitStatus?> fetchGitStatus(String cwd) async {
-    if (_closed || cwd.isEmpty) {
+    if (_closed || _appExtAvailable == false || cwd.isEmpty) {
       return null;
     }
     try {
       final resp = await _unixHttp(
         method: 'GET',
-        path: '/v1/git/status?cwd=${Uri.encodeQueryComponent(cwd)}',
+        path: '/ext/app/v1/git/status?cwd=${Uri.encodeQueryComponent(cwd)}',
       );
+      if (_isExtUnavailable(resp)) {
+        _appExtAvailable = false;
+        return null;
+      }
       if (resp.status != 200 || resp.body.isEmpty) {
         return null;
       }
@@ -818,13 +974,13 @@ class NodeDaemonHttpClient {
     }
   }
 
-  /// Fetches `GET /v1/git/diff?repo=...&path=...&staged=0|1`.
+  /// Fetches `GET /ext/app/v1/git/diff?repo=...&path=...&staged=0|1`.
   Future<NodeGitDiff?> fetchGitDiff(
     String repo,
     String path, {
     bool staged = false,
   }) async {
-    if (_closed || repo.isEmpty || path.isEmpty) {
+    if (_closed || _appExtAvailable == false || repo.isEmpty || path.isEmpty) {
       return null;
     }
     try {
@@ -832,7 +988,14 @@ class NodeDaemonHttpClient {
           'repo=${Uri.encodeQueryComponent(repo)}'
           '&path=${Uri.encodeQueryComponent(path)}'
           '&staged=${staged ? '1' : '0'}';
-      final resp = await _unixHttp(method: 'GET', path: '/v1/git/diff?$query');
+      final resp = await _unixHttp(
+        method: 'GET',
+        path: '/ext/app/v1/git/diff?$query',
+      );
+      if (_isExtUnavailable(resp)) {
+        _appExtAvailable = false;
+        return null;
+      }
       if (resp.status != 200 || resp.body.isEmpty) {
         return null;
       }
@@ -842,22 +1005,38 @@ class NodeDaemonHttpClient {
     }
   }
 
-  /// Fetches `GET /v1/git/docs?cwd=...`.
+  /// Fetches `GET /ext/app/v1/git/docs?cwd=...`.
   Future<NodeGitDocs?> fetchGitDocs(String cwd) async {
-    if (_closed || cwd.isEmpty) {
+    if (_closed || _appExtAvailable == false || cwd.isEmpty) {
       return null;
     }
     try {
       final resp = await _unixHttp(
         method: 'GET',
-        path: '/v1/git/docs?cwd=${Uri.encodeQueryComponent(cwd)}',
+        path: '/ext/app/v1/git/docs?cwd=${Uri.encodeQueryComponent(cwd)}',
       );
+      if (_isExtUnavailable(resp)) {
+        _appExtAvailable = false;
+        return null;
+      }
       if (resp.status != 200 || resp.body.isEmpty) {
         return null;
       }
       return NodeGitDocs.fromJson(jsonDecode(resp.bodyText));
     } on Object {
       return null;
+    }
+  }
+
+  static bool _isExtUnavailable(TunnSshUnixHttpResponse resp) {
+    if (resp.status != 503 || resp.body.isEmpty) {
+      return false;
+    }
+    try {
+      final decoded = jsonDecode(resp.bodyText);
+      return decoded is Map && decoded['code'] == 'ext_unavailable';
+    } on FormatException {
+      return false;
     }
   }
 

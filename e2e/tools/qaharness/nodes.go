@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -18,6 +20,7 @@ import (
 	"tunn.sh/internal/server"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
+	"tunn.sh/pkg/ext"
 )
 
 // localSTUN is a minimal in-process RFC 5389 Binding responder on 127.0.0.1:0
@@ -174,48 +177,56 @@ func (r *relayServer) Restart(roomID, nodeName string, waitTimeout time.Duration
 // primary node or lazily spawn auxiliary nodes (WAN srflx node, peer-relay
 // helper node) over the FaultCtrlURL HTTP API.
 type managedNode struct {
-	mu           sync.Mutex
-	name         string
-	tunnBin      string
-	relayAddr    string
-	shellCmd     string
-	peerRelay    bool
-	stunAddr     string
-	directPrefix string // "" or "srflx:"
-	udpProxy     *UDPFaultProxy
-	relay        *relayServer
-	roomID       string
-	scratchDir   string
-	logPath      string
-	logFile      *os.File
-	nodeKey      string
-	nodeSSHConf  string
-	nodeState    string
-	mux          *isolatedMuxer
-	extraEnv     []string
+	mu             sync.Mutex
+	name           string
+	tunnBin        string
+	tunnAppBin     string
+	relayAddr      string
+	shellCmd       string
+	peerRelay      bool
+	stunAddr       string
+	directPrefix   string // "" or "srflx:"
+	udpProxy       *UDPFaultProxy
+	relay          *relayServer
+	roomID         string
+	scratchDir     string
+	logPath        string
+	logFile        *os.File
+	tunnAppLogPath string
+	tunnAppLogFile *os.File
+	nodeKey        string
+	nodeSSHConf    string
+	nodeState      string
+	mux            *isolatedMuxer
+	extraEnv       []string
 
-	cmd      *exec.Cmd
-	done     chan error
-	stopped  bool
-	exitDesc string
-	hostKey  string
+	cmd            *exec.Cmd
+	done           chan error
+	stopped        bool
+	exitDesc       string
+	hostKey        string
+	tunnAppCmd     *exec.Cmd
+	tunnAppDone    chan error
+	tunnAppStopped bool
 }
 
 type managedNodeConfig struct {
-	Name         string
-	TunnBin      string
-	RelayAddr    string
-	ShellCmd     string
-	PeerRelay    bool
-	StunAddr     string
-	DirectPrefix string
-	UDPProxy     *UDPFaultProxy
-	Relay        *relayServer
-	RoomID       string
-	ScratchDir   string
-	LogPath      string
-	Mux          *isolatedMuxer
-	ExtraEnv     []string
+	Name           string
+	TunnBin        string
+	TunnAppBin     string
+	RelayAddr      string
+	ShellCmd       string
+	PeerRelay      bool
+	StunAddr       string
+	DirectPrefix   string
+	UDPProxy       *UDPFaultProxy
+	Relay          *relayServer
+	RoomID         string
+	ScratchDir     string
+	LogPath        string
+	TunnAppLogPath string
+	Mux            *isolatedMuxer
+	ExtraEnv       []string
 }
 
 func newManagedNode(cfg managedNodeConfig) (*managedNode, error) {
@@ -259,26 +270,37 @@ func newManagedNode(cfg managedNodeConfig) (*managedNode, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", cfg.LogPath, err)
 	}
+	var tunnAppLogFile *os.File
+	if cfg.TunnAppLogPath != "" {
+		tunnAppLogFile, err = os.OpenFile(cfg.TunnAppLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			_ = logFile.Close()
+			return nil, fmt.Errorf("open %s: %w", cfg.TunnAppLogPath, err)
+		}
+	}
 
 	return &managedNode{
-		name:         cfg.Name,
-		tunnBin:      cfg.TunnBin,
-		relayAddr:    cfg.RelayAddr,
-		shellCmd:     cfg.ShellCmd,
-		peerRelay:    cfg.PeerRelay,
-		stunAddr:     cfg.StunAddr,
-		directPrefix: cfg.DirectPrefix,
-		udpProxy:     cfg.UDPProxy,
-		relay:        cfg.Relay,
-		roomID:       cfg.RoomID,
-		scratchDir:   nodeDir,
-		logPath:      cfg.LogPath,
-		logFile:      logFile,
-		nodeKey:      nodeKey,
-		nodeSSHConf:  nodeSSHConf,
-		nodeState:    stateDir,
-		mux:          cfg.Mux,
-		extraEnv:     append([]string(nil), cfg.ExtraEnv...),
+		name:           cfg.Name,
+		tunnBin:        cfg.TunnBin,
+		tunnAppBin:     cfg.TunnAppBin,
+		relayAddr:      cfg.RelayAddr,
+		shellCmd:       cfg.ShellCmd,
+		peerRelay:      cfg.PeerRelay,
+		stunAddr:       cfg.StunAddr,
+		directPrefix:   cfg.DirectPrefix,
+		udpProxy:       cfg.UDPProxy,
+		relay:          cfg.Relay,
+		roomID:         cfg.RoomID,
+		scratchDir:     nodeDir,
+		logPath:        cfg.LogPath,
+		logFile:        logFile,
+		tunnAppLogPath: cfg.TunnAppLogPath,
+		tunnAppLogFile: tunnAppLogFile,
+		nodeKey:        nodeKey,
+		nodeSSHConf:    nodeSSHConf,
+		nodeState:      stateDir,
+		mux:            cfg.Mux,
+		extraEnv:       append([]string(nil), cfg.ExtraEnv...),
 	}, nil
 }
 
@@ -337,8 +359,10 @@ func (m *managedNode) env(baseEnv []string) []string {
 		"XDG_RUNTIME_DIR=" + filepath.Join(m.scratchDir, "rt"),
 		"PATH=" + nodePath,
 		"TUNN_SSH=ssh -F " + m.nodeSSHConf,
+		"TUNN_CONFIG=" + filepath.Join(m.scratchDir, "cfg"),
 		"TUNN_CACHE=" + filepath.Join(m.scratchDir, "cache"),
 		"TUNN_STATE=" + stateDir,
+		"TUNN_DAEMON_SOCK=" + filepath.Join(stateDir, "daemon.sock"),
 		"TUNN_DATA=" + filepath.Join(m.scratchDir, "data"),
 		"TUNN_RUNTIME=" + filepath.Join(m.scratchDir, "rt"),
 		"TUNN_STUN=" + stunEnv,
@@ -354,6 +378,35 @@ func (m *managedNode) env(baseEnv []string) []string {
 	return mergeEnv(stripEnvPrefixes(baseEnv, stripPrefixes...), overrides)
 }
 
+func (m *managedNode) daemonSockPath() string {
+	stateDir := m.nodeState
+	if stateDir == "" {
+		stateDir = filepath.Join(m.scratchDir, "state")
+	}
+	return filepath.Join(stateDir, "daemon.sock")
+}
+
+func (m *managedNode) appConfigPath() string {
+	return filepath.Join(m.scratchDir, "cfg", "ext", "app.json")
+}
+
+func (m *managedNode) writeAppConfig(shellCmd string) error {
+	cfgPath := m.appConfigPath()
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		return fmt.Errorf("mkdir ext config dir %s: %w", m.name, err)
+	}
+	raw, err := json.Marshal(struct {
+		Shell string `json:"shell,omitempty"`
+	}{Shell: shellCmd})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(cfgPath, append(raw, '\n'), 0o600); err != nil {
+		return fmt.Errorf("write app.json %s: %w", m.name, err)
+	}
+	return nil
+}
+
 func (m *managedNode) startLocked() error {
 	// Remove stale daemon.json before starting so waitNodeDirectPort observes
 	// the newly bound port rather than a previous incarnation's port.
@@ -363,7 +416,16 @@ func (m *managedNode) startLocked() error {
 	p.Relay = m.relayAddr
 	p.Node.Enabled = true
 	p.Node.PeerRelay = m.peerRelay
-	p.Node.Shell = m.shellCmd
+	if m.tunnAppBin != "" {
+		// Muxer configuration lives in $TUNN_CONFIG/ext/app.json for tunn-app;
+		// keep prefs.Node.Shell empty for bare-shell fallback.
+		p.Node.Shell = ""
+		if err := m.writeAppConfig(m.shellCmd); err != nil {
+			return err
+		}
+	} else {
+		p.Node.Shell = m.shellCmd
+	}
 	if err := prefs.Save(filepath.Join(m.scratchDir, "data"), p); err != nil {
 		return fmt.Errorf("save node prefs %s: %w", m.name, err)
 	}
@@ -399,7 +461,171 @@ func (m *managedNode) startLocked() error {
 			return fmt.Errorf("udpProxy.SetUpstream (%s): %w", m.name, err)
 		}
 	}
+	if m.tunnAppBin != "" {
+		if err := m.startTunnAppLocked(); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func (m *managedNode) startTunnAppLocked() error {
+	if m.tunnAppBin == "" {
+		return fmt.Errorf("tunn-app binary not configured for %s", m.name)
+	}
+	if !m.tunnAppStopped && m.tunnAppCmd != nil && m.tunnAppCmd.Process != nil {
+		select {
+		case <-m.tunnAppDone:
+			m.tunnAppStopped = true
+		default:
+			return nil
+		}
+	}
+	sockPath := m.daemonSockPath()
+	if err := waitUnixStatus(sockPath, 10*time.Second, nil); err != nil {
+		return fmt.Errorf("wait daemon.sock %s: %w", m.name, err)
+	}
+	cmd := exec.Command(m.tunnAppBin, "--socket", sockPath)
+	cmd.Env = m.env(os.Environ())
+	logOut := m.tunnAppLogFile
+	if logOut == nil {
+		logOut = m.logFile
+	}
+	cmd.Stdout = logOut
+	cmd.Stderr = logOut
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start tunn-app %s: %w", m.name, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	m.tunnAppCmd = cmd
+	m.tunnAppDone = done
+	m.tunnAppStopped = false
+
+	err := waitUnixStatus(sockPath, 10*time.Second, func(st *daemonStatusSnapshot) (bool, error) {
+		select {
+		case exitErr := <-done:
+			m.tunnAppStopped = true
+			return false, fmt.Errorf("tunn-app exited early (%v)", exitErr)
+		default:
+		}
+		if st == nil {
+			return false, nil
+		}
+		entry, ok := st.Extensions["app"]
+		return ok && entry.Transport == ext.TransportYamux, nil
+	})
+	if err != nil {
+		m.stopTunnAppLocked()
+		return fmt.Errorf("wait tunn-app registration %s: %w", m.name, err)
+	}
+	return nil
+}
+
+func (m *managedNode) stopTunnAppLocked() {
+	if m.tunnAppStopped || m.tunnAppCmd == nil || m.tunnAppCmd.Process == nil {
+		return
+	}
+	m.tunnAppStopped = true
+	select {
+	case <-m.tunnAppDone:
+	default:
+		_ = m.tunnAppCmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-m.tunnAppDone:
+		case <-time.After(3 * time.Second):
+			_ = m.tunnAppCmd.Process.Kill()
+			<-m.tunnAppDone
+		}
+	}
+}
+
+func (m *managedNode) StopTunnApp() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopTunnAppLocked()
+	sockPath := m.daemonSockPath()
+	return waitUnixStatus(sockPath, 5*time.Second, func(st *daemonStatusSnapshot) (bool, error) {
+		if st == nil {
+			return false, nil
+		}
+		_, exists := st.Extensions["app"]
+		return !exists, nil
+	})
+}
+
+func (m *managedNode) StartTunnApp() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.startTunnAppLocked()
+}
+
+func (m *managedNode) DaemonStatus() (*daemonStatusSnapshot, error) {
+	return fetchUnixStatus(m.daemonSockPath())
+}
+
+type daemonStatusSnapshot struct {
+	Stats *struct {
+		CPU  int `json:"cpu"`
+		Mem  int `json:"mem"`
+		Disk int `json:"disk"`
+	} `json:"stats,omitempty"`
+	Extensions map[string]ext.StatusEntry `json:"extensions,omitempty"`
+}
+
+func fetchUnixStatus(sockPath string) (*daemonStatusSnapshot, error) {
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sockPath)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 2 * time.Second}
+	resp, err := client.Get("http://daemon/v1/status")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET /v1/status HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var snap daemonStatusSnapshot
+	if err := json.Unmarshal(body, &snap); err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+func waitUnixStatus(sockPath string, timeout time.Duration, pred func(*daemonStatusSnapshot) (bool, error)) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		snap, err := fetchUnixStatus(sockPath)
+		if err == nil {
+			if pred == nil {
+				return nil
+			}
+			ok, fatalErr := pred(snap)
+			if fatalErr != nil {
+				return fatalErr
+			}
+			if ok {
+				return nil
+			}
+		} else {
+			lastErr = err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if lastErr != nil {
+		return fmt.Errorf("timeout waiting for %s: %w", sockPath, lastErr)
+	}
+	return fmt.Errorf("timeout waiting for condition on %s", sockPath)
 }
 
 func (m *managedNode) Stop() {
@@ -409,6 +635,7 @@ func (m *managedNode) Stop() {
 }
 
 func (m *managedNode) stopLocked() {
+	m.stopTunnAppLocked()
 	if m.stopped || m.cmd == nil || m.cmd.Process == nil {
 		return
 	}
@@ -455,6 +682,11 @@ func (m *managedNode) Restart() error {
 func (m *managedNode) CloseLog() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.tunnAppLogFile != nil {
+		_ = m.tunnAppLogFile.Sync()
+		_ = m.tunnAppLogFile.Close()
+		m.tunnAppLogFile = nil
+	}
 	if m.logFile != nil {
 		_ = m.logFile.Sync()
 		_ = m.logFile.Close()
@@ -504,6 +736,7 @@ type auxController struct {
 	primary    *managedNode
 	nodeProxy  *NetFaultProxy
 	tunnBin    string
+	tunnAppBin string
 	relayAddr  string
 	relay      *relayServer
 	roomID     string
@@ -518,6 +751,7 @@ type auxController struct {
 	peerUDPProxy       *UDPFaultProxy
 	shortGraceNode     *managedNode
 	shortGraceUDPProxy *UDPFaultProxy
+	bareNode           *managedNode
 }
 
 func (a *auxController) Close() {
@@ -528,6 +762,7 @@ func (a *auxController) Close() {
 	peerUDP := a.peerUDPProxy
 	shortGrace := a.shortGraceNode
 	shortGraceUDP := a.shortGraceUDPProxy
+	bare := a.bareNode
 	a.mu.Unlock()
 
 	if wan != nil {
@@ -550,6 +785,10 @@ func (a *auxController) Close() {
 	}
 	if shortGraceUDP != nil {
 		_ = shortGraceUDP.Close()
+	}
+	if bare != nil {
+		bare.Stop()
+		bare.CloseLog()
 	}
 }
 
@@ -574,6 +813,9 @@ func (a *auxController) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/short_grace_udp/blackhole", udpControl(a.shortGraceUDP, "short grace node not started", (*UDPFaultProxy).handleBlackhole))
 	mux.HandleFunc("/short_grace_udp/clean", udpControl(a.shortGraceUDP, "short grace node not started", (*UDPFaultProxy).handleClean))
 	mux.HandleFunc("/short_grace_udp/impair", udpControl(a.shortGraceUDP, "short grace node not started", (*UDPFaultProxy).handleImpair))
+	mux.HandleFunc("/tunn_app/stop", a.handleTunnAppStop)
+	mux.HandleFunc("/tunn_app/start", a.handleTunnAppStart)
+	mux.HandleFunc("/bare_node/start", a.handleBareNodeStart)
 }
 
 func (a *auxController) handleNodeStatus(w http.ResponseWriter, r *http.Request) {
@@ -617,7 +859,7 @@ func (a *auxController) handleNodesHostKeys(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	a.mu.Lock()
-	auxNodes := []*managedNode{a.wanNode, a.peerNode, a.shortGraceNode}
+	auxNodes := []*managedNode{a.wanNode, a.peerNode, a.shortGraceNode, a.bareNode}
 	a.mu.Unlock()
 	for _, n := range auxNodes {
 		if n != nil {
@@ -670,18 +912,20 @@ func (a *auxController) handleWANNodeStart(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		mn, err := newManagedNode(managedNodeConfig{
-			Name:         "qa-node-wan",
-			TunnBin:      a.tunnBin,
-			RelayAddr:    a.relayAddr,
-			ShellCmd:     a.mux.ShellCmd,
-			PeerRelay:    true,
-			DirectPrefix: "srflx:",
-			UDPProxy:     udpProxy,
-			Relay:        a.relay,
-			RoomID:       a.roomID,
-			ScratchDir:   a.scratchDir,
-			LogPath:      filepath.Join(a.outDir, "node-wan.log"),
-			Mux:          a.mux,
+			Name:           "qa-node-wan",
+			TunnBin:        a.tunnBin,
+			TunnAppBin:     a.tunnAppBin,
+			RelayAddr:      a.relayAddr,
+			ShellCmd:       a.mux.ShellCmd,
+			PeerRelay:      true,
+			DirectPrefix:   "srflx:",
+			UDPProxy:       udpProxy,
+			Relay:          a.relay,
+			RoomID:         a.roomID,
+			ScratchDir:     a.scratchDir,
+			LogPath:        filepath.Join(a.outDir, "node-wan.log"),
+			TunnAppLogPath: filepath.Join(a.outDir, "tunn-app-wan.log"),
+			Mux:            a.mux,
 		})
 		if err != nil {
 			_ = udpProxy.Close()
@@ -832,18 +1076,20 @@ func (a *auxController) handleShortGraceNodeStart(w http.ResponseWriter, r *http
 			return
 		}
 		mn, err := newManagedNode(managedNodeConfig{
-			Name:       "qa-node-short-grace",
-			TunnBin:    a.tunnBin,
-			RelayAddr:  a.relayAddr,
-			ShellCmd:   a.mux.ShellCmd,
-			PeerRelay:  false,
-			UDPProxy:   udpProxy,
-			Relay:      a.relay,
-			RoomID:     a.roomID,
-			ScratchDir: a.scratchDir,
-			LogPath:    filepath.Join(a.outDir, "node-short-grace.log"),
-			Mux:        a.mux,
-			ExtraEnv:   []string{"TUNN_RESUME_GRACE_TTL=" + graceTTL.String()},
+			Name:           "qa-node-short-grace",
+			TunnBin:        a.tunnBin,
+			TunnAppBin:     a.tunnAppBin,
+			RelayAddr:      a.relayAddr,
+			ShellCmd:       a.mux.ShellCmd,
+			PeerRelay:      false,
+			UDPProxy:       udpProxy,
+			Relay:          a.relay,
+			RoomID:         a.roomID,
+			ScratchDir:     a.scratchDir,
+			LogPath:        filepath.Join(a.outDir, "node-short-grace.log"),
+			TunnAppLogPath: filepath.Join(a.outDir, "tunn-app-short-grace.log"),
+			Mux:            a.mux,
+			ExtraEnv:       []string{"TUNN_RESUME_GRACE_TTL=" + graceTTL.String()},
 		})
 		if err != nil {
 			_ = udpProxy.Close()
@@ -904,4 +1150,89 @@ func (a *auxController) shortGraceUDP() *UDPFaultProxy {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.shortGraceUDPProxy
+}
+
+func (a *auxController) handleTunnAppStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := a.primary.StopTunnApp(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	st, _ := a.primary.DaemonStatus()
+	w.Header().Set("Content-Type", "application/json")
+	var exts map[string]ext.StatusEntry
+	if st != nil {
+		exts = st.Extensions
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":         true,
+		"extensions": exts,
+	})
+}
+
+func (a *auxController) handleTunnAppStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := a.primary.StartTunnApp(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	st, _ := a.primary.DaemonStatus()
+	w.Header().Set("Content-Type", "application/json")
+	var exts map[string]ext.StatusEntry
+	if st != nil {
+		exts = st.Extensions
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":         true,
+		"extensions": exts,
+	})
+}
+
+func (a *auxController) handleBareNodeStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	a.mu.Lock()
+	if a.bareNode == nil {
+		mn, err := newManagedNode(managedNodeConfig{
+			Name:       "qa-bare",
+			TunnBin:    a.tunnBin,
+			RelayAddr:  a.relayAddr,
+			ShellCmd:   "",
+			PeerRelay:  false,
+			Relay:      a.relay,
+			RoomID:     a.roomID,
+			ScratchDir: a.scratchDir,
+			LogPath:    filepath.Join(a.outDir, "node-bare.log"),
+		})
+		if err != nil {
+			a.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := mn.Start(); err != nil {
+			mn.Stop()
+			mn.CloseLog()
+			a.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		a.bareNode = mn
+	}
+	nodeName := a.bareNode.name
+	nodeHostKey := a.bareNode.HostKey()
+	a.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"node_name":     nodeName,
+		"node_host_key": nodeHostKey,
+	})
 }

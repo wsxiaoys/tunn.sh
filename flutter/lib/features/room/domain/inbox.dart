@@ -567,10 +567,7 @@ List<InboxEntry> reconcileInboxWithRoom(
         (nodeOnline || entry.status == InboxItemStatus.read)) {
       entry = entry.copyWith(resolvedAt: nowUtc);
       if (nodeOnline && entry.status == InboxItemStatus.unread) {
-        entry = entry.copyWith(
-          status: InboxItemStatus.read,
-          readAt: nowUtc,
-        );
+        entry = entry.copyWith(status: InboxItemStatus.read, readAt: nowUtc);
       }
     }
     final tabKey = '${entry.nodeName}:${entry.tab}';
@@ -579,10 +576,7 @@ List<InboxEntry> reconcileInboxWithRoom(
         entry.resolvedAt != null &&
         activeLiveTabs.contains(tabKey) &&
         newlyLiveTabs.contains(tabKey)) {
-      entry = entry.copyWith(
-        status: InboxItemStatus.read,
-        readAt: nowUtc,
-      );
+      entry = entry.copyWith(status: InboxItemStatus.read, readAt: nowUtc);
     }
     updated.add(entry);
   }
@@ -721,10 +715,7 @@ List<InboxEntry> markInboxEntryUnread(List<InboxEntry> entries, String id) {
   return List<InboxEntry>.unmodifiable([
     for (final entry in entries)
       if (entry.id == id)
-        entry.copyWith(
-          status: InboxItemStatus.unread,
-          clearReadAt: true,
-        )
+        entry.copyWith(status: InboxItemStatus.unread, clearReadAt: true)
       else
         entry,
   ]);
@@ -783,7 +774,7 @@ bool inboxEntryMatchesAlertId(
   }
   final trimmedSince = entry.since.trim();
   if (trimmedSince.isNotEmpty) {
-    final computed = computeAlertEnvelopeId(
+    final computed = computePushId(
       roomId: roomId,
       nodeName: entry.nodeName,
       tab: entry.tab,

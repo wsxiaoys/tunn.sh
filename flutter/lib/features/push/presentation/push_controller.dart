@@ -484,7 +484,7 @@ class PushController extends ChangeNotifier {
         final since = agent.effectiveSince.trim();
         if (since.isEmpty) continue;
         activeAlertIds.add(
-          computeAlertEnvelopeId(
+          computePushId(
             roomId: room.room,
             nodeName: node.name,
             tab: agent.tab,

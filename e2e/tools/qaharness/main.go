@@ -45,6 +45,7 @@ type EnvManifest struct {
 	FaultCtrlURL  string `json:"fault_ctrl_url"`
 	OutDir        string `json:"out_dir"`
 	TunnBin       string `json:"tunn_bin"`
+	TunnAppBin    string `json:"tunn_app_bin,omitempty"`
 }
 
 func main() {
@@ -69,6 +70,7 @@ func runMain(args []string) int {
 	muxerName := fs.String("muxer", "hc", "muxer to run (hc|rex|herdr|tuios)")
 	netName := fs.String("net", "clean", "netfault profile (clean|slow|blackhole|drop)")
 	tunnBin := fs.String("tunn-bin", "bin/tunn", "path to tunn node binary")
+	tunnAppBin := fs.String("tunn-app-bin", "bin/tunn-app", "path to tunn-app extension binary")
 	outDir := fs.String("out", "", "output directory for evidence (default /tmp/tunn-qa/<ts>-<muxer>-<net>)")
 	nodeName := fs.String("node-name", "qa-node", "node name in the isolated room")
 	workdir := fs.String("workdir", "", "working directory for the child command after --")
@@ -85,6 +87,11 @@ func runMain(args []string) int {
 	absTunnBin, err := filepath.Abs(*tunnBin)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "qaharness: resolve tunn-bin:", err)
+		return 2
+	}
+	absTunnAppBin, err := filepath.Abs(*tunnAppBin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: resolve tunn-app-bin:", err)
 		return 2
 	}
 
@@ -119,6 +126,10 @@ func runMain(args []string) int {
 
 	if info, err := os.Stat(absTunnBin); err != nil || info.IsDir() {
 		fmt.Fprintf(os.Stderr, "qaharness: tunn-bin %q is not a regular file\n", absTunnBin)
+		return 2
+	}
+	if info, err := os.Stat(absTunnAppBin); err != nil || info.IsDir() {
+		fmt.Fprintf(os.Stderr, "qaharness: tunn-app-bin %q is not a regular file\n", absTunnAppBin)
 		return 2
 	}
 
@@ -229,20 +240,23 @@ func runMain(args []string) int {
 	}
 	defer mux.Close()
 
-	// 5. Start real `tunn` node subprocess against the local relay (via nodeProxy).
+	// 5. Start real `tunn` + `tunn-app` subprocesses against the local relay (via nodeProxy).
 	nodeLogPath := filepath.Join(absOutDir, "node.log")
+	tunnAppLogPath := filepath.Join(absOutDir, "tunn-app.log")
 	primaryNode, err := newManagedNode(managedNodeConfig{
-		Name:       *nodeName,
-		TunnBin:    absTunnBin,
-		RelayAddr:  nodeProxy.ListenAddr(),
-		ShellCmd:   mux.ShellCmd,
-		PeerRelay:  false,
-		UDPProxy:   udpProxy,
-		Relay:      relaySrv,
-		RoomID:     room.ID,
-		ScratchDir: scratchDir,
-		LogPath:    nodeLogPath,
-		Mux:        mux,
+		Name:           *nodeName,
+		TunnBin:        absTunnBin,
+		TunnAppBin:     absTunnAppBin,
+		RelayAddr:      nodeProxy.ListenAddr(),
+		ShellCmd:       mux.ShellCmd,
+		PeerRelay:      false,
+		UDPProxy:       udpProxy,
+		Relay:          relaySrv,
+		RoomID:         room.ID,
+		ScratchDir:     scratchDir,
+		LogPath:        nodeLogPath,
+		TunnAppLogPath: tunnAppLogPath,
+		Mux:            mux,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "qaharness: newManagedNode:", err)
@@ -260,6 +274,7 @@ func runMain(args []string) int {
 		primary:    primaryNode,
 		nodeProxy:  nodeProxy,
 		tunnBin:    absTunnBin,
+		tunnAppBin: absTunnAppBin,
 		relayAddr:  relayAddr,
 		relay:      relaySrv,
 		roomID:     room.ID,
@@ -285,6 +300,7 @@ func runMain(args []string) int {
 		FaultCtrlURL:  proxy.ControlURL(),
 		OutDir:        absOutDir,
 		TunnBin:       absTunnBin,
+		TunnAppBin:    absTunnAppBin,
 	}
 	envPath := filepath.Join(absOutDir, "env.json")
 	envJSON, err := json.MarshalIndent(manifest, "", "  ")
@@ -373,9 +389,13 @@ func runMain(args []string) int {
 	var fatalNodeLines []string
 	for _, lp := range []string{
 		nodeLogPath,
+		tunnAppLogPath,
 		filepath.Join(absOutDir, "node-wan.log"),
+		filepath.Join(absOutDir, "tunn-app-wan.log"),
 		filepath.Join(absOutDir, "node-peer-relay.log"),
 		filepath.Join(absOutDir, "node-short-grace.log"),
+		filepath.Join(absOutDir, "tunn-app-short-grace.log"),
+		filepath.Join(absOutDir, "node-bare.log"),
 	} {
 		fatalNodeLines = append(fatalNodeLines, scanNodeLogForFatal(lp)...)
 	}

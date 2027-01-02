@@ -187,10 +187,7 @@ void main() {
       Future<String> Function(String cmd)? onRelayExec,
     }) {
       final id = identity ?? _realEd25519Identity();
-      final repo = InMemoryRoomRepository(
-        identity: id,
-        paired: paired,
-      );
+      final repo = InMemoryRoomRepository(identity: id, paired: paired);
       final roomController = RoomController(
         repo,
         FakeRoomClient(info: room),
@@ -608,14 +605,14 @@ void main() {
         await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
 
-        final wantBlkId = computeAlertEnvelopeId(
+        final wantBlkId = computePushId(
           roomId: 'room-reconcile',
           nodeName: 'node-online',
           tab: 'tab-blk',
           state: 'blocked',
           since: sinceBlk,
         );
-        final wantErrId = computeAlertEnvelopeId(
+        final wantErrId = computePushId(
           roomId: 'room-reconcile',
           nodeName: 'node-online',
           tab: 'tab-err',
@@ -671,7 +668,7 @@ void main() {
     );
 
     test(
-      'excludes online nodes with absent or unverified agentsBlob from reconcileDeliveredNotifications',
+      'excludes online nodes with absent or unverified presence from reconcileDeliveredNotifications',
       () async {
         final identity = _realEd25519Identity();
         final hostKeyVerified = _sampleEd25519HostKey(
@@ -679,12 +676,12 @@ void main() {
         );
 
         final validCt = base64Encode(utf8.encode('{"agents":[]}'));
-        final validBlob = RoomAgentsBlob(
+        final validBlob = PresenceBlob(
           ct: validCt,
           sig: 'fake-sig:room-verify',
           keys: {identity.fingerprintSha256: 'fake-wrapped-dek'},
         );
-        final tamperedBlob = RoomAgentsBlob(
+        final tamperedBlob = PresenceBlob(
           ct: validCt,
           sig: 'tampered-sig',
           keys: {identity.fingerprintSha256: 'fake-wrapped-dek'},
@@ -703,13 +700,13 @@ void main() {
               name: 'node-tampered-blob',
               status: NodeStatus.online,
               hostKey: hostKeyVerified,
-              agentsBlob: tamperedBlob,
+              presence: {'agents': tamperedBlob},
             ),
             RoomNode(
               name: 'node-verified-empty',
               status: NodeStatus.online,
               hostKey: hostKeyVerified,
-              agentsBlob: validBlob,
+              presence: {'agents': validBlob},
             ),
           ],
         );
@@ -773,34 +770,33 @@ void main() {
       String flutterChannel(String method) =>
           'dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.$method.$suffix';
 
-      messenger.setMockMessageHandler(
-        hostChannel('drainDismissedAlerts'),
-        (message) async {
-          recordedCalls.add(('drainDismissedAlerts', null));
-          return TunnPushHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
-            <Object?>[
-              BridgePushAlertDismissEvent(
-                id: 'id-1',
-                room: 'room-1',
-                node: 'workstation-a',
-                dismissedAt: '2026-12-06T12:00:00Z',
-              ),
-              BridgePushAlertDismissEvent(
-                id: '',
-                room: '',
-                node: '',
-                dismissedAt: '',
-              ), // empty entry ignored
-            ],
-          ]);
-        },
-      );
+      messenger.setMockMessageHandler(hostChannel('drainDismissedAlerts'), (
+        message,
+      ) async {
+        recordedCalls.add(('drainDismissedAlerts', null));
+        return TunnPushHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
+          <Object?>[
+            BridgePushAlertDismissEvent(
+              id: 'id-1',
+              room: 'room-1',
+              node: 'workstation-a',
+              dismissedAt: '2026-12-06T12:00:00Z',
+            ),
+            BridgePushAlertDismissEvent(
+              id: '',
+              room: '',
+              node: '',
+              dismissedAt: '',
+            ), // empty entry ignored
+          ],
+        ]);
+      });
       messenger.setMockMessageHandler(
         hostChannel('reconcileDeliveredNotifications'),
         (message) async {
-          final decoded = TunnPushHostApi.pigeonChannelCodec.decodeMessage(
-            message,
-          ) as List<Object?>?;
+          final decoded =
+              TunnPushHostApi.pigeonChannelCodec.decodeMessage(message)
+                  as List<Object?>?;
           recordedCalls.add(('reconcileDeliveredNotifications', decoded));
           return TunnPushHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
             null,
@@ -823,16 +819,15 @@ void main() {
 
       // 1a. onAlertDismiss returns false when no Dart listener is attached
       //     (so native keeps the record in PushDismissedQueueStore).
-      final encoded = TunnPushFlutterApi.pigeonChannelCodec.encodeMessage(
-        <Object?>[
-          BridgePushAlertDismissEvent(
-            id: 'id-live',
-            room: 'room-1',
-            node: 'workstation-a',
-            dismissedAt: '2026-12-06T12:05:00Z',
-          ),
-        ],
-      );
+      final encoded = TunnPushFlutterApi.pigeonChannelCodec
+          .encodeMessage(<Object?>[
+            BridgePushAlertDismissEvent(
+              id: 'id-live',
+              room: 'room-1',
+              node: 'workstation-a',
+              dismissedAt: '2026-12-06T12:05:00Z',
+            ),
+          ]);
       ByteData? unsubscribedReply;
       await messenger.handlePlatformMessage(
         flutterChannel('onAlertDismiss'),
@@ -964,10 +959,7 @@ void main() {
 
         // Same token & env but different platform must not be deduplicated.
         h.pushService.tokenController.add(
-          const PushTokenEvent(
-            token: sharedHexToken,
-            env: 'prod',
-          ),
+          const PushTokenEvent(token: sharedHexToken, env: 'prod'),
         );
         await Future<void>.delayed(Duration.zero);
 
@@ -1336,123 +1328,132 @@ void main() {
   group('NativePushRelayClient validation', () {
     const relay = RelayConfig();
 
-    test('builds Android push register command and preserves FCM token case', () async {
-      final identity = _realEd25519Identity();
-      final execCmds = <String>[];
-      final client = NativePushRelayClient(
-        invoke:
-            ({
-              required String relay,
-              required String keyPem,
-              required String relayHostKey,
-              required String cmd,
-            }) async {
-              execCmds.add(cmd);
-              return '{"ok":true,"stdout":""}';
-            },
-      );
+    test(
+      'builds Android push register command and preserves FCM token case',
+      () async {
+        final identity = _realEd25519Identity();
+        final execCmds = <String>[];
+        final client = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                execCmds.add(cmd);
+                return '{"ok":true,"stdout":""}';
+              },
+        );
 
-      const fcmToken = 'fCm_Token-01:APA91bAbCdEfGhIjKlMnOpQrStUvWxYz_09-';
-      await client.registerToken(
-        relay: relay,
-        identity: identity,
-        platform: 'android',
-        env: 'prod',
-        token: fcmToken,
-      );
+        const fcmToken = 'fCm_Token-01:APA91bAbCdEfGhIjKlMnOpQrStUvWxYz_09-';
+        await client.registerToken(
+          relay: relay,
+          identity: identity,
+          platform: 'android',
+          env: 'prod',
+          token: fcmToken,
+        );
 
-      expect(execCmds, [
-        'push register --platform android --env prod --token $fcmToken',
-      ]);
+        expect(execCmds, [
+          'push register --platform android --env prod --token $fcmToken',
+        ]);
 
-      // Max length 512 is accepted.
-      final maxToken = 'A' * 512;
-      await client.registerToken(
-        relay: relay,
-        identity: identity,
-        platform: 'android',
-        env: 'prod',
-        token: maxToken,
-      );
-      expect(execCmds.last, 'push register --platform android --env prod --token $maxToken');
-    });
+        // Max length 512 is accepted.
+        final maxToken = 'A' * 512;
+        await client.registerToken(
+          relay: relay,
+          identity: identity,
+          platform: 'android',
+          env: 'prod',
+          token: maxToken,
+        );
+        expect(
+          execCmds.last,
+          'push register --platform android --env prod --token $maxToken',
+        );
+      },
+    );
 
-    test('rejects invalid Android tokens, unsupported platforms, and invalid env', () async {
-      final identity = _realEd25519Identity();
-      var invokeCount = 0;
-      final client = NativePushRelayClient(
-        invoke:
-            ({
-              required String relay,
-              required String keyPem,
-              required String relayHostKey,
-              required String cmd,
-            }) async {
-              invokeCount += 1;
-              return '{"ok":true,"stdout":""}';
-            },
-      );
+    test(
+      'rejects invalid Android tokens, unsupported platforms, and invalid env',
+      () async {
+        final identity = _realEd25519Identity();
+        var invokeCount = 0;
+        final client = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                invokeCount += 1;
+                return '{"ok":true,"stdout":""}';
+              },
+        );
 
-      final invalidAndroidTokens = [
-        '',
-        '   ',
-        'token with space',
-        'token\twith\ttab',
-        'token\nwith\nnewline',
-        'bad!char@token',
-        'a' * 513,
-      ];
-      for (final badToken in invalidAndroidTokens) {
+        final invalidAndroidTokens = [
+          '',
+          '   ',
+          'token with space',
+          'token\twith\ttab',
+          'token\nwith\nnewline',
+          'bad!char@token',
+          'a' * 513,
+        ];
+        for (final badToken in invalidAndroidTokens) {
+          await expectLater(
+            client.registerToken(
+              relay: relay,
+              identity: identity,
+              platform: 'android',
+              env: 'prod',
+              token: badToken,
+            ),
+            throwsA(isA<AppFailure>()),
+            reason: 'Expected Android token "$badToken" to be rejected',
+          );
+        }
+
+        for (final badPlatform in ['', '   ', 'macos', 'web', 'ANDROID']) {
+          await expectLater(
+            client.registerToken(
+              relay: relay,
+              identity: identity,
+              platform: badPlatform,
+              env: 'prod',
+              token: 'deadbeef',
+            ),
+            throwsA(isA<AppFailure>()),
+            reason: 'Expected platform "$badPlatform" to be rejected',
+          );
+        }
+
         await expectLater(
           client.registerToken(
             relay: relay,
             identity: identity,
             platform: 'android',
-            env: 'prod',
-            token: badToken,
+            env: 'staging',
+            token: 'valid_Token:123',
           ),
           throwsA(isA<AppFailure>()),
-          reason: 'Expected Android token "$badToken" to be rejected',
         );
-      }
 
-      for (final badPlatform in ['', '   ', 'macos', 'web', 'ANDROID']) {
         await expectLater(
           client.registerToken(
             relay: relay,
             identity: identity,
-            platform: badPlatform,
             env: 'prod',
-            token: 'deadbeef',
+            token: 'not-hex-token:123',
           ),
           throwsA(isA<AppFailure>()),
-          reason: 'Expected platform "$badPlatform" to be rejected',
         );
-      }
 
-      await expectLater(
-        client.registerToken(
-          relay: relay,
-          identity: identity,
-          platform: 'android',
-          env: 'staging',
-          token: 'valid_Token:123',
-        ),
-        throwsA(isA<AppFailure>()),
-      );
-
-      await expectLater(
-        client.registerToken(
-          relay: relay,
-          identity: identity,
-          env: 'prod',
-          token: 'not-hex-token:123',
-        ),
-        throwsA(isA<AppFailure>()),
-      );
-
-      expect(invokeCount, 0);
-    });
+        expect(invokeCount, 0);
+      },
+    );
 
     test('forwards onDeliveredAlert stream from PushService', () async {
       final pushService = FakePushService();
@@ -1482,65 +1483,80 @@ void main() {
     });
   });
 
-  test('PigeonPushService normalizes push status, push token, and live activity token events', () {
-    final defaultStatus = PigeonPushService.mapPushStatus(
-      BridgePushStatus(
-        status: BridgePushAuthorizationStatus.authorized,
-        platform: '',
-        env: '',
-        token: 'deadbeef',
-      ),
-    );
-    expect((defaultStatus.platform, defaultStatus.env, defaultStatus.token), ('ios', 'prod', 'deadbeef'));
-    expect(
-      PigeonPushService.mapPushStatus(
+  test(
+    'PigeonPushService normalizes push status, push token, and live activity token events',
+    () {
+      final defaultStatus = PigeonPushService.mapPushStatus(
         BridgePushStatus(
-          status: BridgePushAuthorizationStatus.unknown,
-          platform: 'android',
-          env: 'prod',
-          token: '',
+          status: BridgePushAuthorizationStatus.authorized,
+          platform: '',
+          env: '',
+          token: 'deadbeef',
         ),
-      ).token,
-      isNull,
-    );
+      );
+      expect(
+        (defaultStatus.platform, defaultStatus.env, defaultStatus.token),
+        ('ios', 'prod', 'deadbeef'),
+      );
+      expect(
+        PigeonPushService.mapPushStatus(
+          BridgePushStatus(
+            status: BridgePushAuthorizationStatus.unknown,
+            platform: 'android',
+            env: 'prod',
+            token: '',
+          ),
+        ).token,
+        isNull,
+      );
 
-    final defaultTok = PigeonPushService.mapPushTokenEvent(
-      BridgePushTokenEvent(token: 'deadbeef', env: '', platform: ''),
-    );
-    expect((defaultTok?.platform, defaultTok?.env, defaultTok?.token), ('ios', 'prod', 'deadbeef'));
-    expect(
-      PigeonPushService.mapPushTokenEvent(
-        BridgePushTokenEvent(token: '', env: 'prod', platform: 'ios'),
-      ),
-      isNull,
-    );
+      final defaultTok = PigeonPushService.mapPushTokenEvent(
+        BridgePushTokenEvent(token: 'deadbeef', env: '', platform: ''),
+      );
+      expect(
+        (defaultTok?.platform, defaultTok?.env, defaultTok?.token),
+        ('ios', 'prod', 'deadbeef'),
+      );
+      expect(
+        PigeonPushService.mapPushTokenEvent(
+          BridgePushTokenEvent(token: '', env: 'prod', platform: 'ios'),
+        ),
+        isNull,
+      );
 
-    final liveStart = PigeonPushService.mapLiveActivityTokenEvent(
-      BridgeLiveActivityTokenEvent(
-        kind: BridgeLiveActivityTokenKind.start,
-        token: '  DEADBEEF  ',
-        env: '',
-      ),
-    );
-    expect((liveStart?.kind, liveStart?.token, liveStart?.env), (LiveActivityTokenKind.start, 'deadbeef', 'prod'));
-    expect(
-      PigeonPushService.mapLiveActivityTokenEvent(
+      final liveStart = PigeonPushService.mapLiveActivityTokenEvent(
         BridgeLiveActivityTokenEvent(
-          kind: BridgeLiveActivityTokenKind.update,
-          token: '   ',
-          env: 'prod',
+          kind: BridgeLiveActivityTokenKind.start,
+          token: '  DEADBEEF  ',
+          env: '',
         ),
-      ),
-      isNull,
-    );
-    final clearUpdate = PigeonPushService.mapLiveActivityTokenEvent(
-      BridgeLiveActivityTokenEvent(
-        kind: BridgeLiveActivityTokenKind.clearUpdate,
-        env: 'sandbox',
-      ),
-    );
-    expect((clearUpdate?.kind, clearUpdate?.token, clearUpdate?.env), (LiveActivityTokenKind.clearUpdate, null, 'sandbox'));
-  });
+      );
+      expect(
+        (liveStart?.kind, liveStart?.token, liveStart?.env),
+        (LiveActivityTokenKind.start, 'deadbeef', 'prod'),
+      );
+      expect(
+        PigeonPushService.mapLiveActivityTokenEvent(
+          BridgeLiveActivityTokenEvent(
+            kind: BridgeLiveActivityTokenKind.update,
+            token: '   ',
+            env: 'prod',
+          ),
+        ),
+        isNull,
+      );
+      final clearUpdate = PigeonPushService.mapLiveActivityTokenEvent(
+        BridgeLiveActivityTokenEvent(
+          kind: BridgeLiveActivityTokenKind.clearUpdate,
+          env: 'sandbox',
+        ),
+      );
+      expect(
+        (clearUpdate?.kind, clearUpdate?.token, clearUpdate?.env),
+        (LiveActivityTokenKind.clearUpdate, null, 'sandbox'),
+      );
+    },
+  );
 
   group('PigeonPushService host-API fallbacks', () {
     for (final (label, error, suffix) in [
