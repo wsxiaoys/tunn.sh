@@ -434,13 +434,9 @@ func upgradeAvailable(cfg Config, build string) bool {
 // process image has no memory of the build it just left.
 func upgradeLeftPath(state string) string { return filepath.Join(state, "upgrade.left") }
 
-// recordUpgradeLeft records build as the build this node is leaving. Best
-// effort: a failed write only costs the guard on the next connect, never the
-// upgrade itself.
-func recordUpgradeLeft(state, build string) {
-	recordUpgradeLeftWithLog(nil, state, build)
-}
-
+// recordUpgradeLeftWithLog records build as the build this node is leaving.
+// Best effort: a failed write only costs the guard on the next connect, never
+// the upgrade itself.
 func recordUpgradeLeftWithLog(log io.Writer, state, build string) {
 	if state == "" || build == "" {
 		return
@@ -535,7 +531,7 @@ func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
 
 // children is the daemon's table of started-but-not-yet-reaped child processes.
 //
-// It exists for one reason: selfUpgrade re-execs this process image in place
+// It exists for one reason: upgrade re-execs this process image in place
 // (same pid). A child still running at that moment would lose the only
 // *exec.Cmd that could ever wait on it — the new image has no handle for it —
 // so when it exits it stays a zombie child of this pid for the rest of the
@@ -606,23 +602,16 @@ func reapChildren(timeout time.Duration) {
 // process keeps its old image.
 var errUpgradeAborted = errors.New("upgrade aborted: node became busy")
 
-// selfUpgrade downloads the client the server serves, verifies and atomically
+// upgrade downloads the client the server serves, verifies and atomically
 // replaces $cache/tunn, then re-execs the new binary in place (same PID). Unlike
 // a service-manager restart, syscall.Exec works under systemd, launchd, a
 // detached Setsid launcher, and as container PID 1 alike. On success it never
-// returns; any return is a failure to replace, and the node keeps running on the
-// old build until its next connect.
-func selfUpgrade(cfg Config, build string) error {
-	return upgrade(context.Background(), cfg, build, nil)
-}
-
-// upgrade downloads the client the server serves, verifies and atomically
-// replaces $cache/tunn, then re-execs the new binary in place (same PID). It is
-// selfUpgrade with an optional abort check: when abort is non-nil and reports
-// true after the download and right before the re-exec, upgrade returns
-// errUpgradeAborted instead of replacing the process image, so a session that
-// opened during the download is not dropped. The download is not repeated — only
-// the re-exec is skipped.
+// returns; any return is a failure to replace (or errUpgradeAborted), and the
+// node keeps running on the old build until its next connect. When abort is
+// non-nil and reports true after the download and right before the re-exec,
+// upgrade returns errUpgradeAborted instead of replacing the process image, so
+// a session that opened during the download is not dropped. The download is not
+// repeated — only the re-exec is skipped.
 func upgrade(ctx context.Context, cfg Config, build string, abort func() bool) error {
 	if ctx == nil {
 		ctx = context.Background()

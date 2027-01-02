@@ -804,8 +804,10 @@ func TestPeerRelayUnbindGuardRefcounting(t *testing.T) {
 
 		ap1 := netip.MustParseAddrPort("127.0.0.1:41001")
 		ap2 := netip.MustParseAddrPort("127.0.0.1:41002")
-		g.recordBound(nil, net.UDPAddrFromAddrPort(ap1), ap1)
-		g.recordBound(nil, net.UDPAddrFromAddrPort(ap2), ap2)
+		g.mu.Lock()
+		g.recordBoundLocked(nil, net.UDPAddrFromAddrPort(ap1), ap1)
+		g.recordBoundLocked(nil, net.UDPAddrFromAddrPort(ap2), ap2)
+		g.mu.Unlock()
 
 		// cand1 times out while cand2 is still in flight -> must NOT unbind.
 		g.doneAttempt()
@@ -838,7 +840,9 @@ func TestPeerRelayUnbindGuardRefcounting(t *testing.T) {
 		g.doneAttempt() // sentinel
 
 		ap := netip.MustParseAddrPort("127.0.0.1:41003")
-		g.recordBound(nil, net.UDPAddrFromAddrPort(ap), ap)
+		g.mu.Lock()
+		g.recordBoundLocked(nil, net.UDPAddrFromAddrPort(ap), ap)
+		g.mu.Unlock()
 
 		// cand1 completes as lossyFallback -> owners=1.
 		releaseLossy := g.acquireOwner()
@@ -1107,7 +1111,7 @@ func TestPeerRelayMultiCandidateSharedVNIDoesNotSelfUnbind(t *testing.T) {
 		}()
 
 		// Wait for both candidates to finish Geneve bind and enter dialRelayQUIC
-		// (proving guard.recordBound has run), then cancel the race.
+		// (proving guard.recordBoundLocked has run), then cancel the race.
 		for _, ch := range []chan struct{}{cand1.quicSeen, cand2.quicSeen} {
 			select {
 			case <-ch:

@@ -336,7 +336,7 @@ func TestWriteInfoAndJSONAgents(t *testing.T) {
 		t.Errorf("plain info must not contain agents: line:\n%s", b.String())
 	}
 
-	rawBytes, err := marshalInfoJSONWithAgents(room, adminMe, online, blobs, nil)
+	rawBytes, err := marshalInfoJSONWithState(room, adminMe, online, blobs, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,9 +373,9 @@ func TestInfoJSONRelayField(t *testing.T) {
 		{Name: "exit-node", Key: "k-exit", Platform: "linux/amd64", Kinds: []string{proto.StreamSSH, proto.StreamRelay}},
 		{Name: "plain-node", Key: "k-plain", Platform: "linux/amd64", Kinds: []string{proto.StreamSSH}},
 	}
-	raw, err := marshalInfoJSONWithAgents(room, store.LookupResult{Room: room, Device: &dev}, online, nil, nil)
+	raw, err := marshalInfoJSONWithState(room, store.LookupResult{Room: room, Device: &dev}, online, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("marshalInfoJSONWithAgents: %v", err)
+		t.Fatalf("marshalInfoJSONWithState: %v", err)
 	}
 	var parsed struct {
 		Nodes []map[string]any `json:"nodes"`
@@ -541,7 +541,7 @@ func TestInfoRestrictedNode(t *testing.T) {
 	if !strings.Contains(textBuf.String(), "sandbox") || strings.Contains(textBuf.String(), "gpu") {
 		t.Errorf("restricted node text info:\n%s", textBuf.String())
 	}
-	raw, err := marshalInfoJSONWithAgents(r, sandboxRes, online, nil, nil)
+	raw, err := marshalInfoJSONWithState(r, sandboxRes, online, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +551,7 @@ func TestInfoRestrictedNode(t *testing.T) {
 	}
 
 	// 2. Admin sees all nodes; restricted omitted on unrestricted gpu.
-	adminRaw, err := marshalInfoJSONWithAgents(r, adminRes, online, nil, nil)
+	adminRaw, err := marshalInfoJSONWithState(r, adminRes, online, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -593,7 +593,7 @@ func TestInfoRestrictedNode(t *testing.T) {
 	if !strings.Contains(textBuf.String(), "sandbox") || !strings.Contains(textBuf.String(), "gpu") {
 		t.Errorf("dual-key text info:\n%s", textBuf.String())
 	}
-	dualRaw, err := marshalInfoJSONWithAgents(rDual, dualRes, online, nil, nil)
+	dualRaw, err := marshalInfoJSONWithState(rDual, dualRes, online, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -694,7 +694,7 @@ func TestInfoJSONDevicesField(t *testing.T) {
 	nd := store.Node{Name: "gpu", Key: nodeKey}
 	room := store.Room{ID: "calm-otter-42", Devices: []store.Device{dev1, dev2}, Nodes: []store.Node{nd}}
 
-	raw, err := marshalInfoJSONWithAgents(room, store.LookupResult{Room: room, Device: &dev1}, nil, nil, nil)
+	raw, err := marshalInfoJSONWithState(room, store.LookupResult{Room: room, Device: &dev1}, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -727,7 +727,7 @@ func TestInfoJSONDevicesField(t *testing.T) {
 		t.Errorf("unexpected devices fields: %#v", devsRaw)
 	}
 
-	nodeRaw, err := marshalInfoJSONWithAgents(room, store.LookupResult{Room: room, Node: &nd}, nil, nil, nil)
+	nodeRaw, err := marshalInfoJSONWithState(room, store.LookupResult{Room: room, Node: &nd}, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -820,7 +820,7 @@ func TestMarshalInfoJSONPersistedHostKey(t *testing.T) {
 	online := []mesh.NodeInfo{{Name: "gpu", Key: "g", Platform: "linux/amd64", HostKey: liveOn}}
 	wakeable := func(m store.Node) bool { up, _ := m.UpstreamTarget(); return up == "now" }
 
-	b, err := marshalInfoJSONWithAgents(room, store.LookupResult{Room: room, Device: &admin}, online, nil, wakeable)
+	b, err := marshalInfoJSONWithState(room, store.LookupResult{Room: room, Device: &admin}, online, nil, nil, wakeable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -863,7 +863,7 @@ func TestInfoJSONExpiresAt(t *testing.T) {
 			{Name: "workstation-a", Key: "w"},
 		},
 	}
-	b, err := marshalInfoJSONWithAgents(room, store.LookupResult{Room: room, Device: &admin}, nil, nil, nil)
+	b, err := marshalInfoJSONWithState(room, store.LookupResult{Room: room, Device: &admin}, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

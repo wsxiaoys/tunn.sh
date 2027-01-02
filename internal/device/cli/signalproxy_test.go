@@ -233,7 +233,7 @@ func TestServeSignalMuxConcurrent(t *testing.T) {
 	}
 	cancel()
 	if err := waitSignalErr(t, done, 2*time.Second); err != nil && !errors.Is(err, context.Canceled) {
-		t.Fatalf("serveSignalMux returned %v", err)
+		t.Fatalf("serveSignalMuxWithOpts returned %v", err)
 	}
 }
 
@@ -267,7 +267,7 @@ func TestServeSignalMuxIdleTimeout(t *testing.T) {
 		case <-time.After(120 * time.Millisecond):
 		}
 		if err := waitSignalErr(t, done, 2*time.Second); !errors.Is(err, ErrSignalIdle) {
-			t.Fatalf("serveSignalMux returned %v, want ErrSignalIdle", err)
+			t.Fatalf("serveSignalMuxWithOpts returned %v, want ErrSignalIdle", err)
 		}
 	})
 }
@@ -299,7 +299,7 @@ func TestServeSignalMuxUpstreamDeath(t *testing.T) {
 		t.Fatalf("in-flight response = %+v, want id 7 with SignalUnavailable", resp)
 	}
 	if err := waitSignalErr(t, done, time.Second); err == nil {
-		t.Fatal("serveSignalMux returned nil after upstream death")
+		t.Fatal("serveSignalMuxWithOpts returned nil after upstream death")
 	}
 }
 
@@ -354,7 +354,7 @@ func TestServeSignalMuxNetChange(t *testing.T) {
 				t.Fatalf("in-flight response = %+v after %v, want id 2 SignalUnavailable promptly", resp, time.Since(start))
 			}
 			if err := waitSignalErr(t, done, 2*time.Second); !errors.Is(err, ErrSignalNetChanged) {
-				t.Fatalf("serveSignalMux returned %v, want ErrSignalNetChanged", err)
+				t.Fatalf("serveSignalMuxWithOpts returned %v, want ErrSignalNetChanged", err)
 			}
 		})
 	}
@@ -510,7 +510,7 @@ func TestSignalRequestRespawns(t *testing.T) {
 			kills = append(kills, func() { upRemote.Close() })
 			mu.Unlock()
 			t.Cleanup(func() { _ = upRemote.Close(); _ = ln.Close() })
-			go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
+			go serveSignalMuxWithOpts(context.Background(), ln, upLocal, time.Minute, nil, signalMuxOptions{})
 			go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
 				write(proto.SignalResp{ID: r.ID, OK: true, Payload: json.RawMessage(`{"name":"gpu","candidates":[]}`)})
 			})
@@ -1020,7 +1020,7 @@ func TestSignalMuxRetireOp(t *testing.T) {
 
 	sendRetire(3, time.Now().Add(time.Second), true)
 	if err := waitSignalErr(t, done, 2*time.Second); !errors.Is(err, ErrSignalRetired) {
-		t.Fatalf("serveSignalMux returned %v, want ErrSignalRetired", err)
+		t.Fatalf("serveSignalMuxWithOpts returned %v, want ErrSignalRetired", err)
 	}
 
 	upOpsMu.Lock()
@@ -1196,7 +1196,7 @@ func TestRetireStalePoolRetiresSignalProxyAndRespawns(t *testing.T) {
 		pctx, pcancel := context.WithCancel(context.Background())
 		done = make(chan error, 1)
 		go func() {
-			err := serveSignalMux(pctx, ln, upLocal, time.Minute, nil)
+			err := serveSignalMuxWithOpts(pctx, ln, upLocal, time.Minute, nil, signalMuxOptions{})
 			_ = os.Remove(sock)
 			_ = upRemote.Close()
 			done <- err
@@ -2424,7 +2424,7 @@ func TestSignalMuxStopClosesListenerBeforeNotifyingClients(t *testing.T) {
 		pingThreshold: 20 * time.Millisecond, idlePingThreshold: 500 * time.Millisecond, pingTimeout: 80 * time.Millisecond,
 	})
 	// Register releaseClose after startMuxOnListener so LIFO cleanup unblocks
-	// up.Close before startMuxOnListener waits for serveSignalMux to exit.
+	// up.Close before startMuxOnListener waits for serveSignalMuxWithOpts to exit.
 	t.Cleanup(func() { close(releaseClose) })
 	go serveFakeSignalUpstream(upRemote, func(proto.SignalReq, func(proto.SignalResp)) {
 		// Blackhole all requests and pings on proxy 1.
@@ -2653,7 +2653,7 @@ func TestSignalProxyRetiresOnErrCodeDenied(t *testing.T) {
 			}
 			upLocal, upRemote := net.Pipe()
 			t.Cleanup(func() { _ = upRemote.Close(); _ = ln.Close() })
-			go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
+			go serveSignalMuxWithOpts(context.Background(), ln, upLocal, time.Minute, nil, signalMuxOptions{})
 			go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
 				payload, _ := json.Marshal(proto.ResolveInfo{Name: "gpu-recovered", Candidates: []link.Candidate{}})
 				write(proto.SignalResp{ID: r.ID, OK: true, Payload: payload})

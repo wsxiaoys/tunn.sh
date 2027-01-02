@@ -108,7 +108,7 @@ func TestUpgradeAvailable(t *testing.T) {
 	}
 }
 
-// selfUpgrade downloads the served build, then re-execs $cache/tunn in place.
+// upgrade downloads the served build, then re-execs $cache/tunn in place.
 func TestSelfUpgradeReExec(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -126,13 +126,13 @@ func TestSelfUpgradeReExec(t *testing.T) {
 			},
 			execSelf: func(bin string, argv, _ []string) error {
 				gotBin, gotArgv = bin, argv
-				return nil // exec "fails" here, so selfUpgrade returns for the assertions
+				return nil // exec "fails" here, so upgrade returns for the assertions
 			},
 			reapChildren: func(time.Duration) {},
 		},
 	}
-	if err := selfUpgrade(cfg, "bbbb"); err != nil {
-		t.Fatalf("selfUpgrade: %v", err)
+	if err := upgrade(context.Background(), cfg, "bbbb", nil); err != nil {
+		t.Fatalf("upgrade: %v", err)
 	}
 	if gotWant != "bbbb" {
 		t.Errorf("download want = %q, want %q", gotWant, "bbbb")
@@ -145,7 +145,7 @@ func TestSelfUpgradeReExec(t *testing.T) {
 	}
 }
 
-// selfUpgrade must reconcile TUNN_DIRECT_PORT in the exec environment with
+// upgrade must reconcile TUNN_DIRECT_PORT in the exec environment with
 // cfg.DirectPort so neither a --direct-port flag nor a flag-over-env override
 // is lost across re-exec.
 func TestSelfUpgradeExecEnvDirectPort(t *testing.T) {
@@ -202,8 +202,8 @@ func TestSelfUpgradeExecEnvDirectPort(t *testing.T) {
 					reapChildren: func(time.Duration) {},
 				},
 			}
-			if err := selfUpgrade(cfg, "bbbb"); err != nil {
-				t.Fatalf("selfUpgrade: %v", err)
+			if err := upgrade(context.Background(), cfg, "bbbb", nil); err != nil {
+				t.Fatalf("upgrade: %v", err)
 			}
 			if gotEnv == nil {
 				t.Fatal("execSelf was not called")
@@ -248,8 +248,8 @@ func TestSelfUpgradeDownloadError(t *testing.T) {
 			reapChildren: func(time.Duration) {},
 		},
 	}
-	if err := selfUpgrade(cfg, "bbbb"); err == nil {
-		t.Fatal("selfUpgrade should report the download failure")
+	if err := upgrade(context.Background(), cfg, "bbbb", nil); err == nil {
+		t.Fatal("upgrade should report the download failure")
 	}
 }
 
@@ -268,19 +268,19 @@ func procState(pid string) (string, error) {
 	return s[i+2 : i+3], nil
 }
 
-// A child still running when the node re-execs itself (selfUpgrade →
+// A child still running when the node re-execs itself (upgrade →
 // syscall.Exec, same pid) would lose the only *exec.Cmd that could ever wait on
 // it, and stay a zombie child of the daemon for the rest of its life — the
 // `[ssh] <defunct>` a long-lived supervised node accumulates, one per upgrade.
-// selfUpgrade must therefore reap the daemon's children before it execs.
+// upgrade must therefore reap the daemon's children before it execs.
 //
 // The check has to run in the NEW image: only there can an unreaped child of
 // this pid be observed. And it must not run in the process the Go harness
-// watches — selfUpgrade really execs, so that process would vanish mid-run and
+// watches — upgrade really execs, so that process would vanish mid-run and
 // the harness would read `ok` off the fresh image that ran this one test,
 // masking any failure the package had already reported. So the real re-exec is
 // driven in a SUBPROCESS: this test spawns the test binary as a helper, the
-// helper runs the real selfUpgrade on itself, and this test asserts the
+// helper runs the real upgrade on itself, and this test asserts the
 // helper's exit status — where the post-exec zombie check below fails if the
 // reap was skipped.
 func TestSelfUpgradeReapsChildrenBeforeExec(t *testing.T) {
@@ -300,7 +300,7 @@ func TestSelfUpgradeReapsChildrenBeforeExec(t *testing.T) {
 			}
 			if state == "Z" {
 				t.Fatalf("child pid %s is an unreaped zombie of the re-exec'd daemon; "+
-					"selfUpgrade must reap the daemon's children before syscall.Exec", pid)
+					"upgrade must reap the daemon's children before syscall.Exec", pid)
 			}
 			select {
 			case <-ticker.C:
@@ -311,12 +311,12 @@ func TestSelfUpgradeReapsChildrenBeforeExec(t *testing.T) {
 	}
 
 	// Not the post-exec image. Either the helper branch (runs the real
-	// selfUpgrade on itself) or the outer test (watches the helper's exit).
+	// upgrade on itself) or the outer test (watches the helper's exit).
 	if os.Getenv("TUNN_REAP_HELPER") == "1" {
 		reapHelper(t)
 		return
 	}
-	// The outer test, in the process the Go harness watches. selfUpgrade really
+	// The outer test, in the process the Go harness watches. upgrade really
 	// execs, so running it here would replace THIS process mid-run and the
 	// harness would read its exit status off a fresh image that ran one test,
 	// dropping any failure the package had already reported. Run it in a
@@ -330,14 +330,14 @@ func TestSelfUpgradeReapsChildrenBeforeExec(t *testing.T) {
 
 // reapHelper is the subprocess branch of TestSelfUpgradeReapsChildrenBeforeExec.
 // It arms a stand-in $cache/tunn that re-runs the test binary in the post-exec
-// phase, starts a child that must be reaped, and calls the real selfUpgrade on
+// phase, starts a child that must be reaped, and calls the real upgrade on
 // itself — which replaces the helper's image with that stand-in. It never
 // returns on success; any return is a failure the outer test reports through
 // the helper's exit status.
 func reapHelper(t *testing.T) {
 	dir := t.TempDir()
 	// The re-exec target: a stand-in $cache/tunn that runs this test again in
-	// the post-exec phase. selfUpgrade calls the real syscall.Exec on it.
+	// the post-exec phase. upgrade calls the real syscall.Exec on it.
 	bin := filepath.Join(dir, "tunn")
 	script := "#!/bin/sh\nexec " + shQuote(os.Args[0]) + " -test.run=TestSelfUpgradeReapsChildrenBeforeExec\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
@@ -369,8 +369,8 @@ func reapHelper(t *testing.T) {
 			downloadClient: func(context.Context, Config, string) error { return nil },
 		},
 	}
-	if err := selfUpgrade(cfg, "bbbb"); err != nil {
-		t.Fatalf("selfUpgrade: %v", err)
+	if err := upgrade(context.Background(), cfg, "bbbb", nil); err != nil {
+		t.Fatalf("upgrade: %v", err)
 	}
 }
 
@@ -652,7 +652,7 @@ func TestUpgradeNeverReturnsToTheBuildItLeft(t *testing.T) {
 		t.Fatal("a build the node has not left must be adoptable")
 	}
 	// ...but after leaving "aaaa", an advert for "aaaa" is refused.
-	recordUpgradeLeft(cfg.StateDir, "aaaa")
+	recordUpgradeLeftWithLog(nil, cfg.StateDir, "aaaa")
 	if upgradeAvailable(cfg, "aaaa") {
 		t.Error("the node must not upgrade back to the build it just left")
 	}
@@ -1143,7 +1143,7 @@ func TestStartQuietWatchStopsOnContextCancel(t *testing.T) {
 }
 
 // upgradeRefreshConfig builds a Config wired to h with no-op download/reap and
-// a recording execSelf that returns nil so selfUpgrade returns to the test.
+// a recording execSelf that returns nil so upgrade returns to the test.
 func upgradeRefreshConfig(h *daemonHarness, execCalled *bool) Config {
 	return Config{
 		CacheDir: h.cache,
@@ -1178,8 +1178,8 @@ func TestSelfUpgradeRefreshUnchangedSystemd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := selfUpgrade(cfg, "bbbb"); err != nil {
-		t.Fatalf("selfUpgrade: %v", err)
+	if err := upgrade(context.Background(), cfg, "bbbb", nil); err != nil {
+		t.Fatalf("upgrade: %v", err)
 	}
 	if !execCalled {
 		t.Fatal("execSelf was not called")
@@ -1235,8 +1235,8 @@ func TestSelfUpgradeRefreshInvariantAcrossPrefsChanges(t *testing.T) {
 			upgradeCfg.NoRelay = true
 			upgradeCfg.NoMDNS = true
 
-			if err := selfUpgrade(upgradeCfg, "bbbb"); err != nil {
-				t.Fatalf("selfUpgrade: %v", err)
+			if err := upgrade(context.Background(), upgradeCfg, "bbbb", nil); err != nil {
+				t.Fatalf("upgrade: %v", err)
 			}
 			if !execCalled {
 				t.Fatal("execSelf was not called")
@@ -1279,8 +1279,8 @@ func TestSelfUpgradeRefreshStaleSystemd(t *testing.T) {
 	os.Args = staleSpec.Argv
 	t.Cleanup(func() { os.Args = prevArgs })
 
-	if err := selfUpgrade(cfg, "bbbb"); err != nil {
-		t.Fatalf("selfUpgrade: %v", err)
+	if err := upgrade(context.Background(), cfg, "bbbb", nil); err != nil {
+		t.Fatalf("upgrade: %v", err)
 	}
 	if !execCalled {
 		t.Fatal("execSelf was not called")
@@ -1327,8 +1327,8 @@ func TestSelfUpgradeRefreshStaleLaunchd(t *testing.T) {
 	os.Args = staleSpec.Argv
 	t.Cleanup(func() { os.Args = prevArgs })
 
-	if err := selfUpgrade(cfg, "bbbb"); err != nil {
-		t.Fatalf("selfUpgrade: %v", err)
+	if err := upgrade(context.Background(), cfg, "bbbb", nil); err != nil {
+		t.Fatalf("upgrade: %v", err)
 	}
 	if !execCalled {
 		t.Fatal("execSelf was not called")
@@ -1359,15 +1359,15 @@ func TestSelfUpgradeRefreshStaleLaunchd(t *testing.T) {
 	}
 }
 
-// (d) With no unit on disk (detached fallback), selfUpgrade creates no unit
+// (d) With no unit on disk (detached fallback), upgrade creates no unit
 // and runs no service-manager verbs or detached scripts.
 func TestSelfUpgradeRefreshNoUnit(t *testing.T) {
 	for _, tc := range shellUnitCases {
 		t.Run(tc.goos, func(t *testing.T) {
 			h := newDaemonHarness(t, tc.goos)
 			var execCalled bool
-			if err := selfUpgrade(upgradeRefreshConfig(h, &execCalled), "bbbb"); err != nil {
-				t.Fatalf("selfUpgrade: %v", err)
+			if err := upgrade(context.Background(), upgradeRefreshConfig(h, &execCalled), "bbbb", nil); err != nil {
+				t.Fatalf("upgrade: %v", err)
 			}
 			if !execCalled {
 				t.Fatal("execSelf was not called")
@@ -1405,8 +1405,8 @@ func TestSelfUpgradeRefreshFailureDoesNotAbort(t *testing.T) {
 		return []byte("Failed to connect to bus"), errors.New("exit status 1")
 	}
 
-	if err := selfUpgrade(cfg, "bbbb"); err != nil {
-		t.Fatalf("selfUpgrade must not fail on refresh error, got: %v", err)
+	if err := upgrade(context.Background(), cfg, "bbbb", nil); err != nil {
+		t.Fatalf("upgrade must not fail on refresh error, got: %v", err)
 	}
 	if !execCalled {
 		t.Fatal("execSelf was not called after refresh failure")

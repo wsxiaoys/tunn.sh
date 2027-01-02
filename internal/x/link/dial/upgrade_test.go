@@ -1083,7 +1083,7 @@ func TestDirectHealthTracker(t *testing.T) {
 
 		// Inject 50% outbound loss after clean handshake and send >25 distinct
 		// packets (paced slightly so QUIC does not coalesce them into a couple
-		// datagrams) to reliably exceed DirectDegradeSevereLossRate (30%).
+		// datagrams) to reliably exceed pathscore.DegradeSevereLossRate (30%).
 		callerEP.SetImpairment(natlab.Impairment{Latency: 10 * time.Millisecond, LossRate: 0.50})
 		st, err := qconn.OpenStreamSync(ctx)
 		if err != nil {

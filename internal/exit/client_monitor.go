@@ -532,19 +532,6 @@ func stopTimer(t *time.Timer) {
 	}
 }
 
-func (c *Client) swapSession(
-	myGen uint64,
-	expectedOld *managedSession,
-	newSess ExitSession,
-	newStatus Status,
-	newRelayName string,
-	newRemoteIP netip.Addr,
-	newRTT time.Duration,
-	oldRTT time.Duration,
-) {
-	c.swapSessionWithClose(myGen, expectedOld, newSess, newStatus, newRelayName, newRemoteIP, newRTT, oldRTT, false)
-}
-
 func (c *Client) swapSessionWithClose(
 	myGen uint64,
 	expectedOld *managedSession,

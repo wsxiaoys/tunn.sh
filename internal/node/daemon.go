@@ -876,7 +876,7 @@ func waitForDaemonStart(stateDir string, timeout, poll time.Duration, ignoreSelf
 // happens on self-upgrade and the loser exits cleanly with DaemonRunningError
 // instead of running a duplicate. It also strands a child process: one still
 // running across the exec loses the only *exec.Cmd that could ever wait on it
-// in the new image, so selfUpgrade reaps every tracked child before execing
+// in the new image, so upgrade reaps every tracked child before execing
 // (see the child table in node.go).
 func lockDaemon(state string) (*daemonLock, error) {
 	if err := os.MkdirAll(state, 0o755); err != nil {

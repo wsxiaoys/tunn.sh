@@ -24,7 +24,7 @@ import (
 
 // Proxy half (`tunn _signal`) of the persistent multiplexed signaling path:
 // binds the Unix socket immediately, keeps one `ssh -T <relay> signal` child
-// open, and hands it to serveSignalMux. On upstream EOF, per-request failure,
+// open, and hands it to serveSignalMuxWithOpts. On upstream EOF, per-request failure,
 // netmon change, retire, or idle timeout a plain `tunn _signal` removes its
 // socket and exits so the next call transparently respawns a fresh stream,
 // while RunSignalProxyPersistent keeps the socket persistently bound across

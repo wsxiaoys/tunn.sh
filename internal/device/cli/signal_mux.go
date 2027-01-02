@@ -336,15 +336,6 @@ func (p *signalMux) newClientConn(c net.Conn) *signalClientConn {
 	return newSignalClientConn(c, p.effectiveClientWriteTimeout(), p.effectiveClientQueueCap(), p.effectiveClientCloseDrain())
 }
 
-// serveSignalMux serves ln, multiplexing each accepted connection's requests
-// onto up, until the upstream ends, ctx is done, the idle timer fires, or a
-// netmon event arrives on changes (a host wake or an interface switch). A nil
-// changes disables the network-change teardown. It does not remove any socket
-// file.
-func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idle time.Duration, changes <-chan netmon.Change) error {
-	return serveSignalMuxWithOpts(ctx, ln, up, idle, changes, signalMuxOptions{})
-}
-
 func newSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, openUp signalUpstreamOpener, idle time.Duration, opts signalMuxOptions) *signalMux {
 	if idle == 0 {
 		idle = SignalIdleDefault
@@ -381,6 +372,11 @@ func newSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, openU
 	return p
 }
 
+// serveSignalMuxWithOpts serves ln, multiplexing each accepted connection's
+// requests onto up, until the upstream ends, ctx is done, the idle timer fires,
+// or a netmon event arrives on changes (a host wake or an interface switch). A
+// nil changes disables the network-change teardown. It does not remove any
+// socket file.
 func serveSignalMuxWithOpts(ctx context.Context, ln net.Listener, up signalUpstream, idle time.Duration, changes <-chan netmon.Change, opts signalMuxOptions) error {
 	p := newSignalMux(ctx, ln, up, nil, idle, opts)
 	select {

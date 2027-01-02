@@ -532,12 +532,6 @@ func (g *peerRelayUnbindGuard) recordBoundLocked(bundle *udpBundle, addr *net.UD
 	}
 }
 
-func (g *peerRelayUnbindGuard) recordBound(bundle *udpBundle, addr *net.UDPAddr, ap netip.AddrPort) {
-	g.mu.Lock()
-	g.recordBoundLocked(bundle, addr, ap)
-	g.mu.Unlock()
-}
-
 func (g *peerRelayUnbindGuard) registerBind(cancel context.CancelFunc) (id uint64, ok bool, waitCh <-chan struct{}, seq uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

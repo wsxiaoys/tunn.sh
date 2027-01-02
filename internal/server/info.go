@@ -327,10 +327,6 @@ func infoNodes(room store.Room, me store.LookupResult) []store.Node {
 	return mesh.Reachable(room, me)
 }
 
-func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, wakeable func(store.Node) bool) ([]byte, error) {
-	return marshalInfoJSONWithState(room, me, online, blobs, nil, wakeable)
-}
-
 func marshalInfoJSONWithState(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, lastNotes map[string]string, wakeable func(store.Node) bool) ([]byte, error) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {

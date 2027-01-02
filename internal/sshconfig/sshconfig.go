@@ -746,11 +746,6 @@ func backupConfigOnce(path string, orig []byte) error {
 	return nil
 }
 
-func installFor(goos, path, relay, port, identity string, dialMode bool, binPath string) (changed bool, err error) {
-	id := HostIdentity{File: identity}
-	return installSplitFor(goos, path, relay, port, id, id, dialMode, binPath)
-}
-
 func installSplitFor(goos, path, relay, port string, relayID, targetID HostIdentity, dialMode bool, binPath string) (changed bool, err error) {
 	return installSplitWithBackupFor(goos, path, relay, port, relayID, targetID, dialMode, binPath, false)
 }
@@ -913,10 +908,6 @@ func stripBlock(existing string) (string, bool) {
 	before := strings.TrimRight(strings.Join(lines[:startIdx], "\n"), "\n")
 	after := strings.TrimLeft(strings.Join(lines[endIdx+1:], "\n"), "\n")
 	return joinAroundRemoval(before, after), true
-}
-
-func stripIncludeLines(existing, incPath string) (string, bool) {
-	return stripIncludeLinesFor(runtime.GOOS, existing, incPath)
 }
 
 func stripIncludeLinesFor(goos, existing, incPath string) (string, bool) {

@@ -408,10 +408,11 @@ func TestTargetAddrAndSOCKS5ResponseAllocs(t *testing.T) {
 		})
 
 		t.Run("appendSOCKS5UDPResponse_"+tc.name, func(t *testing.T) {
-			want, err := encodeSOCKS5UDPResponse(tc.target, payload)
+			addrBytes, err := encodeTargetAddr(tc.target)
 			if err != nil {
-				t.Fatalf("encodeSOCKS5UDPResponse: %v", err)
+				t.Fatalf("encodeTargetAddr: %v", err)
 			}
+			want := append(append([]byte{0x00, 0x00, 0x00}, addrBytes...), payload...)
 			dst := make([]byte, 0, 2048)
 			got, err := appendSOCKS5UDPResponse(dst[:0], tc.target, payload)
 			if err != nil {
@@ -419,6 +420,13 @@ func TestTargetAddrAndSOCKS5ResponseAllocs(t *testing.T) {
 			}
 			if !bytes.Equal(got, want) {
 				t.Fatalf("appendSOCKS5UDPResponse parity mismatch")
+			}
+			parsedTarget, parsedPayload, err := parseSOCKS5UDPRequest(got)
+			if err != nil {
+				t.Fatalf("parseSOCKS5UDPRequest: %v", err)
+			}
+			if parsedTarget != tc.target || !bytes.Equal(parsedPayload, payload) {
+				t.Fatalf("appendSOCKS5UDPResponse round-trip mismatch: got (%+v, len=%d), want (%+v, len=%d)", parsedTarget, len(parsedPayload), tc.target, len(payload))
 			}
 
 			allocs := testing.AllocsPerRun(200, func() {
@@ -433,20 +441,21 @@ func TestTargetAddrAndSOCKS5ResponseAllocs(t *testing.T) {
 			}
 		})
 
-		t.Run("encodeSOCKS5UDPResponse_"+tc.name, func(t *testing.T) {
+		t.Run("appendSOCKS5UDPResponse_presized_"+tc.name, func(t *testing.T) {
 			var out []byte
 			allocs := testing.AllocsPerRun(200, func() {
 				var aerr error
-				out, aerr = encodeSOCKS5UDPResponse(tc.target, payload)
+				buf := make([]byte, 0, 3+targetAddrEncodedLen(tc.target)+len(payload))
+				out, aerr = appendSOCKS5UDPResponse(buf, tc.target, payload)
 				if aerr != nil {
-					t.Fatalf("encodeSOCKS5UDPResponse: %v", aerr)
+					t.Fatalf("appendSOCKS5UDPResponse: %v", aerr)
 				}
 			})
 			if len(out) == 0 {
 				t.Fatal("empty response")
 			}
 			if allocs > 1 {
-				t.Fatalf("encodeSOCKS5UDPResponse(%s) allocated %.2f allocs/op, want <= 1", tc.name, allocs)
+				t.Fatalf("appendSOCKS5UDPResponse(presized %s) allocated %.2f allocs/op, want <= 1", tc.name, allocs)
 			}
 		})
 	}
@@ -486,12 +495,10 @@ func TestTargetAddrAndSOCKS5ResponseAllocs(t *testing.T) {
 			_, err1 := appendTargetAddr(dst[:0], tc.target)
 			_, err2 := encodeTargetAddr(tc.target)
 			_, err3 := appendSOCKS5UDPResponse(dst[:0], tc.target, payload)
-			_, err4 := encodeSOCKS5UDPResponse(tc.target, payload)
 			for label, err := range map[string]error{
 				"appendTargetAddr":        err1,
 				"encodeTargetAddr":        err2,
 				"appendSOCKS5UDPResponse": err3,
-				"encodeSOCKS5UDPResponse": err4,
 			} {
 				if err == nil {
 					t.Fatalf("%s(%s) unexpectedly succeeded", label, tc.name)
@@ -532,9 +539,9 @@ func TestUDPAssocDirectInPlaceHeaderParity(t *testing.T) {
 			if !ok {
 				t.Fatalf("prependSOCKS5UDPHeaderInPlace(%s, len=%d) returned ok=false", ac.name, len(payload))
 			}
-			want, err := encodeSOCKS5UDPResponse(targetAddrFromAddrPort(ac.ap), payload)
+			want, err := appendSOCKS5UDPResponse(nil, targetAddrFromAddrPort(ac.ap), payload)
 			if err != nil {
-				t.Fatalf("encodeSOCKS5UDPResponse(%s): %v", ac.name, err)
+				t.Fatalf("appendSOCKS5UDPResponse(%s): %v", ac.name, err)
 			}
 			if !bytes.Equal(got, want) {
 				t.Fatalf("in-place parity mismatch for %s (len=%d): got %x, want %x", ac.name, len(payload), got[:min(len(got), 32)], want[:min(len(want), 32)])

@@ -690,14 +690,6 @@ func (h *dnsHandler) effectiveUpstreamDNSServersWithEpoch() ([]string, uint64) {
 	return out, epoch
 }
 
-func (h *dnsHandler) effectiveUpstreamDNS() string {
-	servers := h.effectiveUpstreamDNSServers()
-	if len(servers) == 0 {
-		return DefaultUpstreamDNS
-	}
-	return servers[0]
-}
-
 func (h *dnsHandler) exchangeUpstreamUDP(ctx context.Context, server string, raw []byte) ([]byte, error) {
 	ua, err := net.ResolveUDPAddr("udp", server)
 	if err != nil {

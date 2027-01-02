@@ -484,9 +484,9 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 	bin := `C:\Users\dev\.cache\tunn.sh\tunn.exe`
 
 	// Creates ~/.ssh/config + ~/.ssh/config.d/tunn.conf when absent.
-	changed, err := installFor("windows", cfg, "tunn.sh", "2222", "", true, bin)
+	changed, err := installSplitFor("windows", cfg, "tunn.sh", "2222", HostIdentity{}, HostIdentity{}, true, bin)
 	if err != nil || !changed {
-		t.Fatalf("initial installFor: changed=%v err=%v", changed, err)
+		t.Fatalf("initial installSplitFor: changed=%v err=%v", changed, err)
 	}
 	b, err := os.ReadFile(cfg)
 	if err != nil {
@@ -513,8 +513,8 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 	}
 
 	// Idempotent second install.
-	if changed, err := installFor("windows", cfg, "tunn.sh", "2222", "", true, bin); err != nil || changed {
-		t.Fatalf("second installFor: changed=%v err=%v, want false nil", changed, err)
+	if changed, err := installSplitFor("windows", cfg, "tunn.sh", "2222", HostIdentity{}, HostIdentity{}, true, bin); err != nil || changed {
+		t.Fatalf("second installSplitFor: changed=%v err=%v, want false nil", changed, err)
 	}
 
 	// Install in --dial=false (ProxyJump) mode migrates a legacy inline block
@@ -523,8 +523,8 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(withUser), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := installFor("windows", cfg, "tunn.sh", "22", "", false, bin); err != nil || !changed {
-		t.Fatalf("ProxyJump installFor: changed=%v err=%v", changed, err)
+	if changed, err := installSplitFor("windows", cfg, "tunn.sh", "22", HostIdentity{}, HostIdentity{}, false, bin); err != nil || !changed {
+		t.Fatalf("ProxyJump installSplitFor: changed=%v err=%v", changed, err)
 	}
 	b, _ = os.ReadFile(cfg)
 	gotCfg := string(b)
@@ -927,8 +927,8 @@ func TestIdentityFileOmittedAndSpacedRoundTrip(t *testing.T) {
 	// Refresh keeps it omitted.
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, ".ssh", "config")
-	if _, err := installFor("unix", cfgPath, "tunn.sh", "", "", true, ""); err != nil {
-		t.Fatalf("installFor empty identity: %v", err)
+	if _, err := installSplitFor("unix", cfgPath, "tunn.sh", "", HostIdentity{}, HostIdentity{}, true, ""); err != nil {
+		t.Fatalf("installSplitFor empty identity: %v", err)
 	}
 	incBytes, err := os.ReadFile(IncludePath(cfgPath))
 	if err != nil {
@@ -954,8 +954,8 @@ func TestIdentityFileOmittedAndSpacedRoundTrip(t *testing.T) {
 	winCfg := filepath.Join(winDir, ".ssh", "config")
 	winKey := `C:\Users\Alice Smith\.local\share\tunn.sh\host_ed25519`
 	winBin := `C:\Users\Alice Smith\.cache\tunn.sh\tunn.exe`
-	if _, err := installFor("windows", winCfg, "tunn.sh", "", winKey, true, winBin); err != nil {
-		t.Fatalf("installFor windows spaced identity: %v", err)
+	if _, err := installSplitFor("windows", winCfg, "tunn.sh", "", HostIdentity{File: winKey}, HostIdentity{File: winKey}, true, winBin); err != nil {
+		t.Fatalf("installSplitFor windows spaced identity: %v", err)
 	}
 	winInc, err := os.ReadFile(IncludePath(winCfg))
 	if err != nil {
@@ -983,7 +983,7 @@ func TestInstalledIdentity(t *testing.T) {
 		t.Fatalf("InstalledIdentity(missing) = (%q, %v), want (\"\", false)", id, ok)
 	}
 
-	if _, err := installFor("unix", cfgPath, "tunn.sh", "", "", true, ""); err != nil {
+	if _, err := installSplitFor("unix", cfgPath, "tunn.sh", "", HostIdentity{}, HostIdentity{}, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if id, ok := InstalledIdentity(cfgPath); !ok || id != "" {
@@ -991,7 +991,7 @@ func TestInstalledIdentity(t *testing.T) {
 	}
 
 	spaced := `C:/Users/Alice Smith/.local/share/tunn.sh/host_ed25519`
-	if _, err := installFor("windows", cfgPath, "tunn.sh", "", spaced, true, ""); err != nil {
+	if _, err := installSplitFor("windows", cfgPath, "tunn.sh", "", HostIdentity{File: spaced}, HostIdentity{File: spaced}, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if id, ok := InstalledIdentity(cfgPath); !ok || id != spaced {
@@ -1346,19 +1346,19 @@ func TestUTF16AndBOMInstallRefreshRemove(t *testing.T) {
 			if err := os.WriteFile(cfg, enc.encode(userBlock), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if changed, err := installFor("windows", cfg, "tunn.sh", "22", "", true, `C:\tunn.exe`); err != nil || !changed {
-				t.Fatalf("installFor(%s): changed=%v err=%v", enc.name, changed, err)
+			if changed, err := installSplitFor("windows", cfg, "tunn.sh", "22", HostIdentity{}, HostIdentity{}, true, `C:\tunn.exe`); err != nil || !changed {
+				t.Fatalf("installSplitFor(%s): changed=%v err=%v", enc.name, changed, err)
 			}
 			gotBytes, err := os.ReadFile(cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if hasBOM(gotBytes) || bytes.Contains(gotBytes, []byte("\r\n")) {
-				t.Fatalf("installFor(%s) left BOM or CRLF: %q", enc.name, gotBytes)
+				t.Fatalf("installSplitFor(%s) left BOM or CRLF: %q", enc.name, gotBytes)
 			}
 			wantInc := includeDirectiveFor("windows", cfg, defaultSSHDir("windows"))
 			if string(gotBytes) != wantInc+"\n\n"+wantUserLF {
-				t.Fatalf("installFor(%s) mismatch:\ngot:  %q\nwant: %q", enc.name, string(gotBytes), wantInc+"\n\n"+wantUserLF)
+				t.Fatalf("installSplitFor(%s) mismatch:\ngot:  %q\nwant: %q", enc.name, string(gotBytes), wantInc+"\n\n"+wantUserLF)
 			}
 
 			// 2. Refresh migrating legacy inline block from BOM/UTF-16 config.
@@ -1421,14 +1421,14 @@ func TestUTF16AndBOMInstallRefreshRemove(t *testing.T) {
 			}
 
 			// Install must fail and NOT create tunn.conf or touch config.
-			if _, err := installFor("windows", cfg, "tunn.sh", "22", "", true, `C:\tunn.exe`); err == nil {
-				t.Fatalf("installFor(%s) succeeded, want error", tc.name)
+			if _, err := installSplitFor("windows", cfg, "tunn.sh", "22", HostIdentity{}, HostIdentity{}, true, `C:\tunn.exe`); err == nil {
+				t.Fatalf("installSplitFor(%s) succeeded, want error", tc.name)
 			}
 			if _, err := os.Stat(inc); !os.IsNotExist(err) {
-				t.Fatalf("installFor(%s) created tunn.conf on error", tc.name)
+				t.Fatalf("installSplitFor(%s) created tunn.conf on error", tc.name)
 			}
 			if got, _ := os.ReadFile(cfg); !bytes.Equal(got, tc.raw) {
-				t.Fatalf("installFor(%s) modified config on error", tc.name)
+				t.Fatalf("installSplitFor(%s) modified config on error", tc.name)
 			}
 
 			// Seed an existing tunn.conf; Refresh and Remove must both fail
