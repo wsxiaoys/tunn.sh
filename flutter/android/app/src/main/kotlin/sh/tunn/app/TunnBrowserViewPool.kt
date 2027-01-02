@@ -39,6 +39,7 @@ internal class PooledEntry(
     var webView: WebView,
     var lastUrl: String? = null,
     var hasLoadedOnce: Boolean = false,
+    var lastLoadFailed: Boolean = false,
     var dead: Boolean = false,
     var released: Boolean = false,
     var owner: PooledViewOwner? = null,
@@ -97,12 +98,14 @@ internal object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
             if (previousOwner != null && previousOwner !== owner) {
                 previousOwner.detachForHandoff()
             }
-            if (existing.dead) {
+            if (existing.dead || existing.lastLoadFailed) {
+                val reason = if (existing.dead) "parked-renderer-dead" else "last-load-failed"
                 teardownWebView(existing.webView)
                 val fresh = createWebView()
                 existing.webView = fresh
                 existing.dead = false
                 existing.hasLoadedOnce = false
+                existing.lastLoadFailed = false
                 existing.released = false
                 existing.owner = owner
                 val targetUrl = initialUrl?.takeIf { it.isNotEmpty() }
@@ -110,7 +113,7 @@ internal object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
                 if (!targetUrl.isNullOrEmpty()) {
                     existing.lastUrl = targetUrl
                 }
-                poolLog("recreate tabId=$tabId reason=parked-renderer-dead")
+                poolLog("recreate tabId=$tabId reason=$reason")
                 return PooledAcquire(entry = existing, reused = false, loadUrl = targetUrl)
             }
             val targetUrl = initialUrl?.takeIf { it.isNotEmpty() }
@@ -149,6 +152,7 @@ internal object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
                     existing.dead = false
                     existing.released = false
                     existing.hasLoadedOnce = false
+                    existing.lastLoadFailed = false
                     existing.owner = owner
                     poolLog("recreate tabId=$tabId reason=no-committed-page")
                     return PooledAcquire(entry = existing, reused = false, loadUrl = null)

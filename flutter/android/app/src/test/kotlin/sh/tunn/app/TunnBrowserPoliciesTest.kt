@@ -592,4 +592,118 @@ class TunnBrowserPoliciesTest {
         assertEquals("Page", TunnBrowserPolicies.dialogTitleForHost(""))
         assertEquals("Page", TunnBrowserPolicies.dialogTitleForHost(null))
     }
+
+    @Test
+    fun isProxyGatewayHttpErrorMatchesTaggedAndPlainTextTunn502Only() {
+        // Explicit proxy header (case-insensitive key, trimmed value "1") matches 502.
+        assertTrue(
+            TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = "http://workstation-a.tunn:17318/",
+                statusCode = 502,
+                responseHeaders = mapOf("X-Tunn-Proxy-Error" to "1"),
+                mimeType = "text/plain",
+            ),
+        )
+        assertTrue(
+            TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = "http://example.com/",
+                statusCode = 502,
+                responseHeaders = mapOf("x-tunn-proxy-error" to " 1 "),
+                mimeType = "text/html",
+            ),
+        )
+        assertTrue(
+            TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = "http://workstation-a.tunn:17318/",
+                statusCode = 502,
+                responseHeaders = mapOf("X-TUNN-PROXY-ERROR" to "1"),
+                mimeType = null,
+            ),
+        )
+
+        // Defensive fallback: untagged plain-text 502 on .tunn host matches.
+        assertTrue(
+            TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = "http://workstation-a.tunn:17318/",
+                statusCode = 502,
+                responseHeaders = emptyMap(),
+                mimeType = "text/plain",
+            ),
+        )
+        assertTrue(
+            TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = "http://WORKSTATION-A.TUNN:17318/chat",
+                statusCode = 502,
+                responseHeaders = mapOf("content-type" to "text/plain; charset=utf-8"),
+                mimeType = null,
+            ),
+        )
+
+        // Reachable upstream HTML 502 without proxy error header must NOT be hijacked.
+        assertFalse(
+            TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = "http://workstation-a.tunn:17318/",
+                statusCode = 502,
+                responseHeaders = mapOf("Content-Type" to "text/html; charset=utf-8"),
+                mimeType = "text/html",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = "http://workstation-a.tunn:17318/",
+                statusCode = 502,
+                responseHeaders = mapOf("X-Tunn-Proxy-Error" to "0"),
+                mimeType = "text/html",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = "http://workstation-a.tunn:17318/",
+                statusCode = 502,
+                responseHeaders = mapOf("Content-Type" to "text/plain-custom"),
+                mimeType = "text/plain-custom",
+            ),
+        )
+
+        // Untagged plain-text 502 on non-.tunn host must NOT be hijacked.
+        assertFalse(
+            TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = "http://example.com/",
+                statusCode = 502,
+                responseHeaders = mapOf("Content-Type" to "text/plain"),
+                mimeType = "text/plain",
+            ),
+        )
+
+        // Non-502 statuses must NOT be hijacked even with proxy header or text/plain.
+        for (status in listOf(400, 404, 500, 503)) {
+            assertFalse(
+                "status $status must not match",
+                TunnBrowserPolicies.isProxyGatewayHttpError(
+                    url = "http://workstation-a.tunn:17318/",
+                    statusCode = status,
+                    responseHeaders = mapOf("X-Tunn-Proxy-Error" to "1"),
+                    mimeType = "text/plain",
+                ),
+            )
+        }
+
+        // Malformed or empty URL without header returns false.
+        assertFalse(
+            TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = null,
+                statusCode = 502,
+                responseHeaders = null,
+                mimeType = "text/plain",
+            ),
+        )
+        assertFalse(
+            TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = "http://.tunn/",
+                statusCode = 502,
+                responseHeaders = null,
+                mimeType = "text/plain",
+            ),
+        )
+    }
 }

@@ -14,6 +14,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.io.ByteArrayOutputStream
@@ -28,6 +29,9 @@ internal interface TunnBrowserNavigationHost {
     fun onMainFramePageFinished(url: String?)
     fun onVisitedHistoryUpdated(url: String?) {}
     fun onMainFrameLoadError(url: String, code: Long, message: String)
+    fun onMainFrameHttpLoadError(url: String, code: Long, message: String) {
+        onMainFrameLoadError(url, code, message)
+    }
     fun onRenderProcessGone(): Boolean
 }
 
@@ -88,6 +92,29 @@ internal class TunnBrowserWebViewClient(
             url = request.url?.toString() ?: "",
             code = error.errorCode.toLong(),
             message = error.description?.toString() ?: "Load failed",
+        )
+    }
+
+    override fun onReceivedHttpError(
+        view: WebView?,
+        request: WebResourceRequest?,
+        errorResponse: WebResourceResponse?,
+    ) {
+        if (request?.isForMainFrame != true || errorResponse == null) return
+        val url = request.url?.toString() ?: ""
+        if (!TunnBrowserPolicies.isProxyGatewayHttpError(
+                url = url,
+                statusCode = errorResponse.statusCode,
+                responseHeaders = errorResponse.responseHeaders,
+                mimeType = errorResponse.mimeType,
+            )
+        ) {
+            return
+        }
+        host.onMainFrameHttpLoadError(
+            url = url,
+            code = ERROR_CONNECT.toLong(),
+            message = errorResponse.reasonPhrase?.takeIf { it.isNotBlank() } ?: "Bad Gateway",
         )
     }
 

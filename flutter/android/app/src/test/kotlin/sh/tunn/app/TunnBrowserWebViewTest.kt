@@ -1,7 +1,11 @@
 package sh.tunn.app
 
 import android.net.Uri
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1428,6 +1432,341 @@ class TunnBrowserWebViewTest {
             jsCallback!!.invoke("false")
 
             assertTrue(fallbackLoads.isEmpty())
+        }
+    }
+
+    @Test
+    fun proxyHttpErrorFollowedByPageStartedAndPageFinishedPreservesLoadErrorUntilRetry() {
+        val tracker = TunnBrowserMainFrameLoadTracker()
+        val navPushes = mutableListOf<String>()
+        val emittedErrors = mutableListOf<Triple<String, Long, String>>()
+        val wv = mock(WebView::class.java)
+
+        val host = object : TunnBrowserNavigationHost {
+            override val currentWebView: WebView = wv
+            override val isDisposed: Boolean = false
+            override fun openExternalUri(uri: Uri) = Unit
+
+            override fun onMainFramePageStarted(url: String?) {
+                if (tracker.onMainFramePageStarted(url)) {
+                    navPushes.add("started:$url")
+                }
+            }
+
+            override fun onMainFramePageFinished(url: String?) {
+                if (tracker.onMainFramePageFinished()) {
+                    navPushes.add("finished:$url")
+                }
+            }
+
+            override fun onMainFrameLoadError(url: String, code: Long, message: String) {
+                tracker.onMainFrameLoadError(url, fromHttpError = false)
+                emittedErrors.add(Triple(url, code, message))
+            }
+
+            override fun onMainFrameHttpLoadError(url: String, code: Long, message: String) {
+                tracker.onMainFrameLoadError(url, fromHttpError = true)
+                emittedErrors.add(Triple(url, code, message))
+            }
+
+            override fun onRenderProcessGone(): Boolean = false
+        }
+
+        val client = TunnBrowserWebViewClient(host)
+        val url = "http://workstation-a.tunn:17318/"
+
+        val uri = mock(Uri::class.java)
+        whenever(uri.toString()).thenReturn(url)
+        val req = mock(WebResourceRequest::class.java)
+        whenever(req.isForMainFrame).thenReturn(true)
+        whenever(req.url).thenReturn(uri)
+
+        val resp = mock(WebResourceResponse::class.java)
+        whenever(resp.statusCode).thenReturn(502)
+        whenever(resp.reasonPhrase).thenReturn("Bad Gateway")
+        whenever(resp.mimeType).thenReturn("text/plain")
+        whenever(resp.responseHeaders).thenReturn(mapOf("X-Tunn-Proxy-Error" to "1"))
+
+        // Order A: onPageStarted -> onReceivedHttpError -> onPageFinished.
+        client.onPageStarted(wv, url, null)
+        client.onReceivedHttpError(wv, req, resp)
+        client.onPageFinished(wv, url)
+
+        assertTrue(tracker.mainFrameLoadFailed)
+        assertEquals(
+            listOf(Triple(url, WebViewClient.ERROR_CONNECT.toLong(), "Bad Gateway")),
+            emittedErrors,
+        )
+        assertEquals(listOf("started:$url"), navPushes)
+        assertEquals(
+            BrowserLoadUrlAction.LoadRequest,
+            TunnBrowserPolicies.classifyLoadUrl(
+                targetUrl = url,
+                committedUrl = url,
+                hasLoadError = tracker.mainFrameLoadFailed,
+            ),
+        )
+
+        // Order B (Chromium HTTP error commit order): onReceivedHttpError -> onPageStarted -> onPageFinished.
+        navPushes.clear()
+        emittedErrors.clear()
+        tracker.onExplicitNavigationStart()
+        client.onReceivedHttpError(wv, req, resp)
+        client.onPageStarted(wv, url, null)
+        client.onPageFinished(wv, url)
+
+        assertTrue(tracker.mainFrameLoadFailed)
+        assertEquals(
+            listOf(Triple(url, WebViewClient.ERROR_CONNECT.toLong(), "Bad Gateway")),
+            emittedErrors,
+        )
+        assertTrue("Error-body start/finish must not push nav state and wipe overlay", navPushes.isEmpty())
+
+        // Retry succeeds (HTTP 200): explicit retry or fresh onPageStarted clears failure so onPageFinished pushes nav state.
+        tracker.onExplicitNavigationStart()
+        client.onPageStarted(wv, url, null)
+        client.onPageFinished(wv, url)
+
+        assertFalse(tracker.mainFrameLoadFailed)
+        assertEquals(listOf("started:$url", "finished:$url"), navPushes)
+    }
+
+    @Test
+    fun proxyHttpErrorOrderBMatchesFragmentStrippedErrorUrlWithFullFragmentNavigationUrl() {
+        val tracker = TunnBrowserMainFrameLoadTracker()
+        val navPushes = mutableListOf<String>()
+        val emittedErrors = mutableListOf<Triple<String, Long, String>>()
+        val wv = mock(WebView::class.java)
+
+        val host = object : TunnBrowserNavigationHost {
+            override val currentWebView: WebView = wv
+            override val isDisposed: Boolean = false
+            override fun openExternalUri(uri: Uri) = Unit
+
+            override fun onMainFramePageStarted(url: String?) {
+                if (tracker.onMainFramePageStarted(url)) {
+                    navPushes.add("started:$url")
+                }
+            }
+
+            override fun onMainFramePageFinished(url: String?) {
+                if (tracker.onMainFramePageFinished()) {
+                    navPushes.add("finished:$url")
+                }
+            }
+
+            override fun onMainFrameLoadError(url: String, code: Long, message: String) {
+                tracker.onMainFrameLoadError(url, fromHttpError = false)
+                emittedErrors.add(Triple(url, code, message))
+            }
+
+            override fun onMainFrameHttpLoadError(url: String, code: Long, message: String) {
+                tracker.onMainFrameLoadError(url, fromHttpError = true)
+                emittedErrors.add(Triple(url, code, message))
+            }
+
+            override fun onRenderProcessGone(): Boolean = false
+        }
+
+        val client = TunnBrowserWebViewClient(host)
+        val httpErrorUrl = "http://workstation-a.tunn:17318/?embed=1"
+        val fullFragmentUrl = "http://workstation-a.tunn:17318/?embed=1#/pane/pane-a?theme=dark"
+
+        val uri = mock(Uri::class.java)
+        whenever(uri.toString()).thenReturn(httpErrorUrl)
+        val req = mock(WebResourceRequest::class.java)
+        whenever(req.isForMainFrame).thenReturn(true)
+        whenever(req.url).thenReturn(uri)
+
+        val resp = mock(WebResourceResponse::class.java)
+        whenever(resp.statusCode).thenReturn(502)
+        whenever(resp.reasonPhrase).thenReturn("Bad Gateway")
+        whenever(resp.mimeType).thenReturn("text/plain")
+        whenever(resp.responseHeaders).thenReturn(mapOf("X-Tunn-Proxy-Error" to "1"))
+
+        // Order B on Standalone Chat: onReceivedHttpError gets the fragment-stripped HTTP URL,
+        // while onPageStarted and onPageFinished get the full `#/pane/...` URL.
+        client.onReceivedHttpError(wv, req, resp)
+        client.onPageStarted(wv, fullFragmentUrl, null)
+        client.onPageFinished(wv, fullFragmentUrl)
+
+        assertTrue(tracker.mainFrameLoadFailed)
+        assertEquals(
+            listOf(Triple(httpErrorUrl, WebViewClient.ERROR_CONNECT.toLong(), "Bad Gateway")),
+            emittedErrors,
+        )
+        assertTrue(
+            "Fragment-bearing error-body start/finish must not push nav state and dismiss overlay",
+            navPushes.isEmpty(),
+        )
+
+        // Navigating to a different document base clears failure cleanly even without onExplicitNavigationStart.
+        val otherBaseUrl = "http://workstation-a.tunn:17318/other?embed=1#/pane/pane-a"
+        client.onReceivedHttpError(wv, req, resp)
+        client.onPageStarted(wv, otherBaseUrl, null)
+        client.onPageFinished(wv, otherBaseUrl)
+        assertFalse(tracker.mainFrameLoadFailed)
+        assertEquals(listOf("started:$otherBaseUrl", "finished:$otherBaseUrl"), navPushes)
+
+        // Retry on the original `#fragment` URL clears error state and pushes navigation state on success.
+        navPushes.clear()
+        client.onReceivedHttpError(wv, req, resp)
+        client.onPageStarted(wv, fullFragmentUrl, null)
+        client.onPageFinished(wv, fullFragmentUrl)
+        assertTrue(tracker.mainFrameLoadFailed)
+        assertTrue(navPushes.isEmpty())
+
+        tracker.onExplicitNavigationStart()
+        client.onPageStarted(wv, fullFragmentUrl, null)
+        client.onPageFinished(wv, fullFragmentUrl)
+        assertFalse(tracker.mainFrameLoadFailed)
+        assertEquals(listOf("started:$fullFragmentUrl", "finished:$fullFragmentUrl"), navPushes)
+    }
+
+    @Test
+    fun executeLoadRequestInWebViewForcesNetworkReloadWhenRecoveringFromLoadError() {
+        val paneA = "http://workstation-a.tunn:17318/?embed=1#/pane/pane-a?theme=dark"
+        val paneB = "http://workstation-a.tunn:17318/?embed=1#/pane/pane-b?theme=dark"
+        val otherPath = "http://workstation-a.tunn:17318/other?embed=1#/pane/pane-b"
+
+        // 1. Retry on exact same normalized `#fragment` URL after load error -> reload().
+        run {
+            val events = mutableListOf<String>()
+            TunnBrowserWebView.executeLoadRequestInWebView(
+                requestUrl = paneA,
+                committedUrl = "HTTP://Workstation-A.tunn:17318/?embed=1#/pane/pane-a?theme=dark",
+                hadLoadError = true,
+                isCurrentGeneration = { true },
+                reload = { events.add("reload") },
+                evaluateJavascript = { _, _ -> events.add("evalJs") },
+                loadUrl = { url -> events.add("loadUrl:$url") },
+                onLoadDispatched = { url -> events.add("dispatched:$url") },
+            )
+            assertEquals(listOf("reload", "dispatched:$paneA"), events)
+        }
+
+        // 2. Switching to a different `#fragment` on the same document base after a load error ->
+        // replaces URL via history.replaceState and calls window.location.reload() (no plain loadUrl).
+        run {
+            val events = mutableListOf<String>()
+            var capturedScript: String? = null
+            var jsCallback: ((String?) -> Unit)? = null
+
+            TunnBrowserWebView.executeLoadRequestInWebView(
+                requestUrl = paneB,
+                committedUrl = paneA,
+                hadLoadError = true,
+                isCurrentGeneration = { true },
+                reload = { events.add("reload") },
+                evaluateJavascript = { script, cb ->
+                    capturedScript = script
+                    jsCallback = cb
+                    events.add("evalJs")
+                },
+                loadUrl = { url -> events.add("loadUrl:$url") },
+                onLoadDispatched = { url -> events.add("dispatched:$url") },
+            )
+
+            assertEquals(listOf("evalJs"), events)
+            val script = capturedScript!!
+            assertTrue(script.contains("window.location.origin !== target.origin"))
+            assertTrue(script.contains("window.history.replaceState(null, \"\", nextUrl);"))
+            assertTrue(script.contains("window.location.reload();"))
+
+            jsCallback!!.invoke("true")
+            assertEquals(listOf("evalJs", "dispatched:$paneB"), events)
+        }
+
+        // 3. Same-base `#fragment` load after error falls back to loadUrl when JS returns "false"
+        // (e.g. chrome-error:// origin mismatch) or throws synchronously.
+        run {
+            val events = mutableListOf<String>()
+            var jsCallback: ((String?) -> Unit)? = null
+
+            TunnBrowserWebView.executeLoadRequestInWebView(
+                requestUrl = paneB,
+                committedUrl = paneA,
+                hadLoadError = true,
+                isCurrentGeneration = { true },
+                reload = { events.add("reload") },
+                evaluateJavascript = { _, cb ->
+                    jsCallback = cb
+                    events.add("evalJs")
+                },
+                loadUrl = { url -> events.add("loadUrl:$url") },
+                onLoadDispatched = { url -> events.add("dispatched:$url") },
+            )
+            jsCallback!!.invoke("false")
+            assertEquals(listOf("evalJs", "loadUrl:$paneB", "dispatched:$paneB"), events)
+        }
+
+        run {
+            val events = mutableListOf<String>()
+            TunnBrowserWebView.executeLoadRequestInWebView(
+                requestUrl = paneB,
+                committedUrl = paneA,
+                hadLoadError = true,
+                isCurrentGeneration = { true },
+                reload = { events.add("reload") },
+                evaluateJavascript = { _, _ -> throw IllegalStateException("WebView destroyed") },
+                loadUrl = { url -> events.add("loadUrl:$url") },
+                onLoadDispatched = { url -> events.add("dispatched:$url") },
+            )
+            assertEquals(listOf("loadUrl:$paneB", "dispatched:$paneB"), events)
+        }
+
+        // 4. Stale generation callback is ignored without invoking fallback loadUrl.
+        run {
+            var generation = 1
+            val captured = generation
+            val events = mutableListOf<String>()
+            var jsCallback: ((String?) -> Unit)? = null
+
+            TunnBrowserWebView.executeLoadRequestInWebView(
+                requestUrl = paneB,
+                committedUrl = paneA,
+                hadLoadError = true,
+                isCurrentGeneration = { generation == captured },
+                reload = { events.add("reload") },
+                evaluateJavascript = { _, cb ->
+                    jsCallback = cb
+                    events.add("evalJs")
+                },
+                loadUrl = { url -> events.add("loadUrl:$url") },
+                onLoadDispatched = { url -> events.add("dispatched:$url") },
+            )
+            generation += 1
+            jsCallback!!.invoke("false")
+            assertEquals(listOf("evalJs"), events)
+        }
+
+        // 5. Different document base after error (or no prior error) uses plain loadUrl.
+        run {
+            val events = mutableListOf<String>()
+            TunnBrowserWebView.executeLoadRequestInWebView(
+                requestUrl = otherPath,
+                committedUrl = paneA,
+                hadLoadError = true,
+                isCurrentGeneration = { true },
+                reload = { events.add("reload") },
+                evaluateJavascript = { _, _ -> events.add("evalJs") },
+                loadUrl = { url -> events.add("loadUrl:$url") },
+                onLoadDispatched = { url -> events.add("dispatched:$url") },
+            )
+            TunnBrowserWebView.executeLoadRequestInWebView(
+                requestUrl = paneA,
+                committedUrl = paneA,
+                hadLoadError = false,
+                isCurrentGeneration = { true },
+                reload = { events.add("reload") },
+                evaluateJavascript = { _, _ -> events.add("evalJs") },
+                loadUrl = { url -> events.add("loadUrl:$url") },
+                onLoadDispatched = { url -> events.add("dispatched:$url") },
+            )
+            assertEquals(
+                listOf("loadUrl:$otherPath", "dispatched:$otherPath", "loadUrl:$paneA", "dispatched:$paneA"),
+                events,
+            )
         }
     }
 }

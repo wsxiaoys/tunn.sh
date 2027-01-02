@@ -547,4 +547,67 @@ class TunnBrowserViewPoolTest {
         assertTrue(second.reused)
         assertEquals("http://localhost:3000/original", second.entry.lastUrl)
     }
+
+    @Test
+    fun acquireRecreatesParkedWebViewWhenLastLoadFailed() {
+        val tabId = "tab-parked-last-load-failed"
+        val failedUrl = "http://workstation-a.tunn:17318/?embed=1#/pane/pane-a?theme=dark"
+        val retryTargetUrl = "http://workstation-a.tunn:17318/?embed=1#/pane/pane-b?theme=dark"
+        val wv1 = fakeWebView(failedUrl)
+        val wv2 = fakeWebView(null)
+        val wv3 = fakeWebView(null)
+        val context = mock(Context::class.java)
+        val owner1 = FakeOwner()
+
+        val first = TunnBrowserViewPool.acquire(
+            tabId = tabId,
+            context = context,
+            owner = owner1,
+            initialUrl = failedUrl,
+            createWebView = { wv1 },
+        )
+        first.entry.hasLoadedOnce = true
+        first.entry.lastLoadFailed = true
+        TunnBrowserViewPool.park(first.entry, owner1)
+
+        // Re-acquiring with a new target URL tears down the failed 502 WebView and returns reused=false.
+        val owner2 = FakeOwner()
+        val second = TunnBrowserViewPool.acquire(
+            tabId = tabId,
+            context = context,
+            owner = owner2,
+            initialUrl = retryTargetUrl,
+            createWebView = { wv2 },
+        )
+        assertFalse(second.reused)
+        assertSame(first.entry, second.entry)
+        assertNotSame(wv1, second.entry.webView)
+        assertSame(wv2, second.entry.webView)
+        assertFalse(second.entry.lastLoadFailed)
+        assertFalse(second.entry.hasLoadedOnce)
+        assertEquals(retryTargetUrl, second.loadUrl)
+        assertEquals(retryTargetUrl, second.entry.lastUrl)
+        verify(wv1).stopLoading()
+        verify(wv1).destroy()
+
+        // If the recreated view also fails and is re-acquired with initialUrl=null, it recreates and falls back to lastUrl.
+        second.entry.hasLoadedOnce = true
+        second.entry.lastLoadFailed = true
+        TunnBrowserViewPool.park(second.entry, owner2)
+
+        val owner3 = FakeOwner()
+        val third = TunnBrowserViewPool.acquire(
+            tabId = tabId,
+            context = context,
+            owner = owner3,
+            initialUrl = null,
+            createWebView = { wv3 },
+        )
+        assertFalse(third.reused)
+        assertSame(wv3, third.entry.webView)
+        assertFalse(third.entry.lastLoadFailed)
+        assertEquals(retryTargetUrl, third.loadUrl)
+        verify(wv2).stopLoading()
+        verify(wv2).destroy()
+    }
 }

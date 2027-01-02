@@ -209,6 +209,8 @@ internal class BrowserScrollChromeTracker(
  */
 internal object TunnBrowserPolicies {
     const val MAX_CONSECUTIVE_RENDER_RELOADS = 2
+    const val PROXY_ERROR_HEADER = "X-Tunn-Proxy-Error"
+    const val HTTP_BAD_GATEWAY = 502
     const val RENDER_RELOAD_WINDOW_MS = 30_000L
 
     const val MIN_PAGE_ZOOM = 0.5
@@ -503,4 +505,50 @@ internal object TunnBrowserPolicies {
 
     fun dialogTitleForHost(host: String?): String =
         if (!host.isNullOrEmpty()) host else "Page"
+
+    /**
+     * Returns `true` when an HTTP error response received by Android WebView is a
+     * local tunn proxy-generated 502 Bad Gateway (e.g. upstream service down or
+     * restarting) rather than a reachable upstream app's own error page.
+     */
+    fun isProxyGatewayHttpError(
+        url: String?,
+        statusCode: Int,
+        responseHeaders: Map<String, String>?,
+        mimeType: String?,
+    ): Boolean {
+        if (statusCode != HTTP_BAD_GATEWAY) return false
+        if (hasProxyErrorHeader(responseHeaders)) return true
+        return isTunnHostUrl(url) && isPlainTextResponse(mimeType, responseHeaders)
+    }
+
+    private fun hasProxyErrorHeader(responseHeaders: Map<String, String>?): Boolean {
+        if (responseHeaders.isNullOrEmpty()) return false
+        return responseHeaders.entries.any { (key, value) ->
+            key.equals(PROXY_ERROR_HEADER, ignoreCase = true) && value.trim() == "1"
+        }
+    }
+
+    private fun isTunnHostUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val parsed = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+        val host = parsed.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        return host.endsWith(".tunn") && host.length > ".tunn".length
+    }
+
+    private fun isPlainTextMediaType(value: String?): Boolean {
+        val mediaType = value?.substringBefore(';')?.trim() ?: return false
+        return mediaType.equals("text/plain", ignoreCase = true)
+    }
+
+    private fun isPlainTextResponse(
+        mimeType: String?,
+        responseHeaders: Map<String, String>?,
+    ): Boolean {
+        if (isPlainTextMediaType(mimeType)) return true
+        val contentType = responseHeaders?.entries?.firstOrNull { (key, _) ->
+            key.equals("Content-Type", ignoreCase = true)
+        }?.value
+        return isPlainTextMediaType(contentType)
+    }
 }

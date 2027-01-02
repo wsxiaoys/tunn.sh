@@ -3,6 +3,7 @@ package exit
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -898,6 +899,172 @@ func TestMixedProxyHTTPInterim1xx(t *testing.T) {
 		_ = rErr10.Body.Close()
 		if rErr10.StatusCode != http.StatusBadGateway {
 			t.Fatalf("http10 overflow status = %d, want 502", rErr10.StatusCode)
+		}
+	})
+}
+
+func TestMixedProxyHTTPProxyErrorHeader(t *testing.T) {
+	t.Parallel()
+
+	upstream502 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.URL.Path == "/spoof" {
+			w.Header().Set(proxyErrorHeader, "1")
+		}
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "<html><body>upstream nginx 502</body></html>")
+	}))
+	t.Cleanup(upstream502.Close)
+	upstreamAddr := upstream502.Listener.Addr().String()
+
+	sendRequest := func(t *testing.T, proxyAddr, rawReq string) (*http.Response, string) {
+		t.Helper()
+		conn, err := net.Dial("tcp", proxyAddr)
+		if err != nil {
+			t.Fatalf("Dial proxy: %v", err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, rawReq); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		return resp, string(body)
+	}
+
+	t.Run("tunn_dial_error_sets_proxy_error_header", func(t *testing.T) {
+		t.Parallel()
+
+		_, addr := startMixedServer(t, MixedConfig{
+			Addr:             "127.0.0.1:0",
+			DirectWhenNoExit: true,
+			DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+				return nil, errors.New("ssh: rejected: connect failed (connection refused)")
+			},
+		})
+
+		resp, body := sendRequest(t, addr, "GET http://workstation-a.tunn:17318/ HTTP/1.1\r\nHost: workstation-a.tunn:17318\r\nConnection: close\r\n\r\n")
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if got := resp.Header.Get(proxyErrorHeader); got != "1" {
+			t.Fatalf("%s = %q, want 1", proxyErrorHeader, got)
+		}
+		if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/plain") {
+			t.Fatalf("Content-Type = %q, want text/plain", got)
+		}
+		if !strings.Contains(body, "connect failed") {
+			t.Fatalf("body = %q, want dial error message", body)
+		}
+	})
+
+	t.Run("formatted_tunn_dial_error_sets_proxy_error_header", func(t *testing.T) {
+		t.Parallel()
+
+		_, addr := startMixedServer(t, MixedConfig{
+			Addr:             "127.0.0.1:0",
+			DirectWhenNoExit: true,
+			DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+				return nil, errors.New("node offline")
+			},
+			FormatTunnHTTPError: func(node string, port uint16, err error) (int, string, string) {
+				return http.StatusBadGateway, "text/html; charset=utf-8", fmt.Sprintf("<h1>%s:%d down</h1>", node, port)
+			},
+		})
+
+		resp, body := sendRequest(t, addr, "GET http://workstation-a.tunn:17318/ HTTP/1.1\r\nHost: workstation-a.tunn:17318\r\nConnection: close\r\n\r\n")
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if got := resp.Header.Get(proxyErrorHeader); got != "1" {
+			t.Fatalf("%s = %q, want 1", proxyErrorHeader, got)
+		}
+		if !strings.Contains(body, "workstation-a:17318 down") {
+			t.Fatalf("body = %q, want formatted HTML body", body)
+		}
+	})
+
+	t.Run("non_tunn_dial_error_sets_proxy_error_header", func(t *testing.T) {
+		t.Parallel()
+
+		c := NewClient(ClientConfig{})
+		t.Cleanup(func() { _ = c.Close() })
+
+		_, addr := startMixedServer(t, MixedConfig{
+			Addr:   "127.0.0.1:0",
+			Client: c,
+		})
+
+		resp, _ := sendRequest(t, addr, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if got := resp.Header.Get(proxyErrorHeader); got != "1" {
+			t.Fatalf("%s = %q, want 1", proxyErrorHeader, got)
+		}
+	})
+
+	t.Run("upstream_tunn_502_does_not_carry_proxy_error_header", func(t *testing.T) {
+		t.Parallel()
+
+		_, addr := startMixedServer(t, MixedConfig{
+			Addr:             "127.0.0.1:0",
+			DirectWhenNoExit: true,
+			DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", upstreamAddr)
+			},
+		})
+
+		for _, path := range []string{"/custom-502", "/spoof"} {
+			resp, body := sendRequest(t, addr, fmt.Sprintf("GET http://workstation-a.tunn:8080%s HTTP/1.1\r\nHost: workstation-a.tunn:8080\r\nConnection: close\r\n\r\n", path))
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("%s status = %d, want 502", path, resp.StatusCode)
+			}
+			if got := resp.Header.Get(proxyErrorHeader); got != "" {
+				t.Fatalf("%s %s = %q, want empty for upstream 502", path, proxyErrorHeader, got)
+			}
+			if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
+				t.Fatalf("%s Content-Type = %q, want text/html", path, got)
+			}
+			if !strings.Contains(body, "upstream nginx 502") {
+				t.Fatalf("%s body = %q, want upstream HTML", path, body)
+			}
+		}
+	})
+
+	t.Run("upstream_direct_502_does_not_carry_proxy_error_header", func(t *testing.T) {
+		t.Parallel()
+
+		sess := &fakeExitSession{
+			node: "exit-a",
+			dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", upstreamAddr)
+			},
+		}
+		c := newSelectedClient(t, "exit-a", DialResult{Session: sess, PathKind: "direct"})
+		_, addr := startMixedServer(t, MixedConfig{
+			Addr:   "127.0.0.1:0",
+			Client: c,
+		})
+
+		resp, body := sendRequest(t, addr, "GET http://example.com/custom-502 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if got := resp.Header.Get(proxyErrorHeader); got != "" {
+			t.Fatalf("%s = %q, want empty for upstream 502", proxyErrorHeader, got)
+		}
+		if !strings.Contains(body, "upstream nginx 502") {
+			t.Fatalf("body = %q, want upstream HTML", body)
 		}
 	})
 }
