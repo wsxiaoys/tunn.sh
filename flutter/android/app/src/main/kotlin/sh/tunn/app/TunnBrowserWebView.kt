@@ -13,6 +13,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.FrameLayout
@@ -310,13 +312,16 @@ object TunnBrowserWebView {
         return validated
     }
 
-    fun register(flutterEngine: FlutterEngine) {
+    fun register(
+        flutterEngine: FlutterEngine,
+        fileChooser: TunnBrowserFileChooser? = null,
+    ) {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         TunnBrowserViewPool.attach(messenger)
         TunnBrowserViewPoolHostApi.setUp(messenger, TunnBrowserViewPool)
         flutterEngine.platformViewsController.registry.registerViewFactory(
             VIEW_TYPE,
-            TunnBrowserViewFactory(messenger),
+            TunnBrowserViewFactory(messenger, fileChooser),
         )
     }
 }
@@ -571,11 +576,12 @@ internal class TunnBrowserProxyController(
 
 private class TunnBrowserViewFactory(
     private val messenger: BinaryMessenger,
+    private val fileChooser: TunnBrowserFileChooser?,
 ) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
     override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
         @Suppress("UNCHECKED_CAST")
         val params = args as? Map<String, Any?> ?: emptyMap()
-        return TunnBrowserPlatformView(context, messenger, viewId, params)
+        return TunnBrowserPlatformView(context, messenger, viewId, params, fileChooser)
     }
 }
 
@@ -585,6 +591,7 @@ private class TunnBrowserPlatformView(
     messenger: BinaryMessenger,
     viewId: Int,
     params: Map<String, Any?>,
+    private val fileChooser: TunnBrowserFileChooser? = null,
 ) : PlatformView,
     PooledViewOwner,
     TunnBrowserNavigationHost,
@@ -992,6 +999,18 @@ private class TunnBrowserPlatformView(
         bridge.emitOpenNewTab(url)
     }
 
+    override fun onShowFileChooser(
+        filePathCallback: ValueCallback<Array<Uri>>?,
+        params: WebChromeClient.FileChooserParams?,
+    ): Boolean {
+        if (disposed || filePathCallback == null) return false
+        return fileChooser?.openFileChooser(
+            filePathCallback = filePathCallback,
+            params = params,
+            owner = webView,
+        ) ?: false
+    }
+
     private fun handleOpenNewTabRequest(url: String) {
         TunnBrowserWebView.dispatchOpenNewTab(
             url = url,
@@ -1091,6 +1110,7 @@ private class TunnBrowserPlatformView(
         swipeRefreshLayout.isRefreshing = false
         isLoadingPage = false
         dialogs.dismissActive()
+        fileChooser?.cancelPending(owner = crashed)
         webChromeClient?.cancelPendingPopups()
         webChromeClient = null
         bridge.resetInteractiveState()
@@ -1297,6 +1317,7 @@ private class TunnBrowserPlatformView(
         reusedInitCoordinator.reset()
         proxyController.clearPendingLoad()
         dialogs.dismissActive()
+        fileChooser?.cancelPending(owner = webView)
         webChromeClient?.cancelPendingPopups()
         webChromeClient = null
         bridge.shutdown()

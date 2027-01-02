@@ -22,6 +22,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val shareBridge: TunnShareBridge by lazy { TunnShareBridge(this) }
     private val vpnBridge: TunnVpnBridge by lazy { TunnVpnBridge(this) }
     private val keyBridge: TunnKeyBridge by lazy { TunnKeyBridge() }
+    private val browserFileChooser: TunnBrowserFileChooser by lazy { TunnBrowserFileChooser(this) }
     private var privacyOverlay: View? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -38,7 +39,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        TunnBrowserWebView.register(flutterEngine)
+        TunnBrowserWebView.register(flutterEngine, browserFileChooser)
         registerExternalUrlChannel(flutterEngine)
         pushBridge.handleIntent(intent)
         pushBridge.register(flutterEngine)
@@ -53,6 +54,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        browserFileChooser.cancelPending()
         TunnBrowserViewPoolHostApi.setUp(messenger, null)
         TunnBrowserViewPool.detach()
         TunnExternalUrlHostApi.setUp(messenger, null)
@@ -88,6 +90,9 @@ class MainActivity : FlutterFragmentActivity() {
         if (vpnBridge.onActivityResult(requestCode, resultCode)) {
             return
         }
+        if (browserFileChooser.onActivityResult(requestCode, resultCode, data)) {
+            return
+        }
         super.onActivityResult(requestCode, resultCode, data)
     }
 
@@ -114,6 +119,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onDestroy() {
+        browserFileChooser.cancelPending()
         hidePrivacyOverlay()
         super.onDestroy()
     }
