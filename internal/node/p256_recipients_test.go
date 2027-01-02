@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net"
 	"strings"
@@ -72,14 +74,14 @@ func TestSetKeysCollectsMixedEd25519AndP256Recipients(t *testing.T) {
 	rsaLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(rsaPub)))
 
 	srv := newInnerServer(hostPriv, "")
-	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	srv.agents = obs
+	hub := NewUplinkHub()
+	srv.uplink = hub
 
 	srv.setKeys([]string{edLine, p256Line, p384Line, rsaLine, "not-a-valid-key"})
 
-	obs.ctrlMu.Lock()
-	recips := obs.recipients
-	obs.ctrlMu.Unlock()
+	hub.mu.Lock()
+	recips := hub.recipients
+	hub.mu.Unlock()
 
 	if len(recips) != 2 {
 		t.Fatalf("len(recipients) = %d, want 2 (ed25519 + p256): %+v", len(recips), recips)
@@ -100,7 +102,7 @@ func TestSetKeysCollectsMixedEd25519AndP256Recipients(t *testing.T) {
 
 func TestMixedRoomAlertAndAgentsSealOpenAndTamper(t *testing.T) {
 	t.Parallel()
-	hostPub, hostPriv, _, hostKeyLine := testEd25519Pair(t)
+	_, hostPriv, _, hostKeyLine := testEd25519Pair(t)
 	edPub, edPriv, edFP, _ := testEd25519Pair(t)
 	p256Priv, _, p256FP, _ := testP256Pair(t)
 	wrongP256Priv, _, _, _ := testP256Pair(t)
@@ -133,9 +135,11 @@ func TestMixedRoomAlertAndAgentsSealOpenAndTamper(t *testing.T) {
 	}
 
 	// 1. AlertEnvelope sealed for mixed room.
-	env, ok, err := sealAlertEnvelope(agent, "❯ 1. Yes\n2. No", hostPriv, roomID, nodeName, recipients)
-	if err != nil || !ok || env == nil {
-		t.Fatalf("sealAlertEnvelope = (%+v, %v, %v)", env, ok, err)
+	alertPlain, _ := json.Marshal(proto.AlertPayload{V: proto.AlertPayloadVersion, Agent: agent, Snippet: "❯ 1. Yes\n2. No"})
+	alertID := proto.AlertID(roomID, nodeName, agent.Tab, agent.State, agent.Since)
+	env, err := sealOpaquePushEnvelope(alertID, alertPlain, hostPriv, roomID, recipients, rand.Reader)
+	if err != nil || env == nil {
+		t.Fatalf("sealOpaquePushEnvelope = (%+v, %v)", env, err)
 	}
 	if len(env.Keys) != 2 {
 		t.Fatalf("len(env.Keys) = %d, want 2", len(env.Keys))
@@ -151,7 +155,7 @@ func TestMixedRoomAlertAndAgentsSealOpenAndTamper(t *testing.T) {
 	}
 
 	// Both devices open the alert.
-	gotEdAlert := openTestAlert(t, env, hostPub, roomID, edPriv, edFP)
+	gotEdAlert := openTestAlert(t, *env, roomID, hostKeyLine, edPriv.Seed(), edFP)
 	p256Dec := proto.NewSoftwareP256Decryptor(p256Priv, p256FP)
 	gotP256Alert, ok := openTestPushAlertP256(*env, roomID, hostKeyLine, p256Dec)
 	if !ok {
@@ -181,9 +185,12 @@ func TestMixedRoomAlertAndAgentsSealOpenAndTamper(t *testing.T) {
 	}
 
 	// 2. AgentsBlob sealed for mixed room.
-	blob, ok, err := sealAgentsBlob([]proto.Agent{agent}, hostPriv, roomID, recipients)
-	if err != nil || !ok || blob == nil {
-		t.Fatalf("sealAgentsBlob = (%+v, %v, %v)", blob, ok, err)
+	agentsPlain, _ := json.Marshal(struct {
+		Agents []proto.Agent `json:"agents"`
+	}{Agents: []proto.Agent{agent}})
+	blob, _, err := sealOpaquePresenceBlob(agentsPlain, hostPriv, roomID, recipients, rand.Reader)
+	if err != nil || blob == nil {
+		t.Fatalf("sealOpaquePresenceBlob = (%+v, %v)", blob, err)
 	}
 	if len(blob.Keys) != 2 {
 		t.Fatalf("len(blob.Keys) = %d, want 2", len(blob.Keys))
@@ -360,4 +367,32 @@ func openTestPresenceAgentsP256(blob proto.PresenceBlob, roomID, hostKey string,
 		return nil, false
 	}
 	return proto.ParseAgentsPayload(plain)
+}
+
+func testEd25519Pair(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey, string, string) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := ssh.FingerprintSHA256(sshPub)
+	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	return pub, priv, fp, line
+}
+
+func openTestAlert(t *testing.T, env proto.PushEnvelope, roomID, hostKeyLine string, edSeed []byte, edFP string) proto.AlertPayload {
+	t.Helper()
+	plain, ok := proto.OpenPushWithDecryptor(env, roomID, hostKeyLine, &proto.Ed25519Decryptor{FP: edFP, Seed: edSeed})
+	if !ok {
+		t.Fatal("OpenPushWithDecryptor failed")
+	}
+	got, ok := proto.ParseAlertPayload(plain)
+	if !ok {
+		t.Fatalf("ParseAlertPayload failed for %s", string(plain))
+	}
+	return got
 }

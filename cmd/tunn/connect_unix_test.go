@@ -36,7 +36,6 @@ func stubConnectNoop(t *testing.T) *int {
 	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
 		return node.EnrollResult{}, false, nil
 	}
-	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		p.SSHConfig = false
 		p.Skill = false
@@ -63,9 +62,6 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 		daemonCalls++
 		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
-	}
-	appDeps.ChooseShell = func(string) (string, bool, error) {
-		return "", true, nil
 	}
 
 	// 1. Cancel at setup checklist -> exits non-zero before modifying anything or installing daemon.
@@ -165,9 +161,6 @@ func TestConnectRefusesEncryptedIdentity(t *testing.T) {
 		daemonCalls++
 		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
 	}
-	appDeps.ChooseShell = func(string) (string, bool, error) {
-		return "", true, nil
-	}
 	appDeps.ChooseSetup = func(prefs.Prefs, setupContext) (prefs.Prefs, bool, bool, error) {
 		return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: false}, true, false, nil
 	}
@@ -244,10 +237,6 @@ func TestConnectForegroundSkipsInstallAndPrefs(t *testing.T) {
 			}
 
 			shellCalls, setupCalls, daemonCalls, runCalls := 0, 0, 0, 0
-			appDeps.ChooseShell = func(string) (string, bool, error) {
-				shellCalls++
-				return "", true, nil
-			}
 			appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 				setupCalls++
 				return initial, true, false, nil
@@ -301,7 +290,6 @@ func TestConnectAndInstallPreserveConcurrentPrefsDuringPrompt(t *testing.T) {
 		return node.EnrollResult{}, false, nil
 	}
 
-	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 		return node.InstallResult{Path: "/tmp/tunn.service"}, nil
 	}
@@ -367,182 +355,6 @@ func TestConnectAndInstallPreserveConcurrentPrefsDuringPrompt(t *testing.T) {
 }
 
 // ── Connect shell validation (folded from connect_shell_test.go) ───────────
-
-func TestConnectRejectsUninstalledMuxerFlagsAndEnv(t *testing.T) {
-	cases := []struct {
-		name     string
-		args     []string
-		envShell string
-		wantProg string
-		wantLook string
-	}{
-		{
-			name:     "bare muxer flag",
-			args:     []string{"connect", "--shell", "herdr"},
-			wantProg: "herdr",
-			wantLook: "herdr",
-		},
-		{
-			name:     "muxer with args",
-			args:     []string{"connect", "--shell", "zellij attach -c tunn"},
-			wantProg: "zellij",
-			wantLook: "zellij",
-		},
-		{
-			name:     "TUNN_SHELL env",
-			args:     []string{"connect"},
-			envShell: "hc",
-			wantProg: "hc",
-			wantLook: "hc",
-		},
-		{
-			name:     "foreground with muxer",
-			args:     []string{"connect", "-f", "--shell", "rex"},
-			wantProg: "rex",
-			wantLook: "rex",
-		},
-		{
-			name:     "explicit path to muxer",
-			args:     []string{"connect", "--shell", "/opt/bin/herdr"},
-			wantProg: "herdr",
-			wantLook: "/opt/bin/herdr",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			home, _ := statusEnv(t)
-			dataDir := filepath.Join(home, "data")
-			cfgPath := filepath.Join(home, ".ssh", "config")
-			t.Setenv("SHELL", "/bin/zsh")
-			t.Setenv("TUNN_SHELL", tc.envShell)
-
-			withAppDeps(t)
-			appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
-				return node.EnrollResult{}, false, nil
-			}
-
-			var looked []string
-			appDeps.LookPath = func(file string) (string, error) {
-				looked = append(looked, file)
-				return "", errors.New("not found")
-			}
-
-			shellCalls, setupCalls, daemonCalls, runCalls := 0, 0, 0, 0
-			appDeps.ChooseShell = func(string) (string, bool, error) {
-				shellCalls++
-				return "", true, nil
-			}
-			appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
-				setupCalls++
-				return initial, true, false, nil
-			}
-			appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
-				daemonCalls++
-				return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
-			}
-			appDeps.Daemon.RunNode = func(_ context.Context, _ node.Config) error {
-				runCalls++
-				return nil
-			}
-
-			var out, errb strings.Builder
-			if code := run(tc.args, &out, &errb); code != exitErr {
-				t.Fatalf("exit = %d, want %d (stderr=%q)", code, exitErr, errb.String())
-			}
-			if len(looked) != 1 || looked[0] != tc.wantLook {
-				t.Errorf("lookPath calls = %v, want [%q]", looked, tc.wantLook)
-			}
-			if shellCalls != 0 || setupCalls != 0 || daemonCalls != 0 || runCalls != 0 {
-				t.Errorf("unexpected calls: chooseShell=%d chooseSetup=%d installDaemon=%d runNode=%d",
-					shellCalls, setupCalls, daemonCalls, runCalls)
-			}
-			if _, err := os.Stat(prefs.Path(dataDir)); !os.IsNotExist(err) {
-				t.Errorf("prefs.json was created")
-			}
-			if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
-				t.Errorf("%s was created", cfgPath)
-			}
-			stderr := errb.String()
-			for _, want := range []string{
-				`tunn.sh: muxer "` + tc.wantProg + `" is not installed (not found in PATH)`,
-				"install " + tc.wantProg + " first",
-				"login shell (zsh)",
-			} {
-				if !strings.Contains(stderr, want) {
-					t.Errorf("stderr missing %q:\n%s", want, stderr)
-				}
-			}
-		})
-	}
-}
-
-func TestConnectAllowsInstalledMuxer(t *testing.T) {
-	statusEnv(t)
-	t.Setenv("TUNN_SHELL", "")
-
-	daemonCalls := stubConnectNoop(t)
-	appDeps.LookPath = func(file string) (string, error) {
-		if file == "herdr" {
-			return "/usr/local/bin/herdr", nil
-		}
-		return "", errors.New("not found")
-	}
-
-	var out, errb strings.Builder
-	if code := run([]string{"connect", "--shell", "herdr"}, &out, &errb); code != 0 {
-		t.Fatalf("exit = %d, want 0 (stderr=%q)", code, errb.String())
-	}
-	if *daemonCalls != 1 {
-		t.Errorf("installDaemon calls = %d, want 1", *daemonCalls)
-	}
-}
-
-func TestConnectRejectsUninstalledMuxerFromChooseShell(t *testing.T) {
-	home, _ := statusEnv(t)
-	dataDir := filepath.Join(home, "data")
-	cfgPath := filepath.Join(home, ".ssh", "config")
-	t.Setenv("TUNN_SHELL", "")
-	t.Setenv("SHELL", "/bin/zsh")
-
-	withAppDeps(t)
-	appDeps.SelfEnrollNode = func(context.Context, node.Config, node.SelfEnrollOptions) (node.EnrollResult, bool, error) {
-		return node.EnrollResult{}, false, nil
-	}
-
-	appDeps.LookPath = func(string) (string, error) {
-		return "", errors.New("not found")
-	}
-	appDeps.ChooseShell = func(string) (string, bool, error) {
-		return "herdr", true, nil
-	}
-	setupCalls, daemonCalls := 0, 0
-	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
-		setupCalls++
-		return p, false, false, nil
-	}
-	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
-		daemonCalls++
-		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
-	}
-
-	var out, errb strings.Builder
-	if code := run([]string{"connect"}, &out, &errb); code != exitErr {
-		t.Fatalf("exit = %d, want %d (stderr=%q)", code, exitErr, errb.String())
-	}
-	if setupCalls != 0 || daemonCalls != 0 {
-		t.Errorf("unexpected calls: chooseSetup=%d installDaemon=%d", setupCalls, daemonCalls)
-	}
-	if _, err := os.Stat(prefs.Path(dataDir)); !os.IsNotExist(err) {
-		t.Errorf("prefs.json was created")
-	}
-	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
-		t.Errorf("%s was created", cfgPath)
-	}
-	if !strings.Contains(errb.String(), `muxer "herdr" is not installed`) {
-		t.Errorf("stderr missing missing-muxer message:\n%s", errb.String())
-	}
-}
 
 func TestConnectDoesNotRejectNonMuxerShell(t *testing.T) {
 	statusEnv(t)
@@ -673,7 +485,6 @@ func TestConnectInstallPropagatesDirectPort(t *testing.T) {
 		return node.EnrollResult{}, false, nil
 	}
 
-	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 	appDeps.ChooseSetup = func(prefs.Prefs, setupContext) (prefs.Prefs, bool, bool, error) {
 		return prefs.Prefs{}, true, false, nil
 	}
@@ -742,7 +553,6 @@ func TestConnectLocalSelfEnrollDeviceNode(t *testing.T) {
 		}
 		return node.EnrollResult{Name: "macbook", Room: "amber-fox-42", Restricted: false}, true, nil
 	}
-	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		p.SSHConfig = true
 		p.Skill = false
@@ -831,7 +641,6 @@ func TestConnectEnrollCodeHeadlessAndRestricted(t *testing.T) {
 				}
 				return node.EnrollResult{Name: "srv-1", Room: "amber-fox-42", Restricted: tc.restricted}, nil
 			}
-			appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 			appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 				p.SSHConfig = true
 				p.Skill = false
@@ -936,7 +745,6 @@ func TestConnectEnrollFailureDoesNotMutateLocalState(t *testing.T) {
 		selfCalled = true
 		return node.EnrollResult{}, false, nil
 	}
-	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		p.SSHConfig = false
 		p.Skill = false
@@ -1318,7 +1126,6 @@ func TestConnectSummaryBranchesAccessAndGitHubStar(t *testing.T) {
 			}
 			return node.EnrollResult{Name: "workstation-a", Room: "amber-fox-42", Restricted: false}, true, nil
 		}
-		appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 		appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 			p.SSHConfig = false
 			p.Skill = false
@@ -1374,7 +1181,6 @@ func TestConnectSummaryBranchesAccessAndGitHubStar(t *testing.T) {
 			}
 			return node.EnrollResult{Name: "srv-1", Room: "amber-fox-42", Restricted: true}, nil
 		}
-		appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 		appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 			p.SSHConfig = false
 			p.Skill = false
@@ -1439,7 +1245,6 @@ func TestConnectSummaryBranchesAccessAndGitHubStar(t *testing.T) {
 			}
 			return node.EnrollResult{Name: "srv-1", Room: "amber-fox-42", Restricted: true}, nil
 		}
-		appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
 		appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 			p.SSHConfig = false
 			p.Skill = false

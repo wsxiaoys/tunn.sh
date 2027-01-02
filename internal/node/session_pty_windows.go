@@ -715,11 +715,7 @@ func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
 	stdoutFile := os.NewFile(uintptr(outRead), "pipe-out")
 	stderrFile := os.NewFile(uintptr(errRead), "pipe-err")
 
-	var attachIn io.WriteCloser
-	if !readInput {
-		attachIn = stdinFile
-	}
-	s.recordCmd(activeCmd, nil, attachIn, proc)
+	s.recordCmd(activeCmd, nil, proc)
 
 	if readInput {
 		go func() {
@@ -771,9 +767,6 @@ func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
 	s.winSweepTree = false
 	s.winTermSig = ""
 	s.winTermCode = 0
-	if !readInput && s.attachIn == stdinFile {
-		s.attachIn = nil
-	}
 	s.mu.Unlock()
 
 	_ = stdinFile.Close()
@@ -834,11 +827,7 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, readInput bool) error {
 		proc.sweepTree = true
 	}
 
-	var attachIn io.WriteCloser
-	if !readInput {
-		attachIn = ptmx.in
-	}
-	s.recordCmd(activeCmd, ptmx, attachIn, proc)
+	s.recordCmd(activeCmd, ptmx, proc)
 
 	if readInput {
 		go func() { _, _ = io.Copy(ptmx.in, s.ch) }()
@@ -875,9 +864,6 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, readInput bool) error {
 	s.winSweepTree = false
 	s.winTermSig = ""
 	s.winTermCode = 0
-	if !readInput && s.attachIn == ptmx.in {
-		s.attachIn = nil
-	}
 	s.mu.Unlock()
 	ptmx.closePipes()
 	s.ptmxMu.Unlock()
@@ -955,7 +941,7 @@ func (s *session) signal(name string) {
 	go stopWinChild(ptmx, job, procDone, exitCode, pid, created, sweepTree)
 }
 
-func (s *session) recordCmd(cmd *exec.Cmd, ptmx ptyHandle, attachIn io.WriteCloser, proc *winProcess) {
+func (s *session) recordCmd(cmd *exec.Cmd, ptmx ptyHandle, proc *winProcess) {
 	s.mu.Lock()
 	s.cmd, s.ptmx = cmd, ptmx
 	s.winJob = proc.job
@@ -965,13 +951,7 @@ func (s *session) recordCmd(cmd *exec.Cmd, ptmx ptyHandle, attachIn io.WriteClos
 	s.winSweepTree = proc.sweepTree
 	s.winTermSig = ""
 	s.winTermCode = 0
-	if attachIn != nil {
-		s.attachIn = attachIn
-	}
 	pending := s.hangingUp
-	if s.attachRetarget != nil && len(s.attachSwitch) > 0 {
-		pending = true
-	}
 	s.mu.Unlock()
 	if pending {
 		go stopWinChild(ptmx, proc.job, proc.done, 1, proc.pid, proc.created, proc.sweepTree)

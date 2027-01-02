@@ -29,7 +29,6 @@ import (
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
-	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
@@ -145,10 +144,6 @@ type innerServer struct {
 	// refreshes triggered by direct's OnUpdate callback.
 	ctrl controlPublisher
 
-	// agents periodically samples muxer agent state and publishes TypeAgents
-	// snapshots over the active control stream. Set in Run; nil in bare unit
-	// tests.
-	agents  *agentObserver
 	extHost *ext.Host
 	uplink  *UplinkHub
 
@@ -197,16 +192,9 @@ type innerServer struct {
 	stateDir string
 	cacheDir string
 
-	// ptyMu guards ptySessions, the live set of interactive PTY shell sessions
-	// used for O(1) tab dimension overlay and DELETE /v1/muxer/tabs/{id} close
-	// guarding/retargeting. Leaf lock: never acquire session locks while held.
-	ptyMu       sync.RWMutex
-	ptySessions map[*session]struct{}
-
 	// selfLive exposes this innerServer to the scoped direct-streamlocal HTTP
 	// control mux (including in standalone `tunn connect -f` and unit tests).
 	selfLive       *LiveState
-	muxerProvider  func(ctx context.Context, q muxer.Query) *muxer.Provider
 	controlMuxOnce sync.Once
 	controlMux     *http.ServeMux
 
@@ -327,7 +315,6 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 		sshInbound:   map[*ssh.ServerConn]*inboundTrack{},
 		exitInbound:  map[*quic.Conn]*inboundTrack{},
 		connActive:   map[*ssh.ServerConn]*sshActivityConn{},
-		ptySessions:  map[*session]struct{}{},
 		exitRegistry: exit.NewRegistry(),
 		quietWindow:  defaultQuietWindow,
 		quietCheck:   defaultQuietCheck}
@@ -431,7 +418,6 @@ func (s *innerServer) setKeysAndLiveCounts(lines []string, liveCounts *bool) {
 		}
 	}
 	s.mu.Unlock()
-	s.agents.setRecipients(recipients)
 	if liveCounts != nil {
 		s.uplink.UpdateKeys(recipients, *liveCounts)
 	} else {
@@ -659,44 +645,6 @@ func (s *innerServer) markConnected(ls liveStatus) {
 		return
 	}
 	s.status.connected(ls)
-}
-
-func (s *innerServer) registerPTYSession(sess *session) {
-	if s == nil || sess == nil {
-		return
-	}
-	s.ptyMu.Lock()
-	if s.ptySessions == nil {
-		s.ptySessions = map[*session]struct{}{}
-	}
-	s.ptySessions[sess] = struct{}{}
-	s.ptyMu.Unlock()
-}
-
-func (s *innerServer) unregisterPTYSession(sess *session) {
-	if s == nil || sess == nil {
-		return
-	}
-	s.ptyMu.Lock()
-	delete(s.ptySessions, sess)
-	s.ptyMu.Unlock()
-}
-
-func (s *innerServer) snapshotPTYSessions() []*session {
-	if s == nil {
-		return nil
-	}
-	s.ptyMu.RLock()
-	if len(s.ptySessions) == 0 {
-		s.ptyMu.RUnlock()
-		return nil
-	}
-	out := make([]*session, 0, len(s.ptySessions))
-	for sess := range s.ptySessions {
-		out = append(out, sess)
-	}
-	s.ptyMu.RUnlock()
-	return out
 }
 
 // setControl records the active relay control stream (or clears it on

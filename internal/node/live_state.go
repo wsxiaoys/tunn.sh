@@ -6,7 +6,7 @@ import (
 )
 
 // LiveState bridges a running node.Run instance's in-memory runtime state
-// (live connection metadata, active inbound sessions, and live PTY sessions)
+// (live connection metadata and active inbound sessions)
 // to an in-process host such as the unified local daemon supervisor.
 // Its zero value is safe for concurrent use; pass one instance via
 // Config.LiveState across node restarts.
@@ -84,22 +84,8 @@ func (l *LiveState) BuildStatus(cfg Config) (DaemonStatus, bool) {
 		st.Shell = srv.shell
 	}
 	st.InboundSessions = srv.inboundSessionsSnapshot()
-	st.Stats = SampleStats()
 	if srv.extHost != nil {
 		st.Extensions = srv.extHost.Status()
 	}
 	return st, true
-}
-
-func (l *LiveState) snapshotPTYSessions() []*session {
-	if l == nil {
-		return nil
-	}
-	l.mu.RLock()
-	srv := l.srv
-	l.mu.RUnlock()
-	if srv == nil {
-		return nil
-	}
-	return srv.snapshotPTYSessions()
 }

@@ -143,9 +143,6 @@ func TestInboundSSHTrackingPersistenceAndStatus(t *testing.T) {
 		st, ok = srv.selfLive.BuildStatus(Config{StateDir: stateDir, CacheDir: cacheDir})
 		return ok && len(st.InboundSessions) == 1
 	})
-	if st.Stats == nil {
-		t.Fatal("BuildStatus().Stats = nil, want non-nil *SysStats")
-	}
 	got := st.InboundSessions[0]
 	if got.Service != "ssh" || got.Peer != "peer-alpha" || got.PeerKind != "node" || got.Device != "laptop-alpha" || got.FP != clientFP || got.Route != "direct-lan" {
 		t.Fatalf("InboundSession = %+v", got)

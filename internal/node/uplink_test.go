@@ -841,3 +841,21 @@ func TestUplinkUpdateKeysKeyCapZeroRecipPushAndConcurrency(t *testing.T) {
 		t.Fatalf("final decrypted payload = (%q, %v), want %q", plain, ok, `{"state":"cleared"}`)
 	}
 }
+
+func newStreamLocalHTTPClient(cl *ssh.Client, socketPath string) *http.Client {
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				payload := ssh.Marshal(&directStreamLocal{SocketPath: socketPath})
+				ch, reqs, err := cl.OpenChannel("direct-streamlocal@openssh.com", payload)
+				if err != nil {
+					return nil, err
+				}
+				go ssh.DiscardRequests(reqs)
+				return newChannelConn(ch, nil), nil
+			},
+			DisableKeepAlives: true,
+		},
+	}
+}

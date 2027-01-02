@@ -985,7 +985,6 @@ type DaemonStatus struct {
 	LastError       string                     `json:"last_error,omitempty"`
 	RetryIn         string                     `json:"retry_in,omitempty"`
 	InboundSessions []InboundSession           `json:"inbound_sessions,omitempty"`
-	Stats           *SysStats                  `json:"stats,omitempty"`
 	Extensions      map[string]ext.StatusEntry `json:"extensions,omitempty"`
 }
 

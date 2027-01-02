@@ -23,7 +23,8 @@ func TestBackgroundExecCallsHideWindow(t *testing.T) {
 		"cmd/tunn",
 		"internal/sysproxy",
 		"internal/device/cli",
-		"internal/muxer",
+		"cmd/tunn-app/internal/muxer",
+		"cmd/tunn-app/internal/workspace",
 		"internal/webproxy",
 		"internal/ssh443/sshresolve",
 	}
@@ -75,6 +76,12 @@ func TestBackgroundExecCallsHideWindow(t *testing.T) {
 					} else {
 						winconsoleNames["winconsole"] = true
 					}
+				case "tunn.sh/cmd/tunn-app/internal/muxer":
+					if imp.Name != nil {
+						winconsoleNames[imp.Name.Name] = true
+					} else {
+						winconsoleNames["muxer"] = true
+					}
 				}
 			}
 			if len(execNames) == 0 {
@@ -103,7 +110,7 @@ func TestBackgroundExecCallsHideWindow(t *testing.T) {
 							}
 						}
 					case *ast.Ident:
-						if fn.Name == "detachChild" {
+						if fn.Name == "detachChild" || fn.Name == "HideWindow" {
 							hidesWindow = true
 						}
 					}

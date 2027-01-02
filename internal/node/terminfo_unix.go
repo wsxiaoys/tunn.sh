@@ -39,7 +39,7 @@ var terminfoDirs = func() []string {
 }
 
 // hasTerminfo reports whether the node's terminfo database has a compiled
-// entry for term, so a full-screen program run under it (tmux, vim, less) can
+// entry for term, so a full-screen program run under it (vim, less) can
 // find it. Entries live in a subdirectory named for the type's first byte —
 // the character when it is alphanumeric, its hex otherwise.
 func hasTerminfo(term string) bool {
