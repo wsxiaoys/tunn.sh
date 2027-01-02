@@ -37,13 +37,6 @@ const tmuxTabFormat = "#{window_id}" + tmuxFieldSep +
 	"#{host}" + tmuxFieldSep +
 	"#{pane_title}"
 
-// tmuxSession extracts the target session name from a node --shell command,
-// or "" when the command does not name one.
-func tmuxSession(shell string) string {
-	_, sess := tmuxParseShell(shell)
-	return sess
-}
-
 // tmuxParseShell extracts leading server-targeting flags (-L <socket-name>,
 // -S <socket-path>) and the target session name from a node --shell command.
 //

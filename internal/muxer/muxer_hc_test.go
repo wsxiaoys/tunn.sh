@@ -2015,9 +2015,9 @@ func TestHCLiveMultiViewerFocusOwnership(t *testing.T) {
 	waitHCSize(t, v1, tid, 100, 30)
 
 	// hcStream V2 attaches passively at 60x20 (resumed=true) -> must NOT hijack V1!
-	v2, err := openHCStream(ctx, sockPath, tid, 60, 20, 8, 16)
+	v2, err := openHCStreamWithKeepSize(ctx, sockPath, tid, 60, 20, 8, 16, false)
 	if err != nil {
-		t.Fatalf("v2 openHCStream: %v", err)
+		t.Fatalf("v2 openHCStreamWithKeepSize: %v", err)
 	}
 	defer v2.Close()
 
@@ -2112,10 +2112,10 @@ func TestHCLiveStaleSocketAutostart(t *testing.T) {
 		return cmd.Output()
 	})
 
-	// Before autostart, hcSocketPath discovers the stale state socket without
+	// Before autostart, hcSockets.socketPath discovers the stale state socket without
 	// dial-probing; recovery happens on actual dial via hcWithSocket.
-	if got, err := hcSocketPath(); err != nil || got != staleStateSock {
-		t.Fatalf("hcSocketPath() before recovery = (%q, %v), want (%q, nil)", got, err, staleStateSock)
+	if got, err := hcSockets.socketPath(); err != nil || got != staleStateSock {
+		t.Fatalf("hcSockets.socketPath() before recovery = (%q, %v), want (%q, nil)", got, err, staleStateSock)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -2129,16 +2129,16 @@ func TestHCLiveStaleSocketAutostart(t *testing.T) {
 	if _, err := os.Lstat(staleStateSock); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale state socket %s still present after recovery (err=%v)", staleStateSock, err)
 	}
-	if sock, err := hcSocketPath(); err != nil || sock != wantRunSock {
-		t.Fatalf("hcSocketPath() after recovery = (%q, %v), want (%q, nil)", sock, err, wantRunSock)
+	if sock, err := hcSockets.socketPath(); err != nil || sock != wantRunSock {
+		t.Fatalf("hcSockets.socketPath() after recovery = (%q, %v), want (%q, nil)", sock, err, wantRunSock)
 	}
 	tabs, _, err := (hcMuxer{}).Tabs(ctx, Query{Shell: "hc attach"})
 	if err != nil || len(tabs) == 0 {
 		t.Fatalf("Tabs after live autostart = (%+v, %v), want >= 1 live terminal", tabs, err)
 	}
 	for i := 0; i < 3; i++ {
-		if p, err := hcSocketPath(); err != nil || p != wantRunSock {
-			t.Fatalf("resolve %d hcSocketPath() = (%q, %v), want (%q, nil)", i, p, err, wantRunSock)
+		if p, err := hcSockets.socketPath(); err != nil || p != wantRunSock {
+			t.Fatalf("resolve %d hcSockets.socketPath() = (%q, %v), want (%q, nil)", i, p, err, wantRunSock)
 		}
 	}
 }
@@ -2649,11 +2649,11 @@ func TestHCStaleSocketRecovery(t *testing.T) {
 		ctx := context.Background()
 		q := Query{Shell: "hc attach", Cols: 80, Rows: 24}
 
-		if got, err := hcEnsureSocket(ctx); err != nil || got != sockPath {
-			t.Fatalf("hcEnsureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
+		if got, err := hcSockets.ensureSocket(ctx); err != nil || got != sockPath {
+			t.Fatalf("hcSockets.ensureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
 		}
 		if n := srv.AcceptedConns(); n != 0 {
-			t.Fatalf("AcceptedConns after hcEnsureSocket = %d, want 0 (no probe dial)", n)
+			t.Fatalf("AcceptedConns after hcSockets.ensureSocket = %d, want 0 (no probe dial)", n)
 		}
 
 		for i := range 5 {

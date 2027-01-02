@@ -131,20 +131,6 @@ func hcSocketCandidates() []string {
 	return candidates
 }
 
-// hcSocketPath resolves the local herdr-core Unix socket following hc's
-// documented endpoint order ($HC_SOCKET first, then hcSocketCandidates).
-// Live sockets are never dial-probed here; stale auto-discovered sockets are
-// recovered on actual dial failure via hcWithSocket.
-func hcSocketPath() (string, error) {
-	return hcSockets.socketPath()
-}
-
-// hcEnsureSocket returns the local hc socket path, starting the core once via
-// `hc server start` when no socket exists yet and HC_SOCKET is unset.
-func hcEnsureSocket(ctx context.Context) (string, error) {
-	return hcSockets.ensureSocket(ctx)
-}
-
 // hcWithSocket resolves the local hc socket (starting hc when allowStart is
 // true and no socket exists) and invokes fn, recovering from stale
 // auto-discovered sockets via hcSockets without dial-probing live sockets.

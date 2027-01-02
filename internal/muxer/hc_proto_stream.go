@@ -50,13 +50,10 @@ type hcStream struct {
 	closeOnce sync.Once
 }
 
-// openHCStream connects a dedicated framed hcConn to sockPath and attaches to
-// terminalID (passing initial cols/rows/cellW/cellH with resumed=true and
-// scrollback history so attaching never hijacks an active competing viewer).
-func openHCStream(ctx context.Context, sockPath, terminalID string, cols, rows, cellW, cellH uint16) (*hcStream, error) {
-	return openHCStreamWithKeepSize(ctx, sockPath, terminalID, cols, rows, cellW, cellH, false)
-}
-
+// openHCStreamWithKeepSize connects a dedicated framed hcConn to sockPath and
+// attaches to terminalID (passing initial cols/rows/cellW/cellH with
+// resumed=true and scrollback history so attaching never hijacks an active
+// competing viewer; when keepSize is true, display cell dimensions are omitted).
 func openHCStreamWithKeepSize(ctx context.Context, sockPath, terminalID string, cols, rows, cellW, cellH uint16, keepSize bool) (*hcStream, error) {
 	if terminalID == "" {
 		return nil, errors.New("hc: terminal id required")

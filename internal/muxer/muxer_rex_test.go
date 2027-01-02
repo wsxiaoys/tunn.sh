@@ -1392,9 +1392,9 @@ func TestRexEnsureSocket(t *testing.T) {
 			return nil, errors.New("unexpected")
 		})
 
-		got, err := rexEnsureSocket(context.Background())
+		got, err := rexSockets.ensureSocket(context.Background())
 		if err != nil || got != sockPath {
-			t.Fatalf("rexEnsureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
+			t.Fatalf("rexSockets.ensureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
 		}
 	})
 
@@ -1407,8 +1407,8 @@ func TestRexEnsureSocket(t *testing.T) {
 
 		// Non-local / unparseable REX_SERVER returns error without starting.
 		withEnviron(t, []string{"REX_SERVER=ssh://example/rex.sock"})
-		if got, err := rexEnsureSocket(context.Background()); err == nil || got != "" {
-			t.Fatalf("rexEnsureSocket(remote) = (%q, %v), want error", got, err)
+		if got, err := rexSockets.ensureSocket(context.Background()); err == nil || got != "" {
+			t.Fatalf("rexSockets.ensureSocket(remote) = (%q, %v), want error", got, err)
 		}
 
 		// Explicit missing unix socket path returns the path without starting.
@@ -1417,8 +1417,8 @@ func TestRexEnsureSocket(t *testing.T) {
 		}
 		missing := filepath.Join(t.TempDir(), "missing.sock")
 		withEnviron(t, []string{"REX_SERVER=unix://" + missing})
-		if got, err := rexEnsureSocket(context.Background()); err != nil || got != missing {
-			t.Fatalf("rexEnsureSocket(missing unix) = (%q, %v), want (%q, nil)", got, err, missing)
+		if got, err := rexSockets.ensureSocket(context.Background()); err != nil || got != missing {
+			t.Fatalf("rexSockets.ensureSocket(missing unix) = (%q, %v), want (%q, nil)", got, err, missing)
 		}
 	})
 
@@ -1434,9 +1434,9 @@ func TestRexEnsureSocket(t *testing.T) {
 			return nil, nil
 		})
 
-		got, err := rexEnsureSocket(context.Background())
+		got, err := rexSockets.ensureSocket(context.Background())
 		if err != nil || got != sockPath {
-			t.Fatalf("rexEnsureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
+			t.Fatalf("rexSockets.ensureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
 		}
 		if !reflect.DeepEqual(cmds, [][]string{wantDirectCmd}) {
 			t.Fatalf("commands = %#v, want %#v", cmds, [][]string{wantDirectCmd})
@@ -1449,8 +1449,8 @@ func TestRexEnsureSocket(t *testing.T) {
 			return nil, errors.New("start failed")
 		})
 
-		if got, err := rexEnsureSocket(context.Background()); err == nil || got != "" {
-			t.Fatalf("rexEnsureSocket = (%q, %v), want error", got, err)
+		if got, err := rexSockets.ensureSocket(context.Background()); err == nil || got != "" {
+			t.Fatalf("rexSockets.ensureSocket = (%q, %v), want error", got, err)
 		}
 	})
 }
@@ -1483,7 +1483,7 @@ func setupColdStartRex(t *testing.T, onStart func(*muxertest.FakeRexServer)) fun
 }
 
 // TestRexColdStartEnsureAttachAndNewTab verifies that cold-starting rex uses
-// rexEnsureSocket (`rex server start`) instead of `rex new`, preserving
+// rexSockets.ensureSocket (`rex server start`) instead of `rex new`, preserving
 // restored sessions without spawning an extra one while still creating a block
 // on an empty server or via NewTab.
 func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
@@ -1525,7 +1525,7 @@ func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
 		}
 	})
 
-	t.Run("NewTab cold-starts server via rexEnsureSocket and creates tab via rexHub", func(t *testing.T) {
+	t.Run("NewTab cold-starts server via rexSockets.ensureSocket and creates tab via rexHub", func(t *testing.T) {
 		workDir := t.TempDir()
 		assertStarted := setupColdStartRex(t, func(fs *muxertest.FakeRexServer) {
 			fs.SetNewBlockIDs("block:cold-1")
@@ -1870,11 +1870,11 @@ func TestRexStaleSocketRecovery(t *testing.T) {
 			return nil, errors.New("unexpected")
 		})
 
-		if got, err := rexEnsureSocket(context.Background()); err != nil || got != sockPath {
-			t.Fatalf("rexEnsureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
+		if got, err := rexSockets.ensureSocket(context.Background()); err != nil || got != sockPath {
+			t.Fatalf("rexSockets.ensureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
 		}
 		if n := fs.AcceptedConns(); n != 0 {
-			t.Fatalf("AcceptedConns after rexEnsureSocket = %d, want 0 (no probe dial)", n)
+			t.Fatalf("AcceptedConns after rexSockets.ensureSocket = %d, want 0 (no probe dial)", n)
 		}
 
 		for i := range 5 {

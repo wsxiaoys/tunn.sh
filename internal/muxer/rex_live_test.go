@@ -174,9 +174,9 @@ func TestRexLiveCapture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read data welcome: %v", err)
 	}
-	nonce, err := rexParseDataWelcome(welcomeBytes)
+	_, nonce, err := rexParseDataWelcomeToken(welcomeBytes)
 	if err != nil {
-		t.Fatalf("rexParseDataWelcome: %v", err)
+		t.Fatalf("rexParseDataWelcomeToken: %v", err)
 	}
 	t.Logf("WELCOME len=%d nonce=0x%016x (%d)", len(welcomeBytes), nonce, nonce)
 

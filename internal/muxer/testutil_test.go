@@ -335,9 +335,19 @@ func openFakeRexStream(t *testing.T, blk *muxertest.FakeRexBlock, nonce uint64, 
 	return fs, stream, apcCh
 }
 
+// openRexStream opens a rex control + data WebSocket stream for (sessionID,
+// blockID), requests block ownership (mode="request"), and returns a rexStream.
+func openRexStream(ctx context.Context, sockPath, sessionID, blockID string) (*rexStream, error) {
+	ctrl, err := rexConnectControl(ctx, sockPath)
+	if err != nil {
+		return nil, err
+	}
+	return openRexStreamOnControl(ctx, ctrl, sockPath, sessionID, blockID)
+}
+
 // dialFakeRexControlWS starts an httptest WebSocket server that accepts the
 // rex control subprotocol, validates the HELLO frame, sends welcomeJSON, and
-// invokes onConn. It dials and completes rexControlHandshake.
+// invokes onConn. It dials and completes rexControlHandshakeWithEvents.
 func dialFakeRexControlWS(t *testing.T, welcomeJSON string, onConn func(ctx context.Context, c *websocket.Conn)) *rexControl {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -371,7 +381,7 @@ func dialFakeRexControlWS(t *testing.T, welcomeJSON string, onConn func(ctx cont
 	if err != nil {
 		t.Fatalf("dial fake rex control: %v", err)
 	}
-	ctrl, err := rexControlHandshake(ctx, conn)
+	ctrl, err := rexControlHandshakeWithEvents(ctx, conn, nil)
 	if err != nil {
 		t.Fatalf("handshake fake rex control: %v", err)
 	}
