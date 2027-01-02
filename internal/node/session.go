@@ -27,7 +27,7 @@ type session struct {
 	srv *innerServer
 	sc  *ssh.ServerConn // owning connection, for forwarding the caller's agent back
 	ch  ssh.Channel
-	cs  *connState // owning connection's state (active shell for cwd); may be nil
+	cs  *connState // owning connection's state (HTTP forwarding identity, SFTP disconnect watch); may be nil
 
 	mu      sync.Mutex
 	env     []string
@@ -102,10 +102,10 @@ type session struct {
 	agentSock string
 	agentOnce sync.Once
 
-	// ptmxMu coordinates the pty's lifetime for state queries: a query holds
-	// the read lock across termState (which reads the pty's foreground pgid),
-	// and runPty holds the write lock while it clears and closes ptmx. Kept
-	// apart from mu, which must not be held across the stateTimeout call.
+	// ptmxMu coordinates the pty's lifetime across concurrent readers (resize,
+	// tabAction, live PTY size overlay) and runPty's cleanup, which holds the
+	// write lock while it clears and closes ptmx. Kept apart from mu, which must
+	// not be held across muxer queries or pty ioctls.
 	ptmxMu sync.RWMutex
 
 	// selectedUnit is the unit a client picked for a muxer whose CLI cannot
@@ -116,15 +116,23 @@ type session struct {
 	selectedUnit string
 
 	// keepSize is set when the client requests non-fit mode via TUNN_KEEP_SIZE
-	// or the ctrl "release_size" op, and cleared on an explicit window-change.
+	// or the "release-size@tunn.sh" request, and cleared on an explicit
+	// window-change. sizeGen increments synchronously under mu on both
+	// window-change and release-size@tunn.sh so the async FIFO control worker
+	// skips a stale ReleaseSize() RPC if a newer window-change has landed.
 	// Guarded by mu.
 	keepSize bool
+	sizeGen  uint64
 
-	// lastMuxer and lastTabs retain the most recent successful muxer tab list
-	// so a transient muxerTabs error during state() does not flash 0 tabs.
-	// Guarded by mu.
-	lastMuxer string
-	lastTabs  []Tab
+	// Per-session FIFO control worker for select@tunn.sh, focus@tunn.sh,
+	// blur@tunn.sh, and release-size@tunn.sh. Lazily started on first control
+	// request so plain exec/sftp/desktop sessions allocate no extra goroutine.
+	ctrlMu            sync.Mutex
+	ctrlCond          *sync.Cond
+	ctrlQueue         []ctrlTask
+	ctrlWorkerStarted bool
+	ctrlClosed        bool
+	ctrlWorkerDone    chan struct{}
 }
 
 func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
@@ -217,6 +225,24 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 				s.signal(sig.Name)
 			}
 			_ = req.Reply(true, nil)
+		case "select@tunn.sh":
+			var sel struct{ Unit string }
+			if ssh.Unmarshal(req.Payload, &sel) != nil || strings.TrimSpace(sel.Unit) == "" {
+				_ = req.Reply(false, nil)
+				continue
+			}
+			s.enqueueCtrl(ctrlTask{req: req, kind: "select", unit: sel.Unit})
+		case "focus@tunn.sh":
+			s.enqueueCtrl(ctrlTask{req: req, kind: "focus"})
+		case "blur@tunn.sh":
+			s.enqueueCtrl(ctrlTask{req: req, kind: "blur"})
+		case "release-size@tunn.sh":
+			s.mu.Lock()
+			s.keepSize = true
+			s.sizeGen++
+			gen := s.sizeGen
+			s.mu.Unlock()
+			s.enqueueCtrl(ctrlTask{req: req, kind: "release-size", sizeGen: gen})
 		case "shell", "exec", "subsystem":
 			var arg struct{ Value string }
 			if req.Type != "shell" {
@@ -248,11 +274,19 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 			_ = req.Reply(false, nil)
 		}
 	}
-	// The caller closed the channel: hang up whatever is still running.
+	// The caller closed the channel: hang up whatever is still running and
+	// shut down any per-session FIFO control worker.
 	s.hangup()
 	s.mu.Lock()
 	isSubsystem := s.kind == "subsystem"
 	s.mu.Unlock()
+	if !isSubsystem {
+		// Cancel sessionCtx before stopping the FIFO control worker even if
+		// s.done already closed (causing hangup to return early), so any
+		// in-flight focus/blur/select RPC aborts promptly on teardown.
+		s.cancelSession()
+	}
+	s.stopCtrlWorker()
 	if isSubsystem {
 		// Subsystem sessions (sftp) run in-process: close the channel so
 		// Serve sees EOF and wait for the goroutine to finish before
@@ -305,25 +339,36 @@ func (s *session) launch() {
 	case "exec":
 		go s.run(shellCommand(arg)) // --shell is ignored
 	default:
-		if s.cs != nil {
-			s.cs.setShell(s) // this login answers the connection's cwd queries
-		}
 		if hasPty {
 			if src := s.protoSource(); src != nil {
-				go s.runProtoEnsure(src)
+				go s.runTrackedPTY(func() { s.runProtoEnsure(src) })
 				return
 			}
-		}
-		switch {
-		case hasPty && s.srv.shell != "":
-			go s.runShellAttach()
-		default:
+			if s.srv.shell != "" {
+				go s.runTrackedPTY(s.runShellAttach)
+				return
+			}
 			s.mu.Lock()
 			s.selectedUnit = ""
 			s.mu.Unlock()
-			go s.run(loginShell()) // a mux needs a terminal
+			go s.runTrackedPTY(func() { s.run(loginShell()) })
+			return
 		}
+		s.mu.Lock()
+		s.selectedUnit = ""
+		s.mu.Unlock()
+		go s.run(loginShell()) // a mux needs a terminal
 	}
+}
+
+// runTrackedPTY registers this interactive PTY shell on innerServer.ptySessions
+// for its entire lifetime (covering run, runProto, and runAttach in one place).
+func (s *session) runTrackedPTY(fn func()) {
+	if s.srv != nil {
+		s.srv.registerPTYSession(s)
+		defer s.srv.unregisterPTYSession(s)
+	}
+	fn()
 }
 
 func (s *session) fail(msg string, code int) {
@@ -409,6 +454,7 @@ func (s *session) boundedCtx(d time.Duration) (context.Context, context.CancelFu
 
 func (s *session) cancelSession() {
 	s.mu.Lock()
+	s.hangingUp = true
 	cancel := s.cancel
 	s.mu.Unlock()
 	if cancel != nil {

@@ -125,17 +125,17 @@ func TestTmuxTabsParseAndLabeling(t *testing.T) {
 	}
 	raw := strings.Join([]string{
 		// Plain shell with default hostname pane_title -> falls back to shell name.
-		row("@0", "0", "bash", other, "bash", "1001", "workstation-a.local", "workstation-a"),
+		row("@0", "0", "bash", other, "bash", "1001", "120", "40", "workstation-a.local", "workstation-a"),
 		// Auto-named coding agent with meaningful dynamic pane_title.
-		row("@1", "1", "claude", work, "claude", "1002", "workstation-a.local", "✳ Fix auth bug"),
+		row("@1", "1", "claude", work, "claude", "1002", "132", "42", "workstation-a.local", "✳ Fix auth bug"),
 		// Auto-named coding agent with unset hostname pane_title -> harness display label.
-		row("@2", "0", "codex", other, "codex", "1003", "workstation-a.local", "workstation-a.local"),
+		row("@2", "0", "codex", other, "codex", "1003", "80", "24", "workstation-a.local", "workstation-a.local"),
 		// Explicitly renamed window -> keeps explicit window name, preserves agent app.
-		row("@3", "0", "deploy", other, "pi", "1004", "workstation-a.local", "some title"),
+		row("@3", "0", "deploy", other, "pi", "1004", "100", "30", "workstation-a.local", "some title"),
 		// Plain shell with explicit meaningful pane title (including embedded tab).
-		row("@4", "0", "zsh", other, "-zsh", "1005", "workstation-a.local", "Run\tmigrations"),
+		row("@4", "0", "zsh", other, "-zsh", "1005", "90", "28", "workstation-a.local", "Run\tmigrations"),
 		// Plain shell with user@host:<cwd> title -> strips noise, falls back to shell.
-		row("@5", "0", "zsh", work, "zsh", "1006", "workstation-a.local", "dev@workstation-a:"+work),
+		row("@5", "0", "zsh", work, "zsh", "1006", "80", "24", "workstation-a.local", "dev@workstation-a:"+work),
 	}, "\n") + "\n"
 
 	tabs, cwd, err := tmuxTabsParseErr([]byte(raw))
@@ -168,6 +168,9 @@ func TestTmuxTabsParseAndLabeling(t *testing.T) {
 		if got.ID != w.id || got.Title != w.title || got.App != w.app || got.Active != w.active || got.paneCwd != w.cwd {
 			t.Errorf("tab %d = %+v, want %+v", i, got, w)
 		}
+		if got.Cols <= 0 || got.Rows <= 0 {
+			t.Errorf("tab %d missing Cols/Rows: %dx%d", i, got.Cols, got.Rows)
+		}
 		if got.Status != nil {
 			t.Errorf("tab %d Status = %+v, want nil", i, got.Status)
 		}
@@ -199,7 +202,7 @@ func TestTmuxTabsEnrichesCwdViaWrapper(t *testing.T) {
 		if !slices.Equal(args, wantArgs) {
 			t.Errorf("args = %q, want %q", args, wantArgs)
 		}
-		return []byte(strings.Join([]string{"@0", "1", "zsh", work, "zsh", "4242", "box", "box"}, tmuxFieldSep) + "\n"), nil
+		return []byte(strings.Join([]string{"@0", "1", "zsh", work, "zsh", "4242", "120", "36", "box", "box"}, tmuxFieldSep) + "\n"), nil
 	})
 	tabs, cwd, err := Tabs(context.Background(), tmuxMuxer{}, Query{Shell: "tmux new -A -s tunn", NeedCwd: true})
 	if err != nil {
@@ -246,27 +249,27 @@ func TestTmuxActionsAndArgvPreservation(t *testing.T) {
 		{
 			q:    named,
 			req:  TabRequest{Action: "new"},
-			want: []string{"tmux", "new-window", "-t", "work"},
+			want: []string{"tmux", "new-window", "-P", "-F", "#{window_id}", "-t", "work"},
 		},
 		{
 			q:    named,
 			req:  TabRequest{Action: "new", Cwd: work},
-			want: []string{"tmux", "new-window", "-t", "work", "-c", work},
+			want: []string{"tmux", "new-window", "-P", "-F", "#{window_id}", "-t", "work", "-c", work},
 		},
 		{
 			q:    named,
 			req:  TabRequest{Action: "new", Harness: "claude"},
-			want: []string{"tmux", "new-window", "-t", "work", "--", "claude"},
+			want: []string{"tmux", "new-window", "-P", "-F", "#{window_id}", "-t", "work", "--", "claude"},
 		},
 		{
 			q:    named,
 			req:  TabRequest{Action: "new", Cwd: work, Harness: "claude", Prompt: "Fix the auth bug; don't break tests"},
-			want: []string{"tmux", "new-window", "-t", "work", "-c", work, "--", "claude", "--", "Fix the auth bug; don't break tests"},
+			want: []string{"tmux", "new-window", "-P", "-F", "#{window_id}", "-t", "work", "-c", work, "--", "claude", "--", "Fix the auth bug; don't break tests"},
 		},
 		{
 			q:    named,
 			req:  TabRequest{Action: "new", Harness: "antigravity", Prompt: "Review PR #42"},
-			want: []string{"tmux", "new-window", "-t", "work", "--", "agy", "--prompt-interactive", "Review PR #42"},
+			want: []string{"tmux", "new-window", "-P", "-F", "#{window_id}", "-t", "work", "--", "agy", "--prompt-interactive", "Review PR #42"},
 		},
 		{
 			q:    named,
@@ -276,12 +279,12 @@ func TestTmuxActionsAndArgvPreservation(t *testing.T) {
 		{
 			q:    bare,
 			req:  TabRequest{Action: "new", Cwd: work},
-			want: []string{"tmux", "new-window", "-c", work},
+			want: []string{"tmux", "new-window", "-P", "-F", "#{window_id}", "-c", work},
 		},
 		{
 			q:    sock,
 			req:  TabRequest{Action: "new", Harness: "codex"},
-			want: []string{"tmux", "-L", "iso", "new-window", "-t", "lab", "--", "codex"},
+			want: []string{"tmux", "-L", "iso", "new-window", "-P", "-F", "#{window_id}", "-t", "lab", "--", "codex"},
 		},
 		{
 			q:    sock,

@@ -17,9 +17,6 @@ import (
 	"tunn.sh/internal/muxer/muxertest"
 )
 
-// tildeCollapsed mirrors the node's tilde-collapse of the home prefix
-// (internal/muxer's tildePath) for the contract's optional cwd field, which
-// TestTildePath in the muxer package pins on its own.
 func tildeCollapsed(dir string) string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -47,13 +44,14 @@ func mapKeys(m map[string]json.RawMessage) []string {
 	return ks
 }
 
-// TestTermStateContract pins the JSON shape both control channels carry: the
-// pinned TermState object, keyed exactly as the Flutter / web clients read it.
-func TestTermStateContract(t *testing.T) {
+// TestControlMuxerTabsContract pins the JSON shape of GET /v1/muxer/tabs:
+// tunn-sh-chat-compatible expanded absolute cwd plus additive home, harnesses,
+// and tab cols/rows (and no stats).
+func TestControlMuxerTabsContract(t *testing.T) {
 	work := t.TempDir()
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if name == "zellij" {
-			return []byte(`[{"tab_id":0,"tab_name":"agents","is_focused":true,"pane_cwd":` + strconv.Quote(work) + `}]`), nil
+			return []byte(`[{"tab_id":0,"tab_name":"agents","is_focused":true,"pane_cwd":` + strconv.Quote(work) + `,"pane_x":0,"pane_y":0,"pane_columns":120,"pane_rows":40}]`), nil
 		}
 		return nil, errors.New("unexpected " + name)
 	})
@@ -64,41 +62,38 @@ func TestTermStateContract(t *testing.T) {
 		return "", errors.New("not found")
 	})
 
-	b, err := json.Marshal(termState(context.Background(), term{pid: 42, shell: "zellij attach -c tunn"}))
-	if err != nil {
-		t.Fatal(err)
+	code, b, _ := fetchControlTabsForTest(t, "zellij attach -c tunn")
+	if code != 200 {
+		t.Fatalf("status = %d, want 200 (%s)", code, b)
 	}
 	var got map[string]json.RawMessage
 	if err := json.Unmarshal(b, &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 5 {
-		t.Fatalf("state keys = %v, want cwd, stats, muxer, tabs, harnesses", mapKeys(got))
-	}
-	if c := string(got["cwd"]); c != strconv.Quote(work) {
-		t.Errorf("cwd = %s, want %q", c, work)
+	if _, hasStats := got["stats"]; hasStats {
+		t.Errorf("GET /v1/muxer/tabs must not include stats: %s", b)
 	}
 	if m := string(got["muxer"]); m != `"zellij"` {
 		t.Errorf("muxer = %s, want \"zellij\"", m)
 	}
-	var st struct {
-		CPU, Mem, Disk *int
-	}
-	if err := json.Unmarshal(got["stats"], &st); err != nil || st.CPU == nil || st.Mem == nil || st.Disk == nil {
-		t.Errorf("stats = %s (err %v), want cpu/mem/disk", got["stats"], err)
+	home, _ := os.UserHomeDir()
+	if h := string(got["home"]); h != strconv.Quote(home) {
+		t.Errorf("home = %s, want %q", h, home)
 	}
 	var tabs []map[string]json.RawMessage
 	if err := json.Unmarshal(got["tabs"], &tabs); err != nil {
 		t.Fatal(err)
 	}
-	if len(tabs) != 1 || len(tabs[0]) != 5 {
-		t.Fatalf("tabs = %s, want one tab of id/title/cwd/cwd_label/active", got["tabs"])
+	if len(tabs) != 1 {
+		t.Fatalf("tabs = %s, want 1 tab", got["tabs"])
 	}
 	if string(tabs[0]["id"]) != `"0"` ||
 		string(tabs[0]["title"]) != `"agents"` ||
-		string(tabs[0]["cwd"]) != strconv.Quote(tildeCollapsed(work)) ||
+		string(tabs[0]["cwd"]) != strconv.Quote(work) ||
 		string(tabs[0]["cwd_label"]) != strconv.Quote(filepath.Base(work)) ||
-		string(tabs[0]["active"]) != "true" {
+		string(tabs[0]["active"]) != "true" ||
+		string(tabs[0]["cols"]) != "120" ||
+		string(tabs[0]["rows"]) != "40" {
 		t.Errorf("tab = %s", got["tabs"])
 	}
 	var gotHarnesses []HarnessInfo
@@ -114,9 +109,9 @@ func TestTermStateContract(t *testing.T) {
 	}
 }
 
-// A plain shell has no muxer: the state carries the stats sample only, and
-// the optional keys stay out of the JSON entirely.
-func TestTermStatePlainShell(t *testing.T) {
+// A plain shell has no muxer: GET /v1/muxer/tabs reports empty muxer and empty
+// tabs array without spawning any subprocesses, and omits harnesses/chat_port.
+func TestControlMuxerTabsPlainShell(t *testing.T) {
 	withLookPath(t, func(file string) (string, error) {
 		return "/usr/local/bin/" + file, nil
 	})
@@ -124,26 +119,27 @@ func TestTermStatePlainShell(t *testing.T) {
 		t.Fatalf("ran %q unexpectedly", name)
 		return nil, nil
 	})
-	b, err := json.Marshal(termState(context.Background(), term{}))
-	if err != nil {
-		t.Fatal(err)
+	code, b, resp := fetchControlTabsForTest(t, "")
+	if code != 200 {
+		t.Fatalf("status = %d, want 200 (%s)", code, b)
 	}
 	var got map[string]json.RawMessage
 	if err := json.Unmarshal(b, &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 {
-		t.Fatalf("state keys = %v, want stats only", mapKeys(got))
+	for _, omitted := range []string{"harnesses", "chat_port", "stats"} {
+		if _, ok := got[omitted]; ok {
+			t.Errorf("plain shell unexpectedly included %q: %s", omitted, b)
+		}
 	}
-	if _, ok := got["stats"]; !ok {
-		t.Fatalf("state = %s, want stats", b)
+	if resp.Muxer != "" || len(resp.Tabs) != 0 {
+		t.Errorf("plain shell resp = %+v, want empty muxer & tabs", resp)
 	}
 }
 
-// TestTermStateStatusContract pins where a status does and does not appear:
-// a muxer carries it per tab. The agent layer is muxer-only, so there is
-// never a top-level status.
-func TestTermStateStatusContract(t *testing.T) {
+// TestControlMuxerTabsStatusContract pins where a status does and does not
+// appear: a muxer carries it per tab, never at the top level.
+func TestControlMuxerTabsStatusContract(t *testing.T) {
 	work := t.TempDir()
 	fixedNow := time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
 	withTabStatusClock(t, func() time.Time { return fixedNow })
@@ -160,16 +156,16 @@ func TestTermStateStatusContract(t *testing.T) {
 		}
 		return nil, errors.New("unexpected " + name)
 	})
-	b, err := json.Marshal(termState(context.Background(), term{shell: "herdr"}))
-	if err != nil {
-		t.Fatal(err)
+	code, b, _ := fetchControlTabsForTest(t, "herdr")
+	if code != 200 {
+		t.Fatalf("status = %d, want 200 (%s)", code, b)
 	}
 	var hd map[string]json.RawMessage
 	if err := json.Unmarshal(b, &hd); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := hd["status"]; ok {
-		t.Errorf("herdr state carried a top-level status: %s", b)
+		t.Errorf("herdr tabs carried a top-level status: %s", b)
 	}
 	var hdTabs []map[string]json.RawMessage
 	if err := json.Unmarshal(hd["tabs"], &hdTabs); err != nil {
@@ -217,10 +213,9 @@ func TestSampleMuxerTabsSkipsHerdrPaneCurrent(t *testing.T) {
 	}
 }
 
-func TestTermStateWorkspaceAndCwd(t *testing.T) {
+func TestControlMuxerTabsWorkspaceAndCwd(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
-	wantA, wantB := tildeCollapsed(dirA), tildeCollapsed(dirB)
 
 	t.Run("hc exposes space-labeled tabs with workspace/cwd and hides unlabeled workers", func(t *testing.T) {
 		srv := muxertest.StartFakeHCServer(t,
@@ -230,18 +225,19 @@ func TestTermStateWorkspaceAndCwd(t *testing.T) {
 		)
 		t.Cleanup(muxer.Close)
 		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
-		st := termState(context.Background(), term{shell: "hc attach", unit: "t1"})
+		code, _, st := fetchControlTabsForTest(t, "hc attach")
+		if code != 200 {
+			t.Fatalf("status = %d, want 200", code)
+		}
 		if len(st.Tabs) != 2 {
 			t.Fatalf("len(st.Tabs) = %d, want 2 (unlabeled worker hidden): %+v", len(st.Tabs), st.Tabs)
 		}
-		// Unnamed Herdr.app space inherits its label from its first live terminal's cwd (dirA);
-		// CwdLabel is omitted on tab[0] when identical to WorkspaceLabel and kept on tab[1].
 		wantWSLabel := filepath.Base(dirA)
-		if st.Tabs[0].Workspace != "sp1" || st.Tabs[0].WorkspaceLabel != wantWSLabel || st.Tabs[0].Cwd != wantA || st.Tabs[0].CwdLabel != "" {
-			t.Errorf("tab[0] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q), want (sp1, %q, %q, \"\")", st.Tabs[0].Workspace, st.Tabs[0].WorkspaceLabel, st.Tabs[0].Cwd, st.Tabs[0].CwdLabel, wantWSLabel, wantA)
+		if st.Tabs[0].Workspace != "sp1" || st.Tabs[0].WorkspaceLabel != wantWSLabel || st.Tabs[0].Cwd != dirA || st.Tabs[0].CwdLabel != "" {
+			t.Errorf("tab[0] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q), want (sp1, %q, %q, \"\")", st.Tabs[0].Workspace, st.Tabs[0].WorkspaceLabel, st.Tabs[0].Cwd, st.Tabs[0].CwdLabel, wantWSLabel, dirA)
 		}
-		if st.Tabs[1].Workspace != "sp1" || st.Tabs[1].WorkspaceLabel != wantWSLabel || st.Tabs[1].Cwd != wantB || st.Tabs[1].CwdLabel != filepath.Base(dirB) {
-			t.Errorf("tab[1] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q), want (sp1, %q, %q, %q)", st.Tabs[1].Workspace, st.Tabs[1].WorkspaceLabel, st.Tabs[1].Cwd, st.Tabs[1].CwdLabel, wantWSLabel, wantB, filepath.Base(dirB))
+		if st.Tabs[1].Workspace != "sp1" || st.Tabs[1].WorkspaceLabel != wantWSLabel || st.Tabs[1].Cwd != dirB || st.Tabs[1].CwdLabel != filepath.Base(dirB) {
+			t.Errorf("tab[1] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q), want (sp1, %q, %q, %q)", st.Tabs[1].Workspace, st.Tabs[1].WorkspaceLabel, st.Tabs[1].Cwd, st.Tabs[1].CwdLabel, wantWSLabel, dirB, filepath.Base(dirB))
 		}
 	})
 
@@ -252,9 +248,9 @@ func TestTermStateWorkspaceAndCwd(t *testing.T) {
 			}
 			return nil, errors.New("unexpected " + name)
 		})
-		st := termState(context.Background(), term{shell: "tuios attach"})
-		if len(st.Tabs) != 1 {
-			t.Fatalf("len(st.Tabs) = %d, want 1", len(st.Tabs))
+		code, _, st := fetchControlTabsForTest(t, "tuios attach")
+		if code != 200 || len(st.Tabs) != 1 {
+			t.Fatalf("status=%d len(st.Tabs)=%d, want 200 & 1", code, len(st.Tabs))
 		}
 		if st.Tabs[0].Workspace != "2" || st.Tabs[0].WorkspaceLabel != "" || st.Tabs[0].CwdLabel != filepath.Base(dirA) {
 			t.Errorf("tuios tab = (%q, %q, cwd=%q), want (2, \"\", %q)", st.Tabs[0].Workspace, st.Tabs[0].WorkspaceLabel, st.Tabs[0].CwdLabel, filepath.Base(dirA))
@@ -372,7 +368,7 @@ const herdrSelectTabs = `{"result":{"tabs":[{"tab_id":"w1F:t1","workspace_id":"w
 // activeUnitOf is the unit the muxer query marks active — what a client's tab
 // strip highlights, and what its Chat view follows.
 func activeUnitOf(ctx context.Context, s *session) string {
-	q := s.term().muxQuery(false)
+	q := s.muxQuery(false)
 	m := muxer.Active(ctx, q)
 	if m == nil {
 		return ""

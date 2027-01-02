@@ -210,6 +210,8 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 		focusedCmd string
 		firstCmd   string
 		rawCwd     string
+		maxCols    int
+		maxRows    int
 	}
 	var accs []tabAcc
 	at := map[int]int{}
@@ -245,6 +247,14 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 		if d != "" && (p.Focused || accs[i].tab.paneCwd == "") {
 			accs[i].tab.paneCwd = d
 		}
+		if p.PaneColumns > 0 && p.PaneRows > 0 {
+			if right := p.PaneX + p.PaneColumns; right > accs[i].maxCols {
+				accs[i].maxCols = right
+			}
+			if bottom := p.PaneY + p.PaneRows; bottom > accs[i].maxRows {
+				accs[i].maxRows = bottom
+			}
+		}
 		if !p.Focused {
 			continue
 		}
@@ -275,6 +285,10 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 		}
 		a.tab.Title = resolveTabTitle(labelIn)
 		a.tab.App = resolveTabApp(labelIn)
+		if a.maxCols > 0 && a.maxRows > 0 {
+			a.tab.Cols = a.maxCols
+			a.tab.Rows = a.maxRows
+		}
 		tabs[i] = a.tab
 	}
 	return tabs, cwd

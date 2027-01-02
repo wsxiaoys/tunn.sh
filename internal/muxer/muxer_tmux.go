@@ -34,6 +34,8 @@ const tmuxTabFormat = "#{window_id}" + tmuxFieldSep +
 	"#{pane_current_path}" + tmuxFieldSep +
 	"#{pane_current_command}" + tmuxFieldSep +
 	"#{pane_pid}" + tmuxFieldSep +
+	"#{window_width}" + tmuxFieldSep +
+	"#{window_height}" + tmuxFieldSep +
 	"#{host}" + tmuxFieldSep +
 	"#{pane_title}"
 
@@ -161,7 +163,7 @@ func tmuxCmdArgs(shell, subcmd string, args ...string) []string {
 func validateTmuxID(id string) (string, error) {
 	id = strings.TrimSpace(id)
 	if id == "" || strings.HasPrefix(id, "-") || strings.ContainsAny(id, " \t\r\n") {
-		return "", fmt.Errorf("tmux: invalid window id %q", id)
+		return "", fmt.Errorf("%w: tmux: invalid window id %q", ErrInvalidTabRequest, id)
 	}
 	return id, nil
 }
@@ -224,8 +226,8 @@ func tmuxTabsParseErr(out []byte) ([]Tab, string, error) {
 		if line == "" {
 			continue
 		}
-		f := strings.SplitN(line, tmuxFieldSep, 8)
-		if len(f) < 8 {
+		f := strings.SplitN(line, tmuxFieldSep, 10)
+		if len(f) < 10 {
 			continue
 		}
 		id := strings.TrimSpace(f[0])
@@ -238,8 +240,10 @@ func tmuxTabsParseErr(out []byte) ([]Tab, string, error) {
 		rawCmd := strings.TrimSpace(f[4])
 		cmd := tmuxCommandLabel(rawCmd)
 		panePID, _ := strconv.Atoi(strings.TrimSpace(f[5]))
-		host := f[6]
-		rawPaneTitle := f[7]
+		cols, _ := strconv.Atoi(strings.TrimSpace(f[6]))
+		rows, _ := strconv.Atoi(strings.TrimSpace(f[7]))
+		host := f[8]
+		rawPaneTitle := f[9]
 
 		winName := normalizeTabLabel(rawWinName)
 		explicit := ""
@@ -272,11 +276,17 @@ func tmuxTabsParseErr(out []byte) ([]Tab, string, error) {
 				Cwd:  labelCwd,
 			}
 		}
+		var tabCols, tabRows int
+		if cols > 0 && rows > 0 {
+			tabCols, tabRows = cols, rows
+		}
 		tab := Tab{
 			ID:         id,
 			Title:      resolveTabTitle(labelIn),
 			App:        resolveTabApp(labelIn),
 			Active:     active,
+			Cols:       tabCols,
+			Rows:       tabRows,
 			Foreground: fg,
 			paneCwd:    d,
 		}
@@ -305,9 +315,9 @@ func (tmuxMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, 
 		return q.Unit, err
 	}
 	serverArgs, sess := tmuxParseShell(q.Shell)
-	args := make([]string, 0, len(serverArgs)+6+len(argv))
+	args := make([]string, 0, len(serverArgs)+9+len(argv))
 	args = append(args, serverArgs...)
-	args = append(args, "new-window")
+	args = append(args, "new-window", "-P", "-F", "#{window_id}")
 	if sess != "" {
 		args = append(args, "-t", sess)
 	}
@@ -318,7 +328,14 @@ func (tmuxMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, 
 		args = append(args, "--")
 		args = append(args, argv...)
 	}
-	return q.Unit, runMuxer(ctx, "tmux", args...)
+	out, err := runContextDir(ctx, homeDir(), "tmux", args...)
+	if err != nil {
+		return q.Unit, err
+	}
+	if id := strings.TrimSpace(string(out)); id != "" {
+		return id, nil
+	}
+	return q.Unit, nil
 }
 
 func (tmuxMuxer) CloseTab(ctx context.Context, q Query, id string) (string, error) {
