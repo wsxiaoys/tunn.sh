@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -272,4 +275,256 @@ func TestAlertsRetry413Rollback503RecipientsZeroAndDismiss(t *testing.T) {
 		t.Fatalf("dismissReqs = %+v, want 1 dismiss for room-1", up.dismissReqs)
 	}
 	up.mu.Unlock()
+}
+
+func decodePresenceAgents(t *testing.T, req ext.PresenceUpdateRequest) []Agent {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(req.PayloadB64)
+	if err != nil {
+		t.Fatalf("decode PayloadB64: %v", err)
+	}
+	var payload struct {
+		Agents []Agent `json:"agents"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal presence payload: %v", err)
+	}
+	return payload.Agents
+}
+
+func TestPresenceBudgetIsOneShotAndRecoversFullSnapshot(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	up := newFakeUplink()
+
+	var tabsMu sync.Mutex
+	curTabs := []muxer.Tab{
+		{ID: "t1", Title: "claude-a", Status: &muxer.AgentStatus{State: "blocked", Kind: "permission"}},
+		{ID: "t2", Title: "claude-b", Status: &muxer.AgentStatus{State: "error"}},
+	}
+
+	obs := New(Config{
+		Uplink:     up,
+		Interval:   20 * time.Millisecond,
+		Debounce:   15 * time.Millisecond,
+		Now:        func() time.Time { return now },
+		HostActive: func() bool { return false },
+		Sample: func(context.Context) ([]muxer.Tab, error) {
+			tabsMu.Lock()
+			defer tabsMu.Unlock()
+			out := make([]muxer.Tab, len(curTabs))
+			copy(out, curTabs)
+			return out, nil
+		},
+		CaptureSnippet: func(_ context.Context, tabID string) string {
+			return "snippet-" + tabID + "-" + strings.Repeat("x", 90)
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		obs.Serve(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// 1. Trigger initial full snapshot via uplink_state event.
+	obs.HandleEvent(ctx, ext.Event{
+		Type:      ext.EventUplinkState,
+		Connected: true,
+		Room:      "room-1",
+		Node:      "node-1",
+	})
+
+	var firstReq ext.PresenceUpdateRequest
+	select {
+	case firstReq = <-up.putCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial presence publish")
+	}
+	firstAgents := decodePresenceAgents(t, firstReq)
+	if len(firstAgents) != 2 || firstAgents[0].Snippet == "" || firstAgents[1].Snippet == "" {
+		t.Fatalf("initial snapshot = %+v, want 2 agents with snippets", firstAgents)
+	}
+
+	// 2. Host sends a tight presence_budget hint: forces dropping tail agent & snippet.
+	singleNoSnippet := []Agent{firstAgents[0]}
+	singleNoSnippet[0].Snippet = ""
+	singleRaw, err := marshalAgentsPayload(singleNoSnippet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs.HandleEvent(ctx, ext.Event{
+		Type:            ext.EventPresenceBudget,
+		Key:             presenceKeyAgents,
+		MaxPayloadBytes: len(singleRaw),
+	})
+
+	var trimmedReq ext.PresenceUpdateRequest
+	select {
+	case trimmedReq = <-up.putCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for presence_budget trimmed publish")
+	}
+	trimmedAgents := decodePresenceAgents(t, trimmedReq)
+	if len(trimmedAgents) != 1 || trimmedAgents[0].Snippet != "" {
+		t.Fatalf("trimmed snapshot = %+v, want 1 agent with empty snippet", trimmedAgents)
+	}
+
+	// 3. Subsequent snapshot change (once host accepts larger payloads again) must
+	// recover both agents and full snippets rather than sticking to the old budgetLimit.
+	tabsMu.Lock()
+	curTabs[1].Title = "claude-b-updated"
+	tabsMu.Unlock()
+
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case req := <-up.putCh:
+			agents := decodePresenceAgents(t, req)
+			if len(agents) == 2 && agents[1].Title == "claude-b-updated" {
+				if agents[0].Snippet == "" || agents[1].Snippet == "" {
+					t.Fatalf("subsequent snapshot remained degraded after one-shot budget hint: %+v", agents)
+				}
+				return
+			}
+		case <-deadline.C:
+			t.Fatal("timed out waiting for full snapshot recovery after presence_budget")
+		}
+	}
+}
+
+func startBlockingStatusUnixServer(t *testing.T, body string) (sockPath string, inFlight <-chan struct{}, release chan<- struct{}) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "obs-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath = filepath.Join(dir, "d.sock")
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inFlightCh := make(chan struct{}, 1)
+	releaseCh := make(chan struct{})
+
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/status" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			select {
+			case inFlightCh <- struct{}{}:
+			default:
+			}
+			<-releaseCh
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+	return sockPath, inFlightCh, releaseCh
+}
+
+func TestSeedStatusFromSocketDoesNotClobberNewerUplinkState(t *testing.T) {
+	t.Parallel()
+
+	t.Run("newer_event_uplink_state_wins", func(t *testing.T) {
+		t.Parallel()
+		sockPath, inFlight, release := startBlockingStatusUnixServer(t, `{"state":"connected","room":"stale-room","node":"stale-node"}`)
+		obs := New(Config{})
+
+		seedDone := make(chan struct{})
+		go func() {
+			defer close(seedDone)
+			obs.SeedStatusFromSocket(context.Background(), sockPath)
+		}()
+
+		select {
+		case <-inFlight:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for GET /v1/status to be in-flight")
+		}
+
+		// Newer EventUplinkState arrives while GET /v1/status is in-flight.
+		obs.HandleEvent(context.Background(), ext.Event{
+			Type:      ext.EventUplinkState,
+			Connected: true,
+			Room:      "fresh-room",
+			Node:      "fresh-node",
+		})
+		close(release)
+
+		select {
+		case <-seedDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SeedStatusFromSocket did not return")
+		}
+
+		connected, room, node := obs.snapshotConnectionMeta()
+		if !connected || room != "fresh-room" || node != "fresh-node" {
+			t.Fatalf("state = (%v, %q, %q), want (true, fresh-room, fresh-node)", connected, room, node)
+		}
+	})
+
+	t.Run("disconnect_wins_over_in_flight_seed", func(t *testing.T) {
+		t.Parallel()
+		sockPath, inFlight, release := startBlockingStatusUnixServer(t, `{"state":"connected","room":"stale-room","node":"stale-node"}`)
+		obs := New(Config{})
+
+		seedDone := make(chan struct{})
+		go func() {
+			defer close(seedDone)
+			obs.SeedStatusFromSocket(context.Background(), sockPath)
+		}()
+
+		select {
+		case <-inFlight:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for GET /v1/status to be in-flight")
+		}
+
+		// OnDisconnected clears uplink state while seed is in-flight.
+		obs.SetUplinkState(false, "", "")
+		close(release)
+
+		select {
+		case <-seedDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SeedStatusFromSocket did not return")
+		}
+
+		connected, room, node := obs.snapshotConnectionMeta()
+		if connected || room != "" || node != "" {
+			t.Fatalf("state = (%v, %q, %q), want (false, \"\", \"\")", connected, room, node)
+		}
+	})
+
+	t.Run("fresh_seed_applies_when_no_newer_event", func(t *testing.T) {
+		t.Parallel()
+		sockPath, _, release := startBlockingStatusUnixServer(t, `{"state":"connected","room":"seeded-room","node":"seeded-node"}`)
+		close(release)
+		obs := New(Config{})
+
+		obs.SeedStatusFromSocket(context.Background(), sockPath)
+
+		connected, room, node := obs.snapshotConnectionMeta()
+		if !connected || room != "seeded-room" || node != "seeded-node" {
+			t.Fatalf("state = (%v, %q, %q), want (true, seeded-room, seeded-node)", connected, room, node)
+		}
+	})
 }

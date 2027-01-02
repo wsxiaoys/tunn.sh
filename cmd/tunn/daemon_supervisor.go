@@ -1524,6 +1524,7 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 			if st.PID == 0 {
 				st.PID = os.Getpid()
 			}
+			st.Stats = node.SampleStats()
 		}
 	} else {
 		st = node.Status(statusConfig())
@@ -1533,6 +1534,7 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 		st.LastError = ""
 		st.RetryIn = ""
 		st.InboundSessions = nil
+		st.Stats = node.SampleStats()
 	}
 
 	if d.extHost != nil {

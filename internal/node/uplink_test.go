@@ -126,6 +126,9 @@ func TestSSHDirectStreamLocalExtProxyXTunnHeadersAndUnifiedStatus(t *testing.T) 
 	if st.Extensions["app"].Transport != ext.TransportYamux || string(st.Extensions["app"].Meta) != `{"cap":"mux"}` {
 		t.Fatalf("status.Extensions = %+v", st.Extensions)
 	}
+	if st.Stats == nil || st.Stats.CPU < -1 || st.Stats.CPU > 100 || st.Stats.Mem < -1 || st.Stats.Mem > 100 || st.Stats.Disk < -1 || st.Stats.Disk > 100 {
+		t.Fatalf("status.Stats = %+v, want non-nil in-range *SysStats", st.Stats)
+	}
 
 	// 2. /ext/app/* strips spoofed X-Tunn-* (including Connection hop-by-hop trick) and injects verified headers.
 	req, _ := http.NewRequest(http.MethodGet, "http://daemon/ext/app/v1/whoami", nil)

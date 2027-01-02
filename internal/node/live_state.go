@@ -84,6 +84,7 @@ func (l *LiveState) BuildStatus(cfg Config) (DaemonStatus, bool) {
 		st.Shell = srv.shell
 	}
 	st.InboundSessions = srv.inboundSessionsSnapshot()
+	st.Stats = SampleStats()
 	if srv.extHost != nil {
 		st.Extensions = srv.extHost.Status()
 	}

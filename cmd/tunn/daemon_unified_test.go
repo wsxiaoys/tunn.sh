@@ -872,6 +872,13 @@ func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &cliMap); err != nil {
 		t.Fatalf("unmarshal cli status --json: %v", err)
 	}
+	if apiMap["stats"] == nil || cliMap["stats"] == nil {
+		t.Fatalf("expected stats in both api (%v) and cli (%v)", apiMap["stats"], cliMap["stats"])
+	}
+	// Live CPU/mem/disk metrics can tick between the two HTTP calls; compare
+	// all other fields identically.
+	delete(apiMap, "stats")
+	delete(cliMap, "stats")
 	apiNorm, _ := json.Marshal(apiMap)
 	cliNorm, _ := json.Marshal(cliMap)
 	if !bytes.Equal(apiNorm, cliNorm) {

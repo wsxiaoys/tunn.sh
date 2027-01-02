@@ -97,6 +97,7 @@ type Observer struct {
 	hostActive     func() bool
 
 	metaMu       sync.Mutex
+	metaGen      uint64
 	connected    bool
 	roomID       string
 	nodeName     string
@@ -199,13 +200,22 @@ func (o *Observer) HandleEvent(_ context.Context, ev ext.Event) {
 }
 
 // SetUplinkState updates the live room/node/connection metadata (from
-// POST /_events uplink_state or initial GET /v1/status) and nudges the loop
-// when connected or when room/node changes.
+// POST /_events uplink_state or disconnect) and nudges the loop when connected
+// or when room/node changes.
 func (o *Observer) SetUplinkState(connected bool, roomID, nodeName string) {
 	if o == nil {
 		return
 	}
 	o.metaMu.Lock()
+	o.metaGen++
+	changed := o.applyUplinkStateLocked(connected, roomID, nodeName)
+	o.metaMu.Unlock()
+	if connected && changed {
+		o.nudge()
+	}
+}
+
+func (o *Observer) applyUplinkStateLocked(connected bool, roomID, nodeName string) bool {
 	changed := o.connected != connected || o.roomID != roomID || o.nodeName != nodeName
 	o.connected = connected
 	if roomID != "" || !connected {
@@ -218,24 +228,61 @@ func (o *Observer) SetUplinkState(connected bool, roomID, nodeName string) {
 		o.budgetLimit = 0
 		o.budgetSignal = false
 	}
+	return changed
+}
+
+func (o *Observer) currentMetaGen() uint64 {
+	o.metaMu.Lock()
+	gen := o.metaGen
 	o.metaMu.Unlock()
-	if connected && changed {
-		o.nudge()
-	}
+	return gen
 }
 
 // SeedStatusFromSocket queries GET /v1/status on daemon.sock to seed initial
-// connected/room/node state upon connecting to the host.
+// connected/room/node state upon connecting to the host. If a newer
+// SetUplinkState arrived while the HTTP request was in flight, the stale seed
+// is discarded.
 func (o *Observer) SeedStatusFromSocket(ctx context.Context, sockPath string) {
 	if o == nil || strings.TrimSpace(sockPath) == "" {
 		return
 	}
+	o.seedStatusFromSocketWithGen(ctx, sockPath, o.currentMetaGen())
+}
+
+// SeedStatusFromSocketAsync snapshots metaGen synchronously on the caller
+// goroutine (e.g. ext.ClientConfig.OnConnected before /_events or
+// OnDisconnected can run) and performs the bounded GET /v1/status seed in a
+// background goroutine.
+func (o *Observer) SeedStatusFromSocketAsync(ctx context.Context, sockPath string) {
+	if o == nil || strings.TrimSpace(sockPath) == "" {
+		return
+	}
+	gen := o.currentMetaGen()
+	go func() {
+		sctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		o.seedStatusFromSocketWithGen(sctx, sockPath, gen)
+	}()
+}
+
+func (o *Observer) seedStatusFromSocketWithGen(ctx context.Context, sockPath string, gen uint64) {
 	connected, room, nodeName, err := FetchDaemonStatus(ctx, sockPath)
 	if err != nil {
 		return
 	}
-	if connected || room != "" || nodeName != "" {
-		o.SetUplinkState(connected, room, nodeName)
+	if !connected && room == "" && nodeName == "" {
+		return
+	}
+	o.metaMu.Lock()
+	if o.metaGen != gen {
+		o.metaMu.Unlock()
+		return
+	}
+	o.metaGen++
+	changed := o.applyUplinkStateLocked(connected, room, nodeName)
+	o.metaMu.Unlock()
+	if connected && changed {
+		o.nudge()
 	}
 }
 
@@ -281,6 +328,12 @@ func (o *Observer) nudge() {
 	}
 }
 
+func (o *Observer) snapshotConnectionMeta() (connected bool, roomID, nodeName string) {
+	o.metaMu.Lock()
+	defer o.metaMu.Unlock()
+	return o.connected, o.roomID, o.nodeName
+}
+
 func (o *Observer) snapshotMeta() (connected bool, roomID, nodeName string, budgetLimit int, budgetSignal bool) {
 	o.metaMu.Lock()
 	defer o.metaMu.Unlock()
@@ -289,6 +342,7 @@ func (o *Observer) snapshotMeta() (connected bool, roomID, nodeName string, budg
 	nodeName = o.nodeName
 	budgetLimit = o.budgetLimit
 	budgetSignal = o.budgetSignal
+	o.budgetLimit = 0
 	o.budgetSignal = false
 	return
 }
@@ -932,7 +986,7 @@ func (o *Observer) Serve(ctx context.Context) {
 			}
 
 		case <-ticker.C:
-			connected, roomID, nodeName, budgetLimit, _ := o.snapshotMeta()
+			connected, roomID, nodeName := o.snapshotConnectionMeta()
 			snap, ok := poll()
 			if !ok {
 				continue
@@ -961,7 +1015,6 @@ func (o *Observer) Serve(ctx context.Context) {
 				}
 				debounceTimer.Reset(o.debounce)
 			}
-			_ = budgetLimit
 
 		case <-debounceC:
 			debounceTimer = nil

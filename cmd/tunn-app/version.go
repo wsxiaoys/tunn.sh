@@ -14,6 +14,7 @@ var (
 )
 
 func versionString() string {
+	ver := strings.TrimSpace(buildVersion)
 	rev := strings.TrimSpace(buildRevision)
 	dirty := false
 	if rev == "" {
@@ -31,7 +32,11 @@ func versionString() string {
 	if len(rev) > 12 {
 		rev = rev[:12]
 	}
-	base := fmt.Sprintf("tunn-app %s/%s", runtime.GOOS, runtime.GOARCH)
+	base := "tunn-app"
+	if ver != "" {
+		base += " " + ver
+	}
+	base = fmt.Sprintf("%s %s/%s", base, runtime.GOOS, runtime.GOARCH)
 	if rev == "" {
 		return base
 	}

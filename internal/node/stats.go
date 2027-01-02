@@ -1,4 +1,4 @@
-package workspace
+package node
 
 import (
 	"bufio"
@@ -10,8 +10,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"tunn.sh/cmd/tunn-app/internal/muxer"
 )
 
 const (
@@ -207,9 +205,7 @@ func cpuPercentDarwin() int {
 }
 
 func cpuPercentDarwinCtx(ctx context.Context) int {
-	cmd := exec.CommandContext(ctx, "iostat", "-c", "2")
-	muxer.HideWindow(cmd)
-	out, err := cmd.Output()
+	out, err := exec.CommandContext(ctx, "iostat", "-c", "2").Output()
 	if err != nil {
 		return -1
 	}
@@ -285,15 +281,11 @@ func memPercentDarwin() int {
 }
 
 func memPercentDarwinCtx(ctx context.Context) int {
-	cmd := exec.CommandContext(ctx, "vm_stat")
-	muxer.HideWindow(cmd)
-	out, err := cmd.Output()
+	out, err := exec.CommandContext(ctx, "vm_stat").Output()
 	if err != nil {
 		return -1
 	}
-	cmdSysctl := exec.CommandContext(ctx, "sysctl", "-n", "hw.memsize")
-	muxer.HideWindow(cmdSysctl)
-	raw, err := cmdSysctl.Output()
+	raw, err := exec.CommandContext(ctx, "sysctl", "-n", "hw.memsize").Output()
 	if err != nil {
 		return -1
 	}

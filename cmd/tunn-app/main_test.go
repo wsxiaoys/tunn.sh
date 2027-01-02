@@ -34,13 +34,24 @@ func shortSockPath(t *testing.T) string {
 }
 
 func TestVersionSubcommand(t *testing.T) {
-	t.Parallel()
 	var stdout, stderr bytes.Buffer
 	if code := run([]string{"version"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("version exit = %d, stderr=%q", code, stderr.String())
 	}
 	if !strings.HasPrefix(stdout.String(), "tunn-app ") {
 		t.Fatalf("version stdout = %q, want prefix \"tunn-app \"", stdout.String())
+	}
+
+	origVer, origRev := buildVersion, buildRevision
+	t.Cleanup(func() {
+		buildVersion = origVer
+		buildRevision = origRev
+	})
+	buildVersion = "0.2.3"
+	buildRevision = "abcdef1234567890"
+	got := versionString()
+	if !strings.HasPrefix(got, "tunn-app 0.2.3 ") || !strings.HasSuffix(got, " (abcdef123456)") {
+		t.Fatalf("versionString() with overrides = %q", got)
 	}
 }
 
@@ -281,7 +292,7 @@ func TestEndToEndExtensionHostWorkspaceShellPresenceAndPush(t *testing.T) {
 			case connectedCh <- struct{}{}:
 			default:
 			}
-			go obs.SeedStatusFromSocket(extCtx, sockPath)
+			obs.SeedStatusFromSocketAsync(extCtx, sockPath)
 		},
 	})
 	obs = observer.New(observer.Config{
@@ -355,7 +366,7 @@ func TestEndToEndExtensionHostWorkspaceShellPresenceAndPush(t *testing.T) {
 		t.Fatalf("tab.chat flags = [%v, %v], want [true, false]", tabsResp.Tabs[0].Chat, tabsResp.Tabs[1].Chat)
 	}
 
-	// 3. /ext/app/v1/git/status and /ext/app/v1/stats work through ext proxy.
+	// 3. /ext/app/v1/git/status works through ext proxy; /v1/stats is not served by tunn-app (stays in tunn core /v1/status).
 	resp, err = unixClient.Get("http://daemon/ext/app/v1/git/status?cwd=" + cfgDir)
 	if err != nil {
 		t.Fatal(err)
@@ -369,11 +380,9 @@ func TestEndToEndExtensionHostWorkspaceShellPresenceAndPush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stats workspace.SysStats
-	_ = json.NewDecoder(resp.Body).Decode(&stats)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || stats.Disk < -1 {
-		t.Fatalf("GET /ext/app/v1/stats = (%d, %+v)", resp.StatusCode, stats)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /ext/app/v1/stats = %d, want 404 (stats stays in tunn core /v1/status)", resp.StatusCode)
 	}
 
 	// 4. OpenShell 101 muxer attach + DELETE close-guard retargeting.

@@ -82,24 +82,6 @@ func TestConfigLoadSaveAndKnownMuxer(t *testing.T) {
 	}
 }
 
-func TestStatsEndpoint(t *testing.T) {
-	t.Parallel()
-	srv := NewServer(Config{Shell: func() string { return "" }})
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/v1/stats", nil)
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
-	}
-	var st SysStats
-	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
-		t.Fatalf("decode stats: %v", err)
-	}
-	if st.CPU < -1 || st.CPU > 100 || st.Mem < -1 || st.Mem > 100 || st.Disk < -1 || st.Disk > 100 {
-		t.Fatalf("out-of-range stats: %+v", st)
-	}
-}
-
 func TestTabSupportsChatUnconditionalAndMuxerCRUD(t *testing.T) {
 	fakeHC := muxertest.StartFakeHCServer(t,
 		muxertest.HCTerminal{
@@ -407,4 +389,246 @@ func TestHandleShellProtoAttachCtrlOverlayAndDeleteCloseGuard(t *testing.T) {
 
 	_ = clientSide.Close()
 	wg.Wait()
+}
+
+type blockingProtoStream struct {
+	mu      sync.Mutex
+	written bytes.Buffer
+	writeCh chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func newBlockingProtoStream() *blockingProtoStream {
+	return &blockingProtoStream{
+		writeCh: make(chan struct{}, 16),
+		closed:  make(chan struct{}),
+	}
+}
+
+func (s *blockingProtoStream) Read(_ []byte) (int, error) {
+	<-s.closed
+	return 0, io.EOF
+}
+
+func (s *blockingProtoStream) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	n, err := s.written.Write(p)
+	s.mu.Unlock()
+	select {
+	case s.writeCh <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (s *blockingProtoStream) Written() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.written.String()
+}
+
+func (s *blockingProtoStream) Resize(_, _ uint16) error { return nil }
+
+func (s *blockingProtoStream) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
+type blockingProtoMuxer struct {
+	sourceEntered chan struct{}
+	releaseSource chan struct{}
+	stream        *blockingProtoStream
+
+	mu           sync.Mutex
+	selectedTabs []string
+}
+
+func (m *blockingProtoMuxer) Name() string         { return "fakeproto" }
+func (m *blockingProtoMuxer) AttachCmd() string    { return "fakeproto" }
+func (m *blockingProtoMuxer) StripEnv(string) bool { return false }
+func (m *blockingProtoMuxer) ChildEnv() []string   { return nil }
+func (m *blockingProtoMuxer) Tabs(context.Context, muxer.Query) ([]muxer.Tab, string, error) {
+	return []muxer.Tab{{ID: "t-1", Title: "one", Active: true}, {ID: "t-2", Title: "two"}}, "t-1", nil
+}
+func (m *blockingProtoMuxer) SelectTab(_ context.Context, _ muxer.Query, id string) (string, error) {
+	m.mu.Lock()
+	m.selectedTabs = append(m.selectedTabs, id)
+	m.mu.Unlock()
+	return id, nil
+}
+func (m *blockingProtoMuxer) NewTab(context.Context, muxer.Query, muxer.NewTabOpts) (string, error) {
+	return "t-3", nil
+}
+func (m *blockingProtoMuxer) CloseTab(context.Context, muxer.Query, string) (string, error) {
+	return "", nil
+}
+func (m *blockingProtoMuxer) Source(ctx context.Context, _ muxer.Query, _ string) (muxer.ProtoStream, error) {
+	select {
+	case m.sourceEntered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-m.releaseSource:
+		return m.stream, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestHandleShellStdinNeverBlocksCtrlOrDisconnectEOF(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ctrl_and_eof_succeed_while_proto_not_ready_and_stdin_saturated", func(t *testing.T) {
+		t.Parallel()
+		m := &blockingProtoMuxer{
+			sourceEntered: make(chan struct{}, 1),
+			releaseSource: make(chan struct{}),
+			stream:        newBlockingProtoStream(),
+		}
+		srv := NewServer(Config{
+			Shell: func() string { return "fakeproto" },
+			MuxerProvider: func(context.Context, muxer.Query) *muxer.Provider {
+				return &muxer.Provider{Muxer: m}
+			},
+		})
+		clientSide, serverSide := newShellStreamPair()
+
+		handleDone := make(chan struct{})
+		go func() {
+			defer close(handleDone)
+			srv.HandleShell(context.Background(), ext.ShellRequest{
+				Term: "xterm-256color",
+				Cols: 80,
+				Rows: 24,
+			}, func() (*ext.ShellStream, error) {
+				return serverSide, nil
+			})
+		}()
+
+		replyCh := make(chan ext.ShellCtrl, 8)
+		go func() {
+			for {
+				ft, payload, err := clientSide.ReadFrame()
+				if err != nil {
+					return
+				}
+				if ft == ext.FrameCtrl {
+					if ctrl, err := ext.DecodeCtrl(payload); err == nil && ctrl.Op == ext.ShellCtrlOpReply {
+						replyCh <- ctrl
+					}
+				}
+			}
+		}()
+
+		select {
+		case <-m.sourceEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ProtoSource.Source entry")
+		}
+
+		// Flood FrameData well past maxStdinBufferBytes while !protoReady (stdin undrained).
+		chunk := bytes.Repeat([]byte("A"), 64*1024)
+		for i := 0; i < 8; i++ {
+			if err := clientSide.WriteData(chunk); err != nil {
+				t.Fatalf("WriteData burst %d: %v", i, err)
+			}
+		}
+
+		// FrameCtrl (window-change and select@tunn.sh) must still be handled promptly.
+		for _, tc := range []ext.ShellCtrl{
+			{Op: ext.ShellCtrlOpReq, ID: 11, Type: "window-change", PayloadB64: encodeWindowChange(120, 40, 1200, 800), WantReply: true},
+			{Op: ext.ShellCtrlOpReq, ID: 12, Type: "select@tunn.sh", PayloadB64: encodeSSHString("t-2"), WantReply: true},
+		} {
+			if err := clientSide.WriteCtrl(tc); err != nil {
+				t.Fatalf("WriteCtrl %s: %v", tc.Type, err)
+			}
+			select {
+			case rep := <-replyCh:
+				if rep.ID != tc.ID || !rep.OK {
+					t.Fatalf("ctrl %s reply = %+v, want id=%d ok=true", tc.Type, rep, tc.ID)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for %s reply while stdin undrained", tc.Type)
+			}
+		}
+
+		// Client disconnect EOF must trigger sess.hangup() and exit HandleShell promptly
+		// even though Source is still blocked and stdin was never drained.
+		_ = clientSide.Close()
+		select {
+		case <-handleDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("HandleShell deadlocked on client disconnect EOF while stdin undrained")
+		}
+	})
+
+	t.Run("startup_stdin_delivered_fifo_once_proto_ready", func(t *testing.T) {
+		t.Parallel()
+		protoStream := newBlockingProtoStream()
+		m := &blockingProtoMuxer{
+			sourceEntered: make(chan struct{}, 1),
+			releaseSource: make(chan struct{}),
+			stream:        protoStream,
+		}
+		srv := NewServer(Config{
+			Shell: func() string { return "fakeproto" },
+			MuxerProvider: func(context.Context, muxer.Query) *muxer.Provider {
+				return &muxer.Provider{Muxer: m}
+			},
+		})
+		clientSide, serverSide := newShellStreamPair()
+
+		handleDone := make(chan struct{})
+		go func() {
+			defer close(handleDone)
+			srv.HandleShell(context.Background(), ext.ShellRequest{
+				Term: "xterm-256color",
+				Cols: 80,
+				Rows: 24,
+			}, func() (*ext.ShellStream, error) {
+				return serverSide, nil
+			})
+		}()
+
+		go func() {
+			for {
+				if _, _, err := clientSide.ReadFrame(); err != nil {
+					return
+				}
+			}
+		}()
+
+		select {
+		case <-m.sourceEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ProtoSource.Source entry")
+		}
+
+		// Send typing before protoReady; release Source; verify bytes arrive in order.
+		if err := clientSide.WriteData([]byte("echo ")); err != nil {
+			t.Fatal(err)
+		}
+		if err := clientSide.WriteData([]byte("hello\n")); err != nil {
+			t.Fatal(err)
+		}
+		close(m.releaseSource)
+
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		for protoStream.Written() != "echo hello\n" {
+			select {
+			case <-protoStream.writeCh:
+			case <-deadline.C:
+				t.Fatalf("proto received %q, want %q", protoStream.Written(), "echo hello\n")
+			}
+		}
+
+		_ = clientSide.Close()
+		select {
+		case <-handleDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("HandleShell did not exit after client close")
+		}
+	})
 }

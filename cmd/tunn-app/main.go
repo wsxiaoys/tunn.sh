@@ -12,7 +12,6 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"tunn.sh/cmd/tunn-app/internal/muxer"
 	"tunn.sh/cmd/tunn-app/internal/observer"
@@ -107,11 +106,7 @@ func serveExtension(ctx context.Context, sockPath, cfgPath string, logw io.Write
 		SocketPath: sockPath,
 		OnConnected: func() {
 			if obs != nil {
-				go func() {
-					sctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-					defer cancel()
-					obs.SeedStatusFromSocket(sctx, sockPath)
-				}()
+				obs.SeedStatusFromSocketAsync(ctx, sockPath)
 			}
 		},
 		OnDisconnected: func(err error) {

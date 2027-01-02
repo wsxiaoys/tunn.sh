@@ -1,4 +1,4 @@
-package workspace
+package node
 
 import (
 	"context"
@@ -204,6 +204,3 @@ func TestStatsDoesNotBlockOnDarwin(t *testing.T) {
 		}
 	}
 }
-
-// Verbatim excerpt around "HIDIdleTime" from a real macOS `ioreg -c IOHIDSystem`
-// capture (/opt/data/cache/scratch/t_fed23ca3-ioreg-sample.txt, lines 2781-2791).

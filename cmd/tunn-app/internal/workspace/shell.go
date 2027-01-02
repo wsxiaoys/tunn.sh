@@ -15,9 +15,108 @@ import (
 )
 
 const (
-	initialTabEnvName = "TUNN_INITIAL_TAB"
-	keepSizeEnvName   = "TUNN_KEEP_SIZE"
+	initialTabEnvName   = "TUNN_INITIAL_TAB"
+	keepSizeEnvName     = "TUNN_KEEP_SIZE"
+	maxStdinBufferBytes = 256 * 1024
 )
+
+// stdinQueue decouples ext.FrameData writes on the stream.ReadFrame() goroutine
+// from downstream PTY/proto stdin consumers. Enqueue never blocks (even if the
+// downstream consumer is stalled during startup, tab switches, or bursts), so
+// FrameCtrl delivery and stream EOF hangup detection can never deadlock.
+type stdinQueue struct {
+	mu          sync.Mutex
+	cond        *sync.Cond
+	buf         []byte
+	head        int
+	maxBytes    int
+	writeClosed bool
+	closed      bool
+}
+
+func newStdinQueue(maxBytes int) *stdinQueue {
+	if maxBytes <= 0 {
+		maxBytes = maxStdinBufferBytes
+	}
+	q := &stdinQueue{maxBytes: maxBytes}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *stdinQueue) Enqueue(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	q.mu.Lock()
+	if q.closed || q.writeClosed {
+		q.mu.Unlock()
+		return
+	}
+	queued := len(q.buf) - q.head
+	avail := q.maxBytes - queued
+	if avail <= 0 {
+		q.mu.Unlock()
+		return
+	}
+	if len(p) > avail {
+		p = p[:avail]
+	}
+	if q.head > 0 && len(q.buf)+len(p) > cap(q.buf) {
+		copy(q.buf, q.buf[q.head:])
+		q.buf = q.buf[:queued]
+		q.head = 0
+	}
+	q.buf = append(q.buf, p...)
+	q.cond.Signal()
+	q.mu.Unlock()
+}
+
+func (q *stdinQueue) Read(dst []byte) (int, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.buf)-q.head == 0 && !q.closed && !q.writeClosed {
+		q.cond.Wait()
+	}
+	if q.closed {
+		return 0, io.EOF
+	}
+	avail := len(q.buf) - q.head
+	if avail == 0 {
+		return 0, io.EOF
+	}
+	n := copy(dst, q.buf[q.head:])
+	q.head += n
+	if q.head == len(q.buf) {
+		q.head = 0
+		if cap(q.buf) > 16*1024 {
+			q.buf = nil
+		} else {
+			q.buf = q.buf[:0]
+		}
+	}
+	return n, nil
+}
+
+func (q *stdinQueue) CloseWrite() {
+	q.mu.Lock()
+	if !q.writeClosed {
+		q.writeClosed = true
+		q.cond.Broadcast()
+	}
+	q.mu.Unlock()
+}
+
+func (q *stdinQueue) Close() error {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		q.buf = nil
+		q.head = 0
+		q.cond.Broadcast()
+	}
+	q.mu.Unlock()
+	return nil
+}
 
 type ptyGeometry struct {
 	Term       string
@@ -46,8 +145,7 @@ type shellSession struct {
 	shell  string
 	req    ext.ShellRequest
 	stream *ext.ShellStream
-	inR    *io.PipeReader
-	inW    *io.PipeWriter
+	inR    *stdinQueue
 	out    io.Writer
 
 	mu     sync.Mutex
@@ -164,14 +262,13 @@ func (s *Server) HandleShell(ctx context.Context, req ext.ShellRequest, accept f
 	}
 
 	sessCtx, sessCancel := context.WithCancel(ctx)
-	inR, inW := io.Pipe()
+	inQ := newStdinQueue(maxStdinBufferBytes)
 	sess := &shellSession{
 		srv:    s,
 		shell:  shell,
 		req:    req,
 		stream: stream,
-		inR:    inR,
-		inW:    inW,
+		inR:    inQ,
 		out:    streamDataWriter{stream: stream},
 		pty: ptyGeometry{
 			Term:  req.Term,
@@ -190,11 +287,12 @@ func (s *Server) HandleShell(ctx context.Context, req ext.ShellRequest, accept f
 	s.registerSession(sess)
 	defer s.unregisterSession(sess)
 
-	// Start frame reader goroutine: routes 0x00 DATA -> inW and 0x01 CTRL -> ctrl handlers.
+	// Start frame reader goroutine: routes 0x00 DATA -> bounded non-blocking inQ
+	// and 0x01 CTRL -> ctrl handlers so FrameCtrl and EOF detection never stall.
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		defer func() { _ = inW.Close() }()
+		defer inQ.CloseWrite()
 		for {
 			ft, payload, rerr := stream.ReadFrame()
 			if rerr != nil {
@@ -204,9 +302,7 @@ func (s *Server) HandleShell(ctx context.Context, req ext.ShellRequest, accept f
 			switch ft {
 			case ext.FrameData:
 				if len(payload) > 0 {
-					if _, werr := inW.Write(payload); werr != nil {
-						return
-					}
+					inQ.Enqueue(payload)
 				}
 			case ext.FrameCtrl:
 				ctrl, derr := ext.DecodeCtrl(payload)
@@ -233,7 +329,7 @@ func (s *Server) HandleShell(ctx context.Context, req ext.ShellRequest, accept f
 	}
 
 	sess.stopCtrlWorker()
-	_ = inR.Close()
+	_ = inQ.Close()
 	_ = stream.Close()
 	<-readerDone
 	sessCancel()
@@ -322,6 +418,9 @@ func (s *shellSession) hangup() {
 	}
 	if hangupChild != nil {
 		hangupChild()
+	}
+	if s.inR != nil {
+		_ = s.inR.Close()
 	}
 }
 

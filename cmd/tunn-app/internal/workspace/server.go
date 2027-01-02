@@ -88,8 +88,8 @@ type pendingChatHarnessEntry struct {
 	expiresAt time.Time
 }
 
-// Server serves tunn-app's workspace HTTP routes (/v1/muxer/*, /v1/git/*,
-// /v1/stats) and interactive muxer /_shell sessions, sharing in-process live
+// Server serves tunn-app's workspace HTTP routes (/v1/muxer/* and /v1/git/*)
+// and interactive muxer /_shell sessions, sharing in-process live
 // session state for O(1) live cols/rows overlay and DELETE close-guard.
 type Server struct {
 	cfg Config
@@ -110,7 +110,7 @@ func NewServer(cfg Config) *Server {
 	}
 }
 
-// Handler returns the http.Handler serving /v1/muxer/*, /v1/git/*, and /v1/stats.
+// Handler returns the http.Handler serving /v1/muxer/* and /v1/git/*.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/muxer/tabs", s.handleMuxerTabs)
@@ -120,7 +120,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/git/status", s.handleGitStatus)
 	mux.HandleFunc("/v1/git/diff", s.handleGitDiff)
 	mux.HandleFunc("/v1/git/docs", s.handleGitDocs)
-	mux.HandleFunc("/v1/stats", s.handleStats)
 	return mux
 }
 
@@ -329,13 +328,6 @@ func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 		return false
 	}
 	return true
-}
-
-func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodGet) {
-		return
-	}
-	writeJSON(w, http.StatusOK, SampleStats())
 }
 
 func (s *Server) handleMuxerTabs(w http.ResponseWriter, r *http.Request) {
