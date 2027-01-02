@@ -282,17 +282,35 @@ func newInMemoryWANPinger(t *testing.T, tr link.RelayTransport) *pinger {
 	return p
 }
 
+// isolateNetifaceForSynctest installs package-global netiface test overrides so
+// routeWAN, CallerCandidates, and SynthesizeNAT64 stay 100% in-memory inside
+// testing/synctest.Test with zero OS netlink/UDP/DNS socket calls. Callers must
+// remain sequential (no t.Parallel on the outer test or its subtests).
+func isolateNetifaceForSynctest(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{{
+		Name:      "eth0",
+		Addrs:     []netip.Prefix{netip.MustParsePrefix("192.0.2.10/24")},
+		IsDefault: true,
+		IsUp:      true,
+	}})
+	t.Cleanup(netiface.SetNAT64ForTest(netiface.NAT64Prefix{}))
+}
+
 // TestRouteDirectReadyDeduplicatesKnownAndPunchResp verifies launchedSet dedup
 // both while known is in flight and after known has already failed.
+//
+// Not parallel: installs package-global netiface test overrides so synctest
+// bubbles remain 100% in-memory with zero OS netlink/UDP/DNS socket calls.
 func TestRouteDirectReadyDeduplicatesKnownAndPunchResp(t *testing.T) {
-	t.Parallel()
+	isolateNetifaceForSynctest(t)
 	for _, knownFailsFirst := range []bool{false, true} {
 		name := "known_still_inflight"
 		if knownFailsFirst {
 			name = "known_failed_before_resp"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			hostKey := testHostKeyLine(t)
 			synctest.Test(t, func(t *testing.T) {
 				cand := link.Candidate{Type: "srflx", Host: "198.51.100.5", Port: 4433}
@@ -548,11 +566,12 @@ func TestRouteWANWarmSilentDropColdStartsImmediately(t *testing.T) {
 	}
 }
 
+// Not parallel: installs package-global netiface test overrides so synctest
+// bubbles remain 100% in-memory with zero OS netlink/UDP/DNS socket calls.
 func TestRouteWANWarmFastFailDoesNotPolluteCold(t *testing.T) {
-	t.Parallel()
+	isolateNetifaceForSynctest(t)
 
 	t.Run("warm_fails_in_gate_cold_succeeds", func(t *testing.T) {
-		t.Parallel()
 		hostKey := testHostKeyLine(t)
 		synctest.Test(t, func(t *testing.T) {
 			punchGate := make(chan struct{})
@@ -605,7 +624,6 @@ func TestRouteWANWarmFastFailDoesNotPolluteCold(t *testing.T) {
 	})
 
 	t.Run("warm_fails_in_race_loop_does_not_pollute_lastErr", func(t *testing.T) {
-		t.Parallel()
 		hostKey := testHostKeyLine(t)
 		synctest.Test(t, func(t *testing.T) {
 			wanCand := link.Candidate{Type: "srflx", Host: "203.0.113.31", Port: 5000}
