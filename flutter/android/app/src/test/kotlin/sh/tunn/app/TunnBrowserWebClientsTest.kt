@@ -183,7 +183,7 @@ class TunnBrowserWebClientsTest {
     fun webViewClientHandlesProxyGateway502HttpError() {
         val host = FakeNavigationHost()
         val client = TunnBrowserWebViewClient(host)
-        val url = "http://qa-box.tunn:17318/"
+        val url = "http://workstation-a.tunn:17318/"
 
         // Tagged 502 (mixed-case header) emits ERROR_CONNECT.
         client.onReceivedHttpError(
@@ -239,12 +239,12 @@ class TunnBrowserWebClientsTest {
     fun webViewClientIgnoresNonProxyOrSubresourceHttpErrors() {
         val host = FakeNavigationHost()
         val client = TunnBrowserWebViewClient(host)
-        val url = "http://qa-box.tunn:17318/"
+        val url = "http://workstation-a.tunn:17318/"
 
         // Subresource 502 is ignored even when tagged.
         client.onReceivedHttpError(
             host.currentWebView,
-            mockHttpRequest("http://qa-box.tunn:17318/api/health", isForMainFrame = false),
+            mockHttpRequest("http://workstation-a.tunn:17318/api/health", isForMainFrame = false),
             mockHttpResponse(
                 statusCode = 502,
                 headers = mapOf("X-Tunn-Proxy-Error" to "1"),

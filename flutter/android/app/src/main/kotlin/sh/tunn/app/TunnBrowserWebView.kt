@@ -255,6 +255,73 @@ object TunnBrowserWebView {
         }
     }
 
+    internal fun buildReplaceUrlAndReloadScript(targetUrl: String): String {
+        val quotedTarget = JSONObject.quote(targetUrl)
+        return """
+            (function(targetUrl) {
+              try {
+                var target = new URL(targetUrl);
+                if (
+                  window.location.origin !== target.origin ||
+                  window.location.pathname !== target.pathname ||
+                  window.location.search !== target.search
+                ) {
+                  return false;
+                }
+                var nextUrl =
+                  window.location.origin +
+                  window.location.pathname +
+                  window.location.search +
+                  target.hash;
+                window.history.replaceState(null, "", nextUrl);
+                window.location.reload();
+                return true;
+              } catch (e) {
+                return false;
+              }
+            })($quotedTarget)
+        """.trimIndent()
+    }
+
+    internal fun executeLoadRequestInWebView(
+        requestUrl: String,
+        committedUrl: String?,
+        hadLoadError: Boolean,
+        isCurrentGeneration: () -> Boolean,
+        reload: () -> Unit,
+        evaluateJavascript: (script: String, onResult: (String?) -> Unit) -> Unit,
+        loadUrl: (String) -> Unit,
+        onLoadDispatched: (String) -> Unit = {},
+    ) {
+        if (hadLoadError && !committedUrl.isNullOrEmpty()) {
+            if (TunnBrowserPolicies.isSameNormalizedUrl(committedUrl, requestUrl)) {
+                reload()
+                onLoadDispatched(requestUrl)
+                return
+            }
+            if (TunnBrowserPolicies.isSameDocumentBase(committedUrl, requestUrl)) {
+                val script = buildReplaceUrlAndReloadScript(requestUrl)
+                try {
+                    evaluateJavascript(script) { raw ->
+                        if (!isCurrentGeneration()) {
+                            return@evaluateJavascript
+                        }
+                        if (raw?.trim() != "true") {
+                            loadUrl(requestUrl)
+                        }
+                        onLoadDispatched(requestUrl)
+                    }
+                } catch (_: Throwable) {
+                    loadUrl(requestUrl)
+                    onLoadDispatched(requestUrl)
+                }
+                return
+            }
+        }
+        loadUrl(requestUrl)
+        onLoadDispatched(requestUrl)
+    }
+
     internal fun handleInitialUrl(
         url: String?,
         parseUri: (String) -> Uri? = { runCatching { Uri.parse(it) }.getOrNull() },
@@ -628,7 +695,7 @@ internal class TunnBrowserMainFrameLoadTracker {
     private fun matchesErrorUrl(expectedUrl: String, actualUrl: String?): Boolean {
         if (actualUrl.isNullOrEmpty()) return false
         return expectedUrl == actualUrl ||
-            TunnBrowserPolicies.isSameNormalizedUrl(expectedUrl, actualUrl)
+            TunnBrowserPolicies.isSameDocumentBase(expectedUrl, actualUrl)
     }
 }
 
@@ -1002,6 +1069,11 @@ private class TunnBrowserPlatformView(
         swipeRefreshLayout.isRefreshing = false
         recordLastUrl(url)
         if (loadTracker.onMainFramePageFinished()) {
+            poolEntry?.let { entry ->
+                if (!entry.released && entry.owner === this) {
+                    entry.lastLoadFailed = false
+                }
+            }
             consecutiveRenderReloads = 0
             bridge.pushNavigationState()
         }
@@ -1039,6 +1111,11 @@ private class TunnBrowserPlatformView(
         fromHttpError: Boolean,
     ) {
         loadTracker.onMainFrameLoadError(url = url, fromHttpError = fromHttpError)
+        poolEntry?.let { entry ->
+            if (!entry.released && entry.owner === this) {
+                entry.lastLoadFailed = true
+            }
+        }
         pendingFragmentTargetUrl = null
         fragmentNavigationGeneration += 1
         isLoadingPage = false
@@ -1201,6 +1278,7 @@ private class TunnBrowserPlatformView(
                 entry.webView = fresh
                 entry.dead = false
                 entry.hasLoadedOnce = false
+                entry.lastLoadFailed = false
                 if (!lastUrl.isNullOrEmpty()) {
                     entry.lastUrl = lastUrl
                 }
@@ -1251,12 +1329,14 @@ private class TunnBrowserPlatformView(
                     }
                 }
                 poolLog("issueLoad tabId=${poolEntry?.tabId} url=$targetUrl")
+                val hadLoadError = loadTracker.mainFrameLoadFailed
+                val committedUrl = webView.url?.takeIf { it.isNotEmpty() }
                 TunnBrowserWebView.executeInWebViewLoad(
                     targetUrl = targetUrl,
-                    committedUrl = webView.url?.takeIf { it.isNotEmpty() },
+                    committedUrl = committedUrl,
                     pendingFragmentTargetUrl = pendingFragmentTargetUrl,
                     hasInFlightNavigation = isLoadingPage,
-                    hasLoadError = loadTracker.mainFrameLoadFailed,
+                    hasLoadError = hadLoadError,
                     onNoop = {
                         reusedInitCoordinator.onLoadIssued(targetUrl)
                         if (pendingFragmentTargetUrl == null &&
@@ -1294,9 +1374,25 @@ private class TunnBrowserPlatformView(
                     onLoadRequest = { requestUrl ->
                         loadTracker.onExplicitNavigationStart()
                         pendingFragmentTargetUrl = null
-                        fragmentNavigationGeneration += 1
-                        webView.loadUrl(requestUrl)
-                        reusedInitCoordinator.onLoadIssued(requestUrl)
+                        val generation = ++fragmentNavigationGeneration
+                        TunnBrowserWebView.executeLoadRequestInWebView(
+                            requestUrl = requestUrl,
+                            committedUrl = committedUrl,
+                            hadLoadError = hadLoadError,
+                            isCurrentGeneration = {
+                                !disposed && fragmentNavigationGeneration == generation
+                            },
+                            reload = { webView.reload() },
+                            evaluateJavascript = { script, onResult ->
+                                webView.evaluateJavascript(script, onResult)
+                            },
+                            loadUrl = { fallbackUrl ->
+                                webView.loadUrl(fallbackUrl)
+                            },
+                            onLoadDispatched = { dispatchedUrl ->
+                                reusedInitCoordinator.onLoadIssued(dispatchedUrl)
+                            },
+                        )
                     },
                 )
             },
