@@ -153,4 +153,23 @@ describe("panel store reducer", () => {
       `node-${MAX_LOG_LINES + 49}`,
     );
   });
+
+  it("switches nodeLogs.source cleanly, clearing buffer and resetting streamState", () => {
+    let state = reducer(initialState, { type: "NODE_LOGS_OPEN" });
+    state = reducer(state, { type: "NODE_LOGS_LINE", line: "[node] boot" });
+    state = reducer(state, { type: "NODE_LOGS_TOGGLE_AUTOSCROLL" });
+    state = reducer(state, { type: "LOGS_LINE", line: "[device] keep" });
+
+    // Selecting the same source is a no-op.
+    const same = reducer(state, { type: "NODE_LOGS_SET_SOURCE", source: "node" });
+    expect(same).toBe(state);
+
+    // Switching to ext:app clears nodeLogs, resets streamState, preserves autoScroll & device logs.
+    const next = reducer(state, { type: "NODE_LOGS_SET_SOURCE", source: "ext:app" });
+    expect(next.nodeLogs.source).toBe("ext:app");
+    expect(next.nodeLogs.lines).toEqual([]);
+    expect(next.nodeLogs.streamState).toBe("connecting");
+    expect(next.nodeLogs.autoScroll).toBe(false);
+    expect(next.logs.lines).toEqual(["[device] keep"]);
+  });
 });

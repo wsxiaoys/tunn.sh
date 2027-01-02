@@ -1224,4 +1224,150 @@ describe("tunn up React control room", () => {
     expect(inspector.querySelector("#inspector-node-name")).toHaveTextContent("tablet-1");
     expect(inspector.querySelector("#inspector-panel-link")).toBeNull();
   });
+
+  it("renders read-only Node extensions with safe Open links and rejects unsafe meta URLs", async () => {
+    window.history.replaceState({}, "", "/#node");
+    const status = makeStatus({
+      status: {
+        extensions: {
+          zeta: { transport: "http", meta: { url: "javascript:alert(1)" } },
+          chat: { transport: "http", meta: { port: 7318 } },
+          app: { transport: "yamux", meta: { mux: "hc" } },
+          docs: { transport: "http", meta: { url: "http://localhost:8090/ui" } },
+          evil: { meta: { url: "https://evil.com/steal" } },
+        },
+      },
+    });
+    stubPanelFetch(status);
+
+    const { container } = render(<App />);
+
+    const extCard = await screen.findByRole("region", { name: "Extensions" });
+    expect(extCard.querySelector("#st-node-ext-count")).toHaveTextContent("5 online");
+
+    // Sorted alphabetically by extension name
+    const rows = Array.from(extCard.querySelectorAll<HTMLElement>(".ext-row"));
+    expect(rows.map((r) => r.dataset.extName)).toEqual([
+      "app",
+      "chat",
+      "docs",
+      "evil",
+      "zeta",
+    ]);
+
+    // app: yamux badge, Online pill, no Open link
+    const appRow = rows[0];
+    expect(within(appRow).getByText("Online")).toBeInTheDocument();
+    expect(within(appRow).getByText("yamux")).toBeInTheDocument();
+    expect(within(appRow).queryByRole("link")).toBeNull();
+
+    // chat: http badge + safe meta.port Open link
+    const chatRow = rows[1];
+    expect(within(chatRow).getByText("http")).toBeInTheDocument();
+    const chatLink = within(chatRow).getByRole("link", { name: "Open chat" });
+    expect(chatLink).toHaveAttribute("href", "http://127.0.0.1:7318/");
+    expect(chatLink).toHaveAttribute("target", "_blank");
+    expect(chatLink).toHaveAttribute("rel", "noopener noreferrer");
+
+    // docs: safe meta.url Open link
+    const docsLink = within(rows[2]).getByRole("link", { name: "Open docs" });
+    expect(docsLink).toHaveAttribute("href", "http://localhost:8090/ui");
+    expect(docsLink).toHaveAttribute("target", "_blank");
+    expect(docsLink).toHaveAttribute("rel", "noopener noreferrer");
+
+    // evil (https://evil.com) & zeta (javascript:alert(1)): no Open link rendered
+    expect(within(rows[3]).queryByRole("link")).toBeNull();
+    expect(within(rows[4]).queryByRole("link")).toBeNull();
+
+    // No extension mutation controls rendered anywhere in the card
+    expect(within(extCard).queryAllByRole("button")).toHaveLength(0);
+    expect(container.querySelector("#log-source-bar")).toBeInTheDocument();
+  });
+
+  it("shows empty extensions state and hides log source bar when no extensions are connected", async () => {
+    window.history.replaceState({}, "", "/#node");
+    stubPanelFetch(makeStatus());
+
+    const { container } = render(<App />);
+
+    const extCard = await screen.findByRole("region", { name: "Extensions" });
+    expect(extCard.querySelector("#st-node-ext-count")).toHaveTextContent("None");
+    expect(extCard.querySelector("#st-node-ext-empty")).toHaveTextContent(
+      "No extensions connected",
+    );
+    expect(container.querySelector("#log-source-bar")).toBeNull();
+  });
+
+  it("switches Node Logs source to ext:app, re-subscribes SSE, and handles disappearing extension gracefully", async () => {
+    window.history.replaceState({}, "", "/#node");
+    let currentStatus = makeStatus({
+      status: {
+        extensions: {
+          app: { transport: "yamux" },
+          chat: { transport: "http", meta: { port: 7318 } },
+        },
+      },
+    });
+    stubPanelFetch(() => currentStatus);
+
+    const { container } = render(<App />);
+
+    await waitFor(() =>
+      expect(container.querySelector("#log-source-bar")).toBeInTheDocument(),
+    );
+    expect(MockEventSource.instances).toHaveLength(1);
+    const nodeES = MockEventSource.instances[0];
+    expect(nodeES.url).toBe("/v1/logs?n=200&follow=1&source=node");
+
+    act(() => {
+      nodeES.emitOpen();
+      nodeES.emitMessage("[node] initial line");
+    });
+    expect(container.querySelector("#log-output")).toHaveTextContent(
+      "[node] initial line",
+    );
+
+    // Switch to ext:app
+    const appSourceBtn = screen.getByRole("button", { name: "ext:app" });
+    fireEvent.click(appSourceBtn);
+
+    expect(nodeES.closed).toBe(true);
+    expect(container.querySelector("#log-output")).toHaveTextContent("");
+    expect(MockEventSource.instances).toHaveLength(2);
+    const appES = MockEventSource.instances[1];
+    expect(appES.url).toBe("/v1/logs?n=200&follow=1&source=ext%3Aapp");
+
+    // Stale message on closed previous EventSource must be ignored
+    act(() => {
+      nodeES.emitMessage("[node] stale line");
+      appES.emitOpen();
+      appES.emitMessage("[ext:app] muxer ready");
+    });
+    expect(container.querySelector("#log-output")).toHaveTextContent(
+      "[ext:app] muxer ready",
+    );
+    expect(container.querySelector("#log-output")).not.toHaveTextContent(
+      "stale line",
+    );
+
+    // Simulate ext:app disconnecting on refresh: buffer stays readable & offline pill appears
+    currentStatus = makeStatus({ status: { extensions: {} } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+    expect(
+      await screen.findByRole("button", { name: "ext:app (offline)" }),
+    ).toBeInTheDocument();
+    expect(container.querySelector("#log-output")).toHaveTextContent(
+      "[ext:app] muxer ready",
+    );
+
+    // Switch back to Node cleanly
+    fireEvent.click(screen.getByRole("button", { name: "Node" }));
+    expect(appES.closed).toBe(true);
+    expect(MockEventSource.instances).toHaveLength(3);
+    expect(MockEventSource.instances[2].url).toBe(
+      "/v1/logs?n=200&follow=1&source=node",
+    );
+    expect(container.querySelector("#log-source-bar")).toBeNull();
+  });
 });
