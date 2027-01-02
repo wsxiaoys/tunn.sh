@@ -83,7 +83,7 @@ var (
 var presenceResyncInterval = 60 * time.Second
 
 func redisNodeKey(key string) string       { return redisNodePrefix + key }
-func redisNodeAgentsKey(key string) string { return redisNodePrefix + key + ":agents" }
+func redisNodePresenceKey(key string) string { return redisNodePrefix + key + ":presence" }
 func redisNodeSeenKey(key string) string   { return redisNodePrefix + key + ":seen" }
 func redisNodeNoteKey(key string) string   { return redisNodePrefix + key + ":note" }
 func redisEdgeKey(id string) string        { return redisEdgePrefix + id }
@@ -165,7 +165,7 @@ const (
 	eventNodeOnline   = "node.online"          // a node registered on an edge
 	eventNodeOffline  = "node.offline"         // a node disconnected from an edge
 	eventNodeKick     = "node.kick"            // a node reconnected: drop its tunnels older than OlderThan
-	eventAgents       = "agents"               // a node's agent snapshot changed (payload-less wake)
+	eventPresence     = "presence"               // a node's agent snapshot changed (payload-less wake)
 	eventLive         = "live"                 // a room's live-summary opt-in changed: clear optional fp and re-sync keys
 	eventExposeRevoke = "expose.revoke"        // an expose route was revoked: evict matching local route on holding edge
 )
@@ -220,7 +220,7 @@ type redisDirectory struct {
 	mu       sync.Mutex
 	local    *localDirectory
 	held     map[string]heldNode  // node key → the node this edge holds
-	presence map[string]nodeLease // node key → its lease, held by another edge
+	remoteLeases map[string]nodeLease // node key → its lease, held by another edge
 	// live marks the presence view usable for holder's RAM shortcut: set by
 	// a successful subscribe-time resync (resyncPresence), cleared by
 	// clearPresence on a lost subscription, so from then until the next
@@ -244,10 +244,10 @@ type redisDirectory struct {
 	refreshFails int
 	refreshSince time.Time
 
-	// agentsWakeTimers coalesces payload-less `agents` wake events per node key
-	// over agentsWakeDebounce before publishing on tunn:events. Guarded by mu.
-	agentsWakeTimers map[string]*time.Timer
-	agentsWakeDelay  time.Duration
+	// presenceWakeTimers coalesces payload-less `agents` wake events per node key
+	// over presenceWakeDebounce before publishing on tunn:events. Guarded by mu.
+	presenceWakeTimers map[string]*time.Timer
+	presenceWakeDelay  time.Duration
 
 	// beforeRefreshTx is an optional test hook invoked in refresh() after
 	// snapshotting d.held and before executing the refresh pipeline.
@@ -257,17 +257,17 @@ type redisDirectory struct {
 	beforeUpdateLease func()
 }
 
-// agentsWakeDebounce bounds how often a holding edge publishes a payload-less
+// presenceWakeDebounce bounds how often a holding edge publishes a payload-less
 // `agents` wake event on tunn:events per node. A package var so tests can
 // shrink it.
-var agentsWakeDebounce = 350 * time.Millisecond
+var presenceWakeDebounce = 350 * time.Millisecond
 
 func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisDirectory {
 	return &redisDirectory{c: c, edgeID: edgeID, edgeAddr: edgeAddr, region: region,
 		resyncInterval:   presenceResyncInterval,
-		agentsWakeDelay:  agentsWakeDebounce,
-		agentsWakeTimers: map[string]*time.Timer{},
-		local:            newLocalDirectory(false), held: map[string]heldNode{}, presence: map[string]nodeLease{}}
+		presenceWakeDelay:  presenceWakeDebounce,
+		presenceWakeTimers: map[string]*time.Timer{},
+		local:            newLocalDirectory(false), held: map[string]heldNode{}, remoteLeases: map[string]nodeLease{}}
 }
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {

@@ -27,21 +27,21 @@ import (
 // openTestAlert verifies env's host signature and opens it using the
 // recipient's unclamped SHA512(seed)[0:32] X25519 scalar, HKDF-SHA256, and
 // ChaCha20-Poly1305.
-func openTestAlert(t *testing.T, env *proto.AlertEnvelope, hostPub ed25519.PublicKey, roomID string, recipPriv ed25519.PrivateKey, recipFP string) proto.AlertPayload {
+func openTestAlert(t *testing.T, env *proto.PushEnvelope, hostPub ed25519.PublicKey, roomID string, recipPriv ed25519.PrivateKey, recipFP string) proto.AlertPayload {
 	t.Helper()
 	if env == nil {
 		t.Fatal("alert envelope is nil")
 	}
-	if !proto.AlertEnvelopeWithinCap(env) {
+	if !proto.PushEnvelopeWithinCap(env) {
 		t.Fatalf("AlertEnvelopeWithinCap returned false for %+v", env)
 	}
 	sigBytes, err := base64.StdEncoding.DecodeString(env.Sig)
 	if err != nil {
 		t.Fatalf("decode sig: %v", err)
 	}
-	sigMsg := []byte("tunn-alert-v1:" + roomID + ":" + env.ID + ":" + env.CT)
+	sigMsg := []byte("tunn-push-v1:" + roomID + ":" + env.ID + ":" + env.CT)
 	if !ed25519.Verify(hostPub, sigMsg, sigBytes) {
-		t.Fatal("signature verification failed over tunn-alert-v1:roomID:id:ct")
+		t.Fatal("signature verification failed over tunn-push-v1:roomID:id:ct")
 	}
 
 	wrappedB64, ok := env.Keys[recipFP]
@@ -78,7 +78,7 @@ func openTestAlert(t *testing.T, env *proto.AlertEnvelope, hostPub ed25519.Publi
 	salt = append(salt, ephPub...)
 	salt = append(salt, recipXPub...)
 	wrapKey := make([]byte, chacha20poly1305.KeySize)
-	if _, err := io.ReadFull(hkdf.New(sha256.New, shared, salt, []byte("tunn-alert-dek-v1")), wrapKey); err != nil {
+	if _, err := io.ReadFull(hkdf.New(sha256.New, shared, salt, []byte("tunn-push-dek-v1")), wrapKey); err != nil {
 		t.Fatalf("hkdf: %v", err)
 	}
 	wrapAEAD, err := chacha20poly1305.New(wrapKey)
@@ -98,7 +98,7 @@ func openTestAlert(t *testing.T, env *proto.AlertEnvelope, hostPub ed25519.Publi
 	if err != nil {
 		t.Fatalf("chacha20poly1305.New(dek): %v", err)
 	}
-	aad := []byte("tunn-alert-v1:" + roomID + ":" + env.ID)
+	aad := []byte("tunn-push-v1:" + roomID + ":" + env.ID)
 	plain, err := payloadAEAD.Open(nil, ctBytes[:chacha20poly1305.NonceSize], ctBytes[chacha20poly1305.NonceSize:], aad)
 	if err != nil {
 		t.Fatalf("open ct: %v", err)
@@ -173,7 +173,7 @@ func TestSealAlertEnvelopeRoundTripAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode sig: %v", err)
 	}
-	if ed25519.Verify(hostPub, []byte("tunn-alert-v1:"+roomID+":"+env.ID+":"+tamperedCT), sigBytes) {
+	if ed25519.Verify(hostPub, []byte("tunn-push-v1:"+roomID+":"+env.ID+":"+tamperedCT), sigBytes) {
 		t.Fatal("ed25519.Verify unexpectedly succeeded over tampered ct")
 	}
 
@@ -303,7 +303,7 @@ func TestCollectAlertsReconnectDoesNotRebaseline(t *testing.T) {
 
 		// Connection 1: cold start seeds baseline (no TypeAlert emitted).
 		recv1, close1 := attachControlPipe(t, obs)
-		if m := readCtrlMsg(t, recv1); m.Type != proto.TypeAgents {
+		if m := readCtrlMsg(t, recv1); m.Type != proto.TypePresence {
 			t.Fatalf("conn1 first msg = %+v, want TypeAgents", m)
 		}
 		expectNoCtrlMsg(t, recv1, 80*time.Millisecond)
@@ -326,13 +326,13 @@ func TestCollectAlertsReconnectDoesNotRebaseline(t *testing.T) {
 		// must be emitted once, while p-base stays deduplicated.
 		recv2, _ := attachControlPipe(t, obs)
 
-		var gotAlert *proto.AlertEnvelope
+		var gotAlert *proto.PushEnvelope
 		deadline := time.After(time.Second)
 		for gotAlert == nil {
 			select {
 			case m := <-recv2:
-				if m.Type == proto.TypeAlert {
-					gotAlert = m.Alert
+				if m.Type == proto.TypePush {
+					gotAlert = m.Push
 				}
 			case <-deadline:
 				t.Fatal("timed out waiting for TypeAlert after reconnect")
@@ -346,8 +346,8 @@ func TestCollectAlertsReconnectDoesNotRebaseline(t *testing.T) {
 		// No second TypeAlert (neither duplicate p1 nor baseline p-base).
 		select {
 		case m := <-recv2:
-			if m.Type == proto.TypeAlert {
-				t.Fatalf("unexpected second TypeAlert after reconnect: %+v", m.Alert)
+			if m.Type == proto.TypePush {
+				t.Fatalf("unexpected second TypeAlert after reconnect: %+v", m.Push)
 			}
 		case <-time.After(100 * time.Millisecond):
 		}
@@ -499,10 +499,10 @@ func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
 	obs.sendAlerts(t.Context(), alerts)
 
 	m := readCtrlMsg(t, firstMsg)
-	if m.Type != proto.TypeAlert {
+	if m.Type != proto.TypePush {
 		t.Fatalf("partial first msg = %+v, want TypeAlert", m)
 	}
-	got := openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
+	got := openTestAlert(t, m.Push, hostPub, roomID, recipPriv, recipFP)
 	if got.Agent.Tab != "p1" {
 		t.Fatalf("partial first alert tab = %q, want p1", got.Agent.Tab)
 	}
@@ -518,10 +518,10 @@ func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
 	obs.sendAlerts(t.Context(), alerts)
 
 	m = readCtrlMsg(t, okMsg)
-	if m.Type != proto.TypeAlert {
+	if m.Type != proto.TypePush {
 		t.Fatalf("reconnect msg = %+v, want TypeAlert", m)
 	}
-	got = openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
+	got = openTestAlert(t, m.Push, hostPub, roomID, recipPriv, recipFP)
 	if got.Agent.Tab != "p2" || got.Agent.Since != "2026-12-04T12:02:00Z" {
 		t.Fatalf("reconnect alert payload = %+v, want p2@12:02:00Z", got)
 	}
@@ -667,18 +667,18 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 	// Initial connect captures p-seed once for its live TypeAgents snapshot;
 	// steady polls must NOT re-capture p-seed.
 	received, _ := attachControlPipe(t, obs)
-	readNextAlert := func() *proto.AlertEnvelope {
+	readNextAlert := func() *proto.PushEnvelope {
 		t.Helper()
 		for {
 			m := readCtrlMsg(t, received)
-			if m.Type == proto.TypeAlert {
-				return m.Alert
+			if m.Type == proto.TypePush {
+				return m.Push
 			}
 		}
 	}
 	wantSnippet := "Bash: git push origin main\n❯ 1. Yes\n2. No"
 	initMsg := readCtrlMsg(t, received)
-	if initMsg.Type != proto.TypeAgents {
+	if initMsg.Type != proto.TypePresence {
 		t.Fatalf("initial msg = %+v, want TypeAgents", initMsg)
 	}
 	initAgents := openTestBlob(t, initMsg.Blob, hostPub, roomID, recipPriv, recipFP)
@@ -803,10 +803,10 @@ func TestSendAlertsOversizedEnvelopeRetriesWithoutSnippet(t *testing.T) {
 	obs.sendAlerts(t.Context(), []proto.Agent{agent})
 
 	m := readCtrlMsg(t, gotCh)
-	if m.Type != proto.TypeAlert {
+	if m.Type != proto.TypePush {
 		t.Fatalf("got msg type %q, want TypeAlert", m.Type)
 	}
-	payload := openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
+	payload := openTestAlert(t, m.Push, hostPub, roomID, recipPriv, recipFP)
 	if payload.Agent.Tab != "p1" {
 		t.Fatalf("alert tab = %q, want p1", payload.Agent.Tab)
 	}
@@ -815,12 +815,12 @@ func TestSendAlertsOversizedEnvelopeRetriesWithoutSnippet(t *testing.T) {
 	}
 }
 
-func verifyTestDismiss(t *testing.T, d *proto.AlertDismiss, hostPub ed25519.PublicKey, roomID, wantID string) {
+func verifyTestDismiss(t *testing.T, d *proto.PushDismiss, hostPub ed25519.PublicKey, roomID, wantID string) {
 	t.Helper()
 	if d == nil {
 		t.Fatal("dismiss is nil")
 	}
-	if !proto.AlertDismissWithinCap(d) {
+	if !proto.PushDismissWithinCap(d) {
 		t.Fatalf("AlertDismissWithinCap returned false for %+v", d)
 	}
 	if d.ID != wantID {
@@ -830,7 +830,7 @@ func verifyTestDismiss(t *testing.T, d *proto.AlertDismiss, hostPub ed25519.Publ
 	if err != nil {
 		t.Fatalf("decode dismiss sig: %v", err)
 	}
-	if !ed25519.Verify(hostPub, []byte("tunn-alert-dismiss-v1:"+roomID+":"+d.ID), sigBytes) {
+	if !ed25519.Verify(hostPub, []byte("tunn-push-dismiss-v1:"+roomID+":"+d.ID), sigBytes) {
 		t.Fatal("dismiss signature verification failed")
 	}
 }
@@ -851,7 +851,7 @@ func TestSealAlertDismissRoundTripGoldenAndInvalid(t *testing.T) {
 	if got, ok := sealAlertDismiss("", hostPriv, roomID); ok || got != nil {
 		t.Fatalf("empty id: got (%+v, %v), want (nil, false)", got, ok)
 	}
-	if got, ok := sealAlertDismiss(strings.Repeat("a", proto.MaxAlertIDBytes+1), hostPriv, roomID); ok || got != nil {
+	if got, ok := sealAlertDismiss(strings.Repeat("a", proto.MaxPushIDBytes+1), hostPriv, roomID); ok || got != nil {
 		t.Fatalf("oversized id: got (%+v, %v), want (nil, false)", got, ok)
 	}
 	if got, ok := sealAlertDismiss(id, nil, roomID); ok || got != nil {
@@ -981,17 +981,17 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 				obs.sendAlerts(t.Context(), alerts)
 
 				m1 := readCtrlMsg(t, msgs)
-				if m1.Type != proto.TypeAlert || m1.Alert == nil {
+				if m1.Type != proto.TypePush || m1.Push == nil {
 					t.Fatalf("first msg = %+v, want TypeAlert", m1)
 				}
-				alertID := m1.Alert.ID
+				alertID := m1.Push.ID
 
 				alerts = obs.collectAlerts(tc.nextSnap)
 				obs.sendDismisses()
 				obs.sendAlerts(t.Context(), alerts)
 
 				m2 := readCtrlMsg(t, msgs)
-				if m2.Type != proto.TypeAlertDismiss {
+				if m2.Type != proto.TypePushDismiss {
 					t.Fatalf("second msg = %+v, want TypeAlertDismiss", m2)
 				}
 				verifyTestDismiss(t, m2.Dismiss, hostPub, roomID, alertID)
@@ -1015,10 +1015,10 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 			obs.sendDismisses()
 			obs.sendAlerts(t.Context(), alerts)
 			m1 := readCtrlMsg(t, msgs)
-			if m1.Type != proto.TypeAlert {
+			if m1.Type != proto.TypePush {
 				t.Fatalf("msg1 = %+v, want TypeAlert", m1)
 			}
-			id1 := m1.Alert.ID
+			id1 := m1.Push.ID
 
 			a2 := proto.Agent{Tab: "p1", State: "blocked", Kind: "question", Since: "2026-12-04T12:05:00Z"}
 			alerts = obs.collectAlerts([]proto.Agent{a2})
@@ -1026,14 +1026,14 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 			obs.sendAlerts(t.Context(), alerts)
 			d1 := readCtrlMsg(t, msgs)
 			m2 := readCtrlMsg(t, msgs)
-			if d1.Type != proto.TypeAlertDismiss {
+			if d1.Type != proto.TypePushDismiss {
 				t.Fatalf("expected dismiss before new alert, got %+v", d1)
 			}
 			verifyTestDismiss(t, d1.Dismiss, hostPub, roomID, id1)
-			if m2.Type != proto.TypeAlert || m2.Alert.ID == id1 {
+			if m2.Type != proto.TypePush || m2.Push.ID == id1 {
 				t.Fatalf("expected distinct new alert, got %+v (id1=%s)", m2, id1)
 			}
-			id2 := m2.Alert.ID
+			id2 := m2.Push.ID
 
 			a3 := proto.Agent{Tab: "p1", State: "error", Since: "2026-12-04T12:10:00Z"}
 			alerts = obs.collectAlerts([]proto.Agent{a3})
@@ -1041,11 +1041,11 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 			obs.sendAlerts(t.Context(), alerts)
 			d2 := readCtrlMsg(t, msgs)
 			m3 := readCtrlMsg(t, msgs)
-			if d2.Type != proto.TypeAlertDismiss {
+			if d2.Type != proto.TypePushDismiss {
 				t.Fatalf("expected dismiss for id2 before error alert, got %+v", d2)
 			}
 			verifyTestDismiss(t, d2.Dismiss, hostPub, roomID, id2)
-			if m3.Type != proto.TypeAlert || m3.Alert.ID == id2 {
+			if m3.Type != proto.TypePush || m3.Push.ID == id2 {
 				t.Fatalf("expected distinct error alert, got %+v", m3)
 			}
 		})
@@ -1095,7 +1095,7 @@ func TestAlertDismissFailedSendAndRetryAndBurstCap(t *testing.T) {
 	})
 	obs.sendAlerts(t.Context(), alerts)
 	mAlert := readCtrlMsg(t, got1)
-	alertID := mAlert.Alert.ID
+	alertID := mAlert.Push.ID
 	close1()
 
 	// Resolve while pipe is broken -> sendDismisses fails and retains entry.
@@ -1111,7 +1111,7 @@ func TestAlertDismissFailedSendAndRetryAndBurstCap(t *testing.T) {
 	got2, _ := attachControlPipe(t, obs)
 	obs.sendDismisses()
 	m := readCtrlMsg(t, got2)
-	if m.Type != proto.TypeAlertDismiss {
+	if m.Type != proto.TypePushDismiss {
 		t.Fatalf("reconnect msg = %+v, want TypeAlertDismiss", m)
 	}
 	verifyTestDismiss(t, m.Dismiss, hostPub, roomID, alertID)
@@ -1144,7 +1144,7 @@ func TestAlertDismissFailedSendAndRetryAndBurstCap(t *testing.T) {
 		}
 		for range sentThisTick {
 			m := <-got2
-			if m.Type != proto.TypeAlertDismiss {
+			if m.Type != proto.TypePushDismiss {
 				t.Fatalf("got %q, want TypeAlertDismiss", m.Type)
 			}
 			delivered = append(delivered, m.Dismiss.ID)
@@ -1192,7 +1192,7 @@ func TestAgentObserverEmitsAlertThenDismissOverPipe(t *testing.T) {
 	received, _ := attachControlPipe(t, obs)
 
 	// Wait for initial TypeAgents (no TypeAlert).
-	if m := readCtrlMsg(t, received); m.Type != proto.TypeAgents || m.Seq != 1 {
+	if m := readCtrlMsg(t, received); m.Type != proto.TypePresence || m.Seq != 1 {
 		t.Fatalf("initial msg = %+v, want TypeAgents seq=1", m)
 	}
 
@@ -1204,7 +1204,7 @@ func TestAgentObserverEmitsAlertThenDismissOverPipe(t *testing.T) {
 	mu.Unlock()
 
 	var (
-		gotAlert  *proto.AlertEnvelope
+		gotAlert  *proto.PushEnvelope
 		gotAgents bool
 	)
 	deadline := time.After(time.Second)
@@ -1212,12 +1212,12 @@ func TestAgentObserverEmitsAlertThenDismissOverPipe(t *testing.T) {
 		select {
 		case m := <-received:
 			switch m.Type {
-			case proto.TypeAlert:
+			case proto.TypePush:
 				if gotAlert != nil {
-					t.Fatalf("unexpected duplicate TypeAlert: %+v", m.Alert)
+					t.Fatalf("unexpected duplicate TypeAlert: %+v", m.Push)
 				}
-				gotAlert = m.Alert
-			case proto.TypeAgents:
+				gotAlert = m.Push
+			case proto.TypePresence:
 				gotAgents = true
 			}
 		case <-deadline:
@@ -1247,12 +1247,12 @@ func TestAgentObserverEmitsAlertThenDismissOverPipe(t *testing.T) {
 	}
 	mu.Unlock()
 
-	var gotDismiss *proto.AlertDismiss
+	var gotDismiss *proto.PushDismiss
 	deadline = time.After(time.Second)
 	for gotDismiss == nil {
 		select {
 		case m := <-received:
-			if m.Type == proto.TypeAlertDismiss {
+			if m.Type == proto.TypePushDismiss {
 				gotDismiss = m.Dismiss
 			}
 		case <-deadline:
@@ -1280,7 +1280,7 @@ func TestSendDismissesDropsRoomMismatchAndClearsWhenNoRecipients(t *testing.T) {
 		obs.sendDismisses()
 
 		m := readCtrlMsg(t, got)
-		if m.Type != proto.TypeAlertDismiss {
+		if m.Type != proto.TypePushDismiss {
 			t.Fatalf("got %q, want TypeAlertDismiss", m.Type)
 		}
 		verifyTestDismiss(t, m.Dismiss, hostPub, "room-new", "id-new-room")

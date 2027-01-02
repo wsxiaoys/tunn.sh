@@ -25,7 +25,7 @@ func sealRawAgentsPlaintext(
 	recipXPub [32]byte,
 	roomID string,
 	plaintext []byte,
-) AgentsBlob {
+) PresenceBlob {
 	t.Helper()
 	var dek [32]byte
 	for i := range dek {
@@ -45,7 +45,7 @@ func sealRawAgentsPlaintext(
 	if err != nil {
 		t.Fatalf("box.SealAnonymous: %v", err)
 	}
-	return AgentsBlob{
+	return PresenceBlob{
 		CT:   ct,
 		Sig:  sig,
 		Keys: map[string]string{recipFP: base64.StdEncoding.EncodeToString(sealed)},
@@ -77,31 +77,31 @@ func TestOpenAgentsBlobGoldenVectors(t *testing.T) {
 
 	for _, v := range vecs.AgentsEnvelope.Valid {
 		t.Run("valid/"+v.Name, func(t *testing.T) {
-			got, ok := OpenAgentsBlob(
-				AgentsBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys},
+			got, ok := openPresenceAgents(
+				PresenceBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys},
 				v.RoomID,
 				hostKey,
 				recipSeed,
 			)
 			if !ok {
-				t.Fatalf("OpenAgentsBlob(%s) returned ok=false", v.Name)
+				t.Fatalf("openPresenceAgents(%s) returned ok=false", v.Name)
 			}
 			if !AgentsEqual(got, v.ExpectedAgents) {
-				t.Fatalf("OpenAgentsBlob(%s) mismatch:\ngot:  %+v\nwant: %+v", v.Name, got, v.ExpectedAgents)
+				t.Fatalf("openPresenceAgents(%s) mismatch:\ngot:  %+v\nwant: %+v", v.Name, got, v.ExpectedAgents)
 			}
 		})
 	}
 
 	for _, v := range vecs.AgentsEnvelope.Invalid {
 		t.Run("invalid/"+v.Name, func(t *testing.T) {
-			got, ok := OpenAgentsBlob(
-				AgentsBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys},
+			got, ok := openPresenceAgents(
+				PresenceBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys},
 				v.RoomID,
 				hostKey,
 				recipSeed,
 			)
 			if ok || got != nil {
-				t.Fatalf("OpenAgentsBlob(%s) (%s) = (%+v, %v), want (nil, false)", v.Name, v.Reason, got, ok)
+				t.Fatalf("openPresenceAgents(%s) (%s) = (%+v, %v), want (nil, false)", v.Name, v.Reason, got, ok)
 			}
 		})
 	}
@@ -116,29 +116,29 @@ func TestOpenAgentsBlobPreconditionsAndHostKey(t *testing.T) {
 	}
 	hostKey := vecs.Identities.Host.SSHPub
 	base := vecs.AgentsEnvelope.Valid[0]
-	baseBlob := AgentsBlob{CT: base.CT, Sig: base.Sig, Keys: base.Keys}
+	baseBlob := PresenceBlob{CT: base.CT, Sig: base.Sig, Keys: base.Keys}
 
 	t.Run("empty_room", func(t *testing.T) {
-		if got, ok := OpenAgentsBlob(baseBlob, "", hostKey, recipSeed); ok || got != nil {
+		if got, ok := openPresenceAgents(baseBlob, "", hostKey, recipSeed); ok || got != nil {
 			t.Fatalf("want fail closed, got (%+v, %v)", got, ok)
 		}
 	})
 	t.Run("short_seed", func(t *testing.T) {
-		if got, ok := OpenAgentsBlob(baseBlob, base.RoomID, hostKey, recipSeed[:31]); ok || got != nil {
+		if got, ok := openPresenceAgents(baseBlob, base.RoomID, hostKey, recipSeed[:31]); ok || got != nil {
 			t.Fatalf("want fail closed, got (%+v, %v)", got, ok)
 		}
 	})
 	t.Run("empty_ct", func(t *testing.T) {
 		b := baseBlob
 		b.CT = ""
-		if got, ok := OpenAgentsBlob(b, base.RoomID, hostKey, recipSeed); ok || got != nil {
+		if got, ok := openPresenceAgents(b, base.RoomID, hostKey, recipSeed); ok || got != nil {
 			t.Fatalf("want fail closed, got (%+v, %v)", got, ok)
 		}
 	})
 	t.Run("empty_sig", func(t *testing.T) {
 		b := baseBlob
 		b.Sig = ""
-		if got, ok := OpenAgentsBlob(b, base.RoomID, hostKey, recipSeed); ok || got != nil {
+		if got, ok := openPresenceAgents(b, base.RoomID, hostKey, recipSeed); ok || got != nil {
 			t.Fatalf("want fail closed, got (%+v, %v)", got, ok)
 		}
 	})
@@ -148,13 +148,13 @@ func TestOpenAgentsBlobPreconditionsAndHostKey(t *testing.T) {
 			two[k] = v
 			two["SHA256:second"] = v
 		}
-		b := AgentsBlob{CT: base.CT, Sig: base.Sig, Keys: two}
-		if got, ok := OpenAgentsBlob(b, base.RoomID, hostKey, recipSeed); ok || got != nil {
+		b := PresenceBlob{CT: base.CT, Sig: base.Sig, Keys: two}
+		if got, ok := openPresenceAgents(b, base.RoomID, hostKey, recipSeed); ok || got != nil {
 			t.Fatalf("want fail closed, got (%+v, %v)", got, ok)
 		}
 	})
 	t.Run("host_key_with_comment_accepted", func(t *testing.T) {
-		got, ok := OpenAgentsBlob(baseBlob, base.RoomID, "  "+hostKey+" workstation-a@host  ", recipSeed)
+		got, ok := openPresenceAgents(baseBlob, base.RoomID, "  "+hostKey+" workstation-a@host  ", recipSeed)
 		if !ok || !AgentsEqual(got, base.ExpectedAgents) {
 			t.Fatalf("host key with comment failed: (%+v, %v)", got, ok)
 		}
@@ -169,7 +169,7 @@ func TestOpenAgentsBlobPreconditionsAndHostKey(t *testing.T) {
 			"ssh-ed25519 " + base64.StdEncoding.EncodeToString([]byte("short")),
 		}
 		for _, k := range badKeys {
-			if got, ok := OpenAgentsBlob(baseBlob, base.RoomID, k, recipSeed); ok || got != nil {
+			if got, ok := openPresenceAgents(baseBlob, base.RoomID, k, recipSeed); ok || got != nil {
 				t.Fatalf("bad host key %q unexpectedly accepted: (%+v, %v)", k, got, ok)
 			}
 		}
@@ -185,7 +185,7 @@ func TestOpenAgentsBlobPayloadValidation(t *testing.T) {
 
 	openRaw := func(plaintext []byte) ([]Agent, bool) {
 		blob := sealRawAgentsPlaintext(t, hostPriv, recipID.Fingerprint, recipXPub, roomID, plaintext)
-		return OpenAgentsBlob(blob, roomID, hostID.SSHPub, recipSeed)
+		return openPresenceAgents(blob, roomID, hostID.SSHPub, recipSeed)
 	}
 	openEntries := func(entries []map[string]any) ([]Agent, bool) {
 		raw, err := json.Marshal(map[string]any{"agents": entries})
@@ -461,14 +461,15 @@ func TestBehaviorVectorsFixtureProtoConsistency(t *testing.T) {
 			}
 			return uint8(v)
 		}
-		counts := AgentCounts{
-			Working: clamp(tc.Working),
-			Blocked: clamp(tc.Blocked),
-			Error:   clamp(tc.Error),
-			Done:    clamp(tc.Done),
+		counters := PresenceCounters{
+			"working": clamp(tc.Working),
+			"blocked": clamp(tc.Blocked),
+			"error":   clamp(tc.Error),
+			"done":    clamp(tc.Done),
 		}
-		if gotOngoing := counts.Active() > 0; gotOngoing != tc.ExpectedOngoing {
-			t.Errorf("live_summary/%s: Active()>0 = %v, want %v", tc.Name, gotOngoing, tc.ExpectedOngoing)
+		active := int(counters["working"]) + int(counters["blocked"]) + int(counters["error"])
+		if gotOngoing := active > 0; gotOngoing != tc.ExpectedOngoing {
+			t.Errorf("live_summary/%s: active>0 = %v, want %v", tc.Name, gotOngoing, tc.ExpectedOngoing)
 		}
 	}
 
@@ -483,4 +484,13 @@ func TestBehaviorVectorsFixtureProtoConsistency(t *testing.T) {
 	if err != nil || !bytes.Equal(parsed, pub) {
 		t.Fatalf("link.ParseEd25519HostKey round-trip failed: err=%v", err)
 	}
+}
+
+
+func openPresenceAgents(blob PresenceBlob, roomID, hostKey string, recipientSeed []byte) ([]Agent, bool) {
+	plain, ok := OpenPresenceBlob(blob, roomID, hostKey, recipientSeed)
+	if !ok {
+		return nil, false
+	}
+	return ParseAgentsPayload(plain)
 }

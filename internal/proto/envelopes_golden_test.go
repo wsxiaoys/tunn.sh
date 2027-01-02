@@ -29,9 +29,9 @@ var updateEnvelopeVectors = flag.Bool("update", false, "rewrite testdata/envelop
 
 const (
 	envelopeVectorsPath      = "../../testdata/envelopes/vectors.json"
-	alertDomainPrefix        = "tunn-alert-v1:"
-	alertDismissDomainPrefix = "tunn-alert-dismiss-v1:"
-	alertDEKInfo             = "tunn-alert-dek-v1"
+	alertDomainPrefix        = PushDomainPrefix
+	alertDismissDomainPrefix = PushDismissDomainPrefix
+	alertDEKInfo             = PushDEKInfoX25519
 )
 
 type envelopeVectors struct {
@@ -905,12 +905,12 @@ func TestEnvelopeGoldenVectors(t *testing.T) {
 	}
 
 	for _, tc := range built.AlertEnvelope.Valid {
-		if !AlertEnvelopeWithinCap(&AlertEnvelope{ID: tc.ID, CT: tc.CT, Sig: tc.Sig, Keys: tc.Keys}) {
+		if !PushEnvelopeWithinCap(&PushEnvelope{ID: tc.ID, CT: tc.CT, Sig: tc.Sig, Keys: tc.Keys}) {
 			t.Fatalf("alert_envelope.valid[%s]: AlertEnvelopeWithinCap returned false", tc.Name)
 		}
 	}
 	for _, tc := range built.AlertDismiss.Valid {
-		if !AlertDismissWithinCap(&AlertDismiss{ID: tc.ID, Sig: tc.Sig}) {
+		if !PushDismissWithinCap(&PushDismiss{ID: tc.ID, Sig: tc.Sig}) {
 			t.Fatalf("alert_dismiss.valid[%s]: AlertDismissWithinCap returned false", tc.Name)
 		}
 	}

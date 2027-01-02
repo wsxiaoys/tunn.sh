@@ -27,14 +27,14 @@ type fakeLivePushProvider struct {
 	fenceCh chan struct{}
 }
 
-func (f *fakeLivePushProvider) Push(_ context.Context, ep push.Endpoint, _ *proto.AlertEnvelope) error {
+func (f *fakeLivePushProvider) Push(_ context.Context, ep push.Endpoint, _ *proto.PushEnvelope) error {
 	if strings.HasPrefix(ep.Token, "fence-") {
 		f.fenceCh <- struct{}{}
 	}
 	return nil
 }
 
-func (f *fakeLivePushProvider) Dismiss(context.Context, push.Endpoint, *proto.AlertDismiss) error {
+func (f *fakeLivePushProvider) Dismiss(context.Context, push.Endpoint, *proto.PushDismiss) error {
 	return nil
 }
 
@@ -80,7 +80,7 @@ func newPushSSHHarness(t *testing.T, withLive bool) *pushSSHHarness {
 		reg := s.Mesh.Store.(store.PushRegistry)
 		sender := push.NewSender(prov, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
 		s.Mesh.Push = sender
-		s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomAgentCounts, push.LiveOptions{
+		s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomPresenceCounters, push.LiveOptions{
 			Debounce: 20 * time.Millisecond,
 		})
 		liveObs = &observingLiveObserver{LiveCoordinator: s.LivePush}
@@ -106,26 +106,39 @@ func newPushSSHHarness(t *testing.T, withLive bool) *pushSSHHarness {
 	}
 }
 
-// sendAndSyncCounts sends a node's AgentCounts snapshot, waits until Mesh has
+// sendAndSyncCounts sends a node's PresenceCounters snapshot, waits until Mesh has
 // stored it and scheduled the live observer, then synchronously flushes the
 // LiveCoordinator so no debounce timer remains pending.
-func (h *pushSSHHarness) sendAndSyncCounts(sendCounts func(string, *proto.AgentCounts), fp string, counts *proto.AgentCounts) {
+func (h *pushSSHHarness) sendAndSyncCounts(sendCounts func(string, *proto.PresenceCounters), fp string, counts *proto.PresenceCounters) {
 	h.t.Helper()
 	schedBefore := h.liveObs.schedules.Load()
 	sendCounts(fp, counts)
-	want := push.LiveSummary{
-		Working: int(counts.Working),
-		Blocked: int(counts.Blocked),
-		Error:   int(counts.Error),
-		Done:    int(counts.Done),
+	want := map[string]int{}
+	if counts != nil {
+		for k, v := range *counts {
+			want[k] = int(v)
+		}
+	}
+	matches := func(got map[string]int) bool {
+		for k, v := range want {
+			if got[k] != v {
+				return false
+			}
+		}
+		for k, v := range got {
+			if want[k] != v {
+				return false
+			}
+		}
+		return true
 	}
 	deadline := time.NewTimer(2 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
-		got, reported := h.s.Mesh.RoomAgentCounts(h.room.ID)
-		if reported && got == want && h.liveObs.schedules.Load() > schedBefore {
+		got, reported := h.s.Mesh.RoomPresenceCounters(h.room.ID)
+		if reported && matches(got) && h.liveObs.schedules.Load() > schedBefore {
 			break
 		}
 		select {
@@ -173,7 +186,7 @@ func (h *pushSSHHarness) addApp(name string) (gossh.Signer, store.Device, *gossh
 	return signer, dev, dialSSH(h.t, h.addr, signer)
 }
 
-func (h *pushSSHHarness) connectNode(name string) func(fp string, counts *proto.AgentCounts) {
+func (h *pushSSHHarness) connectNode(name string) func(fp string, counts *proto.PresenceCounters) {
 	h.t.Helper()
 	nodeKey := testKey(h.t)
 	if _, err := h.s.Mesh.AddNode(h.room.ID, nodeKey, name); err != nil {
@@ -186,14 +199,15 @@ func (h *pushSSHHarness) connectNode(name string) func(fp string, counts *proto.
 		Streams:  []string{proto.StreamSSH},
 	})
 	var seq uint64
-	return func(fp string, counts *proto.AgentCounts) {
+	return func(fp string, counts *proto.PresenceCounters) {
 		h.t.Helper()
 		seq++
 		if err := ctrl.Send(proto.Msg{
-			Type:   proto.TypeAgents,
+			Type:   proto.TypePresence,
+			Key:    "agents",
 			Seq:    seq,
-			Blob:   &proto.AgentsBlob{CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}},
-			Counts: counts,
+			Blob:   &proto.PresenceBlob{CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}},
+			Counters: counts,
 		}); err != nil {
 			h.t.Fatal(err)
 		}
@@ -570,7 +584,7 @@ func TestPushRegisterTriggersLiveWhenAlreadyEnabled(t *testing.T) {
 	h := newPushSSHHarness(t, true)
 	_, androidMem, androidClient := h.addApp("pixel")
 	sendCounts := h.connectNode("gpu")
-	h.sendAndSyncCounts(sendCounts, androidMem.Fingerprint(), &proto.AgentCounts{Working: 2})
+	h.sendAndSyncCounts(sendCounts, androidMem.Fingerprint(), &proto.PresenceCounters{"working": 2})
 
 	// Step 1: Android enables live BEFORE registering its FCM token -> no push yet.
 	if _, stderr, code := runSSH(t, androidClient, "push live --enabled true --platform android --env prod"); code != 0 || stderr != "" {
@@ -604,7 +618,7 @@ func TestPushLiveClearUpdateTokenAllowsRestart(t *testing.T) {
 	sendCounts := h.connectNode("gpu")
 
 	// 1. Enable iOS live with start-token (no update-token) while an agent is working.
-	sendCounts(iosFP, &proto.AgentCounts{Working: 1})
+	sendCounts(iosFP, &proto.PresenceCounters{"working": 1})
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --platform ios --env prod --start-token deadbeef01 --armed=true"); code != 0 || stderr != "" {
 		t.Fatalf("ios push live enable = code %d, stderr %q", code, stderr)
 	}
@@ -625,13 +639,13 @@ func TestPushLiveClearUpdateTokenAllowsRestart(t *testing.T) {
 	}
 
 	// 2. Idle -> active cycle without uploading LiveUpdateToken must NOT send a duplicate LiveEventStart.
-	h.sendAndSyncCounts(sendCounts, iosFP, &proto.AgentCounts{Done: 1})
-	h.sendAndSyncCounts(sendCounts, iosFP, &proto.AgentCounts{Working: 1})
+	h.sendAndSyncCounts(sendCounts, iosFP, &proto.PresenceCounters{"done": 1})
+	h.sendAndSyncCounts(sendCounts, iosFP, &proto.PresenceCounters{"working": 1})
 	h.assertNoLivePush("unexpected duplicate live push across idle->active cycle")
 
 	// 3. Drop to idle, then run `push live --enabled=true --clear-update-token`.
 	// This must release the Redis start claim and clear local subscriber state.
-	h.sendAndSyncCounts(sendCounts, iosFP, &proto.AgentCounts{Done: 1})
+	h.sendAndSyncCounts(sendCounts, iosFP, &proto.PresenceCounters{"done": 1})
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --clear-update-token"); code != 0 || stderr != "" {
 		t.Fatalf("ios clear-update-token = code %d, stderr %q", code, stderr)
 	}
@@ -642,7 +656,7 @@ func TestPushLiveClearUpdateTokenAllowsRestart(t *testing.T) {
 	h.assertNoLivePush("unexpected live push while idle after --clear-update-token")
 
 	// 4. Next active cycle must now send a fresh LiveEventStart.
-	sendCounts(iosFP, &proto.AgentCounts{Working: 1})
+	sendCounts(iosFP, &proto.PresenceCounters{"working": 1})
 	select {
 	case got := <-h.prov.liveCh:
 		if got.ep.FP != iosFP || got.ep.Token != "deadbeef01" ||

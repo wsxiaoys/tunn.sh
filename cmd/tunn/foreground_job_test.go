@@ -16,7 +16,7 @@ func TestForegroundCommandsBindJobObject(t *testing.T) {
 	t.Run("expose -f", func(t *testing.T) {
 		tmp := t.TempDir()
 		t.Setenv("TUNN_DATA", tmp)
-		t.Setenv("TUNN_STATE", tmp)
+		t.Setenv("TUNN_STATE", shortStateDir(t, tmp))
 		t.Setenv("TUNN_CACHE", tmp)
 
 		deps := withAppDeps(t)
@@ -43,7 +43,7 @@ func TestForegroundCommandsBindJobObject(t *testing.T) {
 	t.Run("connect -f", func(t *testing.T) {
 		tmp := t.TempDir()
 		t.Setenv("TUNN_DATA", tmp)
-		t.Setenv("TUNN_STATE", tmp)
+		t.Setenv("TUNN_STATE", shortStateDir(t, tmp))
 		t.Setenv("TUNN_CACHE", tmp)
 
 		deps := withAppDeps(t)
@@ -67,7 +67,7 @@ func TestForegroundCommandsBindJobObject(t *testing.T) {
 	t.Run("up -f", func(t *testing.T) {
 		tmp := t.TempDir()
 		t.Setenv("TUNN_DATA", tmp)
-		t.Setenv("TUNN_STATE", tmp)
+		t.Setenv("TUNN_STATE", shortStateDir(t, tmp))
 		t.Setenv("TUNN_CACHE", tmp)
 
 		deps := withAppDeps(t)

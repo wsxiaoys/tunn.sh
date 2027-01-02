@@ -47,12 +47,29 @@ const RewriteWildcard = "*"
 // (63 - 1 hyphen - 8 suffix chars = 54).
 const MaxExposeNameLen = naming.MaxDNSLabelLen - 1 - 8
 
+// ExtPrefs stores persistent enablement settings for one node extension.
+type ExtPrefs struct {
+	Enabled bool `json:"enabled,omitempty"`
+}
+
 // NodePrefs stores persistent local node daemon settings.
 type NodePrefs struct {
-	Enabled   bool   `json:"enabled,omitempty"`
-	Shell     string `json:"shell,omitempty"`
-	PeerRelay bool   `json:"peer_relay"`
-	MDNS      bool   `json:"mdns"`
+	Enabled   bool                `json:"enabled,omitempty"`
+	Shell     string              `json:"shell,omitempty"`
+	PeerRelay bool                `json:"peer_relay"`
+	MDNS      bool                `json:"mdns"`
+	Ext       map[string]ExtPrefs `json:"ext,omitempty"`
+}
+
+// Clone returns a deep copy of n so mutating Ext does not alias the source.
+func (n NodePrefs) Clone() NodePrefs {
+	out := n
+	if len(n.Ext) > 0 {
+		out.Ext = maps.Clone(n.Ext)
+	} else {
+		out.Ext = nil
+	}
+	return out
 }
 
 // DevicePrefs stores persistent local device (proxy/PAC) settings.
@@ -376,6 +393,7 @@ func Default() Prefs {
 // alias the source.
 func (p Prefs) Clone() Prefs {
 	p.Web = p.Web.Clone()
+	p.Node = p.Node.Clone()
 	if len(p.Expose) > 0 {
 		p.Expose = append([]ExposeRule(nil), p.Expose...)
 	} else {

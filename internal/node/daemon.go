@@ -22,6 +22,7 @@ import (
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/usersvc"
+	"tunn.sh/pkg/ext"
 	"tunn.sh/internal/winconsole"
 )
 
@@ -983,8 +984,9 @@ type DaemonStatus struct {
 	Since           *time.Time       `json:"since,omitempty"`
 	LastError       string           `json:"last_error,omitempty"`
 	RetryIn         string           `json:"retry_in,omitempty"`
-	InboundSessions []InboundSession `json:"inbound_sessions,omitempty"`
-	Stats           *SysStats        `json:"stats,omitempty"`
+	InboundSessions []InboundSession           `json:"inbound_sessions,omitempty"`
+	Stats           *SysStats                  `json:"stats,omitempty"`
+	Extensions      map[string]ext.StatusEntry `json:"extensions,omitempty"`
 }
 
 // Status inspects the local node installation: whether the daemon is running

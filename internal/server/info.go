@@ -246,14 +246,14 @@ type infoNode struct {
 	// ExpiresAt is the UTC timestamp when a time-bounded node (such as an
 	// external OIDC CI node) automatically expires. Omitted for persistent nodes.
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	// Blob is the online node's sealed agent snapshot, trimmed to the caller's
-	// single key entry. Omitted when the node is offline, has no blob, or has
-	// no entry for this caller.
-	Blob *proto.AgentsBlob `json:"blob,omitempty"`
+	// Presence is the online node's topic-keyed sealed presence map, trimmed
+	// to the caller's single key entry per topic. Omitted when the node is
+	// offline, has no presence topics, or has no entry for this caller.
+	Presence map[string]*proto.PresenceBlob `json:"presence,omitempty"`
 }
 
-// onlineAgents batch-reads the sealed agent blobs for the online nodes once.
-func (s *Server) onlineAgents(online []mesh.NodeInfo) map[string]*proto.AgentsBlob {
+// onlinePresence batch-reads the topic-keyed sealed presence blobs for online nodes once.
+func (s *Server) onlinePresence(online []mesh.NodeInfo) map[string]map[string]*proto.PresenceBlob {
 	if s.Mesh == nil || len(online) == 0 {
 		return nil
 	}
@@ -261,7 +261,7 @@ func (s *Server) onlineAgents(online []mesh.NodeInfo) map[string]*proto.AgentsBl
 	for i, n := range online {
 		keys[i] = n.Key
 	}
-	return s.Mesh.Agents(keys)
+	return s.Mesh.Presence(keys)
 }
 
 // offlineNotes batch-reads cached last-known descriptions for nodes that are
@@ -296,24 +296,34 @@ func (s *Server) marshalInfoJSON(room store.Room, me store.LookupResult, online 
 		on[n.Key] = n
 	}
 	nodes := infoNodes(room, me)
-	return marshalInfoJSONWithState(room, me, online, s.onlineAgents(online), s.offlineNotes(nodes, on), s.nodeWakeable)
+	return marshalInfoJSONWithState(room, me, online, s.onlinePresence(online), s.offlineNotes(nodes, on), s.nodeWakeable)
 }
 
-// trimBlobForCaller returns a copy of b containing only the caller's single
-// key entry, or nil when b is nil or has no entry for fp.
-func trimBlobForCaller(b *proto.AgentsBlob, fp string) *proto.AgentsBlob {
-	if b == nil || fp == "" {
+// trimPresenceForCaller returns a topic map containing copies of each blob
+// trimmed to the caller's single key entry, or nil when empty.
+func trimPresenceForCaller(byTopic map[string]*proto.PresenceBlob, fp string) map[string]*proto.PresenceBlob {
+	if len(byTopic) == 0 || fp == "" {
 		return nil
 	}
-	entry, ok := b.Keys[fp]
-	if !ok {
-		return nil
+	var out map[string]*proto.PresenceBlob
+	for topic, b := range byTopic {
+		if b == nil {
+			continue
+		}
+		entry, ok := b.Keys[fp]
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]*proto.PresenceBlob, len(byTopic))
+		}
+		out[topic] = &proto.PresenceBlob{
+			CT:   b.CT,
+			Sig:  b.Sig,
+			Keys: map[string]string{fp: entry},
+		}
 	}
-	return &proto.AgentsBlob{
-		CT:   b.CT,
-		Sig:  b.Sig,
-		Keys: map[string]string{fp: entry},
-	}
+	return out
 }
 
 // infoNodes returns the nodes to show in `info` (text, --json and --watch) for
@@ -327,7 +337,7 @@ func infoNodes(room store.Room, me store.LookupResult) []store.Node {
 	return mesh.Reachable(room, me)
 }
 
-func marshalInfoJSONWithState(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, lastNotes map[string]string, wakeable func(store.Node) bool) ([]byte, error) {
+func marshalInfoJSONWithState(room store.Room, me store.LookupResult, online []mesh.NodeInfo, presence map[string]map[string]*proto.PresenceBlob, lastNotes map[string]string, wakeable func(store.Node) bool) ([]byte, error) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
@@ -376,8 +386,8 @@ func marshalInfoJSONWithState(room store.Room, me store.LookupResult, online []m
 				since := node.Since
 				n.Since = &since
 			}
-			if b := trimBlobForCaller(blobs[m.Key], callerFP); b != nil {
-				n.Blob = b
+			if p := trimPresenceForCaller(presence[m.Key], callerFP); len(p) > 0 {
+				n.Presence = p
 			}
 		} else {
 			n.Note = proto.NormalizeNote(lastNotes[m.Key])

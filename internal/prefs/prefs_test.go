@@ -1047,3 +1047,34 @@ func TestLegacyDaemonManagedIgnoredAndHasActiveSubsystems(t *testing.T) {
 		t.Error("non-empty Expose: HasActiveSubsystems() = false, want true")
 	}
 }
+
+func TestNodePrefsExtCloneAndHasActiveSubsystems(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	orig := Default()
+	orig.Node.Ext = map[string]ExtPrefs{
+		"app": {Enabled: true},
+	}
+	if orig.HasActiveSubsystems() {
+		t.Fatal("HasActiveSubsystems() = true when only Node.Ext is enabled, want false")
+	}
+	cp := orig.Clone()
+	cp.Node.Ext["app"] = ExtPrefs{Enabled: false}
+	cp.Node.Ext["chat"] = ExtPrefs{Enabled: true}
+	if !orig.Node.Ext["app"].Enabled || len(orig.Node.Ext) != 1 {
+		t.Fatalf("mutating Clone() mutated original Node.Ext: %+v", orig.Node.Ext)
+	}
+	if err := Save(dir, orig); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !loaded.Node.Ext["app"].Enabled || len(loaded.Node.Ext) != 1 {
+		t.Fatalf("loaded Node.Ext = %+v, want {app:{Enabled:true}}", loaded.Node.Ext)
+	}
+	if loaded.HasActiveSubsystems() {
+		t.Fatal("loaded HasActiveSubsystems() = true when only Node.Ext is enabled, want false")
+	}
+}

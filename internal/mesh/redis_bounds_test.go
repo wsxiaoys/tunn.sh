@@ -127,14 +127,14 @@ func newFakeLivePushProvider() *fakeLivePushProvider {
 	}
 }
 
-func (f *fakeLivePushProvider) Push(_ context.Context, ep push.Endpoint, _ *proto.AlertEnvelope) error {
+func (f *fakeLivePushProvider) Push(_ context.Context, ep push.Endpoint, _ *proto.PushEnvelope) error {
 	if strings.HasPrefix(ep.Token, "fence-") {
 		f.fenceCh <- struct{}{}
 	}
 	return nil
 }
 
-func (f *fakeLivePushProvider) Dismiss(context.Context, push.Endpoint, *proto.AlertDismiss) error {
+func (f *fakeLivePushProvider) Dismiss(context.Context, push.Endpoint, *proto.PushDismiss) error {
 	return nil
 }
 
@@ -209,7 +209,7 @@ func TestRedisReconcileRoomDropsLiveOnPeerCloseRoom(t *testing.T) {
 		t.Cleanup(sender.Close)
 
 		const linger = 120 * time.Millisecond
-		coord := push.NewLiveCoordinator(edgeB.Store, sender, edgeB.RoomAgentCounts, push.LiveOptions{
+		coord := push.NewLiveCoordinator(edgeB.Store, sender, edgeB.RoomPresenceCounters, push.LiveOptions{
 			Debounce:  15 * time.Millisecond,
 			EndLinger: linger,
 		})
@@ -218,10 +218,11 @@ func TestRedisReconcileRoomDropsLiveOnPeerCloseRoom(t *testing.T) {
 		fnB := connectLeased(t, edgeB, nodeKey)
 		// 1. Report active agents -> LiveEventUpdate (active).
 		if err := fnB.ctrl.Send(proto.Msg{
-			Type:   proto.TypeAgents,
+			Type:   proto.TypePresence,
+			Key:    "agents",
 			Seq:    1,
 			Blob:   testBlob("ct-1", "sig-1"),
-			Counts: &proto.AgentCounts{Working: 1},
+			Counters: &proto.PresenceCounters{"working": 1},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -236,10 +237,11 @@ func TestRedisReconcileRoomDropsLiveOnPeerCloseRoom(t *testing.T) {
 
 		// 2. Report idle agents -> LiveEventUpdate (all done) + arms linger timer.
 		if err := fnB.ctrl.Send(proto.Msg{
-			Type:   proto.TypeAgents,
+			Type:   proto.TypePresence,
+			Key:    "agents",
 			Seq:    2,
 			Blob:   testBlob("ct-2", "sig-2"),
-			Counts: &proto.AgentCounts{Done: 1},
+			Counters: &proto.PresenceCounters{"done": 1},
 		}); err != nil {
 			t.Fatal(err)
 		}

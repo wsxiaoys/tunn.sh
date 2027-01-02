@@ -1,6 +1,6 @@
 // Package push sends end-to-end encrypted agent alerts to paired mobile apps
 // over APNs HTTP/2 (iOS) and FCM HTTP v1 (Android). The edge holds no key that
-// opens an AlertEnvelope: it relays only the opaque ciphertext, signature, and
+// opens a PushEnvelope: it relays only the opaque ciphertext, signature, and
 // the single recipient's wrapped DEK.
 package push
 
@@ -120,8 +120,8 @@ type Endpoint struct {
 // host-signed alert dismissal, or desensitized live summary to a single push
 // endpoint.
 type Provider interface {
-	Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error
-	Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error
+	Push(ctx context.Context, ep Endpoint, env *proto.PushEnvelope) error
+	Dismiss(ctx context.Context, ep Endpoint, d *proto.PushDismiss) error
 	PushLive(ctx context.Context, ep Endpoint, summary LiveSummary) error
 }
 
@@ -322,7 +322,7 @@ type apnsLiveContent struct {
 	Done    int `json:"done"`
 }
 
-func validateAlertPush(ep Endpoint, env *proto.AlertEnvelope) (string, error) {
+func validatePushEnvelope(ep Endpoint, env *proto.PushEnvelope) (string, error) {
 	if env == nil {
 		return "", errors.New("push: nil alert envelope")
 	}
@@ -339,8 +339,8 @@ func validateAlertPush(ep Endpoint, env *proto.AlertEnvelope) (string, error) {
 	return wrappedKey, nil
 }
 
-func validateDismissPush(ep Endpoint, d *proto.AlertDismiss) error {
-	if !proto.AlertDismissWithinCap(d) {
+func validateDismissPush(ep Endpoint, d *proto.PushDismiss) error {
+	if !proto.PushDismissWithinCap(d) {
 		return errors.New("push: invalid alert dismiss")
 	}
 	if ep.FP == "" || ep.Token == "" {
@@ -365,8 +365,8 @@ func validateLivePush(ep Endpoint, summary LiveSummary, now func() time.Time) (t
 
 // Push sends one sealed alert envelope to ep via APNs. The caller must have
 // already trimmed env.Keys to contain only ep.FP.
-func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error {
-	wrappedKey, err := validateAlertPush(ep, env)
+func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.PushEnvelope) error {
+	wrappedKey, err := validatePushEnvelope(ep, env)
 	if err != nil {
 		return err
 	}
@@ -399,7 +399,7 @@ func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) 
 
 // Dismiss sends a silent background APNs push instructing the paired app to
 // withdraw any delivered notification matching d.ID.
-func (a *APNs) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error {
+func (a *APNs) Dismiss(ctx context.Context, ep Endpoint, d *proto.PushDismiss) error {
 	if err := validateDismissPush(ep, d); err != nil {
 		return err
 	}

@@ -9,19 +9,18 @@ import (
 	"time"
 
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/push"
 	"tunn.sh/internal/store"
 )
 
-func blobsEqual(a, b *proto.AgentsBlob) bool {
+func blobsEqual(a, b *proto.PresenceBlob) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	return a.CT == b.CT && a.Sig == b.Sig && maps.Equal(a.Keys, b.Keys)
 }
 
-func testBlob(ct, sig string) *proto.AgentsBlob {
-	return &proto.AgentsBlob{
+func testBlob(ct, sig string) *proto.PresenceBlob {
+	return &proto.PresenceBlob{
 		CT:   ct,
 		Sig:  sig,
 		Keys: map[string]string{"SHA256:caller1": "sealed-dek-1"},
@@ -38,7 +37,7 @@ func TestLocalDirectoryAgentsParity(t *testing.T) {
 	// Watch() wakes on a TypeAgents update.
 	w := m.Watch()
 	want := testBlob("ct-1", "sig-1")
-	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 2, Blob: want}); err != nil {
+	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypePresence, Key: "agents", Seq: 2, Blob: want}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -46,27 +45,27 @@ func TestLocalDirectoryAgentsParity(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Mesh.Watch() did not wake on TypeAgents")
 	}
-	got := m.Agents([]string{nodeKey})
-	if !blobsEqual(got[nodeKey], want) {
-		t.Fatalf("Agents = %+v, want %+v", got[nodeKey], want)
+	got := m.Presence([]string{nodeKey})
+	if !blobsEqual(got[nodeKey]["agents"], want) {
+		t.Fatalf("Agents = %+v, want %+v", got[nodeKey]["agents"], want)
 	}
 
 	// Stale seq (<= 2) must be rejected.
-	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 1, Blob: testBlob("stale", "sig")}); err != nil {
+	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypePresence, Key: "agents", Seq: 1, Blob: testBlob("stale", "sig")}); err != nil {
 		t.Fatal(err)
 	}
 	// Nil blob and oversized blob (> MaxAgentsBlobBytes) must be dropped.
-	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 3, Blob: nil}); err != nil {
+	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypePresence, Key: "agents", Seq: 3, Blob: nil}); err != nil {
 		t.Fatal(err)
 	}
-	oversized := testBlob(strings.Repeat("A", proto.MaxAgentsBlobBytes+1), "sig")
-	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 3, Blob: oversized}); err != nil {
+	oversized := testBlob(strings.Repeat("A", proto.MaxPresenceBlobBytes+1), "sig")
+	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypePresence, Key: "agents", Seq: 3, Blob: oversized}); err != nil {
 		t.Fatal(err)
 	}
 	// Valid seq=4 replaces blob.
 	w = m.Watch()
 	want2 := testBlob("ct-2", "sig-2")
-	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 4, Blob: want2}); err != nil {
+	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypePresence, Key: "agents", Seq: 4, Blob: want2}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -74,22 +73,22 @@ func TestLocalDirectoryAgentsParity(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Mesh.Watch() did not wake on seq=4")
 	}
-	if got := m.Agents([]string{nodeKey})[nodeKey]; !blobsEqual(got, want2) {
+	if got := m.Presence([]string{nodeKey})[nodeKey]["agents"]; !blobsEqual(got, want2) {
 		t.Fatalf("Agents after seq=4 = %+v, want %+v", got, want2)
 	}
 
 	// Clean disconnect clears agents.
 	fn.sess.Close()
 	waitFor(t, "offline", func() bool { return len(m.Online(f.room)) == 0 })
-	if got := m.Agents([]string{nodeKey}); got[nodeKey] != nil {
+	if got := m.Presence([]string{nodeKey}); got[nodeKey]["agents"] != nil {
 		t.Fatalf("Agents after disconnect = %+v, want empty", got)
 	}
 }
 
 func TestRedisAgentsCASTTLRefreshCleanupAndWake(t *testing.T) {
-	origDebounce := agentsWakeDebounce
-	agentsWakeDebounce = 30 * time.Millisecond
-	t.Cleanup(func() { agentsWakeDebounce = origDebounce })
+	origDebounce := presenceWakeDebounce
+	presenceWakeDebounce = 30 * time.Millisecond
+	t.Cleanup(func() { presenceWakeDebounce = origDebounce })
 
 	f := newRedisFleet(t)
 	edgeA := f.edge(t, "edge-a")
@@ -102,7 +101,7 @@ func TestRedisAgentsCASTTLRefreshCleanupAndWake(t *testing.T) {
 
 	wB := edgeB.Watch()
 	blob1 := testBlob("ct-redis-1", "sig-redis-1")
-	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 2, Blob: blob1}); err != nil {
+	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypePresence, Key: "agents", Seq: 2, Blob: blob1}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -113,23 +112,24 @@ func TestRedisAgentsCASTTLRefreshCleanupAndWake(t *testing.T) {
 		t.Fatal("edgeB Mesh.Watch() did not wake on agents event")
 	}
 
-	gotB := edgeB.Agents([]string{nodeKey})
-	if !blobsEqual(gotB[nodeKey], blob1) {
-		t.Fatalf("edgeB.Agents = %+v, want %+v", gotB[nodeKey], blob1)
+	gotB := edgeB.Presence([]string{nodeKey})
+	if !blobsEqual(gotB[nodeKey]["agents"], blob1) {
+		t.Fatalf("edgeB.Agents = %+v, want %+v", gotB[nodeKey]["agents"], blob1)
 	}
 
-	// Verify Redis key shape and TTL (EX 30).
-	rkey := redisNodeAgentsKey(nodeKey)
-	raw, err := f.mr.Get(rkey)
-	if err != nil {
-		t.Fatalf("redis key %s missing: %v", rkey, err)
+	// Verify Redis hash shape and TTL (EX 30).
+	rkey := redisNodePresenceKey(nodeKey)
+	raw := f.mr.HGet(rkey, "slot:agents")
+	if raw == "" {
+		t.Fatalf("redis hash %s slot:agents missing", rkey)
 	}
-	var rec nodeAgentsRecord
-	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
-		t.Fatalf("bad record JSON: %v", err)
+	epochVal := f.mr.HGet(rkey, "_epoch")
+	var slot nodePresenceSlot
+	if err := json.Unmarshal([]byte(raw), &slot); err != nil {
+		t.Fatalf("bad slot JSON: %v", err)
 	}
-	if rec.Seq != 2 || rec.Epoch == "" || rec.UpdatedAt == "" || !blobsEqual(rec.Blob, blob1) {
-		t.Fatalf("redis record = %+v", rec)
+	if slot.Seq != 2 || epochVal == "" || slot.UpdatedAt == "" || !blobsEqual(slot.Blob, blob1) {
+		t.Fatalf("redis slot = %+v epoch=%q", slot, epochVal)
 	}
 	if ttl := f.mr.TTL(rkey); ttl <= 0 || ttl > leaseTTL {
 		t.Fatalf("TTL = %v, want (0, %v]", ttl, leaseTTL)
@@ -138,19 +138,19 @@ func TestRedisAgentsCASTTLRefreshCleanupAndWake(t *testing.T) {
 	// CAS rejects stale seq <= 2 on same epoch, and size cap rejects oversized blobs.
 	dirA := edgeA.nodes.(*redisDirectory)
 	heldNode := edgeA.node(f.room, nodeKey)
-	if dirA.setAgents(heldNode, 2, testBlob("stale2", "sig"), nil) {
+	if dirA.setPresence(heldNode, "agents", 2, testBlob("stale2", "sig"), nil) {
 		t.Fatal("setAgents(seq=2) committed, want CAS reject")
 	}
-	if dirA.setAgents(heldNode, 1, testBlob("stale1", "sig"), nil) {
+	if dirA.setPresence(heldNode, "agents", 1, testBlob("stale1", "sig"), nil) {
 		t.Fatal("setAgents(seq=1) committed, want CAS reject")
 	}
-	if dirA.setAgents(heldNode, 3, testBlob(strings.Repeat("X", proto.MaxAgentsBlobBytes+1), "sig"), nil) {
+	if dirA.setPresence(heldNode, "agents", 3, testBlob(strings.Repeat("X", proto.MaxPresenceBlobBytes+1), "sig"), nil) {
 		t.Fatal("setAgents(oversized) committed, want size cap reject")
 	}
-	if dirA.setAgents(heldNode, 3, nil, nil) {
+	if dirA.setPresence(heldNode, "agents", 3, nil, nil) {
 		t.Fatal("setAgents(nil) committed, want reject")
 	}
-	if dirA.setAgents(heldNode, 3, testBlob("bad-counts", "sig"), &proto.AgentCounts{Working: proto.MaxAgentsPerNode + 1}) {
+	if dirA.setPresence(heldNode, "agents", 3, testBlob("bad-counts", "sig"), &proto.PresenceCounters{"working": proto.MaxPresenceCounterSum + 1}) {
 		t.Fatal("setAgents(invalid counts) committed, want reject")
 	}
 
@@ -165,7 +165,7 @@ func TestRedisAgentsCASTTLRefreshCleanupAndWake(t *testing.T) {
 	if ttl := f.mr.TTL(rkey); ttl <= 20*time.Second {
 		t.Fatalf("TTL after refresh = %v, want > 20s", ttl)
 	}
-	rawAfterRefresh, _ := f.mr.Get(rkey)
+	rawAfterRefresh := f.mr.HGet(rkey, "slot:agents")
 	if rawAfterRefresh != raw {
 		t.Fatalf("refresh rewrote agents value: %s != %s", rawAfterRefresh, raw)
 	}
@@ -177,7 +177,7 @@ func TestRedisAgentsCASTTLRefreshCleanupAndWake(t *testing.T) {
 	// Reconnect + crash expiry: key expires within 30s without refresh.
 	fn2 := connectLeased(t, edgeA, nodeKey)
 	defer fn2.sess.Close()
-	if err := fn2.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 1, Blob: blob1}); err != nil {
+	if err := fn2.ctrl.Send(proto.Msg{Type: proto.TypePresence, Key: "agents", Seq: 1, Blob: blob1}); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "agents key recreated", func() bool { return f.mr.Exists(rkey) })
@@ -194,7 +194,7 @@ func TestRedisAgentsRefreshEpochGuardedAndPutClearsOlder(t *testing.T) {
 	edgeB := f.edge(t, "edge-b")
 
 	nodeKey := f.addNode(t, edgeA, "gpu")
-	rkey := redisNodeAgentsKey(nodeKey)
+	rkey := redisNodePresenceKey(nodeKey)
 	blob := testBlob("ct-epoch", "sig-epoch")
 
 	// Sequence (a): Edge A holds E1 and writes agents; Edge B takes over with E2
@@ -202,13 +202,15 @@ func TestRedisAgentsRefreshEpochGuardedAndPutClearsOlder(t *testing.T) {
 	// in Redis, neither Edge A's refresh (lost lease) nor Edge B's 10s refresh
 	// (newer epoch E2) may extend E1's TTL; it must expire by t=40s.
 	fnA := connectLeased(t, edgeA, nodeKey)
-	if err := fnA.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 1, Blob: blob}); err != nil {
+	if err := fnA.ctrl.Send(proto.Msg{Type: proto.TypePresence, Key: "agents", Seq: 1, Blob: blob}); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "E1 agents key written", func() bool { return f.mr.Exists(rkey) })
-	rawE1, err := f.mr.Get(rkey)
-	if err != nil {
-		t.Fatal(err)
+	epochE1 := f.mr.HGet(rkey, "_epoch")
+	seqE1 := f.mr.HGet(rkey, "seq:agents")
+	slotE1 := f.mr.HGet(rkey, "slot:agents")
+	if epochE1 == "" || slotE1 == "" {
+		t.Fatal("missing E1 presence hash fields")
 	}
 
 	dirA := edgeA.nodes.(*redisDirectory)
@@ -224,9 +226,7 @@ func TestRedisAgentsRefreshEpochGuardedAndPutClearsOlder(t *testing.T) {
 	// Re-inject E1 agents key with 30s TTL (simulating a pre-fix edge or raced
 	// stale snapshot) so we specifically verify refresh() does not extend an
 	// older epoch's snapshot even when put() didn't delete it.
-	if err := f.mr.Set(rkey, rawE1); err != nil {
-		t.Fatal(err)
-	}
+	f.mr.HSet(rkey, "_epoch", epochE1, "seq:agents", seqE1, "slot:agents", slotE1)
 	f.mr.SetTTL(rkey, leaseTTL)
 
 	for step := 1; step <= 4; step++ {
@@ -245,14 +245,14 @@ func TestRedisAgentsRefreshEpochGuardedAndPutClearsOlder(t *testing.T) {
 	// TypeAgents. put() must clear the older-epoch agents key, and refreshes out
 	// to t=40s must not keep it alive.
 	nodeKey2 := f.addNode(t, edgeA, "gpu2")
-	rkey2 := redisNodeAgentsKey(nodeKey2)
+	rkey2 := redisNodePresenceKey(nodeKey2)
 
 	fn1 := connectLeased(t, edgeA, nodeKey2)
 	l1, ok := leaseOf(t, edgeA, nodeKey2)
 	if !ok {
 		t.Fatal("missing initial lease for nodeKey2")
 	}
-	if err := fn1.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 1, Blob: blob}); err != nil {
+	if err := fn1.ctrl.Send(proto.Msg{Type: proto.TypePresence, Key: "agents", Seq: 1, Blob: blob}); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "same-edge E1 agents key written", func() bool { return f.mr.Exists(rkey2) })
@@ -280,14 +280,14 @@ func TestRedisAgentsRefreshEpochGuardedAndPutClearsOlder(t *testing.T) {
 }
 
 func TestRedisAgentsNoResurrectionAfterRemove(t *testing.T) {
-	origDebounce := agentsWakeDebounce
-	agentsWakeDebounce = 500 * time.Millisecond
-	t.Cleanup(func() { agentsWakeDebounce = origDebounce })
+	origDebounce := presenceWakeDebounce
+	presenceWakeDebounce = 500 * time.Millisecond
+	t.Cleanup(func() { presenceWakeDebounce = origDebounce })
 
 	f := newRedisFleet(t)
 	edgeA := f.edge(t, "edge-a")
 	nodeKey := f.addNode(t, edgeA, "gpu")
-	rkey := redisNodeAgentsKey(nodeKey)
+	rkey := redisNodePresenceKey(nodeKey)
 	blob := testBlob("ct-resurrect", "sig-resurrect")
 
 	fn := connectLeased(t, edgeA, nodeKey)
@@ -301,7 +301,7 @@ func TestRedisAgentsNoResurrectionAfterRemove(t *testing.T) {
 	// Simulate remove() having deleted tunn:node:<key> while an in-flight
 	// setAgents already passed the in-memory d.held check.
 	f.mr.Del(redisNodeKey(nodeKey))
-	if dirA.setAgents(heldNode, 5, blob, nil) {
+	if dirA.setPresence(heldNode, "agents", 5, blob, nil) {
 		t.Fatal("setAgents committed after node lease was deleted (resurrected agents key)")
 	}
 	if f.mr.Exists(rkey) {
@@ -313,22 +313,22 @@ func TestRedisAgentsNoResurrectionAfterRemove(t *testing.T) {
 	if err := f.mr.Set(redisNodeKey(nodeKey), string(newerLease)); err != nil {
 		t.Fatal(err)
 	}
-	if dirA.setAgents(heldNode, 6, blob, nil) {
+	if dirA.setPresence(heldNode, "agents", 6, blob, nil) {
 		t.Fatal("setAgents committed against a strictly newer lease epoch")
 	}
 	if f.mr.Exists(rkey) {
 		t.Fatal("agents key was written for a superseded epoch")
 	}
 
-	// After remove(heldNode), scheduleAgentsWake must not leak a timer for the
+	// After remove(heldNode), schedulePresenceWake must not leak a timer for the
 	// already-removed node.
 	dirA.remove(heldNode)
-	dirA.scheduleAgentsWake(heldNode)
+	dirA.schedulePresenceWake(heldNode)
 	dirA.mu.Lock()
-	_, leaked := dirA.agentsWakeTimers[nodeKey]
+	_, leaked := dirA.presenceWakeTimers[nodeKey]
 	dirA.mu.Unlock()
 	if leaked {
-		t.Fatal("scheduleAgentsWake installed a timer for an already-removed node")
+		t.Fatal("schedulePresenceWake installed a timer for an already-removed node")
 	}
 }
 
@@ -460,7 +460,7 @@ func (s *spyLiveObserver) ClearSubscriber(roomID, fp string) {
 func (s *spyLiveObserver) DropRoom(string) {}
 func (s *spyLiveObserver) Close()          {}
 
-func TestRoomAgentCountsAggregationReportedAndScheduleOnDisconnect(t *testing.T) {
+func TestRoomPresenceCountersAggregationReportedAndScheduleOnDisconnect(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
@@ -473,9 +473,9 @@ func TestRoomAgentCountsAggregationReportedAndScheduleOnDisconnect(t *testing.T)
 	fn2 := connectNode(t, m, node2Key)
 	waitFor(t, "both nodes online", func() bool { return len(m.Online(f.room)) == 2 })
 
-	// Before any node sends non-nil Counts, reported is false.
-	if got, rep := m.RoomAgentCounts(f.room); rep || got != (push.LiveSummary{}) {
-		t.Fatalf("initial RoomAgentCounts = (%+v, %v), want (zero, false)", got, rep)
+	// Before any node sends non-nil Counters, reported is false.
+	if got, rep := m.RoomPresenceCounters(f.room); rep || len(got) != 0 {
+		t.Fatalf("initial RoomPresenceCounters = (%+v, %v), want (nil, false)", got, rep)
 	}
 
 	waitSchedule := func(desc string) {
@@ -492,52 +492,55 @@ func TestRoomAgentCountsAggregationReportedAndScheduleOnDisconnect(t *testing.T)
 
 	// Both nodes report Counts -> Mesh aggregates across nodes, marks reported=true, and calls Schedule.
 	if err := fn1.ctrl.Send(proto.Msg{
-		Type:   proto.TypeAgents,
+		Type:   proto.TypePresence,
+		Key:    "agents",
 		Seq:    1,
 		Blob:   testBlob("ct1", "sig1"),
-		Counts: &proto.AgentCounts{Working: 1, Blocked: 2, Error: 1},
+		Counters: &proto.PresenceCounters{"working": 1, "blocked": 2, "error": 1},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	waitSchedule("node1 TypeAgents")
 	if err := fn2.ctrl.Send(proto.Msg{
-		Type:   proto.TypeAgents,
+		Type:   proto.TypePresence,
+		Key:    "agents",
 		Seq:    1,
 		Blob:   testBlob("ct2", "sig2"),
-		Counts: &proto.AgentCounts{Working: 3, Done: 1},
+		Counters: &proto.PresenceCounters{"working": 3, "done": 1},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	waitSchedule("node2 TypeAgents")
 
-	wantBoth := push.LiveSummary{Working: 4, Blocked: 2, Error: 1, Done: 1}
+	wantBoth := map[string]int{"working": 4, "blocked": 2, "error": 1, "done": 1}
 	waitFor(t, "multi-node counts aggregated", func() bool {
-		got, rep := m.RoomAgentCounts(f.room)
-		return rep && got == wantBoth
+		got, rep := m.RoomPresenceCounters(f.room)
+		return rep && maps.Equal(got, wantBoth)
 	})
 
 	// Explicit 0-active Counts on node1 drops node1's active counts while keeping reported=true.
 	if err := fn1.ctrl.Send(proto.Msg{
-		Type:   proto.TypeAgents,
+		Type:   proto.TypePresence,
+		Key:    "agents",
 		Seq:    2,
 		Blob:   testBlob("ct1b", "sig1b"),
-		Counts: &proto.AgentCounts{},
+		Counters: &proto.PresenceCounters{},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	waitSchedule("node1 idle TypeAgents")
-	wantNode2Only := push.LiveSummary{Working: 3, Done: 1}
+	wantNode2Only := map[string]int{"working": 3, "done": 1}
 	waitFor(t, "node1 zeroed", func() bool {
-		got, rep := m.RoomAgentCounts(f.room)
-		return rep && got == wantNode2Only
+		got, rep := m.RoomPresenceCounters(f.room)
+		return rep && maps.Equal(got, wantNode2Only)
 	})
 
 	// Disconnecting node2 drops its counts and triggers Schedule while node1 keeps reported=true.
 	fn2.sess.Close()
 	waitSchedule("node2 disconnect")
 	waitFor(t, "node2 removed from counts", func() bool {
-		got, rep := m.RoomAgentCounts(f.room)
-		return rep && got == (push.LiveSummary{})
+		got, rep := m.RoomPresenceCounters(f.room)
+		return rep && len(got) == 0
 	})
 }
 
@@ -645,7 +648,7 @@ func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
 	}
 }
 
-func TestRoomAgentCountsNoUint8Wraparound(t *testing.T) {
+func TestRoomPresenceCountersNoUint8Wraparound(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
@@ -658,19 +661,20 @@ func TestRoomAgentCountsNoUint8Wraparound(t *testing.T) {
 			t.Fatal(err)
 		}
 		fn := connectNode(t, m, k)
-		counts := proto.AgentCounts{Working: perNodeWorking}
+		counters := proto.PresenceCounters{"working": perNodeWorking}
 		if err := fn.ctrl.Send(proto.Msg{
-			Type:   proto.TypeAgents,
+			Type:   proto.TypePresence,
+			Key:    "agents",
 			Seq:    1,
 			Blob:   testBlob(fmt.Sprintf("ct-%d", i), fmt.Sprintf("sig-%d", i)),
-			Counts: &counts,
+			Counters: &counters,
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	waitFor(t, fmt.Sprintf("RoomAgentCounts Working=%d", numNodes*perNodeWorking), func() bool {
-		got, reported := m.RoomAgentCounts(f.room)
-		return reported && got.Working == numNodes*perNodeWorking
+	waitFor(t, fmt.Sprintf("RoomPresenceCounters Working=%d", numNodes*perNodeWorking), func() bool {
+		got, reported := m.RoomPresenceCounters(f.room)
+		return reported && got["working"] == numNodes*perNodeWorking
 	})
 }

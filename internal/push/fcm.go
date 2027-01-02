@@ -251,8 +251,8 @@ type fcmErrorResp struct {
 
 // Push sends one sealed data-only alert envelope to ep via FCM HTTP v1.
 // The caller must have already trimmed env.Keys to contain only ep.FP.
-func (f *FCM) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error {
-	wrappedKey, err := validateAlertPush(ep, env)
+func (f *FCM) Push(ctx context.Context, ep Endpoint, env *proto.PushEnvelope) error {
+	wrappedKey, err := validatePushEnvelope(ep, env)
 	if err != nil {
 		return err
 	}
@@ -282,7 +282,7 @@ func (f *FCM) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) e
 
 // Dismiss sends a data-only FCM HTTP v1 message instructing the paired Android
 // app to withdraw any delivered notification matching d.ID.
-func (f *FCM) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error {
+func (f *FCM) Dismiss(ctx context.Context, ep Endpoint, d *proto.PushDismiss) error {
 	if err := validateDismissPush(ep, d); err != nil {
 		return err
 	}

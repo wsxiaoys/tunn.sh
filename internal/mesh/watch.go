@@ -114,9 +114,9 @@ func (m *Mesh) WatchNode(nodeKey string) *Watcher {
 // wakes matching room and node watchers.
 func (m *Mesh) nodeChanged(roomID, nodeKey string) { m.events.nodeChanged(roomID, nodeKey) }
 
-// agentsChanged records an agent snapshot change in roomID and wakes room
-// watchers subscribed to WatchAgents.
-func (m *Mesh) agentsChanged(roomID string) { m.events.agentsChanged(roomID) }
+// presenceChanged records an agent snapshot change in roomID and wakes room
+// watchers subscribed to WatchPresence.
+func (m *Mesh) presenceChanged(roomID string) { m.events.presenceChanged(roomID) }
 
 // changed records a change to roomID in the store, wakes watchers, and
 // runs the OnRoomChanged hook.

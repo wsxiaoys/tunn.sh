@@ -28,6 +28,7 @@ import (
 	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/listener"
+	"tunn.sh/pkg/ext"
 )
 
 // PersistMode selects how InstallDaemon registers the node on Windows.
@@ -109,6 +110,14 @@ type Config struct {
 	// and stats) without re-reading daemon.json and shares live PTY session
 	// tracking with /v1/muxer/* handlers.
 	LiveState *LiveState
+
+	// ExtHost, when non-nil, is the shared extension host serving /ext/* over
+	// SSH direct-streamlocal and POST /_shell passthrough.
+	ExtHost *ext.Host
+
+	// Uplink, when non-nil, is the shared opaque Presence/Push uplink hub
+	// mounted on local daemon.sock (/v1/presence/{key}, /v1/push).
+	Uplink *UplinkHub
 
 	// SkipDaemonLock tells Run that the caller (the unified local daemon
 	// supervisor) already holds the $state/daemon.pid single-instance flock and
@@ -398,6 +407,15 @@ func Run(ctx context.Context, cfg Config) error {
 	srv.status = status
 	srv.stateDir = cfg.StateDir
 	srv.cacheDir = cfg.CacheDir
+	srv.extHost = cfg.ExtHost
+	if cfg.Uplink != nil {
+		srv.uplink = cfg.Uplink
+	} else {
+		srv.uplink = NewUplinkHub()
+	}
+	srv.uplink.SetHostPriv(hostKey)
+	srv.uplink.SetExtHost(cfg.ExtHost)
+	srv.uplink.SetLog(cfg.Log)
 	srv.busyCheck = cfg.BusyCheck
 	srv.selfLive.attach(srv, status)
 	if cfg.LiveState != nil {
@@ -454,6 +472,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if initRoom != "" {
 		srv.setRoom(initRoom)
+	}
+	if initRoom != "" || initName != "" {
+		srv.uplink.SetRoom(initRoom, initName)
 	}
 	if initRoom != "" || initName != "" {
 		direct.SetRoom(initRoom, initName)

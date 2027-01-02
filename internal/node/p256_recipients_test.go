@@ -142,8 +142,8 @@ func TestMixedRoomAlertAndAgentsSealOpenAndTamper(t *testing.T) {
 	}
 	// Verify wire lengths: Ed25519 = 92 bytes, P-256 = 125 bytes (prefix 0x04).
 	edWrap, err := base64.StdEncoding.DecodeString(env.Keys[edFP])
-	if err != nil || len(edWrap) != proto.X25519AlertWrappedDEKSize {
-		t.Fatalf("ed25519 alert wrap len=%d err=%v, want %d", len(edWrap), err, proto.X25519AlertWrappedDEKSize)
+	if err != nil || len(edWrap) != proto.X25519PushWrappedDEKSize {
+		t.Fatalf("ed25519 alert wrap len=%d err=%v, want %d", len(edWrap), err, proto.X25519PushWrappedDEKSize)
 	}
 	p256Wrap, err := base64.StdEncoding.DecodeString(env.Keys[p256FP])
 	if err != nil || len(p256Wrap) != proto.P256WrappedDEKSize || p256Wrap[0] != 0x04 {
@@ -153,7 +153,7 @@ func TestMixedRoomAlertAndAgentsSealOpenAndTamper(t *testing.T) {
 	// Both devices open the alert.
 	gotEdAlert := openTestAlert(t, env, hostPub, roomID, edPriv, edFP)
 	p256Dec := proto.NewSoftwareP256Decryptor(p256Priv, p256FP)
-	gotP256Alert, ok := proto.OpenAlertWithP256(*env, roomID, hostKeyLine, p256Dec)
+	gotP256Alert, ok := openTestPushAlertP256(*env, roomID, hostKeyLine, p256Dec)
 	if !ok {
 		t.Fatal("OpenAlertWithP256 failed on mixed-room alert")
 	}
@@ -163,20 +163,20 @@ func TestMixedRoomAlertAndAgentsSealOpenAndTamper(t *testing.T) {
 
 	// Tampered CT and wrong P-256 key fail closed.
 	wrongP256Dec := proto.NewSoftwareP256Decryptor(wrongP256Priv, p256FP)
-	if _, ok := proto.OpenAlertWithP256(*env, roomID, hostKeyLine, wrongP256Dec); ok {
+	if _, ok := openTestPushAlertP256(*env, roomID, hostKeyLine, wrongP256Dec); ok {
 		t.Fatal("OpenAlertWithP256 succeeded with wrong key")
 	}
 	tamperedEnv := *env
 	rawCT, _ := base64.StdEncoding.DecodeString(env.CT)
 	rawCT[len(rawCT)-1] ^= 0x01
 	tamperedEnv.CT = base64.StdEncoding.EncodeToString(rawCT)
-	if _, ok := proto.OpenAlertWithP256(tamperedEnv, roomID, hostKeyLine, p256Dec); ok {
+	if _, ok := openTestPushAlertP256(tamperedEnv, roomID, hostKeyLine, p256Dec); ok {
 		t.Fatal("OpenAlertWithP256 succeeded on tampered CT")
 	}
 	// Cross-format check: Ed25519 wrapped DEK passed to P-256 decryptor fails closed.
 	swappedAlert := *env
 	swappedAlert.Keys = map[string]string{p256FP: env.Keys[edFP]}
-	if _, ok := proto.OpenAlertWithP256(swappedAlert, roomID, hostKeyLine, p256Dec); ok {
+	if _, ok := openTestPushAlertP256(swappedAlert, roomID, hostKeyLine, p256Dec); ok {
 		t.Fatal("OpenAlertWithP256 accepted Ed25519 wrapped DEK")
 	}
 
@@ -198,7 +198,7 @@ func TestMixedRoomAlertAndAgentsSealOpenAndTamper(t *testing.T) {
 	}
 
 	// Both devices decrypt their own wrapped DEK.
-	gotEdAgents, ok := proto.OpenAgentsBlob(proto.AgentsBlob{
+	gotEdAgents, ok := openTestPresenceAgentsEd(proto.PresenceBlob{
 		CT:   blob.CT,
 		Sig:  blob.Sig,
 		Keys: map[string]string{edFP: blob.Keys[edFP]},
@@ -206,20 +206,20 @@ func TestMixedRoomAlertAndAgentsSealOpenAndTamper(t *testing.T) {
 	if !ok || len(gotEdAgents) != 1 || gotEdAgents[0].Tab != "pane-1" {
 		t.Fatalf("OpenAgentsBlob(ed25519) = (%+v, %v)", gotEdAgents, ok)
 	}
-	gotP256Agents, ok := proto.OpenAgentsWithP256(*blob, roomID, hostKeyLine, p256Dec)
+	gotP256Agents, ok := openTestPresenceAgentsP256(*blob, roomID, hostKeyLine, p256Dec)
 	if !ok || !proto.AgentsEqual(gotP256Agents, gotEdAgents) {
 		t.Fatalf("OpenAgentsWithP256 = (%+v, %v), want %+v", gotP256Agents, ok, gotEdAgents)
 	}
 
 	// Wrong key and tampered CT fail closed on AgentsBlob.
-	if _, ok := proto.OpenAgentsWithP256(*blob, roomID, hostKeyLine, wrongP256Dec); ok {
+	if _, ok := openTestPresenceAgentsP256(*blob, roomID, hostKeyLine, wrongP256Dec); ok {
 		t.Fatal("OpenAgentsWithP256 succeeded with wrong key")
 	}
 	tamperedBlob := *blob
 	rawBlobCT, _ := base64.StdEncoding.DecodeString(blob.CT)
 	rawBlobCT[len(rawBlobCT)-1] ^= 0x01
 	tamperedBlob.CT = base64.StdEncoding.EncodeToString(rawBlobCT)
-	if _, ok := proto.OpenAgentsWithP256(tamperedBlob, roomID, hostKeyLine, p256Dec); ok {
+	if _, ok := openTestPresenceAgentsP256(tamperedBlob, roomID, hostKeyLine, p256Dec); ok {
 		t.Fatal("OpenAgentsWithP256 succeeded on tampered CT")
 	}
 }
@@ -336,4 +336,29 @@ func TestInnerSSHAndExitAuthWithECDSAP256Signer(t *testing.T) {
 			t.Fatal("timed out waiting for NoticeRevoked after revoking P-256 key")
 		}
 	})
+}
+
+
+func openTestPushAlertP256(env proto.PushEnvelope, roomID, hostKey string, dec *proto.P256Decryptor) (proto.AlertPayload, bool) {
+	plain, ok := proto.OpenPushWithP256(env, roomID, hostKey, dec)
+	if !ok {
+		return proto.AlertPayload{}, false
+	}
+	return proto.ParseAlertPayload(plain)
+}
+
+func openTestPresenceAgentsEd(blob proto.PresenceBlob, roomID, hostKey string, seed []byte) ([]proto.Agent, bool) {
+	plain, ok := proto.OpenPresenceBlob(blob, roomID, hostKey, seed)
+	if !ok {
+		return nil, false
+	}
+	return proto.ParseAgentsPayload(plain)
+}
+
+func openTestPresenceAgentsP256(blob proto.PresenceBlob, roomID, hostKey string, dec *proto.P256Decryptor) ([]proto.Agent, bool) {
+	plain, ok := proto.OpenPresenceWithP256(blob, roomID, hostKey, dec)
+	if !ok {
+		return nil, false
+	}
+	return proto.ParseAgentsPayload(plain)
 }

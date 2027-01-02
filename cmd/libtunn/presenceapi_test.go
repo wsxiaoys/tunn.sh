@@ -57,7 +57,7 @@ func TestOpenRoomAgentsBlobGoldenVectors(t *testing.T) {
 
 	for _, v := range fixture.AgentsEnvelope.Valid {
 		t.Run("valid/"+v.Name, func(t *testing.T) {
-			blobBytes, err := json.Marshal(proto.AgentsBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys})
+			blobBytes, err := json.Marshal(proto.PresenceBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -80,7 +80,7 @@ func TestOpenRoomAgentsBlobGoldenVectors(t *testing.T) {
 
 	for _, v := range fixture.AgentsEnvelope.Invalid {
 		t.Run("invalid/"+v.Name, func(t *testing.T) {
-			blobBytes, err := json.Marshal(proto.AgentsBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys})
+			blobBytes, err := json.Marshal(proto.PresenceBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys})
 			if err != nil {
 				t.Fatal(err)
 			}
