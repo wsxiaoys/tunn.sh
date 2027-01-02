@@ -305,22 +305,6 @@ final class TunnPacketTunnelController {
     return .updated(hasIPv4: encoded.hasIPv4, needsNAT64Probe: needsProbe)
   }
 
-  /// Forwards a probed NAT64 CIDR prefix or RFC 7050 synthesized IPv6 address
-  /// to Go when the active physical interface snapshot is still IPv6-only.
-  @discardableResult
-  func applyProbedNAT64Prefix(_ prefixOrSynthesizedIPv6: String) -> Bool {
-    let trimmed = prefixOrSynthesizedIPv6.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty,
-          lastPlatformHasIPv4 == false,
-          let json = lastPlatformInterfacesJSON,
-          json != "[]"
-    else {
-      return false
-    }
-    _ = engine.setPlatformNAT64Prefix(prefix: trimmed)
-    return true
-  }
-
   /// Clears Go's platform interface snapshot and platform NAT64 prefix back to
   /// defaults (called on tunnel stop or failed start).
   func clearPlatformNetworkState() {
@@ -424,18 +408,6 @@ final class TunnPacketTunnelController {
     return .none
   }
 
-  /// Convenience wrapper over `handleNetworkPathUpdate` for callers providing
-  /// only a physical interface index.
-  /// Returns `true` if `setDefaultInterface` or `notifyNetworkChange` was invoked.
-  @discardableResult
-  func handleInterfaceChange(_ ifIndex: UInt32?) -> Bool {
-    handleNetworkPathUpdate(
-      isSatisfied: (ifIndex ?? 0) > 0,
-      ifIndex: ifIndex,
-      linkSignature: nil
-    ) != .none
-  }
-
   /// Returns `true` for virtual/tunnel/peer-to-peer interface names that must
   /// never be selected as the underlying physical interface.
   static func isIgnoredPhysicalInterfaceName(_ name: String) -> Bool {
@@ -515,18 +487,6 @@ final class TunnPacketTunnelController {
       return firstCellular ?? firstEn ?? firstOther
     }
     return firstEn ?? firstCellular ?? firstOther
-  }
-
-  static func selectFallbackPhysicalInterfaceIndex(
-    from entries: [InterfaceAddressEntry],
-    preferCellular: Bool,
-    resolveIfIndex: (String) -> UInt32
-  ) -> UInt32? {
-    selectFallbackPhysicalInterface(
-      from: entries,
-      preferCellular: preferCellular,
-      resolveIfIndex: resolveIfIndex
-    )?.index
   }
 
   /// Strips optional brackets, CIDR prefix length, and `%zone` scope from an

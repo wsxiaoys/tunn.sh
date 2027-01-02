@@ -151,12 +151,6 @@ enum BrowserNavigationPolicy {
     return url
   }
 
-  /// Validates a URL passed to `TunnBrowserHostApi.loadUrl`, matching Android's
-  /// `TunnBrowserPolicies.isValidLoadUrl`.
-  static func isValidLoadUrl(_ urlString: String) -> Bool {
-    validLoadUrl(urlString) != nil
-  }
-
   /// Returns `true` iff both URLs are valid `http`/`https` URLs with identical
   /// origin (scheme, host, effective port, user/password), normalized path, and
   /// query (ignoring `#` fragments).

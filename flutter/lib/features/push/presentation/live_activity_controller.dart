@@ -104,9 +104,6 @@ class LiveActivityController extends ChangeNotifier {
   /// Last observed system notification authorization status.
   PushAuthorizationStatus get authorizationStatus => _authorizationStatus;
 
-  /// Pending cold-launch or queued deep link waiting for a UI handler.
-  String? get pendingDeepLink => _pendingDeepLink;
-
   bool get _isPaired =>
       _roomController.status == RoomStatus.ready &&
       _roomController.room != null &&

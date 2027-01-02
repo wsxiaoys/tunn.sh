@@ -800,7 +800,7 @@ final class TunnVpnBridgeTests: XCTestCase {
     controller.onDebugLogStateChanged = { debugCallbacks.append($0) }
 
     // Interface change before activation is ignored.
-    XCTAssertFalse(controller.handleInterfaceChange(5))
+    XCTAssertEqual(controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5), .none)
     XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
 
     // Activate with initial interface index 5: records lastBoundInterfaceIndex
@@ -813,13 +813,16 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
 
     // Duplicate index (e.g. NWPathMonitor first event), nil, and 0 are ignored.
-    XCTAssertFalse(controller.handleInterfaceChange(5))
-    XCTAssertFalse(controller.handleInterfaceChange(nil))
-    XCTAssertFalse(controller.handleInterfaceChange(0))
+    XCTAssertEqual(controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 5), .none)
+    XCTAssertEqual(controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: nil), .none)
+    XCTAssertEqual(controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 0), .none)
     XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
 
     // New physical interface index 9 triggers FFI update.
-    XCTAssertTrue(controller.handleInterfaceChange(9))
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 9),
+      .boundInterfaceChanged(9)
+    )
     XCTAssertEqual(controller.lastBoundInterfaceIndex, 9)
     XCTAssertEqual(engine.defaultInterfaceHistory.count, 1)
     XCTAssertEqual(engine.defaultInterfaceHistory[0].0, "tun-42")
@@ -875,7 +878,7 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertNil(controller.tunID)
     XCTAssertEqual(controller.lastBoundInterfaceIndex, 0)
     XCTAssertEqual(debugCallbacks, [false, false])
-    XCTAssertFalse(controller.handleInterfaceChange(9))
+    XCTAssertEqual(controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 9), .none)
   }
 
   func testPacketTunnelControllerStartGenerationInvalidatesOnDeactivateAndSupersede() {
@@ -899,7 +902,7 @@ final class TunnVpnBridgeTests: XCTestCase {
     controller.activateTunnel(id: "tun-100", initialInterfaceIndex: 7)
     XCTAssertTrue(controller.isStartGenerationCurrent(gen2))
     XCTAssertEqual(controller.lastBoundInterfaceIndex, 7)
-    XCTAssertFalse(controller.handleInterfaceChange(7))
+    XCTAssertEqual(controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 7), .none)
     XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
     XCTAssertEqual(controller.deactivateTunnel(), "tun-100")
     XCTAssertFalse(controller.isStartGenerationCurrent(gen2))
@@ -945,8 +948,11 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertEqual(engine.startJSONHistory[0].fd, 12)
     XCTAssertEqual(engine.startJSONHistory[0].keyPEM, keyPEM)
     XCTAssertEqual(engine.startJSONHistory[0].configJSON, cfgJSON)
-    XCTAssertFalse(controller.handleInterfaceChange(7))
-    XCTAssertTrue(controller.handleInterfaceChange(11))
+    XCTAssertEqual(controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 7), .none)
+    XCTAssertEqual(
+      controller.handleNetworkPathUpdate(isSatisfied: true, ifIndex: 11),
+      .boundInterfaceChanged(11)
+    )
     XCTAssertEqual(engine.defaultInterfaceHistory.count, 1)
     XCTAssertEqual(engine.defaultInterfaceHistory[0].1, 11)
 
@@ -1375,7 +1381,7 @@ final class TunnVpnBridgeTests: XCTestCase {
 
     // Cellular with Wi-Fi toggled on (unassociated) & Continuity en1 holding link-local only:
     // en0/en1 fe80:: and 169.254.* MUST be rejected so pdp_ip0 (10.x.x.x) is chosen.
-    let cellularWithLinkLocalEn = TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+    let cellularWithLinkLocalEn = TunnPacketTunnelController.selectFallbackPhysicalInterface(
       from: [
         .init(name: "en0", address: "fe80::1"),
         .init(name: "en0", address: "fe80:5::abcd:1234"),
@@ -1388,18 +1394,18 @@ final class TunnVpnBridgeTests: XCTestCase {
       ],
       preferCellular: false,
       resolveIfIndex: resolve
-    )
+    )?.index
     XCTAssertEqual(cellularWithLinkLocalEn, 9)
 
     // IPv6-only cellular with link-local en0 selects pdp_ip0.
-    let cellularIPv6 = TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+    let cellularIPv6 = TunnPacketTunnelController.selectFallbackPhysicalInterface(
       from: [
         .init(name: "en0", address: "fe80::1234"),
         .init(name: "pdp_ip0", address: "2607:fb90:1234::1"),
       ],
       preferCellular: false,
       resolveIfIndex: resolve
-    )
+    )?.index
     XCTAssertEqual(cellularIPv6, 9)
 
     // Both en0 and pdp_ip0 have routable addresses:
@@ -1410,36 +1416,36 @@ final class TunnVpnBridgeTests: XCTestCase {
       .init(name: "pdp_ip0", address: "10.42.0.5"),
     ]
     XCTAssertEqual(
-      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+      TunnPacketTunnelController.selectFallbackPhysicalInterface(
         from: dualActive,
         preferCellular: true,
         resolveIfIndex: resolve
-      ),
+      )?.index,
       9
     )
     XCTAssertEqual(
-      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+      TunnPacketTunnelController.selectFallbackPhysicalInterface(
         from: dualActive,
         preferCellular: false,
         resolveIfIndex: resolve
-      ),
+      )?.index,
       5
     )
 
     // Personal Hotspot over Wi-Fi (isExpensive == true, only en0 routable) falls back to en0.
     XCTAssertEqual(
-      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+      TunnPacketTunnelController.selectFallbackPhysicalInterface(
         from: [.init(name: "en0", address: "172.20.10.2")],
         preferCellular: true,
         resolveIfIndex: resolve
-      ),
+      )?.index,
       5
     )
 
     // Ignored interfaces (utun/awdl/llw/lo) with routable addresses are skipped;
     // pdp_ip0 is preferred over non-en/non-cellular interfaces like bridge100.
     XCTAssertEqual(
-      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+      TunnPacketTunnelController.selectFallbackPhysicalInterface(
         from: [
           .init(name: "lo0", address: "127.0.0.1"),
           .init(name: "utun0", address: "100.64.0.1"),
@@ -1450,20 +1456,20 @@ final class TunnVpnBridgeTests: XCTestCase {
         ],
         preferCellular: false,
         resolveIfIndex: resolve
-      ),
+      )?.index,
       9
     )
 
     // Completely offline (no entries or only link-local/ignored entries) returns nil (0).
     XCTAssertNil(
-      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+      TunnPacketTunnelController.selectFallbackPhysicalInterface(
         from: [],
         preferCellular: false,
         resolveIfIndex: resolve
-      )
+      )?.index
     )
     XCTAssertNil(
-      TunnPacketTunnelController.selectFallbackPhysicalInterfaceIndex(
+      TunnPacketTunnelController.selectFallbackPhysicalInterface(
         from: [
           .init(name: "en0", address: "fe80::1"),
           .init(name: "en1", address: "169.254.1.2"),
@@ -1471,7 +1477,7 @@ final class TunnVpnBridgeTests: XCTestCase {
         ],
         preferCellular: true,
         resolveIfIndex: resolve
-      )
+      )?.index
     )
   }
 
@@ -3030,20 +3036,15 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertEqual(pushedArr[0]["is_default"] as? Bool, true)
     XCTAssertEqual(pushedArr[0]["is_point_to_point"] as? Bool, true)
 
-    // 2. Apply discovered custom Apple Review NAT64 synthesized IPv6 address.
-    XCTAssertTrue(controller.applyProbedNAT64Prefix("2001:2:0:aab1::c000:aa"))
-    XCTAssertEqual(engine.platformNAT64PrefixHistory, ["", "2001:2:0:aab1::c000:aa"])
-
-    // 3. Duplicate benign path update for identical snapshot is deduplicated (does NOT
+    // 2. Duplicate benign path update for identical snapshot is deduplicated (does NOT
     // re-push interfaces, clear NAT64 prefix, or trigger onBeforePlatformInterfacesMutate).
     let resDup = controller.syncPlatformInterfaces(cellularSnapshots)
     XCTAssertEqual(resDup, .unchanged)
     XCTAssertEqual(beforeMutateCount, 1)
     XCTAssertEqual(engine.platformInterfacesHistory.count, 1)
-    XCTAssertEqual(engine.platformNAT64PrefixHistory, ["", "2001:2:0:aab1::c000:aa"])
+    XCTAssertEqual(engine.platformNAT64PrefixHistory, [""])
 
-    // 4. Switch to dual-stack Wi-Fi (en0): clears NAT64 prefix, needsNAT64Probe == false,
-    // and rejects late stale NAT64 probe results.
+    // 3. Switch to dual-stack Wi-Fi (en0): clears NAT64 prefix and sets needsNAT64Probe == false.
     let wifiSnapshots: [TunnPacketTunnelController.PlatformInterfaceSnapshot] = [
       .init(
         name: "en0",
@@ -3058,18 +3059,16 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertEqual(resWifi, .updated(hasIPv4: true, needsNAT64Probe: false))
     XCTAssertEqual(beforeMutateCount, 2)
     XCTAssertEqual(engine.platformInterfacesHistory.count, 2)
-    XCTAssertEqual(engine.platformNAT64PrefixHistory, ["", "2001:2:0:aab1::c000:aa", ""])
-    XCTAssertFalse(controller.applyProbedNAT64Prefix("64:ff9b::c000:aa"))
-    XCTAssertEqual(engine.platformNAT64PrefixHistory.count, 3)
+    XCTAssertEqual(engine.platformNAT64PrefixHistory, ["", ""])
 
-    // 5. Offline (empty interfaces) pushes "[]" (not "") so Go stays in offline snapshot mode
+    // 4. Offline (empty interfaces) pushes "[]" (not "") so Go stays in offline snapshot mode
     // instead of falling back to OS enumeration / utunN.
     let resOffline = controller.syncPlatformInterfaces([])
     XCTAssertEqual(resOffline, .updated(hasIPv4: false, needsNAT64Probe: false))
     XCTAssertEqual(engine.platformInterfacesHistory.last, "[]")
-    XCTAssertFalse(controller.applyProbedNAT64Prefix("64:ff9b::c000:aa"))
+    XCTAssertEqual(engine.platformNAT64PrefixHistory, ["", "", ""])
 
-    // 6. Tunnel teardown via deactivateTunnel() clears both NAT64 prefix and platform
+    // 5. Tunnel teardown via deactivateTunnel() clears both NAT64 prefix and platform
     // interfaces back to "" (OS enumeration).
     controller.activateTunnel(id: "tun-99", initialInterfaceIndex: 5)
     let stoppedID = controller.deactivateTunnel()

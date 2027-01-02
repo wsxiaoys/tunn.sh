@@ -256,17 +256,17 @@ final class TunnBrowserPoliciesTests: XCTestCase {
   }
 
   func testIsValidLoadUrlMatchesAndroidValidation() {
-    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("http://laptop.tunn:8080"))
-    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("https://example.com/path?a=1#frag"))
-    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("about:blank"))
-    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("http://[::1]:8080/"))
+    XCTAssertTrue(BrowserNavigationPolicy.validLoadUrl("http://laptop.tunn:8080") != nil)
+    XCTAssertTrue(BrowserNavigationPolicy.validLoadUrl("https://example.com/path?a=1#frag") != nil)
+    XCTAssertTrue(BrowserNavigationPolicy.validLoadUrl("about:blank") != nil)
+    XCTAssertTrue(BrowserNavigationPolicy.validLoadUrl("http://[::1]:8080/") != nil)
 
-    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl(""))
-    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("   "))
-    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("http://"))
-    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("https://"))
-    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("https://example.com/a b"))
-    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("no-scheme"))
+    XCTAssertFalse(BrowserNavigationPolicy.validLoadUrl("") != nil)
+    XCTAssertFalse(BrowserNavigationPolicy.validLoadUrl("   ") != nil)
+    XCTAssertFalse(BrowserNavigationPolicy.validLoadUrl("http://") != nil)
+    XCTAssertFalse(BrowserNavigationPolicy.validLoadUrl("https://") != nil)
+    XCTAssertFalse(BrowserNavigationPolicy.validLoadUrl("https://example.com/a b") != nil)
+    XCTAssertFalse(BrowserNavigationPolicy.validLoadUrl("no-scheme") != nil)
   }
 
   func testSchemeDecisionClassifiesWebExternalAndBlockedSchemes() {
