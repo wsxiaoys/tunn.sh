@@ -175,6 +175,7 @@ class TerminalPageDeps {
     this.agentWebViewBuilder,
     this.coldChatStateTimeout = const Duration(seconds: 2),
     this.coldChatConnectingDelay = const Duration(milliseconds: 180),
+    this.harnessLaunchChatGraceTimeout = const Duration(seconds: 5),
   });
 
   final ComposeDraftStore? draftStore;
@@ -236,4 +237,10 @@ class TerminalPageDeps {
   /// indicator on the cold-connect Chat cover so fast connects transition
   /// straight from the solid themed canvas into Chat without a spinner blink.
   final Duration coldChatConnectingDelay;
+
+  /// Bounded client-side fallback grace window for holding the solid themed
+  /// canvas when a harness-launched tab resolves to a concrete tab ID whose
+  /// initial `TermState` still reports `chat: false` (protects older nodes
+  /// without server-side startup chat hints).
+  final Duration harnessLaunchChatGraceTimeout;
 }

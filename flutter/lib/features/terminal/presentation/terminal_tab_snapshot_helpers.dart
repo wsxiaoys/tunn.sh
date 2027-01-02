@@ -11,6 +11,35 @@ const String pendingTabIdPrefix = 'tunn-pending-tab:';
 /// confirmed yet. It has no muxer id, so no tab action can address it.
 bool isPendingTerminalTabId(String id) => id.startsWith(pendingTabIdPrefix);
 
+const Set<String> _plainShellHarnessNames = <String>{
+  'shell',
+  'sh',
+  'bash',
+  'zsh',
+  'fish',
+  'csh',
+  'tcsh',
+  'ksh',
+  'ash',
+  'dash',
+  'nu',
+  'nushell',
+  'pwsh',
+  'powershell',
+  'cmd',
+  'cmd.exe',
+};
+
+/// Whether [harness] names an agent harness (rather than a plain shell)
+/// expected to open in Chat mode when `terminalChatMode` is active.
+bool isChatHarnessLaunch(String? harness) {
+  final trimmed = harness?.trim() ?? '';
+  if (trimmed.isEmpty) {
+    return false;
+  }
+  return !_plainShellHarnessNames.contains(trimmed.toLowerCase());
+}
+
 /// Derives deduplicated fallback [TerminalTab] entries from a room node's
 /// already-decrypted [RoomAgent] snapshot.
 List<TerminalTab> snapshotTabsFromRoomAgents(List<RoomAgent> agents) {
@@ -157,7 +186,7 @@ List<TerminalTab> buildOptimisticNewTabList(
 }) {
   final targetWs = workspace?.trim() ?? '';
   final targetCwd = cwd?.trim() ?? '';
-  final agent = harness ?? '';
+  final agent = harness?.trim() ?? '';
 
   var space = targetWs;
   var label = '';

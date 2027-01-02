@@ -1081,3 +1081,315 @@ func TestControlMuxerTabsChatDiscoveryIntegration(t *testing.T) {
 		}
 	})
 }
+
+type fakeControlChatMuxer struct {
+	mu     sync.Mutex
+	tabs   []muxer.Tab
+	nextID int
+	onTabs func()
+}
+
+func (m *fakeControlChatMuxer) Name() string         { return "fake" }
+func (m *fakeControlChatMuxer) AttachCmd() string    { return "fake" }
+func (m *fakeControlChatMuxer) StripEnv(string) bool { return false }
+func (m *fakeControlChatMuxer) ChildEnv() []string   { return nil }
+
+func (m *fakeControlChatMuxer) Tabs(_ context.Context, _ muxer.Query) ([]muxer.Tab, string, error) {
+	if m.onTabs != nil {
+		m.onTabs()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]muxer.Tab, len(m.tabs))
+	copy(out, m.tabs)
+	return out, "", nil
+}
+
+func (m *fakeControlChatMuxer) SelectTab(_ context.Context, _ muxer.Query, id string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.tabs {
+		m.tabs[i].Active = m.tabs[i].ID == id
+	}
+	return id, nil
+}
+
+func (m *fakeControlChatMuxer) NewTab(_ context.Context, _ muxer.Query, opts muxer.NewTabOpts) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextID++
+	id := fmt.Sprintf("pane-%d", m.nextID)
+	for i := range m.tabs {
+		m.tabs[i].Active = false
+	}
+	// Simulate a newly spawned tab before the harness CLI finishes booting:
+	// empty App, nil Status, and nil Foreground.
+	m.tabs = append(m.tabs, muxer.Tab{
+		ID:     id,
+		Title:  "sh",
+		Cwd:    opts.Cwd,
+		Active: true,
+	})
+	return id, nil
+}
+
+func (m *fakeControlChatMuxer) CloseTab(_ context.Context, _ muxer.Query, id string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx := -1
+	for i, tb := range m.tabs {
+		if tb.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return "", muxer.ErrTabNotFound
+	}
+	m.tabs = append(m.tabs[:idx], m.tabs[idx+1:]...)
+	if len(m.tabs) == 0 {
+		return "", nil
+	}
+	m.tabs[0].Active = true
+	return m.tabs[0].ID, nil
+}
+
+func TestControlPendingChatHarnessHint(t *testing.T) {
+	setup := func(t *testing.T, chatPort int) (*controlHandler, http.Handler, *fakeControlChatMuxer, *testClock) {
+		t.Helper()
+		clk := newTestClock()
+		fm := &fakeControlChatMuxer{
+			tabs: []muxer.Tab{
+				{ID: "pane-shell", Title: "zsh", Active: true},
+			},
+		}
+		if chatPort > 0 {
+			d, _ := makeLiveChatDiscovery(t, chatPort)
+			withChatDiscovery(t, d)
+		} else {
+			d := &chatDiscovery{stateDir: func() string { return t.TempDir() }}
+			withChatDiscovery(t, d)
+		}
+		h := newControlHandler(ControlConfig{
+			MuxerProvider: func(context.Context, muxer.Query) *muxer.Provider {
+				return &muxer.Provider{Muxer: fm}
+			},
+		})
+		h.now = clk.Now
+		mux := http.NewServeMux()
+		h.registerRoutes(mux)
+		return h, WithUnixSocketContext(mux), fm, clk
+	}
+
+	postTab := func(t *testing.T, handler http.Handler, body string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://daemon/v1/muxer/tabs", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /v1/muxer/tabs(%s) = %d: %s", body, rec.Code, rec.Body.String())
+		}
+		var resp MuxerCreateTabResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.ID == "" {
+			t.Fatalf("POST /v1/muxer/tabs(%s) resp = %s (err=%v)", body, rec.Body.String(), err)
+		}
+		return resp.ID
+	}
+
+	getTabs := func(t *testing.T, handler http.Handler) MuxerTabsResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://daemon/v1/muxer/tabs", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/muxer/tabs = %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp MuxerTabsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode GET /v1/muxer/tabs: %v (%s)", err, rec.Body.String())
+		}
+		return resp
+	}
+
+	findTab := func(t *testing.T, tabs []MuxerTabResponse, id string) MuxerTabResponse {
+		t.Helper()
+		for _, tb := range tabs {
+			if tb.ID == id {
+				return tb
+			}
+		}
+		t.Fatalf("tab %q not found in %+v", id, tabs)
+		return MuxerTabResponse{}
+	}
+
+	t.Run("harness_launch_marks_chat_true_immediately_without_fabricating_app_or_affecting_other_tabs", func(t *testing.T) {
+		for _, harness := range []string{"antigravity", "claude", "codex"} {
+			t.Run(harness, func(t *testing.T) {
+				_, handler, _, _ := setup(t, 7318)
+				id := postTab(t, handler, fmt.Sprintf(`{"harness":%q}`, harness))
+
+				got := getTabs(t, handler)
+				if got.ChatPort != 7318 {
+					t.Fatalf("ChatPort = %d, want 7318", got.ChatPort)
+				}
+				created := findTab(t, got.Tabs, id)
+				if !created.Chat {
+					t.Fatalf("new %q tab Chat = false, want true", harness)
+				}
+				if created.App != "" || created.Status != nil {
+					t.Fatalf("new %q tab fabricated metadata: App=%q Status=%+v", harness, created.App, created.Status)
+				}
+				shell := findTab(t, got.Tabs, "pane-shell")
+				if shell.Chat {
+					t.Fatalf("unrelated plain shell tab unexpectedly got Chat=true")
+				}
+			})
+		}
+	})
+
+	t.Run("plain_shell_launch_stays_chat_false", func(t *testing.T) {
+		_, handler, _, _ := setup(t, 7318)
+		id := postTab(t, handler, `{}`)
+		got := getTabs(t, handler)
+		created := findTab(t, got.Tabs, id)
+		if created.Chat {
+			t.Fatalf("plain shell tab Chat = true, want false")
+		}
+	})
+
+	t.Run("no_chat_port_keeps_chat_false_even_for_harness", func(t *testing.T) {
+		_, handler, _, _ := setup(t, 0)
+		id := postTab(t, handler, `{"harness":"antigravity"}`)
+		got := getTabs(t, handler)
+		if got.ChatPort != 0 {
+			t.Fatalf("ChatPort = %d, want 0", got.ChatPort)
+		}
+		if findTab(t, got.Tabs, id).Chat {
+			t.Fatalf("tab Chat = true when chat_port == 0, want false")
+		}
+	})
+
+	t.Run("hint_expires_after_ttl", func(t *testing.T) {
+		h, handler, _, clk := setup(t, 7318)
+		id := postTab(t, handler, `{"harness":"antigravity"}`)
+
+		clk.Advance(pendingChatHarnessTTL - time.Second)
+		if !findTab(t, getTabs(t, handler).Tabs, id).Chat {
+			t.Fatal("hint expired early before TTL")
+		}
+
+		clk.Advance(time.Second)
+		if findTab(t, getTabs(t, handler).Tabs, id).Chat {
+			t.Fatal("hint did not expire at TTL")
+		}
+		h.pendingChatMu.Lock()
+		remaining := len(h.pendingChatHarnesses)
+		h.pendingChatMu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("expired hint not pruned: len=%d", remaining)
+		}
+	})
+
+	t.Run("hint_clears_when_real_detection_takes_over", func(t *testing.T) {
+		h, handler, fm, _ := setup(t, 7318)
+		id := postTab(t, handler, `{"harness":"claude"}`)
+
+		// Real detection observes App="claude".
+		fm.mu.Lock()
+		for i := range fm.tabs {
+			if fm.tabs[i].ID == id {
+				fm.tabs[i].App = "claude"
+			}
+		}
+		fm.mu.Unlock()
+
+		if !findTab(t, getTabs(t, handler).Tabs, id).Chat {
+			t.Fatal("detected tab Chat = false, want true")
+		}
+		h.pendingChatMu.Lock()
+		_, stillPending := h.pendingChatHarnesses[id]
+		h.pendingChatMu.Unlock()
+		if stillPending {
+			t.Fatal("pending hint was not cleared once tabSupportsChat became true")
+		}
+
+		// Once real detection drops (agent exited back to shell), hint must NOT resurrect chat:true.
+		fm.mu.Lock()
+		for i := range fm.tabs {
+			if fm.tabs[i].ID == id {
+				fm.tabs[i].App = ""
+			}
+		}
+		fm.mu.Unlock()
+		if findTab(t, getTabs(t, handler).Tabs, id).Chat {
+			t.Fatal("exited agent tab still returned Chat=true after real detection cleared hint")
+		}
+	})
+
+	t.Run("hint_clears_on_delete_and_on_tab_absence", func(t *testing.T) {
+		h, handler, fm, _ := setup(t, 7318)
+		idDel := postTab(t, handler, `{"harness":"codex"}`)
+		idGone := postTab(t, handler, `{"harness":"antigravity"}`)
+
+		// DELETE removes idDel's hint immediately.
+		delReq := httptest.NewRequest(http.MethodDelete, "http://daemon/v1/muxer/tabs/"+url.PathEscape(idDel), nil)
+		delRec := httptest.NewRecorder()
+		handler.ServeHTTP(delRec, delReq)
+		if delRec.Code != http.StatusOK {
+			t.Fatalf("DELETE %s = %d: %s", idDel, delRec.Code, delRec.Body.String())
+		}
+		h.pendingChatMu.Lock()
+		_, hasDel := h.pendingChatHarnesses[idDel]
+		_, hasGone := h.pendingChatHarnesses[idGone]
+		h.pendingChatMu.Unlock()
+		if hasDel {
+			t.Fatal("DELETE did not clear pending hint")
+		}
+		if !hasGone {
+			t.Fatal("DELETE cleared unrelated tab hint")
+		}
+
+		// Removing idGone externally causes next GET /v1/muxer/tabs to prune it.
+		fm.mu.Lock()
+		fm.tabs = []muxer.Tab{{ID: "pane-shell", Title: "zsh", Active: true}}
+		fm.mu.Unlock()
+
+		_ = getTabs(t, handler)
+		h.pendingChatMu.Lock()
+		remaining := len(h.pendingChatHarnesses)
+		h.pendingChatMu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("absent tab hint was not pruned: len=%d", remaining)
+		}
+	})
+
+	t.Run("concurrent_stale_get_does_not_prune_newly_created_hint", func(t *testing.T) {
+		_, handler, fm, _ := setup(t, 7318)
+		inTabs := make(chan struct{})
+		releaseTabs := make(chan struct{})
+		var hooked atomic.Bool
+		fm.onTabs = func() {
+			if hooked.CompareAndSwap(false, true) {
+				close(inTabs)
+				<-releaseTabs
+			}
+		}
+
+		staleDone := make(chan MuxerTabsResponse, 1)
+		go func() {
+			staleDone <- getTabs(t, handler)
+		}()
+
+		<-inTabs
+		// Create new harness tab while the earlier GET is mid-flight.
+		id := postTab(t, handler, `{"harness":"antigravity"}`)
+		close(releaseTabs)
+		<-staleDone
+
+		// Next GET must still see chat:true for the newly created tab.
+		got := getTabs(t, handler)
+		if !findTab(t, got.Tabs, id).Chat {
+			t.Fatal("stale concurrent GET prematurely pruned newly created harness hint")
+		}
+	})
+}

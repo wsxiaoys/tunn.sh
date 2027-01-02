@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"tunn.sh/internal/muxer"
@@ -21,6 +22,7 @@ const (
 	// POST /v1/muxer/tabs/{id}/input.
 	MuxerInputMaxBodyBytes = 64 * 1024
 	muxerInputMinTimeout   = 15 * time.Second
+	pendingChatHarnessTTL  = 15 * time.Second
 )
 
 type unixSocketCtxKey struct{}
@@ -104,14 +106,25 @@ type ControlConfig struct {
 	LiveState     *LiveState
 }
 
-type controlHandler struct {
-	cfg ControlConfig
+type pendingChatHarnessEntry struct {
+	seq       uint64
+	expiresAt time.Time
 }
 
-// RegisterControlRoutes mounts the shared pure node-level control routes
-// (/v1/muxer/* and /v1/git/*) onto mux.
-func RegisterControlRoutes(mux *http.ServeMux, cfg ControlConfig) {
-	h := &controlHandler{cfg: cfg}
+type controlHandler struct {
+	cfg ControlConfig
+	now func() time.Time
+
+	pendingChatMu        sync.Mutex
+	pendingChatSeq       uint64
+	pendingChatHarnesses map[string]pendingChatHarnessEntry
+}
+
+func newControlHandler(cfg ControlConfig) *controlHandler {
+	return &controlHandler{cfg: cfg}
+}
+
+func (h *controlHandler) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/muxer/tabs", h.handleMuxerTabs)
 	mux.HandleFunc("/v1/muxer/tabs/{id}", h.handleMuxerTab)
 	mux.HandleFunc("/v1/muxer/tabs/{id}/screen", h.handleMuxerTabScreen)
@@ -119,6 +132,105 @@ func RegisterControlRoutes(mux *http.ServeMux, cfg ControlConfig) {
 	mux.HandleFunc("/v1/git/status", h.handleGitStatus)
 	mux.HandleFunc("/v1/git/diff", h.handleGitDiff)
 	mux.HandleFunc("/v1/git/docs", h.handleGitDocs)
+}
+
+// RegisterControlRoutes mounts the shared pure node-level control routes
+// (/v1/muxer/* and /v1/git/*) onto mux.
+func RegisterControlRoutes(mux *http.ServeMux, cfg ControlConfig) {
+	newControlHandler(cfg).registerRoutes(mux)
+}
+
+func (h *controlHandler) nowTime() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
+}
+
+func (h *controlHandler) pendingChatGeneration() uint64 {
+	h.pendingChatMu.Lock()
+	seq := h.pendingChatSeq
+	h.pendingChatMu.Unlock()
+	return seq
+}
+
+func (h *controlHandler) recordPendingChatHarness(id, harness string) {
+	id = strings.TrimSpace(id)
+	if id == "" || !matchesChatAgentToken(harness) {
+		return
+	}
+	now := h.nowTime()
+	h.pendingChatMu.Lock()
+	for k, entry := range h.pendingChatHarnesses {
+		if !now.Before(entry.expiresAt) {
+			delete(h.pendingChatHarnesses, k)
+		}
+	}
+	if h.pendingChatHarnesses == nil {
+		h.pendingChatHarnesses = make(map[string]pendingChatHarnessEntry)
+	}
+	h.pendingChatSeq++
+	h.pendingChatHarnesses[id] = pendingChatHarnessEntry{
+		seq:       h.pendingChatSeq,
+		expiresAt: now.Add(pendingChatHarnessTTL),
+	}
+	h.pendingChatMu.Unlock()
+}
+
+func (h *controlHandler) clearPendingChatHarness(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	h.pendingChatMu.Lock()
+	delete(h.pendingChatHarnesses, id)
+	h.pendingChatMu.Unlock()
+}
+
+func (h *controlHandler) resolveTabChatFlags(tabs []muxer.Tab, chatPort int, sampledSeq uint64) []bool {
+	flags := make([]bool, len(tabs))
+	for i, tb := range tabs {
+		flags[i] = tabSupportsChat(tb)
+	}
+
+	now := h.nowTime()
+	h.pendingChatMu.Lock()
+	if len(h.pendingChatHarnesses) > 0 {
+		present := make(map[string]struct{}, len(tabs))
+		for _, tb := range tabs {
+			present[tb.ID] = struct{}{}
+		}
+		for id, entry := range h.pendingChatHarnesses {
+			if !now.Before(entry.expiresAt) {
+				delete(h.pendingChatHarnesses, id)
+				continue
+			}
+			if entry.seq <= sampledSeq {
+				if _, ok := present[id]; !ok {
+					delete(h.pendingChatHarnesses, id)
+				}
+			}
+		}
+		for i, tb := range tabs {
+			if flags[i] {
+				delete(h.pendingChatHarnesses, tb.ID)
+				continue
+			}
+			if chatPort > 0 {
+				if entry, ok := h.pendingChatHarnesses[tb.ID]; ok && now.Before(entry.expiresAt) {
+					flags[i] = true
+				}
+			}
+		}
+	}
+	h.pendingChatMu.Unlock()
+
+	if chatPort <= 0 {
+		for i := range flags {
+			flags[i] = false
+		}
+	}
+	return flags
 }
 
 func (h *controlHandler) shell() string {
@@ -254,6 +366,7 @@ func (h *controlHandler) handleMuxerTabsGet(w http.ResponseWriter, r *http.Reque
 	qCtx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 
+	sampledSeq := h.pendingChatGeneration()
 	tabs, _, err := muxer.Tabs(qCtx, p.Muxer, q)
 	if err != nil {
 		writeControlJSONError(w, http.StatusBadGateway, err.Error())
@@ -267,10 +380,10 @@ func (h *controlHandler) handleMuxerTabsGet(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	chatFlags := h.resolveTabChatFlags(tabs, chatPort, sampledSeq)
 	out := make([]MuxerTabResponse, 0, len(tabs))
-	for _, tb := range tabs {
-		chat := chatPort > 0 && tabSupportsChat(tb)
-		out = append(out, toMuxerTabResponse(tb, home, chat))
+	for i, tb := range tabs {
+		out = append(out, toMuxerTabResponse(tb, home, chatFlags[i]))
 	}
 
 	h.overlayLiveTabSizes(out)
@@ -386,6 +499,7 @@ func (h *controlHandler) handleMuxerTabsCreate(w http.ResponseWriter, r *http.Re
 		writeControlJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	h.recordPendingChatHarness(id, req.Harness)
 	writeControlJSON(w, http.StatusOK, MuxerCreateTabResponse{ID: id})
 }
 
@@ -463,12 +577,14 @@ func (h *controlHandler) handleMuxerTab(w http.ResponseWriter, r *http.Request) 
 		case errors.Is(err, muxer.ErrInvalidTabRequest):
 			writeControlJSONError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, muxer.ErrTabNotFound):
+			h.clearPendingChatHarness(id)
 			writeControlJSONError(w, http.StatusNotFound, err.Error())
 		default:
 			writeControlJSONError(w, http.StatusBadGateway, err.Error())
 		}
 		return
 	}
+	h.clearPendingChatHarness(id)
 
 	// Resolve any AttachRetargeter commands (e.g. tuios) outside s.mu.
 	attachCmds := make([]string, len(guarded))
