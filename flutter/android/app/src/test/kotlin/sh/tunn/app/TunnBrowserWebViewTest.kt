@@ -2,6 +2,7 @@ package sh.tunn.app
 
 import android.net.Uri
 import android.webkit.WebSettings
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -9,6 +10,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mockito.ArgumentCaptor
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when` as whenever
@@ -64,6 +66,57 @@ class TunnBrowserWebViewTest {
         verify(settings).allowFileAccess = false
         verify(settings).allowContentAccess = false
         verify(settings).javaScriptEnabled = true
+    }
+
+    @Test
+    fun configureSwipeRefreshLayoutEnablesAndWiresCallbacksByDefault() {
+        val swipeRefresh = mock(SwipeRefreshLayout::class.java)
+        var canScrollUp = true
+        var refreshCalls = 0
+
+        TunnBrowserWebView.configureSwipeRefreshLayout(
+            swipeRefreshLayout = swipeRefresh,
+            pullToRefreshEnabled = true,
+            canChildScrollUp = { canScrollUp },
+            onRefresh = { refreshCalls += 1 },
+        )
+
+        verify(swipeRefresh).isEnabled = true
+
+        val scrollCaptor = ArgumentCaptor.forClass(
+            SwipeRefreshLayout.OnChildScrollUpCallback::class.java,
+        )
+        verify(swipeRefresh).setOnChildScrollUpCallback(scrollCaptor.capture())
+        assertTrue(scrollCaptor.value.canChildScrollUp(swipeRefresh, null))
+        canScrollUp = false
+        assertFalse(scrollCaptor.value.canChildScrollUp(swipeRefresh, null))
+
+        val refreshCaptor = ArgumentCaptor.forClass(
+            SwipeRefreshLayout.OnRefreshListener::class.java,
+        )
+        verify(swipeRefresh).setOnRefreshListener(refreshCaptor.capture())
+        refreshCaptor.value.onRefresh()
+        verify(swipeRefresh).isRefreshing = false
+        assertEquals(1, refreshCalls)
+    }
+
+    @Test
+    fun configureSwipeRefreshLayoutDisablesSwipeRefreshWhenDisabled() {
+        val swipeRefresh = mock(SwipeRefreshLayout::class.java)
+        var refreshCalls = 0
+
+        TunnBrowserWebView.configureSwipeRefreshLayout(
+            swipeRefreshLayout = swipeRefresh,
+            pullToRefreshEnabled = false,
+            canChildScrollUp = { false },
+            onRefresh = { refreshCalls += 1 },
+        )
+
+        verify(swipeRefresh).isEnabled = false
+        verify(swipeRefresh).isRefreshing = false
+        verify(swipeRefresh).setOnChildScrollUpCallback(null)
+        verify(swipeRefresh).setOnRefreshListener(null)
+        assertEquals(0, refreshCalls)
     }
 
     @Test

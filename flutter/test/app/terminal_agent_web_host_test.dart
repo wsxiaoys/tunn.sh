@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/terminal_agent_web_host.dart';
@@ -23,6 +24,8 @@ import 'package:tunn_app/features/browser/presentation/native_browser_view.dart'
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_agent_web_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
@@ -40,6 +43,7 @@ import 'app_shell_test_support.dart';
 
 class _SpyNativeBrowserController extends NativeBrowserController {
   final List<String> loadedUrls = <String>[];
+  final List<String> evaluatedScripts = <String>[];
   final List<({String host, int port})> proxyUpdates =
       <({String host, int port})>[];
   final List<String> callOrder = <String>[];
@@ -47,6 +51,18 @@ class _SpyNativeBrowserController extends NativeBrowserController {
       StreamController<String>.broadcast();
   int reloadCalls = 0;
   Object? updateProxyError;
+  Future<String?> Function(String script)? onEvaluateJavaScript;
+
+  @override
+  Future<String?> evaluateJavaScript(String script) async {
+    evaluatedScripts.add(script);
+    callOrder.add('evalJs');
+    final handler = onEvaluateJavaScript;
+    if (handler != null) {
+      return handler(script);
+    }
+    return super.evaluateJavaScript(script);
+  }
 
   @override
   Stream<String> get openNewTab => testOpenNewTab.stream;
@@ -157,6 +173,8 @@ TerminalAgentWebViewRequest _makeRequest({
   String tabTitle = 'claude',
   int reloadToken = 0,
   ValueChanged<String>? onOpenLink,
+  bool isVisible = true,
+  TerminalAgentWebController? controller,
 }) => TerminalAgentWebViewRequest(
   url: url,
   nodeId: nodeId,
@@ -165,6 +183,8 @@ TerminalAgentWebViewRequest _makeRequest({
   tabTitle: tabTitle,
   reloadToken: reloadToken,
   onOpenLink: onOpenLink,
+  isVisible: isVisible,
+  controller: controller,
 );
 
 Widget _wrapHost(Widget child) => MaterialApp(
@@ -242,6 +262,7 @@ void main() {
         expect(view.tabId, 'terminal-chat:node-1');
         expect(view.hideInputAccessoryView, isTrue);
         expect(view.allowsBackForwardNavigationGestures, isFalse);
+        expect(view.pullToRefreshEnabled, isFalse);
         expect(pool.isVisible('terminal-chat:node-1'), isTrue);
         expect(created, hasLength(1));
         expect(created.single.isDisposed, isFalse);
@@ -2356,6 +2377,242 @@ void main() {
           find.byType(NativeBrowserView),
         );
         expect(settledView.initialUrl, contains('#/pane/pane-b'));
+      },
+    );
+
+    testWidgets(
+      'dispatches overlay dismissal before parking on dispose, proxy drop, and hide (isVisible true -> false)',
+      (tester) async {
+        final callLog = <String>[];
+        final pool = BrowserViewPool(
+          releaseView: (id) async => callLog.add('release:$id'),
+        );
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              const TunnSocksEndpoint(addr: '127.0.0.1:1080'),
+          browserViews: pool,
+        );
+        addTearDown(workspace.dispose);
+        await workspace.ensureProxy();
+
+        final spy = _SpyNativeBrowserController()
+          ..onEvaluateJavaScript = (script) async {
+            callLog.add('eval');
+            return '1';
+          };
+        final agentController = TerminalAgentWebController();
+
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: workspace,
+              request: _makeRequest(controller: agentController),
+              createController: () => spy,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Direct dismissal via attached controller returns true on "1".
+        expect(await agentController.dismissEmbeddedOverlay(), isTrue);
+        expect(
+          spy.evaluatedScripts.single,
+          TerminalAgentWebHost.dismissEmbeddedOverlayScript,
+        );
+
+        // Hiding Chat -> Terminal (isVisible: true -> false) fires Escape once.
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: workspace,
+              request: _makeRequest(
+                isVisible: false,
+                controller: agentController,
+              ),
+              createController: () => spy,
+            ),
+          ),
+        );
+        expect(spy.evaluatedScripts, hasLength(2));
+
+        // Re-showing does NOT fire Escape.
+        await tester.pumpWidget(
+          _wrapHost(
+            TerminalAgentWebHost(
+              browserWorkspace: workspace,
+              request: _makeRequest(controller: agentController),
+              createController: () => spy,
+            ),
+          ),
+        );
+        expect(spy.evaluatedScripts, hasLength(2));
+
+        // Unmounting (parking pooled view on dispose) dispatches Escape before
+        // disposing the controller and marking the pooled view hidden.
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(spy.evaluatedScripts, hasLength(3));
+        expect(
+          spy.evaluatedScripts.last,
+          TerminalAgentWebHost.dismissEmbeddedOverlayScript,
+        );
+        expect(pool.isHidden('terminal-chat:node-1'), isTrue);
+        expect(spy.isDisposed, isTrue);
+      },
+    );
+
+    testWidgets(
+      'Android Back stays on TerminalPage when Chat overlay is dismissed ("1"), pops on "0" or timeout, and skips WebView when Chat is hidden',
+      (tester) async {
+        final browserWorkspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              const TunnSocksEndpoint(addr: '127.0.0.1:1080'),
+        );
+        addTearDown(browserWorkspace.dispose);
+        await browserWorkspace.ensureProxy();
+
+        final themeController = ThemeController(InMemoryThemePreferences());
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+        addTearDown(themeController.dispose);
+
+        final session = ControllableAuxSession(
+          state: const TermState(
+            cwd: '/home/dev/project',
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                status: AgentStatus(state: AgentState.working),
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+        final terminalWorkspace = TerminalWorkspaceController(
+          FakeTerminalRepository.immediate(session),
+        );
+        addTearDown(terminalWorkspace.dispose);
+        final termController = terminalWorkspace.open(
+          buildHost('workstation-a', name: 'workstation-a'),
+        );
+        await tester.runAsync(termController.connect);
+
+        late _SpyNativeBrowserController spy;
+        Future<void> pushTerminalRoute(WidgetTester tester) async {
+          spy = _SpyNativeBrowserController();
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: AppTheme.build(
+                brightness: Brightness.dark,
+                palette: AppPalette.tunn,
+              ),
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: Center(
+                    child: TextButton(
+                      key: const Key('open_terminal'),
+                      onPressed: () {
+                        unawaited(
+                          Navigator.of(context).push<void>(
+                            MaterialPageRoute<void>(
+                              builder: (_) => TerminalPage(
+                                workspace: terminalWorkspace,
+                                themeController: themeController,
+                                sftpRepository: NoNetworkSftpRepository(),
+                                deps: TerminalPageDeps(
+                                  agentWebViewBuilder: (context, request) =>
+                                      TerminalAgentWebHost(
+                                        browserWorkspace: browserWorkspace,
+                                        request: request,
+                                        createController: () => spy,
+                                      ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('Room'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.byKey(const Key('open_terminal')));
+          await tester.pumpAndSettle();
+          expect(find.byType(TerminalPage), findsOneWidget);
+          expect(
+            find.byKey(TerminalAgentWebOverlay.overlayKey),
+            findsOneWidget,
+          );
+        }
+
+        // Case 1: evaluateJavaScript returns "1" -> overlay dismissed, stay on TerminalPage.
+        await pushTerminalRoute(tester);
+        spy.onEvaluateJavaScript = (_) async => '1';
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(spy.evaluatedScripts, hasLength(1));
+
+        // Case 2: evaluateJavaScript returns "0" -> no overlay open, pop back to Room.
+        spy.onEvaluateJavaScript = (_) async => '0';
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.text('Room'), findsOneWidget);
+        // One call for Back check + one fire-and-forget call on dispose/park.
+        expect(spy.evaluatedScripts, hasLength(3));
+
+        // Case 3: evaluateJavaScript hangs -> bounded 150ms timeout pops cleanly to Room.
+        await pushTerminalRoute(tester);
+        final hung = Completer<String?>();
+        spy.onEvaluateJavaScript = (_) => hung.future;
+        await tester.binding.handlePopRoute();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.byType(TerminalPage), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 150));
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.text('Room'), findsOneWidget);
+
+        // Case 4: Toggling Chat -> Terminal dispatches Escape on hide, and
+        // subsequent Android Back pops immediately without intercepting.
+        await pushTerminalRoute(tester);
+        spy.onEvaluateJavaScript = (_) async => '1';
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await tester.pump();
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(spy.evaluatedScripts, hasLength(1));
+
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.text('Room'), findsOneWidget);
+        // Only the hide call + dispose/park call (no Back interception call).
+        expect(spy.evaluatedScripts, hasLength(2));
+
+        // Case 5: On iOS, PopScope keeps canPop == true while Chat is visible so
+        // iOS interactive edge-swipe back remains enabled.
+        await themeController.setTerminalChatMode(true);
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        try {
+          await pushTerminalRoute(tester);
+          final popScope = tester.widget<PopScope<dynamic>>(
+            find.descendant(
+              of: find.byType(TerminalPage),
+              matching: find.byWidgetPredicate((w) => w is PopScope),
+            ),
+          );
+          expect(popScope.canPop, isTrue);
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+        }
       },
     );
   });

@@ -51,6 +51,28 @@ object TunnBrowserWebView {
         settings.textZoom = TunnBrowserPolicies.pageZoomToTextZoom(pageZoom)
     }
 
+    internal fun configureSwipeRefreshLayout(
+        swipeRefreshLayout: SwipeRefreshLayout,
+        pullToRefreshEnabled: Boolean,
+        canChildScrollUp: () -> Boolean,
+        onRefresh: () -> Unit,
+    ) {
+        swipeRefreshLayout.isEnabled = pullToRefreshEnabled
+        if (pullToRefreshEnabled) {
+            swipeRefreshLayout.setOnChildScrollUpCallback { _, _ -> canChildScrollUp() }
+            swipeRefreshLayout.setOnRefreshListener {
+                // End the native spinner immediately so Flutter's top progress bar
+                // remains the single loading indicator (matching iOS UIRefreshControl).
+                swipeRefreshLayout.isRefreshing = false
+                onRefresh()
+            }
+        } else {
+            swipeRefreshLayout.isRefreshing = false
+            swipeRefreshLayout.setOnChildScrollUpCallback(null)
+            swipeRefreshLayout.setOnRefreshListener(null)
+        }
+    }
+
     internal fun dispatchLoadUrl(
         url: String,
         parseUri: (String) -> Uri? = { runCatching { Uri.parse(it) }.getOrNull() },
@@ -577,6 +599,8 @@ private class TunnBrowserPlatformView(
         TunnBrowserWebView.parseInitialProxyParams(params)
     private val parsedBackgroundColorArgb: Int? =
         TunnBrowserPolicies.parseBackgroundColorArgb(params["backgroundColor"])
+    private val pullToRefreshEnabled: Boolean =
+        TunnBrowserPolicies.parsePullToRefreshEnabled(params["pullToRefreshEnabled"])
 
     private val proxyController = TunnBrowserProxyController(
         initialProxy = initialProxyConfig,
@@ -731,22 +755,19 @@ private class TunnBrowserPlatformView(
             }
         }
 
-        swipeRefreshLayout.apply {
-            addView(
-                webView,
-                ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                ),
-            )
-            setOnChildScrollUpCallback { _, _ -> webView.canScrollVertically(-1) }
-            setOnRefreshListener {
-                // End the native spinner immediately so Flutter's top progress bar
-                // remains the single loading indicator (matching iOS UIRefreshControl).
-                isRefreshing = false
-                requestReload()
-            }
-        }
+        swipeRefreshLayout.addView(
+            webView,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        TunnBrowserWebView.configureSwipeRefreshLayout(
+            swipeRefreshLayout = swipeRefreshLayout,
+            pullToRefreshEnabled = pullToRefreshEnabled,
+            canChildScrollUp = { webView.canScrollVertically(-1) },
+            onRefresh = ::requestReload,
+        )
 
         // Add swipeRefreshLayout at index 0 so any sibling transition cover
         // added during reusedInitCoordinator.onReusedInit stays on top.

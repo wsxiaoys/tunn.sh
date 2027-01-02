@@ -809,6 +809,105 @@ void main() {
     );
 
     testWidgets(
+      'omits pullToRefreshEnabled by default and forwards false on both iOS and Android when disabled',
+      (tester) async {
+        final controller = NativeBrowserController();
+        addTearDown(controller.dispose);
+        messenger.setMockMethodCallHandler(
+          SystemChannels.platform_views,
+          (MethodCall call) async => null,
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            SystemChannels.platform_views,
+            null,
+          ),
+        );
+
+        // Default (true): omitted on both iOS and Android.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              isIOS: true,
+              isAndroid: false,
+            ),
+          ),
+        );
+        expect(
+          tester
+              .widget<NativeBrowserView>(find.byType(NativeBrowserView))
+              .pullToRefreshEnabled,
+          isTrue,
+        );
+        final defaultIosParams = Map<String, Object?>.from(
+          tester.widget<UiKitView>(find.byType(UiKitView)).creationParams
+              as Map<Object?, Object?>,
+        );
+        expect(defaultIosParams.containsKey('pullToRefreshEnabled'), isFalse);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              isIOS: false,
+              isAndroid: true,
+            ),
+          ),
+        );
+        final defaultAndroidParams = Map<String, Object?>.from(
+          tester.widget<AndroidView>(find.byType(AndroidView)).creationParams
+              as Map<Object?, Object?>,
+        );
+        expect(
+          defaultAndroidParams.containsKey('pullToRefreshEnabled'),
+          isFalse,
+        );
+
+        // Disabled (false): forwarded on both iOS and Android.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              pullToRefreshEnabled: false,
+              isIOS: true,
+              isAndroid: false,
+            ),
+          ),
+        );
+        final disabledIosParams = Map<String, Object?>.from(
+          tester.widget<UiKitView>(find.byType(UiKitView)).creationParams
+              as Map<Object?, Object?>,
+        );
+        expect(disabledIosParams['pullToRefreshEnabled'], isFalse);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              pullToRefreshEnabled: false,
+              isIOS: false,
+              isAndroid: true,
+            ),
+          ),
+        );
+        final disabledAndroidParams = Map<String, Object?>.from(
+          tester.widget<AndroidView>(find.byType(AndroidView)).creationParams
+              as Map<Object?, Object?>,
+        );
+        expect(disabledAndroidParams['pullToRefreshEnabled'], isFalse);
+      },
+    );
+
+    testWidgets(
       'forwards backgroundColor ARGB32 in creationParams on iOS and Android when provided and omits when null',
       (tester) async {
         final controller = NativeBrowserController();

@@ -615,6 +615,7 @@ class NativeBrowserView extends StatefulWidget {
     this.backgroundColor,
     this.hideInputAccessoryView = false,
     this.allowsBackForwardNavigationGestures = true,
+    this.pullToRefreshEnabled = true,
     this.isIOS,
     this.isAndroid,
   });
@@ -657,6 +658,15 @@ class NativeBrowserView extends StatefulWidget {
   /// trigger WebView history navigation on horizontal edge-swipes. Omitted
   /// when `true` and on Android.
   final bool allowsBackForwardNavigationGestures;
+
+  /// Enables native pull-to-refresh (`SwipeRefreshLayout` on Android,
+  /// `UIRefreshControl` + `alwaysBounceVertical` on iOS) when `true` (the
+  /// default for ordinary browser tabs). When `false`, forwards
+  /// `'pullToRefreshEnabled': false` in `creationParams` on both Android and
+  /// iOS so single-viewport embedded apps (such as Chat) can scroll inner
+  /// containers without pull-to-refresh hijacking downward swipes. Omitted
+  /// when `true`.
+  final bool pullToRefreshEnabled;
 
   /// Test-only overrides of the host platform checks; null means "ask [Platform]".
   final bool? isIOS;
@@ -717,6 +727,7 @@ class _NativeBrowserViewState extends State<NativeBrowserView> {
           'hideInputAccessoryView': true,
         if (ios && !widget.allowsBackForwardNavigationGestures)
           'allowsBackForwardNavigationGestures': false,
+        if (!widget.pullToRefreshEnabled) 'pullToRefreshEnabled': false,
       };
       if (ios) {
         return UiKitView(
