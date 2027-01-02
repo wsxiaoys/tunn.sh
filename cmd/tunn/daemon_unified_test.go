@@ -865,8 +865,24 @@ func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
 
 	var out, errb bytes.Buffer
 	_ = statusCmd([]string{"--json"}, &out, &errb)
-	if !bytes.Equal(apiBytes, out.Bytes()) {
-		t.Fatalf("tunn status --json != GET /v1/status:\napi: %s\ncli: %s", apiBytes, out.Bytes())
+	var apiMap, cliMap map[string]any
+	if err := json.Unmarshal(apiBytes, &apiMap); err != nil {
+		t.Fatalf("unmarshal api /v1/status: %v", err)
+	}
+	if err := json.Unmarshal(out.Bytes(), &cliMap); err != nil {
+		t.Fatalf("unmarshal cli status --json: %v", err)
+	}
+	if apiMap["stats"] == nil || cliMap["stats"] == nil {
+		t.Fatalf("expected stats in both api (%v) and cli (%v)", apiMap["stats"], cliMap["stats"])
+	}
+	// Live CPU/mem/disk metrics can tick between the two HTTP calls; compare
+	// all other fields identically.
+	delete(apiMap, "stats")
+	delete(cliMap, "stats")
+	apiNorm, _ := json.Marshal(apiMap)
+	cliNorm, _ := json.Marshal(cliMap)
+	if !bytes.Equal(apiNorm, cliNorm) {
+		t.Fatalf("tunn status --json != GET /v1/status (excluding live stats):\napi: %s\ncli: %s", apiNorm, cliNorm)
 	}
 
 	// Human output reports running device + log path.

@@ -879,7 +879,23 @@ func makeLiveChatDiscovery(t *testing.T, port int) (*chatDiscovery, *atomic.Int3
 	return d, &probes
 }
 
-func TestTermStateChatDiscoveryIntegration(t *testing.T) {
+func fetchControlTabsForTest(t *testing.T, shell string) (int, []byte, MuxerTabsResponse) {
+	t.Helper()
+	srv := newInnerServer(hostKey(t), shell)
+	req := httptest.NewRequest(http.MethodGet, "http://daemon/v1/muxer/tabs", nil)
+	rec := httptest.NewRecorder()
+	WithUnixSocketContext(srv.controlHandler()).ServeHTTP(rec, req)
+	raw := rec.Body.Bytes()
+	var resp MuxerTabsResponse
+	if rec.Code == http.StatusOK {
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("unmarshal /v1/muxer/tabs: %v\n%s", err, raw)
+		}
+	}
+	return rec.Code, raw, resp
+}
+
+func TestControlMuxerTabsChatDiscoveryIntegration(t *testing.T) {
 	t.Run("hc_marks_agent_and_wrapper_tabs_only", func(t *testing.T) {
 		dir := t.TempDir()
 		srv := muxertest.StartFakeHCServer(t,
@@ -913,7 +929,10 @@ func TestTermStateChatDiscoveryIntegration(t *testing.T) {
 		d, _ := makeLiveChatDiscovery(t, 7318)
 		withChatDiscovery(t, d)
 
-		st := termState(context.Background(), term{shell: "hc attach", unit: "t-claude"})
+		code, raw, st := fetchControlTabsForTest(t, "hc attach")
+		if code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (%s)", code, raw)
+		}
 		if st.ChatPort != 7318 {
 			t.Fatalf("ChatPort = %d, want 7318", st.ChatPort)
 		}
@@ -925,10 +944,6 @@ func TestTermStateChatDiscoveryIntegration(t *testing.T) {
 		}
 
 		// Verify wire JSON omits "chat" on plain shell tab.
-		raw, err := json.Marshal(st)
-		if err != nil {
-			t.Fatal(err)
-		}
 		var wire struct {
 			ChatPort int                          `json:"chat_port"`
 			Tabs     []map[string]json.RawMessage `json:"tabs"`
@@ -970,7 +985,10 @@ func TestTermStateChatDiscoveryIntegration(t *testing.T) {
 		d, _ := makeLiveChatDiscovery(t, 7320)
 		withChatDiscovery(t, d)
 
-		st := termState(context.Background(), term{shell: "rex attach", unit: "block:agent"})
+		code, raw, st := fetchControlTabsForTest(t, "rex attach")
+		if code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (%s)", code, raw)
+		}
 		if st.ChatPort != 7320 {
 			t.Fatalf("ChatPort = %d, want 7320", st.ChatPort)
 		}
@@ -986,10 +1004,10 @@ func TestTermStateChatDiscoveryIntegration(t *testing.T) {
 		dir := t.TempDir()
 		const sep = "\t"
 		out := strings.Join([]string{
-			strings.Join([]string{"@1", "1", "claude", dir, "claude", "301", "host", "host"}, sep),
-			strings.Join([]string{"@2", "0", "hermes", dir, "hermes", "302", "host", "host"}, sep),
-			strings.Join([]string{"@3", "0", "zsh", dir, "zsh", "303", "host", "host"}, sep),
-			strings.Join([]string{"@4", "0", "vim", dir, "vim", "304", "host", "host"}, sep),
+			strings.Join([]string{"@1", "1", "claude", dir, "claude", "301", "120", "40", "host", "host"}, sep),
+			strings.Join([]string{"@2", "0", "hermes", dir, "hermes", "302", "120", "40", "host", "host"}, sep),
+			strings.Join([]string{"@3", "0", "zsh", dir, "zsh", "303", "120", "40", "host", "host"}, sep),
+			strings.Join([]string{"@4", "0", "vim", dir, "vim", "304", "120", "40", "host", "host"}, sep),
 		}, "\n") + "\n"
 		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 			if name == "tmux" {
@@ -1000,7 +1018,10 @@ func TestTermStateChatDiscoveryIntegration(t *testing.T) {
 		d, _ := makeLiveChatDiscovery(t, 7322)
 		withChatDiscovery(t, d)
 
-		st := termState(context.Background(), term{shell: "tmux new -A -s tunn"})
+		code, raw, st := fetchControlTabsForTest(t, "tmux new -A -s tunn")
+		if code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (%s)", code, raw)
+		}
 		if st.ChatPort != 7322 {
 			t.Fatalf("ChatPort = %d, want 7322", st.ChatPort)
 		}
@@ -1019,7 +1040,10 @@ func TestTermStateChatDiscoveryIntegration(t *testing.T) {
 	t.Run("plain_shell_skips_chat_discovery_completely", func(t *testing.T) {
 		d, probes := makeLiveChatDiscovery(t, 7318)
 		withChatDiscovery(t, d)
-		st := termState(context.Background(), term{})
+		code, raw, st := fetchControlTabsForTest(t, "")
+		if code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (%s)", code, raw)
+		}
 		if st.ChatPort != 0 {
 			t.Fatalf("plain shell ChatPort = %d, want 0", st.ChatPort)
 		}
@@ -1028,7 +1052,7 @@ func TestTermStateChatDiscoveryIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("session_state_transient_fallback_clears_tab_chat_when_chat_port_zero", func(t *testing.T) {
+	t.Run("transient_muxer_error_returns_502", func(t *testing.T) {
 		dir := t.TempDir()
 		const sep = "\t"
 		var failMux atomic.Bool
@@ -1037,7 +1061,7 @@ func TestTermStateChatDiscoveryIntegration(t *testing.T) {
 				if failMux.Load() {
 					return nil, errors.New("transient tmux timeout")
 				}
-				line := strings.Join([]string{"@1", "1", "claude", dir, "claude", "301", "host", "host"}, sep) + "\n"
+				line := strings.Join([]string{"@1", "1", "claude", dir, "claude", "301", "120", "40", "host", "host"}, sep) + "\n"
 				return []byte(line), nil
 			}
 			return nil, errors.New("unexpected " + name)
@@ -1045,19 +1069,15 @@ func TestTermStateChatDiscoveryIntegration(t *testing.T) {
 		d, _ := makeLiveChatDiscovery(t, 7318)
 		withChatDiscovery(t, d)
 
-		s := &session{srv: &innerServer{shell: "tmux new -A -s tunn"}}
-		first := s.state()
-		if first.ChatPort != 7318 || len(first.Tabs) != 1 || !first.Tabs[0].Chat {
-			t.Fatalf("first session.state() = %+v, want ChatPort=7318 and Tabs[0].Chat=true", first)
+		code, _, first := fetchControlTabsForTest(t, "tmux new -A -s tunn")
+		if code != http.StatusOK || first.ChatPort != 7318 || len(first.Tabs) != 1 || !first.Tabs[0].Chat {
+			t.Fatalf("first GET /v1/muxer/tabs = (%d, %+v), want 200 ChatPort=7318 Tabs[0].Chat=true", code, first)
 		}
 
 		failMux.Store(true)
-		second := s.state()
-		if second.ChatPort != 0 {
-			t.Fatalf("transient error ChatPort = %d, want 0", second.ChatPort)
-		}
-		if len(second.Tabs) != 1 || second.Tabs[0].Chat {
-			t.Fatalf("transient error fallback must clear Tabs[0].Chat when ChatPort==0: %+v", second.Tabs)
+		code2, _, _ := fetchControlTabsForTest(t, "tmux new -A -s tunn")
+		if code2 != http.StatusBadGateway {
+			t.Fatalf("transient muxer error status = %d, want 502", code2)
 		}
 	})
 }

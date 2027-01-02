@@ -12,9 +12,6 @@ import (
 func (s *session) run(cmd *exec.Cmd) {
 	defer close(s.done)
 	defer s.closeAgent()
-	if s.cs != nil {
-		defer s.cs.clearShell(s)
-	}
 	s.finish(s.serveCmd(cmd, true))
 }
 
@@ -35,7 +32,7 @@ func (s *session) serveCmd(cmd *exec.Cmd, readInput bool) error {
 	keepSize := s.keepSize
 	cmd.Env = buildEnv(s.env, p, agentSock, s.addrConn())
 	s.mu.Unlock()
-	q := s.term().muxQuery(false)
+	q := s.muxQuery(false)
 	muxCtx, muxCancel := s.boundedCtx(stateTimeout)
 	m := muxer.Active(muxCtx, q)
 	muxCancel()
@@ -84,6 +81,7 @@ func (s *session) resizePixels(cols, rows, width, height uint32) {
 	s.ptmxMu.RLock()
 	s.mu.Lock()
 	s.keepSize = false
+	s.sizeGen++
 	if s.pty != nil {
 		s.pty.Cols, s.pty.Rows = cols, rows
 		s.pty.Width, s.pty.H = width, height

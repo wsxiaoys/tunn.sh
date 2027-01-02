@@ -111,10 +111,10 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, readInput bool) error {
 	case <-out:
 	case <-time.After(300 * time.Millisecond):
 	}
-	// Clear ptmx, cmd, and attachIn under mu so no later state query or input
-	// pump write touches a closed fd and no retarget/signal hits a dead/reusable
-	// pgid, and hold ptmxMu so a query already inside termState finishes before
-	// the close.
+	// Clear ptmx, cmd, and attachIn under mu so no later query or input pump
+	// write touches a closed fd and no retarget/signal hits a dead/reusable
+	// pgid, and hold ptmxMu so any in-flight reader (resize, tabAction, live
+	// PTY size overlay) finishes before the close.
 	s.ptmxMu.Lock()
 	s.mu.Lock()
 	s.ptmx = nil

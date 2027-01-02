@@ -135,14 +135,16 @@ func TestInboundSSHTrackingPersistenceAndStatus(t *testing.T) {
 	}
 	client := ssh.NewClient(cc, chans, reqs)
 
-	// Wait for daemon.json to reflect the active inbound SSH session.
+	// Wait for live in-memory status to reflect the active inbound SSH session,
+	// while daemon.json stays free of inbound_sessions.
 	var st DaemonStatus
-	eventually(t, 2*time.Second, "Status().InboundSessions len == 1", func() bool {
-		st = Status(Config{StateDir: stateDir, CacheDir: cacheDir})
-		return len(st.InboundSessions) == 1
+	eventually(t, 2*time.Second, "BuildStatus().InboundSessions len == 1", func() bool {
+		var ok bool
+		st, ok = srv.selfLive.BuildStatus(Config{StateDir: stateDir, CacheDir: cacheDir})
+		return ok && len(st.InboundSessions) == 1
 	})
-	if len(st.InboundSessions) != 1 {
-		t.Fatalf("Status().InboundSessions len = %d, want 1", len(st.InboundSessions))
+	if st.Stats == nil {
+		t.Fatal("BuildStatus().Stats = nil, want non-nil *SysStats")
 	}
 	got := st.InboundSessions[0]
 	if got.Service != "ssh" || got.Peer != "peer-alpha" || got.PeerKind != "node" || got.Device != "laptop-alpha" || got.FP != clientFP || got.Route != "direct-lan" {
@@ -151,19 +153,24 @@ func TestInboundSSHTrackingPersistenceAndStatus(t *testing.T) {
 	if got.ID == "" || got.StartedAt == "" || got.UpdatedAt == "" {
 		t.Fatalf("missing timestamps/id in %+v", got)
 	}
+	if raw, err := os.ReadFile(statusFilePath(stateDir)); err != nil {
+		t.Fatalf("read daemon.json: %v", err)
+	} else if strings.Contains(string(raw), "inbound_sessions") {
+		t.Fatalf("daemon.json must not persist inbound_sessions: %s", raw)
+	}
 
-	// Simulate a peer rename via setKeys and verify daemon.json updates live.
+	// Simulate a peer rename via setKeys and verify in-memory status updates live.
 	srv.setKeys([]string{
 		proto.FormatAuthorizedKey(clientKey, proto.PeerIdentity{
 			Node: "peer-renamed",
 		}),
 	})
-	st = Status(Config{StateDir: stateDir, CacheDir: cacheDir})
+	st, _ = srv.selfLive.BuildStatus(Config{StateDir: stateDir, CacheDir: cacheDir})
 	if len(st.InboundSessions) != 1 || st.InboundSessions[0].Peer != "peer-renamed" || st.InboundSessions[0].Device != "" {
 		t.Fatalf("after rename, InboundSessions = %+v", st.InboundSessions)
 	}
 
-	// Close the SSH client and verify cleanup from daemon.json.
+	// Close the SSH client and verify cleanup from in-memory status.
 	_ = client.Close()
 	select {
 	case <-done:
@@ -171,7 +178,7 @@ func TestInboundSSHTrackingPersistenceAndStatus(t *testing.T) {
 		t.Fatal("timed out waiting for serveConn to exit")
 	}
 
-	st = Status(Config{StateDir: stateDir, CacheDir: cacheDir})
+	st, _ = srv.selfLive.BuildStatus(Config{StateDir: stateDir, CacheDir: cacheDir})
 	if len(st.InboundSessions) != 0 {
 		t.Fatalf("after disconnect, InboundSessions = %+v, want empty", st.InboundSessions)
 	}
@@ -215,36 +222,36 @@ func TestInboundExitTrackingCleanupAndRevocation(t *testing.T) {
 		t.Fatal("authExitConnWithRoute(legacy) returned false")
 	}
 
-	ls, ok := readLiveStatus(stateDir)
+	st, ok := srv.selfLive.BuildStatus(Config{StateDir: stateDir})
 	if !ok {
-		t.Fatal("readLiveStatus failed")
+		t.Fatal("BuildStatus failed")
 	}
-	if len(ls.InboundSessions) != 2 {
-		t.Fatalf("InboundSessions len = %d, want 2: %+v", len(ls.InboundSessions), ls.InboundSessions)
+	if len(st.InboundSessions) != 2 {
+		t.Fatalf("InboundSessions len = %d, want 2: %+v", len(st.InboundSessions), st.InboundSessions)
 	}
 	// Sorted by StartedAt desc: q2 (legacy) first, then q1 (device).
-	if ls.InboundSessions[0].Service != "exit" || ls.InboundSessions[0].PeerKind != "unknown" || ls.InboundSessions[0].Route != "direct-wan" {
-		t.Errorf("InboundSessions[0] = %+v", ls.InboundSessions[0])
+	if st.InboundSessions[0].Service != "exit" || st.InboundSessions[0].PeerKind != "unknown" || st.InboundSessions[0].Route != "direct-wan" {
+		t.Errorf("InboundSessions[0] = %+v", st.InboundSessions[0])
 	}
-	if ls.InboundSessions[1].Service != "exit" || ls.InboundSessions[1].Peer != "mobile-device" || ls.InboundSessions[1].PeerKind != "device" || ls.InboundSessions[1].Device != "" || ls.InboundSessions[1].Route != "peer-relay" {
-		t.Errorf("InboundSessions[1] = %+v", ls.InboundSessions[1])
+	if st.InboundSessions[1].Service != "exit" || st.InboundSessions[1].Peer != "mobile-device" || st.InboundSessions[1].PeerKind != "device" || st.InboundSessions[1].Device != "" || st.InboundSessions[1].Route != "peer-relay" {
+		t.Errorf("InboundSessions[1] = %+v", st.InboundSessions[1])
 	}
 
-	// Revoke devKey via setKeys: q1 must be revoked and removed from daemon.json immediately.
+	// Revoke devKey via setKeys: q1 must be revoked and removed from live status immediately.
 	srv.setKeys([]string{legacyKey})
 	if !revokedCalled {
 		t.Fatal("expected onRevoke callback for revoked exit session")
 	}
-	ls, ok = readLiveStatus(stateDir)
-	if !ok || len(ls.InboundSessions) != 1 || ls.InboundSessions[0].FP != legacyFP {
-		t.Fatalf("after revocation, InboundSessions = %+v", ls.InboundSessions)
+	st, ok = srv.selfLive.BuildStatus(Config{StateDir: stateDir})
+	if !ok || len(st.InboundSessions) != 1 || st.InboundSessions[0].FP != legacyFP {
+		t.Fatalf("after revocation, InboundSessions = %+v", st.InboundSessions)
 	}
 
 	// Normal unregister cleans up q2.
 	srv.untrackExitConn(legacyFP, q2)
-	ls, ok = readLiveStatus(stateDir)
-	if !ok || len(ls.InboundSessions) != 0 {
-		t.Fatalf("after untrackExitConn, InboundSessions = %+v, want empty", ls.InboundSessions)
+	st, ok = srv.selfLive.BuildStatus(Config{StateDir: stateDir})
+	if !ok || len(st.InboundSessions) != 0 {
+		t.Fatalf("after untrackExitConn, InboundSessions = %+v, want empty", st.InboundSessions)
 	}
 }
 
@@ -277,7 +284,7 @@ func (c *mockRouteChangeConn) switchRoute(newRoute string) {
 	}
 }
 
-func TestInboundSSHRouteChangeUpdatesDaemonJSON(t *testing.T) {
+func TestInboundSSHRouteChangeUpdatesInMemoryStatusWithoutDiskWrite(t *testing.T) {
 	t.Parallel()
 	stateDir := t.TempDir()
 	sw := newStatusWriter(stateDir)
@@ -334,11 +341,21 @@ func TestInboundSSHRouteChangeUpdatesDaemonJSON(t *testing.T) {
 	}
 	client := ssh.NewClient(cc, chans, reqs)
 
+	statusPath := statusFilePath(stateDir)
+	stBefore, err := os.Stat(statusPath)
+	if err != nil {
+		t.Fatalf("Stat before: %v", err)
+	}
+	past := stBefore.ModTime().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(statusPath, past, past); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
 	mc := <-wrappedCh
 	var initial InboundSession
-	eventually(t, 2*time.Second, "initial inbound session persisted", func() bool {
-		if ls, ok := readLiveStatus(stateDir); ok && len(ls.InboundSessions) == 1 {
-			initial = ls.InboundSessions[0]
+	eventually(t, 2*time.Second, "initial inbound session tracked in memory", func() bool {
+		if st, ok := srv.selfLive.BuildStatus(Config{StateDir: stateDir}); ok && len(st.InboundSessions) == 1 {
+			initial = st.InboundSessions[0]
 			return true
 		}
 		return false
@@ -352,8 +369,8 @@ func TestInboundSSHRouteChangeUpdatesDaemonJSON(t *testing.T) {
 
 	var updated InboundSession
 	eventually(t, 2*time.Second, "inbound session route updated to direct-lan", func() bool {
-		if ls, ok := readLiveStatus(stateDir); ok && len(ls.InboundSessions) == 1 && ls.InboundSessions[0].Route == "direct-lan" {
-			updated = ls.InboundSessions[0]
+		if st, ok := srv.selfLive.BuildStatus(Config{StateDir: stateDir}); ok && len(st.InboundSessions) == 1 && st.InboundSessions[0].Route == "direct-lan" {
+			updated = st.InboundSessions[0]
 			return true
 		}
 		return false
@@ -364,12 +381,20 @@ func TestInboundSSHRouteChangeUpdatesDaemonJSON(t *testing.T) {
 	if updated.UpdatedAt == initial.UpdatedAt {
 		t.Fatalf("expected UpdatedAt to advance on route change, still %q", updated.UpdatedAt)
 	}
+	// Confirm daemon.json was NEVER rewritten by connect or route change.
+	stAfter, err := os.Stat(statusPath)
+	if err != nil {
+		t.Fatalf("Stat after: %v", err)
+	}
+	if !stAfter.ModTime().Equal(past) {
+		t.Fatalf("daemon.json was unexpectedly rewritten on inbound connect/route change (%v -> %v)", past, stAfter.ModTime())
+	}
 
 	_ = client.Close()
 	<-done
 }
 
-func TestStatusWriterUpdateInboundNoOpAndReconnectPreservesSessions(t *testing.T) {
+func TestReconnectPreservesInMemoryInboundSessionsWithoutDiskWrite(t *testing.T) {
 	t.Parallel()
 	stateDir := t.TempDir()
 	sw := newStatusWriter(stateDir)
@@ -390,13 +415,6 @@ func TestStatusWriterUpdateInboundNoOpAndReconnectPreservesSessions(t *testing.T
 		proto.FormatAuthorizedKey(devKey, proto.PeerIdentity{Device: "tablet-1"}),
 	})
 
-	q := new(quic.Conn)
-	if !srv.authExitConnWithRoute(devPK.Marshal(), devFP, q, "direct-lan", func() {}) {
-		t.Fatal("authExitConnWithRoute returned false")
-	}
-
-	// Unchanged updateInboundSessions must be a no-op (no file rewrite).
-	// Backdate mtime deterministically so any rewrite is detected without sleeping.
 	statusPath := statusFilePath(stateDir)
 	stBefore, err := os.Stat(statusPath)
 	if err != nil {
@@ -406,18 +424,23 @@ func TestStatusWriterUpdateInboundNoOpAndReconnectPreservesSessions(t *testing.T
 	if err := os.Chtimes(statusPath, past, past); err != nil {
 		t.Fatalf("Chtimes: %v", err)
 	}
-	snap := srv.inboundSessionsSnapshot()
-	sw.updateInboundSessions(snap)
+
+	q := new(quic.Conn)
+	if !srv.authExitConnWithRoute(devPK.Marshal(), devFP, q, "direct-lan", func() {}) {
+		t.Fatal("authExitConnWithRoute returned false")
+	}
+	// Tracking an inbound exit session must NOT rewrite daemon.json.
 	stAfter, err := os.Stat(statusPath)
 	if err != nil {
 		t.Fatalf("Stat after: %v", err)
 	}
 	if !stAfter.ModTime().Equal(past) {
-		t.Fatalf("updateInboundSessions rewrote daemon.json on unchanged snapshot (%v -> %v)", past, stAfter.ModTime())
+		t.Fatalf("authExitConnWithRoute rewrote daemon.json (%v -> %v)", past, stAfter.ModTime())
 	}
 
 	// Simulate relay reconnect: reconnecting clears live fields, then
-	// markConnected restores the surviving inbound exit session atomically.
+	// markConnected restores connected state while live in-memory inbound
+	// sessions survive seamlessly without touching daemon.json's schema.
 	sw.reconnecting(liveStatus{LastError: "eof", RetryIn: "1s"})
 	srv.markConnected(liveStatus{
 		Room:  "test-room",
@@ -425,9 +448,14 @@ func TestStatusWriterUpdateInboundNoOpAndReconnectPreservesSessions(t *testing.T
 		Relay: "tunn.sh",
 		Since: time.Now().UTC(),
 	})
-	ls, ok := readLiveStatus(stateDir)
-	if !ok || len(ls.InboundSessions) != 1 || ls.InboundSessions[0].Peer != "tablet-1" {
-		t.Fatalf("after markConnected, InboundSessions = %+v, want surviving tablet-1 session", ls.InboundSessions)
+	st, ok := srv.selfLive.BuildStatus(Config{StateDir: stateDir})
+	if !ok || len(st.InboundSessions) != 1 || st.InboundSessions[0].Peer != "tablet-1" {
+		t.Fatalf("after markConnected, InboundSessions = %+v, want surviving tablet-1 session", st.InboundSessions)
+	}
+	if raw, err := os.ReadFile(statusPath); err != nil {
+		t.Fatalf("read daemon.json: %v", err)
+	} else if strings.Contains(string(raw), "inbound_sessions") {
+		t.Fatalf("daemon.json must not contain inbound_sessions: %s", raw)
 	}
 
 	srv.untrackExitConn(devFP, q)

@@ -572,10 +572,14 @@ func TestRunProtoKeepSizeSkipsInitialResizeAndResumesOnWindowChange(t *testing.T
 	}
 	st.mu.Unlock()
 
-	// session.state() must report Cols/Rows from ProtoSizer.
-	state := sess.state()
-	if state.Cols != 180 || state.Rows != 48 {
-		t.Fatalf("state geometry = %dx%d, want 180x48", state.Cols, state.Rows)
+	// Live PTY size overlay must report Cols/Rows from ProtoSizer.
+	sess.srv.registerPTYSession(sess)
+	t.Cleanup(func() { sess.srv.unregisterPTYSession(sess) })
+	h := &controlHandler{cfg: ControlConfig{LiveState: sess.srv.selfLive}}
+	overlay := []MuxerTabResponse{{ID: "unit-1"}}
+	h.overlayLiveTabSizes(overlay)
+	if overlay[0].Cols != 180 || overlay[0].Rows != 48 {
+		t.Fatalf("overlay geometry = %dx%d, want 180x48", overlay[0].Cols, overlay[0].Rows)
 	}
 
 	// Explicit window-change clears keepSize and forwards Resize.

@@ -33,18 +33,12 @@ import (
 	"tunn.sh/internal/x/link/listener"
 )
 
-type unixSocketCtxKey struct{}
-
 func withUnixSocketContext(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := context.WithValue(r.Context(), unixSocketCtxKey{}, true)
-		next.ServeHTTP(w, r.WithContext(ctx))
-	})
+	return node.WithUnixSocketContext(next)
 }
 
 func isUnixSocketRequest(ctx context.Context) bool {
-	v, _ := ctx.Value(unixSocketCtxKey{}).(bool)
-	return v
+	return node.IsUnixSocketRequest(ctx)
 }
 
 const (
@@ -144,6 +138,7 @@ type daemonSupervisor struct {
 	nodeCancel   context.CancelFunc
 	nodeDone     chan struct{}
 	signalOpener *node.SignalOpener
+	liveState    *node.LiveState
 	sigGrace     *resumeGraceSignal
 
 	// Device subsystem state. Lock order: devOpMu -> devMu -> prefsMu.
@@ -315,6 +310,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		sockPath:     sockPath,
 		binarySHA256: binarySHA256,
 		signalOpener: node.NewSignalOpener(),
+		liveState:    node.NewLiveState(),
 		sigGrace:     newResumeGraceSignal(stderr),
 	}
 	defer d.sigGrace.Stop()
@@ -818,6 +814,7 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool, nodeCtx context.
 	}
 	cfg.SkipDaemonLock = true
 	cfg.SignalOpener = d.signalOpener
+	cfg.LiveState = d.liveState
 	cfg.Log = d.nodeLog
 	cfg.BusyCheck = d.isDeviceBusy
 	if d.cfg.Mode == daemonModeUnified {
@@ -1430,10 +1427,23 @@ func (d *daemonSupervisor) buildUnixMux() *http.ServeMux {
 	mux.HandleFunc("/v1/expose/add", d.handleExposeAdd)
 	mux.HandleFunc("/v1/expose/remove", d.handleExposeRemove)
 	mux.HandleFunc("/v1/daemon/shutdown", d.handleDaemonShutdown)
-	mux.HandleFunc("/v1/muxer/tabs", d.handleMuxerTabs)
-	mux.HandleFunc("/v1/muxer/tabs/{id}/screen", d.handleMuxerTabScreen)
-	mux.HandleFunc("/v1/muxer/tabs/{id}/input", d.handleMuxerTabInput)
+	node.RegisterControlRoutes(mux, node.ControlConfig{
+		Shell:         d.effectiveNodeShell,
+		MuxerProvider: d.deps.MuxerProvider,
+		LiveState:     d.liveState,
+	})
 	return mux
+}
+
+func (d *daemonSupervisor) effectiveNodeShell() string {
+	p, _ := prefs.Load(env.DataDir())
+	shell := p.Node.Shell
+	if d.cfg.Mode != daemonModeUnified {
+		if d.cfg.ShellSet || (shell == "" && d.cfg.ShellOverride != "") {
+			shell = d.cfg.ShellOverride
+		}
+	}
+	return strings.TrimSpace(shell)
 }
 
 const (
@@ -1477,20 +1487,28 @@ func (d *daemonSupervisor) refreshRoomRolesAsync() {
 }
 
 func (d *daemonSupervisor) buildStatusReport() statusReport {
-	st := node.Status(statusConfig())
 	nodeRunning := d.isNodeRunning()
-	if !nodeRunning {
+	var st node.DaemonStatus
+	if nodeRunning {
+		if liveSt, ok := d.liveState.BuildStatus(statusConfig()); ok {
+			st = liveSt
+		} else {
+			st = node.Status(statusConfig())
+			st.Running = true
+			if st.PID == 0 {
+				st.PID = os.Getpid()
+			}
+			st.Stats = node.SampleStats()
+		}
+	} else {
+		st = node.Status(statusConfig())
 		st.Running = false
 		st.PID = 0
 		st.State = ""
 		st.LastError = ""
 		st.RetryIn = ""
 		st.InboundSessions = nil
-	} else {
-		st.Running = true
-		if st.PID == 0 {
-			st.PID = os.Getpid()
-		}
+		st.Stats = node.SampleStats()
 	}
 
 	relay := d.effectiveRelay()

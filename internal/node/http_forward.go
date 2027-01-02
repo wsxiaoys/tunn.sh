@@ -269,9 +269,13 @@ func newChannelConn(ch ssh.Channel, br *bufio.Reader) *channelConn {
 func (c *channelConn) readLoop() {
 	defer close(c.readDone)
 	defer close(c.chunks)
+	var r io.Reader = c.ch
+	if c.br != nil {
+		r = c.br
+	}
 	for {
 		buf := make([]byte, 32*1024)
-		n, err := c.br.Read(buf)
+		n, err := r.Read(buf)
 		if n > 0 || err != nil {
 			select {
 			case c.chunks <- chanReadChunk{data: buf[:n], err: err}:

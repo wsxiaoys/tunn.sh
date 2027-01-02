@@ -199,6 +199,10 @@ func (tuiosMuxer) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 	for _, win := range got.Windows {
 		st, agent, statusTitle := tuiosWindowStatusMeta(ctx, sess, win)
 		labelIn := tuiosWindowLabelInput(win, got.Shell, agent, statusTitle)
+		var cols, rows int
+		if win.Width > 0 && win.Height > 0 {
+			cols, rows = win.Width, win.Height
+		}
 		tabs = append(tabs, Tab{
 			ID:        win.WindowID,
 			Title:     resolveTabTitle(labelIn),
@@ -206,6 +210,8 @@ func (tuiosMuxer) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 			Workspace: strconv.Itoa(win.Workspace),
 			Active:    win.Focused,
 			Status:    st,
+			Cols:      cols,
+			Rows:      rows,
 			paneCwd:   dir(win.Cwd),
 		})
 		if q.NeedCwd && win.Focused {
@@ -458,8 +464,9 @@ func (tuiosMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string,
 	if err != nil {
 		return q.Unit, err
 	}
+	sess := tuiosSessionFlag(q.Shell)
 	args := []string{"new-window"}
-	if sess := tuiosSessionFlag(q.Shell); sess != "" {
+	if sess != "" {
 		args = append(args, "-s", sess)
 	}
 	if ws := strings.TrimSpace(opts.Workspace); ws != "" {
@@ -475,7 +482,7 @@ func (tuiosMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string,
 	if err := runMuxer(ctx, "tuios", args...); err != nil {
 		return q.Unit, err
 	}
-	return "", nil
+	return tuiosFocusedWindowID(ctx, sess), nil
 }
 
 // CloseTab closes the picked window (`tuios close-window`) and clears any
