@@ -163,12 +163,12 @@ func TestRexDataFramesFromCapturedFixtures(t *testing.T) {
 	}
 
 	welcomeBytes := readRexFixture(t, "data_welcome.bin")
-	nonce, err := rexParseDataWelcome(welcomeBytes)
+	_, nonce, err := rexParseDataWelcomeToken(welcomeBytes)
 	if err != nil || nonce != 0x151f94388de486c0 {
-		t.Fatalf("rexParseDataWelcome(captured) = (0x%016x, %v)", nonce, err)
+		t.Fatalf("rexParseDataWelcomeToken(captured) = (0x%016x, %v)", nonce, err)
 	}
 	var rej *rexHandshakeRejectedError
-	if _, err := rexParseDataWelcome([]byte{0x82, 0x07}); !errors.As(err, &rej) || rej.Reason != 0x07 {
+	if _, _, err := rexParseDataWelcomeToken([]byte{0x82, 0x07}); !errors.As(err, &rej) || rej.Reason != 0x07 {
 		t.Fatalf("0x82 reject err = %v, want rexHandshakeRejectedError(0x07)", err)
 	}
 	zeroWelcome := make([]byte, 32)
@@ -176,8 +176,8 @@ func TestRexDataFramesFromCapturedFixtures(t *testing.T) {
 	badMagic := append([]byte(nil), welcomeBytes...)
 	badMagic[0] = 0x80
 	for _, frame := range [][]byte{zeroWelcome, {0x81, 0x00}, badMagic} {
-		if _, err := rexParseDataWelcome(frame); err == nil {
-			t.Errorf("rexParseDataWelcome(%x) succeeded, want error", frame[:min(4, len(frame))])
+		if _, _, err := rexParseDataWelcomeToken(frame); err == nil {
+			t.Errorf("rexParseDataWelcomeToken(%x) succeeded, want error", frame[:min(4, len(frame))])
 		}
 	}
 
@@ -229,7 +229,7 @@ func TestRexAPCStripper(t *testing.T) {
 	want := "beforemid" + kittyAPC + otherNonceAPC + "\x1b[32mgreen\x1b[0m"
 
 	for _, chunk := range []int{len(input), 5, 1} {
-		s := newRexAPCStripper(nonce)
+		s := newRexAPCStripperWithCallback(nonce, nil)
 		var out bytes.Buffer
 		for i := 0; i < len(input); i += chunk {
 			out.Write(s.Feed([]byte(input[i:min(i+chunk, len(input))])))
@@ -1275,7 +1275,7 @@ func TestRexAPCStripperState3Bounded(t *testing.T) {
 
 	t.Run("repeated_esc_in_state3", func(t *testing.T) {
 		t.Parallel()
-		s := newRexAPCStripper(nonce)
+		s := newRexAPCStripperWithCallback(nonce, nil)
 		in := make([]byte, 0, 2+rexAPCMaxBytes+128)
 		in = append(in, 0x1b, '_')
 		in = append(in, bytes.Repeat([]byte{0x1b}, rexAPCMaxBytes+128)...)
@@ -1302,7 +1302,7 @@ func TestRexAPCStripperState3Bounded(t *testing.T) {
 
 	t.Run("esc_plus_non_backslash_at_limit", func(t *testing.T) {
 		t.Parallel()
-		s := newRexAPCStripper(nonce)
+		s := newRexAPCStripperWithCallback(nonce, nil)
 		in := make([]byte, 0, 2+rexAPCMaxBytes+3)
 		in = append(in, 0x1b, '_')
 		in = append(in, bytes.Repeat([]byte{'a'}, rexAPCMaxBytes)...)

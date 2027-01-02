@@ -113,9 +113,6 @@ func TestTmuxSessionAndServerArgs(t *testing.T) {
 		if gotSess != tc.wantSess {
 			t.Errorf("tmuxParseShell(%q) session = %q, want %q", tc.shell, gotSess, tc.wantSess)
 		}
-		if s := tmuxSession(tc.shell); s != tc.wantSess {
-			t.Errorf("tmuxSession(%q) = %q, want %q", tc.shell, s, tc.wantSess)
-		}
 	}
 }
 

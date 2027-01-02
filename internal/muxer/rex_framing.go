@@ -78,13 +78,6 @@ func rexParseDataWelcomeToken(frame []byte) (token [16]byte, nonce uint64, err e
 	return token, nonce, nil
 }
 
-// rexParseDataWelcome validates a binary WELCOME (or 0x82 REJECT) frame from
-// /api/data and returns the nonzero little-endian channel nonce at bytes[24:32].
-func rexParseDataWelcome(frame []byte) (uint64, error) {
-	_, nonce, err := rexParseDataWelcomeToken(frame)
-	return nonce, err
-}
-
 // rexDataHandshakeFull performs the binary HELLO/WELCOME handshake on /api/data.
 func rexDataHandshakeFull(ctx context.Context, conn *websocket.Conn, ticket string) ([16]byte, uint64, error) {
 	hello, err := rexEncodeDataHello(ticket)
@@ -206,10 +199,6 @@ type rexAPCStripper struct {
 
 	state int // 0 = normal, 1 = saw ESC in normal, 2 = in APC, 3 = saw ESC in APC
 	buf   []byte
-}
-
-func newRexAPCStripper(nonce uint64) *rexAPCStripper {
-	return newRexAPCStripperWithCallback(nonce, nil)
 }
 
 func newRexAPCStripperWithCallback(nonce uint64, onAPC func(payload []byte)) *rexAPCStripper {

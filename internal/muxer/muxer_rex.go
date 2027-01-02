@@ -30,7 +30,7 @@ func (rexMuxer) Name() string { return "rex" }
 func (rexMuxer) AttachCmd() string { return "rex attach" }
 
 // ensureAttachUnit implements attachUnitEnsurer: ensures a local rex server is
-// running (starting it once via `rex server start` through rexEnsureSocket when
+// running (starting it once via `rex server start` through rexWithSocket when
 // no socket exists and REX_SERVER is unset) and scopes to the target session
 // (`rexSessionFlag(q.Shell)`, or the first session when unset — matching
 // rexResolveTarget). When there are no sessions at all, it creates one via
@@ -340,7 +340,7 @@ func (rexMuxer) SelectTab(_ context.Context, _ Query, id string) (string, error)
 
 // NewTab starts a new unfocused terminal window via rexHub (`session.new_window`
 // or `session.create`), starting the local rex server once via
-// `rex server start` (through rexEnsureSocket) when no socket exists yet and
+// `rex server start` (through rexWithSocket) when no socket exists yet and
 // REX_SERVER is unset.
 func (rexMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, error) {
 	if _, err := harnessCommand(opts.Harness, opts.Prompt); err != nil {

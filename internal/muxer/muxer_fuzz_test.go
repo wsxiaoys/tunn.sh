@@ -76,12 +76,8 @@ func FuzzRexSnapshotSkipper(f *testing.F) {
 			data = data[:64<<10]
 		}
 
-		// Fuzz rexParseDataWelcomeToken / rexParseDataWelcome invariants.
+		// Fuzz rexParseDataWelcomeToken invariants.
 		tok, nonce, wErr := rexParseDataWelcomeToken(data)
-		nonce2, wErr2 := rexParseDataWelcome(data)
-		if (wErr == nil) != (wErr2 == nil) || nonce != nonce2 {
-			t.Fatalf("rexParseDataWelcome disagree: (%d, %v) vs (%d, %v)", nonce, wErr, nonce2, wErr2)
-		}
 		if wErr == nil {
 			if len(data) != 32 || data[0] != 0x81 || nonce == 0 || !bytes.Equal(tok[:], data[1:17]) {
 				t.Fatalf("accepted invalid welcome frame len=%d nonce=%d", len(data), nonce)

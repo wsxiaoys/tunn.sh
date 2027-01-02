@@ -24,16 +24,16 @@ func TestHCSocketPath(t *testing.T) {
 	t.Run("HC_SOCKET wins directly", func(t *testing.T) {
 		withHCRunUserDir(t, "")
 		withEnviron(t, []string{"HC_SOCKET=/tmp/explicit-hc.sock", "HC_SESSION=ignored"})
-		if got, err := hcSocketPath(); err != nil || got != "/tmp/explicit-hc.sock" {
-			t.Fatalf("hcSocketPath() = (%q, %v), want (/tmp/explicit-hc.sock, nil)", got, err)
+		if got, err := hcSockets.socketPath(); err != nil || got != "/tmp/explicit-hc.sock" {
+			t.Fatalf("hcSockets.socketPath() = (%q, %v), want (/tmp/explicit-hc.sock, nil)", got, err)
 		}
 	})
 
 	t.Run("missing socket returns error", func(t *testing.T) {
 		withHCRunUserDir(t, "")
 		withEnviron(t, []string{"XDG_RUNTIME_DIR=" + t.TempDir(), "XDG_STATE_HOME=" + t.TempDir(), "HC_SESSION=nonexistent-session-xyz"})
-		if got, err := hcSocketPath(); err == nil {
-			t.Fatalf("hcSocketPath() = %q, want error", got)
+		if got, err := hcSockets.socketPath(); err == nil {
+			t.Fatalf("hcSockets.socketPath() = %q, want error", got)
 		}
 	})
 
@@ -43,12 +43,12 @@ func TestHCSocketPath(t *testing.T) {
 		sock := filepath.Join(tmp, "herdr-core", "np.sock")
 		srv := startFakeHCServerAt(t, sock)
 		withEnviron(t, []string{"XDG_RUNTIME_DIR=" + tmp, "HC_SESSION=np"})
-		got, err := hcSocketPath()
+		got, err := hcSockets.socketPath()
 		if err != nil || got != sock {
-			t.Fatalf("hcSocketPath() = (%q, %v), want (%q, nil)", got, err, sock)
+			t.Fatalf("hcSockets.socketPath() = (%q, %v), want (%q, nil)", got, err, sock)
 		}
 		if n := srv.AcceptedConns(); n != 0 {
-			t.Fatalf("AcceptedConns after hcSocketPath() = %d, want 0 (zero dial probes)", n)
+			t.Fatalf("AcceptedConns after hcSockets.socketPath() = %d, want 0 (zero dial probes)", n)
 		}
 	})
 
@@ -125,9 +125,9 @@ func TestHCSocketPath(t *testing.T) {
 			withHCRunUserDir(t, "")
 			env, want, wantErr := tc.setup(t, shortTempDir(t, "hc-sp-*"))
 			withEnviron(t, env)
-			got, err := hcSocketPath()
+			got, err := hcSockets.socketPath()
 			if wantErr != (err != nil) || (!wantErr && got != want) {
-				t.Fatalf("hcSocketPath() = (%q, %v), want (%q, wantErr=%v)", got, err, want, wantErr)
+				t.Fatalf("hcSockets.socketPath() = (%q, %v), want (%q, wantErr=%v)", got, err, want, wantErr)
 			}
 		})
 	}
@@ -145,12 +145,12 @@ func TestHCEnsureSocket(t *testing.T) {
 			return nil, errors.New("unexpected")
 		})
 
-		got, err := hcEnsureSocket(context.Background())
+		got, err := hcSockets.ensureSocket(context.Background())
 		if err != nil || got != runSock {
-			t.Fatalf("hcEnsureSocket() = (%q, %v), want (%q, nil)", got, err, runSock)
+			t.Fatalf("hcSockets.ensureSocket() = (%q, %v), want (%q, nil)", got, err, runSock)
 		}
 		if n := srv.AcceptedConns(); n != 0 {
-			t.Fatalf("AcceptedConns after hcEnsureSocket() = %d, want 0", n)
+			t.Fatalf("AcceptedConns after hcSockets.ensureSocket() = %d, want 0", n)
 		}
 	})
 
@@ -166,9 +166,9 @@ func TestHCEnsureSocket(t *testing.T) {
 			return nil, nil
 		})
 
-		got, err := hcEnsureSocket(context.Background())
+		got, err := hcSockets.ensureSocket(context.Background())
 		if err != nil || got != runSock {
-			t.Fatalf("hcEnsureSocket() = (%q, %v), want (%q, nil)", got, err, runSock)
+			t.Fatalf("hcSockets.ensureSocket() = (%q, %v), want (%q, nil)", got, err, runSock)
 		}
 		if len(cmds) != 1 || cmds[0] != "hc server start" {
 			t.Fatalf("commands = %v, want [hc server start]", cmds)
@@ -188,8 +188,8 @@ func TestHCEnsureSocket(t *testing.T) {
 
 		for _, p := range []string{stale, missing} {
 			withEnviron(t, []string{"HC_SOCKET=" + p})
-			if got, err := hcEnsureSocket(context.Background()); err != nil || got != p {
-				t.Fatalf("hcEnsureSocket(%q) = (%q, %v), want (%q, nil)", p, got, err, p)
+			if got, err := hcSockets.ensureSocket(context.Background()); err != nil || got != p {
+				t.Fatalf("hcSockets.ensureSocket(%q) = (%q, %v), want (%q, nil)", p, got, err, p)
 			}
 		}
 	})
@@ -203,8 +203,8 @@ func TestHCEnsureSocket(t *testing.T) {
 			return nil, startErr
 		})
 
-		if got, err := hcEnsureSocket(context.Background()); !errors.Is(err, startErr) || got != "" {
-			t.Fatalf("hcEnsureSocket() = (%q, %v), want (\"\", %v)", got, err, startErr)
+		if got, err := hcSockets.ensureSocket(context.Background()); !errors.Is(err, startErr) || got != "" {
+			t.Fatalf("hcSockets.ensureSocket() = (%q, %v), want (\"\", %v)", got, err, startErr)
 		}
 	})
 }
@@ -441,9 +441,9 @@ func TestHCStreamProtocol(t *testing.T) {
 	srv := startFakeHCServer(t, muxertest.HCTerminal{
 		Address: "t1", Argv: []string{"/bin/sh"}, State: "live", Cols: 100, Rows: 30,
 	})
-	stream, err := openHCStream(context.Background(), srv.SockPath, "t1", 60, 20, 8, 16)
+	stream, err := openHCStreamWithKeepSize(context.Background(), srv.SockPath, "t1", 60, 20, 8, 16, false)
 	if err != nil {
-		t.Fatalf("openHCStream: %v", err)
+		t.Fatalf("openHCStreamWithKeepSize: %v", err)
 	}
 	defer stream.Close()
 	if stream.UnitID() != "t1" {

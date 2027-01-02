@@ -92,16 +92,6 @@ type rexStream struct {
 	closeOnce sync.Once
 }
 
-// openRexStream opens a rex control + data WebSocket stream for (sessionID,
-// blockID), requests block ownership (mode="request"), and returns a rexStream.
-func openRexStream(ctx context.Context, sockPath, sessionID, blockID string) (*rexStream, error) {
-	ctrl, err := rexConnectControl(ctx, sockPath)
-	if err != nil {
-		return nil, err
-	}
-	return openRexStreamOnControl(ctx, ctrl, sockPath, sessionID, blockID)
-}
-
 // openRexTarget resolves (wantSession, wantBlock) over /api/control and opens
 // a live rexStream to that block. If wantBlock is empty, it attaches to the
 // first terminal block in wantSession (or the first session on the server).

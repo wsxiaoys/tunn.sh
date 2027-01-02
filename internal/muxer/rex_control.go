@@ -123,18 +123,13 @@ func rexSocketPath() (string, error) {
 	return rexSockets.socketPath()
 }
 
-// rexEnsureSocket returns the local rex Unix socket path, starting the local
-// server once via `rex server start` when no socket exists yet and REX_SERVER
-// is unset. Node service restarts use KillMode=process (systemd) /
-// AbandonProcessGroup (launchd), so rex — whether cold-started by tunn or
-// restarted manually over SSH — survives node restarts.
-func rexEnsureSocket(ctx context.Context) (string, error) {
-	return rexSockets.ensureSocket(ctx)
-}
-
-// rexWithSocket resolves the local rex socket (starting rex when allowStart is
-// true and no socket exists) and invokes fn, recovering from stale
-// auto-discovered sockets via rexSockets without dial-probing live sockets.
+// rexWithSocket resolves the local rex socket (starting rex once via
+// `rex server start` when allowStart is true, no socket exists yet, and
+// REX_SERVER is unset) and invokes fn, recovering from stale auto-discovered
+// sockets via rexSockets without dial-probing live sockets. Node service
+// restarts use KillMode=process (systemd) / AbandonProcessGroup (launchd), so
+// rex — whether cold-started by tunn or restarted manually over SSH — survives
+// node restarts.
 func rexWithSocket(ctx context.Context, allowStart bool, fn func(sockPath string) error) error {
 	return rexSockets.withSocket(ctx, allowStart, fn)
 }
@@ -348,12 +343,6 @@ func rexConnectControlWithEvents(ctx context.Context, sockPath string, onEvent f
 		return nil, err
 	}
 	return ctrl, nil
-}
-
-// rexControlHandshake performs the rex.control.v1 HELLO/WELCOME exchange on an
-// established WebSocket connection and starts the background reader goroutine.
-func rexControlHandshake(ctx context.Context, conn *websocket.Conn) (*rexControl, error) {
-	return rexControlHandshakeWithEvents(ctx, conn, nil)
 }
 
 // rexControlHandshakeWithEvents performs HELLO/WELCOME, sets the 4 MiB control
