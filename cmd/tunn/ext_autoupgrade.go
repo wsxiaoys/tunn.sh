@@ -25,14 +25,14 @@ const defaultExtQuietCheck = 30 * time.Second
 
 // errExtAutoUpgradeAborted is returned by BeforeReplace when prefs or Node
 // liveness changed while waiting for idle (e.g. `tunn disconnect` or
-// `tunn ext disable|remove`), discarding the staged download without touching
+// `tunn extension disable|remove`), discarding the staged download without touching
 // the on-disk binary or restarting the extension child.
 var errExtAutoUpgradeAborted = errors.New("ext auto-upgrade aborted: node or extension no longer active")
 
 // extAutoUpdater implements pre-0.1 automatic extension upgrades triggered on
 // TypeWelcome while prefs.AutoUpdate == true.
 //
-// For each enabled extension with a newer SHA-256 in signed manifest-ext.json:
+// For each enabled extension with a newer SHA-256 in signed manifest.json:
 //  1. Download + verify signature & SHA-256 + run `<tmp> version` preflight.
 //  2. Wait until innerServer.idle() reports quiet (so active /_shell sessions
 //     are never interrupted mid-keystroke).
@@ -107,7 +107,7 @@ func (u *extAutoUpdater) shouldKeepActive(p prefs.Prefs, name string) bool {
 	return p.Node.Enabled && p.Node.Ext[name].Enabled && u.isNodeRunning()
 }
 
-// OnWelcome triggers a background manifest-ext.json check for enabled extensions
+// OnWelcome triggers a background manifest.json check for enabled extensions
 // when prefs.AutoUpdate is enabled and the relay advertised a DownloadURL.
 func (u *extAutoUpdater) OnWelcome(info node.WelcomeInfo) {
 	if u == nil || u.extSup == nil || strings.TrimSpace(info.DownloadURL) == "" {
@@ -127,7 +127,7 @@ func (u *extAutoUpdater) OnWelcome(info node.WelcomeInfo) {
 	if len(enabled) == 0 {
 		return
 	}
-	manifestURL, err := selfupdate.ExtManifestURLFor(info.DownloadURL)
+	manifestURL, err := selfupdate.ManifestURLFor(info.DownloadURL)
 	if err != nil {
 		return
 	}
@@ -179,7 +179,7 @@ func siblingAssetURL(rawURL, filename string) (string, error) {
 }
 
 func (u *extAutoUpdater) checkAndUpgrade(manifestURL string, info node.WelcomeInfo) {
-	m, err := selfupdate.FetchExtManifest(u.ctx, manifestURL, u.httpClient, nil)
+	m, err := selfupdate.FetchManifest(u.ctx, manifestURL, u.httpClient, nil)
 	if err != nil {
 		if u.ctx.Err() == nil {
 			fmt.Fprintf(u.logw, "ext auto-upgrade: fetch %s: %v\n", manifestURL, err)
@@ -202,16 +202,20 @@ func (u *extAutoUpdater) checkAndUpgrade(manifestURL string, info node.WelcomeIn
 		if !ok {
 			continue
 		}
-		art, ok := plats[u.platform]
-		if !ok || art.SHA256 == "" || art.Filename == "" {
+		wantSHA, ok := plats[u.platform]
+		if !ok || wantSHA == "" {
+			continue
+		}
+		fn, ok := selfupdate.ExtArtifactFilename(name, u.platform)
+		if !ok {
 			continue
 		}
 		dst := filepath.Join(cacheDir, selfupdate.ExtBinaryNameFor(name, u.goos))
-		if curSHA, err := selfupdate.FileSHA256(dst); err == nil && strings.EqualFold(curSHA, art.SHA256) {
+		if curSHA, err := selfupdate.FileSHA256(dst); err == nil && strings.EqualFold(curSHA, wantSHA) {
 			continue
 		}
 
-		binURL, err := siblingAssetURL(info.DownloadURL, art.Filename)
+		binURL, err := siblingAssetURL(info.DownloadURL, fn)
 		if err != nil {
 			fmt.Fprintf(u.logw, "ext auto-upgrade %s: %v\n", name, err)
 			continue
@@ -223,7 +227,7 @@ func (u *extAutoUpdater) checkAndUpgrade(manifestURL string, info node.WelcomeIn
 			URL:        binURL,
 			HTTPClient: u.httpClient,
 			CacheDir:   cacheDir,
-			WantSHA:    art.SHA256,
+			WantSHA:    wantSHA,
 			Platform:   u.platform,
 			Preflight:  u.preflight,
 			Log:        u.logw,
@@ -258,7 +262,7 @@ func (u *extAutoUpdater) checkAndUpgrade(manifestURL string, info node.WelcomeIn
 		if u.shouldKeepActive(latest, name) && u.ctx.Err() == nil {
 			_ = u.extSup.Start(name)
 		}
-		fmt.Fprintf(u.logw, "ext auto-upgrade %s: upgraded to %s…\n", name, shortSHA(art.SHA256))
+		fmt.Fprintf(u.logw, "ext auto-upgrade %s: upgraded to %s…\n", name, shortSHA(wantSHA))
 	}
 }
 

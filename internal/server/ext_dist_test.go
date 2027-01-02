@@ -31,18 +31,21 @@ func TestClientSetGenericExtensionDiscoveryAndPrecedence(t *testing.T) {
 	sumsBetaLinux := strings.Repeat("3", 64)
 	sumsAlphaDarwin := strings.Repeat("4", 64)
 
-	extManifest := map[string]any{
-		"v":          1,
-		"release_ts": 1767150000,
+	manifest := map[string]any{
+		"v":          2,
+		"release_ts": 1767350000,
+		"clients": map[string]any{
+			"linux/amd64": strings.Repeat("a", 64),
+		},
 		"extensions": map[string]any{
 			"alpha": map[string]any{
-				"linux/amd64":  map[string]any{"sha256": manifestAlphaLinux, "filename": "tunn-alpha-linux-amd64", "version": "0.1.0"},
-				"darwin/arm64": map[string]any{"sha256": manifestAlphaDarwin, "filename": "tunn-alpha-darwin-arm64", "version": "0.1.0"},
+				"linux/amd64":  manifestAlphaLinux,
+				"darwin/arm64": manifestAlphaDarwin,
 			},
 		},
 	}
-	rawExtM, _ := json.Marshal(extManifest)
-	if err := os.WriteFile(filepath.Join(dir, "manifest-ext.json"), rawExtM, 0o644); err != nil {
+	rawM, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), rawM, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sums := sumsBetaLinux + "  tunn-beta-linux-amd64\n" + sumsAlphaDarwin + "  tunn-alpha-darwin-arm64\n"
@@ -60,7 +63,7 @@ func TestClientSetGenericExtensionDiscoveryAndPrecedence(t *testing.T) {
 		t.Fatal("missing core linux/amd64")
 	}
 
-	// On-disk takes precedence over manifest-ext.json.
+	// On-disk takes precedence over manifest.json.
 	alphaLinux, ok := cs.getExt("alpha", "linux/amd64")
 	if !ok {
 		t.Fatal("missing alpha linux/amd64")
@@ -71,13 +74,13 @@ func TestClientSetGenericExtensionDiscoveryAndPrecedence(t *testing.T) {
 		t.Errorf("alpha linux/amd64 sum = %q, want on-disk %q", alphaLinux.sum(), wantDiskSHA)
 	}
 
-	// manifest-ext.json takes precedence over SHA256SUMS.
+	// manifest.json takes precedence over SHA256SUMS.
 	alphaDarwin, ok := cs.getExt("alpha", "darwin/arm64")
 	if !ok {
 		t.Fatal("missing alpha darwin/arm64")
 	}
-	if alphaDarwin.sum() != manifestAlphaDarwin || alphaDarwin.version != "0.1.0" {
-		t.Errorf("alpha darwin/arm64 = (%q, %q), want (%q, 0.1.0)", alphaDarwin.sum(), alphaDarwin.version, manifestAlphaDarwin)
+	if alphaDarwin.sum() != manifestAlphaDarwin {
+		t.Errorf("alpha darwin/arm64 = %q, want %q", alphaDarwin.sum(), manifestAlphaDarwin)
 	}
 
 	// Hyphenated extension name on Windows (.exe) discovered generically.
@@ -197,7 +200,7 @@ func TestConnectServerRejectsExtFlagsAndBootstrapPureTunn(t *testing.T) {
 	cs := newClientSet()
 	cs.addSum("linux/amd64", "tunn-linux-amd64", strings.Repeat("a", 64))
 	cs.addSum("windows/amd64", "tunn-windows-amd64.exe", strings.Repeat("b", 64))
-	cs.addExtSum("app", "linux/amd64", "tunn-app-linux-amd64", strings.Repeat("c", 64), "")
+	cs.addExtSum("app", "linux/amd64", "tunn-app-linux-amd64", strings.Repeat("c", 64))
 
 	pub := ParsePublic("tunn.sh")
 	sh := connectScript(pub, cs, "https://github.com/wsxiaoys/tunn.sh/releases/download/prod", connectOpts{})
@@ -232,7 +235,7 @@ func TestClientSetHasLocalFilesIncludesExtensions(t *testing.T) {
 	}
 
 	csRemote := newClientSet()
-	csRemote.addExtSum("widget", "linux/amd64", "tunn-widget-linux-amd64", strings.Repeat("a", 64), "0.1.0")
+	csRemote.addExtSum("widget", "linux/amd64", "tunn-widget-linux-amd64", strings.Repeat("a", 64))
 	if csRemote.empty() {
 		t.Fatal("expected extension-only manifest clientSet to be non-empty")
 	}

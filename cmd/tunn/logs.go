@@ -16,7 +16,7 @@ import (
 	"tunn.sh/pkg/ext"
 )
 
-// logsCmd implements `tunn logs [-f] [-n N] [--node|--device|--expose]`: prefers
+// logsCmd implements `tunn logs [-f] [-n N] [--node|--device|--expose|--extension <name>]`: prefers
 // `GET /v1/logs` over `$TUNN_STATE/daemon.sock` when the unified daemon is
 // running, falling back to `$TUNN_STATE/daemon.log` when the daemon is stopped
 // (or to `journalctl --user -u tunn` on systemd installs when `daemon.log` is
@@ -28,7 +28,7 @@ func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	nodeOnly := fs.Bool("node", false, "show only node subsystem logs")
 	deviceOnly := fs.Bool("device", false, "show only device subsystem logs")
 	exposeOnly := fs.Bool("expose", false, "show only expose subsystem logs")
-	extOnly := fs.String("ext", "", "show only logs for extension <name>")
+	extOnly := fs.String("extension", "", "show only logs for extension <name>")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
@@ -55,7 +55,7 @@ func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		selected++
 	}
 	if selected > 1 {
-		fmt.Fprintln(stderr, "tunn.sh: logs: --node, --device, --expose, and --ext cannot be used together")
+		fmt.Fprintln(stderr, "tunn.sh: logs: --node, --device, --expose, and --extension cannot be used together")
 		return exitUsage
 	}
 

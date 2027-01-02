@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -575,4 +576,223 @@ func shaPrefix(sum string) string {
 		return sum[:12]
 	}
 	return sum
+}
+
+// CleanupStaleExtBackups best-effort deletes unlocked .old and .old.* backup
+// binaries for extension name in cacheDir under a non-blocking try-lock.
+func CleanupStaleExtBackups(cacheDir, name string) {
+	if cacheDir == "" || !ValidExtName(name) {
+		return
+	}
+	dst := filepath.Join(cacheDir, ExtBinaryName(name))
+	if !hasStaleBackups(dst) {
+		return
+	}
+	guard, err := flock.TryLock(updateLockPath(dst), 0o644)
+	if err != nil {
+		return
+	}
+	defer guard.Release()
+	removeStaleBackups(dst)
+}
+
+// ExtDownloadConfig configures one extension binary download and atomic swap.
+type ExtDownloadConfig struct {
+	// Name is the validated extension name (e.g. "app").
+	Name string
+	// URL is an HTTP(S) URL to fetch the extension binary from.
+	URL string
+	// HTTPClient is an optional HTTP client used when URL is non-empty.
+	HTTPClient *http.Client
+	// DownloadStream, when non-nil and URL is empty, opens an in-process byte
+	// stream (e.g. SSH `download ext <name> <os>/<arch>`).
+	DownloadStream func(ctx context.Context) (io.ReadCloser, error)
+	// CacheDir holds both the temporary download file and the final
+	// tunn-<name>[.exe] binary.
+	CacheDir string
+	// WantSHA is the expected hex-encoded SHA-256 digest of the extension
+	// binary. When empty and manifest verification is active, the SHA-256 is
+	// taken from the verified manifest.json entry.
+	WantSHA string
+	// Preflight verifies the downloaded binary before replacement. Defaults to Preflight.
+	Preflight func(ctx context.Context, path string) error
+	// BeforeReplace, when non-nil, runs after download, SHA-256 verification,
+	// and preflight, immediately before ReplaceFile. Callers use this to wait
+	// for idle and/or stop the running extension child before atomic replace
+	// (mandatory on Windows before ReplaceFile).
+	BeforeReplace func(ctx context.Context) error
+	// Replace installs the verified temp file over dst. Defaults to ReplaceFile.
+	Replace func(src, dst string) error
+	// Platform overrides the target "<os>/<arch>" key looked up in
+	// manifest.json. Defaults to runtime.GOOS + "/" + runtime.GOARCH.
+	Platform string
+	// ReleasePubKeys overrides package-level ReleasePubKeys for manifest.json
+	// verification (optional test seam).
+	ReleasePubKeys *string
+	// Log receives concise verification log lines when non-nil.
+	Log io.Writer
+}
+
+// DownloadExt fetches an extension binary into a unique temp file in
+// cfg.CacheDir, verifies its manifest.json signature (when ReleasePubKeys
+// is non-empty) and SHA-256, chmods it 0755, runs `<tmp> version` preflight,
+// invokes optional BeforeReplace, and atomically replaces
+// <CacheDir>/tunn-<name>[.exe].
+func DownloadExt(ctx context.Context, cfg ExtDownloadConfig) error {
+	if !ValidExtName(cfg.Name) {
+		return fmt.Errorf("selfupdate: invalid extension name %q", cfg.Name)
+	}
+	pubKeys := ReleasePubKeys
+	if cfg.ReleasePubKeys != nil {
+		pubKeys = *cfg.ReleasePubKeys
+	}
+	if AllowedURLPrefix != "" && cfg.URL == "" {
+		return fmt.Errorf("selfupdate: refusing extension download without URL under allowed prefix %q", AllowedURLPrefix)
+	}
+	if pubKeys != "" && cfg.URL == "" {
+		return errors.New("selfupdate: refusing unsigned extension download without URL when release manifest verification is enabled")
+	}
+	if cfg.URL == "" && cfg.DownloadStream == nil {
+		return errors.New("selfupdate: empty extension download source")
+	}
+	if cfg.URL != "" {
+		if err := ValidateDownloadURL(cfg.URL, AllowedURLPrefix); err != nil {
+			return err
+		}
+	}
+	if cfg.CacheDir == "" {
+		return errors.New("selfupdate: empty cache dir")
+	}
+	if err := os.MkdirAll(cfg.CacheDir, 0o755); err != nil {
+		return err
+	}
+
+	wantSHA := strings.ToLower(strings.TrimSpace(cfg.WantSHA))
+	var (
+		verifiedManifest  bool
+		verifiedKeyAlgo   string
+		verifiedReleaseTS int64
+	)
+	if pubKeys != "" {
+		platform := cfg.Platform
+		if platform == "" {
+			platform = runtime.GOOS + "/" + runtime.GOARCH
+		}
+		wantFilename, ok := ExtArtifactFilename(cfg.Name, platform)
+		if !ok {
+			return fmt.Errorf("selfupdate: unsupported extension %q platform %q", cfg.Name, platform)
+		}
+		manifestURL, err := ManifestURLFor(cfg.URL)
+		if err != nil {
+			return err
+		}
+		rawManifest, err := fetchManifestHTTP(ctx, manifestURL, cfg.HTTPClient)
+		if err != nil {
+			return err
+		}
+		m, keyAlgo, err := parseAndVerifyManifestWithKey(rawManifest, pubKeys)
+		if err != nil {
+			return err
+		}
+		extPlats, ok := m.Extensions[cfg.Name]
+		if !ok {
+			return fmt.Errorf("selfupdate: manifest missing extension %q", cfg.Name)
+		}
+		manifestSHA, ok := extPlats[platform]
+		if !ok {
+			return fmt.Errorf("selfupdate: manifest missing platform %q for extension %q", platform, cfg.Name)
+		}
+		u, err := url.Parse(cfg.URL)
+		if err != nil || path.Base(u.Path) != wantFilename {
+			return fmt.Errorf("selfupdate: download URL %q does not match expected artifact %q", cfg.URL, wantFilename)
+		}
+		if wantSHA != "" && manifestSHA != wantSHA {
+			return fmt.Errorf("selfupdate: manifest sha256 mismatch for %s %s (manifest %s…, want %s…)",
+				cfg.Name, platform, shaPrefix(manifestSHA), shaPrefix(wantSHA))
+		}
+		wantSHA = manifestSHA
+		verifiedManifest = true
+		verifiedKeyAlgo = keyAlgo
+		verifiedReleaseTS = m.ReleaseTS
+	}
+
+	preflight := cfg.Preflight
+	if preflight == nil {
+		preflight = Preflight
+	}
+	replace := cfg.Replace
+	if replace == nil {
+		replace = ReplaceFile
+	}
+
+	dst := filepath.Join(cfg.CacheDir, ExtBinaryName(cfg.Name))
+	CleanupStaleExtBackups(cfg.CacheDir, cfg.Name)
+
+	f, err := os.CreateTemp(cfg.CacheDir, extTempPatternFor(cfg.Name, runtime.GOOS))
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	var dlErr error
+	if cfg.URL != "" {
+		dlErr = downloadHTTP(ctx, cfg.URL, cfg.HTTPClient, f)
+		if cerr := f.Close(); dlErr == nil {
+			dlErr = cerr
+		}
+	} else {
+		rc, serr := cfg.DownloadStream(ctx)
+		if serr != nil {
+			dlErr = serr
+		} else {
+			limit := maxDownloadBytes
+			n, copyErr := io.Copy(f, io.LimitReader(rc, limit+1))
+			closeErr := rc.Close()
+			if copyErr != nil {
+				dlErr = copyErr
+			} else if n > limit {
+				dlErr = fmt.Errorf("selfupdate: download exceeds %d bytes", limit)
+			} else if closeErr != nil {
+				dlErr = closeErr
+			}
+		}
+		if cerr := f.Close(); dlErr == nil {
+			dlErr = cerr
+		}
+	}
+	if dlErr != nil {
+		_ = os.Remove(tmp)
+		return dlErr
+	}
+	got, err := FileSHA256(tmp)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if wantSHA != "" && got != wantSHA {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("checksum mismatch for tunn-%s (got %s…, want %s…)", cfg.Name, shaPrefix(got), shaPrefix(wantSHA))
+	}
+	if verifiedManifest && cfg.Log != nil {
+		fmt.Fprintf(cfg.Log, "tunn.sh: verified manifest.json for %s (%s, release_ts %d) and sha256 %s…\n",
+			cfg.Name, verifiedKeyAlgo, verifiedReleaseTS, shaPrefix(got))
+	}
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := preflight(ctx, tmp); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if cfg.BeforeReplace != nil {
+		if err := cfg.BeforeReplace(ctx); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+	}
+	if err := replace(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

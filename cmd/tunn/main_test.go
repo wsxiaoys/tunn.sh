@@ -678,6 +678,8 @@ func TestUsageRelayOptional(t *testing.T) {
 		"tunn dial [--relay <host[:port]>]",
 		"tunn netcheck [--relay <host[:port]>]",
 		"tunn ping [--relay <host[:port]>]",
+		"tunn extension <install|upgrade|list|enable|disable|remove|run>",
+		"--extension <name>",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("usage missing %q:\n%s", want, out)
@@ -688,6 +690,8 @@ func TestUsageRelayOptional(t *testing.T) {
 	for _, bad := range []string{
 		"connect --relay <host[:port]>",
 		"dial --relay <host[:port]>",
+		"tunn ext ",
+		"--ext <name>",
 	} {
 		if strings.Contains(out, bad) {
 			t.Errorf("usage still shows --relay as required (%q):\n%s", bad, out)

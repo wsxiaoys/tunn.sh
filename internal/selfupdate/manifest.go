@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,11 +20,12 @@ import (
 
 const (
 	// ManifestVersion is the supported release manifest schema version.
-	ManifestVersion = 1
-	// ManifestFilename is the release manifest asset name alongside client binaries.
+	ManifestVersion = 2
+	// ManifestFilename is the release manifest asset name alongside client and
+	// extension binaries.
 	ManifestFilename = "manifest.json"
 	// manifestPayloadHeader domain-separates release manifest signatures.
-	manifestPayloadHeader = "tunn-release-v1"
+	manifestPayloadHeader = "tunn-release-v2"
 )
 
 // DefaultReleasePubKeys contains the official post-quantum OpenSSH
@@ -44,12 +46,130 @@ var ReleasePubKeys = DefaultReleasePubKeys
 // maxManifestBytes caps HTTP(S) manifest.json fetches (test seam).
 var maxManifestBytes int64 = 64 << 10
 
-// Manifest is the signed release metadata shipped alongside client binaries.
+// Manifest is the signed release metadata shipped alongside client and
+// extension binaries.
 type Manifest struct {
-	V         int               `json:"v"`
-	ReleaseTS int64             `json:"release_ts"`
-	Clients   map[string]string `json:"clients"`
-	Sig       string            `json:"sig"`
+	V          int                          `json:"v"`
+	ReleaseTS  int64                        `json:"release_ts"`
+	Clients    map[string]string            `json:"clients"`
+	Extensions map[string]map[string]string `json:"extensions,omitempty"`
+	Sig        string                       `json:"sig,omitempty"`
+}
+
+// ValidExtName reports whether name matches ^[a-z0-9][a-z0-9-]{0,31}$.
+func ValidExtName(name string) bool {
+	if len(name) == 0 || len(name) > 32 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLower && !isDigit {
+				return false
+			}
+		} else {
+			if !isLower && !isDigit && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ExtBinaryName returns the platform-appropriate extension binary filename
+// ("tunn-<name>.exe" on Windows, "tunn-<name>" elsewhere).
+func ExtBinaryName(name string) string {
+	return ExtBinaryNameFor(name, runtime.GOOS)
+}
+
+// ExtBinaryNameFor returns the extension executable filename for goos.
+func ExtBinaryNameFor(name, goos string) string {
+	if goos == "windows" {
+		return "tunn-" + name + ".exe"
+	}
+	return "tunn-" + name
+}
+
+func extTempPatternFor(name, goos string) string {
+	if goos == "windows" {
+		return "tunn-" + name + ".dl.*.exe"
+	}
+	return "tunn-" + name + ".dl.*"
+}
+
+// ExtArtifactFilename returns the release artifact filename for an extension
+// and platform (e.g. "tunn-app-linux-amd64" or "tunn-app-windows-amd64.exe").
+func ExtArtifactFilename(name, platform string) (string, bool) {
+	if !ValidExtName(name) {
+		return "", false
+	}
+	goos, goarch, ok := strings.Cut(platform, "/")
+	if !ok {
+		return "", false
+	}
+	switch goarch {
+	case "amd64", "arm64":
+	default:
+		return "", false
+	}
+	switch goos {
+	case "linux", "darwin":
+		return "tunn-" + name + "-" + goos + "-" + goarch, true
+	case "windows":
+		return "tunn-" + name + "-windows-" + goarch + ".exe", true
+	default:
+		return "", false
+	}
+}
+
+// ParseExtArtifactFilename parses a generic extension release artifact name
+// matching tunn-<ext>-<os>-<arch> (or tunn-<ext>-windows-<arch>.exe).
+// Core client binaries (tunn-<os>-<arch>[.exe]) return ok=false.
+func ParseExtArtifactFilename(filename string) (extName, platform string, ok bool) {
+	if !strings.HasPrefix(filename, "tunn-") {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(filename, "tunn-")
+	hasExe := strings.HasSuffix(rest, ".exe")
+	if hasExe {
+		rest = strings.TrimSuffix(rest, ".exe")
+	}
+	// Parse from the right so hyphenated extension names (e.g. my-ext) work.
+	idxArch := strings.LastIndexByte(rest, '-')
+	if idxArch <= 0 || idxArch == len(rest)-1 {
+		return "", "", false
+	}
+	goarch := rest[idxArch+1:]
+	switch goarch {
+	case "amd64", "arm64":
+	default:
+		return "", "", false
+	}
+	beforeArch := rest[:idxArch]
+	idxOS := strings.LastIndexByte(beforeArch, '-')
+	if idxOS <= 0 || idxOS == len(beforeArch)-1 {
+		return "", "", false
+	}
+	goos := beforeArch[idxOS+1:]
+	switch goos {
+	case "linux", "darwin":
+		if hasExe {
+			return "", "", false
+		}
+	case "windows":
+		if !hasExe {
+			return "", "", false
+		}
+	default:
+		return "", "", false
+	}
+	name := beforeArch[:idxOS]
+	if !ValidExtName(name) {
+		return "", "", false
+	}
+	return name, goos + "/" + goarch, true
 }
 
 func isValidLowerSHA256(s string) bool {
@@ -106,6 +226,26 @@ func CanonicalManifestPayload(m Manifest) ([]byte, error) {
 	}
 	slices.Sort(platforms)
 
+	extNames := make([]string, 0, len(m.Extensions))
+	for name, plats := range m.Extensions {
+		if !ValidExtName(name) {
+			return nil, fmt.Errorf("selfupdate: invalid manifest extension name %q", name)
+		}
+		if len(plats) == 0 {
+			return nil, fmt.Errorf("selfupdate: manifest extension %q contains no platforms", name)
+		}
+		for p, sum := range plats {
+			if !isValidPlatform(p) {
+				return nil, fmt.Errorf("selfupdate: invalid manifest platform %q for extension %q", p, name)
+			}
+			if !isValidLowerSHA256(sum) {
+				return nil, fmt.Errorf("selfupdate: invalid manifest sha256 for extension %s %s", name, p)
+			}
+		}
+		extNames = append(extNames, name)
+	}
+	slices.Sort(extNames)
+
 	var b strings.Builder
 	b.WriteString(manifestPayloadHeader)
 	b.WriteByte('\n')
@@ -113,10 +253,28 @@ func CanonicalManifestPayload(m Manifest) ([]byte, error) {
 	b.WriteString(strconv.FormatInt(m.ReleaseTS, 10))
 	b.WriteByte('\n')
 	for _, p := range platforms {
+		b.WriteString("client:")
 		b.WriteString(p)
 		b.WriteByte('=')
 		b.WriteString(m.Clients[p])
 		b.WriteByte('\n')
+	}
+	for _, name := range extNames {
+		plats := m.Extensions[name]
+		extPlats := make([]string, 0, len(plats))
+		for p := range plats {
+			extPlats = append(extPlats, p)
+		}
+		slices.Sort(extPlats)
+		for _, p := range extPlats {
+			b.WriteString("ext:")
+			b.WriteString(name)
+			b.WriteByte(':')
+			b.WriteString(p)
+			b.WriteByte('=')
+			b.WriteString(plats[p])
+			b.WriteByte('\n')
+		}
 	}
 	return []byte(b.String()), nil
 }
@@ -225,6 +383,48 @@ func ManifestURLFor(binaryURL string) (string, error) {
 		return "", err
 	}
 	return manifestURL, nil
+}
+
+// ManifestURLForBase derives <baseURL>/manifest.json and validates it against
+// AllowedURLPrefix.
+func ManifestURLForBase(baseURL string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return "", errors.New("selfupdate: empty base URL")
+	}
+	manifestURL := base + "/" + ManifestFilename
+	if err := ValidateDownloadURL(manifestURL, AllowedURLPrefix); err != nil {
+		return "", err
+	}
+	return manifestURL, nil
+}
+
+// FetchManifest downloads manifest.json from manifestURL, validates it against
+// AllowedURLPrefix, and verifies its signature when effective ReleasePubKeys is
+// non-empty.
+func FetchManifest(ctx context.Context, manifestURL string, client *http.Client, pubKeysOverride *string) (Manifest, error) {
+	if err := ValidateDownloadURL(manifestURL, AllowedURLPrefix); err != nil {
+		return Manifest{}, err
+	}
+	raw, err := fetchManifestHTTP(ctx, manifestURL, client)
+	if err != nil {
+		return Manifest{}, err
+	}
+	pubKeys := ReleasePubKeys
+	if pubKeysOverride != nil {
+		pubKeys = *pubKeysOverride
+	}
+	if pubKeys != "" {
+		return ParseAndVerifyManifest(raw, pubKeys)
+	}
+	var m Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return Manifest{}, fmt.Errorf("selfupdate: parse manifest: %w", err)
+	}
+	if _, err := CanonicalManifestPayload(m); err != nil {
+		return Manifest{}, err
+	}
+	return m, nil
 }
 
 func fetchManifestHTTP(ctx context.Context, rawURL string, client *http.Client) ([]byte, error) {

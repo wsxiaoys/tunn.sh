@@ -63,13 +63,12 @@ func (p Public) SkillSCP() string {
 
 // client is one `tunn` (or extension `tunn-<ext>`) binary known to this server,
 // either present on disk (path != "") or referenced by checksum from
-// manifest.json / manifest-ext.json / SHA256SUMS (path == "").
+// manifest.json or SHA256SUMS (path == "").
 type client struct {
 	path      string
 	filename  string // e.g. "tunn-linux-amd64", "tunn-windows-amd64.exe"
 	platform  string // "darwin/arm64"
 	fixedHash string // sha256 from manifest or SHA256SUMS when path == ""
-	version   string // optional SemVer string from manifest-ext.json
 
 	mu   sync.Mutex
 	size int64
@@ -206,7 +205,7 @@ func (cs *clientSet) addExt(extName, platform, path string) {
 	cs.extByName[extName][platform] = &client{path: path, filename: filename, platform: platform}
 }
 
-func (cs *clientSet) addExtSum(extName, platform, filename, sum, version string) {
+func (cs *clientSet) addExtSum(extName, platform, filename, sum string) {
 	if cs.extByName == nil {
 		cs.extByName = map[string]map[string]*client{}
 	}
@@ -217,7 +216,6 @@ func (cs *clientSet) addExtSum(extName, platform, filename, sum, version string)
 		filename:  filename,
 		platform:  platform,
 		fixedHash: sum,
-		version:   version,
 	}
 }
 
@@ -416,7 +414,7 @@ func parseSHA256SUMS(cs *clientSet, data []byte) error {
 				return fmt.Errorf("clients: invalid sha256 for %s in SHA256SUMS", name)
 			}
 			if _, exists := cs.getExt(extName, platform); !exists {
-				cs.addExtSum(extName, platform, name, sum, "")
+				cs.addExtSum(extName, platform, name, sum)
 			}
 		}
 	}
@@ -424,18 +422,20 @@ func parseSHA256SUMS(cs *clientSet, data []byte) error {
 }
 
 type clientManifest struct {
-	V       int               `json:"v"`
-	Clients map[string]string `json:"clients"`
+	V          int                          `json:"v"`
+	Clients    map[string]string            `json:"clients"`
+	Extensions map[string]map[string]string `json:"extensions,omitempty"`
 }
 
-// parseManifestJSON merges checksum entries from a release manifest.json into
-// cs. Existing entries (e.g. on-disk binaries) take precedence.
+// parseManifestJSON merges client and extension checksum entries from a unified
+// v2 release manifest.json into cs. Existing entries (e.g. on-disk binaries)
+// take precedence.
 func parseManifestJSON(cs *clientSet, data []byte) error {
 	var m clientManifest
 	if err := json.Unmarshal(data, &m); err != nil {
 		return fmt.Errorf("clients: parse manifest.json: %w", err)
 	}
-	if m.V != 1 {
+	if m.V != 2 {
 		return fmt.Errorf("clients: unsupported manifest.json version %d", m.V)
 	}
 	for platform, rawSum := range m.Clients {
@@ -451,50 +451,21 @@ func parseManifestJSON(cs *clientSet, data []byte) error {
 			cs.addSum(platform, name, sum)
 		}
 	}
-	return nil
-}
-
-type extManifestArtifact struct {
-	SHA256   string `json:"sha256"`
-	Filename string `json:"filename"`
-	Version  string `json:"version,omitempty"`
-}
-
-type extClientManifest struct {
-	V          int                                       `json:"v"`
-	Extensions map[string]map[string]extManifestArtifact `json:"extensions"`
-}
-
-// parseExtManifestJSON merges extension checksum entries from a release
-// manifest-ext.json into cs. Existing entries (e.g. on-disk binaries) take
-// precedence.
-func parseExtManifestJSON(cs *clientSet, data []byte) error {
-	var m extClientManifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return fmt.Errorf("clients: parse manifest-ext.json: %w", err)
-	}
-	if m.V != 1 {
-		return fmt.Errorf("clients: unsupported manifest-ext.json version %d", m.V)
-	}
 	for extName, plats := range m.Extensions {
 		if !isValidExtName(extName) {
 			continue
 		}
-		for platform, art := range plats {
-			fn := strings.TrimSpace(art.Filename)
-			if fn == "" {
-				var ok bool
-				fn, ok = extArtifactFilename(extName, platform)
-				if !ok {
-					continue
-				}
+		for platform, rawSum := range plats {
+			fn, ok := extArtifactFilename(extName, platform)
+			if !ok {
+				continue
 			}
-			sum := strings.ToLower(strings.TrimSpace(art.SHA256))
+			sum := strings.ToLower(strings.TrimSpace(rawSum))
 			if !isValidSHA256(sum) {
-				return fmt.Errorf("clients: invalid sha256 for %s %s in manifest-ext.json", extName, platform)
+				return fmt.Errorf("clients: invalid sha256 for %s %s in manifest.json", extName, platform)
 			}
 			if _, exists := cs.getExt(extName, platform); !exists {
-				cs.addExtSum(extName, platform, fn, sum, strings.TrimSpace(art.Version))
+				cs.addExtSum(extName, platform, fn, sum)
 			}
 		}
 	}
@@ -502,9 +473,9 @@ func parseExtManifestJSON(cs *clientSet, data []byte) error {
 }
 
 // loadClientSet builds the set from a directory of tunn-<os>-<arch> and
-// tunn-<ext>-<os>-<arch> files, release manifest.json / manifest-ext.json,
+// tunn-<ext>-<os>-<arch> files, unified release manifest.json (v: 2),
 // and/or a legacy SHA256SUMS file, or from a single client binary for the
-// server's own platform. Precedence is: on-disk binaries > manifest*.json > SHA256SUMS.
+// server's own platform. Precedence is: on-disk binaries > manifest.json > SHA256SUMS.
 func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
 	cs := newClientSet()
 	if clientsDir != "" {
@@ -531,16 +502,6 @@ func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
 		}
 		if merr == nil {
 			if err := parseManifestJSON(cs, mdata); err != nil {
-				return nil, err
-			}
-		}
-		extManifestPath := filepath.Join(clientsDir, "manifest-ext.json")
-		emdata, emerr := os.ReadFile(extManifestPath)
-		if emerr != nil && !os.IsNotExist(emerr) {
-			return nil, fmt.Errorf("clients: %w", emerr)
-		}
-		if emerr == nil {
-			if err := parseExtManifestJSON(cs, emdata); err != nil {
 				return nil, err
 			}
 		}
