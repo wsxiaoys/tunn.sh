@@ -10,12 +10,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,11 +42,23 @@ const (
 
 	sshTerminalType = "xterm-256color"
 
-	sshDefaultCols           = 80
-	sshDefaultRows           = 24
-	sshDefaultConnectTimeout = 25 * time.Second
-	sshDefaultExecTimeout    = 8 * time.Second
-	sshDefaultCtrlTimeout    = 10 * time.Second
+	sshDefaultCols            = 80
+	sshDefaultRows            = 24
+	sshDefaultConnectTimeout  = 25 * time.Second
+	sshDefaultExecTimeout     = 8 * time.Second
+	sshDefaultCtrlTimeout     = 10 * time.Second
+	sshDefaultUnixHTTPTimeout = 10 * time.Second
+	sshDefaultPTYReqTimeout   = 8 * time.Second
+
+	sshDefaultUnixHTTPSocket   = "daemon.sock"
+	sshDefaultUnixHTTPMaxBytes = 4 << 20 // 4 MiB
+	sshHardCapUnixHTTPMaxBytes = 8 << 20 // 8 MiB
+	sshMaxPendingResizeOps     = 256
+
+	sshPTYReqSelect      = "select@tunn.sh"
+	sshPTYReqFocus       = "focus@tunn.sh"
+	sshPTYReqBlur        = "blur@tunn.sh"
+	sshPTYReqReleaseSize = "release-size@tunn.sh"
 
 	// sshMaxWriteBuf caps the bounded non-blocking PTY stdin queue per session
 	// so an unresponsive remote transport cannot grow memory without bound
@@ -69,15 +85,17 @@ const (
 	sshErrSessionClosed   = "session_closed"
 	sshErrTransportClosed = "transport_closed"
 	sshErrChannelRejected = "channel_rejected"
+	sshErrTooLarge        = "too_large"
 	sshErrInternalError   = "internal_error"
 )
 
 var (
-	errSSHHostKeyMismatch = errors.New("ssh: host key mismatch")
-	errSSHWriteBufferFull = errors.New("ssh: write buffer full")
-	errSSHConsumerClosed  = errors.New("ssh: consumer port closed")
-	errSSHSessionClosed   = errors.New("ssh: session closed")
-	errSSHInvalidRequest  = errors.New("ssh: invalid request")
+	errSSHHostKeyMismatch  = errors.New("ssh: host key mismatch")
+	errSSHWriteBufferFull  = errors.New("ssh: write buffer full")
+	errSSHConsumerClosed   = errors.New("ssh: consumer port closed")
+	errSSHSessionClosed    = errors.New("ssh: session closed")
+	errSSHInvalidRequest   = errors.New("ssh: invalid request")
+	errSSHResponseTooLarge = errors.New("ssh: response too large")
 )
 
 // sshHostKeyMismatchError wraps errSSHHostKeyMismatch with presented key details.
@@ -149,6 +167,42 @@ type sshCtrlOpenReply struct {
 	CtrlID uint64 `json:"ctrl_id"`
 }
 
+type sshUnixHTTPRequest struct {
+	Socket           string `json:"socket,omitempty"`
+	Method           string `json:"method"`
+	Path             string `json:"path"`
+	BodyB64          string `json:"body_b64,omitempty"`
+	ContentType      string `json:"content_type,omitempty"`
+	TimeoutMs        int    `json:"timeout_ms,omitempty"`
+	MaxResponseBytes int    `json:"max_response_bytes,omitempty"`
+}
+
+type sshUnixHTTPReply struct {
+	Status      int    `json:"status"`
+	BodyB64     string `json:"body_b64"`
+	ContentType string `json:"content_type,omitempty"`
+}
+
+type sshPTYRequestPayload struct {
+	Name       string `json:"name"`
+	PayloadB64 string `json:"payload_b64,omitempty"`
+	WantReply  bool   `json:"want_reply"`
+	TimeoutMs  int    `json:"timeout_ms,omitempty"`
+}
+
+type sshPTYRequestReply struct {
+	OK       bool  `json:"ok"`
+	Accepted *bool `json:"accepted,omitempty"`
+}
+
+// sshDirectStreamLocal is the OpenSSH PROTOCOL §2.4 channel payload for
+// direct-streamlocal@openssh.com.
+type sshDirectStreamLocal struct {
+	SocketPath   string
+	Reserved     string
+	ReservedPort uint32
+}
+
 func sshErrorJSON(code string, err error) string {
 	msg := ""
 	if err != nil {
@@ -174,6 +228,9 @@ func classifySSHError(err error) string {
 	}
 	if errors.Is(err, errSSHSessionClosed) {
 		return sshErrSessionClosed
+	}
+	if errors.Is(err, errSSHResponseTooLarge) {
+		return sshErrTooLarge
 	}
 	if errors.Is(err, context.Canceled) {
 		return sshErrCancelled
@@ -354,31 +411,57 @@ type sshSession struct {
 	stopped        atomic.Bool
 	consumerClosed atomic.Bool
 
-	mu       sync.Mutex
-	closed   bool
-	client   *ssh.Client
-	rawConn  net.Conn
-	pty      *ssh.Session
-	cleanups map[uint64]func()
-	cleanSeq uint64
+	mu             sync.Mutex
+	closed         bool
+	client         *ssh.Client
+	rawConn        net.Conn
+	pty            *ssh.Session
+	cleanups       map[uint64]func()
+	cleanSeq       uint64
+	unixHTTPClient *http.Client
+	unixHTTPSocks  map[string]string
 
 	resizeMu         sync.Mutex
 	resizeCh         chan struct{}
-	pendingCols      int
-	pendingRows      int
+	resizeOps        []sshResizeOp
 	hasPendingResize bool
+	resizeClosed     bool
 }
 
-// registerCleanup attaches a teardown callback (e.g. for ctrl channels or
-// T-321 SFTP handles) that runs automatically when the session closes. Returns
-// ok=false if the session is already closed or stopped.
+type sshResizeOpKind int
+
+const (
+	sshResizeOpWindowChange sshResizeOpKind = iota
+	sshResizeOpPTYRequest
+)
+
+type sshResizeOp struct {
+	kind       sshResizeOpKind
+	cols       int
+	rows       int
+	name       string
+	payload    []byte
+	postString func(string) bool
+}
+
+// registerCleanup attaches a teardown callback (e.g. for ctrl channels,
+// pooled unix-HTTP transports, or SFTP handles) that runs automatically when
+// the session closes. Returns ok=false if the session is already closed or stopped.
 func (s *sshSession) registerCleanup(fn func()) (unregister func(), ok bool) {
 	if fn == nil {
 		return func() {}, true
 	}
 	s.mu.Lock()
+	unreg, ok := s.registerCleanupLocked(fn)
+	s.mu.Unlock()
+	return unreg, ok
+}
+
+func (s *sshSession) registerCleanupLocked(fn func()) (unregister func(), ok bool) {
+	if fn == nil {
+		return func() {}, true
+	}
 	if s.closed || s.stopped.Load() {
-		s.mu.Unlock()
 		return nil, false
 	}
 	s.cleanSeq++
@@ -387,12 +470,23 @@ func (s *sshSession) registerCleanup(fn func()) (unregister func(), ok bool) {
 		s.cleanups = make(map[uint64]func())
 	}
 	s.cleanups[key] = fn
-	s.mu.Unlock()
 	return func() {
 		s.mu.Lock()
 		delete(s.cleanups, key)
 		s.mu.Unlock()
 	}, true
+}
+
+func (s *sshSession) livePTY() (*ssh.Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.stopped.Load() {
+		return nil, errSSHSessionClosed
+	}
+	if s.pty == nil {
+		return nil, fmt.Errorf("%w: session not ready", errSSHSessionClosed)
+	}
+	return s.pty, nil
 }
 
 func (s *sshSession) runCleanups() {
@@ -707,6 +801,7 @@ func (s *sshSession) run(p sshRunParams) {
 	if s.stdin != nil {
 		_ = s.stdin.Close()
 	}
+	s.drainResizeOpsClosed()
 	s.runCleanups()
 	s.cancel()
 
@@ -1083,7 +1178,22 @@ func applyTerminalSessionEnv(ptySess *ssh.Session, initialTab string, keepSize b
 	return initialTabAccepted, nil
 }
 
+func (s *sshSession) drainResizeOpsClosed() {
+	s.resizeMu.Lock()
+	s.resizeClosed = true
+	s.hasPendingResize = false
+	remaining := s.resizeOps
+	s.resizeOps = nil
+	s.resizeMu.Unlock()
+	for _, op := range remaining {
+		if op.kind == sshResizeOpPTYRequest && op.postString != nil {
+			op.postString(sshErrorJSON(sshErrSessionClosed, errSSHSessionClosed))
+		}
+	}
+}
+
 func (s *sshSession) runResizeLoop(ptySess *ssh.Session, done <-chan struct{}) {
+	defer s.drainResizeOpsClosed()
 	for {
 		select {
 		case <-done:
@@ -1091,18 +1201,47 @@ func (s *sshSession) runResizeLoop(ptySess *ssh.Session, done <-chan struct{}) {
 		case <-s.ctx.Done():
 			return
 		case <-s.resizeCh:
-			s.resizeMu.Lock()
-			if !s.hasPendingResize {
+			for {
+				select {
+				case <-done:
+					return
+				case <-s.ctx.Done():
+					return
+				default:
+				}
+				s.resizeMu.Lock()
+				if len(s.resizeOps) == 0 {
+					s.resizeMu.Unlock()
+					break
+				}
+				op := s.resizeOps[0]
+				s.resizeOps[0] = sshResizeOp{}
+				s.resizeOps = s.resizeOps[1:]
+				if len(s.resizeOps) == 0 {
+					s.resizeOps = nil
+					s.hasPendingResize = false
+				}
 				s.resizeMu.Unlock()
-				continue
-			}
-			cols := s.pendingCols
-			rows := s.pendingRows
-			s.hasPendingResize = false
-			s.resizeMu.Unlock()
 
-			if cols > 0 && rows > 0 {
-				_ = ptySess.WindowChange(rows, cols)
+				switch op.kind {
+				case sshResizeOpWindowChange:
+					if op.cols > 0 && op.rows > 0 {
+						_ = ptySess.WindowChange(op.rows, op.cols)
+					}
+				case sshResizeOpPTYRequest:
+					_, err := ptySess.SendRequest(op.name, false, op.payload)
+					if op.postString != nil {
+						if err != nil {
+							if s.ctx.Err() != nil {
+								op.postString(sshErrorJSON(sshErrSessionClosed, s.ctx.Err()))
+							} else {
+								op.postString(sshErrorJSON(classifySSHError(err), err))
+							}
+						} else {
+							op.postString(okJSON())
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1157,9 +1296,21 @@ func sshResize(id uint64, cols, rows, pxW, pxH int) int32 {
 	}
 
 	sess.resizeMu.Lock()
-	sess.pendingCols = cols
-	sess.pendingRows = rows
-	sess.hasPendingResize = true
+	if sess.resizeClosed {
+		sess.resizeMu.Unlock()
+		return -1
+	}
+	if sess.hasPendingResize && len(sess.resizeOps) > 0 && sess.resizeOps[len(sess.resizeOps)-1].kind == sshResizeOpWindowChange {
+		sess.resizeOps[len(sess.resizeOps)-1].cols = cols
+		sess.resizeOps[len(sess.resizeOps)-1].rows = rows
+	} else {
+		sess.resizeOps = append(sess.resizeOps, sshResizeOp{
+			kind: sshResizeOpWindowChange,
+			cols: cols,
+			rows: rows,
+		})
+		sess.hasPendingResize = true
+	}
 	sess.resizeMu.Unlock()
 
 	select {
@@ -1606,4 +1757,608 @@ func (q *sshByteQueue) Close() error {
 	q.cond.Broadcast()
 	q.mu.Unlock()
 	return nil
+}
+
+// sshOpenedChannel wraps an accepted ssh.Channel (with its request stream
+// already drained) so openWithAbandon can close late-accepted channels cleanly
+// without launching a channelConn readLoop goroutine.
+type sshUnixHTTPReqCtxKey struct{}
+
+type sshOpenedChannel struct {
+	ch ssh.Channel
+}
+
+func (o *sshOpenedChannel) Close() error {
+	return o.ch.Close()
+}
+
+type sshConnDeadline struct {
+	mu     sync.Mutex
+	timer  *time.Timer
+	cancel chan struct{}
+	gen    uint64
+}
+
+func newSSHConnDeadline() *sshConnDeadline {
+	return &sshConnDeadline{cancel: make(chan struct{})}
+}
+
+func isSSHClosedChan(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *sshConnDeadline) set(t time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.gen++
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+
+	expired := isSSHClosedChan(d.cancel)
+	if t.IsZero() {
+		if expired {
+			d.cancel = make(chan struct{})
+		}
+		return
+	}
+	if dur := time.Until(t); dur <= 0 {
+		if !expired {
+			close(d.cancel)
+		}
+		return
+	} else {
+		if expired {
+			d.cancel = make(chan struct{})
+		}
+		gen := d.gen
+		ch := d.cancel
+		d.timer = time.AfterFunc(dur, func() {
+			d.mu.Lock()
+			if d.gen == gen && !isSSHClosedChan(ch) {
+				close(ch)
+			}
+			d.mu.Unlock()
+		})
+	}
+}
+
+func (d *sshConnDeadline) stop() {
+	d.mu.Lock()
+	d.gen++
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+	d.mu.Unlock()
+}
+
+func (d *sshConnDeadline) wait() <-chan struct{} {
+	d.mu.Lock()
+	ch := d.cancel
+	d.mu.Unlock()
+	return ch
+}
+
+type sshChanReadChunk struct {
+	data []byte
+	err  error
+}
+
+// sshChannelConn adapts an ssh.Channel to net.Conn with working
+// SetReadDeadline/SetDeadline support so net/http Keep-Alive background reads
+// and per-request context cancellation unblock cleanly without goroutine leaks.
+type sshChannelConn struct {
+	ch       ssh.Channel
+	socket   string
+	chunks   chan sshChanReadChunk
+	readDone chan struct{}
+
+	// Owned by the single active reader (net/http Transport readLoop).
+	pending []byte
+	readErr error
+
+	readDL    *sshConnDeadline
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newSSHChannelConn(ch ssh.Channel, socket string) *sshChannelConn {
+	cc := &sshChannelConn{
+		ch:       ch,
+		socket:   socket,
+		chunks:   make(chan sshChanReadChunk),
+		readDone: make(chan struct{}),
+		readDL:   newSSHConnDeadline(),
+		closed:   make(chan struct{}),
+	}
+	go cc.readLoop()
+	return cc
+}
+
+func (c *sshChannelConn) readLoop() {
+	defer close(c.readDone)
+	defer close(c.chunks)
+	for {
+		buf := make([]byte, sshReadChunkBytes)
+		n, err := c.ch.Read(buf)
+		if n > 0 || err != nil {
+			select {
+			case c.chunks <- sshChanReadChunk{data: buf[:n], err: err}:
+			case <-c.closed:
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *sshChannelConn) Read(p []byte) (int, error) {
+	dl := c.readDL.wait()
+	select {
+	case <-dl:
+		return 0, os.ErrDeadlineExceeded
+	case <-c.closed:
+		return 0, net.ErrClosed
+	default:
+	}
+
+	if len(c.pending) > 0 {
+		n := copy(p, c.pending)
+		c.pending = c.pending[n:]
+		if len(c.pending) == 0 {
+			c.pending = nil
+		}
+		return n, nil
+	}
+	if c.readErr != nil {
+		err := c.readErr
+		c.readErr = nil
+		return 0, err
+	}
+
+	select {
+	case chunk, ok := <-c.chunks:
+		if !ok {
+			return 0, io.EOF
+		}
+		if len(chunk.data) > 0 {
+			n := copy(p, chunk.data)
+			if n < len(chunk.data) {
+				c.pending = chunk.data[n:]
+				c.readErr = chunk.err
+				return n, nil
+			}
+			return n, chunk.err
+		}
+		return 0, chunk.err
+	case <-dl:
+		return 0, os.ErrDeadlineExceeded
+	case <-c.closed:
+		return 0, net.ErrClosed
+	}
+}
+
+func (c *sshChannelConn) Write(p []byte) (int, error) {
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	default:
+	}
+	return c.ch.Write(p)
+}
+
+func (c *sshChannelConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		c.readDL.stop()
+		close(c.closed)
+		err = c.ch.Close()
+	})
+	return err
+}
+
+func (c *sshChannelConn) LocalAddr() net.Addr                { return &net.UnixAddr{Name: c.socket, Net: "unix"} }
+func (c *sshChannelConn) RemoteAddr() net.Addr               { return &net.UnixAddr{Name: c.socket, Net: "unix"} }
+func (c *sshChannelConn) SetDeadline(t time.Time) error      { return c.SetReadDeadline(t) }
+func (c *sshChannelConn) SetReadDeadline(t time.Time) error  { c.readDL.set(t); return nil }
+func (c *sshChannelConn) SetWriteDeadline(t time.Time) error { return nil }
+
+func (s *sshSession) lookupUnixHTTPSocket(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	s.mu.Lock()
+	sock := s.unixHTTPSocks[host]
+	s.mu.Unlock()
+	if sock == "" {
+		return sshDefaultUnixHTTPSocket
+	}
+	return sock
+}
+
+func (s *sshSession) getUnixHTTPClient(client *ssh.Client, socket string) (*http.Client, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed || s.stopped.Load() || s.client == nil {
+		return nil, "", errSSHSessionClosed
+	}
+	if s.unixHTTPSocks == nil {
+		s.unixHTTPSocks = map[string]string{"daemon": sshDefaultUnixHTTPSocket}
+	}
+	urlHost := "daemon"
+	if socket != sshDefaultUnixHTTPSocket {
+		sum := sha256.Sum256([]byte(socket))
+		urlHost = fmt.Sprintf("sock-%x", sum[:8])
+		s.unixHTTPSocks[urlHost] = socket
+	}
+	if s.unixHTTPClient != nil {
+		return s.unixHTTPClient, urlHost, nil
+	}
+
+	tr := &http.Transport{
+		DialContext: func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+			// net/http.Transport detaches dialCtx via context.WithoutCancel(req.Context())
+			// while preserving context values. Re-bind the dial to the originating
+			// request context (derived from s.ctx + timeout_ms) so stalled
+			// direct-streamlocal opens time out and openWithAbandon closes any
+			// late-accepted channel instead of parking it in the idle pool.
+			parentCtx := s.ctx
+			if origCtx, ok := dialCtx.Value(sshUnixHTTPReqCtxKey{}).(context.Context); ok && origCtx != nil {
+				parentCtx = origCtx
+			}
+			openCtx, openCancel := context.WithCancel(parentCtx)
+			defer openCancel()
+			stopDialWatch := context.AfterFunc(dialCtx, openCancel)
+			defer stopDialWatch()
+
+			sock := s.lookupUnixHTTPSocket(addr)
+			payload := ssh.Marshal(&sshDirectStreamLocal{SocketPath: sock})
+			opened, err := openWithAbandon(openCtx, func() (*sshOpenedChannel, error) {
+				ch, reqs, oerr := client.OpenChannel("direct-streamlocal@openssh.com", payload)
+				if oerr != nil {
+					return nil, oerr
+				}
+				go ssh.DiscardRequests(reqs)
+				return &sshOpenedChannel{ch: ch}, nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			return newSSHChannelConn(opened.ch, sock), nil
+		},
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		MaxConnsPerHost:     8,
+		IdleConnTimeout:     60 * time.Second,
+		DisableCompression:  false,
+	}
+	hc := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	if _, ok := s.registerCleanupLocked(tr.CloseIdleConnections); !ok {
+		tr.CloseIdleConnections()
+		return nil, "", errSSHSessionClosed
+	}
+	s.unixHTTPClient = hc
+	return hc, urlHost, nil
+}
+
+// sshUnixHTTP validates reqJSON synchronously, launches an async HTTP request
+// over the live SSH session's direct-streamlocal@openssh.com Keep-Alive pool,
+// and immediately returns {"ok":true} (or {"error":"...","code":"..."}).
+// Exactly one JSON completion envelope is posted to postString:
+//
+//	{"status":200,"body_b64":"...","content_type":"..."}   on HTTP response
+//	{"error":"...","code":"..."}                           on error
+func sshUnixHTTP(id uint64, reqJSON string, postString func(string) bool) string {
+	if id == 0 {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh unix http: invalid session id"))
+	}
+	trimmed := strings.TrimSpace(reqJSON)
+	if trimmed == "" {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh unix http: empty request"))
+	}
+	var req sshUnixHTTPRequest
+	if err := json.Unmarshal([]byte(trimmed), &req); err != nil {
+		return sshErrorJSON(sshErrInvalidRequest, fmt.Errorf("ssh unix http: parse request: %w", err))
+	}
+
+	socket := strings.TrimSpace(req.Socket)
+	if socket == "" {
+		socket = sshDefaultUnixHTTPSocket
+	}
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	if method == "" {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh unix http: method is required"))
+	}
+	path := strings.TrimSpace(req.Path)
+	if path == "" || !strings.HasPrefix(path, "/") {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh unix http: path must start with '/'"))
+	}
+	if strings.ContainsAny(path, "\r\n") {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh unix http: invalid path"))
+	}
+	if req.TimeoutMs < 0 {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh unix http: timeout_ms must be >= 0"))
+	}
+	if req.MaxResponseBytes < 0 {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh unix http: max_response_bytes must be >= 0"))
+	}
+
+	var reqBody []byte
+	if req.BodyB64 != "" {
+		var err error
+		reqBody, err = base64.StdEncoding.DecodeString(req.BodyB64)
+		if err != nil {
+			return sshErrorJSON(sshErrInvalidRequest, fmt.Errorf("ssh unix http: invalid body_b64: %w", err))
+		}
+	}
+
+	// Validate method and URL syntax synchronously before launching goroutine.
+	parsedURL, err := url.Parse("http://daemon" + path)
+	if err != nil || parsedURL.Scheme != "http" || parsedURL.Host != "daemon" {
+		return sshErrorJSON(sshErrInvalidRequest, fmt.Errorf("ssh unix http: invalid path %q", path))
+	}
+	if _, err := http.NewRequest(method, parsedURL.String(), nil); err != nil {
+		return sshErrorJSON(sshErrInvalidRequest, fmt.Errorf("ssh unix http: invalid request: %w", err))
+	}
+
+	sshMu.Lock()
+	sess := sshSessions[id]
+	sshMu.Unlock()
+	if sess == nil {
+		return sshErrorJSON(sshErrSessionClosed, errSSHSessionClosed)
+	}
+	if sess.mode == sshModeProbe {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh unix http: probe session does not support unix http"))
+	}
+	client, err := sess.liveClient()
+	if err != nil {
+		return sshErrorJSON(classifySSHError(err), err)
+	}
+
+	httpClient, urlHost, err := sess.getUnixHTTPClient(client, socket)
+	if err != nil {
+		return sshErrorJSON(classifySSHError(err), err)
+	}
+
+	timeout := sshDefaultUnixHTTPTimeout
+	if req.TimeoutMs > 0 {
+		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
+	}
+	maxBytes := sshDefaultUnixHTTPMaxBytes
+	if req.MaxResponseBytes > 0 {
+		maxBytes = req.MaxResponseBytes
+	}
+	if maxBytes > sshHardCapUnixHTTPMaxBytes {
+		maxBytes = sshHardCapUnixHTTPMaxBytes
+	}
+	contentType := strings.TrimSpace(req.ContentType)
+
+	go func() {
+		post := func(msg string) {
+			if postString != nil {
+				postString(msg)
+			}
+		}
+		reqCtx, reqCancel := context.WithTimeout(sess.ctx, timeout)
+		defer reqCancel()
+
+		var bodyReader io.Reader
+		if len(reqBody) > 0 {
+			bodyReader = bytes.NewReader(reqBody)
+		}
+		httpReqCtx := context.WithValue(reqCtx, sshUnixHTTPReqCtxKey{}, reqCtx)
+		httpReq, rerr := http.NewRequestWithContext(httpReqCtx, method, "http://"+urlHost+path, bodyReader)
+		if rerr != nil {
+			post(sshErrorJSON(sshErrInvalidRequest, rerr))
+			return
+		}
+		httpReq.Host = "daemon"
+		if contentType != "" {
+			httpReq.Header.Set("Content-Type", contentType)
+		}
+
+		resp, derr := httpClient.Do(httpReq)
+		if derr != nil {
+			if sess.ctx.Err() != nil {
+				post(sshErrorJSON(sshErrSessionClosed, sess.ctx.Err()))
+				return
+			}
+			if reqCtx.Err() != nil {
+				post(sshErrorJSON(sshErrTimeout, reqCtx.Err()))
+				return
+			}
+			post(sshErrorJSON(classifySSHError(derr), derr))
+			return
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			if sess.ctx.Err() != nil {
+				post(sshErrorJSON(sshErrSessionClosed, sess.ctx.Err()))
+				return
+			}
+			if reqCtx.Err() != nil {
+				post(sshErrorJSON(sshErrTimeout, reqCtx.Err()))
+				return
+			}
+			post(sshErrorJSON(classifySSHError(readErr), readErr))
+			return
+		}
+		if len(body) > maxBytes {
+			post(sshErrorJSON(sshErrTooLarge, fmt.Errorf("%w: response body exceeds limit (%d bytes)", errSSHResponseTooLarge, maxBytes)))
+			return
+		}
+
+		post(jsonString(sshUnixHTTPReply{
+			Status:      resp.StatusCode,
+			BodyB64:     base64.StdEncoding.EncodeToString(body),
+			ContentType: resp.Header.Get("Content-Type"),
+		}))
+	}()
+
+	return okJSON()
+}
+
+// sshPTYRequest validates reqJSON synchronously, dispatches an RFC 4254 SSH
+// session channel request on the live terminal PTY session identified by id,
+// and immediately returns {"ok":true} (or {"error":"...","code":"..."}).
+//
+// Fire-and-forget signals (release-size@tunn.sh, focus@tunn.sh, blur@tunn.sh)
+// route through runResizeLoop with wantReply=false so they stay strictly
+// ordered with sshResize and never hold x/crypto/ssh's ch.sentRequestMu across
+// network RTT. release-size@tunn.sh clears any unsent pending resize before
+// enqueueing. select@tunn.sh with want_reply=true runs bounded by timeout_ms.
+func sshPTYRequest(id uint64, reqJSON string, postString func(string) bool) string {
+	if id == 0 {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh pty request: invalid session id"))
+	}
+	trimmed := strings.TrimSpace(reqJSON)
+	if trimmed == "" {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh pty request: empty request"))
+	}
+	var req sshPTYRequestPayload
+	if err := json.Unmarshal([]byte(trimmed), &req); err != nil {
+		return sshErrorJSON(sshErrInvalidRequest, fmt.Errorf("ssh pty request: parse request: %w", err))
+	}
+
+	name := strings.TrimSpace(req.Name)
+	switch name {
+	case sshPTYReqSelect, sshPTYReqFocus, sshPTYReqBlur, sshPTYReqReleaseSize:
+	default:
+		return sshErrorJSON(sshErrInvalidRequest, fmt.Errorf("ssh pty request: unsupported request %q", req.Name))
+	}
+	if req.WantReply && name != sshPTYReqSelect {
+		return sshErrorJSON(sshErrInvalidRequest, fmt.Errorf("ssh pty request: want_reply=true is not permitted for %q", name))
+	}
+	if req.TimeoutMs < 0 {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh pty request: timeout_ms must be >= 0"))
+	}
+
+	var payload []byte
+	if req.PayloadB64 != "" {
+		var err error
+		payload, err = base64.StdEncoding.DecodeString(req.PayloadB64)
+		if err != nil {
+			return sshErrorJSON(sshErrInvalidRequest, fmt.Errorf("ssh pty request: invalid payload_b64: %w", err))
+		}
+	}
+
+	sshMu.Lock()
+	sess := sshSessions[id]
+	sshMu.Unlock()
+	if sess == nil {
+		return sshErrorJSON(sshErrSessionClosed, errSSHSessionClosed)
+	}
+	if sess.mode != sshModeTerminal {
+		return sshErrorJSON(sshErrInvalidRequest, errors.New("ssh pty request: session is not in terminal mode"))
+	}
+	ptySess, err := sess.livePTY()
+	if err != nil {
+		return sshErrorJSON(classifySSHError(err), err)
+	}
+
+	if !req.WantReply {
+		sess.resizeMu.Lock()
+		if sess.resizeClosed {
+			sess.resizeMu.Unlock()
+			return sshErrorJSON(sshErrSessionClosed, errSSHSessionClosed)
+		}
+		if name == sshPTYReqReleaseSize {
+			kept := sess.resizeOps[:0]
+			for _, op := range sess.resizeOps {
+				if op.kind != sshResizeOpWindowChange {
+					kept = append(kept, op)
+				}
+			}
+			for i := len(kept); i < len(sess.resizeOps); i++ {
+				sess.resizeOps[i] = sshResizeOp{}
+			}
+			sess.resizeOps = kept
+			sess.hasPendingResize = false
+		} else {
+			sess.hasPendingResize = false
+		}
+		if len(sess.resizeOps) >= sshMaxPendingResizeOps {
+			sess.resizeMu.Unlock()
+			return sshErrorJSON(sshErrTransportClosed, errors.New("ssh pty request: send queue full"))
+		}
+		sess.resizeOps = append(sess.resizeOps, sshResizeOp{
+			kind:       sshResizeOpPTYRequest,
+			name:       name,
+			payload:    payload,
+			postString: postString,
+		})
+		sess.resizeMu.Unlock()
+
+		select {
+		case sess.resizeCh <- struct{}{}:
+		default:
+		}
+		return okJSON()
+	}
+
+	timeout := sshDefaultPTYReqTimeout
+	if req.TimeoutMs > 0 {
+		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
+	}
+
+	go func() {
+		post := func(msg string) {
+			if postString != nil {
+				postString(msg)
+			}
+		}
+		reqCtx, reqCancel := context.WithTimeout(sess.ctx, timeout)
+		defer reqCancel()
+
+		type sendRes struct {
+			accepted bool
+			err      error
+		}
+		resCh := make(chan sendRes, 1)
+		go func() {
+			ok, serr := ptySess.SendRequest(name, true, payload)
+			resCh <- sendRes{accepted: ok, err: serr}
+		}()
+
+		select {
+		case r := <-resCh:
+			if r.err != nil {
+				if sess.ctx.Err() != nil {
+					post(sshErrorJSON(sshErrSessionClosed, sess.ctx.Err()))
+					return
+				}
+				post(sshErrorJSON(classifySSHError(r.err), r.err))
+				return
+			}
+			accepted := r.accepted
+			post(jsonString(sshPTYRequestReply{OK: true, Accepted: &accepted}))
+		case <-reqCtx.Done():
+			if sess.ctx.Err() != nil {
+				post(sshErrorJSON(sshErrSessionClosed, sess.ctx.Err()))
+				return
+			}
+			post(sshErrorJSON(sshErrTimeout, reqCtx.Err()))
+		}
+	}()
+
+	return okJSON()
 }

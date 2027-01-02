@@ -337,6 +337,41 @@ func tunn_ssh_ctrl_close(cCtrlID C.uint64_t) {
 	sshCtrlClose(uint64(cCtrlID))
 }
 
+// tunn_ssh_unix_http executes an async HTTP request over the live SSH
+// session's direct-streamlocal@openssh.com channel (defaulting to
+// "daemon.sock") backed by a per-session HTTP Keep-Alive connection pool.
+// Strictly non-blocking: returns {"ok":true} immediately on launch or
+// {"error":"...","code":"..."} on synchronous validation failure, and posts
+// exactly one completion JSON envelope to cDartPort via Dart_PostCObject:
+//
+//	{"status":200,"body_b64":"...","content_type":"..."}   on HTTP response
+//	{"error":"...","code":"..."}                           on error
+//
+// Free the returned string with tunn_dial_free.
+//
+//export tunn_ssh_unix_http
+func tunn_ssh_unix_http(cID C.uint64_t, cReqJSON *C.char, cDartPort C.int64_t, cDartAPI unsafe.Pointer) *C.char {
+	return C.CString(sshUnixHTTPDart(uint64(cID), cGoString(cReqJSON), int64(cDartPort), cDartAPI))
+}
+
+// tunn_ssh_pty_request sends an async RFC 4254 SSH session channel request
+// (select@tunn.sh, focus@tunn.sh, blur@tunn.sh, release-size@tunn.sh) on the
+// live terminal session identified by cID. Strictly non-blocking: returns
+// {"ok":true} immediately on launch or {"error":"...","code":"..."} on
+// synchronous validation failure, and posts exactly one completion JSON
+// envelope to cDartPort via Dart_PostCObject:
+//
+//	{"ok":true,"accepted":true|false}   when want_reply is true
+//	{"ok":true}                         when want_reply is false
+//	{"error":"...","code":"..."}        on error
+//
+// Free the returned string with tunn_dial_free.
+//
+//export tunn_ssh_pty_request
+func tunn_ssh_pty_request(cID C.uint64_t, cReqJSON *C.char, cDartPort C.int64_t, cDartAPI unsafe.Pointer) *C.char {
+	return C.CString(sshPTYRequestDart(uint64(cID), cGoString(cReqJSON), int64(cDartPort), cDartAPI))
+}
+
 // tunn_ssh_sftp_open opens a fresh independent *sftp.Client channel on the
 // live SSH session identified by cSessID and returns {"sftp_id":K} or
 // {"error":"...","code":"..."}. Blocking during channel open: callers must
