@@ -10,6 +10,7 @@ import android.util.Base64
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -38,6 +39,10 @@ internal interface TunnBrowserChromeHost {
     fun onFaviconReceived(iconDataUrl: String?)
     fun onOpenNewTab(url: String)
     fun openExternalUri(uri: Uri)
+    fun onShowFileChooser(
+        filePathCallback: ValueCallback<Array<Uri>>?,
+        params: WebChromeClient.FileChooserParams?,
+    ): Boolean = false
 }
 
 internal class TunnBrowserWebViewClient(
@@ -237,4 +242,13 @@ internal class TunnBrowserWebChromeClient(
         defaultValue = defaultValue,
         result = result,
     )
+
+    override fun onShowFileChooser(
+        webView: WebView?,
+        filePathCallback: ValueCallback<Array<Uri>>?,
+        fileChooserParams: FileChooserParams?,
+    ): Boolean {
+        if (host.isDisposed || filePathCallback == null) return false
+        return host.onShowFileChooser(filePathCallback, fileChooserParams)
+    }
 }

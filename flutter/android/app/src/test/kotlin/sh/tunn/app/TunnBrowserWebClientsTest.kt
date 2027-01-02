@@ -5,6 +5,8 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Message
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -66,6 +68,8 @@ class TunnBrowserWebClientsTest {
         val favicons = mutableListOf<String?>()
         val openedTabs = mutableListOf<String>()
         val externalUris = mutableListOf<Uri>()
+        val fileChooserRequests = mutableListOf<Pair<ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?>>()
+        var fileChooserResult = true
 
         override fun onProgressChanged(newProgress: Int) {
             progressEvents.add(newProgress)
@@ -85,6 +89,14 @@ class TunnBrowserWebClientsTest {
 
         override fun openExternalUri(uri: Uri) {
             externalUris.add(uri)
+        }
+
+        override fun onShowFileChooser(
+            filePathCallback: ValueCallback<Array<Uri>>?,
+            params: WebChromeClient.FileChooserParams?,
+        ): Boolean {
+            fileChooserRequests.add(filePathCallback to params)
+            return fileChooserResult
         }
     }
 
@@ -423,5 +435,60 @@ class TunnBrowserWebClientsTest {
             }
             assertTrue(client.onCreateWindow(wv, isDialog = false, isUserGesture = true, resultMsg = okMsg))
         }
+    }
+
+    @Test
+    fun webChromeClientOnShowFileChooserDelegatesWhenActive() {
+        val host = FakeChromeHost()
+        val dialogs = mock(TunnBrowserDialogs::class.java)
+        val client = TunnBrowserWebChromeClient(host, dialogs, mock(Handler::class.java))
+        val wv = mock(WebView::class.java)
+        @Suppress("UNCHECKED_CAST")
+        val callback = mock(ValueCallback::class.java) as ValueCallback<Array<Uri>>
+        val params = mock(WebChromeClient.FileChooserParams::class.java)
+
+        host.fileChooserResult = true
+        assertTrue(client.onShowFileChooser(wv, callback, params))
+        assertEquals(1, host.fileChooserRequests.size)
+        assertEquals(callback, host.fileChooserRequests[0].first)
+        assertEquals(params, host.fileChooserRequests[0].second)
+
+        host.fileChooserResult = false
+        assertFalse(client.onShowFileChooser(wv, callback, null))
+        assertEquals(2, host.fileChooserRequests.size)
+        assertEquals(null, host.fileChooserRequests[1].second)
+    }
+
+    @Test
+    fun webChromeClientOnShowFileChooserReturnsFalseWhenDisposedOrCallbackNull() {
+        val host = FakeChromeHost()
+        val dialogs = mock(TunnBrowserDialogs::class.java)
+        val client = TunnBrowserWebChromeClient(host, dialogs, mock(Handler::class.java))
+        val wv = mock(WebView::class.java)
+        @Suppress("UNCHECKED_CAST")
+        val callback = mock(ValueCallback::class.java) as ValueCallback<Array<Uri>>
+        val params = mock(WebChromeClient.FileChooserParams::class.java)
+
+        assertFalse(client.onShowFileChooser(wv, null, params))
+        assertTrue(host.fileChooserRequests.isEmpty())
+
+        host.isDisposed = true
+        assertFalse(client.onShowFileChooser(wv, callback, params))
+        assertTrue(host.fileChooserRequests.isEmpty())
+    }
+
+    @Test
+    fun chromeHostDefaultOnShowFileChooserReturnsFalse() {
+        val minimalHost = object : TunnBrowserChromeHost {
+            override val isDisposed: Boolean = false
+            override fun onProgressChanged(newProgress: Int) = Unit
+            override fun onTitleReceived() = Unit
+            override fun onFaviconReceived(iconDataUrl: String?) = Unit
+            override fun onOpenNewTab(url: String) = Unit
+            override fun openExternalUri(uri: Uri) = Unit
+        }
+        @Suppress("UNCHECKED_CAST")
+        val callback = mock(ValueCallback::class.java) as ValueCallback<Array<Uri>>
+        assertFalse(minimalHost.onShowFileChooser(callback, null))
     }
 }
