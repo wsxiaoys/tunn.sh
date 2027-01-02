@@ -736,6 +736,22 @@ final class TunnBrowserPoliciesTests: XCTestCase {
     XCTAssertFalse(TunnBrowserPlatformView.parseJavaScriptBoolResult(NSNull()))
   }
 
+  func testReplaceFragmentScriptUsesHistoryReplaceStateAndDispatchesHashChangeEvent() {
+    let script = TunnBrowserPlatformView.replaceFragmentScript
+    XCTAssertTrue(script.contains("window.history.replaceState(window.history.state, \"\", nextUrl);"))
+    XCTAssertTrue(script.contains("HashChangeEvent"))
+    XCTAssertTrue(script.contains("new HashChangeEvent(\"hashchange\""))
+    XCTAssertTrue(script.contains("window.dispatchEvent(event);"))
+    XCTAssertFalse(
+      script.contains("window.location.replace"),
+      "replaceFragmentScript must not call window.location.replace (triggers full WebKit HTTP reload over SOCKS5 proxy)"
+    )
+    XCTAssertFalse(
+      script.contains("window.location.hash ="),
+      "replaceFragmentScript must not assign window.location.hash (triggers full WebKit HTTP reload over SOCKS5 proxy)"
+    )
+  }
+
   func testShouldShowFragmentTransitionCoverActivatesOnlyForReusedProxyReadyFragmentChangeWithVisibleColor() {
     let paneA = "http://workstation-a.tunn:7318/?embed=1#/pane/a?theme=dark"
     let paneB = "http://workstation-a.tunn:7318/?embed=1#/pane/b?theme=dark"

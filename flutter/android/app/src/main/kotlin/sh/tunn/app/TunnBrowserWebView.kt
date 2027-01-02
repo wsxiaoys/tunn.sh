@@ -132,7 +132,28 @@ object TunnBrowserWebView {
                 ) {
                   return false;
                 }
-                window.location.replace(hash);
+                if (typeof hash !== "string" || hash.length === 0) {
+                  return false;
+                }
+                var normalizedHash = hash.charAt(0) === "#" ? hash : "#" + hash;
+                if (normalizedHash.length < 2) {
+                  return false;
+                }
+                var oldURL = window.location.href;
+                var nextUrl =
+                  window.location.origin +
+                  window.location.pathname +
+                  window.location.search +
+                  normalizedHash;
+                window.history.replaceState(window.history.state, "", nextUrl);
+                var newURL = window.location.href;
+                if (oldURL !== newURL) {
+                  var event =
+                    typeof HashChangeEvent === "function"
+                      ? new HashChangeEvent("hashchange", { oldURL: oldURL, newURL: newURL })
+                      : new Event("hashchange");
+                  window.dispatchEvent(event);
+                }
                 return true;
               } catch (e) {
                 return false;
