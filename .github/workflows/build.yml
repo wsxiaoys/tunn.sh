@@ -203,7 +203,7 @@ jobs:
           if grep -qEv '^((flutter|web/app|cmd/tunn/webui|\.agents|docs)/|(README|SECURITY|CONTRIBUTING)\.md$|LICENSE$|scripts/(release-ios|play-upload|test_play_upload|android-ndk|rec-tmux|cast-to-gif)\.sh$|\.github/workflows/(ios|android|worker)\.yml$)' <<< "$files"; then
             go_changed=true
           fi
-          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/|scripts/list-ffi-exports\.sh$|testdata/(envelopes|relayproto)/|testdata/contracts/(feedback_worker|libtunn_dart_ffi|netcheck_result|node_stats|ping_result|room_info|term_state|tunn_ctrl)\.json$|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/|scripts/list-ffi-exports\.sh$|testdata/(envelopes|relayproto)/|testdata/contracts/(feedback_worker|libtunn_dart_ffi|netcheck_result|node_stats|ping_result|room_info|term_state)\.json$|\.github/workflows/build\.yml$)' <<< "$files"; then
             flutter_changed=true
           fi
           if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/(android/|pigeons/|pubspec\.(yaml|lock)$|\.fvmrc$|tool/build_tunn_dial_android\.sh$)|scripts/(list-ffi-exports\.sh|android-ndk\.sh)$|testdata/envelopes/|testdata/contracts/(push_transport|tun_ffi)\.json$|\.github/workflows/build\.yml$)' <<< "$files"; then
