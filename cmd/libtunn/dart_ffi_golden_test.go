@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/proto"
@@ -48,6 +50,12 @@ type libtunnDartFFIContractDoc struct {
 	SSHEvents              []dartFFIContractRow `json:"ssh_events"`
 	SSHExec                []dartFFIContractRow `json:"ssh_exec"`
 	SSHCtrlOpen            []dartFFIContractRow `json:"ssh_ctrl_open"`
+	SSHUnixHTTPRequest     json.RawMessage      `json:"ssh_unix_http_request"`
+	SSHUnixHTTPStart       []dartFFIContractRow `json:"ssh_unix_http_start"`
+	SSHUnixHTTPReply       []dartFFIContractRow `json:"ssh_unix_http_reply"`
+	SSHPTYRequest          json.RawMessage      `json:"ssh_pty_request"`
+	SSHPTYRequestStart     []dartFFIContractRow `json:"ssh_pty_request_start"`
+	SSHPTYRequestReply     []dartFFIContractRow `json:"ssh_pty_request_reply"`
 	SSHSftpOpen            []dartFFIContractRow `json:"ssh_sftp_open"`
 	SSHSftpOpRequests      []dartFFIContractRow `json:"ssh_sftp_op_requests"`
 	SSHSftpOpReplies       []dartFFIContractRow `json:"ssh_sftp_op_replies"`
@@ -96,6 +104,8 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 	samplePermFile := uint32(0o644)
 	samplePermDir := uint32(0o755)
 	sampleTotal := int64(204800)
+	ptyAcceptedTrue := true
+	ptyAcceptedFalse := false
 
 	return libtunnDartFFIContractDoc{
 		Version:  1,
@@ -596,6 +606,129 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 				Wire:        rawFromJSONString(t, sshCtrlOpen(999999, nil, nil)),
 			},
 		},
+		SSHUnixHTTPRequest: mustRawJSON(t, sshUnixHTTPRequest{
+			Socket:           sshDefaultUnixHTTPSocket,
+			Method:           "POST",
+			Path:             "/v1/muxer/tabs",
+			BodyB64:          base64.StdEncoding.EncodeToString([]byte(`{"workspace":"/home/dev/app"}`)),
+			ContentType:      "application/json",
+			TimeoutMs:        8000,
+			MaxResponseBytes: sshDefaultUnixHTTPMaxBytes,
+		}),
+		SSHUnixHTTPStart: []dartFFIContractRow{
+			{
+				Name:        "ok",
+				Description: "tunn_ssh_unix_http validated request and launched asynchronously",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, okJSON()),
+			},
+			{
+				Name:        "error_invalid_request",
+				Description: "tunn_ssh_unix_http rejected missing method synchronously",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshUnixHTTP(1, `{"method":"","path":"/v1/status"}`, nil)),
+			},
+			{
+				Name:        "error_session_closed",
+				Description: "tunn_ssh_unix_http rejected unknown session with session_closed code",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshUnixHTTP(999999, `{"method":"GET","path":"/v1/status"}`, nil)),
+			},
+		},
+		SSHUnixHTTPReply: []dartFFIContractRow{
+			{
+				Name:        "ok",
+				Description: "tunn_ssh_unix_http posted binary-safe HTTP response envelope",
+				ExpectOK:    true,
+				Wire: rawFromJSONString(t, jsonString(sshUnixHTTPReply{
+					Status:      200,
+					BodyB64:     base64.StdEncoding.EncodeToString([]byte(`{"ok":true}`)),
+					ContentType: "application/json",
+				})),
+			},
+			{
+				Name:        "error_channel_rejected",
+				Description: "tunn_ssh_unix_http mapped ssh.Prohibited to channel_rejected",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshErrorJSON(sshErrChannelRejected, &ssh.OpenChannelError{Reason: ssh.Prohibited, Message: "tunn: direct-streamlocal is restricted to daemon.sock"})),
+			},
+			{
+				Name:        "error_timeout",
+				Description: "tunn_ssh_unix_http mapped request deadline exceeded to timeout",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshErrorJSON(sshErrTimeout, context.DeadlineExceeded)),
+			},
+			{
+				Name:        "error_too_large",
+				Description: "tunn_ssh_unix_http rejected response exceeding max_response_bytes",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshErrorJSON(sshErrTooLarge, errors.New("ssh: response too large: response body exceeds limit (4194304 bytes)"))),
+			},
+			{
+				Name:        "error_session_closed",
+				Description: "tunn_ssh_unix_http mapped parent session closure to session_closed",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshErrorJSON(sshErrSessionClosed, errSSHSessionClosed)),
+			},
+		},
+		SSHPTYRequest: mustRawJSON(t, sshPTYRequestPayload{
+			Name:       sshPTYReqSelect,
+			PayloadB64: base64.StdEncoding.EncodeToString(ssh.Marshal(struct{ Unit string }{Unit: "tab-1"})),
+			WantReply:  true,
+			TimeoutMs:  8000,
+		}),
+		SSHPTYRequestStart: []dartFFIContractRow{
+			{
+				Name:        "ok",
+				Description: "tunn_ssh_pty_request validated request and launched asynchronously",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, okJSON()),
+			},
+			{
+				Name:        "error_invalid_request",
+				Description: "tunn_ssh_pty_request rejected non-allowlisted request name synchronously",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshPTYRequest(1, `{"name":"exec"}`, nil)),
+			},
+			{
+				Name:        "error_session_closed",
+				Description: "tunn_ssh_pty_request rejected unknown session with session_closed code",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshPTYRequest(999999, `{"name":"focus@tunn.sh"}`, nil)),
+			},
+		},
+		SSHPTYRequestReply: []dartFFIContractRow{
+			{
+				Name:        "ok_accepted",
+				Description: "tunn_ssh_pty_request select@tunn.sh accepted by node",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(sshPTYRequestReply{OK: true, Accepted: &ptyAcceptedTrue})),
+			},
+			{
+				Name:        "ok_rejected",
+				Description: "tunn_ssh_pty_request select@tunn.sh rejected by node",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(sshPTYRequestReply{OK: true, Accepted: &ptyAcceptedFalse})),
+			},
+			{
+				Name:        "ok_fire_and_forget",
+				Description: "tunn_ssh_pty_request focus/blur/release-size@tunn.sh sent with want_reply=false",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, okJSON()),
+			},
+			{
+				Name:        "error_timeout",
+				Description: "tunn_ssh_pty_request select@tunn.sh timed out waiting for reply",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshErrorJSON(sshErrTimeout, context.DeadlineExceeded)),
+			},
+			{
+				Name:        "error_session_closed",
+				Description: "tunn_ssh_pty_request aborted because parent session closed",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, sshErrorJSON(sshErrSessionClosed, errSSHSessionClosed)),
+			},
+		},
 		SSHSftpOpen: []dartFFIContractRow{
 			{
 				Name:        "ok",
@@ -915,6 +1048,22 @@ func TestLibtunnDartFFIContractGolden(t *testing.T) {
 	}
 	if _, err := parseSSHHostKeys(sshReq.HostKeys); err != nil {
 		t.Fatalf("parseSSHHostKeys(contract): %v", err)
+	}
+
+	// Verify ssh_unix_http_request and ssh_pty_request unmarshal cleanly.
+	var unixHTTPReq sshUnixHTTPRequest
+	if err := json.Unmarshal(doc.SSHUnixHTTPRequest, &unixHTTPReq); err != nil {
+		t.Fatalf("unmarshal ssh_unix_http_request: %v", err)
+	}
+	if unixHTTPReq.Socket != sshDefaultUnixHTTPSocket || unixHTTPReq.Method != "POST" || unixHTTPReq.Path != "/v1/muxer/tabs" {
+		t.Fatalf("ssh_unix_http_request = %+v", unixHTTPReq)
+	}
+	var ptyReq sshPTYRequestPayload
+	if err := json.Unmarshal(doc.SSHPTYRequest, &ptyReq); err != nil {
+		t.Fatalf("unmarshal ssh_pty_request: %v", err)
+	}
+	if ptyReq.Name != sshPTYReqSelect || !ptyReq.WantReply {
+		t.Fatalf("ssh_pty_request = %+v", ptyReq)
 	}
 
 	// Verify ssh_sftp_op_requests and ssh_sftp_transfer_request unmarshal cleanly.

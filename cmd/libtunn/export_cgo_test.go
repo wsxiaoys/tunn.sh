@@ -28,6 +28,16 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
+		"tunn_ssh_unix_http": func() string {
+			p := tunn_ssh_unix_http(0, nil, 0, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_ssh_pty_request": func() string {
+			p := tunn_ssh_pty_request(0, nil, 0, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
 		"tunn_ssh_sftp_open": func() string {
 			p := tunn_ssh_sftp_open(0)
 			defer tunn_dial_free(p)
