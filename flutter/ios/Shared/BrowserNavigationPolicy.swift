@@ -35,7 +35,8 @@ enum BrowserLoadUrlAction: Equatable {
   case noop
   /// Target URL differs from the currently committed `http`/`https` document
   /// only in its non-empty `#` fragment; update the fragment in-document via
-  /// `window.location.replace(hash)` (zero reload, no history entry).
+  /// `window.history.replaceState` + `hashchange` (zero reload, no history
+  /// entry).
   case replaceFragment(hash: String)
   /// Perform a standard full navigation (`webView.load(URLRequest)`).
   case loadRequest

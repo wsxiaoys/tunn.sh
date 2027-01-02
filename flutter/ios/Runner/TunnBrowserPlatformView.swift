@@ -51,10 +51,11 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     return num.boolValue
   }
 
-  /// Replaces the live document's `#` fragment via `window.location.replace(hash)`
-  /// using `callAsyncJavaScript` argument passing (never string interpolation),
-  /// verifying that the live document still matches `targetUrl`'s origin,
-  /// pathname, and query before mutating its hash.
+  /// Replaces the live document's `#` fragment via `window.history.replaceState`
+  /// and dispatches a `hashchange` event (zero WebKit HTTP reload, no history
+  /// entry) using `callAsyncJavaScript` argument passing (never string
+  /// interpolation), verifying that the live document still matches
+  /// `targetUrl`'s origin, pathname, and query before mutating its hash.
   static func defaultFragmentReplacer(
     webView: WKWebView,
     targetURL: String,
@@ -354,7 +355,28 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     ) {
       return false;
     }
-    window.location.replace(hash);
+    if (typeof hash !== "string" || hash.length === 0) {
+      return false;
+    }
+    const normalizedHash = hash.startsWith("#") ? hash : "#" + hash;
+    if (normalizedHash.length < 2) {
+      return false;
+    }
+    const oldURL = window.location.href;
+    const nextUrl =
+      window.location.origin +
+      window.location.pathname +
+      window.location.search +
+      normalizedHash;
+    window.history.replaceState(window.history.state, "", nextUrl);
+    const newURL = window.location.href;
+    if (oldURL !== newURL) {
+      const event =
+        typeof HashChangeEvent === "function"
+          ? new HashChangeEvent("hashchange", { oldURL, newURL })
+          : new Event("hashchange");
+      window.dispatchEvent(event);
+    }
     return true;
     """
 
@@ -431,8 +453,9 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   /// production, injectable in unit tests).
   let fragmentReplacer: FragmentReplacer
 
-  /// Target URL of an in-flight JS `window.location.replace(hash)` call, used
-  /// to deduplicate redundant `loadUrl` calls before `webView.url` catches up.
+  /// Target URL of an in-flight JS fragment replacement (`replaceState` +
+  /// `hashchange`) call, used to deduplicate redundant `loadUrl` calls before
+  /// `webView.url` catches up.
   var pendingFragmentTargetURL: String?
 
   /// Suppresses stale pre-switch `emitNavigationState()` calls during `.reused`

@@ -1093,7 +1093,7 @@ class TunnBrowserWebViewTest {
         )
         assertEquals(BrowserLoadUrlAction.Noop, noopAction)
 
-        // 2. Fragment-only pane switch -> ReplaceFragment (in-document window.location.replace).
+        // 2. Fragment-only pane switch -> ReplaceFragment (in-document replaceState + hashchange).
         val replacePane = TunnBrowserWebView.executeInWebViewLoad(
             targetUrl = paneB,
             committedUrl = paneA,
@@ -1170,14 +1170,20 @@ class TunnBrowserWebViewTest {
             events,
         )
 
-        // Verify generated JS uses safe JSON-quoted arguments and window.location.replace(hash).
+        // Verify generated JS uses safe JSON-quoted arguments, history.replaceState,
+        // and HashChangeEvent("hashchange") without window.location.replace.
         val script = TunnBrowserWebView.buildReplaceFragmentScript(
             targetUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/a\"quote'test",
             hash = "#/pane/a\"quote'test",
         )
-        assertTrue(script.contains("window.location.replace(hash);"))
+        assertTrue(script.contains("window.history.replaceState(window.history.state, \"\", nextUrl);"))
+        assertTrue(script.contains("HashChangeEvent"))
+        assertTrue(script.contains("window.dispatchEvent(event);"))
+        assertTrue(script.contains("\"hashchange\""))
         assertTrue(script.contains("window.location.origin !== target.origin"))
         assertTrue(script.contains("\\\"quote'test"))
+        assertFalse(script.contains("window.location.replace"))
+        assertFalse(script.contains("window.location.hash ="))
     }
 
     @Test
@@ -1232,7 +1238,7 @@ class TunnBrowserWebViewTest {
             assertTrue(pushedUrls.isEmpty())
             assertTrue(fallbackLoads.isEmpty())
 
-            // Chromium runs window.location.replace(hash), updating liveUrl to Pane B, then invokes callback.
+            // Chromium runs history.replaceState + hashchange, updating liveUrl to Pane B, then invokes callback.
             liveUrl = paneB
             jsCallback!!.invoke("true")
 

@@ -100,6 +100,26 @@ private final class RecordingWKWebView: WKWebView {
 private final class DummyNavigationDelegate: NSObject, WKNavigationDelegate {}
 private final class DummyUIDelegate: NSObject, WKUIDelegate {}
 
+private final class RecordingNavigationDelegate: NSObject, WKNavigationDelegate {
+  var didStartProvisionalCount = 0
+  var didCommitCount = 0
+  var didFinishCount = 0
+  var onDidFinish: (() -> Void)?
+
+  func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+    didStartProvisionalCount += 1
+  }
+
+  func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    didCommitCount += 1
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    didFinishCount += 1
+    onDidFinish?()
+  }
+}
+
 private final class FakeNavigationAction: WKNavigationAction {
   private let _request: URLRequest
 
@@ -1212,7 +1232,7 @@ final class TunnBrowserViewPoolTests: XCTestCase {
     XCTAssertTrue(recordingWebView.loadedRequests.isEmpty)
     XCTAssertEqual(replacedCalls.count, 1)
 
-    // 3. Simulate JS window.location.replace(hash) settling webView.url to Pane B.
+    // 3. Simulate JS history.replaceState + hashchange settling webView.url to Pane B.
     recordingWebView.stubbedURL = URL(string: paneBUrl)
     replacedCalls[0].completion(true)
     let settleClock = ContinuousClock()
@@ -1560,5 +1580,139 @@ final class TunnBrowserViewPoolTests: XCTestCase {
       recordingWebView.loadedRequests.isEmpty,
       "Stale JS failure after goForward() must not fire fallback load"
     )
+  }
+
+  func testDefaultFragmentReplacerSwitchesFragmentInPlaceWithoutReload() async throws {
+    let paneAUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"
+    let paneBUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-b?theme=dark"
+    let paneBHash = "#/pane/pane-b?theme=dark"
+    let paneAHash = "#/pane/pane-a?theme=dark"
+
+    let (webView, _) = makeWebView()
+    let navDelegate = RecordingNavigationDelegate()
+    webView.navigationDelegate = navDelegate
+    defer { webView.navigationDelegate = nil }
+
+    let initialLoadDone = expectation(description: "initial loadHTMLString didFinish")
+    navDelegate.onDidFinish = {
+      navDelegate.onDidFinish = nil
+      initialLoadDone.fulfill()
+    }
+
+    let html = """
+      <!doctype html>
+      <html>
+      <body>
+      <script>
+        window.__alive = "sentinel-chat-cache";
+        window.__hashEvents = [];
+        window.__initialHistoryLength = window.history.length;
+        window.addEventListener("hashchange", (e) => {
+          window.__hashEvents.push({
+            oldURL: e.oldURL,
+            newURL: e.newURL,
+            isHashChangeEvent: e instanceof HashChangeEvent,
+          });
+        });
+      </script>
+      </body>
+      </html>
+      """
+    webView.loadHTMLString(html, baseURL: try XCTUnwrap(URL(string: paneAUrl)))
+    await fulfillment(of: [initialLoadDone], timeout: 10.0)
+
+    XCTAssertEqual(webView.url?.absoluteString, paneAUrl)
+    XCTAssertEqual(navDelegate.didStartProvisionalCount, 1)
+    XCTAssertEqual(navDelegate.didCommitCount, 1)
+    XCTAssertEqual(navDelegate.didFinishCount, 1)
+
+    func invokeReplacer(targetURL: String, hash: String) async -> Bool {
+      await withCheckedContinuation { continuation in
+        TunnBrowserPlatformView.defaultFragmentReplacer(
+          webView: webView,
+          targetURL: targetURL,
+          hash: hash
+        ) { replaced in
+          continuation.resume(returning: replaced)
+        }
+      }
+    }
+
+    // 1. Switch Pane A -> Pane B in place.
+    let switchedToB = await invokeReplacer(targetURL: paneBUrl, hash: paneBHash)
+    XCTAssertTrue(switchedToB)
+    XCTAssertEqual(webView.url?.absoluteString, paneBUrl)
+
+    let stateAfterB = try await webView.evaluateJavaScript(
+      """
+      JSON.stringify({
+        href: window.location.href,
+        alive: window.__alive,
+        historyDelta: window.history.length - window.__initialHistoryLength,
+        events: window.__hashEvents,
+      })
+      """
+    ) as? String
+    let parsedAfterB = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(try XCTUnwrap(stateAfterB).utf8)) as? [String: Any]
+    )
+    XCTAssertEqual(parsedAfterB["href"] as? String, paneBUrl)
+    XCTAssertEqual(parsedAfterB["alive"] as? String, "sentinel-chat-cache")
+    XCTAssertEqual(parsedAfterB["historyDelta"] as? Int, 0)
+    let eventsAfterB = try XCTUnwrap(parsedAfterB["events"] as? [[String: Any]])
+    XCTAssertEqual(eventsAfterB.count, 1)
+    XCTAssertEqual(eventsAfterB[0]["oldURL"] as? String, paneAUrl)
+    XCTAssertEqual(eventsAfterB[0]["newURL"] as? String, paneBUrl)
+    XCTAssertEqual(eventsAfterB[0]["isHashChangeEvent"] as? Bool, true)
+    XCTAssertEqual(navDelegate.didStartProvisionalCount, 1)
+    XCTAssertEqual(navDelegate.didCommitCount, 1)
+    XCTAssertEqual(navDelegate.didFinishCount, 1)
+
+    // 2. Round-trip Pane B -> Pane A in place without reload.
+    let switchedBackToA = await invokeReplacer(targetURL: paneAUrl, hash: paneAHash)
+    XCTAssertTrue(switchedBackToA)
+    XCTAssertEqual(webView.url?.absoluteString, paneAUrl)
+
+    // 3. Mismatched origin, pathname, or query (and empty/bare `#` hash) returns false
+    // without mutating URL or dispatching hashchange.
+    let mismatchedCases: [(targetURL: String, hash: String)] = [
+      ("http://workstation-b.tunn:7318/?embed=1#/pane/pane-c", "#/pane/pane-c"),
+      ("http://workstation-a.tunn:7318/other?embed=1#/pane/pane-c", "#/pane/pane-c"),
+      ("http://workstation-a.tunn:7318/?embed=2#/pane/pane-c", "#/pane/pane-c"),
+      (paneBUrl, ""),
+      (paneBUrl, "#"),
+    ]
+    for candidate in mismatchedCases {
+      let result = await invokeReplacer(targetURL: candidate.targetURL, hash: candidate.hash)
+      XCTAssertFalse(
+        result,
+        "Expected false for target=\(candidate.targetURL) hash=\(candidate.hash)"
+      )
+      XCTAssertEqual(webView.url?.absoluteString, paneAUrl)
+    }
+
+    let finalStateRaw = try await webView.evaluateJavaScript(
+      """
+      JSON.stringify({
+        href: window.location.href,
+        alive: window.__alive,
+        historyDelta: window.history.length - window.__initialHistoryLength,
+        events: window.__hashEvents,
+      })
+      """
+    ) as? String
+    let finalState = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(try XCTUnwrap(finalStateRaw).utf8)) as? [String: Any]
+    )
+    XCTAssertEqual(finalState["href"] as? String, paneAUrl)
+    XCTAssertEqual(finalState["alive"] as? String, "sentinel-chat-cache")
+    XCTAssertEqual(finalState["historyDelta"] as? Int, 0)
+    let finalEvents = try XCTUnwrap(finalState["events"] as? [[String: Any]])
+    XCTAssertEqual(finalEvents.count, 2)
+    XCTAssertEqual(finalEvents[1]["oldURL"] as? String, paneBUrl)
+    XCTAssertEqual(finalEvents[1]["newURL"] as? String, paneAUrl)
+    XCTAssertEqual(navDelegate.didStartProvisionalCount, 1)
+    XCTAssertEqual(navDelegate.didCommitCount, 1)
+    XCTAssertEqual(navDelegate.didFinishCount, 1)
   }
 }
