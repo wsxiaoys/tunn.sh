@@ -731,7 +731,7 @@ func TestOpenRoomAgentsBlobHardwareP256GoldenVectors(t *testing.T) {
 	for _, v := range fixture.AgentsEnvelope.Valid {
 		t.Run("valid/"+v.Name, func(t *testing.T) {
 			ecdhCalls.Store(0)
-			blobBytes, err := json.Marshal(proto.AgentsBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys})
+			blobBytes, err := json.Marshal(proto.PresenceBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -754,7 +754,7 @@ func TestOpenRoomAgentsBlobHardwareP256GoldenVectors(t *testing.T) {
 			}
 
 			// Relay-trimmed single-recipient form must also open identically.
-			trimmedBytes, err := json.Marshal(proto.AgentsBlob{
+			trimmedBytes, err := json.Marshal(proto.PresenceBlob{
 				CT:   v.CT,
 				Sig:  v.Sig,
 				Keys: map[string]string{p256FP: v.Keys[p256FP]},
@@ -787,7 +787,7 @@ func TestOpenRoomAgentsBlobHardwareP256GoldenVectors(t *testing.T) {
 	for _, v := range fixture.AgentsEnvelope.Invalid {
 		t.Run("invalid/"+v.Name, func(t *testing.T) {
 			ecdhCalls.Store(0)
-			blobBytes, err := json.Marshal(proto.AgentsBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys})
+			blobBytes, err := json.Marshal(proto.PresenceBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -809,7 +809,7 @@ func TestOpenRoomAgentsBlobHardwareP256GoldenVectors(t *testing.T) {
 
 	// Callback failure modes (unset, error, wrong secret length, malformed hw spec).
 	validVec := fixture.AgentsEnvelope.Valid[0]
-	validBlobBytes, err := json.Marshal(proto.AgentsBlob{CT: validVec.CT, Sig: validVec.Sig, Keys: validVec.Keys})
+	validBlobBytes, err := json.Marshal(proto.PresenceBlob{CT: validVec.CT, Sig: validVec.Sig, Keys: validVec.Keys})
 	if err != nil {
 		t.Fatal(err)
 	}

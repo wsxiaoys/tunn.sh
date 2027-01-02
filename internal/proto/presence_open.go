@@ -15,37 +15,30 @@ import (
 	"tunn.sh/internal/x/link"
 )
 
-// OpenAgentsBlob verifies, unseals, decrypts, and validates a node's sealed
-// AgentsBlob for the given roomID, pinned OpenSSH Ed25519 hostKey, and 32-byte
-// recipient Ed25519 seed.
-//
-// Fails closed (returning nil, false) on any precondition, host-key parse,
-// signature, DEK-unseal, ciphertext decryption, UTF-8, or outer JSON failure so
-// callers can distinguish a verified empty agent list ([]Agent{}, true) from an
-// unverified/failed blob (nil, false). Once the frame is authenticated and
-// decrypted, entries are validated individually (at most MaxAgentsPerNode
-// entries; invalid entries are dropped while valid ones are kept in order).
-func OpenAgentsBlob(blob AgentsBlob, roomID, hostKey string, recipientSeed []byte) ([]Agent, bool) {
+// OpenPresenceBlob verifies, unseals, and decrypts a node's sealed
+// PresenceBlob for the given roomID, pinned OpenSSH Ed25519 hostKey, and
+// 32-byte recipient Ed25519 seed, returning the authentic opaque plaintext bytes.
+func OpenPresenceBlob(blob PresenceBlob, roomID, hostKey string, recipientSeed []byte) ([]byte, bool) {
 	if len(recipientSeed) != ed25519.SeedSize {
 		return nil, false
 	}
-	return OpenAgentsWithDecryptor(blob, roomID, hostKey, &Ed25519Decryptor{Seed: recipientSeed})
+	return OpenPresenceWithDecryptor(blob, roomID, hostKey, &Ed25519Decryptor{Seed: recipientSeed})
 }
 
-// OpenAgentsWithP256 verifies, unseals, decrypts, and validates a node's
-// sealed AgentsBlob for a NIST P-256 recipient (125-byte P-256 wrapped DEK).
-func OpenAgentsWithP256(blob AgentsBlob, roomID, hostKey string, dec *P256Decryptor) ([]Agent, bool) {
+// OpenPresenceWithP256 verifies, unseals, and decrypts a node's sealed
+// PresenceBlob for a NIST P-256 recipient (125-byte P-256 wrapped DEK).
+func OpenPresenceWithP256(blob PresenceBlob, roomID, hostKey string, dec *P256Decryptor) ([]byte, bool) {
 	if dec == nil {
 		return nil, false
 	}
-	return OpenAgentsWithDecryptor(blob, roomID, hostKey, dec)
+	return OpenPresenceWithDecryptor(blob, roomID, hostKey, dec)
 }
 
-// OpenAgentsWithDecryptor verifies, unseals, decrypts, and validates a node's
-// sealed AgentsBlob using dec. Host Ed25519 signature verification runs before
-// dec.UnwrapAgentsDEK is invoked so forged envelopes never trigger hardware
-// ECDH operations.
-func OpenAgentsWithDecryptor(blob AgentsBlob, roomID, hostKey string, dec RecipientDecryptor) ([]Agent, bool) {
+// OpenPresenceWithDecryptor verifies, unseals, and decrypts a node's sealed
+// PresenceBlob using dec, returning the authentic opaque plaintext bytes.
+// Host Ed25519 signature verification runs before dec.UnwrapPresenceDEK is
+// invoked so forged envelopes never trigger hardware ECDH operations.
+func OpenPresenceWithDecryptor(blob PresenceBlob, roomID, hostKey string, dec RecipientDecryptor) ([]byte, bool) {
 	if roomID == "" ||
 		dec == nil ||
 		blob.CT == "" ||
@@ -77,7 +70,7 @@ func OpenAgentsWithDecryptor(blob AgentsBlob, roomID, hostKey string, dec Recipi
 	if err != nil {
 		return nil, false
 	}
-	dek, ok := dec.UnwrapAgentsDEK(wrappedDEK)
+	dek, ok := dec.UnwrapPresenceDEK(wrappedDEK)
 	if !ok {
 		return nil, false
 	}
@@ -90,101 +83,95 @@ func OpenAgentsWithDecryptor(blob AgentsBlob, roomID, hostKey string, dec Recipi
 	var nonce [24]byte
 	copy(nonce[:], ctBytes[:24])
 	plainBytes, ok := secretbox.Open(nil, ctBytes[24:], &nonce, &dek)
-	if !ok || !utf8.Valid(plainBytes) {
+	if !ok {
 		return nil, false
 	}
-
-	// 4. Parse and validate payload entries.
-	return parseAndValidateAgentsPayload(plainBytes)
+	if plainBytes == nil {
+		plainBytes = []byte{}
+	}
+	return plainBytes, true
 }
 
-// OpenAlertEnvelope verifies, unwraps, decrypts, and validates a v1
-// AlertEnvelope for a legacy 32-byte Ed25519 recipient seed.
-func OpenAlertEnvelope(env AlertEnvelope, roomID, hostKey string, recipientSeed []byte) (AlertPayload, bool) {
+// OpenPushEnvelope verifies, unwraps, and decrypts a v1 PushEnvelope for a
+// legacy 32-byte Ed25519 recipient seed, returning the opaque plaintext bytes.
+func OpenPushEnvelope(env PushEnvelope, roomID, hostKey string, recipientSeed []byte) ([]byte, bool) {
 	if len(recipientSeed) != ed25519.SeedSize {
-		return AlertPayload{}, false
+		return nil, false
 	}
-	return OpenAlertWithDecryptor(env, roomID, hostKey, &Ed25519Decryptor{Seed: recipientSeed})
+	return OpenPushWithDecryptor(env, roomID, hostKey, &Ed25519Decryptor{Seed: recipientSeed})
 }
 
-// OpenAlertWithP256 verifies, unwraps, decrypts, and validates a v1
-// AlertEnvelope for a NIST P-256 recipient (125-byte P-256 wrapped DEK).
-func OpenAlertWithP256(env AlertEnvelope, roomID, hostKey string, dec *P256Decryptor) (AlertPayload, bool) {
+// OpenPushWithP256 verifies, unwraps, and decrypts a v1 PushEnvelope for a
+// NIST P-256 recipient (125-byte P-256 wrapped DEK).
+func OpenPushWithP256(env PushEnvelope, roomID, hostKey string, dec *P256Decryptor) ([]byte, bool) {
 	if dec == nil {
-		return AlertPayload{}, false
+		return nil, false
 	}
-	return OpenAlertWithDecryptor(env, roomID, hostKey, dec)
+	return OpenPushWithDecryptor(env, roomID, hostKey, dec)
 }
 
-// OpenAlertWithDecryptor verifies, unwraps, decrypts, and validates a v1
-// AlertEnvelope using dec. Host Ed25519 signature verification runs before
-// dec.UnwrapAlertDEK is invoked so forged envelopes never trigger hardware
-// ECDH operations.
-func OpenAlertWithDecryptor(env AlertEnvelope, roomID, hostKey string, dec RecipientDecryptor) (AlertPayload, bool) {
+// OpenPushWithDecryptor verifies, unwraps, and decrypts a v1 PushEnvelope
+// using dec, returning the authentic opaque plaintext bytes. Host Ed25519
+// signature verification runs before dec.UnwrapPushDEK is invoked so forged
+// envelopes never trigger hardware ECDH operations.
+func OpenPushWithDecryptor(env PushEnvelope, roomID, hostKey string, dec RecipientDecryptor) ([]byte, bool) {
 	if roomID == "" ||
 		dec == nil ||
 		env.ID == "" ||
-		len(env.ID) > MaxAlertIDBytes ||
+		len(env.ID) > MaxPushIDBytes ||
 		env.CT == "" ||
 		env.Sig == "" ||
-		!AlertEnvelopeWithinCap(&env) {
-		return AlertPayload{}, false
+		!PushEnvelopeWithinCap(&env) {
+		return nil, false
 	}
 
 	wrappedB64, ok := selectWrappedDEK(env.Keys, dec.Fingerprint())
 	if !ok {
-		return AlertPayload{}, false
+		return nil, false
 	}
 
 	hostPub, err := link.ParseEd25519HostKey(hostKey)
 	if err != nil {
-		return AlertPayload{}, false
+		return nil, false
 	}
 
-	// 1. Verify the node's Ed25519 signature over "tunn-alert-v1:"+roomID+":"+id+":"+ct FIRST.
+	// 1. Verify the node's Ed25519 signature over "tunn-push-v1:"+roomID+":"+id+":"+ct FIRST.
 	sigBytes, err := base64.StdEncoding.DecodeString(env.Sig)
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
-		return AlertPayload{}, false
+		return nil, false
 	}
-	if !ed25519.Verify(hostPub, []byte(AlertDomainPrefix+roomID+":"+env.ID+":"+env.CT), sigBytes) {
-		return AlertPayload{}, false
+	if !ed25519.Verify(hostPub, []byte(PushDomainPrefix+roomID+":"+env.ID+":"+env.CT), sigBytes) {
+		return nil, false
 	}
 
 	// 2. Unwrap the 32-byte DEK via the recipient decryptor.
 	wrappedDEK, err := base64.StdEncoding.DecodeString(wrappedB64)
 	if err != nil {
-		return AlertPayload{}, false
+		return nil, false
 	}
-	dek, ok := dec.UnwrapAlertDEK(wrappedDEK)
+	dek, ok := dec.UnwrapPushDEK(wrappedDEK)
 	if !ok {
-		return AlertPayload{}, false
+		return nil, false
 	}
 
-	// 3. Decrypt ct = nonce(12) || ChaCha20-Poly1305(plain, DEK, aad="tunn-alert-v1:"+roomID+":"+id).
+	// 3. Decrypt ct = nonce(12) || ChaCha20-Poly1305(plain, DEK, aad="tunn-push-v1:"+roomID+":"+id).
 	ctBytes, err := base64.StdEncoding.DecodeString(env.CT)
 	if err != nil || len(ctBytes) < chacha20poly1305.NonceSize+chacha20poly1305.Overhead {
-		return AlertPayload{}, false
+		return nil, false
 	}
 	payloadAEAD, err := chacha20poly1305.New(dek[:])
 	if err != nil {
-		return AlertPayload{}, false
+		return nil, false
 	}
-	aad := []byte(AlertDomainPrefix + roomID + ":" + env.ID)
+	aad := []byte(PushDomainPrefix + roomID + ":" + env.ID)
 	plainBytes, err := payloadAEAD.Open(nil, ctBytes[:chacha20poly1305.NonceSize], ctBytes[chacha20poly1305.NonceSize:], aad)
-	if err != nil || !utf8.Valid(plainBytes) {
-		return AlertPayload{}, false
+	if err != nil {
+		return nil, false
 	}
-
-	// 4. Parse and validate the v1 AlertPayload.
-	var payload AlertPayload
-	if err := json.Unmarshal(plainBytes, &payload); err != nil {
-		return AlertPayload{}, false
+	if plainBytes == nil {
+		plainBytes = []byte{}
 	}
-	san, ok := SanitizeAlertPayload(payload)
-	if !ok || san.Agent.Tab == "" {
-		return AlertPayload{}, false
-	}
-	return san, true
+	return plainBytes, true
 }
 
 func selectWrappedDEK(keys map[string]string, fp string) (string, bool) {
@@ -210,7 +197,11 @@ func selectWrappedDEK(keys map[string]string, fp string) (string, bool) {
 	return "", false
 }
 
-func parseAndValidateAgentsPayload(plainBytes []byte) ([]Agent, bool) {
+// ParseAgentsPayload validates and parses a decrypted {"agents":[...]} payload.
+func ParseAgentsPayload(plainBytes []byte) ([]Agent, bool) {
+	if !utf8.Valid(plainBytes) {
+		return nil, false
+	}
 	var outer map[string]json.RawMessage
 	if err := json.Unmarshal(plainBytes, &outer); err != nil || outer == nil {
 		return nil, false
@@ -234,6 +225,22 @@ func parseAndValidateAgentsPayload(plainBytes []byte) ([]Agent, bool) {
 		}
 	}
 	return agents, true
+}
+
+// ParseAlertPayload validates and parses a decrypted v1 AlertPayload JSON.
+func ParseAlertPayload(plainBytes []byte) (AlertPayload, bool) {
+	if !utf8.Valid(plainBytes) {
+		return AlertPayload{}, false
+	}
+	var payload AlertPayload
+	if err := json.Unmarshal(plainBytes, &payload); err != nil {
+		return AlertPayload{}, false
+	}
+	san, ok := SanitizeAlertPayload(payload)
+	if !ok || san.Agent.Tab == "" {
+		return AlertPayload{}, false
+	}
+	return san, true
 }
 
 func validateAgentEntryJSON(rawEntry json.RawMessage) (Agent, bool) {

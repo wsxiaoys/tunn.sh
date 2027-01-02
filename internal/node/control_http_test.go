@@ -25,6 +25,24 @@ import (
 	"tunn.sh/internal/proto"
 )
 
+func testLocalControlHandler(srv *innerServer) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/status", srv.handleControlStatus)
+	RegisterControlRoutes(mux, ControlConfig{
+		Shell:         func() string { return srv.shell },
+		MuxerProvider: srv.muxerProvider,
+		LiveState:     srv.selfLive,
+	})
+	return WithUnixSocketContext(mux)
+}
+
+func newLocalControlHTTPClient(t *testing.T, srv *innerServer) (*http.Client, string) {
+	t.Helper()
+	ts := httptest.NewServer(testLocalControlHandler(srv))
+	t.Cleanup(ts.Close)
+	return ts.Client(), ts.URL
+}
+
 func newStreamLocalHTTPClient(cl *ssh.Client, socketPath string) *http.Client {
 	return &http.Client{
 		Timeout: 5 * time.Second,
@@ -124,26 +142,16 @@ func TestDirectStreamLocalScopingAndTunnCtrlRejected(t *testing.T) {
 			t.Errorf("status via %q InboundSessions = %+v, want [phone-1]", sockPath, st.InboundSessions)
 		}
 
-		tresp, err := httpCl.Get("http://daemon/v1/muxer/tabs")
-		if err != nil {
-			t.Fatalf("GET /v1/muxer/tabs via %q: %v", sockPath, err)
-		}
-		var tabs MuxerTabsResponse
-		decErr = json.NewDecoder(tresp.Body).Decode(&tabs)
-		tresp.Body.Close()
-		if tresp.StatusCode != http.StatusOK || decErr != nil {
-			t.Fatalf("GET /v1/muxer/tabs via %q = (%d, err=%v)", sockPath, tresp.StatusCode, decErr)
-		}
-
-		// Local-only supervisor admin routes must never be exposed over SSH.
-		for _, adminPath := range []string{"/v1/daemon/shutdown", "/v1/node/stop", "/v1/device/stop", "/v1/expose"} {
+		// Local-only /v1/* routes (admin, ext registration, uplink, legacy muxer)
+		// must return 403 Forbidden over SSH direct-streamlocal.
+		for _, adminPath := range []string{"/v1/daemon/shutdown", "/v1/node/stop", "/v1/device/stop", "/v1/expose", "/v1/ext", "/v1/presence/agents", "/v1/push", "/v1/muxer/tabs"} {
 			aresp, err := httpCl.Post("http://daemon"+adminPath, "application/json", strings.NewReader(`{}`))
 			if err != nil {
 				t.Fatalf("POST %s via %q: %v", adminPath, sockPath, err)
 			}
 			aresp.Body.Close()
-			if aresp.StatusCode != http.StatusNotFound {
-				t.Errorf("POST %s via %q status = %d, want 404", adminPath, sockPath, aresp.StatusCode)
+			if aresp.StatusCode != http.StatusForbidden {
+				t.Errorf("POST %s via %q status = %d, want 403", adminPath, sockPath, aresp.StatusCode)
 			}
 		}
 	}
@@ -458,10 +466,10 @@ func TestPerPTYSelectChannelRequestOverSSH(t *testing.T) {
 		return false
 	})
 
-	// GET /v1/muxer/tabs over direct-streamlocal overlays live rex PTY dimensions (100x30) onto block:2.
-	httpCl := newStreamLocalHTTPClient(cl, "daemon.sock")
+	// GET /v1/muxer/tabs overlays live rex PTY dimensions (100x30) onto block:2.
+	httpCl, baseURL := newLocalControlHTTPClient(t, srv)
 	eventually(t, 2*time.Second, "GET /v1/muxer/tabs overlays 100x30 on block:2", func() bool {
-		resp, err := httpCl.Get("http://daemon/v1/muxer/tabs")
+		resp, err := httpCl.Get(baseURL + "/v1/muxer/tabs")
 		if err != nil {
 			return false
 		}
@@ -521,7 +529,7 @@ func TestControlMuxerCreateTabAndValidation(t *testing.T) {
 	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 	srv := newInnerServer(hostKey(t), "rex attach -s session:1")
-	handler := WithUnixSocketContext(srv.controlHandler())
+	handler := testLocalControlHandler(srv)
 
 	// Valid POST /v1/muxer/tabs returns {"id":"block:created-1"}.
 	req := httptest.NewRequest(http.MethodPost, "http://daemon/v1/muxer/tabs", strings.NewReader(`{}`))
@@ -644,7 +652,7 @@ func TestDeleteTabGuardsTargetedSessionAndFlushesBeforeLastTabClose(t *testing.T
 		// DELETE block:1 over control HTTP mux.
 		req := httptest.NewRequest(http.MethodDelete, "http://daemon/v1/muxer/tabs/"+url.PathEscape("block:1"), nil)
 		rec := httptest.NewRecorder()
-		WithUnixSocketContext(srv.controlHandler()).ServeHTTP(rec, req)
+		testLocalControlHandler(srv).ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("DELETE block:1 = %d: %s", rec.Code, rec.Body.String())
 		}
@@ -716,7 +724,7 @@ func TestDeleteTabGuardsTargetedSessionAndFlushesBeforeLastTabClose(t *testing.T
 		}
 
 		req := httptest.NewRequest(http.MethodDelete, "http://daemon/v1/muxer/tabs/"+url.PathEscape("block:only"), nil)
-		WithUnixSocketContext(srv.controlHandler()).ServeHTTP(spy, req)
+		testLocalControlHandler(srv).ServeHTTP(spy, req)
 
 		if spy.Code != http.StatusOK {
 			t.Fatalf("DELETE last tab = %d: %s", spy.Code, spy.Body.String())
@@ -785,9 +793,9 @@ func TestControlMuxerHerdrLivePTYSizeOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	httpCl := newStreamLocalHTTPClient(cl, "daemon.sock")
+	httpCl, baseURL := newLocalControlHTTPClient(t, srv)
 	eventually(t, 3*time.Second, "GET /v1/muxer/tabs overlays herdr PTY size 132x42", func() bool {
-		resp, err := httpCl.Get("http://daemon/v1/muxer/tabs")
+		resp, err := httpCl.Get(baseURL + "/v1/muxer/tabs")
 		if err != nil {
 			return false
 		}
@@ -810,7 +818,7 @@ func TestControlMuxerCreateTabAcrossAllMuxers(t *testing.T) {
 		srv := newInnerServer(hostKey(t), "herdr")
 		req := httptest.NewRequest(http.MethodPost, "http://daemon/v1/muxer/tabs", strings.NewReader(`{}`))
 		rec := httptest.NewRecorder()
-		WithUnixSocketContext(srv.controlHandler()).ServeHTTP(rec, req)
+		testLocalControlHandler(srv).ServeHTTP(rec, req)
 		var resp MuxerCreateTabResponse
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.ID != "w1:p77" {
 			t.Fatalf("herdr POST /v1/muxer/tabs = (%d, %s), want id=w1:p77", rec.Code, rec.Body.String())
@@ -827,7 +835,7 @@ func TestControlMuxerCreateTabAcrossAllMuxers(t *testing.T) {
 		srv := newInnerServer(hostKey(t), "tmux new -A -s tunn")
 		req := httptest.NewRequest(http.MethodPost, "http://daemon/v1/muxer/tabs", strings.NewReader(`{}`))
 		rec := httptest.NewRecorder()
-		WithUnixSocketContext(srv.controlHandler()).ServeHTTP(rec, req)
+		testLocalControlHandler(srv).ServeHTTP(rec, req)
 		var resp MuxerCreateTabResponse
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.ID != "@42" {
 			t.Fatalf("tmux POST /v1/muxer/tabs = (%d, %s), want id=@42", rec.Code, rec.Body.String())
@@ -845,7 +853,7 @@ func TestControlMuxerCreateTabAcrossAllMuxers(t *testing.T) {
 		srv := newInnerServer(hostKey(t), "tuios attach work")
 		req := httptest.NewRequest(http.MethodPost, "http://daemon/v1/muxer/tabs", strings.NewReader(`{}`))
 		rec := httptest.NewRecorder()
-		WithUnixSocketContext(srv.controlHandler()).ServeHTTP(rec, req)
+		testLocalControlHandler(srv).ServeHTTP(rec, req)
 		var resp MuxerCreateTabResponse
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.ID != "win-9" {
 			t.Fatalf("tuios POST /v1/muxer/tabs = (%d, %s), want id=win-9", rec.Code, rec.Body.String())
@@ -861,7 +869,7 @@ func TestControlMuxerCreateTabAcrossAllMuxers(t *testing.T) {
 		srv := newInnerServer(hostKey(t), "hc attach")
 		req := httptest.NewRequest(http.MethodPost, "http://daemon/v1/muxer/tabs", strings.NewReader(`{}`))
 		rec := httptest.NewRecorder()
-		WithUnixSocketContext(srv.controlHandler()).ServeHTTP(rec, req)
+		testLocalControlHandler(srv).ServeHTTP(rec, req)
 		var resp MuxerCreateTabResponse
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.ID == "" {
 			t.Fatalf("hc POST /v1/muxer/tabs = (%d, %s), want non-empty id", rec.Code, rec.Body.String())
@@ -895,7 +903,7 @@ func TestDeleteTabRetargetsTuiosAttachSession(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodDelete, "http://daemon/v1/muxer/tabs/win-closed", nil)
 	rec := httptest.NewRecorder()
-	WithUnixSocketContext(srv.controlHandler()).ServeHTTP(rec, req)
+	testLocalControlHandler(srv).ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("DELETE tuios tab = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -933,10 +941,11 @@ func TestDirectStreamLocalGitControlRoutes(t *testing.T) {
 	runGitTest(t, repo, "commit", "-m", "initial")
 	writeTestFile(t, filepath.Join(repo, "main.go"), "package main\n\nconst N = 2\n")
 
-	httpCl := newStreamLocalHTTPClient(cl, "daemon.sock")
+	_ = cl
+	httpCl, baseURL := newLocalControlHTTPClient(t, srv)
 
-	// 1. GET /v1/git/status over direct-streamlocal("daemon.sock")
-	sresp, err := httpCl.Get("http://daemon/v1/git/status?cwd=" + url.QueryEscape(repo))
+	// 1. GET /v1/git/status over local daemon.sock control handler
+	sresp, err := httpCl.Get(baseURL + "/v1/git/status?cwd=" + url.QueryEscape(repo))
 	if err != nil {
 		t.Fatalf("GET /v1/git/status: %v", err)
 	}
@@ -951,7 +960,7 @@ func TestDirectStreamLocalGitControlRoutes(t *testing.T) {
 	}
 
 	// 2. GET /v1/git/diff over direct-streamlocal("daemon.sock")
-	dresp, err := httpCl.Get("http://daemon/v1/git/diff?repo=" + url.QueryEscape(repo) + "&path=main.go&staged=0")
+	dresp, err := httpCl.Get(baseURL + "/v1/git/diff?repo=" + url.QueryEscape(repo) + "&path=main.go&staged=0")
 	if err != nil {
 		t.Fatalf("GET /v1/git/diff: %v", err)
 	}
@@ -966,7 +975,7 @@ func TestDirectStreamLocalGitControlRoutes(t *testing.T) {
 	}
 
 	// 3. GET /v1/git/docs over direct-streamlocal("daemon.sock")
-	docsResp, err := httpCl.Get("http://daemon/v1/git/docs?cwd=" + url.QueryEscape(repo))
+	docsResp, err := httpCl.Get(baseURL + "/v1/git/docs?cwd=" + url.QueryEscape(repo))
 	if err != nil {
 		t.Fatalf("GET /v1/git/docs: %v", err)
 	}

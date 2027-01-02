@@ -13,6 +13,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/muxer"
+	"tunn.sh/pkg/ext"
 )
 
 type ptyRequest struct {
@@ -133,6 +134,21 @@ type session struct {
 	ctrlWorkerStarted bool
 	ctrlClosed        bool
 	ctrlWorkerDone    chan struct{}
+
+	// Generic TUNN_* SSH env vars captured before start; passed to POST /_shell
+	// as tunn_env and never exported to bare child shells. Guarded by mu.
+	tunnEnv map[string]string
+
+	// Extension /_shell passthrough state. Guarded by mu.
+	extState     extShellState
+	extBufReqs   []*ssh.Request
+	extStream    *ext.ShellStream
+	extCtrlQueue []ext.ShellCtrl
+	extCtrlCond  *sync.Cond
+	extCtrlDone  chan struct{}
+	extCtrlStop  bool
+	extNextID    uint64
+	extPending   map[uint64]*ssh.Request
 }
 
 func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
@@ -178,7 +194,7 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 					}
 				}
 				s.mu.Lock()
-				if s.started {
+				if s.started || !s.recordTunnEnvLocked(kv.Name, kv.Value) {
 					s.mu.Unlock()
 					_ = req.Reply(false, nil)
 					continue
@@ -195,12 +211,27 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 					continue
 				}
 				s.mu.Lock()
-				if s.started {
+				if s.started || !s.recordTunnEnvLocked(kv.Name, kv.Value) {
 					s.mu.Unlock()
 					_ = req.Reply(false, nil)
 					continue
 				}
 				s.keepSize = enabled
+				s.mu.Unlock()
+				_ = req.Reply(true, nil)
+				continue
+			}
+			if strings.HasPrefix(kv.Name, "TUNN_") {
+				if !validTunnEnvKey(kv.Name) || !validTunnEnvVal(kv.Value) {
+					_ = req.Reply(false, nil)
+					continue
+				}
+				s.mu.Lock()
+				if s.started || !s.recordTunnEnvLocked(kv.Name, kv.Value) {
+					s.mu.Unlock()
+					_ = req.Reply(false, nil)
+					continue
+				}
 				s.mu.Unlock()
 				_ = req.Reply(true, nil)
 				continue
@@ -214,18 +245,27 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 			s.mu.Unlock()
 			_ = req.Reply(true, nil)
 		case "window-change":
+			if s.handleExtShellReq(req) {
+				continue
+			}
 			var w struct{ Cols, Rows, Width, Height uint32 }
 			if ssh.Unmarshal(req.Payload, &w) == nil {
 				s.resizePixels(w.Cols, w.Rows, w.Width, w.Height)
 			}
 			_ = req.Reply(true, nil)
 		case "signal":
+			if s.handleExtShellReq(req) {
+				continue
+			}
 			var sig struct{ Name string }
 			if ssh.Unmarshal(req.Payload, &sig) == nil {
 				s.signal(sig.Name)
 			}
 			_ = req.Reply(true, nil)
 		case "select@tunn.sh":
+			if s.handleExtShellReq(req) {
+				continue
+			}
 			var sel struct{ Unit string }
 			if ssh.Unmarshal(req.Payload, &sel) != nil || strings.TrimSpace(sel.Unit) == "" {
 				_ = req.Reply(false, nil)
@@ -233,10 +273,19 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 			}
 			s.enqueueCtrl(ctrlTask{req: req, kind: "select", unit: sel.Unit})
 		case "focus@tunn.sh":
+			if s.handleExtShellReq(req) {
+				continue
+			}
 			s.enqueueCtrl(ctrlTask{req: req, kind: "focus"})
 		case "blur@tunn.sh":
+			if s.handleExtShellReq(req) {
+				continue
+			}
 			s.enqueueCtrl(ctrlTask{req: req, kind: "blur"})
 		case "release-size@tunn.sh":
+			if s.handleExtShellReq(req) {
+				continue
+			}
 			s.mu.Lock()
 			s.keepSize = true
 			s.sizeGen++
@@ -271,6 +320,9 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 			_ = req.Reply(true, nil)
 			go s.serveAgent()
 		default:
+			if strings.HasSuffix(req.Type, "@tunn.sh") && s.handleExtShellReq(req) {
+				continue
+			}
 			_ = req.Reply(false, nil)
 		}
 	}
@@ -323,6 +375,9 @@ func (s *session) claimStart(kind, arg string) bool {
 		return false
 	}
 	s.kind, s.arg = kind, arg
+	if kind == "shell" && s.pty != nil && s.srv != nil && s.srv.extHost != nil && s.srv.extHost.HasYamux("app") {
+		s.extState = extShellPending
+	}
 	return true
 }
 
@@ -330,7 +385,7 @@ func (s *session) claimStart(kind, arg string) bool {
 // start request has been acknowledged — see serve.
 func (s *session) launch() {
 	s.mu.Lock()
-	kind, arg, hasPty := s.kind, s.arg, s.pty != nil
+	kind, arg, hasPty, extPending := s.kind, s.arg, s.pty != nil, s.extState == extShellPending
 	s.mu.Unlock()
 
 	switch kind {
@@ -340,18 +395,11 @@ func (s *session) launch() {
 		go s.run(shellCommand(arg)) // --shell is ignored
 	default:
 		if hasPty {
-			if src := s.protoSource(); src != nil {
-				go s.runTrackedPTY(func() { s.runProtoEnsure(src) })
+			if extPending {
+				go s.runTrackedPTY(s.runExtShell)
 				return
 			}
-			if s.srv.shell != "" {
-				go s.runTrackedPTY(s.runShellAttach)
-				return
-			}
-			s.mu.Lock()
-			s.selectedUnit = ""
-			s.mu.Unlock()
-			go s.runTrackedPTY(func() { s.run(loginShell()) })
+			go s.runTrackedPTY(s.runLocalPTY)
 			return
 		}
 		s.mu.Lock()
@@ -359,6 +407,21 @@ func (s *session) launch() {
 		s.mu.Unlock()
 		go s.run(loginShell()) // a mux needs a terminal
 	}
+}
+
+func (s *session) runLocalPTY() {
+	if src := s.protoSource(); src != nil {
+		s.runProtoEnsure(src)
+		return
+	}
+	if s.srv != nil && s.srv.shell != "" {
+		s.runShellAttach()
+		return
+	}
+	s.mu.Lock()
+	s.selectedUnit = ""
+	s.mu.Unlock()
+	s.run(loginShell())
 }
 
 // runTrackedPTY registers this interactive PTY shell on innerServer.ptySessions
@@ -475,6 +538,7 @@ func (s *session) hangup() {
 	s.broadcastInputLocked()
 	stopChild := s.prepareChildHangupLocked()
 	ps := s.proto
+	extStream := s.extStream
 	cancel := s.protoCancel
 	sessCancel := s.cancel
 	s.mu.Unlock()
@@ -489,5 +553,8 @@ func (s *session) hangup() {
 	}
 	if ps != nil {
 		_ = ps.Close()
+	}
+	if extStream != nil {
+		_ = extStream.Close()
 	}
 }

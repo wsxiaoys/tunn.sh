@@ -12,7 +12,6 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -264,7 +263,7 @@ type Mesh struct {
 	// a node's welcome alongside Build so the node self-updates over HTTPS.
 	ClientDownloadURL func(platform string) string
 
-	// Push, when set, dispatches sealed TypeAlert and TypeAlertDismiss frames
+	// Push, when set, dispatches sealed TypePush and TypePushDismiss frames
 	// to registered paired apps. Nil disables push fan-out (e.g. when APNs/FCM
 	// env is unset).
 	Push *push.Sender
@@ -703,7 +702,7 @@ func (m *Mesh) ServeWithLookup(conn io.ReadWriteCloser, key, publicIP string, re
 	// The control stream stays open: a node that goes away closes it, and a
 	// node's live "candidates" refresh updates its candidates — and, on
 	// Redis, its lease — without reconnecting. Join it before unregistering so
-	// no in-flight setAgents/updateLease races with remove(n).
+	// no in-flight setPresence/updateLease races with remove(n).
 	ctrlDone := make(chan struct{})
 	go func() {
 		defer close(ctrlDone)
@@ -728,19 +727,19 @@ func (m *Mesh) ServeWithLookup(conn io.ReadWriteCloser, key, publicIP string, re
 						m.nodeChanged(n.Room, n.Key)
 					}
 				}
-			case proto.TypeAgents:
-				if agentsBlobWithinCap(msg.Blob) && (msg.Counts == nil || msg.Counts.Valid()) {
-					if m.nodes.setAgents(n, msg.Seq, msg.Blob, msg.Counts) {
-						m.agentsChanged(n.Room)
+			case proto.TypePresence:
+				if proto.ValidPresenceKey(msg.Key) && proto.PresenceBlobWithinCap(msg.Blob) && (msg.Counters == nil || msg.Counters.Valid()) {
+					if m.nodes.setPresence(n, msg.Key, msg.Seq, msg.Blob, msg.Counters) {
+						m.presenceChanged(n.Room)
 						if obs := m.live(); obs != nil {
 							obs.Schedule(n.Room)
 						}
 					}
 				}
-			case proto.TypeAlert:
-				m.handleAlert(n, msg.Alert)
-			case proto.TypeAlertDismiss:
-				m.handleAlertDismiss(n, msg.Dismiss)
+			case proto.TypePush:
+				m.handlePush(n, msg.Push)
+			case proto.TypePushDismiss:
+				m.handlePushDismiss(n, msg.Dismiss)
 			case proto.TypeRotateKey:
 				m.handleRotateKey(n, &rotateChallenge, &rotateAttempts, msg)
 			}
@@ -835,12 +834,12 @@ func (m *Mesh) handleRotateKey(n *Node, challenge *string, attempts *int, msg pr
 	})
 }
 
-// handleAlert fans out a sealed TypeAlert from n to every registered device
+// handlePush fans out a sealed TypePush from n to every registered device
 // of n's room that has a wrapped DEK in env.Keys. Each recipient gets a
 // copy of env trimmed to its own key only, enqueued unconditionally (presence
 // is not consulted) onto the non-blocking push sender.
-func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
-	if m.Push == nil || !proto.AlertEnvelopeWithinCap(env) {
+func (m *Mesh) handlePush(n *Node, env *proto.PushEnvelope) {
+	if m.Push == nil || !proto.PushEnvelopeWithinCap(env) {
 		return
 	}
 	reg, ok := m.Store.(store.PushRegistry)
@@ -872,7 +871,7 @@ func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
 		if !found || ep.Token == "" {
 			continue
 		}
-		trimmed := &proto.AlertEnvelope{
+		trimmed := &proto.PushEnvelope{
 			ID:   env.ID,
 			CT:   env.CT,
 			Sig:  env.Sig,
@@ -889,10 +888,10 @@ func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
 	}
 }
 
-// handleAlertDismiss fans out a host-signed TypeAlertDismiss from n to every
+// handlePushDismiss fans out a host-signed TypePushDismiss from n to every
 // registered device of n's room that is authorized to reach n.
-func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
-	if m.Push == nil || !proto.AlertDismissWithinCap(d) {
+func (m *Mesh) handlePushDismiss(n *Node, d *proto.PushDismiss) {
+	if m.Push == nil || !proto.PushDismissWithinCap(d) {
 		return
 	}
 	reg, ok := m.Store.(store.PushRegistry)
@@ -1169,20 +1168,10 @@ func (m *Mesh) Online(roomID string) []NodeInfo {
 	return out
 }
 
-// agentsBlobWithinCap is the edge's only check on an incoming TypeAgents
-// envelope: non-nil and marshaled JSON size <= proto.MaxAgentsBlobBytes.
-func agentsBlobWithinCap(b *proto.AgentsBlob) bool {
-	if b == nil {
-		return false
-	}
-	raw, err := json.Marshal(b)
-	return err == nil && len(raw) <= proto.MaxAgentsBlobBytes
-}
-
-// Agents batch-reads the latest sealed agent blobs for the given node keys:
-// one Redis MGET round trip on a shared mesh, or an in-memory map read locally.
-func (m *Mesh) Agents(keys []string) map[string]*proto.AgentsBlob {
-	return m.nodes.agents(keys)
+// Presence batch-reads the latest topic-keyed sealed presence blobs for the
+// given node keys: one pipelined round trip on Redis, or an in-memory map read locally.
+func (m *Mesh) Presence(keys []string) map[string]map[string]*proto.PresenceBlob {
+	return m.nodes.presence(keys)
 }
 
 // LastNotes batch-reads the cached last-known descriptions for the given node

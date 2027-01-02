@@ -13,10 +13,10 @@ const (
 	WatchRoomChanged WatchMask = 1 << iota
 	// WatchNodePresence wakes on node attach/detach, note updates, or forgotten remote presence.
 	WatchNodePresence
-	// WatchAgents wakes on agent snapshot updates for a node in the room.
-	WatchAgents
+	// WatchPresence wakes on presence snapshot updates for a node in the room.
+	WatchPresence
 	// WatchAll wakes on every room-scoped event class.
-	WatchAll = WatchRoomChanged | WatchNodePresence | WatchAgents
+	WatchAll = WatchRoomChanged | WatchNodePresence | WatchPresence
 )
 
 // Watcher receives coalesced change notifications for a specific room or node.
@@ -64,9 +64,9 @@ type eventBus interface {
 	// nodeChanged records a presence/note change for nodeKey in roomID and
 	// wakes room watchers matching WatchNodePresence plus watchers of nodeKey.
 	nodeChanged(roomID, nodeKey string)
-	// agentsChanged records an agent snapshot change in roomID and wakes
-	// room watchers matching WatchAgents.
-	agentsChanged(roomID string)
+	// presenceChanged records a presence snapshot change in roomID and wakes
+	// room watchers matching WatchPresence.
+	presenceChanged(roomID string)
 	// liveChanged announces that roomID's live-summary subscription changed
 	// (e.g. `push live` or `push unregister`), optionally naming an app
 	// fingerprint whose cached live-dispatch state peer edges should clear
@@ -211,13 +211,13 @@ func (b *localBus) nodeChanged(roomID, nodeKey string) {
 	b.mu.Unlock()
 }
 
-func (b *localBus) agentsChanged(roomID string) {
+func (b *localBus) presenceChanged(roomID string) {
 	b.gen.Add(1)
 	b.mu.Lock()
 	b.closeAllLocked()
 	if roomID != "" {
 		for s := range b.rooms[roomID] {
-			if s.mask&WatchAgents != 0 {
+			if s.mask&WatchPresence != 0 {
 				s.notify()
 			}
 		}

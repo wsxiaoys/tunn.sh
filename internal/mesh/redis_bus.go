@@ -131,8 +131,8 @@ func (b *redisBus) handle(payload string) {
 		if b.onKick != nil {
 			b.onKick(ev.Key, ev.OlderThan)
 		}
-	case eventAgents:
-		b.agentsChanged(ev.Room)
+	case eventPresence:
+		b.presenceChanged(ev.Room)
 	case eventLive:
 		if b.onLiveChanged != nil && ev.Room != "" {
 			b.onLiveChanged(ev.Room, ev.Key)

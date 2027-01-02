@@ -430,8 +430,8 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 	})
 	defer sender.Close()
 	ep := push.Endpoint{Platform: "ios", Token: "tok-1", FP: "fp-1"}
-	sender.Enqueue(ep, &proto.AlertEnvelope{})
-	sender.Enqueue(ep, &proto.AlertEnvelope{}) // rate_dropped
+	sender.Enqueue(ep, &proto.PushEnvelope{})
+	sender.Enqueue(ep, &proto.PushEnvelope{}) // rate_dropped
 	if got := waitMetric(t, s, "tunn_push_total", map[string]string{"platform": "ios", "kind": "alert", "result": "bad_token"}, time.Second, func(v float64) bool { return v >= 1 }); got != 1 {
 		t.Errorf("tunn_push_total{ios,alert,bad_token} = %v, want 1", got)
 	}
@@ -442,10 +442,10 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 
 type fakePushProvider struct{ err error }
 
-func (f *fakePushProvider) Push(context.Context, push.Endpoint, *proto.AlertEnvelope) error {
+func (f *fakePushProvider) Push(context.Context, push.Endpoint, *proto.PushEnvelope) error {
 	return f.err
 }
-func (f *fakePushProvider) Dismiss(context.Context, push.Endpoint, *proto.AlertDismiss) error {
+func (f *fakePushProvider) Dismiss(context.Context, push.Endpoint, *proto.PushDismiss) error {
 	return f.err
 }
 func (f *fakePushProvider) PushLive(context.Context, push.Endpoint, push.LiveSummary) error {

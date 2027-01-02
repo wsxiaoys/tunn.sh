@@ -129,7 +129,7 @@ func TestAPNsPush200HeadersBodyAndBase64Key(t *testing.T) {
 		Node:     "gpu",
 	}
 	// Untrimmed envelope with 2 keys must be rejected by Push.
-	untrimmed := &proto.AlertEnvelope{
+	untrimmed := &proto.PushEnvelope{
 		ID:   "alert-id-1",
 		CT:   "Y2lwaGVydGV4dA==",
 		Sig:  "c2lnbmF0dXJl",
@@ -140,7 +140,7 @@ func TestAPNsPush200HeadersBodyAndBase64Key(t *testing.T) {
 	}
 
 	// Trimmed envelope succeeds.
-	trimmed := &proto.AlertEnvelope{
+	trimmed := &proto.PushEnvelope{
 		ID:   "alert-id-1",
 		CT:   "Y2lwaGVydGV4dA==",
 		Sig:  "c2lnbmF0dXJl",
@@ -242,8 +242,8 @@ func TestAPNsErrorMapping(t *testing.T) {
 
 	fp := "SHA256:app-fp"
 	ep := Endpoint{FP: fp, Platform: "ios", Env: "sandbox", Token: "aaaa1111", Room: "room-1", Node: "gpu"}
-	env := &proto.AlertEnvelope{ID: "id-1", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
-	dismiss := &proto.AlertDismiss{ID: "id-1", Sig: "sig"}
+	env := &proto.PushEnvelope{ID: "id-1", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	dismiss := &proto.PushDismiss{ID: "id-1", Sig: "sig"}
 
 	cases := []struct {
 		name       string
@@ -320,7 +320,7 @@ func TestAPNsJWTRotation(t *testing.T) {
 
 	fp := "SHA256:app"
 	ep := Endpoint{FP: fp, Platform: "ios", Env: "prod", Token: "tok", Room: "r", Node: "n"}
-	env := &proto.AlertEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	env := &proto.PushEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
 
 	if err := apns.Push(context.Background(), ep, env); err != nil {
 		t.Fatal(err)
@@ -400,11 +400,11 @@ func TestAPNsDismissHeadersBodyCollapseIDAndNoPlaintext(t *testing.T) {
 	if err := apns.Dismiss(context.Background(), ep, nil); err == nil {
 		t.Fatal("expected Dismiss(nil) error")
 	}
-	if err := apns.Dismiss(context.Background(), ep, &proto.AlertDismiss{ID: "id-1", Sig: ""}); err == nil {
+	if err := apns.Dismiss(context.Background(), ep, &proto.PushDismiss{ID: "id-1", Sig: ""}); err == nil {
 		t.Fatal("expected Dismiss(empty sig) error")
 	}
 
-	d := &proto.AlertDismiss{
+	d := &proto.PushDismiss{
 		ID:  "bd17c39f99982252eeb5cc7202ea81e8",
 		Sig: "c2lnbmF0dXJl",
 	}
@@ -466,8 +466,8 @@ func TestAPNsDismissHeadersBodyCollapseIDAndNoPlaintext(t *testing.T) {
 
 	// 64-byte alert ID: "dismiss:" + id would exceed APNs 64-byte collapse-id cap,
 	// so Dismiss must fall back to raw d.ID.
-	longID := strings.Repeat("a", proto.MaxAlertIDBytes)
-	if err := apns.Dismiss(context.Background(), ep, &proto.AlertDismiss{ID: longID, Sig: "c2ln"}); err != nil {
+	longID := strings.Repeat("a", proto.MaxPushIDBytes)
+	if err := apns.Dismiss(context.Background(), ep, &proto.PushDismiss{ID: longID, Sig: "c2ln"}); err != nil {
 		t.Fatalf("Dismiss(64B id): %v", err)
 	}
 	if got := gotHeaders.Get("apns-collapse-id"); got != longID || len(got) > 64 {

@@ -228,7 +228,7 @@ func ed25519PubToX25519(pub ed25519.PublicKey) ([32]byte, bool) {
 // a fresh DEK and nonce, wraps the DEK to each valid Ed25519 recipient via
 // NaCl sealed boxes, and signs roomID + ":" + ct with hostPriv.
 //
-// The returned blob is guaranteed to marshal within proto.MaxAgentsBlobBytes:
+// The returned blob is guaranteed to marshal within proto.MaxPresenceBlobBytes:
 // proto.SanitizeAgents sorts agents by attention urgency before capping to
 // MaxAgentsPerNode. If the full sanitized list still exceeds the byte cap,
 // optional Snippet fields are stripped tail-first before any agent is dropped
@@ -236,11 +236,11 @@ func ed25519PubToX25519(pub ed25519.PublicKey) ([32]byte, bool) {
 // list cannot fit (e.g. too many recipients), a non-nil error is returned so
 // the caller logs and retries later instead of marking sent.
 // Returns ok=false, err=nil if SanitizeAgents rejects snap (caller drops the frame).
-func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]proto.RecipientKey) (*proto.AgentsBlob, bool, error) {
+func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]proto.RecipientKey) (*proto.PresenceBlob, bool, error) {
 	return sealAgentsBlobWithRand(snap, hostPriv, roomID, recipients, rand.Reader)
 }
 
-func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]proto.RecipientKey, rng io.Reader) (*proto.AgentsBlob, bool, error) {
+func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]proto.RecipientKey, rng io.Reader) (*proto.PresenceBlob, bool, error) {
 	sanitized, ok := proto.SanitizeAgents(snap)
 	if !ok {
 		return nil, false, nil
@@ -272,7 +272,7 @@ func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roo
 		}
 	}
 
-	trySeal := func(agents []proto.Agent) (*proto.AgentsBlob, int, error) {
+	trySeal := func(agents []proto.Agent) (*proto.PresenceBlob, int, error) {
 		payload, err := json.Marshal(struct {
 			Agents []proto.Agent `json:"agents"`
 		}{Agents: agents})
@@ -290,7 +290,7 @@ func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roo
 
 		sigRaw := ed25519.Sign(hostPriv, []byte(roomID+":"+ct))
 		sig := base64.StdEncoding.EncodeToString(sigRaw)
-		blob := &proto.AgentsBlob{
+		blob := &proto.PresenceBlob{
 			CT:   ct,
 			Sig:  sig,
 			Keys: keys,
@@ -306,11 +306,11 @@ func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roo
 	if err != nil {
 		return nil, false, err
 	}
-	if size <= proto.MaxAgentsBlobBytes {
+	if size <= proto.MaxPresenceBlobBytes {
 		return blob, true, nil
 	}
 	if len(sanitized) == 0 {
-		return nil, false, fmt.Errorf("agents blob %d bytes exceeds %d cap (%d recipients)", size, proto.MaxAgentsBlobBytes, len(keys))
+		return nil, false, fmt.Errorf("agents blob %d bytes exceeds %d cap (%d recipients)", size, proto.MaxPresenceBlobBytes, len(keys))
 	}
 
 	// Strip optional Snippet fields tail-first before dropping any agent so
@@ -324,7 +324,7 @@ func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roo
 		if err != nil {
 			return nil, false, err
 		}
-		if size <= proto.MaxAgentsBlobBytes {
+		if size <= proto.MaxPresenceBlobBytes {
 			return blob, true, nil
 		}
 	}
@@ -334,14 +334,14 @@ func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roo
 		if err != nil {
 			return nil, false, err
 		}
-		if size <= proto.MaxAgentsBlobBytes {
+		if size <= proto.MaxPresenceBlobBytes {
 			return blob, true, nil
 		}
 		if n == 0 {
-			return nil, false, fmt.Errorf("agents blob %d bytes exceeds %d cap (%d recipients)", size, proto.MaxAgentsBlobBytes, len(keys))
+			return nil, false, fmt.Errorf("agents blob %d bytes exceeds %d cap (%d recipients)", size, proto.MaxPresenceBlobBytes, len(keys))
 		}
 	}
-	return nil, false, fmt.Errorf("agents blob exceeds %d cap", proto.MaxAgentsBlobBytes)
+	return nil, false, fmt.Errorf("agents blob exceeds %d cap", proto.MaxPresenceBlobBytes)
 }
 
 // buildSnapshot converts sampled muxer tabs into the contract's proto.Agent
@@ -482,17 +482,18 @@ func (o *agentObserver) serve(ctx context.Context) {
 		if !ok {
 			return
 		}
-		var counts *proto.AgentCounts
+		var counters *proto.PresenceCounters
 		if liveCounts {
 			c := proto.CountAgents(sanitized)
-			counts = &c
+			counters = &c
 		}
 		o.seq++
 		if err := ctrl.Send(proto.Msg{
-			Type:   proto.TypeAgents,
-			Seq:    o.seq,
-			Blob:   blob,
-			Counts: counts,
+			Type:     proto.TypePresence,
+			Key:      "agents",
+			Seq:      o.seq,
+			Blob:     blob,
+			Counters: counters,
 		}); err != nil {
 			if o.log != nil {
 				fmt.Fprintf(o.log, "tunn.sh: agents publish: %v\n", err)

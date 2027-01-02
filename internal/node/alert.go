@@ -24,12 +24,12 @@ import (
 const (
 	// alertDomainPrefix prefixes both the payload AEAD AAD and the host
 	// Ed25519 signature input for v1 sealed alert envelopes.
-	alertDomainPrefix = "tunn-alert-v1:"
+	alertDomainPrefix = proto.PushDomainPrefix
 	// alertDismissDomainPrefix prefixes the host Ed25519 signature input for
 	// v1 alert dismissals.
-	alertDismissDomainPrefix = "tunn-alert-dismiss-v1:"
+	alertDismissDomainPrefix = proto.PushDismissDomainPrefix
 	// alertDEKInfo is the HKDF-SHA256 info string for per-recipient DEK wraps.
-	alertDEKInfo = "tunn-alert-dek-v1"
+	alertDEKInfo = proto.PushDEKInfoX25519
 	// maxAlertsPerTick bounds how many alerts one sample tick can emit so a
 	// burst of simultaneous transitions stays coalesced.
 	maxAlertsPerTick = 3
@@ -164,11 +164,11 @@ func captureMuxerSnippet(ctx context.Context, shell, tabID string) string {
 // "tunn-alert-v1:"+roomID+":"+id+":"+ct with hostPriv.
 //
 // Returns ok=false, err=nil if SanitizeAlertPayload rejects agent.
-func sealAlertEnvelope(agent proto.Agent, snippet string, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]proto.RecipientKey) (*proto.AlertEnvelope, bool, error) {
+func sealAlertEnvelope(agent proto.Agent, snippet string, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]proto.RecipientKey) (*proto.PushEnvelope, bool, error) {
 	return sealAlertEnvelopeWithRand(agent, snippet, hostPriv, roomID, nodeName, recipients, rand.Reader)
 }
 
-func sealAlertEnvelopeWithRand(agent proto.Agent, snippet string, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]proto.RecipientKey, rng io.Reader) (*proto.AlertEnvelope, bool, error) {
+func sealAlertEnvelopeWithRand(agent proto.Agent, snippet string, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]proto.RecipientKey, rng io.Reader) (*proto.PushEnvelope, bool, error) {
 	payload, ok := proto.SanitizeAlertPayload(proto.AlertPayload{
 		V:       proto.AlertPayloadVersion,
 		Agent:   agent,
@@ -259,30 +259,30 @@ func sealAlertEnvelopeWithRand(agent proto.Agent, snippet string, hostPriv ed255
 	sigRaw := ed25519.Sign(hostPriv, []byte(alertDomainPrefix+roomID+":"+id+":"+ct))
 	sig := base64.StdEncoding.EncodeToString(sigRaw)
 
-	env := &proto.AlertEnvelope{
+	env := &proto.PushEnvelope{
 		ID:   id,
 		CT:   ct,
 		Sig:  sig,
 		Keys: keys,
 	}
-	if !proto.AlertEnvelopeWithinCap(env) {
-		return nil, false, fmt.Errorf("alert envelope exceeds %d cap (%d recipients)", proto.MaxAlertEnvelopeBytes, len(keys))
+	if !proto.PushEnvelopeWithinCap(env) {
+		return nil, false, fmt.Errorf("alert envelope exceeds %d cap (%d recipients)", proto.MaxPushEnvelopeBytes, len(keys))
 	}
 	return env, true, nil
 }
 
 // sealAlertDismiss signs "tunn-alert-dismiss-v1:"+roomID+":"+id with hostPriv
-// and returns a bounded proto.AlertDismiss.
-func sealAlertDismiss(id string, hostPriv ed25519.PrivateKey, roomID string) (*proto.AlertDismiss, bool) {
-	if id == "" || len(id) > proto.MaxAlertIDBytes || len(hostPriv) != ed25519.PrivateKeySize {
+// and returns a bounded proto.PushDismiss.
+func sealAlertDismiss(id string, hostPriv ed25519.PrivateKey, roomID string) (*proto.PushDismiss, bool) {
+	if id == "" || len(id) > proto.MaxPushIDBytes || len(hostPriv) != ed25519.PrivateKeySize {
 		return nil, false
 	}
 	sigRaw := ed25519.Sign(hostPriv, []byte(alertDismissDomainPrefix+roomID+":"+id))
-	d := &proto.AlertDismiss{
+	d := &proto.PushDismiss{
 		ID:  id,
 		Sig: base64.StdEncoding.EncodeToString(sigRaw),
 	}
-	if !proto.AlertDismissWithinCap(d) {
+	if !proto.PushDismissWithinCap(d) {
 		return nil, false
 	}
 	return d, true
@@ -487,7 +487,7 @@ func (o *agentObserver) sendDismisses() {
 			continue
 		}
 		if err := ctrl.Send(proto.Msg{
-			Type:    proto.TypeAlertDismiss,
+			Type:    proto.TypePushDismiss,
 			Dismiss: dismiss,
 		}); err != nil {
 			o.pendingDismisses = append([]pendingDismiss(nil), o.pendingDismisses[i:]...)
@@ -566,8 +566,8 @@ func (o *agentObserver) sendAlerts(ctx context.Context, alerts []proto.Agent) {
 			continue
 		}
 		if err := ctrl.Send(proto.Msg{
-			Type:  proto.TypeAlert,
-			Alert: env,
+			Type: proto.TypePush,
+			Push: env,
 		}); err != nil {
 			o.forgetAlerts(alerts[i:])
 			if o.log != nil {

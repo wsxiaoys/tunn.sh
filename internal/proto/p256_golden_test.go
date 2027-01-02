@@ -110,6 +110,38 @@ type p256AgentsValidVector struct {
 	ExpectedAgents []Agent           `json:"expected_agents"`
 }
 
+func openPresenceAgentsP256(blob PresenceBlob, roomID, hostKey string, dec *P256Decryptor) ([]Agent, bool) {
+	plain, ok := OpenPresenceWithP256(blob, roomID, hostKey, dec)
+	if !ok {
+		return nil, false
+	}
+	return ParseAgentsPayload(plain)
+}
+
+func openPushAlertP256(env PushEnvelope, roomID, hostKey string, dec *P256Decryptor) (AlertPayload, bool) {
+	plain, ok := OpenPushWithP256(env, roomID, hostKey, dec)
+	if !ok {
+		return AlertPayload{}, false
+	}
+	return ParseAlertPayload(plain)
+}
+
+func openPushAlertEd(env PushEnvelope, roomID, hostKey string, seed []byte) (AlertPayload, bool) {
+	plain, ok := OpenPushEnvelope(env, roomID, hostKey, seed)
+	if !ok {
+		return AlertPayload{}, false
+	}
+	return ParseAlertPayload(plain)
+}
+
+func openPresenceAgentsEd(blob PresenceBlob, roomID, hostKey string, seed []byte) ([]Agent, bool) {
+	plain, ok := OpenPresenceBlob(blob, roomID, hostKey, seed)
+	if !ok {
+		return nil, false
+	}
+	return ParseAgentsPayload(plain)
+}
+
 func ecdhP256PubToSSH(t *testing.T, pub *ecdh.PublicKey) ssh.PublicKey {
 	t.Helper()
 	raw := pub.Bytes()
@@ -218,12 +250,12 @@ func buildP256EnvelopeVectors(t *testing.T) p256EnvelopeVectors {
 		if err != nil {
 			t.Fatal(err)
 		}
-		aad := []byte(AlertDomainPrefix + roomID + ":" + id)
+		aad := []byte(PushDomainPrefix + roomID + ":" + id)
 		ctRaw := make([]byte, len(nonceBytes), len(nonceBytes)+len(plainBytes)+payloadAEAD.Overhead())
 		copy(ctRaw, nonceBytes)
 		ctRaw = payloadAEAD.Seal(ctRaw, nonceBytes, plainBytes, aad)
 		ct := base64.StdEncoding.EncodeToString(ctRaw)
-		sig := base64.StdEncoding.EncodeToString(ed25519.Sign(hostPriv, []byte(AlertDomainPrefix+roomID+":"+id+":"+ct)))
+		sig := base64.StdEncoding.EncodeToString(ed25519.Sign(hostPriv, []byte(PushDomainPrefix+roomID+":"+id+":"+ct)))
 
 		ephPriv, err := ecdh.P256().NewPrivateKey(ephScalar)
 		if err != nil {
@@ -629,7 +661,7 @@ func buildP256EnvelopeVectors(t *testing.T) p256EnvelopeVectors {
 		},
 		DEKWrap: dekWrapVectors,
 		AlertEnvelope: p256AlertEnvelopeVectors{
-			DomainPrefix: AlertDomainPrefix,
+			DomainPrefix: PushDomainPrefix,
 			DEKInfo:      DEKWrapP256Info,
 			Valid:        alertValid,
 			Invalid:      alertInvalid,
@@ -669,7 +701,7 @@ func TestP256EnvelopeGoldenVectors(t *testing.T) {
 	}
 
 	for _, tc := range built.AlertEnvelope.Valid {
-		if !AlertEnvelopeWithinCap(&AlertEnvelope{ID: tc.ID, CT: tc.CT, Sig: tc.Sig, Keys: tc.Keys}) {
+		if !PushEnvelopeWithinCap(&PushEnvelope{ID: tc.ID, CT: tc.CT, Sig: tc.Sig, Keys: tc.Keys}) {
 			t.Fatalf("alert_envelope.valid[%s]: AlertEnvelopeWithinCap returned false", tc.Name)
 		}
 	}
@@ -716,7 +748,7 @@ func TestOpenP256GoldenVectors(t *testing.T) {
 				t.Fatalf("wrapped len = %d, want %d", len(wrapped), P256WrappedDEKSize)
 			}
 			dec := NewSoftwareP256Decryptor(p256Priv, p256FP)
-			gotDEK, ok := dec.UnwrapAlertDEK(wrapped)
+			gotDEK, ok := dec.UnwrapPushDEK(wrapped)
 			if !ok {
 				t.Fatal("UnwrapAlertDEK returned false")
 			}
@@ -729,42 +761,42 @@ func TestOpenP256GoldenVectors(t *testing.T) {
 	// 2. Valid P-256 alert envelopes (both trimmed single-key and multi-recipient).
 	for _, v := range vecs.AlertEnvelope.Valid {
 		t.Run("alert/valid/"+v.Name, func(t *testing.T) {
-			env := AlertEnvelope{ID: v.ID, CT: v.CT, Sig: v.Sig, Keys: v.Keys}
+			env := PushEnvelope{ID: v.ID, CT: v.CT, Sig: v.Sig, Keys: v.Keys}
 
 			// Multi-recipient lookup via explicit FP.
 			decWithFP := NewSoftwareP256Decryptor(p256Priv, p256FP)
-			got, ok := OpenAlertWithP256(env, v.RoomID, hostKey, decWithFP)
+			got, ok := openPushAlertP256(env, v.RoomID, hostKey, decWithFP)
 			if !ok {
-				t.Fatalf("OpenAlertWithP256(%s) failed", v.Name)
+				t.Fatalf("openPushAlertP256(%s) failed", v.Name)
 			}
 			if got.V != AlertPayloadVersion || !AgentsEqual([]Agent{got.Agent}, []Agent{v.ExpectedAgent}) || got.Snippet != v.ExpectedSnippet {
 				t.Fatalf("alert payload mismatch:\ngot:  %+v\nwant: agent=%+v snippet=%q", got, v.ExpectedAgent, v.ExpectedSnippet)
 			}
 
 			// Trimmed single-key form (FP == "").
-			trimmed := AlertEnvelope{
+			trimmed := PushEnvelope{
 				ID:   v.ID,
 				CT:   v.CT,
 				Sig:  v.Sig,
 				Keys: map[string]string{p256FP: v.Keys[p256FP]},
 			}
 			decTrimmed := NewSoftwareP256Decryptor(p256Priv, "")
-			gotTrimmed, ok := OpenAlertWithP256(trimmed, v.RoomID, hostKey, decTrimmed)
+			gotTrimmed, ok := openPushAlertP256(trimmed, v.RoomID, hostKey, decTrimmed)
 			if !ok || gotTrimmed.Snippet != v.ExpectedSnippet {
-				t.Fatalf("trimmed OpenAlertWithP256(%s) failed: ok=%v got=%+v", v.Name, ok, gotTrimmed)
+				t.Fatalf("trimmed openPushAlertP256(%s) failed: ok=%v got=%+v", v.Name, ok, gotTrimmed)
 			}
 
 			// If mixed room, Ed25519 recipient also opens the exact same envelope.
 			if edWrapped, hasEd := v.Keys[edFP]; hasEd {
-				edTrimmed := AlertEnvelope{
+				edTrimmed := PushEnvelope{
 					ID:   v.ID,
 					CT:   v.CT,
 					Sig:  v.Sig,
 					Keys: map[string]string{edFP: edWrapped},
 				}
-				gotEd, ok := OpenAlertEnvelope(edTrimmed, v.RoomID, hostKey, edSeed)
+				gotEd, ok := openPushAlertEd(edTrimmed, v.RoomID, hostKey, edSeed)
 				if !ok || !AgentsEqual([]Agent{gotEd.Agent}, []Agent{v.ExpectedAgent}) || gotEd.Snippet != v.ExpectedSnippet {
-					t.Fatalf("mixed-room Ed25519 OpenAlertEnvelope(%s) failed: ok=%v got=%+v", v.Name, ok, gotEd)
+					t.Fatalf("mixed-room Ed25519 openPushAlertEd(%s) failed: ok=%v got=%+v", v.Name, ok, gotEd)
 				}
 			}
 		})
@@ -786,9 +818,9 @@ func TestOpenP256GoldenVectors(t *testing.T) {
 					return p256Priv.ECDH(ep)
 				},
 			}
-			env := AlertEnvelope{ID: v.ID, CT: v.CT, Sig: v.Sig, Keys: v.Keys}
-			if got, ok := OpenAlertWithP256(env, v.RoomID, hostKey, dec); ok {
-				t.Fatalf("OpenAlertWithP256(%s) (%s) unexpectedly succeeded: %+v", v.Name, v.Reason, got)
+			env := PushEnvelope{ID: v.ID, CT: v.CT, Sig: v.Sig, Keys: v.Keys}
+			if got, ok := openPushAlertP256(env, v.RoomID, hostKey, dec); ok {
+				t.Fatalf("openPushAlertP256(%s) (%s) unexpectedly succeeded: %+v", v.Name, v.Reason, got)
 			}
 			switch v.Name {
 			case "tampered_ct", "tampered_sig", "wrong_room", "wrong_id", "off_curve_ephemeral_point", "compressed_ephemeral_prefix", "truncated_wrapped_dek", "empty_keys":
@@ -802,33 +834,33 @@ func TestOpenP256GoldenVectors(t *testing.T) {
 	// 4. Valid P-256 agents blobs (both trimmed single-key and multi-recipient).
 	for _, v := range vecs.AgentsEnvelope.Valid {
 		t.Run("agents/valid/"+v.Name, func(t *testing.T) {
-			blob := AgentsBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys}
+			blob := PresenceBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys}
 			decWithFP := NewSoftwareP256Decryptor(p256Priv, p256FP)
-			got, ok := OpenAgentsWithP256(blob, v.RoomID, hostKey, decWithFP)
+			got, ok := openPresenceAgentsP256(blob, v.RoomID, hostKey, decWithFP)
 			if !ok || !AgentsEqual(got, v.ExpectedAgents) {
-				t.Fatalf("OpenAgentsWithP256(%s) mismatch: ok=%v got=%+v want=%+v", v.Name, ok, got, v.ExpectedAgents)
+				t.Fatalf("openPresenceAgentsP256(%s) mismatch: ok=%v got=%+v want=%+v", v.Name, ok, got, v.ExpectedAgents)
 			}
 
-			trimmed := AgentsBlob{
+			trimmed := PresenceBlob{
 				CT:   v.CT,
 				Sig:  v.Sig,
 				Keys: map[string]string{p256FP: v.Keys[p256FP]},
 			}
 			decTrimmed := NewSoftwareP256Decryptor(p256Priv, "")
-			gotTrimmed, ok := OpenAgentsWithP256(trimmed, v.RoomID, hostKey, decTrimmed)
+			gotTrimmed, ok := openPresenceAgentsP256(trimmed, v.RoomID, hostKey, decTrimmed)
 			if !ok || !AgentsEqual(gotTrimmed, v.ExpectedAgents) {
-				t.Fatalf("trimmed OpenAgentsWithP256(%s) failed: ok=%v got=%+v", v.Name, ok, gotTrimmed)
+				t.Fatalf("trimmed openPresenceAgentsP256(%s) failed: ok=%v got=%+v", v.Name, ok, gotTrimmed)
 			}
 
 			if edWrapped, hasEd := v.Keys[edFP]; hasEd {
-				edTrimmed := AgentsBlob{
+				edTrimmed := PresenceBlob{
 					CT:   v.CT,
 					Sig:  v.Sig,
 					Keys: map[string]string{edFP: edWrapped},
 				}
-				gotEd, ok := OpenAgentsBlob(edTrimmed, v.RoomID, hostKey, edSeed)
+				gotEd, ok := openPresenceAgentsEd(edTrimmed, v.RoomID, hostKey, edSeed)
 				if !ok || !AgentsEqual(gotEd, v.ExpectedAgents) {
-					t.Fatalf("mixed-room Ed25519 OpenAgentsBlob(%s) failed: ok=%v got=%+v", v.Name, ok, gotEd)
+					t.Fatalf("mixed-room Ed25519 openPresenceAgentsEd(%s) failed: ok=%v got=%+v", v.Name, ok, gotEd)
 				}
 			}
 		})
@@ -849,9 +881,9 @@ func TestOpenP256GoldenVectors(t *testing.T) {
 					return p256Priv.ECDH(ep)
 				},
 			}
-			blob := AgentsBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys}
-			if got, ok := OpenAgentsWithP256(blob, v.RoomID, hostKey, dec); ok || got != nil {
-				t.Fatalf("OpenAgentsWithP256(%s) (%s) unexpectedly succeeded: (%+v, %v)", v.Name, v.Reason, got, ok)
+			blob := PresenceBlob{CT: v.CT, Sig: v.Sig, Keys: v.Keys}
+			if got, ok := openPresenceAgentsP256(blob, v.RoomID, hostKey, dec); ok || got != nil {
+				t.Fatalf("openPresenceAgentsP256(%s) (%s) unexpectedly succeeded: (%+v, %v)", v.Name, v.Reason, got, ok)
 			}
 			switch v.Name {
 			case "tampered_ct", "tampered_sig", "wrong_room", "off_curve_ephemeral_point", "empty_keys":
@@ -873,17 +905,17 @@ func TestOpenAlertEnvelopeExistingEd25519GoldenVectors(t *testing.T) {
 
 	for _, v := range vecs.AlertEnvelope.Valid {
 		t.Run("valid/"+v.Name, func(t *testing.T) {
-			got, ok := OpenAlertEnvelope(
-				AlertEnvelope{ID: v.ID, CT: v.CT, Sig: v.Sig, Keys: v.Keys},
+			got, ok := openPushAlertEd(
+				PushEnvelope{ID: v.ID, CT: v.CT, Sig: v.Sig, Keys: v.Keys},
 				v.RoomID,
 				hostKey,
 				recipSeed,
 			)
 			if !ok {
-				t.Fatalf("OpenAlertEnvelope(%s) returned ok=false", v.Name)
+				t.Fatalf("openPushAlertEd(%s) returned ok=false", v.Name)
 			}
 			if got.V != AlertPayloadVersion || !AgentsEqual([]Agent{got.Agent}, []Agent{v.ExpectedAgent}) || got.Snippet != v.ExpectedSnippet {
-				t.Fatalf("OpenAlertEnvelope(%s) mismatch:\ngot:  %+v\nwant: agent=%+v snippet=%q", v.Name, got, v.ExpectedAgent, v.ExpectedSnippet)
+				t.Fatalf("openPushAlertEd(%s) mismatch:\ngot:  %+v\nwant: agent=%+v snippet=%q", v.Name, got, v.ExpectedAgent, v.ExpectedSnippet)
 			}
 		})
 	}
@@ -894,13 +926,13 @@ func TestOpenAlertEnvelopeExistingEd25519GoldenVectors(t *testing.T) {
 			continue
 		}
 		t.Run("invalid/"+v.Name, func(t *testing.T) {
-			if got, ok := OpenAlertEnvelope(
-				AlertEnvelope{ID: v.ID, CT: v.CT, Sig: v.Sig, Keys: v.Keys},
+			if got, ok := openPushAlertEd(
+				PushEnvelope{ID: v.ID, CT: v.CT, Sig: v.Sig, Keys: v.Keys},
 				v.RoomID,
 				hostKey,
 				recipSeed,
 			); ok {
-				t.Fatalf("OpenAlertEnvelope(%s) (%s) unexpectedly succeeded: %+v", v.Name, v.Reason, got)
+				t.Fatalf("openPushAlertEd(%s) (%s) unexpectedly succeeded: %+v", v.Name, v.Reason, got)
 			}
 		})
 	}
@@ -931,7 +963,7 @@ func TestWrapUnwrapDEKP256EdgeCases(t *testing.T) {
 		t.Fatalf("wrapped len=%d prefix=%#x", len(wrapped), wrapped[0])
 	}
 	dec := NewSoftwareP256Decryptor(priv, "")
-	got, ok := dec.UnwrapAlertDEK(wrapped)
+	got, ok := dec.UnwrapPushDEK(wrapped)
 	if !ok || !bytes.Equal(got[:], dek) {
 		t.Fatalf("round trip failed: ok=%v got=%x want=%x", ok, got, dek)
 	}
@@ -954,11 +986,11 @@ func TestWrapUnwrapDEKP256EdgeCases(t *testing.T) {
 	}
 
 	// Nil decryptor guards (no typed-nil panic).
-	if got, ok := OpenAgentsWithP256(AgentsBlob{CT: "a", Sig: "b"}, "r", "k", nil); ok || got != nil {
-		t.Fatal("OpenAgentsWithP256(nil) succeeded")
+	if got, ok := openPresenceAgentsP256(PresenceBlob{CT: "a", Sig: "b"}, "r", "k", nil); ok || got != nil {
+		t.Fatal("openPresenceAgentsP256(nil) succeeded")
 	}
-	if _, ok := OpenAlertWithP256(AlertEnvelope{ID: "i", CT: "a", Sig: "b"}, "r", "k", nil); ok {
-		t.Fatal("OpenAlertWithP256(nil) succeeded")
+	if _, ok := openPushAlertP256(PushEnvelope{ID: "i", CT: "a", Sig: "b"}, "r", "k", nil); ok {
+		t.Fatal("openPushAlertP256(nil) succeeded")
 	}
 
 	// Hardware ECDH callback error / short secret fails closed.

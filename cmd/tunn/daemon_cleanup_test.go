@@ -15,7 +15,7 @@ import (
 func TestDaemonStartupCleansStaleSelfupdateBackups(t *testing.T) {
 	dir := t.TempDir()
 	cacheDir := filepath.Join(dir, "cache")
-	stateDir := filepath.Join(dir, "state")
+	stateDir := shortStateDir(t, filepath.Join(dir, "state"))
 	dataDir := filepath.Join(dir, "data")
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		t.Fatal(err)

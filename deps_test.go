@@ -326,7 +326,7 @@ func TestProtoStdlibOnly(t *testing.T) {
 	// calls on Windows. All are pure Go and already in cmd/tunn's and cmd/libtunn's
 	// closure, so no target grows a dependency it did not already have.
 	// proto is stdlib-only except for the sealed room-agent snapshot: sealing
-	// and unsealing a RoomAgentsBlob is NaCl box + secretbox, which the
+	// and unsealing a PresenceBlob is NaCl box + secretbox, which the
 	// standard library does not provide — syscall/crypto have no curve25519 or
 	// XSalsa20-Poly1305 — so it links golang.org/x/crypto (blake2b,
 	// curve25519, nacl/box, nacl/secretbox) and, transitively through
@@ -555,6 +555,7 @@ func TestNoTestingDeps(t *testing.T) {
 		"./cmd/tunn.sh",
 		"./cmd/libtunn",
 		"./internal/tnet",
+		"./pkg/ext",
 	}
 	bad := []string{
 		"testing",
@@ -747,4 +748,27 @@ func hasAnyPrefix(s string, prefixes []string) bool {
 		}
 	}
 	return false
+}
+
+// TestPkgExtDeps enforces that the public extension SDK pkg/ext has zero
+// tunn.sh/internal/* dependencies (direct or transitive) and only links stdlib,
+// github.com/hashicorp/yamux, and (on Windows) golang.org/x/sys/windows.
+func TestPkgExtDeps(t *testing.T) {
+	t.Parallel()
+	allowedThirdParty := []string{
+		"tunn.sh/pkg/ext",
+		"github.com/hashicorp/yamux",
+		"golang.org/x/sys",
+	}
+	for _, d := range deps(t, "./pkg/ext") {
+		if strings.HasPrefix(d, "tunn.sh/internal/") {
+			t.Errorf("pkg/ext links internal package %s", d)
+		}
+		if !strings.Contains(strings.Split(d, "/")[0], ".") {
+			continue // stdlib
+		}
+		if !hasAnyPrefix(d, allowedThirdParty) {
+			t.Errorf("pkg/ext links disallowed dependency %s", d)
+		}
+	}
 }

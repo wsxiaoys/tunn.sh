@@ -49,7 +49,7 @@ func testEd25519Pair(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey, strin
 	return pub, priv, fp, authLine
 }
 
-func openTestBlob(t *testing.T, blob *proto.AgentsBlob, hostPub ed25519.PublicKey, roomID string, recipPriv ed25519.PrivateKey, recipFP string) []proto.Agent {
+func openTestBlob(t *testing.T, blob *proto.PresenceBlob, hostPub ed25519.PublicKey, roomID string, recipPriv ed25519.PrivateKey, recipFP string) []proto.Agent {
 	t.Helper()
 	if blob == nil {
 		t.Fatal("blob is nil")
@@ -214,7 +214,7 @@ func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 		// Connecting sends initial empty snapshot immediately.
 		received, _ := attachControlPipe(t, obs)
 		m := readCtrlMsg(t, received)
-		if m.Type != proto.TypeAgents || m.Seq != 1 {
+		if m.Type != proto.TypePresence || m.Seq != 1 {
 			t.Fatalf("initial msg = %+v, want TypeAgents seq=1", m)
 		}
 		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
@@ -231,7 +231,7 @@ func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 		mu.Unlock()
 
 		m = readCtrlMsg(t, received)
-		if m.Type != proto.TypeAgents || m.Seq != 2 {
+		if m.Type != proto.TypePresence || m.Seq != 2 {
 			t.Fatalf("change msg = %+v", m)
 		}
 		agents = openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
@@ -309,7 +309,7 @@ func TestAgentObserverSkipsPollFailure(t *testing.T) {
 				// Initial connect publishes p1 with Since = 12:00:00Z.
 				received, _ := attachControlPipe(t, obs)
 				m := readCtrlMsg(t, received)
-				if m.Type != proto.TypeAgents || m.Seq != 1 {
+				if m.Type != proto.TypePresence || m.Seq != 1 {
 					t.Fatalf("initial msg = %+v", m)
 				}
 				agents := openTestBlob(t, m.Blob, hostPub, tc.roomID, recipPriv, recipFP)
@@ -528,8 +528,8 @@ func TestSealAgentsBlobFitsCapAndTrimsPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("json.Marshal(blob): %v", err)
 	}
-	if len(raw) > proto.MaxAgentsBlobBytes {
-		t.Fatalf("marshaled blob size = %d, exceeds MaxAgentsBlobBytes (%d)", len(raw), proto.MaxAgentsBlobBytes)
+	if len(raw) > proto.MaxPresenceBlobBytes {
+		t.Fatalf("marshaled blob size = %d, exceeds MaxAgentsBlobBytes (%d)", len(raw), proto.MaxPresenceBlobBytes)
 	}
 
 	// Every recipient must be able to open the sealed blob and observe the exact
@@ -625,8 +625,8 @@ func TestSealAgentsBlobPreservesUrgentAgentsWhenTrimmingForCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("json.Marshal(blob): %v", err)
 	}
-	if len(raw) > proto.MaxAgentsBlobBytes {
-		t.Fatalf("marshaled blob size = %d, exceeds MaxAgentsBlobBytes (%d)", len(raw), proto.MaxAgentsBlobBytes)
+	if len(raw) > proto.MaxPresenceBlobBytes {
+		t.Fatalf("marshaled blob size = %d, exceeds MaxAgentsBlobBytes (%d)", len(raw), proto.MaxPresenceBlobBytes)
 	}
 
 	got := openTestBlob(t, blob, hostPub, roomID, recipPriv, recipFP)
@@ -725,7 +725,7 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 	obs.ctrlMu.Unlock()
 
 	m := readCtrlMsg(t, received)
-	if m.Type != proto.TypeAgents || m.Seq != 1 {
+	if m.Type != proto.TypePresence || m.Seq != 1 {
 		t.Fatalf("retried msg = %+v, want TypeAgents seq=1", m)
 	}
 	agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
@@ -977,22 +977,22 @@ func TestAgentObserverLiveCountsOptInAndToggle(t *testing.T) {
 
 		// Default off: Counts must be nil.
 		m := readCtrlMsg(t, received)
-		if m.Type != proto.TypeAgents || m.Seq != 1 {
+		if m.Type != proto.TypePresence || m.Seq != 1 {
 			t.Fatalf("first msg = %+v, want TypeAgents seq=1", m)
 		}
-		if m.Counts != nil {
-			t.Fatalf("default liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
+		if m.Counters != nil {
+			t.Fatalf("default liveCounts off sent non-nil Counts = %+v, want nil", m.Counters)
 		}
 
 		// Toggle false -> true: immediately nudges and publishes accurate Counts.
 		obs.setLiveCounts(true)
 		m = readCtrlMsg(t, received)
-		if m.Type != proto.TypeAgents || m.Seq != 2 {
+		if m.Type != proto.TypePresence || m.Seq != 2 {
 			t.Fatalf("second msg = %+v, want TypeAgents seq=2", m)
 		}
-		want := proto.AgentCounts{Working: 2, Blocked: 1, Error: 1, Done: 1}
-		if m.Counts == nil || !m.Counts.Equal(want) {
-			t.Fatalf("liveCounts on sent Counts = %+v, want %+v", m.Counts, want)
+		want := proto.PresenceCounters{"working": 2, "blocked": 1, "error": 1, "done": 1}
+		if m.Counters == nil || !m.Counters.Equal(want) {
+			t.Fatalf("liveCounts on sent Counts = %+v, want %+v", m.Counters, want)
 		}
 
 		// Setting true again when already true must not spuriously republish.
@@ -1002,11 +1002,11 @@ func TestAgentObserverLiveCountsOptInAndToggle(t *testing.T) {
 		// Toggle true -> false: immediately nudges and publishes Counts == nil.
 		obs.setLiveCounts(false)
 		m = readCtrlMsg(t, received)
-		if m.Type != proto.TypeAgents || m.Seq != 3 {
+		if m.Type != proto.TypePresence || m.Seq != 3 {
 			t.Fatalf("third msg = %+v, want TypeAgents seq=3", m)
 		}
-		if m.Counts != nil {
-			t.Fatalf("liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
+		if m.Counters != nil {
+			t.Fatalf("liveCounts off sent non-nil Counts = %+v, want nil", m.Counters)
 		}
 	})
 }
@@ -1132,8 +1132,8 @@ func TestSealAgentsBlobStripsSnippetsBeforeDroppingAgents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) > proto.MaxAgentsBlobBytes {
-		t.Fatalf("marshaled blob = %d bytes, exceeds %d cap", len(raw), proto.MaxAgentsBlobBytes)
+	if len(raw) > proto.MaxPresenceBlobBytes {
+		t.Fatalf("marshaled blob = %d bytes, exceeds %d cap", len(raw), proto.MaxPresenceBlobBytes)
 	}
 
 	got := openTestBlob(t, blob, hostPub, roomID, recipPriv, recipFP)

@@ -195,7 +195,7 @@ func TestFCMPush200DataOnlyPayloadAndOAuthJWT(t *testing.T) {
 	}
 
 	// Untrimmed envelope with 2 keys must be rejected.
-	untrimmed := &proto.AlertEnvelope{
+	untrimmed := &proto.PushEnvelope{
 		ID:   "alert-id-1",
 		CT:   "Y2lwaGVydGV4dA==",
 		Sig:  "c2lnbmF0dXJl",
@@ -205,7 +205,7 @@ func TestFCMPush200DataOnlyPayloadAndOAuthJWT(t *testing.T) {
 		t.Fatal("expected Push to reject untrimmed envelope with 2 keys")
 	}
 
-	trimmed := &proto.AlertEnvelope{
+	trimmed := &proto.PushEnvelope{
 		ID:   "alert-id-1",
 		CT:   "Y2lwaGVydGV4dA==",
 		Sig:  "c2lnbmF0dXJl",
@@ -321,7 +321,7 @@ func TestFCMOAuthCachingAnd401Invalidation(t *testing.T) {
 
 	fp := "SHA256:app-android"
 	ep := Endpoint{FP: fp, Platform: "android", Env: "prod", Token: "fcm-tok", Room: "r", Node: "n"}
-	env := &proto.AlertEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	env := &proto.PushEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
 
 	// 1st push fetches tok-1.
 	if err := fcm.Push(context.Background(), ep, env); err != nil {
@@ -417,8 +417,8 @@ func TestFCMErrorMapping(t *testing.T) {
 
 	fp := "SHA256:android-fp"
 	ep := Endpoint{FP: fp, Platform: "android", Env: "prod", Token: "old-Token:1111", Room: "room-1", Node: "gpu"}
-	env := &proto.AlertEnvelope{ID: "id-1", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
-	dismiss := &proto.AlertDismiss{ID: "id-1", Sig: "sig"}
+	env := &proto.PushEnvelope{ID: "id-1", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	dismiss := &proto.PushDismiss{ID: "id-1", Sig: "sig"}
 
 	cases := []struct {
 		name       string
@@ -508,14 +508,14 @@ type recordingProvider struct {
 	liveCalls    []Endpoint
 }
 
-func (r *recordingProvider) Push(_ context.Context, ep Endpoint, _ *proto.AlertEnvelope) error {
+func (r *recordingProvider) Push(_ context.Context, ep Endpoint, _ *proto.PushEnvelope) error {
 	r.mu.Lock()
 	r.calls = append(r.calls, ep)
 	r.mu.Unlock()
 	return nil
 }
 
-func (r *recordingProvider) Dismiss(_ context.Context, ep Endpoint, _ *proto.AlertDismiss) error {
+func (r *recordingProvider) Dismiss(_ context.Context, ep Endpoint, _ *proto.PushDismiss) error {
 	r.mu.Lock()
 	r.dismissCalls = append(r.dismissCalls, ep)
 	r.mu.Unlock()
@@ -576,23 +576,23 @@ func TestFCMDismiss200DataOnlyPayloadAndCollapseKey(t *testing.T) {
 	if err := fcm.Dismiss(context.Background(), ep, nil); err == nil {
 		t.Fatal("expected Dismiss(nil) error")
 	}
-	if err := fcm.Dismiss(context.Background(), ep, &proto.AlertDismiss{ID: "id-1", Sig: ""}); err == nil {
+	if err := fcm.Dismiss(context.Background(), ep, &proto.PushDismiss{ID: "id-1", Sig: ""}); err == nil {
 		t.Fatal("expected Dismiss(empty sig) error")
 	}
-	if err := fcm.Dismiss(context.Background(), ep, &proto.AlertDismiss{ID: "id-1", Sig: strings.Repeat("A", proto.MaxAlertDismissBytes)}); err == nil {
+	if err := fcm.Dismiss(context.Background(), ep, &proto.PushDismiss{ID: "id-1", Sig: strings.Repeat("A", proto.MaxPushDismissBytes)}); err == nil {
 		t.Fatal("expected Dismiss(oversized) error")
 	}
-	if err := fcm.Dismiss(context.Background(), Endpoint{FP: "", Token: "tok"}, &proto.AlertDismiss{ID: "id-1", Sig: "sig"}); err == nil {
+	if err := fcm.Dismiss(context.Background(), Endpoint{FP: "", Token: "tok"}, &proto.PushDismiss{ID: "id-1", Sig: "sig"}); err == nil {
 		t.Fatal("expected Dismiss(empty FP) error")
 	}
-	if err := fcm.Dismiss(context.Background(), Endpoint{FP: ep.FP, Token: ""}, &proto.AlertDismiss{ID: "id-1", Sig: "sig"}); err == nil {
+	if err := fcm.Dismiss(context.Background(), Endpoint{FP: ep.FP, Token: ""}, &proto.PushDismiss{ID: "id-1", Sig: "sig"}); err == nil {
 		t.Fatal("expected Dismiss(empty Token) error")
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("invalid Dismiss calls hit FCM %d times, want 0", hits.Load())
 	}
 
-	d := &proto.AlertDismiss{
+	d := &proto.PushDismiss{
 		ID:  "bd17c39f99982252eeb5cc7202ea81e8",
 		Sig: "c2lnbmF0dXJl",
 	}
@@ -647,8 +647,8 @@ func TestFCMDismiss200DataOnlyPayloadAndCollapseKey(t *testing.T) {
 	}
 
 	// 64-byte alert ID also omits collapse_key so FCM queues non-collapsible messages.
-	longID := strings.Repeat("a", proto.MaxAlertIDBytes)
-	if err := fcm.Dismiss(context.Background(), ep, &proto.AlertDismiss{ID: longID, Sig: "c2ln"}); err != nil {
+	longID := strings.Repeat("a", proto.MaxPushIDBytes)
+	if err := fcm.Dismiss(context.Background(), ep, &proto.PushDismiss{ID: longID, Sig: "c2ln"}); err != nil {
 		t.Fatalf("Dismiss(64B id): %v", err)
 	}
 	var decodedLong map[string]any
@@ -671,8 +671,8 @@ func TestRouterDispatchAndMissingPlatform(t *testing.T) {
 	})
 
 	fp := "SHA256:fp"
-	env := &proto.AlertEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
-	dismiss := &proto.AlertDismiss{ID: "id", Sig: "sig"}
+	env := &proto.PushEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	dismiss := &proto.PushDismiss{ID: "id", Sig: "sig"}
 
 	for _, ep := range []Endpoint{
 		{FP: fp, Platform: "ios", Token: "ios-tok"},

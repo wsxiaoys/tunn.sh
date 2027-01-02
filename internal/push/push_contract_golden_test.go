@@ -153,13 +153,13 @@ func buildPushTransportContract(t *testing.T) pushTransportContractDoc {
 		Node:     "workstation-a",
 	}
 
-	alertEnv := &proto.AlertEnvelope{
+	alertEnv := &proto.PushEnvelope{
 		ID:   "alert-contract-1",
 		CT:   "Y2lwaGVydGV4dC1wYXlsb2Fk",
 		Sig:  "c2lnbmF0dXJlLWJ5dGVz",
 		Keys: map[string]string{targetFP: "d3JhcHBlZC1kZWstYnl0ZXM="},
 	}
-	dismiss := &proto.AlertDismiss{
+	dismiss := &proto.PushDismiss{
 		ID:  "alert-contract-1",
 		Sig: "ZGlzbWlzcy1zaWduYXR1cmU=",
 	}

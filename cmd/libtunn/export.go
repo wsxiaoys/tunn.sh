@@ -528,7 +528,7 @@ func tunn_netiface_set_nat64_prefix(cPrefix *C.char) *C.char {
 }
 
 // tunn_open_room_agents_blob verifies, unseals, decrypts, and validates a
-// node's sealed AgentsBlob JSON for the given roomID, pinned OpenSSH Ed25519
+// node's sealed PresenceBlob JSON for the given roomID, pinned OpenSSH Ed25519
 // hostKey, and standard-base64-encoded 32-byte recipient Ed25519 seed.
 // Returns:
 //
