@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,6 +28,7 @@ import (
 	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
@@ -180,12 +183,28 @@ type innerServer struct {
 	sshConns map[*ssh.ServerConn]string
 
 	// sshInbound and exitInbound track active inbound SSH and Exit sessions
-	// for $state/daemon.json reporting. publishMu serializes snapshot reads
-	// and writes to s.status (lock order: publishMu -> mu).
-	publishMu   sync.Mutex
+	// in memory for GET /v1/status reporting.
 	sshInbound  map[*ssh.ServerConn]*inboundTrack
 	exitInbound map[*quic.Conn]*inboundTrack
 	inboundSeq  atomic.Uint64
+
+	// stateDir and cacheDir record the node's configured runtime directories
+	// for direct-streamlocal path validation and standalone GET /v1/status.
+	stateDir string
+	cacheDir string
+
+	// ptyMu guards ptySessions, the live set of interactive PTY shell sessions
+	// used for O(1) tab dimension overlay and DELETE /v1/muxer/tabs/{id} close
+	// guarding/retargeting. Leaf lock: never acquire session locks while held.
+	ptyMu       sync.RWMutex
+	ptySessions map[*session]struct{}
+
+	// selfLive exposes this innerServer to the scoped direct-streamlocal HTTP
+	// control mux (including in standalone `tunn connect -f` and unit tests).
+	selfLive       *LiveState
+	muxerProvider  func(ctx context.Context, q muxer.Query) *muxer.Provider
+	controlMuxOnce sync.Once
+	controlMux     *http.ServeMux
 
 	// connActive records the last inbound-byte time of each tracked inner SSH
 	// connection (keyed like sshConns), so idle() can tell a session in active
@@ -304,9 +323,11 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 		sshInbound:   map[*ssh.ServerConn]*inboundTrack{},
 		exitInbound:  map[*quic.Conn]*inboundTrack{},
 		connActive:   map[*ssh.ServerConn]*sshActivityConn{},
+		ptySessions:  map[*session]struct{}{},
 		exitRegistry: exit.NewRegistry(),
 		quietWindow:  defaultQuietWindow,
 		quietCheck:   defaultQuietCheck}
+	s.selfLive = &LiveState{srv: s}
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-tunn.sh-node",
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -423,7 +444,6 @@ func (s *innerServer) setKeys(lines []string) {
 	for _, sc := range revoked {
 		_ = sc.Close()
 	}
-	s.publishInboundSessions()
 	if exitRevoked {
 		s.upgradeIfIdle()
 	}
@@ -482,7 +502,6 @@ func (s *innerServer) authExitConnWithRoute(pubKeyWire []byte, fp string, conn *
 		}
 	}
 	s.mu.Unlock()
-	s.publishInboundSessions()
 	return true
 }
 
@@ -491,7 +510,6 @@ func (s *innerServer) untrackExitConn(fp string, conn *quic.Conn) {
 	s.mu.Lock()
 	delete(s.exitInbound, conn)
 	s.mu.Unlock()
-	s.publishInboundSessions()
 	s.upgradeIfIdle()
 }
 
@@ -531,7 +549,6 @@ func (s *innerServer) trackConnWithRoute(sc *ssh.ServerConn, route string) bool 
 		updatedAt: now,
 	}
 	s.mu.Unlock()
-	s.publishInboundSessions()
 	return true
 }
 
@@ -541,15 +558,11 @@ func (s *innerServer) updateSSHRoute(sc *ssh.ServerConn, route string) {
 	}
 	s.mu.Lock()
 	tr, ok := s.sshInbound[sc]
-	changed := ok && tr.route != route
-	if changed {
+	if ok && tr.route != route {
 		tr.route = route
 		tr.updatedAt = s.nowUTC()
 	}
 	s.mu.Unlock()
-	if changed {
-		s.publishInboundSessions()
-	}
 }
 
 // untrackConn deregisters a finished inner SSH connection and, if it was the
@@ -560,7 +573,6 @@ func (s *innerServer) untrackConn(sc *ssh.ServerConn) {
 	delete(s.sshInbound, sc)
 	delete(s.connActive, sc)
 	s.mu.Unlock()
-	s.publishInboundSessions()
 	s.upgradeIfIdle()
 }
 
@@ -623,26 +635,51 @@ func (s *innerServer) inboundSessionsSnapshot() []InboundSession {
 	return out
 }
 
-func (s *innerServer) publishInboundSessions() {
-	if s.status == nil {
-		return
-	}
-	s.publishMu.Lock()
-	defer s.publishMu.Unlock()
-	s.status.updateInboundSessions(s.inboundSessionsSnapshot())
-}
-
-// markConnected records a live relay connection in $state/daemon.json while
-// atomically carrying forward any surviving inbound sessions, serialized with
-// concurrent publishInboundSessions calls.
+// markConnected records a live relay connection in $state/daemon.json.
+// Inbound sessions stay purely in memory and are served on GET /v1/status.
 func (s *innerServer) markConnected(ls liveStatus) {
 	if s.status == nil {
 		return
 	}
-	s.publishMu.Lock()
-	defer s.publishMu.Unlock()
-	ls.InboundSessions = s.inboundSessionsSnapshot()
 	s.status.connected(ls)
+}
+
+func (s *innerServer) registerPTYSession(sess *session) {
+	if s == nil || sess == nil {
+		return
+	}
+	s.ptyMu.Lock()
+	if s.ptySessions == nil {
+		s.ptySessions = map[*session]struct{}{}
+	}
+	s.ptySessions[sess] = struct{}{}
+	s.ptyMu.Unlock()
+}
+
+func (s *innerServer) unregisterPTYSession(sess *session) {
+	if s == nil || sess == nil {
+		return
+	}
+	s.ptyMu.Lock()
+	delete(s.ptySessions, sess)
+	s.ptyMu.Unlock()
+}
+
+func (s *innerServer) snapshotPTYSessions() []*session {
+	if s == nil {
+		return nil
+	}
+	s.ptyMu.RLock()
+	if len(s.ptySessions) == 0 {
+		s.ptyMu.RUnlock()
+		return nil
+	}
+	out := make([]*session, 0, len(s.ptySessions))
+	for sess := range s.ptySessions {
+		out = append(out, sess)
+	}
+	s.ptyMu.RUnlock()
+	return out
 }
 
 // setControl records the active relay control stream (or clears it on
@@ -883,6 +920,8 @@ func (s *innerServer) serveConn(c net.Conn) {
 			}()
 		case "direct-tcpip":
 			go s.forward(nc, cs)
+		case "direct-streamlocal@openssh.com":
+			go s.forwardStreamLocal(nc)
 		default:
 			_ = nc.Reject(ssh.Prohibited, "tunn: unsupported channel type")
 		}
@@ -930,23 +969,136 @@ type directTCPIP struct {
 	OrigPort uint32
 }
 
+// connState holds per-SSH-connection identity and SFTP disconnect-watch state.
+type connState struct {
+	mu               sync.Mutex
+	fp               string // authenticated caller key fingerprint (SHA256:...); immutable after creation
+	transportTracked bool
+	transportUp      bool
+	sftps            map[*sftpDisconnectWatch]struct{}
+}
+
+func newConnState(fp string) *connState {
+	return &connState{fp: fp, transportUp: true}
+}
+
+func (c *connState) setTransport(up bool) {
+	c.mu.Lock()
+	c.transportTracked = true
+	c.transportUp = up
+	for w := range c.sftps {
+		w.onTransport(up)
+	}
+	c.mu.Unlock()
+}
+
+func (c *connState) registerSFTP(w *sftpDisconnectWatch) {
+	c.mu.Lock()
+	if c.sftps == nil {
+		c.sftps = map[*sftpDisconnectWatch]struct{}{}
+	}
+	c.sftps[w] = struct{}{}
+	if c.transportTracked && !c.transportUp {
+		w.onTransport(false)
+	}
+	c.mu.Unlock()
+}
+
+func (c *connState) unregisterSFTP(w *sftpDisconnectWatch) {
+	c.mu.Lock()
+	delete(c.sftps, w)
+	w.stop()
+	c.mu.Unlock()
+}
+
+// directStreamLocal is the OpenSSH PROTOCOL §2.4 channel payload for
+// direct-streamlocal@openssh.com.
+type directStreamLocal struct {
+	SocketPath   string
+	Reserved     string
+	ReservedPort uint32
+}
+
+func (s *innerServer) allowStreamLocalSocket(socketPath string) bool {
+	if socketPath == "daemon.sock" {
+		return true
+	}
+	if s.stateDir == "" || socketPath == "" {
+		return false
+	}
+	return filepath.Clean(socketPath) == filepath.Clean(filepath.Join(s.stateDir, "daemon.sock"))
+}
+
+func (s *innerServer) controlHandler() http.Handler {
+	s.controlMuxOnce.Do(func() {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v1/status", s.handleControlStatus)
+		RegisterControlRoutes(mux, ControlConfig{
+			Shell:         func() string { return s.shell },
+			MuxerProvider: s.muxerProvider,
+			LiveState:     s.selfLive,
+		})
+		s.controlMux = mux
+	})
+	return s.controlMux
+}
+
+func (s *innerServer) handleControlStatus(w http.ResponseWriter, r *http.Request) {
+	if !requireControlUnixMethod(w, r, http.MethodGet, "status API") {
+		return
+	}
+	st, _ := s.selfLive.BuildStatus(Config{
+		StateDir: s.stateDir,
+		CacheDir: s.cacheDir,
+	})
+	writeControlJSON(w, http.StatusOK, &st)
+}
+
+func (s *innerServer) forwardStreamLocal(nc ssh.NewChannel) {
+	var d directStreamLocal
+	if err := ssh.Unmarshal(nc.ExtraData(), &d); err != nil {
+		_ = nc.Reject(ssh.ConnectionFailed, "tunn: bad direct-streamlocal request")
+		return
+	}
+	if !s.allowStreamLocalSocket(d.SocketPath) {
+		_ = nc.Reject(ssh.Prohibited, "tunn: direct-streamlocal is restricted to daemon.sock")
+		return
+	}
+	ch, reqs, err := nc.Accept()
+	if err != nil {
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+	s.serveControlHTTP(ch)
+}
+
+func (s *innerServer) serveControlHTTP(ch ssh.Channel) {
+	cc := newChannelConn(ch, nil)
+	defer func() {
+		_ = cc.Close()
+		<-cc.readDone
+	}()
+
+	srv := &http.Server{
+		Handler:           WithUnixSocketContext(s.controlHandler()),
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		ErrorLog:          log.New(io.Discard, "", 0),
+	}
+	if s.ctx != nil {
+		srv.BaseContext = func(net.Listener) context.Context { return s.ctx }
+	}
+
+	ln := newSingleConnListener(cc, cc.closed)
+	_ = srv.Serve(ln)
+}
+
 // forward serves `ssh -L`: only to loopback on the node. The node dials the
-// port itself, so the target sees a local connection. It also serves the
-// connection's control channel: direct-tcpip to tunn.ctrl:0 is intercepted
-// before the loopback check and runs the JSON-lines protocol (ctrl.go).
+// port itself, so the target sees a local connection.
 func (s *innerServer) forward(nc ssh.NewChannel, cs *connState) {
 	var d directTCPIP
 	if err := ssh.Unmarshal(nc.ExtraData(), &d); err != nil {
 		_ = nc.Reject(ssh.ConnectionFailed, "tunn: bad direct-tcpip request")
-		return
-	}
-	if d.Host == "tunn.ctrl" && d.Port == 0 {
-		ch, reqs, err := nc.Accept()
-		if err != nil {
-			return
-		}
-		go ssh.DiscardRequests(reqs)
-		serveCtrl(ch, cs)
 		return
 	}
 	if !isLoopback(d.Host) {

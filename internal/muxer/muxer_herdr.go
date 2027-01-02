@@ -106,10 +106,11 @@ func (herdrMuxer) SelectTab(ctx context.Context, q Query, id string) (string, er
 // coding agent in the new tab's root pane. Clears any remembered unit pick so
 // herdr's focus leads again.
 func (herdrMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, error) {
-	if _, err := herdrCreateTab(ctx, opts); err != nil {
+	paneID, err := herdrCreateTab(ctx, opts)
+	if err != nil {
 		return q.Unit, err
 	}
-	return "", nil
+	return paneID, nil
 }
 
 // CloseTab closes the picked pane (or bare tab) and clears any remembered unit

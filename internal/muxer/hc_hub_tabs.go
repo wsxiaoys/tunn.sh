@@ -263,6 +263,10 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 		if isHerdr {
 			wsLabel = h.resolveHerdrSpaceLabelLocked(ws, firstOvisWorkspaceBySpace[ws], firstCwdBySpace[ws], firstWhereBySpace[ws], home)
 		}
+		var cols, rows int
+		if t.Cols > 0 && t.Rows > 0 {
+			cols, rows = int(t.Cols), int(t.Rows)
+		}
 		tabs = append(tabs, Tab{
 			ID:             t.Address,
 			Title:          resolveTabTitle(labelIn),
@@ -271,6 +275,8 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 			WorkspaceLabel: wsLabel,
 			Active:         active,
 			Status:         status,
+			Cols:           cols,
+			Rows:           rows,
 			Foreground:     hcTerminalForeground(t),
 			paneCwd:        paneCwd,
 		})
@@ -465,6 +471,9 @@ func (h *hcHub) CloseTab(ctx context.Context, q Query, id string) (string, error
 	if _, err := hc.client.Call(ctx, "terminal.kill", map[string]any{
 		"terminal": id,
 	}); err != nil {
+		if hcIsNotFoundErr(err) {
+			return q.Unit, fmt.Errorf("%w: %w", ErrTabNotFound, err)
+		}
 		return q.Unit, err
 	}
 

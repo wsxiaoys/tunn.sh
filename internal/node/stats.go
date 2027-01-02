@@ -91,23 +91,30 @@ func sampleDarwinCPUMem(ctx context.Context) (cpu, mem int) {
 	return cpuPercentDarwinCtx(ctx), memPercentDarwinCtx(ctx)
 }
 
-// sysStats is the web terminal status bar's sample: percentages (0–100) of
-// CPU busy, memory used, and used space on the filesystem holding the home
-// directory. A part that can't be read is -1.
-type sysStats struct {
+// SysStats is a machine resource sample: percentages (0–100) of CPU busy,
+// memory used, and used space on the filesystem holding the home directory.
+// A part that can't be read is -1.
+type SysStats struct {
 	CPU  int `json:"cpu"`
 	Mem  int `json:"mem"`
 	Disk int `json:"disk"`
 }
 
-// stats samples the machine for a web terminal's status bar. It is best
-// effort: an unknown part is -1, and an old node that never answers is fine.
-func stats() sysStats {
+// SampleStats samples the machine's CPU, memory, and disk usage without
+// blocking callers (macOS uses a non-blocking cached sampler).
+func SampleStats() *SysStats {
+	s := stats()
+	return &s
+}
+
+// stats samples the machine for GET /v1/status. It is best effort: an unknown
+// part is -1.
+func stats() SysStats {
 	if runtime.GOOS == "darwin" {
 		cpu, mem := defaultDarwinStats.get()
-		return sysStats{CPU: cpu, Mem: mem, Disk: diskPercent()}
+		return SysStats{CPU: cpu, Mem: mem, Disk: diskPercent()}
 	}
-	return sysStats{CPU: cpuPercent(), Mem: memPercent(), Disk: diskPercent()}
+	return SysStats{CPU: cpuPercent(), Mem: memPercent(), Disk: diskPercent()}
 }
 
 // percentUsed is used/total as a rounded percentage; -1 is nonsense.

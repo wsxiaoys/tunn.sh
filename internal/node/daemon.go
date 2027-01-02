@@ -984,6 +984,7 @@ type DaemonStatus struct {
 	LastError       string           `json:"last_error,omitempty"`
 	RetryIn         string           `json:"retry_in,omitempty"`
 	InboundSessions []InboundSession `json:"inbound_sessions,omitempty"`
+	Stats           *SysStats        `json:"stats,omitempty"`
 }
 
 // Status inspects the local node installation: whether the daemon is running
@@ -995,7 +996,7 @@ type DaemonStatus struct {
 // a launchd plist), so an installed-but-stopped node still reports "systemd"/
 // "launchd"; otherwise a running daemon or a leftover pid file means
 // "detached", and nothing at all means "none".
-func Status(cfg Config) DaemonStatus {
+func staticStatus(cfg Config) DaemonStatus {
 	st := DaemonStatus{
 		StateDir: cfg.StateDir,
 		LogPath:  filepath.Join(cfg.StateDir, "daemon.log"),
@@ -1013,6 +1014,29 @@ func Status(cfg Config) DaemonStatus {
 			st.Mode, st.UnitPath = "schtasks", p
 		}
 	}
+	return st
+}
+
+func applyLiveStatus(st *DaemonStatus, ls liveStatus) {
+	st.State = ls.State
+	st.Room = ls.Room
+	st.Node = ls.Node
+	st.Relay = ls.Relay
+	st.Transport = ls.Transport
+	st.NAT = ls.NAT
+	st.DirectPort = ls.DirectPort
+	st.Candidates = ls.Candidates
+	st.Shell = ls.Shell
+	if !ls.Since.IsZero() {
+		since := ls.Since
+		st.Since = &since
+	}
+	st.LastError = ls.LastError
+	st.RetryIn = ls.RetryIn
+}
+
+func Status(cfg Config) DaemonStatus {
+	st := staticStatus(cfg)
 	st.Running = daemonRunning(cfg.StateDir)
 	if st.Running {
 		st.PID = readPID(pidFilePath(cfg.StateDir))
@@ -1022,22 +1046,7 @@ func Status(cfg Config) DaemonStatus {
 		// daemon, or one still connecting) leaves the live fields empty and
 		// the caller falls back to the plain running summary.
 		if ls, ok := readLiveStatus(cfg.StateDir); ok {
-			st.State = ls.State
-			st.Room = ls.Room
-			st.Node = ls.Node
-			st.Relay = ls.Relay
-			st.Transport = ls.Transport
-			st.NAT = ls.NAT
-			st.DirectPort = ls.DirectPort
-			st.Candidates = ls.Candidates
-			st.Shell = ls.Shell
-			if !ls.Since.IsZero() {
-				since := ls.Since
-				st.Since = &since
-			}
-			st.LastError = ls.LastError
-			st.RetryIn = ls.RetryIn
-			st.InboundSessions = ls.InboundSessions
+			applyLiveStatus(&st, ls)
 		}
 	}
 	if st.Mode == "" {
