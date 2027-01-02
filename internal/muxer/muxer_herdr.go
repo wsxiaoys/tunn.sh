@@ -7,9 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 )
+
+// hostGOOS is the current OS name; replaced in tests.
+var hostGOOS = runtime.GOOS
 
 type herdrMuxer struct{}
 
@@ -763,12 +767,16 @@ func herdrCreateTab(ctx context.Context, opts NewTabOpts) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	paneID, terminalID := herdrTabRootPane(out)
+	paneID, terminalID, paneShell := herdrTabRootPane(out)
 	if len(argv) > 0 {
 		if paneID == "" {
 			return "", errors.New("herdr: tab create reported no pane id")
 		}
-		if err := runMuxer(ctx, "herdr", "pane", "run", paneID, shellJoin(argv)); err != nil {
+		cmd, err := shellJoinFor(argv, herdrPaneShell(paneShell))
+		if err != nil {
+			return "", err
+		}
+		if err := runMuxer(ctx, "herdr", "pane", "run", paneID, cmd); err != nil {
 			return "", err
 		}
 	}
@@ -778,21 +786,43 @@ func herdrCreateTab(ctx context.Context, opts NewTabOpts) (string, error) {
 	return paneID, nil
 }
 
+// herdrPaneShell resolves the target shell dialect for `herdr pane run`.
+// An explicit shell reported by herdr wins; otherwise Unix defaults to $SHELL
+// (or "sh") while Windows inspects $SHELL (e.g. Git Bash) then $COMSPEC so
+// cmd.exe/unknown Windows shells fail closed instead of receiving POSIX quoting.
+func herdrPaneShell(paneShell string) string {
+	if s := strings.TrimSpace(paneShell); s != "" {
+		return s
+	}
+	if hostGOOS != "windows" {
+		if s := strings.TrimSpace(envLookup("SHELL")); s != "" {
+			return s
+		}
+		return "sh"
+	}
+	if s := strings.TrimSpace(envLookup("SHELL")); s != "" {
+		return s
+	}
+	return strings.TrimSpace(envLookup("COMSPEC"))
+}
+
 // herdrTabRootPane is the root pane a `herdr tab create` reply names: its pane
-// id (for `pane run`) and its terminal id (the attach unit, when reported).
-func herdrTabRootPane(out []byte) (paneID, terminalID string) {
+// id (for `pane run`), its terminal id (the attach unit, when reported), and
+// its shell (when reported).
+func herdrTabRootPane(out []byte) (paneID, terminalID, shell string) {
 	var got struct {
 		Result struct {
 			RootPane struct {
 				PaneID     string `json:"pane_id"`
 				TerminalID string `json:"terminal_id"`
+				Shell      string `json:"shell"`
 			} `json:"root_pane"`
 		} `json:"result"`
 	}
 	if json.Unmarshal(out, &got) != nil {
-		return "", ""
+		return "", "", ""
 	}
-	return got.Result.RootPane.PaneID, got.Result.RootPane.TerminalID
+	return got.Result.RootPane.PaneID, got.Result.RootPane.TerminalID, got.Result.RootPane.Shell
 }
 
 // ── herdr units: attach handles ─────────────────────────────────────────────

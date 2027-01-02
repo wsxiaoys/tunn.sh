@@ -119,6 +119,9 @@ func harnessDisplayLabel(name string) string {
 // interactive initial-prompt argv; any other name is an error (strict
 // allowlist) so a tab is never left silently dead.
 func harnessCommand(name, prompt string) ([]string, error) {
+	if strings.ContainsRune(prompt, '\x00') {
+		return nil, errors.New("prompt must not contain NUL bytes")
+	}
 	p := strings.TrimSpace(prompt)
 	if name == "" {
 		if p != "" {
@@ -133,16 +136,113 @@ func harnessCommand(name, prompt string) ([]string, error) {
 	if p == "" {
 		return []string{h.cmd}, nil
 	}
-	return []string{h.cmd, h.promptFlag, p}, nil
+	if h.promptFlag == "--" {
+		return []string{h.cmd, "--", p}, nil
+	}
+	// Bind value-taking flags (--prompt, --prompt-interactive) via `=` so
+	// prompts starting with `-` (e.g. markdown bullets or `--help`) are never
+	// mistaken for separate CLI options by yargs/argparse/clap/flag parsers.
+	return []string{h.cmd, h.promptFlag + "=" + p}, nil
 }
 
-// shellJoin joins argv into a POSIX shell command line for muxers that execute
-// a command string (herdr). Non-empty words matching ^[A-Za-z0-9_@%+=:,./-]+$
-// are left unquoted; everything else is POSIX single-quoted.
-func shellJoin(argv []string) string {
-	if len(argv) == 0 {
+type shellDialect int
+
+const (
+	shellDialectUnknown shellDialect = iota
+	shellDialectPOSIX
+	shellDialectPowerShell
+	shellDialectCmd
+)
+
+// classifyShell maps a shell path or command string (e.g. "/bin/zsh",
+// "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+// `"C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo`, "cmd.exe") to its
+// quoting dialect.
+func classifyShell(shell string) shellDialect {
+	exe := shellExecutable(shell)
+	if exe == "" {
+		return shellDialectUnknown
+	}
+	if idx := strings.LastIndexAny(exe, `/\`); idx >= 0 {
+		exe = exe[idx+1:]
+	}
+	base := strings.TrimSuffix(strings.ToLower(exe), ".exe")
+	switch base {
+	case "powershell", "pwsh":
+		return shellDialectPowerShell
+	case "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "pdksh":
+		return shellDialectPOSIX
+	case "cmd":
+		return shellDialectCmd
+	default:
+		return shellDialectUnknown
+	}
+}
+
+func shellExecutable(shell string) string {
+	s := strings.TrimSpace(shell)
+	if s == "" {
 		return ""
 	}
+	if s[0] == '"' || s[0] == '\'' {
+		q := s[0]
+		if end := strings.IndexByte(s[1:], q); end >= 0 {
+			return strings.TrimSpace(s[1 : 1+end])
+		}
+		return strings.TrimSpace(s[1:])
+	}
+	// Preserve unquoted Windows paths with spaces like
+	// `C:\Program Files\PowerShell\7\pwsh.exe -NoLogo`.
+	lower := strings.ToLower(s)
+	if idx := strings.Index(lower, ".exe"); idx >= 0 {
+		end := idx + len(".exe")
+		if end == len(s) || s[end] == ' ' || s[end] == '\t' {
+			return s[:end]
+		}
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+// shellJoinFor joins argv into a command line for the target pane's shell
+// (used by muxers like herdr whose `pane run` accepts a command string rather
+// than an argv array). It uses POSIX single-quote escaping only for POSIX
+// shells, PowerShell single-quote doubling (including Unicode smart single
+// quotes) only for powershell/pwsh, and fails closed on unsafe metacharacters
+// for cmd.exe or unknown shells rather than emitting wrong-shell quoting.
+func shellJoinFor(argv []string, shell string) (string, error) {
+	if len(argv) == 0 {
+		return "", nil
+	}
+	for _, w := range argv {
+		if strings.ContainsRune(w, '\x00') {
+			return "", errors.New("shell argument must not contain NUL bytes")
+		}
+	}
+	switch classifyShell(shell) {
+	case shellDialectPOSIX:
+		return shellJoinPOSIX(argv), nil
+	case shellDialectPowerShell:
+		return shellJoinPowerShell(argv), nil
+	case shellDialectCmd:
+		return shellJoinCmd(argv, shell)
+	default:
+		// Unknown shell: allow strictly bare safe words (e.g. launching a bare
+		// harness like ["claude"] with no prompt), but fail closed on any word
+		// requiring quoting or containing whitespace/metacharacters.
+		for _, w := range argv {
+			if !cmdBareWordSafe(w) {
+				return "", fmt.Errorf("cannot safely quote command for unknown shell %q", shell)
+			}
+		}
+		return strings.Join(argv, " "), nil
+	}
+}
+
+func shellJoinPOSIX(argv []string) string {
 	parts := make([]string, len(argv))
 	for i, w := range argv {
 		if shellWordSafe(w) {
@@ -152,6 +252,132 @@ func shellJoin(argv []string) string {
 		}
 	}
 	return strings.Join(parts, " ")
+}
+
+// psSingleQuoteReplacer doubles every character PowerShell's lexer treats as a
+// single-quoted string delimiter: ASCII apostrophe plus U+2018..U+201B.
+var psSingleQuoteReplacer = strings.NewReplacer(
+	"'", "''",
+	"\u2018", "\u2018\u2018",
+	"\u2019", "\u2019\u2019",
+	"\u201a", "\u201a\u201a",
+	"\u201b", "\u201b\u201b",
+)
+
+func psSingleQuote(s string) string {
+	return "'" + psSingleQuoteReplacer.Replace(s) + "'"
+}
+
+func shellJoinPowerShell(argv []string) string {
+	parts := make([]string, len(argv))
+	for i, w := range argv {
+		if i == 0 {
+			if psBareCommandSafe(w) {
+				parts[i] = w
+			} else {
+				parts[i] = "& " + psSingleQuote(w)
+			}
+			continue
+		}
+		if psArgSafe(w) {
+			parts[i] = w
+		} else {
+			parts[i] = psSingleQuote(w)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func psBareCommandSafe(w string) bool {
+	if len(w) == 0 || w[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(w); i++ {
+		c := w[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '_', '.', '-':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func psArgSafe(w string) bool {
+	// Quote any leading `-` argument (`--`, `--prompt=...`) so PowerShell never
+	// swallows `--` or splits comma/operator expressions when invoking `.ps1`
+	// wrappers (e.g. npm-installed claude.ps1/opencode.ps1).
+	if len(w) == 0 || w[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(w); i++ {
+		c := w[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '_', '.', '/', '-':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// shellJoinCmd joins argv for Windows cmd.exe, failing closed on any cmd.exe
+// metacharacter (&|<>^%!"\), newline, or control character so user prompts can
+// never break out of quotes or expand environment variables.
+func shellJoinCmd(argv []string, shell string) (string, error) {
+	parts := make([]string, len(argv))
+	for i, w := range argv {
+		if cmdBareWordSafe(w) {
+			parts[i] = w
+			continue
+		}
+		if i == 0 || !cmdQuotedWordSafe(w) {
+			return "", fmt.Errorf("cannot safely quote command for %s: argument contains unsupported shell metacharacters", shell)
+		}
+		parts[i] = `"` + w + `"`
+	}
+	return strings.Join(parts, " "), nil
+}
+
+func cmdBareWordSafe(w string) bool {
+	if len(w) == 0 {
+		return false
+	}
+	for i := 0; i < len(w); i++ {
+		c := w[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '_', '.', ':', '/', '=', '-':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func cmdQuotedWordSafe(w string) bool {
+	for i := 0; i < len(w); i++ {
+		c := w[i]
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+		switch c {
+		case '&', '|', '<', '>', '^', '%', '!', '"', '\\':
+			return false
+		}
+	}
+	return true
 }
 
 func shellWordSafe(w string) bool {
