@@ -63,7 +63,6 @@ func startFakeHandshake(t *testing.T, opener *SignalOpener, welcomeSignalStream 
 
 	hk := hostKey(t)
 	srv := newInnerServer(hk, "")
-	srv.agents = newAgentObserver("", hk, io.Discard)
 	direct, err := listener.New(listener.Config{
 		HostKey:          hk,
 		DisablePeerRelay: true,

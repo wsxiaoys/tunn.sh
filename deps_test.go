@@ -95,6 +95,8 @@ func TestClientDeps(t *testing.T) {
 		"gvisor.dev/gvisor",
 		"golang.zx2c4.com/wireguard",
 		"tunn.sh/internal/tun",
+		"tunn.sh/internal/muxer",
+		"tunn.sh/cmd/tunn-app",
 	}
 	for _, d := range deps(t, "./cmd/tunn") {
 		for _, b := range bad {
@@ -145,21 +147,24 @@ func TestTunDeps(t *testing.T) {
 	}
 }
 
-// internal/node and internal/muxer must stay free of the TUI/Charm stack (the
-// interactive install picker lives in cmd/tunn).
+// internal/node must stay free of the TUI/Charm stack and free of all muxer
+// and cmd/tunn-app extension packages.
 func TestNodeDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
 		"charm.land/",
 		"github.com/charmbracelet/",
+		"tunn.sh/internal/muxer",
+		"tunn.sh/cmd/tunn-app",
 	}
-	for _, pkg := range []string{"./internal/node", "./internal/muxer"} {
-		for _, d := range deps(t, pkg) {
-			for _, b := range bad {
-				if matchesBadDep(d, b) {
-					t.Errorf("%s links %s", pkg, d)
-				}
+	for _, d := range deps(t, "./internal/node") {
+		for _, b := range bad {
+			if matchesBadDep(d, b) {
+				t.Errorf("./internal/node links %s", d)
 			}
+		}
+		if strings.Contains(d, "muxer") {
+			t.Errorf("./internal/node links muxer package %s", d)
 		}
 	}
 }
@@ -530,6 +535,8 @@ func TestWindowsClientDeps(t *testing.T) {
 		"tunn.sh/internal/pair",
 		"tunn.sh/internal/expose",
 		"tunn.sh/internal/push",
+		"tunn.sh/internal/muxer",
+		"tunn.sh/cmd/tunn-app",
 		"github.com/redis/go-redis",
 		"github.com/prometheus/client_golang",
 		"charm.land/",
@@ -552,6 +559,7 @@ func TestNoTestingDeps(t *testing.T) {
 	t.Parallel()
 	targets := []string{
 		"./cmd/tunn",
+		"./cmd/tunn-app",
 		"./cmd/tunn.sh",
 		"./cmd/libtunn",
 		"./internal/tnet",
@@ -769,6 +777,71 @@ func TestPkgExtDeps(t *testing.T) {
 		}
 		if !hasAnyPrefix(d, allowedThirdParty) {
 			t.Errorf("pkg/ext links disallowed dependency %s", d)
+		}
+	}
+}
+
+// TestTunnAppDeps enforces the strict reverse boundary on cmd/tunn-app:
+// packages under ./cmd/tunn-app/... may ONLY import tunn.sh/pkg/ext and
+// tunn.sh/cmd/tunn-app/... among tunn.sh/* packages (zero tunn.sh/internal/*
+// direct or transitive), and ./cmd/tunn must link zero muxer packages.
+func TestTunnAppDeps(t *testing.T) {
+	t.Parallel()
+	out, err := exec.Command("go", "list", "-json", "./cmd/tunn-app/...").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type pkgInfo struct {
+		ImportPath string
+		Imports    []string
+		Deps       []string
+	}
+	var pkgs []pkgInfo
+	dec := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var p pkgInfo
+		if err := dec.Decode(&p); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		pkgs = append(pkgs, p)
+	}
+	if len(pkgs) == 0 {
+		t.Fatal("go list ./cmd/tunn-app/... returned no packages")
+	}
+
+	isAllowedTunnPkg := func(dep string) bool {
+		return dep == "tunn.sh/pkg/ext" ||
+			dep == "tunn.sh/cmd/tunn-app" ||
+			strings.HasPrefix(dep, "tunn.sh/cmd/tunn-app/")
+	}
+
+	for _, p := range pkgs {
+		for _, imp := range p.Imports {
+			if strings.HasPrefix(imp, "tunn.sh/") && !isAllowedTunnPkg(imp) {
+				t.Errorf("%s directly imports disallowed tunn.sh package %s", p.ImportPath, imp)
+			}
+		}
+		for _, d := range p.Deps {
+			if strings.HasPrefix(d, "tunn.sh/") && !isAllowedTunnPkg(d) {
+				t.Errorf("%s transitively links disallowed tunn.sh package %s", p.ImportPath, d)
+			}
+		}
+	}
+
+	for _, d := range depsWithEnv(t, "./cmd/tunn-app", "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0") {
+		if strings.HasPrefix(d, "tunn.sh/") && !isAllowedTunnPkg(d) {
+			t.Errorf("cmd/tunn-app (windows/amd64) links disallowed tunn.sh package %s", d)
+		}
+		if matchesBadDep(d, "testing") {
+			t.Errorf("cmd/tunn-app (windows/amd64) links %s", d)
+		}
+	}
+
+	for _, d := range deps(t, "./cmd/tunn") {
+		if strings.Contains(d, "muxer") || matchesBadDep(d, "tunn.sh/cmd/tunn-app") {
+			t.Errorf("cmd/tunn links disallowed package %s", d)
 		}
 	}
 }

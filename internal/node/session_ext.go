@@ -353,7 +353,6 @@ done:
 }
 
 func (s *session) replayFallbackBufferedReqs(buffered []*ssh.Request) {
-	hasLocalMuxer := s.protoSource() != nil || (s.srv != nil && s.srv.shell != "")
 	for _, req := range buffered {
 		switch req.Type {
 		case "window-change":
@@ -373,50 +372,6 @@ func (s *session) replayFallbackBufferedReqs(buffered []*ssh.Request) {
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
-		case "select@tunn.sh":
-			if !hasLocalMuxer {
-				if req.WantReply {
-					_ = req.Reply(false, nil)
-				}
-				continue
-			}
-			var sel struct{ Unit string }
-			if ssh.Unmarshal(req.Payload, &sel) != nil || strings.TrimSpace(sel.Unit) == "" {
-				if req.WantReply {
-					_ = req.Reply(false, nil)
-				}
-				continue
-			}
-			s.enqueueCtrl(ctrlTask{req: req, kind: "select", unit: sel.Unit})
-		case "focus@tunn.sh":
-			if !hasLocalMuxer {
-				if req.WantReply {
-					_ = req.Reply(false, nil)
-				}
-				continue
-			}
-			s.enqueueCtrl(ctrlTask{req: req, kind: "focus"})
-		case "blur@tunn.sh":
-			if !hasLocalMuxer {
-				if req.WantReply {
-					_ = req.Reply(false, nil)
-				}
-				continue
-			}
-			s.enqueueCtrl(ctrlTask{req: req, kind: "blur"})
-		case "release-size@tunn.sh":
-			if !hasLocalMuxer {
-				if req.WantReply {
-					_ = req.Reply(false, nil)
-				}
-				continue
-			}
-			s.mu.Lock()
-			s.keepSize = true
-			s.sizeGen++
-			gen := s.sizeGen
-			s.mu.Unlock()
-			s.enqueueCtrl(ctrlTask{req: req, kind: "release-size", sizeGen: gen})
 		default:
 			if req.WantReply {
 				_ = req.Reply(false, nil)

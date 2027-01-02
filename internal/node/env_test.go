@@ -7,21 +7,15 @@ import (
 	"time"
 )
 
-// A child terminal must not inherit tunn.sh's own variables or the markers of
-// whatever multiplexer the node daemon happened to be started inside. GNU
-// screen is deliberately absent: it was dropped as a muxer (no structured tab
-// query/control), so its STY / WINDOW / WINDOWNAME markers are no longer
-// stripped — see nestingEnv / the muxers table.
+// A bare child shell must not inherit tunn.sh's own TUNN_* variables, stale
+// TERM, or session-scoped SSH markers.
 func TestBuildEnvDropsNestingMarkers(t *testing.T) {
 	withTerminfo(t, "xterm-256color") // keep the terminfo lookup off the host
 	for k, v := range map[string]string{
-		"KEEP_ME":             "1",
-		"TUNN_SSH":            "ssh -i k",
-		"HERDR_SOCKET_PATH":   "/tmp/herdr.sock",
-		"ZELLIJ":              "1",
-		"ZELLIJ_SESSION_NAME": "work",
-		"TERM":                "screen-256color",
-		"SSH_TTY":             "/dev/pts/7",
+		"KEEP_ME":  "1",
+		"TUNN_SSH": "ssh -i k",
+		"TERM":     "screen-256color",
+		"SSH_TTY":  "/dev/pts/7",
 	} {
 		t.Setenv(k, v)
 	}
@@ -41,8 +35,7 @@ func TestBuildEnvDropsNestingMarkers(t *testing.T) {
 	if effective["LANG"] != "C.UTF-8" {
 		t.Fatalf("caller's accepted env did not win: %q", effective["LANG"])
 	}
-	for _, k := range []string{"TUNN_SSH", "HERDR_SOCKET_PATH", "ZELLIJ", "ZELLIJ_SESSION_NAME",
-		"SSH_TTY"} {
+	for _, k := range []string{"TUNN_SSH", "SSH_TTY"} {
 		if counts[k] != 0 {
 			t.Errorf("%s leaked into child env", k)
 		}

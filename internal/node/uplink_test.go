@@ -126,6 +126,9 @@ func TestSSHDirectStreamLocalExtProxyXTunnHeadersAndUnifiedStatus(t *testing.T) 
 	if st.Extensions["app"].Transport != ext.TransportYamux || string(st.Extensions["app"].Meta) != `{"cap":"mux"}` {
 		t.Fatalf("status.Extensions = %+v", st.Extensions)
 	}
+	if st.Stats == nil || st.Stats.CPU < -1 || st.Stats.CPU > 100 || st.Stats.Mem < -1 || st.Stats.Mem > 100 || st.Stats.Disk < -1 || st.Stats.Disk > 100 {
+		t.Fatalf("status.Stats = %+v, want non-nil in-range *SysStats", st.Stats)
+	}
 
 	// 2. /ext/app/* strips spoofed X-Tunn-* (including Connection hop-by-hop trick) and injects verified headers.
 	req, _ := http.NewRequest(http.MethodGet, "http://daemon/ext/app/v1/whoami", nil)
@@ -839,5 +842,23 @@ func TestUplinkUpdateKeysKeyCapZeroRecipPushAndConcurrency(t *testing.T) {
 	plain, ok := proto.OpenPresenceBlob(*finalMsg.Blob, "calm-otter-42", hostKeyLine, recip1Priv.Seed())
 	if !ok || string(plain) != `{"state":"cleared"}` {
 		t.Fatalf("final decrypted payload = (%q, %v), want %q", plain, ok, `{"state":"cleared"}`)
+	}
+}
+
+func newStreamLocalHTTPClient(cl *ssh.Client, socketPath string) *http.Client {
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				payload := ssh.Marshal(&directStreamLocal{SocketPath: socketPath})
+				ch, reqs, err := cl.OpenChannel("direct-streamlocal@openssh.com", payload)
+				if err != nil {
+					return nil, err
+				}
+				go ssh.DiscardRequests(reqs)
+				return newChannelConn(ch, nil), nil
+			},
+			DisableKeepAlives: true,
+		},
 	}
 }

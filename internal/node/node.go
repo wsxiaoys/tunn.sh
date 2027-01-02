@@ -21,7 +21,6 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/ssh443"
@@ -108,7 +107,7 @@ type Config struct {
 	// status writer and inner SSH server so the host (e.g. the unified local
 	// daemon supervisor) serves live /v1/status (including inbound_sessions
 	// and stats) without re-reading daemon.json and shares live PTY session
-	// tracking with /v1/muxer/* handlers.
+	// tracking with the unified daemon status API.
 	LiveState *LiveState
 
 	// ExtHost, when non-nil, is the shared extension host serving /ext/* over
@@ -388,7 +387,6 @@ func Run(ctx context.Context, cfg Config) error {
 	// Status to misread (it reads the file only while the flock is held).
 	status := newStatusWriter(cfg.StateDir)
 	defer status.remove()
-	defer muxer.Close()
 	// The host key is the node's long-lived identity — callers pin it in
 	// known_hosts — so it lives in the durable data dir, not the
 	// state dir: wiping $state (logs, pid, live status) must never destroy
@@ -485,12 +483,6 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.OnDirectListener(direct)
 	}
 	go direct.Start(ctx)
-
-	// Start the muxer agent observer for the process lifetime so per-tab since
-	// timestamps survive a relay reconnect.
-	agents := newAgentObserver(cfg.Shell, hostKey, cfg.Log)
-	srv.agents = agents
-	go agents.serve(ctx)
 
 	// Watch local network changes and host sleep/wake for the whole process, so
 	// a laptop that wakes or switches Wi-Fi recovers at once: the backoff sleeps
