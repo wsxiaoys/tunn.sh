@@ -18,7 +18,7 @@ lives in the tunn.sh monorepo under `./flutter` so its protocol changes
   files, plus **Git Changes** diffs (with inline comments) and **Docs** views.
 - Optional **Exit Node / System VPN** (`NEPacketTunnelProvider` on iOS,
   `VpnService` on Android).
-- End-to-end encrypted **Push notifications** and opt-in **Live Activities /
+- End-to-end encrypted **Push notifications** and **Live Activities /
   Live Status** for coding-agent alerts.
 - Hardware-backed on-device NIST P-256 key identity (Apple Secure Enclave on
   iOS/macOS, Android StrongBox/TEE on Android 12+ / API 31+) with automatic

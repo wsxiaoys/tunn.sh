@@ -80,6 +80,7 @@ class LiveActivityController extends ChangeNotifier {
   LiveActivityCounts? _lastSyncedCounts;
   String? _lastRelaySyncKey;
   Future<void> _nativeOpTail = Future<void>.value();
+  int _nativeOpsInFlight = 0;
   Future<void> _relayRpcTail = Future<void>.value();
   Future<void>? _syncRelayInFlight;
   bool _syncRelayPending = false;
@@ -154,18 +155,17 @@ class LiveActivityController extends ChangeNotifier {
         if (_enabled) {
           _pendingIdleCleanup = true;
         }
-        final desiredNative = _enabled && _isPaired;
-        await _setNativeEnabled(
-          desiredNative,
-          expectedEpoch: loadEpoch,
-          force: true,
-        );
+        if (!_enabled || _roomController.status == RoomStatus.needsSetup) {
+          await _setNativeEnabled(false, expectedEpoch: loadEpoch, force: true);
+        } else if (_isPaired) {
+          await _setNativeEnabled(true, expectedEpoch: loadEpoch, force: true);
+        }
         if (!_disposed &&
             loadEpoch == _mutationEpoch &&
             _enabled &&
             _isPaired &&
             _resumeDisarmInFlight == 0) {
-          if (!_nativeEnabled) {
+          if (!_nativeEnabled || _nativeOpsInFlight > 0) {
             await _setNativeEnabled(true, expectedEpoch: loadEpoch);
           }
           if (!_disposed &&
@@ -230,6 +230,7 @@ class LiveActivityController extends ChangeNotifier {
 
     if (!enabled) {
       _nativeEnabled = false;
+      _hasSyncedNative = false;
       _pushToStartArmed = false;
       _initialIosDisarmAttempted = false;
       _wasActive = false;
@@ -334,7 +335,7 @@ class LiveActivityController extends ChangeNotifier {
         _notify();
       }
       if (_isSupported && _enabled && _isPaired) {
-        if (!_nativeEnabled) {
+        if (!_nativeEnabled || _nativeOpsInFlight > 0) {
           await _setNativeEnabled(true, expectedEpoch: _mutationEpoch);
           if (_disposed || !_enabled || !_isPaired) return;
         }
@@ -370,6 +371,7 @@ class LiveActivityController extends ChangeNotifier {
     final clearEpoch = ++_mutationEpoch;
     _updating = false;
     _nativeEnabled = false;
+    _hasSyncedNative = false;
     _pushToStartArmed = false;
     _initialIosDisarmAttempted = false;
     _wasActive = false;
@@ -485,7 +487,7 @@ class LiveActivityController extends ChangeNotifier {
         _updateToken = null;
         clearUpdateToken = true;
     }
-    if (_enabled && _isPaired) {
+    if (_loaded && _isSupported && _enabled && _isPaired) {
       unawaited(_syncRelay(force: true, clearUpdateToken: clearUpdateToken));
     }
   }
@@ -500,13 +502,11 @@ class LiveActivityController extends ChangeNotifier {
       _pendingIdleCleanup = false;
       _pendingClearUpdateTokenOnResume = false;
       _initialIosDisarmAttempted = false;
-      if (_loaded && _isSupported && _nativeEnabled) {
-        _nativeEnabled = false;
+      if (_loaded && _isSupported) {
         unawaited(
           _setNativeEnabled(
             false,
             expectedEpoch: _mutationEpoch,
-            force: true,
             logContext: 'setLiveActivityEnabled(false) on needsSetup',
           ),
         );
@@ -524,7 +524,7 @@ class LiveActivityController extends ChangeNotifier {
         !_pushToStartArmed &&
         _lastRelaySyncKey == null &&
         !_initialIosDisarmAttempted;
-    final needsNativeArm = !_nativeEnabled;
+    final needsNativeArm = !_nativeEnabled || _nativeOpsInFlight > 0;
     if (needsIosDisarm || needsNativeArm) {
       if (needsIosDisarm) {
         _initialIosDisarmAttempted = true;
@@ -542,7 +542,7 @@ class LiveActivityController extends ChangeNotifier {
     final epoch = _mutationEpoch;
     _resumeDisarmInFlight += 1;
     try {
-      if (!_nativeEnabled) {
+      if (!_nativeEnabled || _nativeOpsInFlight > 0) {
         await _setNativeEnabled(true, expectedEpoch: epoch);
       }
       if (_disposed ||
@@ -685,11 +685,14 @@ class LiveActivityController extends ChangeNotifier {
   }
 
   Future<void> _enqueueNativeOp(Future<void> Function() op) {
+    _nativeOpsInFlight += 1;
     final next = _nativeOpTail.then((_) async {
       try {
         await op();
       } catch (error) {
         debugPrint('live_activity: native op failed: $error');
+      } finally {
+        _nativeOpsInFlight -= 1;
       }
     });
     _nativeOpTail = next;
@@ -702,7 +705,10 @@ class LiveActivityController extends ChangeNotifier {
     bool force = false,
     String logContext = 'setLiveActivityEnabled',
   }) {
-    if (!force && _hasSyncedNative && _nativeEnabled == enabled) {
+    if (!force &&
+        _nativeOpsInFlight == 0 &&
+        _hasSyncedNative &&
+        _nativeEnabled == enabled) {
       return Future<void>.value();
     }
     return _enqueueNativeOp(() async {

@@ -80,6 +80,28 @@ class _GatedEndLiveActivityPushService extends FakePushService {
   }
 }
 
+class _ObservableNativeEnablePushService extends FakePushService {
+  _ObservableNativeEnablePushService({
+    super.status,
+    this.setEnabledGate,
+    this.onSetEnabled,
+  });
+
+  Completer<void>? setEnabledGate;
+  void Function(bool enabled)? onSetEnabled;
+
+  @override
+  Future<void> setLiveActivityEnabled(bool enabled) async {
+    final gate = setEnabledGate;
+    if (gate != null) {
+      setEnabledGate = null;
+      await gate.future;
+    }
+    onSetEnabled?.call(enabled);
+    await super.setLiveActivityEnabled(enabled);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -1988,6 +2010,258 @@ void main() {
         expect(serialController.isEnabled, isTrue);
         expect(serialController.isUpdating, isFalse);
         expect(localPushService.liveActivityEnabledCalls.last, isTrue);
+      },
+    );
+
+    test(
+      'paired default-ON cold start skips native disable during RoomStatus.loading and arms on ready (iOS & Android)',
+      () async {
+        for (final platform in ['ios', 'android']) {
+          final localRepo = InMemoryRoomRepository(
+            identity: identity,
+            paired: true,
+          );
+          final localRoom = RoomController(localRepo, roomClient);
+          final localPush = FakePushService(
+            status: PushStatus(
+              status: PushAuthorizationStatus.authorized,
+              platform: platform,
+              env: 'sandbox',
+            ),
+          );
+          final localCmds = <String>[];
+          final localController = LiveActivityController(
+            pushService: localPush,
+            relayClient: _relayClient(cmds: localCmds),
+            roomController: localRoom,
+            preferences: KvLiveActivityPreferences(MemoryKvStore()),
+          );
+          addTearDown(() {
+            localController.dispose();
+            localRoom.dispose();
+            localPush.dispose();
+          });
+
+          expect(localRoom.status, RoomStatus.loading);
+          await localController.load();
+
+          // Must NOT call setLiveActivityEnabled(false) while room is still loading.
+          expect(localController.isEnabled, isTrue);
+          expect(localPush.liveActivityEnabledCalls, isEmpty);
+          expect(localPush.syncedLiveActivityCounts, isEmpty);
+          expect(localCmds, isEmpty);
+
+          await localRoom.init();
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+
+          expect(localRoom.status, RoomStatus.ready);
+          expect(localPush.liveActivityEnabledCalls, [true]);
+          expect(localCmds, hasLength(1));
+          expect(
+            localCmds.single,
+            contains('push live --enabled=true --platform $platform'),
+          );
+          expect(localPush.syncedLiveActivityCounts, [
+            const LiveActivityCounts(working: 1, blocked: 1),
+          ]);
+        }
+      },
+    );
+
+    test(
+      'unpaired default-ON cold start defers native disable during RoomStatus.loading, disables on needsSetup, and arms on pairing',
+      () async {
+        final unpairedRepo = InMemoryRoomRepository(
+          identity: identity,
+          paired: false,
+        );
+        final unpairedRoom = RoomController(unpairedRepo, roomClient);
+        final localPush = FakePushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.authorized,
+            env: 'sandbox',
+          ),
+        );
+        final localCmds = <String>[];
+        final localController = LiveActivityController(
+          pushService: localPush,
+          relayClient: _relayClient(cmds: localCmds),
+          roomController: unpairedRoom,
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
+        );
+        addTearDown(() {
+          localController.dispose();
+          unpairedRoom.dispose();
+          localPush.dispose();
+        });
+
+        expect(unpairedRoom.status, RoomStatus.loading);
+        await localController.load();
+        expect(localPush.liveActivityEnabledCalls, isEmpty);
+        expect(localCmds, isEmpty);
+
+        await unpairedRoom.init();
+        await Future<void>.delayed(Duration.zero);
+        expect(unpairedRoom.status, RoomStatus.needsSetup);
+        expect(localPush.liveActivityEnabledCalls, [false]);
+        expect(localCmds, isEmpty);
+
+        await unpairedRoom.connect();
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(unpairedRoom.status, RoomStatus.ready);
+        expect(localPush.liveActivityEnabledCalls, [false, true]);
+        expect(localCmds, [
+          'push live --enabled=true --platform ios --env sandbox --armed=false',
+        ]);
+        expect(localPush.syncedLiveActivityCounts, [
+          const LiveActivityCounts(working: 1, blocked: 1),
+        ]);
+      },
+    );
+
+    test(
+      'explicitly-OFF cold start immediately disables native during RoomStatus.loading and stays disabled on ready',
+      () async {
+        await kvStore.write(liveActivityEnabledKvKey, 'false');
+        expect(roomController.status, RoomStatus.loading);
+
+        await controller.load();
+        expect(controller.isEnabled, isFalse);
+        expect(pushService.liveActivityEnabledCalls, [false]);
+        expect(relayCmds, isEmpty);
+
+        await roomController.init();
+        await Future<void>.delayed(Duration.zero);
+        expect(roomController.status, RoomStatus.ready);
+        expect(pushService.liveActivityEnabledCalls, [false]);
+        expect(relayCmds, isEmpty);
+        expect(pushService.syncedLiveActivityCounts, isEmpty);
+      },
+    );
+
+    test(
+      'needsSetup arriving while setLiveActivityEnabled(true) is in flight still serializes native disable afterwards',
+      () async {
+        final enableGate = Completer<void>();
+        final localPush = _ObservableNativeEnablePushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.authorized,
+            platform: 'android',
+          ),
+          setEnabledGate: enableGate,
+        );
+        final localController = LiveActivityController(
+          pushService: localPush,
+          relayClient: _relayClient(cmds: relayCmds),
+          roomController: roomController,
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
+        );
+        addTearDown(() {
+          localController.dispose();
+          localPush.dispose();
+        });
+
+        expect(roomController.status, RoomStatus.loading);
+        await localController.load();
+        expect(localPush.liveActivityEnabledCalls, isEmpty);
+
+        // Room reaches ready and starts an in-flight setLiveActivityEnabled(true).
+        await roomController.init();
+        await Future<void>.delayed(Duration.zero);
+        expect(localPush.liveActivityEnabledCalls, isEmpty);
+
+        // Before the native enable op completes, room transitions to needsSetup.
+        await roomController.disconnect();
+        expect(roomController.status, RoomStatus.needsSetup);
+
+        enableGate.complete();
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(localPush.liveActivityEnabledCalls, [true, false]);
+      },
+    );
+
+    test(
+      'pre-load iOS token event does not sync relay for explicitly-OFF user',
+      () async {
+        await kvStore.write(liveActivityEnabledKvKey, 'false');
+        await roomController.init();
+        expect(roomController.status, RoomStatus.ready);
+
+        // Token event arrives before load() finishes reading persisted OFF pref.
+        pushService.liveActivityTokenController.add(
+          const LiveActivityTokenEvent(
+            kind: LiveActivityTokenKind.start,
+            token: 'aa11bb22',
+            env: 'sandbox',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(relayCmds, isEmpty);
+
+        await controller.load();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(controller.isEnabled, isFalse);
+        expect(pushService.liveActivityEnabledCalls, [false]);
+        expect(relayCmds, isEmpty);
+      },
+    );
+
+    test(
+      'pre-load iOS token event waits for load(), arms native first, then syncs captured token for default-ON user',
+      () async {
+        final order = <String>[];
+        final localPush = _ObservableNativeEnablePushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.authorized,
+            env: 'sandbox',
+          ),
+          onSetEnabled: (enabled) => order.add('native:$enabled'),
+        );
+        final localCmds = <String>[];
+        final localController = LiveActivityController(
+          pushService: localPush,
+          relayClient: _relayClient(
+            cmds: localCmds,
+            onCmd: (_) async => order.add('relay'),
+          ),
+          roomController: roomController,
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
+        );
+        addTearDown(() {
+          localController.dispose();
+          localPush.dispose();
+        });
+
+        await roomController.init();
+        expect(roomController.status, RoomStatus.ready);
+
+        // Token event arrives before load() completes.
+        localPush.liveActivityTokenController.add(
+          const LiveActivityTokenEvent(
+            kind: LiveActivityTokenKind.start,
+            token: 'aa11bb22',
+            env: 'sandbox',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(localCmds, isEmpty);
+        expect(localPush.liveActivityEnabledCalls, isEmpty);
+
+        await localController.load();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(localPush.liveActivityEnabledCalls, [true]);
+        expect(localCmds, [
+          'push live --enabled=true --platform ios --env sandbox '
+              '--start-token aa11bb22 --armed=false',
+        ]);
+        expect(order, ['native:true', 'relay']);
       },
     );
   });
