@@ -495,6 +495,12 @@ internal object TunnBrowserPolicies {
         else -> raw
     }
 
+    /**
+     * Parses the optional `pullToRefreshEnabled` creation param from Flutter's
+     * `StandardMessageCodec`, defaulting to `true` when omitted or non-boolean.
+     */
+    fun parsePullToRefreshEnabled(raw: Any?): Boolean = (raw as? Boolean) ?: true
+
     fun dialogTitleForHost(host: String?): String =
         if (!host.isNullOrEmpty()) host else "Page"
 }

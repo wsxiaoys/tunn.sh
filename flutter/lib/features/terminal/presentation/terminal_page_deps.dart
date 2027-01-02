@@ -36,6 +36,47 @@ typedef TerminalSendCommentsPrompt =
       int commentCount,
     );
 
+/// Lightweight handle that lets `TerminalPage` invoke narrow commands on the
+/// attached embedded Chat WebView surface without depending on
+/// `features/browser/`.
+class TerminalAgentWebController {
+  TerminalAgentWebController({this.dismissTimeout = defaultDismissTimeout});
+
+  /// Bounded timeout so a slow or unresponsive WebView never blocks Back
+  /// navigation.
+  static const Duration defaultDismissTimeout = Duration(milliseconds: 150);
+
+  final Duration dismissTimeout;
+  Future<bool> Function()? _dismissOverlay;
+
+  /// Attaches [dismissOverlay] as the active handler and returns an
+  /// identity-safe detach callback that clears it only if still current.
+  VoidCallback attach({required Future<bool> Function() dismissOverlay}) {
+    _dismissOverlay = dismissOverlay;
+    return () {
+      if (identical(_dismissOverlay, dismissOverlay)) {
+        _dismissOverlay = null;
+      }
+    };
+  }
+
+  /// Attempts to dismiss an open in-chat overlay (e.g. ModelPicker, SlashMenu,
+  /// SubagentView). Returns `true` iff an overlay consumed the dismissal;
+  /// returns `false` when no handler is attached, no overlay was open, or the
+  /// request times out / fails.
+  Future<bool> dismissEmbeddedOverlay() async {
+    final handler = _dismissOverlay;
+    if (handler == null) {
+      return false;
+    }
+    try {
+      return await handler().timeout(dismissTimeout);
+    } catch (_) {
+      return false;
+    }
+  }
+}
+
 /// Parameters passed to [TerminalAgentWebViewBuilder] when rendering the
 /// chromeless Standalone `tunn-sh-chat` WebView for an agent-backed tab.
 @immutable
@@ -48,6 +89,8 @@ class TerminalAgentWebViewRequest {
     required this.tabTitle,
     required this.reloadToken,
     this.onOpenLink,
+    this.isVisible = true,
+    this.controller,
   });
 
   /// Fully resolved `tunn-sh-chat` embed URL
@@ -73,6 +116,14 @@ class TerminalAgentWebViewRequest {
   /// a `target="_blank"` navigation (e.g. a tapped link in chat output).
   final ValueChanged<String>? onOpenLink;
 
+  /// Whether the embedded Chat WebView surface is currently visible (as
+  /// opposed to mounted `Offstage` while viewing Terminal).
+  final bool isVisible;
+
+  /// Optional controller allowing `TerminalPage` to request in-chat overlay
+  /// dismissal on Android system Back without importing `features/browser/`.
+  final TerminalAgentWebController? controller;
+
   @override
   bool operator ==(Object other) =>
       other is TerminalAgentWebViewRequest &&
@@ -82,7 +133,9 @@ class TerminalAgentWebViewRequest {
       other.tabId == tabId &&
       other.tabTitle == tabTitle &&
       other.reloadToken == reloadToken &&
-      other.onOpenLink == onOpenLink;
+      other.onOpenLink == onOpenLink &&
+      other.isVisible == isVisible &&
+      other.controller == controller;
 
   @override
   int get hashCode => Object.hash(
@@ -93,6 +146,8 @@ class TerminalAgentWebViewRequest {
     tabTitle,
     reloadToken,
     onOpenLink,
+    isVisible,
+    controller,
   );
 }
 

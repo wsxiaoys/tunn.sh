@@ -615,6 +615,8 @@ class NativeBrowserView extends StatefulWidget {
     this.backgroundColor,
     this.hideInputAccessoryView = false,
     this.allowsBackForwardNavigationGestures = true,
+    this.pullToRefreshEnabled = true,
+    this.onViewAttached,
     this.isIOS,
     this.isAndroid,
   });
@@ -658,6 +660,21 @@ class NativeBrowserView extends StatefulWidget {
   /// when `true` and on Android.
   final bool allowsBackForwardNavigationGestures;
 
+  /// Enables native pull-to-refresh (`SwipeRefreshLayout` on Android,
+  /// `UIRefreshControl` + `alwaysBounceVertical` on iOS) when `true` (the
+  /// default for ordinary browser tabs). When `false`, forwards
+  /// `'pullToRefreshEnabled': false` in `creationParams` on both Android and
+  /// iOS so single-viewport embedded apps (such as Chat) can scroll inner
+  /// containers without pull-to-refresh hijacking downward swipes. Omitted
+  /// when `true`.
+  final bool pullToRefreshEnabled;
+
+  /// Optional callback invoked right after [controller] attaches to the
+  /// underlying platform view (both on initial `onPlatformViewCreated` and when
+  /// [didUpdateWidget] rebinds an already-created platform view to a new
+  /// [controller]).
+  final ValueChanged<int>? onViewAttached;
+
   /// Test-only overrides of the host platform checks; null means "ask [Platform]".
   final bool? isIOS;
   final bool? isAndroid;
@@ -675,6 +692,9 @@ class _NativeBrowserViewState extends State<NativeBrowserView> {
     }
     _attachedViewId = viewId;
     widget.controller.attach(viewId);
+    if (widget.controller.viewId == viewId) {
+      widget.onViewAttached?.call(viewId);
+    }
   }
 
   @override
@@ -685,6 +705,9 @@ class _NativeBrowserViewState extends State<NativeBrowserView> {
       if (viewId != null) {
         oldWidget.controller.detachChannel(expectedViewId: viewId);
         widget.controller.attach(viewId);
+        if (widget.controller.viewId == viewId) {
+          widget.onViewAttached?.call(viewId);
+        }
       }
     }
   }
@@ -717,6 +740,7 @@ class _NativeBrowserViewState extends State<NativeBrowserView> {
           'hideInputAccessoryView': true,
         if (ios && !widget.allowsBackForwardNavigationGestures)
           'allowsBackForwardNavigationGestures': false,
+        if (!widget.pullToRefreshEnabled) 'pullToRefreshEnabled': false,
       };
       if (ios) {
         return UiKitView(

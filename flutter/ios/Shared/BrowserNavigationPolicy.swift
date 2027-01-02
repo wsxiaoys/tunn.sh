@@ -306,11 +306,22 @@ enum BrowserNavigationPolicy {
   /// or non-boolean (rejecting numeric `NSNumber`s like `0`/`1`, strings, and
   /// `NSNull`).
   static func parseAllowsBackForwardNavigationGestures(_ raw: Any?) -> Bool {
+    parseBooleanParam(raw, defaultValue: true)
+  }
+
+  /// Parses the optional `pullToRefreshEnabled` creation param from Flutter's
+  /// `StandardMessageCodec`, defaulting to `true` when omitted or non-boolean
+  /// (rejecting numeric `NSNumber`s like `0`/`1`, strings, and `NSNull`).
+  static func parsePullToRefreshEnabled(_ raw: Any?) -> Bool {
+    parseBooleanParam(raw, defaultValue: true)
+  }
+
+  private static func parseBooleanParam(_ raw: Any?, defaultValue: Bool) -> Bool {
     guard let raw = raw, !(raw is NSNull),
       let num = raw as? NSNumber,
       CFGetTypeID(num) == CFBooleanGetTypeID()
     else {
-      return true
+      return defaultValue
     }
     return num.boolValue
   }

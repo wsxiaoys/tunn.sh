@@ -101,6 +101,9 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
       BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures(
         params["allowsBackForwardNavigationGestures"]
       )
+    let pullToRefreshEnabled = BrowserNavigationPolicy.parsePullToRefreshEnabled(
+      params["pullToRefreshEnabled"]
+    )
     let parsedBackgroundColor = BrowserNavigationPolicy.parseBackgroundColorArgb(
       params["backgroundColor"]
     )
@@ -167,20 +170,25 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     // Edge-swipe back/forward, enabled by default for ordinary browser tabs
     // and disabled for embedded views (such as Chat) via `creationParams`.
     webView.allowsBackForwardNavigationGestures = allowsBackForwardNavigationGestures
-    // Pull-to-refresh: dragging the page down reloads it, the standard iOS
-    // gesture for reloading a dev server.
-    let refreshControl = UIRefreshControl()
-    refreshControl.addTarget(
-      self,
-      action: #selector(handleRefresh(_:)),
-      for: .valueChanged
-    )
-    webView.scrollView.refreshControl = refreshControl
-    // A single-screen page (a login form on a `100vh` layout) has nothing to
-    // scroll, so without an always-bounceable scroll view the pull-to-refresh
-    // gesture never fires there.
-    webView.scrollView.bounces = true
-    webView.scrollView.alwaysBounceVertical = true
+    if pullToRefreshEnabled {
+      // Pull-to-refresh: dragging the page down reloads it, the standard iOS
+      // gesture for reloading a dev server.
+      let refreshControl = UIRefreshControl()
+      refreshControl.addTarget(
+        self,
+        action: #selector(handleRefresh(_:)),
+        for: .valueChanged
+      )
+      webView.scrollView.refreshControl = refreshControl
+      // A single-screen page (a login form on a `100vh` layout) has nothing to
+      // scroll, so without an always-bounceable scroll view the pull-to-refresh
+      // gesture never fires there.
+      webView.scrollView.bounces = true
+      webView.scrollView.alwaysBounceVertical = true
+    } else {
+      webView.scrollView.refreshControl = nil
+      webView.scrollView.alwaysBounceVertical = false
+    }
     // Let Flutter's dark canvas show through instead of the web view's opaque
     // white: before the first paint, and behind a page that has no background
     // of its own, the default `#FFFFFF` flashes against the dark theme.

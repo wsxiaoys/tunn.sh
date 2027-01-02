@@ -970,6 +970,97 @@ final class TunnBrowserViewPoolTests: XCTestCase {
     XCTAssertFalse(recreated.webView.allowsBackForwardNavigationGestures)
   }
 
+  func testPlatformViewConfiguresPullToRefreshFromCreationParamsAndAcrossPoolReuse() {
+    let messenger = FakePoolTestBinaryMessenger()
+    let tabId = "t634-pooled-pull-to-refresh"
+
+    // Default (omitted): attaches UIRefreshControl and enables vertical bounce.
+    let defaultView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9701,
+      arguments: [
+        "proxyHost": "",
+        "proxyPort": 0,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { defaultView.markReleased() }
+    XCTAssertNotNil(defaultView.webView.scrollView.refreshControl)
+    XCTAssertTrue(defaultView.webView.scrollView.bounces)
+    XCTAssertTrue(defaultView.webView.scrollView.alwaysBounceVertical)
+
+    // Disabled (false): omits UIRefreshControl and disables alwaysBounceVertical.
+    let disabledView = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9702,
+      arguments: [
+        "proxyHost": "",
+        "proxyPort": 0,
+        "pullToRefreshEnabled": NSNumber(value: false),
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { disabledView.markReleased() }
+    XCTAssertNil(disabledView.webView.scrollView.refreshControl)
+    XCTAssertFalse(disabledView.webView.scrollView.alwaysBounceVertical)
+
+    // Pooled reuse transitions cleanly between disabled and enabled.
+    let store = WKWebsiteDataStore.nonPersistent()
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = store
+    let pooledWebView = TunnManagedWKWebView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      configuration: config
+    )
+    pooledWebView.scrollView.refreshControl = UIRefreshControl()
+    pooledWebView.scrollView.alwaysBounceVertical = true
+    TunnBrowserViewPool.shared.park(
+      tabId: tabId,
+      webView: pooledWebView,
+      dataStore: store,
+      lastURL: "http://workstation-a.tunn:7318/?embed=1#/pane/pane-1"
+    )
+
+    let reusedDisabled = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9703,
+      arguments: [
+        "tabId": tabId,
+        "proxyHost": "",
+        "proxyPort": 0,
+        "pullToRefreshEnabled": false,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    XCTAssertTrue(reusedDisabled.webView === pooledWebView)
+    XCTAssertNil(pooledWebView.scrollView.refreshControl)
+    XCTAssertFalse(pooledWebView.scrollView.alwaysBounceVertical)
+
+    let reusedEnabled = TunnBrowserPlatformView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+      viewId: 9704,
+      arguments: [
+        "tabId": tabId,
+        "proxyHost": "",
+        "proxyPort": 0,
+      ],
+      messenger: messenger,
+      dataStore: .nonPersistent(),
+      externalUrlOpener: { _ in }
+    )
+    defer { reusedEnabled.markReleased() }
+    XCTAssertTrue(reusedEnabled.webView === pooledWebView)
+    XCTAssertNotNil(pooledWebView.scrollView.refreshControl)
+    XCTAssertTrue(pooledWebView.scrollView.bounces)
+    XCTAssertTrue(pooledWebView.scrollView.alwaysBounceVertical)
+  }
+
   func testPlatformViewFragmentTransitionCoverUsesSiblingInContainerAndCleansUpOnHandoff() {
     let messenger = FakePoolTestBinaryMessenger()
     let paneAUrl = "http://workstation-a.tunn:7318/?embed=1#/pane/pane-a?theme=dark"

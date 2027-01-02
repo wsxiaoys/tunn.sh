@@ -20,7 +20,10 @@ class TerminalAgentWebHost extends StatefulWidget {
     required this.request,
     this.palette,
     this.loadingOverlayDelay = defaultLoadingOverlayDelay,
+    this.dismissOverlayTimeout = defaultDismissOverlayTimeout,
     this.createController,
+    this.isIOS,
+    this.isAndroid,
     super.key,
   });
 
@@ -30,6 +33,26 @@ class TerminalAgentWebHost extends StatefulWidget {
   static const Duration defaultLoadingOverlayDelay = Duration(
     milliseconds: 180,
   );
+
+  /// Bounded timeout for [TerminalAgentWebHostState.dismissEmbeddedOverlay] so
+  /// an unresponsive WebView never stalls Android Back navigation.
+  static const Duration defaultDismissOverlayTimeout =
+      TerminalAgentWebController.defaultDismissTimeout;
+
+  /// Dispatches a cancelable `Escape` keydown event to `window` inside
+  /// `tunn-sh-chat` and returns `"1"` iff an in-page overlay (`ModelPicker`,
+  /// `SlashMenu`, `SubagentView`) consumed it via `preventDefault()`.
+  static const String dismissEmbeddedOverlayScript = '''
+(() => {
+  try {
+    const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    window.dispatchEvent(ev);
+    return ev.defaultPrevented ? "1" : "0";
+  } catch (_) {
+    return "0";
+  }
+})()
+''';
 
   static const Key containerKey = Key('terminal_agent_web_container');
   static const Key loadingCanvasKey = Key('terminal_agent_web_loading_canvas');
@@ -63,22 +86,36 @@ class TerminalAgentWebHost extends StatefulWidget {
   /// fast or eagerly pre-warmed proxy starts never flash a loading card.
   final Duration loadingOverlayDelay;
 
+  /// Bounded timeout for [TerminalAgentWebHostState.dismissEmbeddedOverlay].
+  @visibleForTesting
+  final Duration dismissOverlayTimeout;
+
   /// Optional controller factory used by tests to inject or observe the
   /// [NativeBrowserController].
   @visibleForTesting
   final NativeBrowserController Function()? createController;
 
+  /// Test-only overrides of the host platform checks forwarded to
+  /// [NativeBrowserView]; null means "ask [Platform]".
+  @visibleForTesting
+  final bool? isIOS;
+
+  @visibleForTesting
+  final bool? isAndroid;
+
   @override
-  State<TerminalAgentWebHost> createState() => _TerminalAgentWebHostState();
+  State<TerminalAgentWebHost> createState() => TerminalAgentWebHostState();
 }
 
-class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
+class TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   late NativeBrowserController _controller;
   StreamSubscription<String>? _openNewTabSub;
+  VoidCallback? _detachRequestController;
   late String _tabId;
   late String _initialUrlForMount;
   String? _mountedInitialUrl;
   bool _viewMounted = false;
+  bool _dismissedOnDeactivate = false;
   bool _syncedInitialNavigation = false;
   String? _appliedProxyHost;
   int? _appliedProxyPort;
@@ -166,10 +203,62 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
     });
   }
 
+  void _attachRequestController(TerminalAgentWebController? controller) {
+    _detachRequestController?.call();
+    _detachRequestController = controller?.attach(
+      dismissOverlay: dismissEmbeddedOverlay,
+    );
+  }
+
+  /// Evaluates [TerminalAgentWebHost.dismissEmbeddedOverlayScript] in the
+  /// embedded Chat WebView with a bounded timeout. Returns `true` iff an open
+  /// in-chat overlay (`ModelPicker`, `SlashMenu`, `SubagentView`) consumed the
+  /// `Escape` event via `preventDefault()`.
+  Future<bool> dismissEmbeddedOverlay() async {
+    if (!mounted || !_viewMounted || _controller.isDisposed) {
+      return false;
+    }
+    try {
+      final raw = await _controller
+          .evaluateJavaScript(TerminalAgentWebHost.dismissEmbeddedOverlayScript)
+          .timeout(widget.dismissOverlayTimeout);
+      return raw?.trim() == '1';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _dismissEmbeddedOverlayFireAndForget() {
+    if (!_viewMounted || _controller.isDisposed) {
+      return;
+    }
+    unawaited(
+      _controller
+          .evaluateJavaScript(TerminalAgentWebHost.dismissEmbeddedOverlayScript)
+          .catchError((Object _) => null),
+    );
+  }
+
+  void _handleViewAttached(int viewId) {
+    if (!mounted ||
+        !_viewMounted ||
+        _controller.isDisposed ||
+        _controller.viewId != viewId) {
+      return;
+    }
+    _dismissedOnDeactivate = false;
+    // Also dismiss any stale in-chat popover (ModelPicker/SlashMenu/SubagentView)
+    // right after platform view attach / re-attach so a warm pooled WebView
+    // never reveals an overlay from a previous visit even if native
+    // `platform_views.dispose` won the unmount race.
+    _dismissEmbeddedOverlayFireAndForget();
+  }
+
   @override
   void initState() {
     super.initState();
     _controller = _newController();
+    _attachRequestController(widget.request.controller);
     _tabId = TerminalAgentWebHost.scopedTabId(widget.request);
     _initialUrlForMount = widget.request.url;
     widget.browserWorkspace.proxyState.addListener(_handleProxyStateChanged);
@@ -183,6 +272,10 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   @override
   void didUpdateWidget(covariant TerminalAgentWebHost oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.request.controller != widget.request.controller) {
+      _attachRequestController(widget.request.controller);
+    }
+
     final workspaceChanged =
         oldWidget.browserWorkspace != widget.browserWorkspace;
     final nextTabId = TerminalAgentWebHost.scopedTabId(widget.request);
@@ -216,10 +309,17 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       _initialUrlForMount = widget.request.url;
       _mountedInitialUrl = null;
       _viewMounted = false;
+      _dismissedOnDeactivate = false;
       _syncedInitialNavigation = false;
       _appliedProxyHost = null;
       _appliedProxyPort = null;
       return;
+    }
+
+    if (oldWidget.request.isVisible &&
+        !widget.request.isVisible &&
+        _viewMounted) {
+      _dismissEmbeddedOverlayFireAndForget();
     }
 
     if (widget.request.url != oldWidget.request.url) {
@@ -375,10 +475,12 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
       }
     } else {
       if (_viewMounted) {
+        _dismissEmbeddedOverlayFireAndForget();
         _parkActivePoolView(widget.browserWorkspace);
       }
       _mountedInitialUrl = null;
       _viewMounted = false;
+      _dismissedOnDeactivate = false;
       _syncedInitialNavigation = false;
       _appliedProxyHost = null;
       _appliedProxyPort = null;
@@ -432,7 +534,29 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
   }
 
   @override
+  void deactivate() {
+    // Dismiss any open in-chat popover (ModelPicker/SlashMenu/SubagentView)
+    // here rather than in `dispose()`: Flutter runs `deactivate()` top-down
+    // before child `_NativeBrowserViewState.dispose()` detaches `_controller`
+    // and before `AndroidView`/`UiKitView.dispose()` queues
+    // `platform_views.dispose`.
+    if (_viewMounted && !_dismissedOnDeactivate) {
+      _dismissedOnDeactivate = true;
+      _dismissEmbeddedOverlayFireAndForget();
+    }
+    super.deactivate();
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _dismissedOnDeactivate = false;
+  }
+
+  @override
   void dispose() {
+    _detachRequestController?.call();
+    _detachRequestController = null;
     _cancelLoadingOverlayTimer();
     if (!widget.browserWorkspace.isDisposed) {
       widget.browserWorkspace.proxyState.removeListener(
@@ -527,6 +651,10 @@ class _TerminalAgentWebHostState extends State<TerminalAgentWebHost> {
             backgroundColor: backgroundColor,
             hideInputAccessoryView: true,
             allowsBackForwardNavigationGestures: false,
+            pullToRefreshEnabled: false,
+            onViewAttached: _handleViewAttached,
+            isIOS: widget.isIOS,
+            isAndroid: widget.isAndroid,
           ),
           if (loadError != null)
             Positioned.fill(

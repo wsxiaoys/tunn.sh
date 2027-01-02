@@ -491,6 +491,30 @@ final class TunnBrowserPoliciesTests: XCTestCase {
     XCTAssertTrue(BrowserNavigationPolicy.parseAllowsBackForwardNavigationGestures([false]))
   }
 
+  func testParsePullToRefreshEnabledDefaultsTrueAndRejectsNonBooleans() {
+    XCTAssertTrue(BrowserNavigationPolicy.parsePullToRefreshEnabled(nil))
+    XCTAssertTrue(BrowserNavigationPolicy.parsePullToRefreshEnabled(NSNull()))
+    XCTAssertTrue(BrowserNavigationPolicy.parsePullToRefreshEnabled(true))
+    XCTAssertTrue(
+      BrowserNavigationPolicy.parsePullToRefreshEnabled(NSNumber(value: true))
+    )
+    XCTAssertFalse(BrowserNavigationPolicy.parsePullToRefreshEnabled(false))
+    XCTAssertFalse(
+      BrowserNavigationPolicy.parsePullToRefreshEnabled(NSNumber(value: false))
+    )
+
+    // Non-boolean values safely default to true.
+    XCTAssertTrue(BrowserNavigationPolicy.parsePullToRefreshEnabled(0))
+    XCTAssertTrue(BrowserNavigationPolicy.parsePullToRefreshEnabled(1))
+    XCTAssertTrue(
+      BrowserNavigationPolicy.parsePullToRefreshEnabled(NSNumber(value: 0))
+    )
+    XCTAssertTrue(
+      BrowserNavigationPolicy.parsePullToRefreshEnabled(NSNumber(value: 1))
+    )
+    XCTAssertTrue(BrowserNavigationPolicy.parsePullToRefreshEnabled("false"))
+  }
+
   func testHashFragmentExtractsPercentEncodedFragmentWithLeadingHash() {
     XCTAssertEqual(
       BrowserNavigationPolicy.hashFragment(

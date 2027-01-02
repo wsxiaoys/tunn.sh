@@ -809,6 +809,105 @@ void main() {
     );
 
     testWidgets(
+      'omits pullToRefreshEnabled by default and forwards false on both iOS and Android when disabled',
+      (tester) async {
+        final controller = NativeBrowserController();
+        addTearDown(controller.dispose);
+        messenger.setMockMethodCallHandler(
+          SystemChannels.platform_views,
+          (MethodCall call) async => null,
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            SystemChannels.platform_views,
+            null,
+          ),
+        );
+
+        // Default (true): omitted on both iOS and Android.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              isIOS: true,
+              isAndroid: false,
+            ),
+          ),
+        );
+        expect(
+          tester
+              .widget<NativeBrowserView>(find.byType(NativeBrowserView))
+              .pullToRefreshEnabled,
+          isTrue,
+        );
+        final defaultIosParams = Map<String, Object?>.from(
+          tester.widget<UiKitView>(find.byType(UiKitView)).creationParams
+              as Map<Object?, Object?>,
+        );
+        expect(defaultIosParams.containsKey('pullToRefreshEnabled'), isFalse);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              isIOS: false,
+              isAndroid: true,
+            ),
+          ),
+        );
+        final defaultAndroidParams = Map<String, Object?>.from(
+          tester.widget<AndroidView>(find.byType(AndroidView)).creationParams
+              as Map<Object?, Object?>,
+        );
+        expect(
+          defaultAndroidParams.containsKey('pullToRefreshEnabled'),
+          isFalse,
+        );
+
+        // Disabled (false): forwarded on both iOS and Android.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              pullToRefreshEnabled: false,
+              isIOS: true,
+              isAndroid: false,
+            ),
+          ),
+        );
+        final disabledIosParams = Map<String, Object?>.from(
+          tester.widget<UiKitView>(find.byType(UiKitView)).creationParams
+              as Map<Object?, Object?>,
+        );
+        expect(disabledIosParams['pullToRefreshEnabled'], isFalse);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: NativeBrowserView(
+              controller: controller,
+              proxyHost: '127.0.0.1',
+              proxyPort: 54321,
+              pullToRefreshEnabled: false,
+              isIOS: false,
+              isAndroid: true,
+            ),
+          ),
+        );
+        final disabledAndroidParams = Map<String, Object?>.from(
+          tester.widget<AndroidView>(find.byType(AndroidView)).creationParams
+              as Map<Object?, Object?>,
+        );
+        expect(disabledAndroidParams['pullToRefreshEnabled'], isFalse);
+      },
+    );
+
+    testWidgets(
       'forwards backgroundColor ARGB32 in creationParams on iOS and Android when provided and omits when null',
       (tester) async {
         final controller = NativeBrowserController();
@@ -1076,6 +1175,84 @@ void main() {
             reason: 'Expected no FlutterApi handler for $method on viewId 99',
           );
         }
+      },
+    );
+
+    testWidgets(
+      'onViewAttached fires after controller attaches on initial create and controller swap',
+      (tester) async {
+        final controller1 = NativeBrowserController();
+        final controller2 = NativeBrowserController();
+        addTearDown(controller1.dispose);
+        addTearDown(controller2.dispose);
+
+        messenger.setMockMethodCallHandler(SystemChannels.platform_views, (
+          MethodCall call,
+        ) async {
+          if (call.method == 'create') {
+            return 0;
+          }
+          return null;
+        });
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            SystemChannels.platform_views,
+            null,
+          ),
+        );
+
+        final attached = <({int viewId, int? controllerViewId})>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SizedBox(
+              width: 300,
+              height: 400,
+              child: NativeBrowserView(
+                controller: controller1,
+                proxyHost: '127.0.0.1',
+                proxyPort: 54321,
+                onViewAttached: (viewId) => attached.add((
+                  viewId: viewId,
+                  controllerViewId: controller1.viewId,
+                )),
+                isIOS: false,
+                isAndroid: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(attached, hasLength(1));
+        expect(attached.single.controllerViewId, attached.single.viewId);
+        final viewId = attached.single.viewId;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SizedBox(
+              width: 300,
+              height: 400,
+              child: NativeBrowserView(
+                controller: controller2,
+                proxyHost: '127.0.0.1',
+                proxyPort: 54321,
+                onViewAttached: (id) => attached.add((
+                  viewId: id,
+                  controllerViewId: controller2.viewId,
+                )),
+                isIOS: false,
+                isAndroid: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(attached, hasLength(2));
+        expect(attached.last.viewId, viewId);
+        expect(attached.last.controllerViewId, viewId);
+        expect(controller1.viewId, isNull);
+        expect(controller2.viewId, viewId);
       },
     );
   });

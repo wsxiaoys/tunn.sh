@@ -577,6 +577,16 @@ class TunnBrowserPoliciesTest {
     }
 
     @Test
+    fun parsePullToRefreshEnabledDefaultsTrueAndRejectsNonBooleans() {
+        assertTrue(TunnBrowserPolicies.parsePullToRefreshEnabled(null))
+        assertTrue(TunnBrowserPolicies.parsePullToRefreshEnabled(true))
+        assertFalse(TunnBrowserPolicies.parsePullToRefreshEnabled(false))
+        assertTrue(TunnBrowserPolicies.parsePullToRefreshEnabled(0))
+        assertTrue(TunnBrowserPolicies.parsePullToRefreshEnabled(1))
+        assertTrue(TunnBrowserPolicies.parsePullToRefreshEnabled("false"))
+    }
+
+    @Test
     fun dialogTitleForHostFallsBackToPage() {
         assertEquals("localhost", TunnBrowserPolicies.dialogTitleForHost("localhost"))
         assertEquals("Page", TunnBrowserPolicies.dialogTitleForHost(""))
