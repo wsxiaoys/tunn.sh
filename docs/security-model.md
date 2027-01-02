@@ -94,14 +94,14 @@ flowchart LR
   non-exportable NIST P-256 (`ecdsa-sha2-nistp256`) device key inside the
   hardware security module during onboarding. Zero private key bytes are ever
   written to `FlutterSecureStorage`, Dart memory, or Go memory:
-  - Inner SSH terminal and SFTP connections authenticate via an async
-    `SSHCallbackKeyPair` delegating SHA-256 + ECDSA-P256 signing across Pigeon
-    `KeyBridge` to `HardwareKeyStore`.
-  - Embedded `libtunn` transport, room control-plane, pairing, SOCKS5, and
-    System VPN connections accept a structured JSON hardware key specifier
-    (`{"hw_key_id":…,"hw_public_key_openssh":…}`) and invoke the registered
-    native C signing callback (`tunn_set_hardware_signer_callback`), converting
-    canonical ASN.1 DER signatures to OpenSSH `ecdsa-sha2-nistp256` wire format.
+  - Inner SSH terminal and SFTP sessions—alongside embedded `libtunn`
+    transport, room control-plane, pairing, SOCKS5, and System VPN
+    connections—all run inside Go `cmd/libtunn` (via `TunnSshBackend` /
+    `tunn_ssh_*` for inner SSH and SFTP), accept a structured JSON hardware key
+    specifier (`{"hw_key_id":…,"hw_public_key_openssh":…}`), and authenticate
+    through the same registered native C signing callback
+    (`tunn_set_hardware_signer_callback`), converting canonical ASN.1 DER
+    signatures to OpenSSH `ecdsa-sha2-nistp256` wire format.
   - Unsupported environments (iOS Simulator, Android API < 31, unsigned macOS
     dev builds) fall back seamlessly to software `ssh-ed25519` keys.
   - Hardware-backed keys are selected automatically on initial pairing on
@@ -484,11 +484,14 @@ content:
     before listening) and accepts HTTP/1.1 (`CONNECT` + plain HTTP), SOCKS5 TCP
     (`socks5h`), and SOCKS5 UDP ASSOCIATE on one port.
   - **Split routing:** Single-label `<node>.tunn:<port>` requests are routed to
-    the target node's loopback over a pooled system
-    `ssh -N -o BatchMode=yes -D 127.0.0.1:<port> -- <node>.tunn` child (where
-    `tunn dial` automatically pins the node's host key into
-    `~/.local/share/tunn.sh/known_hosts` on first connect and OpenSSH fails
-    closed if a pinned key changes). Malformed or multi-label `.tunn` hosts are
+    the target node's loopback via `webproxy.Handler.DialNode` over an
+    in-process `exitdial.NodePool` (`internal/device/exitdial/nodepool.go`,
+    backed by `desktopNodeDialer`), which pools one `*ssh.Client` per room node,
+    opens `direct-tcpip` channels to `localhost:<port>`, automatically pins the
+    node's relay-learned Ed25519 host key into
+    `~/.local/share/tunn.sh/known_hosts` via `knownhosts.Ensure` on first
+    connect, and fails closed if a pinned key changes or is revoked. Malformed
+    or multi-label `.tunn` hosts are
     rejected fail-closed so they never leak to the exit node or direct dialer,
     and requests targeting the proxy's own loopback port are blocked
     (`isSelfTarget`). Local/private/LAN targets, STUN hosts (and UDP/3478 STUN
@@ -630,9 +633,9 @@ We prefer to be explicit about where trust still exists today:
    `~/.ssh` access) can query or mutate `tunn up` state (`POST /v1/exit`,
    `POST /v1/web`, `POST /v1/web/rewrite`), read logs/status, route traffic
    through the active Exit Node, or reach `<node>.tunn:<port>` loopback
-   services on online room nodes via the pooled `ssh -D` proxy. Isolate host
-   loopback (e.g., separate network namespace) when running untrusted local
-   sandboxes alongside `tunn up`.
+   services on online room nodes via the in-process `*.tunn` SSH node pool.
+   Isolate host loopback (e.g., separate network namespace) when running
+   untrusted local sandboxes alongside `tunn up`.
 7. **Opt-in public expose (`ssh -R`) L7 boundary:**
    Exposing a local HTTP service with `ssh -R <name>:80:... expose@tunn.sh`
    intentionally terminates TLS at the edge server (`edgehttp`) outside the E2EE
@@ -664,11 +667,11 @@ We prefer to be explicit about where trust still exists today:
 | Room roles (`device`, `node`, optional `Restricted`), `RotateNodeKey`, & membership store | [internal/store/store.go](../internal/store/store.go), [internal/store/room_mutation.go](../internal/store/room_mutation.go) |
 | Unified `host_ed25519` uplink isolation, Device self-enroll (`node add --restricted=false`), `Host tunn.sh` vs `Host *.tunn` split, & algorithm-agnostic `TypeRotateKey` protocol | [internal/node/hostkey.go](../internal/node/hostkey.go), [internal/node/sshconfig.go](../internal/node/sshconfig.go), [internal/proto/proto.go](../internal/proto/proto.go), [internal/mesh/mesh.go](../internal/mesh/mesh.go), [internal/server/connect.go](../internal/server/connect.go), [internal/server/node.go](../internal/server/node.go) |
 | Device pairing (`#fragment` token, challenge signature) & node invite codes | [internal/pair/pair.go](../internal/pair/pair.go), [internal/relayproto/relayproto.go](../internal/relayproto/relayproto.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
-| Hardware-backed mobile/macOS P-256 keys (Secure Enclave, StrongBox/TEE, `libtunn` callbacks, Flutter `SSHCallbackKeyPair`) | [flutter/shared/HardwareKeyStore.swift](../flutter/shared/HardwareKeyStore.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt), [cmd/libtunn/hwsigner.go](../cmd/libtunn/hwsigner.go), [flutter/lib/core/domain/hardware_key_info.dart](../flutter/lib/core/domain/hardware_key_info.dart), [flutter/lib/core/ssh/ssh_client_factory.dart](../flutter/lib/core/ssh/ssh_client_factory.dart) |
+| Hardware-backed mobile/macOS P-256 keys (Secure Enclave, StrongBox/TEE, `libtunn` callbacks & inner SSH/SFTP engine) | [flutter/shared/HardwareKeyStore.swift](../flutter/shared/HardwareKeyStore.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt), [cmd/libtunn/hwsigner.go](../cmd/libtunn/hwsigner.go), [cmd/libtunn/sshapi.go](../cmd/libtunn/sshapi.go), [flutter/lib/core/domain/hardware_key_info.dart](../flutter/lib/core/domain/hardware_key_info.dart), [flutter/lib/core/native/tunn_ssh_backend.dart](../flutter/lib/core/native/tunn_ssh_backend.dart) |
 | E2EE push alert & Room Agents sealing (P-256 ECDH & X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 sig) | [internal/node/alert.go](../internal/node/alert.go), [internal/proto/dek_p256.go](../internal/proto/dek_p256.go), [internal/proto/agents_open.go](../internal/proto/agents_open.go), [cmd/libtunn/agentsapi.go](../cmd/libtunn/agentsapi.go) |
 | Relay push dispatch (APNs/FCM) & opt-in desensitized Live Summary | [internal/push/router.go](../internal/push/router.go), [internal/push/apns.go](../internal/push/apns.go), [internal/push/fcm.go](../internal/push/fcm.go), [internal/push/live.go](../internal/push/live.go), [internal/server/push.go](../internal/server/push.go) |
 | Mobile E2EE push decryption (iOS NSE & Android) | [flutter/ios/Shared/PushAlertCrypto.swift](../flutter/ios/Shared/PushAlertCrypto.swift), [flutter/ios/NotificationService/NotificationService.swift](../flutter/ios/NotificationService/NotificationService.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt), [flutter/lib/features/push/domain/push_keychain_material.dart](../flutter/lib/features/push/domain/push_keychain_material.dart) |
-| `tunn up` loopback binding, `*.tunn` PAC scope, `BatchMode=yes` host-key enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pac.go](../internal/webproxy/pac.go), [internal/webproxy/pool.go](../internal/webproxy/pool.go) |
+| `tunn up` loopback binding, `*.tunn` PAC scope, in-process `NodePool` & managed `known_hosts` enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pac.go](../internal/webproxy/pac.go), [internal/device/exitdial/nodepool.go](../internal/device/exitdial/nodepool.go), [cmd/tunn/up_exit.go](../cmd/tunn/up_exit.go), [internal/knownhosts/knownhosts.go](../internal/knownhosts/knownhosts.go) |
 | Exit Node (`tunn-exit/1` Stream 0 SSH auth, 1-key fast path, `exitRegistry` revocation, public-only egress guard, `:22880` Mixed proxy & bypass routing) | [internal/exit/proto.go](../internal/exit/proto.go), [internal/exit/client.go](../internal/exit/client.go), [internal/exit/server.go](../internal/exit/server.go), [internal/exit/guard.go](../internal/exit/guard.go), [internal/exit/registry.go](../internal/exit/registry.go), [internal/exit/mixed.go](../internal/exit/mixed.go), [internal/exit/mixed_udp.go](../internal/exit/mixed_udp.go), [internal/exitroute/router.go](../internal/exitroute/router.go) |
 | Mobile System VPN (gVisor userspace netstack, Fake-IP DNS, OS TUN fd bridge) | [internal/tun/engine.go](../internal/tun/engine.go), [internal/tun/stack.go](../internal/tun/stack.go), [internal/tun/dns.go](../internal/tun/dns.go), [internal/tun/device.go](../internal/tun/device.go) |
 | Self-update PQ `ssh-mldsa44-ed25519` `manifest.json` verification (`DefaultReleasePubKeys`), `BuildTime` anti-rollback, & URL prefix pinning (`DefaultAllowedURLPrefix`) | [internal/selfupdate/manifest.go](../internal/selfupdate/manifest.go), [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go), [internal/buildinfo/buildinfo.go](../internal/buildinfo/buildinfo.go), [internal/selfupdate/cmd/signmanifest/main.go](../internal/selfupdate/cmd/signmanifest/main.go) |
