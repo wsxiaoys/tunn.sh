@@ -9,6 +9,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -153,6 +154,131 @@ class TunnBrowserWebClientsTest {
             listOf(Triple("http://localhost:3000/", -2L, "ERR_NAME_NOT_RESOLVED")),
             host.loadErrors,
         )
+    }
+
+    private fun mockHttpRequest(url: String, isForMainFrame: Boolean): WebResourceRequest {
+        val uri = mock(Uri::class.java)
+        whenever(uri.toString()).thenReturn(url)
+        val req = mock(WebResourceRequest::class.java)
+        whenever(req.isForMainFrame).thenReturn(isForMainFrame)
+        whenever(req.url).thenReturn(uri)
+        return req
+    }
+
+    private fun mockHttpResponse(
+        statusCode: Int,
+        reasonPhrase: String? = "Bad Gateway",
+        mimeType: String? = "text/plain",
+        headers: Map<String, String>? = emptyMap(),
+    ): WebResourceResponse {
+        val resp = mock(WebResourceResponse::class.java)
+        whenever(resp.statusCode).thenReturn(statusCode)
+        whenever(resp.reasonPhrase).thenReturn(reasonPhrase)
+        whenever(resp.mimeType).thenReturn(mimeType)
+        whenever(resp.responseHeaders).thenReturn(headers)
+        return resp
+    }
+
+    @Test
+    fun webViewClientHandlesProxyGateway502HttpError() {
+        val host = FakeNavigationHost()
+        val client = TunnBrowserWebViewClient(host)
+        val url = "http://qa-box.tunn:17318/"
+
+        // Tagged 502 (mixed-case header) emits ERROR_CONNECT.
+        client.onReceivedHttpError(
+            host.currentWebView,
+            mockHttpRequest(url, isForMainFrame = true),
+            mockHttpResponse(
+                statusCode = 502,
+                reasonPhrase = "Bad Gateway",
+                mimeType = "text/plain",
+                headers = mapOf("x-tunn-proxy-error" to "1"),
+            ),
+        )
+        assertEquals(
+            listOf(Triple(url, WebViewClient.ERROR_CONNECT.toLong(), "Bad Gateway")),
+            host.loadErrors,
+        )
+
+        // Blank reasonPhrase falls back to "Bad Gateway".
+        client.onReceivedHttpError(
+            host.currentWebView,
+            mockHttpRequest(url, isForMainFrame = true),
+            mockHttpResponse(
+                statusCode = 502,
+                reasonPhrase = "   ",
+                mimeType = "text/plain",
+                headers = mapOf("X-Tunn-Proxy-Error" to "1"),
+            ),
+        )
+        assertEquals(
+            Triple(url, WebViewClient.ERROR_CONNECT.toLong(), "Bad Gateway"),
+            host.loadErrors.last(),
+        )
+
+        // Defensive fallback: untagged text/plain 502 on .tunn host triggers load error.
+        client.onReceivedHttpError(
+            host.currentWebView,
+            mockHttpRequest(url, isForMainFrame = true),
+            mockHttpResponse(
+                statusCode = 502,
+                reasonPhrase = "Bad Gateway",
+                mimeType = "text/plain",
+                headers = emptyMap(),
+            ),
+        )
+        assertEquals(3, host.loadErrors.size)
+        assertEquals(
+            Triple(url, WebViewClient.ERROR_CONNECT.toLong(), "Bad Gateway"),
+            host.loadErrors.last(),
+        )
+    }
+
+    @Test
+    fun webViewClientIgnoresNonProxyOrSubresourceHttpErrors() {
+        val host = FakeNavigationHost()
+        val client = TunnBrowserWebViewClient(host)
+        val url = "http://qa-box.tunn:17318/"
+
+        // Subresource 502 is ignored even when tagged.
+        client.onReceivedHttpError(
+            host.currentWebView,
+            mockHttpRequest("http://qa-box.tunn:17318/api/health", isForMainFrame = false),
+            mockHttpResponse(
+                statusCode = 502,
+                headers = mapOf("X-Tunn-Proxy-Error" to "1"),
+            ),
+        )
+
+        // Upstream app HTML 502 without proxy error header is NOT hijacked.
+        client.onReceivedHttpError(
+            host.currentWebView,
+            mockHttpRequest(url, isForMainFrame = true),
+            mockHttpResponse(
+                statusCode = 502,
+                mimeType = "text/html",
+                headers = mapOf("Content-Type" to "text/html; charset=utf-8"),
+            ),
+        )
+
+        // Main-frame 404 and 500 are NOT hijacked.
+        client.onReceivedHttpError(
+            host.currentWebView,
+            mockHttpRequest(url, isForMainFrame = true),
+            mockHttpResponse(statusCode = 404, reasonPhrase = "Not Found", mimeType = "text/plain"),
+        )
+        client.onReceivedHttpError(
+            host.currentWebView,
+            mockHttpRequest(url, isForMainFrame = true),
+            mockHttpResponse(statusCode = 500, reasonPhrase = "Internal Server Error", mimeType = "text/plain"),
+        )
+
+        // Null request or response is ignored safely.
+        client.onReceivedHttpError(host.currentWebView, null, mockHttpResponse(statusCode = 502))
+        client.onReceivedHttpError(host.currentWebView, mockHttpRequest(url, isForMainFrame = true), null)
+
+        assertTrue(host.loadErrors.isEmpty())
     }
 
     @Test

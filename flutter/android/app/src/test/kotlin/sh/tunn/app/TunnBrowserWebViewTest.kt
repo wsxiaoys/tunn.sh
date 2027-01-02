@@ -1,7 +1,11 @@
 package sh.tunn.app
 
 import android.net.Uri
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1429,5 +1433,101 @@ class TunnBrowserWebViewTest {
 
             assertTrue(fallbackLoads.isEmpty())
         }
+    }
+
+    @Test
+    fun proxyHttpErrorFollowedByPageStartedAndPageFinishedPreservesLoadErrorUntilRetry() {
+        val tracker = TunnBrowserMainFrameLoadTracker()
+        val navPushes = mutableListOf<String>()
+        val emittedErrors = mutableListOf<Triple<String, Long, String>>()
+        val wv = mock(WebView::class.java)
+
+        val host = object : TunnBrowserNavigationHost {
+            override val currentWebView: WebView = wv
+            override val isDisposed: Boolean = false
+            override fun openExternalUri(uri: Uri) = Unit
+
+            override fun onMainFramePageStarted(url: String?) {
+                if (tracker.onMainFramePageStarted(url)) {
+                    navPushes.add("started:$url")
+                }
+            }
+
+            override fun onMainFramePageFinished(url: String?) {
+                if (tracker.onMainFramePageFinished()) {
+                    navPushes.add("finished:$url")
+                }
+            }
+
+            override fun onMainFrameLoadError(url: String, code: Long, message: String) {
+                tracker.onMainFrameLoadError(url, fromHttpError = false)
+                emittedErrors.add(Triple(url, code, message))
+            }
+
+            override fun onMainFrameHttpLoadError(url: String, code: Long, message: String) {
+                tracker.onMainFrameLoadError(url, fromHttpError = true)
+                emittedErrors.add(Triple(url, code, message))
+            }
+
+            override fun onRenderProcessGone(): Boolean = false
+        }
+
+        val client = TunnBrowserWebViewClient(host)
+        val url = "http://qa-box.tunn:17318/"
+
+        val uri = mock(Uri::class.java)
+        whenever(uri.toString()).thenReturn(url)
+        val req = mock(WebResourceRequest::class.java)
+        whenever(req.isForMainFrame).thenReturn(true)
+        whenever(req.url).thenReturn(uri)
+
+        val resp = mock(WebResourceResponse::class.java)
+        whenever(resp.statusCode).thenReturn(502)
+        whenever(resp.reasonPhrase).thenReturn("Bad Gateway")
+        whenever(resp.mimeType).thenReturn("text/plain")
+        whenever(resp.responseHeaders).thenReturn(mapOf("X-Tunn-Proxy-Error" to "1"))
+
+        // Order A: onPageStarted -> onReceivedHttpError -> onPageFinished.
+        client.onPageStarted(wv, url, null)
+        client.onReceivedHttpError(wv, req, resp)
+        client.onPageFinished(wv, url)
+
+        assertTrue(tracker.mainFrameLoadFailed)
+        assertEquals(
+            listOf(Triple(url, WebViewClient.ERROR_CONNECT.toLong(), "Bad Gateway")),
+            emittedErrors,
+        )
+        assertEquals(listOf("started:$url"), navPushes)
+        assertEquals(
+            BrowserLoadUrlAction.LoadRequest,
+            TunnBrowserPolicies.classifyLoadUrl(
+                targetUrl = url,
+                committedUrl = url,
+                hasLoadError = tracker.mainFrameLoadFailed,
+            ),
+        )
+
+        // Order B (Chromium HTTP error commit order): onReceivedHttpError -> onPageStarted -> onPageFinished.
+        navPushes.clear()
+        emittedErrors.clear()
+        tracker.onExplicitNavigationStart()
+        client.onReceivedHttpError(wv, req, resp)
+        client.onPageStarted(wv, url, null)
+        client.onPageFinished(wv, url)
+
+        assertTrue(tracker.mainFrameLoadFailed)
+        assertEquals(
+            listOf(Triple(url, WebViewClient.ERROR_CONNECT.toLong(), "Bad Gateway")),
+            emittedErrors,
+        )
+        assertTrue("Error-body start/finish must not push nav state and wipe overlay", navPushes.isEmpty())
+
+        // Retry succeeds (HTTP 200): explicit retry or fresh onPageStarted clears failure so onPageFinished pushes nav state.
+        tracker.onExplicitNavigationStart()
+        client.onPageStarted(wv, url, null)
+        client.onPageFinished(wv, url)
+
+        assertFalse(tracker.mainFrameLoadFailed)
+        assertEquals(listOf("started:$url", "finished:$url"), navPushes)
     }
 }
