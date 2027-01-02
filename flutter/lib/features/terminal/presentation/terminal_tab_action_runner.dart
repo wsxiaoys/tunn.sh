@@ -29,6 +29,10 @@ class TerminalTabActionRunner {
   final List<String> _optimisticClosedTabIds = <String>[];
   String? _tabActionFailure;
   bool _closingLastTab = false;
+  // Tracks the pending or newly created concrete tab ID of a chat-harness
+  // launch so TerminalPage can hold the solid themed canvas until Chat is
+  // confirmed (including a bounded fallback window for older nodes).
+  String? _launchingHarnessTabId;
 
   int get mutationEpoch => _tabMutationEpoch;
 
@@ -37,6 +41,16 @@ class TerminalTabActionRunner {
   String? get tabActionFailure => _tabActionFailure;
 
   bool get isClosingLastTab => _closingLastTab;
+
+  String? get launchingHarnessTabId => _launchingHarnessTabId;
+
+  bool clearLaunchingHarnessTab() {
+    if (_launchingHarnessTabId == null) {
+      return false;
+    }
+    _launchingHarnessTabId = null;
+    return true;
+  }
 
   void clearFailure({required bool notify}) {
     if (_tabActionFailure == null) {
@@ -52,6 +66,7 @@ class TerminalTabActionRunner {
     _tabMutationEpoch += 1;
     _inFlightTabActions = 0;
     _closingLastTab = false;
+    _launchingHarnessTabId = null;
     _hasOptimisticTabOverride = false;
     _optimisticStartedOnSnapshot = false;
     _preOptimisticTabs = null;
@@ -112,6 +127,9 @@ class TerminalTabActionRunner {
       return false;
     }
     _closingLastTab = false;
+    if (_launchingHarnessTabId != null && _launchingHarnessTabId != id) {
+      _launchingHarnessTabId = null;
+    }
     final expectedBlocked = _deps.tabs.getExpectedBlockedTabId();
     if (expectedBlocked != null && expectedBlocked != id) {
       _deps.tabs.setExpectedBlockedTabId(null);
@@ -173,6 +191,9 @@ class TerminalTabActionRunner {
     _pendingTabSeq += 1;
     final pendingId = '$pendingTabIdPrefix$_pendingTabSeq';
     final trimmedHarness = harness?.trim() ?? '';
+    _launchingHarnessTabId = isChatHarnessLaunch(trimmedHarness)
+        ? pendingId
+        : null;
     _deps.switchTracker.startNewTab(
       pendingId,
       tabTitle: trimmedHarness.isEmpty ? null : trimmedHarness,
@@ -215,6 +236,9 @@ class TerminalTabActionRunner {
     }
     if (_deps.tabs.getExpectedBlockedTabId() == id) {
       _deps.tabs.setExpectedBlockedTabId(null);
+    }
+    if (_launchingHarnessTabId == id) {
+      _launchingHarnessTabId = null;
     }
     final mutableTabs = _deps.tabs.getMutableTabs();
     final index = mutableTabs.indexWhere((tab) => tab.id == id);
@@ -344,6 +368,10 @@ class TerminalTabActionRunner {
             _deps.switchTracker.switchingTabId == id) {
           _deps.switchTracker.clear(notify: false);
         }
+        if (action == TerminalTabAction.newTab &&
+            _launchingHarnessTabId == id) {
+          _launchingHarnessTabId = null;
+        }
         if (action == TerminalTabAction.select &&
             _deps.tabs.getExpectedBlockedTabId() == id) {
           _deps.tabs.setExpectedBlockedTabId(null);
@@ -414,6 +442,15 @@ class TerminalTabActionRunner {
         resolvedTabId: activeTabIn(state.tabs)?.id,
         expectSwitchReset: muxerEmitsSwitchReset(state.muxer),
       );
+    }
+    if (last &&
+        action == TerminalTabAction.newTab &&
+        id != null &&
+        _launchingHarnessTabId == id) {
+      final resolved = activeTabIn(state.tabs);
+      _launchingHarnessTabId = (resolved != null && !resolved.chat)
+          ? resolved.id
+          : null;
     }
     _deps.hooks.applyState(state, applyTabs: last);
     if (last &&

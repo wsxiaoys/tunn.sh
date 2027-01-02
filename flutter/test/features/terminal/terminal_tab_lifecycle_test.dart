@@ -29,6 +29,12 @@ import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_trac
 import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
+import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_agent_web_overlay.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
+import 'package:vt/vt.dart';
 
 import '../../app/app_shell_test_support.dart';
 import '../../support/core_doubles.dart';
@@ -1952,6 +1958,648 @@ void main() {
           bestEffortInitialTerminalPath('relative.txt', cwd: null, home: null),
           'relative.txt',
         );
+      },
+    );
+  });
+
+  group('new harness tab chat-mode canvas hold', () {
+    test(
+      'isChatHarnessLaunch distinguishes agent harnesses from plain shells',
+      () {
+        for (final h in [
+          'antigravity',
+          'claude',
+          'codex',
+          'opencode',
+          'pi',
+          ' claude ',
+        ]) {
+          expect(isChatHarnessLaunch(h), isTrue, reason: 'harness=$h');
+        }
+        for (final h in [
+          null,
+          '',
+          '   ',
+          'shell',
+          'sh',
+          'bash',
+          'ZSH',
+          'fish',
+          'pwsh',
+          'cmd',
+        ]) {
+          expect(isChatHarnessLaunch(h), isFalse, reason: 'shell=$h');
+        }
+      },
+    );
+
+    test(
+      'launchingHarnessTabId lifecycle across updated node, older node, switch, and rollback',
+      () async {
+        final session = ControllableAuxSession(
+          holdTabActions: true,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+        final c = await _connected(session);
+
+        // 1. Plain shell never sets launchingHarnessTabId.
+        final plainDone = c.newTab();
+        expect(c.launchingHarnessTabId, isNull);
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+              ),
+              TerminalTab(id: 'pane-2', title: 'zsh', active: true),
+            ],
+          ),
+        );
+        expect(await plainDone, isTrue);
+        expect(c.launchingHarnessTabId, isNull);
+
+        // 2. Updated node: harness launch clears immediately when reply has chat: true.
+        final updatedDone = c.newTab(harness: 'antigravity');
+        expect(
+          TerminalSessionController.isPendingTabId(c.launchingHarnessTabId!),
+          isTrue,
+        );
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+              ),
+              TerminalTab(id: 'pane-2', title: 'zsh'),
+              TerminalTab(id: 'pane-3', title: 'sh', chat: true, active: true),
+            ],
+          ),
+        );
+        expect(await updatedDone, isTrue);
+        expect(c.launchingHarnessTabId, isNull);
+
+        // 3. Older node: promotes pending ID -> concrete ID when reply has chat: false,
+        // then clears once live TermState flips chat: true.
+        final olderDone = c.newTab(harness: 'codex');
+        expect(
+          TerminalSessionController.isPendingTabId(c.launchingHarnessTabId!),
+          isTrue,
+        );
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+              ),
+              TerminalTab(id: 'pane-4', title: 'sh', chat: false, active: true),
+            ],
+          ),
+        );
+        expect(await olderDone, isTrue);
+        expect(c.launchingHarnessTabId, 'pane-4');
+
+        session.state = const TermState(
+          muxer: 'hc',
+          chatPort: 7318,
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'claude',
+              app: 'claude',
+              chat: true,
+            ),
+            TerminalTab(
+              id: 'pane-4',
+              title: 'codex',
+              app: 'codex',
+              chat: true,
+              active: true,
+            ),
+          ],
+        );
+        c.refreshState();
+        await _settle();
+        expect(c.launchingHarnessTabId, isNull);
+
+        // 4. Refused newTab clears launchingHarnessTabId cleanly.
+        final failDone = c.newTab(harness: 'claude');
+        expect(
+          TerminalSessionController.isPendingTabId(c.launchingHarnessTabId!),
+          isTrue,
+        );
+        session.releaseNextTabAction(refuse: true);
+        expect(await failDone, isFalse);
+        expect(c.launchingHarnessTabId, isNull);
+      },
+    );
+
+    testWidgets(
+      'launching new harness tab in Chat mode holds themed canvas with zero TUI flash and transitions directly into Chat WebView',
+      (tester) async {
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final observedRequests = <TerminalAgentWebViewRequest>[];
+        final session = ControllableAuxSession(
+          holdTabActions: true,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          connectSynchronously: true,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) {
+              observedRequests.add(request);
+              return Container(
+                key: const Key('mock_chat_web_surface'),
+                alignment: Alignment.center,
+                child: Text(request.url),
+              );
+            },
+          ),
+        );
+
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+
+        // Launch a new Antigravity harness tab while in Chat mode.
+        final newTabFuture = harness.controller.newTab(harness: 'antigravity');
+        await tester.pump();
+
+        // During pending phase (tunn-pending-tab:N): solid themed canvas holds,
+        // TerminalPane stays excluded from focus, no switching overlay or TUI flash.
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(find.byType(TerminalSwitchingOverlay), findsNothing);
+        final excludeFocus = tester.widget<ExcludeFocus>(
+          find
+              .ancestor(
+                of: find.byType(TerminalPane),
+                matching: find.byType(ExcludeFocus),
+              )
+              .first,
+        );
+        expect(excludeFocus.excluding, isTrue);
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+
+        // Emit raw TUI bytes while pending; canvas must remain up with VT unfocused.
+        session.emitStdout('RAW TUI STARTUP FRAME');
+        await tester.pump();
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+
+        // Updated node replies with concrete pane-2 marked chat: true.
+        await tester.runAsync(() async {
+          session.releaseNextTabAction(
+            overrideState: const TermState(
+              muxer: 'hc',
+              chatPort: 7318,
+              tabs: [
+                TerminalTab(
+                  id: 'pane-1',
+                  title: 'claude',
+                  app: 'claude',
+                  chat: true,
+                ),
+                TerminalTab(
+                  id: 'pane-2',
+                  title: 'sh',
+                  chat: true,
+                  active: true,
+                ),
+              ],
+            ),
+          );
+          expect(await newTabFuture, isTrue);
+        });
+        await tester.pump();
+
+        // Frame 0 transitions straight from solid canvas into Chat WebView on pane-2.
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(observedRequests.last.tabId, 'pane-2');
+        expect(observedRequests.last.url, contains('#/pane/pane-2'));
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+      },
+    );
+
+    testWidgets(
+      'older node concrete tab starting with chat: false holds themed canvas through startup grace then transitions directly into Chat when chat: true arrives',
+      (tester) async {
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final observedRequests = <TerminalAgentWebViewRequest>[];
+        final session = ControllableAuxSession(
+          holdTabActions: true,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          connectSynchronously: true,
+          deps: TerminalPageDeps(
+            harnessLaunchChatGraceTimeout: const Duration(seconds: 5),
+            agentWebViewBuilder: (context, request) {
+              observedRequests.add(request);
+              return Container(
+                key: const Key('mock_chat_web_surface'),
+                alignment: Alignment.center,
+                child: Text(request.url),
+              );
+            },
+          ),
+        );
+
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
+        final newTabFuture = harness.controller.newTab(harness: 'antigravity');
+        await tester.pump();
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+
+        // Older node replies with concrete pane-2 having chat: false.
+        await tester.runAsync(() async {
+          session.releaseNextTabAction(
+            overrideState: const TermState(
+              muxer: 'hc',
+              chatPort: 7318,
+              tabs: [
+                TerminalTab(
+                  id: 'pane-1',
+                  title: 'claude',
+                  app: 'claude',
+                  chat: true,
+                ),
+                TerminalTab(
+                  id: 'pane-2',
+                  title: 'sh',
+                  chat: false,
+                  active: true,
+                ),
+              ],
+            ),
+          );
+          expect(await newTabFuture, isTrue);
+        });
+        await tester.pump();
+
+        // Even after stdout redraw clears isSwitchingTab, grace window holds canvas.
+        session.emitStdout('$terminalSwitchResetMarker booting...');
+        await tester.pump();
+        expect(harness.controller.isSwitchingTab, isFalse);
+        expect(harness.controller.launchingHarnessTabId, 'pane-2');
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+
+        // 2s later, live poll reports chat: true -> transitions straight into Chat!
+        await tester.pump(const Duration(seconds: 2));
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        session.state = const TermState(
+          muxer: 'hc',
+          chatPort: 7318,
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'claude',
+              app: 'claude',
+              chat: true,
+            ),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'antigravity',
+              app: 'antigravity',
+              chat: true,
+              active: true,
+            ),
+          ],
+        );
+        await tester.runAsync(() async {
+          harness.controller.refreshState();
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+
+        expect(harness.controller.launchingHarnessTabId, isNull);
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+        expect(observedRequests.last.tabId, 'pane-2');
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+      },
+    );
+
+    testWidgets(
+      'fallback grace timer releases to TUI cleanly if chat: true never arrives, and Terminal view toggle cancels grace immediately',
+      (tester) async {
+        // Case 1: Grace timer expires cleanly.
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final session = ControllableAuxSession(
+          holdTabActions: true,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          connectSynchronously: true,
+          deps: TerminalPageDeps(
+            harnessLaunchChatGraceTimeout: const Duration(seconds: 4),
+            agentWebViewBuilder: (context, request) =>
+                const SizedBox.expand(key: Key('mock_chat_web_surface')),
+          ),
+        );
+
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
+        final done = harness.controller.newTab(harness: 'antigravity');
+        await tester.pump();
+        await tester.runAsync(() async {
+          session.releaseNextTabAction(
+            overrideState: const TermState(
+              muxer: 'hc',
+              chatPort: 7318,
+              tabs: [
+                TerminalTab(
+                  id: 'pane-1',
+                  title: 'claude',
+                  app: 'claude',
+                  chat: true,
+                ),
+                TerminalTab(
+                  id: 'pane-2',
+                  title: 'zsh',
+                  chat: false,
+                  active: true,
+                ),
+              ],
+            ),
+          );
+          expect(await done, isTrue);
+        });
+        await tester.pump();
+        session.emitStdout('$terminalSwitchResetMarker exited');
+        await tester.pump();
+
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+
+        // Advance past the 4s grace timeout -> releases cleanly to TUI and focuses VT.
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pump();
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(vtView.focusNode?.hasFocus ?? false, isTrue);
+        // Preserves user's terminalChatMode preference on timeout.
+        expect(themeController.terminalChatMode, isTrue);
+
+        // Case 2: Tapping Terminal view header toggle cancels grace immediately.
+        final done2 = harness.controller.newTab(harness: 'codex');
+        await tester.pump();
+        await tester.runAsync(() async {
+          session.releaseNextTabAction(
+            overrideState: const TermState(
+              muxer: 'hc',
+              chatPort: 7318,
+              tabs: [
+                TerminalTab(
+                  id: 'pane-1',
+                  title: 'claude',
+                  app: 'claude',
+                  chat: true,
+                ),
+                TerminalTab(id: 'pane-2', title: 'zsh', chat: false),
+                TerminalTab(
+                  id: 'pane-3',
+                  title: 'sh',
+                  chat: false,
+                  active: true,
+                ),
+              ],
+            ),
+          );
+          expect(await done2, isTrue);
+        });
+        await tester.pump();
+        session.emitStdout('$terminalSwitchResetMarker booting');
+        await tester.pump();
+
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsOneWidget);
+
+        await tester.tap(find.byKey(TerminalHeader.agentWebToggleKey));
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(themeController.terminalChatMode, isFalse);
+        expect(harness.controller.launchingHarnessTabId, isNull);
+        expect(vtView.focusNode?.hasFocus ?? false, isTrue);
+      },
+    );
+
+    testWidgets(
+      'launching plain shell tab in Chat mode reveals Terminal TUI immediately without holding canvas',
+      (tester) async {
+        final themeController = ThemeController(InMemoryThemePreferences());
+        addTearDown(themeController.dispose);
+        await themeController.load();
+        await themeController.setTerminalChatMode(true);
+
+        final session = ControllableAuxSession(
+          holdTabActions: true,
+          state: const TermState(
+            muxer: 'hc',
+            chatPort: 7318,
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                app: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
+          ),
+        );
+
+        final harness = await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: themeController,
+          viewportSize: const Size(390, 844),
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          connectSynchronously: true,
+          deps: TerminalPageDeps(
+            agentWebViewBuilder: (context, request) =>
+                const SizedBox.expand(key: Key('mock_chat_web_surface')),
+          ),
+        );
+
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
+
+        // Launch plain shell (no harness) -> must NOT hold canvas.
+        final shellFuture = harness.controller.newTab();
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
+        expect(vtView.focusNode?.hasFocus ?? false, isTrue);
+
+        await tester.runAsync(() async {
+          session.releaseNextTabAction(
+            overrideState: const TermState(
+              muxer: 'hc',
+              chatPort: 7318,
+              tabs: [
+                TerminalTab(
+                  id: 'pane-1',
+                  title: 'claude',
+                  app: 'claude',
+                  chat: true,
+                ),
+                TerminalTab(
+                  id: 'pane-2',
+                  title: 'zsh',
+                  chat: false,
+                  active: true,
+                ),
+              ],
+            ),
+          );
+          expect(await shellFuture, isTrue);
+        });
+        await tester.pump();
+
+        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
+        expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
+        expect(vtView.focusNode?.hasFocus ?? false, isTrue);
       },
     );
   });

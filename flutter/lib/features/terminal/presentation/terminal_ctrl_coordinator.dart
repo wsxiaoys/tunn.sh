@@ -253,7 +253,15 @@ class TerminalCtrlCoordinator {
 
   bool get isClosingLastTab => _tabActions.isClosingLastTab;
 
+  String? get launchingHarnessTabId => _tabActions.launchingHarnessTabId;
+
   bool get isCreatingTab => _switchTracker.isCreatingTab;
+
+  void clearLaunchingHarnessTab() {
+    if (_tabActions.clearLaunchingHarnessTab()) {
+      _onNotifyStatus();
+    }
+  }
 
   bool get isAwaitingSwitchRedraw => _switchTracker.isAwaitingSwitchRedraw;
 
@@ -438,6 +446,10 @@ class TerminalCtrlCoordinator {
         !_switchTracker.isSwitchingTab &&
         _tabActions.inFlightCount == 0) {
       return;
+    }
+    if (_tabActions.launchingHarnessTabId != null &&
+        _tabActions.launchingHarnessTabId != tabId) {
+      _tabActions.clearLaunchingHarnessTab();
     }
     _cwdTracker.capturePreSwitchCwd();
     final resolvedTitle = (title != null && title.isNotEmpty)
@@ -832,6 +844,23 @@ class TerminalCtrlCoordinator {
       if (!hasExpected || isExpectedActive) {
         _expectedBlockedTabId = null;
         changed = true;
+      }
+    }
+    final launchingId = _tabActions.launchingHarnessTabId;
+    if (applyTabs && launchingId != null && !isPendingTabId(launchingId)) {
+      TerminalTab? launchingTab;
+      for (final tab in state.tabs) {
+        if (tab.id == launchingId) {
+          launchingTab = tab;
+          break;
+        }
+      }
+      if (launchingTab == null ||
+          launchingTab.chat ||
+          stateActiveTab?.id != launchingId) {
+        if (_tabActions.clearLaunchingHarnessTab()) {
+          changed = true;
+        }
       }
     }
     if (applyTabs && !isActiveTabBlocked) {

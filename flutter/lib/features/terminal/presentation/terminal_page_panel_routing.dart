@@ -24,7 +24,10 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
 
   /// Hides the soft keyboard without touching the terminal's read-only focus.
   void _dismissKeyboard() {
-    FocusManager.instance.primaryFocus?.unfocus();
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary != null && primary is! FocusScopeNode) {
+      primary.unfocus();
+    }
   }
 
   Future<void> _handleTerminalUrlTap(String rawUrl) {

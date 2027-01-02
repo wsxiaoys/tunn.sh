@@ -33,6 +33,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.d
 import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_prompt_delivery.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -230,6 +231,11 @@ class _TerminalPageState extends State<TerminalPage>
   Timer? _coldConnectingIndicatorTimer;
   TerminalSessionController? _coldConnectingIndicatorSession;
   bool _showColdConnectingIndicator = false;
+  Timer? _harnessChatGraceTimer;
+  TerminalSessionController? _harnessChatGraceTimerSession;
+  String? _harnessChatGraceTimerTabId;
+  TerminalSessionController? _harnessChatGraceTimedOutSession;
+  String? _harnessChatGraceTimedOutTabId;
   _MountedAgentWebSlot? _mountedAgentWebSlot;
   int _agentWebReloadToken = 0;
   bool _agentWebPreloadScheduled = false;
@@ -298,6 +304,10 @@ class _TerminalPageState extends State<TerminalPage>
           initialActive,
           isColdHold: initialTarget.isColdInitialHold,
         );
+        _syncHarnessChatGraceTimer(
+          initialActive,
+          tabId: initialTarget.harnessChatGraceTabId,
+        );
       }
     }
     _syncScreenshotSubscription();
@@ -342,6 +352,7 @@ class _TerminalPageState extends State<TerminalPage>
         _syncAgentWebForSession(active);
       } else {
         _cancelColdChatHoldTimers(resetTimeout: true);
+        _cancelHarnessChatGraceTimer(resetTimeout: true);
       }
     }
     if (oldWidget.workspace != widget.workspace) {
@@ -396,6 +407,7 @@ class _TerminalPageState extends State<TerminalPage>
     _nextBlockedPillTimer?.cancel();
     _nextBlockedPillTimer = null;
     _cancelColdChatHoldTimers(resetTimeout: true);
+    _cancelHarnessChatGraceTimer(resetTimeout: true);
     _cancelPendingComposeEnter();
     _focusNode.removeListener(_handleFocusNodeChanged);
     _composeController.removeListener(_handleComposeControllerChanged);
@@ -526,6 +538,7 @@ class _TerminalPageState extends State<TerminalPage>
     final active = widget.workspace.activeSession;
     if (active == null || active.lastTabClosed) {
       _cancelColdChatHoldTimers(resetTimeout: true);
+      _cancelHarnessChatGraceTimer(resetTimeout: true);
       return;
     }
     _syncAgentWebForSession(active);
@@ -542,6 +555,7 @@ class _TerminalPageState extends State<TerminalPage>
       _cancelPendingComposeEnter();
       _exitingForLastTabClosed = false;
       _cancelColdChatHoldTimers(resetTimeout: true);
+      _cancelHarnessChatGraceTimer(resetTimeout: true);
       _clearAgentWebSlot();
       _allowInputLineWhileBlocked = false;
       _blockedScopeKey = null;
@@ -554,6 +568,7 @@ class _TerminalPageState extends State<TerminalPage>
     }
     if (active.lastTabClosed) {
       _cancelColdChatHoldTimers(resetTimeout: true);
+      _cancelHarnessChatGraceTimer(resetTimeout: true);
       _clearAgentWebSlot();
       if (!_exitingForLastTabClosed && mounted) {
         final route = ModalRoute.of(context);
@@ -828,6 +843,79 @@ class _TerminalPageState extends State<TerminalPage>
     });
   }
 
+  void _cancelHarnessChatGraceTimer({bool resetTimeout = false}) {
+    _harnessChatGraceTimer?.cancel();
+    _harnessChatGraceTimer = null;
+    _harnessChatGraceTimerSession = null;
+    _harnessChatGraceTimerTabId = null;
+    if (resetTimeout) {
+      _harnessChatGraceTimedOutSession = null;
+      _harnessChatGraceTimedOutTabId = null;
+    }
+  }
+
+  bool _isSessionDisconnectedForChatHold(TerminalSessionController session) =>
+      session.status == TerminalConnectionStatus.disconnected ||
+      session.status == TerminalConnectionStatus.failed ||
+      (session.status == TerminalConnectionStatus.connecting &&
+          session.isReconnecting);
+
+  bool _isHarnessChatGraceActive(
+    TerminalSessionController session,
+    String tabId,
+  ) {
+    if (!widget.themeController.terminalChatMode ||
+        session.chatPort <= 0 ||
+        widget.deps.harnessLaunchChatGraceTimeout <= Duration.zero ||
+        _isSessionDisconnectedForChatHold(session)) {
+      return false;
+    }
+    if (session.launchingHarnessTabId != tabId) {
+      return false;
+    }
+    return !(identical(_harnessChatGraceTimedOutSession, session) &&
+        _harnessChatGraceTimedOutTabId == tabId);
+  }
+
+  void _syncHarnessChatGraceTimer(
+    TerminalSessionController? session, {
+    required String? tabId,
+  }) {
+    if (_harnessChatGraceTimedOutSession != null &&
+        (!identical(session, _harnessChatGraceTimedOutSession) ||
+            session == null ||
+            session.launchingHarnessTabId != _harnessChatGraceTimedOutTabId ||
+            !widget.themeController.terminalChatMode)) {
+      _harnessChatGraceTimedOutSession = null;
+      _harnessChatGraceTimedOutTabId = null;
+    }
+    if (session == null || tabId == null) {
+      _cancelHarnessChatGraceTimer();
+      return;
+    }
+    if (identical(_harnessChatGraceTimerSession, session) &&
+        _harnessChatGraceTimerTabId == tabId &&
+        _harnessChatGraceTimer != null) {
+      return;
+    }
+    _harnessChatGraceTimer?.cancel();
+    _harnessChatGraceTimerSession = session;
+    _harnessChatGraceTimerTabId = tabId;
+    final timeout = widget.deps.harnessLaunchChatGraceTimeout;
+    _harnessChatGraceTimer = Timer(timeout, () {
+      _harnessChatGraceTimer = null;
+      _harnessChatGraceTimerSession = null;
+      _harnessChatGraceTimerTabId = null;
+      if (!mounted || !identical(widget.workspace.activeSession, session)) {
+        return;
+      }
+      _harnessChatGraceTimedOutSession = session;
+      _harnessChatGraceTimedOutTabId = tabId;
+      _syncAgentWebForSession(session);
+      setState(() {});
+    });
+  }
+
   /// Resolves the effective target tab for Chat mode on [session].
   ///
   /// While [session] is still performing a cold initial connect (before the
@@ -836,18 +924,25 @@ class _TerminalPageState extends State<TerminalPage>
   /// snapshot tabs (`chat: false`) and raw TUI frames never flash or pop the
   /// soft keyboard before Chat availability is known.
   ///
+  /// When [session.isSwitchingTab] targets a pending harness tab placeholder
+  /// (`tunn-pending-tab:N` with a non-shell harness app), holds the solid
+  /// themed canvas while `POST /v1/muxer/tabs` is in flight so plain TUI
+  /// frames never flash before Chat attaches; plain shell launches release
+  /// directly to Terminal TUI with zero delay.
+  ///
   /// When [session.isSwitchingTab] targets a concrete (non-pending)
   /// `switchingTabId`, looks up that tab in `session.tabs` so frame 0 mounts
   /// the target tab directly instead of stale `activeTab`. If the target tab
-  /// is not in `session.tabs` yet on a chat-capable session with
-  /// `terminalChatMode == true`, sets `holdCanvasForUnpolledSwitch = true` so
-  /// the below-header slot holds cleanly on the solid themed canvas until
-  /// `TermState` confirms whether the target tab has `chat: true` or `false`.
+  /// is not in `session.tabs` yet — or was just launched as a chat harness
+  /// whose initial `TermState` still reports `chat: false` on an older node —
+  /// holds cleanly on the solid themed canvas until `chat: true` arrives or
+  /// the bounded grace timer expires.
   ({
     TerminalTab? tab,
     String? resolvedTabId,
     bool holdCanvasForUnpolledSwitch,
     bool isColdInitialHold,
+    String? harnessChatGraceTabId,
   })
   _resolveChatTarget(TerminalSessionController session) {
     if (session.lastTabClosed) {
@@ -856,13 +951,16 @@ class _TerminalPageState extends State<TerminalPage>
         resolvedTabId: null,
         holdCanvasForUnpolledSwitch: false,
         isColdInitialHold: false,
+        harnessChatGraceTabId: null,
       );
     }
     final switchingId = session.switchingTabId;
+    final hasSwitchingId =
+        session.isSwitchingTab && switchingId != null && switchingId.isNotEmpty;
+    final hasPendingSwitchTarget =
+        hasSwitchingId && TerminalSessionController.isPendingTabId(switchingId);
     final hasConcreteSwitchTarget =
-        session.isSwitchingTab &&
-        switchingId != null &&
-        switchingId.isNotEmpty &&
+        hasSwitchingId &&
         !TerminalSessionController.isPendingTabId(switchingId);
     if (_shouldHoldForColdInitialState(session)) {
       return (
@@ -872,6 +970,39 @@ class _TerminalPageState extends State<TerminalPage>
             : session.activeTab?.id,
         holdCanvasForUnpolledSwitch: true,
         isColdInitialHold: true,
+        harnessChatGraceTabId: null,
+      );
+    }
+    final isDisconnected = _isSessionDisconnectedForChatHold(session);
+    if (hasPendingSwitchTarget) {
+      TerminalTab? pendingTab;
+      for (final tab in session.tabs) {
+        if (tab.id == switchingId) {
+          pendingTab = tab;
+          break;
+        }
+      }
+      final isPendingHarness =
+          (pendingTab != null && isChatHarnessLaunch(pendingTab.app)) ||
+          session.launchingHarnessTabId == switchingId;
+      if (isPendingHarness &&
+          widget.themeController.terminalChatMode &&
+          session.chatPort > 0 &&
+          !isDisconnected) {
+        return (
+          tab: null,
+          resolvedTabId: switchingId,
+          holdCanvasForUnpolledSwitch: true,
+          isColdInitialHold: false,
+          harnessChatGraceTabId: null,
+        );
+      }
+      return (
+        tab: null,
+        resolvedTabId: switchingId,
+        holdCanvasForUnpolledSwitch: false,
+        isColdInitialHold: false,
+        harnessChatGraceTabId: null,
       );
     }
     if (hasConcreteSwitchTarget) {
@@ -891,6 +1022,16 @@ class _TerminalPageState extends State<TerminalPage>
             resolvedTabId: found.id,
             holdCanvasForUnpolledSwitch: false,
             isColdInitialHold: false,
+            harnessChatGraceTabId: null,
+          );
+        }
+        if (_isHarnessChatGraceActive(session, found.id)) {
+          return (
+            tab: null,
+            resolvedTabId: found.id,
+            holdCanvasForUnpolledSwitch: true,
+            isColdInitialHold: false,
+            harnessChatGraceTabId: found.id,
           );
         }
         return (
@@ -898,13 +1039,9 @@ class _TerminalPageState extends State<TerminalPage>
           resolvedTabId: found.id,
           holdCanvasForUnpolledSwitch: false,
           isColdInitialHold: false,
+          harnessChatGraceTabId: null,
         );
       }
-      final isDisconnected =
-          session.status == TerminalConnectionStatus.disconnected ||
-          session.status == TerminalConnectionStatus.failed ||
-          (session.status == TerminalConnectionStatus.connecting &&
-              session.isReconnecting);
       if (widget.themeController.terminalChatMode &&
           session.chatPort > 0 &&
           !isDisconnected) {
@@ -913,6 +1050,7 @@ class _TerminalPageState extends State<TerminalPage>
           resolvedTabId: switchingId,
           holdCanvasForUnpolledSwitch: true,
           isColdInitialHold: false,
+          harnessChatGraceTabId: null,
         );
       }
       return (
@@ -920,6 +1058,7 @@ class _TerminalPageState extends State<TerminalPage>
         resolvedTabId: switchingId,
         holdCanvasForUnpolledSwitch: false,
         isColdInitialHold: false,
+        harnessChatGraceTabId: null,
       );
     }
 
@@ -931,6 +1070,31 @@ class _TerminalPageState extends State<TerminalPage>
         resolvedTabId: activeTab.id,
         holdCanvasForUnpolledSwitch: false,
         isColdInitialHold: false,
+        harnessChatGraceTabId: null,
+      );
+    }
+    if (activeTab != null &&
+        TerminalSessionController.isPendingTabId(activeTab.id) &&
+        (isChatHarnessLaunch(activeTab.app) ||
+            session.launchingHarnessTabId == activeTab.id) &&
+        widget.themeController.terminalChatMode &&
+        session.chatPort > 0 &&
+        !isDisconnected) {
+      return (
+        tab: null,
+        resolvedTabId: activeTab.id,
+        holdCanvasForUnpolledSwitch: true,
+        isColdInitialHold: false,
+        harnessChatGraceTabId: null,
+      );
+    }
+    if (activeTab != null && _isHarnessChatGraceActive(session, activeTab.id)) {
+      return (
+        tab: null,
+        resolvedTabId: activeTab.id,
+        holdCanvasForUnpolledSwitch: true,
+        isColdInitialHold: false,
+        harnessChatGraceTabId: activeTab.id,
       );
     }
     return (
@@ -938,6 +1102,7 @@ class _TerminalPageState extends State<TerminalPage>
       resolvedTabId: activeTab?.id,
       holdCanvasForUnpolledSwitch: false,
       isColdInitialHold: false,
+      harnessChatGraceTabId: null,
     );
   }
 
@@ -946,6 +1111,7 @@ class _TerminalPageState extends State<TerminalPage>
       _agentWebActive = false;
       _holdingChatSwitchCanvas = false;
       _cancelColdChatHoldTimers();
+      _cancelHarnessChatGraceTimer();
     }
     _mountedAgentWebSlot = null;
   }
@@ -997,6 +1163,7 @@ class _TerminalPageState extends State<TerminalPage>
     final slot = _mountedAgentWebSlot;
 
     _syncColdChatHoldTimers(active, isColdHold: target.isColdInitialHold);
+    _syncHarnessChatGraceTimer(active, tabId: target.harnessChatGraceTabId);
 
     if (target.holdCanvasForUnpolledSwitch) {
       _holdingChatSwitchCanvas = true;
@@ -1101,7 +1268,7 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   void _handleAgentWebToggle() {
-    if (_agentWebActive) {
+    if (_agentWebActive || _holdingChatSwitchCanvas) {
       _exitAgentWeb();
       return;
     }
@@ -1120,7 +1287,7 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   void _exitAgentWeb() {
-    if (!_agentWebActive) {
+    if (!_agentWebActive && !_holdingChatSwitchCanvas) {
       return;
     }
     final active = widget.workspace.activeSession;
@@ -1133,13 +1300,16 @@ class _TerminalPageState extends State<TerminalPage>
         active.host.id == slot.nodeId &&
         activeTab.id == slot.tabId &&
         active.resolveChatUrl(tab: activeTab, dark: true) != null;
+    _cancelHarnessChatGraceTimer(resetTimeout: true);
     setState(() {
       _agentWebActive = false;
+      _holdingChatSwitchCanvas = false;
       if (!keepOffstage) {
         _mountedAgentWebSlot = null;
       }
     });
     unawaited(widget.themeController.setTerminalChatMode(false));
+    active?.clearLaunchingHarnessTab();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _focusTerminalIfDirect();
@@ -1486,6 +1656,9 @@ class _TerminalPageState extends State<TerminalPage>
                 final showAgentWeb = _agentWebActive && slotEmbedUrl != null;
                 final showChatSwitchCanvas =
                     !showAgentWeb && chatTarget.holdCanvasForUnpolledSwitch;
+                final isHarnessChatGrace =
+                    showChatSwitchCanvas &&
+                    chatTarget.harnessChatGraceTabId != null;
                 final showColdConnectingIndicator =
                     showChatSwitchCanvas &&
                     chatTarget.isColdInitialHold &&
@@ -1530,8 +1703,11 @@ class _TerminalPageState extends State<TerminalPage>
                   onToggleAutoResize: _handleAutoResizeToggle,
                   inputLineActive: inputLineActive,
                   onToggleKeyboardCompose: _handleKeyboardComposeToggle,
-                  agentWebActive: showAgentWeb,
-                  onToggleAgentWeb: (showAgentWeb || liveChatUrl != null)
+                  agentWebActive: showAgentWeb || isHarnessChatGrace,
+                  onToggleAgentWeb:
+                      (showAgentWeb ||
+                          isHarnessChatGrace ||
+                          liveChatUrl != null)
                       ? _handleAgentWebToggle
                       : null,
                   onLongPressAgentWeb: showAgentWeb ? _reloadAgentWeb : null,

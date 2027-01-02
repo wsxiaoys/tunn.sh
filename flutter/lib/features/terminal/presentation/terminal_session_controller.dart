@@ -512,6 +512,15 @@ class TerminalSessionController extends ChangeNotifier {
   /// creation rather than switching to an existing tab.
   bool get isCreatingTab => _ctrl.isCreatingTab;
 
+  /// Pending or newly created concrete tab ID of an in-flight chat-harness
+  /// launch, cleared once `chat: true` is observed, the tab closes, or the
+  /// user navigates elsewhere.
+  String? get launchingHarnessTabId => _ctrl.launchingHarnessTabId;
+
+  /// Clears any tracked chat-harness launch hint (for example when the user
+  /// explicitly switches to Terminal view during the startup grace window).
+  void clearLaunchingHarnessTab() => _ctrl.clearLaunchingHarnessTab();
+
   /// Whether the controller is currently waiting on target-tab redraw bytes to
   /// lift the switching scrim (either after `selectTab` or after an accepted
   /// `TUNN_INITIAL_TAB` connect).
