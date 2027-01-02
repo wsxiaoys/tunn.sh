@@ -74,7 +74,7 @@ class TerminalDoc {
 /// TTL caches for folder listings, git status, and the docs scan. The terminal
 /// calls [prefetch] as its folder moves and [reset] on disconnect / reconnect /
 /// dispose. Git status, diffs, and markdown doc scans are served by the node
-/// daemon's `/v1/git/*` HTTP endpoints.
+/// daemon's `/ext/app/v1/git/*` HTTP endpoints.
 class TerminalFilesCache {
   TerminalFilesCache({
     required Future<SftpSession> Function() openSftp,
@@ -548,7 +548,7 @@ class TerminalFilesCache {
     return rawPath;
   }
 
-  /// Fetches `git diff` for [relativePath] inside [repo] via `GET /v1/git/diff`.
+  /// Fetches `git diff` for [relativePath] inside [repo] via `GET /ext/app/v1/git/diff`.
   /// When [staged] is true, diffs the index against `HEAD`, else the work tree
   /// against the index.
   Future<String> diff(
@@ -596,7 +596,7 @@ class TerminalFilesCache {
     return future;
   }
 
-  /// Queries `GET /v1/git/docs?cwd=...` on the node daemon and converts any
+  /// Queries `GET /ext/app/v1/git/docs?cwd=...` on the node daemon and converts any
   /// Windows native paths to canonical SFTP `/C:/...` form at the boundary.
   Future<CachedDocs> _fetchDocs(String cwd, int generation) async {
     final result = await _fetchGitDocsRemote(cwd);

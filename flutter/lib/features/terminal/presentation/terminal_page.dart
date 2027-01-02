@@ -926,7 +926,7 @@ class _TerminalPageState extends State<TerminalPage>
   ///
   /// When [session.isSwitchingTab] targets a pending harness tab placeholder
   /// (`tunn-pending-tab:N` with a non-shell harness app), holds the solid
-  /// themed canvas while `POST /v1/muxer/tabs` is in flight so plain TUI
+  /// themed canvas while `POST /ext/app/v1/muxer/tabs` is in flight so plain TUI
   /// frames never flash before Chat attaches; plain shell launches release
   /// directly to Terminal TUI with zero delay.
   ///

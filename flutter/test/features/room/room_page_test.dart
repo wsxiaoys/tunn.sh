@@ -78,7 +78,8 @@ void main() {
         final colorScheme = Theme.of(
           tester.element(find.byType(RoomPage)),
         ).colorScheme;
-        Finder rowFor(String name) => find.byKey(ValueKey('room-node-row:$name'));
+        Finder rowFor(String name) =>
+            find.byKey(ValueKey('room-node-row:$name'));
         Container dotFor(String name) => tester.widget<Container>(
           find.descendant(
             of: rowFor(name),
@@ -120,11 +121,16 @@ void main() {
         expect(
           find.descendant(
             of: rowFor('sb-a1b2'),
-            matching: find.text('sleeps · wakes on connect · on-demand sandbox'),
+            matching: find.text(
+              'sleeps · wakes on connect · on-demand sandbox',
+            ),
           ),
           findsOneWidget,
         );
-        expect(find.byKey(const ValueKey('room-node-web:sb-a1b2')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('room-node-web:sb-a1b2')),
+          findsNothing,
+        );
 
         // Offline: outline dot, dimmed 0.55, no chevron, no web action.
         expect(
@@ -172,16 +178,19 @@ void main() {
         var roomInfoOpened = 0;
         final emptyCtrl = await createReadyRoomController();
         await tester.pumpWidget(
-          wrapRoomPage(
-            emptyCtrl,
-            onRoomInfo: () => roomInfoOpened += 1,
-          ),
+          wrapRoomPage(emptyCtrl, onRoomInfo: () => roomInfoOpened += 1),
         );
         await tester.pump();
 
-        expect(find.byKey(const ValueKey('room-empty-nodes-card')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('room-empty-nodes-card')),
+          findsOneWidget,
+        );
         expect(find.textContaining('ssh tunn.sh connect | sh'), findsOneWidget);
-        expect(find.byKey(const ValueKey('room-add-node-button')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('room-add-node-button')),
+          findsNothing,
+        );
         expect(find.byTooltip('Room info'), findsNothing);
         expect(find.byIcon(Icons.info_outline_rounded), findsNothing);
 
@@ -303,7 +312,8 @@ void main() {
         final controller = await createReadyRoomController(
           nodes: const [
             RoomNode(
-              name: 'a-very-long-node-name-that-would-overflow-a-single-line-row',
+              name:
+                  'a-very-long-node-name-that-would-overflow-a-single-line-row',
               status: NodeStatus.online,
               platform: 'linux/amd64',
               note:
@@ -410,7 +420,11 @@ void main() {
                 testRoomAgent('t-idle-1', AgentState.idle, title: 'shell-1'),
                 testRoomAgent('t-idle-2', AgentState.idle, title: 'shell-2'),
                 testRoomAgent('t-idle-3', AgentState.idle, title: 'shell-3'),
-                testRoomAgent('t-work', AgentState.working, title: 'train-model'),
+                testRoomAgent(
+                  't-work',
+                  AgentState.working,
+                  title: 'train-model',
+                ),
                 testRoomAgent('t-done', AgentState.done, title: 'eval-run'),
               ],
             ),
@@ -450,10 +464,14 @@ void main() {
         );
 
         final blkY = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:laptop:t-blk')))
+            .getTopLeft(
+              find.byKey(const ValueKey('room-agent-row:laptop:t-blk')),
+            )
             .dy;
         final errY = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:laptop:t-err')))
+            .getTopLeft(
+              find.byKey(const ValueKey('room-agent-row:laptop:t-err')),
+            )
             .dy;
         final doneY = tester
             .getTopLeft(find.byKey(const ValueKey('room-agent-row:gpu:t-done')))
@@ -529,13 +547,19 @@ void main() {
         expect(tester.takeException(), isNull);
 
         final a9Y = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:alpha:tab-9')))
+            .getTopLeft(
+              find.byKey(const ValueKey('room-agent-row:alpha:tab-9')),
+            )
             .dy;
         final z1Y = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:zebra:tab-1')))
+            .getTopLeft(
+              find.byKey(const ValueKey('room-agent-row:zebra:tab-1')),
+            )
             .dy;
         final z2Y = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:zebra:tab-2')))
+            .getTopLeft(
+              find.byKey(const ValueKey('room-agent-row:zebra:tab-2')),
+            )
             .dy;
         expect(a9Y, lessThan(z1Y));
         expect(z1Y, lessThan(z2Y));
@@ -696,15 +720,27 @@ void main() {
               name: 'workstation-a',
               status: NodeStatus.online,
               agents: [
-                testRoomAgent('t-work', AgentState.working, title: 'Build server'),
-                testRoomAgent('t-idle', AgentState.idle, title: 'Hidden docs shell'),
+                testRoomAgent(
+                  't-work',
+                  AgentState.working,
+                  title: 'Build server',
+                ),
+                testRoomAgent(
+                  't-idle',
+                  AgentState.idle,
+                  title: 'Hidden docs shell',
+                ),
               ],
             ),
             RoomNode(
               name: 'docs-node',
               status: NodeStatus.online,
               agents: [
-                testRoomAgent('t-docs', AgentState.idle, title: 'Idle docs agent'),
+                testRoomAgent(
+                  't-docs',
+                  AgentState.idle,
+                  title: 'Idle docs agent',
+                ),
               ],
             ),
             const RoomNode(name: 'dev-east', status: NodeStatus.online),
@@ -715,7 +751,11 @@ void main() {
               status: NodeStatus.sleeping,
               note: 'iOS build box',
               agents: [
-                testRoomAgent('p-sleep', AgentState.idle, title: 'waking-agent'),
+                testRoomAgent(
+                  'p-sleep',
+                  AgentState.idle,
+                  title: 'waking-agent',
+                ),
               ],
             ),
             RoomNode(
@@ -847,8 +887,9 @@ void main() {
             as String;
     final firstValid =
         ((fixture['agents_envelope']! as Map<String, Object?>)['valid']!
-                as List<Object?>)
-            .first! as Map<String, Object?>;
+                    as List<Object?>)
+                .first!
+            as Map<String, Object?>;
     final roomId = firstValid['room_id']! as String;
     final expectedAgents = (firstValid['expected_agents']! as List<Object?>)
         .cast<Map<String, Object?>>();
@@ -871,11 +912,13 @@ void main() {
               'name': 'laptop',
               'status': 'online',
               'host_key': hostKeyLine,
-              'blob': fakeAgentsBlobJson(
-                roomId: roomId,
-                agents: expectedAgents,
-                keyFingerprint: recipientIdentity.fingerprintSha256,
-              ),
+              'presence': {
+                'agents': fakePresenceBlobJson(
+                  roomId: roomId,
+                  agents: expectedAgents,
+                  keyFingerprint: recipientIdentity.fingerprintSha256,
+                ),
+              },
             },
           ],
         });
@@ -893,8 +936,14 @@ void main() {
 
         final row = find.byKey(const ValueKey('room-agent-row:laptop:pane-1'));
         expect(row, findsOneWidget);
-        expect(find.descendant(of: row, matching: find.text('fix bug')), findsOneWidget);
-        expect(find.descendant(of: row, matching: find.text('api')), findsOneWidget);
+        expect(
+          find.descendant(of: row, matching: find.text('fix bug')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: row, matching: find.text('api')),
+          findsOneWidget,
+        );
 
         // Tampered blob fails closed with no agent row and no crash.
         final tamperedInfo = RoomInfo.fromJson({
@@ -905,12 +954,14 @@ void main() {
               'name': 'laptop',
               'status': 'online',
               'host_key': hostKeyLine,
-              'blob': fakeAgentsBlobJson(
-                roomId: roomId,
-                agents: expectedAgents,
-                keyFingerprint: recipientIdentity.fingerprintSha256,
-                sig: 'tampered-sig',
-              ),
+              'presence': {
+                'agents': fakePresenceBlobJson(
+                  roomId: roomId,
+                  agents: expectedAgents,
+                  keyFingerprint: recipientIdentity.fingerprintSha256,
+                  sig: 'tampered-sig',
+                ),
+              },
             },
           ],
         });
@@ -957,7 +1008,9 @@ void main() {
         );
         await tester.pump();
 
-        final rowFinder = find.byKey(const ValueKey('room-agent-row:laptop:t-1'));
+        final rowFinder = find.byKey(
+          const ValueKey('room-agent-row:laptop:t-1'),
+        );
         final dismissFinder = find.ancestor(
           of: rowFinder,
           matching: find.byType(Dismissible),
@@ -976,7 +1029,9 @@ void main() {
           of: dismissFinder,
           matching: find.byIcon(Icons.delete_outline_rounded),
         );
-        final scheme = Theme.of(tester.element(find.byType(RoomPage))).colorScheme;
+        final scheme = Theme.of(
+          tester.element(find.byType(RoomPage)),
+        ).colorScheme;
         expect(tester.widget<Icon>(iconFinder).color, scheme.error);
         final bg = tester.widget<Container>(
           find.ancestor(of: iconFinder, matching: find.byType(Container)).first,
@@ -997,7 +1052,9 @@ void main() {
 
         completer.complete(true);
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('room-agent-row:laptop:t-2')));
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-2')),
+        );
         await tester.pump();
         expect(openCalls, 1);
       },
@@ -1073,7 +1130,9 @@ void main() {
               RoomNode(
                 name: 'laptop',
                 status: NodeStatus.online,
-                agents: [testRoomAgent('t-on', AgentState.working, title: 'on')],
+                agents: [
+                  testRoomAgent('t-on', AgentState.working, title: 'on'),
+                ],
               ),
             ],
           ),
@@ -1299,9 +1358,7 @@ void main() {
               name: 'workstation-a',
               status: NodeStatus.online,
               platform: 'linux/amd64',
-              agents: [
-                testRoomAgent('t-2', AgentState.idle, title: 'shell'),
-              ],
+              agents: [testRoomAgent('t-2', AgentState.idle, title: 'shell')],
             ),
             const RoomNode(
               name: 'staging-box',
@@ -1319,19 +1376,13 @@ void main() {
               status: NodeStatus.sleeping,
               restricted: true,
             ),
-            const RoomNode(
-              name: 'sandbox-open',
-              status: NodeStatus.sleeping,
-            ),
+            const RoomNode(name: 'sandbox-open', status: NodeStatus.sleeping),
             const RoomNode(
               name: 'archive-01',
               status: NodeStatus.offline,
               restricted: true,
             ),
-            const RoomNode(
-              name: 'archive-open',
-              status: NodeStatus.offline,
-            ),
+            const RoomNode(name: 'archive-open', status: NodeStatus.offline),
           ],
         );
 
@@ -1366,10 +1417,7 @@ void main() {
         ]) {
           final indicator = find.byKey(ValueKey('room-node-full-access:$name'));
           expect(indicator, findsOneWidget);
-          expect(
-            tester.widget(indicator),
-            isA<RoomNodeFullAccessIndicator>(),
-          );
+          expect(tester.widget(indicator), isA<RoomNodeFullAccessIndicator>());
           final tooltip = tester.widget<Tooltip>(
             find.descendant(of: indicator, matching: find.byType(Tooltip)),
           );
@@ -1447,12 +1495,11 @@ void main() {
               status: NodeStatus.online,
               platform: 'linux/amd64',
               note: 'long note for narrow mobile viewport testing',
-              agents: [
-                testRoomAgent('t-1', AgentState.idle, title: 'shell'),
-              ],
+              agents: [testRoomAgent('t-1', AgentState.idle, title: 'shell')],
             ),
             const RoomNode(
-              name: 'another-very-long-restricted-compact-online-hostname-example',
+              name:
+                  'another-very-long-restricted-compact-online-hostname-example',
               status: NodeStatus.online,
               platform: 'linux/arm64',
               restricted: true,

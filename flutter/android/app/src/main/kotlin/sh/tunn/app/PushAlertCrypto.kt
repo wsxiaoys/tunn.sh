@@ -12,11 +12,11 @@ import org.bouncycastle.math.ec.rfc7748.X25519
 import org.bouncycastle.util.encoders.Base64
 import org.json.JSONObject
 
-private const val ALERT_DOMAIN_PREFIX = "tunn-alert-v1:"
-private const val ALERT_DISMISS_DOMAIN_PREFIX = "tunn-alert-dismiss-v1:"
+private const val ALERT_DOMAIN_PREFIX = "tunn-push-v1:"
+private const val ALERT_DISMISS_DOMAIN_PREFIX = "tunn-push-dismiss-v1:"
 private const val MAX_ALERT_ID_BYTES = 64
-private val ALERT_DEK_INFO = "tunn-alert-dek-v1".toByteArray(Charsets.UTF_8)
-private val ALERT_DEK_P256_INFO = "tunn-alert-dek-p256-v1".toByteArray(Charsets.UTF_8)
+private val ALERT_DEK_INFO = "tunn-push-dek-v1".toByteArray(Charsets.UTF_8)
+private val ALERT_DEK_P256_INFO = "tunn-push-dek-p256-v1".toByteArray(Charsets.UTF_8)
 private const val WRAPPED_DEK_BYTE_LENGTH = 32 + 12 + 32 + 16 // 92 bytes: ephPub(32) || nonce(12) || dek(32) || tag(16)
 private const val P256_WRAPPED_DEK_BYTE_LENGTH = 65 + 12 + 32 + 16 // 125 bytes: ephPub(65) || nonce(12) || dek(32) || tag(16)
 
@@ -56,7 +56,7 @@ fun hardwareP256AlertDecryptor(keyId: String): P256AlertDecryptor? {
 /**
  * Unwraps a 125-byte P-256 ECDH wrapped DEK matching `T-123`'s wire format:
  * `ephPubUncompressed(65, 0x04||X||Y) || nonce(12) || ct(32) || tag(16)` with
- * `HKDF-SHA256(ikm = sharedSecret(32), salt = ephPub || recipPub, info = "tunn-alert-dek-p256-v1")`
+ * `HKDF-SHA256(ikm = sharedSecret(32), salt = ephPub || recipPub, info = "tunn-push-dek-p256-v1")`
  * and ChaCha20-Poly1305.
  *
  * Validates both public keys on NIST P-256 before invoking [ecdh], failing
@@ -297,7 +297,7 @@ fun openAlert(
     }
 
     // 1 & 2. Bind to paired room/pinned host key and verify Ed25519 signature over
-    //        "tunn-alert-v1:<room>:<id>:<ct>" (`ct` is the base64 string, not raw bytes).
+    //        "tunn-push-v1:<room>:<id>:<ct>" (`ct` is the base64 string, not raw bytes).
     val sigMsg = "$ALERT_DOMAIN_PREFIX${envelope.room}:${envelope.id}:${envelope.ct}"
         .toByteArray(Charsets.UTF_8)
     if (!verifyHostEd25519Signature(envelope.room, envelope.node, envelope.sig, sigMsg, keychain)) {
@@ -354,7 +354,7 @@ fun openAlert(
 
     val dek = unwrappedDek ?: return null
     val plainBytes = try {
-        // 5. Open payload ciphertext with DEK and AAD "tunn-alert-v1:<room>:<id>".
+        // 5. Open payload ciphertext with DEK and AAD "tunn-push-v1:<room>:<id>".
         val ctBytes = decodeBase64(envelope.ct) ?: return null
         if (ctBytes.size < 12 + 16) return null
         val ctNonce = ctBytes.copyOfRange(0, 12)

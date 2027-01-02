@@ -49,7 +49,7 @@ void main() {
 
   group('NodeDaemonHttpClient', () {
     test(
-      'fetches GET /v1/muxer/tabs + GET /v1/status, collapses tab cwds, preserves absolute active cwd and dims',
+      'fetches GET /v1/status (stats + extensions) + GET /ext/app/v1/muxer/tabs, collapses tab cwds, preserves absolute active cwd and dims',
       () async {
         final ports = <int, ReceivePort>{};
         final events = <TerminalEvent>[];
@@ -58,12 +58,11 @@ void main() {
             final port = ports[dartPort]!;
             final path = req['path']! as String;
             scheduleMicrotask(() {
-              if (path == '/v1/muxer/tabs') {
+              if (path == '/ext/app/v1/muxer/tabs') {
                 port.sendPort.send(
                   _httpJson(200, {
                     'muxer': 'herdr',
                     'home': '/home/dev',
-                    'chat_port': 7318,
                     'harnesses': [
                       {'id': 'claude', 'label': 'Claude Code'},
                     ],
@@ -94,6 +93,13 @@ void main() {
                 port.sendPort.send(
                   _httpJson(200, {
                     'stats': {'cpu': 18, 'mem': 52, 'disk': 40},
+                    'extensions': {
+                      'app': {'transport': 'yamux'},
+                      'chat': {
+                        'transport': 'http',
+                        'meta': {'port': 7318},
+                      },
+                    },
                   }),
                 );
               }
@@ -158,6 +164,9 @@ void main() {
                 port.sendPort.send(
                   _httpJson(200, {
                     'stats': {'cpu': 5, 'mem': 10, 'disk': 20},
+                    'extensions': {
+                      'app': {'transport': 'yamux'},
+                    },
                   }),
                 );
                 return;
@@ -237,7 +246,7 @@ void main() {
     );
 
     test(
-      'dispatches POST /v1/muxer/tabs with active workspace + select@tunn.sh, DELETE with last-tab session_closed, and focus/blur/release-size',
+      'dispatches POST /ext/app/v1/muxer/tabs with active workspace + select@tunn.sh, DELETE with last-tab session_closed, and focus/blur/release-size',
       () async {
         final ports = <int, ReceivePort>{};
         final tabs = <Map<String, Object?>>[
@@ -259,8 +268,14 @@ void main() {
             final path = req['path']! as String;
             scheduleMicrotask(() {
               if (method == 'GET' && path == '/v1/status') {
-                port.sendPort.send(_httpJson(200, <String, Object?>{}));
-              } else if (method == 'GET' && path == '/v1/muxer/tabs') {
+                port.sendPort.send(
+                  _httpJson(200, {
+                    'extensions': {
+                      'app': {'transport': 'yamux'},
+                    },
+                  }),
+                );
+              } else if (method == 'GET' && path == '/ext/app/v1/muxer/tabs') {
                 if (closeTriggersSessionClosedOnFollowUp) {
                   port.sendPort.send(
                     '{"error":"ssh: session closed","code":"session_closed"}',
@@ -274,7 +289,7 @@ void main() {
                     'tabs': tabs,
                   }),
                 );
-              } else if (method == 'POST' && path == '/v1/muxer/tabs') {
+              } else if (method == 'POST' && path == '/ext/app/v1/muxer/tabs') {
                 final rawBody = utf8.decode(
                   base64Decode(req['body_b64']! as String),
                 );
@@ -289,9 +304,9 @@ void main() {
                 });
                 port.sendPort.send(_httpJson(200, {'id': 't2'}));
               } else if (method == 'DELETE' &&
-                  path.startsWith('/v1/muxer/tabs/')) {
+                  path.startsWith('/ext/app/v1/muxer/tabs/')) {
                 final id = Uri.decodeComponent(
-                  path.substring('/v1/muxer/tabs/'.length),
+                  path.substring('/ext/app/v1/muxer/tabs/'.length),
                 );
                 tabs.removeWhere((t) => t['id'] == id);
                 port.sendPort.send(
@@ -330,7 +345,7 @@ void main() {
 
         await client.fetchState();
 
-        // POST /v1/muxer/tabs inherits active tab workspace and follows up with select@tunn.sh(t2).
+        // POST /ext/app/v1/muxer/tabs inherits active tab workspace and follows up with select@tunn.sh(t2).
         final afterNew = await client.tabAction(
           TerminalTabAction.newTab,
           cwd: '/home/dev/p2',
@@ -395,7 +410,7 @@ void main() {
     );
 
     test(
-      'parses /v1/git/status, /v1/git/diff, and /v1/git/docs JSON envelopes',
+      'parses /ext/app/v1/git/status, /ext/app/v1/git/diff, and /ext/app/v1/git/docs JSON envelopes',
       () async {
         final ports = <int, ReceivePort>{};
         final backend = FakeTunnSshBackend(
@@ -403,7 +418,7 @@ void main() {
             final port = ports[dartPort]!;
             final path = req['path']! as String;
             scheduleMicrotask(() {
-              if (path.startsWith('/v1/git/status')) {
+              if (path.startsWith('/ext/app/v1/git/status')) {
                 port.sendPort.send(
                   _httpJson(200, {
                     'is_repo': true,
@@ -427,7 +442,7 @@ void main() {
                     ],
                   }),
                 );
-              } else if (path.startsWith('/v1/git/diff')) {
+              } else if (path.startsWith('/ext/app/v1/git/diff')) {
                 expect(path, contains('staged=1'));
                 port.sendPort.send(
                   _httpJson(200, {
@@ -435,7 +450,7 @@ void main() {
                     'truncated': true,
                   }),
                 );
-              } else if (path.startsWith('/v1/git/docs')) {
+              } else if (path.startsWith('/ext/app/v1/git/docs')) {
                 port.sendPort.send(
                   _httpJson(200, {
                     'docs': [
@@ -487,6 +502,187 @@ void main() {
         final docs = await client.fetchGitDocs('/C:/Users/Alice/repo');
         expect(docs?.partial, isTrue);
         expect(docs?.docs.single.path, 'C:/Users/Alice/repo/README.md');
+      },
+    );
+
+    test(
+      'degrades cleanly to bare-shell mode when extensions.app is absent (no /ext/app calls, no ctrl_degraded, keeps stats & chatPort)',
+      () async {
+        final ports = <int, ReceivePort>{};
+        final events = <TerminalEvent>[];
+        final requestedPaths = <String>[];
+
+        final backend = FakeTunnSshBackend(
+          onUnixHttp: (sessionId, req, dartPort, dartApi) {
+            final port = ports[dartPort]!;
+            final path = req['path']! as String;
+            requestedPaths.add(path);
+            scheduleMicrotask(() {
+              if (path == '/v1/status') {
+                port.sendPort.send(
+                  _httpJson(200, {
+                    'stats': {'cpu': 31, 'mem': 64, 'disk': 55},
+                    'extensions': {
+                      'chat': {
+                        'transport': 'http',
+                        'meta': {'port': 7318},
+                      },
+                    },
+                  }),
+                );
+              }
+            });
+            return '{"ok":true}';
+          },
+        );
+
+        final client = NodeDaemonHttpClient(
+          backend: backend,
+          sessionId: 11,
+          dartApi: nullptr,
+          eventSink: events.add,
+          createReceivePort: () {
+            final p = ReceivePort();
+            ports[p.sendPort.nativePort] = p;
+            return p;
+          },
+        );
+        addTearDown(client.close);
+
+        final state = await client.fetchState();
+        expect(state, isNotNull);
+        expect(state!.muxer, isEmpty);
+        expect(state.tabs, isEmpty);
+        expect(state.harnesses, isEmpty);
+        expect(state.stats, const NodeStats(cpu: 31, mem: 64, disk: 55));
+        expect(state.chatPort, 7318);
+        expect(client.isAppExtensionAvailable, isFalse);
+        expect(requestedPaths, ['/v1/status']);
+        expect(events.where((e) => e.kind == 'ctrl_error'), isEmpty);
+        expect(events.where((e) => e.kind == 'ctrl_degraded'), isEmpty);
+        expect(
+          events.any(
+            (e) =>
+                e.kind == 'ctrl_req' &&
+                e.fields['op'] == 'state' &&
+                e.fields['ok'] == true,
+          ),
+          isTrue,
+        );
+
+        // Git endpoints short-circuit cleanly without hitting /ext/app/*.
+        expect(await client.fetchGitStatus('/home/dev/repo'), isNull);
+        expect(await client.fetchGitDiff('/home/dev/repo', 'a.dart'), isNull);
+        expect(await client.fetchGitDocs('/home/dev/repo'), isNull);
+        expect(requestedPaths, ['/v1/status']);
+      },
+    );
+
+    test(
+      'treats 503 ext_unavailable on /ext/app/* as clean bare-shell degradation without ctrl_degraded and recovers when app returns',
+      () async {
+        final ports = <int, ReceivePort>{};
+        final events = <TerminalEvent>[];
+        var appOnline = true;
+        var tabsReturn503 = false;
+
+        final backend = FakeTunnSshBackend(
+          onUnixHttp: (sessionId, req, dartPort, dartApi) {
+            final port = ports[dartPort]!;
+            final path = req['path']! as String;
+            scheduleMicrotask(() {
+              if (path == '/v1/status') {
+                port.sendPort.send(
+                  _httpJson(200, {
+                    'stats': {'cpu': 14, 'mem': 44, 'disk': 30},
+                    'extensions': appOnline
+                        ? {
+                            'app': {'transport': 'yamux'},
+                          }
+                        : <String, Object?>{},
+                  }),
+                );
+              } else if (path == '/ext/app/v1/muxer/tabs') {
+                if (tabsReturn503) {
+                  port.sendPort.send(
+                    _httpJson(503, {
+                      'error': 'extension "app" unavailable',
+                      'code': 'ext_unavailable',
+                    }),
+                  );
+                } else {
+                  port.sendPort.send(
+                    _httpJson(200, {
+                      'muxer': 'hc',
+                      'home': '/home/dev',
+                      'tabs': [
+                        {
+                          'id': 't1',
+                          'title': 'shell',
+                          'cwd': '/home/dev/app',
+                          'active': true,
+                        },
+                      ],
+                    }),
+                  );
+                }
+              } else if (path.startsWith('/ext/app/v1/git/')) {
+                port.sendPort.send(
+                  _httpJson(503, {
+                    'error': 'extension "app" unavailable',
+                    'code': 'ext_unavailable',
+                  }),
+                );
+              }
+            });
+            return '{"ok":true}';
+          },
+        );
+
+        final client = NodeDaemonHttpClient(
+          backend: backend,
+          sessionId: 12,
+          dartApi: nullptr,
+          eventSink: events.add,
+          createReceivePort: () {
+            final p = ReceivePort();
+            ports[p.sendPort.nativePort] = p;
+            return p;
+          },
+        );
+        addTearDown(client.close);
+
+        // Initial muxer state succeeds.
+        final initial = await client.fetchState();
+        expect(initial?.muxer, 'hc');
+        expect(initial?.tabs.single.id, 't1');
+
+        // Race: /v1/status saw app, then /ext/app/v1/muxer/tabs returns 503 ext_unavailable.
+        tabsReturn503 = true;
+        events.clear();
+        final degradedToBare = await client.fetchState();
+        expect(degradedToBare, isNotNull);
+        expect(degradedToBare!.muxer, isEmpty);
+        expect(degradedToBare.tabs, isEmpty);
+        expect(
+          degradedToBare.stats,
+          const NodeStats(cpu: 14, mem: 44, disk: 30),
+        );
+        expect(client.isAppExtensionAvailable, isFalse);
+        expect(events.where((e) => e.kind == 'ctrl_error'), isEmpty);
+        expect(events.where((e) => e.kind == 'ctrl_degraded'), isEmpty);
+
+        // Recover when app comes back online.
+        tabsReturn503 = false;
+        appOnline = true;
+        final recovered = await client.fetchState();
+        expect(recovered?.muxer, 'hc');
+        expect(recovered?.tabs.single.id, 't1');
+        expect(client.isAppExtensionAvailable, isTrue);
+
+        // Git endpoint returning 503 ext_unavailable also flips availability cleanly.
+        expect(await client.fetchGitStatus('/home/dev/app'), isNull);
+        expect(client.isAppExtensionAvailable, isFalse);
       },
     );
   });

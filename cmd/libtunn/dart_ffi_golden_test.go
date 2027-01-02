@@ -573,7 +573,7 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 		SSHUnixHTTPRequest: mustRawJSON(t, sshUnixHTTPRequest{
 			Socket:           sshDefaultUnixHTTPSocket,
 			Method:           "POST",
-			Path:             "/v1/muxer/tabs",
+			Path:             "/ext/app/v1/muxer/tabs",
 			BodyB64:          base64.StdEncoding.EncodeToString([]byte(`{"workspace":"/home/dev/app"}`)),
 			ContentType:      "application/json",
 			TimeoutMs:        8000,
@@ -1019,7 +1019,7 @@ func TestLibtunnDartFFIContractGolden(t *testing.T) {
 	if err := json.Unmarshal(doc.SSHUnixHTTPRequest, &unixHTTPReq); err != nil {
 		t.Fatalf("unmarshal ssh_unix_http_request: %v", err)
 	}
-	if unixHTTPReq.Socket != sshDefaultUnixHTTPSocket || unixHTTPReq.Method != "POST" || unixHTTPReq.Path != "/v1/muxer/tabs" {
+	if unixHTTPReq.Socket != sshDefaultUnixHTTPSocket || unixHTTPReq.Method != "POST" || unixHTTPReq.Path != "/ext/app/v1/muxer/tabs" {
 		t.Fatalf("ssh_unix_http_request = %+v", unixHTTPReq)
 	}
 	var ptyReq sshPTYRequestPayload

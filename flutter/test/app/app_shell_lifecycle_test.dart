@@ -84,11 +84,13 @@ String _sealedWatchLine({
         'name': nodeName,
         'status': 'online',
         'host_key': 'ssh-ed25519 AAAA',
-        'blob': fakeAgentsBlobJson(
-          roomId: roomId,
-          agents: agents,
-          keyFingerprint: recipient.fingerprintSha256,
-        ),
+        'presence': {
+          'agents': fakePresenceBlobJson(
+            roomId: roomId,
+            agents: agents,
+            keyFingerprint: recipient.fingerprintSha256,
+          ),
+        },
       },
     ],
   });
@@ -308,7 +310,10 @@ void main() {
         BrowserWorkspaceController browserWorkspace,
       })
     >
-    mountTeardownShell(WidgetTester tester, {required RoomClient client}) async {
+    mountTeardownShell(
+      WidgetTester tester, {
+      required RoomClient client,
+    }) async {
       final terminalRepo = FakeTerminalRepository.immediate(
         FakeTerminalSession(),
       );
@@ -540,10 +545,7 @@ void main() {
         expect(backend.starts.length, startsBeforeSetRelay + 1);
         expect(backend.starts.last['relay'], 'relay-b.example:2222');
         expect(backend.starts.last['relayHostKey'], '');
-        expect(
-          browserPage.workspace.endpoint?.addr,
-          isNot(addrAfterReset),
-        );
+        expect(browserPage.workspace.endpoint?.addr, isNot(addrAfterReset));
       },
     );
 
@@ -731,7 +733,9 @@ void main() {
         await tester.pump();
         expect(watchSource.handles.first.stopCount, 1);
 
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
         await tester.pump();
         expect(watchSource.handles, hasLength(2));
         final second = watchSource.handles[1];
@@ -883,16 +887,22 @@ void main() {
           relayHostKey: relayHostKey,
         );
 
-        await tester.pumpWidget(build(roomWatch: watchA, relayHostKey: 'key-1'));
+        await tester.pumpWidget(
+          build(roomWatch: watchA, relayHostKey: 'key-1'),
+        );
         await settleAppShell(tester);
         expect(watchA.relayHostKeys, ['key-1']);
 
-        await tester.pumpWidget(build(roomWatch: watchA, relayHostKey: 'key-2'));
+        await tester.pumpWidget(
+          build(roomWatch: watchA, relayHostKey: 'key-2'),
+        );
         await tester.pump();
         expect(watchA.handles[0].stopCount, 1);
         expect(watchA.relayHostKeys, ['key-1', 'key-2']);
 
-        await tester.pumpWidget(build(roomWatch: watchB, relayHostKey: 'key-2'));
+        await tester.pumpWidget(
+          build(roomWatch: watchB, relayHostKey: 'key-2'),
+        );
         await tester.pump();
         expect(watchA.handles[1].stopCount, 1);
         expect(watchB.relayHostKeys, ['key-2']);

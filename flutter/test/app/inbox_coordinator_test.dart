@@ -196,7 +196,9 @@ void main() {
             ControllableAuxSession(state: activeTerminalState),
           ),
         );
-        await workspace.open(roomController.hostFor(room.nodes.first)).connect();
+        await workspace
+            .open(roomController.hostFor(room.nodes.first))
+            .connect();
         await pumpEventQueue();
       } else {
         workspace = TerminalWorkspaceController(
@@ -303,10 +305,9 @@ void main() {
         );
         c.markAllRead();
         expect(c.badgeCount, 1);
-        expect(
-          c.project(room).needsAttentionItems.map((i) => i.entry.tab),
-          ['tab-blk'],
-        );
+        expect(c.project(room).needsAttentionItems.map((i) => i.entry.tab), [
+          'tab-blk',
+        ]);
         expect(
           c.project(room).recentItems.map((i) => i.entry.tab),
           contains('tab-err'),
@@ -341,7 +342,10 @@ void main() {
           InboxItemStatus.read,
         );
         expect(
-          c.project(room).needsAttentionItems.any((i) => i.entry.tab == 'tab-blk'),
+          c
+              .project(room)
+              .needsAttentionItems
+              .any((i) => i.entry.tab == 'tab-blk'),
           isTrue,
         );
 
@@ -550,9 +554,7 @@ void main() {
         var clockNow = baseNow;
         final h = await createInboxHarness(
           room: _room(
-            agents: [
-              _agent(tab: 'tab-tapped', since: '2026-12-06T11:55:00Z'),
-            ],
+            agents: [_agent(tab: 'tab-tapped', since: '2026-12-06T11:55:00Z')],
           ),
           repository: delayedRepo,
           pushService: pushService,
@@ -715,8 +717,11 @@ void main() {
         pushService.queuedDeliveredAlerts = [
           _push(
             id: 'env-skew',
-            node: 'workstation-b', tab: 'tab-skew',
-            since: baseNow.subtract(const Duration(seconds: 1)).toIso8601String(),
+            node: 'workstation-b',
+            tab: 'tab-skew',
+            since: baseNow
+                .subtract(const Duration(seconds: 1))
+                .toIso8601String(),
             receivedAt: baseNow.add(const Duration(seconds: 5)),
           ),
         ];
@@ -734,7 +739,8 @@ void main() {
           [
             _push(
               id: 'env-q1',
-              node: 'workstation-b', tab: 'tab-q1',
+              node: 'workstation-b',
+              tab: 'tab-q1',
               state: 'done',
               since: '2026-12-06T11:55:00Z',
               receivedAt: DateTime.utc(2026, 12, 6, 11, 55, 2),
@@ -743,7 +749,8 @@ void main() {
           [
             _push(
               id: 'env-q2',
-              node: 'workstation-b', tab: 'tab-q2',
+              node: 'workstation-b',
+              tab: 'tab-q2',
               since: '2026-12-06T11:56:00Z',
               receivedAt: DateTime.utc(2026, 12, 6, 11, 56, 2),
             ),
@@ -809,14 +816,10 @@ void main() {
           InboxItemStatus.unread,
         );
         final afterProj = h.coordinator.project(h.roomController.room!);
-        expect(
-          afterProj.needsAttentionItems.map((i) => i.entry.tab),
-          ['tab-other'],
-        );
-        expect(
-          afterProj.recentItems.map((i) => i.entry.tab),
-          ['tab-done'],
-        );
+        expect(afterProj.needsAttentionItems.map((i) => i.entry.tab), [
+          'tab-other',
+        ]);
+        expect(afterProj.recentItems.map((i) => i.entry.tab), ['tab-done']);
         expect(afterProj.badgeCount, 1);
       },
     );
@@ -827,21 +830,21 @@ void main() {
         const s1 = '2026-12-06T11:50:00Z';
         const s2 = '2026-12-06T11:51:00Z';
         const s3 = '2026-12-06T11:52:00Z';
-        final id1 = computeAlertEnvelopeId(
+        final id1 = computePushId(
           roomId: 'room-1',
           nodeName: 'workstation-a',
           tab: 'tab-1',
           state: 'blocked',
           since: s1,
         );
-        final id2 = computeAlertEnvelopeId(
+        final id2 = computePushId(
           roomId: 'room-1',
           nodeName: 'workstation-a',
           tab: 'tab-2',
           state: 'error',
           since: s2,
         );
-        final id3 = computeAlertEnvelopeId(
+        final id3 = computePushId(
           roomId: 'room-1',
           nodeName: 'workstation-a',
           tab: 'tab-3',
@@ -853,7 +856,13 @@ void main() {
         final delayedRepo = _DelayedInboxRepository();
         final pushService = FakePushService(
           deliveredAlerts: [
-            _push(id: id1, tab: 'tab-1', state: 'blocked', kind: 'permission', since: s1),
+            _push(
+              id: id1,
+              tab: 'tab-1',
+              state: 'blocked',
+              kind: 'permission',
+              since: s1,
+            ),
             _push(id: id2, tab: 'tab-2', since: s2),
           ],
           dismissedAlerts: [
@@ -892,7 +901,11 @@ void main() {
         );
         await pumpEventQueue();
         delayedRepo.loadCompleter.complete([
-          _entry(tab: 'tab-3', blockedKind: AgentBlockedKind.permission, since: s3),
+          _entry(
+            tab: 'tab-3',
+            blockedKind: AgentBlockedKind.permission,
+            since: s3,
+          ),
         ]);
         await pumpEventQueue();
 

@@ -129,13 +129,13 @@ class RoomInfo {
   }
 }
 
-/// One coding-agent tab inside a node's decrypted `nodes[].blob` payload
-/// (`{"agents":[…]}`) - the client-side twin of `internal/proto/proto.go`'s
-/// `Agent`.
+/// One coding-agent tab inside a node's decrypted `nodes[].presence["agents"]`
+/// payload (`{"agents":[…]}`) - the client-side twin of
+/// `internal/proto/presence.go`'s `Agent`.
 ///
 /// It is never parsed straight from `info --json`: the relay carries the agent
-/// list sealed inside [RoomAgentsBlob], so instances are produced only by a
-/// `RoomAgentsDecoder`, after the blob has been verified and decrypted.
+/// list sealed inside [PresenceBlob], so instances are produced only by a
+/// `RoomAgentsDecoder`, after the presence blob has been verified and decrypted.
 class RoomAgent {
   const RoomAgent({
     required this.tab,
@@ -224,16 +224,12 @@ class RoomAgent {
       'cwd: $cwd, cwdLabel: $cwdLabel, since: $since, snippet: $snippet)';
 }
 
-/// The sealed agent snapshot envelope attached to a node (`nodes[].blob`).
+/// A sealed room presence envelope attached to a node (`nodes[].presence[key]`).
 ///
 /// The relay trims [keys] to the single entry addressed to the caller (or omits
-/// `blob` entirely when the caller is not a recipient).
-class RoomAgentsBlob {
-  const RoomAgentsBlob({
-    required this.ct,
-    required this.sig,
-    required this.keys,
-  });
+/// the entry when the caller is not a recipient).
+class PresenceBlob {
+  const PresenceBlob({required this.ct, required this.sig, required this.keys});
 
   /// Base64-encoded `nonce(24) || XSalsa20-Poly1305(payload, DEK)`.
   final String ct;
@@ -244,9 +240,9 @@ class RoomAgentsBlob {
   /// Recipient fingerprint -> base64-encoded `crypto_box_seal(DEK, recipientX25519)`.
   final Map<String, String> keys;
 
-  /// Parses `nodes[].blob`, or returns null if the object is absent or
+  /// Parses one `nodes[].presence[key]` entry, or returns null if absent or
   /// malformed.
-  static RoomAgentsBlob? fromJson(Object? json) {
+  static PresenceBlob? fromJson(Object? json) {
     if (json is! Map) {
       return null;
     }
@@ -265,11 +261,34 @@ class RoomAgentsBlob {
       }
       keys[key] = value;
     }
-    return RoomAgentsBlob(
+    return PresenceBlob(
       ct: ct,
       sig: sig,
       keys: Map<String, String>.unmodifiable(keys),
     );
+  }
+
+  /// Parses `nodes[].presence` (`Map<String, PresenceBlob>`), dropping any
+  /// malformed entries safely.
+  static Map<String, PresenceBlob> parseMap(Object? json) {
+    if (json is! Map) {
+      return const {};
+    }
+    final result = <String, PresenceBlob>{};
+    for (final entry in json.entries) {
+      final key = entry.key;
+      if (key is! String || key.isEmpty) {
+        continue;
+      }
+      final parsed = PresenceBlob.fromJson(entry.value);
+      if (parsed != null) {
+        result[key] = parsed;
+      }
+    }
+    if (result.isEmpty) {
+      return const {};
+    }
+    return Map<String, PresenceBlob>.unmodifiable(result);
   }
 }
 
@@ -328,7 +347,7 @@ class RoomNode {
     this.hostKey = '',
     this.shell = '',
     this.agents = const [],
-    this.agentsBlob,
+    this.presence = const {},
     this.hasVerifiedAgentsSnapshot = false,
   });
 
@@ -375,18 +394,24 @@ class RoomNode {
       hostKey == other.hostKey &&
       shell == other.shell;
 
-  /// Coding agents decoded from [agentsBlob] for rendering. Live-only:
+  /// Coding agents decoded from [agentsPresence] for rendering. Live-only:
   /// intentionally omitted from [toJson] so the local cold-start cache never
   /// carries a stale `blocked` badge.
   final List<RoomAgent> agents;
 
-  /// Raw sealed agent snapshot from `nodes[].blob`, awaiting verification and
-  /// decryption via `RoomInfoAgentsDecoding.withDecodedAgents`. Live-only: intentionally
+  /// Raw sealed presence snapshots from `nodes[].presence` (keyed by presence
+  /// topic, e.g. `"agents"`), awaiting verification and decryption via
+  /// `RoomInfoAgentsDecoding.withDecodedAgents`. Live-only: intentionally
   /// omitted from [toJson].
-  final RoomAgentsBlob? agentsBlob;
+  final Map<String, PresenceBlob> presence;
 
-  /// True only when [agents] came from a verified, decrypted live [agentsBlob]
-  /// (as opposed to an absent blob, cached room snapshot, or failed decryption).
+  /// Sealed `"agents"` presence snapshot (`nodes[].presence["agents"]`), or
+  /// null when absent.
+  PresenceBlob? get agentsPresence => presence['agents'];
+
+  /// True only when [agents] came from a verified, decrypted live
+  /// [agentsPresence] (as opposed to an absent blob, cached room snapshot, or
+  /// failed decryption).
   final bool hasVerifiedAgentsSnapshot;
 
   factory RoomNode.fromJson(Map<String, Object?> json) {
@@ -406,7 +431,7 @@ class RoomNode {
       nat: nat is String ? nat.trim() : '',
       hostKey: hostKey is String ? hostKey : '',
       shell: shell is String ? shell : '',
-      agentsBlob: RoomAgentsBlob.fromJson(json['blob']),
+      presence: PresenceBlob.parseMap(json['presence']),
     );
   }
 
@@ -422,14 +447,14 @@ class RoomNode {
     hostKey: hostKey,
     shell: shell,
     agents: List<RoomAgent>.unmodifiable(agents),
-    agentsBlob: agentsBlob,
+    presence: presence,
     hasVerifiedAgentsSnapshot: verified ?? hasVerifiedAgentsSnapshot,
   );
 
   /// The inverse of [RoomNode.fromJson], using the relay's own keys.
   ///
-  /// Intentionally excludes [agents] and [agentsBlob] (`blob`) so the local
-  /// cold-start cache never persists sealed or stale agent state.
+  /// Intentionally excludes [agents] and [presence] so the local cold-start
+  /// cache never persists sealed or stale agent state.
   Map<String, Object?> toJson() => {
     'name': name,
     'status': status.wireName,

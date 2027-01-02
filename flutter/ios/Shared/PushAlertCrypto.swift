@@ -1,11 +1,11 @@
 import CryptoKit
 import Foundation
 
-private let alertDomainPrefix = "tunn-alert-v1:"
-private let alertDismissDomainPrefix = "tunn-alert-dismiss-v1:"
+private let alertDomainPrefix = "tunn-push-v1:"
+private let alertDismissDomainPrefix = "tunn-push-dismiss-v1:"
 private let maxAlertIDBytes = 64
-private let alertDEKInfo = Data("tunn-alert-dek-v1".utf8)
-private let alertDEKP256Info = Data("tunn-alert-dek-p256-v1".utf8)
+private let alertDEKInfo = Data("tunn-push-dek-v1".utf8)
+private let alertDEKP256Info = Data("tunn-push-dek-p256-v1".utf8)
 private let wrappedDEKByteLength = 32 + 12 + 32 + 16 // 92 bytes: ephPub(32) || nonce(12) || dek(32) || tag(16)
 private let p256WrappedDEKByteLength = 65 + 12 + 32 + 16 // 125 bytes: ephPub(65) || nonce(12) || dek(32) || tag(16)
 
@@ -38,7 +38,7 @@ func hardwareP256AlertDecryptor(keyID: String) -> P256AlertDecryptor? {
 
 /// Unwraps a 125-byte P-256 ECDH wrapped DEK matching `T-123`'s wire format:
 /// `ephPubUncompressed(65, 0x04||X||Y) || nonce(12) || ct(32) || tag(16)` with
-/// `HKDF-SHA256(ikm: sharedSecret(32), salt: ephPub || recipPub, info: "tunn-alert-dek-p256-v1")`
+/// `HKDF-SHA256(ikm: sharedSecret(32), salt: ephPub || recipPub, info: "tunn-push-dek-p256-v1")`
 /// and ChaCha20-Poly1305.
 ///
 /// Validates both public keys on NIST P-256 before invoking `ecdh`, failing
@@ -245,7 +245,7 @@ func openAlert(
     return nil
   }
 
-  // 2. Verify host Ed25519 signature over "tunn-alert-v1:<room>:<id>:<ct>"
+  // 2. Verify host Ed25519 signature over "tunn-push-v1:<room>:<id>:<ct>"
   //    (note: `ct` is the base64 string, not raw bytes).
   guard let sigBytes = Data(base64Encoded: envelope.sig) else {
     return nil
@@ -317,7 +317,7 @@ func openAlert(
     return nil
   }
 
-  // 5. Open payload ciphertext with DEK and AAD "tunn-alert-v1:<room>:<id>".
+  // 5. Open payload ciphertext with DEK and AAD "tunn-push-v1:<room>:<id>".
   guard let ctBytes = Data(base64Encoded: envelope.ct),
         let ctBox = try? ChaChaPoly.SealedBox(combined: ctBytes)
   else {

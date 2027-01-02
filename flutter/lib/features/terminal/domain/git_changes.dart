@@ -1,7 +1,7 @@
-/// Git domain types and JSON decoders for the node `/v1/git/*` HTTP endpoints.
+/// Git domain types and JSON decoders for the node `/ext/app/v1/git/*` HTTP endpoints.
 /// Pure logic — no widgets, no session.
 
-/// What `GET /v1/git/status` says about the checked-out branch.
+/// What `GET /ext/app/v1/git/status` says about the checked-out branch.
 class GitBranch {
   const GitBranch({
     required this.name,
@@ -164,7 +164,7 @@ GitChangeGroup groupChanges(List<GitChange> list) {
   return GitChangeGroup(staged: staged, changes: changes, untracked: untracked);
 }
 
-/// Wire payload decoded from `GET /v1/git/status`.
+/// Wire payload decoded from `GET /ext/app/v1/git/status`.
 class NodeGitStatus {
   const NodeGitStatus({
     required this.isRepo,
@@ -200,7 +200,7 @@ class NodeGitStatus {
   }
 }
 
-/// Wire payload decoded from `GET /v1/git/diff`.
+/// Wire payload decoded from `GET /ext/app/v1/git/diff`.
 class NodeGitDiff {
   const NodeGitDiff({required this.diff, this.truncated = false});
 
@@ -219,7 +219,7 @@ class NodeGitDiff {
   }
 }
 
-/// One markdown document returned by `GET /v1/git/docs`.
+/// One markdown document returned by `GET /ext/app/v1/git/docs`.
 class NodeGitDoc {
   const NodeGitDoc({required this.path, required this.name, required this.dir});
 
@@ -241,7 +241,7 @@ class NodeGitDoc {
   }
 }
 
-/// Wire payload decoded from `GET /v1/git/docs`.
+/// Wire payload decoded from `GET /ext/app/v1/git/docs`.
 class NodeGitDocs {
   const NodeGitDocs({this.docs = const [], this.partial = false});
 
