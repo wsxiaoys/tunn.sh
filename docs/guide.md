@@ -76,10 +76,10 @@ passphrase prompts.
 
 Other machines join with an invite code (**[1] nodes → i**), a non-interactive
 OIDC token (`--oidc <jwt>`, for containers and automation), or the
-non-interactive `ssh tunn.sh node add` CLI. Existing managed daemons previously enrolled with a
-`~/.ssh/id_*` key automatically migrate their node identity in place to
-`~/.local/share/tunn.sh/host_ed25519` on update with zero downtime, preserving
-their node name and `known_hosts` host key.
+non-interactive `ssh tunn.sh node add` CLI. Every node uses
+`~/.local/share/tunn.sh/host_ed25519` unconditionally (if an older setup was
+previously enrolled with a `~/.ssh/id_*` key, re-run `connect` to enroll
+`~/.local/share/tunn.sh/host_ed25519`).
 
 `connect` runs a bootstrap script from the relay. It downloads the tunn client,
 sets up the managed SSH config, and installs a user service where available.
@@ -437,27 +437,34 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
   code) or by running `ssh tunn.sh connect | sh` on an existing Device; press
   **e** on a node in **[1] nodes** to rename it or toggle **Restricted**:
   - **Restricted (default for `--code` invites, `--oidc` enrollment, and
-    `node add`):** accepts inbound connections
-    only and cannot reach other nodes in the room (zero lateral movement).
-    `connect` omits `IdentityFile` from both `Host tunn.sh` and `Host *.tunn` in
-    `~/.ssh/config.d/tunn.conf`, leaving your `~/.ssh/config` Device key (such
-    as Secretive Touch ID) in charge of both room admin and outbound SSH.
+    `node add`):** accepts inbound connections only and cannot reach other nodes
+    in the room (zero lateral movement). In `~/.ssh/config.d/tunn.conf`,
+    `Host tunn.sh` omits `IdentityFile` (keeping room admin gated by your
+    `~/.ssh/config` Device key, such as Secretive Touch ID), while `Host *.tunn`
+    always pins isolated `~/.local/share/tunn.sh/host_ed25519`
+    (`IdentitiesOnly yes`, `IdentityAgent none`) so outbound or background
+    `*.tunn` traffic never falls back to a Touch ID or hardware Device key and
+    instead fails cleanly with permission denied while `Restricted` is enabled.
   - **Full access (opt-in — uncheck `Restricted` during invite approval, pass
     `--restricted=false` to `invite approve` / `node add`, or toggle off later
     via `e` in the TUI / node settings in the app):** can reach peer nodes via
-    `<node>.tunn`; the daemon live-updates `~/.ssh/config.d/tunn.conf`
-    (included from `~/.ssh/config`) to pin `IdentityFile ~/.local/share/tunn.sh/host_ed25519`
-    (`IdentitiesOnly yes`, `IdentityAgent none`) so unattended node-to-node SSH
-    works out of the box.
+    `<node>.tunn` using the pinned `~/.local/share/tunn.sh/host_ed25519`
+    identity on `Host *.tunn` (`IdentitiesOnly yes`, `IdentityAgent none`) so
+    unattended node-to-node SSH works out of the box; on headless node-only
+    machines, the daemon also live-updates `Host tunn.sh` in
+    `~/.ssh/config.d/tunn.conf` to pin isolated `host_ed25519` (and removes
+    `IdentityFile` from `Host tunn.sh` again if **Restricted** is re-enabled).
   - **Remote-controlled Device + Node workstation (e.g. a MacBook with Secretive
-    Touch ID):** uncheck **Restricted** in the TUI or mobile app and the daemon
-    updates `~/.ssh/config.d/tunn.conf` live—`Host tunn.sh` stays free of
-    `IdentityFile` so room admin remains gated by Secretive Touch ID (use the
-    mobile app to manage the room while away), while `Host *.tunn` switches to
-    unattended `~/.local/share/tunn.sh/host_ed25519` (`IdentitiesOnly yes`,
-    `IdentityAgent none`) so remote sessions from a phone or local agents can
-    `ssh <peer>.tunn` without physical Touch ID. Re-enabling **Restricted**
-    strips those directives from `Host *.tunn` automatically.
+    Touch ID):** `Host tunn.sh` stays free of `IdentityFile` regardless of
+    **Restricted** so room admin remains gated by Secretive Touch ID (use the
+    mobile app to manage the room while away), while `Host *.tunn` always stays
+    pinned to unattended `~/.local/share/tunn.sh/host_ed25519`
+    (`IdentitiesOnly yes`, `IdentityAgent none`). Unchecking **Restricted** in
+    the TUI or mobile app grants that node key peer-node access so remote
+    sessions from a phone or local agents can `ssh <peer>.tunn` without physical
+    Touch ID; re-enabling **Restricted** revokes peer-node access at the server
+    so outbound `*.tunn` fails cleanly with permission denied without triggering
+    Touch ID prompts.
 
 Remote commands run as the OS user running the tunn daemon, regardless of the
 SSH username.
