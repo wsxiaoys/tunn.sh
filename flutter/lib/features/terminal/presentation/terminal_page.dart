@@ -1268,11 +1268,15 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   void _handleAgentWebToggle() {
-    if (_agentWebActive || _holdingChatSwitchCanvas) {
+    final active = widget.workspace.activeSession;
+    final holdingCanvas =
+        _holdingChatSwitchCanvas ||
+        (active != null &&
+            _resolveChatTarget(active).holdCanvasForUnpolledSwitch);
+    if (_agentWebActive || holdingCanvas) {
       _exitAgentWeb();
       return;
     }
-    final active = widget.workspace.activeSession;
     final targetTab = active == null ? null : _resolveChatTarget(active).tab;
     if (active == null || targetTab == null) {
       return;
@@ -1287,10 +1291,14 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   void _exitAgentWeb() {
-    if (!_agentWebActive && !_holdingChatSwitchCanvas) {
+    final active = widget.workspace.activeSession;
+    final holdingCanvas =
+        _holdingChatSwitchCanvas ||
+        (active != null &&
+            _resolveChatTarget(active).holdCanvasForUnpolledSwitch);
+    if (!_agentWebActive && !holdingCanvas) {
       return;
     }
-    final active = widget.workspace.activeSession;
     final activeTab = active?.activeTab;
     final slot = _mountedAgentWebSlot;
     final keepOffstage =
@@ -1300,6 +1308,7 @@ class _TerminalPageState extends State<TerminalPage>
         active.host.id == slot.nodeId &&
         activeTab.id == slot.tabId &&
         active.resolveChatUrl(tab: activeTab, dark: true) != null;
+    _cancelColdChatHoldTimers(resetTimeout: true);
     _cancelHarnessChatGraceTimer(resetTimeout: true);
     setState(() {
       _agentWebActive = false;
@@ -1656,9 +1665,6 @@ class _TerminalPageState extends State<TerminalPage>
                 final showAgentWeb = _agentWebActive && slotEmbedUrl != null;
                 final showChatSwitchCanvas =
                     !showAgentWeb && chatTarget.holdCanvasForUnpolledSwitch;
-                final isHarnessChatGrace =
-                    showChatSwitchCanvas &&
-                    chatTarget.harnessChatGraceTabId != null;
                 final showColdConnectingIndicator =
                     showChatSwitchCanvas &&
                     chatTarget.isColdInitialHold &&
@@ -1703,11 +1709,8 @@ class _TerminalPageState extends State<TerminalPage>
                   onToggleAutoResize: _handleAutoResizeToggle,
                   inputLineActive: inputLineActive,
                   onToggleKeyboardCompose: _handleKeyboardComposeToggle,
-                  agentWebActive: showAgentWeb || isHarnessChatGrace,
-                  onToggleAgentWeb:
-                      (showAgentWeb ||
-                          isHarnessChatGrace ||
-                          liveChatUrl != null)
+                  agentWebActive: coverTerminalPane,
+                  onToggleAgentWeb: (coverTerminalPane || liveChatUrl != null)
                       ? _handleAgentWebToggle
                       : null,
                   onLongPressAgentWeb: showAgentWeb ? _reloadAgentWeb : null,

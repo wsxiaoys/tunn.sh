@@ -1507,9 +1507,16 @@ void main() {
         // Before TermState arrives: TerminalPane stays covered and VT stays unfocused.
         expect(harness.controller.isConnected, isTrue);
         expect(harness.controller.hasLiveState, isFalse);
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
-        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsNothing);
+        expect(find.byKey(TerminalHeader.agentWebToggleKey), findsOneWidget);
+        expect(find.byTooltip('Terminal view'), findsOneWidget);
+        expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.fit_screen_rounded), findsNothing);
+        expect(find.byIcon(Icons.edit_note_rounded), findsNothing);
         expect(_StatefulMockWebSurfaceState.initCount, 0);
         final excludeFocus = tester.widget<ExcludeFocus>(
           find
@@ -1527,7 +1534,10 @@ void main() {
 
         // After 180ms grace, calm Connecting indicator appears on the same cover.
         await tester.pump(const Duration(milliseconds: 200));
-        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalPage.agentWebColdConnectingKey),
+          findsOneWidget,
+        );
         expect(find.text('Connecting to workstation-a…'), findsOneWidget);
         expect(vtView.focusNode?.hasFocus ?? false, isFalse);
 
@@ -1540,7 +1550,10 @@ void main() {
         await tester.pump();
 
         expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
-        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsNothing);
+        expect(
+          find.byKey(TerminalPage.agentWebColdConnectingKey),
+          findsNothing,
+        );
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(find.byIcon(Icons.forum_rounded), findsOneWidget);
         expect(find.byIcon(Icons.refresh_rounded), findsNothing);
@@ -1618,13 +1631,21 @@ void main() {
 
         // During connecting: covered on themed canvas, switching overlay suppressed, VT unfocused.
         expect(controller.status, TerminalConnectionStatus.connecting);
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
         expect(find.byType(TerminalSwitchingOverlay), findsNothing);
-        final vtView = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
         expect(vtView.focusNode?.hasFocus ?? false, isFalse);
 
         await tester.pump(const Duration(milliseconds: 200));
-        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalPage.agentWebColdConnectingKey),
+          findsOneWidget,
+        );
         expect(find.text('Connecting to claude…'), findsOneWidget);
 
         // SSH connects while TermState is still in flight; snapshot tab chat==false
@@ -1638,8 +1659,14 @@ void main() {
         expect(controller.isConnected, isTrue);
         expect(controller.hasLiveState, isFalse);
         expect(controller.isUsingSnapshotTabs, isTrue);
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
-        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(TerminalPage.agentWebColdConnectingKey),
+          findsOneWidget,
+        );
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
         expect(vtView.focusNode?.hasFocus ?? false, isFalse);
 
@@ -1653,7 +1680,10 @@ void main() {
 
         expect(controller.hasLiveState, isTrue);
         expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
-        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsNothing);
+        expect(
+          find.byKey(TerminalPage.agentWebColdConnectingKey),
+          findsNothing,
+        );
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsOneWidget);
         expect(
           _StatefulMockWebSurfaceState.observedRequests.last.url,
@@ -1696,8 +1726,13 @@ void main() {
           ),
         );
 
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
-        final vtView = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
         expect(vtView.focusNode?.hasFocus ?? false, isFalse);
 
         await tester.runAsync(() async {
@@ -1739,8 +1774,13 @@ void main() {
                 _StatefulMockWebSurface(request: request),
           ),
         );
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
-        final vtView2 = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        final vtView2 = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
         expect(vtView2.focusNode?.hasFocus ?? false, isFalse);
 
         await tester.runAsync(() async {
@@ -1785,7 +1825,11 @@ void main() {
         expect(noAuxHarness.controller.isCtrlDegraded, isTrue);
         expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
         expect(
-          tester.widget<VtTerminalView>(find.byType(VtTerminalView)).focusNode?.hasFocus ?? false,
+          tester
+                  .widget<VtTerminalView>(find.byType(VtTerminalView))
+                  .focusNode
+                  ?.hasFocus ??
+              false,
           isTrue,
         );
 
@@ -1807,8 +1851,13 @@ void main() {
           settleDuration: Duration.zero,
         );
 
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
-        final failVt = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        final failVt = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
         expect(failVt.focusNode?.hasFocus ?? false, isFalse);
 
         await tester.runAsync(() async {
@@ -1841,12 +1890,21 @@ void main() {
           state: const TermState(
             muxer: 'hc',
             chatPort: 7318,
-            tabs: [TerminalTab(id: 'pane-1', title: 'claude', chat: true, active: true)],
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
           ),
         );
         final harness = await pumpTerminalPage(
           tester,
-          repository: FakeTerminalRepository.callback((_, _, _) => connectGate.future),
+          repository: FakeTerminalRepository.callback(
+            (_, _, _) => connectGate.future,
+          ),
           themeController: themeController,
           viewportSize: const Size(390, 844),
           theme: AppTheme.build(
@@ -1859,9 +1917,17 @@ void main() {
         // Slow SSH connect (>2.5s): 2s TermState timeout must NOT fire while connecting.
         await tester.pump(const Duration(milliseconds: 2500));
         expect(harness.controller.status, TerminalConnectionStatus.connecting);
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
-        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsOneWidget);
-        final vtView = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(TerminalPage.agentWebColdConnectingKey),
+          findsOneWidget,
+        );
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
         expect(vtView.focusNode?.hasFocus ?? false, isFalse);
 
         // SSH connects; now the 2s cold-state safety timeout begins.
@@ -1870,18 +1936,27 @@ void main() {
         await tester.pump();
         expect(harness.controller.isConnected, isTrue);
         expect(harness.controller.hasLiveState, isFalse);
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
 
         // Still held just before 2s.
         await tester.pump(const Duration(milliseconds: 1900));
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
         expect(vtView.focusNode?.hasFocus ?? false, isFalse);
 
         // At 2s timeout: cover releases cleanly and focuses VT.
         await tester.pump(const Duration(milliseconds: 150));
         await tester.pump();
         expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
-        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsNothing);
+        expect(
+          find.byKey(TerminalPage.agentWebColdConnectingKey),
+          findsNothing,
+        );
         expect(vtView.focusNode?.hasFocus ?? false, isTrue);
       },
     );
@@ -1909,7 +1984,10 @@ void main() {
           ),
           settleDuration: Duration.zero,
         );
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
         final vt1 = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
         expect(vt1.focusNode?.hasFocus ?? false, isFalse);
 
@@ -1922,7 +2000,10 @@ void main() {
         // 2. Disconnect while covered releases cover & shows disconnect overlay without focusing VT.
         await tester.runAsync(() => themeController.setTerminalChatMode(true));
         await tester.pump();
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
 
         await tester.runAsync(harness1.controller.disconnect);
         await tester.pump();
@@ -1941,7 +2022,10 @@ void main() {
           ),
         );
         final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.mapped({'node-a': coldAuxA, 'node-b': warmPlainB}),
+          FakeTerminalRepository.mapped({
+            'node-a': coldAuxA,
+            'node-b': warmPlainB,
+          }),
         );
         addTearDown(workspace.dispose);
         final sessionB = workspace.open(buildHost('node-b', name: 'node-b'));
@@ -1961,14 +2045,21 @@ void main() {
           ),
           settleDuration: Duration.zero,
         );
-        expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalPage.agentWebSwitchCanvasKey),
+          findsOneWidget,
+        );
 
         workspace.activate(sessionB);
         await tester.pump();
         await tester.pump();
         expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
         expect(
-          tester.widget<VtTerminalView>(find.byType(VtTerminalView)).focusNode?.hasFocus ?? false,
+          tester
+                  .widget<VtTerminalView>(find.byType(VtTerminalView))
+                  .focusNode
+                  ?.hasFocus ??
+              false,
           isTrue,
         );
       },
@@ -1989,7 +2080,14 @@ void main() {
           state: const TermState(
             muxer: 'hc',
             chatPort: 7318,
-            tabs: [TerminalTab(id: 'pane-1', title: 'claude', chat: true, active: true)],
+            tabs: [
+              TerminalTab(
+                id: 'pane-1',
+                title: 'claude',
+                chat: true,
+                active: true,
+              ),
+            ],
           ),
         );
 
@@ -2008,10 +2106,17 @@ void main() {
         expect(harness.controller.isConnected, isTrue);
         expect(harness.controller.hasLiveState, isFalse);
         expect(find.byKey(TerminalPage.agentWebSwitchCanvasKey), findsNothing);
-        expect(find.byKey(TerminalPage.agentWebColdConnectingKey), findsNothing);
+        expect(
+          find.byKey(TerminalPage.agentWebColdConnectingKey),
+          findsNothing,
+        );
         expect(find.byKey(TerminalAgentWebOverlay.overlayKey), findsNothing);
         expect(
-          tester.widget<VtTerminalView>(find.byType(VtTerminalView)).focusNode?.hasFocus ?? false,
+          tester
+                  .widget<VtTerminalView>(find.byType(VtTerminalView))
+                  .focusNode
+                  ?.hasFocus ??
+              false,
           isTrue,
         );
       },
