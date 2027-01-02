@@ -191,6 +191,7 @@ func TestYamuxRegistrationProxySSEAndInternalBlock(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for yamux registration")
 	}
+	waitUntil(t, 2*time.Second, func() bool { return host.HasYamux("app") })
 
 	// Verify Host.Status() reports transport="yamux" and meta.
 	st := host.Status()
@@ -300,6 +301,10 @@ func TestHeldHTTPRegistrationAndHostCloseUnblocksImmediately(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for held HTTP registration")
 	}
+	waitUntil(t, 2*time.Second, func() bool {
+		_, ok := host.Status()["chat"]
+		return ok
+	})
 
 	st := host.Status()
 	entry, ok := st["chat"]
@@ -444,6 +449,7 @@ func TestShell204FallbackAnd101Framing(t *testing.T) {
 	defer cancel()
 	go func() { _ = client.ConnectOnce(ctx) }()
 	<-connected
+	waitUntil(t, 2*time.Second, func() bool { return host.HasYamux("app") })
 
 	// 1. 204 No Content decline.
 	stream, accepted, err := host.OpenShell(context.Background(), "app", ShellRequest{
@@ -575,6 +581,7 @@ func TestEventsAndUplinkClientHelpers(t *testing.T) {
 	defer cancel()
 	go func() { _ = client.ConnectOnce(ctx) }()
 	<-connected
+	waitUntil(t, 2*time.Second, func() bool { return host.HasYamux("app") })
 
 	host.BroadcastEvent(context.Background(), Event{
 		Type:      EventUplinkState,
@@ -699,7 +706,7 @@ func TestShellStreamLargeDataChunking(t *testing.T) {
 
 func TestExtProxyPreservesRawPathAndBlocksEncodedInternalPaths(t *testing.T) {
 	t.Parallel()
-	_, sock, httpClient, shutdown := startUnixTestHost(t, HostOptions{}, nil)
+	host, sock, httpClient, shutdown := startUnixTestHost(t, HostOptions{}, nil)
 	defer shutdown()
 
 	var reached atomic.Int32
@@ -723,6 +730,7 @@ func TestExtProxyPreservesRawPathAndBlocksEncodedInternalPaths(t *testing.T) {
 	defer cancel()
 	go func() { _ = client.ConnectOnce(ctx) }()
 	<-connected
+	waitUntil(t, 2*time.Second, func() bool { return host.HasYamux("app") })
 
 	// Encoded slash (%2F) in a normal route must reach the extension with RawPath intact.
 	resp, err := httpClient.Get("http://daemon/ext/app/v1/tabs/a%2Fb/screen")
