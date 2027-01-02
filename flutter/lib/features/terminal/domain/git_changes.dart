@@ -1,48 +1,7 @@
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
+/// Git domain types and JSON decoders for the node `/v1/git/*` HTTP endpoints.
+/// Pure logic — no widgets, no session.
 
-/// Git reads for the files panel: the command lines for one node `exec`, and
-/// what `git status --porcelain` prints as records. Pure logic — no widgets,
-/// no session.
-
-/// One `exec` that reads the repo root and the status together: `rev-parse`
-/// prints the root, a NUL, then `git status`. A NUL cannot appear in a path,
-/// so it is the one safe separator (stderr is not NUL-delimited).
-String statusCmd(String from, {bool isWindows = false}) {
-  if (isWindows) {
-    final winFrom = psQuote(toWindowsGitPath(from));
-    final gitBase =
-        '& git --no-pager --no-optional-locks --literal-pathspecs '
-        "-c 'core.fsmonitor=' -C $winFrom";
-    return r"$env:GIT_TERMINAL_PROMPT='0'; $env:GIT_PAGER='cat'; "
-        '\$r = ($gitBase rev-parse --show-toplevel); '
-        r'if ($? -and $LASTEXITCODE -eq 0 -and $r) { '
-        r'[Console]::Out.Write((($r -join "`n").TrimEnd("`r", "`n")) + [char]0); '
-        '[Console]::Out.Flush(); '
-        '$gitBase status --porcelain=v1 -z -b '
-        r'} else { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }';
-  }
-  final root = gitCmd(from, 'rev-parse --show-toplevel');
-  final status = gitCmd(from, 'status --porcelain=v1 -z -b');
-  return 'r=\$($root) && printf \'%s\\0\' "\$r" && $status';
-}
-
-/// The combined `exec`'s answer: the repo root, then the porcelain status.
-/// When [isWindows] is true, normalizes the Windows repo root (e.g.
-/// `C:/Users/Alice/repo`) to canonical SFTP form (`/C:/Users/Alice/repo`).
-({String repo, String status})? parseStatus(
-  String stdout, {
-  bool isWindows = false,
-}) {
-  final nul = stdout.indexOf('\u0000');
-  if (nul < 0) {
-    return null;
-  }
-  final rawRepo = stdout.substring(0, nul);
-  final repo = isWindows ? toSftpWindowsPath(rawRepo) : rawRepo;
-  return (repo: repo, status: stdout.substring(nul + 1));
-}
-
-/// What `git status -b` says about the checked-out branch.
+/// What `GET /v1/git/status` says about the checked-out branch.
 class GitBranch {
   const GitBranch({
     required this.name,
@@ -61,6 +20,30 @@ class GitBranch {
 
   /// A repository with no commit yet.
   final bool unborn;
+
+  static GitBranch? fromJson(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    final name = json['name'];
+    if (name is! String || name.isEmpty) {
+      return null;
+    }
+    final rawUpstream = json['upstream'];
+    final upstream = rawUpstream is String && rawUpstream.isNotEmpty
+        ? rawUpstream
+        : null;
+    final ahead = json['ahead'];
+    final behind = json['behind'];
+    return GitBranch(
+      name: name,
+      upstream: upstream,
+      ahead: ahead is int && ahead > 0 ? ahead : 0,
+      behind: behind is int && behind > 0 ? behind : 0,
+      detached: json['detached'] == true,
+      unborn: json['unborn'] == true,
+    );
+  }
 
   @override
   bool operator ==(Object other) =>
@@ -98,6 +81,21 @@ class GitChange {
   final String path;
   final String? from;
 
+  static GitChange? fromJson(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    final x = json['x'];
+    final y = json['y'];
+    final path = json['path'];
+    if (x is! String || y is! String || path is! String || path.isEmpty) {
+      return null;
+    }
+    final rawOrig = json['orig_path'];
+    final from = rawOrig is String && rawOrig.isNotEmpty ? rawOrig : null;
+    return GitChange(x: x, y: y, path: path, from: from);
+  }
+
   @override
   bool operator ==(Object other) =>
       other is GitChange &&
@@ -111,78 +109,6 @@ class GitChange {
 
   @override
   String toString() => 'GitChange(x: $x, y: $y, path: $path, from: $from)';
-}
-
-/// The `##` header `git status -b -z` prints first, parsed. `git status`
-/// prints paths relative to the repository root and the header alongside
-/// them, so one call answers both the branch and the list.
-GitBranch? parseBranch(String porcelainZ) {
-  String? header;
-  for (final rec in porcelainZ.split('\u0000')) {
-    if (rec.startsWith('## ')) {
-      header = rec;
-      break;
-    }
-  }
-  if (header == null) {
-    return null;
-  }
-  var name = header.substring(3);
-  var unborn = false;
-  const unbornPrefix = 'No commits yet on ';
-  if (name.startsWith(unbornPrefix)) {
-    name = name.substring(unbornPrefix.length);
-    unborn = true;
-  }
-  if (name == 'HEAD (no branch)') {
-    return GitBranch(name: 'HEAD', detached: true, unborn: unborn);
-  }
-  String? upstream;
-  var ahead = 0;
-  var behind = 0;
-  final dots = name.indexOf('...');
-  if (dots >= 0) {
-    final rest = name.substring(dots + 3);
-    name = name.substring(0, dots);
-    final bracket = rest.indexOf(' [');
-    upstream = bracket >= 0 ? rest.substring(0, bracket) : rest;
-    final tail = bracket >= 0 ? rest.substring(bracket) : '';
-    final a = RegExp(r'ahead (\d+)').firstMatch(tail);
-    final b = RegExp(r'behind (\d+)').firstMatch(tail);
-    ahead = a == null ? 0 : int.parse(a.group(1)!);
-    behind = b == null ? 0 : int.parse(b.group(1)!);
-  }
-  return GitBranch(
-    name: name,
-    upstream: upstream,
-    ahead: ahead,
-    behind: behind,
-    unborn: unborn,
-  );
-}
-
-/// A repository larger than this answers with its first slice.
-const int maxChanges = 2000;
-
-/// `git status --porcelain=v1 -z` as records; nothing is quoted, so names are
-/// verbatim. A rename or copy is `XY path` then the original path; every other
-/// record stands alone. The `##` branch header is skipped.
-List<GitChange> parseChanges(String porcelainZ) {
-  final out = <GitChange>[];
-  final parts = porcelainZ.split('\u0000');
-  for (var i = 0; i < parts.length && out.length < maxChanges; i++) {
-    final rec = parts[i];
-    if (rec.isEmpty || rec.startsWith('##')) {
-      continue;
-    }
-    final x = rec.isNotEmpty ? rec[0] : ' ';
-    final y = rec.length > 1 ? rec[1] : ' ';
-    final path = rec.length > 3 ? rec.substring(3) : '';
-    final isRename = x == 'R' || x == 'C';
-    final from = isRename && i + 1 < parts.length ? parts[++i] : null;
-    out.add(GitChange(x: x, y: y, path: path, from: from));
-  }
-  return out;
 }
 
 /// git's letter for a change, one per row.
@@ -235,31 +161,105 @@ GitChangeGroup groupChanges(List<GitChange> list) {
       changes.add(c);
     }
   }
-  return GitChangeGroup(
-    staged: staged,
-    changes: changes,
-    untracked: untracked,
-  );
+  return GitChangeGroup(staged: staged, changes: changes, untracked: untracked);
 }
 
-/// One change's read-only diff command, rooted at the repository root. The
-/// index is diffed against `HEAD` when [staged], else the work tree against
-/// the index.
-String diffCmd(
-  String repo,
-  GitChange change, {
-  required bool staged,
-  bool isWindows = false,
-}) {
-  if (isWindows) {
-    final quotedPath = psQuote(change.path);
-    final args = staged
-        ? "diff --cached --no-color '--' $quotedPath"
-        : "diff --no-color '--' $quotedPath";
-    return gitCmd(repo, args, isWindows: true);
+/// Wire payload decoded from `GET /v1/git/status`.
+class NodeGitStatus {
+  const NodeGitStatus({
+    required this.isRepo,
+    required this.gitAvailable,
+    this.repo = '',
+    this.branch,
+    this.changes = const [],
+  });
+
+  final bool isRepo;
+  final bool gitAvailable;
+  final String repo;
+  final GitBranch? branch;
+  final List<GitChange> changes;
+
+  static NodeGitStatus? fromJson(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    final rawRepo = json['repo'];
+    final rawChanges = json['changes'];
+    return NodeGitStatus(
+      isRepo: json['is_repo'] == true,
+      gitAvailable: json['git_available'] != false,
+      repo: rawRepo is String ? rawRepo : '',
+      branch: GitBranch.fromJson(json['branch']),
+      changes: rawChanges is List
+          ? List<GitChange>.unmodifiable(
+              rawChanges.map(GitChange.fromJson).nonNulls,
+            )
+          : const [],
+    );
   }
-  final args = staged
-      ? 'diff --cached --no-color -- ${shellQuote(change.path)}'
-      : 'diff --no-color -- ${shellQuote(change.path)}';
-  return gitCmd(repo, args);
+}
+
+/// Wire payload decoded from `GET /v1/git/diff`.
+class NodeGitDiff {
+  const NodeGitDiff({required this.diff, this.truncated = false});
+
+  final String diff;
+  final bool truncated;
+
+  static NodeGitDiff? fromJson(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    final diff = json['diff'];
+    if (diff is! String) {
+      return null;
+    }
+    return NodeGitDiff(diff: diff, truncated: json['truncated'] == true);
+  }
+}
+
+/// One markdown document returned by `GET /v1/git/docs`.
+class NodeGitDoc {
+  const NodeGitDoc({required this.path, required this.name, required this.dir});
+
+  final String path;
+  final String name;
+  final String dir;
+
+  static NodeGitDoc? fromJson(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    final path = json['path'];
+    final name = json['name'];
+    final dir = json['dir'];
+    if (path is! String || path.isEmpty || name is! String || name.isEmpty) {
+      return null;
+    }
+    return NodeGitDoc(path: path, name: name, dir: dir is String ? dir : '');
+  }
+}
+
+/// Wire payload decoded from `GET /v1/git/docs`.
+class NodeGitDocs {
+  const NodeGitDocs({this.docs = const [], this.partial = false});
+
+  final List<NodeGitDoc> docs;
+  final bool partial;
+
+  static NodeGitDocs? fromJson(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    final rawDocs = json['docs'];
+    return NodeGitDocs(
+      docs: rawDocs is List
+          ? List<NodeGitDoc>.unmodifiable(
+              rawDocs.map(NodeGitDoc.fromJson).nonNulls,
+            )
+          : const [],
+      partial: json['partial'] == true,
+    );
+  }
 }

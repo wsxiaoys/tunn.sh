@@ -150,30 +150,6 @@ func c_tunn_ssh_connect(
   _ cDartAPI: UnsafeMutableRawPointer?
 ) -> UnsafeMutablePointer<CChar>?
 
-@_silgen_name("tunn_ssh_ctrl_close")
-func c_tunn_ssh_ctrl_close(_ cCtrlID: UInt64)
-
-@_silgen_name("tunn_ssh_ctrl_open")
-func c_tunn_ssh_ctrl_open(
-  _ cID: UInt64,
-  _ cPortID: Int64,
-  _ cDartAPI: UnsafeMutableRawPointer?
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_ssh_ctrl_write")
-func c_tunn_ssh_ctrl_write(
-  _ cCtrlID: UInt64,
-  _ cData: UnsafePointer<UInt8>?,
-  _ cLen: Int32
-) -> Int32
-
-@_silgen_name("tunn_ssh_exec")
-func c_tunn_ssh_exec(
-  _ cID: UInt64,
-  _ cCmd: UnsafePointer<CChar>?,
-  _ cTimeoutMs: Int32
-) -> UnsafeMutablePointer<CChar>?
-
 @_silgen_name("tunn_ssh_probe")
 func c_tunn_ssh_probe(_ cID: UInt64)
 

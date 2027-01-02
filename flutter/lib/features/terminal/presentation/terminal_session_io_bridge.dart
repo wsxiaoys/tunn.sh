@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/attach_reset_preamble_detector.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
@@ -13,6 +14,31 @@ import 'package:vt/vt.dart';
 /// Default wide column count used when terminal auto-resize is disabled so
 /// remote multiplexers / TUIs are not squished to a narrow phone width.
 const int defaultLockedTerminalColumns = 120;
+
+/// Normalizes a working directory string emitted by `ghostty_dart`
+/// (`VtTerminal.onPwdChanged`) from OSC 7 (`file://host/encoded-path`),
+/// OSC 9 `CurrentDir`, or OSC 1337 `CurrentDir` into a canonical remote path
+/// (`/...` or `/C:/...`), or returns `null` when empty, relative, or invalid.
+String? parseTerminalPwd(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    return null;
+  }
+  String candidate = trimmed;
+  if (trimmed.toLowerCase().startsWith('file://')) {
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.scheme.toLowerCase() != 'file') {
+      return null;
+    }
+    try {
+      candidate = Uri.decodeComponent(uri.path);
+    } on ArgumentError {
+      return null;
+    }
+  }
+  final normalized = normalizeFolderPath(candidate);
+  return normalized.isEmpty ? null : normalized;
+}
 
 /// Bridges a [VtTerminal] and [TerminalKeyboardController] with an active
 /// [SshTerminalSession]: keyboard/text input, enter-sequence normalization,
@@ -31,6 +57,7 @@ class TerminalSessionIoBridge {
     required this._onStreamError,
     this._onFilteredStdout,
     this._onTerminalChanged,
+    this._onPwdChanged,
     this._enterSequence = TerminalEnterSequence.cr,
     this._autoResize = true,
     this.resizeHold,
@@ -53,6 +80,7 @@ class TerminalSessionIoBridge {
   final void Function(Object error, [StackTrace? stackTrace]) _onStreamError;
   final VoidCallback? _onFilteredStdout;
   final VoidCallback? _onTerminalChanged;
+  final void Function(String? path)? _onPwdChanged;
 
   final _outputFilter = TerminalStringSequenceFilter();
   final _attachPreambleDetector = AttachResetPreambleDetector();
@@ -202,7 +230,28 @@ class TerminalSessionIoBridge {
   void configureTerminal() {
     if (!terminal.isDisposed) {
       terminal.onWritePty = _handlePtyWrite;
+      terminal.onPwdChanged = _handlePwdChanged;
+      terminal.onReset = _handleTerminalReset;
     }
+  }
+
+  void _handlePwdChanged(String rawPwd) {
+    final onPwdChanged = _onPwdChanged;
+    if (onPwdChanged == null) {
+      return;
+    }
+    if (rawPwd.trim().isEmpty) {
+      onPwdChanged(null);
+      return;
+    }
+    final parsed = parseTerminalPwd(rawPwd);
+    if (parsed != null) {
+      onPwdChanged(parsed);
+    }
+  }
+
+  void _handleTerminalReset() {
+    _onPwdChanged?.call(null);
   }
 
   /// Handles a viewport resize from [VtTerminalView.onResize] (or a direct
@@ -403,9 +452,7 @@ class TerminalSessionIoBridge {
     _pendingRows = terminal.rows;
     _resizeTimer?.cancel();
     if (kDebugMode) {
-      debugPrint(
-        '[term $hostName] -> server ${_pendingColumns}x$_pendingRows',
-      );
+      debugPrint('[term $hostName] -> server ${_pendingColumns}x$_pendingRows');
     }
     _sendResize(
       session,
@@ -437,17 +484,9 @@ class TerminalSessionIoBridge {
       return;
     }
     if (kDebugMode) {
-      debugPrint(
-        '[term $hostName] -> server ${columns}x$_pendingRows',
-      );
+      debugPrint('[term $hostName] -> server ${columns}x$_pendingRows');
     }
-    _sendResize(
-      session,
-      columns,
-      _pendingRows,
-      _pixelWidth,
-      _pixelHeight,
-    );
+    _sendResize(session, columns, _pendingRows, _pixelWidth, _pixelHeight);
   }
 
   void _sendResize(
@@ -727,7 +766,9 @@ class TerminalSessionIoBridge {
       }
       return;
     }
-    echo.recordNonEchoInput(isEnter: data.contains('\r') || data.contains('\n'));
+    echo.recordNonEchoInput(
+      isEnter: data.contains('\r') || data.contains('\n'),
+    );
   }
 
   static bool _isPrintableAsciiBytes(Uint8List bytes) {
@@ -800,6 +841,8 @@ class TerminalSessionIoBridge {
     cancelPendingResize();
     if (!terminal.isDisposed) {
       terminal.onWritePty = null;
+      terminal.onPwdChanged = null;
+      terminal.onReset = null;
     }
   }
 }

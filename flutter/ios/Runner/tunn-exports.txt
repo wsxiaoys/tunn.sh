@@ -64,10 +64,6 @@ _tunn_socks_stop
 _tunn_socks_update_nodes
 _tunn_ssh_close
 _tunn_ssh_connect
-_tunn_ssh_ctrl_close
-_tunn_ssh_ctrl_open
-_tunn_ssh_ctrl_write
-_tunn_ssh_exec
 _tunn_ssh_probe
 _tunn_ssh_pty_request
 _tunn_ssh_resize

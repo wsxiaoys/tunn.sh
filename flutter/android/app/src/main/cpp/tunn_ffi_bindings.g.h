@@ -82,10 +82,6 @@ typedef void (*tunn_socks_stop_fn)(const char *cAddr);
 typedef char *(*tunn_socks_update_nodes_fn)(const char *cAddr, const char *cNodesJSON);
 typedef void (*tunn_ssh_close_fn)(uint64_t cID);
 typedef char *(*tunn_ssh_connect_fn)(const char *cReqJSON, int64_t cPortID, void *cDartAPI);
-typedef void (*tunn_ssh_ctrl_close_fn)(uint64_t cCtrlID);
-typedef char *(*tunn_ssh_ctrl_open_fn)(uint64_t cID, int64_t cPortID, void *cDartAPI);
-typedef int32_t (*tunn_ssh_ctrl_write_fn)(uint64_t cCtrlID, const uint8_t *cData, int32_t cLen);
-typedef char *(*tunn_ssh_exec_fn)(uint64_t cID, const char *cCmd, int32_t cTimeoutMs);
 typedef void (*tunn_ssh_probe_fn)(uint64_t cID);
 typedef char *(*tunn_ssh_pty_request_fn)(
     uint64_t cID,
@@ -156,10 +152,6 @@ typedef struct {
     tunn_socks_update_nodes_fn tunn_socks_update_nodes;
     tunn_ssh_close_fn tunn_ssh_close;
     tunn_ssh_connect_fn tunn_ssh_connect;
-    tunn_ssh_ctrl_close_fn tunn_ssh_ctrl_close;
-    tunn_ssh_ctrl_open_fn tunn_ssh_ctrl_open;
-    tunn_ssh_ctrl_write_fn tunn_ssh_ctrl_write;
-    tunn_ssh_exec_fn tunn_ssh_exec;
     tunn_ssh_probe_fn tunn_ssh_probe;
     tunn_ssh_pty_request_fn tunn_ssh_pty_request;
     tunn_ssh_resize_fn tunn_ssh_resize;
@@ -217,10 +209,6 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
     out->tunn_socks_update_nodes = (tunn_socks_update_nodes_fn)dlsym(handle, "tunn_socks_update_nodes");
     out->tunn_ssh_close = (tunn_ssh_close_fn)dlsym(handle, "tunn_ssh_close");
     out->tunn_ssh_connect = (tunn_ssh_connect_fn)dlsym(handle, "tunn_ssh_connect");
-    out->tunn_ssh_ctrl_close = (tunn_ssh_ctrl_close_fn)dlsym(handle, "tunn_ssh_ctrl_close");
-    out->tunn_ssh_ctrl_open = (tunn_ssh_ctrl_open_fn)dlsym(handle, "tunn_ssh_ctrl_open");
-    out->tunn_ssh_ctrl_write = (tunn_ssh_ctrl_write_fn)dlsym(handle, "tunn_ssh_ctrl_write");
-    out->tunn_ssh_exec = (tunn_ssh_exec_fn)dlsym(handle, "tunn_ssh_exec");
     out->tunn_ssh_probe = (tunn_ssh_probe_fn)dlsym(handle, "tunn_ssh_probe");
     out->tunn_ssh_pty_request = (tunn_ssh_pty_request_fn)dlsym(handle, "tunn_ssh_pty_request");
     out->tunn_ssh_resize = (tunn_ssh_resize_fn)dlsym(handle, "tunn_ssh_resize");
@@ -273,10 +261,6 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
         out->tunn_socks_update_nodes != NULL &&
         out->tunn_ssh_close != NULL &&
         out->tunn_ssh_connect != NULL &&
-        out->tunn_ssh_ctrl_close != NULL &&
-        out->tunn_ssh_ctrl_open != NULL &&
-        out->tunn_ssh_ctrl_write != NULL &&
-        out->tunn_ssh_exec != NULL &&
         out->tunn_ssh_probe != NULL &&
         out->tunn_ssh_pty_request != NULL &&
         out->tunn_ssh_resize != NULL &&

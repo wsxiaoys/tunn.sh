@@ -66,41 +66,6 @@ class TerminalDoc {
   final String dir;
 }
 
-/// One scan's answer: the documents it found, and whether a limit cut it short.
-typedef DocsScan = ({List<TerminalDoc> docs, bool partial});
-
-/// The limits a scan keeps, as the web client does: a count, a depth and a
-/// clock, so a big tree answers with its first slice, marked partial.
-const int _docsLimit = 500; // documents a scan returns
-const int _docsEntriesLimit = 5000; // folders and documents a walk counts
-const int _docsPerFolderLimit = 1000; // documents taken from one folder
-const int _docsDepth = 6;
-const Duration _docsBudget = Duration(seconds: 8);
-
-/// Not worth descending into: dependencies, build output, OS folders.
-const Set<String> _docsSkip = {
-  'node_modules',
-  'vendor',
-  'dist',
-  'build',
-  'out',
-  'target',
-  'coverage',
-  '__pycache__',
-  'venv',
-  'Library',
-  'Applications',
-  'Pictures',
-  'Movies',
-  'Music',
-};
-
-/// macOS TCC-protected folders: reading them is attributed to the node process
-/// and raises a Desktop/Documents/Downloads privacy prompt that macOS re-raises
-/// after every node rebuild. Skipped only on a `darwin` node — a Linux node
-/// never prompts, so its walk is left unchanged.
-const Set<String> _tccFolderSkip = {'Desktop', 'Documents', 'Downloads'};
-
 /// Session-level cache and prefetch coordinator for the in-terminal files
 /// panel, owned by `TerminalSessionController`.
 ///
@@ -108,20 +73,33 @@ const Set<String> _tccFolderSkip = {'Desktop', 'Documents', 'Downloads'};
 /// terminal connection, so opening the panel never pays an SFTP handshake, plus
 /// TTL caches for folder listings, git status, and the docs scan. The terminal
 /// calls [prefetch] as its folder moves and [reset] on disconnect / reconnect /
-/// dispose. It answers a repository with git and anything else with a bounded
-/// walk.
+/// dispose. Git status, diffs, and markdown doc scans are served by the node
+/// daemon's `/v1/git/*` HTTP endpoints.
 class TerminalFilesCache {
   TerminalFilesCache({
-    required this._openSftp,
-    required this._exec,
+    required Future<SftpSession> Function() openSftp,
+    required Future<NodeGitStatus?> Function(String cwd) fetchGitStatus,
+    required Future<NodeGitDiff?> Function(
+      String repo,
+      String path, {
+      bool staged,
+    })
+    fetchGitDiff,
+    required Future<NodeGitDocs?> Function(String cwd) fetchGitDocs,
     this.browseTtl = const Duration(seconds: 10),
     this.gitTtl = const Duration(seconds: 10),
     this.docsTtl = const Duration(seconds: 60),
     this.nodePlatform = '',
-  });
+  }) : _openSftp = openSftp,
+       _fetchGitStatusRemote = fetchGitStatus,
+       _fetchGitDiffRemote = fetchGitDiff,
+       _fetchGitDocsRemote = fetchGitDocs;
 
   final Future<SftpSession> Function() _openSftp;
-  final Future<ExecOutput> Function(String command) _exec;
+  final Future<NodeGitStatus?> Function(String cwd) _fetchGitStatusRemote;
+  final Future<NodeGitDiff?> Function(String repo, String path, {bool staged})
+  _fetchGitDiffRemote;
+  final Future<NodeGitDocs?> Function(String cwd) _fetchGitDocsRemote;
 
   /// How long a prefetched folder listing stays worth showing.
   final Duration browseTtl;
@@ -134,10 +112,6 @@ class TerminalFilesCache {
 
   /// The node's platform in `os/arch` form (e.g. `darwin/arm64`).
   final String nodePlatform;
-
-  /// Whether the node performs the read on macOS, where the three TCC-protected
-  /// folders prompt. The wire form is `os/arch` (`darwin/arm64`): match the OS half.
-  bool get _skipTccFolders => nodePlatform.split('/').first == 'darwin';
 
   /// Whether the node runs Windows (`windows/amd64`, `windows/arm64`, etc.).
   bool get _isWindows => isWindowsPlatform(nodePlatform);
@@ -502,23 +476,35 @@ class TerminalFilesCache {
 
   Future<CachedGitStatus> _fetchGitStatus(String cwd, int generation) async {
     try {
-      final result = await _exec(statusCmd(cwd, isWindows: _isWindows));
-      final parsed = parseStatus(result.stdout, isWindows: _isWindows);
-      if (parsed == null || parsed.repo.isEmpty || result.exitCode != 0) {
+      final result = await _fetchGitStatusRemote(cwd);
+      if (result == null) {
+        return CachedGitStatus(
+          isRepo: false,
+          repo: '',
+          branch: null,
+          changes: const [],
+          message: 'Git is unavailable on this node',
+          fetchedAt: DateTime.now(),
+        );
+      }
+      if (!result.isRepo || result.repo.isEmpty) {
         return _cacheStatus(
           cwd,
           generation: generation,
           isRepo: false,
-          message: _repoMessage(result),
+          message: result.gitAvailable
+              ? 'Not a git repository'
+              : 'Git is unavailable on this node',
         );
       }
+      final repo = _toSftpBoundaryPath(result.repo);
       return _cacheStatus(
         cwd,
         generation: generation,
         isRepo: true,
-        repo: parsed.repo,
-        branch: parseBranch(parsed.status),
-        changes: parseChanges(parsed.status),
+        repo: repo,
+        branch: result.branch,
+        changes: result.changes,
       );
     } on Object {
       return CachedGitStatus(
@@ -555,34 +541,31 @@ class TerminalFilesCache {
     return cached;
   }
 
-  String _repoMessage(ExecOutput result) {
-    final stderr = result.stderr.toLowerCase();
-    if (stderr.contains('not found') ||
-        stderr.contains('no such file') ||
-        stderr.contains('is not recognized')) {
-      return 'Git is unavailable on this node';
+  String _toSftpBoundaryPath(String rawPath) {
+    if (_isWindows || isWindowsDrivePath(rawPath)) {
+      return toSftpWindowsPath(rawPath);
     }
-    return 'Not a git repository';
+    return rawPath;
   }
 
-  /// Runs `git diff` for [relativePath] inside [repo]. When [staged] is true,
-  /// diffs the index against `HEAD`, else the work tree against the index.
+  /// Fetches `git diff` for [relativePath] inside [repo] via `GET /v1/git/diff`.
+  /// When [staged] is true, diffs the index against `HEAD`, else the work tree
+  /// against the index.
   Future<String> diff(
     String repo,
     String relativePath, {
     bool staged = false,
   }) async {
     final canonicalRepo = _canonicalKey(repo);
-    final change = GitChange(x: ' ', y: 'M', path: relativePath);
-    final result = await _exec(
-      diffCmd(
-        canonicalRepo.isNotEmpty ? canonicalRepo : repo,
-        change,
-        staged: staged,
-        isWindows: _isWindows,
-      ),
+    final result = await _fetchGitDiffRemote(
+      canonicalRepo.isNotEmpty ? canonicalRepo : repo,
+      relativePath,
+      staged: staged,
     );
-    return result.stdout.isEmpty ? '(no changes)' : result.stdout;
+    if (result == null || result.diff.isEmpty) {
+      return '(no changes)';
+    }
+    return result.diff;
   }
 
   /// The docs scan for [cwd]: the cached one when fresh (unless [force]), else a
@@ -613,15 +596,30 @@ class TerminalFilesCache {
     return future;
   }
 
-  /// A repository answers from git: one `ls-files` names every file git does
-  /// not ignore, so the panel lists the whole repository wherever its folder
-  /// sits inside it. Any other folder falls back to a bounded walk. Either
-  /// answer is marked partial when a limit cut it short.
+  /// Queries `GET /v1/git/docs?cwd=...` on the node daemon and converts any
+  /// Windows native paths to canonical SFTP `/C:/...` form at the boundary.
   Future<CachedDocs> _fetchDocs(String cwd, int generation) async {
-    final scan = await _gitDocs(cwd) ?? await _walkDocs(cwd, generation);
+    final result = await _fetchGitDocsRemote(cwd);
+    if (result == null) {
+      return CachedDocs(
+        docs: const [],
+        partial: false,
+        fetchedAt: DateTime.now(),
+      );
+    }
+    final docs = <TerminalDoc>[
+      for (final d in result.docs)
+        () {
+          final path = _toSftpBoundaryPath(d.path);
+          final dir = d.dir.isNotEmpty
+              ? _toSftpBoundaryPath(d.dir)
+              : dirName(path);
+          return TerminalDoc(path: path, name: d.name, dir: dir);
+        }(),
+    ];
     final cached = CachedDocs(
-      docs: scan.docs,
-      partial: scan.partial,
+      docs: docs,
+      partial: result.partial,
       fetchedAt: DateTime.now(),
     );
     if (_generation == generation) {
@@ -629,128 +627,6 @@ class TerminalFilesCache {
     }
     return cached;
   }
-
-  /// The repository answer, rooted at the repository's top level so a panel
-  /// opened in a subfolder still lists the whole repository. Null when the
-  /// folder is no repository (or the node has no git), so the walk runs.
-  ///
-  /// No pathspec is passed: [gitCmd] adds `--literal-pathspecs`, which makes a
-  /// `'*.md'` pathspec a literal name nothing matches — the document filter
-  /// belongs here, not in git.
-  Future<DocsScan?> _gitDocs(String cwd) async {
-    final status = await loadGitStatus(cwd);
-    final root = status.repo;
-    if (!status.isRepo || root.isEmpty) {
-      return null;
-    }
-    ExecOutput result;
-    try {
-      result = await _exec(
-        gitCmd(
-          root,
-          'ls-files -z -co --exclude-standard',
-          isWindows: _isWindows,
-        ),
-      );
-    } catch (_) {
-      return null;
-    }
-    if (result.exitCode != 0) {
-      return null;
-    }
-    final docs = <TerminalDoc>[];
-    var partial = false;
-    for (final rel in result.stdout.split('\u0000')) {
-      if (rel.isEmpty || !_isDocName(baseName(rel))) {
-        continue;
-      }
-      if (docs.length >= _docsLimit) {
-        partial = true;
-        break;
-      }
-      docs.add(_docAt(joinPath(root, rel)));
-    }
-    docs.sort(_compareDocs);
-    return (docs: docs, partial: partial);
-  }
-
-  /// Breadth first under the limits above, for a folder git does not answer
-  /// for. Only documents count toward the budget, so a folder of other files
-  /// cannot crowd them out.
-  Future<DocsScan> _walkDocs(String cwd, int generation) async {
-    await _acquireRawSftp();
-    final docs = <TerminalDoc>[];
-    final deadline = DateTime.now().add(_docsBudget);
-    var entries = 0;
-    var partial = false;
-    var level = <String>[cwd];
-    for (var depth = 0; depth <= _docsDepth && level.isNotEmpty; depth++) {
-      final next = <String>[];
-      for (final dir in level) {
-        if (_spent(entries, deadline)) {
-          partial = true;
-          break;
-        }
-        entries += 1;
-        List<SftpEntry> listed;
-        try {
-          listed = await _runWithSftp(
-            (sftp) => sftp.list(dir),
-            expectedGeneration: generation,
-          );
-        } catch (error) {
-          if (isRecoverableDeadSftpError(error) ||
-              _sftp == null ||
-              _generation != generation) {
-            rethrow;
-          }
-          continue;
-        }
-        var taken = 0;
-        for (final entry in listed) {
-          if (_spent(entries, deadline)) {
-            partial = true;
-            break;
-          }
-          if (entry.name.startsWith('.')) {
-            continue;
-          }
-          if (entry.isDirectory) {
-            if (!_docsSkip.contains(entry.name) &&
-                !(_skipTccFolders && _tccFolderSkip.contains(entry.name))) {
-              next.add(entry.path);
-            }
-            continue;
-          }
-          if (!_isDocName(entry.name)) {
-            continue;
-          }
-          if (taken >= _docsPerFolderLimit || docs.length >= _docsLimit) {
-            partial = true;
-            continue;
-          }
-          entries += 1;
-          taken += 1;
-          docs.add(_docAt(entry.path));
-        }
-      }
-      level = next;
-    }
-    if (level.isNotEmpty) {
-      partial = true;
-    }
-    docs.sort(_compareDocs);
-    return (docs: docs, partial: partial);
-  }
-
-  static bool _spent(int entries, DateTime deadline) =>
-      entries >= _docsEntriesLimit || DateTime.now().isAfter(deadline);
-
-  static TerminalDoc _docAt(String path) =>
-      TerminalDoc(path: path, name: baseName(path), dir: dirName(path));
-
-  static int _compareDocs(TerminalDoc a, TerminalDoc b) =>
-      a.path.toLowerCase().compareTo(b.path.toLowerCase());
 
   // ── Prefetch ───────────────────────────────────────────────────────────────
 
@@ -831,18 +707,6 @@ class TerminalFilesCache {
       return a.isDirectory ? -1 : 1;
     }
     return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-  }
-
-  /// Whether [name] is a document: Markdown, as the web client counts them.
-  static bool _isDocName(String name) {
-    final dot = name.lastIndexOf('.');
-    if (dot <= 0) {
-      return false;
-    }
-    return const {
-      'md',
-      'markdown',
-    }.contains(name.substring(dot + 1).toLowerCase());
   }
 }
 

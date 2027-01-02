@@ -7,11 +7,8 @@ import 'package:tunn_app/core/domain/byte_size_format.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 
 /// Formats a byte count for compact debug-log labels (`42 KB`, `1.0 MB`).
-String formatDebugLogSize(int bytes) => formatBinaryByteSize(
-  bytes,
-  kbIntegerThreshold: 10,
-  capAtMegabytes: true,
-);
+String formatDebugLogSize(int bytes) =>
+    formatBinaryByteSize(bytes, kbIntegerThreshold: 10, capAtMegabytes: true);
 
 /// One rotated debug log file captured by the embedded tunnel engine.
 @immutable
@@ -494,7 +491,7 @@ const List<String> _sampleRotatedLog1Lines = <String>[
   '12:04:11.158 INF race: direct-lan probe sent -> 192.168.1.33:51820',
   '12:04:11.161 INF race: direct-lan ack from 192.168.1.33:51820 rtt=0.8ms',
   '12:04:11.174 INF ssh: attached session target=build-01 via=direct-lan rtt=0.8ms',
-  '12:04:18.420 DBG mux: control channel tunn.ctrl:0 synced 3 tabs',
+  '12:04:18.420 DBG mux: daemon.sock control plane synced 3 tabs',
   '12:06:02.911 WRN keepalive: target=build-01 direct-lan missed 2 probes (wifi roam)',
   '12:06:03.112 INF relay: temporary fallback target=build-01 rtt=38ms',
   '12:06:03.418 INF peer-relay: probing helper=workstation-a (198.51.100.12:51820)',

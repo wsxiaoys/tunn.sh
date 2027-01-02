@@ -605,56 +605,6 @@
       }
     }
   ],
-  "ssh_exec": [
-    {
-      "name": "ok",
-      "description": "tunn_ssh_exec returned split stdout, stderr, and exit_code",
-      "expect_ok": true,
-      "wire": {
-        "stdout": "ok\n",
-        "stderr": "",
-        "exit_code": 0
-      }
-    },
-    {
-      "name": "timeout",
-      "description": "tunn_ssh_exec returned exit_code -1 on timeout",
-      "expect_ok": true,
-      "wire": {
-        "stdout": "partial",
-        "stderr": "",
-        "exit_code": -1
-      }
-    },
-    {
-      "name": "error_session_closed",
-      "description": "tunn_ssh_exec returned session_closed error envelope for unknown session",
-      "expect_ok": false,
-      "wire": {
-        "error": "ssh: session closed",
-        "code": "session_closed"
-      }
-    }
-  ],
-  "ssh_ctrl_open": [
-    {
-      "name": "ok",
-      "description": "tunn_ssh_ctrl_open returned numeric ctrl_id handle",
-      "expect_ok": true,
-      "wire": {
-        "ctrl_id": 3
-      }
-    },
-    {
-      "name": "error_session_closed",
-      "description": "tunn_ssh_ctrl_open rejected unknown session with session_closed code",
-      "expect_ok": false,
-      "wire": {
-        "error": "ssh: session closed",
-        "code": "session_closed"
-      }
-    }
-  ],
   "ssh_unix_http_request": {
     "socket": "daemon.sock",
     "method": "POST",

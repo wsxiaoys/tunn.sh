@@ -1,16 +1,21 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:ffi';
+import 'dart:isolate';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/terminal/data/tunn_ctrl_client.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/data/node_daemon_http_client.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
+import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
 
@@ -21,13 +26,55 @@ ControllableAuxSession _newAuxSession({
   state: initialState ?? const TermState(),
   route: route,
   newTabIdPrefix: 't',
-  defaultExecOutput: const ExecOutput(stdout: '', stderr: '', exitCode: 1),
 );
+
+NodeDaemonHttpClient _singleStateClient({
+  required String cwd,
+  TerminalEventSink? eventSink,
+}) {
+  final ports = <int, ReceivePort>{};
+  final backend = FakeTunnSshBackend(
+    onUnixHttp: (sessionId, req, dartPort, dartApi) {
+      final port = ports[dartPort]!;
+      scheduleMicrotask(() {
+        final path = req['path']! as String;
+        final body = path == '/v1/muxer/tabs'
+            ? {
+                'muxer': 'herdr',
+                'home': '/home/dev',
+                'tabs': [
+                  {'id': 't1', 'title': 'shell', 'cwd': cwd, 'active': true},
+                ],
+              }
+            : <String, Object?>{};
+        port.sendPort.send(
+          jsonEncode({
+            'status': 200,
+            'body_b64': base64Encode(utf8.encode(jsonEncode(body))),
+            'content_type': 'application/json',
+          }),
+        );
+      });
+      return '{"ok":true}';
+    },
+  );
+  return NodeDaemonHttpClient(
+    backend: backend,
+    sessionId: 1,
+    dartApi: nullptr,
+    eventSink: eventSink,
+    createReceivePort: () {
+      final port = ReceivePort();
+      ports[port.sendPort.nativePort] = port;
+      return port;
+    },
+  );
+}
 
 void main() {
   group('TerminalEventSink — no-op and exception safety', () {
     test(
-      'controller and TunnCtrlChannel work normally when eventSink is null',
+      'controller and NodeDaemonHttpClient work normally when eventSink is null',
       () async {
         final session = _newAuxSession(
           initialState: const TermState(
@@ -47,14 +94,10 @@ void main() {
         await controller.disconnect();
         expect(controller.status, TerminalConnectionStatus.disconnected);
 
-        final transport = FakeCtrlTransport();
-        final channel = TunnCtrlChannel(openTransport: () async => transport);
-        addTearDown(channel.close);
+        final client = _singleStateClient(cwd: '/ok');
+        addTearDown(client.close);
 
-        final future = channel.fetchState();
-        await pumpEventQueue();
-        transport.respond('{"cwd":"/ok","muxer":"herdr","tabs":[]}\n');
-        expect((await future)?.cwd, '/ok');
+        expect((await client.fetchState())?.cwd, '/ok');
       },
     );
 
@@ -88,17 +131,13 @@ void main() {
         await controller.disconnect();
         expect(controller.status, TerminalConnectionStatus.disconnected);
 
-        final transport = FakeCtrlTransport();
-        final channel = TunnCtrlChannel(
-          openTransport: () async => transport,
+        final client = _singleStateClient(
+          cwd: '/still-works',
           eventSink: throwingSink,
         );
-        addTearDown(channel.close);
+        addTearDown(client.close);
 
-        final future = channel.fetchState();
-        await pumpEventQueue();
-        transport.respond('{"cwd":"/still-works"}\n');
-        expect((await future)?.cwd, '/still-works');
+        expect((await client.fetchState())?.cwd, '/still-works');
       },
     );
   });
@@ -374,147 +413,173 @@ void main() {
     );
   });
 
-  group('TerminalEventSink — TunnCtrlChannel schema', () {
-    test(
-      'emits ctrl_open, ctrl_req, ctrl_degraded, ctrl_error, and ctrl_recovered',
-      () async {
-        final events = <TerminalEvent>[];
-        var now = DateTime.utc(2026);
-        var failCount = 2;
-        late FakeCtrlTransport liveTransport;
-
-        final channel = TunnCtrlChannel(
-          openTransport: () async {
-            if (failCount > 0) {
-              failCount -= 1;
-              throw StateError('forwardLocal refused');
-            }
-            liveTransport = FakeCtrlTransport();
-            return liveTransport;
-          },
-          clock: () => now,
-          eventSink: events.add,
-        );
-        addTearDown(channel.close);
-
-        // 1st failed open -> ctrl_open(ok:false), ctrl_degraded(backoff_ms:1000), ctrl_error
-        expect(await channel.fetchState(), isNull);
-
-        final firstOpen = events.firstWhere((e) => e.kind == 'ctrl_open');
-        expect(firstOpen.toJson()['fields'], {
-          'ok': false,
-          'error': 'Bad state: forwardLocal refused',
-        });
-
-        final firstDegraded = events.firstWhere(
-          (e) => e.kind == 'ctrl_degraded',
-        );
-        expect(firstDegraded.toJson()['fields'], {
-          'reason': 'Bad state: forwardLocal refused',
-          'backoff_ms': 1000,
-        });
-
-        final firstErr = events.firstWhere((e) => e.kind == 'ctrl_error');
-        expect(firstErr.toJson()['fields'], {
-          'op': 'state',
-          'error': 'channel unavailable',
-        });
-        // Must not emit ctrl_req when no live client was reached.
-        expect(events.where((e) => e.kind == 'ctrl_req'), isEmpty);
-
-        // Backed-off call -> emits ctrl_error('backed off'), no ctrl_req.
-        events.clear();
-        expect(await channel.fetchState(), isNull);
-        expect(events.map((e) => e.kind), ['ctrl_error']);
-        expect(events.single.toJson()['fields'], {
-          'op': 'state',
-          'error': 'backed off',
-        });
-
-        // Advance past 1s backoff -> 2nd failed open (backoff_ms: 2000).
-        now = now.add(const Duration(seconds: 1));
-        events.clear();
-        expect(await channel.fetchState(), isNull);
-        final secondDegraded = events.firstWhere(
-          (e) => e.kind == 'ctrl_degraded',
-        );
-        expect(secondDegraded.fields['backoff_ms'], 2000);
-
-        // Advance past 2s backoff -> open succeeds and recovers after 2 attempts.
-        now = now.add(const Duration(seconds: 2));
-        events.clear();
-        final stateFuture = channel.fetchState();
-        await pumpEventQueue();
-        liveTransport.respond(
-          '{"cwd":"/recovered","muxer":"herdr","tabs":[]}\n',
-        );
-        expect((await stateFuture)?.cwd, '/recovered');
-
-        final openOk = events.firstWhere((e) => e.kind == 'ctrl_open');
-        expect(openOk.toJson()['fields'], {'ok': true, 'error': null});
-
-        final recovered = events.firstWhere((e) => e.kind == 'ctrl_recovered');
-        expect(recovered.toJson()['fields'], {'attempts': 2});
-
-        final stateReq = events.firstWhere((e) => e.kind == 'ctrl_req');
-        expect(
-          stateReq.fields.keys,
-          unorderedEquals(['op', 'ok', 'ms', 'error']),
-        );
-        expect(stateReq.fields['op'], 'state');
-        expect(stateReq.fields['ok'], isTrue);
-        expect(stateReq.fields['ms'], isA<int>());
-        expect(stateReq.fields['ms']! as int, greaterThanOrEqualTo(0));
-        expect(stateReq.fields['error'], isNull);
-
-        // tab, focus, blur ops emit ctrl_req with the expected wire op names.
-        events.clear();
-        final tabFuture = channel.tabAction(TerminalTabAction.newTab);
-        await pumpEventQueue();
-        liveTransport.respond('{"error":"no muxer"}\n');
-        expect(await tabFuture, isNull);
-        final tabReq = events.single;
-        expect(tabReq.kind, 'ctrl_req');
-        expect(tabReq.fields['op'], 'tab');
-        expect(tabReq.fields['ok'], isFalse);
-        expect(tabReq.fields['error'], 'no muxer');
-
-        events.clear();
-        final focusFuture = channel.focus();
-        await pumpEventQueue();
-        liveTransport.respond('{}\n');
-        await focusFuture;
-        expect(events.single.kind, 'ctrl_req');
-        expect(events.single.fields['op'], 'focus');
-        expect(events.single.fields['ok'], isTrue);
-
-        events.clear();
-        final blurFuture = channel.blur();
-        await pumpEventQueue();
-        liveTransport.respond('{}\n');
-        await blurFuture;
-        expect(events.single.kind, 'ctrl_req');
-        expect(events.single.fields['op'], 'blur');
-        expect(events.single.fields['ok'], isTrue);
-      },
-    );
-
-    test('clean first open emits ctrl_open but never ctrl_recovered', () async {
+  group('TerminalEventSink — NodeDaemonHttpClient schema', () {
+    test('emits ctrl_req, ctrl_degraded, ctrl_error, and ctrl_recovered', () async {
       final events = <TerminalEvent>[];
-      final transport = FakeCtrlTransport();
-      final channel = TunnCtrlChannel(
-        openTransport: () async => transport,
-        eventSink: events.add,
+      final ports = <int, ReceivePort>{};
+      var failCount = 2;
+
+      final backend = FakeTunnSshBackend(
+        onUnixHttp: (sessionId, req, dartPort, dartApi) {
+          final port = ports[dartPort]!;
+          final path = req['path']! as String;
+          scheduleMicrotask(() {
+            if (path == '/v1/muxer/tabs' && req['method'] == 'GET') {
+              if (failCount > 0) {
+                failCount -= 1;
+                port.sendPort.send(
+                  '{"error":"ssh: channel open failed","code":"transport_closed"}',
+                );
+                return;
+              }
+              port.sendPort.send(
+                jsonEncode({
+                  'status': 200,
+                  'body_b64': base64Encode(
+                    utf8.encode(
+                      jsonEncode({
+                        'muxer': 'herdr',
+                        'home': '/home/dev',
+                        'tabs': [
+                          {
+                            'id': 't1',
+                            'title': 'shell',
+                            'cwd': '/home/dev/recovered',
+                            'active': true,
+                          },
+                        ],
+                      }),
+                    ),
+                  ),
+                  'content_type': 'application/json',
+                }),
+              );
+            } else if (path == '/v1/status') {
+              port.sendPort.send(
+                jsonEncode({
+                  'status': 200,
+                  'body_b64': base64Encode(utf8.encode('{}')),
+                  'content_type': 'application/json',
+                }),
+              );
+            } else if (path == '/v1/muxer/tabs' && req['method'] == 'POST') {
+              port.sendPort.send(
+                jsonEncode({
+                  'status': 404,
+                  'body_b64': base64Encode(
+                    utf8.encode(jsonEncode({'error': 'no muxer'})),
+                  ),
+                  'content_type': 'application/json',
+                }),
+              );
+            }
+          });
+          return '{"ok":true}';
+        },
+        onPtyRequest: (sessionId, req, dartPort, dartApi) {
+          final port = ports[dartPort]!;
+          scheduleMicrotask(() => port.sendPort.send('{"ok":true}'));
+          return '{"ok":true}';
+        },
       );
-      addTearDown(channel.close);
 
-      final future = channel.fetchState();
-      await pumpEventQueue();
-      transport.respond('{"cwd":"/clean"}\n');
-      expect((await future)?.cwd, '/clean');
+      final client = NodeDaemonHttpClient(
+        backend: backend,
+        sessionId: 1,
+        dartApi: nullptr,
+        eventSink: events.add,
+        createReceivePort: () {
+          final port = ReceivePort();
+          ports[port.sendPort.nativePort] = port;
+          return port;
+        },
+      );
+      addTearDown(client.close);
 
-      expect(events.where((e) => e.kind == 'ctrl_open'), hasLength(1));
+      // 1st failed fetch -> ctrl_error + ctrl_degraded, no ctrl_req.
+      expect(await client.fetchState(), isNull);
+      expect(events.where((e) => e.kind == 'ctrl_degraded'), hasLength(1));
+      expect(events.where((e) => e.kind == 'ctrl_error'), hasLength(1));
+      expect(events.where((e) => e.kind == 'ctrl_req'), isEmpty);
+
+      // 2nd failed fetch -> increments failure attempts.
+      events.clear();
+      expect(await client.fetchState(), isNull);
+      expect(events.where((e) => e.kind == 'ctrl_degraded'), hasLength(1));
+
+      // 3rd fetch succeeds -> emits ctrl_recovered(attempts: 2) + ctrl_req(op: state, ok: true).
+      events.clear();
+      final state = await client.fetchState();
+      expect(state?.cwd, '/home/dev/recovered');
+      final recovered = events.firstWhere((e) => e.kind == 'ctrl_recovered');
+      expect(recovered.toJson()['fields'], {'attempts': 2});
+      final stateReq = events.firstWhere((e) => e.kind == 'ctrl_req');
+      expect(
+        stateReq.fields.keys,
+        unorderedEquals(['op', 'ok', 'ms', 'error']),
+      );
+      expect(stateReq.fields['op'], 'state');
+      expect(stateReq.fields['ok'], isTrue);
+      expect(stateReq.fields['error'], isNull);
+
+      // tab, focus, blur ops emit ctrl_req with the expected op names.
+      events.clear();
+      expect(await client.tabAction(TerminalTabAction.newTab), isNull);
+      final tabReq = events.single;
+      expect(tabReq.kind, 'ctrl_req');
+      expect(tabReq.fields['op'], 'tab');
+      expect(tabReq.fields['ok'], isFalse);
+      expect(tabReq.fields['error'], 'no muxer');
+
+      events.clear();
+      await client.focus();
+      expect(events.single.kind, 'ctrl_req');
+      expect(events.single.fields['op'], 'focus');
+      expect(events.single.fields['ok'], isTrue);
+
+      events.clear();
+      await client.blur();
+      expect(events.single.kind, 'ctrl_req');
+      expect(events.single.fields['op'], 'blur');
+      expect(events.single.fields['ok'], isTrue);
+    });
+
+    test('clean first fetch never emits ctrl_recovered', () async {
+      final events = <TerminalEvent>[];
+      final ports = <int, ReceivePort>{};
+      final backend = FakeTunnSshBackend(
+        onUnixHttp: (sessionId, req, dartPort, dartApi) {
+          final port = ports[dartPort]!;
+          scheduleMicrotask(() {
+            port.sendPort.send(
+              jsonEncode({
+                'status': 200,
+                'body_b64': base64Encode(
+                  utf8.encode(jsonEncode({'muxer': '', 'tabs': <Object?>[]})),
+                ),
+                'content_type': 'application/json',
+              }),
+            );
+          });
+          return '{"ok":true}';
+        },
+      );
+      final client = NodeDaemonHttpClient(
+        backend: backend,
+        sessionId: 1,
+        dartApi: nullptr,
+        eventSink: events.add,
+        createReceivePort: () {
+          final port = ReceivePort();
+          ports[port.sendPort.nativePort] = port;
+          return port;
+        },
+      );
+      addTearDown(client.close);
+
+      expect(await client.fetchState(), isNotNull);
       expect(events.where((e) => e.kind == 'ctrl_recovered'), isEmpty);
+      expect(events.where((e) => e.kind == 'ctrl_req'), hasLength(1));
     });
   });
 }

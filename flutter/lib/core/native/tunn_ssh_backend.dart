@@ -5,9 +5,10 @@ import 'package:ffi/ffi.dart';
 import 'package:tunn_app/core/native/tunn_dylib_loader.dart';
 import 'package:tunn_app/core/native/tunn_ffi_bindings.g.dart';
 
-/// The inner-SSH, PTY, exec, `tunn.ctrl:0`, probe, and SFTP calls exposed by
-/// the embedded Go `libtunn` engine (`tunn_ssh_*`). Abstracted behind an
-/// interface so host `flutter test` can inject fakes without a compiled dylib.
+/// The inner-SSH, PTY, Unix-socket HTTP, per-PTY request, probe, and SFTP calls
+/// exposed by the embedded Go `libtunn` engine (`tunn_ssh_*`). Abstracted
+/// behind an interface so host `flutter test` can inject fakes without a
+/// compiled dylib.
 abstract interface class TunnSshBackend {
   /// Starts a non-blocking inner-SSH (`mode: "terminal" | "sftp"`) or dial-only
   /// (`mode: "probe"`) session. Returns `{"id": N}` immediately on valid input
@@ -37,49 +38,52 @@ abstract interface class TunnSshBackend {
   /// session when [sessionId] is `0`. Strictly non-blocking.
   void probe(int sessionId);
 
-  /// Unregisters session [sessionId], cancels in-flight connect/transfers/ctrl/
-  /// SFTP handles, and tears down asynchronously. Idempotent and non-blocking.
+  /// Unregisters and asynchronously closes session [sessionId]. Strictly
+  /// non-blocking and idempotent.
   void close(int sessionId);
 
-  /// Executes [command] on live SSH session [sessionId] with [timeoutMs].
-  /// BLOCKING — callers must offload real FFI calls via `TunnFfiWorkerPool`.
-  String exec(int sessionId, String command, int timeoutMs);
-
-  /// Opens a `direct-tcpip` channel to `tunn.ctrl:0` on [sessionId] streaming
-  /// raw bytes (`Uint8List`) and `{"event":"closed"}` to [dartPort].
-  /// BLOCKING — callers must offload real FFI calls via `TunnFfiWorkerPool`.
-  String ctrlOpen({
+  /// Executes a non-blocking HTTP request over the live SSH session's
+  /// `direct-streamlocal@openssh.com` Keep-Alive pool (defaulting to
+  /// `daemon.sock`). Returns `{"ok":true}` immediately on launch or
+  /// `{"error":"...","code":"..."}` on synchronous validation failure, and
+  /// posts exactly one completion JSON envelope to [dartPort] via
+  /// `Dart_PostCObject`.
+  String unixHttp({
     required int sessionId,
+    required String requestJson,
     required int dartPort,
     required Pointer<Void> dartApi,
   });
 
-  /// Writes outbound bytes to `tunn.ctrl:0` channel [ctrlId] without blocking.
-  /// Returns `0` on success or `-1` on error (unknown/closed channel or write
-  /// queue failure).
-  int ctrlWrite(int ctrlId, Uint8List data);
+  /// Dispatches a non-blocking RFC 4254 SSH session channel request
+  /// (`select@tunn.sh`, `focus@tunn.sh`, `blur@tunn.sh`, `release-size@tunn.sh`)
+  /// on live terminal PTY session [sessionId]. Returns `{"ok":true}`
+  /// immediately on launch or `{"error":"...","code":"..."}` on synchronous
+  /// validation failure, and posts one completion JSON envelope to [dartPort]
+  /// via `Dart_PostCObject`.
+  String ptyRequest({
+    required int sessionId,
+    required String requestJson,
+    required int dartPort,
+    required Pointer<Void> dartApi,
+  });
 
-  /// Closes `tunn.ctrl:0` channel [ctrlId] without blocking. Idempotent.
-  void ctrlClose(int ctrlId);
-
-  /// Opens an independent `*sftp.Client` handle on live SSH session [sessionId].
-  /// Returns `{"sftp_id": K}` or `{"error":"...","code":"..."}`.
-  /// BLOCKING — callers must offload real FFI calls via `TunnFfiWorkerPool`.
+  /// Opens a fresh independent SFTP subsystem handle on live SSH session
+  /// [sessionId]. Blocking during subsystem open; callers should invoke off the
+  /// UI thread. Returns `{"sftp_id": K}` or `{"error":"...","code":"..."}`.
   String sftpOpen(int sessionId);
 
-  /// Closes SFTP handle [sftpId] and cancels its in-flight transfers without
-  /// affecting the parent SSH session or sibling SFTP handles. Non-blocking.
+  /// Unregisters and asynchronously closes SFTP handle [sftpId]. Strictly
+  /// non-blocking and idempotent.
   void sftpClose(int sftpId);
 
-  /// Runs one synchronous SFTP metadata or small-file op (`list`, `stat`,
-  /// `resolve`, `read`, `mkdir`, `rename`, `delete`) on [sftpId].
-  /// BLOCKING — callers must offload real FFI calls via `TunnFfiWorkerPool`.
+  /// Runs one metadata or small-file SFTP operation (`opJson`) on [sftpId].
+  /// Blocking; callers should invoke off the UI thread.
   String sftpOp(int sftpId, String opJson);
 
-  /// Starts a non-blocking disk-streaming SFTP transfer (`download_to_file` or
-  /// `upload_from_file`) pushing `progress` / `done` / `error` JSON events to
-  /// [progressPort]. Returns `{"transfer_id": M}` immediately or an error
-  /// envelope on validation failure.
+  /// Launches a streaming SFTP file download or upload on [sftpId], posting
+  /// JSON `progress`, `done`, and `error` events to [progressPort]. Non-blocking;
+  /// returns `{"transfer_id": T}` or `{"error":"...","code":"..."}`.
   String sftpTransfer({
     required int sftpId,
     required String requestJson,
@@ -87,14 +91,14 @@ abstract interface class TunnSshBackend {
     required Pointer<Void> dartApi,
   });
 
-  /// Cancels an in-flight SFTP transfer [transferId]. Idempotent, non-blocking.
+  /// Cancels an active SFTP transfer [transferId]. Non-blocking and idempotent.
   void sftpCancel(int transferId);
 }
 
 const String _emptySshReplyError =
-    '{"error":"the tunn ssh engine returned nothing","code":"internal_error"}';
+    '{"error":"empty reply from tunn ssh engine","code":"internal_error"}';
 
-/// Concrete [TunnSshBackend] bound to `cmd/libtunn`'s `tunn_ssh_*` C exports.
+/// FFI bindings to the `tunn_ssh_*` inner-SSH exports in `libtunn`.
 class TunnSshLibrary implements TunnSshBackend {
   TunnSshLibrary._(
     this._connect,
@@ -102,10 +106,8 @@ class TunnSshLibrary implements TunnSshBackend {
     this._resize,
     this._probe,
     this._close,
-    this._exec,
-    this._ctrlOpen,
-    this._ctrlWrite,
-    this._ctrlClose,
+    this._unixHttp,
+    this._ptyRequest,
     this._sftpOpen,
     this._sftpClose,
     this._sftpOp,
@@ -119,21 +121,18 @@ class TunnSshLibrary implements TunnSshBackend {
   final TunnSshResizeDart _resize;
   final TunnSshProbeDart _probe;
   final TunnSshCloseDart _close;
-  final TunnSshExecDart _exec;
-  final TunnSshCtrlOpenDart _ctrlOpen;
-  final TunnSshCtrlWriteDart _ctrlWrite;
-  final TunnSshCtrlCloseDart _ctrlClose;
+  final TunnSshUnixHttpDart _unixHttp;
+  final TunnSshPtyRequestDart _ptyRequest;
   final TunnSshSftpOpenDart _sftpOpen;
   final TunnSshSftpCloseDart _sftpClose;
   final TunnSshSftpOpDart _sftpOp;
   final TunnSshSftpTransferDart _sftpTransfer;
   final TunnSshSftpCancelDart _sftpCancel;
-  final TunnFreeDart _free;
+  final TunnDialFreeDart _free;
 
-  /// Binds every `tunn_ssh_*` symbol from an already-opened [lib] using the
-  /// shared [free] (`tunn_dial_free`) function pointer. Returns null when any
-  /// required symbol is missing.
-  static TunnSshLibrary? tryBind(DynamicLibrary lib, TunnFreeDart free) {
+  /// Binds every `tunn_ssh_*` symbol from an already-opened [DynamicLibrary]
+  /// sharing [free], or returns null if any symbol is missing.
+  static TunnSshLibrary? tryBind(DynamicLibrary lib, TunnDialFreeDart free) {
     try {
       final bindings = TunnFfiBindings(lib);
       return TunnSshLibrary._(
@@ -142,10 +141,8 @@ class TunnSshLibrary implements TunnSshBackend {
         bindings.lookupTunnSshResize(),
         bindings.lookupTunnSshProbe(),
         bindings.lookupTunnSshClose(),
-        bindings.lookupTunnSshExec(),
-        bindings.lookupTunnSshCtrlOpen(),
-        bindings.lookupTunnSshCtrlWrite(),
-        bindings.lookupTunnSshCtrlClose(),
+        bindings.lookupTunnSshUnixHttp(),
+        bindings.lookupTunnSshPtyRequest(),
         bindings.lookupTunnSshSftpOpen(),
         bindings.lookupTunnSshSftpClose(),
         bindings.lookupTunnSshSftpOp(),
@@ -175,7 +172,8 @@ class TunnSshLibrary implements TunnSshBackend {
   }
 
   @override
-  int write(int sessionId, Uint8List data) => _writeBytes(_write, sessionId, data);
+  int write(int sessionId, Uint8List data) =>
+      _writeBytes(_write, sessionId, data);
 
   @override
   int resize(
@@ -193,11 +191,16 @@ class TunnSshLibrary implements TunnSshBackend {
   void close(int sessionId) => _close(sessionId);
 
   @override
-  String exec(int sessionId, String command, int timeoutMs) {
+  String unixHttp({
+    required int sessionId,
+    required String requestJson,
+    required int dartPort,
+    required Pointer<Void> dartApi,
+  }) {
     return using((Arena arena) {
-      final cmdC = command.toNativeUtf8(allocator: arena);
+      final reqC = requestJson.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
-        _exec(sessionId, cmdC, timeoutMs),
+        _unixHttp(sessionId, reqC, dartPort, dartApi),
         _free,
         emptyError: _emptySshReplyError,
       );
@@ -205,24 +208,21 @@ class TunnSshLibrary implements TunnSshBackend {
   }
 
   @override
-  String ctrlOpen({
+  String ptyRequest({
     required int sessionId,
+    required String requestJson,
     required int dartPort,
     required Pointer<Void> dartApi,
   }) {
-    return consumeNativeUtf8(
-      _ctrlOpen(sessionId, dartPort, dartApi),
-      _free,
-      emptyError: _emptySshReplyError,
-    );
+    return using((Arena arena) {
+      final reqC = requestJson.toNativeUtf8(allocator: arena);
+      return consumeNativeUtf8(
+        _ptyRequest(sessionId, reqC, dartPort, dartApi),
+        _free,
+        emptyError: _emptySshReplyError,
+      );
+    });
   }
-
-  @override
-  int ctrlWrite(int ctrlId, Uint8List data) =>
-      _writeBytes(_ctrlWrite, ctrlId, data);
-
-  @override
-  void ctrlClose(int ctrlId) => _ctrlClose(ctrlId);
 
   @override
   String sftpOpen(int sessionId) {

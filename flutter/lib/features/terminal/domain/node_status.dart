@@ -1,15 +1,12 @@
-import 'dart:convert';
-
 import 'package:tunn_app/core/paths/posix_paths.dart';
 
-export 'package:tunn_app/core/paths/posix_paths.dart'
-    show toSftpWindowsPath, toWindowsGitPath;
-
-/// One node resource sample: percentages `0..100`, or `-1` when the node could
-/// not read that metric (an older node, or a platform without it). The status
-/// bar shows only the values that are `>= 0`.
+/// Machine resource usage reported by the node over `GET /v1/status`
+/// (`stats`). Each field is an integer percentage `0..100`, or `-1` when the
+/// metric could not be sampled on the node's platform.
 class NodeStats {
   const NodeStats({required this.cpu, required this.mem, required this.disk});
+
+  static const NodeStats empty = NodeStats(cpu: -1, mem: -1, disk: -1);
 
   final int cpu;
   final int mem;
@@ -40,36 +37,6 @@ class NodeStats {
 
   @override
   String toString() => 'NodeStats(cpu: $cpu, mem: $mem, disk: $disk)';
-}
-
-/// The captured result of one non-interactive remote command: the two output
-/// streams as UTF-8 text plus the exit code (`-1` when the channel closed
-/// without reporting one, e.g. after a timeout).
-class ExecOutput {
-  const ExecOutput({
-    required this.stdout,
-    required this.stderr,
-    required this.exitCode,
-  });
-
-  final String stdout;
-  final String stderr;
-  final int exitCode;
-
-  @override
-  bool operator ==(Object other) =>
-      other is ExecOutput &&
-      other.stdout == stdout &&
-      other.stderr == stderr &&
-      other.exitCode == exitCode;
-
-  @override
-  int get hashCode => Object.hash(stdout, stderr, exitCode);
-
-  @override
-  String toString() =>
-      'ExecOutput(exitCode: $exitCode, stdout: ${jsonEncode(stdout)}, '
-      'stderr: ${jsonEncode(stderr)})';
 }
 
 /// Whether [platform] (in `os/arch` form, e.g. `windows/amd64`,
@@ -111,21 +78,4 @@ String windowsShellQuotePath(String path) {
     return winPath;
   }
   return psQuote(winPath);
-}
-
-/// One read-only git invocation rooted at [root]. It never prompts, never
-/// pages, never touches the optional locks or fsmonitor, and treats pathspecs
-/// literally — the same command line the web client runs over `exec`.
-///
-/// When [isWindows] is true, emits a PowerShell 5.1 / 7 invocation targeting
-/// [toWindowsGitPath] quoted with [psQuote].
-String gitCmd(String root, String args, {bool isWindows = false}) {
-  if (isWindows) {
-    final winRoot = psQuote(toWindowsGitPath(root));
-    return r"$env:GIT_TERMINAL_PROMPT='0'; $env:GIT_PAGER='cat'; "
-        '& git --no-pager --no-optional-locks --literal-pathspecs '
-        "-c 'core.fsmonitor=' -C $winRoot $args";
-  }
-  return 'GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat git --no-pager --no-optional-locks '
-      '--literal-pathspecs -c core.fsmonitor= -C ${shellQuote(root)} $args';
 }

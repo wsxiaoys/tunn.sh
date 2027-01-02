@@ -6,7 +6,6 @@ import 'package:tunn_app/core/platform/external_url_opener.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
@@ -41,9 +40,7 @@ String bestEffortInitialTerminalPath(
     final normalized = normalizePosixPath(toSftpWindowsPath(trimmed));
     return normalized.isEmpty ? trimmed : normalized;
   }
-  if (trimmed == '~' ||
-      trimmed.startsWith('~/') ||
-      trimmed.startsWith(r'~\')) {
+  if (trimmed == '~' || trimmed.startsWith('~/') || trimmed.startsWith(r'~\')) {
     if (normalizedHome != null && normalizedHome.isNotEmpty) {
       final slashTilde =
           trimmed.startsWith(r'~\') || isWindowsDrivePath(normalizedHome)
@@ -162,10 +159,7 @@ Future<void> handleTerminalFilePathTap({
     String? initialDirectory,
   })
   onOpenFilesPanel,
-  required Future<void> Function(
-    TerminalSessionController session,
-    String path,
-  )
+  required Future<void> Function(TerminalSessionController session, String path)
   onOpenFileViewer,
   ResolvedTerminalFile? resolvedHint,
 }) async {

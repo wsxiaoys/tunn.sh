@@ -384,7 +384,6 @@ class RoomController extends ChangeNotifier {
     session.cancel();
   }
 
-
   void _endPairing(String? error) {
     _pairing = null;
     _pairingPhase = PairingPhase.idle;
@@ -413,7 +412,6 @@ class RoomController extends ChangeNotifier {
   /// refresh buttons stay quiet.
   Future<void> pullRefresh() => _refresh(trigger: RefreshTrigger.pull);
 
-
   /// Applies a live `info --json --watch` snapshot (room + nodes + agents)
   /// without writing the local cache. Clears any stale error line and moves
   /// the room to [RoomStatus.ready].
@@ -427,7 +425,7 @@ class RoomController extends ChangeNotifier {
   }
 
   /// Replaces the live per-node agent overrides sourced from open connected
-  /// terminal sessions (`tunn.ctrl:0`) and recomputes [room]. Notifies
+  /// terminal sessions (`daemon.sock`) and recomputes [room]. Notifies
   /// listeners only when the effective [room] structurally changes.
   void applyLiveNodeAgents(Map<String, List<RoomAgent>> liveAgentsByNode) {
     if (_disposed) return;
@@ -482,7 +480,9 @@ class RoomController extends ChangeNotifier {
     final prevRoomId = _rawRoom?.room;
     final nextRoomId = nextRaw?.room;
     if (nextRaw == null ||
-        (prevRoomId != null && nextRoomId != null && prevRoomId != nextRoomId)) {
+        (prevRoomId != null &&
+            nextRoomId != null &&
+            prevRoomId != nextRoomId)) {
       _clearLiveOverridesAndTombstones();
     } else if (isLiveSnapshot) {
       // A fresh live relay snapshot supersedes earlier live TermState overrides
