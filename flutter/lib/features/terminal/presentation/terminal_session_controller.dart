@@ -15,7 +15,6 @@ import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_connection_status.dart';
-import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_coordinator.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_polling_policy.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
@@ -81,16 +80,13 @@ class TerminalSessionController extends ChangeNotifier {
     localEcho = LocalEchoEngine(clock: clock, onChanged: notifyTerminalChanged);
     vtKeyboard = VtKeyboard(terminal);
     keyboard = TerminalKeyboardController(vtKeyboard);
-    _branchResolver = RemoteGitBranchResolver(
-      onBranchChanged: _notifyStatus,
-      nodePlatform: host.platform,
-    );
     _ctrl = TerminalCtrlCoordinator(
       pollingPolicy: pollingPolicy,
       switchRedrawGrace: switchRedrawGrace,
       switchResetGrace: switchResetGrace,
       switchSyncOutputGrace: switchSyncOutputGrace,
-      branchResolver: _branchResolver,
+      loadGitStatus: (cwd, {bool force = false}) =>
+          filesCache.loadGitStatus(cwd, force: force),
       nodePlatform: host.platform,
       isConnected: () => isConnected,
       getAux: () => _aux,
@@ -146,6 +142,7 @@ class TerminalSessionController extends ChangeNotifier {
           _transport.handleStreamError(error, stackTrace),
       onFilteredStdout: () => _transport.recordFirstStdoutIfNeeded(),
       onTerminalChanged: notifyTerminalChanged,
+      onPwdChanged: _ctrl.onShellPwdChanged,
       enterSequence: enterSequence,
       autoResize: autoResize,
       resizeHold: resizeHold,
@@ -210,7 +207,7 @@ class TerminalSessionController extends ChangeNotifier {
   final ResumeLatencyTracker? latencyTracker;
   final VoidCallback? onLastTabCloseRolledBack;
 
-  /// Polling cadence and delay policy for `tunn.ctrl:0` status polls, CPU
+  /// Polling cadence and delay policy for node control status polls, CPU
   /// warmup, periodic git branch refresh, and post-reply blocked confirmation.
   final TerminalCtrlPollingPolicy pollingPolicy;
 
@@ -265,10 +262,25 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   /// The session's files cache and prefetch coordinator. Created on first use
-  /// so it can bind the (overridable) [openSftp] and [exec] of this instance.
+  /// so it can bind the (overridable) [openSftp] and node HTTP git/docs helpers
+  /// of this instance.
   late final TerminalFilesCache filesCache = TerminalFilesCache(
     openSftp: openSftp,
-    exec: exec,
+    fetchGitStatus: (cwd) async {
+      final aux = _aux;
+      if (aux == null || !isConnected) return null;
+      return aux.fetchGitStatus(cwd);
+    },
+    fetchGitDiff: (repo, path, {bool staged = false}) async {
+      final aux = _aux;
+      if (aux == null || !isConnected) return null;
+      return aux.fetchGitDiff(repo, path, staged: staged);
+    },
+    fetchGitDocs: (cwd) async {
+      final aux = _aux;
+      if (aux == null || !isConnected) return null;
+      return aux.fetchGitDocs(cwd);
+    },
     nodePlatform: host.platform,
   );
 
@@ -295,7 +307,6 @@ class TerminalSessionController extends ChangeNotifier {
     _terminalRepaint.notifyListeners();
   }
 
-  late final RemoteGitBranchResolver _branchResolver;
   late final TerminalCtrlCoordinator _ctrl;
   late final TerminalSessionFocusTracker _focus;
   late final TerminalTunnelRouteTracker _routeTracker;
@@ -324,7 +335,7 @@ class TerminalSessionController extends ChangeNotifier {
   /// Whether the underlying SSH transport/shell is still open and usable.
   bool get isSessionAlive => _transport.isSessionAlive;
 
-  /// Whether the active connection exposes `tunn.ctrl:0` auxiliary controls.
+  /// Whether the active connection exposes node daemon auxiliary controls.
   bool get hasCtrl => _aux != null;
 
   /// Whether the embedded dial bridge reports the resume link detached and
@@ -368,16 +379,16 @@ class TerminalSessionController extends ChangeNotifier {
   /// empty for a plain shell / an unreachable node.
   String get muxer => _ctrl.muxer;
 
-  /// Whether at least one live `tunn.ctrl:0` [TermState] response has been
+  /// Whether at least one live control [TermState] response has been
   /// applied for the current connection.
   bool get hasLiveState => _ctrl.hasLiveState;
 
   /// Whether the controller is currently exposing fallback tabs derived from
   /// the room's already-decrypted [RoomNode.agents] snapshot because live
-  /// `tunn.ctrl:0` has not reported a multiplexer.
+  /// live node control has not reported a multiplexer.
   bool get isUsingSnapshotTabs => _ctrl.isUsingSnapshotTabs;
 
-  /// Whether the `tunn.ctrl:0` control channel is currently degraded or
+  /// Whether the node control plane is currently degraded or
   /// unavailable on the active connection.
   bool get isCtrlDegraded =>
       _ctrl.ctrlDegraded || (isConnected && _aux == null && muxer.isEmpty);
@@ -391,7 +402,7 @@ class TerminalSessionController extends ChangeNotifier {
   void clearTabActionFailure() => _ctrl.clearTabActionFailure();
 
   /// The tabs of the attached muxer session, in the muxer's order; falls back
-  /// to deduplicated [RoomNode.agents] entries when `tunn.ctrl:0` is
+  /// to deduplicated [RoomNode.agents] entries when live control is
   /// unavailable/degraded. Empty for a plain shell.
   List<TerminalTab> get tabs => _ctrl.tabs;
 
@@ -436,7 +447,7 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// Updates the room's already-decrypted [RoomNode.agents] snapshot for this
   /// node. Used as a fallback for the `[N]` tab button and tab sheet whenever
-  /// `tunn.ctrl:0` has not provided live muxer state.
+  /// live control has not provided muxer state.
   void updateSnapshotAgents(List<RoomAgent> agents) =>
       _ctrl.updateSnapshotAgents(agents);
 
@@ -475,7 +486,7 @@ class TerminalSessionController extends ChangeNotifier {
   /// expires or the terminal page closes).
   void clearExpectedBlockedTab() => _ctrl.clearExpectedBlockedTab();
 
-  /// Schedules accelerated `tunn.ctrl:0` state polls after the user submits a
+  /// Schedules accelerated node control state polls after the user submits a
   /// reply to a blocked prompt, confirming whether the agent left `blocked`
   /// without mutating tab status optimistically.
   void notifyBlockedReplySent() => _ctrl.notifyBlockedReplySent();
@@ -591,18 +602,6 @@ class TerminalSessionController extends ChangeNotifier {
       );
     }
     return aux.openSftp();
-  }
-
-  /// Runs one non-interactive command on the active terminal's connection.
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async {
-    final aux = _aux;
-    if (aux == null || !isConnected) {
-      throw const AppFailure('Not connected to a node.');
-    }
-    return aux.exec(command, timeout: timeout);
   }
 
   set enterSequence(TerminalEnterSequence sequence) {
@@ -797,7 +796,7 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   /// Signals that this terminal gained user/app focus and sends best-effort
-  /// `{"op":"focus"}` over `tunn.ctrl:0`. Passing [force] true re-sends
+  /// `focus@tunn.sh` over the PTY channel. Passing [force] true re-sends
   /// `focus` even when already focused (for example when the user explicitly
   /// taps the terminal after desktop took ownership).
   void notifyFocus({bool force = false}) {
@@ -812,7 +811,7 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   /// Signals that this terminal lost focus and sends best-effort
-  /// `{"op":"blur"}` over `tunn.ctrl:0` on a true -> false transition.
+  /// `blur@tunn.sh` over the PTY channel on a true -> false transition.
   void notifyBlur() {
     final wasFocused = _focus.isFocused;
     _focus.notifyBlur();
@@ -1063,7 +1062,6 @@ class TerminalSessionController extends ChangeNotifier {
     _io.dispose();
     _reconnect.dispose();
     _ctrl.dispose();
-    _branchResolver.dispose();
     _routeTracker.dispose();
     _transport.dispose();
     keyboard.dispose();

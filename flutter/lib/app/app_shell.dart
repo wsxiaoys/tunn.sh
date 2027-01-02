@@ -63,7 +63,7 @@ part 'app_shell_pages.dart';
 part 'app_shell_routes.dart';
 
 /// Builds the live per-node [RoomAgent] map from open connected terminal
-/// sessions backed by a live multiplexer control channel (`tunn.ctrl:0`).
+/// sessions backed by a live multiplexer control plane (`daemon.sock`).
 ///
 /// Every qualifying session produces an entry in the returned map—even when its
 /// agent list is empty (e.g. after closing the last tab)—so

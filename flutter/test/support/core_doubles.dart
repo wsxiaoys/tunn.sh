@@ -391,9 +391,8 @@ class FakeTunnSshBackend implements TunnSshBackend {
     this.connectReply = '{"id":1}',
     this.writeResult = 0,
     this.resizeResult = 0,
-    this.execReply = '{"stdout":"","stderr":"","exit_code":0}',
-    this.ctrlOpenReply = '{"ctrl_id":1}',
-    this.ctrlWriteResult = 0,
+    this.unixHttpReply = '{"ok":true}',
+    this.ptyRequestReply = '{"ok":true}',
     this.sftpOpenReply = '{"sftp_id":1}',
     this.sftpOpReply = '{"ok":true}',
     this.sftpTransferReply = '{"transfer_id":1}',
@@ -402,10 +401,8 @@ class FakeTunnSshBackend implements TunnSshBackend {
     this.onResize,
     this.onProbe,
     this.onClose,
-    this.onExec,
-    this.onCtrlOpen,
-    this.onCtrlWrite,
-    this.onCtrlClose,
+    this.onUnixHttp,
+    this.onPtyRequest,
     this.onSftpOpen,
     this.onSftpClose,
     this.onSftpOp,
@@ -416,9 +413,8 @@ class FakeTunnSshBackend implements TunnSshBackend {
   String connectReply;
   int writeResult;
   int resizeResult;
-  String execReply;
-  String ctrlOpenReply;
-  int ctrlWriteResult;
+  String unixHttpReply;
+  String ptyRequestReply;
   String sftpOpenReply;
   String sftpOpReply;
   String sftpTransferReply;
@@ -433,11 +429,20 @@ class FakeTunnSshBackend implements TunnSshBackend {
   int Function(int sessionId, int cols, int rows, int pxW, int pxH)? onResize;
   void Function(int sessionId)? onProbe;
   void Function(int sessionId)? onClose;
-  String Function(int sessionId, String command, int timeoutMs)? onExec;
-  String Function(int sessionId, int dartPort, Pointer<Void> dartApi)?
-  onCtrlOpen;
-  int Function(int ctrlId, Uint8List data)? onCtrlWrite;
-  void Function(int ctrlId)? onCtrlClose;
+  String Function(
+    int sessionId,
+    Map<String, Object?> request,
+    int dartPort,
+    Pointer<Void> dartApi,
+  )?
+  onUnixHttp;
+  String Function(
+    int sessionId,
+    Map<String, Object?> request,
+    int dartPort,
+    Pointer<Void> dartApi,
+  )?
+  onPtyRequest;
   String Function(int sessionId)? onSftpOpen;
   void Function(int sftpId)? onSftpClose;
   String Function(int sftpId, Map<String, Object?> op)? onSftpOp;
@@ -459,11 +464,24 @@ class FakeTunnSshBackend implements TunnSshBackend {
       [];
   final List<int> probes = [];
   final List<int> closes = [];
-  final List<({int sessionId, String command, int timeoutMs})> execCalls = [];
-  final List<({int sessionId, int dartPort, Pointer<Void> dartApi})> ctrlOpens =
-      [];
-  final List<({int ctrlId, Uint8List data})> ctrlWrites = [];
-  final List<int> ctrlCloses = [];
+  final List<
+    ({
+      int sessionId,
+      Map<String, Object?> request,
+      int dartPort,
+      Pointer<Void> dartApi,
+    })
+  >
+  unixHttpCalls = [];
+  final List<
+    ({
+      int sessionId,
+      Map<String, Object?> request,
+      int dartPort,
+      Pointer<Void> dartApi,
+    })
+  >
+  ptyRequestCalls = [];
   final List<int> sftpOpens = [];
   final List<int> sftpCloses = [];
   final List<({int sftpId, Map<String, Object?> op})> sftpOps = [];
@@ -533,42 +551,41 @@ class FakeTunnSshBackend implements TunnSshBackend {
   }
 
   @override
-  String exec(int sessionId, String command, int timeoutMs) {
-    execCalls.add((
-      sessionId: sessionId,
-      command: command,
-      timeoutMs: timeoutMs,
-    ));
-    final cb = onExec;
-    if (cb != null) return cb(sessionId, command, timeoutMs);
-    return execReply;
-  }
-
-  @override
-  String ctrlOpen({
+  String unixHttp({
     required int sessionId,
+    required String requestJson,
     required int dartPort,
     required Pointer<Void> dartApi,
   }) {
-    ctrlOpens.add((sessionId: sessionId, dartPort: dartPort, dartApi: dartApi));
-    final cb = onCtrlOpen;
-    if (cb != null) return cb(sessionId, dartPort, dartApi);
-    return ctrlOpenReply;
+    final req = (jsonDecode(requestJson) as Map).cast<String, Object?>();
+    unixHttpCalls.add((
+      sessionId: sessionId,
+      request: req,
+      dartPort: dartPort,
+      dartApi: dartApi,
+    ));
+    final cb = onUnixHttp;
+    if (cb != null) return cb(sessionId, req, dartPort, dartApi);
+    return unixHttpReply;
   }
 
   @override
-  int ctrlWrite(int ctrlId, Uint8List data) {
-    final copy = Uint8List.fromList(data);
-    ctrlWrites.add((ctrlId: ctrlId, data: copy));
-    final cb = onCtrlWrite;
-    if (cb != null) return cb(ctrlId, copy);
-    return ctrlWriteResult;
-  }
-
-  @override
-  void ctrlClose(int ctrlId) {
-    ctrlCloses.add(ctrlId);
-    onCtrlClose?.call(ctrlId);
+  String ptyRequest({
+    required int sessionId,
+    required String requestJson,
+    required int dartPort,
+    required Pointer<Void> dartApi,
+  }) {
+    final req = (jsonDecode(requestJson) as Map).cast<String, Object?>();
+    ptyRequestCalls.add((
+      sessionId: sessionId,
+      request: req,
+      dartPort: dartPort,
+      dartApi: dartApi,
+    ));
+    final cb = onPtyRequest;
+    if (cb != null) return cb(sessionId, req, dartPort, dartApi);
+    return ptyRequestReply;
   }
 
   @override

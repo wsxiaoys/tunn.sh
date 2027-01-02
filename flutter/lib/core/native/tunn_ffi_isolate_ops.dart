@@ -1,5 +1,3 @@
-import 'dart:ffi';
-
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
 import 'package:tunn_app/core/native/tunn_ssh_backend.dart';
@@ -65,54 +63,6 @@ Future<String> isolateSocksSetExit(String addr, String nodeName) {
     }
     return socks.setExit(addr, nodeName);
   });
-}
-
-/// Runs `tunn_ssh_exec` on the shared FFI worker isolate pool when backed by
-/// [TunnSshLibrary]; non-FFI test doubles execute directly.
-Future<String> sshExecOffUiThread(
-  TunnSshBackend backend, {
-  required int sessionId,
-  required String command,
-  required int timeoutMs,
-}) async {
-  if (backend is TunnSshLibrary) {
-    return TunnFfiWorkerPool.instance.run((native) {
-      final ssh = native?.ssh;
-      if (ssh == null) {
-        return '{"error":"the tunn ssh engine is unavailable","code":"internal_error"}';
-      }
-      return ssh.exec(sessionId, command, timeoutMs);
-    });
-  }
-  return backend.exec(sessionId, command, timeoutMs);
-}
-
-/// Runs `tunn_ssh_ctrl_open` on the shared FFI worker isolate pool when backed
-/// by [TunnSshLibrary]; non-FFI test doubles execute directly.
-Future<String> sshCtrlOpenOffUiThread(
-  TunnSshBackend backend, {
-  required int sessionId,
-  required int dartPort,
-  required Pointer<Void> dartApi,
-}) async {
-  if (backend is TunnSshLibrary) {
-    return TunnFfiWorkerPool.instance.run((native) {
-      final ssh = native?.ssh;
-      if (ssh == null) {
-        return '{"error":"the tunn ssh engine is unavailable","code":"internal_error"}';
-      }
-      return ssh.ctrlOpen(
-        sessionId: sessionId,
-        dartPort: dartPort,
-        dartApi: NativeApi.initializeApiDLData,
-      );
-    });
-  }
-  return backend.ctrlOpen(
-    sessionId: sessionId,
-    dartPort: dartPort,
-    dartApi: dartApi,
-  );
 }
 
 /// Runs `tunn_ssh_sftp_open` on the shared FFI worker isolate pool when backed

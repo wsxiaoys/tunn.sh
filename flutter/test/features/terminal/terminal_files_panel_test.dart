@@ -11,7 +11,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
@@ -28,9 +28,6 @@ import '../../support/terminal_test_harness.dart';
 const _kPopDuration = Duration(milliseconds: 550);
 const _kNotConnected = 'Not connected to a node.';
 
-ExecOutput _execOut(String stdout, {String stderr = '', int exitCode = 0}) =>
-    ExecOutput(stdout: stdout, stderr: stderr, exitCode: exitCode);
-
 typedef _PanelEnv = ({FakeSftpSession sftp, _FakeFilesSession session});
 
 _PanelEnv _panelSession({
@@ -40,9 +37,11 @@ _PanelEnv _panelSession({
   Map<String, List<SftpEntry>>? tree,
   Map<String, String> textFiles = const {},
   String muxer = '',
-  Map<String, ExecOutput> execResults = const {},
-  bool execThrows = false,
-  Map<String, Future<ExecOutput>> pendingExec = const {},
+  Map<String, NodeGitStatus> gitStatuses = const {},
+  Map<(String, String, bool), NodeGitDiff> gitDiffs = const {},
+  Map<String, NodeGitDocs> gitDocs = const {},
+  bool gitThrows = false,
+  Map<(String, String, bool), Future<NodeGitDiff?>> pendingDiffs = const {},
   bool connected = true,
   bool linkReconnecting = false,
   int openSftpFailures = 0,
@@ -53,12 +52,25 @@ _PanelEnv _panelSession({
     throwOnMissingFile: true,
     home: home,
     tree: tree ?? {cwd ?? home: const []},
-    files: {for (final e in textFiles.entries) e.key: Uint8List.fromList(utf8.encode(e.value))},
+    files: {
+      for (final e in textFiles.entries)
+        e.key: Uint8List.fromList(utf8.encode(e.value)),
+    },
   );
   final session = _FakeFilesSession(
-    sftp: sftp, cwdValue: cwd, platform: platform, muxerValue: muxer, execResults: execResults,
-    execThrows: execThrows, pendingExec: pendingExec, connected: connected,
-    linkReconnectingValue: linkReconnecting, openSftpFailures: openSftpFailures, openSftpGate: openSftpGate,
+    sftp: sftp,
+    cwdValue: cwd,
+    platform: platform,
+    muxerValue: muxer,
+    gitStatuses: gitStatuses,
+    gitDiffs: gitDiffs,
+    gitDocs: gitDocs,
+    gitThrows: gitThrows,
+    pendingDiffs: pendingDiffs,
+    connected: connected,
+    linkReconnectingValue: linkReconnecting,
+    openSftpFailures: openSftpFailures,
+    openSftpGate: openSftpGate,
   );
   if (autoDispose) addTearDown(session.dispose);
   return (sftp: sftp, session: session);
@@ -77,9 +89,15 @@ Future<void> _pumpPanel(
   await pumpTerminalApp(
     tester,
     TerminalFilesPanel(
-      key: ValueKey(session), session: session, palette: AppPalette.catppuccin,
-      brightness: Brightness.dark, initialTab: tab, initialDirectory: initialDirectory,
-      onOpenNewTabInDirectory: onOpenNewTabInDirectory, onInsertPath: onInsertPath, onFloatItem: onFloatItem,
+      key: ValueKey(session),
+      session: session,
+      palette: AppPalette.catppuccin,
+      brightness: Brightness.dark,
+      initialTab: tab,
+      initialDirectory: initialDirectory,
+      onOpenNewTabInDirectory: onOpenNewTabInDirectory,
+      onInsertPath: onInsertPath,
+      onFloatItem: onFloatItem,
     ),
     boxSize: const Size(400, 700),
   );
@@ -101,8 +119,11 @@ Future<void> _pumpViewerPage(
   await pumpTerminalApp(
     tester,
     TerminalFileViewerPage(
-      session: session, palette: AppPalette.catppuccin, brightness: Brightness.dark,
-      path: path, initialFloatingItem: initialFloatingItem,
+      session: session,
+      palette: AppPalette.catppuccin,
+      brightness: Brightness.dark,
+      path: path,
+      initialFloatingItem: initialFloatingItem,
     ),
     scaffold: false,
   );
@@ -111,16 +132,23 @@ Future<void> _pumpViewerPage(
 
 void main() {
   group('Browse tab', () {
-    testWidgets('starts at the terminal cwd and navigates in and back up', (tester) async {
+    testWidgets('starts at the terminal cwd and navigates in and back up', (
+      tester,
+    ) async {
       final env = _panelSession(
         cwd: '/home/u/project',
         tree: {
-          '/home/u': [sftpDir('/home/u/project', 'project'), sftpFile('/home/u/notes.txt', 'notes.txt')],
+          '/home/u': [
+            sftpDir('/home/u/project', 'project'),
+            sftpFile('/home/u/notes.txt', 'notes.txt'),
+          ],
           '/home/u/project': [
             sftpDir('/home/u/project/src', 'src'),
             sftpFile('/home/u/project/README.md', 'README.md'),
           ],
-          '/home/u/project/src': [sftpFile('/home/u/project/src/main.dart', 'main.dart')],
+          '/home/u/project/src': [
+            sftpFile('/home/u/project/src/main.dart', 'main.dart'),
+          ],
         },
       );
       await _pumpPanel(tester, env.session);
@@ -138,7 +166,12 @@ void main() {
 
     testWidgets('toggles hidden dotfiles', (tester) async {
       final env = _panelSession(
-        tree: {'/home/u': [sftpFile('/home/u/.env', '.env'), sftpFile('/home/u/README.md', 'README.md')]},
+        tree: {
+          '/home/u': [
+            sftpFile('/home/u/.env', '.env'),
+            sftpFile('/home/u/README.md', 'README.md'),
+          ],
+        },
       );
       await _pumpPanel(tester, env.session);
       expect(find.text('.env'), findsNothing);
@@ -146,17 +179,29 @@ void main() {
       expect(find.text('.env'), findsOneWidget);
     });
 
-    testWidgets('inserts a shell-quoted path into the terminal', (tester) async {
-      final env = _panelSession(tree: {'/home/u': [sftpDir('/home/u/my project', 'my project')]});
+    testWidgets('inserts a shell-quoted path into the terminal', (
+      tester,
+    ) async {
+      final env = _panelSession(
+        tree: {
+          '/home/u': [sftpDir('/home/u/my project', 'my project')],
+        },
+      );
       await _pumpPanel(tester, env.session);
       await tester.tap(find.byTooltip('Insert path'));
       await tester.pump();
       expect(env.session.sent, ["'/home/u/my project' "]);
     });
 
-    testWidgets('routes Insert path through onInsertPath when provided', (tester) async {
+    testWidgets('routes Insert path through onInsertPath when provided', (
+      tester,
+    ) async {
       final inserted = <String>[];
-      final env = _panelSession(tree: {'/home/u': [sftpDir('/home/u/my project', 'my project')]});
+      final env = _panelSession(
+        tree: {
+          '/home/u': [sftpDir('/home/u/my project', 'my project')],
+        },
+      );
       await _pumpPanel(tester, env.session, onInsertPath: inserted.add);
       await tester.tap(find.byTooltip('Insert path'));
       await tester.pump();
@@ -164,95 +209,107 @@ void main() {
       expect(env.session.sent, isEmpty);
     });
 
-    testWidgets('Windows node normalizes backslash session.cwd, clamps .. at /C:/, and inserts PowerShell-safe paths', (
-      tester,
-    ) async {
-      final env = _panelSession(
-        platform: 'windows/amd64',
-        home: '/C:/Users/Alice',
-        cwd: r'C:\Users\Alice',
-        tree: {
-          '/C:/': [sftpDir('/C:/Users', 'Users')],
-          '/C:/Users': [sftpDir('/C:/Users/Alice', 'Alice')],
-          '/C:/Users/Alice': [
-            sftpDir('/C:/Users/Alice/my project', 'my project'),
-            sftpFile('/C:/Users/Alice/README.md', 'README.md'),
-          ],
-        },
-        textFiles: {'/C:/Users/Alice/README.md': '# Windows'},
-      );
-      await _pumpPanel(tester, env.session);
+    testWidgets(
+      'Windows node normalizes backslash session.cwd, clamps .. at /C:/, and inserts PowerShell-safe paths',
+      (tester) async {
+        final env = _panelSession(
+          platform: 'windows/amd64',
+          home: '/C:/Users/Alice',
+          cwd: r'C:\Users\Alice',
+          tree: {
+            '/C:/': [sftpDir('/C:/Users', 'Users')],
+            '/C:/Users': [sftpDir('/C:/Users/Alice', 'Alice')],
+            '/C:/Users/Alice': [
+              sftpDir('/C:/Users/Alice/my project', 'my project'),
+              sftpFile('/C:/Users/Alice/README.md', 'README.md'),
+            ],
+          },
+          textFiles: {'/C:/Users/Alice/README.md': '# Windows'},
+        );
+        await _pumpPanel(tester, env.session);
 
-      // Native backslash session.cwd normalized to canonical SFTP /C:/Users/Alice.
-      expect(find.text('/C:/Users/Alice'), findsOneWidget);
-      expect(find.text('my project'), findsOneWidget);
+        // Native backslash session.cwd normalized to canonical SFTP /C:/Users/Alice.
+        expect(find.text('/C:/Users/Alice'), findsOneWidget);
+        expect(find.text('my project'), findsOneWidget);
 
-      // Insert path in Browse emits PowerShell-safe full Windows path.
-      await tester.tap(find.byTooltip('Insert path').first);
-      await tester.pump();
-      expect(env.session.sent, ["'C:/Users/Alice/my project' "]);
+        // Insert path in Browse emits PowerShell-safe full Windows path.
+        await tester.tap(find.byTooltip('Insert path').first);
+        await tester.pump();
+        expect(env.session.sent, ["'C:/Users/Alice/my project' "]);
 
-      // Navigate up to /C:/Users then /C:/, where .. is disabled and cannot escape to /.
-      await _tapTransition(tester, find.text('..'));
-      expect(find.text('/C:/Users'), findsOneWidget);
-      await _tapTransition(tester, find.text('..'));
-      expect(find.text('/C:/'), findsOneWidget);
-      final parentInkWell = tester.widget<InkWell>(
-        find.ancestor(of: find.text('..'), matching: find.byType(InkWell)),
-      );
-      expect(parentInkWell.onTap, isNull);
-    });
+        // Navigate up to /C:/Users then /C:/, where .. is disabled and cannot escape to /.
+        await _tapTransition(tester, find.text('..'));
+        expect(find.text('/C:/Users'), findsOneWidget);
+        await _tapTransition(tester, find.text('..'));
+        expect(find.text('/C:/'), findsOneWidget);
+        final parentInkWell = tester.widget<InkWell>(
+          find.ancestor(of: find.text('..'), matching: find.byType(InkWell)),
+        );
+        expect(parentInkWell.onTap, isNull);
+      },
+    );
 
-    testWidgets('TerminalFileViewerPage Insert path emits PowerShell-safe Windows path on Windows hosts', (
-      tester,
-    ) async {
-      final env = _panelSession(
-        platform: 'windows/amd64',
-        home: '/C:/Users/Alice',
-        cwd: '/C:/Users/Alice',
-        tree: {
-          '/C:/Users/Alice': [sftpFile("/C:/Users/Alice/it's a note.txt", "it's a note.txt")],
-        },
-        textFiles: {"/C:/Users/Alice/it's a note.txt": 'hello windows'},
-      );
-      await _pumpViewerPage(tester, env.session, "/C:/Users/Alice/it's a note.txt");
-      await tester.tap(find.byTooltip('Insert path'));
-      await tester.pump();
-      expect(env.session.sent, ["'C:/Users/Alice/it''s a note.txt' "]);
-    });
+    testWidgets(
+      'TerminalFileViewerPage Insert path emits PowerShell-safe Windows path on Windows hosts',
+      (tester) async {
+        final env = _panelSession(
+          platform: 'windows/amd64',
+          home: '/C:/Users/Alice',
+          cwd: '/C:/Users/Alice',
+          tree: {
+            '/C:/Users/Alice': [
+              sftpFile("/C:/Users/Alice/it's a note.txt", "it's a note.txt"),
+            ],
+          },
+          textFiles: {"/C:/Users/Alice/it's a note.txt": 'hello windows'},
+        );
+        await _pumpViewerPage(
+          tester,
+          env.session,
+          "/C:/Users/Alice/it's a note.txt",
+        );
+        await tester.tap(find.byTooltip('Insert path'));
+        await tester.pump();
+        expect(env.session.sent, ["'C:/Users/Alice/it''s a note.txt' "]);
+      },
+    );
 
-    testWidgets('TerminalFolderBrowserView hides .. at Windows drive root /C:/', (
-      tester,
-    ) async {
-      final env = _panelSession(
-        platform: 'windows/amd64',
-        home: '/C:/Users/Alice',
-        cwd: '/C:/Users',
-        tree: {
-          '/C:/': [sftpDir('/C:/Users', 'Users')],
-          '/C:/Users': [sftpDir('/C:/Users/Alice', 'Alice')],
-        },
-      );
-      await pumpTerminalApp(
-        tester,
-        TerminalFolderBrowserView(
-          session: env.session,
-          palette: AppPalette.catppuccin,
-          brightness: Brightness.dark,
-          initialPath: r'C:\Users',
-          knownHome: '/C:/Users/Alice',
-          onBack: () {},
-          onSelect: (_) {},
-        ),
-        boxSize: const Size(400, 700),
-      );
-      await pumpTransition(tester);
+    testWidgets(
+      'TerminalFolderBrowserView hides .. at Windows drive root /C:/',
+      (tester) async {
+        final env = _panelSession(
+          platform: 'windows/amd64',
+          home: '/C:/Users/Alice',
+          cwd: '/C:/Users',
+          tree: {
+            '/C:/': [sftpDir('/C:/Users', 'Users')],
+            '/C:/Users': [sftpDir('/C:/Users/Alice', 'Alice')],
+          },
+        );
+        await pumpTerminalApp(
+          tester,
+          TerminalFolderBrowserView(
+            session: env.session,
+            palette: AppPalette.catppuccin,
+            brightness: Brightness.dark,
+            initialPath: r'C:\Users',
+            knownHome: '/C:/Users/Alice',
+            onBack: () {},
+            onSelect: (_) {},
+          ),
+          boxSize: const Size(400, 700),
+        );
+        await pumpTransition(tester);
 
-      expect(find.byKey(terminalFolderBrowserParentKey), findsOneWidget);
-      await _tapTransition(tester, find.byKey(terminalFolderBrowserParentKey));
-      expect(find.text('/C:/'), findsOneWidget);
-      expect(find.byKey(terminalFolderBrowserParentKey), findsNothing);
-    });
+        expect(find.byKey(terminalFolderBrowserParentKey), findsOneWidget);
+        await _tapTransition(
+          tester,
+          find.byKey(terminalFolderBrowserParentKey),
+        );
+        expect(find.text('/C:/'), findsOneWidget);
+        expect(find.byKey(terminalFolderBrowserParentKey), findsNothing);
+      },
+    );
 
     testWidgets(
       'shows + Tab in Browse path bar for cwd-capable muxers and passes current folder',
@@ -285,15 +342,25 @@ void main() {
           expect(muxerDir, '/home/u');
         }
 
-        await _pumpPanel(tester, _panelSession(tree: tree).session, onOpenNewTabInDirectory: (_) {});
+        await _pumpPanel(
+          tester,
+          _panelSession(tree: tree).session,
+          onOpenNewTabInDirectory: (_) {},
+        );
         expect(find.byKey(terminalFilesOpenTabKey), findsNothing);
       },
     );
 
-    testWidgets('the hidden-files toggle lines up with the row actions', (tester) async {
+    testWidgets('the hidden-files toggle lines up with the row actions', (
+      tester,
+    ) async {
       await _pumpPanel(
         tester,
-        _panelSession(tree: {'/home/u': [sftpDir('/home/u/project', 'project')]}).session,
+        _panelSession(
+          tree: {
+            '/home/u': [sftpDir('/home/u/project', 'project')],
+          },
+        ).session,
       );
       final eye = tester.getCenter(find.byIcon(Icons.visibility_off_rounded));
       final insert = tester.getCenter(find.byIcon(Icons.input_rounded).first);
@@ -304,7 +371,9 @@ void main() {
       'keeps the shared sftp open across panel opens and closes, and closes it on dispose',
       (tester) async {
         final env = _panelSession(
-          tree: {'/home/u': [sftpFile('/home/u/README.md', 'README.md')]},
+          tree: {
+            '/home/u': [sftpFile('/home/u/README.md', 'README.md')],
+          },
           autoDispose: false,
         );
         await _pumpPanel(tester, env.session);
@@ -328,7 +397,9 @@ void main() {
   });
 
   group('warm cache', () {
-    testWidgets('navigating into a cached folder never flashes a spinner', (tester) async {
+    testWidgets('navigating into a cached folder never flashes a spinner', (
+      tester,
+    ) async {
       const cwd = '/home/u';
       final env = _panelSession(
         tree: {
@@ -349,96 +420,175 @@ void main() {
       expect(env.sftp.listed.length, listed);
     });
 
-    testWidgets('renders Browse immediately from a prefetched cache', (tester) async {
-      final env = _panelSession(tree: {'/home/u': [sftpFile('/home/u/README.md', 'README.md')]});
+    testWidgets('renders Browse immediately from a prefetched cache', (
+      tester,
+    ) async {
+      final env = _panelSession(
+        tree: {
+          '/home/u': [sftpFile('/home/u/README.md', 'README.md')],
+        },
+      );
       await env.session.filesCache.prefetch('/home/u');
-      final listed = env.sftp.listed.length, executed = env.session.execCalls.length;
+      final listed = env.sftp.listed.length,
+          executed = env.session.gitStatusCalls.length;
 
       await _pumpPanel(tester, env.session);
       expect(find.text('README.md'), findsOneWidget);
       expect(env.sftp.listed.length, listed);
-      expect(env.session.execCalls.length, executed);
+      expect(env.session.gitStatusCalls.length, executed);
     });
 
-    testWidgets('renders Changes immediately from a prefetched cache', (tester) async {
+    testWidgets('renders Changes immediately from a prefetched cache', (
+      tester,
+    ) async {
       const cwd = '/repo';
       final env = _panelSession(
         cwd: cwd,
-        execResults: {statusCmd(cwd): _execOut('/repo\u0000## main\u0000 M a.txt\u0000')},
+        gitStatuses: {
+          cwd: const NodeGitStatus(
+            isRepo: true,
+            gitAvailable: true,
+            repo: '/repo',
+            branch: GitBranch(name: 'main'),
+            changes: [GitChange(x: ' ', y: 'M', path: 'a.txt')],
+          ),
+        },
       );
       await env.session.filesCache.prefetch(cwd);
-      final executed = env.session.execCalls.length;
+      final executed = env.session.gitStatusCalls.length;
 
       await _pumpPanel(tester, env.session, tab: TerminalFilesTab.changes);
       expect(find.text('main'), findsOneWidget);
       expect(find.text('a.txt'), findsOneWidget);
-      expect(env.session.execCalls.length, executed);
+      expect(env.session.gitStatusCalls.length, executed);
     });
 
-    testWidgets('renders Docs immediately from a prefetched cache', (tester) async {
+    testWidgets('renders Docs immediately from a prefetched cache', (
+      tester,
+    ) async {
       const cwd = '/home/u';
       final env = _panelSession(
         tree: {
-          cwd: [sftpFile('$cwd/README.md', 'README.md'), sftpDir('$cwd/docs', 'docs')],
+          cwd: [
+            sftpFile('$cwd/README.md', 'README.md'),
+            sftpDir('$cwd/docs', 'docs'),
+          ],
           '$cwd/docs': [sftpFile('$cwd/docs/guide.md', 'guide.md')],
+        },
+        gitDocs: {
+          cwd: const NodeGitDocs(
+            docs: [
+              NodeGitDoc(
+                path: '/home/u/README.md',
+                name: 'README.md',
+                dir: '/home/u',
+              ),
+              NodeGitDoc(
+                path: '/home/u/docs/guide.md',
+                name: 'guide.md',
+                dir: '/home/u/docs',
+              ),
+            ],
+          ),
         },
       );
       await env.session.filesCache.prefetch(cwd);
-      final listed = env.sftp.listed.length;
+      final docsCalls = env.session.gitDocsCalls.length;
 
       await _pumpPanel(tester, env.session, tab: TerminalFilesTab.docs);
       expect(find.text('README.md'), findsOneWidget);
       expect(find.text('guide.md'), findsOneWidget);
-      expect(env.sftp.listed.length, listed);
+      expect(env.session.gitDocsCalls.length, docsCalls);
     });
   });
 
   group('Changes tab', () {
-    testWidgets('renders the branch, ahead/behind and the three groups', (tester) async {
+    testWidgets('renders the branch, ahead/behind and the three groups', (
+      tester,
+    ) async {
       const cwd = '/home/u/project';
       await _pumpPanel(
         tester,
         _panelSession(
           cwd: cwd,
-          execResults: {
-            statusCmd(cwd): _execOut(
-              '/home/u/project\u0000## main...origin/main [ahead 2, behind 1]\u0000'
-              ' M mod.txt\u0000A  add.txt\u0000?? new.txt\u0000',
+          gitStatuses: {
+            cwd: const NodeGitStatus(
+              isRepo: true,
+              gitAvailable: true,
+              repo: '/home/u/project',
+              branch: GitBranch(
+                name: 'main',
+                upstream: 'origin/main',
+                ahead: 2,
+                behind: 1,
+              ),
+              changes: [
+                GitChange(x: ' ', y: 'M', path: 'mod.txt'),
+                GitChange(x: 'A', y: ' ', path: 'add.txt'),
+                GitChange(x: '?', y: '?', path: 'new.txt'),
+              ],
             ),
           },
         ).session,
         tab: TerminalFilesTab.changes,
       );
       for (final label in const [
-        'main', '↑2', '↓1', 'STAGED', 'CHANGES', 'UNTRACKED', 'mod.txt', 'add.txt', 'new.txt',
+        'main',
+        '↑2',
+        '↓1',
+        'STAGED',
+        'CHANGES',
+        'UNTRACKED',
+        'mod.txt',
+        'add.txt',
+        'new.txt',
       ]) {
         expect(find.text(label), findsOneWidget);
       }
     });
 
-    _FakeFilesSession slowDiffSession(GitChange change, Completer<ExecOutput> diff) =>
-        _panelSession(
-          home: '/repo',
-          cwd: '/repo',
-          execResults: {statusCmd('/repo'): _execOut('/repo\u0000## main\u0000 M src/a.txt\u0000')},
-          pendingExec: {diffCmd('/repo', change, staged: false): diff.future},
-        ).session;
+    _FakeFilesSession slowDiffSession(
+      GitChange change,
+      Completer<NodeGitDiff?> diff,
+    ) => _panelSession(
+      home: '/repo',
+      cwd: '/repo',
+      gitStatuses: {
+        '/repo': const NodeGitStatus(
+          isRepo: true,
+          gitAvailable: true,
+          repo: '/repo',
+          branch: GitBranch(name: 'main'),
+          changes: [GitChange(x: ' ', y: 'M', path: 'src/a.txt')],
+        ),
+      },
+      pendingDiffs: {('/repo', change.path, false): diff.future},
+    ).session;
 
-    testWidgets('opens the diff view at once with a loader while git runs', (tester) async {
+    testWidgets('opens the diff view at once with a loader while git runs', (
+      tester,
+    ) async {
       const change = GitChange(x: ' ', y: 'M', path: 'src/a.txt');
-      final diff = Completer<ExecOutput>();
-      await _pumpPanel(tester, slowDiffSession(change, diff), tab: TerminalFilesTab.changes);
+      final diff = Completer<NodeGitDiff?>();
+      await _pumpPanel(
+        tester,
+        slowDiffSession(change, diff),
+        tab: TerminalFilesTab.changes,
+      );
 
       await tester.tap(find.text('a.txt'));
       await tester.pump();
       await tester.pump();
 
       expect(find.byType(TerminalDiffView), findsOneWidget);
-      expect(find.byKey(const ValueKey('terminal-diff-loading')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('terminal-diff-loading')),
+        findsOneWidget,
+      );
       expect(find.byTooltip('Back'), findsOneWidget);
       expect(find.text('a.txt'), findsAtLeastNWidgets(1));
 
-      diff.complete(_execOut('@@ -1 +1 @@\n-old\n+new\n'));
+      diff.complete(const NodeGitDiff(diff: '@@ -1 +1 @@\n-old\n+new\n'));
       await pumpTransition(tester);
 
       expect(find.byKey(const ValueKey('terminal-diff-loading')), findsNothing);
@@ -449,10 +599,16 @@ void main() {
       expect(find.text('+new'), findsNothing);
     });
 
-    testWidgets('a diff that lands after Back does not reopen the view', (tester) async {
+    testWidgets('a diff that lands after Back does not reopen the view', (
+      tester,
+    ) async {
       const change = GitChange(x: ' ', y: 'M', path: 'src/a.txt');
-      final diff = Completer<ExecOutput>();
-      await _pumpPanel(tester, slowDiffSession(change, diff), tab: TerminalFilesTab.changes);
+      final diff = Completer<NodeGitDiff?>();
+      await _pumpPanel(
+        tester,
+        slowDiffSession(change, diff),
+        tab: TerminalFilesTab.changes,
+      );
 
       await tester.tap(find.text('a.txt'));
       await tester.pump();
@@ -462,31 +618,54 @@ void main() {
       await _tapTransition(tester, find.byTooltip('Back'));
       expect(find.byType(TerminalDiffView), findsNothing);
 
-      diff.complete(_execOut('+late\n'));
+      diff.complete(const NodeGitDiff(diff: '+late\n'));
       await pumpTransition(tester);
       expect(find.byType(TerminalDiffView), findsNothing);
       expect(find.text('+late'), findsNothing);
       expect(find.text('a.txt'), findsOneWidget);
     });
 
-    testWidgets('shows a calm state when the folder is not a repository', (tester) async {
+    testWidgets('shows a calm state when the folder is not a repository', (
+      tester,
+    ) async {
       await _pumpPanel(
         tester,
-        _panelSession(home: '/tmp', cwd: '/tmp', execResults: {statusCmd('/tmp'): _execOut('', stderr: 'fatal: not a git repository', exitCode: 128)}).session,
+        _panelSession(
+          home: '/tmp',
+          cwd: '/tmp',
+          gitStatuses: {
+            '/tmp': const NodeGitStatus(isRepo: false, gitAvailable: true),
+          },
+        ).session,
         tab: TerminalFilesTab.changes,
       );
       expect(find.text('Not a git repository'), findsOneWidget);
     });
 
-    testWidgets('shows git unavailable when exec fails', (tester) async {
-      await _pumpPanel(tester, _panelSession(home: '/repo', cwd: '/repo', execThrows: true).session, tab: TerminalFilesTab.changes);
+    testWidgets('shows git unavailable when git status fails', (tester) async {
+      await _pumpPanel(
+        tester,
+        _panelSession(home: '/repo', cwd: '/repo', gitThrows: true).session,
+        tab: TerminalFilesTab.changes,
+      );
       expect(find.text('Git is unavailable on this node'), findsOneWidget);
     });
 
     testWidgets('reports a clean working tree', (tester) async {
       await _pumpPanel(
         tester,
-        _panelSession(home: '/repo', cwd: '/repo', execResults: {statusCmd('/repo'): _execOut('/repo\u0000## main\u0000')}).session,
+        _panelSession(
+          home: '/repo',
+          cwd: '/repo',
+          gitStatuses: {
+            '/repo': const NodeGitStatus(
+              isRepo: true,
+              gitAvailable: true,
+              repo: '/repo',
+              branch: GitBranch(name: 'main'),
+            ),
+          },
+        ).session,
         tab: TerminalFilesTab.changes,
       );
       expect(find.text('Working tree clean'), findsOneWidget);
@@ -494,7 +673,9 @@ void main() {
   });
 
   group('Docs tab', () {
-    testWidgets('lists documents and opens the Markdown preview + source', (tester) async {
+    testWidgets('lists documents and opens the Markdown preview + source', (
+      tester,
+    ) async {
       await _pumpPanel(
         tester,
         _panelSession(
@@ -505,6 +686,22 @@ void main() {
               sftpDir('/home/u/docs', 'docs'),
             ],
             '/home/u/docs': [sftpFile('/home/u/docs/guide.md', 'guide.md')],
+          },
+          gitDocs: {
+            '/home/u': const NodeGitDocs(
+              docs: [
+                NodeGitDoc(
+                  path: '/home/u/docs/guide.md',
+                  name: 'guide.md',
+                  dir: '/home/u/docs',
+                ),
+                NodeGitDoc(
+                  path: '/home/u/README.md',
+                  name: 'README.md',
+                  dir: '/home/u',
+                ),
+              ],
+            ),
           },
           textFiles: {
             '/home/u/README.md':
@@ -541,10 +738,17 @@ void main() {
         tester,
         _panelSession(
           cwd: cwd,
-          execResults: {
-            statusCmd(cwd): _execOut('/home/u/project\u0000## main\u0000'),
-            gitCmd(cwd, 'ls-files -z -co --exclude-standard'): _execOut(
-              List.generate(600, (i) => 'doc$i.md').join('\u0000'),
+          gitDocs: {
+            cwd: NodeGitDocs(
+              docs: List.generate(
+                500,
+                (i) => NodeGitDoc(
+                  path: '/home/u/project/doc$i.md',
+                  name: 'doc$i.md',
+                  dir: '/home/u/project',
+                ),
+              ),
+              partial: true,
             ),
           },
         ).session,
@@ -575,8 +779,15 @@ void main() {
       final sftp = FakeSftpSession(
         throwOnMissingFile: true,
         home: '/f',
-        tree: tree ?? {'/f': [sftpFile(path, name, size: size)]},
-        files: {path: ?bytes, if (text != null) path: Uint8List.fromList(utf8.encode(text))},
+        tree:
+            tree ??
+            {
+              '/f': [sftpFile(path, name, size: size)],
+            },
+        files: {
+          path: ?bytes,
+          if (text != null) path: Uint8List.fromList(utf8.encode(text)),
+        },
         onStat: onStat,
         onRead: onRead,
       );
@@ -584,7 +795,11 @@ void main() {
         tester,
         TerminalFileViewer(
           sftp: sftp,
-          file: TerminalFileViewerTarget(path: path, name: name, subtitle: '/f'),
+          file: TerminalFileViewerTarget(
+            path: path,
+            name: name,
+            subtitle: '/f',
+          ),
           palette: AppPalette.catppuccin,
           brightness: Brightness.dark,
           actions: TerminalFileViewerActions(onBack: () {}, onInsert: (_) {}),
@@ -602,7 +817,12 @@ void main() {
     });
 
     testWidgets('notices a binary file', (tester) async {
-      await openViewer(tester, 'b.bin', size: 4, bytes: Uint8List.fromList([1, 0, 2, 3]));
+      await openViewer(
+        tester,
+        'b.bin',
+        size: 4,
+        bytes: Uint8List.fromList([1, 0, 2, 3]),
+      );
       expect(find.text('Binary file'), findsOneWidget);
     });
 
@@ -614,7 +834,11 @@ void main() {
     testWidgets(
       'calls sftp.stat first without listing parent directory when stat returns size',
       (tester) async {
-        final sftp = await openViewer(tester, 'big.bin', size: previewMaxBytes + 1);
+        final sftp = await openViewer(
+          tester,
+          'big.bin',
+          size: previewMaxBytes + 1,
+        );
         expect(find.text('File too large to preview'), findsOneWidget);
         expect(sftp.statCalls, ['/f/big.bin']);
         expect(sftp.listed, isEmpty);
@@ -624,7 +848,12 @@ void main() {
     testWidgets(
       'falls back to sftp.list(parent) when sftp.stat returns null or throws',
       (tester) async {
-        final nullStat = await openViewer(tester, 'big.bin', size: previewMaxBytes + 1, onStat: (_) async => null);
+        final nullStat = await openViewer(
+          tester,
+          'big.bin',
+          size: previewMaxBytes + 1,
+          onStat: (_) async => null,
+        );
         expect(find.text('File too large to preview'), findsOneWidget);
         expect(nullStat.statCalls, ['/f/big.bin']);
         expect(nullStat.listed, ['/f']);
@@ -657,7 +886,9 @@ void main() {
             );
           },
         );
-        expect(sftp.readCalls, [(path: '/f/mystery.log', maxBytes: previewMaxBytes)]);
+        expect(sftp.readCalls, [
+          (path: '/f/mystery.log', maxBytes: previewMaxBytes),
+        ]);
         expect(find.text('File too large to preview'), findsOneWidget);
         expect(find.text('17 MB'), findsOneWidget);
       },
@@ -678,7 +909,9 @@ void main() {
             );
           },
         );
-        expect(sftp.readCalls, [(path: '/f/growing.log', maxBytes: previewMaxBytes)]);
+        expect(sftp.readCalls, [
+          (path: '/f/growing.log', maxBytes: previewMaxBytes),
+        ]);
         expect(find.text('File too large to preview'), findsOneWidget);
         expect(find.text('17 MB'), findsOneWidget);
       },
@@ -688,13 +921,22 @@ void main() {
       'copy resets its feedback timer on repeated taps and cancels cleanly on dispose',
       (tester) async {
         String? copied;
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
-          if (call.method == 'Clipboard.setData') {
-            copied = (call.arguments as Map<Object?, Object?>)['text'] as String?;
-          }
-          return null;
-        });
-        addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          (call) async {
+            if (call.method == 'Clipboard.setData') {
+              copied =
+                  (call.arguments as Map<Object?, Object?>)['text'] as String?;
+            }
+            return null;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          ),
+        );
 
         await openViewer(tester, 'a.txt', text: 'one\ntwo\n');
 
@@ -726,13 +968,14 @@ void main() {
         String longText(String prefix) =>
             List.generate(80, (i) => '${prefix}_line_${i + 1}').join('\n');
 
-        ScrollController codeListController() =>
-            tester.widget<ListView>(
+        ScrollController codeListController() => tester
+            .widget<ListView>(
               find.descendant(
                 of: find.byType(TerminalFileViewer),
                 matching: find.byType(ListView),
               ),
-            ).controller!;
+            )
+            .controller!;
 
         final failingSftp = FakeSftpSession(
           throwOnMissingFile: true,
@@ -740,24 +983,25 @@ void main() {
           tree: const {'/f': []},
         );
 
-        final props = ValueNotifier<
-          ({
-            SftpSession? sftp,
-            TerminalFileViewerTarget file,
-            TerminalFileViewerSnapshot? snapshot,
-          })
-        >((
-          sftp: null,
-          file: const TerminalFileViewerTarget(
-            path: '/f/a.txt',
-            name: 'a.txt',
-            subtitle: '/f',
-          ),
-          snapshot: TerminalFileViewerSnapshot(
-            cachedText: longText('alpha'),
-            scrollOffset: 0,
-          ),
-        ));
+        final props =
+            ValueNotifier<
+              ({
+                SftpSession? sftp,
+                TerminalFileViewerTarget file,
+                TerminalFileViewerSnapshot? snapshot,
+              })
+            >((
+              sftp: null,
+              file: const TerminalFileViewerTarget(
+                path: '/f/a.txt',
+                name: 'a.txt',
+                subtitle: '/f',
+              ),
+              snapshot: TerminalFileViewerSnapshot(
+                cachedText: longText('alpha'),
+                scrollOffset: 0,
+              ),
+            ));
         addTearDown(props.dispose);
 
         await pumpTerminalApp(
@@ -770,7 +1014,10 @@ void main() {
               initialSnapshot: p.snapshot,
               palette: AppPalette.catppuccin,
               brightness: Brightness.dark,
-              actions: TerminalFileViewerActions(onBack: () {}, onInsert: (_) {}),
+              actions: TerminalFileViewerActions(
+                onBack: () {},
+                onInsert: (_) {},
+              ),
             ),
           ),
           boxSize: const Size(400, 400),
@@ -871,7 +1118,9 @@ void main() {
     );
   });
 
-  testWidgets('the header shows a Files button that opens the panel', (tester) async {
+  testWidgets('the header shows a Files button that opens the panel', (
+    tester,
+  ) async {
     var opened = 0;
     await pumpTerminalApp(
       tester,
@@ -900,7 +1149,11 @@ void main() {
     );
     await pumpTerminalApp(
       tester,
-      TerminalFilesPanel(session: env.session, palette: AppPalette.catppuccin, brightness: Brightness.dark),
+      TerminalFilesPanel(
+        session: env.session,
+        palette: AppPalette.catppuccin,
+        brightness: Brightness.dark,
+      ),
       viewportSize: const Size(320 * 3, 640 * 3),
       devicePixelRatio: 3.0,
     );
@@ -912,10 +1165,15 @@ void main() {
   });
 
   group('recovery from a failed open', () {
-    final readmeTree = {'/home/u': [sftpFile('/home/u/README.md', 'README.md')]};
+    final readmeTree = {
+      '/home/u': [sftpFile('/home/u/README.md', 'README.md')],
+    };
 
     testWidgets('a failed open is retryable from Refresh', (tester) async {
-      await _pumpPanel(tester, _panelSession(tree: readmeTree, openSftpFailures: 1).session);
+      await _pumpPanel(
+        tester,
+        _panelSession(tree: readmeTree, openSftpFailures: 1).session,
+      );
       expect(find.textContaining(_kNotConnected), findsOneWidget);
       expect(find.text('README.md'), findsNothing);
 
@@ -925,7 +1183,11 @@ void main() {
     });
 
     testWidgets('heals by itself when the session reconnects', (tester) async {
-      final env = _panelSession(tree: readmeTree, connected: false, openSftpFailures: 1);
+      final env = _panelSession(
+        tree: readmeTree,
+        connected: false,
+        openSftpFailures: 1,
+      );
       await _pumpPanel(tester, env.session);
       expect(find.textContaining(_kNotConnected), findsOneWidget);
 
@@ -947,7 +1209,11 @@ void main() {
       'auto-refreshes when connection completes while initial _init() is still in-flight',
       (tester) async {
         final firstOpenGate = Completer<SftpSession>();
-        final env = _panelSession(tree: readmeTree, connected: false, openSftpGate: firstOpenGate.future);
+        final env = _panelSession(
+          tree: readmeTree,
+          connected: false,
+          openSftpGate: firstOpenGate.future,
+        );
         await _pumpPanel(tester, env.session, settle: false);
         await tester.pump();
 
@@ -962,31 +1228,44 @@ void main() {
       },
     );
 
-    testWidgets('Changes tab auto-refreshes from pre-connect exec failure once connected', (
-      tester,
-    ) async {
-      const cwd = '/home/u/project';
-      final env = _panelSession(
-        cwd: cwd,
-        connected: false,
-        execThrows: true,
-        execResults: {statusCmd(cwd): _execOut('$cwd\u0000## main\u0000 M app.dart\u0000')},
-      );
-      await _pumpPanel(tester, env.session, tab: TerminalFilesTab.changes);
-      expect(find.text('Git is unavailable on this node'), findsOneWidget);
+    testWidgets(
+      'Changes tab auto-refreshes from pre-connect exec failure once connected',
+      (tester) async {
+        const cwd = '/home/u/project';
+        final env = _panelSession(
+          cwd: cwd,
+          connected: false,
+          gitThrows: true,
+          gitStatuses: {
+            cwd: const NodeGitStatus(
+              isRepo: true,
+              gitAvailable: true,
+              repo: cwd,
+              branch: GitBranch(name: 'main'),
+              changes: [GitChange(x: ' ', y: 'M', path: 'app.dart')],
+            ),
+          },
+        );
+        await _pumpPanel(tester, env.session, tab: TerminalFilesTab.changes);
+        expect(find.text('Git is unavailable on this node'), findsOneWidget);
 
-      env.session.execThrows = false;
-      env.session.setConnected(true);
-      await pumpTransition(tester);
-      expect(find.text('Git is unavailable on this node'), findsNothing);
-      expect(find.text('main'), findsOneWidget);
-      expect(find.text('app.dart'), findsOneWidget);
-    });
+        env.session.gitThrows = false;
+        env.session.setConnected(true);
+        await pumpTransition(tester);
+        expect(find.text('Git is unavailable on this node'), findsNothing);
+        expect(find.text('main'), findsOneWidget);
+        expect(find.text('app.dart'), findsOneWidget);
+      },
+    );
 
     testWidgets(
       'auto-refreshes when linkReconnecting recovers from true to false while connected',
       (tester) async {
-        final env = _panelSession(tree: readmeTree, linkReconnecting: true, openSftpFailures: 1);
+        final env = _panelSession(
+          tree: readmeTree,
+          linkReconnecting: true,
+          openSftpFailures: 1,
+        );
         await _pumpPanel(tester, env.session);
         expect(find.textContaining(_kNotConnected), findsOneWidget);
         expect(find.text('README.md'), findsNothing);
@@ -1010,7 +1289,9 @@ void main() {
     }) => _panelSession(
       home: '/home/dev',
       cwd: '/home/dev',
-      tree: {'/home/dev/docs': [sftpFile('/home/dev/docs/$name', name)]},
+      tree: {
+        '/home/dev/docs': [sftpFile('/home/dev/docs/$name', name)],
+      },
       textFiles: {'/home/dev/docs/$name': content},
       connected: connected,
       linkReconnecting: linkReconnecting,
@@ -1018,7 +1299,9 @@ void main() {
       openSftpGate: openSftpGate,
     );
 
-    testWidgets('initialDirectory overrides session cwd in Browse tab', (tester) async {
+    testWidgets('initialDirectory overrides session cwd in Browse tab', (
+      tester,
+    ) async {
       final env = _panelSession(
         home: '/home/dev',
         cwd: '/home/dev/project',
@@ -1087,7 +1370,9 @@ void main() {
 
         await tester.tap(find.text('guide.txt'));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('terminal-file-viewer-minimize')));
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-file-viewer-minimize')),
+        );
         await pumpTransition(tester, duration: _kPopDuration);
         expect(floated.single.isFile, isTrue);
         expect(floated.single.path, '/home/dev/docs/guide.txt');
@@ -1117,9 +1402,19 @@ void main() {
           _panelSession(
             home: '/home/dev',
             cwd: cwd,
-            execResults: {
-              statusCmd(cwd): _execOut('$cwd\u0000## main\u0000M  src/app.dart\u0000'),
-              diffCmd(cwd, change, staged: true): _execOut('@@ -1 +1 @@\n-old\n+new\n'),
+            gitStatuses: {
+              cwd: const NodeGitStatus(
+                isRepo: true,
+                gitAvailable: true,
+                repo: cwd,
+                branch: GitBranch(name: 'main'),
+                changes: [change],
+              ),
+            },
+            gitDiffs: {
+              (cwd, 'src/app.dart', true): const NodeGitDiff(
+                diff: '@@ -1 +1 @@\n-old\n+new\n',
+              ),
             },
           ).session,
           tab: TerminalFilesTab.changes,
@@ -1129,13 +1424,22 @@ void main() {
         expect(find.byType(TerminalDiffView), findsOneWidget);
         expect(find.textContaining('Staged · ~/repo/src'), findsOneWidget);
 
-        await _tapTransition(tester, find.byKey(const ValueKey('terminal-diff-viewer-minimize')));
+        await _tapTransition(
+          tester,
+          find.byKey(const ValueKey('terminal-diff-viewer-minimize')),
+        );
         expect(find.byType(TerminalDiffView), findsNothing);
         expect(find.byType(TerminalFilesPanel), findsOneWidget);
         expect(floated.single.isDiff, isTrue);
         expect(floated.single.diffStaged, isTrue);
         expect(floated.single.diffRepo, cwd);
-        expect(floated.single.id, TerminalFloatingItem.idForDiff('/home/dev/repo/src/app.dart', staged: true));
+        expect(
+          floated.single.id,
+          TerminalFloatingItem.idForDiff(
+            '/home/dev/repo/src/app.dart',
+            staged: true,
+          ),
+        );
         expect(floated.single.cachedText, contains('+new'));
       },
     );
@@ -1144,7 +1448,11 @@ void main() {
       'TerminalFileViewerPage renders cached floated content before SFTP opens and silently refreshes',
       (tester) async {
         final gate = Completer<SftpSession>();
-        final env = docSession('guide.txt', 'fresh-after-sftp', openSftpGate: gate.future);
+        final env = docSession(
+          'guide.txt',
+          'fresh-after-sftp',
+          openSftpGate: gate.future,
+        );
         final cachedItem = TerminalFloatingItem(
           id: TerminalFloatingItem.idFor('/home/dev/docs/guide.txt'),
           nodeId: env.session.host.id,
@@ -1155,7 +1463,13 @@ void main() {
           floatedAt: DateTime(2026),
         );
 
-        await _pumpViewerPage(tester, env.session, cachedItem.path, initialFloatingItem: cachedItem, settle: false);
+        await _pumpViewerPage(
+          tester,
+          env.session,
+          cachedItem.path,
+          initialFloatingItem: cachedItem,
+          settle: false,
+        );
         expect(find.byType(TerminalFileViewer), findsOneWidget);
         expect(find.textContaining('cached-before-sftp'), findsOneWidget);
 
@@ -1165,56 +1479,76 @@ void main() {
       },
     );
 
-    testWidgets('TerminalFileViewerPage fatal open error shows Back header and heals on reconnect', (
-      tester,
-    ) async {
-      final env = docSession('a.txt', 'ok', connected: false, openSftpFailures: 1);
-      await _pumpViewerPage(tester, env.session, '/home/dev/docs/a.txt');
-      expect(find.textContaining(_kNotConnected), findsOneWidget);
-      expect(find.byTooltip('Back'), findsOneWidget);
+    testWidgets(
+      'TerminalFileViewerPage fatal open error shows Back header and heals on reconnect',
+      (tester) async {
+        final env = docSession(
+          'a.txt',
+          'ok',
+          connected: false,
+          openSftpFailures: 1,
+        );
+        await _pumpViewerPage(tester, env.session, '/home/dev/docs/a.txt');
+        expect(find.textContaining(_kNotConnected), findsOneWidget);
+        expect(find.byTooltip('Back'), findsOneWidget);
 
-      env.session.setConnected(true);
-      await pumpTransition(tester);
-      expect(find.byType(TerminalFileViewer), findsOneWidget);
-      expect(find.textContaining('ok'), findsOneWidget);
-    });
+        env.session.setConnected(true);
+        await pumpTransition(tester);
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('ok'), findsOneWidget);
+      },
+    );
 
-    testWidgets('TerminalFileViewerPage recovers on linkReconnecting recovery and in-flight reconnect', (
-      tester,
-    ) async {
-      final firstOpenGate = Completer<SftpSession>();
-      final env = docSession('a.txt', 'recovered-file', linkReconnecting: true, openSftpGate: firstOpenGate.future);
-      await _pumpViewerPage(tester, env.session, '/home/dev/docs/a.txt', settle: false);
+    testWidgets(
+      'TerminalFileViewerPage recovers on linkReconnecting recovery and in-flight reconnect',
+      (tester) async {
+        final firstOpenGate = Completer<SftpSession>();
+        final env = docSession(
+          'a.txt',
+          'recovered-file',
+          linkReconnecting: true,
+          openSftpGate: firstOpenGate.future,
+        );
+        await _pumpViewerPage(
+          tester,
+          env.session,
+          '/home/dev/docs/a.txt',
+          settle: false,
+        );
 
-      env.session.openSftpGate = null;
-      env.session.setLinkReconnecting(false);
-      await tester.pump();
+        env.session.openSftpGate = null;
+        env.session.setLinkReconnecting(false);
+        await tester.pump();
 
-      firstOpenGate.completeError(const AppFailure(_kNotConnected));
-      await pumpTransition(tester);
-      expect(find.textContaining(_kNotConnected), findsNothing);
-      expect(find.byType(TerminalFileViewer), findsOneWidget);
-      expect(find.textContaining('recovered-file'), findsOneWidget);
-    });
+        firstOpenGate.completeError(const AppFailure(_kNotConnected));
+        await pumpTransition(tester);
+        expect(find.textContaining(_kNotConnected), findsNothing);
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('recovered-file'), findsOneWidget);
+      },
+    );
 
     testWidgets(
       'TerminalDiffViewerPage reloads when path, repo, relativePath, or staged changes on the same session',
       (tester) async {
         const repoA = '/home/dev/repo';
         const repoB = '/home/dev/repo-b';
-        const changeA = GitChange(x: ' ', y: 'M', path: 'src/a.dart');
-        const changeB = GitChange(x: ' ', y: 'M', path: 'src/b.dart');
-        const changeBStaged = GitChange(x: 'M', y: ' ', path: 'src/b.dart');
-        final staleGate = Completer<ExecOutput>();
+        final staleGate = Completer<NodeGitDiff?>();
 
         final env = _panelSession(
           home: '/home/dev',
           cwd: repoA,
-          pendingExec: {diffCmd(repoA, changeA, staged: false): staleGate.future},
-          execResults: {
-            diffCmd(repoA, changeB, staged: false): _execOut('@@ -1 +1 @@\n-old-b\n+fresh-unstaged-b\n'),
-            diffCmd(repoA, changeBStaged, staged: true): _execOut('@@ -1 +1 @@\n-old-b\n+fresh-staged-b\n'),
-            diffCmd(repoB, changeBStaged, staged: true): _execOut('@@ -1 +1 @@\n-old-repo-b\n+fresh-repo-b\n'),
+          pendingDiffs: {(repoA, 'src/a.dart', false): staleGate.future},
+          gitDiffs: {
+            (repoA, 'src/b.dart', false): const NodeGitDiff(
+              diff: '@@ -1 +1 @@\n-old-b\n+fresh-unstaged-b\n',
+            ),
+            (repoA, 'src/b.dart', true): const NodeGitDiff(
+              diff: '@@ -1 +1 @@\n-old-b\n+fresh-staged-b\n',
+            ),
+            (repoB, 'src/b.dart', true): const NodeGitDiff(
+              diff: '@@ -1 +1 @@\n-old-repo-b\n+fresh-repo-b\n',
+            ),
           },
         );
 
@@ -1241,8 +1575,16 @@ void main() {
         }
 
         // Start loading diff A (kept pending to verify stale responses drop).
-        await pumpDiff(repo: repoA, relativePath: 'src/a.dart', staged: false, settle: false);
-        expect(find.byKey(const ValueKey('terminal-diff-loading')), findsOneWidget);
+        await pumpDiff(
+          repo: repoA,
+          relativePath: 'src/a.dart',
+          staged: false,
+          settle: false,
+        );
+        expect(
+          find.byKey(const ValueKey('terminal-diff-loading')),
+          findsOneWidget,
+        );
 
         // Switch path/relativePath on the same session; fresh diff B loads.
         await pumpDiff(repo: repoA, relativePath: 'src/b.dart', staged: false);
@@ -1250,7 +1592,9 @@ void main() {
         expect(find.textContaining('fresh-unstaged-b'), findsOneWidget);
 
         // Late completion of diff A must not overwrite diff B.
-        staleGate.complete(_execOut('@@ -1 +1 @@\n-old-a\n+stale-a\n'));
+        staleGate.complete(
+          const NodeGitDiff(diff: '@@ -1 +1 @@\n-old-a\n+stale-a\n'),
+        );
         await pumpTransition(tester);
         expect(find.textContaining('stale-a'), findsNothing);
         expect(find.textContaining('fresh-unstaged-b'), findsOneWidget);
@@ -1273,8 +1617,17 @@ void main() {
       'TerminalFileViewerPage fatal-error header shows Back, name, and subtitle without Insert-path and reloads on recovery',
       (tester) async {
         // Reconnect recovery from fatal error.
-        final reconnectEnv = docSession('a.txt', 'reconnected-body', connected: false, openSftpFailures: 1);
-        await _pumpViewerPage(tester, reconnectEnv.session, '/home/dev/docs/a.txt');
+        final reconnectEnv = docSession(
+          'a.txt',
+          'reconnected-body',
+          connected: false,
+          openSftpFailures: 1,
+        );
+        await _pumpViewerPage(
+          tester,
+          reconnectEnv.session,
+          '/home/dev/docs/a.txt',
+        );
         expect(find.textContaining(_kNotConnected), findsOneWidget);
         expect(find.byTooltip('Back'), findsOneWidget);
         expect(find.text('a.txt'), findsOneWidget);
@@ -1289,7 +1642,12 @@ void main() {
         expect(find.byTooltip('Insert path'), findsOneWidget);
 
         // linkReconnecting recovery from fatal error.
-        final linkEnv = docSession('b.txt', 'link-recovered-body', linkReconnecting: true, openSftpFailures: 1);
+        final linkEnv = docSession(
+          'b.txt',
+          'link-recovered-body',
+          linkReconnecting: true,
+          openSftpFailures: 1,
+        );
         await _pumpViewerPage(tester, linkEnv.session, '/home/dev/docs/b.txt');
         expect(find.textContaining(_kNotConnected), findsOneWidget);
         expect(find.byTooltip('Back'), findsOneWidget);
@@ -1461,9 +1819,11 @@ class _FakeFilesSession extends TerminalSessionController {
     this.cwdValue,
     String platform = '',
     this.muxerValue = '',
-    this.execResults = const {},
-    this.execThrows = false,
-    this.pendingExec = const {},
+    this.gitStatuses = const {},
+    this.gitDiffs = const {},
+    this.gitDocs = const {},
+    this.gitThrows = false,
+    this.pendingDiffs = const {},
     this.connected = true,
     this.linkReconnectingValue = false,
     this.openSftpFailures = 0,
@@ -1478,11 +1838,38 @@ class _FakeFilesSession extends TerminalSessionController {
   Future<SftpSession>? openSftpGate;
   final String? cwdValue;
   final String muxerValue;
-  final Map<String, ExecOutput> execResults;
-  bool execThrows, connected, linkReconnectingValue;
-  final Map<String, Future<ExecOutput>> pendingExec;
-  final sent = <String>[], execCalls = <String>[];
+  final Map<String, NodeGitStatus> gitStatuses;
+  final Map<(String, String, bool), NodeGitDiff> gitDiffs;
+  final Map<String, NodeGitDocs> gitDocs;
+  bool gitThrows, connected, linkReconnectingValue;
+  final Map<(String, String, bool), Future<NodeGitDiff?>> pendingDiffs;
+  final sent = <String>[],
+      gitStatusCalls = <String>[],
+      gitDocsCalls = <String>[];
   int sftpOpens = 0, openSftpFailures;
+
+  @override
+  late final TerminalFilesCache filesCache = TerminalFilesCache(
+    openSftp: openSftp,
+    fetchGitStatus: (cwd) async {
+      gitStatusCalls.add(cwd);
+      if (gitThrows) throw StateError('git unavailable');
+      return gitStatuses[cwd] ??
+          const NodeGitStatus(isRepo: false, gitAvailable: true);
+    },
+    fetchGitDiff: (repo, path, {bool staged = false}) async {
+      if (gitThrows) throw StateError('git unavailable');
+      final pending = pendingDiffs[(repo, path, staged)];
+      if (pending != null) return pending;
+      return gitDiffs[(repo, path, staged)] ?? const NodeGitDiff(diff: '');
+    },
+    fetchGitDocs: (cwd) async {
+      gitDocsCalls.add(cwd);
+      if (gitThrows) throw StateError('git unavailable');
+      return gitDocs[cwd] ?? const NodeGitDocs();
+    },
+    nodePlatform: host.platform,
+  );
 
   void setConnected(bool v) {
     if (connected == v) return;
@@ -1519,19 +1906,15 @@ class _FakeFilesSession extends TerminalSessionController {
   }
 
   @override
-  Future<ExecOutput> exec(String command, {Duration timeout = const Duration(seconds: 8)}) async {
-    execCalls.add(command);
-    if (execThrows) throw StateError('exec unavailable');
-    return pendingExec[command] ?? execResults[command] ?? const ExecOutput(stdout: '', stderr: '', exitCode: 1);
-  }
-
-  @override
   void sendText(String text) => sent.add(text);
 }
 
 class _NoAuxFilesSession extends TerminalSessionController {
   _NoAuxFilesSession({this.cwdValue})
-    : super(host: buildHost('files'), repository: FakeTerminalRepository.noNetwork());
+    : super(
+        host: buildHost('files'),
+        repository: FakeTerminalRepository.noNetwork(),
+      );
 
   final String? cwdValue;
   @override

@@ -1088,9 +1088,7 @@ void main() {
 
           final pollsBefore = aux.fetchStateCalls;
           final focusBefore = aux.focusCalls;
-          int gitCalls() => aux.commands
-              .where((cmd) => cmd.contains('rev-parse --abbrev-ref HEAD'))
-              .length;
+          int gitCalls() => aux.gitStatusCalls.length;
           final gitBefore = gitCalls();
           aux.resizes.clear();
 

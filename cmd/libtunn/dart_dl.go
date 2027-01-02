@@ -267,16 +267,24 @@ func sshConnectDart(reqJSON string, dartPort int64, dartAPI unsafe.Pointer) stri
 	)
 }
 
-// sshCtrlOpenDart is the testable Go implementation behind tunn_ssh_ctrl_open.
-func sshCtrlOpenDart(id uint64, dartPort int64, dartAPI unsafe.Pointer) string {
-	if err := ensureDartPort("ssh ctrl", dartPort, dartAPI); err != nil {
+// sshUnixHTTPDart is the testable Go implementation behind tunn_ssh_unix_http.
+func sshUnixHTTPDart(id uint64, reqJSON string, dartPort int64, dartAPI unsafe.Pointer) string {
+	if err := ensureDartPort("ssh unix http", dartPort, dartAPI); err != nil {
 		return sshErrorJSON(sshErrInvalidRequest, err)
 	}
-	return sshCtrlOpen(
-		id,
-		func(chunk []byte) bool { return postDartBytes(dartPort, chunk) },
-		func(msg string) bool { return postDartString(dartPort, msg) },
-	)
+	return sshUnixHTTP(id, reqJSON, func(msg string) bool {
+		return postDartString(dartPort, msg)
+	})
+}
+
+// sshPTYRequestDart is the testable Go implementation behind tunn_ssh_pty_request.
+func sshPTYRequestDart(id uint64, reqJSON string, dartPort int64, dartAPI unsafe.Pointer) string {
+	if err := ensureDartPort("ssh pty request", dartPort, dartAPI); err != nil {
+		return sshErrorJSON(sshErrInvalidRequest, err)
+	}
+	return sshPTYRequest(id, reqJSON, func(msg string) bool {
+		return postDartString(dartPort, msg)
+	})
 }
 
 // sshSftpTransferDart is the testable Go implementation behind

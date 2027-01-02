@@ -1,3 +1,4 @@
+import 'package:tunn_app/core/domain/tunn_ssh_exception.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_action_deps.dart';
@@ -280,11 +281,6 @@ class TerminalTabActionRunner {
       _emitTabAction(action, id: wireId, ok: false);
       return false;
     }
-    if (_deps.session.isCtrlDegraded() || _deps.tabs.isUsingSnapshotTabs()) {
-      // Explicit user action: bypass backoff and attempt control-channel
-      // recovery immediately.
-      aux.resetCtrlBackoff();
-    }
     final epoch = _deps.session.getStatusEpoch();
     _inFlightTabActions += 1;
     if (_inFlightTabActions == 1) {
@@ -293,10 +289,7 @@ class TerminalTabActionRunner {
     TermState? state;
     var threw = false;
     final wireCwd = (cwd != null && cwd.isNotEmpty)
-        ? formatRemotePathForWireCwd(
-            cwd,
-            isWindows: _deps.session.isWindows(),
-          )
+        ? formatRemotePathForWireCwd(cwd, isWindows: _deps.session.isWindows())
         : cwd;
     try {
       state = await aux.tabAction(
@@ -307,6 +300,16 @@ class TerminalTabActionRunner {
         prompt: prompt,
         workspace: workspace,
       );
+    } on TunnSshException catch (error) {
+      if (action == TerminalTabAction.close &&
+          _closingLastTab &&
+          (error.code == 'session_closed' ||
+              error.code == 'transport_closed')) {
+        state = TermState(muxer: _deps.session.getMuxer());
+      } else {
+        state = null;
+        threw = true;
+      }
     } catch (_) {
       state = null;
       threw = true;
@@ -314,6 +317,16 @@ class TerminalTabActionRunner {
     if (_deps.session.isDisposed() ||
         !_deps.session.isConnected() ||
         epoch != _deps.session.getStatusEpoch()) {
+      if (action == TerminalTabAction.close &&
+          _closingLastTab &&
+          !_deps.session.isDisposed()) {
+        _inFlightTabActions = _inFlightTabActions > 0
+            ? _inFlightTabActions - 1
+            : 0;
+        _closingLastTab = false;
+        _emitTabAction(action, id: wireId, ok: true);
+        return true;
+      }
       _emitTabAction(action, id: wireId, ok: false);
       return false;
     }

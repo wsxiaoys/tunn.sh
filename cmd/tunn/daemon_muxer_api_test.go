@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,6 +19,7 @@ import (
 
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/muxer/muxertest"
+	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 )
 
@@ -42,15 +45,19 @@ func TestPanelMuxRejectsAllDaemonOnlyAndMuxerRoutes(t *testing.T) {
 		"/v1/expose/remove",
 		"/v1/daemon/shutdown",
 		"/v1/muxer/tabs",
+		"/v1/muxer/tabs/t1",
 		"/v1/muxer/tabs/t1/screen",
 		"/v1/muxer/tabs/t1/screen?ansi=1",
 		"/v1/muxer/tabs/t1/input",
+		"/v1/git/status?cwd=/tmp",
+		"/v1/git/diff?repo=/tmp&path=a.go",
+		"/v1/git/docs?cwd=/tmp",
 		"/v1/unknown/future-route",
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
 	for _, path := range forbiddenPaths {
-		for _, method := range []string{http.MethodGet, http.MethodPost} {
+		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
 			var body io.Reader
 			if method == http.MethodPost {
 				body = strings.NewReader(`{}`)
@@ -161,7 +168,7 @@ func TestUnixMuxMuxerAPIWithHC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /v1/muxer/tabs: %v", err)
 	}
-	var tabsResp muxerTabsResp
+	var tabsResp node.MuxerTabsResponse
 	if err := json.NewDecoder(resp.Body).Decode(&tabsResp); err != nil {
 		resp.Body.Close()
 		t.Fatalf("decode /v1/muxer/tabs: %v", err)
@@ -170,8 +177,8 @@ func TestUnixMuxMuxerAPIWithHC(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/muxer/tabs status = %d, want 200", resp.StatusCode)
 	}
-	if tabsResp.Muxer != "hc" || len(tabsResp.Tabs) != 1 {
-		t.Fatalf("tabsResp = %+v, want muxer=hc and 1 visible tab", tabsResp)
+	if tabsResp.Muxer != "hc" || tabsResp.Home != home || len(tabsResp.Tabs) != 1 {
+		t.Fatalf("tabsResp = %+v, want muxer=hc, home=%q, and 1 visible tab", tabsResp, home)
 	}
 	tb := tabsResp.Tabs[0]
 	if tb.ID != "t1" || tb.App != "claude" || tb.Workspace != "sp1" || tb.WorkspaceLabel != "fct" {
@@ -194,7 +201,7 @@ func TestUnixMuxMuxerAPIWithHC(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET screen%s: %v", query, err)
 		}
-		var sr muxerScreenResp
+		var sr node.MuxerScreenResponse
 		if err := json.NewDecoder(sresp.Body).Decode(&sr); err != nil {
 			sresp.Body.Close()
 			t.Fatalf("decode screen%s: %v", query, err)
@@ -246,7 +253,7 @@ func TestUnixMuxMuxerAPIWithHC(t *testing.T) {
 		`{not-json`,
 		`{"text":"hi"}{"text":"extra"}`,
 		`{"keys":["BogusKey"]}`,
-		`{"text":"` + strings.Repeat("a", muxerInputMaxBodyBytes+10) + `"}`,
+		`{"text":"` + strings.Repeat("a", node.MuxerInputMaxBodyBytes+10) + `"}`,
 	} {
 		code, _ = postDaemonSocket(t, dc, "/v1/muxer/tabs/t1/input", badBody)
 		if code != http.StatusBadRequest {
@@ -260,13 +267,36 @@ func TestUnixMuxMuxerAPIWithHC(t *testing.T) {
 		}
 	}
 
+	// 5. POST /v1/muxer/tabs creates a new tab and returns its ID, and DELETE removes it.
+	code, body = postDaemonSocket(t, dc, "/v1/muxer/tabs", `{"cwd":"`+workDir+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /v1/muxer/tabs = (%d, %q), want 200", code, body)
+	}
+	var created node.MuxerCreateTabResponse
+	if err := json.Unmarshal([]byte(body), &created); err != nil || created.ID == "" {
+		t.Fatalf("POST /v1/muxer/tabs body = %q (err=%v), want non-empty id", body, err)
+	}
+	delReq, _ := http.NewRequest(http.MethodDelete, "http://daemon/v1/muxer/tabs/"+created.ID, nil)
+	delResp, err := client.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE /v1/muxer/tabs/%s: %v", created.ID, err)
+	}
+	var deleted node.MuxerDeleteTabResponse
+	_ = json.NewDecoder(delResp.Body).Decode(&deleted)
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK || !deleted.OK || deleted.FallbackID != "t1" {
+		t.Fatalf("DELETE /v1/muxer/tabs/%s = (%d, %+v), want 200 ok=true fallback_id=t1", created.ID, delResp.StatusCode, deleted)
+	}
+
 	// Wrong HTTP methods return 405 with Allow header.
 	methodChecks := []struct {
 		method    string
 		path      string
 		wantAllow string
 	}{
-		{http.MethodPost, "/v1/muxer/tabs", http.MethodGet},
+		{http.MethodDelete, "/v1/muxer/tabs", "GET, POST"},
+		{http.MethodGet, "/v1/muxer/tabs/t1", http.MethodDelete},
+		{http.MethodPost, "/v1/muxer/tabs/t1", http.MethodDelete},
 		{http.MethodPost, "/v1/muxer/tabs/t1/screen", http.MethodGet},
 		{http.MethodGet, "/v1/muxer/tabs/t1/input", http.MethodPost},
 	}
@@ -326,7 +356,7 @@ func TestUnixMuxMuxerAPIWithRex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET rex screen?ansi=1: %v", err)
 	}
-	var sr muxerScreenResp
+	var sr node.MuxerScreenResponse
 	if err := json.NewDecoder(resp.Body).Decode(&sr); err != nil {
 		resp.Body.Close()
 		t.Fatalf("decode rex screen: %v", err)
@@ -397,8 +427,9 @@ func TestUnixMuxMuxerAPINoMuxerAndUnsupported(t *testing.T) {
 		}
 		raw, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(raw)) != `{"muxer":"","tabs":[]}` {
-			t.Fatalf("no-muxer /v1/muxer/tabs = (%d, %s), want (200, {\"muxer\":\"\",\"tabs\":[]})", resp.StatusCode, raw)
+		var noMux node.MuxerTabsResponse
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &noMux) != nil || noMux.Muxer != "" || len(noMux.Tabs) != 0 || !strings.Contains(string(raw), `"tabs":[]`) {
+			t.Fatalf("no-muxer /v1/muxer/tabs = (%d, %s), want 200 empty muxer & tabs", resp.StatusCode, raw)
 		}
 
 		sresp, err := client.Get("http://daemon/v1/muxer/tabs/t1/screen")
@@ -449,4 +480,129 @@ func TestUnixMuxMuxerAPINoMuxerAndUnsupported(t *testing.T) {
 			t.Errorf("bare /input status = %d, want 501", code)
 		}
 	})
+}
+
+func TestUnifiedDaemonStatusPassesLiveStateAndReportsStats(t *testing.T) {
+	statusEnv(t)
+	p := prefs.Default()
+	p.Node.Enabled = true
+	saveTestPrefs(t, p)
+
+	gotLiveState := make(chan *node.LiveState, 1)
+	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		PanelListenAddr: "127.0.0.1:0",
+		SkipLogFile:     true,
+		Deps: daemonDeps{
+			RunNode: func(ctx context.Context, cfg node.Config) error {
+				select {
+				case gotLiveState <- cfg.LiveState:
+				default:
+				}
+				<-ctx.Done()
+				return nil
+			},
+		},
+	}, nil)
+
+	select {
+	case ls := <-gotLiveState:
+		if ls == nil {
+			t.Fatal("RunNode received nil cfg.LiveState, want non-nil *node.LiveState")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for RunNode to receive cfg.LiveState")
+	}
+
+	dc := newDaemonClient(sockPath)
+	rep := fetchDaemonStatus(t, dc)
+	if rep.Stats == nil {
+		t.Fatal("GET /v1/status missing stats")
+	}
+}
+
+// TestUnixMuxGitControlRoutes verifies that /v1/git/status, /v1/git/diff, and
+// /v1/git/docs are reachable over the local daemon.sock Unix socket.
+func TestUnixMuxGitControlRoutes(t *testing.T) {
+	statusEnv(t)
+	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		PanelListenAddr: "127.0.0.1:0",
+		SkipLogFile:     true,
+	}, nil)
+
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# docs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dc := newDaemonClient(sockPath)
+	client := dc.httpClient(5 * time.Second)
+
+	// GET /v1/git/status
+	var st node.GitStatusResponse
+	resp, err := client.Get("http://daemon/v1/git/status?cwd=" + url.QueryEscape(repo))
+	if err != nil {
+		t.Fatalf("GET /v1/git/status: %v", err)
+	}
+	decErr := json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || decErr != nil {
+		t.Fatalf("GET /v1/git/status = (%d, err=%v)", resp.StatusCode, decErr)
+	}
+	if !st.IsRepo || !st.GitAvailable || st.Branch == nil || st.Branch.Name != "main" || len(st.Changes) != 1 {
+		t.Fatalf("status = %+v", st)
+	}
+
+	// GET /v1/git/diff
+	var diff node.GitDiffResponse
+	dresp, err := client.Get("http://daemon/v1/git/diff?repo=" + url.QueryEscape(repo) + "&path=file.txt&staged=0")
+	if err != nil {
+		t.Fatalf("GET /v1/git/diff: %v", err)
+	}
+	decErr = json.NewDecoder(dresp.Body).Decode(&diff)
+	dresp.Body.Close()
+	if dresp.StatusCode != http.StatusOK || decErr != nil {
+		t.Fatalf("GET /v1/git/diff = (%d, err=%v)", dresp.StatusCode, decErr)
+	}
+	if diff.Truncated || !strings.Contains(diff.Diff, "+v2") {
+		t.Fatalf("diff = %+v", diff)
+	}
+
+	// GET /v1/git/docs
+	var docs node.GitDocsResponse
+	mdResp, err := client.Get("http://daemon/v1/git/docs?cwd=" + url.QueryEscape(repo))
+	if err != nil {
+		t.Fatalf("GET /v1/git/docs: %v", err)
+	}
+	decErr = json.NewDecoder(mdResp.Body).Decode(&docs)
+	mdResp.Body.Close()
+	if mdResp.StatusCode != http.StatusOK || decErr != nil {
+		t.Fatalf("GET /v1/git/docs = (%d, err=%v)", mdResp.StatusCode, decErr)
+	}
+	if docs.Partial || len(docs.Docs) != 1 || docs.Docs[0].Name != "README.md" {
+		t.Fatalf("docs = %+v", docs)
+	}
 }

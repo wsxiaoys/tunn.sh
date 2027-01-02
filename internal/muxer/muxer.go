@@ -77,6 +77,8 @@ type Tab struct {
 	Active         bool               `json:"active"`
 	Status         *AgentStatus       `json:"status,omitempty"`
 	Chat           bool               `json:"chat,omitempty"`
+	Cols           int                `json:"cols,omitempty"`
+	Rows           int                `json:"rows,omitempty"`
 	Foreground     *ForegroundProcess `json:"-"`
 
 	// paneCwd is the tab's focused pane cwd, used to report the active
@@ -705,6 +707,10 @@ func (s *tabStatusMemoryStore) apply(muxerName string, tabs []Tab) {
 	}
 }
 
+// ErrInvalidTabRequest wraps client-side tab action validation errors
+// (missing id, unknown harness, invalid prompt combination, or unknown action).
+var ErrInvalidTabRequest = errors.New("muxer: invalid tab request")
+
 // DoTabAction runs one tab action ("select", "new", "close") on the muxer
 // this terminal runs, returning the next remembered unit selection for the
 // session. It fails when the terminal has no muxer, the action needs an id
@@ -715,17 +721,27 @@ func DoTabAction(ctx context.Context, q Query, req TabRequest) (string, error) {
 	if m == nil {
 		return q.Unit, errors.New("no muxer")
 	}
+	return DoTabActionOn(ctx, m, q, req)
+}
+
+// DoTabActionOn runs one tab action ("select", "new", "close") directly on m
+// with the same validation rules as DoTabAction.
+func DoTabActionOn(ctx context.Context, m Muxer, q Query, req TabRequest) (string, error) {
+	q.NeedCwd = false
+	if m == nil {
+		return q.Unit, errors.New("no muxer")
+	}
 	switch req.Action {
 	case "select":
 		if req.ID == "" {
-			return q.Unit, errors.New("tab id required")
+			return q.Unit, fmt.Errorf("%w: tab id required", ErrInvalidTabRequest)
 		}
 		return m.SelectTab(ctx, q, req.ID)
 	case "new":
 		// Fail before any tab is created: an unknown harness or invalid
 		// prompt combination must not leave a dead tab behind.
 		if _, err := harnessCommand(req.Harness, req.Prompt); err != nil {
-			return q.Unit, err
+			return q.Unit, fmt.Errorf("%w: %w", ErrInvalidTabRequest, err)
 		}
 		return m.NewTab(ctx, q, NewTabOpts{
 			Cwd:       req.Cwd,
@@ -735,11 +751,11 @@ func DoTabAction(ctx context.Context, q Query, req TabRequest) (string, error) {
 		})
 	case "close":
 		if req.ID == "" {
-			return q.Unit, errors.New("tab id required")
+			return q.Unit, fmt.Errorf("%w: tab id required", ErrInvalidTabRequest)
 		}
 		return m.CloseTab(ctx, q, req.ID)
 	}
-	return q.Unit, fmt.Errorf("unknown tab action %q", req.Action)
+	return q.Unit, fmt.Errorf("%w: unknown tab action %q", ErrInvalidTabRequest, req.Action)
 }
 
 // runMuxer runs one muxer action in $HOME, discarding its output; the error

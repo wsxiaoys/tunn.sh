@@ -23,7 +23,7 @@ enum TerminalRecoveryMode {
   /// stays alive.
   linkResuming,
 
-  /// The live shell is up, but the `tunn.ctrl:0` control channel is degraded.
+  /// The live shell is up, but the node control plane is degraded.
   ctrlDegraded,
 }
 
@@ -231,11 +231,7 @@ class _TerminalRecoverySheetState extends State<TerminalRecoverySheet> {
                 const SizedBox(height: 8),
                 Text(
                   subtitle,
-                  style: TextStyle(
-                    color: muted,
-                    fontSize: 13,
-                    height: 1.35,
-                  ),
+                  style: TextStyle(color: muted, fontSize: 13, height: 1.35),
                 ),
                 if (mode == TerminalRecoveryMode.linkResuming) ...[
                   const SizedBox(height: 14),
@@ -245,9 +241,7 @@ class _TerminalRecoverySheetState extends State<TerminalRecoverySheet> {
                     decoration: BoxDecoration(
                       color: palette.panelElevatedFor(brightness),
                       borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: palette.borderFor(brightness),
-                      ),
+                      border: Border.all(color: palette.borderFor(brightness)),
                     ),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,

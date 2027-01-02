@@ -90,7 +90,6 @@ class TerminalWorkspaceController extends ChangeNotifier {
     return _sessions[_activeIndex.clamp(0, _sessions.length - 1)];
   }
 
-
   void setEnterSequence(TerminalEnterSequence sequence) {
     _enterSequence = sequence;
     for (final session in _sessions) {
@@ -121,7 +120,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
 
   /// Syncs the room's already-decrypted [RoomNode.agents] snapshots into open
   /// terminal sessions (and caches them for newly opened sessions) so the `[N]`
-  /// tab button can fall back to the snapshot whenever `tunn.ctrl:0` is down.
+  /// tab button can fall back to the snapshot whenever live control is down.
   void syncRoomNodes(List<RoomNode> nodes) {
     _snapshotAgentsByHostId.clear();
     _snapshotAgentsByName.clear();

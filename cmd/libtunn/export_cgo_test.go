@@ -18,13 +18,13 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
-		"tunn_ssh_exec": func() string {
-			p := tunn_ssh_exec(0, nil, 0)
+		"tunn_ssh_unix_http": func() string {
+			p := tunn_ssh_unix_http(0, nil, 0, nil)
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
-		"tunn_ssh_ctrl_open": func() string {
-			p := tunn_ssh_ctrl_open(0, 0, nil)
+		"tunn_ssh_pty_request": func() string {
+			p := tunn_ssh_pty_request(0, nil, 0, nil)
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
@@ -168,18 +168,8 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 	if rc := tunn_ssh_resize(1, -1, 24, 0, 0); rc != -1 {
 		t.Fatalf("tunn_ssh_resize(1, -1, 24, 0, 0) = %d, want -1", rc)
 	}
-	if rc := tunn_ssh_ctrl_write(0, nil, 0); rc != -1 {
-		t.Fatalf("tunn_ssh_ctrl_write(0, nil, 0) = %d, want -1", rc)
-	}
-	if rc := tunn_ssh_ctrl_write(1, nil, -1); rc != -1 {
-		t.Fatalf("tunn_ssh_ctrl_write(1, nil, -1) = %d, want -1", rc)
-	}
-	if rc := tunn_ssh_ctrl_write(1, nil, 4); rc != -1 {
-		t.Fatalf("tunn_ssh_ctrl_write(1, nil, 4) = %d, want -1", rc)
-	}
 	tunn_ssh_probe(0)
 	tunn_ssh_close(0)
-	tunn_ssh_ctrl_close(0)
 	tunn_ssh_sftp_close(0)
 	tunn_ssh_sftp_cancel(0)
 	tunn_socks_stop(nil)

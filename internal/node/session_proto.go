@@ -14,7 +14,7 @@ import (
 // launch to open an in-process stream instead of exec'ing a child (critical
 // for rex, whose CLI `rex attach` is print-only).
 func (s *session) protoSource() muxer.ProtoSource {
-	q := s.term().muxQuery(false)
+	q := s.muxQuery(false)
 	if q.Shell != "" {
 		prog := muxer.ProgramName(q.Shell)
 		for _, m := range muxer.All() {
@@ -60,7 +60,7 @@ const (
 // context off the serve(reqs) goroutine before handing off to runProto.
 func (s *session) runProtoEnsure(src muxer.ProtoSource) {
 	ctx, cancel := s.boundedCtx(stateTimeout)
-	q := s.term().muxQuery(false)
+	q := s.muxQuery(false)
 	if m := muxer.Active(ctx, q); m != nil {
 		_ = muxer.EnsureAttachUnit(ctx, m, q)
 	}
@@ -75,9 +75,6 @@ func (s *session) runProtoEnsure(src muxer.ProtoSource) {
 func (s *session) runProto(src muxer.ProtoSource) {
 	defer close(s.done)
 	defer s.closeAgent()
-	if s.cs != nil {
-		defer s.cs.clearShell(s)
-	}
 
 	switchCh := make(chan string, 1)
 	s.mu.Lock()
@@ -221,7 +218,7 @@ func (s *session) startProtoInputPump(switchCh <-chan string) {
 }
 
 func (s *session) protoQuery() muxer.Query {
-	q := s.term().muxQuery(false)
+	q := s.muxQuery(false)
 	s.mu.Lock()
 	if s.pty != nil && s.pty.Cols > 0 && s.pty.Rows > 0 {
 		q.Cols, q.Rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
@@ -426,7 +423,7 @@ func (s *session) tryProtoFallback(ctx context.Context, src muxer.ProtoSource, s
 		return "", false, false
 	}
 	fbCtx, fbCancel := context.WithTimeout(ctx, stateTimeout)
-	fallback := fb.FallbackUnit(fbCtx, s.term().muxQuery(false), unit)
+	fallback := fb.FallbackUnit(fbCtx, s.muxQuery(false), unit)
 	fbCancel()
 	nextUnit, retarget, hangingUp = s.awaitRetarget(ctx, switchCh)
 	if retarget {

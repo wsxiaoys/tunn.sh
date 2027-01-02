@@ -266,21 +266,33 @@ void main() {
     );
 
     test(
-      'ssh_exec, ssh_ctrl_open, ssh_sftp_open, ssh_sftp_op_replies, and ssh_sftp_transfer match parsers',
+      'ssh_unix_http_* and ssh_pty_request_* match request builders and parsers',
       () {
-        for (final row in _rows(doc, 'ssh_exec')) {
+        final httpReqWire =
+            (doc['ssh_unix_http_request']! as Map<Object?, Object?>)
+                .cast<String, Object?>();
+        final httpReq = TunnSshUnixHttpRequest(
+          socket: httpReqWire['socket']! as String,
+          method: httpReqWire['method']! as String,
+          path: httpReqWire['path']! as String,
+          bodyB64: httpReqWire['body_b64']! as String,
+          contentType: httpReqWire['content_type']! as String,
+          timeoutMs: httpReqWire['timeout_ms']! as int,
+          maxResponseBytes: httpReqWire['max_response_bytes']! as int,
+        );
+        expect(httpReq.toJson(), httpReqWire);
+        expect(jsonDecode(httpReq.toJsonString()), httpReqWire);
+
+        for (final row in _rows(doc, 'ssh_unix_http_start')) {
           final expectOk = row['expect_ok']! as bool;
           final wire = (row['wire']! as Map<Object?, Object?>)
               .cast<String, Object?>();
           final raw = jsonEncode(wire);
           if (expectOk) {
-            final parsed = parseTunnSshExec(raw);
-            expect(parsed.stdout, wire['stdout']);
-            expect(parsed.stderr, wire['stderr']);
-            expect(parsed.exitCode, wire['exit_code']);
+            expect(() => parseTunnSshUnixHttpStart(raw), returnsNormally);
           } else {
             expect(
-              () => parseTunnSshExec(raw),
+              () => parseTunnSshUnixHttpStart(raw),
               throwsA(
                 isA<TunnSshException>().having(
                   (e) => e.code,
@@ -292,16 +304,19 @@ void main() {
           }
         }
 
-        for (final row in _rows(doc, 'ssh_ctrl_open')) {
+        for (final row in _rows(doc, 'ssh_unix_http_reply')) {
           final expectOk = row['expect_ok']! as bool;
           final wire = (row['wire']! as Map<Object?, Object?>)
               .cast<String, Object?>();
           final raw = jsonEncode(wire);
           if (expectOk) {
-            expect(parseTunnSshCtrlOpen(raw), wire['ctrl_id']);
+            final parsed = parseTunnSshUnixHttpReply(raw);
+            expect(parsed.status, wire['status']);
+            expect(base64Encode(parsed.body), wire['body_b64']);
+            expect(parsed.contentType, wire['content_type']);
           } else {
             expect(
-              () => parseTunnSshCtrlOpen(raw),
+              () => parseTunnSshUnixHttpReply(raw),
               throwsA(
                 isA<TunnSshException>().having(
                   (e) => e.code,
@@ -313,6 +328,64 @@ void main() {
           }
         }
 
+        final ptyReqWire = (doc['ssh_pty_request']! as Map<Object?, Object?>)
+            .cast<String, Object?>();
+        final ptyReq = TunnSshPtyRequest.select(
+          'tab-1',
+          timeoutMs: ptyReqWire['timeout_ms']! as int,
+        );
+        expect(ptyReq.toJson(), ptyReqWire);
+        expect(jsonDecode(ptyReq.toJsonString()), ptyReqWire);
+
+        for (final row in _rows(doc, 'ssh_pty_request_start')) {
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            expect(() => parseTunnSshPtyRequestStart(raw), returnsNormally);
+          } else {
+            expect(
+              () => parseTunnSshPtyRequestStart(raw),
+              throwsA(
+                isA<TunnSshException>().having(
+                  (e) => e.code,
+                  'code',
+                  wire['code'],
+                ),
+              ),
+            );
+          }
+        }
+
+        for (final row in _rows(doc, 'ssh_pty_request_reply')) {
+          final expectOk = row['expect_ok']! as bool;
+          final wire = (row['wire']! as Map<Object?, Object?>)
+              .cast<String, Object?>();
+          final raw = jsonEncode(wire);
+          if (expectOk) {
+            final parsed = parseTunnSshPtyRequestReply(raw);
+            expect(parsed.ok, isTrue);
+            expect(parsed.accepted, wire['accepted']);
+          } else {
+            expect(
+              () => parseTunnSshPtyRequestReply(raw),
+              throwsA(
+                isA<TunnSshException>().having(
+                  (e) => e.code,
+                  'code',
+                  wire['code'],
+                ),
+              ),
+            );
+          }
+        }
+      },
+    );
+
+    test(
+      'ssh_sftp_open, ssh_sftp_op_replies, and ssh_sftp_transfer match parsers',
+      () {
         for (final row in _rows(doc, 'ssh_sftp_open')) {
           final expectOk = row['expect_ok']! as bool;
           final wire = (row['wire']! as Map<Object?, Object?>)

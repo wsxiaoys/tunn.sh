@@ -6,7 +6,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_polling_policy.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_optimistic_cwd_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_action_deps.dart';
@@ -16,7 +16,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_trac
 
 bool _defaultIsFocused() => true;
 
-/// Owns `tunn.ctrl:0` status polling, node/muxer metadata, snapshot tab
+/// Owns node daemon HTTP status polling, node/muxer metadata, snapshot tab
 /// fallback, optimistic tab mutations, in-flight mutation reconciliation,
 /// blocked-tab hints, and tab-switch overlay state.
 class TerminalCtrlCoordinator {
@@ -25,7 +25,8 @@ class TerminalCtrlCoordinator {
     required this.switchRedrawGrace,
     this.switchResetGrace = const Duration(milliseconds: 2500),
     this.switchSyncOutputGrace = const Duration(milliseconds: 1200),
-    required this.branchResolver,
+    required Future<CachedGitStatus> Function(String cwd, {bool force})
+    loadGitStatus,
     required this._isConnected,
     required this._getAux,
     required this._onNotifyStatus,
@@ -48,7 +49,8 @@ class TerminalCtrlCoordinator {
   }) {
     _snapshotTabs = snapshotTabsFromRoomAgents(snapshotAgents);
     _cwdTracker = TerminalOptimisticCwdTracker(
-      branchResolver: branchResolver,
+      loadGitStatus: loadGitStatus,
+      onBranchChanged: _onNotifyStatus,
       isConnected: _isConnected,
       getAux: _getAux,
       getStatusEpoch: () => _statusEpoch,
@@ -112,7 +114,6 @@ class TerminalCtrlCoordinator {
   final Duration switchRedrawGrace;
   final Duration switchResetGrace;
   final Duration switchSyncOutputGrace;
-  final RemoteGitBranchResolver branchResolver;
   final String nodePlatform;
 
   final bool Function() _isConnected;
@@ -139,7 +140,7 @@ class TerminalCtrlCoordinator {
   NodeStats? _nodeStats;
   String _muxer = '';
   int _chatPort = 0;
-  // Remembers whether live `tunn.ctrl:0` state reported a multiplexer across
+  // Remembers whether live node control state reported a multiplexer across
   // disconnect/reconnect cycles (not cleared by `clearStatus()`), so silent
   // reconnect knows whether the remote node will replay muxer scrollback.
   bool? _lastKnownHasMuxer;
@@ -166,7 +167,6 @@ class TerminalCtrlCoordinator {
   // Re-run the state poll once the in-flight one settles: a refused tab action
   // asked for a reconcile while a (stale) poll was already on the wire.
   bool _repollQueued = false;
-  bool _resetBackoffOnRepoll = false;
 
   // Tab id opened from a blocked agent row on the Room screen; holds the
   // blocked keypad immediately while the session connects or switches tabs
@@ -174,7 +174,7 @@ class TerminalCtrlCoordinator {
   String? _expectedBlockedTabId;
 
   // Short-lived accelerated state-poll timers scheduled after the user submits
-  // a reply to a blocked prompt, so live `tunn.ctrl:0` state confirms whether
+  // a reply to a blocked prompt, so live node control state confirms whether
   // the agent left `blocked` (or moved to a follow-up question) without
   // waiting for the regular periodic poll interval.
   final List<Timer> _blockedReplyPollTimers = [];
@@ -230,7 +230,7 @@ class TerminalCtrlCoordinator {
   /// state has been observed.
   bool get hadMuxer => _lastKnownHasMuxer ?? _snapshotTabs.isNotEmpty;
 
-  /// The last confirmed active tab ID from live `tunn.ctrl:0` state, preserved
+  /// The last confirmed active tab ID from live node control state, preserved
   /// across disconnect/reconnect cycles so L2 auto-reconnect can reattach to it.
   String? get lastKnownActiveTabId => _lastKnownActiveTabId;
 
@@ -273,7 +273,7 @@ class TerminalCtrlCoordinator {
 
   /// Updates the room's already-decrypted [RoomNode.agents] snapshot for this
   /// node. Used as a fallback for the `[N]` tab button and tab sheet whenever
-  /// `tunn.ctrl:0` has not provided live muxer state.
+  /// live node control has not provided muxer state.
   void updateSnapshotAgents(List<RoomAgent> agents) {
     final next = snapshotTabsFromRoomAgents(agents);
     if (listEquals(next, _snapshotTabs)) {
@@ -311,7 +311,7 @@ class TerminalCtrlCoordinator {
     _onNotifyStatus();
   }
 
-  /// Schedules accelerated `tunn.ctrl:0` state polls after the user submits a
+  /// Schedules accelerated node control state polls after the user submits a
   /// reply to a blocked prompt.
   ///
   /// Does not mutate tab state optimistically: [isActiveTabBlocked] stays true
@@ -534,29 +534,40 @@ class TerminalCtrlCoordinator {
     _switchTracker.onSynchronizedOutputEnded();
   }
 
-  /// Resets control-channel backoff and re-polls if degraded when returning to
-  /// the foreground with a live session.
+  /// Applies a bare-shell working directory reported by `ghostty_dart`
+  /// (`terminal.onPwdChanged` / `terminal.onReset`). Ignored while a muxer is
+  /// active so muxer tabs keep authoritative per-tab CWD.
+  void onShellPwdChanged(String? normalizedPath) {
+    if (_disposed || _muxer.isNotEmpty) {
+      return;
+    }
+    if (_cwdTracker.applyBareShellCwd(normalizedPath)) {
+      _lastBranchRefreshAt = normalizedPath != null && normalizedPath.isNotEmpty
+          ? _clock()
+          : null;
+      _onNotifyStatus();
+    }
+  }
+
+  /// Resumes polling and re-polls if degraded when returning to the foreground
+  /// with a live session.
   void onResumeAliveSession() {
     _appPaused = false;
     _syncPollCadence();
-    _getAux()?.resetCtrlBackoff();
     if (_ctrlDegraded || !_hasLiveState) {
       if (_pollingState) {
         _repollQueued = true;
-        _resetBackoffOnRepoll = true;
       } else {
         unawaited(_pollState());
       }
     }
   }
 
-  /// Resets control-channel backoff and triggers a fresh state poll when the
-  /// underlying tunnel link recovers from a detached (`linkDown`) state.
+  /// Triggers a fresh state poll when the underlying tunnel link recovers from
+  /// a detached (`linkDown`) state.
   void onLinkRestored() {
-    _getAux()?.resetCtrlBackoff();
     if (_pollingState) {
       _repollQueued = true;
-      _resetBackoffOnRepoll = true;
     } else if (_ctrlDegraded || !_hasLiveState) {
       unawaited(_pollState());
     }
@@ -592,7 +603,6 @@ class TerminalCtrlCoordinator {
     _pollingActive = false;
     _tabActions.resetMutations();
     _repollQueued = false;
-    _resetBackoffOnRepoll = false;
     _stateTimer?.cancel();
     _cpuWarmupTimer?.cancel();
     _stateTimer = null;
@@ -690,7 +700,7 @@ class TerminalCtrlCoordinator {
             now.difference(_lastBranchRefreshAt!) >=
                 pollingPolicy.gitBranchRefreshInterval) {
           _lastBranchRefreshAt = now;
-          _cwdTracker.resolveBranchFor(current);
+          _cwdTracker.resolveBranchFor(current, force: true);
         }
       }
     } catch (_) {
@@ -703,10 +713,6 @@ class TerminalCtrlCoordinator {
       // on the wire: read the node's tab list again now.
       if (_repollQueued && epoch == _statusEpoch) {
         _repollQueued = false;
-        if (_resetBackoffOnRepoll) {
-          _resetBackoffOnRepoll = false;
-          _getAux()?.resetCtrlBackoff();
-        }
         unawaited(_pollState());
       }
     }
@@ -770,7 +776,10 @@ class TerminalCtrlCoordinator {
         state.tabs.isNotEmpty &&
         stateActiveTab?.id != _switchTracker.switchingTabId;
     if (applyTabs && !switchingToDifferentTab) {
-      if (_cwdTracker.applyLiveCwd(state.cwd)) {
+      if (_cwdTracker.applyLiveCwd(
+        state.cwd,
+        hasMuxer: state.muxer.isNotEmpty,
+      )) {
         _lastBranchRefreshAt = state.cwd.isNotEmpty ? _clock() : null;
         changed = true;
       }
@@ -902,6 +911,5 @@ class TerminalCtrlCoordinator {
     stopPolling();
     clearStatus();
     _switchTracker.dispose();
-    branchResolver.dispose();
   }
 }

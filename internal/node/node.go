@@ -103,6 +103,13 @@ type Config struct {
 	// SignalMux) open StreamSignal streams over the node's existing uplink.
 	SignalOpener *SignalOpener
 
+	// LiveState, when non-nil, is attached to the running node's in-memory
+	// status writer and inner SSH server so the host (e.g. the unified local
+	// daemon supervisor) serves live /v1/status (including inbound_sessions
+	// and stats) without re-reading daemon.json and shares live PTY session
+	// tracking with /v1/muxer/* handlers.
+	LiveState *LiveState
+
 	// SkipDaemonLock tells Run that the caller (the unified local daemon
 	// supervisor) already holds the $state/daemon.pid single-instance flock and
 	// Windows stop-event watcher for the process lifetime, so Run must not
@@ -389,7 +396,14 @@ func Run(ctx context.Context, cfg Config) error {
 	srv.ctx = ctx
 	srv.log = cfg.Log
 	srv.status = status
+	srv.stateDir = cfg.StateDir
+	srv.cacheDir = cfg.CacheDir
 	srv.busyCheck = cfg.BusyCheck
+	srv.selfLive.attach(srv, status)
+	if cfg.LiveState != nil {
+		cfg.LiveState.attach(srv, status)
+		defer cfg.LiveState.detach(srv)
+	}
 
 	// Bind the direct listener (and session-resume manager) once for the
 	// process lifetime, before dialing the relay, so the candidate port is

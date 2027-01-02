@@ -403,10 +403,15 @@ func TestTuiosTabActions(t *testing.T) {
 	want := []string{
 		"tuios focus-window -s work win-2",
 		"tuios new-window -s work",
+		"tuios list-windows -s work --json",
 		"tuios new-window -s work claude -- claude",
+		"tuios list-windows -s work --json",
 		"tuios new-window -s work --cwd " + work,
+		"tuios list-windows -s work --json",
 		"tuios new-window -s work --cwd " + work + " claude -- claude",
+		"tuios list-windows -s work --json",
 		"tuios new-window -s work antigravity -- agy",
+		"tuios list-windows -s work --json",
 		"tuios close-window -s work win-2",
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
@@ -427,8 +432,8 @@ func TestTuiosTabActions(t *testing.T) {
 		t.Fatalf("new codex with prompt: %v", err)
 	}
 	wantPrompt := []string{"tuios", "new-window", "-s", "work", "--cwd", work, "codex", "--", "codex", "--", "refactor parser"}
-	if len(gotArgs) != 1 || !slices.Equal(gotArgs[0], wantPrompt) {
-		t.Fatalf("tuios prompt args = %#v, want [%#v]", gotArgs, wantPrompt)
+	if len(gotArgs) < 1 || !slices.Equal(gotArgs[0], wantPrompt) {
+		t.Fatalf("tuios prompt args = %#v, want first %#v", gotArgs, wantPrompt)
 	}
 
 	gotArgs = nil
@@ -440,8 +445,8 @@ func TestTuiosTabActions(t *testing.T) {
 		t.Fatalf("new workspace+cwd: %v", err)
 	}
 	wantWs := []string{"tuios", "new-window", "-s", "work", "--workspace", "2", "--cwd", work}
-	if len(gotArgs) != 1 || !slices.Equal(gotArgs[0], wantWs) {
-		t.Fatalf("tuios workspace args = %#v, want [%#v]", gotArgs, wantWs)
+	if len(gotArgs) < 1 || !slices.Equal(gotArgs[0], wantWs) {
+		t.Fatalf("tuios workspace args = %#v, want first %#v", gotArgs, wantWs)
 	}
 }
 

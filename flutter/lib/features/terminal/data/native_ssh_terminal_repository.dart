@@ -7,13 +7,12 @@ import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
-import 'package:tunn_app/core/native/tunn_ffi_isolate_ops.dart';
 import 'package:tunn_app/core/native/tunn_ssh_backend.dart';
 import 'package:tunn_app/core/ssh/ssh_error_formatter.dart';
 import 'package:tunn_app/core/ssh/tunn_ssh_protocol.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/data/tunn_ctrl_client.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/data/node_daemon_http_client.dart';
+import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
@@ -190,6 +189,7 @@ class NativeSshTerminalRepository implements SshTerminalRepository {
         onLocalClose: () => closed = true,
         openSharedSftp: openSharedSftp,
         eventSink: eventSink,
+        initialTabId: ready.initialTabAccepted ? initialTabId : null,
         initialTabAccepted: ready.initialTabAccepted,
         dartApi: _dartApi,
         createReceivePort: _createReceivePort,
@@ -244,10 +244,11 @@ class NativeSshTerminalSession
     required this._onLocalClose,
     this._openSharedSftp,
     this._eventSink,
+    String? initialTabId,
     required this.initialTabAccepted,
     required this._dartApi,
     required this._createReceivePort,
-  });
+  }) : _initialTabId = initialTabId;
 
   final TunnSshBackend _backend;
   final int _sessionId;
@@ -261,6 +262,7 @@ class NativeSshTerminalSession
   final VoidCallback _onLocalClose;
   final NativeSharedSftpOpener? _openSharedSftp;
   final TerminalEventSink? _eventSink;
+  final String? _initialTabId;
   final Pointer<Void> _dartApi;
   final ReceivePort Function() _createReceivePort;
 
@@ -269,14 +271,13 @@ class NativeSshTerminalSession
 
   bool _closed = false;
 
-  late final TunnCtrlChannel _ctrlChannel = TunnCtrlChannel(
-    openTransport: () => NativeCtrlTransport.open(
-      backend: _backend,
-      sessionId: _sessionId,
-      dartApi: _dartApi,
-      createReceivePort: _createReceivePort,
-    ),
+  late final NodeDaemonHttpClient _ctrlClient = NodeDaemonHttpClient(
+    backend: _backend,
+    sessionId: _sessionId,
+    dartApi: _dartApi,
+    initialTabId: _initialTabId,
     eventSink: _eventSink,
+    createReceivePort: _createReceivePort,
   );
 
   /// The Go `tunn_ssh` numeric session handle.
@@ -321,7 +322,7 @@ class NativeSshTerminalSession
 
   @override
   Future<TermState?> fetchState() async =>
-      _closed ? null : _ctrlChannel.fetchState();
+      _closed ? null : _ctrlClient.fetchState();
 
   @override
   Future<TermState?> tabAction(
@@ -333,7 +334,7 @@ class NativeSshTerminalSession
     String? workspace,
   }) async => _closed
       ? null
-      : _ctrlChannel.tabAction(
+      : _ctrlClient.tabAction(
           action,
           id: id,
           cwd: cwd,
@@ -345,47 +346,41 @@ class NativeSshTerminalSession
   @override
   Future<void> focus() async {
     if (_closed) return;
-    await _ctrlChannel.focus();
+    await _ctrlClient.focus();
   }
 
   @override
   Future<void> blur() async {
     if (_closed) return;
-    await _ctrlChannel.blur();
+    await _ctrlClient.blur();
   }
 
   @override
   Future<void> releaseSize() async {
     if (_closed) return;
-    await _ctrlChannel.releaseSize();
+    await _ctrlClient.releaseSize();
   }
 
   @override
-  void resetCtrlBackoff() {
-    if (_closed) return;
-    _ctrlChannel.resetBackoff();
+  Future<NodeGitStatus?> fetchGitStatus(String cwd) async {
+    if (_closed || _isRemoteClosed()) return null;
+    return _ctrlClient.fetchGitStatus(cwd);
   }
 
   @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
+  Future<NodeGitDiff?> fetchGitDiff(
+    String repo,
+    String path, {
+    bool staged = false,
   }) async {
-    if (_closed || _isRemoteClosed()) {
-      throw const AppFailure('The SSH session is closed.');
-    }
-    final reply = await sshExecOffUiThread(
-      _backend,
-      sessionId: _sessionId,
-      command: command,
-      timeoutMs: timeout.inMilliseconds,
-    );
-    final parsed = parseTunnSshExec(reply);
-    return ExecOutput(
-      stdout: parsed.stdout,
-      stderr: parsed.stderr,
-      exitCode: parsed.exitCode,
-    );
+    if (_closed || _isRemoteClosed()) return null;
+    return _ctrlClient.fetchGitDiff(repo, path, staged: staged);
+  }
+
+  @override
+  Future<NodeGitDocs?> fetchGitDocs(String cwd) async {
+    if (_closed || _isRemoteClosed()) return null;
+    return _ctrlClient.fetchGitDocs(cwd);
   }
 
   @override
@@ -411,7 +406,7 @@ class NativeSshTerminalSession
     if (_closed) return;
     _closed = true;
     _onLocalClose();
-    unawaited(_ctrlChannel.close());
+    unawaited(_ctrlClient.close());
     final sub = _portSub;
     _portSub = null;
     if (sub != null) {

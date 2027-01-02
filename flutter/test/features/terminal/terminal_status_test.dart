@@ -8,7 +8,9 @@ import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -20,12 +22,16 @@ import '../../support/terminal_test_harness.dart';
 
 void main() {
   group('TerminalSessionController status polling', () {
-    test('polls cwd and resolves the git branch', () {
+    test('polls cwd and resolves the git branch via /v1/git/status', () {
       final session = _aux(
         cwd: '/home/u/project',
-        execResults: {
-          gitCmd('/home/u/project', 'rev-parse --abbrev-ref HEAD'):
-              const ExecOutput(stdout: 'main\n', stderr: '', exitCode: 0),
+        gitStatuses: {
+          '/home/u/project': const NodeGitStatus(
+            isRepo: true,
+            gitAvailable: true,
+            repo: '/home/u/project',
+            branch: GitBranch(name: 'main'),
+          ),
         },
       );
       _withController(session, (_, c) {
@@ -35,28 +41,26 @@ void main() {
       });
     });
 
-    test('resolves a detached HEAD to its short commit', () {
+    test('displays detached HEAD short commit from /v1/git/status', () {
       final session = _aux(
         cwd: '/repo',
-        execResults: {
-          gitCmd('/repo', 'rev-parse --abbrev-ref HEAD'):
-              const ExecOutput(stdout: 'HEAD\n', stderr: '', exitCode: 0),
-          gitCmd('/repo', 'rev-parse --short HEAD'):
-              const ExecOutput(stdout: 'abc1234\n', stderr: '', exitCode: 0),
+        gitStatuses: {
+          '/repo': const NodeGitStatus(
+            isRepo: true,
+            gitAvailable: true,
+            repo: '/repo',
+            branch: GitBranch(name: 'abc1234', detached: true),
+          ),
         },
       );
       _withController(session, (_, c) => expect(c.gitBranch, 'abc1234'));
     });
 
-    test('clears the branch silently when git fails', () {
+    test('clears the branch silently when not a repository', () {
       final session = _aux(
         cwd: '/tmp',
-        execResults: {
-          gitCmd('/tmp', 'rev-parse --abbrev-ref HEAD'): const ExecOutput(
-            stdout: '',
-            stderr: 'fatal: not a git repository',
-            exitCode: 128,
-          ),
+        gitStatuses: {
+          '/tmp': const NodeGitStatus(isRepo: false, gitAvailable: true),
         },
       );
       _withController(session, (_, c) {
@@ -66,22 +70,13 @@ void main() {
     });
 
     test(
-      'disposes branch resolver so in-flight git resolution completing after dispose is ignored',
+      'ignores in-flight git status completing after controller dispose',
       () {
         fakeAsync((async) {
-          final branchCompleter = Completer<ExecOutput>();
-          final shortHeadCalls = <String>[];
+          final statusCompleter = Completer<NodeGitStatus?>();
           final session = _aux(
             cwd: '/repo',
-            onExec: (cmd) {
-              if (cmd.contains('rev-parse --abbrev-ref HEAD')) {
-                return branchCompleter.future;
-              }
-              if (cmd.contains('rev-parse --short HEAD')) {
-                shortHeadCalls.add(cmd);
-              }
-              return const ExecOutput(stdout: '', stderr: '', exitCode: 1);
-            },
+            onFetchGitStatus: (_) => statusCompleter.future,
           );
           final controller = _statusController(session);
           var notificationsAfterDispose = 0;
@@ -98,15 +93,112 @@ void main() {
           controller.dispose();
           async.flushMicrotasks();
 
-          branchCompleter.complete(
-            const ExecOutput(stdout: 'HEAD\n', stderr: '', exitCode: 0),
+          statusCompleter.complete(
+            const NodeGitStatus(
+              isRepo: true,
+              gitAvailable: true,
+              repo: '/repo',
+              branch: GitBranch(name: 'main'),
+            ),
           );
           async.flushMicrotasks();
 
           expect(controller.gitBranch, isNull);
           expect(notificationsAfterDispose, 0);
-          expect(shortHeadCalls, isEmpty);
         });
+      },
+    );
+
+    test(
+      'parseTerminalPwd normalizes OSC 7 URIs, percent-encoded spaces, Windows drives, and raw paths',
+      () {
+        expect(
+          parseTerminalPwd('file://workstation/home/dev/project'),
+          '/home/dev/project',
+        );
+        expect(
+          parseTerminalPwd('file://workstation/home/dev/my%20app'),
+          '/home/dev/my app',
+        );
+        expect(
+          parseTerminalPwd('file:///C:/Users/Alice/my%20repo'),
+          '/C:/Users/Alice/my repo',
+        );
+        expect(
+          parseTerminalPwd('file://winhost/C:/Users/Alice/repo'),
+          '/C:/Users/Alice/repo',
+        );
+        expect(parseTerminalPwd('/var/log/app'), '/var/log/app');
+        expect(
+          parseTerminalPwd(r'C:\Users\Alice\repo'),
+          '/C:/Users/Alice/repo',
+        );
+        expect(parseTerminalPwd(''), isNull);
+        expect(parseTerminalPwd('relative/path'), isNull);
+      },
+    );
+
+    test(
+      'ghostty_dart onPwdChanged updates bare-shell cwd via OSC 7 / OSC 9 / OSC 1337, clears on RIS reset, and is gated when muxer is active',
+      () async {
+        final bareSession = _aux(
+          cwd: '',
+          muxer: '',
+          gitStatuses: {
+            '/home/dev/my app': const NodeGitStatus(
+              isRepo: true,
+              gitAvailable: true,
+              repo: '/home/dev/my app',
+              branch: GitBranch(name: 'dev'),
+            ),
+          },
+        );
+        final bareCtrl = _statusController(bareSession, pollMs: 3600000);
+        addTearDown(bareCtrl.dispose);
+        await bareCtrl.connect();
+        await pumpEventQueue();
+
+        // OSC 7 with percent-encoded space updates bare-shell cwd and resolves git branch.
+        bareSession.emitStdout('\x1b]7;file://host/home/dev/my%20app\x07');
+        await pumpEventQueue();
+        expect(bareCtrl.cwd, '/home/dev/my app');
+        expect(bareCtrl.gitBranch, 'dev');
+
+        // Periodic empty-cwd poll on bare shell must preserve OSC 7 cwd.
+        bareCtrl.refreshState();
+        await pumpEventQueue();
+        expect(bareCtrl.cwd, '/home/dev/my app');
+
+        // OSC 7 Windows drive path normalizes to canonical SFTP /C:/...
+        bareSession.emitStdout('\x1b]7;file://winhost/C:/Users/Alice/repo\x07');
+        await pumpEventQueue();
+        expect(bareCtrl.cwd, '/C:/Users/Alice/repo');
+
+        // OSC 1337 CurrentDir raw path updates cwd.
+        bareSession.emitStdout('\x1b]1337;CurrentDir=/opt/tools\x07');
+        await pumpEventQueue();
+        expect(bareCtrl.cwd, '/opt/tools');
+
+        // Full reset (RIS, ESC c) invokes terminal.onReset and clears bare-shell cwd.
+        bareSession.emitStdout('\x1bc');
+        await pumpEventQueue();
+        expect(bareCtrl.cwd, isNull);
+
+        // Muxer-active gating: onPwdChanged is ignored while a muxer owns cwd.
+        final muxSession = _aux(
+          cwd: '/mux/authoritative',
+          muxer: 'herdr',
+          tabs: const [TerminalTab(id: 't1', title: 'shell', active: true)],
+        );
+        final muxCtrl = _statusController(muxSession, pollMs: 3600000);
+        addTearDown(muxCtrl.dispose);
+        await muxCtrl.connect();
+        await pumpEventQueue();
+        expect(muxCtrl.cwd, '/mux/authoritative');
+
+        muxSession.emitStdout('\x1b]7;file://host/ignored/path\x07');
+        await pumpEventQueue();
+        expect(muxCtrl.cwd, '/mux/authoritative');
       },
     );
 
@@ -220,7 +312,12 @@ void main() {
         expect(c.activeTab?.id, '2');
 
         expect(_resolve(async, c.newTab()), isTrue);
-        expect(session.tabCalls.last, (TerminalTabAction.newTab, null, null, null));
+        expect(session.tabCalls.last, (
+          TerminalTabAction.newTab,
+          null,
+          null,
+          null,
+        ));
         expect(c.tabs.length, 3);
         expect(c.activeTab?.id, '3');
 
@@ -273,13 +370,12 @@ void main() {
       });
     });
 
-    test('exec and openSftp throw when not connected', () {
+    test('openSftp throws when not connected', () {
       final controller = TerminalSessionController(
         host: buildHost('offline'),
         repository: FakeTerminalRepository.noNetwork(),
       );
       addTearDown(controller.dispose);
-      expect(() => controller.exec('ls'), throwsA(isA<AppFailure>()));
       expect(controller.openSftp, throwsA(isA<AppFailure>()));
     });
   });
@@ -337,9 +433,18 @@ void main() {
     }
 
     void expectStats(String cpu, String mem, String disk) {
-      expect(find.textContaining('cpu $cpu', findRichText: true), findsOneWidget);
-      expect(find.textContaining('mem $mem', findRichText: true), findsOneWidget);
-      expect(find.textContaining('disk $disk', findRichText: true), findsOneWidget);
+      expect(
+        find.textContaining('cpu $cpu', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('mem $mem', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('disk $disk', findRichText: true),
+        findsOneWidget,
+      );
     }
 
     testWidgets(
@@ -376,7 +481,10 @@ void main() {
     testWidgets('shows placeholders for metrics the node did not report', (
       tester,
     ) async {
-      await pumpHeader(tester, stats: const NodeStats(cpu: 10, mem: -1, disk: -1));
+      await pumpHeader(
+        tester,
+        stats: const NodeStats(cpu: 10, mem: -1, disk: -1),
+      );
       expectStats('10%', '—', '—');
     });
 
@@ -406,7 +514,10 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
       expect(find.byIcon(Icons.call_split_rounded), findsOneWidget);
-      expect(find.textContaining('cpu 99%', findRichText: true), findsOneWidget);
+      expect(
+        find.textContaining('cpu 99%', findRichText: true),
+        findsOneWidget,
+      );
     });
 
     testWidgets(
@@ -426,10 +537,17 @@ void main() {
         expect(calls, isEmpty);
         expect(find.text('Copied path'), findsNothing);
 
-        await pumpHeader(tester, connected: false, cwdPlaceholder: 'deploy-job');
+        await pumpHeader(
+          tester,
+          connected: false,
+          cwdPlaceholder: 'deploy-job',
+        );
         expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
         expect(find.text('deploy-job'), findsOneWidget);
-        expect(find.textContaining('cpu —', findRichText: true), findsOneWidget);
+        expect(
+          find.textContaining('cpu —', findRichText: true),
+          findsOneWidget,
+        );
         expect(find.byIcon(Icons.call_split_rounded), findsNothing);
       },
     );
@@ -497,16 +615,8 @@ void main() {
                 active: true,
                 cwd: r'~\my-repo',
               ),
-              TerminalTab(
-                id: 't2',
-                title: 'agent',
-                cwd: r'~\other-repo',
-              ),
-              TerminalTab(
-                id: 't3',
-                title: 'api',
-                cwd: r'D:\work\api',
-              ),
+              TerminalTab(id: 't2', title: 'agent', cwd: r'~\other-repo'),
+              TerminalTab(id: 't3', title: 'api', cwd: r'D:\work\api'),
             ],
           );
           final c = TerminalSessionController(
@@ -534,7 +644,10 @@ void main() {
             // newTab sends backwards-compatible Win32 D:/work/repo on wire.
             unawaited(c.newTab(cwd: '/D:/work/repo', harness: 'claude'));
             async.flushMicrotasks();
-            expect(session.tabActionCalls.last.action, TerminalTabAction.newTab);
+            expect(
+              session.tabActionCalls.last.action,
+              TerminalTabAction.newTab,
+            );
             expect(session.tabActionCalls.last.cwd, 'D:/work/repo');
           } finally {
             c.dispose();
@@ -559,14 +672,13 @@ ControllableAuxSession _aux({
   String muxer = '',
   List<TerminalTab> tabs = const [],
   bool refuseTabs = false,
-  Map<String, ExecOutput>? execResults,
-  FutureOr<ExecOutput> Function(String)? onExec,
+  Map<String, NodeGitStatus>? gitStatuses,
+  FutureOr<NodeGitStatus?> Function(String)? onFetchGitStatus,
 }) => ControllableAuxSession(
   state: TermState(cwd: cwd ?? '', stats: stats, muxer: muxer, tabs: tabs),
   refuseTabActions: refuseTabs,
-  defaultExecOutput: const ExecOutput(stdout: '', stderr: '', exitCode: 1),
-  execResults: execResults,
-  onExec: onExec,
+  gitStatuses: gitStatuses,
+  onFetchGitStatus: onFetchGitStatus,
 );
 
 TerminalSessionController _statusController(
@@ -589,7 +701,11 @@ void _withController(
   int cpuWarmupMs = 1200,
 }) {
   fakeAsync((async) {
-    final c = _statusController(session, pollMs: pollMs, cpuWarmupMs: cpuWarmupMs);
+    final c = _statusController(
+      session,
+      pollMs: pollMs,
+      cpuWarmupMs: cpuWarmupMs,
+    );
     try {
       unawaited(c.connect());
       async.flushMicrotasks();
@@ -609,12 +725,18 @@ void _tick(FakeAsync async, int ms) {
 T _resolve<T>(FakeAsync async, Future<T> future) {
   T? value;
   var done = false;
-  unawaited(future.then((v) {
-    value = v;
-    done = true;
-  }));
+  unawaited(
+    future.then((v) {
+      value = v;
+      done = true;
+    }),
+  );
   async.flushMicrotasks();
-  expect(done, isTrue, reason: 'Expected future to complete on flushMicrotasks');
+  expect(
+    done,
+    isTrue,
+    reason: 'Expected future to complete on flushMicrotasks',
+  );
   return value as T;
 }
 
@@ -637,10 +759,16 @@ class _StubStatusController extends TerminalSessionController {
   final NodeStats? statsValue;
   final bool switchingTab;
 
-  @override bool get isConnected => connected;
-  @override String? get cwd => cwdValue;
-  @override String? get cwdPlaceholder => cwdPlaceholderValue;
-  @override String? get gitBranch => branchValue;
-  @override NodeStats? get nodeStats => statsValue;
-  @override bool get isSwitchingTab => switchingTab;
+  @override
+  bool get isConnected => connected;
+  @override
+  String? get cwd => cwdValue;
+  @override
+  String? get cwdPlaceholder => cwdPlaceholderValue;
+  @override
+  String? get gitBranch => branchValue;
+  @override
+  NodeStats? get nodeStats => statsValue;
+  @override
+  bool get isSwitchingTab => switchingTab;
 }

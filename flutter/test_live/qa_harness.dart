@@ -1,5 +1,5 @@
 // Headless cross-stack QA test suite for the real Flutter terminal stack:
-//   TunnSshLibrary -> NativeSshTerminalRepository -> TunnCtrlClient ->
+//   TunnSshLibrary -> NativeSshTerminalRepository -> NodeDaemonHttpClient ->
 //   TerminalSessionController -> vt VtTerminal.
 //
 // Driven by `e2e/tools/qaharness` via `make qa` (sets TUNN_QA_ENV=<out>/env.json,

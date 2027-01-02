@@ -10,7 +10,7 @@ import "tunn.sh/internal/muxer"
 func (s *session) shellAttach() (muxer.Muxer, string) {
 	ctx, cancel := s.boundedCtx(stateTimeout)
 	defer cancel()
-	q := s.term().muxQuery(false)
+	q := s.muxQuery(false)
 	if q.Shell == "" {
 		return nil, ""
 	}
@@ -106,9 +106,6 @@ func (s *session) pumpAttachInput() {
 func (s *session) runAttach(cmdStr string) {
 	defer close(s.done)
 	defer s.closeAgent()
-	if s.cs != nil {
-		defer s.cs.clearShell(s)
-	}
 
 	switchCh := make(chan string, 1)
 	s.mu.Lock()

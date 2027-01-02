@@ -164,10 +164,11 @@ func TestDartAPIConcurrentPostAndInit(t *testing.T) {
 	wg.Wait()
 }
 
-// TestSSHConnectAndCtrlOpenDartRejectBadPortAndUninitializedAPI verifies that
-// tunn_ssh_connect and tunn_ssh_ctrl_open reject port == 0 and an uninitialized
-// Dart Native API synchronously with {"error":...,"code":"invalid_request"}.
-func TestSSHConnectAndCtrlOpenDartRejectBadPortAndUninitializedAPI(t *testing.T) {
+// TestSSHDartPortGuardsRejectBadPortAndUninitializedAPI verifies that
+// tunn_ssh_connect, tunn_ssh_unix_http, tunn_ssh_pty_request, and
+// tunn_ssh_sftp_transfer reject port == 0 and an uninitialized Dart Native API
+// synchronously with {"error":...,"code":"invalid_request"}.
+func TestSSHDartPortGuardsRejectBadPortAndUninitializedAPI(t *testing.T) {
 	origInit := dartAPIInit.Swap(false)
 	t.Cleanup(func() {
 		dartAPIInit.Store(origInit)
@@ -177,9 +178,13 @@ func TestSSHConnectAndCtrlOpenDartRejectBadPortAndUninitializedAPI(t *testing.T)
 	if got["error"] != "ssh: dart api not initialized" || got["code"] != sshErrInvalidRequest {
 		t.Fatalf("sshConnectDart(uninitialized) = %v, want invalid_request", got)
 	}
-	got = decodeReply(t, sshCtrlOpenDart(1, 42, nil))
-	if got["error"] != "ssh ctrl: dart api not initialized" || got["code"] != sshErrInvalidRequest {
-		t.Fatalf("sshCtrlOpenDart(uninitialized) = %v, want invalid_request", got)
+	got = decodeReply(t, sshUnixHTTPDart(1, `{"method":"GET","path":"/v1/status"}`, 42, nil))
+	if got["error"] != "ssh unix http: dart api not initialized" || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshUnixHTTPDart(uninitialized) = %v, want invalid_request", got)
+	}
+	got = decodeReply(t, sshPTYRequestDart(1, `{"name":"focus@tunn.sh"}`, 42, nil))
+	if got["error"] != "ssh pty request: dart api not initialized" || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshPTYRequestDart(uninitialized) = %v, want invalid_request", got)
 	}
 
 	dartAPIInit.Store(true)
@@ -187,9 +192,13 @@ func TestSSHConnectAndCtrlOpenDartRejectBadPortAndUninitializedAPI(t *testing.T)
 	if got["error"] != "ssh: invalid port" || got["code"] != sshErrInvalidRequest {
 		t.Fatalf("sshConnectDart(port==0) = %v, want invalid_request", got)
 	}
-	got = decodeReply(t, sshCtrlOpenDart(1, 0, nil))
-	if got["error"] != "ssh ctrl: invalid port" || got["code"] != sshErrInvalidRequest {
-		t.Fatalf("sshCtrlOpenDart(port==0) = %v, want invalid_request", got)
+	got = decodeReply(t, sshUnixHTTPDart(1, `{"method":"GET","path":"/v1/status"}`, 0, nil))
+	if got["error"] != "ssh unix http: invalid port" || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshUnixHTTPDart(port==0) = %v, want invalid_request", got)
+	}
+	got = decodeReply(t, sshPTYRequestDart(1, `{"name":"focus@tunn.sh"}`, 0, nil))
+	if got["error"] != "ssh pty request: invalid port" || got["code"] != sshErrInvalidRequest {
+		t.Fatalf("sshPTYRequestDart(port==0) = %v, want invalid_request", got)
 	}
 	got = decodeReply(t, sshSftpTransferDart(1, `{"op":"download_to_file","remote_path":"/a","local_path":"/b"}`, 0, nil))
 	if got["error"] != "sftp transfer: invalid port" || got["code"] != sshErrInvalidRequest {

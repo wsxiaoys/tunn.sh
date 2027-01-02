@@ -5,6 +5,8 @@ package node
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -214,20 +216,17 @@ func TestRexLiveCloseTabKeepsSessionAlive(t *testing.T) {
 
 	srv := newInnerServer(hostKey(t), "rex attach")
 	ch := newFakeSSHChannel()
-	cs := &connState{}
 	sess := &session{
 		srv:  srv,
 		ch:   ch,
-		cs:   cs,
 		pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
 		done: make(chan struct{}),
 	}
-	cs.setShell(sess)
 	src := sess.protoSource()
 	if src == nil {
 		t.Fatal("session.protoSource() = nil for rex attach")
 	}
-	go sess.runProto(src)
+	go sess.runTrackedPTY(func() { sess.runProto(src) })
 	t.Cleanup(func() {
 		sess.hangup()
 		select {
@@ -238,9 +237,23 @@ func TestRexLiveCloseTabKeepsSessionAlive(t *testing.T) {
 
 	waitOutput(t, ch, "LIVE_TAB_ONE")
 
-	stBefore := cs.state()
+	getTabs := func() MuxerTabsResponse {
+		req := httptest.NewRequest(http.MethodGet, "http://daemon/v1/muxer/tabs", nil)
+		rec := httptest.NewRecorder()
+		WithUnixSocketContext(srv.controlHandler()).ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/muxer/tabs = %d: %s", rec.Code, rec.Body.String())
+		}
+		var out MuxerTabsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal tabs: %v", err)
+		}
+		return out
+	}
+
+	stBefore := getTabs()
 	if len(stBefore.Tabs) != 2 {
-		t.Fatalf("state before close: len(Tabs) = %d, want 2 (%+v)", len(stBefore.Tabs), stBefore.Tabs)
+		t.Fatalf("tabs before close: len = %d, want 2 (%+v)", len(stBefore.Tabs), stBefore.Tabs)
 	}
 	sess.mu.Lock()
 	gotInitial := sess.selectedUnit
@@ -249,8 +262,11 @@ func TestRexLiveCloseTabKeepsSessionAlive(t *testing.T) {
 		t.Fatalf("initial selectedUnit = %q, want %q", gotInitial, bid1)
 	}
 
-	if err := cs.tabAction(muxer.TabRequest{Action: "close", ID: bid1}); err != nil {
-		t.Fatalf("tabAction(close, bid1): %v", err)
+	delReq := httptest.NewRequest(http.MethodDelete, "http://daemon/v1/muxer/tabs/"+bid1, nil)
+	delRec := httptest.NewRecorder()
+	WithUnixSocketContext(srv.controlHandler()).ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/muxer/tabs/%s = %d: %s", bid1, delRec.Code, delRec.Body.String())
 	}
 
 	select {
@@ -259,9 +275,9 @@ func TestRexLiveCloseTabKeepsSessionAlive(t *testing.T) {
 	default:
 	}
 
-	stAfter := cs.state()
-	if len(stAfter.Tabs) != 1 || stAfter.Tabs[0].ID != bid2 || !stAfter.Tabs[0].Active {
-		t.Fatalf("state after close: Tabs = %+v, want single active tab %q", stAfter.Tabs, bid2)
+	stAfter := getTabs()
+	if len(stAfter.Tabs) != 1 || stAfter.Tabs[0].ID != bid2 {
+		t.Fatalf("tabs after close = %+v, want single tab %q", stAfter.Tabs, bid2)
 	}
 
 	waitOutput(t, ch, "LIVE_TAB_TWO")
