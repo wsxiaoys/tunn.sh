@@ -22,10 +22,11 @@ const (
 )
 
 const (
-	maxTunnEnvVars = 32
-	maxTunnEnvKey  = 64
-	maxTunnEnvVal  = 256
-	maxExtBufReqs  = 64
+	maxTunnEnvVars  = 32
+	maxTunnEnvKey   = 64
+	maxTunnEnvVal   = 256
+	maxExtBufReqs   = 64
+	maxExtCtrlQueue = 256
 )
 
 func validTunnEnvKey(k string) bool {
@@ -84,14 +85,13 @@ func (s *session) handleExtShellReq(req *ssh.Request) bool {
 		return true
 
 	case extShellActive:
-		if s.extCtrlStop || s.extStream == nil {
+		if s.extCtrlStop || s.extStream == nil || !s.enqueueExtCtrlLocked(req) {
 			s.mu.Unlock()
 			if req.WantReply {
 				_ = req.Reply(false, nil)
 			}
 			return true
 		}
-		s.enqueueExtCtrlLocked(req)
 		s.mu.Unlock()
 		return true
 
@@ -103,8 +103,15 @@ func (s *session) handleExtShellReq(req *ssh.Request) bool {
 
 // enqueueExtCtrlLocked assigns a monotonic request ID, tracks pending WantReply
 // requests asynchronously, and pushes the CTRL frame to the async writer queue.
+// Returns false without mutating state when the queue or pending map is full.
 // Caller must hold s.mu.
-func (s *session) enqueueExtCtrlLocked(req *ssh.Request) {
+func (s *session) enqueueExtCtrlLocked(req *ssh.Request) bool {
+	if len(s.extCtrlQueue) >= maxExtCtrlQueue {
+		return false
+	}
+	if req.WantReply && len(s.extPending) >= maxExtCtrlQueue {
+		return false
+	}
 	s.extNextID++
 	id := s.extNextID
 	if req.WantReply {
@@ -124,6 +131,7 @@ func (s *session) enqueueExtCtrlLocked(req *ssh.Request) {
 	if s.extCtrlCond != nil {
 		s.extCtrlCond.Signal()
 	}
+	return true
 }
 
 func (s *session) runExtCtrlWriter(stream *ext.ShellStream) {
@@ -246,17 +254,23 @@ func (s *session) runExtShell() {
 	s.extCtrlStop = false
 	buffered := s.extBufReqs
 	s.extBufReqs = nil
+	var dropped []*ssh.Request
 	for _, breq := range buffered {
-		s.enqueueExtCtrlLocked(breq)
+		if !s.enqueueExtCtrlLocked(breq) {
+			dropped = append(dropped, breq)
+		}
 	}
 	s.mu.Unlock()
+	for _, breq := range dropped {
+		if breq.WantReply {
+			_ = breq.Reply(false, nil)
+		}
+	}
 
 	go s.runExtCtrlWriter(stream)
 
 	// Stdin pump: SSH channel -> ext 0x00 DATA frames.
-	stdinDone := make(chan struct{})
 	go func() {
-		defer close(stdinDone)
 		buf := make([]byte, 32*1024)
 		for {
 			n, rerr := s.ch.Read(buf)

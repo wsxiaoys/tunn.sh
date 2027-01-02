@@ -338,7 +338,6 @@ func TestInnerSSHAndExitAuthWithECDSAP256Signer(t *testing.T) {
 	})
 }
 
-
 func openTestPushAlertP256(env proto.PushEnvelope, roomID, hostKey string, dec *proto.P256Decryptor) (proto.AlertPayload, bool) {
 	plain, ok := proto.OpenPushWithP256(env, roomID, hostKey, dec)
 	if !ok {

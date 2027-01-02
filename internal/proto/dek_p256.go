@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	// AlertDomainPrefix prefixes both the payload AEAD AAD and the host
+	// PushDomainPrefix prefixes both the payload AEAD AAD and the host
 	// Ed25519 signature input for v1 sealed push envelopes.
 	PushDomainPrefix = "tunn-push-v1:"
 	// PushDismissDomainPrefix prefixes the host Ed25519 signature input for

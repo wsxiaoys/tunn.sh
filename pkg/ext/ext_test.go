@@ -696,3 +696,140 @@ func TestShellStreamLargeDataChunking(t *testing.T) {
 	}
 	_ = fmt.Sprintf("verified %d bytes", got.Len())
 }
+
+func TestExtProxyPreservesRawPathAndBlocksEncodedInternalPaths(t *testing.T) {
+	t.Parallel()
+	_, sock, httpClient, shutdown := startUnixTestHost(t, HostOptions{}, nil)
+	defer shutdown()
+
+	var reached atomic.Int32
+	connected := make(chan struct{}, 1)
+	client := NewClient(ClientConfig{
+		Name:        "app",
+		SocketPath:  sock,
+		OnConnected: func() { connected <- struct{}{} },
+	})
+	client.HandleHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"path":         r.URL.Path,
+			"raw_path":     r.URL.RawPath,
+			"escaped_path": r.URL.EscapedPath(),
+		})
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = client.ConnectOnce(ctx) }()
+	<-connected
+
+	// Encoded slash (%2F) in a normal route must reach the extension with RawPath intact.
+	resp, err := httpClient.Get("http://daemon/ext/app/v1/tabs/a%2Fb/screen")
+	if err != nil {
+		t.Fatalf("GET encoded tab path: %v", err)
+	}
+	var got map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&got)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /ext/app/v1/tabs/a%%2Fb/screen = %d, want 200", resp.StatusCode)
+	}
+	if got["raw_path"] != "/v1/tabs/a%2Fb/screen" || got["escaped_path"] != "/v1/tabs/a%2Fb/screen" || got["path"] != "/v1/tabs/a/b/screen" {
+		t.Fatalf("proxied URL = %+v, want raw_path=/v1/tabs/a%%2Fb/screen", got)
+	}
+
+	// Encoded internal hook bypass attempts must be rejected with 404 before reaching the extension.
+	beforeBlocked := reached.Load()
+	for _, rawTarget := range []string{
+		"/ext/app/%2f_shell",
+		"/ext/app/%5fshell",
+		"/ext/app/a/..%2f_shell",
+	} {
+		conn, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatalf("dial unix for %s: %v", rawTarget, err)
+		}
+		_, err = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: daemon\r\nConnection: close\r\n\r\n", rawTarget)
+		if err != nil {
+			conn.Close()
+			t.Fatalf("write raw request %s: %v", rawTarget, err)
+		}
+		rResp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+		if err != nil {
+			conn.Close()
+			t.Fatalf("read response %s: %v", rawTarget, err)
+		}
+		rResp.Body.Close()
+		conn.Close()
+		if rResp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", rawTarget, rResp.StatusCode)
+		}
+	}
+	if reached.Load() != beforeBlocked {
+		t.Fatalf("blocked internal path reached extension handler (%d -> %d)", beforeBlocked, reached.Load())
+	}
+}
+
+func TestHeldHTTPRegistrationClearsWriteDeadline(t *testing.T) {
+	t.Parallel()
+	dir, err := os.MkdirTemp("", "ext-wd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "d.sock")
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	host := NewHost(HostOptions{SSEKeepalive: 25 * time.Millisecond})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/ext", host.HandleRegister)
+	srv := &http.Server{
+		Handler:      mux,
+		WriteTimeout: 50 * time.Millisecond,
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = host.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://daemon/v1/ext", strings.NewReader(`{"name":"chat","protocol":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/ext: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// Read 3 keepalive comments (3 * 25ms > 50ms WriteTimeout) to prove the
+	// handler cleared the server write deadline.
+	br := bufio.NewReader(resp.Body)
+	keepalives := 0
+	for keepalives < 3 {
+		line, rerr := br.ReadString('\n')
+		if rerr != nil {
+			t.Fatalf("held HTTP/SSE stream terminated after %d keepalives (WriteTimeout not cleared?): %v", keepalives, rerr)
+		}
+		if strings.HasPrefix(line, ": keepalive") {
+			keepalives++
+		}
+	}
+}

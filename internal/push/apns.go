@@ -324,7 +324,7 @@ type apnsLiveContent struct {
 
 func validatePushEnvelope(ep Endpoint, env *proto.PushEnvelope) (string, error) {
 	if env == nil {
-		return "", errors.New("push: nil alert envelope")
+		return "", errors.New("push: nil push envelope")
 	}
 	if ep.FP == "" || ep.Token == "" {
 		return "", errors.New("push: endpoint missing fingerprint or token")
@@ -341,7 +341,7 @@ func validatePushEnvelope(ep Endpoint, env *proto.PushEnvelope) (string, error) 
 
 func validateDismissPush(ep Endpoint, d *proto.PushDismiss) error {
 	if !proto.PushDismissWithinCap(d) {
-		return errors.New("push: invalid alert dismiss")
+		return errors.New("push: invalid push dismiss")
 	}
 	if ep.FP == "" || ep.Token == "" {
 		return errors.New("push: endpoint missing fingerprint or token")

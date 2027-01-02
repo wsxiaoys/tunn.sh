@@ -486,7 +486,6 @@ func TestBehaviorVectorsFixtureProtoConsistency(t *testing.T) {
 	}
 }
 
-
 func openPresenceAgents(blob PresenceBlob, roomID, hostKey string, recipientSeed []byte) ([]Agent, bool) {
 	plain, ok := OpenPresenceBlob(blob, roomID, hostKey, recipientSeed)
 	if !ok {

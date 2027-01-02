@@ -68,7 +68,7 @@ func TestForegroundNodeDaemonSock409AndExtHostShutdown(t *testing.T) {
 		{http.MethodPost, "/v1/expose/remove"},
 	} {
 		req, _ := http.NewRequest(tc.method, "http://daemon"+tc.path, strings.NewReader(`{}`))
-		resp, err := dc.httpClient(5*time.Second).Do(req)
+		resp, err := dc.httpClient(5 * time.Second).Do(req)
 		if err != nil {
 			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
 		}
@@ -118,8 +118,32 @@ func TestForegroundNodeDaemonSock409AndExtHostShutdown(t *testing.T) {
 		t.Fatalf("status.Extensions[chat] = %+v", rep.Extensions["chat"])
 	}
 
+	// 3b. Wrong-method uplink requests on daemon.sock must return JSON 405 (not SPA HTML 200).
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/presence/agents"},
+		{http.MethodGet, "/v1/push"},
+		{http.MethodPost, "/v1/push/abc"},
+	} {
+		req, _ := http.NewRequest(tc.method, "http://daemon"+tc.path, nil)
+		wResp, err := dc.httpClient(5 * time.Second).Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		ct := wResp.Header.Get("Content-Type")
+		wResp.Body.Close()
+		if wResp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d (Content-Type=%q), want 405", tc.method, tc.path, wResp.StatusCode, ct)
+		}
+		if !strings.Contains(ct, "application/json") {
+			t.Errorf("%s %s Content-Type = %q, want application/json", tc.method, tc.path, ct)
+		}
+	}
+
 	// 4. /ext/app/* proxies over daemon.sock.
-	resp, err := dc.httpClient(5*time.Second).Get("http://daemon/ext/app/v1/hello")
+	resp, err := dc.httpClient(5 * time.Second).Get("http://daemon/ext/app/v1/hello")
 	if err != nil {
 		t.Fatal(err)
 	}

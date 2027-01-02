@@ -106,8 +106,8 @@ type localDirectory struct {
 	regs         map[string]uint64           // member key → registration seq for current node
 	nextReg      uint64
 	presenceMap  map[string]map[string]localPresence // member key → topic key → latest presence snapshot
-	seenAt       map[string]time.Time   // member key → last clean disconnect time
-	lastNote     map[string]cachedNote  // member key → last-known normalized note + timestamp
+	seenAt       map[string]time.Time                // member key → last clean disconnect time
+	lastNote     map[string]cachedNote               // member key → last-known normalized note + timestamp
 }
 
 func newLocalDirectory(cacheOffline bool) *localDirectory {

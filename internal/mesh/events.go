@@ -13,7 +13,7 @@ const (
 	WatchRoomChanged WatchMask = 1 << iota
 	// WatchNodePresence wakes on node attach/detach, note updates, or forgotten remote presence.
 	WatchNodePresence
-	// WatchPresence wakes on agent snapshot updates for a node in the room.
+	// WatchPresence wakes on presence snapshot updates for a node in the room.
 	WatchPresence
 	// WatchAll wakes on every room-scoped event class.
 	WatchAll = WatchRoomChanged | WatchNodePresence | WatchPresence
@@ -64,7 +64,7 @@ type eventBus interface {
 	// nodeChanged records a presence/note change for nodeKey in roomID and
 	// wakes room watchers matching WatchNodePresence plus watchers of nodeKey.
 	nodeChanged(roomID, nodeKey string)
-	// presenceChanged records an agent snapshot change in roomID and wakes
+	// presenceChanged records a presence snapshot change in roomID and wakes
 	// room watchers matching WatchPresence.
 	presenceChanged(roomID string)
 	// liveChanged announces that roomID's live-summary subscription changed

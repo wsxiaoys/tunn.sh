@@ -82,12 +82,12 @@ var (
 // captured when a directory is built.
 var presenceResyncInterval = 60 * time.Second
 
-func redisNodeKey(key string) string       { return redisNodePrefix + key }
+func redisNodeKey(key string) string         { return redisNodePrefix + key }
 func redisNodePresenceKey(key string) string { return redisNodePrefix + key + ":presence" }
-func redisNodeSeenKey(key string) string   { return redisNodePrefix + key + ":seen" }
-func redisNodeNoteKey(key string) string   { return redisNodePrefix + key + ":note" }
-func redisEdgeKey(id string) string        { return redisEdgePrefix + id }
-func redisEdgeNodesKey(id string) string   { return redisEdgePrefix + id + ":nodes" }
+func redisNodeSeenKey(key string) string     { return redisNodePrefix + key + ":seen" }
+func redisNodeNoteKey(key string) string     { return redisNodePrefix + key + ":note" }
+func redisEdgeKey(id string) string          { return redisEdgePrefix + id }
+func redisEdgeNodesKey(id string) string     { return redisEdgePrefix + id + ":nodes" }
 
 // redisCtx bounds one directory or bus operation: the one bound the mesh
 // shares with the store and pair (redisretry.Timeout), rather than the mesh's
@@ -165,7 +165,7 @@ const (
 	eventNodeOnline   = "node.online"          // a node registered on an edge
 	eventNodeOffline  = "node.offline"         // a node disconnected from an edge
 	eventNodeKick     = "node.kick"            // a node reconnected: drop its tunnels older than OlderThan
-	eventPresence     = "presence"               // a node's agent snapshot changed (payload-less wake)
+	eventPresence     = "presence"             // a node's presence snapshot changed (payload-less wake)
 	eventLive         = "live"                 // a room's live-summary opt-in changed: clear optional fp and re-sync keys
 	eventExposeRevoke = "expose.revoke"        // an expose route was revoked: evict matching local route on holding edge
 )
@@ -174,7 +174,7 @@ const (
 // edge ignores its own messages. room.changed, published by the redis store,
 // carries the room's revision and whether the change closed it; node.online
 // carries the lease the edge wrote, for the other edges' presence views;
-// agents carries only {room, node} as a payload-less wake.
+// presence carries only {room, node} as a payload-less wake.
 type meshEvent struct {
 	Type       string `json:"type"`
 	Edge       string `json:"edge"`
@@ -217,9 +217,9 @@ type redisDirectory struct {
 	// view from the live leases (presenceResyncInterval at construction).
 	resyncInterval time.Duration
 
-	mu       sync.Mutex
-	local    *localDirectory
-	held     map[string]heldNode  // node key → the node this edge holds
+	mu           sync.Mutex
+	local        *localDirectory
+	held         map[string]heldNode  // node key → the node this edge holds
 	remoteLeases map[string]nodeLease // node key → its lease, held by another edge
 	// live marks the presence view usable for holder's RAM shortcut: set by
 	// a successful subscribe-time resync (resyncPresence), cleared by
@@ -244,7 +244,7 @@ type redisDirectory struct {
 	refreshFails int
 	refreshSince time.Time
 
-	// presenceWakeTimers coalesces payload-less `agents` wake events per node key
+	// presenceWakeTimers coalesces payload-less `presence` wake events per node key
 	// over presenceWakeDebounce before publishing on tunn:events. Guarded by mu.
 	presenceWakeTimers map[string]*time.Timer
 	presenceWakeDelay  time.Duration
@@ -258,16 +258,16 @@ type redisDirectory struct {
 }
 
 // presenceWakeDebounce bounds how often a holding edge publishes a payload-less
-// `agents` wake event on tunn:events per node. A package var so tests can
+// `presence` wake event on tunn:events per node. A package var so tests can
 // shrink it.
 var presenceWakeDebounce = 350 * time.Millisecond
 
 func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisDirectory {
 	return &redisDirectory{c: c, edgeID: edgeID, edgeAddr: edgeAddr, region: region,
-		resyncInterval:   presenceResyncInterval,
+		resyncInterval:     presenceResyncInterval,
 		presenceWakeDelay:  presenceWakeDebounce,
 		presenceWakeTimers: map[string]*time.Timer{},
-		local:            newLocalDirectory(false), held: map[string]heldNode{}, remoteLeases: map[string]nodeLease{}}
+		local:              newLocalDirectory(false), held: map[string]heldNode{}, remoteLeases: map[string]nodeLease{}}
 }
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {

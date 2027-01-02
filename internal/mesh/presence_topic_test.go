@@ -492,20 +492,20 @@ func TestRoomPresenceCountersAggregationReportedAndScheduleOnDisconnect(t *testi
 
 	// Both nodes report Counts -> Mesh aggregates across nodes, marks reported=true, and calls Schedule.
 	if err := fn1.ctrl.Send(proto.Msg{
-		Type:   proto.TypePresence,
-		Key:    "agents",
-		Seq:    1,
-		Blob:   testBlob("ct1", "sig1"),
+		Type:     proto.TypePresence,
+		Key:      "agents",
+		Seq:      1,
+		Blob:     testBlob("ct1", "sig1"),
 		Counters: &proto.PresenceCounters{"working": 1, "blocked": 2, "error": 1},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	waitSchedule("node1 TypeAgents")
 	if err := fn2.ctrl.Send(proto.Msg{
-		Type:   proto.TypePresence,
-		Key:    "agents",
-		Seq:    1,
-		Blob:   testBlob("ct2", "sig2"),
+		Type:     proto.TypePresence,
+		Key:      "agents",
+		Seq:      1,
+		Blob:     testBlob("ct2", "sig2"),
 		Counters: &proto.PresenceCounters{"working": 3, "done": 1},
 	}); err != nil {
 		t.Fatal(err)
@@ -520,10 +520,10 @@ func TestRoomPresenceCountersAggregationReportedAndScheduleOnDisconnect(t *testi
 
 	// Explicit 0-active Counts on node1 drops node1's active counts while keeping reported=true.
 	if err := fn1.ctrl.Send(proto.Msg{
-		Type:   proto.TypePresence,
-		Key:    "agents",
-		Seq:    2,
-		Blob:   testBlob("ct1b", "sig1b"),
+		Type:     proto.TypePresence,
+		Key:      "agents",
+		Seq:      2,
+		Blob:     testBlob("ct1b", "sig1b"),
 		Counters: &proto.PresenceCounters{},
 	}); err != nil {
 		t.Fatal(err)
@@ -663,10 +663,10 @@ func TestRoomPresenceCountersNoUint8Wraparound(t *testing.T) {
 		fn := connectNode(t, m, k)
 		counters := proto.PresenceCounters{"working": perNodeWorking}
 		if err := fn.ctrl.Send(proto.Msg{
-			Type:   proto.TypePresence,
-			Key:    "agents",
-			Seq:    1,
-			Blob:   testBlob(fmt.Sprintf("ct-%d", i), fmt.Sprintf("sig-%d", i)),
+			Type:     proto.TypePresence,
+			Key:      "agents",
+			Seq:      1,
+			Blob:     testBlob(fmt.Sprintf("ct-%d", i), fmt.Sprintf("sig-%d", i)),
 			Counters: &counters,
 		}); err != nil {
 			t.Fatal(err)

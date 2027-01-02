@@ -343,8 +343,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	srv.uplink.SetRoom(w.Room, w.Name)
 	direct.SetRoom(w.Room, w.Name)
 	srv.agents.setLiveCounts(w.LiveCounts)
-	srv.uplink.SetLiveCounts(w.LiveCounts)
-	srv.setKeys(w.AuthorizedKeys)
+	srv.setKeysWithLiveCounts(w.AuthorizedKeys, w.LiveCounts)
 	syncSSHConfigFromControl(cfg, w, srv.hostKey.PublicKey())
 	srv.agents.setControl(ctrl)
 	defer srv.agents.setControl(nil)
@@ -410,8 +409,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 			switch m.Type {
 			case proto.TypeKeys:
 				srv.agents.setLiveCounts(m.LiveCounts)
-				srv.uplink.SetLiveCounts(m.LiveCounts)
-				srv.setKeys(m.AuthorizedKeys)
+				srv.setKeysWithLiveCounts(m.AuthorizedKeys, m.LiveCounts)
 				syncSSHConfigFromControl(cfg, m, srv.hostKey.PublicKey())
 			case proto.TypeError:
 				fatal <- &FatalError{m.Error}

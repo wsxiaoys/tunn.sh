@@ -313,3 +313,113 @@ func (w *syncBytesWriter) Write(p []byte) (int, error) {
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
 }
+
+func TestSessionExtActiveCtrlQueueAndPendingBounded(t *testing.T) {
+	t.Parallel()
+
+	// 1. Direct bound check on enqueueExtCtrlLocked for extCtrlQueue and extPending.
+	s := &session{
+		extState:   extShellActive,
+		extPending: make(map[uint64]*ssh.Request),
+	}
+	s.mu.Lock()
+	for i := 0; i < maxExtCtrlQueue; i++ {
+		if !s.enqueueExtCtrlLocked(&ssh.Request{Type: "window-change", WantReply: false}) {
+			s.mu.Unlock()
+			t.Fatalf("enqueueExtCtrlLocked returned false at %d < %d", i, maxExtCtrlQueue)
+		}
+	}
+	if s.enqueueExtCtrlLocked(&ssh.Request{Type: "window-change", WantReply: false}) {
+		s.mu.Unlock()
+		t.Fatalf("enqueueExtCtrlLocked exceeded maxExtCtrlQueue (%d)", maxExtCtrlQueue)
+	}
+	if len(s.extCtrlQueue) != maxExtCtrlQueue {
+		s.mu.Unlock()
+		t.Fatalf("len(extCtrlQueue) = %d, want %d", len(s.extCtrlQueue), maxExtCtrlQueue)
+	}
+	// Clear queue, fill extPending up to maxExtCtrlQueue, and confirm WantReply is rejected.
+	s.extCtrlQueue = nil
+	for i := 0; i < maxExtCtrlQueue; i++ {
+		s.extPending[uint64(i+1)] = &ssh.Request{Type: "focus@tunn.sh", WantReply: true}
+	}
+	if s.enqueueExtCtrlLocked(&ssh.Request{Type: "focus@tunn.sh", WantReply: true}) {
+		s.mu.Unlock()
+		t.Fatalf("enqueueExtCtrlLocked exceeded maxExtCtrlQueue pending replies (%d)", maxExtCtrlQueue)
+	}
+	if len(s.extPending) != maxExtCtrlQueue {
+		s.mu.Unlock()
+		t.Fatalf("len(extPending) = %d, want %d", len(s.extPending), maxExtCtrlQueue)
+	}
+	s.mu.Unlock()
+
+	// 2. End-to-end SSH test: extension accepts 101 and stalls reading the yamux stream
+	//    so stream.WriteCtrl blocks via yamux flow control. Flooding fire-and-forget
+	//    window-change requests fills extCtrlQueue to maxExtCtrlQueue, and a subsequent
+	//    WantReply request immediately receives ok=false without blocking or OOM.
+	host, sock := startTestExtHostSocket(t, ext.HostOptions{
+		ShellDialTimeout: 2 * time.Second,
+	})
+	connected := make(chan struct{}, 1)
+	shellReady := make(chan struct{}, 1)
+	releaseExt := make(chan struct{})
+	defer close(releaseExt)
+
+	client := ext.NewClient(ext.ClientConfig{
+		Name:        "app",
+		SocketPath:  sock,
+		OnConnected: func() { connected <- struct{}{} },
+	})
+	client.OnShell(func(ctx context.Context, req ext.ShellRequest, accept func() (*ext.ShellStream, error)) {
+		stream, err := accept()
+		if err != nil {
+			return
+		}
+		defer stream.Close()
+		shellReady <- struct{}{}
+		<-releaseExt
+	})
+
+	extCtx, extCancel := context.WithCancel(context.Background())
+	defer extCancel()
+	go func() { _ = client.ConnectOnce(extCtx) }()
+	<-connected
+
+	srv := newInnerServer(hostKey(t), "")
+	srv.extHost = host
+	k := signer(t)
+	srv.setKeys([]string{strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k.PublicKey())))})
+
+	cli, err := dial(t, srv, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := cli.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if err := sess.RequestPty("xterm-256color", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	<-shellReady
+
+	// Send large fire-and-forget payloads to saturate yamux stream window (256 KiB)
+	// and fill s.extCtrlQueue to maxExtCtrlQueue.
+	bigPayload := bytes.Repeat([]byte("A"), 4096)
+	for i := 0; i < maxExtCtrlQueue+128; i++ {
+		if _, err := sess.SendRequest("flood@tunn.sh", false, bigPayload); err != nil {
+			t.Fatalf("flood SendRequest %d: %v", i, err)
+		}
+	}
+
+	ok, err := sess.SendRequest("focus@tunn.sh", true, nil)
+	if err != nil {
+		t.Fatalf("overflow WantReply SendRequest err: %v", err)
+	}
+	if ok {
+		t.Fatal("overflow WantReply SendRequest returned true when extCtrlQueue is full, want false")
+	}
+}

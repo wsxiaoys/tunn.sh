@@ -209,12 +209,12 @@ type Msg struct {
 	SelfIsDevice *bool `json:"self_is_device,omitempty"`
 
 	// presence / push (node → server live sealed topic snapshots and one-shot pushes)
-	Key      string           `json:"key,omitempty"`
-	Seq      uint64           `json:"seq,omitempty"`
-	Blob     *PresenceBlob    `json:"blob,omitempty"`
+	Key      string            `json:"key,omitempty"`
+	Seq      uint64            `json:"seq,omitempty"`
+	Blob     *PresenceBlob     `json:"blob,omitempty"`
 	Counters *PresenceCounters `json:"counters,omitempty"`
-	Push     *PushEnvelope    `json:"push,omitempty"`
-	Dismiss  *PushDismiss     `json:"dismiss,omitempty"`
+	Push     *PushEnvelope     `json:"push,omitempty"`
+	Dismiss  *PushDismiss      `json:"dismiss,omitempty"`
 
 	// rotate_key (node → server)
 	NewKey    string `json:"new_key,omitempty"`

@@ -148,9 +148,9 @@ type innerServer struct {
 	// agents periodically samples muxer agent state and publishes TypeAgents
 	// snapshots over the active control stream. Set in Run; nil in bare unit
 	// tests.
-	agents *agentObserver
+	agents  *agentObserver
 	extHost *ext.Host
-	uplink *UplinkHub
+	uplink  *UplinkHub
 
 	// watch is the process-wide netmon change stream Run installs, so runOnce
 	// can probe a live relay tunnel on a local network change (a sleep/wake or
@@ -381,6 +381,14 @@ func (s *innerServer) callerIdentity(fp string) (name, room, key string) {
 // no longer authorized are closed at once: a revoked direct (non-relay) SSH
 // session is terminated by the node, since no relay sits in its data path.
 func (s *innerServer) setKeys(lines []string) {
+	s.setKeysAndLiveCounts(lines, nil)
+}
+
+func (s *innerServer) setKeysWithLiveCounts(lines []string, liveCounts bool) {
+	s.setKeysAndLiveCounts(lines, &liveCounts)
+}
+
+func (s *innerServer) setKeysAndLiveCounts(lines []string, liveCounts *bool) {
 	keys := map[string]bool{}
 	fps := map[string]bool{}
 	peerInfo := map[string]proto.PeerIdentity{}
@@ -424,7 +432,11 @@ func (s *innerServer) setKeys(lines []string) {
 	}
 	s.mu.Unlock()
 	s.agents.setRecipients(recipients)
-	s.uplink.SetRecipients(recipients)
+	if liveCounts != nil {
+		s.uplink.UpdateKeys(recipients, *liveCounts)
+	} else {
+		s.uplink.SetRecipients(recipients)
+	}
 	// Removing a previously authorized caller key invalidates every direct
 	// (rung-3) TLS session ticket minted while it was authorized: rotating the
 	// listener's ticket key makes the next ticket-only dial fail to resume and

@@ -110,7 +110,6 @@ type p256AgentsValidVector struct {
 	ExpectedAgents []Agent           `json:"expected_agents"`
 }
 
-
 func openPresenceAgentsP256(blob PresenceBlob, roomID, hostKey string, dec *P256Decryptor) ([]Agent, bool) {
 	plain, ok := OpenPresenceWithP256(blob, roomID, hostKey, dec)
 	if !ok {

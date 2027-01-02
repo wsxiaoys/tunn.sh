@@ -35,6 +35,7 @@ type presenceSlot struct {
 	onDisconnectPayload []byte
 	hasOnDisconnect     bool
 	counters            *proto.PresenceCounters
+	gen                 uint64
 	seq                 uint64
 }
 
@@ -43,12 +44,25 @@ type pendingPushDismiss struct {
 	roomID string
 }
 
+type publishOutcome uint8
+
+const (
+	publishSkipped publishOutcome = iota
+	publishSent
+	publishBudget
+)
+
 // UplinkHub manages the local-only opaque E2EE room uplink endpoints
 // (PUT /v1/presence/{key}, POST /v1/push, DELETE /v1/push/{id}) and
 // coordinates caching, re-sealing on TypeKeys / relay reconnect, anti-ghost
 // extension disconnect clearing, and POST /_events notifications.
 type UplinkHub struct {
+	// presenceSendMu serializes TypePresence seq assignment and ctrl.Send so
+	// wire delivery order always matches strictly increasing seq.
+	// Lock order: presenceSendMu -> mu. Never acquire presenceSendMu under mu.
+	presenceSendMu   sync.Mutex
 	mu               sync.Mutex
+	configGen        uint64
 	ctrl             *proto.Conn
 	hostPriv         ed25519.PrivateKey
 	roomID           string
@@ -98,6 +112,7 @@ func (u *UplinkHub) SetHostPriv(priv ed25519.PrivateKey) {
 	}
 	u.mu.Lock()
 	u.hostPriv = priv
+	u.configGen++
 	u.mu.Unlock()
 }
 
@@ -109,6 +124,7 @@ func (u *UplinkHub) SetRoom(roomID, nodeName string) {
 	u.mu.Lock()
 	u.roomID = strings.TrimSpace(roomID)
 	u.nodeName = strings.TrimSpace(nodeName)
+	u.configGen++
 	u.mu.Unlock()
 }
 
@@ -123,6 +139,7 @@ func (u *UplinkHub) SetRecipients(recipients map[string]proto.RecipientKey) {
 	maps.Copy(cp, recipients)
 	u.mu.Lock()
 	u.recipients = cp
+	u.configGen++
 	connected := u.ctrl != nil
 	u.mu.Unlock()
 	if connected {
@@ -140,11 +157,35 @@ func (u *UplinkHub) SetLiveCounts(enabled bool) {
 	}
 	u.mu.Lock()
 	changed := u.liveCounts != enabled
-	u.liveCounts = enabled
+	if changed {
+		u.liveCounts = enabled
+		u.configGen++
+	}
 	connected := u.ctrl != nil
 	u.mu.Unlock()
 	if changed && connected {
 		u.republishAllPresence()
+	}
+}
+
+// UpdateKeys atomically replaces both authorized recipients and liveCounts
+// (used on TypeWelcome / TypeKeys) so liveCounts + recipients changes trigger
+// at most one presence republish and dismissal flush.
+func (u *UplinkHub) UpdateKeys(recipients map[string]proto.RecipientKey, liveCounts bool) {
+	if u == nil {
+		return
+	}
+	cp := make(map[string]proto.RecipientKey, len(recipients))
+	maps.Copy(cp, recipients)
+	u.mu.Lock()
+	u.recipients = cp
+	u.liveCounts = liveCounts
+	u.configGen++
+	connected := u.ctrl != nil
+	u.mu.Unlock()
+	if connected {
+		u.republishAllPresence()
+		u.flushPendingDismisses()
 	}
 }
 
@@ -157,6 +198,7 @@ func (u *UplinkHub) SetControl(ctrl *proto.Conn) {
 	}
 	u.mu.Lock()
 	u.ctrl = ctrl
+	u.configGen++
 	extHost := u.extHost
 	roomID := u.roomID
 	nodeName := u.nodeName
@@ -212,26 +254,32 @@ func (u *UplinkHub) OnExtDisconnect(name string) {
 	if u == nil || name == "" {
 		return
 	}
+	type disconnectTarget struct {
+		key  string
+		slot *presenceSlot
+		gen  uint64
+	}
 	u.mu.Lock()
-	var toPublish []string
+	var toPublish []disconnectTarget
 	for key, slot := range u.slots {
 		if slot.ext != name {
 			continue
 		}
+		slot.gen++
 		if slot.hasOnDisconnect {
 			slot.payload = append([]byte(nil), slot.onDisconnectPayload...)
 			slot.onDisconnectPayload = nil
 			slot.hasOnDisconnect = false
 			slot.counters = nil
-			toPublish = append(toPublish, key)
+			toPublish = append(toPublish, disconnectTarget{key: key, slot: slot, gen: slot.gen})
 		} else {
 			delete(u.slots, key)
 		}
 	}
 	u.mu.Unlock()
 
-	for _, key := range toPublish {
-		u.publishSlot(key)
+	for _, target := range toPublish {
+		u.publishSlot(target.key, target.slot, target.gen, false)
 	}
 }
 
@@ -290,96 +338,78 @@ func (u *UplinkHub) HandlePresence(w http.ResponseWriter, r *http.Request) {
 		counters = &c
 	}
 
-	// Validate byte budget against current recipients before mutating cache.
-	u.mu.Lock()
-	ctrl := u.ctrl
-	hostPriv := u.hostPriv
-	roomID := u.roomID
-	liveCounts := u.liveCounts
-	recips := make(map[string]proto.RecipientKey, len(u.recipients))
-	maps.Copy(recips, u.recipients)
-	u.mu.Unlock()
-
-	maxBytes := presenceMaxPayloadBytes(recips)
-	if len(payload) > maxBytes {
-		writeBudgetExceeded(w, maxBytes)
-		return
-	}
-
-	var blob *proto.PresenceBlob
-	canPublish := ctrl != nil && len(hostPriv) == ed25519.PrivateKeySize
-	if canPublish {
-		var size int
-		blob, size, err = sealOpaquePresenceBlob(payload, hostPriv, roomID, recips, rand.Reader)
-		if err != nil {
-			writeControlJSONError(w, http.StatusInternalServerError, fmt.Sprintf("seal presence: %v", err))
+	// Validate key cap and byte budget against current recipients before
+	// mutating cache, retrying if configGen changes between check and commit.
+	var (
+		targetSlot *presenceSlot
+		targetGen  uint64
+	)
+	for {
+		u.mu.Lock()
+		if _, exists := u.slots[key]; !exists && len(u.slots) >= proto.MaxPresenceKeysPerNode {
+			u.mu.Unlock()
+			writeControlJSONError(w, http.StatusTooManyRequests, "presence key limit exceeded")
 			return
 		}
-		if size > proto.MaxPresenceBlobBytes {
+		recips := make(map[string]proto.RecipientKey, len(u.recipients))
+		maps.Copy(recips, u.recipients)
+		snapConfigGen := u.configGen
+		u.mu.Unlock()
+
+		maxBytes := presenceMaxPayloadBytes(recips)
+		if len(payload) > maxBytes {
 			writeBudgetExceeded(w, maxBytes)
 			return
 		}
+
+		u.mu.Lock()
+		if u.configGen != snapConfigGen {
+			u.mu.Unlock()
+			continue
+		}
+		slot := u.slots[key]
+		if slot == nil {
+			if len(u.slots) >= proto.MaxPresenceKeysPerNode {
+				u.mu.Unlock()
+				writeControlJSONError(w, http.StatusTooManyRequests, "presence key limit exceeded")
+				return
+			}
+			slot = &presenceSlot{}
+			u.slots[key] = slot
+		}
+		slot.ext = req.Ext
+		slot.payload = append([]byte(nil), payload...)
+		if hasOnDisconnect {
+			slot.onDisconnectPayload = append([]byte(nil), onDisconnect...)
+			slot.hasOnDisconnect = true
+		} else {
+			slot.onDisconnectPayload = nil
+			slot.hasOnDisconnect = false
+		}
+		slot.counters = counters.Clone()
+		slot.gen++
+		targetSlot = slot
+		targetGen = slot.gen
+		u.mu.Unlock()
+		break
 	}
 
-	// Always cache the validated slot (even when ctrl == nil or liveCounts == false).
-	u.mu.Lock()
-	slot := u.slots[key]
-	if slot == nil {
-		slot = &presenceSlot{}
-		u.slots[key] = slot
-	}
-	slot.ext = req.Ext
-	slot.payload = append([]byte(nil), payload...)
-	if hasOnDisconnect {
-		slot.onDisconnectPayload = append([]byte(nil), onDisconnect...)
-		slot.hasOnDisconnect = true
-	} else {
-		slot.onDisconnectPayload = nil
-		slot.hasOnDisconnect = false
-	}
-	slot.counters = counters.Clone()
-
-	var seq uint64
-	if canPublish && u.ctrl == ctrl {
-		slot.seq++
-		seq = slot.seq
-	} else {
-		canPublish = false
-	}
-	u.mu.Unlock()
-
-	if !canPublish {
+	outcome, seq, maxBytes := u.publishSlot(key, targetSlot, targetGen, true)
+	switch outcome {
+	case publishSent:
+		writeControlJSON(w, http.StatusOK, map[string]any{
+			"cached":    true,
+			"published": true,
+			"seq":       seq,
+		})
+	case publishBudget:
+		writeBudgetExceeded(w, maxBytes)
+	default:
 		writeControlJSON(w, http.StatusAccepted, map[string]any{
 			"cached":    true,
 			"published": false,
 		})
-		return
 	}
-
-	var wireCounters *proto.PresenceCounters
-	if liveCounts && counters != nil {
-		wireCounters = counters.Clone()
-	}
-	if err := ctrl.Send(proto.Msg{
-		Type:     proto.TypePresence,
-		Key:      key,
-		Seq:      seq,
-		Blob:     blob,
-		Counters: wireCounters,
-	}); err != nil {
-		u.logf("presence publish (%s): %v", key, err)
-		writeControlJSON(w, http.StatusAccepted, map[string]any{
-			"cached":    true,
-			"published": false,
-		})
-		return
-	}
-
-	writeControlJSON(w, http.StatusOK, map[string]any{
-		"cached":    true,
-		"published": true,
-		"seq":       seq,
-	})
 }
 
 func (u *UplinkHub) republishAllPresence() {
@@ -391,69 +421,105 @@ func (u *UplinkHub) republishAllPresence() {
 	u.mu.Unlock()
 
 	for _, key := range keys {
-		u.publishSlot(key)
+		u.publishSlot(key, nil, 0, true)
 	}
 }
 
-func (u *UplinkHub) publishSlot(key string) {
-	u.mu.Lock()
-	slot := u.slots[key]
-	if slot == nil || u.ctrl == nil || len(u.hostPriv) != ed25519.PrivateKeySize {
-		u.mu.Unlock()
-		return
-	}
-	ctrl := u.ctrl
-	hostPriv := u.hostPriv
-	roomID := u.roomID
-	liveCounts := u.liveCounts
-	extHost := u.extHost
-	extName := slot.ext
-	payload := append([]byte(nil), slot.payload...)
-	var wireCounters *proto.PresenceCounters
-	if liveCounts && slot.counters != nil {
-		wireCounters = slot.counters.Clone()
-	}
-	recips := make(map[string]proto.RecipientKey, len(u.recipients))
-	maps.Copy(recips, u.recipients)
-	u.mu.Unlock()
-
-	blob, size, err := sealOpaquePresenceBlob(payload, hostPriv, roomID, recips, rand.Reader)
-	if err != nil {
-		u.logf("presence seal (%s): %v", key, err)
-		return
-	}
-	if size > proto.MaxPresenceBlobBytes {
-		if extHost != nil && extName != "" {
-			maxBytes := presenceMaxPayloadBytes(recips)
-			go func() {
-				_ = extHost.SendEvent(context.Background(), extName, ext.Event{
-					Type:            ext.EventPresenceBudget,
-					Key:             key,
-					MaxPayloadBytes: maxBytes,
-				})
-			}()
+func (u *UplinkHub) publishSlot(key string, targetSlot *presenceSlot, targetGen uint64, emitBudgetEvent bool) (publishOutcome, uint64, int) {
+	for {
+		u.mu.Lock()
+		slot := u.slots[key]
+		if slot == nil || u.ctrl == nil || len(u.hostPriv) != ed25519.PrivateKeySize {
+			u.mu.Unlock()
+			return publishSkipped, 0, 0
 		}
-		return
-	}
-
-	u.mu.Lock()
-	cur := u.slots[key]
-	if cur != slot || u.ctrl != ctrl {
+		if targetSlot != nil && (slot != targetSlot || slot.gen != targetGen) {
+			u.mu.Unlock()
+			return publishSkipped, 0, 0
+		}
+		snapSlot := slot
+		snapSlotGen := slot.gen
+		snapConfigGen := u.configGen
+		ctrl := u.ctrl
+		hostPriv := u.hostPriv
+		roomID := u.roomID
+		liveCounts := u.liveCounts
+		extHost := u.extHost
+		extName := slot.ext
+		payload := append([]byte(nil), slot.payload...)
+		var wireCounters *proto.PresenceCounters
+		if liveCounts && slot.counters != nil {
+			wireCounters = slot.counters.Clone()
+		}
+		recips := make(map[string]proto.RecipientKey, len(u.recipients))
+		maps.Copy(recips, u.recipients)
 		u.mu.Unlock()
-		return
-	}
-	cur.seq++
-	seq := cur.seq
-	u.mu.Unlock()
 
-	if err := ctrl.Send(proto.Msg{
-		Type:     proto.TypePresence,
-		Key:      key,
-		Seq:      seq,
-		Blob:     blob,
-		Counters: wireCounters,
-	}); err != nil {
-		u.logf("presence republish (%s): %v", key, err)
+		maxBytes := presenceMaxPayloadBytes(recips)
+		if len(payload) > maxBytes {
+			if emitBudgetEvent && extHost != nil && extName != "" {
+				go func(h *ext.Host, name, k string, mb int) {
+					_ = h.SendEvent(context.Background(), name, ext.Event{
+						Type:            ext.EventPresenceBudget,
+						Key:             k,
+						MaxPayloadBytes: mb,
+					})
+				}(extHost, extName, key, maxBytes)
+			}
+			return publishBudget, 0, maxBytes
+		}
+
+		blob, size, err := sealOpaquePresenceBlob(payload, hostPriv, roomID, recips, rand.Reader)
+		if err != nil {
+			u.logf("presence seal (%s): %v", key, err)
+			return publishSkipped, 0, 0
+		}
+		if size > proto.MaxPresenceBlobBytes {
+			if emitBudgetEvent && extHost != nil && extName != "" {
+				go func(h *ext.Host, name, k string, mb int) {
+					_ = h.SendEvent(context.Background(), name, ext.Event{
+						Type:            ext.EventPresenceBudget,
+						Key:             k,
+						MaxPayloadBytes: mb,
+					})
+				}(extHost, extName, key, maxBytes)
+			}
+			return publishBudget, 0, maxBytes
+		}
+
+		// Serialize seq assignment + ctrl.Send so wire order always matches
+		// strictly increasing seq. Lock order: presenceSendMu -> mu.
+		u.presenceSendMu.Lock()
+		u.mu.Lock()
+		cur := u.slots[key]
+		if cur != snapSlot || cur.gen != snapSlotGen || u.ctrl != ctrl {
+			u.mu.Unlock()
+			u.presenceSendMu.Unlock()
+			return publishSkipped, 0, 0
+		}
+		if u.configGen != snapConfigGen {
+			u.mu.Unlock()
+			u.presenceSendMu.Unlock()
+			continue
+		}
+		cur.seq++
+		seq := cur.seq
+		u.mu.Unlock()
+
+		err = ctrl.Send(proto.Msg{
+			Type:     proto.TypePresence,
+			Key:      key,
+			Seq:      seq,
+			Blob:     blob,
+			Counters: wireCounters,
+		})
+		u.presenceSendMu.Unlock()
+
+		if err != nil {
+			u.logf("presence publish (%s): %v", key, err)
+			return publishSkipped, 0, 0
+		}
+		return publishSent, seq, 0
 	}
 }
 

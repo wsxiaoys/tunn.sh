@@ -48,9 +48,9 @@ type extEntry struct {
 	meta      json.RawMessage
 
 	// yamux mode
-	sess      *yamux.Session
+	sess          *yamux.Session
 	transportHTTP *http.Transport
-	proxy     *httputil.ReverseProxy
+	proxy         *httputil.ReverseProxy
 
 	// held HTTP/SSE mode
 	closeCh chan struct{}
@@ -234,7 +234,11 @@ func (h *Host) handleRegisterYamux(w http.ResponseWriter, name string, meta json
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "ext." + name
 			pr.Out.URL.Path = subPath
-			pr.Out.URL.RawPath = ""
+			if pr.In.URL.RawPath != "" {
+				pr.Out.URL.RawPath = stripExtPrefix(pr.In.URL.RawPath, name)
+			} else {
+				pr.Out.URL.RawPath = ""
+			}
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = pr.In.Host
 		},
@@ -301,12 +305,13 @@ func (h *Host) handleRegisterHTTP(w http.ResponseWriter, r *http.Request, name s
 		replaced.close()
 	}
 
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
-
-	rc := http.NewResponseController(w)
 	_ = rc.Flush()
 
 	if h.opts.OnConnect != nil {

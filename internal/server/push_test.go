@@ -203,10 +203,10 @@ func (h *pushSSHHarness) connectNode(name string) func(fp string, counts *proto.
 		h.t.Helper()
 		seq++
 		if err := ctrl.Send(proto.Msg{
-			Type:   proto.TypePresence,
-			Key:    "agents",
-			Seq:    seq,
-			Blob:   &proto.PresenceBlob{CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}},
+			Type:     proto.TypePresence,
+			Key:      "agents",
+			Seq:      seq,
+			Blob:     &proto.PresenceBlob{CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}},
 			Counters: counts,
 		}); err != nil {
 			h.t.Fatal(err)

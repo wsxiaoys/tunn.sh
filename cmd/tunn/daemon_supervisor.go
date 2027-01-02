@@ -1469,9 +1469,9 @@ func (d *daemonSupervisor) buildUnixMux() *http.ServeMux {
 		mux.HandleFunc("/ext/", d.extHost.ServeExt)
 	}
 	if d.uplink != nil {
-		mux.HandleFunc("PUT /v1/presence/{key}", d.uplink.HandlePresence)
-		mux.HandleFunc("POST /v1/push", d.uplink.HandlePush)
-		mux.HandleFunc("DELETE /v1/push/{id}", d.uplink.HandlePushDismiss)
+		mux.HandleFunc("/v1/presence/{key}", d.uplink.HandlePresence)
+		mux.HandleFunc("/v1/push", d.uplink.HandlePush)
+		mux.HandleFunc("/v1/push/{id}", d.uplink.HandlePushDismiss)
 	}
 	node.RegisterControlRoutes(mux, node.ControlConfig{
 		Shell:         d.effectiveNodeShell,

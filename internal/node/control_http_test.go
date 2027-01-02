@@ -25,7 +25,6 @@ import (
 	"tunn.sh/internal/proto"
 )
 
-
 func testLocalControlHandler(srv *innerServer) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/status", srv.handleControlStatus)
@@ -36,7 +35,6 @@ func testLocalControlHandler(srv *innerServer) http.Handler {
 	})
 	return WithUnixSocketContext(mux)
 }
-
 
 func newLocalControlHTTPClient(t *testing.T, srv *innerServer) (*http.Client, string) {
 	t.Helper()

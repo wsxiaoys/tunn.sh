@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -532,4 +534,310 @@ func TestUplinkPushErrorsAndPendingDismissFlush(t *testing.T) {
 	// Suppress unused import error if needed.
 	_ = errors.New
 	_ = io.EOF
+}
+
+func TestUplinkUpdateKeysKeyCapZeroRecipPushAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostPubSSH, err := ssh.NewPublicKey(hostPriv.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostPubSSH)))
+
+	recip1Pub, recip1Priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recip1SSH, _ := ssh.NewPublicKey(recip1Pub)
+	recip1FP := ssh.FingerprintSHA256(recip1SSH)
+
+	recip2Pub, recip2Priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recip2SSH, _ := ssh.NewPublicKey(recip2Pub)
+	recip2FP := ssh.FingerprintSHA256(recip2SSH)
+
+	uplink := NewUplinkHub()
+	uplink.SetHostPriv(hostPriv)
+	uplink.SetRoom("calm-otter-42", "workstation-a")
+	uplink.SetRecipients(map[string]proto.RecipientKey{
+		recip1FP: {Ed25519: recip1Pub},
+	})
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	srvConn := proto.NewConn(c1)
+	cliConn := proto.NewConn(c2)
+
+	received := make(chan proto.Msg, 256)
+	go func() {
+		for {
+			m, rerr := srvConn.Recv()
+			if rerr != nil {
+				return
+			}
+			received <- m
+		}
+	}()
+
+	uplink.SetControl(cliConn)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/presence/{key}", uplink.HandlePresence)
+	mux.HandleFunc("/v1/push", uplink.HandlePush)
+	handler := WithUnixSocketContext(mux)
+
+	putPresence := func(key string, body ext.PresenceUpdateRequest) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPut, "http://daemon/v1/presence/"+key, bytes.NewReader(raw))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Seed initial slot with liveCounts=false.
+	rec := putPresence("agents", ext.PresenceUpdateRequest{
+		Ext:                    "app",
+		PayloadB64:             base64.StdEncoding.EncodeToString([]byte(`{"state":"initial"}`)),
+		OnDisconnectPayloadB64: base64.StdEncoding.EncodeToString([]byte(`{"state":"offline"}`)),
+		Counters:               map[string]uint8{"working": 2},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seed PUT = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	select {
+	case m := <-received:
+		if m.Type != proto.TypePresence || m.Key != "agents" || m.Seq != 1 || m.Counters != nil {
+			t.Fatalf("seed msg = %+v", m)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for seed presence")
+	}
+
+	// 2. UpdateKeys toggles BOTH recipients and liveCounts in a single republish.
+	uplink.UpdateKeys(map[string]proto.RecipientKey{
+		recip1FP: {Ed25519: recip1Pub},
+		recip2FP: {Ed25519: recip2Pub},
+	}, true)
+	select {
+	case m := <-received:
+		if m.Type != proto.TypePresence || m.Key != "agents" || m.Seq != 2 {
+			t.Fatalf("UpdateKeys msg = %+v, want seq=2", m)
+		}
+		if m.Counters == nil || (*m.Counters)["working"] != 2 {
+			t.Fatalf("UpdateKeys counters = %+v, want working=2", m.Counters)
+		}
+		if len(m.Blob.Keys) != 2 || m.Blob.Keys[recip2FP] == "" {
+			t.Fatalf("UpdateKeys blob.Keys = %+v, want both recip1 and recip2", m.Blob.Keys)
+		}
+		trimmed2 := proto.PresenceBlob{CT: m.Blob.CT, Sig: m.Blob.Sig, Keys: map[string]string{recip2FP: m.Blob.Keys[recip2FP]}}
+		plain, ok := proto.OpenPresenceBlob(trimmed2, "calm-otter-42", hostKeyLine, recip2Priv.Seed())
+		if !ok || string(plain) != `{"state":"initial"}` {
+			t.Fatalf("recip2 OpenPresenceBlob = (%q, %v)", plain, ok)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for UpdateKeys republish")
+	}
+	select {
+	case extra := <-received:
+		t.Fatalf("UpdateKeys triggered duplicate republish: %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 3. MaxPresenceKeysPerNode cap (agents is slot #1; add 7 more -> 8 total; 9th returns 429).
+	for i := 1; i < proto.MaxPresenceKeysPerNode; i++ {
+		k := fmt.Sprintf("topic-%d", i)
+		r := putPresence(k, ext.PresenceUpdateRequest{
+			Ext:        "other",
+			PayloadB64: base64.StdEncoding.EncodeToString([]byte(`{}`)),
+		})
+		if r.Code != http.StatusOK {
+			t.Fatalf("PUT %s = %d, want 200", k, r.Code)
+		}
+		<-received
+	}
+	if r := putPresence("topic-overflow", ext.PresenceUpdateRequest{
+		Ext:        "other",
+		PayloadB64: base64.StdEncoding.EncodeToString([]byte(`{}`)),
+	}); r.Code != http.StatusTooManyRequests {
+		t.Fatalf("9th distinct presence key = %d, want 429", r.Code)
+	}
+	// Updating an existing key while at the cap still succeeds.
+	if r := putPresence("topic-1", ext.PresenceUpdateRequest{
+		Ext:        "other",
+		PayloadB64: base64.StdEncoding.EncodeToString([]byte(`{"v":2}`)),
+	}); r.Code != http.StatusOK {
+		t.Fatalf("updating existing key at cap = %d, want 200", r.Code)
+	}
+	<-received
+	// Disconnect "other" to clear the extra topics before stress test.
+	uplink.OnExtDisconnect("other")
+
+	// 4. Zero-recipient POST /v1/push returns 200 {"recipients":0} and skips wire TypePush.
+	uplink.SetRecipients(nil)
+	<-received // drain republish for "agents" with 0 recipients
+	pushBody, _ := json.Marshal(ext.PushRequest{
+		ID:         "push-zero",
+		RoomID:     "calm-otter-42",
+		PayloadB64: base64.StdEncoding.EncodeToString([]byte(`{"msg":"noop"}`)),
+	})
+	pushReq := httptest.NewRequest(http.MethodPost, "http://daemon/v1/push", bytes.NewReader(pushBody))
+	pushRec := httptest.NewRecorder()
+	handler.ServeHTTP(pushRec, pushReq)
+	if pushRec.Code != http.StatusOK {
+		t.Fatalf("zero-recip POST /v1/push = %d, want 200", pushRec.Code)
+	}
+	var pushResp ext.PushResponse
+	if err := json.Unmarshal(pushRec.Body.Bytes(), &pushResp); err != nil || pushResp.Recipients != 0 {
+		t.Fatalf("zero-recip pushResp = (%+v, %v), want recipients=0", pushResp, err)
+	}
+	select {
+	case extra := <-received:
+		t.Fatalf("zero-recip POST /v1/push unexpectedly sent wire frame: %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 5. Concurrent HandlePresence + SetRecipients + OnExtDisconnect stress (-race):
+	//    verify strictly increasing wire seq and anti-ghost final state.
+	uplink.SetRecipients(map[string]proto.RecipientKey{
+		recip1FP: {Ed25519: recip1Pub},
+	})
+	<-received // drain republish
+
+	var (
+		readerDone = make(chan struct{})
+		stopRead   = make(chan struct{})
+		lastMu     sync.Mutex
+		lastSeq    uint64
+		lastMsg    proto.Msg
+		seqErr     error
+	)
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case m := <-received:
+				if m.Type != proto.TypePresence || m.Key != "agents" {
+					continue
+				}
+				lastMu.Lock()
+				if m.Seq <= lastSeq && seqErr == nil {
+					seqErr = fmt.Errorf("non-monotonic wire seq: got %d after %d", m.Seq, lastSeq)
+				}
+				lastSeq = m.Seq
+				lastMsg = m
+				lastMu.Unlock()
+			case <-stopRead:
+				for {
+					select {
+					case m := <-received:
+						if m.Type != proto.TypePresence || m.Key != "agents" {
+							continue
+						}
+						lastMu.Lock()
+						if m.Seq <= lastSeq && seqErr == nil {
+							seqErr = fmt.Errorf("non-monotonic wire seq: got %d after %d", m.Seq, lastSeq)
+						}
+						lastSeq = m.Seq
+						lastMsg = m
+						lastMu.Unlock()
+					default:
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				_ = putPresence("agents", ext.PresenceUpdateRequest{
+					Ext:                    "app",
+					PayloadB64:             base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf(`{"g":%d,"i":%d}`, gid, i))),
+					OnDisconnectPayloadB64: base64.StdEncoding.EncodeToString([]byte(`{"state":"cleared"}`)),
+					Counters:               map[string]uint8{"working": 1},
+				})
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			if i%2 == 0 {
+				uplink.UpdateKeys(map[string]proto.RecipientKey{
+					recip1FP: {Ed25519: recip1Pub},
+					recip2FP: {Ed25519: recip2Pub},
+				}, true)
+			} else {
+				uplink.UpdateKeys(map[string]proto.RecipientKey{
+					recip1FP: {Ed25519: recip1Pub},
+				}, false)
+			}
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			uplink.OnExtDisconnect("app")
+		}
+	}()
+	wg.Wait()
+
+	// Deterministic final state: put one payload with on_disconnect_payload, then disconnect.
+	uplink.UpdateKeys(map[string]proto.RecipientKey{
+		recip1FP: {Ed25519: recip1Pub},
+	}, true)
+	if r := putPresence("agents", ext.PresenceUpdateRequest{
+		Ext:                    "app",
+		PayloadB64:             base64.StdEncoding.EncodeToString([]byte(`{"state":"live"}`)),
+		OnDisconnectPayloadB64: base64.StdEncoding.EncodeToString([]byte(`{"state":"cleared"}`)),
+		Counters:               map[string]uint8{"working": 3},
+	}); r.Code != http.StatusOK {
+		t.Fatalf("final pre-disconnect PUT = %d, want 200", r.Code)
+	}
+	uplink.OnExtDisconnect("app")
+
+	// Wait until the reader sees the cleared payload, then stop it.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		lastMu.Lock()
+		m := lastMsg
+		lastMu.Unlock()
+		if m.Blob != nil && m.Counters == nil {
+			if plain, ok := proto.OpenPresenceBlob(*m.Blob, "calm-otter-42", hostKeyLine, recip1Priv.Seed()); ok && string(plain) == `{"state":"cleared"}` {
+				break
+			}
+		}
+		<-time.After(10 * time.Millisecond)
+	}
+	close(stopRead)
+	<-readerDone
+
+	lastMu.Lock()
+	gotErr := seqErr
+	finalMsg := lastMsg
+	lastMu.Unlock()
+	if gotErr != nil {
+		t.Fatal(gotErr)
+	}
+	if finalMsg.Blob == nil || finalMsg.Counters != nil {
+		t.Fatalf("final msg after disconnect = %+v, want cleared blob with nil counters", finalMsg)
+	}
+	plain, ok := proto.OpenPresenceBlob(*finalMsg.Blob, "calm-otter-42", hostKeyLine, recip1Priv.Seed())
+	if !ok || string(plain) != `{"state":"cleared"}` {
+		t.Fatalf("final decrypted payload = (%q, %v), want %q", plain, ok, `{"state":"cleared"}`)
+	}
 }

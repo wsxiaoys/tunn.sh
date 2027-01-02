@@ -92,6 +92,13 @@ func (u *UplinkHub) HandlePush(w http.ResponseWriter, r *http.Request) {
 
 	u.unqueueDismiss(req.ID)
 
+	if len(env.Keys) == 0 {
+		writeControlJSON(w, http.StatusOK, ext.PushResponse{
+			Recipients: 0,
+		})
+		return
+	}
+
 	if err := ctrl.Send(proto.Msg{
 		Type: proto.TypePush,
 		Push: env,

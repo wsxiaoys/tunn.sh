@@ -218,10 +218,10 @@ func TestRedisReconcileRoomDropsLiveOnPeerCloseRoom(t *testing.T) {
 		fnB := connectLeased(t, edgeB, nodeKey)
 		// 1. Report active agents -> LiveEventUpdate (active).
 		if err := fnB.ctrl.Send(proto.Msg{
-			Type:   proto.TypePresence,
-			Key:    "agents",
-			Seq:    1,
-			Blob:   testBlob("ct-1", "sig-1"),
+			Type:     proto.TypePresence,
+			Key:      "agents",
+			Seq:      1,
+			Blob:     testBlob("ct-1", "sig-1"),
 			Counters: &proto.PresenceCounters{"working": 1},
 		}); err != nil {
 			t.Fatal(err)
@@ -237,10 +237,10 @@ func TestRedisReconcileRoomDropsLiveOnPeerCloseRoom(t *testing.T) {
 
 		// 2. Report idle agents -> LiveEventUpdate (all done) + arms linger timer.
 		if err := fnB.ctrl.Send(proto.Msg{
-			Type:   proto.TypePresence,
-			Key:    "agents",
-			Seq:    2,
-			Blob:   testBlob("ct-2", "sig-2"),
+			Type:     proto.TypePresence,
+			Key:      "agents",
+			Seq:      2,
+			Blob:     testBlob("ct-2", "sig-2"),
 			Counters: &proto.PresenceCounters{"done": 1},
 		}); err != nil {
 			t.Fatal(err)
