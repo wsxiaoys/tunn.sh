@@ -80,7 +80,7 @@ to check the `wallclock_sleep` and `exec_no_ctx` ratchets and any `sunset`
 expiry markers (also enforced by the PR `lint` job). Run
 `go run ./scripts/checkratchets -tighten` (or `make ratchets-tighten`) only in
 dedicated deflake/cleanup PRs so parallel feature PRs do not conflict on
-`scripts/ratchets.json`.
+`scripts/checkratchets/ratchets.json`.
 
 Keep the PR body honest about anything unverified. Do **not** report the PR as
 ready or merge until Step 6 passes clean.

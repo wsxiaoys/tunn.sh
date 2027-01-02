@@ -338,7 +338,7 @@ func TestRatchetCheckMode(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
 		writeFiles(t, root, map[string]string{
-			"scripts/ratchets.json": "{\n  \"exec_no_ctx\": {\n    \"internal/a/a.go\": 1\n  },\n  \"wallclock_sleep\": {\n    \"internal/a/a_test.go\": 1\n  }\n}\n",
+			"scripts/checkratchets/ratchets.json": "{\n  \"exec_no_ctx\": {\n    \"internal/a/a.go\": 1\n  },\n  \"wallclock_sleep\": {\n    \"internal/a/a_test.go\": 1\n  }\n}\n",
 			"internal/a/a.go": `package a
 import "os/exec"
 func f() { _ = exec.Command("ls") }
@@ -362,7 +362,7 @@ func f() { time.Sleep(time.Millisecond) }
 		t.Parallel()
 		root := t.TempDir()
 		writeFiles(t, root, map[string]string{
-			"scripts/ratchets.json": `{
+			"scripts/checkratchets/ratchets.json": `{
   "exec_no_ctx": {
     "internal/a/a.go": 3,
     "internal/deleted/gone.go": 2
@@ -389,7 +389,7 @@ func f() { _ = exec.Command("ls") }
 		t.Parallel()
 		root := t.TempDir()
 		writeFiles(t, root, map[string]string{
-			"scripts/ratchets.json": `{
+			"scripts/checkratchets/ratchets.json": `{
   "exec_no_ctx": {
     "internal/a/a.go": 1
   },
@@ -436,7 +436,7 @@ func TestRatchetTightenMode(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
 		writeFiles(t, root, map[string]string{
-			"scripts/ratchets.json": `{
+			"scripts/checkratchets/ratchets.json": `{
   "exec_no_ctx": {
     "internal/a/a.go": 3,
     "internal/clean/clean.go": 2,
@@ -462,7 +462,7 @@ func f() {
 }
 `,
 		})
-		ratchetsFile := filepath.Join(root, "scripts", "ratchets.json")
+		ratchetsFile := filepath.Join(root, "scripts", "checkratchets", "ratchets.json")
 
 		var stdout, stderr bytes.Buffer
 		code := run([]string{"-root", root, "-tighten"}, &stdout, &stderr, now)
@@ -519,7 +519,7 @@ func f() {
 }
 `
 		writeFiles(t, root, map[string]string{
-			"scripts/ratchets.json": orig,
+			"scripts/checkratchets/ratchets.json": orig,
 			"internal/a/a.go": `package a
 import "os/exec"
 func f() {
@@ -533,7 +533,7 @@ func f() {
 		if code == 0 {
 			t.Fatalf("exit = 0, want non-zero when actual > limit")
 		}
-		gotBytes, err := os.ReadFile(filepath.Join(root, "scripts", "ratchets.json"))
+		gotBytes, err := os.ReadFile(filepath.Join(root, "scripts", "checkratchets", "ratchets.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -553,7 +553,7 @@ func f() {
 }
 `
 		writeFiles(t, root, map[string]string{
-			"scripts/ratchets.json": orig,
+			"scripts/checkratchets/ratchets.json": orig,
 			"cmd/expired.go": `package main
 // sunset(2026-12-31): expired
 `,
@@ -563,7 +563,7 @@ func f() {
 		if code == 0 {
 			t.Fatalf("exit = 0, want non-zero when sunset expired")
 		}
-		gotBytes, err := os.ReadFile(filepath.Join(root, "scripts", "ratchets.json"))
+		gotBytes, err := os.ReadFile(filepath.Join(root, "scripts", "checkratchets", "ratchets.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -636,7 +636,7 @@ func TestCLIAndRatchetValidationErrors(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
 		writeFiles(t, root, map[string]string{
-			"scripts/ratchets.json": `{"bogus_rule": {"a.go": 1}}` + "\n",
+			"scripts/checkratchets/ratchets.json": `{"bogus_rule": {"a.go": 1}}` + "\n",
 		})
 		var stdout, stderr bytes.Buffer
 		code := run([]string{"-root", root}, &stdout, &stderr, now)
@@ -649,7 +649,7 @@ func TestCLIAndRatchetValidationErrors(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
 		writeFiles(t, root, map[string]string{
-			"scripts/ratchets.json": `{"exec_no_ctx": {"internal/a/a.go": -1}}` + "\n",
+			"scripts/checkratchets/ratchets.json": `{"exec_no_ctx": {"internal/a/a.go": -1}}` + "\n",
 		})
 		var stdout, stderr bytes.Buffer
 		code := run([]string{"-root", root}, &stdout, &stderr, now)
